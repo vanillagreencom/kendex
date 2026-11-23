@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### Unreleased
+
+- With compact user messages on, a redraw of a long session takes less CPU. Each user message keeps its drawn card until its text, width, theme or settings change, and sessions with more than 256 user messages no longer redraw every message from scratch on each frame. Messages look the same.
+
 ### 2.0.14
 
 - When you read an image with a model that cannot see images, the read row now tells you that the model saw a placeholder, not the image, as Pi's own row does. The warning shows collapsed and expanded, in every `readOutputMode` (`hidden` included), in stacked read rows and in `tool_batch` read rows. This needs Pi 1.6.0 or later; on earlier Pi, the expanded row shows Pi's own note.
