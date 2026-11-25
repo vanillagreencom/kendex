@@ -16,7 +16,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-slug="${PWD//[\/.]/-}"
+slug="${CLAUDE_CODE_PROJECT_DIR_NAME:-${PWD//[\/.]/-}}"
 store="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 config_dir_set=false
 [ -z "${CLAUDE_CONFIG_DIR+x}" ] || config_dir_set=true
@@ -31,7 +31,7 @@ printf '\xe2\x9d\xaf\xc2\xa0\n'
 printf '  ? for shortcuts\n'
 mkdir -p "$store/projects/$slug"
 rows="$store/projects/$slug/$session.jsonl"
-[ -n "$resume" ] || printf '{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"%s"}\n' "$session" > "$rows"
+[ -n "$resume" ] || printf '{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"%s","cwd":"%s"}\n' "$session" "$PWD" > "$rows"
 home_seen="${HOME//\\/\\\\}"
 home_seen="${home_seen//\"/\\\"}"
 while IFS= read -r line; do
