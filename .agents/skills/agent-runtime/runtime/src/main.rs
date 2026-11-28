@@ -38,8 +38,7 @@ use agent_runtime::settings;
 use agent_runtime::stop;
 use agent_runtime::subagent;
 
-const RECORD_VERSION: u64 = 2;
-const RECORD_VERSIONS: &[u64] = &[1, RECORD_VERSION];
+const RECORD_VERSION: u64 = 1;
 
 #[derive(Parser)]
 #[command(
@@ -1402,21 +1401,16 @@ struct Inspection {
 }
 
 fn read_record(path: &Path) -> Result<(LaunchRecord, u64, Map<String, Value>)> {
-    let loaded = record::read_with(path, RECORD_VERSIONS, |version, body| {
-        if version == 1 {
-            if body["pane"].get("host").is_some() {
-                return Err(serde::de::Error::custom("version 1 pane has a host tag"));
-            }
-            return serde_json::from_value(body);
-        }
-        let LaunchRecord {
-            pane: host::RecordedPane::Tmux(pane),
-            fields,
-        } = serde_json::from_value::<LaunchRecord<host::RecordedPane>>(body)?;
-        Ok(LaunchRecord { pane, fields })
-    })?
-    .ok_or_else(|| Error::refused("record-missing", &[("path", &path.display().to_string())]))?;
-    Ok((loaded.body, loaded.revision, loaded.extra))
+    let loaded = record::read::<LaunchRecord<host::RecordedPane>>(path, &[RECORD_VERSION])?
+        .ok_or_else(|| {
+            Error::refused("record-missing", &[("path", &path.display().to_string())])
+        })?;
+    let LaunchRecord { pane, fields } = loaded.body;
+    let body = LaunchRecord {
+        pane: pane.into_pane(),
+        fields,
+    };
+    Ok((body, loaded.revision, loaded.extra))
 }
 
 fn write_record(
@@ -1426,7 +1420,7 @@ fn write_record(
     expect: Expect,
 ) -> Result<()> {
     let body = LaunchRecord {
-        pane: host::RecordedPane::Tmux(&rec.pane),
+        pane: host::RecordedPane::tmux(&rec.pane),
         fields: &rec.fields,
     };
     record::write(path, RECORD_VERSION, &body, extra, expect)?;

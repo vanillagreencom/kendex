@@ -749,7 +749,7 @@ fn inspect_saved(path: &Path) -> serde_json::Value {
 
 #[test]
 #[cfg(unix)]
-fn inspect_reads_a_version_one_launch_and_rewrites_its_exact_pane_as_tagged_version_two() {
+fn inspect_reads_an_untagged_launch_and_rewrites_its_exact_pane_with_a_version_one_host_tag() {
     let dir = tempfile::tempdir().unwrap();
     let pane = PrivatePane::start(dir.path());
     let path = dir.path().join("record.json");
@@ -761,7 +761,7 @@ fn inspect_reads_a_version_one_launch_and_rewrites_its_exact_pane_as_tagged_vers
     assert_eq!(observed["pane"]["pane"], legacy["pane"], "{observed}");
     let rewritten: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(rewritten["record_version"], 2);
+    assert_eq!(rewritten["record_version"], 1);
     assert_eq!(rewritten["revision"], 2);
     let mut tagged_pane = legacy["pane"].clone();
     tagged_pane["host"] = "tmux".into();
@@ -777,17 +777,14 @@ fn inspect_reads_a_version_one_launch_and_rewrites_its_exact_pane_as_tagged_vers
 
 #[test]
 #[cfg(unix)]
-fn inspect_refuses_a_tag_that_disagrees_with_the_launch_record_version() {
+fn inspect_refuses_an_unsupported_explicit_launch_host_tag() {
     let dir = tempfile::tempdir().unwrap();
     let pane = PrivatePane::start(dir.path());
     let path = dir.path().join("record.json");
     let legacy = pane.record("codex", dir.path(), dir.path(), None);
-    for (version, tag) in [(1, Some("herdr")), (2, None), (2, Some("herdr"))] {
+    for tag in [serde_json::json!("herdr"), serde_json::Value::Null] {
         let mut record = legacy.clone();
-        record["record_version"] = version.into();
-        if let Some(tag) = tag {
-            record["pane"]["host"] = tag.into();
-        }
+        record["pane"]["host"] = tag;
         let bytes = serde_json::to_vec(&record).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let out = Command::new(binary())
@@ -3119,7 +3116,7 @@ fn a_launch_under_a_waiting_shell_records_the_harness_itself() {
     assert_eq!(reply["ok"], true, "{reply}");
     let recorded: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
-    assert_eq!(recorded["record_version"], 2);
+    assert_eq!(recorded["record_version"], 1);
     assert_eq!(recorded["revision"], 1);
     assert_eq!(recorded["pane"]["host"], "tmux");
     // Jarvis reads the launch reply's existing untagged pane identity.

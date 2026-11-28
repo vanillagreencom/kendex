@@ -23,9 +23,33 @@ pub(crate) use tmux::{server_absent, socket_dir};
 /// A pane identity in a standalone launch record. The CLI and fleet use
 /// their existing pane layouts independently of this disk format.
 #[derive(serde::Serialize, serde::Deserialize)]
-#[serde(tag = "host", rename_all = "lowercase")]
-pub enum RecordedPane<P = Pane> {
-    Tmux(P),
+pub struct RecordedPane<P = Pane> {
+    // Earlier version 1 writers omit the tag, including when they rewrite
+    // a record after a re-pin. An explicit tag must name a supported host.
+    #[serde(default)]
+    host: RecordedHost,
+    #[serde(flatten)]
+    pane: P,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RecordedHost {
+    #[default]
+    Tmux,
+}
+
+impl<P> RecordedPane<P> {
+    pub fn tmux(pane: P) -> Self {
+        Self {
+            host: RecordedHost::Tmux,
+            pane,
+        }
+    }
+
+    pub fn into_pane(self) -> P {
+        self.pane
+    }
 }
 
 use std::collections::BTreeMap;
