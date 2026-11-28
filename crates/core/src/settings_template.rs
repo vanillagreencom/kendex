@@ -70,7 +70,7 @@ pub enum TemplateSource {
 }
 
 /// What a settings notice knows about one installation. A catalog read
-/// can supply its default, but only a verified template can prove absence.
+/// can supply its default when the installed template cannot be verified.
 #[derive(PartialEq, Eq)]
 pub(crate) enum TemplateEvidence {
     Verified(TemplateSource),

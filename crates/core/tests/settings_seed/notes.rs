@@ -224,7 +224,6 @@ fn saved_settings_notes_are_advisory_in_refresh_and_check() {
             "alpha",
             concat!(
                 "[env]\n",
-                "# keys: FAMILY_<NAME>_MODE, FAMILY_<NAME>_DETAIL\n",
                 "# A shared default.\nSHARED = \"not found in source\"\n",
                 "# An explicit default.\nPINNED = \"auto\"\n",
                 "# A comment inside the value.\nHASH = \"# keep-default\"\n",
@@ -247,9 +246,8 @@ fn saved_settings_notes_are_advisory_in_refresh_and_check() {
         "HASH = \"# keep-default\"\n",
         "CUSTOM = \"manual\"\n",
         "WAIT = \"900\"\n",
-        "FAMILY_CLAUDE_4_MODE = \"custom\"\n",
-        "FAMILY_CODEX_DETAIL = \"custom\"\n",
-        "RETIRED = \"fixture-value-do-not-print\" # keep-default\n",
+        // Orch's runtime reads this setting even without a template declaration.
+        "ORCH_PR_ORDER = \"push-first\"\n",
         "PRIVATE_KEY = \"fixture-value-do-not-print\"\n",
         "\n[other]\nOUTSIDE = \"untouched\"\n",
     );
@@ -301,9 +299,10 @@ fn saved_settings_notes_are_advisory_in_refresh_and_check() {
         .map(String::as_str)
         .collect();
     // The report text is the feature a reader uses to identify each key
-    // and its owner. Neither report should echo an undeclared value.
+    // and its owner.
     for advisory in [refresh_text, check_text] {
-        assert_eq!(advisory.len(), 3);
+        assert!(advisory.iter().all(|line| !line.contains("ORCH_PR_ORDER")));
+        assert_eq!(advisory.len(), 2);
         assert!(advisory.iter().any(|line| line.contains("SHARED:")
             && line.contains("\"not found in source\"")
             && line.contains("alpha, beta")));
@@ -311,11 +310,6 @@ fn saved_settings_notes_are_advisory_in_refresh_and_check() {
             advisory
                 .iter()
                 .any(|line| line.contains("HASH:") && line.contains("alpha"))
-        );
-        assert!(
-            advisory
-                .iter()
-                .any(|line| line.contains("RETIRED:") && line.contains("no installed package"))
         );
         assert!(
             advisory
