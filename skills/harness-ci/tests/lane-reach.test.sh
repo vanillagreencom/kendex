@@ -387,6 +387,19 @@ printf '%s\n' 'web src/* eslint.config.js # reason: eslint, tsc and jest read th
 git -C "$repo" add -A
 git -C "$repo" commit -qm "Talk's pnpm app job"
 pnpm_base="$(git -C "$repo" rev-parse HEAD)"
+# A package runs its test from inside the workspace under a source-only claim.
+git -C "$repo" checkout -qb fixture-pnpm-ancestor "$pnpm_base"
+edit_workflow '      - run: pnpm install --frozen-lockfile\n      - run: pnpm lint\n      - run: pnpm typecheck\n      - run: pnpm test\n' \
+  '      - working-directory: app\n        run: pnpm test\n'
+mkdir -p "$repo/app"
+printf '%s\n' '{"private":true,"scripts":{"test":"node ../src/app.ts"}}' >"$repo/app/package.json"
+printf 'packages:\n  - app\n' >>"$repo/pnpm-workspace.yaml"
+printf 'registry=https://registry.npmjs.org/\n' >"$repo/.npmrc"
+printf 'module.exports = { hooks: {} }\n' >"$repo/.pnpmfile.cjs"
+printf '%s\n' 'web src/* # reason: the app test runs the sources' >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'pnpm test in a workspace package'
+pnpm_ancestor_base="$(git -C "$repo" rev-parse HEAD)"
 # The same setup steps with a shell step in place of its pnpm steps, and no claim.
 git -C "$repo" checkout -qb fixture-pnpm-setup "$pnpm_base"
 edit_workflow '      - run: pnpm install --frozen-lockfile\n      - run: pnpm lint\n      - run: pnpm typecheck\n      - run: pnpm test\n' \
@@ -1543,6 +1556,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     dispatch-fleet-*) base="$dispatch_fleet_base" ;;
     queued-render-push) base="$queue_base" ;;
     pnpm-talk-*) base="$pnpm_base" ;;
+    pnpm-ancestor-*) base="$pnpm_ancestor_base" ;;
     pnpm-setup-*) base="$pnpm_setup_base" ;;
     pnpm-variant-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     literal-matrix-read) base="$(git -C "$repo" rev-parse fixture-literal-matrix)" ;;
@@ -1803,7 +1817,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     cargo-tool-failure) refused_jobs='job=cargo cause=cargo-exit-1' ;;
     vitest-owner-unresolved) refused_jobs='job=web cause=vitest-import-owner-unresolved' ;;
     vitest-changed-unread) refused_jobs='job=web cause=vitest-changed-paths-unread' ;;
-    pnpm-talk-*|pnpm-variant-pnpm) refused_jobs='job=web cause=pnpm-config-unread' ;;
+    pnpm-talk-*|pnpm-ancestor-*|pnpm-variant-pnpm) refused_jobs='job=web cause=pnpm-config-unread' ;;
     pnpm-variant-input|pnpm-variant-volta|pnpm-variant-newline) refused_jobs='job=web cause=opaque-action' ;;
     literal-matrix-computed) refused_jobs='job=web cause=opaque-matrix' ;;
     literal-runner-os|literal-runner-arch|literal-runner-shell|literal-runner-label|literal-runner-computed)
@@ -2026,6 +2040,10 @@ dispatch-fleet-queue-unproved|skills/review-gate/scripts/x.txt|||||pull_request|
 pnpm-talk-gitignore|.gitignore|||false|
 pnpm-talk-node-version|.nvmrc|||true|
 pnpm-talk-workspace|pnpm-workspace.yaml|||true|
+pnpm-ancestor-workspace|pnpm-workspace.yaml|||true|
+pnpm-ancestor-npmrc|.npmrc|||true|
+pnpm-ancestor-pnpmfile|.pnpmfile.cjs|||true|
+pnpm-ancestor-gitignore|.gitignore|||false|
 pnpm-setup-gitignore|.gitignore|||false|
 pnpm-variant-input|.gitignore|||true|
 pnpm-variant-volta|.gitignore|||true|
