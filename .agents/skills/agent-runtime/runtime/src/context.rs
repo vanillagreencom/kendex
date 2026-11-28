@@ -265,9 +265,7 @@ fn claude_response(line: &Map<String, Value>) -> Result<Option<Response>, String
 /// unread. The model is the `turn_context`'s, which this line does not name.
 ///
 /// The id is `info.total_token_usage.total_tokens`, the session's running
-/// total: an event whose total did not change repeats the response before
-/// it, the rule pi-codex-bridge's README § Usage records holds over the
-/// rollouts real Codex releases write in its fixture suite.
+/// total. Events with the same total identify the same response.
 fn codex_response(line: &Map<String, Value>) -> Option<Response> {
     if word(line, "type") != "event_msg" {
         return None;
@@ -801,10 +799,8 @@ pub fn codex_compaction_floor(
 /// own `totalTokens` is.
 const PI_FIELDS: [&str; 4] = ["input", "output", "cacheRead", "cacheWrite"];
 
-/// The provider pi-codex-bridge names its messages by. A message of it
-/// that ends in a tool call keeps the bridge's `emptyUsage()`, every count
-/// zero: Codex's rollout holds the turn's usage, and the message none (the
-/// bridge's README § Usage records).
+/// Historical `pi-codex` messages ending in a tool call carry zero usage.
+/// Codex records the turn's usage in its rollout.
 const PI_CODEX: &str = "pi-codex";
 
 /// One reading of a Pi session file: the last message carrying a usage
@@ -1614,10 +1610,9 @@ mod tests {
         assert_eq!(pi(claude_spelled, true, found), Ok(Usage::Unread));
     }
 
-    /// pi-codex-bridge's placeholder on a message ending in a tool call
-    /// counts nothing and still names its model: the live reading keeps
-    /// the count before it only where that count is the same model's, and
-    /// `session model` names the placeholder's model.
+    /// A historical `pi-codex` placeholder carries a model and zero usage.
+    /// The live reading retains a prior count only for the same model.
+    /// `session model` reports the placeholder's model.
     #[test]
     fn a_pi_placeholder_response_keeps_its_model_and_no_other_models_count() {
         let anthropic = r#"{"type":"message","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-5-5","usage":{"input":100,"output":8,"cacheRead":146000,"cacheWrite":0}}}"#;
