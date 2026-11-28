@@ -520,6 +520,8 @@ while IFS='|' read -r variant file old new; do
       printf '%s\n' '{"scripts":{"check:vercel":"cat ./tools/check.config"}}' >"$repo/package.json" ;;
     npm-project-lifecycle)
       edit_workflow '      - run: npm ci\n' '      - run: echo Checking\n      - run: npm ci --no-audit\n' ;;
+    npm-legacy-lock)
+      edit_workflow '      - run: npm ci\n' '      - run: echo Checking\n      - run: npm ci\n' ;;
   esac
   printf '%s\n' 'web tools/check.config # reason: the check reads the Vercel setting' \
     >"$repo/.github/ci-lanes.conf"
@@ -528,6 +530,7 @@ while IFS='|' read -r variant file old new; do
 done <<'ROWS'
 npm-config-claim|.npmrc||legacy-peer-deps=true\n
 npm-lifecycle|package-lock.json|{"":{}}|{"":{"optionalDependencies":{"fsevents":"2.3.3"}},"node_modules/fsevents":{"version":"2.3.3","resolved":"https://registry.npmjs.org/fsevents/-/fsevents-2.3.3.tgz","hasInstallScript":true,"optional":true,"os":["darwin"]}}
+npm-legacy-lock|package-lock.json|{"lockfileVersion":3,"packages":{"":{}}}|{"lockfileVersion":1,"dependencies":{}}
 npm-project-lifecycle|package.json|{"private":true}|{"scripts":{"postinstall":"cat ./tools/npm-input.config"}}
 npm-preload|.github/workflows/ci.yml|      - run: npm ci\n|      - run: echo Checking\n      - working-directory: web\n        env:\n          NODE_OPTIONS: --require ./tools/node-setup\n        run: npm ci\n
 npm-prefixed-install|.github/workflows/ci.yml|      - run: npm ci\n|      - run: npm ci --prefix web\n
@@ -537,6 +540,42 @@ npm-script-retained|.github/workflows/ci.yml|      - run: npm ci\n|      - run: 
 vercel-retained|.github/workflows/ci.yml|      - run: npm ci\n|      - run: npm ci\n      - run: echo Checking\n      - run: vercel build\n
 vercel-after-pnpm|.github/workflows/ci.yml|      - run: npm ci\n|      - run: npm ci\n      - run: pnpm install --frozen-lockfile\n      - run: vercel build\n
 ROWS
+
+git -C "$repo" checkout -qb fixture-npm-install-script "$npm_base"
+printf '%s\n' '{"scripts":{"postinstall":"cat ./tools/npm-input.config"}}' >"$repo/package.json"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'npm ci runs a literal postinstall script'
+npm_install_script_base="$(git -C "$repo" rev-parse HEAD)"
+
+git -C "$repo" checkout -qb fixture-npm-run "$npm_base"
+edit_workflow '      - run: npm ci\n' '      - working-directory: npm-project\n        run: npm run check:input\n'
+mkdir -p "$repo/npm-project/tools"
+printf '%s\n' '{"scripts":{"check:input":"./tools/check-npm.sh"}}' >"$repo/npm-project/package.json"
+printf '%s\n' '#!/usr/bin/env bash' 'cat ../tools/npm-input.config' >"$repo/npm-project/tools/check-npm.sh"
+chmod +x "$repo/npm-project/tools/check-npm.sh"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'npm run invokes a tracked shell script'
+npm_run_base="$(git -C "$repo" rev-parse HEAD)"
+
+while IFS='|' read -r variant binary; do
+  git -C "$repo" checkout -qb "fixture-$variant" "$npm_run_base"
+  if [ -n "$binary" ]; then
+    mkdir -p "$repo/$(dirname "$binary")"
+    printf '%s\n' '#!/bin/sh' 'cat ../tools/npm-input.config' >"$repo/$binary"
+    chmod +x "$repo/$binary"
+    git -C "$repo" add -f -- "$binary"
+  else
+    printf '%s\n' '{"scripts":{"check:input":"cat \"$NPM_INPUT\""}}' >"$repo/npm-project/package.json"
+  fi
+  git -C "$repo" add -A
+  git -C "$repo" commit -qm "$variant"
+done <<'ROWS'
+npm-package-bin|npm-project/node_modules/.bin/cat
+npm-ancestor-bin|node_modules/.bin/cat
+npm-helper-bin|npm-project/node_modules/.bin/bash
+npm-computed-script|
+ROWS
+
 # npm v3 records a file: dependency's hook on the link target.
 git -C "$repo" checkout -qb fixture-npm-linked-lifecycle "$npm_base"
 edit_workflow '      - run: npm ci\n' '      - run: echo Checking\n      - run: npm ci\n'
@@ -1563,7 +1602,9 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-runner-fallback-read) base="$(git -C "$repo" rev-parse fixture-literal-runner-fallback-no-matrix)" ;;
     literal-step-read) base="$(git -C "$repo" rev-parse fixture-literal-step)" ;;
     literal-job-env-read) base="$(git -C "$repo" rev-parse fixture-literal-job-env)" ;;
-    literal-*|npm-config-claim|npm-*lifecycle|npm-preload|npm-prefixed-install|npm-global-option|npm-unsupported-invocation|npm-script-retained|vercel-*)
+    npm-run-*) base="$npm_run_base" ;;
+    npm-install-script-*) base="$npm_install_script_base" ;;
+    literal-*|npm-config-claim|npm-*lifecycle|npm-legacy-lock|npm-*-bin|npm-computed-script|npm-preload|npm-prefixed-install|npm-global-option|npm-unsupported-invocation|npm-script-retained|vercel-*)
       base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     npm-*|vercel-*) base="$npm_base" ;;
     feature-render-push) push_ref=refs/heads/feature ;;
@@ -1828,7 +1869,10 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-step-env-computed) refused_jobs='job=web cause=opaque-step-env' ;;
     literal-job-env-computed) refused_jobs='job=web cause=opaque-job-env' ;;
     literal-job-path) refused_jobs='job=web cause=opaque-job-env' ;;
-    npm-script-retained|npm-project-lifecycle) refused_jobs='job=web cause=opaque-npm-script' ;;
+    npm-script-retained|npm-project-lifecycle) refused_jobs='job=web cause=opaque-npm-prefix' ;;
+    npm-legacy-lock) refused_jobs='job=web cause=opaque-npm-lock' ;;
+    npm-*-bin) refused_jobs='job=web cause=opaque-npm-bin' ;;
+    npm-computed-script) refused_jobs='job=web cause=opaque-npm-script' ;;
     npm-unsupported-invocation) refused_jobs='job=web cause=opaque-shell-command' ;;
     npm-config-claim) refused_jobs='job=web cause=opaque-npm-config' ;;
     npm-lifecycle|npm-linked-lifecycle) refused_jobs='job=web cause=opaque-npm-dependency' ;;
@@ -2072,6 +2116,15 @@ literal-job-env-computed|tools/unrelated.txt|||true|
 literal-job-path|tools/path-input.config|||true|
 npm-ci-unrelated|tools/unrelated.txt|||false|
 npm-ci-config-input|.npmrc|||true|
+npm-run-unrelated|tools/unrelated.txt|||false|
+npm-run-input|tools/npm-input.config|||true|
+npm-install-script-unrelated|tools/unrelated.txt|||false|
+npm-install-script-input|tools/npm-input.config|||true|
+npm-package-bin|tools/unrelated.txt|||true|
+npm-ancestor-bin|tools/unrelated.txt|||true|
+npm-helper-bin|tools/unrelated.txt|||true|
+npm-legacy-lock|tools/unrelated.txt|||true|
+npm-computed-script|tools/unrelated.txt|||true|
 npm-script-retained|tools/unrelated.txt|||true|
 npm-config-claim|tools/unrelated.txt|||false|
 npm-lifecycle|tools/unrelated.txt|||true|
