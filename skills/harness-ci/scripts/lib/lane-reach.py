@@ -75,8 +75,11 @@ def shell_tokens(line):
 
 
 def words(line):
-    tokens = shell_tokens(line)
-    if not all(literal(word) or word == ":" for word in tokens):
+    return literal_words(shell_tokens(line))
+
+
+def literal_words(tokens):
+    if not npm_named_run(tokens) and not all(literal(word) or word == ":" for word in tokens):
         raise ComputedCommand("computed-command")
     return tokens
 
@@ -127,6 +130,8 @@ NPM_CI_SCRIPTS = {"preinstall", "install", "postinstall", "prepublish",
 NPM_RUN = {"run", "run-script", "rum", "urn"}
 NPM_SCRIPT = {"start", "stop", "restart", "test", "t", "tst", "install-scripts", "rebuild", "rb"}
 NPM_CI = {"ci", "clean-install", "ic", "install-clean", "isntall-clean"}
+NODE_SHELL_LINE = re.compile(r"\s*(npm|vercel)(?:\s|$)")
+NPM_EVENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:+-]*")
 # NODE_OPTIONS accepts the CLI's preload flags, including the -r short form.
 # https://nodejs.org/api/cli.html#node_optionsoptions
 NODE_PRELOAD = re.compile(
@@ -1372,13 +1377,29 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
     """Fill ordinary with the job's shell reads and readers with one read set
     per graph reader, so a shape refusal keeps what was proved before it.
     Return each graph reader's covered paths."""
-    covered = []
     matrix = matrix_words(job, fallback_variable)
     job_words = env_words(job.get("env", {}), "job")
     inherited = workflow_words + job_words
     default = job.get("defaults", {}).get("run", {})
+    job_keys = {"name", "if", "needs", "runs-on", "timeout-minutes",
+                "permissions", "steps", "defaults", "strategy", "env"}
+    step_keys = {"id", "name", "uses", "run", "working-directory",
+                 "shell", "with", "timeout-minutes", "if", "env"}
     step_inputs = []
-    for step in job["steps"]:
+    npm_job = any("npm" in step.get("run", "") for step in job["steps"])
+    npm_scripts = {}
+    npm_checkout = False
+    npm_context_error = None
+    if set(job) - job_keys or set(default) - {"shell", "working-directory"}:
+        npm_context_error = "reason=opaque-job"
+    elif inherited:
+        npm_context_error = "reason=opaque-job-env"
+    npm_prefix_error = npm_context_error
+    if npm_prefix_error is None and not re.fullmatch(
+        r"ubuntu-(?:latest|[0-9]{2}\.[0-9]{2})(?:-arm)?", str(job.get("runs-on", "")),
+    ):
+        npm_prefix_error = "reason=opaque-runner"
+    for step_number, step in enumerate(job["steps"], 1):
         condition = step.get("if", "true")
         require(isinstance(condition, str) and LITERAL_CONDITION.fullmatch(expression(condition.strip())),
                 "opaque-step-condition")
@@ -1402,31 +1423,113 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
         # Keep known reads at their original step, but check for unreadable
         # code inputs before any earlier refusal can let a claim stand in.
         step_inputs.append((step_words, directory, step_reads, step_visited, directory_error))
+        npm_directory, npm_directory_error = directory, directory_error
+        if npm_job and is_shape(directory_error):
+            # Use the same checkout-relative directory proof for GitHub's
+            # workspace root with a literal suffix. The ordinary reader
+            # still owns the original step refusal and any preceding reads.
+            workspace, separator, suffix = directory.partition("/")
+            if separator and workspace.startswith("${{") and expression(workspace) == "github.workspace":
+                try:
+                    npm_directory = evidence.working_directory(suffix, step_reads)
+                    npm_directory_error = None
+                except Unreadable as error:
+                    npm_directory_error = error
+        if npm_job and npm_context_error is None:
+            try:
+                # continue-on-error changes the result of a failed step, not
+                # the commands it can execute in the checkout.
+                require(not (set(step) - step_keys - {"continue-on-error"}), "opaque-step")
+                require(not step_words, "opaque-step-env")
+                if npm_directory_error is not None:
+                    raise npm_directory_error
+                if uses_action:
+                    if checkout_reads_head(evidence, step):
+                        npm_checkout |= expression(condition.strip()) == "true"
+                    else:
+                        require_shape(re.fullmatch(r"actions/setup-node@[^\s]+", step["uses"])
+                                      and setup_reads(evidence, step, set()),
+                                      f"opaque-action action={step['uses']}")
+                else:
+                    require(step.get("shell", default.get("shell", "bash")) == "bash", "unsupported-shell")
+            except UNAVAILABLE as error:
+                if uses_action and re.fullmatch(CHECKOUT, step["uses"]) and not is_shape(error):
+                    raise
+                npm_context_error = f"step={step_number} reason={error}"
+                npm_prefix_error = npm_prefix_error or npm_context_error
         # A claim-backed refusal can end the regular scan before a script runs.
-        for line in step.get("run", "").splitlines():
+        for line_number, line in enumerate(step.get("run", "").splitlines(), 1):
             try:
                 args = shell_tokens(line)
-            except ComputedCommand:
+            except ComputedCommand as error:
+                node_line = NODE_SHELL_LINE.match(line)
+                if node_line and node_line[1] == "npm":
+                    raise Unreadable(str(error)) from error
+                npm_context_error = npm_context_error or f"step={step_number} reason={error}"
+                npm_prefix_error = npm_prefix_error or npm_context_error
                 continue
             if args[:1] == ["vercel"] and all(literal(word) or word == ":" for word in args):
                 reject_vercel(args)
             if len(args) > 1 and args[0] == "npm":
                 options = any(word.startswith("-") for word in args[1:])
                 require(not options or args[1:] == ["ci", "--no-audit"], "opaque-npm-options")
-                named_run = args[1] in NPM_RUN and any(not word.startswith("-") for word in args[2:])
-                require(args[1] not in NPM_SCRIPT and not named_run,
-                        "opaque-npm-script")
+                try:
+                    literal_words(args)
+                except ComputedCommand as error:
+                    raise Unreadable(str(error)) from error
+                checkout_error = None if npm_checkout else "reason=checkout-unproved"
                 if args[1] in NPM_CI:
-                    reject_npm_ci_scripts(evidence, raw_directory)
-    require_shape(set(job) <= {"name", "if", "needs", "runs-on", "timeout-minutes",
-                              "permissions", "steps", "defaults", "strategy", "env"}, "opaque-job")
+                    require(len(args) == 2 or args[1:] == ["ci", "--no-audit"], "opaque-npm-invocation")
+                    if npm_directory_error is not None and not is_shape(npm_directory_error):
+                        raise npm_directory_error
+                    context_error = npm_context_error or checkout_error
+                    require(context_error is None, f"opaque-npm-prefix {context_error}")
+                prefix_error = npm_prefix_error or checkout_error
+                command_error, scripts = npm_step_events(evidence, args, npm_directory, prefix_error)
+                if scripts is not None:
+                    npm_scripts[step_number, line_number] = scripts
+                if command_error:
+                    reason = f"step={step_number} {command_error}"
+                    npm_prefix_error = npm_prefix_error or reason
+                    if args[1] not in NPM_CI:
+                        # An opaque npm command can change the manifest or
+                        # configuration a later install selects.
+                        npm_context_error = npm_context_error or reason
+            elif args and npm_job and npm_context_error is None:
+                # A command the shell reader proves has no unmodelled effects
+                # can precede a lifecycle script without changing its PATH.
+                parsed = []
+                try:
+                    parsed = words(line)
+                    evidence.shell_command(parsed, npm_directory, set(), set())
+                except UNAVAILABLE as error:
+                    reason = f"step={step_number} reason={error}"
+                    npm_prefix_error = npm_prefix_error or reason
+                    # A literal Bash echo writes to stdout and cannot select
+                    # another project. Its ordinary shape refusal still stands.
+                    if parsed[:1] != ["echo"]:
+                        npm_context_error = reason
+    try:
+        require_shape(set(job) <= job_keys, "opaque-job")
+        require_shape(set(default) <= {"shell", "working-directory"}, "unsupported-job-default")
+        return read_job_steps(evidence, job["steps"], step_inputs, step_keys, default,
+                              inherited, npm_scripts, ordinary, readers)
+    except Unreadable as error:
+        # Main retains jobs that invoke npm scripts. Narrow that result only
+        # when the ordinary readers finish the whole job.
+        if npm_scripts and is_shape(error):
+            raise Unreadable(f"opaque-npm-job reason={error}") from error
+        raise
+
+
+def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, npm_scripts, ordinary, readers):
+    covered = []
     visited = set()
     opaque_action = None
     npm_shape = None
-    require_shape(set(default) <= {"shell", "working-directory"}, "unsupported-job-default")
-    for step, (step_words, directory, step_reads, step_visited, directory_error) in zip(job["steps"], step_inputs):
-        require_shape(set(step) <= {"id", "name", "uses", "run", "working-directory",
-                                   "shell", "with", "timeout-minutes", "if", "env"}, "opaque-step")
+    for step_number, (step, inputs) in enumerate(zip(steps, step_inputs), 1):
+        step_words, directory, step_reads, step_visited, directory_error = inputs
+        require_shape(set(step) <= step_keys, "opaque-step")
         if "uses" in step:
             ordinary.update(step_reads)
             visited.update(step_visited)
@@ -1439,8 +1542,8 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
         if directory_error is not None:
             raise directory_error
         visited.update(step_visited)
-        for line in step["run"].splitlines():
-            node_line = re.match(r"\s*(?:npm|vercel)(?:\s|$)", line)
+        for line_number, line in enumerate(step["run"].splitlines(), 1):
+            node_line = NODE_SHELL_LINE.match(line)
             if npm_shape and not node_line:
                 continue
             try:
@@ -1467,6 +1570,9 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                 env_keys = {key.upper() for _, key, _, _ in inherited + step_words}
                 try:
                     node_reads(evidence, args, directory, ordinary, env_keys)
+                    if script := npm_scripts.get((step_number, line_number)):
+                        scripts, events = script
+                        npm_script_reads(evidence, directory, ordinary, scripts, events)
                 except Unreadable as error:
                     if args[0] == "pnpm" or not is_shape(error):
                         raise
@@ -1547,14 +1653,63 @@ def npm_dependency_scripts(locked):
     )
 
 
-def reject_npm_ci_scripts(evidence, directory):
-    if directory != ".":
-        try:
-            directory, _ = evidence.resolve(".", directory)
-        except ShapeUnreadable:
-            return
+def npm_named_run(args):
+    return (len(args) == 3 and args[0] == "npm" and args[1] in NPM_RUN
+            and NPM_EVENT.fullmatch(args[2]))
+
+
+def npm_step_events(evidence, args, directory, prefix_error):
+    """Check install hazards and select scripts for the ordinary reader.
+
+    Return a PATH refusal for subsequent commands and the scripts this
+    invocation must prove as part of a complete job read."""
+    verb = args[1]
+    require(verb not in NPM_SCRIPT, "opaque-npm-script")
     folder = Path(directory)
+    if verb in NPM_RUN and len(args) > 2:
+        require(npm_named_run(args), "opaque-npm-script")
+        require(prefix_error is None, f"opaque-npm-prefix {prefix_error}")
+        try:
+            scripts = npm_project(evidence, folder)
+        except ShapeUnreadable as error:
+            raise Unreadable(f"opaque-npm-script reason={error}") from error
+        event = args[2]
+        require(scripts.get(event), "opaque-npm-script")
+        return None, (scripts, (f"pre{event}", event, f"post{event}"))
+    if verb not in NPM_CI:
+        return "reason=opaque-npm-command", None
+
+    try:
+        scripts = npm_project(evidence, folder)
+    except ShapeUnreadable as error:
+        npm_unselected_install(evidence, folder)
+        return f"path={directory} reason={error}", None
+    # A standalone manifest selects this directory. Only its lock describes
+    # the install, even though later scripts also search ancestor .bin paths.
+    packages = npm_project_lock(evidence, folder)
+    events = scripts.keys() & NPM_CI_SCRIPTS
+    if events:
+        require(prefix_error is None, f"opaque-npm-prefix {prefix_error}")
+        require(packages is not None and len(packages) == 1, "opaque-npm-installed-bin")
+        return None, (scripts, sorted(events))
+    if packages is None:
+        return f"path={directory} reason=opaque-npm-lock", None
+    if len(packages) > 1:
+        return f"path={directory} reason=opaque-npm-installed-bin", None
+    return None, None
+
+
+def npm_project_lock(evidence, folder):
+    require((folder / "binding.gyp").as_posix() not in evidence.files, "opaque-npm-binding")
+    lock = npm_lock(evidence, folder)
+    return npm_install_reads(evidence, lock) if lock else None
+
+
+def npm_unselected_install(evidence, folder):
+    # Keep the install hazards that a claim cannot replace when the project
+    # prefix is uncertain. The ordinary scan still owns the shape refusal.
     for project in (folder, *folder.parents):
+        npm_project_lock(evidence, project)
         manifest = (project / "package.json").as_posix()
         if manifest in evidence.files:
             try:
@@ -1562,25 +1717,52 @@ def reject_npm_ci_scripts(evidence, directory):
             except ShapeUnreadable:
                 scripts = {}
             require(not isinstance(scripts, dict) or not (scripts.keys() & NPM_CI_SCRIPTS),
+                    f"opaque-npm-prefix path={project} reason=npm-project-unproved")
+
+
+def npm_script_reads(evidence, directory, reads, scripts, events):
+    try:
+        # npm prepends node_modules/.bin in the project and every ancestor.
+        # Those entries also affect commands inside the script and /usr/bin/env
+        # shebangs. See npm/run-script lib/set-path.js.
+        for folder in (Path(directory), *Path(directory).parents):
+            modules = (folder / "node_modules").as_posix()
+            bins = modules + "/.bin"
+            require(evidence.files.get(modules) not in LINK_MODES
+                    and not any(under(path, bins) for path in evidence.files),
+                    f"opaque-npm-bin path={bins}")
+            reads.update(path for path in evidence.changed if path == modules or under(path, bins))
+
+        visited = set()
+        for event in events:
+            script = scripts.get(event, "")
+            require(isinstance(script, str) and "\n" not in script and "\r" not in script,
                     "opaque-npm-script")
-        lock = npm_lock(evidence, project)
-        if lock:
-            try:
-                locked = npm_json(evidence, lock.as_posix())
-            except ShapeUnreadable:
-                continue
-            require(not npm_dependency_scripts(locked), "opaque-npm-dependency")
-        require((project / "binding.gyp").as_posix() not in evidence.files, "opaque-npm-binding")
+            args = words(script)
+            if args:
+                evidence.shell_command(args, directory, reads, visited)
+    except UNAVAILABLE as error:
+        # A reasoned claim cannot supply evidence about which code npm runs.
+        if isinstance(error, ComputedCommand):
+            raise Unreadable("opaque-npm-script reason=computed-command") from error
+        if is_shape(error):
+            raise Unreadable(f"opaque-npm-script reason={error}") from error
+        raise
 
 
-def node_reads(evidence, args, directory, reads, env_keys):
-    folder = Path(directory)
+def node_inputs(evidence, folder, reads):
     folders = {folder, *folder.parents}
     config_names = {*JS_PACKAGES, "pnpm-workspace.yaml", ".npmrc", "npm-shrinkwrap.json"}
     reads.update(name for name in evidence.changed if Path(name).parent in folders and (
         Path(name).name in config_names or Path(name).name.startswith(".pnpmfile.")))
     manifest_path = (folder / "package.json").as_posix()
     reads.add(manifest_path)
+    return manifest_path
+
+
+def node_reads(evidence, args, directory, reads, env_keys):
+    folder = Path(directory)
+    manifest_path = node_inputs(evidence, folder, reads)
     if args[0] == "pnpm":
         # pnpm install installs dependencies. With pnpm 11's default
         # verifyDepsBeforeRun=install, run, test and exec can install first
@@ -1589,26 +1771,29 @@ def node_reads(evidence, args, directory, reads, env_keys):
         # https://pnpm.io/settings/build#verifydepsbeforerun
         raise ShapeUnreadable(f"pnpm-config-unread path={manifest_path} reason=dependency-builds-unproved")
 
+    if npm_named_run(args):
+        return
     require_shape(args == ["npm", "ci"], "opaque-shell-command")
     lock = npm_lock(evidence, folder)
-    if lock:
-        npm_install_reads(evidence, lock)
-    binding = (folder / "binding.gyp").as_posix()
-    reads.add(binding)
-    require(binding not in evidence.files, "opaque-npm-binding")
-
-    manifest = npm_json(evidence, manifest_path)
-    require_shape(isinstance(manifest.get("scripts", {}), dict), "opaque-npm-config")
+    reads.add((folder / "binding.gyp").as_posix())
     require_shape("ENV" not in env_keys and not any(key.startswith("NPM_CONFIG_") for key in env_keys),
                   "opaque-node-env")
+    npm_project(evidence, folder)
+    require_shape(lock, "opaque-npm-lock")
+
+
+def npm_project(evidence, folder):
+    manifest = npm_json(evidence, (folder / "package.json").as_posix())
+    require_shape(isinstance(manifest.get("scripts", {}), dict), "opaque-npm-config")
     require_shape("workspaces" not in manifest
-                  and not any((parent / ".npmrc").as_posix() in evidence.files for parent in folders),
+                  and not any((parent / ".npmrc").as_posix() in evidence.files
+                              for parent in (folder, *folder.parents)),
                   "opaque-npm-config")
     for parent in folder.parents:
         parent_manifest = (parent / "package.json").as_posix()
         if parent_manifest in evidence.files:
             require_shape("workspaces" not in npm_json(evidence, parent_manifest), "opaque-npm-config")
-    require_shape(lock, "opaque-npm-lock")
+    return manifest.get("scripts", {})
 
 
 def npm_json(evidence, path):
@@ -1636,6 +1821,7 @@ def npm_install_reads(evidence, lock):
             require(isinstance(entry, dict) and name.startswith("node_modules/") and not entry.get("link")
                     and isinstance(entry.get("resolved"), str) and entry["resolved"].startswith("https://"),
                     "opaque-npm-dependency")
+    return packages
 
 
 def derived(evidence, claimed, settings, declared, nightly, render_refusal):

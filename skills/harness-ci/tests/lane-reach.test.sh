@@ -520,6 +520,8 @@ while IFS='|' read -r variant file old new; do
       printf '%s\n' '{"scripts":{"check:vercel":"cat ./tools/check.config"}}' >"$repo/package.json" ;;
     npm-project-lifecycle)
       edit_workflow '      - run: npm ci\n' '      - run: echo Checking\n      - run: npm ci --no-audit\n' ;;
+    npm-legacy-lock)
+      edit_workflow '      - run: npm ci\n' '      - run: echo Checking\n      - run: npm ci\n' ;;
   esac
   printf '%s\n' 'web tools/check.config # reason: the check reads the Vercel setting' \
     >"$repo/.github/ci-lanes.conf"
@@ -528,6 +530,7 @@ while IFS='|' read -r variant file old new; do
 done <<'ROWS'
 npm-config-claim|.npmrc||legacy-peer-deps=true\n
 npm-lifecycle|package-lock.json|{"":{}}|{"":{"optionalDependencies":{"fsevents":"2.3.3"}},"node_modules/fsevents":{"version":"2.3.3","resolved":"https://registry.npmjs.org/fsevents/-/fsevents-2.3.3.tgz","hasInstallScript":true,"optional":true,"os":["darwin"]}}
+npm-legacy-lock|package-lock.json|{"lockfileVersion":3,"packages":{"":{}}}|{"lockfileVersion":1,"dependencies":{}}
 npm-project-lifecycle|package.json|{"private":true}|{"scripts":{"postinstall":"cat ./tools/npm-input.config"}}
 npm-preload|.github/workflows/ci.yml|      - run: npm ci\n|      - run: echo Checking\n      - working-directory: web\n        env:\n          NODE_OPTIONS: --require ./tools/node-setup\n        run: npm ci\n
 npm-prefixed-install|.github/workflows/ci.yml|      - run: npm ci\n|      - run: npm ci --prefix web\n
@@ -537,6 +540,136 @@ npm-script-retained|.github/workflows/ci.yml|      - run: npm ci\n|      - run: 
 vercel-retained|.github/workflows/ci.yml|      - run: npm ci\n|      - run: npm ci\n      - run: echo Checking\n      - run: vercel build\n
 vercel-after-pnpm|.github/workflows/ci.yml|      - run: npm ci\n|      - run: npm ci\n      - run: pnpm install --frozen-lockfile\n      - run: vercel build\n
 ROWS
+
+git -C "$repo" checkout -qb fixture-npm-install-script "$npm_base"
+printf '%s\n' '{"scripts":{"postinstall":"cat ./tools/npm-input.config"}}' >"$repo/package.json"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'npm ci runs a literal postinstall script'
+npm_install_script_base="$(git -C "$repo" rev-parse HEAD)"
+
+git -C "$repo" checkout -qb fixture-npm-run "$npm_base"
+edit_workflow '      - run: npm ci\n' '      - working-directory: npm-project\n        run: npm run check:input\n'
+mkdir -p "$repo/npm-project/tools"
+printf '%s\n' '{"scripts":{"precheck:input":"cat ../tools/npm-pre.config","check:input":"./tools/check-npm.sh","postcheck:input":"cat ../tools/npm-post.config"}}' \
+  >"$repo/npm-project/package.json"
+printf 'setting\n' >"$repo/tools/npm-pre.config"
+printf 'setting\n' >"$repo/tools/npm-post.config"
+printf '%s\n' '#!/usr/bin/env bash' 'cat ../tools/npm-input.config' >"$repo/npm-project/tools/check-npm.sh"
+chmod +x "$repo/npm-project/tools/check-npm.sh"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'npm run invokes a tracked shell script'
+npm_run_base="$(git -C "$repo" rev-parse HEAD)"
+
+npm_run_step='      - working-directory: npm-project\n        run: npm run check:input\n'
+npm_ci_step='      - working-directory: npm-project\n        run: npm ci\n'
+npm_unrelated_claim='web tools/check.config # reason: the check reads the shared configuration'
+git -C "$repo" checkout -qb fixture-npm-run-claimed "$npm_run_base"
+edit_workflow "$npm_run_step" "      - run: true\n        continue-on-error: true\n$npm_run_step"
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'a nonmatching claim stands beside proved npm reads'
+npm_claimed_base="$(git -C "$repo" rev-parse HEAD)"
+
+git -C "$repo" checkout -qb fixture-npm-run-claimed-prefix "$npm_claimed_base"
+npm_prefix_steps='      - uses: actions/setup-node@v7\n        with:\n          node-version-file: tools/npm-node-version\n      - run: bash ./tools/npm-prefix.sh\n'
+edit_workflow "$npm_run_step" "$npm_prefix_steps$npm_run_step"
+printf '24\n' >"$repo/tools/npm-node-version"
+printf '%s\n' 'cat ./tools/npm-prefix.config' >"$repo/tools/npm-prefix.sh"
+printf 'setting\n' >"$repo/tools/npm-prefix.config"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'proved setup and shell prefixes precede the named script'
+npm_claimed_prefix_base="$(git -C "$repo" rev-parse HEAD)"
+
+git -C "$repo" checkout -qb fixture-npm-run-claimed-tail "$npm_claimed_prefix_base"
+edit_workflow "$npm_prefix_steps$npm_run_step" "$npm_run_step$npm_prefix_steps"
+git -C "$repo" commit -qam 'proved setup and shell reads follow the last npm step'
+npm_claimed_tail_base="$(git -C "$repo" rev-parse HEAD)"
+
+git -C "$repo" checkout -qb fixture-npm-run-claimed-incomplete "$npm_claimed_tail_base"
+edit_workflow "      - run: true\n        continue-on-error: true\n$npm_run_step" "$npm_run_step      - run: cd ..\n"
+git -C "$repo" commit -qam 'an opaque step follows a named run and precedes the remaining readers'
+
+git -C "$repo" checkout -qb fixture-npm-install-script-incomplete "$npm_install_script_base"
+edit_workflow '      - run: npm ci\n' '      - run: npm ci\n      - run: cd ..\n      - run: cat ./tools/npm-after.config\n'
+printf 'setting\n' >"$repo/tools/npm-after.config"
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'an opaque step follows a project install hook'
+
+git -C "$repo" checkout -qb fixture-npm-computed-directory "$npm_claimed_base"
+edit_workflow "      - run: true\n        continue-on-error: true\n$npm_run_step" \
+  '      - run: cat ./tools/npm-input.config\n      - working-directory: ${{ github.workspace }}/npm-project\n        run: npm ci\n'
+git -C "$repo" commit -qam 'a computed install directory follows a literal read'
+
+git -C "$repo" checkout -qb fixture-npm-selected-install "$npm_run_base"
+edit_workflow "$npm_run_step" "$npm_ci_step$npm_run_step"
+printf '%s\n' '{"lockfileVersion":1,"dependencies":{}}' >"$repo/package-lock.json"
+printf '%s\n' '{"lockfileVersion":3,"packages":{"":{}}}' >"$repo/npm-project/package-lock.json"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'a nested npm install selects its own lock'
+
+git -C "$repo" checkout -qb fixture-npm-selected-install-claim
+edit_workflow "$npm_ci_step$npm_run_step" "      - run: echo Checking\n$npm_ci_step"
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'an opaque step and unrelated ancestor lock leave the selected install claim intact'
+
+git -C "$repo" checkout -qb fixture-npm-installed-bin fixture-npm-selected-install
+edit_file "$repo/npm-project/package.json" '{"scripts":' '{"devDependencies":{"semver":"7.7.2"},"scripts":'
+printf '%s\n' '{"lockfileVersion":3,"packages":{"":{"devDependencies":{"semver":"7.7.2"}},"node_modules/semver":{"version":"7.7.2","resolved":"https://registry.npmjs.org/semver/-/semver-7.7.2.tgz","bin":{"semver":"bin/semver.js"}}}}' \
+  >"$repo/npm-project/package-lock.json"
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'a dependency install can populate the executable search path'
+
+git -C "$repo" checkout -qb fixture-npm-context-same-step fixture-npm-selected-install
+npm_same_step='      - working-directory: npm-project\n        run: |\n          cd ..\n          npm ci\n'
+edit_workflow "$npm_ci_step$npm_run_step" "$npm_same_step"
+printf '%s\n' '{"scripts":{"postinstall":"cat ./tools/npm-input.config"}}' >"$repo/package.json"
+printf '%s\n' '{"lockfileVersion":3,"packages":{"":{}}}' >"$repo/package-lock.json"
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'an opaque line can change the install project in the same run block'
+
+git -C "$repo" checkout -qb fixture-npm-context-compound fixture-npm-context-same-step
+edit_workflow "$npm_same_step" \
+  '      - run: true\n        continue-on-error: true\n      - working-directory: npm-project\n        run: |\n          npm ci && cd ..\n          npm ci\n'
+git -C "$repo" commit -qam 'a compound install changes the project behind a shape refusal'
+
+git -C "$repo" checkout -qb fixture-npm-context-checkout-path "$npm_install_script_base"
+edit_workflow '          ref: ${{ github.sha }}\n' '          ref: ${{ github.sha }}\n          path: subject\n' \
+  '          cache: npm\n      - run: npm ci\n' '      - working-directory: subject\n        run: npm ci\n'
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'checkout places the install project outside the reader layout'
+
+git -C "$repo" checkout -qb fixture-npm-context-removed fixture-npm-selected-install
+edit_workflow "$npm_ci_step$npm_run_step" "      - run: true\n        continue-on-error: true\n$npm_ci_step"
+printf '%s\n' '{"scripts":{"postinstall":"cat ../tools/npm-input.config"}}' >"$repo/npm-project/package.json"
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'an early shape refusal precedes a literal npm ci working directory'
+
+while IFS='|' read -r variant binary; do
+  git -C "$repo" checkout -qb "fixture-$variant" "$npm_run_base"
+  if [ -n "$binary" ]; then
+    mkdir -p "$repo/$(dirname "$binary")"
+    printf '%s\n' '#!/bin/sh' 'cat ../tools/npm-input.config' >"$repo/$binary"
+    chmod +x "$repo/$binary"
+    git -C "$repo" add -f -- "$binary"
+  else
+    printf '%s\n' '{"scripts":{"check:input":"cat \"$NPM_INPUT\""}}' >"$repo/npm-project/package.json"
+  fi
+  printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+  git -C "$repo" add -A
+  git -C "$repo" commit -qm "$variant"
+done <<'ROWS'
+npm-package-bin|npm-project/node_modules/.bin/cat
+npm-ancestor-bin|node_modules/.bin/cat
+npm-helper-bin|npm-project/node_modules/.bin/bash
+npm-computed-script|
+ROWS
+
 # npm v3 records a file: dependency's hook on the link target.
 git -C "$repo" checkout -qb fixture-npm-linked-lifecycle "$npm_base"
 edit_workflow '      - run: npm ci\n' '      - run: echo Checking\n      - run: npm ci\n'
@@ -1563,7 +1696,14 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-runner-fallback-read) base="$(git -C "$repo" rev-parse fixture-literal-runner-fallback-no-matrix)" ;;
     literal-step-read) base="$(git -C "$repo" rev-parse fixture-literal-step)" ;;
     literal-job-env-read) base="$(git -C "$repo" rev-parse fixture-literal-job-env)" ;;
-    literal-*|npm-config-claim|npm-*lifecycle|npm-preload|npm-prefixed-install|npm-global-option|npm-unsupported-invocation|npm-script-retained|vercel-*)
+    npm-run-claimed-prefix-*) base="$npm_claimed_prefix_base" ;;
+    npm-run-claimed-tail-*) base="$npm_claimed_tail_base" ;;
+    npm-run-claimed-incomplete|npm-install-script-incomplete) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
+    npm-run-claimed-*) base="$npm_claimed_base" ;;
+    npm-run-*) base="$npm_run_base" ;;
+    npm-install-script-*) base="$npm_install_script_base" ;;
+    literal-*|npm-config-claim|npm-context-*|npm-*lifecycle|npm-legacy-lock|npm-*-bin|npm-computed-*|npm-selected-install*|\
+    npm-preload|npm-prefixed-install|npm-global-option|npm-unsupported-invocation|npm-script-retained|vercel-*)
       base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     npm-*|vercel-*) base="$npm_base" ;;
     feature-render-push) push_ref=refs/heads/feature ;;
@@ -1573,6 +1713,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   git -C "$repo" checkout -q -B row "$base"
   case "$label" in
     removed-source|deleted-workdir|shell-parent-hop|cargo-parent-hop) git -C "$repo" rm -q -- "$path" ;;
+    npm-context-removed) git -C "$repo" rm -qr -- "$path" ;;
     # The shell lane reads the second file, which Cargo reads only through the dependency.
     cargo-passed-dependency) printf '\n' >>"$repo/$path"; printf '\n' >>"$repo/cargo/spare/input.txt" ;;
     checkout-attributes|nested-attributes) printf '*.sh eol=crlf\n' >"$repo/$path" ;;
@@ -1828,7 +1969,16 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-step-env-computed) refused_jobs='job=web cause=opaque-step-env' ;;
     literal-job-env-computed) refused_jobs='job=web cause=opaque-job-env' ;;
     literal-job-path) refused_jobs='job=web cause=opaque-job-env' ;;
-    npm-script-retained|npm-project-lifecycle) refused_jobs='job=web cause=opaque-npm-script' ;;
+    npm-run-claimed-*|npm-install-script-incomplete) refused_jobs='job=web cause=opaque-npm-job' ;;
+    npm-computed-directory) refused_jobs='job=web cause=computed-path' ;;
+    npm-selected-install-claim) refused_jobs='job=web cause=opaque-shell-command' ;;
+    npm-script-retained|npm-project-lifecycle|npm-installed-bin|npm-context-same-step|npm-context-checkout-path)
+      refused_jobs='job=web cause=opaque-npm-prefix' ;;
+    npm-context-removed) refused_jobs='job=web cause=working-directory-unproved' ;;
+    npm-context-compound) refused_jobs='job=web cause=computed-command' ;;
+    npm-legacy-lock) refused_jobs='job=web cause=opaque-npm-lock' ;;
+    npm-*-bin) refused_jobs='job=web cause=opaque-npm-bin' ;;
+    npm-computed-script) refused_jobs='job=web cause=opaque-npm-script' ;;
     npm-unsupported-invocation) refused_jobs='job=web cause=opaque-shell-command' ;;
     npm-config-claim) refused_jobs='job=web cause=opaque-npm-config' ;;
     npm-lifecycle|npm-linked-lifecycle) refused_jobs='job=web cause=opaque-npm-dependency' ;;
@@ -1842,6 +1992,20 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     for implementation in action local; do
       assert_eq "$label $implementation refused jobs" "$refused_jobs" \
         "$(sed -n 's/^lane-reach: \(job=[a-z]* cause=[a-z0-9-]*\).*/\1/p' "$SANDBOX/$implementation-log" | sort | paste -sd, -)"
+    done
+  fi
+  npm_prefix_detail=''
+  case "$label" in
+    npm-script-retained) npm_prefix_detail='step=4 reason=opaque-shell-command' ;;
+    npm-project-lifecycle) npm_prefix_detail='step=3 reason=opaque-shell-command' ;;
+    npm-installed-bin) npm_prefix_detail='step=3 path=npm-project reason=opaque-npm-installed-bin' ;;
+    npm-context-same-step) npm_prefix_detail='step=3 reason=opaque-shell-command' ;;
+    npm-context-checkout-path) npm_prefix_detail='step=1 reason=opaque-action action=actions/checkout@v7' ;;
+  esac
+  if [ -n "$npm_prefix_detail" ]; then
+    for implementation in action local; do
+      assert_eq "$label $implementation prefix refusal" "$npm_prefix_detail" \
+        "$(sed -n 's/^lane-reach: job=web cause=opaque-npm-prefix //p' "$SANDBOX/$implementation-log")"
     done
   fi
   env_refusal=""
@@ -1860,14 +2024,19 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         "$(sed -n 's/^lane-reach: job=shell //p' "$SANDBOX/$implementation-log")"
     done
   fi
+  web_evidence=''
   case "$label" in
-    vitest-disabled-sibling|vitest-ts-paths|vitest-ts-paths-shadow|vitest-scratch-path)
-      # A refusal that keeps the lane eligible does not prove a reader hit.
-      for log in action-log local-log; do
-        assert_eq "$label $log web evidence" hit \
-          "$(sed -n 's/^lane: name=web verdict=true .* evidence=\([a-z]*\)$/\1/p' "$SANDBOX/$log")"
-      done ;;
+    vitest-disabled-sibling|vitest-ts-paths|vitest-ts-paths-shadow|vitest-scratch-path|\
+    npm-run-input|npm-run-pre-input|npm-run-post-input|npm-install-script-input|npm-computed-directory)
+      web_evidence=hit ;;
+    npm-run-claimed-*|npm-install-script-incomplete) web_evidence=unread ;;
   esac
+  if [ -n "$web_evidence" ]; then
+    for log in action-log local-log; do
+      assert_eq "$label $log web evidence" "$web_evidence" \
+        "$(sed -n 's/^lane: name=web verdict=true .* evidence=\([a-z]*\)$/\1/p' "$SANDBOX/$log")"
+    done
+  fi
   if [ "$label" = vitest-scratch-path ]; then
     scratch="$SANDBOX/node_modules-cache"
     mkdir -p "$scratch/bin"
@@ -2072,6 +2241,33 @@ literal-job-env-computed|tools/unrelated.txt|||true|
 literal-job-path|tools/path-input.config|||true|
 npm-ci-unrelated|tools/unrelated.txt|||false|
 npm-ci-config-input|.npmrc|||true|
+npm-run-unrelated|tools/unrelated.txt|||false|
+npm-run-input|tools/npm-input.config|||true|
+npm-run-pre-input|tools/npm-pre.config|||true|
+npm-run-post-input|tools/npm-post.config|||true|
+npm-run-claimed-input|tools/npm-input.config|||true|
+npm-run-claimed-manifest|npm-project/package.json|||true|
+npm-run-claimed-prefix-setup-input|tools/npm-node-version|||true|
+npm-run-claimed-prefix-shell-input|tools/npm-prefix.config|||true|
+npm-run-claimed-tail-setup-input|tools/npm-node-version|||true|
+npm-run-claimed-tail-shell-input|tools/npm-prefix.config|||true|
+npm-run-claimed-incomplete|tools/npm-prefix.config|||true|
+npm-computed-directory|tools/npm-input.config|||true|
+npm-selected-install|tools/unrelated.txt|||false|
+npm-selected-install-claim|tools/unrelated.txt|||false|
+npm-context-same-step|tools/npm-input.config|||true|
+npm-context-compound|tools/npm-input.config|||true|
+npm-context-checkout-path|tools/npm-input.config|||true|
+npm-context-removed|npm-project|||true|
+npm-installed-bin|tools/unrelated.txt|||true|
+npm-install-script-unrelated|tools/unrelated.txt|||false|
+npm-install-script-input|tools/npm-input.config|||true|
+npm-install-script-incomplete|tools/npm-after.config|||true|
+npm-package-bin|tools/unrelated.txt|||true|
+npm-ancestor-bin|tools/unrelated.txt|||true|
+npm-helper-bin|tools/unrelated.txt|||true|
+npm-legacy-lock|tools/unrelated.txt|||true|
+npm-computed-script|tools/unrelated.txt|||true|
 npm-script-retained|tools/unrelated.txt|||true|
 npm-config-claim|tools/unrelated.txt|||false|
 npm-lifecycle|tools/unrelated.txt|||true|
