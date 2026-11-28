@@ -30,7 +30,7 @@ Jarvis's own questions enter the page when sent. An overseer's question enters w
 
 The main home's mailbox `owner-tracker-settings` command supplies the existing posting configuration judgement. An unconfigured tracker adds no tracker requests. A configured tracker uses Linear `comments owner-requests` with that judgement's email and label. Each comment mentioning the resolved owner's canonical profile URL is a separate request. Its immutable comment identity, author, creation time, parent and server URL remain the original request metadata. No owner, team, account, profile URL or view name is a package default.
 
-Jarvis verifies approval links against the posting record of the bound Slack relay. It reads records at the mailbox's main checkout and its registered linked checkouts on each destination. It matches the relay's ask or notice, presenter and thread stamp. A delegated ask also matches the notice's destination, repository root and ask id. A presented ask stays accessible with an unconfirmed thread when that proof is unavailable. A reserved row says where approval counts. A tracker-only row links to its request comment. A mailbox ask links to its tracker mirror when it has no confirmed Slack thread and a mirror exists. An unread mailbox source makes the list unavailable.
+Jarvis reads the bound Slack relay's posting receipt from the common overseer mailbox, including when the relay ran in a linked checkout. For the Jarvis home mailbox, the receipt's permalink, presenter and thread stamp must also match a current relay record. List reads check the home's registered checkouts. For `present` on a direct ask from that mailbox, pass the relay's bound checkout as `--root`. A delegated ask also matches the Jarvis home's notice by destination, repository root and ask id. A presented ask stays accessible with an unconfirmed thread when that proof is absent. A reserved row says where approval counts. A tracker-only row links to its request comment. A mailbox ask links to its tracker mirror when it has no confirmed Slack thread and a mirror exists. An unread mailbox source makes the list unavailable.
 
 Cross-source suppression requires confirmed tracker posting and equality of the request comment identity. Distinct mailbox asks and distinct comments on one issue remain distinct. A mailbox ask's exact tracker mirror stays suppressed while the ask's tracker-posting record remains in the mailbox events, open or closed.
 
@@ -54,7 +54,7 @@ Next replaces the visible page; final pages alone have `complete=true` and a nul
 
 ## Slack rendering
 
-`render` walks the active and set-aside pages at one revision. It prints the reading time, canonical counts and whole rows with the first sentence, age, asker, conversation link and approval status where present. The result begins with `kendex-owner-asks-v1` on its own line, followed by one JSON object for the Slack relay. A failed source or stale walk puts its cause in the result. A capture limit can omit whole rows while preserving their canonical counts.
+`render` walks the active and set-aside pages at one revision. It prints the reading time, canonical counts and whole rows with the first sentence, age, asker, conversation link and approval status where present. The result begins with `kendex-owner-asks-v1` on its own line, followed by one JSON object for the Slack relay. A failed source or stale walk returns only a `cause` field in that object. The command exits zero so the relay can display the cause. A capture limit can omit whole rows while preserving their canonical counts.
 
 ## Reply and Done
 
@@ -86,6 +86,6 @@ Later changes only main-owned visibility until the main clock reaches `until`. T
 
 A complete read owns page membership. The mailbox view removes a row once it reads an owner answer, including a Done claim. The Done receipt still reports `checking` for the console. A later complete read that omits a row removes its checking or snooze state. Failed or incomplete reads preserve action state and report unavailable.
 
-Failures return `{v:1,kind:"unavailable",cause:string}` and a nonzero exit. A transport timeout or missing receipt proves neither acceptance nor refusal.
+List and action failures return `{v:1,kind:"unavailable",cause:string}` and a nonzero exit. A transport timeout or missing receipt proves neither acceptance nor refusal.
 
 - Retain the request identity until an identical retry returns its receipt.

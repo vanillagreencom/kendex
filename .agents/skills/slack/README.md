@@ -127,7 +127,7 @@ Repeat `--file` on one `slack post` to share related files with one comment: `sl
 
 ## Slash commands and the Home tab
 
-These are optional and available only to `SLACK_OWNERS`. An empty command setting leaves that command off; an empty `SLACK_HOME_COMMAND` leaves Home off.
+The Socket Mode relay handles these optional commands and App Home for `SLACK_OWNERS`. An empty command setting leaves that command off. An empty `SLACK_HOME_COMMAND` leaves Home off.
 
 - `/lanes` shows `SLACK_STATUS_COMMAND` output and `/asks` shows `SLACK_ASKS_COMMAND` output. Only the owner who typed the command sees the reply. Neither writes a mailbox nor takes an agent turn.
 - `/report` requests a report from the overseer at `SLACK_REPORT_ROOT`, which must be one of the served checkouts. Its reply names the checkout and request id. With no recorded overseer, it writes nothing.
@@ -147,7 +147,7 @@ Register `/lanes` for status output; Slack reserves `/status` ([Retired names](s
 
 A `/report` answer reaches the channel even during a Jarvis session hold; [The Jarvis session hold](schemas/journal.md#the-jarvis-session-hold) gives how other report notices are held.
 
-To show Jarvis's owner asks, set `SLACK_ASKS_COMMAND` and `SLACK_HOME_COMMAND` to the same absolute command line:
+To show Jarvis's owner asks in Socket Mode, set `SLACK_ASKS_COMMAND` and `SLACK_HOME_COMMAND` to the same absolute command line:
 
 ```text
 /path/to/.agents/skills/jarvis/scripts/jarvis-session owner-asks render --home /path/to/jarvis-home

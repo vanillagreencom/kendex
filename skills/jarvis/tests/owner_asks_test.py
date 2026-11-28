@@ -254,6 +254,9 @@ class OwnerAsksContract(unittest.TestCase):
                               "links": {ask["id"]: {"url": first["url"]}}}]
         rows, _ = owner_asks.source_rows(data)
         self.assertEqual(len(rows), 2)
+        mailbox_row, = (row for row in rows.values() if row["kind"] == "jarvis-ask")
+        self.assertEqual(mailbox_row["link"], {"label": "Original ask", "url": first["url"]})
+        self.assertTrue(mailbox_row["statusText"])
         self.assertEqual({row["askedBy"]["id"] for row in rows.values()}, {"overseer:repo", "requester"})
         self.assertEqual({row["askedAt"] for row in rows.values()}, {"2026-10-30T01:00:00Z", first["created_at"]})
         for linked in (False, True):
@@ -384,6 +387,25 @@ class OwnerAsksContract(unittest.TestCase):
         self.source.data["tracker"]["requests"][0]["comment"]["body"] = "x" * (16 * 1024)
         with self.assertRaises(owner_asks.Unavailable):
             self.page()
+
+    def test_render_refuses_mixed_views_when_later_expires_between_pages(self):
+        expires = self.now + 60
+        row, = self.page()["rows"]
+        self.assertEqual(self.later(row, "expires-during-render", until=owner_asks.iso(expires))["state"], "snoozed")
+        page = self.owner.page
+
+        def read_page(state, view, cursor):
+            reading = page(state, view, cursor)
+            if view == "active":
+                self.assertEqual((reading["activeCount"], reading["snoozedCount"]), (0, 1))
+                self.now = expires
+            else:
+                self.assertEqual((reading["activeCount"], reading["snoozedCount"]), (1, 0))
+            return reading
+
+        with self.owner.session.locked(), patch.object(self.owner, "page", side_effect=read_page):
+            with self.assertRaises(owner_asks.Unavailable):
+                self.owner.render(self.owner.read())
 
     def test_a_source_change_no_row_shows_keeps_the_revision_and_its_walks(self):
         self.source.data = projection(str(self.home), 40)
@@ -1143,6 +1165,8 @@ os.execvp(argv[0], argv)
         self.tracker_api([])
         expected = {}
         mail = LIB.parents[2] / "mailbox/scripts/lane-mail"
+        local_registry = self.registry.read_text()
+        remote_registrations = remote_registry.read_text()
         for destination, root, binding_root, channel, stamp in (
             ("local", origin, linked, "C123", "1795800000.000001"),
             ("ssh:fixture", remote, remote, "C456", "1795800000.000002"),
@@ -1152,32 +1176,73 @@ os.execvp(argv[0], argv)
             presenter = "slack:" + channel
             permalink = f"https://workspace.slack.com/archives/{channel}/p{stamp.replace('.', '')}"
             self.command([mail, "present", "--item", "overseer", "--id", ask, "--presenter", presenter],
-                         root).check_returncode()
+                         binding_root).check_returncode()
             self.command([mail, "present", "--item", "overseer", "--id", ask, "--presenter", presenter,
-                          "--thread-url", permalink, "--thread-ts", stamp], root).check_returncode()
-            self.confirmed_relay_post(binding_root, ask, channel, presenter, stamp, permalink)
+                          "--thread-url", permalink, "--thread-ts", stamp], binding_root).check_returncode()
+            if binding_root == linked:
+                # A checkout record cannot replace the common mailbox's confirmed permalink.
+                self.write_relay_post(linked, ask, channel, presenter, stamp, permalink.replace("workspace.", "different."))
             expected[question] = permalink
+            for registry, saved in ((self.registry, local_registry), (remote_registry, remote_registrations)):
+                registry.write_text(listing(*json.loads(saved), entry(self.root / "missing", "folder-not-found")))
             result, receipt = self.run_cli("present", None, None, "--destination", destination,
                                            "--root", binding_root, "--id", ask)
             self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("delivery"), receipt.get("thread")),
                              (0, "already-presented", "confirmed", permalink), result.stderr + result.stdout)
+        self.registry.write_text(local_registry)
+        remote_registry.write_text(remote_registrations)
         result, page = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual({row["what"]: row["link"]["url"] for row in page["rows"]}, expected)
         self.assertTrue(all(row["statusText"].startswith("Type yes") for row in page["rows"]))
 
+    def test_home_linked_thread_requires_a_current_exact_relay_record(self):
+        linked = self.root / "home-linked"
+        self.command(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                      "commit", "-qm", "Fixture", "--allow-empty"], self.home).check_returncode()
+        self.command(["git", "worktree", "add", "--quiet", "--detach", linked], self.home).check_returncode()
+        self.registry.write_text(listing(self.home, entry(linked, main=self.home)))
+        self.tracker_api([])
+        ask = self.mail(self.home, "ask", "Jarvis home approval", "--to", "owner", "--options", "a,b", "--reserved")
+        channel, stamp = "C123", "1795800000.000001"
+        presenter = "slack:" + channel
+        url = f"https://workspace.slack.com/archives/{channel}/p{stamp.replace('.', '')}"
+        mail = LIB.parents[2] / "mailbox/scripts/lane-mail"
+        args = [mail, "present", "--item", "overseer", "--id", ask, "--presenter", presenter]
+        self.command(args, linked).check_returncode()
+        self.command([*args, "--thread-url", url, "--thread-ts", stamp], linked).check_returncode()
+        for state in ("mismatch", "posted", "missing", "rebound"):
+            with self.subTest(state=state):
+                journal = self.write_relay_post(linked, ask, channel, presenter, stamp, (
+                    url.replace("workspace.", "different.") if state == "mismatch" else url))
+                if state == "missing":
+                    with journal.open("a") as stream:
+                        stream.write(json.dumps({"t": "resolved", "id": ask, "reason": "thread_not_found"}) + "\n")
+                if state == "rebound":
+                    binding = journal.with_name("binding.json")
+                    binding.write_text(json.dumps(dict(json.loads(binding.read_text()), channel="C456")))
+                expected = url if state == "posted" else None
+                result, page = self.run_cli()
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                row, = page["rows"]
+                self.assertEqual((row["link"] or {}).get("url"), expected)
+                result, receipt = self.run_cli("present", None, None, "--destination", "local", "--root", linked, "--id", ask)
+                self.assertEqual((result.returncode, receipt.get("thread")), (0, expected), result.stderr + result.stdout)
+
     @staticmethod
-    def confirmed_relay_post(root, ask, channel, presenter, stamp, permalink):
+    def write_relay_post(root, ask, channel, presenter, stamp, permalink, kind="ask"):
         relay = root / "tmp/slack"
-        relay.mkdir(parents=True)
+        relay.mkdir(parents=True, exist_ok=True)
         (relay / "binding.json").write_text(json.dumps({
             "channel": channel, "channel_name": "owner", "bound_at": "1795800000.000000",
             "owners": ["owner@example.test"], "owner_ids": {"owner@example.test": "U001"},
         }))
-        (relay / "journal.jsonl").write_text(json.dumps({
-            "t": "out", "id": ask, "kind": "ask", "state": "open", "at": "2026-11-27T00:00:00Z",
+        journal = relay / "journal.jsonl"
+        journal.write_text(json.dumps({
+            "t": "out", "id": ask, "kind": kind, "state": "open", "at": "2026-11-27T00:00:00Z",
             "thread": stamp, "presenter": presenter, "channel": channel, "permalink": permalink,
         }) + "\n")
+        return journal
 
     def test_mailbox_frames_keep_owner_evidence_without_outward_bodies(self):
         active = self.mail(self.home, "ask", "Question still open", "--to", "owner", "--options", "a,b", "--reserved")
@@ -1632,6 +1697,14 @@ sys.exit(result.returncode)
                          (0, "already-presented", "unconfirmed"), result.stderr + result.stdout)
         self.assertEqual(self.box(origin, "to-overseer"), original + [claim])
         self.assertEqual(self.box(self.home, "to-overseer"), [notice])
+        thread = "https://workspace.slack.com/archives/C123/p1000001"
+        self.command([mail, "present", "--item", "overseer", "--id", presenter, "--presenter", presenter,
+                      "--thread-url", thread, "--thread-ts", "1.000001"], self.home).check_returncode()
+        self.write_relay_post(self.home, presenter, "C123", presenter, "1.000001", thread, kind="notice")
+        self.registry.write_text(listing(self.home, entry(self.root / "unrelated", "folder-not-found")))
+        result, receipt = self.run_cli("present", None, None, *args)
+        self.assertEqual((result.returncode, receipt.get("delivery"), receipt.get("thread")),
+                         (0, "confirmed", thread), result.stderr + result.stdout)
         self.command([mail, "resolve", "--item", "overseer", "--id", ask], origin).check_returncode()
 
         parent = self.root / "parent"
@@ -1933,31 +2006,46 @@ sys.exit(result.returncode)
         self.assertEqual(len(list((self.root / "runtime").rglob("owner-asks.json"))), 1)
 
 
-def render_fixture(home, failure):
+def render_fixture(home, mode_file):
     """A fixed source revision for the Slack suite's actual command adapter."""
+    mode_file = Path(mode_file)
+    mode = mode_file.read_text().strip() if mode_file.exists() else ""
+    if mode:
+        os.environ["XDG_STATE_HOME"] += "-" + mode
+    args = argparse.Namespace(action="render", home=home)
+    if mode == "blocked":
+        class BlockedDestination(owner_asks.Sources):
+            def collect(self, requests=()):
+                self.registered(owner_asks.watch.Destination("ssh:fixture", "fixture", None))
+                raise AssertionError("the blocking registry returned")
+
+        with patch.object(owner_asks, "Sources", BlockedDestination):
+            return owner_asks.main(args, Session, Refusal)
+
     now = owner_asks.instant("2026-11-02T03:00:00Z")
-    source = CanonicalFixture(home, 35)
-    for number, request in enumerate(source.data["tracker"]["requests"]):
-        length = 4200 if number == 34 else 800
-        request["comment"]["body"] = f"Row {number:02} " + "x" * length + " end. Second sentence."
-    mailbox, = mailbox_projection(home)["mailboxes"]
-    ask, = mailbox["asks"]
-    stamp = "1793498400.000001"
-    thread = "https://workspace.slack.com/archives/C123/p1793498400000001"
-    ask.update(kind="ask", reserved=True, presentation={"presenter": "slack:C123", "thread_ts": stamp})
-    mailbox["relay_threads"] = [{ask["id"]: {"ts": stamp, "presenter": "slack:C123", "url": thread}}]
-    source.data["mailboxes"] = [mailbox]
-    fixture_clock = now + (61 if Path(failure).exists() else 0)
+    source = CanonicalFixture(home, 1 if mode == "near-limit" else 64)
+    if mode == "near-limit":
+        source.data["tracker"]["requests"][0]["comment"]["body"] = "Near-limit " + "x" * 3695 + " end."
+    else:
+        for number, request in enumerate(source.data["tracker"]["requests"]):
+            length = 4200 if number == 63 else 800
+            request["comment"]["body"] = f"Row {number:02} " + "x" * length + " end. Second sentence."
+        mailbox, = mailbox_projection(home)["mailboxes"]
+        ask, = mailbox["asks"]
+        thread = "https://workspace.slack.com/archives/C123/p1793498400000001"
+        ask.update(kind="ask", reserved=True, presentation={
+            "presenter": "slack:C123", "thread_ts": "1793498400.000001", "thread": thread,
+        })
+        mailbox["relay_threads"] = [{ask["id"]: {
+            "url": thread, "ts": "1793498400.000001", "presenter": "slack:C123",
+        }}]
+        source.data["mailboxes"] = [mailbox]
 
     class FixtureOwner(owner_asks.OwnerAsks):
         def __init__(self, session, sources):
-            super().__init__(session, sources, lambda: fixture_clock)
+            super().__init__(session, sources, lambda: now)
 
-    if fixture_clock != now:
-        def read_failure(requests):
-            raise owner_asks.source_failure("project-list", "ssh:fixture", OSError("registry unreadable"))
-        source.collect = read_failure
-    else:
+    if not mode:
         session = Session(home)
         session.path = session.path.with_name("owner-asks.json")
         owner = FixtureOwner(session, source)
@@ -1969,7 +2057,7 @@ def render_fixture(home, failure):
                           "expectedRevision": row["revision"], "until": owner_asks.iso(now + 3600)})
 
     with patch.object(owner_asks, "Sources", return_value=source), patch.object(owner_asks, "OwnerAsks", FixtureOwner):
-        return owner_asks.main(argparse.Namespace(action="render", home=home), Session, Refusal)
+        return owner_asks.main(args, Session, Refusal)
 
 
 if __name__ == "__main__":

@@ -418,20 +418,33 @@ def owner_ask_sections(output: str, limit: int, block_limit: int, hint: str = ""
         return f"\n\nOmitted rows · {omitted['active']} active · {omitted['snoozed']} set aside.{hint}"
 
     sections = [heading]
-    reserve = len(omission())
     for view, line in lines:
+        omitted[view] -= 1
+        reserve = len(omission()) if any(omitted.values()) else 0
         if len(sections[-1]) + 2 + len(line) <= limit - (reserve if len(sections) == block_limit else 0):
             sections[-1] += "\n\n" + line
         elif len(sections) < block_limit and len(line) <= limit - (reserve if len(sections) + 1 == block_limit else 0):
             sections.append(line)
         else:
-            continue
-        omitted[view] -= 1
+            omitted[view] += 1
     if any(omitted.values()):
         if len(sections[-1]) + len(omission()) <= limit:
             sections[-1] += omission()
         else:
             sections.append(omission().strip())
+    return sections
+
+
+def checked_owner_ask_sections(output: str, name: str, setting: str, limit: int,
+                               block_limit: int, hint: str = "") -> Optional[List[str]]:
+    sections = owner_ask_sections(output, limit, block_limit, hint)
+    if sections is not None:
+        # JSON decoding can change what the command capture's secret check sees.
+        try:
+            secret_check("\n".join(sections).encode(), f"command={setting}")
+        except Refusal as refusal:
+            print_refusal(refusal)
+            return [withheld(name, refusal.key)]
     return sections
 
 
@@ -2237,7 +2250,7 @@ class Relay:
         if cause:
             return annotation + withheld(name, cause)
         if name == "/asks":
-            rendered = owner_ask_sections(text, REPLY_CHARS, 1, " Open App Home for more.")
+            rendered = checked_owner_ask_sections(text, name, setting, REPLY_CHARS, 1, " Open App Home for more.")
             if rendered is not None:
                 return rendered[0]
         return bounded(annotation + text, REPLY_CHARS)
@@ -2273,7 +2286,8 @@ class Relay:
             if user not in self.owner_ids():
                 return
             text, annotation, cause = self.command_output("SLACK_HOME_COMMAND", self.settings.home_command)
-            rendered = owner_ask_sections(text, SECTION_CHARS, HOME_BLOCKS)
+            setting = "SLACK_HOME_COMMAND"
+            rendered = checked_owner_ask_sections(text, setting, setting, SECTION_CHARS, HOME_BLOCKS)
             blocks = slack_sections(rendered) if rendered is not None else home_blocks(
                 annotation + (withheld("SLACK_HOME_COMMAND", cause) if cause else text))
             # views.publish takes `view` as a JSON-encoded string
