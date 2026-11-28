@@ -17,15 +17,16 @@ use agent_runtime::host;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::{hosted, lanes};
 use crate::error::Result;
 use crate::ops::boxes;
 use crate::settings::Settings;
-use crate::state::Lane;
+use crate::state::{Lane, LaneStatus};
 use crate::verify::Answer;
 use crate::verify::wire::{IssueComment, IssueText, Job, Nullable, Pull, RunConclusion, RunStatus};
-use crate::watch::github::IssueItem;
+use crate::watch::github::{self, IssueItem};
 use crate::watch::tracker::{Shared, VerifyingItem};
-use crate::watch::{Body, Change, Event, Produced, Runner, Tick};
+use crate::watch::{Baseline, Body, Change, Event, Produced, Runner, Tick};
 
 /// The trackerless lane keys reserved by verify.md's Reading lanes route.
 pub(super) fn is_reading_lane(item: &str) -> bool {
@@ -151,19 +152,22 @@ pub struct Context {
 }
 
 pub fn body<'a>(ctx: Context) -> Body<'a> {
-    Box::new(move |tick: &Tick| run(&ctx, tick))
+    let fleet = agent_runtime::record::fleet_path(&ctx.settings.state_dir);
+    Box::new(move |tick| run(&ctx, tick, &fleet))
 }
 
 pub fn register(runner: &mut Runner<'_>, settings: &Settings, shared: Shared) -> Lines {
     let lines = Lines::default();
+    let fleet = runner.paths.state.clone();
+    let ctx = Context {
+        settings: settings.clone(),
+        gh: PathBuf::from("gh"),
+        shared,
+        lines: lines.clone(),
+    };
     runner.register(
         crate::schedule::Duty::Verification,
-        body(Context {
-            settings: settings.clone(),
-            gh: PathBuf::from("gh"),
-            shared,
-            lines: lines.clone(),
-        }),
+        Box::new(move |tick| run(&ctx, tick, &fleet)),
     );
     lines
 }
@@ -473,14 +477,13 @@ fn judged_boxes(
             .filter(|b| parsed.container_open_boxes.contains(&b.number))
             .collect()
     } else {
-        let branch_open = !parsed.boxes.iter().all(|b| b.checked || b.post_merge);
         let unproved = parsed
             .boxes
             .iter()
             .any(|b| b.checked && parsed.post_merge_owed(b));
         if !parsed.errors.is_empty()
-            || (branch_open && !merge_proves_branch)
             || (unproved && merge_proves_branch)
+            || (!merge_proves_branch && parsed.boxes.iter().any(|b| !b.checked && !b.post_merge))
         {
             return None;
         }
@@ -1052,11 +1055,29 @@ pub(super) enum Item {
     /// Unread this pass: the prior row stands.
     Unread { key: &'static str, cause: String },
     /// Invalid: no row, the pass goes on; `evidence` is the parser's reply.
-    Invalid { evidence: String },
+    Invalid { evidence: InvalidEvidence },
     /// The parser gave no checklist (it failed, or its reply did not
     /// decode): an invalid item to the watch, whose pass goes on; a
     /// refusal to the reconciliation verb, whose required input is unread.
     Unparsed { cause: String },
+}
+
+/// Both reasons keep the parser evidence as a string in reconciliation.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum InvalidEvidence {
+    Metadata(String),
+    BranchBoxes(String),
+}
+
+impl InvalidEvidence {
+    fn for_checklist(parsed: &Parsed, merge_proves_branch: bool, words: String) -> Self {
+        if parsed.errors.is_empty() && !merge_proves_branch {
+            Self::BranchBoxes(words)
+        } else {
+            Self::Metadata(words)
+        }
+    }
 }
 
 /// The one site of a GitHub item's repository rule: its boxes' readings
@@ -1103,11 +1124,16 @@ pub(super) fn judge_item(
         Ok(parsed) => parsed,
         Err(cause) => return Ok(Item::Unparsed { cause }),
     };
-    let Some(mut boxes) = judged_boxes(&parsed, item.container, issue_repo.is_some()) else {
-        return Ok(Item::Invalid { evidence });
+    let merge_proves_branch = issue_repo.is_some();
+    let Some(mut boxes) = judged_boxes(&parsed, item.container, merge_proves_branch) else {
+        return Ok(Item::Invalid {
+            evidence: InvalidEvidence::for_checklist(&parsed, merge_proves_branch, evidence),
+        });
     };
     if let Err(evidence) = own_repository_only(&mut boxes, issue_repo) {
-        return Ok(Item::Invalid { evidence });
+        return Ok(Item::Invalid {
+            evidence: InvalidEvidence::Metadata(evidence),
+        });
     }
     let reads_releases = |b: &Judged| {
         github_locator(&b.where_).is_some_and(|(_, rest)| rest.as_slice() == ["releases"])
@@ -1396,7 +1422,54 @@ fn issue_key(identity: &str) -> bool {
     identity.contains('#')
 }
 
-fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
+/// Defer branch boxes while the running attempt owns the merged close-out.
+fn close_out_owns_boxes(
+    evidence: &InvalidEvidence,
+    fleet: &Path,
+    baseline: &Baseline,
+    id: &str,
+    state_dir: &Path,
+    project: &Path,
+) -> bool {
+    if !matches!(evidence, InvalidEvidence::BranchBoxes(_)) {
+        return false;
+    }
+    let Some(row) = baseline.get(github::MERGED_ROW, id) else {
+        return false;
+    };
+    let fleet = lanes::read_fleet(fleet).ok();
+    let Some(lane) = fleet
+        .as_ref()
+        .and_then(|fleet| lanes::in_flight(fleet, id).ok())
+    else {
+        return false;
+    };
+    let began = lane
+        .session_since
+        .as_deref()
+        .or(lane.launched_at.as_deref())
+        .and_then(clock::epoch_secs);
+    let Some(began) = began.filter(|_| lane.status == LaneStatus::Running) else {
+        return false;
+    };
+    let work = if hosted::host_of(lane) == "local" {
+        // A local close also accepts older deliveries. Waiting needs a merge of this attempt.
+        let current = row
+            .split_whitespace()
+            .filter_map(|entry| entry.split_once('@'))
+            .any(|(_, at)| at.parse::<u64>().is_ok_and(|at| at >= began));
+        current.then(|| hosted::left_locally(state_dir, lane))
+    } else {
+        let current = matches!(
+            github::finished_merge(baseline, lane),
+            github::FinishedMerge::Eligible { .. }
+        );
+        current.then(|| hosted::record_left(&super::overseer::scripts_dir(project), lane))
+    };
+    matches!(work, Some(hosted::Answer::Live(())))
+}
+
+fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
     let (items, merged_index, tracker_read, github_read) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         let mut items: Vec<(VerifyingItem, Option<IssueItem>)> = latest
@@ -1443,13 +1516,25 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
         let prior = tick.baseline.get(DEADLINE_ROW, &item.id);
         match judged {
             Item::Invalid { evidence } => {
+                held.insert(item.id.clone());
+                if close_out_owns_boxes(
+                    &evidence,
+                    fleet,
+                    tick.baseline,
+                    &item.id,
+                    &ctx.settings.state_dir,
+                    &ctx.settings.roots.project,
+                ) {
+                    continue;
+                }
+                let (InvalidEvidence::Metadata(evidence) | InvalidEvidence::BranchBoxes(evidence)) =
+                    evidence;
                 say_invalid(
                     &item.id,
                     &format!("verifying-invalid issue={}\n{evidence}", item.id),
                 );
                 // The row stands while the item reads invalid, so a stuck
                 // item is named once, not on every pass.
-                held.insert(item.id.clone());
                 if prior != Some(INVALID_ROW) {
                     produced.events.push(Event::VerifyingInvalid {
                         id: item.id.clone(),
@@ -1611,6 +1696,53 @@ pub fn row_kinds() -> [&'static str; 1] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "writes test records")]
+    fn only_open_branch_boxes_wait_for_a_current_merged_close_out() {
+        use serde_json::json;
+        use std::fs;
+
+        const ID: &str = "KEN-1";
+        const BEGAN: u64 = 1_790_000_000;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let fleet = agent_runtime::record::fleet_path(root);
+        let write = |path: &Path, value: Value| fs::write(path, value.to_string()).unwrap();
+        write(
+            &fleet,
+            json!({"lanes": [{"item": ID, "status": "running", "mail_root": root,
+            "launched_at": clock::iso_utc(BEGAN - 60), "session_since": clock::iso_utc(BEGAN)}]}),
+        );
+        let record = crate::state::item_path(root, ID);
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let mut checklist: Parsed = serde_json::from_value(json!({"description": "", "ticked": 0,
+            "errors": [], "boxes": [{"number": 1, "checked": false, "post_merge": false, "text": "Branch proof"}],
+            "unmet_branch_boxes": [1], "missing_evidence_boxes": []})).unwrap();
+        for (merge, stamp, malformed, deferred) in [
+            (BEGAN + 1, BEGAN - 1, false, true),
+            (BEGAN + 1, BEGAN + 60, false, false),
+            (BEGAN - 1, BEGAN - 1, false, false),
+            (BEGAN + 1, BEGAN - 1, true, false),
+        ] {
+            write(&record, json!({"closed_out_at": clock::iso_utc(stamp)}));
+            if malformed {
+                checklist.errors.push(json!({"box": 2}));
+            }
+            assert!(judged_boxes(&checklist, false, false).is_none());
+            let evidence = InvalidEvidence::for_checklist(&checklist, false, String::new());
+            let mut baseline = Baseline::default();
+            baseline.apply(Change::Set {
+                kind: github::MERGED_ROW.to_owned(),
+                identity: ID.to_owned(),
+                value: format!("owner/repo#1@{merge}"),
+            });
+            assert_eq!(
+                close_out_owns_boxes(&evidence, &fleet, &baseline, ID, root, root),
+                deferred
+            );
+        }
+    }
 
     /// The bash pattern the tracker supplies as a release tag glob.
     #[test]
