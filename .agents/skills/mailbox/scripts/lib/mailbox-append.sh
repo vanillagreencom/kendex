@@ -262,7 +262,10 @@ def owner_tracker_record($outcomes):
     | if $record.tracker_action_line == false then .tracker_action_line = false else . end
     | if $record.kind == "tracker-failed" then .tracker_cause = $record.cause else . end
     | if $record.failed_question != null then .failed_question = $record.failed_question else . end
-    | if any($outcomes[]; .re == $ask.id and .kind == "tracker-settled") then .tracker_settled = true else . end
+    | (first($outcomes[] | select(.re == $ask.id and .kind == "tracker-settled")) // null) as $settlement
+    | if $settlement != null then .tracker_settled = true
+        | if $settlement.failed_question != null then .failed_question = $settlement.failed_question else . end
+      else . end
   else . end
   | if .kind == "ask" and .to == "owner" then
       . as $ask | ([$outcomes[] | select(.kind == "replacement" and .re == $ask.id)] | last) as $replacement
@@ -364,6 +367,10 @@ owner_tracker_questions() { # TRACKER COMMENTS_REF
   "$1" comments owner-questions "$2" --email "$OWNER_TRACKER_EMAIL" |
     jq -ce 'if type == "array" and all(.[]; (.id | type) == "string" and (.reserved | type) == "boolean")
       then . else error("owner-questions-invalid") end'
+}
+
+owner_tracker_question_id() { # TRACKER ASK
+  "$1" comments owner-questions --id "$2" | jq -er 'strings | select(length > 0)'
 }
 
 owner_tracker_settle() { # TRACKER COMMENTS_REF QUESTION
@@ -533,7 +540,7 @@ owner_tracker_ask() { # TRACKER ENVELOPE WORK DIRECTORY ASKER
     OWNER_TRACKER_CAUSE=workspace-read; owner_tracker_unwritten "$issue" "$OWNER_TRACKER_CAUSE"; return 0;
   }
   # The ID the question comment posts under, which marks the action line.
-  question="$("$tracker" comments owner-questions --id "$ask_id" 2>"$work/tracker.err" | jq -er 'strings | select(length > 0)')" || {
+  question="$(owner_tracker_question_id "$tracker" "$ask_id" 2>"$work/tracker.err")" || {
     OWNER_TRACKER_CAUSE=question-id; owner_tracker_unwritten "$issue" "$OWNER_TRACKER_CAUSE"; return 0;
   }
   # Read standing roots before the description snapshot used for rollback.
