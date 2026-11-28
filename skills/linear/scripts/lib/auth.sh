@@ -17,10 +17,12 @@ else
     LINEAR_AUTH_KIND="unset"
 fi
 
-# One fixed set for every minter: Linear revokes every app token when an app
-# requests a different set. The token file's name hashes it, so a token minted
-# under another set is never reused.
+# Linear replaces existing app credentials in the workspace when the requested
+# scopes change, so explicit mint and automatic renewal use the same setting.
 _LINEAR_APP_SCOPE="read,write,issues:create,comments:create,timeSchedule:write,initiative:read,initiative:write,customer:read,customer:write"
+if [[ "${LINEAR_APP_ASSIGNABLE:-}" == 1 ]]; then
+    _LINEAR_APP_SCOPE+=",app:assignable"
+fi
 
 # Resolve only the selected credential: an unused personal key cannot block an app.
 linear_resolve_credentials() {
@@ -128,7 +130,7 @@ linear_authorization() (
     # directory is never used. The file is named by the fingerprint of the pair
     # and the scope set, so a token minted under another set is never reused.
     local dir='' failed='' identity token_file now cached token staged=''
-    identity=$(linear_key_fingerprint "$LINEAR_CLIENT_ID:$LINEAR_CLIENT_SECRET:$_LINEAR_APP_SCOPE") || return 1
+    identity=$(linear_credential_binding) || return 1
     umask 077
     trap '[[ -z "${staged:-}" ]] || rm -f -- "${staged:?}"' EXIT
     # The staged file is the write probe and, after a mint, the atomic

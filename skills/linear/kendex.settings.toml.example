@@ -45,6 +45,12 @@ LINEAR_FORMAT = "safe"
 # with no wait at all.
 LINEAR_RETRY_BASE_DELAY = "1"
 
+# Set "1" alongside the client pair in its private env file for a delegation
+# app. This adds only app:assignable to every mint. Linear replaces existing
+# app credentials in the workspace when the requested scopes change. Update
+# all minters for that app before minting. See references/authentication.md.
+LINEAR_APP_ASSIGNABLE = ""
+
 [secrets]
 
 # Pre-minted application token. Set in the private env file or a secret store
@@ -55,10 +61,8 @@ LINEAR_APP_TOKEN = ""
 
 # OAuth application credentials. Set both in the private env file, never here.
 # Together they win over the personal key when LINEAR_APP_TOKEN is unset.
-# Both mint paths use the fixed scope read,write,issues:create,comments:create,
-# timeSchedule:write,initiative:read,initiative:write,customer:read,
-# customer:write. auth-mint writes no file; the pair's API path keeps its
-# token in a private per-user file (README.md § Setup).
+# auth-mint writes no file. The pair's API path keeps its token in a private
+# per-user file (README.md § Setup).
 LINEAR_CLIENT_ID = ""
 
 # The OAuth application secret paired with LINEAR_CLIENT_ID. Set it only

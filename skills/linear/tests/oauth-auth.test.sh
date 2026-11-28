@@ -127,8 +127,8 @@ else
 fi
 SH
 # ACTION: unset for one GraphQL request, `twice` for two requests in one
-# invocation, `none` for no request at all, `download` for one attachment
-# download into download.txt.
+# invocation, `binding` for the journal and quota identity, `none` for no
+# request at all, `download` for one attachment download into download.txt.
 cat >"$PROJECT/request" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -138,6 +138,7 @@ if [[ "${ACTION:-}" == download ]]; then
 fi
 source "$PWD/.agents/skills/linear/scripts/lib/common.sh"
 if [[ "${ACTION:-}" == none ]]; then exit 0; fi
+if [[ "${ACTION:-}" == binding ]]; then linear_credential_binding; exit; fi
 graphql_query 'query Viewer { viewer { id name } }' '{}'
 if [[ "${ACTION:-}" == twice ]]; then
     graphql_query 'query Viewer { viewer { id name } }' '{}'
@@ -177,10 +178,39 @@ assert_jq 'token file: token and expiry' "$(cat "$token_files")" '. == {access_t
 assert_not 'token file: no store in the checkout' test -e "$PROJECT/.cache"
 TOKEN_NAME="${token_files##*/}"
 config=$(cat "$LOG/config")
-assert_contains 'mint sends fixed scope and encoded client credentials' "$config" \
-    'grant_type=client_credentials&scope=read%2Cwrite%2Cissues%3Acreate%2Ccomments%3Acreate%2CtimeSchedule%3Awrite%2Cinitiative%3Aread%2Cinitiative%3Awrite%2Ccustomer%3Aread%2Ccustomer%3Awrite&client_id=app%2Fid&client_secret=app%26secret'
+default_scope='read%2Cwrite%2Cissues%3Acreate%2Ccomments%3Acreate%2CtimeSchedule%3Awrite%2Cinitiative%3Aread%2Cinitiative%3Awrite%2Ccustomer%3Aread%2Ccustomer%3Awrite'
+assert_contains 'mint sends default scope and encoded client credentials' "$config" \
+    "grant_type=client_credentials&scope=$default_scope&client_id=app%2Fid&client_secret=app%26secret"
 assert_not 'mint keeps client credentials out of jq arguments' \
     grep -F -e 'app&secret' -e 'app/id' "$LOG/jq-argv"
+
+# Keep the fresh default token in place. The opted-in pair must mint on first
+# use, renew once on 401 and reuse its own renewal at the same binding.
+default_env=$(cat "$PROJECT/.env.local")
+printf 'LINEAR_APP_ASSIGNABLE="1"\n' >>"$PROJECT/.env.local"
+run_oauth_request request ACTION=binding
+assignable_binding="$OUT"
+assert_ne 'delegation binding differs from default cache identity' "$assignable_binding" "${TOKEN_NAME%.json}"
+: >"$LOG/config"
+: >"$LOG/auth"
+rm -f -- "${LOG:?}/denied"
+run_oauth_request request MODE=once-401
+assert_eq 'delegation request succeeds after renewal' "$RC" 0
+assert_eq 'delegation ignores the default cache and uses its renewal' "$(cat "$LOG/auth")" $'Bearer token-3\nBearer token-4'
+run_oauth_request request ACTION=binding
+assert_eq 'delegation binding survives renewal' "$OUT" "$assignable_binding"
+assert_file_contains 'delegation caches the renewed token under its binding' "$TOKEN_DIR/$assignable_binding.json" '"token-4"'
+run_oauth_request request
+assert_eq 'delegation reuses its cached renewal' "$(tail -n 1 "$LOG/auth")" 'Bearer token-4'
+run_oauth_request auth-mint
+assert_eq 'delegation explicit mint succeeds' "$RC" 0
+assignable_scope="$default_scope%2Capp%3Aassignable"
+mint_scopes=$(sed -n 's/^data = "grant_type=client_credentials&scope=\([^&]*\)&.*"$/\1/p' "$LOG/config")
+assert_eq 'delegation first-use, renewal and explicit mint request exactly the opted-in scope' \
+    "$mint_scopes" "$(printf '%s\n' "$assignable_scope" "$assignable_scope" "$assignable_scope")"
+printf '%s\n' "$default_env" >"$PROJECT/.env.local"
+run_oauth_request request
+assert_eq 'default scope still reuses its own cache' "$(tail -n 1 "$LOG/auth")" 'Bearer token-2'
 
 forget_token
 : >"$LOG/mints"
@@ -236,7 +266,7 @@ for row in \
     forget_token
     : >"$LOG/mints"
     run_oauth_request auth-check LINEAR_CLIENT_ID="$id" LINEAR_CLIENT_SECRET="$secret" \
-        LINEAR_API_KEY="$inherited" LINEAR_API_KEY_OVERRIDE="$override"
+        LINEAR_API_KEY="$inherited" LINEAR_API_KEY_OVERRIDE="$override" LINEAR_APP_ASSIGNABLE=1
     assert_eq "$label: auth-check succeeds" "$RC" 0
     assert "$label: credential report" jq -e --arg source "$key_source" --arg credential "$credential" --arg kind "$kind" \
         '.ok and .credential == $credential and .actor == {kind:$kind,id:"actor-id",name:"Actor name"} and
@@ -333,7 +363,7 @@ for row in \
     : >"$LOG/mints"
     : >"$LOG/auth"
     : >"$LOG/op"
-    run_oauth_request request LINEAR_CLIENT_ID="$id" LINEAR_CLIENT_SECRET="$secret"
+    run_oauth_request request LINEAR_CLIENT_ID="$id" LINEAR_CLIENT_SECRET="$secret" LINEAR_APP_ASSIGNABLE=1
     assert_eq "$label: request succeeds" "$RC" 0
     header=$(cat "$LOG/auth")
     assert_eq "$label: GraphQL Bearer header" "$header" "Bearer $token"
