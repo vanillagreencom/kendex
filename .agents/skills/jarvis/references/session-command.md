@@ -43,7 +43,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
   - Start requires a positive `PID` for argument validation. It reads the live pane's PID from tmux and selects the nearest process for `HARNESS` in the pane's foreground process group.
   - Start refuses adoption if the home already has a running controller, the pane is missing or unreadable, or the foreground group has no matching harness process. If the home is starting, handing over or stopping a controller, Start returns that state.
   - When supplied, `--account` records the adopted controller's account. The succession walk selects the successor's harness, account and model. `--brief-file` supplies the successor's private Start instructions.
-  - The command follows [Succession](../workflows/session.md#succession). It archives `state/handoff.md`, opens the successor in the home's `jarvis` session and retires the adopted pane by process identity after the successor is proved.
+  - The command follows [Succession](../workflows/session.md#succession). It archives `state/handoff.md` and opens the successor in the home's `jarvis` session. After the successor is proved, agent-runtime stops the adopted harness by its recorded process identity. If the adopted pane still exists on its recorded tmux server, agent-runtime closes the entire window, including any other panes.
   - Start reports `handing-over` while the transfer is in progress. A retry through `succeed` uses the same succession walk.
 - Read `.agents/skills/jarvis/scripts/jarvis-session status --home HOME` for the recorded session.
   - A `starting` answer means a fact Start waits for, such as the native identity or the session's taking of the Start brief, is still unconfirmed.
