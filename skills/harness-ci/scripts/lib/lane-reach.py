@@ -76,7 +76,10 @@ def shell_tokens(line):
 
 
 def words(line):
-    tokens = shell_tokens(line)
+    return literal_words(shell_tokens(line))
+
+
+def literal_words(tokens):
     if not npm_named_run(tokens) and not all(literal(word) or word == ":" for word in tokens):
         raise ComputedCommand("computed-command")
     return tokens
@@ -128,6 +131,7 @@ NPM_CI_SCRIPTS = {"preinstall", "install", "postinstall", "prepublish",
 NPM_RUN = {"run", "run-script", "rum", "urn"}
 NPM_SCRIPT = {"start", "stop", "restart", "test", "t", "tst", "install-scripts", "rebuild", "rb"}
 NPM_CI = {"ci", "clean-install", "ic", "install-clean", "isntall-clean"}
+NODE_SHELL_LINE = re.compile(r"\s*(npm|vercel)(?:\s|$)")
 NPM_EVENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:+-]*")
 # NODE_OPTIONS accepts the CLI's preload flags, including the -r short form.
 # https://nodejs.org/api/cli.html#node_optionsoptions
@@ -1385,13 +1389,23 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                  "shell", "with", "timeout-minutes", "if", "env"}
     step_inputs = []
     npm_job = any("npm" in step.get("run", "") for step in job["steps"])
-    npm_prefix_reads = set()
+    pending_npm_reads = set()
+    npm_proved = False
 
     @contextmanager
-    def proved_npm_reads(destination):
+    def proved_npm_reads(npm_step_reads=None):
+        nonlocal npm_proved
         reads = set()
         yield reads
-        destination.update(reads)
+        pending_npm_reads.update(reads)
+        if npm_step_reads is not None:
+            npm_proved |= bool(reads)
+            ordinary.update(npm_step_reads)
+        # The first proved npm invocation publishes the preceding evidence.
+        # Each subsequent successful reader publishes at the same boundary.
+        if npm_proved:
+            ordinary.update(pending_npm_reads)
+            pending_npm_reads.clear()
 
     npm_checkout = False
     npm_context_error = None
@@ -1452,7 +1466,7 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                     if checkout_reads_head(evidence, step):
                         npm_checkout |= expression(condition.strip()) == "true"
                     else:
-                        with proved_npm_reads(npm_prefix_reads) as reads:
+                        with proved_npm_reads() as reads:
                             require_shape(re.fullmatch(r"actions/setup-node@[^\s]+", step["uses"])
                                           and setup_reads(evidence, step, reads),
                                           f"opaque-action action={step['uses']}")
@@ -1469,6 +1483,9 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
             try:
                 args = shell_tokens(line)
             except ComputedCommand as error:
+                node_line = NODE_SHELL_LINE.match(line)
+                if node_line and node_line[1] == "npm":
+                    raise Unreadable(str(error)) from error
                 npm_context_error = npm_context_error or f"step={step_number} reason={error}"
                 npm_prefix_error = npm_prefix_error or npm_context_error
                 continue
@@ -1477,22 +1494,20 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
             if len(args) > 1 and args[0] == "npm":
                 options = any(word.startswith("-") for word in args[1:])
                 require(not options or args[1:] == ["ci", "--no-audit"], "opaque-npm-options")
+                try:
+                    literal_words(args)
+                except ComputedCommand as error:
+                    raise Unreadable(str(error)) from error
                 checkout_error = None if npm_checkout else "reason=checkout-unproved"
                 if args[1] in NPM_CI:
+                    require(len(args) == 2 or args[1:] == ["ci", "--no-audit"], "opaque-npm-invocation")
                     if npm_directory_error is not None and not is_shape(npm_directory_error):
                         raise npm_directory_error
                     context_error = npm_context_error or checkout_error
                     require(context_error is None, f"opaque-npm-prefix {context_error}")
                 prefix_error = npm_prefix_error or checkout_error
-                with proved_npm_reads(ordinary) as reads:
+                with proved_npm_reads(step_reads if npm_directory_error is None else ()) as reads:
                     command_error = npm_step_scripts(evidence, args, npm_directory, reads, prefix_error)
-                    # A proved npm read depends on the setup and shell inputs
-                    # established before it, even if a claim covers a later
-                    # shape refusal in the ordinary scan.
-                    if reads:
-                        reads.update(npm_prefix_reads)
-                    if npm_directory_error is None:
-                        reads.update(step_reads)
                 if command_error:
                     reason = f"step={step_number} {command_error}"
                     npm_prefix_error = npm_prefix_error or reason
@@ -1506,7 +1521,7 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                 parsed = []
                 try:
                     parsed = words(line)
-                    with proved_npm_reads(npm_prefix_reads) as reads:
+                    with proved_npm_reads() as reads:
                         evidence.shell_command(parsed, npm_directory, reads, set())
                         reads.update(step_reads)
                 except UNAVAILABLE as error:
@@ -1536,7 +1551,7 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
             raise directory_error
         visited.update(step_visited)
         for line in step["run"].splitlines():
-            node_line = re.match(r"\s*(?:npm|vercel)(?:\s|$)", line)
+            node_line = NODE_SHELL_LINE.match(line)
             if npm_shape and not node_line:
                 continue
             try:

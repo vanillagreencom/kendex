@@ -571,14 +571,19 @@ git -C "$repo" commit -qm 'a nonmatching claim stands beside proved npm reads'
 npm_claimed_base="$(git -C "$repo" rev-parse HEAD)"
 
 git -C "$repo" checkout -qb fixture-npm-run-claimed-prefix "$npm_claimed_base"
-edit_workflow "$npm_run_step" \
-  "      - uses: actions/setup-node@v7\n        with:\n          node-version-file: tools/npm-node-version\n      - run: bash ./tools/npm-prefix.sh\n$npm_run_step"
+npm_prefix_steps='      - uses: actions/setup-node@v7\n        with:\n          node-version-file: tools/npm-node-version\n      - run: bash ./tools/npm-prefix.sh\n'
+edit_workflow "$npm_run_step" "$npm_prefix_steps$npm_run_step"
 printf '24\n' >"$repo/tools/npm-node-version"
 printf '%s\n' 'cat ./tools/npm-prefix.config' >"$repo/tools/npm-prefix.sh"
 printf 'setting\n' >"$repo/tools/npm-prefix.config"
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'proved setup and shell prefixes precede the named script'
 npm_claimed_prefix_base="$(git -C "$repo" rev-parse HEAD)"
+
+git -C "$repo" checkout -qb fixture-npm-run-claimed-tail "$npm_claimed_prefix_base"
+edit_workflow "$npm_prefix_steps$npm_run_step" "$npm_run_step$npm_prefix_steps"
+git -C "$repo" commit -qam 'proved setup and shell reads follow the last npm step'
+npm_claimed_tail_base="$(git -C "$repo" rev-parse HEAD)"
 
 git -C "$repo" checkout -qb fixture-npm-computed-directory "$npm_claimed_base"
 edit_workflow "      - run: true\n        continue-on-error: true\n$npm_run_step" \
@@ -607,13 +612,18 @@ git -C "$repo" add -A
 git -C "$repo" commit -qm 'a dependency install can populate the executable search path'
 
 git -C "$repo" checkout -qb fixture-npm-context-same-step fixture-npm-selected-install
-edit_workflow "$npm_ci_step$npm_run_step" \
-  '      - working-directory: npm-project\n        run: |\n          cd ..\n          npm ci\n'
+npm_same_step='      - working-directory: npm-project\n        run: |\n          cd ..\n          npm ci\n'
+edit_workflow "$npm_ci_step$npm_run_step" "$npm_same_step"
 printf '%s\n' '{"scripts":{"postinstall":"cat ./tools/npm-input.config"}}' >"$repo/package.json"
 printf '%s\n' '{"lockfileVersion":3,"packages":{"":{}}}' >"$repo/package-lock.json"
 printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'an opaque line can change the install project in the same run block'
+
+git -C "$repo" checkout -qb fixture-npm-context-compound fixture-npm-context-same-step
+edit_workflow "$npm_same_step" \
+  '      - run: true\n        continue-on-error: true\n      - working-directory: npm-project\n        run: |\n          npm ci && cd ..\n          npm ci\n'
+git -C "$repo" commit -qam 'a compound install changes the project behind a shape refusal'
 
 git -C "$repo" checkout -qb fixture-npm-context-checkout-path "$npm_install_script_base"
 edit_workflow '          ref: ${{ github.sha }}\n' '          ref: ${{ github.sha }}\n          path: subject\n' \
@@ -1676,6 +1686,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-step-read) base="$(git -C "$repo" rev-parse fixture-literal-step)" ;;
     literal-job-env-read) base="$(git -C "$repo" rev-parse fixture-literal-job-env)" ;;
     npm-run-claimed-prefix-*) base="$npm_claimed_prefix_base" ;;
+    npm-run-claimed-tail-*) base="$npm_claimed_tail_base" ;;
     npm-run-claimed-*) base="$npm_claimed_base" ;;
     npm-run-*) base="$npm_run_base" ;;
     npm-install-script-*) base="$npm_install_script_base" ;;
@@ -1952,6 +1963,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     npm-script-retained|npm-project-lifecycle|npm-installed-bin|npm-context-same-step|npm-context-checkout-path)
       refused_jobs='job=web cause=opaque-npm-prefix' ;;
     npm-context-removed) refused_jobs='job=web cause=working-directory-unproved' ;;
+    npm-context-compound) refused_jobs='job=web cause=computed-command' ;;
     npm-legacy-lock) refused_jobs='job=web cause=opaque-npm-lock' ;;
     npm-*-bin) refused_jobs='job=web cause=opaque-npm-bin' ;;
     npm-computed-script) refused_jobs='job=web cause=opaque-npm-script' ;;
@@ -2221,10 +2233,13 @@ npm-run-claimed-input|tools/npm-input.config|||true|
 npm-run-claimed-manifest|npm-project/package.json|||true|
 npm-run-claimed-prefix-setup-input|tools/npm-node-version|||true|
 npm-run-claimed-prefix-shell-input|tools/npm-prefix.config|||true|
+npm-run-claimed-tail-setup-input|tools/npm-node-version|||true|
+npm-run-claimed-tail-shell-input|tools/npm-prefix.config|||true|
 npm-computed-directory|tools/npm-input.config|||true|
 npm-selected-install|tools/unrelated.txt|||false|
 npm-selected-install-claim|tools/unrelated.txt|||false|
 npm-context-same-step|tools/npm-input.config|||true|
+npm-context-compound|tools/npm-input.config|||true|
 npm-context-checkout-path|tools/npm-input.config|||true|
 npm-context-removed|npm-project|||true|
 npm-installed-bin|tools/unrelated.txt|||true|
