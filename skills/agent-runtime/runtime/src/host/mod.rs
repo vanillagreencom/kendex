@@ -6,7 +6,27 @@
 // the tmux host below.
 #![deny(clippy::wildcard_enum_match_arm)]
 
-pub mod tmux;
+mod tmux;
+
+#[cfg(test)]
+pub(crate) use tmux::Private;
+pub use tmux::{
+    Close, KEYS, Loaded, PANE_DEAD, Pane, PaneFields, PaneState, Server, Started, VERSION_MISMATCH,
+    WindowFailed, ambient_socket, capture, default_socket, inherited, keep_on_exit, kill_pane,
+    kill_server, kill_window, list_windows, load_line, lone_idle_shell_pane, new_session,
+    new_window, pane_fields, pane_state, recorded_server, select_window, send_key, send_line,
+    server, session_present, set_window_option, sole_idle_shell, start_private_server,
+    window_in_front,
+};
+pub(crate) use tmux::{server_absent, socket_dir};
+
+/// A pane identity in a standalone launch record. The CLI and fleet use
+/// their existing pane layouts independently of this disk format.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "host", rename_all = "lowercase")]
+pub enum RecordedPane<P = Pane> {
+    Tmux(P),
+}
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;

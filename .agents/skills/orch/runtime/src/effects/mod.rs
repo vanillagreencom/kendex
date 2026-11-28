@@ -192,7 +192,7 @@ pub fn fleet_reach(settings: &Settings) -> Result<agent_runtime::effects::Reach>
     let socket = match &settings.reach {
         Some(reach) => reach.socket.clone(),
         None => Some(
-            agent_runtime::host::tmux::ambient_socket()
+            agent_runtime::host::ambient_socket()
                 .map_err(|e| refused("tmux-server-unnamed", &[("cause", e.key())]))?,
         ),
     };

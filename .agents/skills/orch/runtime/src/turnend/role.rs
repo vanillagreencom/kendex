@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use agent_runtime::controller::heal::Heal;
 use agent_runtime::controller::status::{self, CallerKey};
-use agent_runtime::host::tmux;
+use agent_runtime::host;
 use agent_runtime::journal::Env;
 use agent_runtime::record::{self, Locking};
 use serde_json::Value;
@@ -268,7 +268,7 @@ pub(super) fn pane_key(vars: &Vars) -> Option<String> {
 )]
 fn key_on(vars: &Vars, pane: &str) -> Option<Key> {
     let socket = vars.tmux_socket.as_ref()?;
-    let server = tmux::server(socket).ok()?;
+    let server = host::server(socket).ok()?;
     Some(Key {
         socket: server.socket,
         server: server.pid,

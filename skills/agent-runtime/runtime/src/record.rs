@@ -331,18 +331,27 @@ pub fn read<T: DeserializeOwned + Serialize>(
     path: &Path,
     supported: &'static [u64],
 ) -> Result<Option<Loaded<T>>> {
+    read_with(path, supported, |_, value| serde_json::from_value(value))
+}
+
+/// Decode the body using the version from the same record read. Preserve
+/// unknown top-level fields just as a read of a single body format does.
+pub fn read_with<T: Serialize>(
+    path: &Path,
+    supported: &'static [u64],
+    decode: impl FnOnce(u64, Value) -> serde_json::Result<T>,
+) -> Result<Option<Loaded<T>>> {
     let Some(value) = read_value(path)? else {
         return Ok(None);
     };
-    let (_, revision, map) = split_meta(path, value, supported)?;
+    let (version, revision, map) = split_meta(path, value, supported)?;
     // Deserialize the typed body from the whole map, then keep the fields
     // the type does not name, in their order, so a later write preserves
     // them as the file held them.
-    let body: T =
-        serde_json::from_value(Value::Object(map.clone())).map_err(|source| Error::Json {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    let body: T = decode(version, Value::Object(map.clone())).map_err(|source| Error::Json {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let named: Value = serde_json::to_value(&body).map_err(|source| Error::Json {
         path: path.to_path_buf(),
         source,

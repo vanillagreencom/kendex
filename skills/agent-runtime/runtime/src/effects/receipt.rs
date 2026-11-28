@@ -400,7 +400,7 @@ mod tests {
     #[test]
     fn a_long_launch_pasted_before_the_pane_s_shell_reads_runs_whole() {
         let dir = tempfile::tempdir().unwrap();
-        let private = crate::host::tmux::Private::start(dir.path());
+        let private = crate::host::Private::start(dir.path());
         let server = &private.0;
         // The window's shell starts a second late, so the paste and its
         // Enter wait in the terminal as they do behind a slow login shell.
@@ -420,16 +420,15 @@ mod tests {
         arm(&path).unwrap();
         let out = dir.path().join("argument");
         let (command, long) = long_command(dir.path(), &out);
-        let pane =
-            crate::host::tmux::new_window(server, "t", "launch", dir.path()).expect("a window");
+        let pane = crate::host::new_window(server, "t", "launch", dir.path()).expect("a window");
         let line = launch_line(&path, ID, &command).unwrap();
-        crate::host::tmux::send_line(&pane, &line).unwrap();
+        crate::host::send_line(&pane, &line).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while fs::read_to_string(&out).ok().as_deref() != Some(long.as_str()) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the command never ran whole: {:?}",
-                crate::host::tmux::capture(&pane)
+                crate::host::capture(&pane)
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }

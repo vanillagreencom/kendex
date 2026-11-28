@@ -22,7 +22,7 @@ use std::time::Duration;
 use agent_runtime::controller::model::{self as rule, Check, Place};
 use agent_runtime::controller::{self, MEMBER};
 use agent_runtime::harness::{self, ModelWord, claude_model_id};
-use agent_runtime::host::{self, tmux};
+use agent_runtime::host;
 use agent_runtime::journal::Env;
 use agent_runtime::record::{self, Locking};
 use serde_json::{Value, json};
@@ -1223,7 +1223,7 @@ pub(super) fn item_record(path: &Path, root: &Path) -> crate::Result<()> {
 )]
 fn caller_server(vars: &Vars) -> Option<String> {
     let socket = vars.tmux_socket.as_ref()?;
-    tmux::server(socket)
+    host::server(socket)
         .ok()
         .map(|server| server.pid.to_string())
 }

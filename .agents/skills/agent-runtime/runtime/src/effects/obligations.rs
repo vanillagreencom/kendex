@@ -20,7 +20,7 @@ use crate::intent::{LaunchIdentity, Owner};
 use std::path::Path;
 
 use crate::harness::Harness;
-use crate::host::tmux::{Close, Pane};
+use crate::host::{Close, Pane};
 use crate::process::{Identity, Stop};
 use crate::reading::Reading;
 use serde_json::{Map, Value, json};

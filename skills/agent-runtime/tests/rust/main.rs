@@ -519,7 +519,7 @@ fn tmux_at(socket: &std::path::Path, args: &[&str]) -> String {
 impl PrivatePane {
     fn start(dir: &std::path::Path) -> PrivatePane {
         let socket = dir.join("tmux.sock");
-        let server = agent_runtime::host::tmux::start_private_server(&socket, "probe", dir)
+        let server = agent_runtime::host::start_private_server(&socket, "probe", dir)
             .expect("a private tmux server");
         PrivatePane::sized(socket, u64::from(server.pid), server.start)
     }
@@ -723,6 +723,10 @@ impl Drop for PrivatePane {
 /// `inspect` on a record written at `path`, the reply's result.
 fn inspect(path: &std::path::Path, record: &serde_json::Value) -> serde_json::Value {
     std::fs::write(path, serde_json::to_vec(record).unwrap()).unwrap();
+    inspect_saved(path)
+}
+
+fn inspect_saved(path: &Path) -> serde_json::Value {
     let out = Command::new(binary())
         .args(["inspect", "--record"])
         .arg(path)
@@ -741,6 +745,61 @@ fn inspect(path: &std::path::Path, record: &serde_json::Value) -> serde_json::Va
         String::from_utf8_lossy(&out.stderr)
     );
     reply["result"].clone()
+}
+
+#[test]
+#[cfg(unix)]
+fn inspect_reads_a_version_one_launch_and_rewrites_its_exact_pane_as_tagged_version_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let pane = PrivatePane::start(dir.path());
+    let path = dir.path().join("record.json");
+    let mut legacy = pane.record("codex", dir.path(), dir.path(), None);
+    legacy["future_field"] = serde_json::json!({"preserve": true});
+
+    let observed = inspect(&path, &legacy);
+    assert_eq!(observed["pane"]["reading"], "live", "{observed}");
+    assert_eq!(observed["pane"]["pane"], legacy["pane"], "{observed}");
+    let rewritten: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(rewritten["record_version"], 2);
+    assert_eq!(rewritten["revision"], 2);
+    let mut tagged_pane = legacy["pane"].clone();
+    tagged_pane["host"] = "tmux".into();
+    assert_eq!(rewritten["pane"], tagged_pane);
+    assert_eq!(rewritten["future_field"], legacy["future_field"]);
+
+    assert_eq!(inspect_saved(&path)["pane"], observed["pane"]);
+    let reread: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut rewritten = rewritten;
+    rewritten["revision"] = 3.into();
+    assert_eq!(reread, rewritten);
+}
+
+#[test]
+#[cfg(unix)]
+fn inspect_refuses_a_tag_that_disagrees_with_the_launch_record_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let pane = PrivatePane::start(dir.path());
+    let path = dir.path().join("record.json");
+    let legacy = pane.record("codex", dir.path(), dir.path(), None);
+    for (version, tag) in [(1, Some("herdr")), (2, None), (2, Some("herdr"))] {
+        let mut record = legacy.clone();
+        record["record_version"] = version.into();
+        if let Some(tag) = tag {
+            record["pane"]["host"] = tag.into();
+        }
+        let bytes = serde_json::to_vec(&record).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let out = Command::new(binary())
+            .args(["inspect", "--record"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{reply}");
+        assert_eq!(reply["refusal"]["key"], "json-invalid", "{reply}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
 }
 
 /// The judge reads drawn rows, not joined lines. A harness-named process
@@ -3060,6 +3119,16 @@ fn a_launch_under_a_waiting_shell_records_the_harness_itself() {
     assert_eq!(reply["ok"], true, "{reply}");
     let recorded: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(recorded["record_version"], 2);
+    assert_eq!(recorded["revision"], 1);
+    assert_eq!(recorded["pane"]["host"], "tmux");
+    // Jarvis reads the launch reply's existing untagged pane identity.
+    let mut expected = recorded.clone();
+    expected.as_object_mut().unwrap().remove("record_version");
+    expected.as_object_mut().unwrap().remove("revision");
+    expected["pane"].as_object_mut().unwrap().remove("host");
+    assert_eq!(reply["protocol"], "agent-runtime-v1");
+    assert_eq!(reply["result"], expected);
     // The launch answers once it has typed its line, which the pane's shell
     // may not have run yet, so the row waits for the harness's own write.
     let harness_pid = pids_at(&own_pid)[0];
@@ -3886,9 +3955,9 @@ impl ConfinedWorld {
         plant_login(&seat);
         let lanes = rt.join("tmux");
         let display = rt.join("wayland-1");
-        agent_runtime::host::tmux::start_private_server(&lanes, "lanes", &root)
+        agent_runtime::host::start_private_server(&lanes, "lanes", &root)
             .expect("the lanes' server");
-        agent_runtime::host::tmux::start_private_server(&display, "display", &root)
+        agent_runtime::host::start_private_server(&display, "display", &root)
             .expect("the display's server");
         // The session's own: tmux records a display name its creating
         // client lacked as removed in the session, over the global one.

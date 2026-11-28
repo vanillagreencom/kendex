@@ -64,7 +64,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use agent_runtime::clock;
 use agent_runtime::controller::model::{Check, Place, launch_of, record_model_check};
 use agent_runtime::harness::Harness;
-use agent_runtime::host::tmux::{self, PANE_DEAD, Pane, PaneFields, PaneState};
+use agent_runtime::host::{self, PANE_DEAD, Pane, PaneFields, PaneState};
 use agent_runtime::observe::{self, IdleTurn, ProcessReading, State, WallAge, WallKind};
 use agent_runtime::process::Identity;
 use agent_runtime::protocol::Outcome;
@@ -173,7 +173,7 @@ pub fn pane_at(
     pane: &str,
 ) -> Reading<PaneState> {
     match agent_runtime::effects::server_at(sockets, server, server_start) {
-        agent_runtime::effects::Observed::Present(live) => tmux::pane_state(&live, pane),
+        agent_runtime::effects::Observed::Present(live) => host::pane_state(&live, pane),
         agent_runtime::effects::Observed::Gone { cause: _ } => Reading::Gone,
         agent_runtime::effects::Observed::Unobservable { cause } => Reading::Unreadable { cause },
     }
@@ -186,7 +186,7 @@ pub fn pane_at(
     reason = "the stray sweep's one listing of the fleet session, which reports a window and never adopts or closes it"
 )]
 pub fn windows_at(socket: &Path, session: &str) -> Reading<(u64, Vec<WindowRow>)> {
-    let live = match tmux::server(socket) {
+    let live = match host::server(socket) {
         Ok(live) => live,
         Err(_) => {
             return Reading::Unreadable {
@@ -194,7 +194,7 @@ pub fn windows_at(socket: &Path, session: &str) -> Reading<(u64, Vec<WindowRow>)
             };
         }
     };
-    match tmux::session_present(&live, session) {
+    match host::session_present(&live, session) {
         Ok(true) => {}
         Ok(false) => return Reading::Gone,
         Err(_) => {
@@ -203,7 +203,7 @@ pub fn windows_at(socket: &Path, session: &str) -> Reading<(u64, Vec<WindowRow>)
             };
         }
     }
-    tmux::list_windows(&live, session)
+    host::list_windows(&live, session)
         .map(|rows| {
             rows.into_iter()
                 .map(|(window, pane, name)| WindowRow { pane, window, name })
@@ -269,7 +269,7 @@ impl Readers<'static> {
             observe::foreground(pane_pid, &owns, recorded)
         }
         fn capture(pane: &Pane) -> Result<String, String> {
-            tmux::capture(pane).map_err(|e| e.to_string())
+            host::capture(pane).map_err(|e| e.to_string())
         }
         fn status_file(path: &Path) -> Reading<()> {
             match std::fs::metadata(path) {
@@ -1205,7 +1205,7 @@ pub fn banner_payload(slice: &str, banner: &str, cap: usize) -> Option<Vec<Strin
 /// The lines of an event's payload as events.
 fn payload(lines: Vec<String>) -> impl Iterator<Item = Event> {
     // The capture keeps each row's trailing blanks for the judge
-    // (`host::tmux::capture`); a reader of the log needs none.
+    // (`host::capture`); a reader of the log needs none.
     lines
         .into_iter()
         .map(|l| Event::Tail(l.trim_end_matches(' ').to_owned()))

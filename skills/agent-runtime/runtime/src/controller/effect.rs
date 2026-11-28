@@ -34,7 +34,7 @@ use crate::effects::{
 };
 use crate::error::{Error, Result};
 use crate::harness::Harness;
-use crate::host::tmux;
+use crate::host;
 use crate::intent::{BoundSession, EffectOp, Intent, LaunchIdentity, OpenedPane, Phase};
 use crate::launch::{
     COPILOT_MODEL_LIST_UNAVAILABLE, ClaudeSignIn, Compaction, LaunchCommand, Permission, Resume,
@@ -936,7 +936,7 @@ fn names_pane_on(overseer: &Overseer, server: &Server) -> bool {
 }
 
 /// The idle shell the publication closes: the session's one pane where it
-/// is an idle shell ([`tmux::sole_idle_shell`]), read before the
+/// is an idle shell ([`host::sole_idle_shell`]), read before the
 /// controller's window opens beside it, for a start and a transfer alike.
 /// None where the record names a pane on that server: that pane is the
 /// predecessor's, whose window the retirement closes. A stopped record names
@@ -946,7 +946,7 @@ fn idle_shell(overseer: &Overseer, server: &Server, session: &str) -> Option<Str
     if names_pane_on(overseer, server) {
         return None;
     }
-    match tmux::sole_idle_shell(server, session) {
+    match host::sole_idle_shell(server, session) {
         Reading::Live(Some(shell)) => Some(shell.id),
         Reading::Live(None) | Reading::Gone | Reading::Unreadable { .. } => None,
     }
@@ -1378,9 +1378,9 @@ fn succeed(
     // one. Focus is presentation: an unread answer or a refused select
     // changes nothing of the hand-over.
     if let Some(previous) = overseer.extra.get("pane").and_then(Value::as_str)
-        && tmux::window_in_front(&server, previous)
+        && host::window_in_front(&server, previous)
     {
-        let _ = tmux::select_window(&pane);
+        let _ = host::select_window(&pane);
     }
     // The predecessor's recorded handles become obligations of the intent at
     // the start of its retirement, written before the first signal; the
