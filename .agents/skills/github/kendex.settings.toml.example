@@ -1,5 +1,9 @@
 [env]
 
+# GitHub CLI routing, review replies and HTTPS authentication.
+# keys: GH_HOST GH_REPO GH_REVIEW_REPLY_ACCOUNT_IDS KENDEX_GITHUB_GIT_HTTPS_FALLBACK
+# keys: ORCH_GH_READ_TOKEN_FILE ORCH_GH_PUSH_TOKEN_FILE
+
 # The review bot this project trusts, the shape of its issue ids, how long
 # GitHub commands may take, and the pull-request watcher's quiet period.
 
@@ -38,3 +42,14 @@ KENDEX_GITHUB_PR_VIEW_TIMEOUT = "30"
 # anything else fails loudly. The orchestration package reads the same
 # number for its review wait.
 PR_REVIEW_WAIT_SECS = "900"
+
+[secrets]
+
+# GitHub token used by the CLI. Obtain it from GitHub or leave it unset to use gh authentication.
+GH_TOKEN = ""
+
+# Alternate GitHub token read by the CLI when GH_TOKEN is unset.
+GITHUB_TOKEN = ""
+
+# Token for the GitHub bot that handles repository operations.
+GH_BOT_TOKEN = ""

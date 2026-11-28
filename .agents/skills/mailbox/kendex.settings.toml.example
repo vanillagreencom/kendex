@@ -1,0 +1,8 @@
+[env]
+# Mailbox state and owner questions posted on tracker items.
+# keys: ORCH_STATE_DIR ORCH_ASK_WAIT_MINUTES ORCH_OWNER_ASK_LABEL
+
+[secrets]
+# The tracker account email allowed to answer an owner question.
+# Leave unset to use KENDEX_USER_EMAIL.
+ORCH_OWNER_EMAIL = ""

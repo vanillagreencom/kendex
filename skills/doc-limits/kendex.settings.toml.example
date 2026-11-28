@@ -1,0 +1,3 @@
+[env]
+# Byte-limit classes and the reasoned exclusions file used to check documents.
+# keys: DOC_LIMITS_CLASSES DOC_LIMITS_DEFAULT_CLASSES DOC_LIMITS_EXCLUDES

@@ -12,6 +12,9 @@
 
 use std::path::PathBuf;
 
+use kendex_core::drift::copies::CheckMode;
+use kendex_core::drift::report::{Class, SETTINGS_SECTION, check};
+use kendex_core::engine::ops::AddRequest;
 use kendex_core::settings_seed::{
     SETTINGS_FILE, SETTINGS_TEMPLATE, SeededEnv, Seeding, env_blocked, extract_env_entries, merge,
 };
@@ -136,4 +139,57 @@ fn a_refresh_of_this_repository_leaves_its_settings_file_alone() {
     );
     let added = merge(Some(&settings), &entries, &Seeding::default()).map(|(_, added)| added);
     assert_eq!(added, None, "a refresh adds no key to {SETTINGS_FILE}");
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn agent_runtime_settings_are_declared_by_the_installed_package() {
+    use crate::install_seam::{add_and_apply, manifest_with, skill, world, write};
+
+    let f = world();
+    let catalog = f.home.join("catalog");
+    skill(&catalog, "agent-runtime");
+    let template = format!("skills/agent-runtime/{SETTINGS_TEMPLATE}");
+    let shipped = crate::test_util::checkout_root().join(&template);
+    // Install the fixture even when the package ships no template, so the
+    // check can report the consumer's keys as undeclared in that case.
+    if shipped.try_exists().unwrap() {
+        std::fs::copy(shipped, catalog.join(template)).unwrap();
+    }
+    manifest_with(&f, &[("cat", &catalog)], "");
+    add_and_apply(
+        &f,
+        &AddRequest {
+            source: Some("cat".to_owned()),
+            skills: vec!["agent-runtime".into()],
+            ..AddRequest::default()
+        },
+    );
+    write(
+        &f.project,
+        SETTINGS_FILE,
+        concat!(
+            "[env]\n",
+            "AGENT_RUNTIME_ACCOUNT_DIRS = \".claude:.codex\"\n",
+            "AGENT_RUNTIME_CODEX_CREDIT_FLOOR = \"6000\"\n",
+            "AGENT_RUNTIME_CONTROLLER_PREFERENCE = \"codex:standard:high\"\n",
+            "AGENT_RUNTIME_FIXTURE_UNDECLARED = \"custom\"\n",
+        ),
+    );
+
+    let report = check(&f.env, &[f.scope], CheckMode::ReportOnly);
+    assert_eq!(report.status.exit_code(), 0);
+    let notices = &report
+        .sections
+        .iter()
+        .find(|section| section.title == SETTINGS_SECTION)
+        .unwrap()
+        .lines;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].class, Class::Notice);
+    assert!(
+        notices[0]
+            .text
+            .contains("AGENT_RUNTIME_FIXTURE_UNDECLARED:")
+    );
 }

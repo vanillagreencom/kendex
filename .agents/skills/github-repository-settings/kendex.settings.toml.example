@@ -1,4 +1,8 @@
 [env]
+
+# Previous key names still read when their replacements are absent.
+# keys: REVIEW_GATE_STANDARD_CONTEXTS REVIEW_GATE_STANDARD_QUEUE_BYPASS REVIEW_GATE_STANDARD_CHECKS_BYPASS REVIEW_GATE_STANDARD_LAND_BYPASS
+
 # Required for adoption. Remote review: choose off or on.
 GITHUB_STANDARD_BOT_REVIEW = "off"
 

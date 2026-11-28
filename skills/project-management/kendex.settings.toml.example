@@ -4,6 +4,8 @@
 # .agents/skills/project-management/references/labels.md
 # § Creates Carry the Full Set.
 
+# keys: PM_CREATE_AUTONOMY
+
 # Fixed label mappings or extra rules, in plain words, such as
 # "design: any change to a view, layout or UI copy". Empty = none.
 PM_LABEL_RULES = ""

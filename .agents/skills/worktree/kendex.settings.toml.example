@@ -3,6 +3,8 @@
 # Where worktrees are created, what is linked into them, and whose name
 # their commits carry.
 
+# keys: BOT_REMOTE_URL BOT_SIGNING_KEY
+
 # The branch a new worktree starts from. Empty reads the repository's
 # default branch on GitHub. A checkout with no GitHub repository, one without
 # the github skill, and one whose GitHub read fails (with a warning) read

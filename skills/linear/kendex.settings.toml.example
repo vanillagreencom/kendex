@@ -1,5 +1,7 @@
 [env]
 
+# keys: LINEAR_JOURNAL_DIR
+
 # Which Linear team this project writes to, and how its issues are read and
 # created.
 

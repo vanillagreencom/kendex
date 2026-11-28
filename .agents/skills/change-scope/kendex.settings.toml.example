@@ -1,0 +1,4 @@
+[env]
+# Path globs and render roots the change classifier reads from the base revision.
+# keys: HARNESS_CI_STANDARD_PATHS HARNESS_CI_TRIVIAL_PATHS HARNESS_CI_DOCS_PATHS
+# keys: ORCH_SIZE_RENDER_ROOTS ORCH_SIZE_TEST_PATHS

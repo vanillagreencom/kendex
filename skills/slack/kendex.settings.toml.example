@@ -70,6 +70,9 @@ SLACK_HOME_COMMAND = ""
 
 [secrets]
 
+# Your handle in the generated Slack channel name, when it differs from your email's local part.
+KENDEX_USER_HANDLE = ""
+
 # The bot token of your Slack app. It lives in the private env file or the
 # process environment only, never in this file. Unset, Slack is off: setup
 # and the relay refuse and name the key.
