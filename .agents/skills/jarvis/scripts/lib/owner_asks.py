@@ -646,9 +646,13 @@ def source_rows(source):
             add(identity, "fleet-approval" if ask.get("draft") else "jarvis-ask",
                 ask["text"], {"id": ask["from"], "name": ask["from"]}, ask["at"], link, identity, route)
             if ask.get("reserved") or ask.get("draft"):
-                rows[digest(identity)]["statusText"] = (
-                    "Type yes in the Slack thread after the asker reads back the exact action." if thread else
-                    "The Slack approval thread is unconfirmed. Wait for the asker to read back the exact action.")
+                if not thread:
+                    status = "The Slack approval thread is unconfirmed. Wait for the asker to read back the exact action."
+                elif ask.get("draft") or "yes" in (ask.get("options") or ()):
+                    status = "Type yes in the Slack thread after the asker reads back the exact action."
+                else:
+                    status = "Reply in the Slack thread with one of the offered options."
+                rows[digest(identity)]["statusText"] = status
             elif presentation and not thread:
                 rows[digest(identity)]["statusText"] = "The Slack thread is unconfirmed."
     tracker = source["tracker"]
