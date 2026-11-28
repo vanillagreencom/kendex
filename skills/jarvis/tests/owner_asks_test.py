@@ -289,6 +289,38 @@ class OwnerAsksContract(unittest.TestCase):
                 links = {row["what"]: row["link"] and row["link"]["url"] for row in self.page()["rows"]}
                 self.assertEqual(links, {"Mailbox question": expected, "Linked neighbour": mirror})
 
+    def test_owner_ask_page_shows_the_reply_requested_in_slack(self):
+        self.source.data = data = mailbox_projection(str(self.home))
+        mailbox = data["mailboxes"][0]
+        template = mailbox["asks"][0]
+        presenter, ts = "slack:C123", "1.000001"
+        url = "https://example.slack.com/archives/C123/p1000001"
+        confirmation = "Type yes in the Slack thread after the asker reads back the exact action."
+        cases = [
+            ("Which scope should I archive?", {"reserved": True, "options": ["A", "B"]}, url,
+             "Reply in the Slack thread with one of the offered options."),
+            ("Archive the old project folder?", {"reserved": True, "options": ["yes", "no"]}, url, confirmation),
+            ("Send the approved draft?", {"draft": {"recipient": "C123", "medium": "slack-channel", "text": "Ready"},
+                                          "options": ["approve", "deny"]}, url, confirmation),
+            ("Which folder should I archive?", {"reserved": True, "options": ["A", "B"]}, None,
+             "The Slack approval thread is unconfirmed. Wait for the asker to read back the exact action."),
+        ]
+        mailbox["asks"] = [
+            dict(template, id=f"ask-{index}", text=question, kind="ask",
+                 presentation={"presenter": presenter, "thread_ts": ts}, **fields)
+            for index, (question, fields, _, _) in enumerate(cases)
+        ]
+        mailbox["outward"]["rows"] = mailbox["asks"]
+        mailbox["relay_threads"] = {
+            ask["id"]: {"presenter": presenter, "ts": ts, "url": link}
+            for ask, (_, _, link, _) in zip(mailbox["asks"], cases) if link
+        }
+        shown = {row["what"]: row for row in self.page()["rows"]}
+        for question, _, link, status in cases:
+            with self.subTest(question=question):
+                self.assertEqual(shown[question]["link"], {"label": "Slack thread", "url": link} if link else None)
+                self.assertEqual(shown[question]["statusText"], status)
+
     def test_complete_row_and_byte_paging_and_stale_cursors(self):
         self.source.data = projection(str(self.home), 70)
         first = self.page()
