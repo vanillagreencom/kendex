@@ -39,13 +39,12 @@ Read by section, only for the step that needs it: [Session command](#session-com
   - A session started without `--brief-file` or `--keep-brief` gives its successors the Start brief alone.
   - `--keep-brief` keeps the instructions the record already holds. It refuses beside `--brief-file` or `--adopt-pane`.
   - This route starts no repository overseer workflow.
-- To move a Jarvis session that runs outside this package onto it, run Start from inside that session with `--mode new --origin manual --adopt-pane PANE --adopt-pid PID`. PANE is its tmux pane, and PID is that pane's process.
-  - Start refuses, before saving or stopping anything, when the home's record names a running or starting controller, or when PANE is missing or dead, its process is not PID, or PID runs no supported harness or two at the same nearest depth.
-  - The supported harness nearest PID identifies the session.
-  - Start's own arguments select the successor's app, account, model and brief.
-  - The command then follows [Succession](../workflows/session.md#succession): it saves `state/handoff.md` and ends that process by its process identity. It closes only that pane, and opens the home's `jarvis` session for the successor.
-  - Start answers `handing-over`, and status reads as it does for succession.
-  - A retry is `succeed`, which selects the successor through orch's walk, not Start's arguments.
+- To bring an unmanaged Jarvis session under this package, run Start on the session's tmux server with `--mode new --origin manual --adopt-pane PANE --adopt-pid PID --harness HARNESS`. Name the pane and the harness already running there.
+  - Start requires a positive `PID` for argument validation. It reads the live pane's PID from tmux and selects the nearest process for `HARNESS` in the pane's foreground process group.
+  - Start refuses adoption if the home already has a running controller, the pane is missing or unreadable, or the foreground group has no matching harness process. If the home is starting, handing over or stopping a controller, Start returns that state.
+  - When supplied, `--account` records the adopted controller's account. The succession walk selects the successor's harness, account and model. `--brief-file` supplies the successor's private Start instructions.
+  - The command follows [Succession](../workflows/session.md#succession). It archives `state/handoff.md`, opens the successor in the home's `jarvis` session and retires the adopted pane by process identity after the successor is proved.
+  - Start reports `handing-over` while the transfer is in progress. A retry through `succeed` uses the same succession walk.
 - Read `.agents/skills/jarvis/scripts/jarvis-session status --home HOME` for the recorded session.
   - A `starting` answer means a fact Start waits for, such as the native identity or the session's taking of the Start brief, is still unconfirmed.
   - While a controller is live, status also prints the attach command on stderr.
