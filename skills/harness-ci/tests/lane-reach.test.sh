@@ -570,6 +570,16 @@ git -C "$repo" add -A
 git -C "$repo" commit -qm 'a nonmatching claim stands beside proved npm reads'
 npm_claimed_base="$(git -C "$repo" rev-parse HEAD)"
 
+git -C "$repo" checkout -qb fixture-npm-run-claimed-prefix "$npm_claimed_base"
+edit_workflow "$npm_run_step" \
+  "      - uses: actions/setup-node@v7\n        with:\n          node-version-file: tools/npm-node-version\n      - run: bash ./tools/npm-prefix.sh\n$npm_run_step"
+printf '24\n' >"$repo/tools/npm-node-version"
+printf '%s\n' 'cat ./tools/npm-prefix.config' >"$repo/tools/npm-prefix.sh"
+printf 'setting\n' >"$repo/tools/npm-prefix.config"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'proved setup and shell prefixes precede the named script'
+npm_claimed_prefix_base="$(git -C "$repo" rev-parse HEAD)"
+
 git -C "$repo" checkout -qb fixture-npm-computed-directory "$npm_claimed_base"
 edit_workflow "      - run: true\n        continue-on-error: true\n$npm_run_step" \
   '      - run: cat ./tools/npm-input.config\n      - working-directory: ${{ github.workspace }}/npm-project\n        run: npm ci\n'
@@ -1665,6 +1675,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-runner-fallback-read) base="$(git -C "$repo" rev-parse fixture-literal-runner-fallback-no-matrix)" ;;
     literal-step-read) base="$(git -C "$repo" rev-parse fixture-literal-step)" ;;
     literal-job-env-read) base="$(git -C "$repo" rev-parse fixture-literal-job-env)" ;;
+    npm-run-claimed-prefix-*) base="$npm_claimed_prefix_base" ;;
     npm-run-claimed-*) base="$npm_claimed_base" ;;
     npm-run-*) base="$npm_run_base" ;;
     npm-install-script-*) base="$npm_install_script_base" ;;
@@ -2208,6 +2219,8 @@ npm-run-pre-input|tools/npm-pre.config|||true|
 npm-run-post-input|tools/npm-post.config|||true|
 npm-run-claimed-input|tools/npm-input.config|||true|
 npm-run-claimed-manifest|npm-project/package.json|||true|
+npm-run-claimed-prefix-setup-input|tools/npm-node-version|||true|
+npm-run-claimed-prefix-shell-input|tools/npm-prefix.config|||true|
 npm-computed-directory|tools/npm-input.config|||true|
 npm-selected-install|tools/unrelated.txt|||false|
 npm-selected-install-claim|tools/unrelated.txt|||false|

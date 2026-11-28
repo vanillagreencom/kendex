@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tomllib
 from collections import defaultdict
+from contextlib import contextmanager
 from functools import cached_property
 
 
@@ -1384,6 +1385,14 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                  "shell", "with", "timeout-minutes", "if", "env"}
     step_inputs = []
     npm_job = any("npm" in step.get("run", "") for step in job["steps"])
+    npm_prefix_reads = set()
+
+    @contextmanager
+    def proved_npm_reads(destination):
+        reads = set()
+        yield reads
+        destination.update(reads)
+
     npm_checkout = False
     npm_context_error = None
     if set(job) - job_keys or set(default) - {"shell", "working-directory"}:
@@ -1443,9 +1452,11 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                     if checkout_reads_head(evidence, step):
                         npm_checkout |= expression(condition.strip()) == "true"
                     else:
-                        require_shape(re.fullmatch(r"actions/setup-node@[^\s]+", step["uses"])
-                                      and setup_reads(evidence, step, set()),
-                                      f"opaque-action action={step['uses']}")
+                        with proved_npm_reads(npm_prefix_reads) as reads:
+                            require_shape(re.fullmatch(r"actions/setup-node@[^\s]+", step["uses"])
+                                          and setup_reads(evidence, step, reads),
+                                          f"opaque-action action={step['uses']}")
+                            reads.update(step_reads)
                 else:
                     require(step.get("shell", default.get("shell", "bash")) == "bash", "unsupported-shell")
             except UNAVAILABLE as error:
@@ -1473,11 +1484,15 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                     context_error = npm_context_error or checkout_error
                     require(context_error is None, f"opaque-npm-prefix {context_error}")
                 prefix_error = npm_prefix_error or checkout_error
-                command_error = npm_step_scripts(
-                    evidence, args, npm_directory, ordinary, prefix_error,
-                )
-                if npm_directory_error is None:
-                    ordinary.update(step_reads)
+                with proved_npm_reads(ordinary) as reads:
+                    command_error = npm_step_scripts(evidence, args, npm_directory, reads, prefix_error)
+                    # A proved npm read depends on the setup and shell inputs
+                    # established before it, even if a claim covers a later
+                    # shape refusal in the ordinary scan.
+                    if reads:
+                        reads.update(npm_prefix_reads)
+                    if npm_directory_error is None:
+                        reads.update(step_reads)
                 if command_error:
                     reason = f"step={step_number} {command_error}"
                     npm_prefix_error = npm_prefix_error or reason
@@ -1491,7 +1506,9 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                 parsed = []
                 try:
                     parsed = words(line)
-                    evidence.shell_command(parsed, npm_directory, set(), set())
+                    with proved_npm_reads(npm_prefix_reads) as reads:
+                        evidence.shell_command(parsed, npm_directory, reads, set())
+                        reads.update(step_reads)
                 except UNAVAILABLE as error:
                     reason = f"step={step_number} reason={error}"
                     npm_prefix_error = npm_prefix_error or reason
