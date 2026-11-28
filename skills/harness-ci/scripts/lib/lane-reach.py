@@ -1582,8 +1582,11 @@ def node_reads(evidence, args, directory, reads, env_keys):
     manifest_path = (folder / "package.json").as_posix()
     reads.add(manifest_path)
     if args[0] == "pnpm":
-        # pnpm 11+ can install on pnpm run and pnpm test
-        # (verifyDepsBeforeRun defaults to install).
+        # pnpm install installs dependencies. With pnpm 11's default
+        # verifyDepsBeforeRun=install, run, test and exec can install first
+        # when node_modules is stale. The reader treats every pnpm invocation
+        # as opaque because it cannot distinguish these forms from the rest.
+        # https://pnpm.io/settings/build#verifydepsbeforerun
         raise ShapeUnreadable(f"pnpm-config-unread path={manifest_path} reason=dependency-builds-unproved")
 
     require_shape(args == ["npm", "ci"], "opaque-shell-command")
