@@ -55,15 +55,19 @@ LINEAR_APP_TOKEN = ""
 
 # OAuth application credentials. Set both in the private env file, never here.
 # Together they win over the personal key when LINEAR_APP_TOKEN is unset.
-# Both mint paths use the fixed scope read,write,issues:create,comments:create,
-# timeSchedule:write,initiative:read,initiative:write,customer:read,
-# customer:write. auth-mint writes no file; the pair's API path keeps its
-# token in a private per-user file (README.md § Setup).
+# auth-mint writes no file. The pair's API path keeps its token in a private
+# per-user file (README.md § Setup).
 LINEAR_CLIENT_ID = ""
 
 # The OAuth application secret paired with LINEAR_CLIENT_ID. Set it only
 # in the private env file.
 LINEAR_CLIENT_SECRET = ""
+
+# Set to the delegation app's client ID alongside the pair in its private env
+# file. Only that app's mints add app:assignable. Linear replaces existing app
+# credentials in the workspace when the requested scopes change. Update all
+# minters for that app before minting. See references/authentication.md.
+LINEAR_APP_ASSIGNABLE_CLIENT_ID = ""
 
 # The fallback key when no app token or pair is set. Create one in Linear, under
 # Settings, Security and access, Personal API keys. A key set here beats one

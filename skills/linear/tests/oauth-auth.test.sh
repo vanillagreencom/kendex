@@ -127,8 +127,8 @@ else
 fi
 SH
 # ACTION: unset for one GraphQL request, `twice` for two requests in one
-# invocation, `none` for no request at all, `download` for one attachment
-# download into download.txt.
+# invocation, `binding` for the journal and quota identity, `none` for no
+# request at all, `download` for one attachment download into download.txt.
 cat >"$PROJECT/request" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -138,6 +138,7 @@ if [[ "${ACTION:-}" == download ]]; then
 fi
 source "$PWD/.agents/skills/linear/scripts/lib/common.sh"
 if [[ "${ACTION:-}" == none ]]; then exit 0; fi
+if [[ "${ACTION:-}" == binding ]]; then linear_credential_binding; exit; fi
 graphql_query 'query Viewer { viewer { id name } }' '{}'
 if [[ "${ACTION:-}" == twice ]]; then
     graphql_query 'query Viewer { viewer { id name } }' '{}'
@@ -177,10 +178,60 @@ assert_jq 'token file: token and expiry' "$(cat "$token_files")" '. == {access_t
 assert_not 'token file: no store in the checkout' test -e "$PROJECT/.cache"
 TOKEN_NAME="${token_files##*/}"
 config=$(cat "$LOG/config")
-assert_contains 'mint sends fixed scope and encoded client credentials' "$config" \
-    'grant_type=client_credentials&scope=read%2Cwrite%2Cissues%3Acreate%2Ccomments%3Acreate%2CtimeSchedule%3Awrite%2Cinitiative%3Aread%2Cinitiative%3Awrite%2Ccustomer%3Aread%2Ccustomer%3Awrite&client_id=app%2Fid&client_secret=app%26secret'
+default_scope='read%2Cwrite%2Cissues%3Acreate%2Ccomments%3Acreate%2CtimeSchedule%3Awrite%2Cinitiative%3Aread%2Cinitiative%3Awrite%2Ccustomer%3Aread%2Ccustomer%3Awrite'
+assert_contains 'mint sends default scope and encoded client credentials' "$config" \
+    "grant_type=client_credentials&scope=$default_scope&client_id=app%2Fid&client_secret=app%26secret"
 assert_not 'mint keeps client credentials out of jq arguments' \
     grep -F -e 'app&secret' -e 'app/id' "$LOG/jq-argv"
+
+mint_payloads() { sed -n 's/^data = "\(grant_type=client_credentials&.*\)"$/\1/p' "$LOG/config"; }
+
+# Keep the fresh default token in place. The opted-in pair must mint on first
+# use, renew once on 401 and reuse its own renewal at the same binding.
+default_env=$(cat "$PROJECT/.env.local")
+printf 'LINEAR_APP_ASSIGNABLE_CLIENT_ID="app/id"\n' >>"$PROJECT/.env.local"
+run_oauth_request request ACTION=binding
+assignable_binding="$OUT"
+assert_ne 'delegation binding differs from default cache identity' "$assignable_binding" "${TOKEN_NAME%.json}"
+: >"$LOG/config"
+: >"$LOG/auth"
+rm -f -- "${LOG:?}/denied"
+run_oauth_request request MODE=once-401
+assert_eq 'delegation request succeeds after renewal' "$RC" 0
+assert_eq 'delegation ignores the default cache and uses its renewal' "$(cat "$LOG/auth")" $'Bearer token-3\nBearer token-4'
+run_oauth_request request ACTION=binding
+assert_eq 'delegation binding survives renewal' "$OUT" "$assignable_binding"
+assert_file_contains 'delegation caches the renewed token under its binding' "$TOKEN_DIR/$assignable_binding.json" '"token-4"'
+run_oauth_request request
+assert_eq 'delegation reuses its cached renewal' "$(tail -n 1 "$LOG/auth")" 'Bearer token-4'
+run_oauth_request auth-mint
+assert_eq 'delegation explicit mint succeeds' "$RC" 0
+assignable_scope="$default_scope%2Capp%3Aassignable"
+assignable_mint="grant_type=client_credentials&scope=$assignable_scope&client_id=app%2Fid&client_secret=app%26secret"
+assert_eq 'delegation first-use, renewal and explicit mint request exactly the opted-in scope' \
+    "$(mint_payloads)" "$(printf '%s\n' "$assignable_mint" "$assignable_mint" "$assignable_mint")"
+printf '%s\n' "$default_env" >"$PROJECT/.env.local"
+run_oauth_request request
+assert_eq 'default scope still reuses its own cache' "$(tail -n 1 "$LOG/auth")" 'Bearer token-2'
+
+# A caller replacing the project pair must keep the replacement app on its
+# default scopes and binding even with the project's delegation opt-in.
+replacement=(LINEAR_CLIENT_ID=shared/id LINEAR_CLIENT_SECRET=shared-secret)
+run_oauth_request request ACTION=binding "${replacement[@]}"
+default_replacement_binding="$OUT"
+printf 'LINEAR_APP_ASSIGNABLE_CLIENT_ID="app/id"\n' >>"$PROJECT/.env.local"
+run_oauth_request request ACTION=binding "${replacement[@]}"
+assert_eq 'replacement app keeps its default binding' "$OUT" "$default_replacement_binding"
+: >"$LOG/config"
+rm -f -- "${LOG:?}/denied"
+run_oauth_request request MODE=once-401 "${replacement[@]}"
+assert_eq 'replacement app first-use and renewal succeed' "$RC" 0
+run_oauth_request auth-mint "${replacement[@]}"
+assert_eq 'replacement app explicit mint succeeds' "$RC" 0
+replacement_mint="grant_type=client_credentials&scope=$default_scope&client_id=shared%2Fid&client_secret=shared-secret"
+assert_eq 'replacement app first-use, renewal and explicit mint request its default scope' \
+    "$(mint_payloads)" "$(printf '%s\n' "$replacement_mint" "$replacement_mint" "$replacement_mint")"
+printf '%s\n' "$default_env" >"$PROJECT/.env.local"
 
 forget_token
 : >"$LOG/mints"
@@ -236,7 +287,7 @@ for row in \
     forget_token
     : >"$LOG/mints"
     run_oauth_request auth-check LINEAR_CLIENT_ID="$id" LINEAR_CLIENT_SECRET="$secret" \
-        LINEAR_API_KEY="$inherited" LINEAR_API_KEY_OVERRIDE="$override"
+        LINEAR_API_KEY="$inherited" LINEAR_API_KEY_OVERRIDE="$override" LINEAR_APP_ASSIGNABLE_CLIENT_ID=app/id
     assert_eq "$label: auth-check succeeds" "$RC" 0
     assert "$label: credential report" jq -e --arg source "$key_source" --arg credential "$credential" --arg kind "$kind" \
         '.ok and .credential == $credential and .actor == {kind:$kind,id:"actor-id",name:"Actor name"} and
@@ -261,6 +312,7 @@ done
 
 # Private app references select the app even when the unused key cannot resolve.
 printf 'LINEAR_CLIENT_ID="op://selected/app/id"\nLINEAR_CLIENT_SECRET="op://selected/app/secret"\nLINEAR_API_KEY="op://unused/key"\n' >"$PROJECT/.env.local"
+printf 'LINEAR_APP_ASSIGNABLE_CLIENT_ID="resolved/id"\n' >>"$PROJECT/.env.local"
 for row in 'live:' 'download:download'; do
     IFS=: read -r label action <<<"$row"
     forget_token
@@ -275,8 +327,8 @@ for row in 'live:' 'download:download'; do
     assert_eq "$label references: only selected app references resolve" "$reads" \
         $'read op://selected/app/id\nread op://selected/app/secret'
     config=$(cat "$LOG/config")
-    assert_contains "$label references: resolved credentials reach token endpoint" "$config" \
-        'client_id=resolved%2Fid&client_secret=resolved%26secret'
+    assert_contains "$label references: scope matches the resolved client ID" "$config" \
+        "grant_type=client_credentials&scope=$assignable_scope&client_id=resolved%2Fid&client_secret=resolved%26secret"
     if [[ "$action" == download ]]; then
         header=$(cat "$LOG/download-auth")
         assert_eq 'download references: attachment uses minted token' "$header" 'Authorization: Bearer token-1'
@@ -333,7 +385,7 @@ for row in \
     : >"$LOG/mints"
     : >"$LOG/auth"
     : >"$LOG/op"
-    run_oauth_request request LINEAR_CLIENT_ID="$id" LINEAR_CLIENT_SECRET="$secret"
+    run_oauth_request request LINEAR_CLIENT_ID="$id" LINEAR_CLIENT_SECRET="$secret" LINEAR_APP_ASSIGNABLE_CLIENT_ID=app/id
     assert_eq "$label: request succeeds" "$RC" 0
     header=$(cat "$LOG/auth")
     assert_eq "$label: GraphQL Bearer header" "$header" "Bearer $token"
@@ -394,7 +446,7 @@ for row in 'mint-host|app/id|app&secret' 'mint-host-reference|op://selected/app/
     : >"$LOG/config"
     before=$(find "$PROJECT" -type f | sort)
     run_oauth_request auth-mint LINEAR_CLIENT_ID="$id" LINEAR_CLIENT_SECRET="$secret" \
-        LINEAR_APP_TOKEN=op://unused/token LINEAR_API_KEY_OVERRIDE=op://unused/key
+        LINEAR_APP_TOKEN=op://unused/token LINEAR_API_KEY_OVERRIDE=op://unused/key LINEAR_APP_ASSIGNABLE_CLIENT_ID=resolved/id
     assert_eq "$label: mint succeeds" "$RC" 0
     assert_jq "$label: token JSON" "$OUT" '. == {access_token:"token-1",expires_at:4600}'
     assert_not "$label: no GraphQL call" test -s "$LOG/auth"
@@ -406,8 +458,8 @@ for row in 'mint-host|app/id|app&secret' 'mint-host-reference|op://selected/app/
         assert_eq 'mint-host-reference: only pair resolves' "$reads" \
             $'read op://selected/app/id\nread op://selected/app/secret'
         config=$(cat "$LOG/config")
-        assert_contains 'mint-host-reference: resolved pair reaches mint' "$config" \
-            'client_id=resolved%2Fid&client_secret=resolved%26secret'
+        assert_contains 'mint-host-reference: scope matches the resolved client ID' "$config" \
+            "grant_type=client_credentials&scope=$assignable_scope&client_id=resolved%2Fid&client_secret=resolved%26secret"
     fi
 done
 

@@ -73,9 +73,11 @@ Environment:
                   Never renewed or cached; replace an expired or revoked token.
   LINEAR_CLIENT_ID / LINEAR_CLIENT_SECRET
                   App credentials in .env.local. Together they win over the key
-                  when no app token is set. Tokens use the fixed scope
+                  when no app token is set. Tokens use the default scope
                   read,write,issues:create,comments:create,timeSchedule:write,
                   initiative:read,initiative:write,customer:read,customer:write.
+                  Set LINEAR_APP_ASSIGNABLE_CLIENT_ID to the delegation app's
+                  client ID to add app:assignable to that app's mints.
                   auth-mint prints access_token and expires_at and writes no
                   file; the pair's API path keeps its token until it expires in
                   kendex/linear-oauth/ under XDG_CACHE_HOME, else ~/.cache,

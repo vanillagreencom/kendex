@@ -79,9 +79,10 @@ source "$_LIB_DIR/kendex-env.sh"
 # reported, and KENDEX_ENV_FILE, which auth-check reads to name the private
 # file. A name not here is never assigned from a project file.
 linear_settings_names=(
-    KENDEX_ENV_FILE KENDEX_USER_EMAIL LINEAR_AGENT_LABELS LINEAR_API_KEY LINEAR_APP_TOKEN
-    LINEAR_CACHE_ROOT LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET LINEAR_FORMAT
-    LINEAR_JOURNAL_DIR LINEAR_REQUIRE_REACH LINEAR_RETRY_BASE_DELAY
+    KENDEX_ENV_FILE KENDEX_USER_EMAIL LINEAR_AGENT_LABELS LINEAR_API_KEY
+    LINEAR_APP_ASSIGNABLE_CLIENT_ID LINEAR_APP_TOKEN LINEAR_CACHE_ROOT
+    LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET LINEAR_FORMAT LINEAR_JOURNAL_DIR
+    LINEAR_REQUIRE_REACH LINEAR_RETRY_BASE_DELAY
     LINEAR_TAXONOMY_FILE LINEAR_TEAM LINEAR_TEAM_PREFIX
 )
 kendex_load_project_env "$PROJECT_ROOT" -- "${linear_settings_names[@]}"
@@ -203,7 +204,7 @@ curl_config_quote() {
     printf '%s' "$1" | jq -Rs .
 }
 
-# The pair binding survives token renewal. Journal and quota holds share it.
+# The pair binding survives token renewal. The token cache, journal and quota holds share it.
 linear_credential_binding() {
     case "$LINEAR_AUTH_KIND" in
     app) linear_key_fingerprint "$LINEAR_CLIENT_ID:$LINEAR_CLIENT_SECRET:$_LINEAR_APP_SCOPE" ;;

@@ -17,10 +17,14 @@ Read when selecting, checking or renewing the credential a Linear command uses, 
 - HTTP 401 reports that the token is expired or revoked.
 - A configured client pair does not provide a fallback.
 
-The client credentials grant uses the fixed scope set declared by `_LINEAR_APP_SCOPE` in `scripts/lib/auth.sh`.
+## Delegation scope
 
-- It does not request `admin` or the optional agent mention and assignment scopes. See [agent scopes](https://linear.app/developers/agents#actor-and-scopes).
-- Keep the same set across minters: changing it revokes existing app-actor tokens. See [client credentials tokens](https://linear.app/developers/oauth-2-0-authentication#client-credentials-tokens).
+- Set `LINEAR_APP_ASSIGNABLE_CLIENT_ID` to the delegation app's client ID alongside the pair in its private env file. Use the literal ID when `LINEAR_CLIENT_ID` is a 1Password reference.
+- A match with the resolved client ID adds only `app:assignable` for `auth-mint`, first use and renewal. An unset or different ID keeps the default scope set in `scripts/lib/auth.sh`. See [agent scopes](https://linear.app/developers/agents#actor-and-scopes).
+- Coordinate every process that mints for the same app in the workspace before changing the scope set. Linear replaces the app's existing credentials in that workspace on the first mint with the new set. See [when credentials become invalid](https://linear.app/developers/oauth-2-0-authentication#when-credentials-become-invalid).
+- If a mint host publishes `LINEAR_APP_TOKEN`, distribute the new token after the change.
+- From the app's configured checkout, run `linear.sh users me` after minting or publishing the token. Check that the ID matches the intended workspace installation and that `app` and `assignable` are both `true`.
+- After a delegation write, use `linear.sh issues get <ID>` to check the app in `delegate` and the accountable person in `assignee`.
 
 ## Client-pair token store
 
@@ -31,7 +35,7 @@ Without `LINEAR_APP_TOKEN`, the client-pair API path mints a token on the first 
 - Each invocation reads and stores the token in one directory: the first of the two that this user owns and can write, probed with a write.
 - A token in a directory the invocation cannot write is never read, so a revoked token there cannot shadow its renewal.
 - A symlink or another user's directory is never used.
-- The fingerprint covers the pair and the fixed scope, so a token minted under another scope set is never reused.
+- The fingerprint covers the pair and its effective scope set, so a token minted under another set is never reused.
 - Every later request and invocation reuses that token until a minute before it expires, which keeps the application under Linear's cap on active client-credentials tokens.
 - An HTTP 401 renews it once and writes the renewal back.
 - When neither directory qualifies, or the store into the chosen one fails, the request still runs on the minted token. Only the reuse is lost.
