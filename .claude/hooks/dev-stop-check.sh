@@ -180,10 +180,12 @@ transcript_paths() { # worktree | wait | hold
       | select($native == false or length == 1) | .[];
     def path:
       strings | select(test("^/[^[:space:]\"\u0027\\\\&;|()<>$`*?\\[{}]+\\z"));
-    # orch-runtime validate entry prints the start receipt before its verdict.
-    # Follow, inspection and refusal results do not carry that receipt.
+    # Codex combines stderr and stdout here. An orch setup or option notice
+    # can precede the start receipt. Follow, inspection and refusal results
+    # lack the receipt with matching run-dir, log and sentinel paths.
     def started_run:
-      strings | capture("\\Astate=started run-dir=(?<dir>[^[:space:]]+) log=") | .dir | path;
+      strings | capture("(?:\\A|\\n)state=started run-dir=(?<dir>[^[:space:]]+)"
+        + " log=\\k<dir>/log sentinel=\\k<dir>/exit(?: |\\n|\\z)") | .dir | path;
     def command_path($execution):
       select((.[0] | strings | test("(^|/)orch-runtime$")) and .[1:3] == ["validate", "entry"])
       | .[3:]

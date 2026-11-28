@@ -202,6 +202,11 @@ transcript none '{"type":"user","message":{"content":[{"type":"tool_result","con
 READ_COMMAND=".agents/skills/orch/scripts/orch-runtime validate entry --worktree $WT_LIVE"
 READ_WAIT=".agents/skills/orch/scripts/orch-runtime validate entry --wait --run-dir $RUN_LIVE"
 transcript live-hosted "$(hosted_call "$WT_LIVE" "$RUN_LIVE")"
+# Codex 0.172.0 full-mode probe with a carried base: combined output puts the
+# option notice before the exit-3 start and running lines.
+transcript live-hosted-after-notice "$(recorded hosted \
+  "DEV_VALIDATE_CMD='printf \"%s\\n\" KEN5963_PREFACE_PROBE; sleep 9' $READ_COMMAND --reproduce --no-private-env --validate-mode full --base 47005e9 --budget 1 --poll 1" \
+  "$(printf 'validate: option-ignored option=--base validate-mode=full\n'; hosted_started "$RUN_LIVE")")"
 transcript done-hosted "$(hosted_call "$WT_DONE" "$RUN_DONE")"
 transcript hosted-previous "$(hosted_call "$WT_LIVE" "$RUN_PREVIOUS")"
 transcript hosted-refused "$(recorded hosted "$READ_COMMAND" "orch-runtime-validate-entry: run-live run-dir=$RUN_LIVE" 2)"
@@ -434,6 +439,7 @@ stop_rows() {
 a live run named by a Claude Code call that outlasted its timeout is refused|orch|-|agent:live-claude|2|dev-stop-check: running=$RUN_LIVE|wait
 a live run named by a Codex exec_command call is refused|orch|-|agent:live-codex|2|dev-stop-check: running=$RUN_LIVE|wait
 a hosted Codex command execution holds the stop for its live run|codex|-|agent:live-hosted|2|dev-stop-check: running=$RUN_LIVE|wait
+a hosted Codex start after an option notice holds for its live run|codex|-|agent:live-hosted-after-notice|2|dev-stop-check: running=$RUN_LIVE|wait
 a hosted Codex run with its verdict passes|codex|-|agent:done-hosted|0|-|-
 an earlier hosted start does not hold on a later live run in the same worktree|codex|-|agent:hosted-previous|0|-|-
 a hosted refusal does not attach the worker to the live run|codex|-|agent:hosted-refused|0|-|-
