@@ -5147,8 +5147,8 @@ fn a_dead_recovery_whose_transfer_fails_is_said_and_asked_once_more_then_reporte
     runner.tools = Some(bin);
     runner.env.extend(env);
     let pane = server.open_window("overseer", &work, "bash --norc --noprofile");
-    let agent_runtime::reading::Reading::Live(fields) = agent_runtime::host::tmux::pane_fields(
-        &agent_runtime::host::tmux::server(&server.socket).unwrap(),
+    let agent_runtime::reading::Reading::Live(fields) = agent_runtime::host::pane_fields(
+        &agent_runtime::host::server(&server.socket).unwrap(),
         &pane,
     ) else {
         panic!("the overseer's pane reads")
@@ -5477,8 +5477,8 @@ fn a_transfer_the_watch_asked_whose_job_never_claimed_is_settled_by_the_watch_it
         .env
         .push(("AGENT_RUNTIME_JOB_CLAIM_SECS".to_owned(), "1".to_owned()));
     let pane = server.open_window("overseer", &work, "bash --norc --noprofile");
-    let agent_runtime::reading::Reading::Live(fields) = agent_runtime::host::tmux::pane_fields(
-        &agent_runtime::host::tmux::server(&server.socket).unwrap(),
+    let agent_runtime::reading::Reading::Live(fields) = agent_runtime::host::pane_fields(
+        &agent_runtime::host::server(&server.socket).unwrap(),
         &pane,
     ) else {
         panic!("the overseer's pane reads")
@@ -12605,8 +12605,8 @@ fn a_dead_controller_recovered_by_the_watch_opens_its_successor_on_the_takeover_
     runner.tools = Some(bin);
     runner.env.extend(env);
     let pane = server.open_window("overseer", &work, "bash --norc --noprofile");
-    let agent_runtime::reading::Reading::Live(fields) = agent_runtime::host::tmux::pane_fields(
-        &agent_runtime::host::tmux::server(&server.socket).unwrap(),
+    let agent_runtime::reading::Reading::Live(fields) = agent_runtime::host::pane_fields(
+        &agent_runtime::host::server(&server.socket).unwrap(),
         &pane,
     ) else {
         panic!("the overseer's pane reads")
@@ -12780,8 +12780,8 @@ fn a_walled_bypass_controllers_watch_walk_crosses_harness_and_its_successor_runs
     let pane = server.open_stub("overseer", "stub-confirm", &work, &work);
     server.await_composer(&pane);
     let pid = server.pane_pid(&pane);
-    let agent_runtime::reading::Reading::Live(fields) = agent_runtime::host::tmux::pane_fields(
-        &agent_runtime::host::tmux::server(&server.socket).unwrap(),
+    let agent_runtime::reading::Reading::Live(fields) = agent_runtime::host::pane_fields(
+        &agent_runtime::host::server(&server.socket).unwrap(),
         &pane,
     ) else {
         panic!("the overseer's pane reads")

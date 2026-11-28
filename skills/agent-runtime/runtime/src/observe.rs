@@ -690,7 +690,7 @@ pub fn pi_composer_drawn(slice: &str) -> bool {
 /// shell prompt
 /// that happens to start with the marker, `❯ cd … && exec claude …` as the
 /// pane's shell echoes the launch line, matches none of them. Each rule
-/// reads a drawn row: the screen arrives row by row (`host::tmux::capture`),
+/// reads a drawn row: the screen arrives row by row (`host::capture`),
 /// so an echo that fills its last row exactly stays apart from the composer
 /// drawn after it.
 pub fn composer_drawn(slice: &str, harness: Harness) -> bool {
@@ -743,7 +743,7 @@ pub fn limit_banner(slice: &str) -> Option<String> {
 /// Whether `row` and the `next` row under it read as one login wall's line
 /// once the space the wrap took is restored and the continuation's indent
 /// dropped. Only an adjacent pair is joined, never the screen: the composer
-/// rules read single rows (`host::tmux::capture` keeps them apart). A pair
+/// rules read single rows (`host::capture` keeps them apart). A pair
 /// where either row is a wall's line alone is no wrap: the joined text of a
 /// blank row and a wall line under it would match, and carry the blank row
 /// into the banner.

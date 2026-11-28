@@ -12,7 +12,7 @@ use serde_json::Value;
 use super::{MEMBER, Overseer};
 use crate::effects::{Proof, overseer_socket, overseer_target_of, predecessor_identity, proof_of};
 use crate::error::{Error, Result};
-use crate::host::tmux;
+use crate::host;
 use crate::process;
 use crate::reading::Reading;
 use crate::record;
@@ -171,7 +171,7 @@ fn caller_start(overseer: &Overseer, caller: &CallerKey) -> Option<u64> {
         .map(Path::to_path_buf)
         .or_else(|| overseer_socket(overseer))?;
     let pid = caller.server.parse().ok()?;
-    let server = tmux::recorded_server(&socket, pid).ok()?;
+    let server = host::recorded_server(&socket, pid).ok()?;
     (server.pid.to_string() == caller.server).then_some(server.start)
 }
 

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::harness::Harness;
-use crate::host::tmux;
+use crate::host;
 use crate::launch::Permission;
 use crate::observe::{self, ProcessReading, State};
 use crate::process::{self, Identity, Stop};
@@ -227,9 +227,9 @@ pub fn unanswering(
         None => process::identity(pid),
     };
     match reading {
-        Reading::Live(_) if refused.is_some_and(|e| e.key() == tmux::VERSION_MISMATCH) => {
+        Reading::Live(_) if refused.is_some_and(|e| e.key() == host::VERSION_MISMATCH) => {
             Observed::Unobservable {
-                cause: tmux::VERSION_MISMATCH,
+                cause: host::VERSION_MISMATCH,
             }
         }
         Reading::Live(_) => Observed::Unobservable {
@@ -246,9 +246,9 @@ pub fn unanswering(
 /// server keeps after its process exited still stands, with a window to
 /// close; a reader of its process reads it `pane-dead`.
 pub(super) fn observe_fields(server: &Server, id: &str) -> Observed<Pane> {
-    match tmux::pane_state(server, id) {
+    match host::pane_state(server, id) {
         Reading::Live(
-            tmux::PaneState::Running(tmux::PaneFields { pane, .. }) | tmux::PaneState::Dead(pane),
+            host::PaneState::Running(host::PaneFields { pane, .. }) | host::PaneState::Dead(pane),
         ) => Observed::Present(pane),
         Reading::Gone => Observed::Gone { cause: "pane-gone" },
         Reading::Unreadable { cause } => Observed::Unobservable { cause },
@@ -256,7 +256,7 @@ pub(super) fn observe_fields(server: &Server, id: &str) -> Observed<Pane> {
 }
 
 fn observe_pane(opened: &OpenedPane) -> Observed<Pane> {
-    let server = match tmux::recorded_server(Path::new(&opened.socket), opened.server) {
+    let server = match host::recorded_server(Path::new(&opened.socket), opened.server) {
         Ok(server) => server,
         Err(e) => {
             return unanswering(
@@ -301,11 +301,11 @@ pub fn server_at(
     let answering =
         sockets
             .iter()
-            .find_map(|socket| match tmux::recorded_server(socket, server_pid) {
+            .find_map(|socket| match host::recorded_server(socket, server_pid) {
                 Ok(s) if s.pid as u64 == server_pid => Some(s),
                 Ok(_) => None,
                 Err(e) => {
-                    if e.key() == tmux::VERSION_MISMATCH {
+                    if e.key() == host::VERSION_MISMATCH {
                         refused = Some(e);
                     }
                     None
@@ -418,17 +418,17 @@ pub fn proof_of(overseer: &Overseer, target: Option<&Target>, named: Option<&Pat
         };
     };
     match controller_socket(overseer, named)
-        .and_then(|socket| tmux::recorded_server(&socket, server))
+        .and_then(|socket| host::recorded_server(&socket, server))
     {
         Ok(answering) if answering.pid as u64 == server && answering.start == start => {
-            match tmux::pane_state(&answering, &pane) {
-                Reading::Live(tmux::PaneState::Running(fields)) => match target {
+            match host::pane_state(&answering, &pane) {
+                Reading::Live(host::PaneState::Running(fields)) => match target {
                     Some(target) => standing_or_gone(fields.pid, target),
                     None => Proof::Standing { pid: fields.pid },
                 },
                 // The server keeps the pane after its process exited: no
                 // session runs in it.
-                Reading::Live(tmux::PaneState::Dead(_)) => Proof::Proven { by: "pane-dead" },
+                Reading::Live(host::PaneState::Dead(_)) => Proof::Proven { by: "pane-dead" },
                 Reading::Gone => Proof::Proven { by: "pane-gone" },
                 Reading::Unreadable { cause } => Proof::Unreadable { cause },
             }
@@ -482,7 +482,7 @@ pub fn default_home(harness: Harness) -> Option<PathBuf> {
 /// the server's environment, never that of the process that asked for the
 /// window.
 pub fn server_home(server: &Server, session: &str, harness: Harness) -> Result<Option<PathBuf>> {
-    Ok(tmux::inherited(server, session, harness.home_var())?
+    Ok(host::inherited(server, session, harness.home_var())?
         .filter(|home| !home.is_empty())
         .map(PathBuf::from))
 }
@@ -568,16 +568,16 @@ impl Run<'_> {
     ) -> Result<(Server, String)> {
         let socket = self.reach.socket()?.to_path_buf();
         let session = session_of(named, self.settings.tmux_session.as_deref(), fallback)?;
-        let server = match tmux::server(&socket) {
+        let server = match host::server(&socket) {
             Ok(server) => server,
             Err(e) => {
-                if !tmux::server_absent(&e) || !self.recorded_socket(&socket)? {
+                if !host::server_absent(&e) || !self.recorded_socket(&socket)? {
                     return Err(e);
                 }
                 self.started_server(&socket, &session)?
             }
         };
-        if !tmux::session_present(&server, &session)? {
+        if !host::session_present(&server, &session)? {
             if !self.recorded_socket(&socket)? {
                 return Err(crate::Error::refused(
                     "tmux-session-missing",
@@ -611,8 +611,8 @@ impl Run<'_> {
     /// started server's does.
     fn made_session(&self, server: &Server, session: &str) -> Result<()> {
         crate::record::lock(&self.state_dir.join(SERVER_RECORD))?.with(|| {
-            if !tmux::session_present(server, session)? {
-                tmux::new_session(server, session, &self.state_dir, tmux::Started::Elsewhere)?;
+            if !host::session_present(server, session)? {
+                host::new_session(server, session, &self.state_dir, host::Started::Elsewhere)?;
             }
             Ok(())
         })
@@ -626,7 +626,7 @@ impl Run<'_> {
     /// and a unit outside its cgroup too, so stopping the caller leaves the
     /// server standing; the unit outlives an OOM kill in any pane, since
     /// every pane runs in its cgroup. The socket's directory is made first
-    /// where it is gone ([`tmux::socket_dir`]). The start runs under the
+    /// where it is gone ([`host::socket_dir`]). The start runs under the
     /// record's lock with the socket read again once the lock is held, so
     /// two starts of one fleet start one server; tmux's own lock beside the
     /// socket holds a racing start from another fleet, whose second `-D`
@@ -644,12 +644,12 @@ impl Run<'_> {
         let record = self.state_dir.join(SERVER_RECORD);
         let err = self.state_dir.join(SERVER_ERR);
         crate::record::lock(&record)?.with(|| {
-            match tmux::server(socket) {
+            match host::server(socket) {
                 Ok(server) => return Ok(server),
-                Err(e) if !tmux::server_absent(&e) => return Err(e),
+                Err(e) if !host::server_absent(&e) => return Err(e),
                 Err(_) => {}
             }
-            tmux::socket_dir(socket)?;
+            host::socket_dir(socket)?;
             let word = socket.display().to_string();
             let unstarted = |launched: &str, runner: &str, cause: String| {
                 Error::refused(
@@ -697,9 +697,9 @@ impl Run<'_> {
             let bound = self.settings.verify.get()?;
             let mut tmux_error = None;
             let answered = poll_until(self.clock, bound, POLL, || {
-                match tmux::server(socket) {
+                match host::server(socket) {
                     Ok(server) => return Some(Some(server)),
-                    Err(e) if !tmux::server_absent(&e) => tmux_error = Some(e.to_string()),
+                    Err(e) if !host::server_absent(&e) => tmux_error = Some(e.to_string()),
                     Err(_) => {}
                 }
                 // A server that exited answers no later read: its end is
@@ -714,7 +714,7 @@ impl Run<'_> {
             // The session's first window opens in the fleet state's
             // directory, which stands for every opener; a detached job's
             // own directory is whatever started it.
-            tmux::new_session(&server, session, &self.state_dir, tmux::Started::Here)?;
+            host::new_session(&server, session, &self.state_dir, host::Started::Here)?;
             Ok(server)
         })
     }
@@ -740,12 +740,12 @@ impl Operation<'_> {
     /// The session the pane `id` stands in on the server the opener names;
     /// none where none is named or that pane or server cannot be read.
     pub fn pane_session(&self, id: &str) -> Option<String> {
-        let server = tmux::server(self.run.reach.socket.as_deref()?).ok()?;
-        match tmux::pane_state(&server, id) {
-            crate::reading::Reading::Live(tmux::PaneState::Running(fields)) => {
+        let server = host::server(self.run.reach.socket.as_deref()?).ok()?;
+        match host::pane_state(&server, id) {
+            crate::reading::Reading::Live(host::PaneState::Running(fields)) => {
                 Some(fields.pane.session)
             }
-            crate::reading::Reading::Live(tmux::PaneState::Dead(pane)) => Some(pane.session),
+            crate::reading::Reading::Live(host::PaneState::Dead(pane)) => Some(pane.session),
             crate::reading::Reading::Gone | crate::reading::Reading::Unreadable { .. } => None,
         }
     }
@@ -990,7 +990,7 @@ impl Operation<'_> {
             .collect();
         for (pane, server_pid, server_start) in panes {
             let end = match (server_at(&sockets, server_pid, server_start), &pane) {
-                (Observed::Present(server), Some(id)) => match tmux::pane_fields(&server, id) {
+                (Observed::Present(server), Some(id)) => match host::pane_fields(&server, id) {
                     Reading::Gone => Some(PaneEnd::Gone),
                     Reading::Live(_) | Reading::Unreadable { .. } => None,
                 },
@@ -1143,7 +1143,7 @@ impl Operation<'_> {
 
     /// The pane's own process pid by exact id; the pane gone discharges it.
     pub fn pane_pid(&mut self, pane: &Pane) -> Result<Reading<u32>> {
-        let read = tmux::pane_fields(&pane.server, &pane.id).map(|fields| fields.pid);
+        let read = host::pane_fields(&pane.server, &pane.id).map(|fields| fields.pid);
         if read == Reading::Gone {
             self.pane_end(pane, PaneEnd::Gone)?;
         }
@@ -1180,7 +1180,7 @@ impl Operation<'_> {
     /// the one identity reader: added to the set, written, before the stop
     /// that follows; the pane gone discharges the pane.
     pub fn pane_process(&mut self, pane: &Pane) -> Result<Reading<Identity>> {
-        let read = match tmux::pane_fields(&pane.server, &pane.id) {
+        let read = match host::pane_fields(&pane.server, &pane.id) {
             Reading::Live(fields) => process::identity(fields.pid),
             Reading::Gone => {
                 self.pane_end(pane, PaneEnd::Gone)?;
@@ -1211,7 +1211,7 @@ impl Operation<'_> {
             Reading::Unreadable { cause } => return Ok(Reading::Unreadable { cause }),
         };
         let foreground = self.foreground_of(pid, owns, recorded)?;
-        let (screen, foreground) = match tmux::capture(pane) {
+        let (screen, foreground) = match host::capture(pane) {
             Ok(screen) if foreground.harness.is_none() => (screen, foreground),
             capture => {
                 // The pane can vanish during capture, or a shell can take
@@ -1256,7 +1256,7 @@ impl Operation<'_> {
     pub fn close_window(&mut self, pane: Standing<Pane>) -> Result<Close> {
         self.check_pane_token(&pane)?;
         self.write_signal()?;
-        let close = tmux::kill_window(pane.key());
+        let close = host::kill_window(pane.key());
         self.pane_end(pane.key(), PaneEnd::Close(close.clone()))?;
         Ok(close)
     }
@@ -1266,7 +1266,7 @@ impl Operation<'_> {
     pub(super) fn close_pane(&mut self, pane: Standing<Pane>) -> Result<Close> {
         self.check_pane_token(&pane)?;
         self.write_signal()?;
-        let close = tmux::kill_pane(pane.key());
+        let close = host::kill_pane(pane.key());
         self.pane_end(pane.key(), PaneEnd::Close(close.clone()))?;
         Ok(close)
     }
@@ -1279,7 +1279,7 @@ impl Operation<'_> {
     /// a kept pane as unreadable, never gone.
     pub fn keep_pane(&self, pane: &Standing<Pane>) -> std::result::Result<(), crate::Error> {
         self.check_pane_token(pane)?;
-        tmux::keep_on_exit(pane.key())
+        host::keep_on_exit(pane.key())
     }
 
     /// Close the window of the set's standing pane on the server
@@ -1329,7 +1329,7 @@ impl Operation<'_> {
         };
         let named = self.run.reach.socket.as_deref();
         let observed = match controller_socket(overseer, named)
-            .and_then(|s| tmux::recorded_server(&s, key.server))
+            .and_then(|s| host::recorded_server(&s, key.server))
         {
             Ok(server) if server.pid as u64 == key.server && server.start == server_start => {
                 observe_fields(&server, &key.pane)
@@ -1530,11 +1530,11 @@ impl Operation<'_> {
         self.check_pane_token(pane)?;
         self.write_signal()?;
         let pane = pane.key();
-        let _ = tmux::send_key(pane, "C-c");
-        let _ = tmux::send_line(pane, "/exit");
+        let _ = host::send_key(pane, "C-c");
+        let _ = host::send_line(pane, "/exit");
         let deadline = self.now() + self.run.close_grace.get()?;
         while self.now() < deadline {
-            if tmux::pane_fields(&pane.server, &pane.id) == Reading::Gone {
+            if host::pane_fields(&pane.server, &pane.id) == Reading::Gone {
                 break;
             }
             self.sleep(Duration::from_millis(100));
@@ -1635,7 +1635,7 @@ impl Operation<'_> {
         delivering: Phase,
     ) -> Result<Delivery> {
         self.check_pane_token(pane)?;
-        let loaded = match tmux::load_line(pane.key(), text) {
+        let loaded = match host::load_line(pane.key(), text) {
             Ok(loaded) => loaded,
             Err(e) => return Ok(Delivery::Unsent(e)),
         };
@@ -1704,7 +1704,7 @@ enum Unnamed {
 fn adopt_on(
     path: &Path,
     r: &AdoptController,
-    confirmed: Option<tmux::Server>,
+    confirmed: Option<host::Server>,
     unnamed: Unnamed,
     registered: Option<Kept>,
     settings: &EngineSettings,
@@ -1721,7 +1721,7 @@ fn adopt_on(
     };
     let server = match confirmed {
         Some(server) => server,
-        None => tmux::server(&socket)?,
+        None => host::server(&socket)?,
     };
     let fields = pane_read(&server, &r.pane)?;
     let target = Target::new(&settings.harness_binaries, harness)?;
@@ -1997,8 +1997,8 @@ pub fn heal_controller(
     }
     let socket = controller_socket(&overseer, named)?;
     let server = match overseer.extra.get("server").and_then(pid_value) {
-        Some(pid) => tmux::recorded_server(&socket, pid)?,
-        None => tmux::server(&socket)?,
+        Some(pid) => host::recorded_server(&socket, pid)?,
+        None => host::server(&socket)?,
     };
     if !names_pane(&overseer, server.pid, server.start, &pane) {
         return Ok(None);
@@ -2034,8 +2034,8 @@ pub fn heal_controller(
 
 /// The fields of `pane` on `server`: gone refuses `pane-gone`, a failed
 /// read `pane-unreadable` with its cause.
-fn pane_read(server: &tmux::Server, pane: &str) -> Result<tmux::PaneFields> {
-    match tmux::pane_fields(server, pane) {
+fn pane_read(server: &host::Server, pane: &str) -> Result<host::PaneFields> {
+    match host::pane_fields(server, pane) {
         Reading::Live(fields) => Ok(fields),
         Reading::Gone => Err(Error::refused("pane-gone", &[("pane", pane)])),
         Reading::Unreadable { cause } => Err(Error::refused(
@@ -2363,7 +2363,7 @@ pub fn register_controller(
         return Err(Error::refused("pane-invalid", &[("pane", &pane)]));
     }
     let socket = caller_socket()?;
-    let server = tmux::server(&socket)?;
+    let server = host::server(&socket)?;
     let fields = pane_read(&server, &pane)?;
     let rows = root.join("tmp/lane-mail/overseer").join(format!(
         "session-{}-{}.jsonl",

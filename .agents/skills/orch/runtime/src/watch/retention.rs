@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use agent_runtime::clock;
-use agent_runtime::host::tmux;
+use agent_runtime::host;
 use agent_runtime::reading::Reading;
 use serde_json::Value;
 
@@ -473,7 +473,7 @@ fn dead_session_rows(
     })
     .collect();
     let mut dead = Vec::new();
-    let mut answered: Option<Option<tmux::Server>> = None;
+    let mut answered: Option<Option<host::Server>> = None;
     for file in read_dir(overseer)? {
         let Some((pid, pane)) = name_of(&file)
             .strip_prefix("session-")
@@ -494,11 +494,11 @@ fn dead_session_rows(
             continue;
         }
         let answering =
-            answered.get_or_insert_with(|| server.and_then(|socket| tmux::server(socket).ok()));
+            answered.get_or_insert_with(|| server.and_then(|socket| host::server(socket).ok()));
         let Some(live) = answering.as_ref().filter(|live| live.pid == pid) else {
             continue;
         };
-        if matches!(tmux::pane_fields(live, &format!("%{pane}")), Reading::Gone) {
+        if matches!(host::pane_fields(live, &format!("%{pane}")), Reading::Gone) {
             dead.push(file);
         }
     }

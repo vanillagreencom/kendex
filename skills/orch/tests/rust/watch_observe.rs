@@ -30,7 +30,7 @@ use agent_runtime::clock::{self, Clock};
 use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
 use agent_runtime::controller::views::{AccountState, Caller, MarkKind};
 use agent_runtime::harness::Harness;
-use agent_runtime::host::tmux::{self, Pane, PaneState};
+use agent_runtime::host::{self, Pane, PaneState};
 use agent_runtime::observe::{self, ProcessReading};
 use agent_runtime::process::Identity;
 use agent_runtime::reading::Reading;
@@ -133,7 +133,7 @@ fn foreground(
 }
 
 fn capture(pane: &Pane) -> Result<String, String> {
-    tmux::capture(pane).map_err(|e| e.to_string())
+    host::capture(pane).map_err(|e| e.to_string())
 }
 
 fn status_file(path: &Path) -> Reading<()> {
@@ -2346,7 +2346,7 @@ fn a_window_nothing_records_is_a_stray_reported_once_and_never_closed() {
     );
     lane_driver!(server, fleet, readers, driver);
     let Reading::Live(stray_fields) =
-        tmux::pane_fields(&tmux::server(&server.socket).unwrap(), &stray)
+        host::pane_fields(&host::server(&server.socket).unwrap(), &stray)
     else {
         panic!("the stray pane reads")
     };
@@ -2727,7 +2727,7 @@ fn overseer_at(server: &Server, pane: &str, window: &str, cwd: &Path) -> Value {
 }
 
 fn window_of(server: &Server, pane: &str) -> String {
-    let Reading::Live(fields) = tmux::pane_fields(&tmux::server(&server.socket).unwrap(), pane)
+    let Reading::Live(fields) = host::pane_fields(&host::server(&server.socket).unwrap(), pane)
     else {
         panic!("the pane reads")
     };

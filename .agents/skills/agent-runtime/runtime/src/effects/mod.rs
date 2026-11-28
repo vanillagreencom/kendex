@@ -74,7 +74,7 @@ use crate::intent::Owner;
 use crate::protocol::Outcome;
 use serde_json::{Value, json};
 
-pub use crate::host::tmux::{Close, Pane, Server};
+pub use crate::host::{Close, Pane, Server};
 pub use crate::observe::{ProcessReading, State};
 pub use crate::process::{Identity, Stop};
 pub use crate::reading::Reading;
@@ -1068,7 +1068,7 @@ mod tests {
     #[test]
     fn a_dormant_window_opens_with_nothing_typed() {
         let dir = tempfile::tempdir().unwrap();
-        let private = crate::host::tmux::Private::start(dir.path());
+        let private = crate::host::Private::start(dir.path());
         let server = private.0.clone();
         let socket = server.socket.clone();
         let (settings, env, path, intent) = launch_fixture(dir.path(), json!([]));
@@ -1296,12 +1296,11 @@ mod tests {
     #[test]
     fn a_pane_key_on_a_server_replaced_at_the_same_pid_reads_gone_on_the_moved_close() {
         let dir = tempfile::tempdir().unwrap();
-        let private = crate::host::tmux::Private::start(dir.path());
+        let private = crate::host::Private::start(dir.path());
         let server = private.0.clone();
         let socket = server.socket.clone();
         for (start, expect) in [(server.start + 1, "pane-gone"), (server.start, "closed")] {
-            let pane =
-                crate::host::tmux::new_window(&server, "t", "w", dir.path()).expect("a window");
+            let pane = crate::host::new_window(&server, "t", "w", dir.path()).expect("a window");
             let (settings, env, path, mut intent) = close_fixture(
                 dir.path(),
                 json!([{"kind": "pane", "pane": pane.id, "server": server.pid, "server_start": start, "role": "harness"}]),
@@ -1340,7 +1339,7 @@ mod tests {
             assert_eq!(discharged, vec![expect], "start {start}: {record:?}");
             assert!(record.standing.is_empty(), "{record:?}");
             let stands = matches!(
-                crate::host::tmux::pane_fields(&server, &pane.id),
+                crate::host::pane_fields(&server, &pane.id),
                 Reading::Live(_)
             );
             assert_eq!(
@@ -1349,7 +1348,7 @@ mod tests {
                 "start {start}: a pane on a server read replaced is never touched; one on the recorded server is closed"
             );
             if stands {
-                let _ = crate::host::tmux::kill_pane(&pane);
+                let _ = crate::host::kill_pane(&pane);
             }
         }
     }

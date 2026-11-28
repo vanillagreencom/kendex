@@ -17,14 +17,14 @@ use std::time::{Duration, Instant};
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
-use serde_json::Map;
+use serde_json::{Map, Value};
 
 use agent_runtime::accounts::{self, walk};
 use agent_runtime::clock;
 use agent_runtime::controller::{self, views::MarkKind};
 use agent_runtime::error::{Error, Result};
 use agent_runtime::harness::{self, Harness};
-use agent_runtime::host::tmux::{self, Close, PaneFields};
+use agent_runtime::host::{self, Close, PaneFields};
 use agent_runtime::journal::Env;
 use agent_runtime::launch::{self, LaunchIntent};
 use agent_runtime::observe::{self, ProcessReading, State};
@@ -39,7 +39,6 @@ use agent_runtime::stop;
 use agent_runtime::subagent;
 
 const RECORD_VERSION: u64 = 1;
-const RECORD_VERSIONS: &[u64] = &[1];
 
 #[derive(Parser)]
 #[command(
@@ -1328,11 +1327,17 @@ impl GroupRecord {
 /// What a launch records: the pane, the command, and the identities read
 /// so far. Written at launch and healed by `inspect` as the harness comes up.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct LaunchRecord {
+struct LaunchRecord<P = host::Pane, F = LaunchFields> {
+    pane: P,
+    #[serde(flatten)]
+    fields: F,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LaunchFields {
     harness: Harness,
     intent: LaunchIntent,
     command_line: String,
-    pane: tmux::Pane,
     launched_at: String,
     /// The harness process holding the pane, read once it is up and the
     /// only process a later read confirms.
@@ -1395,19 +1400,40 @@ struct Inspection {
     screen_tail: Vec<String>,
 }
 
-fn read_record(path: &Path) -> Result<(LaunchRecord, u64, Map<String, serde_json::Value>)> {
-    let loaded = record::read::<LaunchRecord>(path, RECORD_VERSIONS)?.ok_or_else(|| {
-        Error::refused("record-missing", &[("path", &path.display().to_string())])
-    })?;
-    Ok((loaded.body, loaded.revision, loaded.extra))
+fn read_record(path: &Path) -> Result<(LaunchRecord, u64, Map<String, Value>)> {
+    let loaded = record::read::<LaunchRecord<host::RecordedPane>>(path, &[RECORD_VERSION])?
+        .ok_or_else(|| {
+            Error::refused("record-missing", &[("path", &path.display().to_string())])
+        })?;
+    let LaunchRecord { pane, fields } = loaded.body;
+    let body = LaunchRecord {
+        pane: pane.into_pane(),
+        fields,
+    };
+    Ok((body, loaded.revision, loaded.extra))
+}
+
+fn write_record(
+    path: &Path,
+    rec: &LaunchRecord,
+    extra: &Map<String, Value>,
+    expect: Expect,
+) -> Result<()> {
+    let body = LaunchRecord {
+        pane: host::RecordedPane::tmux(&rec.pane),
+        fields: &rec.fields,
+    };
+    record::write(path, RECORD_VERSION, &body, extra, expect)?;
+    Ok(())
 }
 
 /// The harness's process names for this record: its own, and the configured
 /// program's where the intent names one.
 fn owns(rec: &LaunchRecord) -> impl Fn(&str) -> bool + '_ {
     move |name| {
-        rec.harness
-            .owns_process_of(rec.intent.program.as_deref(), name)
+        rec.fields
+            .harness
+            .owns_process_of(rec.fields.intent.program.as_deref(), name)
     }
 }
 
@@ -1415,7 +1441,7 @@ fn owns(rec: &LaunchRecord) -> impl Fn(&str) -> bool + '_ {
 /// harness-named process under the pane's own, by one table read. `Gone`
 /// when no harness process runs under the pane.
 fn harness_identity(rec: &LaunchRecord) -> Reading<Identity> {
-    let fields = match tmux::pane_fields(&rec.pane.server, &rec.pane.id) {
+    let fields = match host::pane_fields(&rec.pane.server, &rec.pane.id) {
         Reading::Live(fields) => fields,
         Reading::Gone => return Reading::Gone,
         Reading::Unreadable { cause } => return Reading::Unreadable { cause },
@@ -1436,9 +1462,9 @@ fn unjudged(rec: &LaunchRecord, pane: Reading<PaneFields>, cause: &str) -> Inspe
     Inspection {
         pane,
         reading: None,
-        harness_process: rec.harness_process.clone(),
+        harness_process: rec.fields.harness_process.clone(),
         harness_live: None,
-        native_session: rec.native_session.clone(),
+        native_session: rec.fields.native_session.clone(),
         native_session_unreadable: None,
         state: State::Unjudged {
             cause: cause.to_owned(),
@@ -1464,8 +1490,9 @@ enum Binding {
 /// the baseline and fixed no id binds nothing either, since nothing tells
 /// its session from a neighbour's.
 fn bound_session(rec: &LaunchRecord, home: &Path) -> Binding {
-    if let Some(id) = &rec.intent.session_id {
-        let Some(file) = session::fixed_file(rec.harness, home, &rec.intent.cwd, id) else {
+    if let Some(id) = &rec.fields.intent.session_id {
+        let Some(file) = session::fixed_file(rec.fields.harness, home, &rec.fields.intent.cwd, id)
+        else {
             return Binding::Unbound;
         };
         match std::fs::metadata(&file) {
@@ -1475,9 +1502,9 @@ fn bound_session(rec: &LaunchRecord, home: &Path) -> Binding {
             Err(_) => return Binding::Unreadable("session-file-unreadable"),
         }
         return match session::identify(
-            rec.harness,
+            rec.fields.harness,
             &file,
-            Some(&rec.intent.cwd),
+            Some(&rec.fields.intent.cwd),
             session::Written::Opened,
         ) {
             Ok(Some(found)) => Binding::Bound(found),
@@ -1488,14 +1515,20 @@ fn bound_session(rec: &LaunchRecord, home: &Path) -> Binding {
     // A record with no baseline read binds nothing by appearance: nothing
     // tells its session from a neighbour's. An empty baseline
     // was read, and the one lead that appeared over it is the launch's.
-    let Some(baseline) = &rec.baseline else {
+    let Some(baseline) = &rec.fields.baseline else {
         return Binding::Unbound;
     };
-    let Some(since) = clock::epoch_secs(&rec.launched_at) else {
+    let Some(since) = clock::epoch_secs(&rec.fields.launched_at) else {
         return Binding::Unbound;
     };
     let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs(since);
-    match session::new_leads(rec.harness, home, &rec.intent.cwd, since, baseline) {
+    match session::new_leads(
+        rec.fields.harness,
+        home,
+        &rec.fields.intent.cwd,
+        since,
+        baseline,
+    ) {
         Reading::Live(mut appeared) => match appeared.len() {
             1 => Binding::Bound(appeared.remove(0)),
             _ => Binding::Unbound,
@@ -1526,12 +1559,12 @@ struct Judged {
 fn judge_pane(
     harness: Harness,
     owns: &dyn Fn(&str) -> bool,
-    pane: &tmux::Pane,
+    pane: &host::Pane,
     recorded: Option<&Identity>,
     account_room: Option<bool>,
     transport: bool,
 ) -> Result<Judged> {
-    let fields = match tmux::pane_fields(&pane.server, &pane.id) {
+    let fields = match host::pane_fields(&pane.server, &pane.id) {
         Reading::Live(fields) => fields,
         Reading::Gone => {
             return Ok(Judged {
@@ -1559,7 +1592,7 @@ fn judge_pane(
     } else {
         observe::foreground(fields.pid, owns, recorded)
     };
-    let screen = tmux::capture(pane)?;
+    let screen = host::capture(pane)?;
     let state = observe::judge(&screen, harness, &reading, account_room);
     let screen_tail = observe::screen_tail(&screen);
     Ok(Judged {
@@ -1572,10 +1605,10 @@ fn judge_pane(
 
 fn inspect(rec: &mut LaunchRecord) -> Result<Inspection> {
     let judged = judge_pane(
-        rec.harness,
+        rec.fields.harness,
         &owns(rec),
         &rec.pane,
-        rec.harness_process.as_ref(),
+        rec.fields.harness_process.as_ref(),
         None,
         false,
     )?;
@@ -1591,21 +1624,22 @@ fn inspect(rec: &mut LaunchRecord) -> Result<Inspection> {
         }
     };
     if let Some(ProcessReading::Harness { identity }) = &judged.reading
-        && rec.harness_process.is_none()
+        && rec.fields.harness_process.is_none()
     {
-        rec.harness_process = Some(identity.clone());
+        rec.fields.harness_process = Some(identity.clone());
     }
-    let harness_live = rec.harness_process.as_ref().map(process::still_runs);
+    let harness_live = rec.fields.harness_process.as_ref().map(process::still_runs);
     let mut native_session_unreadable = None;
-    if rec.native_session.is_none() {
+    if rec.fields.native_session.is_none() {
         let home = rec
+            .fields
             .intent
             .home
             .clone()
-            .or_else(|| session::default_home(rec.harness));
+            .or_else(|| session::default_home(rec.fields.harness));
         if let Some(home) = home {
             match bound_session(rec, &home) {
-                Binding::Bound(found) => rec.native_session = Some(found),
+                Binding::Bound(found) => rec.fields.native_session = Some(found),
                 Binding::Unbound => {}
                 Binding::Unreadable(cause) => native_session_unreadable = Some(cause),
             }
@@ -1614,9 +1648,9 @@ fn inspect(rec: &mut LaunchRecord) -> Result<Inspection> {
     Ok(Inspection {
         pane: Reading::Live(fields),
         reading: judged.reading,
-        harness_process: rec.harness_process.clone(),
+        harness_process: rec.fields.harness_process.clone(),
         harness_live,
-        native_session: rec.native_session.clone(),
+        native_session: rec.fields.native_session.clone(),
         native_session_unreadable,
         state: judged.state,
         screen_tail: judged.screen_tail,
@@ -1643,7 +1677,7 @@ enum SessionFile {
 struct Session {
     harness: Harness,
     program: Option<PathBuf>,
-    pane: tmux::Pane,
+    pane: host::Pane,
     recorded: Option<Identity>,
     file: SessionFile,
 }
@@ -1653,29 +1687,23 @@ struct Session {
 fn recorded_session(path: &Path) -> Result<(Session, Judged)> {
     let (mut rec, revision, extra) = read_record(path)?;
     let inspection = inspect(&mut rec)?;
-    record::write(
-        path,
-        RECORD_VERSION,
-        &rec,
-        &extra,
-        Expect::Revision(revision),
-    )?;
+    write_record(path, &rec, &extra, Expect::Revision(revision))?;
     let judged = Judged {
         pane: inspection.pane,
         reading: inspection.reading,
         state: inspection.state,
         screen_tail: inspection.screen_tail,
     };
-    let file = match rec.native_session {
+    let file = match rec.fields.native_session {
         Some(bound) => SessionFile::Bound(bound.file),
         None => SessionFile::Unbound,
     };
     Ok((
         Session {
-            harness: rec.harness,
-            program: rec.intent.program,
+            harness: rec.fields.harness,
+            program: rec.fields.intent.program,
             pane: rec.pane,
-            recorded: rec.harness_process,
+            recorded: rec.fields.harness_process,
             file,
         },
         judged,
@@ -1802,7 +1830,7 @@ fn deliver(
     // caller may type it again; a paste asked and not answered may stand in
     // the pane, and only its turn says whether it went in.
     let load = |text: &str| {
-        tmux::load_line(&session.pane, text)
+        host::load_line(&session.pane, text)
             .map_err(|e| Error::refused("paste-unsent", &[("cause", e.key())]))
     };
     let file = match &session.file {
@@ -1917,7 +1945,7 @@ fn deliver(
                 turns_after: before + rows.len() as u64,
             });
         }
-        match tmux::pane_fields(&session.pane.server, pane_id) {
+        match host::pane_fields(&session.pane.server, pane_id) {
             Reading::Live(_) => {}
             Reading::Gone => return Ok(unconfirmed("pane-gone")),
             Reading::Unreadable { .. } => return Ok(unconfirmed("pane-unreadable")),
@@ -2011,7 +2039,7 @@ fn press(session: &Session, judged: &Judged, key: &str) -> Result<Delivery> {
             ));
         }
     }
-    tmux::send_key(&session.pane, key)
+    host::send_key(&session.pane, key)
         .map_err(|e| Error::refused("key-unsent", &[("pane", pane_id), ("cause", e.key())]))?;
     Ok(Delivery::Pressed {
         pane: pane_id.to_owned(),
@@ -2021,7 +2049,7 @@ fn press(session: &Session, judged: &Judged, key: &str) -> Result<Delivery> {
 
 /// Whether `pane` is the one this command runs in: `$TMUX_PANE` on the
 /// server whose pid `$TMUX` names.
-fn callers_pane(pane: &tmux::Pane) -> bool {
+fn callers_pane(pane: &host::Pane) -> bool {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let (Some(own), Some(tmux)) = (var("TMUX_PANE"), var("TMUX")) else {
         return false;
@@ -2087,10 +2115,10 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             }
             let socket = match socket {
                 Some(socket) => socket,
-                None => tmux::ambient_socket()?,
+                None => host::ambient_socket()?,
             };
-            let server = tmux::server(&socket)?;
-            if !tmux::session_present(&server, &session)? {
+            let server = host::server(&socket)?;
+            if !host::session_present(&server, &session)? {
                 return Err(Error::refused(
                     "tmux-session-missing",
                     &[
@@ -2124,17 +2152,17 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 Some(_) | None => None,
             };
             let launched_at = clock::now();
-            let pane = match tmux::new_window(&server, &session, &window_name, &intent.cwd) {
+            let pane = match host::new_window(&server, &session, &window_name, &intent.cwd) {
                 Ok(pane) => pane,
                 // A `new-window` that failed after its window opened named
                 // the pane, which holds only its shell and no record names:
                 // it is closed by its exact id, as a failed record write
                 // closes it below.
-                Err(tmux::WindowFailed {
+                Err(host::WindowFailed {
                     error,
                     opened: Some(pane),
                 }) => {
-                    return Err(match tmux::kill_window(&pane) {
+                    return Err(match host::kill_window(&pane) {
                         Close::Closed | Close::AlreadyGone => error,
                         Close::Unreadable { cause } => Error::refused(
                             "launch-window-unclosed",
@@ -2152,7 +2180,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 // opened the window, and names no pane a record could hold:
                 // the refusal says so, with the session and the window's name
                 // to find it by.
-                Err(tmux::WindowFailed {
+                Err(host::WindowFailed {
                     error:
                         e @ Error::External {
                             operation: "new-window",
@@ -2169,42 +2197,38 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                         ],
                     ));
                 }
-                Err(tmux::WindowFailed {
+                Err(host::WindowFailed {
                     error,
                     opened: None,
                 }) => return Err(error),
             };
             let rec = LaunchRecord {
-                harness: intent.harness,
-                intent,
-                command_line: line,
                 pane,
-                launched_at,
-                harness_process: None,
-                native_session: None,
-                baseline,
-                confinement: command
-                    .confinement
-                    .as_ref()
-                    .map(agent_runtime::confine::Confinement::answer),
-                copilot_model_list_unavailable: command.copilot_model_list_unavailable.clone(),
-                stopped: None,
+                fields: LaunchFields {
+                    harness: intent.harness,
+                    intent,
+                    command_line: line,
+                    launched_at,
+                    harness_process: None,
+                    native_session: None,
+                    baseline,
+                    confinement: command
+                        .confinement
+                        .as_ref()
+                        .map(agent_runtime::confine::Confinement::answer),
+                    copilot_model_list_unavailable: command.copilot_model_list_unavailable.clone(),
+                    stopped: None,
+                },
             };
             // The record names the window before its line is typed, so an
             // `inspect` or a `stop` reads what the launch opened whatever
             // the answer to the line. A window nothing was typed into is
             // closed by its exact id where the record cannot stand or the
             // line never reached it.
-            if let Err(e) = record::write(
-                &record_path,
-                RECORD_VERSION,
-                &rec,
-                &Map::new(),
-                Expect::Absent,
-            ) {
+            if let Err(e) = write_record(&record_path, &rec, &Map::new(), Expect::Absent) {
                 // A window whose close cannot be read may stand holding only
                 // its shell, which no record names: the refusal names it.
-                return Err(match tmux::kill_window(&rec.pane) {
+                return Err(match host::kill_window(&rec.pane) {
                     Close::Closed | Close::AlreadyGone => e,
                     Close::Unreadable { cause } => Error::refused(
                         "launch-window-unclosed",
@@ -2218,11 +2242,11 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     ),
                 });
             }
-            let loaded = match tmux::load_line(&rec.pane, &rec.command_line) {
+            let loaded = match host::load_line(&rec.pane, &rec.fields.command_line) {
                 Ok(loaded) => loaded,
                 Err(e) => {
                     let record = record_path.display().to_string();
-                    return Err(match tmux::kill_window(&rec.pane) {
+                    return Err(match host::kill_window(&rec.pane) {
                         Close::Closed | Close::AlreadyGone => {
                             let _ = std::fs::remove_file(&record_path);
                             Error::refused("launch-line-unsent", &[("cause", e.key())])
@@ -2250,13 +2274,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
         } => {
             let (mut rec, revision, extra) = read_record(&record_path)?;
             let inspection = inspect(&mut rec)?;
-            record::write(
-                &record_path,
-                RECORD_VERSION,
-                &rec,
-                &extra,
-                Expect::Revision(revision),
-            )?;
+            write_record(&record_path, &rec, &extra, Expect::Revision(revision))?;
             Ok(serde_json::to_value(inspection).unwrap_or_default())
         }
         Verb::Deliver {
@@ -2285,7 +2303,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
         } => {
             // A key outside the set is refused before any pane is read.
             if let Some(key) = &key
-                && !tmux::KEYS.contains(&key.as_str())
+                && !host::KEYS.contains(&key.as_str())
             {
                 return Err(Error::refused("key-invalid", &[("key", key)]));
             }
@@ -2316,13 +2334,13 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                         (Some(_), None) => unreachable!("clap requires --start with --pid"),
                     };
                     let server = match server_start {
-                        Some(start) => tmux::Server {
+                        Some(start) => host::Server {
                             socket,
                             pid: server_pid,
                             start,
                         },
                         None => {
-                            let live = tmux::recorded_server(&socket, server_pid.into())?;
+                            let live = host::recorded_server(&socket, server_pid.into())?;
                             if live.pid != server_pid {
                                 return Err(Error::refused(
                                     "server-unmatched",
@@ -2336,7 +2354,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                             live
                         }
                     };
-                    let pane = tmux::Pane {
+                    let pane = host::Pane {
                         server,
                         id: pane,
                         window: String::new(),
@@ -2405,7 +2423,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             let grace = Duration::from_secs(grace_secs);
             // The recorded harness, else the one read in the pane now; a
             // read that fails stops nothing and refuses with its cause.
-            let identity = match rec.harness_process.clone() {
+            let identity = match rec.fields.harness_process.clone() {
                 Some(id) => Reading::Live(id),
                 None => harness_identity(&rec),
             };
@@ -2423,7 +2441,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             // the stop confirmed every process it names ended.
             let window = match &outcome {
                 process::Stop::Stopped { .. } | process::Stop::AlreadyGone => {
-                    tmux::kill_window(&rec.pane)
+                    host::kill_window(&rec.pane)
                 }
                 process::Stop::IdentityStale
                 | process::Stop::Timeout { .. }
@@ -2431,18 +2449,12 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     cause: "stop-unconfirmed".to_owned(),
                 },
             };
-            rec.stopped = Some(StopRecord {
+            rec.fields.stopped = Some(StopRecord {
                 at: clock::now(),
                 outcome: outcome.clone(),
                 window: window.clone(),
             });
-            record::write(
-                &record_path,
-                RECORD_VERSION,
-                &rec,
-                &extra,
-                Expect::Revision(revision),
-            )?;
+            write_record(&record_path, &rec, &extra, Expect::Revision(revision))?;
             Ok(serde_json::json!({
                 "stop": outcome,
                 "window": window,

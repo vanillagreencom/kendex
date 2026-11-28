@@ -13,14 +13,14 @@
 # opener in its own `clippy.toml`.
 disallowed-methods = [
     # tmux: a window, a pane, a server
-    { path = "agent_runtime::host::tmux::kill_pane", reason = "a pane is closed only through the operation handle's token or the session command's own stop" },
-    { path = "agent_runtime::host::tmux::kill_window", reason = "a window is closed only through the operation handle's token or the session command's own stop" },
-    { path = "agent_runtime::host::tmux::kill_server", reason = "no effect ends a tmux server" },
-    { path = "agent_runtime::host::tmux::new_session", reason = "a tmux session is made only by the engine run's fleet server, on the socket the controller record names" },
-    { path = "agent_runtime::host::tmux::keep_on_exit", reason = "a pane is kept past its process only through the operation handle's token" },
-    { path = "agent_runtime::host::tmux::new_window", reason = "a window is opened only through the operation handle, its acquisition written first, or the session command's own launch" },
-    { path = "agent_runtime::host::tmux::send_line", reason = "a pane is typed into only through the operation handle's token or the session command's own delivery" },
-    { path = "agent_runtime::host::tmux::send_key", reason = "a key is sent only through the operation handle's token or the session command's own delivery" },
+    { path = "agent_runtime::host::kill_pane", reason = "a pane is closed only through the operation handle's token or the session command's own stop" },
+    { path = "agent_runtime::host::kill_window", reason = "a window is closed only through the operation handle's token or the session command's own stop" },
+    { path = "agent_runtime::host::kill_server", reason = "no effect ends a tmux server" },
+    { path = "agent_runtime::host::new_session", reason = "a tmux session is made only by the engine run's fleet server, on the socket the controller record names" },
+    { path = "agent_runtime::host::keep_on_exit", reason = "a pane is kept past its process only through the operation handle's token" },
+    { path = "agent_runtime::host::new_window", reason = "a window is opened only through the operation handle, its acquisition written first, or the session command's own launch" },
+    { path = "agent_runtime::host::send_line", reason = "a pane is typed into only through the operation handle's token or the session command's own delivery" },
+    { path = "agent_runtime::host::send_key", reason = "a key is sent only through the operation handle's token or the session command's own delivery" },
     { path = "agent_runtime::effects::close_idle_shell", reason = "the session's idle shell is closed only by the controller's publication, once its runner is published and its pane kept" },
     # processes
     { path = "agent_runtime::process::stop_tree", reason = "a process is signalled only through the operation handle's token, `signalled` written first, or the session command's exact stop" },

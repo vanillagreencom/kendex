@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::harness::Harness;
-use crate::host::tmux;
+use crate::host;
 use crate::launch::LaunchCommand;
 use crate::observe::{self, ProcessReading, State};
 use crate::process::{self, Identity};
@@ -111,8 +111,8 @@ pub fn opening_observation(op: &str, note: &str, cause: Option<&str>) -> Value {
 /// The cause is returned where the shell stands or its close went unread;
 /// none where it closed or was already gone.
 pub fn close_idle_shell(runner: &Pane, shell: &str) -> Option<String> {
-    match tmux::lone_idle_shell_pane(&runner.server, shell) {
-        Reading::Live(Some(shell)) => match tmux::kill_window(&shell) {
+    match host::lone_idle_shell_pane(&runner.server, shell) {
+        Reading::Live(Some(shell)) => match host::kill_window(&shell) {
             Close::Closed | Close::AlreadyGone => None,
             Close::Unreadable { cause } => Some(cause),
         },
@@ -338,7 +338,7 @@ impl Operation<'_> {
         };
         let refusal = match failed {
             Some(error) => error,
-            None => match tmux::send_line(&pane, &line) {
+            None => match host::send_line(&pane, &line) {
                 Ok(()) => return Ok(Ok(pane)),
                 Err(refusal) => refusal,
             },
@@ -386,13 +386,13 @@ impl Operation<'_> {
         persist(self, None)?;
         // A failure that printed its pane opened a window: it is recorded as
         // any opened pane is, for the caller to close.
-        let (pane, failed) = match tmux::new_window(server, session, name, cwd) {
+        let (pane, failed) = match host::new_window(server, session, name, cwd) {
             Ok(pane) => (pane, None),
-            Err(tmux::WindowFailed {
+            Err(host::WindowFailed {
                 error,
                 opened: Some(pane),
             }) => (*pane, Some(error)),
-            Err(tmux::WindowFailed {
+            Err(host::WindowFailed {
                 error,
                 opened: None,
             }) => return Ok(Err(error)),
@@ -454,7 +454,7 @@ impl Operation<'_> {
         value: &str,
     ) -> std::result::Result<(), crate::Error> {
         self.check_pane_token(pane)?;
-        tmux::set_window_option(pane.key(), name, value)
+        host::set_window_option(pane.key(), name, value)
     }
 
     /// Read the pane's receipt where it still stands: a
@@ -577,9 +577,9 @@ impl Operation<'_> {
             if self.now() >= next_look {
                 next_look = self.now() + RESUBMIT_GAP;
                 // A capture that fails settles nothing: no press, no refusal.
-                refused = tmux::capture(pane)
+                refused = host::capture(pane)
                     .is_ok_and(|screen| observe::submit_refused(&screen, harness));
-                if refused && presses < RESUBMITS && tmux::send_key(pane, "Enter").is_ok() {
+                if refused && presses < RESUBMITS && host::send_key(pane, "Enter").is_ok() {
                     presses += 1;
                 }
             }
@@ -594,7 +594,7 @@ impl Operation<'_> {
                     observation["presses"] = json!(presses);
                 }
                 // The caller can stop the runner as soon as the wait returns.
-                match tmux::capture(pane) {
+                match host::capture(pane) {
                     Ok(screen) => observation["screen_tail"] = json!(observe::screen_tail(&screen)),
                     Err(error) => observation["screen_cause"] = json!(error.to_string()),
                 }
@@ -619,7 +619,7 @@ impl Operation<'_> {
     /// `window-opened` under the recovered identity before the caller goes
     /// on.
     pub fn recover_opening(&mut self, opening: &Opening) -> Result<Recovered> {
-        let server = match tmux::recorded_server(Path::new(&opening.socket), opening.server) {
+        let server = match host::recorded_server(Path::new(&opening.socket), opening.server) {
             Ok(server) => server,
             Err(e) => {
                 return match unanswering(
@@ -708,7 +708,7 @@ impl Operation<'_> {
                     server: opening.server,
                     server_start: Some(opening.server_start),
                 };
-                match tmux::pane_fields(&server, pane_id) {
+                match host::pane_fields(&server, pane_id) {
                     Reading::Live(fields) => {
                         if within_bound(opening, self.clock.wall(), self.run.settings.verify.get()?)
                         {
@@ -721,7 +721,7 @@ impl Operation<'_> {
                             // no harness: closed by exact id, the close
                             // discharging it where it answered.
                             self.write_signal()?;
-                            let close = tmux::kill_pane(&fields.pane);
+                            let close = host::kill_pane(&fields.pane);
                             let cause = match &close {
                                 Close::Closed => "pane-closed",
                                 Close::AlreadyGone => "pane-gone",
@@ -784,7 +784,7 @@ impl Operation<'_> {
             .adopt(registered_pane.clone(), role, self.harness);
         self.write()?;
         Ok(match identity {
-            Reading::Live(identity) => match tmux::pane_fields(server, &registered.pane) {
+            Reading::Live(identity) => match host::pane_fields(server, &registered.pane) {
                 Reading::Live(fields) => {
                     let identity = if let Some(harness) = self.harness {
                         let target = Target::new(&self.run.settings.harness_binaries, harness)?;
@@ -857,7 +857,7 @@ impl Operation<'_> {
                     }
                 }
             },
-            Reading::Gone => match tmux::pane_fields(server, &registered.pane) {
+            Reading::Gone => match host::pane_fields(server, &registered.pane) {
                 // The pane was adopted above, so its key stands and a token
                 // mints for the close.
                 Reading::Live(fields) => {
@@ -930,13 +930,13 @@ mod tests {
     /// stands, said by its cause.
     #[test]
     fn the_idle_shell_closes_only_while_it_stands_alone_at_its_prompt() {
-        type Use = fn(&tmux::Private, &Pane, &Path);
+        type Use = fn(&host::Private, &Pane, &Path);
         let rows: [(&str, Use, Option<&str>); 4] = [
             ("alone at its prompt", |_, _, _| {}, None),
             (
                 "running a command",
                 |private, shell, _| {
-                    tmux::send_line(shell, "sleep 30").unwrap();
+                    host::send_line(shell, "sleep 30").unwrap();
                     let deadline = std::time::Instant::now() + Duration::from_secs(10);
                     while private
                         .ask(&[
@@ -964,7 +964,7 @@ mod tests {
                         "sleep 30 & echo $! > {}.part && mv {0}.part {0}",
                         job.display()
                     );
-                    tmux::send_line(shell, &line).unwrap();
+                    host::send_line(shell, &line).unwrap();
                     let deadline = std::time::Instant::now() + Duration::from_secs(10);
                     while !job.exists() {
                         assert!(std::time::Instant::now() < deadline, "the job runs");
@@ -983,13 +983,13 @@ mod tests {
         ];
         for (row, used, cause) in rows {
             let dir = tempfile::tempdir().unwrap();
-            let private = tmux::Private::start(dir.path());
+            let private = host::Private::start(dir.path());
             let shell = private.idle_shell();
-            let runner = tmux::new_window(&private.0, "t", "overseer", dir.path())
+            let runner = host::new_window(&private.0, "t", "overseer", dir.path())
                 .unwrap_or_else(|e| panic!("{row}: {e:?}"));
             used(&private, &shell, dir.path());
             let windows = || {
-                let Reading::Live(windows) = tmux::list_windows(&private.0, "t") else {
+                let Reading::Live(windows) = host::list_windows(&private.0, "t") else {
                     panic!("{row}: the windows read");
                 };
                 windows
@@ -1028,7 +1028,7 @@ mod tests {
     #[test]
     fn a_confined_receipt_recovers_the_harness_below_its_wrapper() {
         let dir = tempfile::tempdir().unwrap();
-        let server = tmux::Private::start(dir.path());
+        let server = host::Private::start(dir.path());
         let server = &server.0;
         let mut settings = crate::effects::testing::settings(dir.path());
         settings.harness_binaries = crate::settings::Judged::of(
@@ -1107,7 +1107,7 @@ mod tests {
             std::thread::sleep(POLL);
         };
         let waiting = operation.recover_opening(&opening).unwrap();
-        tmux::send_line(&pane, "ready").unwrap();
+        host::send_line(&pane, "ready").unwrap();
         let harness = loop {
             let rows = process::table().unwrap();
             if let Some(child) = rows
@@ -1147,8 +1147,8 @@ mod tests {
     #[test]
     fn the_brief_wait_requires_the_brief_after_its_cursor() {
         let dir = tempfile::tempdir().unwrap();
-        let server = tmux::Private::start(dir.path());
-        let Reading::Live(fields) = tmux::pane_fields(&server.0, "%0") else {
+        let server = host::Private::start(dir.path());
+        let Reading::Live(fields) = host::pane_fields(&server.0, "%0") else {
             panic!("the private pane is live");
         };
         let mut settings = crate::effects::testing::settings(dir.path());
