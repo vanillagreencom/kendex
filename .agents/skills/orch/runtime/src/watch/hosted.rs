@@ -2820,7 +2820,9 @@ impl SessionRows {
                     cause: "rows-window-short",
                 }
             }
-            row => self.absolute(row),
+            row @ (Reading::Live(_) | Reading::Gone | Reading::Unreadable { .. }) => {
+                self.absolute(row)
+            }
         }
     }
 

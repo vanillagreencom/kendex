@@ -8698,7 +8698,7 @@ fn a_hosted_launch_runs_the_providers_verbs_and_opens_its_window_over_ssh() {
                 "ORCH_LANE_HOST={PROVIDER} put --item KEN-H {clone}/.git/worktrees/lane/lane-read-only"
             ),
             format!(
-                "ORCH_LANE_HOST={PROVIDER} cat --item KEN-H {host}/tmp/lane-mail/KEN-H/session-rows.jsonl"
+                "ORCH_LANE_HOST={PROVIDER} cat --item KEN-H --session-rows {host}/tmp/lane-mail/KEN-H/session-rows.jsonl"
             ),
             format!("ORCH_LANE_HOST={PROVIDER} touch --item KEN-H"),
         ],
