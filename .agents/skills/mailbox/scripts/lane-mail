@@ -55,9 +55,9 @@ ask's own question comment, or one an open ask that reached the owner replaced
 (one with no item, or an item ask whose question posted). The comments of each
 open question's item are read, whether or not the item still carries the owner
 label and assignee. A reply whose thread, followed parent by parent, reaches an
-open question or retained failed-publication comment goes to that ask.
-A top-level comment goes to the latest open posted question before it on the
-item. An answer through a replaced question opens with one line naming the
+open question goes to that question's ask. A top-level comment goes to the ask
+of the latest open question on the item before it. Any other comment goes to
+no ask. An answer through a replaced question opens with one line naming the
 replaced ask and the open one. An item Linear answers it holds no issue for
 holds no comments: stderr names it as `owner-answers: item-missing
 issue=<item>`, and the other items are read. An item off the owner list that
@@ -696,9 +696,7 @@ reads fold it into that ask as `reserved: true`, never emit it as an event,
 and count its line.
 A private tracker-posted or tracker-failed record carries an immutable ask's
 outcome by its re and issue. Posted records carry the question comment's id in
-tracker_comment. Failure records carry the failed operation in cause and the
-attempted comment's reserved ID in failed_question when a create was attempted.
-A private tracker-settled receipt releases that exchange to normal retention.
+tracker_comment. Failure records carry the failed operation in cause.
 Reads fold the outcome into that ask and clear tracker_pending before cursor filtering. They never emit it as an
 ordinary event. Line counts include it. Without confirmation, an item ask
 keeps the full chat presentation and chat deadline route. A tracker-unwritten cause=label
@@ -1527,21 +1525,19 @@ owner_comments_read() { # OUT ERR ITEM...
 # `comments bulk-list` read, ASKS the open owner asks `pending` prints; one
 # JSON row per delivery, on stdout. A malformed read returns nonzero, jq's
 # own status.
-owner_answer_rows() { # COMMENTS ASKS [CONFIRMED_SETTLEMENTS]
+owner_answer_rows() { # COMMENTS ASKS
   jq -se 'length == 1 and (.[0] | type == "object" and
       all(.[]; type == "array" and all(.[]; type == "object" and
         all(.id, .body, .user_email, .created_at; type == "string"))))' "$1" >/dev/null || return
   jq -cn --slurpfile comments "$1" --arg email "$OWNER_TRACKER_EMAIL" \
-    --slurpfile asks "$2" --slurpfile settlements "${3:-/dev/null}" "$OWNER_QUESTION_JQ"'
+    --slurpfile asks "$2" "$OWNER_QUESTION_JQ"'
       def owned: (.user_email | ascii_downcase) == ($email | ascii_downcase);
       $comments[0] as $items
       | [$items | to_entries[] | .key as $issue | .value[] | {issue: $issue, row: .}] as $all
-      | ([$settlements[] | select(.exists)] | INDEX(.ask)) as $confirmed
       # Each open question placed at its comment: by its exact id wherever
       # it stands, or, on a record with no comment id, by the ask= line on
       # its item.
-      | [$asks | map(.failed_question = (.failed_question // $confirmed[.id].question))
-          | owner_questions[] | . as $q
+      | [$asks | owner_questions[] | . as $q
           | (first($all[] | select(if $q.comment != null then .row.id == $q.comment
               else .issue == $q.issue and (.row.body | split("\n") | index("ask=" + $q.ask)) != null end)) // null) as $at
           | select($at != null) | $q + {id: $at.row.id, issue: $at.issue, at: $at.row.created_at}] as $open
@@ -1549,7 +1545,7 @@ owner_answer_rows() { # COMMENTS ASKS [CONFIRMED_SETTLEMENTS]
       | ([$open[] | select(.issue == $issue)] | INDEX(.id)) as $on_item
       | ($rows | INDEX(.id)) as $by_id
       | $rows[] | select(owned and .ruling != true) | . as $row | select(all($open[]; .id != $row.id))
-      | (if (.parent_id // "") == "" then [$open[] | select(.failed != true and .issue == $issue and .at < $row.created_at)] | max_by(.at)
+      | (if (.parent_id // "") == "" then [$open[] | select(.issue == $issue and .at < $row.created_at)] | max_by(.at)
          else owner_question_parent($by_id; $on_item; true) as $id
          | if $id == null then null else $on_item[$id] end end) as $q | select($q != null)
       | {ask: $q.ask, issue: $issue, comment: $row, replaced: $q.replaced, under: (($row.parent_id // "") != "")}'
@@ -1571,7 +1567,7 @@ owner_answers() {
   OWNER_TRACKER_QUOTA=0
   owner_tracker_settings "$SCRIPT_DIR" || return 0
   OWNER_TRACKER_READ=unread
-  local items labels label ask replacing failure question
+  local items labels label ask replacing
   if ! "$LANE_MAIL" pending --item "$ITEM" --root "$ROOT" --to owner >"$WORK_DIR/tracker-asks" 2>"$WORK_DIR/tracker.err"; then
     echo 'KEN-3624-unread cause=asks' >&2; return 0
   fi
@@ -1594,24 +1590,7 @@ owner_answers() {
       echo 'KEN-3624-unread cause=asks' >&2; return 0
     fi
   fi
-  # The originating mailbox owns a failed root's ruling even after its chat ask closes.
-  jq -c 'select(.box == "to-overseer" and .tracker_settled != true
-      and (.failed_question != null or (.tracker_cause | IN("comment", "mention", "mention-read"))))
-    | {ask: .id, comment: .failed_question, historical: (.failed_question == null),
-       item: {ref: (.identity.identifier // .issue), uuid: .identity.uuid}}' \
-    "$WORK_DIR/tracker-events" >"$WORK_DIR/tracker-attempts" || return 1
-  while IFS= read -r failure; do
-    if jq -e '.historical' <<<"$failure" >/dev/null; then
-      ask="$(jq -r '.ask' <<<"$failure")" || return 1
-      if ! question="$(owner_tracker_question_id "$TRACKER" "$ask" 2>"$WORK_DIR/tracker.err")"; then
-        printf 'owner-answers: unmarked ask=%s cause=question-id\n' "$ask" >&2
-        continue
-      fi
-      failure="$(jq -c --arg id "$question" '.comment = $id' <<<"$failure")" || return 1
-    fi
-    printf '%s\n' "$failure"
-  done <"$WORK_DIR/tracker-attempts" >"$WORK_DIR/tracker-failures"
-  jq -cs --slurpfile failures "$WORK_DIR/tracker-failures" "$OWNER_QUESTION_JQ"' owner_questions + $failures' \
+  jq -cs "$OWNER_QUESTION_JQ"' owner_questions' \
     "$WORK_DIR/tracker-asks" >"$WORK_DIR/tracker-questions" 2>"$WORK_DIR/tracker.err" ||
     { owner_unread $? asks-format; return 0; }
   [[ "$(<"$WORK_DIR/tracker-questions")" != '[]' ]] || { OWNER_TRACKER_READ=read; return 0; }
@@ -1642,7 +1621,7 @@ owner_answers() {
 }
 
 owner_answers_repair_lines() {
-  local repair issue ask cause description current variables questions write
+  local repair issue ask cause description current variables question marked write
   # An ask is on a listed item where their tracker identities agree; an ask
   # recorded before asks carried one is matched by its item ref as written.
   # A displayed line stays unless a ruling identifies its exact question
@@ -1656,7 +1635,7 @@ owner_answers_repair_lines() {
     | [(.description // "") | split("\n")[0] | capture(" `Owner question: (?<id>[^` ]+)`\\r?$").id][0] as $marked
     | ($lined and $marked != null and $ask.tracker_comment != null
         and any($comments[0][$item.id][]?; .ruling == true and .parent_id == $marked)) as $replace
-    | {id, ask: $ask.id, question: $ask.tracker_comment, before: (if $replace then .description else null end),
+    | {id, ask: $ask.id, question: $ask.tracker_comment, marked: (if $replace then $marked else null end), before: (.description // ""),
        description: (if $lined and ($replace | not) then null
         elif (($item.assignee // "") | test("\\S")) then ((.description // "") | owner_action_line($item.assignee; $ask.do; $ask.tracker_comment))
         else error("owner-assignee-unavailable") end)}' \
@@ -1667,23 +1646,18 @@ owner_answers_repair_lines() {
     ask="$(jq -r '.ask' <<<"$repair")" || return 1
     cause=""
     write=true
-    if jq -e '.before != null' <<<"$repair" >/dev/null; then
+    if jq -e '.description != null' <<<"$repair" >/dev/null; then
       # A newer write may have entered between the inventory and comment
       # reads. Only the latest still-standing question may take this line.
+      question="$(jq -r '.question // ""' <<<"$repair")" && marked="$(jq -r '.marked // ""' <<<"$repair")" || return 1
       if ! current="$(owner_tracker_item "$TRACKER" "$issue" 2>"$WORK_DIR/tracker.err")"; then
         tracker_quota_refusal "$WORK_DIR/tracker.err" && return 1
         cause=item-read
       elif ! jq -e --argjson repair "$repair" '.description == $repair.before' <<<"$current" >/dev/null; then
         write=false
-      elif ! questions="$(owner_tracker_questions "$TRACKER" "$issue" 2>"$WORK_DIR/tracker.err")"; then
+      elif ! owner_tracker_bound_latest "$TRACKER" "$issue" "$issue" "$WORK_DIR" "$ask" "$question" "$marked"; then
         tracker_quota_refusal "$WORK_DIR/tracker.err" && return 1
-        cause=questions-read
-      elif ! jq -e --arg issue "$issue" --argjson repair "$repair" --slurpfile comments "$WORK_DIR/tracker-comments" '
-          map(.id) as $standing | $comments[0][$issue] as $rows
-          | all($standing[]; . as $id | any($rows[]; .id == $id))
-            and ([$rows[] | select(.id | IN($standing[]))] | max_by(.created_at).id == $repair.question)' \
-          <<<"$questions" >/dev/null; then
-        write=false
+        cause="$OWNER_TRACKER_GATE_CAUSE"
       fi
     fi
     if [[ "$write" == true && -z "$cause" ]] && jq -e '.description != null' <<<"$repair" >/dev/null; then
@@ -1715,7 +1689,7 @@ owner_answers_repair_lines() {
 
 owner_answers_import() {
   local items extra issue ask comment id rc repair cause current ids=()
-  local owner="" gate_asks question ref opened record SENT_ID
+  local owner="" gate_asks
   # Every open question's item is read, listed or not: the watch clears the
   # label and assignee of a replaced ask's item where the replacing ask is in
   # chat or on another item, and the replaced question still takes replies.
@@ -1747,46 +1721,15 @@ owner_answers_import() {
     tracker_quota_refusal "$WORK_DIR/tracker.err" && return 0
     echo 'KEN-3624-unread cause=comments' >&2; return 0
   fi
-  jq -c --slurpfile failures "$WORK_DIR/tracker-failures" --slurpfile listed "$WORK_DIR/tracker-listed" '
-    . as $items | $failures[] | . as $failure | .comment as $id
-    | (first($listed[0][] | select(.uuid != null and .uuid == $failure.item.uuid) | .id)
-       // (.item.ref | ascii_upcase)) as $issue
-    | select($items | has($issue))
-    | $items[$issue] as $rows
-    | any($rows[]; .id == $id and (.parent_id // "") == "") as $exists
-    | select(.historical != true or $exists)
-    | {issue: $issue, ref: (.item.uuid // $issue), question: $id, ask, exists: $exists,
-       open: ($exists and all($rows[]; .parent_id != $id or .ruling != true))}' \
-    "$WORK_DIR/tracker-comments" >"$WORK_DIR/tracker-settlements" ||
-    { owner_unread $? comments-format; return 0; }
-  owner_answer_rows "$WORK_DIR/tracker-comments" "$WORK_DIR/tracker-asks" "$WORK_DIR/tracker-settlements" \
+  owner_answer_rows "$WORK_DIR/tracker-comments" "$WORK_DIR/tracker-asks" \
     >"$WORK_DIR/tracker-answers" 2>"$WORK_DIR/tracker.err" || { owner_unread $? comments-format; return 0; }
-  jq -r '[.issue, .ref, .question, .ask, .open] | @tsv' "$WORK_DIR/tracker-settlements" >"$WORK_DIR/tracker-rulings" || return 1
-  while IFS=$'\t' read -r issue ref question ask opened; do
-    cause=""
-    if [[ "$opened" == true ]] && ! owner_tracker_settle "$TRACKER" "$ref" "$question" 2>"$WORK_DIR/tracker.err"; then
-      cause=failed-question
-    elif ! owner_tracker_gate remove "$TRACKER" "$WORK_DIR" "$issue" "$ref" '[]'; then
-      cause="$OWNER_TRACKER_GATE_CAUSE"
-    fi
-    if [[ -n "$cause" ]]; then
-      tracker_quota_refusal "$WORK_DIR/tracker.err" && return 0
-      printf 'owner-answers: unmarked issue=%s comment=%s cause=%s\n' "$issue" "$question" "$cause" >&2
-      continue
-    fi
-    SENT_ID="$ask-tracker-settled"
-    record="$(jq -cn --arg id "$SENT_ID" --arg re "$ask" --arg question "$question" \
-      '{id: $id, re: $re, kind: "tracker-settled", failed_question: $question,
-        from: "overseer", at: (now | todateiso8601), text: ""}')" || return 1
-    lm_append_local "$TO_OVERSEER" "$record" lm_guard_reply_record || [[ "$?" -eq 4 ]] || return 1
-  done <"$WORK_DIR/tracker-rulings"
   # A stale close can take an open question's item out of the owner listing.
   jq -cs --slurpfile listed "$WORK_DIR/tracker-listed" --slurpfile comments "$WORK_DIR/tracker-comments" '
     [.[] | select(.tracker_posted == true and (.tracker_comment | type) == "string")
     | (.identity.identifier // .issue | ascii_upcase) as $id
     | select(. as $ask | all($listed[0][]; .id != $id and .uuid != ($ask.identity.uuid // $id)))
     | select(.tracker_comment as $question | any($comments[0][$id][]?; .id == $question))
-    | {id: $id, uuid: .identity.uuid, asks: [{id, state: "open", tracker_label}]}] | group_by(.id)[] | last' \
+    | {id: $id, uuid: .identity.uuid, asks: [{id, state: "open", tracker_label, tracker_comment}]}] | group_by(.id)[] | last' \
     "$WORK_DIR/tracker-asks" >"$WORK_DIR/tracker-unlisted" 2>"$WORK_DIR/tracker.err" ||
     { owner_unread $? asks-format; return 0; }
   : >"$WORK_DIR/tracker-restored"
@@ -1955,7 +1898,7 @@ lm_send_channel() {
 # and decides which lanes are this overseer's to write.
 OWN_ROOT=""
 case "$VERB" in
-  ask | notice | send | resolve | reserve | present | replace | peer | compact | attach-check | owner-answers)
+  ask | notice | send | resolve | reserve | present | replace | peer | compact | attach-check)
     OWN_ROOT="$(mailbox_common_root . 2>/dev/null)" || OWN_ROOT="" ;;
 esac
 
@@ -2103,6 +2046,13 @@ if [ -z "$ROOT" ] && [ "$VERB" != drain-many ]; then
   [ -n "$ROOT" ] || refuse root-unresolved "$ITEM"
 fi
 
+if [ "$VERB" = owner-answers ]; then
+  LANE_MAIL="$SCRIPT_DIR/lane-mail"
+  owner_answers
+  [ "$OWNER_TRACKER_QUOTA" -eq 1 ] || printf 'owner-answers: read=%s\n' "$OWNER_TRACKER_READ"
+  exit 0
+fi
+
 # The asking watch's close takes the owner label and assignee from the one
 # rule the ask post and its rollback take them by, owner_tracker_gate; the
 # caller judges which asks are this mailbox's on the item.
@@ -2159,7 +2109,7 @@ lm_root_own() { # ROOT own|checkout
     # Compaction retains existing rows and delivers no new envelope. Cursor
     # and liveness records belong to reads. Validate only envelope appends.
     case "$VERB" in
-      ask | notice | send | resolve | present | owner-answers | peer | peer-receive)
+      ask | notice | send | resolve | present | peer | peer-receive)
         top="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || top=""
         canonical="$(cd -P -- "$1" 2>/dev/null && pwd -P)" || canonical=""
         [ -z "$top" ] || top="$(cd -P -- "$top" 2>/dev/null && pwd -P)" || top=""
@@ -2171,7 +2121,7 @@ lm_root_own() { # ROOT own|checkout
     esac
   fi
   if [ "$2" = own ] || [ "$VERB" = send ] || [ "$VERB" = resolve ] || [ "$VERB" = reserve ] ||
-     [ "$VERB" = present ] || [ "$VERB" = replace ] || [ "$VERB" = owner-answers ]; then
+     [ "$VERB" = present ] || [ "$VERB" = replace ]; then
     LANE_ROOT="$(mailbox_common_root "$1" 2>/dev/null)" || LANE_ROOT=""
     { [ -n "$LANE_ROOT" ] && [ "$LANE_ROOT" = "$OWN_ROOT" ]; } || refuse lane-foreign "$1"
   fi
@@ -3420,12 +3370,6 @@ fi
 
 
 case "$VERB" in
-  owner-answers)
-    LANE_MAIL="$SCRIPT_DIR/lane-mail"
-    owner_answers
-    [ "$OWNER_TRACKER_QUOTA" -eq 1 ] || printf 'owner-answers: read=%s\n' "$OWNER_TRACKER_READ"
-    ;;
-
   compact)
     # Retention reads settings here, not on the hooks' reader path.
     COMPACT_DAYS="$("$ORCH_SCRIPTS/orch-env" ORCH_RECORD_RETENTION_DAYS 5)" || refuse retention-invalid ORCH_RECORD_RETENTION_DAYS
@@ -3641,9 +3585,8 @@ case "$VERB" in
           + (if $lined == "0" then {tracker_action_line: false} else {} end) + {text: ""}' <<<"$LINE")" ||
           refuse write-failed "$TO_OVERSEER"
       else
-        POSTED_LINE="$(jq -c --arg cause "$OWNER_TRACKER_CAUSE" --arg question "$OWNER_TRACKER_COMMENT" '
-          {id: (.id + "-tracker"), kind: "tracker-failed", at, from, re: .id, issue, cause: $cause, text: ""}
-          + (if $question == "" then {} else {failed_question: $question} end)' <<<"$LINE")" || refuse write-failed "$TO_OVERSEER"
+        POSTED_LINE="$(jq -c --arg cause "$OWNER_TRACKER_CAUSE" '{id: (.id + "-tracker"), kind: "tracker-failed", at, from,
+          re: .id, issue, cause: $cause, text: ""}' <<<"$LINE")" || refuse write-failed "$TO_OVERSEER"
       fi
       lm_append_local "$TO_OVERSEER" "$POSTED_LINE"
     fi

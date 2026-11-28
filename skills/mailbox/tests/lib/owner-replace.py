@@ -124,6 +124,12 @@ elif args[:2] == ["issues", "bulk-get"]:
 elif args[:3] == ["comments", "owner-questions", "--id"]:
     # The ID the next create answers, as the question posts under its own.
     print(json.dumps("c%d" % (len(comments) + 1)))
+elif args[:2] == ["comments", "owner-questions"]:
+    key = key_of(args[2])
+    if key is None or key in json.loads((state / "vanished.json").read_text()):
+        refuse_missing([args[2]])
+    print(json.dumps([{"id": row["id"], "reserved": True, "legacy_asks": []}
+                      for row in comments if row["issue"] == key and row.get("question")]))
 elif args[:2] == ["comments", "create"]:
     if (state / "fail-create").exists():
         print("tracker: refused=create", file=sys.stderr)
@@ -131,6 +137,7 @@ elif args[:2] == ["comments", "create"]:
     number = len(comments) + 1
     key = key_of(args[2])
     comments.append({"id": "c%d" % number, "issue": key, "body": Path(option("--body-file")).read_text(),
+                     "question": "--owner-question" in args,
                      "user_id": actor, "user_email": actor + "@example.test", "parent_id": option("--parent"),
                      "url": "https://linear.app/workspace/issue/%s#comment-c%d" % (key, number),
                      "created_at": "2026-01-01T00:%02d:%02dZ" % divmod(number, 60)})

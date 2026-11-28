@@ -11,14 +11,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from uuid import UUID
 
 
 REPO = Path(__file__).resolve().parents[4]
-
-
-def ruling_id(question):
-    return str(UUID(int=UUID(question).int ^ (1 << 127)))
+DELETE_REFUSED = {"success": False, "identifier": None, "url": None, "data": {"success": False}}
 
 
 def tracker_reply(id, parent, body):
@@ -75,15 +71,25 @@ elif args[:3] in (["comments", "owner-questions", "--id"], ["comments", "owner-q
     sys.stderr.write(sent.stderr)
     sys.exit(sent.returncode)
 elif args[:2] == ["comments", "owner-questions"]:
+    if (root / "questions-unread").exists():
+        print("tracker: refused=questions-read", file=sys.stderr)
+        sys.exit(1)
     ruled = {row["parent_id"] for row in threads if row.get("ruling")}
     print(json.dumps([{"id": row["id"], "reserved": True, "legacy_asks": []}
                       for row in threads if row.get("ruling") is False and row["id"] not in ruled]))
 elif args[:2] == ["comments", "create"] or args[:2] == ["comments", "bulk-list"]:
-    if "--owner-ruling" in args and (root / "settlement-blocked").exists():
-        print("tracker: refused=settlement", file=sys.stderr)
-        sys.exit(1)
+    pending = root / "during-create.json"
+    if "--owner-question" in args and pending.exists():
+        repair = json.loads(pending.read_text())
+        pending.unlink()
+        subprocess.run(repair["args"], cwd=repair["cwd"], env=repair["env"], check=True,
+                       capture_output=True, text=True, timeout=15)
+        (root / "in-flight-proof.json").write_text(json.dumps(
+            {"before": item, "after": json.loads(state.read_text()), "threads": threads}))
     if row in ("comment-failed", "comment-refused", "comment-preexisting", "comment-label-edit", "comment-edited", "rollback-read", "rollback-failed") and not (root / "closing").exists():
         (root / "comment-attempted").touch()
+        if row == "comment-failed":
+            (root / "at-comment-refusal.json").write_text(json.dumps(item))
         if row == "comment-edited":
             item["description"] = json.loads((root / "later-description.json").read_text())
             state.write_text(json.dumps(item))
@@ -116,12 +122,19 @@ elif args[:2] == ["graphql", "--query"] and args[2].startswith("query OwnerTrack
     # Linear's bodyData for the saved comment: the owner's mention is a
     # suggestion_userMentions node carrying the owner's user id.
     node = {"type": "suggestion_userMentions", "attrs": {"id": "owner", "label": "owner.person"}}
-    if row == "mention-missing" or row.startswith("settlement-"):
+    if row in ("mention-missing", "delete-refused"):
         node = {"type": "text", "text": comments[-1].splitlines()[0]}
     elif row == "mention-other":
         node = {"type": "suggestion_userMentions", "attrs": {"id": "someone-else", "label": "someone.else"}}
     doc = {"type": "doc", "content": [{"type": "paragraph", "content": [node]}]}
     print(json.dumps({"comment": {"bodyData": json.dumps(doc)}}))
+elif args[:2] == ["comments", "delete"] and args[2] == question_id.read_text():
+    if row == "delete-refused":
+        print(os.environ["TRACKER_DELETE_REFUSED"])
+        sys.exit(0)
+    comments_path.write_text(json.dumps(comments[:-1]))
+    threads_path.write_text(json.dumps([thread for thread in threads if thread["id"] != args[2]]))
+    print(json.dumps({"success": True}))
 elif args[:2] == ["issues", "update"]:
     if "--assignee" in args and (root / "repair-blocked").exists():
         print("tracker: refused=assign", file=sys.stderr)
@@ -204,9 +217,8 @@ parent = question.get("parentId")
 if parent is None:
     (root / "question-id").write_text(question["id"])
     comments_path.write_text(json.dumps(json.loads(comments_path.read_text()) + [body]))
-email = "owner@example.test" if (root / "personal-credential").exists() else "app@example.test"
 threads.append({"id": question["id"], "parent_id": parent, "body": body,
-                "ruling": parent is not None, "user_email": email,
+                "ruling": parent is not None, "user_email": "app@example.test",
                 "created_at": f"2026-11-22T00:{len(threads):02}:00Z"})
 threads_path.write_text(json.dumps(threads))
 comment = {"id": question["id"], "body": body, "createdAt": "2026-11-22T00:00:00Z",
@@ -221,9 +233,8 @@ def run(source, scratch, bash, only=None):
              "retained_error": True, "comments": True, "rollback_owned": True,
              "rollback_unowned": True, "rollback_notice": True, "comment_refused": True,
              "rollback_labels": True, "comment_form": True, "mention": True,
-             "settlement": True, "rollback_pair": True, "cross_project": True,
-             "personal_ruling": True, "settlement_retention": True, "repair_refusal": True,
-             "rollback_roots": True, "legacy_settlement": True}
+             "comment_delete": True, "rollback_pair": True, "cross_project": True,
+             "repair_refusal": True, "rollback_roots": True}
     if only in (None, "rollback-roots"):
         facts["rollback_roots"] = rollback_roots(scratch, bash, source)
     if only == "rollback-roots":
@@ -243,7 +254,7 @@ def run(source, scratch, bash, only=None):
                         ("comment-refused", False), ("comment-preexisting", False),
                         ("comment-label-edit", False), ("mention-missing", False),
                         ("mention-other", False), ("mention-unread", False),
-                        ("settlement-retried", False), ("settlement-aged", False), ("settlement-legacy", False)):
+                        ("delete-refused", False)):
         if only is not None and row != only:
             continue
         with tempfile.TemporaryDirectory(dir=scratch) as directory:
@@ -273,15 +284,12 @@ def run(source, scratch, bash, only=None):
             previous_comments = ["An existing comment stays."]
             comments_path.write_text(json.dumps(previous_comments))
             (root / "threads.json").write_text("[]")
-            if row.startswith("settlement-"):
-                (root / "settlement-blocked").touch()
-            if row == "mention-missing":
-                (root / "personal-credential").touch()
             message = root / "question"
             message.write_text("Approve the change?\n")
             env = {"PATH": os.environ["PATH"], "HOME": str(root), "TMPDIR": str(root),
                    "TRACKER_CASE": str(root), "TRACKER_ROW": row, "TRACKER_BASH": bash,
                    "TRACKER_LINEAR": str(linear / "scripts/linear.sh"), "TRACKER_CURL_DIR": str(curl_dir),
+                   "TRACKER_DELETE_REFUSED": json.dumps(DELETE_REFUSED),
                    "ORCH_OWNER_EMAIL": "owner@example.test", "ORCH_OWNER_ASK_LABEL": "owner-gated"}
             env.update({key: str(root / key) for key in
                         ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")})
@@ -313,16 +321,15 @@ def run(source, scratch, bash, only=None):
                     and any(line.startswith("Reply to this comment") for line in lines)
                     and lines[-1] == "Requested by the " + root.name + " overseer"
                     and ask_id not in after_comments[-1] and "ask=" not in after_comments[-1])
-            elif row.startswith(("mention-", "settlement-")):
+            elif row == "delete-refused":
                 facts["comments"] &= after_comments[:1] == previous_comments and len(after_comments) == 2
             else:
                 facts["comments"] &= after_comments == previous_comments
             if row in ("comment-failed", "comment-refused", "comment-preexisting", "comment-label-edit",
-                       "mention-missing", "mention-other", "mention-unread") or row.startswith("settlement-"):
+                       "mention-missing", "mention-other", "mention-unread", "delete-refused"):
                 facts["rollback_owned"] &= original != written and after_ask["description"] == original
                 expected_labels = ["added-later", "skills"] if row == "comment-label-edit" else ["skills"]
-                if not row.startswith("settlement-"):
-                    facts["rollback_labels"] &= after_ask["labels"] == expected_labels
+                facts["rollback_labels"] &= after_ask["labels"] == expected_labels
                 if row == "comment-refused":
                     response_file = Path(ask.stderr.partition("error-file=")[2].strip())
                     facts["comment_refused"] &= (pending["tracker_posted"] is False
@@ -346,21 +353,12 @@ def run(source, scratch, bash, only=None):
                     facts["mention"] &= (refused and pending["tracker_posted"] is False
                         and pending.get("tracker_cause") == cause
                         and not any(json.loads(line).get("kind") == "tracker-posted" for line in box))
-                if row.startswith("mention-"):
-                    threads = json.loads((root / "threads.json").read_text())
-                    settled = (pending.get("failed_question") == reserved
-                               and [thread["parent_id"] for thread in threads] == [None, reserved])
-                    facts["settlement"] &= settled
-                    if row == "mention-missing":
-                        facts["personal_ruling"] &= settled
-                        if settled:
-                            reply = tracker_reply("personal-reply", reserved, threads[1]["body"])
-                            (root / "threads.json").write_text(json.dumps([*threads, reply]))
-                            read = mailbox_rows(invoke("owner-answers", "--item", "overseer"))
-                            facts["personal_ruling"] &= (
-                                threads[1]["user_email"] == "owner@example.test"
-                                and [(r["comment"], r["ask"]) for r in read if r["kind"] == "delivered"]
-                                == [(reply["id"], ask_id)])
+                if row == "delete-refused":
+                    prefix = "lane-mail: tracker-unwritten issue=KEN-7 cause=comment-delete error-file="
+                    retained = [Path(line[len(prefix):]) for line in ask.stderr.splitlines() if line.startswith(prefix)]
+                    facts["comment_delete"] &= (len(retained) == 1
+                        and json.loads(retained[0].read_text()) == DELETE_REFUSED
+                        and pending["tracker_posted"] is False)
             elif row == "comment-edited":
                 facts["rollback_unowned"] &= (after_ask["description"] == later
                     and after_ask["labels"] == ["skills"]
@@ -384,7 +382,7 @@ def run(source, scratch, bash, only=None):
             # with neither the owner label nor the owner assignee, a question
             # comment it could not delete included.
             if row in ("comment-failed", "comment-refused", "comment-preexisting", "comment-label-edit",
-                       "comment-edited", "mention-missing", "mention-other", "mention-unread"):
+                       "comment-edited", "mention-missing", "mention-other", "mention-unread", "delete-refused"):
                 facts["rollback_pair"] &= ("owner-gated" not in after_ask["labels"]
                                            and after_ask["assignee"] == "")
             if not posted:
@@ -402,37 +400,6 @@ def run(source, scratch, bash, only=None):
                 error_file = Path(error_path) if error_path else None
                 facts["retained_error"] &= (error_file is not None and error_file.is_file()
                     and error_file.read_bytes() == b"tracker: refused=write\n")
-            if row.startswith("settlement-"):
-                threads_path = root / "threads.json"
-                failed_root = json.loads(threads_path.read_text())[0]
-                reply = tracker_reply("failed-question-reply", reserved, "Answer the original question")
-                flat = tracker_reply("unbound-answer", None, "Unrelated item comment")
-                threads_path.write_text(json.dumps([failed_root, reply, flat]))
-                orch = root / ".agents/skills/orch/scripts"
-                orch.mkdir(parents=True)
-                for name, script in (
-                    ("orch-env", 'printf "%s\\n" "$2"'),
-                    ("orch-runtime", """printf '%s\\n' '{"ok":true,"result":{"archive":null}}'"""),
-                ):
-                    (orch / name).write_text("#!/bin/sh\n" + script + "\n")
-                    (orch / name).chmod(0o755)
-                invoke("compact", "--item", "overseer")
-                if row == "settlement-legacy":
-                    # The old writer reserved this ID and kept only the failed operation.
-                    box = root / "tmp/lane-mail/overseer/to-overseer.jsonl"
-                    rows = [json.loads(line) for line in box.read_text().splitlines()]
-                    failure, = [obj for obj in rows if obj["kind"] == "tracker-failed" and obj["re"] == ask_id]
-                    assert failure.pop("failed_question") == reserved
-                    box.write_text("".join(json.dumps(obj) + "\n" for obj in rows))
-                folded = mailbox_rows(invoke("pending", "--item", "overseer", "--to", "owner"))
-                read = mailbox_rows(invoke("owner-answers", "--item", "overseer"))
-                retained = (
-                    folded[0].get("failed_question") == (None if row == "settlement-legacy" else reserved)
-                    and [(r["comment"], r["ask"]) for r in read if r["kind"] == "delivered"]
-                    == [(reply["id"], ask_id)])
-                if not retained:
-                    print(f"{row}: reply proof failed: {folded[0].get('failed_question')!r}, {read!r}", file=sys.stderr)
-                facts["settlement"] &= retained
             before_close = json.loads(state.read_text())
             calls = (root / "calls.jsonl").read_bytes()
             (root / "closing").touch()
@@ -449,10 +416,6 @@ def run(source, scratch, bash, only=None):
             facts["close_untracked"] &= (after_close == before_close
                 and all(args[:3] == ["comments", "bulk-list", "KEN-7"] or args[:2] == ["comments", "react"]
                         for args in closing))
-            if row.startswith("settlement-"):
-                settled = settled_after_close(root, mail, env, tracker, message, row, ask_id, reserved)
-                fact = {"settlement-aged": "settlement_retention", "settlement-legacy": "legacy_settlement"}
-                facts[fact.get(row, "settlement")] &= settled
             if row == "publish-first" or row.startswith("late-") or row == "repair-refused":
                 facts["repair_refusal" if row == "repair-refused" else "cross_project"] &= cross_project(
                     root, mail, env, tracker, message, row, ask_id, reserved, body)
@@ -468,62 +431,6 @@ def independent_checkout(root, env, name="other-project"):
     other_env.update({key: str(other / key) for key in
                       ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")})
     return other, other_env
-
-
-def settled_after_close(root, mail, env, tracker, message, row, failed_ask, failed_question):
-    item_path = root / "item.json"
-    threads_path = root / "threads.json"
-    original = json.loads(threads_path.read_text())
-
-    def call(args, cwd=root, environment=env):
-        result = subprocess.run(args, cwd=cwd, env=environment, capture_output=True, text=True,
-                                check=True, timeout=20)
-        return result.stdout
-
-    def age_and_compact():
-        date = shutil.which("date", path=env["PATH"])
-        clock = root / "future"
-        clock.mkdir(exist_ok=True)
-        (clock / "date").write_text(f'#!/bin/sh\nif [ "$*" = "-u +%s" ]; then echo $(( $("{date}" -u +%s) + 2592000 )); '
-                                   f'else exec "{date}" "$@"; fi\n')
-        (clock / "date").chmod(0o755)
-        call([*mail, "inbox", "--item", "overseer"])
-        call([*mail, "compact", "--item", "overseer"],
-             environment={**env, "PATH": str(clock) + os.pathsep + env["PATH"]})
-
-    if row != "settlement-legacy":
-        age_and_compact()
-    before_repair = call([*mail, "events", "--item", "overseer"])
-    (root / "settlement-blocked").unlink()
-    if row != "settlement-aged":
-        other, other_env = independent_checkout(root, env)
-        later = call([*mail, "ask", "--item", "overseer", "--to", "owner", "--issue", "KEN-7",
-                      "--do", "Approve the later change", "--wait", "5", "--options", "approve,hold",
-                      "--recommend", "approve", "--effect", "none", "--file", str(message)],
-                     other, other_env).strip().split("=", 1)[1]
-        later_question = (root / "question-id").read_text()
-        newer_marks = json.loads(item_path.read_text())
-
-    repair = call([*mail, "owner-answers", "--item", "overseer"])
-    if row != "settlement-aged":
-        assert json.loads(item_path.read_text()) == newer_marks
-        call([*mail, "resolve", "--item", "overseer", "--id", later, "--text", str(message)], other, other_env)
-        call([str(tracker), "comments", "create", "KEN-7", "--parent", later_question,
-              "--owner-ruling", "--no-attribution", "--body", "This question closed with no answer."], other, other_env)
-        assert call([*mail, "owner-gate", "--item", "overseer", "--id", later], other, other_env) == "owner-gate: held=false\n"
-    after_repair = call([*mail, "events", "--item", "overseer"])
-    age_and_compact()
-    after_compact = call([*mail, "events", "--item", "overseer"])
-    threads = json.loads(threads_path.read_text())
-    return (
-        failed_ask in before_repair and (failed_question in before_repair) == (row != "settlement-legacy")
-        and repair.splitlines()[-1] == "owner-answers: read=read"
-        and '"tracker_settled":true' in after_repair and failed_ask not in after_compact
-        and threads[:len(original)] == original
-        and [r["id"] for r in threads if r["parent_id"] == failed_question and r.get("ruling")]
-        == [ruling_id(failed_question)]
-        and json.loads(item_path.read_text())["labels"] == ["skills"]
-        and json.loads(item_path.read_text())["assignee"] == "")
 
 
 def cross_project(root, mail, env, tracker, message, order, old_ask, old_question, body):
@@ -648,13 +555,26 @@ def action_window(root, bash, source=REPO / "skills/mailbox"):
 
 
 def rollback_roots(scratch, bash, source):
-    for arrived in ("before-baseline", "after-baseline"):
+    for arrived in ("before-baseline", "after-baseline", "settled-marker", "in-flight"):
         with tempfile.TemporaryDirectory(dir=scratch) as directory:
             root = Path(directory)
             fixture = action_window(root, bash, source)
             hook = root / "before-clear.json"
             newer = json.loads(hook.read_text())
             state = root / "item.json"
+            if arrived == "in-flight":
+                hook.unlink()
+                (root / "during-create.json").write_text(json.dumps({
+                    "args": [bash, fixture["mail"], "owner-answers", "--item", "overseer"],
+                    "cwd": str(root), "env": fixture["env"]}))
+                subprocess.run(newer["args"], cwd=newer["cwd"], env=newer["env"], check=True,
+                               capture_output=True, text=True, timeout=20)
+                proof = json.loads((root / "in-flight-proof.json").read_text())
+                published = (root / "question-id").read_text()
+                assert f"`Owner question: {published}`" in proof["before"]["description"]
+                assert all(row["id"] != published for row in proof["threads"])
+                assert proof["after"] == proof["before"] == json.loads(state.read_text())
+                continue
             if arrived == "before-baseline":
                 hook.unlink()
                 subprocess.run(newer["args"], cwd=newer["cwd"], env=newer["env"], check=True,
@@ -663,32 +583,51 @@ def rollback_roots(scratch, bash, source):
             third, env = independent_checkout(root, fixture["env"], "failed-project")
             args = newer["args"].copy()
             args[args.index("--do") + 1] = "Approve the failed attempt"
-            failed = subprocess.run(args, cwd=third, env={**env, "TRACKER_ROW": "mention-missing"},
-                                    check=True, capture_output=True, text=True, timeout=25)
+            if arrived == "settled-marker":
+                settled = subprocess.run(args, cwd=third, env=env, check=True,
+                                         capture_output=True, text=True, timeout=25)
+                ask = settled.stdout.strip().split("=", 1)[1]
+                stale = (root / "question-id").read_text()
+                close_fixture_question(fixture, third, env, ask, stale)
+            else:
+                failed = subprocess.run(args, cwd=third, env={**env, "TRACKER_ROW": "comment-failed"},
+                                        check=True, capture_output=True, text=True, timeout=25)
+                assert "cause=comment" in failed.stderr
+                refused = json.loads((root / "at-comment-refusal.json").read_text())
+                assert "Approve the failed attempt `Owner question: " in refused["description"]
+                stale = refused["description"].split("`Owner question: ", 1)[1].split("`", 1)[0]
             current = json.loads(state.read_text())
             threads = json.loads((root / "threads.json").read_text())
-            failed_root = threads[-2]
-            assert threads[-1]["parent_id"] == failed_root["id"]
             if arrived == "before-baseline":
                 assert current == original, (arrived, original, current)
             else:
-                assert "cause=rollback-unowned" in failed.stderr
-                assert current["description"].startswith(
-                    f"**Owner, what you do:** Approve the failed attempt `Owner question: {failed_root['id']}`\n\n")
+                if arrived == "after-baseline":
+                    assert current["description"] == fixture["body"], current
+                    assert all(row["id"] != stale and row["parent_id"] != stale for row in threads)
+                else:
+                    assert f"`Owner question: {stale}`" in current["description"]
+                    assert any(row.get("ruling") and row["parent_id"] == stale for row in threads)
                 assert current["labels"] == original["labels"] and current["assignee"] == original["assignee"]
-                verify_settled_line_repair(fixture, root, newer, threads, failed_root, current)
+                verify_line_repair(fixture, root, newer, threads, stale, current)
     return True
 
 
-def verify_settled_line_repair(fixture, root, newer, threads, failed_root, before):
+def close_fixture_question(fixture, cwd, env, ask, question):
+    subprocess.run([env["TRACKER_BASH"], fixture["mail"], "resolve", "--item", "overseer", "--id", ask],
+                   cwd=cwd, env=env, check=True, capture_output=True, text=True, timeout=20)
+    subprocess.run([fixture["tracker"], "comments", "create", "KEN-7", "--parent", question,
+                    "--owner-ruling", "--no-attribution", "--body", "This question closed with no answer."],
+                   cwd=cwd, env=env, check=True, capture_output=True, text=True, timeout=15)
+
+
+def verify_line_repair(fixture, root, newer, threads, stale, before):
     state = root / "item.json"
     threads_path = root / "threads.json"
     old_question = fixture["old_question"]
     new_question, = [row["id"] for row in threads if row.get("ruling") is False
-                     and row["id"] not in (old_question, failed_root["id"])]
+                     and row["id"] not in (old_question, stale)]
     new_ask = (root / "new-ask-id").read_text()
     reply = tracker_reply("newer-answer", new_question, "Approve only the newer change")
-    threads_path.write_text(json.dumps([*threads, reply]))
     newer_root = Path(newer["cwd"])
 
     def mailbox(cwd, env, *args):
@@ -697,6 +636,19 @@ def verify_settled_line_repair(fixture, root, newer, threads, failed_root, befor
 
     mailbox(root, fixture["env"], "owner-answers", "--item", "overseer")
     assert json.loads(state.read_text()) == before
+    unread = root / "questions-unread"
+    unread.touch()
+    held = mailbox(newer_root, newer["env"], "owner-answers", "--item", "overseer")
+    assert any(row.get("cause") == "questions-read" for row in mailbox_rows(held))
+    assert json.loads(state.read_text()) == before
+    unread.unlink()
+    tied = [dict(row, created_at="2026-11-22T01:00:00Z")
+            if row["id"] in (old_question, new_question) else row for row in threads]
+    threads_path.write_text(json.dumps(tied))
+    held = mailbox(newer_root, newer["env"], "owner-answers", "--item", "overseer")
+    assert any(row.get("cause") == "question-binding" for row in mailbox_rows(held))
+    assert json.loads(state.read_text()) == before
+    threads_path.write_text(json.dumps([*threads, reply]))
     read = mailbox(newer_root, newer["env"], "owner-answers", "--item", "overseer")
     delivered = [(row["ask"], row["comment"]) for row in mailbox_rows(read) if row["kind"] == "delivered"]
     assert delivered == [(new_ask, reply["id"])]
@@ -708,10 +660,7 @@ def verify_settled_line_repair(fixture, root, newer, threads, failed_root, befor
         (root, fixture["env"], fixture["old_ask"], old_question, "true"),
         (newer_root, newer["env"], new_ask, new_question, "false"),
     ):
-        mailbox(cwd, env, "resolve", "--item", "overseer", "--id", ask)
-        subprocess.run([fixture["tracker"], "comments", "create", "KEN-7", "--parent", question,
-                        "--owner-ruling", "--no-attribution", "--body", "This question closed with no answer."],
-                       cwd=cwd, env=env, check=True, capture_output=True, text=True, timeout=15)
+        close_fixture_question(fixture, cwd, env, ask, question)
         gate = mailbox(cwd, env, "owner-gate", "--item", "overseer", "--id", ask)
         assert gate.stdout == f"owner-gate: held={held}\n"
         if held == "true":

@@ -231,7 +231,7 @@ owner_tracker_unwritten() { # ISSUE CAUSE [ERROR FILE]
 # reader of the folded ask judges the one `reserved` field.
 OWNER_TRACKER_JQ="$MAILBOX_TIME_JQ"'def owner_private:
   .kind == "tracker-posted" or .kind == "tracker-failed" or .kind == "reservation" or .kind == "replacement"
-    or .kind == "owner-presentation" or .kind == "owner-presented" or .kind == "owner-delivered" or .kind == "tracker-settled";
+    or .kind == "owner-presentation" or .kind == "owner-presented" or .kind == "owner-delivered";
 def owner_tracker_public:
   select(owner_private | not);
 def owner_ask_reserved($private):
@@ -261,11 +261,6 @@ def owner_tracker_record($outcomes):
     | if $record.tracker_comment != null then .tracker_comment = $record.tracker_comment else . end
     | if $record.tracker_action_line == false then .tracker_action_line = false else . end
     | if $record.kind == "tracker-failed" then .tracker_cause = $record.cause else . end
-    | if $record.failed_question != null then .failed_question = $record.failed_question else . end
-    | (first($outcomes[] | select(.re == $ask.id and .kind == "tracker-settled")) // null) as $settlement
-    | if $settlement != null then .tracker_settled = true
-        | if $settlement.failed_question != null then .failed_question = $settlement.failed_question else . end
-      else . end
   else . end
   | if .kind == "ask" and .to == "owner" then
       . as $ask | ([$outcomes[] | select(.kind == "replacement" and .re == $ask.id)] | last) as $replacement
@@ -296,8 +291,7 @@ OWNER_REPLACING_JQ='def owner_replacing: .issue == null or .tracker_posted == tr
 OWNER_QUESTION_JQ="$OWNER_REPLACING_JQ"'
 def owner_questions:
   map(select(.kind == "ask" and .to == "owner")) as $asks
-  | [$asks[] | select(.tracker_posted == true or .failed_question != null)
-    | {comment: (.tracker_comment // .failed_question), failed: (.failed_question != null), ask: .id, issue, replaced: null,
+  | [$asks[] | select(.tracker_posted == true) | {comment: .tracker_comment, ask: .id, issue, replaced: null,
       item: {ref: (.identity.identifier // .issue), uuid: .identity.uuid}}] as $own
   | $own + ([$asks[] | select(owner_replacing) | . as $by | (.replaces // [])[]
         | select((.tracker_comment | type) == "string")
@@ -369,13 +363,23 @@ owner_tracker_questions() { # TRACKER COMMENTS_REF
       then . else error("owner-questions-invalid") end'
 }
 
-owner_tracker_question_id() { # TRACKER ASK
-  "$1" comments owner-questions --id "$2" | jq -er 'strings | select(length > 0)'
-}
-
-owner_tracker_settle() { # TRACKER COMMENTS_REF QUESTION
-  "$1" comments create "$2" --parent "$3" --owner-ruling --no-attribution \
-    --body 'This question closed with no answer.' | jq -e '.success == true' >/dev/null
+# A repair may write only for the newest standing question bound to this
+# ask. The bulk snapshot supplies order, and the last tracker read supplies
+# the complete current set. An unknown or tied root grants no write.
+owner_tracker_bound_latest() { # TRACKER ISSUE COMMENTS_REF WORK ASK QUESTION [STALE_MARK]
+  local questions
+  questions="$(owner_tracker_questions "$1" "$3" 2>"$4/tracker.err")" ||
+    { OWNER_TRACKER_GATE_CAUSE=questions-read; return 1; }
+  jq -e --arg issue "$2" --arg ask "$5" --arg question "$6" --arg stale "${7:-}" --slurpfile comments "$4/tracker-comments" '
+    map(.id) as $standing
+    | [ .[] | select(if $question != "" then .id == $question else any(.legacy_asks[]?; . == $ask) end) | .id ] as $bound
+    | [ $comments[0][$issue][]? | select((.parent_id // "") == "" and (.id | IN($standing[]))) ] as $roots
+    | ($standing | index($stale) == null)
+      and ($roots | map(.id) | sort) == ($standing | sort)
+      and ($bound | length == 1)
+      and (($roots | map(.created_at) | max) as $latest
+        | [$roots[] | select(.created_at == $latest) | .id] == $bound)' <<<"$questions" >/dev/null ||
+    { OWNER_TRACKER_GATE_CAUSE=question-binding; return 1; }
 }
 
 # The owner label and the owner assignee on an item, set from the item's
@@ -393,7 +397,7 @@ owner_tracker_settle() { # TRACKER COMMENTS_REF QUESTION
 # label no label of this item's; a `withdrawn` one is an ask whose post
 # failed, whose question comment, if one is left, is no question. The
 # item's question comments, every mailbox's, are `comments owner-questions`
-# on COMMENTS_REF: one no open ask names stands for another
+# on COMMENTS_REF: one no open or withdrawn ask names stands for another
 # mailbox's ask until its ruling, unless it is unreserved and a closed or
 # named ask names it (a question posted before reserved ids, closed with no
 # ruling). The labels the gate takes off are the configured one and those
@@ -403,7 +407,7 @@ owner_tracker_settle() { # TRACKER COMMENTS_REF QUESTION
 # failed step and its tracker stderr in WORK/tracker.err.
 owner_tracker_gate() { # MODE TRACKER WORK ISSUE COMMENTS_REF ASKS [OWNER] [ITEM]
   local mode="$1" tracker="$2" work="$3" issue="$4" ref="$5" asks="$6" owner="${7:-}" item="${8:-}"
-  local questions='[]' plan field value held=false
+  local questions='[]' plan field value held=false ask question
   OWNER_TRACKER_HELD=false
   if [[ -z "$owner" ]]; then
     owner="$(owner_tracker_owner "$tracker" "$work")" || { OWNER_TRACKER_GATE_CAUSE=owner-read; return 1; }
@@ -423,7 +427,7 @@ owner_tracker_gate() { # MODE TRACKER WORK ISSUE COMMENTS_REF ASKS [OWNER] [ITEM
       | if ($ask.tracker_comment | type) == "string" then $ask.tracker_comment == $q.id
         else any($q.legacy_asks[]?; . == $ask.id) end;
     def named($q; $states): any($asks[] | select(.state as $state | $states | index($state)); names($q));
-    any($questions[]; . as $q | (named($q; ["open"]) | not)
+    any($questions[]; . as $q | (named($q; ["open", "withdrawn"]) | not)
       and ($q.reserved or (named($q; ["closed", "named"]) | not))) as $held
     | ([$asks[] | select(.state == "open") | .tracker_label // $label]
        + (if $held then [$label] else [] end) | unique) as $standing
@@ -445,6 +449,11 @@ owner_tracker_gate() { # MODE TRACKER WORK ISSUE COMMENTS_REF ASKS [OWNER] [ITEM
     value="$(jq -r --arg field "$field" '.[$field] | if . == null then "keep"
       else (if type == "array" then join(",") else . end) | if . == "" then "clear" else "set " + . end end' <<<"$plan")" ||
       { OWNER_TRACKER_GATE_CAUSE=prepare; return 1; }
+    if [[ "$mode" == repair && "$value" != keep ]]; then
+      ask="$(jq -r '.[0].id' <<<"$asks")" && question="$(jq -r '.[0].tracker_comment // ""' <<<"$asks")" ||
+        { OWNER_TRACKER_GATE_CAUSE=prepare; return 1; }
+      owner_tracker_bound_latest "$tracker" "$issue" "$ref" "$work" "$ask" "$question" || return 1
+    fi
     case "$value" in
       clear) "$tracker" issues update "$issue" "--clear-$field" >"$work/tracker.out" 2>"$work/tracker.err" || return 1 ;;
       set\ *) "$tracker" issues update "$issue" "--$field" "${value#set }" >"$work/tracker.out" 2>"$work/tracker.err" || return 1 ;;
@@ -475,8 +484,8 @@ owner_tracker_mentioned() { # TRACKER COMMENT OWNER_ID
 # shows the owner's mention. Returns 0 on a posted ask and 1 on any failure,
 # with OWNER_TRACKER_CAUSE naming it and OWNER_TRACKER_DESCRIBED saying
 # whether the action line was written, which the rollback restores.
-owner_tracker_post() { # TRACKER WORK ISSUE COMMENT_ISSUE ASK_ID DESCRIPTION OWNER_ID QUESTION
-  local tracker="$1" work="$2" issue="$3" comment_issue="$4" ask_id="$5" description="$6" owner_id="$7" question="$8"
+owner_tracker_post() { # TRACKER WORK ISSUE COMMENT_ISSUE ASK_ID DESCRIPTION OWNER_ID
+  local tracker="$1" work="$2" issue="$3" comment_issue="$4" ask_id="$5" description="$6" owner_id="$7"
   local comment_file="$work/tracker-comment-lined" comment_error comment_id mentioned
   OWNER_TRACKER_DESCRIBED=0
   # The Linear package refuses, before any write, a description write to an
@@ -512,17 +521,24 @@ owner_tracker_post() { # TRACKER WORK ISSUE COMMENT_ISSUE ASK_ID DESCRIPTION OWN
       comment_error="$work/tracker.out"
     fi
   fi
-  OWNER_TRACKER_COMMENT="$question"
   owner_tracker_unwritten "$issue" "$OWNER_TRACKER_CAUSE" ${comment_error:+"$comment_error"}
+  # An unposted ask leaves no question comment: the chat carries it, and no
+  # reader follows a reply to a comment the ask does not record.
+  # `comments delete` exits 0 on a refused delete too, so its answer is judged
+  # as the create's is.
   if [[ -n "$comment_id" ]]; then
-    owner_tracker_settle "$tracker" "$comment_issue" "$comment_id" 2>"$work/tracker.err" ||
-      owner_tracker_unwritten "$issue" rollback-failed-question "$work/tracker.err"
+    if "$tracker" comments delete "$comment_id" >"$work/tracker-delete.out" 2>"$work/tracker-delete.err"; then
+      jq -e '.success == true' "$work/tracker-delete.out" >/dev/null 2>&1 ||
+        owner_tracker_unwritten "$issue" comment-delete "$work/tracker-delete.out"
+    else
+      owner_tracker_unwritten "$issue" comment-delete "$work/tracker-delete.err"
+    fi
   fi
   return 1
 }
 
 owner_tracker_ask() { # TRACKER ENVELOPE WORK DIRECTORY ASKER
-  local tracker="$1" envelope="$2" work="$3" asker="$4" issue current owner description latest owns_description original_description
+  local tracker="$1" envelope="$2" work="$3" asker="$4" issue current owner description latest owns_description original_description rollback
   local workspace ask_id comment_issue question form asks
   OWNER_TRACKER_POSTED=0
   OWNER_TRACKER_COMMENT=""
@@ -540,7 +556,7 @@ owner_tracker_ask() { # TRACKER ENVELOPE WORK DIRECTORY ASKER
     OWNER_TRACKER_CAUSE=workspace-read; owner_tracker_unwritten "$issue" "$OWNER_TRACKER_CAUSE"; return 0;
   }
   # The ID the question comment posts under, which marks the action line.
-  question="$(owner_tracker_question_id "$tracker" "$ask_id" 2>"$work/tracker.err")" || {
+  question="$("$tracker" comments owner-questions --id "$ask_id" 2>"$work/tracker.err" | jq -er 'strings | select(length > 0)')" || {
     OWNER_TRACKER_CAUSE=question-id; owner_tracker_unwritten "$issue" "$OWNER_TRACKER_CAUSE"; return 0;
   }
   # Read standing roots before the description snapshot used for rollback.
@@ -578,7 +594,7 @@ owner_tracker_ask() { # TRACKER ENVELOPE WORK DIRECTORY ASKER
     OWNER_TRACKER_CAUSE="$OWNER_TRACKER_GATE_CAUSE"
     owner_tracker_unwritten "$issue" "$OWNER_TRACKER_CAUSE" "$work/tracker.err"
   elif owner_tracker_post "$tracker" "$work" "$issue" "$comment_issue" "$ask_id" "$description" \
-       "$(jq -r '.id' <<<"$owner")" "$question"; then
+       "$(jq -r '.id' <<<"$owner")"; then
     return 0
   fi
   # The rollback. The description is restored only while the fresh read
@@ -597,14 +613,26 @@ owner_tracker_ask() { # TRACKER ENVELOPE WORK DIRECTORY ASKER
         owner_tracker_unwritten "$issue" rollback-questions "$work/pre-post.err"
       elif ! owner_tracker_questions "$tracker" "$comment_issue" >"$work/rollback-questions" 2>"$work/tracker-rollback.err"; then
         owner_tracker_unwritten "$issue" rollback-questions "$work/tracker-rollback.err"
-      elif ! jq -e --slurpfile before "$work/pre-post-questions" --arg failed "$question" --arg original "${original_description%.}" '
-          all(.[]; .id as $id | $id == $failed or any($before[0][]; .id == $id)
-            or ($original | split("\n")[0] | endswith("`Owner question: " + $id + "`")))' \
-          "$work/rollback-questions" >/dev/null; then
-        owner_tracker_unwritten "$issue" rollback-unowned
-      elif ! "$tracker" issues update "$issue" --description "${original_description%.}" \
-        >"$work/tracker-rollback.out" 2>"$work/tracker-rollback.err"; then
-        owner_tracker_unwritten "$issue" rollback-update "$work/tracker-rollback.err"
+      else
+        rollback=none
+        if jq -e --slurpfile before "$work/pre-post-questions" --arg failed "$question" --arg original "${original_description%.}" '
+            all(.[]; .id as $id | $id == $failed or any($before[0][]; .id == $id)
+              or ($original | split("\n")[0] | endswith("`Owner question: " + $id + "`")))' \
+            "$work/rollback-questions" >/dev/null; then
+          rollback=restore
+        elif [[ "$OWNER_TRACKER_CAUSE" == comment ]] &&
+          jq -e --arg failed "$question" 'all(.[]; .id != $failed)' "$work/rollback-questions" >/dev/null; then
+          # Only the failed writer knows a missing root has reached terminal
+          # failure. Drop its exact action without restoring an older one.
+          original_description="$(jq -nr --arg written "$description" "$OWNER_ACTION_JQ"' $written | owner_action_body + "."')" || return 1
+          rollback=strip
+        fi
+        if [[ "$rollback" == none ]]; then
+          owner_tracker_unwritten "$issue" rollback-unowned
+        elif ! "$tracker" issues update "$issue" --description "${original_description%.}" \
+          >"$work/tracker-rollback.out" 2>"$work/tracker-rollback.err"; then
+          owner_tracker_unwritten "$issue" rollback-update "$work/tracker-rollback.err"
+        fi
       fi
     fi
   fi

@@ -5885,7 +5885,8 @@ fn owner_tracker_answers_are_handed_back_and_due_tracker_asks_closed_after_a_who
             "issues update": {"body": {}},
             // The reserved question ID, as `comments owner-questions --id`
             // prints it: the one the question then posts under.
-            "comments owner-questions": {"body": comment},
+            "comments owner-questions --id": {"body": comment},
+            "comments owner-questions": {"body": []},
             "comments create": {"body": {"success": true, "data": {"success": true, "comment": {"id": comment}}}},
             // The saved comment read back, mentioning the owner.
             "graphql OwnerTrackerComment": {"body": {"comment": {"bodyData": json!({"type": "doc",
@@ -5952,8 +5953,13 @@ fn owner_tracker_answers_are_handed_back_and_due_tracker_asks_closed_after_a_who
         "assignee": {"id": "maya", "name": "Maya Owner"},
         "labels": {"pageInfo": {"hasNextPage": false},
             "nodes": [{"name": "skills"}, {"name": "owner-gated"}]}}}});
-    world.linear("graphql OwnerAskItem", item.clone());
-    world.linear("graphql OwnerTracker", item);
+    let mut before_repair = item.clone();
+    before_repair["body"]["issue"]["description"] = json!(body);
+    world.linear("graphql OwnerTracker", before_repair);
+    world.linear(
+        "comments owner-questions KEN-7",
+        json!({"body": [{"id": "question-1", "reserved": true, "legacy_asks": []}]}),
+    );
     world.linear(
         "comments bulk-list",
         json!({"body": {"KEN-7": [
@@ -6040,6 +6046,8 @@ fn owner_tracker_answers_are_handed_back_and_due_tracker_asks_closed_after_a_who
     // closes no due ask: the pass is not failed, its own lines stand, and
     // the read's cause is said.
     let later = ask("KEN-9", "question-3");
+    world.linear("graphql OwnerAskItem", item.clone());
+    world.linear("graphql OwnerTracker", item);
     world.linear(
         "issues list --assignee",
         json!({"exit": 1, "stderr": "linear: auth-failed source=api-key"}),
