@@ -7365,11 +7365,25 @@ fn a_codex_start_whose_session_appears_at_its_first_turn_types_its_brief_then_bi
     let brief = Path::new(intent["phase"]["brief"].as_str().unwrap());
     let text = std::fs::read_to_string(brief)
         .unwrap_or_else(|e| panic!("the brief left with the launch: {} {e}", brief.display()));
+    let turns = codex_turns(&account);
     assert_eq!(
-        codex_turns(&account),
+        turns,
         vec![text.trim_end().to_owned()],
         "the start typed the file the launch wrote, once"
     );
+    for instruction in [
+        "handoff at tmp/handoffs/OVERSEER-HANDOFF.md",
+        "follow with unified exec (exec_command) and a 600-second process deadline",
+        "poll its session_id with write_stdin, empty chars and yield_time_ms 300000",
+        "read the mailbox and handle all new watch log lines",
+        "re-arm from the next unhandled line",
+        "Keep the turn open between polls",
+    ] {
+        assert!(
+            turns[0].contains(instruction),
+            "missing {instruction}: {turns:?}"
+        );
+    }
     assert_eq!(units_started(&bin), 1, "the controller's one watch");
     let state = runner
         .state_dir()
