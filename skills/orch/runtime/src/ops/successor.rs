@@ -26,12 +26,22 @@ pub const HANDOFF: &str = "tmp/handoffs/OVERSEER-HANDOFF.md";
 /// command.
 pub fn brief(harness: Harness, handoff: &str) -> String {
     const TAKEOVER: &str = ".agents/skills/orch/workflows/oversee-takeover.md";
+    let takeover = format!(
+        "Read .agents/skills/orch/SKILL.md and follow {TAKEOVER} with the overseer handoff at {handoff}"
+    );
     match harness {
         Harness::Pi => {
             format!("/skill:orch follow {TAKEOVER} with the overseer handoff at {handoff}")
         }
-        Harness::Claude | Harness::Codex | Harness::Copilot => format!(
-            "Read .agents/skills/orch/SKILL.md and follow {TAKEOVER} with the overseer handoff at {handoff}"
+        Harness::Claude | Harness::Copilot => takeover,
+        Harness::Codex => format!(
+            "{takeover}. Keep the watch inside this turn as described in \
+             .agents/skills/orch/references/codex-runtime.md § Standing watch. Start the numbered \
+             follow with unified exec (exec_command) and a 600-second process deadline. \
+             Immediately poll its session_id with write_stdin, empty chars and yield_time_ms 300000. \
+             On each return read the mailbox and handle all new watch log lines. Poll the same \
+             session again while it runs. On exit or deadline, re-arm from the next unhandled line. \
+             Keep the turn open between polls."
         ),
     }
 }
