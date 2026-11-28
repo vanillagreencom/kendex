@@ -2,9 +2,9 @@
 
 ## Consumer-impacting changes
 
-### Unreleased
+### 2.0.15
 
-- With compact user messages on, a redraw of a long session takes less CPU. Each user message keeps its drawn card until its text, width, theme or settings change, and sessions with more than 256 user messages no longer redraw every message from scratch on each frame. Messages look the same.
+- With compact user messages on, redraws of long sessions use less CPU. The renderer reuses user-message layouts and caches cards that fit its memory limit, including in sessions with more than 256 user messages. Messages look the same.
 
 ### 2.0.14
 

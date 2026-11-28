@@ -161,13 +161,14 @@ interface UserMessageLayout {
 	markdown: Markdown;
 	width?: number;
 	lines?: string[];
-	// The framed card drawn from `lines` at `framedWidth`.
-	framedLines?: string[];
-	framedWidth?: number;
-	framed?: string[];
+	framed?: { width: number; lines: string[] };
 }
 // One layout per displayed message, released with the message: every frame redraws every message.
 let userMessageLayouts = new WeakMap<object, UserMessageLayout>();
+
+function userLinesFitCache(lines: string[]): boolean {
+	return lines.reduce((size, line) => size + line.length, 0) <= USER_LAYOUT_MAX_CHARS;
+}
 
 function renderRawUserMessageLines(component: any, width: number, theme: any, cwd?: string): string[] | undefined {
 	const text = typeof component?.text === "string" ? component.text : undefined;
@@ -189,9 +190,10 @@ function renderRawUserMessageLines(component: any, width: number, theme: any, cw
 	}
 	if (layout.lines && layout.width === width) return layout.lines;
 	const lines = layout.markdown.render(width);
-	if (text.length <= USER_LAYOUT_MAX_CHARS && lines.reduce((size, line) => size + line.length, 0) <= USER_LAYOUT_MAX_CHARS) {
+	if (text.length <= USER_LAYOUT_MAX_CHARS && userLinesFitCache(lines)) {
 		layout.width = width;
 		layout.lines = lines;
+		layout.framed = undefined;
 		userMessageLayouts.set(component, layout);
 	} else {
 		userMessageLayouts.delete(component);
@@ -202,12 +204,10 @@ function renderRawUserMessageLines(component: any, width: number, theme: any, cw
 function renderFramedUserMessage(component: object, rawLines: string[], width: number, draw: () => string[]): string[] {
 	const layout = userMessageLayouts.get(component);
 	if (layout?.lines !== rawLines) return draw();
-	if (layout.framedLines !== rawLines || layout.framedWidth !== width) {
-		layout.framed = draw();
-		layout.framedLines = rawLines;
-		layout.framedWidth = width;
-	}
-	return layout.framed!;
+	if (layout.framed?.width === width) return layout.framed.lines;
+	const lines = draw();
+	layout.framed = userLinesFitCache(lines) ? { width, lines } : undefined;
+	return lines;
 }
 
 export function installUserMessageRenderer(pi: ExtensionAPI, UserMessageComponent: any): void {
@@ -225,6 +225,7 @@ export function installUserMessageRenderer(pi: ExtensionAPI, UserMessageComponen
 			const layout = userMessageLayouts.get(this);
 			if (layout) {
 				layout.lines = undefined;
+				layout.framed = undefined;
 				layout.markdown.invalidate();
 			}
 			state!.originalInvalidate?.call(this);
@@ -240,7 +241,7 @@ export function installUserMessageRenderer(pi: ExtensionAPI, UserMessageComponen
 				const frameWidth = stableRenderWidth(width, cwd);
 				const rawLines = renderRawUserMessageLines(this, Math.max(1, frameWidth - 2), theme, cwd);
 				if (rawLines) {
-					return renderFramedUserMessage(this, rawLines, width, () =>
+					return renderFramedUserMessage(this, rawLines, frameWidth, () =>
 						appendUserMessageBreak(renderUserMessageBorder(rawLines, frameWidth, theme, cwd, true), width, cwd));
 				}
 			}

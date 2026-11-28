@@ -5,6 +5,7 @@ import { useWorld } from "./helpers/world.js";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { clearPackageConfigCache } from "../tool-renderer/package-config.js";
+import { stableRenderWidth } from "../tool-renderer/ansi.js";
 
 const world = useWorld();
 
@@ -78,7 +79,7 @@ test("user layouts bypass oversized content and keep every message's layout past
 	expect(__test.renderRawUserMessageLines(component, 80, theme)).not.toBe(oversized);
 });
 
-test("the framed user card is reused until its lines or width change", () => {
+test("framed user cards are reused while their lines and width match and the frame fits the cache", () => {
 	const theme = { fg: (_token: string, text: string) => text };
 	const ui = { theme };
 	class Message {
@@ -96,6 +97,15 @@ test("the framed user card is reused until its lines or width change", () => {
 		expect(component.render(50)).not.toBe(first);
 		component.text = "changed";
 		expect(component.render(50).join("\n")).toContain("changed");
+
+		component.text = "short  \n".repeat(500) + "last";
+		const width = 120;
+		const rawWidth = stableRenderWidth(width, world().cwd) - 2;
+		const raw = __test.renderRawUserMessageLines(component, rawWidth, theme, world().cwd);
+		const oversized = component.render(width);
+		expect(oversized.reduce((size, line) => size + line.length, 0)).toBeGreaterThan(65_536);
+		expect(__test.renderRawUserMessageLines(component, rawWidth, theme, world().cwd)).toBe(raw);
+		expect(component.render(width)).not.toBe(oversized);
 	} finally {
 		handlers.get("session_shutdown")!();
 	}
