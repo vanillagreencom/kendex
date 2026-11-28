@@ -17,9 +17,8 @@
 # pid has exited, one with no run at all. Transcripts carry the command the
 # way Claude Code records a Bash call that outlasted its timeout (the call,
 # then a result naming only the background output file), the way a Codex
-# rollout records an exec_command call (the arguments as one JSON string), and
-# the way each harness records a stop this hook held (its stderr as a user
-# message).
+# rollout records a direct exec_command call and a hosted code-mode command
+# execution, and the way each harness records a stop this hook held.
 #
 # HOOK_UNDER_TEST overrides the script under test so the must-fail controls
 # (a planted copy per rule) run against these same rows.
@@ -76,8 +75,8 @@ mkdir -p "$RUN_DIR" "$TMP_ROOT/home"
 # --- The worktrees ----------------------------------------------------------
 # The runtime creates job.err before its start record. An attached runner
 # holds the run by its owner's pid and start identity until a verdict lands.
-plant_run() { # WORKTREE -> the run directory
-  local dir="$1/tmp/dev-validate-planted"
+plant_run() { # WORKTREE [RUN-ID] -> the run directory
+  local dir="$1/tmp/dev-validate-${2:-planted}"
   mkdir -p "$dir"
   : >"$dir/job.err"
   printf 'worktree=%s\nstart=1769600000\nquiet-secs=660\npoll-secs=30\nclass=standard\ndocs-only=false\nvalidate-mode=full\nvalidate-base=\nhead=%040d\n' "$1" 0 >"$dir/start"
@@ -106,6 +105,9 @@ WT_DONE="$TMP_ROOT/wt.done"
 RUN_DONE="$(plant_run "$WT_DONE")"
 record_runner "$RUN_DONE" "$PLANTED"
 printf 'guard-exit=0 at=2026-10-06T15:02:00Z\n' >"$RUN_DONE/exit"
+RUN_PREVIOUS="$(plant_run "$WT_LIVE" previous)"
+record_runner "$RUN_PREVIOUS" "$PLANTED"
+printf 'guard-exit=0 at=2026-10-06T15:02:00Z\n' >"$RUN_PREVIOUS/exit"
 WT_GONE="$TMP_ROOT/wt.gone"
 RUN_GONE="$(plant_run "$WT_GONE")"
 perl -e '$| = 1; print "ready\n"; while (<STDIN>) {}' \
@@ -125,12 +127,20 @@ WT_REMOVED="$TMP_ROOT/wt.removed"
 # A shell command as each harness records it, encoded by jq as the harness
 # encodes it: Claude Code's Bash tool_use input in its JSON line, and Codex's
 # exec_command arguments, a JSON string of their own inside the rollout's.
-recorded() { # HARNESS COMMAND
+recorded() { # HARNESS COMMAND [HOSTED-OUTPUT [HOSTED-EXIT]]
   case "$1" in
     claude) jq -cn --arg c "$2" \
       '{type: "assistant", message: {content: [{type: "tool_use", name: "Bash", input: {command: $c, timeout: 600000}}]}}' ;;
     codex) jq -cn --arg c "$2" --arg w "$RUN_DIR" \
       '{type: "response_item", payload: {type: "function_call", name: "exec_command", arguments: ({cmd: $c, workdir: $w} | tojson)}}' ;;
+    # Native event from the Codex CLI 0.172.0 KEN-5963 hosted probe. The tool
+    # returned state=running with exit 3, recorded as "failed" in this event.
+    # MEM-526 comment 8cb0ff0f records the same launcher and early finish.
+    hosted) jq -cn --arg c "$2" --arg output "${3:-}" --argjson exit "${4:-3}" \
+      '{type: "event_msg", payload: {type: "item_completed", item: {type: "CommandExecution",
+        command: ["/bin/bash", "-lc", $c], parsed_cmd: [{type: "unknown", cmd: $c}],
+        source: "unified_exec_startup", status: (if $exit == 0 then "completed" else "failed" end),
+        exit_code: $exit, aggregated_output: $output}}}' ;;
   esac
 }
 claude_call() { # WORKTREE — a Bash call that outlasted its timeout
@@ -139,6 +149,22 @@ claude_call() { # WORKTREE — a Bash call that outlasted its timeout
 }
 codex_call() { # WORKTREE — an exec_command call in a rollout
   recorded codex ".agents/skills/orch/scripts/orch-runtime validate entry --validate-mode range --base abc123 --worktree $1"
+}
+hosted_started() { # RUN-DIR — the start receipt in the native exit-3 result
+  printf 'state=started run-dir=%s log=%s/log sentinel=%s/exit quiet-secs=660 poll-secs=1 memory-bound=7710285824 rule=host class=standard docs-only=false\nstate=running elapsed-secs=2 run-dir=%s\n' "$1" "$1" "$1" "$1"
+}
+hosted_call() { # WORKTREE RUN-DIR — the launcher from the hosted validation probe
+  recorded hosted "DEV_VALIDATE_CMD='printf \"%s\\n\" KEN5963_NATIVE_PROBE; sleep 9' .agents/skills/orch/scripts/orch-runtime validate entry --reproduce --no-private-env --worktree \"$1\" --budget 1 --poll 1" "$(hosted_started "$2")"
+}
+hosted_wait() { # RUN-DIR [finished] — the launcher and result of a native wait
+  local output rc=3
+  if [ "${2:-}" = finished ]; then
+    rc=0
+    output=$(printf 'state=done guard-exit=0 at=2026-11-28T18:36:11Z validate=pass run-dir=%s log=%s/log\n' "$1" "$1")
+  else
+    output="state=running elapsed-secs=2 run-dir=$1"
+  fi
+  recorded hosted ".agents/skills/orch/scripts/orch-runtime validate entry --wait --run-dir $1 --budget 1" "$output" "$rc"
 }
 claude_wait() { # RUN-DIR — the --wait call a hold names
   recorded claude ".agents/skills/orch/scripts/orch-runtime validate entry --wait --run-dir $1"
@@ -175,6 +201,42 @@ transcript none '{"type":"user","message":{"content":[{"type":"tool_result","con
 # Only the shell calls recorded() emits establish an executed start or wait.
 READ_COMMAND=".agents/skills/orch/scripts/orch-runtime validate entry --worktree $WT_LIVE"
 READ_WAIT=".agents/skills/orch/scripts/orch-runtime validate entry --wait --run-dir $RUN_LIVE"
+transcript live-hosted "$(hosted_call "$WT_LIVE" "$RUN_LIVE")"
+# Codex 0.172.0 full-mode probe with a carried base: combined output puts the
+# option notice before the exit-3 start and running lines.
+transcript live-hosted-after-notice "$(recorded hosted \
+  "DEV_VALIDATE_CMD='printf \"%s\\n\" KEN5963_PREFACE_PROBE; sleep 9' $READ_COMMAND --reproduce --no-private-env --validate-mode full --base 47005e9 --budget 1 --poll 1" \
+  "$(printf 'validate: option-ignored option=--base validate-mode=full\n'; hosted_started "$RUN_LIVE")")"
+transcript done-hosted "$(hosted_call "$WT_DONE" "$RUN_DONE")"
+transcript hosted-previous "$(hosted_call "$WT_LIVE" "$RUN_PREVIOUS")"
+transcript hosted-refused "$(recorded hosted "$READ_COMMAND" "orch-runtime-validate-entry: run-live run-dir=$RUN_LIVE" 2)"
+transcript hosted-follow "$(recorded hosted "$READ_COMMAND --wait --run-id dev-validate-planted" "state=running elapsed-secs=2 run-dir=$RUN_LIVE")"
+transcript hosted-inspect "$(recorded hosted "$READ_COMMAND --resolve-mode" 'validate-mode=full' 0)"
+transcript hosted-held "$(hosted_call "$WT_LIVE" "$RUN_LIVE"; codex_hold "$RUN_LIVE")"
+transcript hosted-held-waited "$(hosted_call "$WT_LIVE" "$RUN_LIVE"; codex_hold "$RUN_LIVE"
+  hosted_wait "$RUN_LIVE")"
+transcript hosted-held-waited-other "$(hosted_call "$WT_LIVE" "$RUN_LIVE"; codex_hold "$RUN_LIVE"
+  hosted_wait "$RUN_PREVIOUS" finished)"
+transcript hosted-waited-held "$(hosted_call "$WT_LIVE" "$RUN_LIVE"; hosted_wait "$RUN_LIVE"
+  codex_hold "$RUN_LIVE")"
+START_RECEIPT=$(hosted_started "$RUN_LIVE")
+transcript hosted-outer-only "$(jq -cn --arg c "$READ_COMMAND" --arg result "$START_RECEIPT" '
+  {type: "response_item", payload: {type: "custom_tool_call", name: "exec",
+    input: ("text(await tools.exec_command(" + ({cmd: $c} | tojson) + "))")}},
+  {type: "response_item", payload: {type: "custom_tool_call_output", output: $result}}')"
+transcript hosted-argument "$(recorded hosted "printf '%s\\n' '$START_RECEIPT' '$READ_COMMAND'" "$START_RECEIPT" 0)"
+transcript hosted-skipped "$(recorded hosted "false && $READ_COMMAND")"
+transcript hosted-help "$(recorded hosted "$READ_COMMAND --help")"
+transcript hosted-comment "$(recorded hosted "true # $READ_COMMAND")"
+transcript hosted-heredoc "$(recorded hosted "cat <<'EOF'
+$READ_COMMAND
+EOF")"
+transcript hosted-wait-argument "$(hosted_call "$WT_LIVE" "$RUN_LIVE"; codex_hold "$RUN_LIVE"
+  recorded hosted "printf '%s\\n' $READ_WAIT")"
+transcript legacy-here-string-start "$(recorded claude "cat <<< 'input'
+$READ_COMMAND")"
+transcript legacy-here-string-data "$(recorded claude "cat <<< '$READ_COMMAND'
+.agents/skills/orch/scripts/orch-runtime validate entry --worktree $WT_DONE")"
 for harness in claude codex; do
   case "$harness" in
     claude)
@@ -193,6 +255,7 @@ for harness in claude codex; do
       ;;
   esac
   transcript "read-$harness" "$READ_RECORDS"
+  transcript "argument-$harness" "$(recorded "$harness" "printf '%s\\n' $READ_COMMAND")"
   transcript "held-read-wait-$harness" "$(recorded "$harness" "$READ_COMMAND"; "${harness}_hold" "$RUN_LIVE")
 $READ_WAIT_RECORD"
 done
@@ -283,7 +346,7 @@ farm() { # NAME TOOL...
   done
   printf '%s' "$dir"
 }
-FARM_NO_JQ="$(farm no-jq git cat grep awk)"
+FARM_NO_JQ="$(farm no-jq git cat awk)"
 FARM_NONE="$(farm none)"
 # agent-runtime's planted cargo, first on PATH for the unbuilt rows, so a
 # build the hook or its reader starts runs no real build.
@@ -339,12 +402,13 @@ payload_of() { # SPEC
 #   under  `wait` where the exact --wait command for the live run stands on
 #          a line of its own, `cause` where the reader's own words stand under
 #          the first line, `-` where neither is asserted
+CONTROL_STOP_LABELS=""
 stop_rows() {
   local row label world path spec rc_want first_want under got extra
   while IFS='|' read -r label world path spec rc_want first_want under; do
     [ -n "$label" ] || continue
-    if [ -n "${STOP_ROW_LABELS:-}" ]; then
-      case $'\n'"$STOP_ROW_LABELS"$'\n' in
+    if [ -n "$CONTROL_STOP_LABELS" ]; then
+      case $'\n'"$CONTROL_STOP_LABELS"$'\n' in
         *$'\n'"$label"$'\n'*) ;;
         *) continue ;;
       esac
@@ -374,8 +438,31 @@ stop_rows() {
   done <<ROWS
 a live run named by a Claude Code call that outlasted its timeout is refused|orch|-|agent:live-claude|2|dev-stop-check: running=$RUN_LIVE|wait
 a live run named by a Codex exec_command call is refused|orch|-|agent:live-codex|2|dev-stop-check: running=$RUN_LIVE|wait
+a hosted Codex command execution holds the stop for its live run|codex|-|agent:live-hosted|2|dev-stop-check: running=$RUN_LIVE|wait
+a hosted Codex start after an option notice holds for its live run|codex|-|agent:live-hosted-after-notice|2|dev-stop-check: running=$RUN_LIVE|wait
+a hosted Codex run with its verdict passes|codex|-|agent:done-hosted|0|-|-
+an earlier hosted start does not hold on a later live run in the same worktree|codex|-|agent:hosted-previous|0|-|-
+a hosted refusal does not attach the worker to the live run|codex|-|agent:hosted-refused|0|-|-
+following another seat does not attach the worker to the live run|codex|-|agent:hosted-follow|0|-|-
+hosted mode inspection does not attach the worker to the live run|codex|-|agent:hosted-inspect|0|-|-
+a hosted Codex hold with no wait passes with an abandoned notice|codex|-|active:hosted-held|0|dev-stop-check: abandoned=$RUN_LIVE|-
+a hosted Codex wait after the hold holds again|codex|-|active:hosted-held-waited|2|dev-stop-check: running=$RUN_LIVE|wait
+a hosted wait on a finished run does not renew a hold for the live run|codex|-|active:hosted-held-waited-other|0|dev-stop-check: abandoned=$RUN_LIVE|-
+a hosted Codex wait before the hold does not hold again|codex|-|active:hosted-waited-held|0|dev-stop-check: abandoned=$RUN_LIVE|-
+hosted execution in the parent transcript passes silently|codex|-|parent:live-hosted|0|-|-
+outer code-mode input and output alone pass silently|codex|-|agent:hosted-outer-only|0|-|-
+hosted shell arguments naming a validation command pass silently|codex|-|agent:hosted-argument|0|-|-
+a hosted command behind a conditional is not proven to have run|codex|-|agent:hosted-skipped|0|-|-
+hosted validation help does not imply a start|codex|-|agent:hosted-help|0|-|-
+a hosted shell comment naming a validation command passes silently|codex|-|agent:hosted-comment|0|-|-
+hosted shell heredoc data naming a validation command passes silently|codex|-|agent:hosted-heredoc|0|-|-
+hosted shell arguments naming a wait do not count as a wait after the hold|codex|-|active:hosted-wait-argument|0|dev-stop-check: abandoned=$RUN_LIVE|-
 Claude Read output naming a live worktree passes silently|orch|-|agent:read-claude|0|-|-
 Codex read output naming a live worktree passes silently|orch|-|agent:read-codex|0|-|-
+Claude Bash arguments naming a validation command pass silently|orch|-|agent:argument-claude|0|-|-
+direct Codex shell arguments naming a validation command pass silently|orch|-|agent:argument-codex|0|-|-
+a legacy start after a here-string still holds on the live run|orch|-|agent:legacy-here-string-start|2|dev-stop-check: running=$RUN_LIVE|wait
+a legacy here-string holding a validation command is data|orch|-|agent:legacy-here-string-data|0|-|-
 prose naming a live worktree passes silently|orch|-|agent:prose|0|-|-
 hold feedback alone is not a command|orch|-|agent:hold-only|0|-|-
 Claude output naming a wait after a hold is not an executed wait|orch|-|active:held-read-wait-claude|0|dev-stop-check: abandoned=$RUN_LIVE|-
@@ -405,16 +492,16 @@ a transcript that cannot be read is reported, not held|orch|-|agent:missing|0|de
 a payload that is not JSON is refused|orch|-|raw:{not json|2|dev-stop-check: payload=invalid-json|-
 a transcript path that is not a string is refused|orch|-|raw:{"agent_transcript_path":7}|2|dev-stop-check: payload=invalid-json|-
 a missing jq is reported, not held|orch|no-jq|agent:live-claude|0|dev-stop-check: missing-tools=jq|-
-every missing tool is named|orch|none|agent:live-claude|0|dev-stop-check: missing-tools=jq,git,cat,grep,awk|-
+every missing tool is named|orch|none|agent:live-claude|0|dev-stop-check: missing-tools=jq,git,cat,awk|-
 ROWS
 }
 
 # Each hook mutation runs the rows that assert its rule. Replaying every
 # unrelated row multiplied real process-table reads on slow macOS runners.
 stop_control() {
-  STOP_ROW_LABELS="$(printf '%s\n' "${@:7}")"
+  CONTROL_STOP_LABELS="$(printf '%s\n' "${@:7}")"
   skill_load_control "$@"
-  unset STOP_ROW_LABELS
+  CONTROL_STOP_LABELS=""
 }
 
 # --- How a recorded command is read ------------------------------------------
@@ -539,8 +626,8 @@ stop_control running "$HOOK" 'RUN_DIR=${RUN_DIR% pid=*}' 'continue' HOOK stop_ro
   "${LIVE_STOP_LABELS[@]}"
 # The matcher keys on the verb as a session writes it: keyed on the entry's
 # word instead, every row naming the verb's start passes unheld.
-stop_control matcher-word "$HOOK" 'local flag prefix="orch-runtime($DQUOTE|$SQUOTE)? +validate +entry"' \
-  'prefix="dev-validate-run($DQUOTE|$SQUOTE)?"' HOOK stop_rows "${LIVE_STOP_LABELS[@]}"
+stop_control matcher-word "$HOOK" 'def command_path($execution):' \
+  '.[0] |= sub("orch-runtime$"; "dev-validate-run") |' HOOK stop_rows "${LIVE_STOP_LABELS[@]}"
 # A hook that hands an unbuilt runtime to its reader has the wrapper build it
 # in the foreground, past the hook's timeout, and answers no detached setup.
 stop_control built-on-call "$HOOK" 'JUDGED=""' 'JUDGED=1' HOOK stop_rows \
