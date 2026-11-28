@@ -17,12 +17,7 @@ else
     LINEAR_AUTH_KIND="unset"
 fi
 
-# Linear replaces existing app credentials in the workspace when the requested
-# scopes change, so explicit mint and automatic renewal use the same setting.
-_LINEAR_APP_SCOPE="read,write,issues:create,comments:create,timeSchedule:write,initiative:read,initiative:write,customer:read,customer:write"
-if [[ "${LINEAR_APP_ASSIGNABLE:-}" == 1 ]]; then
-    _LINEAR_APP_SCOPE+=",app:assignable"
-fi
+_LINEAR_APP_SCOPE=''
 
 # Resolve only the selected credential: an unused personal key cannot block an app.
 linear_resolve_credentials() {
@@ -48,6 +43,14 @@ linear_resolve_credentials() {
             export "${name?}"
         fi
     done
+    if [[ "$LINEAR_AUTH_KIND" == app && -z "$_LINEAR_APP_SCOPE" ]]; then
+        # Linear replaces this app's workspace credentials if its scope changes.
+        # Match the resolved ID so a different app cannot inherit that change.
+        _LINEAR_APP_SCOPE="read,write,issues:create,comments:create,timeSchedule:write,initiative:read,initiative:write,customer:read,customer:write"
+        if [[ "$LINEAR_CLIENT_ID" == "${LINEAR_APP_ASSIGNABLE_CLIENT_ID:-}" ]]; then
+            _LINEAR_APP_SCOPE+=",app:assignable"
+        fi
+    fi
 }
 
 # No personal-key fallback after selecting an app: a failure must keep its actor.

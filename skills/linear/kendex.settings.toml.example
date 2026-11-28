@@ -45,12 +45,6 @@ LINEAR_FORMAT = "safe"
 # with no wait at all.
 LINEAR_RETRY_BASE_DELAY = "1"
 
-# Set "1" alongside the client pair in its private env file for a delegation
-# app. This adds only app:assignable to every mint. Linear replaces existing
-# app credentials in the workspace when the requested scopes change. Update
-# all minters for that app before minting. See references/authentication.md.
-LINEAR_APP_ASSIGNABLE = ""
-
 [secrets]
 
 # Pre-minted application token. Set in the private env file or a secret store
@@ -68,6 +62,12 @@ LINEAR_CLIENT_ID = ""
 # The OAuth application secret paired with LINEAR_CLIENT_ID. Set it only
 # in the private env file.
 LINEAR_CLIENT_SECRET = ""
+
+# Set to the delegation app's client ID alongside the pair in its private env
+# file. Only that app's mints add app:assignable. Linear replaces existing app
+# credentials in the workspace when the requested scopes change. Update all
+# minters for that app before minting. See references/authentication.md.
+LINEAR_APP_ASSIGNABLE_CLIENT_ID = ""
 
 # The fallback key when no app token or pair is set. Create one in Linear, under
 # Settings, Security and access, Personal API keys. A key set here beats one

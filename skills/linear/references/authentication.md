@@ -19,7 +19,8 @@ Read when selecting, checking or renewing the credential a Linear command uses, 
 
 ## Delegation scope
 
-- Set `LINEAR_APP_ASSIGNABLE=1` alongside the delegation app's client pair in its private env file. This adds only `app:assignable` to the default scope set for `auth-mint`, first use and renewal. Other values keep the default set in `scripts/lib/auth.sh`. See [agent scopes](https://linear.app/developers/agents#actor-and-scopes).
+- Set `LINEAR_APP_ASSIGNABLE_CLIENT_ID` to the delegation app's client ID alongside the pair in its private env file. Use the literal ID when `LINEAR_CLIENT_ID` is a 1Password reference.
+- A match with the resolved client ID adds only `app:assignable` for `auth-mint`, first use and renewal. An unset or different ID keeps the default scope set in `scripts/lib/auth.sh`. See [agent scopes](https://linear.app/developers/agents#actor-and-scopes).
 - Coordinate every process that mints for the same app in the workspace before changing the scope set. Linear replaces the app's existing credentials in that workspace on the first mint with the new set. See [when credentials become invalid](https://linear.app/developers/oauth-2-0-authentication#when-credentials-become-invalid).
 - If a mint host publishes `LINEAR_APP_TOKEN`, distribute the new token after the change.
 - From the app's configured checkout, run `linear.sh users me` after minting or publishing the token. Check that the ID matches the intended workspace installation and that `app` and `assignable` are both `true`.
