@@ -3026,7 +3026,6 @@ fn lane_verb(op: LaneOp, flags: &Flags, locking: Locking) -> Result<serde_json::
                 max_pct,
                 min_headroom_pct,
                 binding_floor,
-                admit_unread_scope: false,
                 provider_key: None,
                 opens_here: false,
             };

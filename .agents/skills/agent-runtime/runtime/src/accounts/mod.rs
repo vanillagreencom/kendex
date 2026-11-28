@@ -1087,10 +1087,6 @@ pub struct PickRequest {
     /// binding bucket is a model it never launches would meet its mark at
     /// once.
     pub binding_floor: bool,
-    /// The overseer walk's request to judge a Claude row with no window
-    /// scoped to the model on its shared windows, which every pick now does.
-    /// It has no reader since KEN-5807; KEN-5902 removes it.
-    pub admit_unread_scope: bool,
     /// Pi's read of the model's key under the named root, on a model whose
     /// provider nothing bills (`--admit-unbilled`,
     /// [`Harness::names_unbilled_provider`]): a Jarvis task's question,
@@ -1120,7 +1116,6 @@ impl PickRequest {
             max_pct: None,
             min_headroom_pct: None,
             binding_floor: false,
-            admit_unread_scope: false,
             provider_key: None,
             opens_here: false,
         }

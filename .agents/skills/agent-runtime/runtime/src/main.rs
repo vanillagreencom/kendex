@@ -1032,7 +1032,6 @@ fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
                 max_pct,
                 min_headroom_pct,
                 binding_floor,
-                admit_unread_scope: false,
                 provider_key: None,
                 opens_here: false,
             };
