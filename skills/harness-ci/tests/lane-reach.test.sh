@@ -550,12 +550,51 @@ npm_install_script_base="$(git -C "$repo" rev-parse HEAD)"
 git -C "$repo" checkout -qb fixture-npm-run "$npm_base"
 edit_workflow '      - run: npm ci\n' '      - working-directory: npm-project\n        run: npm run check:input\n'
 mkdir -p "$repo/npm-project/tools"
-printf '%s\n' '{"scripts":{"check:input":"./tools/check-npm.sh"}}' >"$repo/npm-project/package.json"
+printf '%s\n' '{"scripts":{"precheck:input":"cat ../tools/npm-pre.config","check:input":"./tools/check-npm.sh","postcheck:input":"cat ../tools/npm-post.config"}}' \
+  >"$repo/npm-project/package.json"
+printf 'setting\n' >"$repo/tools/npm-pre.config"
+printf 'setting\n' >"$repo/tools/npm-post.config"
 printf '%s\n' '#!/usr/bin/env bash' 'cat ../tools/npm-input.config' >"$repo/npm-project/tools/check-npm.sh"
 chmod +x "$repo/npm-project/tools/check-npm.sh"
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'npm run invokes a tracked shell script'
 npm_run_base="$(git -C "$repo" rev-parse HEAD)"
+
+npm_run_step='      - working-directory: npm-project\n        run: npm run check:input\n'
+npm_ci_step='      - working-directory: npm-project\n        run: npm ci\n'
+npm_unrelated_claim='web tools/check.config # reason: the check reads the shared configuration'
+git -C "$repo" checkout -qb fixture-npm-run-claimed "$npm_run_base"
+edit_workflow "$npm_run_step" "      - run: true\n        continue-on-error: true\n$npm_run_step"
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'a nonmatching claim stands beside proved npm reads'
+npm_claimed_base="$(git -C "$repo" rev-parse HEAD)"
+
+git -C "$repo" checkout -qb fixture-npm-computed-directory "$npm_claimed_base"
+edit_workflow "      - run: true\n        continue-on-error: true\n$npm_run_step" \
+  '      - run: cat ./tools/npm-input.config\n      - working-directory: ${{ github.workspace }}/npm-project\n        run: npm ci\n'
+git -C "$repo" commit -qam 'a computed install directory follows a literal read'
+
+git -C "$repo" checkout -qb fixture-npm-selected-install "$npm_run_base"
+edit_workflow "$npm_run_step" "$npm_ci_step$npm_run_step"
+printf '%s\n' '{"lockfileVersion":1,"dependencies":{}}' >"$repo/package-lock.json"
+printf '%s\n' '{"lockfileVersion":3,"packages":{"":{}}}' >"$repo/npm-project/package-lock.json"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'a nested npm install selects its own lock'
+
+git -C "$repo" checkout -qb fixture-npm-selected-install-claim
+edit_workflow "$npm_ci_step$npm_run_step" "      - run: echo Checking\n$npm_ci_step"
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'an opaque step and unrelated ancestor lock leave the selected install claim intact'
+
+git -C "$repo" checkout -qb fixture-npm-installed-bin fixture-npm-selected-install
+edit_file "$repo/npm-project/package.json" '{"scripts":' '{"devDependencies":{"semver":"7.7.2"},"scripts":'
+printf '%s\n' '{"lockfileVersion":3,"packages":{"":{"devDependencies":{"semver":"7.7.2"}},"node_modules/semver":{"version":"7.7.2","resolved":"https://registry.npmjs.org/semver/-/semver-7.7.2.tgz","bin":{"semver":"bin/semver.js"}}}}' \
+  >"$repo/npm-project/package-lock.json"
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'a dependency install can populate the executable search path'
 
 while IFS='|' read -r variant binary; do
   git -C "$repo" checkout -qb "fixture-$variant" "$npm_run_base"
@@ -567,6 +606,7 @@ while IFS='|' read -r variant binary; do
   else
     printf '%s\n' '{"scripts":{"check:input":"cat \"$NPM_INPUT\""}}' >"$repo/npm-project/package.json"
   fi
+  printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
   git -C "$repo" add -A
   git -C "$repo" commit -qm "$variant"
 done <<'ROWS'
@@ -1602,9 +1642,11 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-runner-fallback-read) base="$(git -C "$repo" rev-parse fixture-literal-runner-fallback-no-matrix)" ;;
     literal-step-read) base="$(git -C "$repo" rev-parse fixture-literal-step)" ;;
     literal-job-env-read) base="$(git -C "$repo" rev-parse fixture-literal-job-env)" ;;
+    npm-run-claimed-*) base="$npm_claimed_base" ;;
     npm-run-*) base="$npm_run_base" ;;
     npm-install-script-*) base="$npm_install_script_base" ;;
-    literal-*|npm-config-claim|npm-*lifecycle|npm-legacy-lock|npm-*-bin|npm-computed-script|npm-preload|npm-prefixed-install|npm-global-option|npm-unsupported-invocation|npm-script-retained|vercel-*)
+    literal-*|npm-config-claim|npm-*lifecycle|npm-legacy-lock|npm-*-bin|npm-computed-*|npm-selected-install*|\
+    npm-preload|npm-prefixed-install|npm-global-option|npm-unsupported-invocation|npm-script-retained|vercel-*)
       base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     npm-*|vercel-*) base="$npm_base" ;;
     feature-render-push) push_ref=refs/heads/feature ;;
@@ -1869,7 +1911,10 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-step-env-computed) refused_jobs='job=web cause=opaque-step-env' ;;
     literal-job-env-computed) refused_jobs='job=web cause=opaque-job-env' ;;
     literal-job-path) refused_jobs='job=web cause=opaque-job-env' ;;
-    npm-script-retained|npm-project-lifecycle) refused_jobs='job=web cause=opaque-npm-prefix' ;;
+    npm-run-claimed-*) refused_jobs='job=web cause=opaque-step' ;;
+    npm-computed-directory) refused_jobs='job=web cause=computed-path' ;;
+    npm-selected-install-claim) refused_jobs='job=web cause=opaque-shell-command' ;;
+    npm-script-retained|npm-project-lifecycle|npm-installed-bin) refused_jobs='job=web cause=opaque-npm-prefix' ;;
     npm-legacy-lock) refused_jobs='job=web cause=opaque-npm-lock' ;;
     npm-*-bin) refused_jobs='job=web cause=opaque-npm-bin' ;;
     npm-computed-script) refused_jobs='job=web cause=opaque-npm-script' ;;
@@ -1886,6 +1931,18 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     for implementation in action local; do
       assert_eq "$label $implementation refused jobs" "$refused_jobs" \
         "$(sed -n 's/^lane-reach: \(job=[a-z]* cause=[a-z0-9-]*\).*/\1/p' "$SANDBOX/$implementation-log" | sort | paste -sd, -)"
+    done
+  fi
+  npm_prefix_detail=''
+  case "$label" in
+    npm-script-retained) npm_prefix_detail='step=4 reason=opaque-shell-command' ;;
+    npm-project-lifecycle) npm_prefix_detail='step=3 reason=opaque-shell-command' ;;
+    npm-installed-bin) npm_prefix_detail='step=3 path=npm-project reason=opaque-npm-installed-bin' ;;
+  esac
+  if [ -n "$npm_prefix_detail" ]; then
+    for implementation in action local; do
+      assert_eq "$label $implementation prefix refusal" "$npm_prefix_detail" \
+        "$(sed -n 's/^lane-reach: job=web cause=opaque-npm-prefix //p' "$SANDBOX/$implementation-log")"
     done
   fi
   env_refusal=""
@@ -1905,7 +1962,8 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     done
   fi
   case "$label" in
-    vitest-disabled-sibling|vitest-ts-paths|vitest-ts-paths-shadow|vitest-scratch-path)
+    vitest-disabled-sibling|vitest-ts-paths|vitest-ts-paths-shadow|vitest-scratch-path|\
+    npm-run-*-input|npm-run-input|npm-run-claimed-manifest|npm-computed-directory)
       # A refusal that keeps the lane eligible does not prove a reader hit.
       for log in action-log local-log; do
         assert_eq "$label $log web evidence" hit \
@@ -2118,6 +2176,14 @@ npm-ci-unrelated|tools/unrelated.txt|||false|
 npm-ci-config-input|.npmrc|||true|
 npm-run-unrelated|tools/unrelated.txt|||false|
 npm-run-input|tools/npm-input.config|||true|
+npm-run-pre-input|tools/npm-pre.config|||true|
+npm-run-post-input|tools/npm-post.config|||true|
+npm-run-claimed-input|tools/npm-input.config|||true|
+npm-run-claimed-manifest|npm-project/package.json|||true|
+npm-computed-directory|tools/npm-input.config|||true|
+npm-selected-install|tools/unrelated.txt|||false|
+npm-selected-install-claim|tools/unrelated.txt|||false|
+npm-installed-bin|tools/unrelated.txt|||true|
 npm-install-script-unrelated|tools/unrelated.txt|||false|
 npm-install-script-input|tools/npm-input.config|||true|
 npm-package-bin|tools/unrelated.txt|||true|
