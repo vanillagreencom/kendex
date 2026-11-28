@@ -1402,7 +1402,7 @@ fn issue_key(identity: &str) -> bool {
     identity.contains('#')
 }
 
-/// One verification interval bounds a close-out whose lane record outlives its session.
+/// Allow one interval for GitHub to record a merge and one for verification to read it.
 fn close_out_owns_boxes(
     evidence: Option<&str>,
     fleet: &Path,
@@ -1421,13 +1421,13 @@ fn close_out_owns_boxes(
     }) {
         return Ok(false);
     }
-    let window = baseline.cadences.as_ref().map_or(0, |c| c.interval_secs);
+    let interval = baseline.cadences.as_ref().map_or(0, |c| c.interval_secs);
     let Some(merged) = baseline
         .get(github::MERGED_ROW, id)
         .unwrap_or_default()
         .split_whitespace()
         .filter_map(|entry| entry.split_once('@')?.1.parse::<u64>().ok())
-        .filter(|at| *at <= now && now - at < window)
+        .filter(|at| *at <= now && now - at < interval.saturating_mul(2))
         .max()
     else {
         return Ok(false);
@@ -1727,10 +1727,10 @@ mod tests {
         let outside = ("outside_boxes", json!([{"checked": false}]));
         let malformed = ("errors", json!([{"box": 2}]));
         for (merge, now, record_body, refusal, expected) in [
-            (1, 2, &live, None, Ok(true)),
-            (1, 2, &done, None, Ok(false)),
+            (1, 61, &live, None, Ok(true)),
+            (1, 61, &done, None, Ok(false)),
             (-1, 2, &live, None, Ok(false)),
-            (1, 61, &live, None, Ok(false)),
+            (1, 121, &live, None, Ok(false)),
             (1, 2, &Value::Null, None, Err(())),
             (1, 2, &live, Some(missing), Ok(false)),
             (1, 2, &live, Some(outside), Ok(false)),
