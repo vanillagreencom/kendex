@@ -585,6 +585,17 @@ edit_workflow "$npm_prefix_steps$npm_run_step" "$npm_run_step$npm_prefix_steps"
 git -C "$repo" commit -qam 'proved setup and shell reads follow the last npm step'
 npm_claimed_tail_base="$(git -C "$repo" rev-parse HEAD)"
 
+git -C "$repo" checkout -qb fixture-npm-run-claimed-incomplete "$npm_claimed_tail_base"
+edit_workflow "      - run: true\n        continue-on-error: true\n$npm_run_step" "$npm_run_step      - run: cd ..\n"
+git -C "$repo" commit -qam 'an opaque step follows a named run and precedes the remaining readers'
+
+git -C "$repo" checkout -qb fixture-npm-install-script-incomplete "$npm_install_script_base"
+edit_workflow '      - run: npm ci\n' '      - run: npm ci\n      - run: cd ..\n      - run: cat ./tools/npm-after.config\n'
+printf 'setting\n' >"$repo/tools/npm-after.config"
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'an opaque step follows a project install hook'
+
 git -C "$repo" checkout -qb fixture-npm-computed-directory "$npm_claimed_base"
 edit_workflow "      - run: true\n        continue-on-error: true\n$npm_run_step" \
   '      - run: cat ./tools/npm-input.config\n      - working-directory: ${{ github.workspace }}/npm-project\n        run: npm ci\n'
@@ -1687,6 +1698,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-job-env-read) base="$(git -C "$repo" rev-parse fixture-literal-job-env)" ;;
     npm-run-claimed-prefix-*) base="$npm_claimed_prefix_base" ;;
     npm-run-claimed-tail-*) base="$npm_claimed_tail_base" ;;
+    npm-run-claimed-incomplete|npm-install-script-incomplete) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     npm-run-claimed-*) base="$npm_claimed_base" ;;
     npm-run-*) base="$npm_run_base" ;;
     npm-install-script-*) base="$npm_install_script_base" ;;
@@ -1957,7 +1969,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-step-env-computed) refused_jobs='job=web cause=opaque-step-env' ;;
     literal-job-env-computed) refused_jobs='job=web cause=opaque-job-env' ;;
     literal-job-path) refused_jobs='job=web cause=opaque-job-env' ;;
-    npm-run-claimed-*) refused_jobs='job=web cause=opaque-step' ;;
+    npm-run-claimed-*|npm-install-script-incomplete) refused_jobs='job=web cause=opaque-npm-job' ;;
     npm-computed-directory) refused_jobs='job=web cause=computed-path' ;;
     npm-selected-install-claim) refused_jobs='job=web cause=opaque-shell-command' ;;
     npm-script-retained|npm-project-lifecycle|npm-installed-bin|npm-context-same-step|npm-context-checkout-path)
@@ -2012,15 +2024,19 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         "$(sed -n 's/^lane-reach: job=shell //p' "$SANDBOX/$implementation-log")"
     done
   fi
+  web_evidence=''
   case "$label" in
     vitest-disabled-sibling|vitest-ts-paths|vitest-ts-paths-shadow|vitest-scratch-path|\
-    npm-run-*-input|npm-run-input|npm-run-claimed-manifest|npm-computed-directory)
-      # A refusal that keeps the lane eligible does not prove a reader hit.
-      for log in action-log local-log; do
-        assert_eq "$label $log web evidence" hit \
-          "$(sed -n 's/^lane: name=web verdict=true .* evidence=\([a-z]*\)$/\1/p' "$SANDBOX/$log")"
-      done ;;
+    npm-run-input|npm-run-pre-input|npm-run-post-input|npm-install-script-input|npm-computed-directory)
+      web_evidence=hit ;;
+    npm-run-claimed-*|npm-install-script-incomplete) web_evidence=unread ;;
   esac
+  if [ -n "$web_evidence" ]; then
+    for log in action-log local-log; do
+      assert_eq "$label $log web evidence" "$web_evidence" \
+        "$(sed -n 's/^lane: name=web verdict=true .* evidence=\([a-z]*\)$/\1/p' "$SANDBOX/$log")"
+    done
+  fi
   if [ "$label" = vitest-scratch-path ]; then
     scratch="$SANDBOX/node_modules-cache"
     mkdir -p "$scratch/bin"
@@ -2235,6 +2251,7 @@ npm-run-claimed-prefix-setup-input|tools/npm-node-version|||true|
 npm-run-claimed-prefix-shell-input|tools/npm-prefix.config|||true|
 npm-run-claimed-tail-setup-input|tools/npm-node-version|||true|
 npm-run-claimed-tail-shell-input|tools/npm-prefix.config|||true|
+npm-run-claimed-incomplete|tools/npm-prefix.config|||true|
 npm-computed-directory|tools/npm-input.config|||true|
 npm-selected-install|tools/unrelated.txt|||false|
 npm-selected-install-claim|tools/unrelated.txt|||false|
@@ -2245,6 +2262,7 @@ npm-context-removed|npm-project|||true|
 npm-installed-bin|tools/unrelated.txt|||true|
 npm-install-script-unrelated|tools/unrelated.txt|||false|
 npm-install-script-input|tools/npm-input.config|||true|
+npm-install-script-incomplete|tools/npm-after.config|||true|
 npm-package-bin|tools/unrelated.txt|||true|
 npm-ancestor-bin|tools/unrelated.txt|||true|
 npm-helper-bin|tools/unrelated.txt|||true|
