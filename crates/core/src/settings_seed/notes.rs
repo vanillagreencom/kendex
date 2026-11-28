@@ -153,7 +153,6 @@ pub fn conflict_notes(
 }
 
 fn default_groups(entries: &[SeededEnv]) -> BTreeMap<&str, Vec<Shipped<'_>>> {
-    // Keep keys with no complete default so they still count as declared.
     // Only writable declarations contribute a default.
     let mut by_key: BTreeMap<&str, Vec<Shipped>> = BTreeMap::new();
     for key in entries.iter().map(|seeded| seeded.entry.key.as_str()) {
@@ -194,22 +193,15 @@ pub(crate) fn settings_advisories<'a>(
     }
     let mut secrets = BTreeSet::from([crate::settings_secret::USER_EMAIL_KEY.to_owned()]);
     let mut entries = vec![crate::settings_secret::env_file_declaration()];
-    let mut families = Vec::new();
-    let mut all_verified = true;
     for (name, evidence) in templates {
         let template = match evidence {
-            TemplateEvidence::Verified(template) => template,
-            TemplateEvidence::Catalog(template) => {
-                all_verified = false;
-                template
-            }
+            TemplateEvidence::Verified(template) | TemplateEvidence::Catalog(template) => template,
         };
         match template {
             TemplateSource::Text(template) => {
                 // Even a malformed [secrets] declaration identifies a credential.
                 secrets.extend(crate::settings_template::read(template).secret_keys);
                 entries.extend(SeededEnv::declarations(name, template));
-                families.extend(key_families(template));
             }
             TemplateSource::Absent => {}
             TemplateSource::Unreadable(_) => return Vec::new(),
@@ -220,82 +212,26 @@ pub(crate) fn settings_advisories<'a>(
     keys.into_iter()
         .filter(|key| !secrets.contains(*key))
         .filter_map(|key| {
-            let note = match defaults.get(key).map(Vec::as_slice) {
-                None if !all_verified
-                    || families.iter().any(|family| matches_family(family, key)) =>
-                {
-                    return None;
-                }
-                None => format!("{SETTINGS_FILE} {key}: no installed package declares this key"),
-                Some([default]) => {
-                    let Current::Value { value, line } = current_of(&sites, key) else {
-                        return None;
-                    };
-                    let decoded = super::writable_all(&entries, key).next()?.decoded()?;
-                    if value != decoded || keeps_default(lines[line as usize - 1]) {
-                        return None;
-                    }
-                    format!(
-                        "{SETTINGS_FILE} {key}: equals the default {} from {}",
-                        default.shown,
-                        default.owners.join(", ")
-                    )
-                }
-                Some(_) => return None,
+            // Templates can supply defaults. Runtime readers can also accept
+            // settings their templates do not list.
+            let [default] = defaults.get(key)?.as_slice() else {
+                return None;
             };
+            let Current::Value { value, line } = current_of(&sites, key) else {
+                return None;
+            };
+            let decoded = super::writable_all(&entries, key).next()?.decoded()?;
+            if value != decoded || keeps_default(lines[line as usize - 1]) {
+                return None;
+            }
+            let note = format!(
+                "{SETTINGS_FILE} {key}: equals the default {} from {}",
+                default.shown,
+                default.owners.join(", ")
+            );
             Some(crate::names::shown(&crate::quality::redact(&note)))
         })
         .collect()
-}
-
-fn key_families(template: &str) -> impl Iterator<Item = &str> {
-    use crate::settings_toml::{Line, rows};
-    rows(template)
-        .into_iter()
-        .filter(|row| row.kind == Line::Comment)
-        .filter_map(|row| {
-            row.text
-                .trim()
-                .strip_prefix('#')?
-                .trim_start()
-                .strip_prefix("keys:")
-        })
-        .flat_map(|items| {
-            items
-                .split([',', ' ', '\t'])
-                .filter(|item| !item.is_empty())
-        })
-}
-
-fn matches_family(family: &str, key: &str) -> bool {
-    if !crate::settings_template::is_env_name(key) {
-        return false;
-    }
-    // Use the same <NAME> wildcard as change-class. Each wildcard must
-    // consume at least one identifier byte before the next literal.
-    let Some((prefix, pattern)) = family.split_once("<NAME>") else {
-        return key == family;
-    };
-    let (middle, suffix) = match pattern.rsplit_once("<NAME>") {
-        Some((middle, suffix)) => (Some(middle), suffix),
-        None => (None, pattern),
-    };
-    let Some(mut between) = key
-        .strip_prefix(prefix)
-        .and_then(|key| key.strip_suffix(suffix))
-    else {
-        return false;
-    };
-    for literal in middle.into_iter().flat_map(|middle| middle.split("<NAME>")) {
-        let Some(rest) = between
-            .get(1..)
-            .and_then(|key| key.split_once(literal).map(|(_, rest)| rest))
-        else {
-            return false;
-        };
-        between = rest;
-    }
-    !between.is_empty()
 }
 
 fn keeps_default(line: &str) -> bool {

@@ -113,7 +113,7 @@ fn a_kept_members_dependency_stays_with_no_row_in_the_plan_verify_reads() {
         write(
             &f.project,
             "kendex.settings.toml",
-            "[env]\nGITHUB_FIXTURE_MODE = \"quiet\"\nNO_OWNER = \"manual\"\n",
+            "[env]\nGITHUB_FIXTURE_MODE = \"quiet\"\n",
         );
         apply_now(&f);
         catalog_bundles(&f.source, &kept);
@@ -127,13 +127,6 @@ fn a_kept_members_dependency_stays_with_no_row_in_the_plan_verify_reads() {
                     && note.contains("\"quiet\"")
                     && note.contains("github")
             }),
-            "{name}"
-        );
-        assert!(
-            report
-                .settings_advisories
-                .iter()
-                .any(|note| note.contains("NO_OWNER")),
             "{name}"
         );
         let checked = kendex_core::drift::report::check(
