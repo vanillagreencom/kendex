@@ -204,6 +204,8 @@ struct Parsed {
     /// not post-merge, and checked with no Evidence line.
     unmet_branch_boxes: Vec<u64>,
     missing_evidence_boxes: Vec<u64>,
+    #[serde(default)]
+    outside_boxes: Vec<Value>,
 }
 
 impl Parsed {
@@ -477,13 +479,14 @@ fn judged_boxes(
             .filter(|b| parsed.container_open_boxes.contains(&b.number))
             .collect()
     } else {
+        let branch_open = !parsed.boxes.iter().all(|b| b.checked || b.post_merge);
         let unproved = parsed
             .boxes
             .iter()
             .any(|b| b.checked && parsed.post_merge_owed(b));
         if !parsed.errors.is_empty()
+            || (branch_open && !merge_proves_branch)
             || (unproved && merge_proves_branch)
-            || (!merge_proves_branch && parsed.boxes.iter().any(|b| !b.checked && !b.post_merge))
         {
             return None;
         }
@@ -1055,29 +1058,11 @@ pub(super) enum Item {
     /// Unread this pass: the prior row stands.
     Unread { key: &'static str, cause: String },
     /// Invalid: no row, the pass goes on; `evidence` is the parser's reply.
-    Invalid { evidence: InvalidEvidence },
+    Invalid { evidence: String },
     /// The parser gave no checklist (it failed, or its reply did not
     /// decode): an invalid item to the watch, whose pass goes on; a
     /// refusal to the reconciliation verb, whose required input is unread.
     Unparsed { cause: String },
-}
-
-/// Both reasons keep the parser evidence as a string in reconciliation.
-#[derive(serde::Serialize)]
-#[serde(untagged)]
-pub(super) enum InvalidEvidence {
-    Metadata(String),
-    BranchBoxes(String),
-}
-
-impl InvalidEvidence {
-    fn for_checklist(parsed: &Parsed, merge_proves_branch: bool, words: String) -> Self {
-        if parsed.errors.is_empty() && !merge_proves_branch {
-            Self::BranchBoxes(words)
-        } else {
-            Self::Metadata(words)
-        }
-    }
 }
 
 /// The one site of a GitHub item's repository rule: its boxes' readings
@@ -1124,16 +1109,11 @@ pub(super) fn judge_item(
         Ok(parsed) => parsed,
         Err(cause) => return Ok(Item::Unparsed { cause }),
     };
-    let merge_proves_branch = issue_repo.is_some();
-    let Some(mut boxes) = judged_boxes(&parsed, item.container, merge_proves_branch) else {
-        return Ok(Item::Invalid {
-            evidence: InvalidEvidence::for_checklist(&parsed, merge_proves_branch, evidence),
-        });
+    let Some(mut boxes) = judged_boxes(&parsed, item.container, issue_repo.is_some()) else {
+        return Ok(Item::Invalid { evidence });
     };
     if let Err(evidence) = own_repository_only(&mut boxes, issue_repo) {
-        return Ok(Item::Invalid {
-            evidence: InvalidEvidence::Metadata(evidence),
-        });
+        return Ok(Item::Invalid { evidence });
     }
     let reads_releases = |b: &Judged| {
         github_locator(&b.where_).is_some_and(|(_, rest)| rest.as_slice() == ["releases"])
@@ -1422,51 +1402,63 @@ fn issue_key(identity: &str) -> bool {
     identity.contains('#')
 }
 
-/// Defer branch boxes while the running attempt owns the merged close-out.
+/// One verification interval bounds a close-out whose lane record outlives its session.
 fn close_out_owns_boxes(
-    evidence: &InvalidEvidence,
+    evidence: Option<&str>,
     fleet: &Path,
     baseline: &Baseline,
     id: &str,
     state_dir: &Path,
     project: &Path,
-) -> bool {
-    if !matches!(evidence, InvalidEvidence::BranchBoxes(_)) {
-        return false;
+    now: u64,
+) -> std::result::Result<bool, String> {
+    let parsed = evidence.and_then(|reply| serde_json::from_str::<Parsed>(reply).ok());
+    if !parsed.is_some_and(|parsed| {
+        !parsed.unmet_branch_boxes.is_empty()
+            && parsed.errors.is_empty()
+            && parsed.missing_evidence_boxes.is_empty()
+            && parsed.outside_boxes.iter().all(|b| b["checked"] == true)
+    }) {
+        return Ok(false);
     }
-    let Some(row) = baseline.get(github::MERGED_ROW, id) else {
-        return false;
-    };
-    let fleet = lanes::read_fleet(fleet).ok();
-    let Some(lane) = fleet
-        .as_ref()
-        .and_then(|fleet| lanes::in_flight(fleet, id).ok())
+    let window = baseline.cadences.as_ref().map_or(0, |c| c.interval_secs);
+    let Some(merged) = baseline
+        .get(github::MERGED_ROW, id)
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|entry| entry.split_once('@')?.1.parse::<u64>().ok())
+        .filter(|at| *at <= now && now - at < window)
+        .max()
     else {
-        return false;
+        return Ok(false);
+    };
+    let fleet = lanes::read_fleet(fleet).map_err(|error| error.to_string())?;
+    let lane = match lanes::in_flight(&fleet, id) {
+        Ok(lane) if lane.status == LaneStatus::Running => lane,
+        Ok(_)
+        | Err(crate::error::Error::Runtime(agent_runtime::Error::Refused {
+            key: "lane-missing",
+            ..
+        })) => return Ok(false),
+        Err(error) => return Err(error.to_string()),
     };
     let began = lane
         .session_since
         .as_deref()
         .or(lane.launched_at.as_deref())
         .and_then(clock::epoch_secs);
-    let Some(began) = began.filter(|_| lane.status == LaneStatus::Running) else {
-        return false;
-    };
-    let work = if hosted::host_of(lane) == "local" {
-        // A local close also accepts older deliveries. Waiting needs a merge of this attempt.
-        let current = row
-            .split_whitespace()
-            .filter_map(|entry| entry.split_once('@'))
-            .any(|(_, at)| at.parse::<u64>().is_ok_and(|at| at >= began));
-        current.then(|| hosted::left_locally(state_dir, lane))
+    if !began.is_some_and(|at| at <= merged) {
+        return Ok(false);
+    }
+    match if hosted::host_of(lane) == "local" {
+        hosted::left_locally(state_dir, lane)
     } else {
-        let current = matches!(
-            github::finished_merge(baseline, lane),
-            github::FinishedMerge::Eligible { .. }
-        );
-        current.then(|| hosted::record_left(&super::overseer::scripts_dir(project), lane))
-    };
-    matches!(work, Some(hosted::Answer::Live(())))
+        hosted::record_left(&super::overseer::scripts_dir(project), lane)
+    } {
+        hosted::Answer::Live(()) => Ok(true),
+        hosted::Answer::Gone => Ok(false),
+        hosted::Answer::Unreadable { cause } => Err(cause),
+    }
 }
 
 fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
@@ -1517,18 +1509,25 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
         match judged {
             Item::Invalid { evidence } => {
                 held.insert(item.id.clone());
-                if close_out_owns_boxes(
-                    &evidence,
+                match close_out_owns_boxes(
+                    issue.is_none().then_some(&evidence),
                     fleet,
                     tick.baseline,
                     &item.id,
                     &ctx.settings.state_dir,
                     &ctx.settings.roots.project,
+                    tick.wall,
                 ) {
-                    continue;
+                    Ok(true) => continue,
+                    Err(cause) => {
+                        let id = &item.id;
+                        produced.failed.get_or_insert_default().push_str(&format!(
+                            "verifying-close-out-unread issue={id} cause={cause}\n"
+                        ));
+                        continue;
+                    }
+                    Ok(false) => {}
                 }
-                let (InvalidEvidence::Metadata(evidence) | InvalidEvidence::BranchBoxes(evidence)) =
-                    evidence;
                 say_invalid(
                     &item.id,
                     &format!("verifying-invalid issue={}\n{evidence}", item.id),
@@ -1702,45 +1701,52 @@ mod tests {
     fn only_open_branch_boxes_wait_for_a_current_merged_close_out() {
         use serde_json::json;
         use std::fs;
-
         const ID: &str = "KEN-1";
         const BEGAN: u64 = 1_790_000_000;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let fleet = agent_runtime::record::fleet_path(root);
-        let write = |path: &Path, value: Value| fs::write(path, value.to_string()).unwrap();
+        let write = |path: &Path, value: &Value| fs::write(path, value.to_string()).unwrap();
         write(
             &fleet,
-            json!({"lanes": [{"item": ID, "status": "running", "mail_root": root,
+            &json!({"lanes": [{"item": ID, "status": "running", "mail_root": root,
             "launched_at": clock::iso_utc(BEGAN - 60), "session_since": clock::iso_utc(BEGAN)}]}),
         );
         let record = crate::state::item_path(root, ID);
         fs::create_dir_all(record.parent().unwrap()).unwrap();
-        let mut checklist: Parsed = serde_json::from_value(json!({"description": "", "ticked": 0,
-            "errors": [], "boxes": [{"number": 1, "checked": false, "post_merge": false, "text": "Branch proof"}],
-            "unmet_branch_boxes": [1], "missing_evidence_boxes": []})).unwrap();
-        for (merge, stamp, malformed, deferred) in [
-            (BEGAN + 1, BEGAN - 1, false, true),
-            (BEGAN + 1, BEGAN + 60, false, false),
-            (BEGAN - 1, BEGAN - 1, false, false),
-            (BEGAN + 1, BEGAN - 1, true, false),
+        let checklist = json!({"description": "", "ticked": 0, "errors": [],
+            "boxes": [{"number": 1, "checked": false, "post_merge": false, "text": "Branch proof"},
+                      {"number": 2, "checked": true, "post_merge": false, "text": "Earlier proof"}],
+            "unmet_branch_boxes": [1], "missing_evidence_boxes": [], "outside_boxes": []});
+        let mut baseline: Baseline = serde_json::from_value(json!({"cadences": {
+            "mail_secs": 20, "interval_secs": 60, "max_loops": 5}}))
+        .unwrap();
+        let live = json!({});
+        let done = json!({"closed_out_at": clock::iso_utc(BEGAN + 2)});
+        let missing = ("missing_evidence_boxes", json!([2]));
+        let outside = ("outside_boxes", json!([{"checked": false}]));
+        let malformed = ("errors", json!([{"box": 2}]));
+        for (merge, now, record_body, refusal, expected) in [
+            (1, 2, &live, None, Ok(true)),
+            (1, 2, &done, None, Ok(false)),
+            (-1, 2, &live, None, Ok(false)),
+            (1, 61, &live, None, Ok(false)),
+            (1, 2, &Value::Null, None, Err(())),
+            (1, 2, &live, Some(missing), Ok(false)),
+            (1, 2, &live, Some(outside), Ok(false)),
+            (1, 2, &live, Some(malformed), Ok(false)),
         ] {
-            write(&record, json!({"closed_out_at": clock::iso_utc(stamp)}));
-            if malformed {
-                checklist.errors.push(json!({"box": 2}));
+            write(&record, record_body);
+            let mut parsed = checklist.clone();
+            if let Some((field, refusal)) = refusal {
+                parsed[field] = refusal;
             }
-            assert!(judged_boxes(&checklist, false, false).is_none());
-            let evidence = InvalidEvidence::for_checklist(&checklist, false, String::new());
-            let mut baseline = Baseline::default();
-            baseline.apply(Change::Set {
-                kind: github::MERGED_ROW.to_owned(),
-                identity: ID.to_owned(),
-                value: format!("owner/repo#1@{merge}"),
-            });
-            assert_eq!(
-                close_out_owns_boxes(&evidence, &fleet, &baseline, ID, root, root),
-                deferred
-            );
+            let row = format!("owner/repo#1@{}", BEGAN.saturating_add_signed(merge));
+            baseline.apply(lanes::set(github::MERGED_ROW, ID, row));
+            let now = BEGAN + now;
+            let reply = parsed.to_string();
+            let actual = close_out_owns_boxes(Some(&reply), &fleet, &baseline, ID, root, root, now);
+            assert_eq!(actual.map_err(|_| ()), expected);
         }
     }
 
