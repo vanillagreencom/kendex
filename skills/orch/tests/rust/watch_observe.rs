@@ -12052,7 +12052,7 @@ fn a_hosted_pi_lanes_rows_are_read_through_its_provider() {
         produced.failed
     );
     let asked = format!(
-        "ORCH_LANE_HOST={SSH_PROVIDER} cat --item KEN-5 {}",
+        "ORCH_LANE_HOST={SSH_PROVIDER} cat --item KEN-5 --session-rows {}",
         rows.display()
     );
     assert!(host.calls().contains(&asked), "{:?}", host.calls());
