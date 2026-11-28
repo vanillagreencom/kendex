@@ -1385,12 +1385,15 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
     step_inputs = []
     npm_job = any("npm" in step.get("run", "") for step in job["steps"])
     npm_checkout = False
-    npm_prefix_error = None
+    npm_context_error = None
     if set(job) - job_keys or set(default) - {"shell", "working-directory"}:
-        npm_prefix_error = "reason=opaque-job"
+        npm_context_error = "reason=opaque-job"
     elif inherited:
-        npm_prefix_error = "reason=opaque-job-env"
-    elif not re.fullmatch(r"ubuntu-(?:latest|[0-9]{2}\.[0-9]{2})(?:-arm)?", str(job.get("runs-on", ""))):
+        npm_context_error = "reason=opaque-job-env"
+    npm_prefix_error = npm_context_error
+    if npm_prefix_error is None and not re.fullmatch(
+        r"ubuntu-(?:latest|[0-9]{2}\.[0-9]{2})(?:-arm)?", str(job.get("runs-on", "")),
+    ):
         npm_prefix_error = "reason=opaque-runner"
     for step_number, step in enumerate(job["steps"], 1):
         condition = step.get("if", "true")
@@ -1416,56 +1419,86 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
         # Keep known reads at their original step, but check for unreadable
         # code inputs before any earlier refusal can let a claim stand in.
         step_inputs.append((step_words, directory, step_reads, step_visited, directory_error))
-        if npm_job and npm_prefix_error is None:
+        npm_directory, npm_directory_error = directory, directory_error
+        if npm_job and is_shape(directory_error):
+            # Use the same checkout-relative directory proof for GitHub's
+            # workspace root with a literal suffix. The ordinary reader
+            # still owns the original step refusal and any preceding reads.
+            workspace, separator, suffix = directory.partition("/")
+            if separator and workspace.startswith("${{") and expression(workspace) == "github.workspace":
+                try:
+                    npm_directory = evidence.working_directory(suffix, step_reads)
+                    npm_directory_error = None
+                except Unreadable as error:
+                    npm_directory_error = error
+        if npm_job and npm_context_error is None:
             try:
                 # continue-on-error changes the result of a failed step, not
                 # the commands it can execute in the checkout.
                 require(not (set(step) - step_keys - {"continue-on-error"}), "opaque-step")
                 require(not step_words, "opaque-step-env")
-                if directory_error is not None:
-                    raise directory_error
+                if npm_directory_error is not None:
+                    raise npm_directory_error
                 if uses_action:
                     if checkout_reads_head(evidence, step):
                         npm_checkout |= expression(condition.strip()) == "true"
                     else:
-                        require(re.fullmatch(r"actions/setup-node@[^\s]+", step["uses"])
-                                and setup_reads(evidence, step, set()),
-                                f"opaque-action action={step['uses']}")
+                        require_shape(re.fullmatch(r"actions/setup-node@[^\s]+", step["uses"])
+                                      and setup_reads(evidence, step, set()),
+                                      f"opaque-action action={step['uses']}")
                 else:
                     require(step.get("shell", default.get("shell", "bash")) == "bash", "unsupported-shell")
             except UNAVAILABLE as error:
-                npm_prefix_error = f"step={step_number} reason={error}"
+                if uses_action and re.fullmatch(CHECKOUT, step["uses"]) and not is_shape(error):
+                    raise
+                npm_context_error = f"step={step_number} reason={error}"
+                npm_prefix_error = npm_prefix_error or npm_context_error
         # A claim-backed refusal can end the regular scan before a script runs.
         for line in step.get("run", "").splitlines():
             try:
                 args = shell_tokens(line)
             except ComputedCommand as error:
-                npm_prefix_error = npm_prefix_error or f"step={step_number} reason={error}"
+                npm_context_error = npm_context_error or f"step={step_number} reason={error}"
+                npm_prefix_error = npm_prefix_error or npm_context_error
                 continue
             if args[:1] == ["vercel"] and all(literal(word) or word == ":" for word in args):
                 reject_vercel(args)
             if len(args) > 1 and args[0] == "npm":
                 options = any(word.startswith("-") for word in args[1:])
                 require(not options or args[1:] == ["ci", "--no-audit"], "opaque-npm-options")
-                # The ordinary scan owns the directory refusal and retains
-                # the reads it proved before this step.
-                if directory_error is not None and args[1] in NPM_CI:
-                    continue
-                prefix_error = npm_prefix_error or (None if npm_checkout else "reason=checkout-unproved")
+                checkout_error = None if npm_checkout else "reason=checkout-unproved"
+                if args[1] in NPM_CI:
+                    if npm_directory_error is not None and not is_shape(npm_directory_error):
+                        raise npm_directory_error
+                    context_error = npm_context_error or checkout_error
+                    require(context_error is None, f"opaque-npm-prefix {context_error}")
+                prefix_error = npm_prefix_error or checkout_error
                 command_error = npm_step_scripts(
-                    evidence, args, directory, ordinary, prefix_error,
+                    evidence, args, npm_directory, ordinary, prefix_error,
                 )
-                if directory_error is None:
+                if npm_directory_error is None:
                     ordinary.update(step_reads)
                 if command_error:
-                    npm_prefix_error = npm_prefix_error or f"step={step_number} {command_error}"
-            elif args and npm_job and npm_prefix_error is None:
+                    reason = f"step={step_number} {command_error}"
+                    npm_prefix_error = npm_prefix_error or reason
+                    if args[1] not in NPM_CI:
+                        # An opaque npm command can change the manifest or
+                        # configuration a later install selects.
+                        npm_context_error = npm_context_error or reason
+            elif args and npm_job and npm_context_error is None:
                 # A command the shell reader proves has no unmodelled effects
                 # can precede a lifecycle script without changing its PATH.
+                parsed = []
                 try:
-                    evidence.shell_command(words(line), directory, set(), set())
+                    parsed = words(line)
+                    evidence.shell_command(parsed, npm_directory, set(), set())
                 except UNAVAILABLE as error:
-                    npm_prefix_error = f"step={step_number} reason={error}"
+                    reason = f"step={step_number} reason={error}"
+                    npm_prefix_error = npm_prefix_error or reason
+                    # A literal Bash echo writes to stdout and cannot select
+                    # another project. Its ordinary shape refusal still stands.
+                    if parsed[:1] != ["echo"]:
+                        npm_context_error = reason
     require_shape(set(job) <= job_keys, "opaque-job")
     visited = set()
     opaque_action = None

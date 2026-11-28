@@ -596,6 +596,29 @@ printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'a dependency install can populate the executable search path'
 
+git -C "$repo" checkout -qb fixture-npm-context-same-step fixture-npm-selected-install
+edit_workflow "$npm_ci_step$npm_run_step" \
+  '      - working-directory: npm-project\n        run: |\n          cd ..\n          npm ci\n'
+printf '%s\n' '{"scripts":{"postinstall":"cat ./tools/npm-input.config"}}' >"$repo/package.json"
+printf '%s\n' '{"lockfileVersion":3,"packages":{"":{}}}' >"$repo/package-lock.json"
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'an opaque line can change the install project in the same run block'
+
+git -C "$repo" checkout -qb fixture-npm-context-checkout-path "$npm_install_script_base"
+edit_workflow '          ref: ${{ github.sha }}\n' '          ref: ${{ github.sha }}\n          path: subject\n' \
+  '          cache: npm\n      - run: npm ci\n' '      - working-directory: subject\n        run: npm ci\n'
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'checkout places the install project outside the reader layout'
+
+git -C "$repo" checkout -qb fixture-npm-context-removed fixture-npm-selected-install
+edit_workflow "$npm_ci_step$npm_run_step" "      - run: true\n        continue-on-error: true\n$npm_ci_step"
+printf '%s\n' '{"scripts":{"postinstall":"cat ../tools/npm-input.config"}}' >"$repo/npm-project/package.json"
+printf '%s\n' "$npm_unrelated_claim" >"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'an early shape refusal precedes a literal npm ci working directory'
+
 while IFS='|' read -r variant binary; do
   git -C "$repo" checkout -qb "fixture-$variant" "$npm_run_base"
   if [ -n "$binary" ]; then
@@ -1645,7 +1668,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     npm-run-claimed-*) base="$npm_claimed_base" ;;
     npm-run-*) base="$npm_run_base" ;;
     npm-install-script-*) base="$npm_install_script_base" ;;
-    literal-*|npm-config-claim|npm-*lifecycle|npm-legacy-lock|npm-*-bin|npm-computed-*|npm-selected-install*|\
+    literal-*|npm-config-claim|npm-context-*|npm-*lifecycle|npm-legacy-lock|npm-*-bin|npm-computed-*|npm-selected-install*|\
     npm-preload|npm-prefixed-install|npm-global-option|npm-unsupported-invocation|npm-script-retained|vercel-*)
       base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     npm-*|vercel-*) base="$npm_base" ;;
@@ -1656,6 +1679,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   git -C "$repo" checkout -q -B row "$base"
   case "$label" in
     removed-source|deleted-workdir|shell-parent-hop|cargo-parent-hop) git -C "$repo" rm -q -- "$path" ;;
+    npm-context-removed) git -C "$repo" rm -qr -- "$path" ;;
     # The shell lane reads the second file, which Cargo reads only through the dependency.
     cargo-passed-dependency) printf '\n' >>"$repo/$path"; printf '\n' >>"$repo/cargo/spare/input.txt" ;;
     checkout-attributes|nested-attributes) printf '*.sh eol=crlf\n' >"$repo/$path" ;;
@@ -1914,7 +1938,9 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     npm-run-claimed-*) refused_jobs='job=web cause=opaque-step' ;;
     npm-computed-directory) refused_jobs='job=web cause=computed-path' ;;
     npm-selected-install-claim) refused_jobs='job=web cause=opaque-shell-command' ;;
-    npm-script-retained|npm-project-lifecycle|npm-installed-bin) refused_jobs='job=web cause=opaque-npm-prefix' ;;
+    npm-script-retained|npm-project-lifecycle|npm-installed-bin|npm-context-same-step|npm-context-checkout-path)
+      refused_jobs='job=web cause=opaque-npm-prefix' ;;
+    npm-context-removed) refused_jobs='job=web cause=working-directory-unproved' ;;
     npm-legacy-lock) refused_jobs='job=web cause=opaque-npm-lock' ;;
     npm-*-bin) refused_jobs='job=web cause=opaque-npm-bin' ;;
     npm-computed-script) refused_jobs='job=web cause=opaque-npm-script' ;;
@@ -1938,6 +1964,8 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     npm-script-retained) npm_prefix_detail='step=4 reason=opaque-shell-command' ;;
     npm-project-lifecycle) npm_prefix_detail='step=3 reason=opaque-shell-command' ;;
     npm-installed-bin) npm_prefix_detail='step=3 path=npm-project reason=opaque-npm-installed-bin' ;;
+    npm-context-same-step) npm_prefix_detail='step=3 reason=opaque-shell-command' ;;
+    npm-context-checkout-path) npm_prefix_detail='step=1 reason=opaque-action action=actions/checkout@v7' ;;
   esac
   if [ -n "$npm_prefix_detail" ]; then
     for implementation in action local; do
@@ -2183,6 +2211,9 @@ npm-run-claimed-manifest|npm-project/package.json|||true|
 npm-computed-directory|tools/npm-input.config|||true|
 npm-selected-install|tools/unrelated.txt|||false|
 npm-selected-install-claim|tools/unrelated.txt|||false|
+npm-context-same-step|tools/npm-input.config|||true|
+npm-context-checkout-path|tools/npm-input.config|||true|
+npm-context-removed|npm-project|||true|
 npm-installed-bin|tools/unrelated.txt|||true|
 npm-install-script-unrelated|tools/unrelated.txt|||false|
 npm-install-script-input|tools/npm-input.config|||true|
