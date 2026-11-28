@@ -949,7 +949,6 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
                 // A Codex or Copilot overseer's own mark reads its account's
                 // binding bucket, never a model's window.
                 binding_floor: overseer && !matches!(harness, Harness::Claude | Harness::Pi),
-                admit_unread_scope: overseer,
                 provider_key: None,
                 // An overseer runs here; a lane does where its host opens
                 // it in a window of this machine.

@@ -447,7 +447,6 @@ pub(crate) fn account_room(
         max_pct: None,
         min_headroom_pct: None,
         binding_floor: false,
-        admit_unread_scope: false,
         provider_key: None,
         opens_here: false,
     };
