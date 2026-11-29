@@ -1740,6 +1740,10 @@ class Watch:
     def send_notice(self, text, operation, ref=None):
         """lane-mail's receipt id for the owner notice TEXT in REF's thread,
         sent with no thread where the mailbox no longer holds REF."""
+        # A handover refusal describes the attempt. A held notice can outlive the controller.
+        kept = " Jarvis keeps running."
+        if operation == "wall-notice" and text.endswith(kept):
+            text = text[:-len(kept)]
         result = self.mail_notice(text, operation, ref)
         if ref and result.returncode and child_failure(operation, result).record["key"][1:] == ["refusal", "ref-unknown"]:
             result = self.mail_notice(text, operation)

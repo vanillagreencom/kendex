@@ -2731,9 +2731,9 @@ with open(sys.argv[1], "ab") as out:
         # that pages and hands over on every pass. The notice is the owner's
         # own reading of the outage, delivered through the relay: it names the
         # cause, the account and the succession's outcome.
-        refusal = "No account is left to take over: /accounts/a (successor-not-signed-in). Jarvis keeps running."
+        refusal = "No account is left to take over: /accounts/a (successor-not-signed-in)."
         running = {"state": "running", "account": "/accounts/b"}, 0
-        refused = {"state": "failed", "reason": "handover-failed", "detail": refusal}, 1
+        refused = {"state": "failed", "reason": "handover-failed", "detail": refusal + " Jarvis keeps running."}, 1
         auth = dict(session="s1", account="/accounts/a", row={"event": "StopFailure", "error": "authentication_failed"})
         quiet = dict(auth, row={"event": "Stop"})
         signed_out = ["s1", "signed out", "/accounts/a"]
@@ -3240,9 +3240,9 @@ with open(sys.argv[1], "ab") as out:
         # The failure it stops: a Codex or Copilot Jarvis session at its
         # account's limit or signed out is never read walled, so no
         # successor starts on another account and the owner is never told.
-        refusal = "No account is left to take over. Jarvis keeps running."
+        refusal = "No account is left to take over."
         waiting = {"state": "running", "wall_recovery": "waiting"}, 0
-        refused = {"state": "failed", "reason": "handover-failed", "detail": refusal}, 1
+        refused = {"state": "failed", "reason": "handover-failed", "detail": refusal + " Jarvis keeps running."}, 1
         signed_out = lambda line: line.replace('"statusCode":402', '"statusCode":401')
         usage = ["--account-walled", "--usage-wall", "s1", "4242 %3"]
         # Each row: the harness, its recorded stop, the session command's
@@ -3466,16 +3466,19 @@ with open(sys.argv[1], "ab") as out:
         # pass after them: the held success never reaches the owner.
         boundary = ([(morning - 60, 1, 0, 1), (morning - 30, 1, 0, 1), (morning, 1, 1, 1), (morning + 30, 1, 1, 1)],
                     (morning - 60,))
+        auth_refused = ([(at, 1, 0, 1), (morning, 1, 1, 1), (morning + 30, 1, 1, 1)], (at,))
         # Each row: the stop, the quiet hours in UTC, and how orch reads them
         # at the stop's pass. Hours outside the form leave the answer unread:
         # the notice stays held and the owner-quiet read reports once.
         for stop, hours, answer in (("usage", "0-7", "quiet"), ("usage", "8-12", "waking"), ("usage", "", "waking"),
                                     ("usage", "07-23", "unread"),
                                     ("sign-in", "0-7", "quiet"), ("sign-in", "8-12", "waking"), ("sign-in", "", "waking"),
+                                    ("sign-in then exit", "0-7", "quiet"),
                                     ("exit", "0-7", "quiet"), ("exit", "8-12", "waking"), ("exit", "", "waking"),
                                     ("exit again", "0-7", "quiet"), ("exit at the end", "0-7", "quiet"),
                                     ("exit at the end read late", "0-7", "quiet")):
-            passes, reads = {"exit again": again}.get(stop, boundary if stop.startswith("exit at") else twice)
+            passes, reads = {"exit again": again, "sign-in then exit": auth_refused}.get(
+                stop, boundary if stop.startswith("exit at") else twice)
             with self.subTest(stop=stop, hours=hours), patch.dict(os.environ, self.env, clear=True), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.home = self.project("quiet-" + stop.replace(" ", "-") + "-" + (hours or "none"))
@@ -3496,6 +3499,14 @@ with open(sys.argv[1], "ab") as out:
                     recoveries = lambda: len([call for call in calls() if call.startswith("start ")])
                     run = lambda watch, now, late=stop.endswith("late"): self.exited_passes(watch, now, late and now == morning)
                     outcome = "started again" if stop == "exit" else "exited again"
+                elif stop == "sign-in then exit":
+                    plant, calls = self.exited_session()
+                    outcome = "No account is left to take over."
+                    plant("succeed", {"state": "failed", "reason": "handover-failed",
+                                      "detail": outcome + " Jarvis keeps running."}, 1)
+                    plants = [lambda: self.controller("s1", "/accounts/a", walls["sign-in"])]
+                    recoveries = lambda: len(calls())
+                    run = self.wall_passes
                 else:
                     log = self.session_command({"state": "running", "account": "/accounts/b"}, 0)
                     # The walled controller, its successor, the successor walled, and its own successor.
@@ -3510,6 +3521,14 @@ with open(sys.argv[1], "ab") as out:
                 for index, (now, recovered, quiet_told, told) in enumerate(passes):
                     if index < len(plants):
                         plants[index]()
+                    if stop == "sign-in then exit" and now == morning:
+                        status_path = self.root / "status.json"
+                        status = json.loads(status_path.read_text())
+                        status["result"]["live"] = False
+                        status_path.write_text(json.dumps(status))
+                        plant("status", dict(ended, controller=dict(ended["controller"],
+                                                                   auth=watch.state["wall"]["controller"])))
+                        run = self.exited_passes
                     run(watch, now)
                     self.assertEqual(recoveries(), recovered, now)
                     # A usage wall's outcome follows in its notice's thread.
@@ -3529,6 +3548,10 @@ with open(sys.argv[1], "ab") as out:
                 for thread, read in zip(threads, reads):
                     self.assertTrue(any(self.module.wall_time(read + offset) in thread for offset in range(3)), thread)
                     self.assertIn(outcome, thread)
+                    if stop == "sign-in then exit":
+                        self.assertTrue(calls(status=True))
+                        self.assertIn("signed out", thread)
+                        self.assertNotIn("Jarvis keeps running", thread)
 
     def test_forward_cadence_and_answer_event_restart(self):
         self.settings.update(JARVIS_MAIN_HOST="main.example:/srv/home")
