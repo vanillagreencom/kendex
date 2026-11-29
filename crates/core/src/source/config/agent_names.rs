@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{CoreError, Result};
 use crate::manifest::{HookAgents, ItemDecl, Manifest};
-use crate::model::ItemKind;
+use crate::model::{HarnessId, ItemKind};
 use crate::quality::Publisher;
 use crate::render::agent::{Selects, selects};
 
@@ -42,7 +42,7 @@ fn publisher(manifest: &Manifest, source: &str) -> Publisher {
 /// readable opt-out is evidence of a literal supplier, not a failed read.
 #[derive(Debug, Default)]
 pub(crate) struct Suppliers {
-    held_back: BTreeSet<&'static str>,
+    named: BTreeMap<&'static str, BTreeSet<String>>,
     unread: BTreeSet<String>,
 }
 
@@ -51,11 +51,11 @@ impl Suppliers {
         self.unread.insert(source.to_owned());
     }
 
-    pub(crate) fn held_back(&mut self, kind: ItemKind, name: &str) {
+    pub(crate) fn named(&mut self, kind: ItemKind, name: &str, source: &str) {
         if kind == ItemKind::Agent
             && let Some((old, _)) = alias(name)
         {
-            self.held_back.insert(old);
+            self.named.entry(old).or_default().insert(source.to_owned());
         }
     }
 
@@ -76,17 +76,16 @@ impl Suppliers {
         for (old, new) in ALIASES {
             // An explicit legacy declaration chose its catalog. Preserve a
             // competing literal identity, including one held back by removal.
-            if ownership.official.contains(old)
-                || self.held_back.contains(old)
-                || agent(old).is_some()
-            {
+            if ownership.official.contains(old) {
                 continue;
             }
             let current = agent(new).map(|decl| publisher(manifest, &decl.source));
-            if current == Some(Publisher::Other) {
-                continue;
-            }
-            if !self.unread.is_empty() {
+            if self.named.contains_key(old)
+                || agent(old).is_some()
+                || current == Some(Publisher::Other)
+            {
+                ownership.literal.insert(old);
+            } else if !self.unread.is_empty() {
                 ownership.unresolved.insert(old);
             } else if current == Some(Publisher::Kendex) || only_official {
                 ownership.official.insert(old);
@@ -100,12 +99,34 @@ impl Suppliers {
 pub(crate) struct Ownership {
     official: BTreeSet<&'static str>,
     unresolved: BTreeSet<&'static str>,
+    literal: BTreeSet<&'static str>,
 }
 
 impl Ownership {
     pub(crate) fn defer(&mut self, name: &'static str) {
         self.official.remove(name);
-        self.unresolved.insert(name);
+        if !self.literal.contains(name) {
+            self.unresolved.insert(name);
+        }
+    }
+
+    pub(crate) fn official(&self, name: &str) -> bool {
+        self.official.contains(name)
+    }
+
+    pub(crate) fn unowned(&self, name: &str) -> bool {
+        !self.official.contains(name)
+            && !self.literal.contains(name)
+            && !self.unresolved.contains(name)
+    }
+
+    pub(crate) fn candidates(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        ALIASES.into_iter().filter(|(old, _)| self.official(old))
+    }
+
+    pub(crate) fn resolve_literal(&mut self, final_graph: &Self) {
+        self.unresolved
+            .retain(|name| !final_graph.literal.contains(name));
     }
 
     /// An assignment may change the supplier graph. Preview an eligible
@@ -126,26 +147,98 @@ impl Ownership {
     }
 
     pub(crate) fn affected_agents<'a>(
-        &'a self,
+        &self,
+        env: &crate::env::Env,
+        scope: &crate::model::Scope,
         manifest: &'a Manifest,
-    ) -> impl Iterator<Item = (&'static str, &'static str)> + 'a {
-        ALIASES.into_iter().filter(|(old, new)| {
-            self.unresolved.contains(old)
-                && (manifest.is_held_back(ItemKind::Agent, old)
-                    && !manifest.agents.contains_key(*new)
-                    || manifest.agent_skills.contains_key(*old)
-                    || manifest.agent_launch_instructions.contains_key(*old)
-                    || manifest.agent_additional_instructions.contains_key(*old)
-                    || manifest
-                        .agent_frontmatter
-                        .values()
-                        .any(|agents| agents.contains_key(*old))
-                    || manifest.custom_hooks.iter().any(|hook| match &hook.agents {
-                        HookAgents::One(name) => name == old,
-                        HookAgents::Many(names) => names.iter().any(|name| name == old),
-                    }))
-        })
+    ) -> Vec<AgentWrite<'a>> {
+        let mut writes = Vec::new();
+        if self.unresolved.is_empty() {
+            return writes;
+        }
+        let hooks: Vec<_> = manifest
+            .custom_hooks
+            .iter()
+            .zip(crate::hook::custom_hook_names(manifest))
+            .filter(|(hook, _)| hook.enabled)
+            .collect();
+        for (old, new) in ALIASES
+            .into_iter()
+            .filter(|(old, _)| self.unresolved.contains(old))
+        {
+            let all = manifest.is_held_back(ItemKind::Agent, old)
+                && !manifest.agents.contains_key(new)
+                || manifest.agent_skills.contains_key(old)
+                || manifest.agent_launch_instructions.contains_key(old)
+                || manifest.agent_additional_instructions.contains_key(old);
+            let named_hooks: Vec<_> = hooks
+                .iter()
+                .filter(|(hook, _)| {
+                    hook_selectors(&hook.agents)
+                        .iter()
+                        .any(|selector| named_selector(selector) && selector == old)
+                })
+                .map(|(hook, name)| crate::hook::HookSpec::custom(hook, name.clone()))
+                .collect();
+            for harness in HarnessId::ALL {
+                let frontmatter = manifest.agent_frontmatter.get(harness.name());
+                let own_override = frontmatter.is_some_and(|agents| agents.contains_key(old));
+                let has_hook = !all
+                    && !own_override
+                    && named_hooks.iter().any(|spec| {
+                        spec.applies_to(harness)
+                            && matches!(
+                                crate::hook::delivery(env, scope, harness, spec),
+                                crate::hook::Delivery::InAgentFile
+                                    | crate::hook::Delivery::Advisory
+                            )
+                    });
+                if all || own_override || has_hook {
+                    writes.push(AgentWrite {
+                        name: new,
+                        harness,
+                        old,
+                        official_only: true,
+                    });
+                }
+                if harness == HarnessId::Pi {
+                    for (name, overrides) in frontmatter.into_iter().flatten() {
+                        if overrides
+                            .allowed_subagents
+                            .as_ref()
+                            .is_some_and(|names| names.iter().any(|name| name == old))
+                        {
+                            writes.push(AgentWrite {
+                                name,
+                                harness,
+                                old,
+                                official_only: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        writes
     }
+}
+
+pub(crate) struct AgentWrite<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) harness: HarnessId,
+    pub(crate) old: &'static str,
+    pub(crate) official_only: bool,
+}
+
+fn hook_selectors(agents: &HookAgents) -> &[String] {
+    match agents {
+        HookAgents::One(name) => std::slice::from_ref(name),
+        HookAgents::Many(names) => names,
+    }
+}
+
+fn named_selector(selector: &str) -> bool {
+    selects(selector) == Selects::Named
 }
 
 /// Notices are collected independently of the decision that authorizes a
@@ -218,20 +311,11 @@ impl Uses {
         Ok(())
     }
 
-    pub(crate) fn references(
+    pub(crate) fn suppressions(
         &mut self,
         manifest: &mut Manifest,
         added: Option<&BTreeSet<crate::engine::Held>>,
-    ) -> Result<()> {
-        self.keys(&mut manifest.agent_skills, "kendex.toml: agent-skills")?;
-        self.keys(
-            &mut manifest.agent_launch_instructions,
-            "kendex.toml: agent-launch-instructions",
-        )?;
-        self.keys(
-            &mut manifest.agent_additional_instructions,
-            "kendex.toml: agent-additional-instructions",
-        )?;
+    ) {
         if let Some(names) = manifest.suppressed.get_mut(&ItemKind::Agent) {
             names.retain(|name| {
                 let restore = self.ownership.official.contains(name.as_str())
@@ -255,6 +339,23 @@ impl Uses {
                 manifest.suppressed.remove(&ItemKind::Agent);
             }
         }
+    }
+
+    pub(crate) fn references(
+        &mut self,
+        manifest: &mut Manifest,
+        added: Option<&BTreeSet<crate::engine::Held>>,
+    ) -> Result<()> {
+        self.keys(&mut manifest.agent_skills, "kendex.toml: agent-skills")?;
+        self.keys(
+            &mut manifest.agent_launch_instructions,
+            "kendex.toml: agent-launch-instructions",
+        )?;
+        self.keys(
+            &mut manifest.agent_additional_instructions,
+            "kendex.toml: agent-additional-instructions",
+        )?;
+        self.suppressions(manifest, added);
         if let Some(forks) = manifest.forks.get_mut(&ItemKind::Agent) {
             self.keys(forks, "kendex.toml: forks.agent")?;
         }
@@ -280,7 +381,7 @@ impl Uses {
                 HookAgents::Many(names) => names.as_mut_slice(),
             };
             for name in names {
-                if selects(name) == Selects::Named {
+                if named_selector(name) {
                     *name = self.name(name, &format!("kendex.toml: custom-hooks[{index}].agents"));
                 }
             }

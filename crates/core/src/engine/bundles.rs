@@ -248,12 +248,18 @@ fn installable(
     let mut installable = Vec::new();
     let mut held_back = 0;
     for member in &bundle.members {
+        let mut member_decl = member_decl(decl);
+        let harnesses = target_harnesses(&member_decl, manifest, member.kind, scope);
+        if !harnesses.is_empty() {
+            state
+                .agent_suppliers
+                .named(member.kind, &member.name, &decl.source);
+        }
         // A member the user took away stays away: the bundle is still
         // installed, and the audit says how much of it is not. A member they
         // declared by name is not held back at all — the declaration
         // outranks the record of the removal.
         if manifest.is_held_back(member.kind, &member.name) {
-            state.agent_suppliers.held_back(member.kind, &member.name);
             held_back += 1;
             continue;
         }
@@ -270,7 +276,6 @@ fn installable(
             }
             Offer::Item(..) | Offer::Retired(_) => {}
         }
-        let mut member_decl = member_decl(decl);
         member_decl.rev = carried_rev(
             manifest,
             held,
@@ -279,7 +284,6 @@ fn installable(
             member.kind,
             &member.name,
         );
-        let harnesses = target_harnesses(&member_decl, manifest, member.kind, scope);
         if harnesses.is_empty() {
             let note = format!(
                 "bundle {name}: no tool here holds a {}, so {} was not installed",

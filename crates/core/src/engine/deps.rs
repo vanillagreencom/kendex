@@ -954,49 +954,17 @@ fn wanted_by(
         &declared,
         found,
     );
-    // Each name taken to the companion it names, and that companion to
-    // the catalog the plan writes it from. A name that resolves to nothing
-    // derives nothing, which withholds an armed hook where it is required.
-    let mut companions = Vec::new();
-    let mut unresolved = Vec::new();
-    for (_, dep_kind) in DEPENDENT_KINDS
-        .iter()
-        .filter(|(parent_kind, _)| *parent_kind == kind)
-    {
-        let on = dependency_harnesses(*dep_kind, &harnesses, declared.requires_on.as_deref());
-        if on.is_empty() {
-            continue;
-        }
-        let (required, optional) = if *dep_kind == ItemKind::Agent {
-            (declared.required_agents.as_slice(), [].as_slice())
-        } else if *dep_kind == kind {
-            (declared.required.as_slice(), declared.optional.as_slice())
-        } else if *dep_kind == ItemKind::Hook {
-            (declared.required_hooks.as_slice(), [].as_slice())
-        } else {
-            (declared.required_skills.as_slice(), [].as_slice())
-        };
-        for name in required
-            .iter()
-            .chain(optional.iter().filter(|o| chosen.contains(o)))
-        {
-            let on = if kind == ItemKind::Agent {
-                assignment_harnesses(expansion, parent, name, &on, &mut wanted.loads_held)
-            } else {
-                on.clone()
-            };
-            if on.is_empty() {
-                continue;
-            }
-            let Some(dep) = resolve(kind, *dep_kind, name, parent, catalog, &own.0, state, found)
-            else {
-                unresolved.extend(on.iter().copied());
-                continue;
-            };
-            let selected = expansion.dependency(kind, parent, *dep_kind, &dep);
-            companions.push((*dep_kind, dep, selected, on));
-        }
-    }
+    let (companions, unresolved) = companion_targets(
+        (kind, parent),
+        &declared,
+        &harnesses,
+        &chosen,
+        catalog,
+        &own.0,
+        expansion,
+        state,
+        &mut wanted,
+    );
     if kind == ItemKind::Hook && wanted.armed {
         wanted.withhold(unresolved, Withholding::Requires);
     }
@@ -1021,6 +989,99 @@ fn wanted_by(
         wanted.pins_short.clear();
     }
     Some(wanted)
+}
+
+type CompanionTarget = (ItemKind, String, Dependency, Vec<HarnessId>);
+
+// Select each active dependency's name and source before walking it.
+// A dependency that resolves to nothing may withhold an armed hook.
+#[allow(clippy::too_many_arguments)]
+fn companion_targets(
+    (kind, parent): (ItemKind, &str),
+    declared: &Dependencies,
+    harnesses: &[HarnessId],
+    chosen: &[String],
+    catalog: &OpenCatalog,
+    source: &str,
+    expansion: &Expansion,
+    state: &mut DesiredState,
+    wanted: &mut Wanted,
+) -> (Vec<CompanionTarget>, Vec<HarnessId>) {
+    let mut companions = Vec::new();
+    let mut unresolved = Vec::new();
+    for (_, dep_kind) in DEPENDENT_KINDS
+        .iter()
+        .filter(|(parent_kind, _)| *parent_kind == kind)
+    {
+        let on = dependency_harnesses(*dep_kind, harnesses, declared.requires_on.as_deref());
+        if on.is_empty() {
+            continue;
+        }
+        let (required, optional) = if *dep_kind == ItemKind::Agent {
+            (declared.required_agents.as_slice(), [].as_slice())
+        } else if *dep_kind == kind {
+            (declared.required.as_slice(), declared.optional.as_slice())
+        } else if *dep_kind == ItemKind::Hook {
+            (declared.required_hooks.as_slice(), [].as_slice())
+        } else {
+            (declared.required_skills.as_slice(), [].as_slice())
+        };
+        for name in required
+            .iter()
+            .chain(optional.iter().filter(|o| chosen.contains(o)))
+        {
+            let on = if kind == ItemKind::Agent {
+                assignment_harnesses(expansion, parent, name, &on, &mut wanted.loads_held)
+            } else {
+                on.clone()
+            };
+            if on.is_empty() {
+                continue;
+            }
+            let Some((dep, selected)) = dependency_target(
+                expansion,
+                (kind, parent),
+                *dep_kind,
+                name,
+                catalog,
+                source,
+                state,
+                &mut wanted.findings,
+            ) else {
+                unresolved.extend(on.iter().copied());
+                continue;
+            };
+            companions.push((*dep_kind, dep, selected, on));
+        }
+    }
+    (companions, unresolved)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dependency_target(
+    expansion: &Expansion,
+    parent: (ItemKind, &str),
+    kind: ItemKind,
+    name: &str,
+    catalog: &OpenCatalog,
+    source: &str,
+    state: &mut DesiredState,
+    found: &mut Vec<ItemWarning>,
+) -> Option<(String, Dependency)> {
+    // An agent dependency names its complete identity before lookup. Keep
+    // that supplier even if the catalog temporarily does not offer its file.
+    let agent =
+        (kind == ItemKind::Agent).then(|| expansion.dependency(parent.0, parent.1, kind, name));
+    if let Some(selected) = &agent {
+        state
+            .agent_suppliers
+            .named(kind, name, &selected.decl.source);
+    }
+    let name = resolve(
+        parent.0, kind, name, parent.1, catalog, source, state, found,
+    )?;
+    let selected = agent.unwrap_or_else(|| expansion.dependency(parent.0, parent.1, kind, &name));
+    Some((name, selected))
 }
 
 fn supplier_catalog<'a>(
@@ -1280,7 +1341,7 @@ fn chosen_extras(
 fn derive(
     kind: ItemKind,
     parent: &str,
-    companions: Vec<(ItemKind, String, Dependency, Vec<HarnessId>)>,
+    companions: Vec<CompanionTarget>,
     manifest: &Manifest,
     catalogs: &mut Catalogs,
     state: &mut DesiredState,
@@ -1507,9 +1568,6 @@ fn companion(
         }
     }
     for (reason, tools) in refused {
-        if reason == NotWritten::KeptRemoved {
-            state.agent_suppliers.held_back(dep_kind, &dep);
-        }
         // A parent that is off runs nowhere, parked where it would run,
         // so no pin is short of it.
         if reason == NotWritten::OtherTools && armed {

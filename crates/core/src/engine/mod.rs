@@ -379,6 +379,30 @@ fn plan_scope_with_advisories(
     report(env, scope, &manifest, lock, options, state, planned)
 }
 
+// The existing conflict accounting reports a requested but unwritten agent.
+// Add these rows after removal planning, which keeps the recorded copy.
+fn deferred_agent_rows<'a>(
+    scope: &'a Scope,
+    state: &'a desired::DesiredState,
+) -> impl Iterator<Item = DriftRow> + 'a {
+    state
+        .deferred_agents
+        .iter()
+        .map(|((name, harness), old)| DriftRow {
+            kind: ItemKind::Agent,
+            name: name.clone(),
+            harness: *harness,
+            scope: scope.clone(),
+            state: DriftState::Conflict,
+            detail: format!("the owner of legacy agent name '{old}' could not be established"),
+            cause: None,
+            compared: None,
+            also_in_the_way: Vec::new(),
+            remedy: None,
+            pi_unsettled: None,
+        })
+}
+
 fn plan_claude_project_defaults(
     env: &Env,
     scope: &Scope,
@@ -477,7 +501,7 @@ fn report(
     planned: Planned,
 ) -> Result<EngineReport> {
     let Planned {
-        drift,
+        mut drift,
         ops,
         scope_notes,
         settings_advisories,
@@ -507,6 +531,7 @@ fn report(
         .notes
         .extend(scope_errors.iter().map(ToString::to_string));
     state.warnings.extend(state.agent_names.warnings());
+    drift.extend(deferred_agent_rows(scope, &state));
     let kept_bundles = state.kept_bundles_by_name();
     let report = EngineReport {
         declaration_status: DeclarationStatus::of(&state),

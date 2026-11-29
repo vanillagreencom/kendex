@@ -418,6 +418,8 @@ pub struct DesiredState {
         BTreeMap<String, Vec<super::deps::commands::CommandDependency>>,
     pub(super) agent_names: Uses,
     pub(super) agent_suppliers: Suppliers,
+    /// Agent writes held until a legacy removal or render reference resolves.
+    pub(super) deferred_agents: BTreeMap<(String, HarnessId), &'static str>,
     pub declaration_status: super::DeclarationStatus,
     pub items: Vec<Desired>,
     /// The selector each expansion owner read under. A synthetic hold
@@ -921,8 +923,8 @@ pub(super) mod hold;
 mod tests;
 
 /// First settle catalog changes with consumer references and opt-outs still
-/// keyed as written. The settled supplier graph authorizes migration once;
-/// reshaping that graph to render a migrated opt-out cannot revoke its proof.
+/// keyed as written. Then prove the proposed migrations together on the
+/// resulting graph. A candidate revoked by that graph keeps its old keys.
 pub(super) fn desired_state(
     env: &Env,
     scope: &Scope,
@@ -962,11 +964,27 @@ pub(super) fn desired_state(
             .decide(&settled, declarations, |name| {
                 expansion.decl_of(ItemKind::Agent, name)
             });
-        let Some(ownership) = assignments.advance(&settled, ownership) else {
+        let Some(mut ownership) = assignments.advance(&settled, ownership) else {
             continue;
         };
-        let (effective, mut state) =
-            planner.apply_agent_names(&settled, &working, ownership, state, &mut retired)?;
+        let mut proposed = planner.propose_suppressions(&working, &ownership)?;
+        if let Some(proposed) = &mut proposed {
+            let removed = planner.rejected_aliases(&working, proposed, declarations, &ownership)?;
+            if !removed.is_empty() {
+                assignments.unresolved.extend(removed);
+                continue;
+            }
+            ownership.resolve_literal(&proposed.ownership(declarations));
+            retired.append(&mut proposed.retired);
+        }
+        let (effective, mut state) = planner.apply_agent_names(
+            &settled,
+            working,
+            ownership,
+            (expansion, state),
+            proposed,
+        )?;
+        retired.append(&mut state.retired);
         state.retired = retired;
         if effective != *manifest {
             state.manifest_update = Some(effective.clone());
@@ -1064,76 +1082,191 @@ impl Planner<'_> {
         Ok((expansion, state))
     }
 
+    fn added(&self) -> Option<&BTreeSet<super::Held>> {
+        self.options
+            .update_only
+            .as_ref()
+            .filter(|targets| targets.reach == Reach::Declared)
+            .map(|targets| &targets.declarations)
+    }
+
+    fn propose_suppressions(
+        &self,
+        working: &Manifest,
+        ownership: &Ownership,
+    ) -> Result<Option<ProposedAgents>> {
+        let mut manifest = working.clone();
+        let mut aliases = Uses::default();
+        aliases.ownership = ownership.clone();
+        aliases.suppressions(&mut manifest, self.added());
+        if manifest.suppressed == working.suppressed {
+            return Ok(None);
+        }
+        self.settle_proposal(manifest).map(Some)
+    }
+
+    fn settle_proposal(&self, mut manifest: Manifest) -> Result<ProposedAgents> {
+        let mut retired = BTreeMap::new();
+        loop {
+            let (expansion, state) = self.expand(&manifest)?;
+            let mut state = render(self, &manifest, &expansion, state)?;
+            if let Some(update) = state.manifest_update.take() {
+                retired.append(&mut state.retired);
+                manifest = update;
+            } else {
+                return Ok(ProposedAgents {
+                    manifest,
+                    expansion,
+                    state,
+                    retired,
+                });
+            }
+        }
+    }
+
+    fn rejected_aliases(
+        &self,
+        original: &Manifest,
+        proposed: &ProposedAgents,
+        declarations: &Uses,
+        ownership: &Ownership,
+    ) -> Result<Vec<&'static str>> {
+        let final_proof = proposed.ownership(declarations);
+        let mut rejected = Vec::new();
+        for (old, new) in ownership.candidates() {
+            if final_proof.official(old) {
+                continue;
+            }
+            // Only absence can be explained by the candidate's own moved
+            // opt-out. A literal or unread supplier in the final graph
+            // defeats the migration even if the old graph looked official.
+            if final_proof.unowned(old)
+                && original.is_held_back(ItemKind::Agent, old)
+                && !original.is_suppressed(ItemKind::Agent, new)
+                && proposed.manifest.is_held_back(ItemKind::Agent, new)
+            {
+                let mut restored = proposed.manifest.clone();
+                if let Some(names) = restored.suppressed.get_mut(&ItemKind::Agent) {
+                    names.retain(|name| name != new);
+                }
+                restored.suppress(ItemKind::Agent, old);
+                if self
+                    .settle_proposal(restored)?
+                    .ownership(declarations)
+                    .official(old)
+                {
+                    continue;
+                }
+            }
+            rejected.push(old);
+        }
+        Ok(rejected)
+    }
+
     fn apply_agent_names(
         &self,
         settled: &Manifest,
-        working: &Manifest,
+        working: Manifest,
         ownership: Ownership,
-        mut state: DesiredState,
-        retired: &mut BTreeMap<(ItemKind, String), Retirement>,
+        (expansion, state): (super::expansion::Expansion, DesiredState),
+        proposed: Option<ProposedAgents>,
     ) -> Result<(Manifest, DesiredState)> {
+        let (working, mut expansion, mut state) = match proposed {
+            Some(proposed) => (proposed.manifest, proposed.expansion, proposed.state),
+            None => (working, expansion, state),
+        };
         let mut aliases = Uses::default();
         aliases.ownership = ownership;
-        let added = self
-            .options
-            .update_only
-            .as_ref()
-            .filter(|targets| targets.reach == Reach::Declared);
-        let mut effective = settled.clone();
-        aliases.references(&mut effective, added.map(|targets| &targets.declarations))?;
+        let mut effective = working.clone();
+        effective.agent_skills.clone_from(&settled.agent_skills);
+        effective.suppressed.clone_from(&settled.suppressed);
+        aliases.references(&mut effective, self.added())?;
         effective.agent_skills.clone_from(&working.agent_skills);
-        if effective != *working
-            || aliases
-                .ownership
-                .affected_agents(&effective)
-                .next()
-                .is_some()
-        {
-            loop {
-                let (expansion, mut expanded) = self.expand(&effective)?;
-                defer_agent_writes(&effective, &expansion, &aliases.ownership, &mut expanded);
-                state = render(self, &effective, &expansion, expanded)?;
-                retired.append(&mut state.retired);
-                let Some(update) = state.manifest_update.take() else {
-                    break;
-                };
-                effective = update;
-            }
+        if effective != working {
+            let expanded;
+            (expansion, expanded) = self.expand(&effective)?;
+            state = render(self, &effective, &expansion, expanded)?;
         }
+        let affected = aliases
+            .ownership
+            .affected_agents(self.env, self.scope, &effective);
+        defer_agent_writes(&effective, &expansion, affected, &mut state);
         aliases.extend(state.agent_names);
         state.agent_names = aliases;
         Ok((effective, state))
     }
 }
 
+struct ProposedAgents {
+    manifest: Manifest,
+    expansion: super::expansion::Expansion,
+    state: DesiredState,
+    retired: BTreeMap<(ItemKind, String), Retirement>,
+}
+
+impl ProposedAgents {
+    fn ownership(&self, declarations: &Uses) -> Ownership {
+        self.state
+            .agent_suppliers
+            .decide(&self.manifest, declarations, |name| {
+                self.expansion.decl_of(ItemKind::Agent, name)
+            })
+    }
+}
+
 fn defer_agent_writes(
     manifest: &Manifest,
     expansion: &super::expansion::Expansion,
-    ownership: &Ownership,
+    affected: Vec<crate::source::agent_names::AgentWrite<'_>>,
     state: &mut DesiredState,
 ) {
-    for (old, new) in ownership.affected_agents(manifest) {
-        let official = expansion
-            .decl_of(ItemKind::Agent, new)
-            .and_then(|decl| crate::source::declared_provenance(manifest, &decl.source))
-            .is_some_and(|provenance| {
-                crate::source::agent_names::legacy_name(new, &provenance).is_some()
-            });
-        if !official {
+    for write in affected {
+        let Some(decl) = expansion.decl_of(ItemKind::Agent, write.name) else {
+            continue;
+        };
+        if !expansion
+            .harnesses(ItemKind::Agent, write.name)
+            .contains(&write.harness)
+            || write.official_only
+                && !crate::source::declared_provenance(manifest, &decl.source).is_some_and(
+                    |provenance| {
+                        crate::source::agent_names::legacy_name(write.name, &provenance).is_some()
+                    },
+                )
+        {
             continue;
         }
-        let harnesses = expansion.harnesses(ItemKind::Agent, new);
-        if harnesses.is_empty() {
-            continue;
-        }
-        state.withheld.extend(harnesses.into_iter().map(|harness| {
-            (
-                (ItemKind::Agent, new.to_owned(), harness),
-                Withholding::Unanswered,
-            )
-        }));
+        state.withheld.insert(
+            (ItemKind::Agent, write.name.to_owned(), write.harness),
+            Withholding::Unanswered,
+        );
+        state
+            .deferred_agents
+            .insert((write.name.to_owned(), write.harness), write.old);
         state.mark_incomplete();
-        state.notes.push(format!("agent {new}: keeping its recorded state until the owner of legacy name '{old}' can be established"));
+    }
+    if !state.deferred_agents.is_empty() {
+        let held = |kind, name: &str, harness| {
+            kind == ItemKind::Agent
+                && state
+                    .deferred_agents
+                    .contains_key(&(name.to_owned(), harness))
+        };
+        state
+            .items
+            .retain(|item| !held(item.kind, &item.name, item.harness));
+        state
+            .refused
+            .retain(|item| !held(item.kind, &item.name, item.harness));
+        let rendered: BTreeSet<_> = state
+            .items
+            .iter()
+            .filter(|item| item.kind == ItemKind::Agent)
+            .map(|item| item.name.as_str())
+            .collect();
+        state
+            .tracked_outputs
+            .retain(|name, _| rendered.contains(name.as_str()));
     }
 }
 
@@ -1228,11 +1361,7 @@ fn render(
             if harnesses.is_empty() {
                 no_harness_note(kind, name, decl, manifest, &mut state);
             }
-            harnesses.retain(|harness| {
-                collisions.allows(kind, name, *harness)
-                    && (kind != ItemKind::Agent
-                        || !state.withheld.contains_key(&(kind, name.clone(), *harness)))
-            });
+            harnesses.retain(|harness| collisions.allows(kind, name, *harness));
             let reasons = reasons_for(kind, name, &harnesses, expansion, &state.kept_members);
             let ctx = ItemCtx {
                 source_hashes,
