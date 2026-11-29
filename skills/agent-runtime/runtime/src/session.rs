@@ -386,10 +386,52 @@ pub fn check_claude_project(project: &Path, cwd: &Path) -> Result<()> {
             Some(session) if same_directory(cwd, &session.cwd) => {}
             Some(session) => return Err(refuse(&file, &session.cwd.display().to_string())),
             None if meta.len() == 0 => {}
+            None if project.ends_with(claude_owned_key(cwd)) && claude_permission_only(&file)? => {}
             None => return Err(refuse(&file, "checkout-unreadable")),
         }
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClaudePermissionRow<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    permission_mode: &'a str,
+    session_id: &'a str,
+}
+
+/// Claude can persist permissions before the first turn supplies a cwd.
+fn claude_permission_only(file: &Path) -> Result<bool> {
+    let Some(id) = file.file_stem().and_then(|id| id.to_str()) else {
+        return Ok(false);
+    };
+    let transcript = fs::File::open(file).map_err(|e| Error::io("open", file, e))?;
+    let mut found = false;
+    for line in BufReader::new(transcript).lines() {
+        let line = line.map_err(|e| Error::io("read", file, e))?;
+        let Ok(row) = serde_json::from_str::<ClaudePermissionRow<'_>>(&line) else {
+            return Ok(false);
+        };
+        if row.kind != "permission-mode"
+            || row.session_id != id
+            || !matches!(
+                row.permission_mode,
+                "acceptEdits"
+                    | "auto"
+                    | "bypassPermissions"
+                    | "default"
+                    | "dontAsk"
+                    | "manual"
+                    | "plan"
+            )
+        {
+            return Ok(false);
+        }
+        found = true;
+    }
+    Ok(found)
 }
 
 /// Claude Code encodes the physical cwd in its project directory.
@@ -1938,6 +1980,77 @@ mod tests {
                 cause: "session-file-unreadable"
             }
         );
+    }
+
+    #[test]
+    fn the_owned_claude_project_accepts_native_pre_turn_permissions_only() {
+        enum Expected<'a> {
+            Accepted,
+            Refused(&'a str),
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cwd = root.join("checkout with spaces");
+        let foreign = root.join("foreign checkout");
+        let project = claude_owned_project(&root, &cwd);
+        let other_project = claude_owned_project(&root, &foreign);
+        for dir in [&cwd, &foreign, &project, &other_project] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let id = "429345ac-12a0-4605-960f-fded4d831d76";
+        let filename = format!("{id}.jsonl");
+        let permissions = concat!(
+            r#"{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"429345ac-12a0-4605-960f-fded4d831d76"}"#,
+            "\n"
+        );
+        let lead =
+            |checkout: &Path| serde_json::json!({"type": "user", "sessionId": id, "cwd": checkout});
+        let owned = format!("{permissions}{}\n", lead(&cwd));
+        let mismatched = format!("{permissions}{}\n", lead(&foreign));
+        let malformed = format!("{permissions}{{incomplete\n");
+        let foreign_path = foreign.to_str().unwrap();
+        let cases = [
+            ("empty", &project, "", Expected::Accepted),
+            ("owned", &project, &owned, Expected::Accepted),
+            ("pre-turn", &project, permissions, Expected::Accepted),
+            (
+                "foreign turn",
+                &project,
+                &mismatched,
+                Expected::Refused(foreign_path),
+            ),
+            (
+                "malformed",
+                &project,
+                &malformed,
+                Expected::Refused("checkout-unreadable"),
+            ),
+            (
+                "pre-turn at a different key",
+                &other_project,
+                permissions,
+                Expected::Refused("checkout-unreadable"),
+            ),
+        ];
+        for (name, project, rows, expected) in cases {
+            let file = project.join(&filename);
+            fs::write(&file, rows).unwrap();
+            let result = check_claude_project(project, &cwd);
+            match expected {
+                Expected::Accepted => assert!(result.is_ok(), "{name}: {result:?}"),
+                Expected::Refused(why) => match result {
+                    Err(Error::Refused { key, fields }) => {
+                        assert_eq!(key, "claude-project-owner", "{name}");
+                        assert!(
+                            fields.contains(&("reason".to_owned(), why.to_owned())),
+                            "{name}"
+                        );
+                    }
+                    other => panic!("{name}: {other:?}"),
+                },
+            }
+        }
     }
 
     /// One row per harness, each a cut of the native probe's own session
