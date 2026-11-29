@@ -139,13 +139,16 @@ NODE_PRELOAD = re.compile(
 )
 CHECKOUT = r"actions/checkout@[^\s]+"
 CACHE_RESTORE = r"actions/cache/restore@[^\s]+"
-CACHE_SCRATCH_PATH = re.compile(r"\$\{\{\s*runner\.temp\s*\}\}/[A-Za-z0-9_+-][A-Za-z0-9_+-]*")
+CACHE_ACTION = r"actions/cache(?:/restore)?@[^\s]+"
+CACHE_SCRATCH_PATH = re.compile(r"\$\{\{\s*runner\.temp\s*\}\}/(?P<name>[A-Za-z0-9_+-]+)")
 CACHE_KEY_PART = re.compile(
     r"[A-Za-z0-9_.+-]+|\$\{\{\s*(?:runner\.(?:os|arch)|"
     r"hashFiles\(\s*'(?P<path>[A-Za-z0-9_./+-]+)'\s*\))\s*\}\}"
 )
+GITLEAKS_INSTALLER = ".agents/skills/commit-guards/scripts/install-gitleaks"
+GITLEAKS_CONTRACT = "# kendex-ci-contract: gitleaks-runner-temp-v1"
 GITLEAKS_PATH_SETUP = re.compile(
-    r'(?:\./)?\.agents/skills/commit-guards/scripts/install-gitleaks[ \t]+"\$RUNNER_TEMP/gitleaks"[ \t]*\n'
+    rf'(?:\./)?{re.escape(GITLEAKS_INSTALLER)}[ \t]+"\$RUNNER_TEMP/gitleaks"[ \t]*\n'
     r'[ \t]*echo[ \t]+"\$RUNNER_TEMP/gitleaks"[ \t]*>>[ \t]*"\$GITHUB_PATH"'
 )
 CHECKOUT_EVENT_REFS = {
@@ -469,26 +472,41 @@ class Evidence:
         return Path(path).resolve().relative_to(self.checkout).as_posix()
 
     @cached_property
-    def ownership(self):
+    def base_ownership_read(self):
         return self.owners_at(None)
 
     @cached_property
+    def ownership(self):
+        read = self.base_ownership_read
+        return {} if isinstance(read, Unreadable) else read
+
+    @cached_property
     def proved_head_ownership(self):
-        return self.owners_at(self.head)
+        read = self.owners_at(self.head)
+        return {} if isinstance(read, Unreadable) else read
 
     def owners_at(self, rev):
+        path = ".kendex-generated.json"
+        operation = "read-blob"
         try:
-            inventory = json.loads(self.blob(".kendex-generated.json", rev))
-            entries = json.loads(self.blob(".kendex-lock.json", rev))["entries"]
+            source = self.blob(path, rev)
+            operation = "parse-inventory"
+            inventory = json.loads(source)
             require(isinstance(inventory, list), "invalid-inventory")
-            require(isinstance(entries, dict), "invalid-install-record")
             inventory = {
                 row if isinstance(row, str) else row["path"] for row in inventory
             }
+            path = ".kendex-lock.json"
+            operation = "read-blob"
+            source = self.blob(path, rev)
+            operation = "parse-install-record"
+            entries = json.loads(source)["entries"]
+            require(isinstance(entries, dict), "invalid-install-record")
             owners = defaultdict(set)
             # A switched-off installation keeps its files on disk, so its
             # record still owns them.
             for key, entry in entries.items():
+                require(isinstance(entry, dict), "invalid-install-entry")
                 emitted = entry.get("emitted")
                 if emitted is None:
                     continue
@@ -499,13 +517,14 @@ class Evidence:
                 name, _, harness = rest.rpartition(":")
                 require(kind and name and harness, "invalid-install-key")
                 package = (entry["sourceRepo"], kind, name)
-                for path in inventory:
-                    if any(under(path, position) for position in emitted["paths"]):
-                        owners[path].add(package)
+                for installed_path in inventory:
+                    if any(under(installed_path, position) for position in emitted["paths"]):
+                        owners[installed_path].add(package)
             return {path: next(iter(packages)) for path, packages in owners.items()
                     if len(packages) == 1}
-        except UNAVAILABLE:
-            return {}
+        except UNAVAILABLE as error:
+            cause = "git-timeout" if isinstance(error, subprocess.TimeoutExpired) else str(error)
+            return NamedUnreadable(f"opaque-ownership-read operation={operation} path={path} reason={cause}", False)
 
     def owner(self, path):
         if path in self.files:
@@ -1303,23 +1322,42 @@ def expression(value):
     return value[3:-2].strip() if value.startswith("${{") and value.endswith("}}") else value
 
 
-def bounded_scratch_cache(step):
-    if not re.fullmatch(CACHE_RESTORE, step.get("uses", "")):
-        return False
-    given = step.get("with", {})
+def scratch_cache_key_paths(given):
     if (not isinstance(given, dict) or set(given) - {"path", "key"}
             or not all(isinstance(value, str) for value in given.values())
             or not CACHE_SCRATCH_PATH.fullmatch(given.get("path", ""))):
-        return False
+        return None
     key = given.get("key", "")
     parts = list(CACHE_KEY_PART.finditer(key))
     if not parts or "".join(part[0] for part in parts) != key:
-        return False
-    return all(component and not component.endswith(".")
-               for part in parts if part["path"] is not None for component in part["path"].split("/"))
+        return None
+    paths = [part["path"] for part in parts if part["path"] is not None]
+    if any(not component or component.endswith(".") for path in paths for component in path.split("/")):
+        return None
+    return paths
 
 
-def require_bounded_runner_inputs(job, variable):
+def scanner_step(steps, reads):
+    installers = [number for number, step in enumerate(steps, 1)
+                  if GITLEAKS_PATH_SETUP.fullmatch(step.get("run", "").strip())]
+    if not installers:
+        return None
+    for step in steps[:installers[-1] - 1]:
+        given = step.get("with", {})
+        if not (re.fullmatch(CACHE_ACTION, step.get("uses", "")) and isinstance(given, dict)):
+            continue
+        path = CACHE_SCRATCH_PATH.fullmatch(str(given.get("path", "")).strip())
+        if path and path["name"] == "gitleaks":
+            reads.add(GITLEAKS_INSTALLER)
+            reads.update(scratch_cache_key_paths(given) or ())
+            # The restore extracts archive members before the installer can
+            # verify the scanner or constrain what this directory adds to PATH.
+            raise Unreadable("opaque-gitleaks-cache-restore")
+    require(len(installers) == 1, "opaque-gitleaks-path")
+    return installers[0]
+
+
+def require_bounded_runner_inputs(job, variable, scanner):
     # The runner context supports both property and index syntax. A step's
     # if also accepts an expression without braces.
     # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts
@@ -1343,29 +1381,25 @@ def require_bounded_runner_inputs(job, variable):
             values = list(values.values())
         return isinstance(values, list) and any(interpolated(value) for value in values)
 
-    gitleaks_path_setup = False
-    for step in job["steps"]:
+    for number, step in enumerate(job["steps"], 1):
         condition = step.get("if", "")
         require(not isinstance(condition, str) or not reads_runner(condition), "opaque-runner")
         run = step.get("run", "")
         # GitHub exports runner properties to shell steps as RUNNER_*.
         # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
         if isinstance(run, str) and re.search(r"\bRUNNER_[A-Z0-9_]+\b", run):
-            require(GITLEAKS_PATH_SETUP.fullmatch(run.strip()), "opaque-runner")
-            gitleaks_path_setup = True
+            require(number == scanner, "opaque-runner")
         metadata_keys = {"if", "name", "id"}
         # The scratch path and cache key do not select repository paths from
         # runner properties. The normal action reader still refuses archive
         # restoration, whose members are not constrained by the input path.
         # https://github.com/actions/toolkit/blob/main/packages/cache/src/internal/tar.ts
-        if bounded_scratch_cache(step):
+        if (re.fullmatch(CACHE_RESTORE, step.get("uses", ""))
+                and scratch_cache_key_paths(step.get("with", {})) is not None):
             metadata_keys.add("with")
         require(not interpolated({key: value for key, value in step.items() if key not in metadata_keys}),
                 "opaque-runner")
     require(not interpolated([job.get("env", {}), job.get("defaults", {})]), "opaque-runner")
-    # The installer runs an existing scanner before validating a download.
-    # GITHUB_PATH then changes command resolution for every later step.
-    require(not gitleaks_path_setup, "opaque-gitleaks-path")
 
 
 def runner_fallback(job):
@@ -1379,7 +1413,7 @@ def runner_fallback(job):
     return None
 
 
-def matrix_words(job, fallback_variable):
+def matrix_words(job, fallback_variable, scanner):
     strategy = job.get("strategy", {})
     require(isinstance(strategy, dict) and set(strategy) <= {"matrix", "fail-fast", "max-parallel"}
             and strategy.get("fail-fast", "true") in ("true", "false")
@@ -1409,7 +1443,7 @@ def matrix_words(job, fallback_variable):
         # The template's fallback only proves the expression's shape. A
         # configured value can choose a runner with different properties.
         if fallback_variable is not None:
-            require_bounded_runner_inputs(job, fallback_variable)
+            require_bounded_runner_inputs(job, fallback_variable, scanner)
             continue
         reference = re.fullmatch(r"matrix\.([A-Za-z_][A-Za-z0-9_-]*)", expression(runner))
         require(reference and values.get(reference[1]), "opaque-runner")
@@ -1446,7 +1480,8 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
     """Fill ordinary with the job's shell reads and readers with one read set
     per graph reader, so a shape refusal keeps what was proved before it.
     Return each graph reader's covered paths."""
-    matrix = matrix_words(job, fallback_variable)
+    scanner = scanner_step(job["steps"], ordinary)
+    matrix = matrix_words(job, fallback_variable, scanner)
     job_words = env_words(job.get("env", {}), "job")
     inherited = workflow_words + job_words
     default = job.get("defaults", {}).get("run", {})
@@ -1526,6 +1561,8 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                     raise
                 npm_context_error = f"step={step_number} reason={error}"
                 npm_prefix_error = npm_prefix_error or npm_context_error
+        if step_number == scanner:
+            continue
         # A claim-backed refusal can end the regular scan before a script runs.
         for line_number, line in enumerate(step.get("run", "").splitlines(), 1):
             try:
@@ -1582,28 +1619,38 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
         require_shape(set(job) <= job_keys, "opaque-job")
         require_shape(set(default) <= {"shell", "working-directory"}, "unsupported-job-default")
         return read_job_steps(evidence, job["steps"], step_inputs, step_keys, default,
-                              inherited, npm_scripts, ordinary, readers)
+                              inherited, npm_scripts, ordinary, readers, scanner)
     except Unreadable as error:
         # Main retains jobs that invoke npm scripts. Narrow that result only
         # when the ordinary readers finish the whole job.
         if npm_scripts and is_shape(error):
             raise Unreadable(f"opaque-npm-job reason={error}") from error
+        if scanner is not None and is_shape(error):
+            raise Unreadable(str(error)) from error
         raise
 
 
-def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, npm_scripts, ordinary, readers):
+def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, npm_scripts, ordinary, readers, scanner):
     covered = []
     visited = set()
     opaque_action = None
     npm_shape = None
+    scanner_checkout = False
     for step_number, (step, inputs) in enumerate(zip(steps, step_inputs), 1):
         step_words, directory, step_reads, step_visited, directory_error = inputs
         require_shape(set(step) <= step_keys, "opaque-step")
         if "uses" in step:
+            require(step_number != scanner, "opaque-gitleaks-path reason=step-context")
             ordinary.update(step_reads)
             visited.update(step_visited)
-            if not (checkout_reads_head(evidence, step) or setup_reads(evidence, step, ordinary)):
+            if checkout_reads_head(evidence, step):
+                scanner_checkout = not step_words and (
+                    scanner_checkout or expression(step.get("if", "true").strip()) == "true"
+                )
+            elif not setup_reads(evidence, step, ordinary):
                 opaque_action = step["uses"]
+            elif scanner is not None and setup_can_restore(step):
+                raise Unreadable("opaque-gitleaks-path reason=cache-capable-setup")
             continue
         require_shape(step.get("shell", default.get("shell", "bash")) == "bash",
                       "unsupported-shell")
@@ -1611,6 +1658,15 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
         if directory_error is not None:
             raise directory_error
         visited.update(step_visited)
+        if step_number == scanner:
+            require(scanner_checkout and opaque_action is None and npm_shape is None,
+                    "opaque-gitleaks-path reason=unproved-prefix")
+            require(directory == "." and "with" not in step
+                    and step.get("shell", default.get("shell")) == "bash"
+                    and expression(step.get("if", "true").strip()) == "true"
+                    and not inherited and not step_words, "opaque-gitleaks-path reason=step-context")
+            verified_scanner_reads(evidence, ordinary)
+            continue
         for line_number, line in enumerate(step["run"].splitlines(), 1):
             node_line = NODE_SHELL_LINE.match(line)
             if npm_shape and not node_line:
@@ -1660,6 +1716,41 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
         raise npm_shape
     require_shape(opaque_action is None, f"opaque-action action={opaque_action}")
     return covered
+
+
+def setup_can_restore(step):
+    # The supported Node setup inputs cannot rule out automatic npm caching.
+    # pnpm setup leaves its cache off by default.
+    # https://github.com/actions/setup-node/blob/v7.1.0/action.yml
+    # https://github.com/pnpm/action-setup/blob/v6.1.1/action.yml
+    return (step["uses"].startswith("actions/setup-node@")
+            or step.get("with", {}).get("cache", "false").strip().lower() != "false")
+
+
+def verified_scanner_reads(evidence, reads):
+    path = GITLEAKS_INSTALLER
+    reads.add(path)
+    require(evidence.files.get(path) == "100755", "opaque-gitleaks-path reason=installer-ownership")
+    ownership = evidence.base_ownership_read
+    if isinstance(ownership, Unreadable):
+        raise ownership
+    require(ownership.get(path) == ("vanillagreencom/kendex", "skill", "commit-guards"),
+            "opaque-gitleaks-path reason=installer-ownership")
+    require(evidence.blob(path).splitlines()[:2] == ["#!/usr/bin/env bash", GITLEAKS_CONTRACT],
+            "opaque-gitleaks-path reason=installer-contract")
+    require(not evidence.changed & {path, ".kendex-generated.json", ".kendex-lock.json"},
+            "opaque-gitleaks-path reason=changed-installer-input")
+    # Check committed checkout attributes against the same base as the marker.
+    # https://git-scm.com/docs/git-check-attr
+    attributes = ("filter", "working-tree-encoding", "eol")
+    fields = evidence.git("check-attr", f"--source={evidence.authority}", "-z", *attributes,
+                          "--", path).decode().split("\0")
+    require(len(fields) == 3 * len(attributes) + 1 and fields[-1] == ""
+            and all(fields[index:index + 2] == [path, attribute]
+                    and fields[index + 2] in ({"unspecified", "unset", "lf"} if attribute == "eol"
+                                              else {"unspecified", "unset"})
+                    for index, attribute in zip(range(0, len(fields) - 1, 3), attributes)),
+            "opaque-gitleaks-path reason=installer-attributes")
 
 
 def checkout_reads_head(evidence, step):
@@ -1962,7 +2053,12 @@ def derived(evidence, claimed, settings, declared, nightly, render_refusal):
         return keep_prerequisites(retain_all)
 
     owners = {name: {evidence.owner(name)} for name in evidence.changed if evidence.package_path(name)}
-    if any(None in packages for packages in owners.values()):
+    unresolved_owners = {name for name, packages in owners.items() if None in packages}
+    if unresolved_owners:
+        if unresolved_owners & evidence.files.keys():
+            ownership_read = evidence.base_ownership_read
+            if isinstance(ownership_read, Unreadable):
+                print(f"lane-reach: cause={str(ownership_read).splitlines()[0]}", file=sys.stderr)
         return keep_prerequisites(retain_all)
     if evidence.rendered:
         for name, packages in owners.items():

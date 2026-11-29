@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
+# kendex-ci-contract: gitleaks-runner-temp-v1
 # install-gitleaks [--dedicated] DIR: installs the pinned release as DIR/gitleaks,
 # the tool the commit-guards secrets lane runs. lane-setup calls it on a lane
 # whose PATH holds no gitleaks that can run the lane's dir scan, and
-# skill-tests.yml before every step that runs the lane or its suite. A
+# skill-tests.yml before every step that runs the lane or its suite.
 # A cache hit reuses only bytes that match the pinned executable SHA-256.
 # --dedicated and GitHub Actions' $RUNNER_TEMP/gitleaks clear other entries
 # on success. The ordinary DIR form preserves them for shared bin directories.
+# The contract marker lets harness-ci account for the verified scanner added
+# to PATH. Change its version if that verification or cleanup guarantee changes.
 #
 # The release archive is checked against the SHA-256 pinned below for its
 # platform before anything is extracted. Each message opens with an
