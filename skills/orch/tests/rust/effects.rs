@@ -569,6 +569,8 @@ fn lane_relaunch_brings_a_recorded_local_lane_back_from_its_record_alone() {
     std::fs::create_dir(&sockets).unwrap();
     let server = Server::start(&sockets, "fleet");
     let runner = relaunch_world(dir.path(), &server, 5, "light");
+    let original = runner.fleet();
+    let account = original["lanes"][0]["account"].as_str().unwrap();
     end_server(&server, harness_pid(&runner, "KEN-1"));
     std::fs::remove_dir_all(&sockets).unwrap();
     let out = relaunch(&runner, dir.path(), "KEN-1", &[]);
@@ -587,11 +589,7 @@ fn lane_relaunch_brings_a_recorded_local_lane_back_from_its_record_alone() {
         0o700,
         "the socket's directory made again, private"
     );
-    assert_eq!(
-        words[3],
-        format!("account={}", runner.state_dir().display()),
-        "{line}"
-    );
+    assert_eq!(words[3], format!("account={account}"), "{line}");
     let identity = tmux(&server.socket, &["display-message", "-p", "#{pid}"]);
     let started: u64 = String::from_utf8_lossy(&identity.stdout)
         .trim()
@@ -768,7 +766,7 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
             &fleet,
             &[],
             "account-walled",
-            Some(json!(["account", runner.state_dir().display().to_string()])),
+            Some(json!(["account", fleet["lanes"][0]["account"]])),
         ),
         (
             "KEN-1",
@@ -6400,12 +6398,14 @@ impl MergedLane {
         ];
         runner.init_fleet();
         let (repo, wt) = worktree_fixture(dir.path());
-        let launched =
-            effect_report(&runner.op_fleet(&launch_request("KEN-W", runner.state_dir())));
+        let launched = effect_report(&runner.op_fleet(&launch_request("KEN-W", &wt)));
         assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
+        let view = launched["intent"]["seat_view"].as_str().unwrap_or_default();
+        if cfg!(target_os = "linux") {
+            assert!(Path::new(view).is_dir(), "{launched}");
+        }
         let pid = launched["lane"]["launch"]["pid"].as_u64().unwrap() as u32;
         let mut fleet = runner.fleet();
-        fleet["lanes"][0]["mail_root"] = json!(wt.display().to_string());
         fleet["lanes"][0]["cycle"] = json!({"pr": 7});
         fleet["lanes"][0]["repo"] = json!("o/r");
         runner.write_fleet(&fleet);
@@ -6416,7 +6416,8 @@ impl MergedLane {
         write_executable(
             &cli,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = remove ]; then if kill -0 {pid} 2>/dev/null; then echo live; else echo gone; fi > '{}'; fi\nexec '{}' \"$@\"\n",
+                "#!/bin/sh\nif [ \"$1\" = remove ]; then if kill -0 {pid} 2>/dev/null; then echo live; elif [ -e {} ]; then echo seat-view-remains; else echo gone; fi > '{}'; fi\nexec '{}' \"$@\"\n",
+                agent_runtime::launch::shell_quote(view),
                 saw.display(),
                 worktree_cli()
             ),
@@ -6463,7 +6464,7 @@ impl MergedLane {
         assert_eq!(
             std::fs::read_to_string(&self.saw).unwrap().trim(),
             "gone",
-            "the harness is stopped before the worktree's release: {answer}"
+            "the process and seat view end before the worktree's release: {answer}"
         );
     }
 }
@@ -12279,9 +12280,10 @@ fn a_reconciled_pi_lane_on_a_seat_binds_its_session_under_pis_root_not_the_seat(
 /// home in that mode. A record with no home, as every released record is,
 /// resumes under the home a fresh launch picks: the server's, else the
 /// loaded `COPILOT_HOME`, else the default, Claude's implicit. A fresh
-/// Claude launch names the server's config dir as found, even
-/// `$HOME/.claude`, and records that it named it; where the server names
-/// none it runs on the implicit default, the variable cleared.
+/// Claude launch records a server-supplied config dir as named, even
+/// `$HOME/.claude`. The implicit home stays implicit in the record if no
+/// server config dir is supplied. Confinement still spells it on the
+/// command so Claude can use the checkout's project directory.
 #[test]
 fn a_lane_with_no_account_runs_under_the_one_home_its_session_is_proved_and_recorded_under() {
     // The case, the harness, what the lane recorded (`dir` a named home of
@@ -12464,9 +12466,14 @@ fn a_lane_with_no_account_runs_under_the_one_home_its_session_is_proved_and_reco
                 .unwrap();
             }
             ("claude", true) => {
-                let project = project_dir(&expected, &work);
+                let project = if cfg!(target_os = "linux") {
+                    agent_runtime::session::claude_owned_project(&expected, &work)
+                } else {
+                    project_dir(&expected, &work)
+                };
                 std::fs::create_dir_all(&project).unwrap();
-                std::fs::write(project.join(format!("{id}.jsonl")), "{}\n").unwrap();
+                let turn = json!({ "type": "user", "sessionId": id, "cwd": work });
+                std::fs::write(project.join(format!("{id}.jsonl")), format!("{turn}\n")).unwrap();
             }
             (_, true) => {
                 let state = expected.join("session-state").join(&id);
@@ -12498,6 +12505,7 @@ fn a_lane_with_no_account_runs_under_the_one_home_its_session_is_proved_and_reco
         request["harness"] = json!(harness);
         request.as_object_mut().unwrap().remove("account");
         let report = effect_report(&runner.op_fleet(&request));
+        assert_ne!(report["intent"]["outcome"], "failed", "{case}: {report}");
         if bound {
             assert_eq!(
                 report["intent"]["observation"]["route"], "resume",
@@ -12514,14 +12522,14 @@ fn a_lane_with_no_account_runs_under_the_one_home_its_session_is_proved_and_reco
         };
         let child = launched["env"][variable].as_str().unwrap_or("");
         if harness == "claude" {
-            let spelled = if named {
+            let spelled = if named || cfg!(target_os = "linux") {
                 expected.display().to_string()
             } else {
                 String::new()
             };
             assert_eq!(
                 child, spelled,
-                "{case}: the config dir named as it was found, or none: {launched}"
+                "{case}: the child receives the config dir when named or confined: {launched}"
             );
         } else {
             assert_eq!(

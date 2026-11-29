@@ -9668,15 +9668,20 @@ fn a_resumed_relaunch_whose_screen_redraws_its_wall_is_no_wall_on_the_new_accoun
     let new_account = seats.path().join("new-account");
     plant_credential(&new_account);
     let session = "0f6e2c1a-7d1b-4a0e-9f3c-2b5d8e1f4a6c";
-    let file =
+    let file = if cfg!(target_os = "linux") {
+        agent_runtime::session::claude_owned_project(&old_account, &checkout)
+            .join(format!("{session}.jsonl"))
+    } else {
         agent_runtime::effects::fixed_file(Harness::Claude, &old_account, &checkout, session)
-            .unwrap();
+            .unwrap()
+    };
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(
-        &file,
-        format!("{{\"type\":\"permission-mode\",\"sessionId\":\"{session}\"}}\n"),
-    )
-    .unwrap();
+    let permission = json!({
+        "type": "permission-mode",
+        "permissionMode": "bypassPermissions",
+        "sessionId": session,
+    });
+    std::fs::write(&file, format!("{permission}\n")).unwrap();
     std::os::unix::fs::symlink(old_account.join("projects"), new_account.join("projects")).unwrap();
     // The window name the launch records, so the replacement keeps the
     // lane's rows.
