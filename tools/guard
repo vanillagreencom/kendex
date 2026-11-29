@@ -771,14 +771,10 @@ scan '#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?\b|rgba?\(|hsla?\(' '^ui/src/.*\.tsx?$'
   show "$hits" | head -5
 }
 
-# This repository's command-safety policy must stay a working ERE that refuses
-# what its own source says it refuses: the Quickshell example in
-# docs/authoring/command-safety.md, which a project copies. The hook's shipped
-# default is its own suite's, hooks/tests/command-safety.test.sh, which also
-# holds this repository's copies of it equal; the hook cannot judge this
-# example, so the check belongs here. The pattern is read back through the
-# commit-guards settings loader the hook itself uses; this lane adds no second
-# parser.
+# Check that a project can copy the Quickshell policy from
+# docs/authoring/command-safety.md and get the documented results.
+# Read it through the commit-guards settings loader the hook uses.
+# hooks/tests/command-safety.test.sh exercises Kendex's declared memory-cap policy.
 command_safety_policy() { # SOURCE_FILE — refuse|allow rows on stdin
   local source="$1" rows
   rows=$(cat)

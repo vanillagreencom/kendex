@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Tests for the fixed environment refusal and the project's
-# COMMAND_SAFETY_DENY_PATTERN, or its own default_pattern where the project
-# sets none; this suite owns that default's rows. Every refusal opens with
+# Tests for the fixed environment refusal and the optional project
+# COMMAND_SAFETY_DENY_PATTERN.
+# Inputs: docs/authoring/command-safety.md, kendex.settings.toml
+# Every refusal opens with
 # `command-safety: <key>=<value>` — the key naming the condition, the value
 # naming the state of the policy or the status a check left. `check` asserts
 # the exit status of a row; `assert_first` pins the line the refusal opened
@@ -125,52 +126,38 @@ selection_complete() {
   done
 }
 
-default_rows() {
-  local selected_rows=("$@") selected_seen=() unconfigured command_json label command
-  for unconfigured in empty-env no-file; do
-  case "$unconfigured" in
-    empty-env) printf '[env]\n' >"$repo/kendex.settings.toml" ;;
-    no-file) rm -f -- "$repo/kendex.settings.toml" ;;
-  esac
-  while IFS='|' read -r command_json label; do
-    row_selected "$unconfigured: $label" || continue
+# The capped commands are submitted as tool payloads only. The configured
+# cases read Kendex's declarations through the installed settings loader.
+memory_policy_rows() {
+  local selected_rows=("$@") selected_seen=() state expected key command_json label command
+  while IFS='|' read -r state expected key command_json label; do
+    label="$state: $label"
+    row_selected "$label" || continue
+    case "$state" in
+      empty-env) printf '[env]\n' >"$repo/kendex.settings.toml" ;;
+      no-file) rm -f -- "$repo/kendex.settings.toml" ;;
+      disabled) printf '[env]\nCOMMAND_SAFETY_DENY_PATTERN = "^$"\n' >"$repo/kendex.settings.toml" ;;
+      kendex) cp "$ROOT/kendex.settings.toml" "$repo/kendex.settings.toml" ;;
+      *) printf 'FAIL unknown policy state %s\n' "$state"; failed=$((failed + 1)); continue ;;
+    esac
     command="$(jq -nr "$command_json")" || exit 1
-    check 2 "$command" "$unconfigured: the default refuses $label"
-    assert_first 'command-safety: refused=default-policy' "$unconfigured: $label names the default policy"
-  done <<'DEFAULT_REFUSES'
-"systemd-run --user --scope -p MemoryMax=64M cargo test"|a bare MemoryMax
-"systemd-run --user --scope -p MemoryHigh=512K cargo test"|a bare MemoryHigh
-"systemd-run --user --scope -p MemoryMax=\"64M\" cargo test"|a quoted MemoryMax
-DEFAULT_REFUSES
-  if row_selected "$unconfigured: gigabyte-cap"; then
-    check 0 'systemd-run --user --scope -p MemoryMax=2G cargo test' "$unconfigured: the default passes a gigabyte cap"
-  fi
-  if row_selected "$unconfigured: unrelated-command"; then
-    check 0 'git status' "$unconfigured: the default passes an unrelated command"
-  fi
-done
+    check "$expected" "$command" "$label"
+    assert_first "$key" "$label keyed result"
+  done <<'MEMORY_POLICY'
+empty-env|0|-|"systemd-run --user --scope -p MemoryMax=64M cargo test\n\ntrue"|bare MemoryMax
+no-file|0|-|"systemd-run --user --scope -p MemoryMax=64M cargo test"|bare MemoryMax
+disabled|0|-|"systemd-run --user --scope -p MemoryMax=64M cargo test\n\ntrue"|bare MemoryMax
+kendex|2|command-safety: refused=policy|"systemd-run --user --scope -p MemoryMax=64M cargo test"|bare MemoryMax
+kendex|2|command-safety: refused=policy|"systemd-run --user --scope -p MemoryHigh=512K cargo test"|bare MemoryHigh
+kendex|2|command-safety: refused=policy|"systemd-run --user --scope -p MemoryMax=\"64M\" cargo test"|quoted MemoryMax
+kendex|2|command-safety: refused=policy|"systemd-run --user --scope \\\n-p MemoryMax=64M cargo test"|continued MemoryMax
+kendex|2|command-safety: refused=policy|"systemd-run --user --scope \\\n-p MemoryHigh=64M cargo test"|continued MemoryHigh
+kendex|2|command-safety: refused=policy|"systemd-ru\\\nn --user --scope -p MemoryM\\\nax=64M cargo test"|continued tokens
+kendex|0|-|"systemd-run --user --scope -p MemoryMax=2G cargo test"|gigabyte cap
+kendex|0|-|"systemd-run --user --scope \\\n-p CPUWeight=10 cargo test"|allowed continuation
+kendex|0|-|"git status"|unrelated command
+MEMORY_POLICY
   selection_complete
-}
-
-default_consistency() {
-  local default_in_hook default_in_example
-default_in_hook="$(awk -v p="default_pattern='" '
-  index($0, p) == 1 { v = substr($0, length(p) + 1); sub(/.$/, "", v); print v; n++ }
-  END { exit n != 1 }' "$hook_source")" || exit 1
-default_in_example="$(cd -- "$scratch" && COMMIT_GUARDS_SETTINGS_FILE="$ROOT/skills/commit-guards/kendex.settings.toml.example" \
-  GG_CHECK=command-safety bash -c '
-  source "$1/common.sh"
-  source "$1/settings.sh"
-  gg_setting COMMAND_SAFETY_DENY_PATTERN ""
-' _ "$ROOT/skills/commit-guards/scripts/lib")" || exit 1
-if [ -n "$default_in_hook" ] && [ "$default_in_example" = "$default_in_hook" ]; then
-  printf 'PASS the example carries the hook default\n'
-  passed=$((passed + 1))
-else
-  printf 'FAIL the example carries the hook default: hook [%s] example [%s]\n' \
-    "$default_in_hook" "$default_in_example"
-  failed=$((failed + 1))
-fi
 }
 
 # A route row's seventh field is its oracle mark. The oracle runs that row's
@@ -2676,30 +2663,7 @@ dotted-word-boundary|  for value in "$@"; do|  opaque_re=${opaque_re//_.-/_-}; f
 forwarded-word-test|${stage_launches[$stage]} environment_producer shell|${stage_launches[$stage]} environment_producer shell; if [ "$mode" = other ] && environment_main_evidence "${args[@]}"; then return 0; fi|exit=2 expected=0|vgs-waiter-unset-validation vgs-waiter-unset-validation-bash-lc fleet-waiter-timeout-empty-env-fixture fleet-waiter-timeout-empty-env-fixture-bash-lc waiter-launch-job-unset-validation
 ENVIRONMENT_CONTROLS
 fi
-# This repository's own policy, the Quickshell example in
-# docs/authoring/command-safety.md, is its content rather than this hook's
-# behaviour; a tools/guard lane owns it, with its control in
-# tools/tests/guard.test.sh. What stays here is the hook's own
-# default_pattern, and that a project pattern replaces it: a project pattern
-# refuses, and a command outside it does not.
-printf '[env]\nCOMMAND_SAFETY_DENY_PATTERN = "^never-matches-anything$"\n' \
-  >"$repo/kendex.settings.toml"
-check 0 'systemd-run --user --scope -p MemoryMax=64M cargo test -p kendex-core' 'a project pattern replaces the default'
-printf '[env]\n' >"$repo/kendex.settings.toml"
-# The default is the policy here. Commands stay in JSON payloads; this suite
-# never runs the capped commands it asks the hook to judge.
-while IFS='|' read -r command_json label; do
-  command="$(jq -nr "$command_json")" || exit 1
-  check 2 "$command" "$label"
-  assert_first 'command-safety: refused=default-policy' "$label names the default policy"
-done <<'CONTINUATIONS'
-"systemd-run --user --scope -p MemoryMax=64M cargo test"|single-line MemoryMax
-"systemd-run --user --scope -p MemoryHigh=64M cargo test"|single-line MemoryHigh
-"systemd-run --user --scope \\\n-p MemoryMax=64M cargo test"|continued-line MemoryMax
-"systemd-run --user --scope \\\n-p MemoryHigh=64M cargo test"|continued-line MemoryHigh
-"systemd-ru\\\nn --user --scope -p MemoryM\\\nax=64M cargo test"|continued tokens
-CONTINUATIONS
-check 0 $'systemd-run --user --scope \\\n-p CPUWeight=10 cargo test' 'an allowed continued command passes'
+memory_policy_rows
 # Single quotes keep this pair. Only the raw line ends in a backslash, so
 # this row fails if matching drops the raw text and uses only joined text.
 cat >"$repo/kendex.settings.toml" <<'RAW_POLICY'
@@ -2708,20 +2672,10 @@ COMMAND_SAFETY_DENY_PATTERN = "BLOCK_THIS.$"
 RAW_POLICY
 check 2 $'printf \'%s\' \'BLOCK_THIS\\\nTAIL\'' 'raw quoted continuation'
 assert_first 'command-safety: refused=policy' 'raw quoted data reaches the policy key'
-settings
-
-# A fresh install has no settings line, or no settings file at all; the
-# hook's own default is then the policy.
-default_rows
-# The commit-guards example declares the hook's default for the app's
-# Customize tab, so it is read through the settings loader the hook uses and
-# compared with the default the hook applies.
-default_consistency
-printf '[env]\nCOMMAND_SAFETY_DENY_PATTERN = "^$"\n' >"$repo/kendex.settings.toml"
-check 0 'systemd-run --user --scope -p MemoryMax=64M cargo test' 'an explicit ^$ turns matching off'
-printf '[env]\n' >"$repo/kendex.settings.toml"
-check 0 'systemd-run --user --scope -p MemoryMax=64M cargo test' 'a global hook outside Git leaves the hook inactive' /
 mkdir -p "$scratch/outside"
+COMMAND_SAFETY_DENY_PATTERN='^echo blocked$' \
+  check 0 'echo blocked' 'a global hook outside Git leaves the hook inactive' "$scratch/outside"
+assert_first '-' 'a matching pattern outside Git produces no diagnostic'
 printf 'gitdir: /missing\n' >"$scratch/outside/.git"
 check 0 'git status' 'an unresolved Git worktree warns' "$scratch/outside"
 assert_first 'command-safety: git=unreadable' 'and the git key names the working directory it could not resolve'
@@ -2869,10 +2823,11 @@ PAYLOADS
 [ "$((passed + failed))" -gt "$before" ] || { printf 'FAIL no unreadable payload was asserted\n'; failed=$((failed + 1)); }
 
 
-settings
+cp "$ROOT/kendex.settings.toml" "$repo/kendex.settings.toml"
 mkdir -p "$repo/.claude/skills/commit-guards/scripts"
 mv "$repo/.agents/skills/commit-guards/scripts/lib" "$repo/.claude/skills/commit-guards/scripts/lib"
-check 2 'qs -c vshell' 'copy delivery finds the installed dependency'
+check 2 'systemd-run --user --scope -p MemoryMax=64M cargo test' 'copy delivery reads the configured policy'
+assert_first 'command-safety: refused=policy' 'the copied dependency reaches the policy key'
 check 0 'scripts/validate qml' 'copy delivery allows validation'
 printf 'return 1\n' >"$repo/.claude/skills/commit-guards/scripts/lib/common.sh"
 check 0 'scripts/validate qml' 'a failed settings loader warns and allows the call'
@@ -2883,16 +2838,13 @@ check 0 'scripts/validate qml' 'missing settings support warns'
 # Each control plants one defect in a copy and reruns these assertions; a
 # defect's rows are adjacent, and each names the line that copy must print,
 # from FAIL through the got and expected values of its own instrument. The
-# exact failure proves the planted rule, not a bad policy or loader, made the
-# row red. The no-default defect removes the shipped default, which the
-# default rows and the copy check both read.
+# exact failure identifies the decision removed by the control.
 policy_control_rows() { # defect and its private mutated source
   local repo="$scratch/policy-$1" hook hook_source="$2"
   prepare_project "$2"
   hook="$repo/.claude/hooks/command-safety.sh"
   settings
   case "$1" in
-    no-default) default_rows 'empty-env: a bare MemoryMax' 'no-file: a bare MemoryMax'; default_consistency ;;
     no-cwd-fallback) shape_rows 'a denied command without cwd uses the caller policy' ;;
     *) printf 'FAIL policy control: unknown defect=%s\n' "$1"; failed=$((failed + 1)) ;;
   esac
@@ -2903,13 +2855,10 @@ if [ -z "${HOOK_UNDER_TEST:-}" ]; then
     if [ "$defect" != "$planted" ]; then
       planted="$defect"
       mutant="$scratch/$defect.sh"
-      awk -v defect="$defect" -v q="'" '
+      awk -v defect="$defect" '
         function swap(from, to,   at) {
           at = index($0, from)
           if (at) { $0 = substr($0, 1, at - 1) to substr($0, at + length(from)); changed++ }
-        }
-        defect == "no-default" && /^default_pattern=/ {
-          $0 = "default_pattern=" q "^$" q; changed++
         }
         defect == "no-cwd-fallback" { swap("cwd=\"$PWD\"", "cwd=/") }
         { print }
@@ -2937,9 +2886,6 @@ if [ -z "${HOOK_UNDER_TEST:-}" ]; then
       failed=$((failed + 1))
     fi
   done <<'CONTROLS'
-no-default|FAIL empty-env: the default refuses a bare MemoryMax: exit 0, expected 2:
-no-default|FAIL no-file: the default refuses a bare MemoryMax: exit 0, expected 2:
-no-default|FAIL the example carries the hook default: hook [
 no-cwd-fallback|FAIL a denied command without cwd uses the caller policy:
 CONTROLS
 fi
@@ -3021,7 +2967,7 @@ global_reader_rows() {
     cp "$HOOK" "$installed"
     cp -R "$ROOT/skills/commit-guards/scripts/lib/." "$project/.agents/skills/commit-guards/scripts/lib/"
     printf 'printf ran >"%s"\nreturn 1\n' "$marker" >"$project/.agents/skills/commit-guards/scripts/lib/common.sh"
-    printf '[env]\n' >"$project/kendex.settings.toml"
+    cp "$ROOT/kendex.settings.toml" "$project/kendex.settings.toml"
     if [ "$state" != absent ]; then
       mkdir -p "$home/$library/commit-guards/scripts/lib"
       cp -R "$ROOT/skills/commit-guards/scripts/lib/." "$home/$library/commit-guards/scripts/lib/"
@@ -3056,11 +3002,11 @@ global_reader_rows() {
       assert_eq "$(grep -c '^command-safety: ' "$ERR_FILE")" 1 "$label warns once" ;;
     esac
   done <<'LAYOUTS'
-claude-native|.claude/hooks|.claude/skills|present|2|refused=default-policy
-pi-native|.pi/agent/kendex/hooks|.pi/agent/skills|present|2|refused=default-policy
-pi-shared|.pi/agent/kendex/hooks|.agents/skills|present|2|refused=default-policy
-codex-shared|.codex/hooks|.agents/skills|present|2|refused=default-policy
-partial-native|.codex/hooks|.agents/skills|partial|2|refused=default-policy
+claude-native|.claude/hooks|.claude/skills|present|2|refused=policy
+pi-native|.pi/agent/kendex/hooks|.pi/agent/skills|present|2|refused=policy
+pi-shared|.pi/agent/kendex/hooks|.agents/skills|present|2|refused=policy
+codex-shared|.codex/hooks|.agents/skills|present|2|refused=policy
+partial-native|.codex/hooks|.agents/skills|partial|2|refused=policy
 absent-global|.codex/hooks|.agents/skills|absent|0|settings=no-loader
 bad-setting|.codex/hooks|.agents/skills|bad-setting|0|settings=unreadable
 settings-return|.codex/hooks|.agents/skills|return-two|0|support=unreadable
