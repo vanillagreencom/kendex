@@ -1766,6 +1766,9 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                 if pnpm_shape and not pending_pnpm:
                     raise pnpm_shape
             elif args[0] == "npm":
+                # npm ci can populate the .bin paths pnpm scripts search.
+                require(not pending_pnpm or len(args) < 2 or args[1] not in NPM_CI,
+                        "opaque-pnpm-prefix reason=npm-installed-bin")
                 env_keys = {key.upper() for _, key, _, _ in inherited + step_words}
                 try:
                     node_reads(evidence, args, directory, ordinary, env_keys)
