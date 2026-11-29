@@ -7,6 +7,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import tomllib
 from collections import defaultdict
 from functools import cached_property
@@ -65,16 +66,56 @@ def literal(value):
     return re.fullmatch(r"[A-Za-z0-9_./+-]+", value) and not value.startswith("/")
 
 
-def node_command_name(line):
-    match = NODE_SHELL_LINE.match(line)
-    return match["name"] if match else None
+def node_command_names(line):
+    names = set()
+    command_position = True
+    assignment_unread = False
+    lexer = shell_lexer(line, punctuation_chars=";&|")
+    start = 0
+    try:
+        for token in lexer:
+            # A separator is a source operator, not a quoted or escaped word.
+            # CPython shlex's punctuation mode can read one character ahead.
+            # Subtract its pending characters to recover the exact source span.
+            end = lexer.instream.tell() - len(lexer._pushback_chars)
+            raw = line[start:end].strip(" \t")
+            start = end
+            if raw.startswith("#"):
+                break
+            if token in SHELL_COMMAND_SEPARATORS and raw == token:
+                command_position = True
+            elif command_position:
+                if assignment := SHELL_ASSIGNMENT.match(raw):
+                    # shlex can split an expansion body into words. Keep reading
+                    # package manager names when those words leave the command uncertain.
+                    assignment_unread |= bool(SHELL_ASSIGNMENT_EXPANSION.search(raw, assignment.end()))
+                    continue
+                if token in NODE_COMMANDS:
+                    names.add(token)
+                command_position = False
+            elif assignment_unread and token in {"npm", "pnpm"}:
+                names.add(token)
+    except ValueError:
+        # A trailing backslash can leave the command name in shlex's buffer.
+        # The regular reader still refuses the broken physical line.
+        if ((command_position and lexer.token in NODE_COMMANDS)
+                or (assignment_unread and lexer.token in {"npm", "pnpm"})):
+            names.add(lexer.token)
+    return names
+
+
+def shell_lexer(line, punctuation_chars=False):
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=punctuation_chars)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    return lexer
 
 
 def shell_tokens(line):
     if line.lstrip(" \t").startswith("#"):
         return []
     try:
-        return shlex.split(line)
+        return list(shell_lexer(line))
     except ValueError as error:
         raise ComputedCommand(str(error)) from error
 
@@ -135,7 +176,10 @@ NPM_CI_SCRIPTS = {"preinstall", "install", "postinstall", "prepublish",
 NPM_RUN = {"run", "run-script", "rum", "urn"}
 NPM_SCRIPT = {"start", "stop", "restart", "test", "t", "tst", "install-scripts", "rebuild", "rb"}
 NPM_CI = {"ci", "clean-install", "ic", "install-clean", "isntall-clean"}
-NODE_SHELL_LINE = re.compile(r"[ \t]*(?P<quote>['\"]?)(?P<name>npm|pnpm|vercel)(?P=quote)(?=[ \t]|$|\\$)")
+NODE_COMMANDS = {"npm", "pnpm", "vercel"}
+SHELL_COMMAND_SEPARATORS = {";", "&", "&&", "|", "||", "|&"}
+SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+SHELL_ASSIGNMENT_EXPANSION = re.compile(r"\$[({\[]|[<>]\(|`")
 NPM_EVENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:+-]*")
 PNPM_INSTALL_HOOKS = NPM_CI_SCRIPTS | {"pnpm:devPreinstall", "prepublishOnly"}
 PNPM_MANIFESTS = {"package.json", "package.json5", "package.yaml"}
@@ -155,6 +199,8 @@ NODE_PRELOAD = re.compile(
 # GitHub Actions context property dereferences use this identifier grammar.
 # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts
 CONTEXT_PROPERTY = r"[A-Za-z_][A-Za-z0-9_-]*"
+ENV_PROPERTY = re.compile(rf"\$\{{\{{\s*env\.({CONTEXT_PROPERTY})\s*\}}\}}")
+RUNNER_VARIABLE = r"[A-Za-z_][A-Za-z0-9_]*"
 STEP_ENV_EXPRESSION = re.compile(
     rf"\$\{{\{{\s*(?:github\.event_name|needs\.{CONTEXT_PROPERTY}\."
     rf"(?:result|outputs\.{CONTEXT_PROPERTY})|matrix\.{CONTEXT_PROPERTY})\s*\}}\}}"
@@ -1247,6 +1293,12 @@ def roster(jobs, classifier, step):
         re.compile(status + fallback + "(?:" + "|".join(widening_arms) + ")" + ordinary)
         if widening_arms else None
     )
+    render_skip = None
+    if all(references(outputs, key, step_id, key) for key in ("change_class", "lanes_cause")):
+        render_skip = re.compile(status + fallback + re.escape(
+            f"{prefix}.outputs.change_class != 'render' || {prefix}.outputs.lanes != 'false' || "
+            f"{prefix}.outputs.lanes_cause != 'render') }}}}"
+        ))
     scan_gate = None
     if narrowed and references(outputs, "change_class", step_id, "change_class") and references(
         outputs, "queue_deferred", emitters[0], "queue_deferred",
@@ -1286,6 +1338,9 @@ def roster(jobs, classifier, step):
                                                         emitters[0], "lane_" + lane),
                     "unmapped-lane-output")
             lane_by_job[name] = lane
+        elif render_skip and needs == [classifier] and render_skip.fullmatch(condition):
+            # This job's own gate controls the render skip. It consumes no lane verdict.
+            continue
         elif re.search(r"outputs.*(?:lane_|lanes)|results.*lane_", condition) or (
             classifier in needs and condition and name not in independent_jobs
         ):
@@ -1459,11 +1514,35 @@ def runner_fallback(job):
     runner = job.get("runs-on")
     if isinstance(runner, str):
         match = re.fullmatch(
-            r"\$\{\{\s*vars\.([A-Za-z_][A-Za-z0-9_]*)\s*\|\|\s*'([^']+)'\s*\}\}", runner,
+            rf"\$\{{\{{\s*vars\.({RUNNER_VARIABLE})\s*\|\|\s*'([^']+)'\s*\}}\}}", runner,
         )
         if match and literal(match[2]):
-            return match[1]
-    return None
+            return match[1], match[2]
+    return None, None
+
+
+def fresh_runner_vars(evidence, settings):
+    # Only the reviewed root settings at the base can attest runner freshness.
+    path = "kendex.settings.toml"
+    if path not in settings or path not in evidence.files:
+        return set()
+    loader = Path(__file__).resolve().parents[3] / "change-scope/scripts/lib/kendex-env.sh"
+    # Reuse the settings grammar without loading lower-precedence files or
+    # letting a process environment attest to the runner.
+    with tempfile.NamedTemporaryFile(dir=evidence.work, prefix="runner-settings-") as root_settings:
+        root_settings.write(evidence.blob(path).encode())
+        root_settings.flush()
+        value = command([
+            "/bin/bash", "-c", '''
+. "$1" || exit 1
+unset HARNESS_CI_FRESH_RUNNER_VARS
+kendex_load_settings_file "$2" -- HARNESS_CI_FRESH_RUNNER_VARS || exit 1
+printf '%s' "${HARNESS_CI_FRESH_RUNNER_VARS-}"
+''', "read-runner-settings", str(loader), root_settings.name,
+        ], evidence.work, env={}).decode()
+    names = value.split()
+    require(all(re.fullmatch(RUNNER_VARIABLE, name) for name in names), "invalid-fresh-runner-vars")
+    return {name.upper() for name in names}
 
 
 def matrix_words(job, fallback_variable, scanner):
@@ -1529,33 +1608,53 @@ def claimed_paths(work):
     return claimed
 
 
-def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variable):
+def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, runner_inputs):
     """Fill ordinary with the job's shell reads and readers with one read set
     per graph reader, so a shape refusal keeps what was proved before it.
     Return each graph reader's covered paths."""
     scanner = scanner_step(job["steps"], ordinary)
+    fallback_variable, fallback_label, fresh_variables = runner_inputs
     matrix = matrix_words(job, fallback_variable, scanner)
-    job_words = env_words(job.get("env", {}), "job")
+    job_env = job.get("env", {})
+    job_words = env_words(job_env, "job")
     inherited = workflow_words + job_words
+    job_env_keys = {key.upper() for key in job_env}
+    setup_env = {key: value for key, value in workflow_env.items() if key.upper() not in job_env_keys}
     default = job.get("defaults", {}).get("run", {})
     job_keys = {"name", "if", "needs", "runs-on", "timeout-minutes",
                 "permissions", "steps", "defaults", "strategy", "env"}
     step_keys = {"id", "name", "uses", "run", "working-directory",
                  "shell", "with", "timeout-minutes", "if", "env"}
     step_inputs = []
-    npm_job = any(node_command_name(line) == "npm" for step in job["steps"]
-                  for line in step.get("run", "").splitlines())
+    node_lines = {
+        (step_number, line_number): names
+        for step_number, step in enumerate(job["steps"], 1)
+        for line_number, line in enumerate(step.get("run", "").splitlines(), 1)
+        if (names := node_command_names(line))
+    }
+    npm_job = any("npm" in names for names in node_lines.values())
+    pnpm_job = any("pnpm" in names for names in node_lines.values())
+    runner = str(job.get("runs-on", ""))
+    if fallback_variable is not None and (npm_job or pnpm_job):
+        # The package-manager proofs rely on fresh runner PATH and global configuration.
+        require(fallback_variable.upper() in fresh_variables and PNPM_RUNNER.fullmatch(fallback_label),
+                "opaque-runner")
+        runner = fallback_label
     npm_scripts = {}
     pending_pnpm = set()
     npm_checkout = False
     npm_context_error = None
     if set(job) - job_keys or set(default) - {"shell", "working-directory"}:
         npm_context_error = "reason=opaque-job"
-    elif inherited:
+    # A literal workflow-level Node version is setup data, not an npm
+    # configuration override. Keep all other existing environment checks.
+    elif any(scope != "workflow" or key != "NODE_VERSION" or word != setup_env.get(key)
+             or not re.fullmatch(r"v?\d+(?:\.\d+){0,2}", word or "")
+             for scope, key, word, _ in inherited):
         npm_context_error = "reason=opaque-job-env"
     npm_prefix_error = npm_context_error
     if npm_prefix_error is None and not re.fullmatch(
-        r"ubuntu-(?:latest|[0-9]{2}\.[0-9]{2})(?:-arm)?", str(job.get("runs-on", "")),
+        r"ubuntu-(?:latest|[0-9]{2}\.[0-9]{2})(?:-arm)?", runner,
     ):
         npm_prefix_error = "reason=opaque-runner"
     for step_number, step in enumerate(job["steps"], 1):
@@ -1579,18 +1678,19 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                 directory_error = error
         if directory_error is None:
             input_reads(evidence, inputs, directory, step_reads, step_visited)
-        pnpm_action = step.get("uses", "").startswith("pnpm/action-setup@")
-        if pnpm_action:
+        pnpm_setup = None
+        if step.get("uses", "").startswith("pnpm/action-setup@"):
             # Unsupported setup can install dependencies before the ordinary
             # reader reaches it. Claims cannot substitute for those reads.
             cause = f"opaque-action action={step['uses']}"
             try:
-                require(setup_reads(evidence, step, step_reads), cause)
+                pnpm_setup = setup_reads(evidence, step, step_reads, setup_env)
+                require(pnpm_setup is not None, cause)
             except ShapeUnreadable as error:
                 raise Unreadable(cause) from error
         # Keep known reads at their original step, but check for unreadable
         # code inputs before any earlier refusal can let a claim stand in.
-        step_inputs.append((step_words, directory, step_reads, step_visited, directory_error, pnpm_action))
+        step_inputs.append((step_words, directory, step_reads, step_visited, directory_error, pnpm_setup))
         npm_directory, npm_directory_error = directory, directory_error
         if npm_job and is_shape(directory_error):
             # Use the same checkout-relative directory proof for GitHub's
@@ -1616,7 +1716,7 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                         npm_checkout |= expression(condition.strip()) == "true"
                     else:
                         require_shape(re.fullmatch(r"actions/setup-node@[^\s]+", step["uses"])
-                                      and setup_reads(evidence, step, set()),
+                                      and setup_reads(evidence, step, set(), setup_env) is not None,
                                       f"opaque-action action={step['uses']}")
                 else:
                     require(step.get("shell", default.get("shell", "bash")) == "bash", "unsupported-shell")
@@ -1629,22 +1729,26 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
             continue
         # A claim-backed refusal can end the regular scan before a script runs.
         for line_number, line in enumerate(step.get("run", "").splitlines(), 1):
-            node_name = node_command_name(line)
             position = (step_number, line_number)
+            node_names = node_lines.get(position, ())
             # In particular, a backslash-newline can leave a literal pnpm
             # command with arguments this physical-line reader cannot split.
-            if node_name == "pnpm":
+            if "pnpm" in node_names:
                 pending_pnpm.add(position)
             try:
                 args = shell_tokens(line)
             except ComputedCommand as error:
-                if node_name == "npm":
+                if "npm" in node_names or "vercel" in node_names:
                     raise Unreadable(str(error)) from error
                 npm_context_error = npm_context_error or f"step={step_number} reason={error}"
                 npm_prefix_error = npm_prefix_error or npm_context_error
                 continue
             if args[:1] == ["vercel"] and all(literal(word) or word == ":" for word in args):
                 reject_vercel(args)
+            if "npm" in node_names and args[:1] != ["npm"]:
+                raise Unreadable("computed-command")
+            if "vercel" in node_names and args[:1] != ["vercel"]:
+                raise Unreadable("computed-command")
             if args[:1] == ["pnpm"]:
                 pending_pnpm.add(position)
             if len(args) > 1 and args[0] == "npm":
@@ -1690,8 +1794,8 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
         require_shape(set(job) <= job_keys, "opaque-job")
         require_shape(set(default) <= {"shell", "working-directory"}, "unsupported-job-default")
         return read_job_steps(evidence, job["steps"], step_inputs, step_keys, default,
-                              inherited, npm_scripts, pending_pnpm, ordinary, readers, scanner,
-                              bool(PNPM_RUNNER.fullmatch(str(job.get("runs-on", "")))))
+                              inherited, setup_env, npm_scripts, pending_pnpm, node_lines, ordinary,
+                              readers, scanner, bool(PNPM_RUNNER.fullmatch(runner)))
     except Unreadable as error:
         # Claims can describe a refused shape only after every pnpm
         # invocation has reached its own checks.
@@ -1706,8 +1810,8 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
         raise
 
 
-def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, npm_scripts, pending_pnpm,
-                   ordinary, readers, scanner, hosted_ubuntu):
+def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, setup_env, npm_scripts,
+                   pending_pnpm, node_lines, ordinary, readers, scanner, hosted_ubuntu):
     covered = []
     visited = set()
     opaque_action = None
@@ -1716,7 +1820,7 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
     proved_checkout = False
     pnpm_setup = None
     for step_number, (step, inputs) in enumerate(zip(steps, step_inputs), 1):
-        step_words, directory, step_reads, step_visited, directory_error, pnpm_action = inputs
+        step_words, directory, step_reads, step_visited, directory_error, setup = inputs
         require_shape(set(step) <= step_keys, "opaque-step")
         if "uses" in step:
             require(step_number != scanner, "opaque-gitleaks-path reason=step-context")
@@ -1727,12 +1831,12 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                     proved_checkout or expression(step.get("if", "true").strip()) == "true"
                 )
             else:
-                if not (pnpm_action or setup_reads(evidence, step, ordinary)):
+                if setup is None and setup_reads(evidence, step, ordinary, setup_env) is None:
                     opaque_action = step["uses"]
                 elif scanner is not None and setup_can_restore(step):
                     raise Unreadable("opaque-gitleaks-path reason=cache-capable-setup")
-                elif pnpm_action:
-                    pnpm_setup = (step.get("with", {}) if proved_checkout and not step_words
+                elif setup is not None:
+                    pnpm_setup = (setup if proved_checkout and not step_words
                                   and expression(step.get("if", "true").strip()) == "true" else None)
             continue
         require_shape(step.get("shell", default.get("shell", "bash")) == "bash",
@@ -1751,7 +1855,7 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
             verified_scanner_reads(evidence, ordinary)
             continue
         for line_number, line in enumerate(step["run"].splitlines(), 1):
-            node_line = node_command_name(line) in {"npm", "vercel"}
+            node_line = bool({"npm", "vercel"}.intersection(node_lines.get((step_number, line_number), ())))
             if npm_shape and not node_line:
                 continue
             try:
@@ -1783,7 +1887,10 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                     raise
             elif args[0] == "pnpm":
                 pending_pnpm.remove((step_number, line_number))
-                env_keys = {key.upper() for _, key, _, _ in inherited + step_words}
+                env_keys = {key.upper() for scope, key, word, _ in inherited + step_words
+                            if not (scope == "workflow" and key == "PNPM_VERSION" and pnpm_setup is not None
+                                    and word == setup_env.get(key) == pnpm_setup.get("version")
+                                    and PNPM_VERSION.fullmatch(word or ""))}
                 try:
                     pnpm_reads(evidence, args, directory, ordinary, env_keys,
                                hosted_ubuntu and proved_checkout and opaque_action is None, pnpm_setup)
@@ -1872,23 +1979,33 @@ def checkout_reads_head(evidence, step):
     return True
 
 
-def setup_reads(evidence, step, reads):
-    """Record the paths a setup action reads. False where the step is no
-    setup action the reader accepts."""
+def setup_reads(evidence, step, reads, workflow_env):
+    """Record a supported setup action's reads and return its resolved inputs."""
     accepted = [value for pattern, value in SETUP_ACTIONS.items() if re.fullmatch(pattern, step["uses"])]
     given = step.get("with", {})
     if not accepted or not isinstance(given, dict) or not set(given) <= accepted[0][0].keys():
-        return False
+        return None
     inputs, paths = accepted[0]
-    require(all(isinstance(value, str) and "${{" not in value for value in given.values()),
-            f"opaque-action action={step['uses']}")
+    cause = f"opaque-action action={step['uses']}"
+    resolved = {}
+    step_env_keys = {key.upper() for key in step.get("env", {})}
+    for key, value in given.items():
+        require(isinstance(value, str), cause)
+        if "${{" in value:
+            reference = ENV_PROPERTY.fullmatch(value)
+            require(reference is not None and reference[1].upper() not in step_env_keys and
+                    sum(name.upper() == reference[1].upper() for name in workflow_env) == 1, cause)
+            value = workflow_env.get(reference[1], "")
+            require(literal(value), cause)
+        resolved[key] = value
+    given = resolved
     # The action trims an input. A one-path input names one file whatever
     # it holds, so a newline in it is no list.
     paths = paths + [line.strip() for key, value in given.items() if inputs[key] == PATH_LIST
                      for line in value.splitlines() if line.strip()]
     paths += [value.strip() for key, value in given.items() if inputs[key] == ONE_PATH]
     if not all(literal(path) and not path.startswith("-") for path in paths):
-        return False
+        return None
     for path in paths:
         path, passed = evidence.checkout_path(".", path)
         reads.update({path} | passed)
@@ -1903,8 +2020,8 @@ def setup_reads(evidence, step, reads):
         # file where the manifest names no Node version itself.
         volta = manifest.get("volta") if isinstance(manifest, dict) else None
         if isinstance(volta, dict) and volta.get("extends"):
-            return False
-    return True
+            return None
+    return given
 
 
 def npm_lock(evidence, folder):
@@ -2318,7 +2435,8 @@ def derived(evidence, claimed, settings, declared, nightly, render_refusal):
     if not advertised and not any(reads_lane_gate(job.get("if", "")) for job in jobs.values()):
         raise SystemExit(3)
     require("defaults" not in document, "opaque-workflow-defaults")
-    workflow_words = env_words(document.get("env", {}), "workflow")
+    workflow_env = document.get("env", {})
+    workflow_words = env_words(workflow_env, "workflow")
     require(len(classifiers) == 1, "workflow-classifier-ambiguous")
     classifier, step = classifiers[0]
     lane_by_job, needs_by_job = roster(jobs, classifier, step)
@@ -2369,6 +2487,7 @@ def derived(evidence, claimed, settings, declared, nightly, render_refusal):
     if evidence.changed & authority or any(Path(name).name == ".gitattributes"
                                           for name in evidence.changed):
         return keep_prerequisites(retain_all)
+    fresh_variables = fresh_runner_vars(evidence, settings)
 
     owners = {name: {evidence.owner(name)} for name in evidence.changed if evidence.package_path(name)}
     unresolved_owners = {name for name, packages in owners.items() if None in packages}
@@ -2386,9 +2505,10 @@ def derived(evidence, claimed, settings, declared, nightly, render_refusal):
     def job_reach(name, lane):
         ordinary, readers = set(), []
         job = jobs[name]
-        fallback_variable = runner_fallback(job)
+        fallback_variable, fallback_label = runner_fallback(job)
         try:
-            covered = job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variable)
+            covered = job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers,
+                                (fallback_variable, fallback_label, fresh_variables))
             unresolved = set().union(*(evidence.changed - paths for paths in covered))
         except UNAVAILABLE as error:
             cause = str(error).splitlines()
