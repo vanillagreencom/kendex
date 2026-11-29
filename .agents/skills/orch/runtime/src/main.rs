@@ -470,8 +470,8 @@ enum Verb {
     /// refusal, with nothing started or synced, at exit 1:
     /// `server-socket-unrecorded field=server_socket`, `session-unrecorded
     /// field=session_id`, `harness-unnamed`, `session-missing`,
-    /// `watch-flags-unrecorded`, and the start transition's own, such as
-    /// `intent-open`.
+    /// `watch-flags-unrecorded`, `watch-repo-unresolved`, and the start
+    /// transition's own, such as `intent-open`.
     ResumeController {
         #[command(flatten)]
         target: Target,
@@ -2804,7 +2804,7 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
             let path = target_path(&target, &settings);
             let program = watch_program(flags)?;
             if foreground {
-                let words = recorded_run_words(&path)?;
+                let words = recorded_run_words(&path, &settings)?;
                 let argv = effects::watch_argv(&path, &settings, &program, &words)?;
                 return Err(become_watch(&argv));
             }
@@ -2850,11 +2850,15 @@ fn watch_program(flags: &Flags) -> Result<Vec<String>> {
 /// `watch run`'s flag words as the last claimed runner beside the fleet
 /// state at `path` recorded them: what a restart's watch runs with.
 /// Refuses `watch-flags-unrecorded` where no runner has recorded any.
-fn recorded_run_words(path: &Path) -> Result<Vec<String>> {
+fn recorded_run_words(path: &Path, settings: &Settings) -> Result<Vec<String>> {
     let paths = watch::Paths::of(path)?;
     let Some(recorded) = watch::claim::read_flags(&paths)? else {
         return Err(orch_runtime::error::WatchError::FlagsUnrecorded { path: paths.flags }.into());
     };
+    if recorded.repos.is_empty() {
+        // Refuse before launch while leaving the child to report its recovery.
+        watch_origin(settings)?;
+    }
     Ok(run_words(
         Some(recorded.interval),
         Some(recorded.max_loops),
@@ -3850,7 +3854,8 @@ fn resume_controller(
     let settings = on_recorded_server(settings, &path)?;
     let choice = agent_runtime::controller::successor::resumed(&settings.launch, &path)?;
     // The start's companion reach adds the mailbox and server words.
-    let words = effects::watch_words(&path, &watch_program(flags)?, &recorded_run_words(&path)?);
+    let recorded = recorded_run_words(&path, &settings)?;
+    let words = effects::watch_words(&path, &watch_program(flags)?, &recorded);
     let mut start: StartController = serde_json::from_value(serde_json::json!({
         "controller": choice["successor"],
         "watch": words,
