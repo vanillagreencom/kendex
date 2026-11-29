@@ -441,6 +441,11 @@ class Evidence:
     def head_files(self):
         return self.tree(self.head)
 
+    @cached_property
+    def changed_links(self):
+        return {path for path in self.changed
+                if "120000" in (self.files.get(path), self.head_files.get(path))}
+
     def relative(self, path):
         return Path(path).resolve().relative_to(self.checkout).as_posix()
 
@@ -644,9 +649,8 @@ class Evidence:
         return result
 
     def link_reads(self, path, reads):
-        """Record each base link a kernel walk of path follows, and the changed
-        paths under where the walk ends. A link the change replaces is itself
-        a changed path, so no head link is followed."""
+        """Record links along the base walk, including where the head adds one.
+        The head link itself is evidence, so only base targets are followed."""
         parts = list(Path(path).parts)
         current = []
         followed = 0
@@ -661,6 +665,8 @@ class Evidence:
             current.append(part)
             name = "/".join(current)
             if self.files.get(name) not in LINK_MODES:
+                if name in self.changed_links:
+                    reads.add(name)
                 continue
             reads.add(name)
             followed += 1
@@ -672,7 +678,8 @@ class Evidence:
                 return
             current.pop()
             parts = [*Path(target).parts, *parts]
-        reads.update(name for name in self.changed if under(name, "/".join(current) or "."))
+        if followed:
+            reads.update(name for name in self.changed if under(name, "/".join(current) or "."))
 
     def cargo_reads(self, args, directory, reads):
         """Record each input in reads as the reader proves it, and the paths
@@ -701,6 +708,12 @@ class Evidence:
         require(not any(re.search(r"(?:^|/)\.cargo/config(?:\.toml)?$", path)
                         for path in self.files), "cargo-config-unresolved")
 
+        def cargo_path(path):
+            # Cargo can name a path through a link outside the selected package.
+            path = Path(path)
+            self.link_reads(path.relative_to(self.checkout), reads)
+            return self.relative(path)
+
         def inventory(manifest=None):
             argv = ["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline", "--locked"]
             if manifest:
@@ -709,14 +722,14 @@ class Evidence:
             ids = {entry["id"] for entry in found["packages"]}
             require(ids and len(ids) == len(found["packages"]) and
                     ids == set(found["workspace_members"]), "incomplete-cargo-inventory")
-            root = self.relative(found["workspace_root"])
+            root = cargo_path(found["workspace_root"])
             workspace_file = "Cargo.toml" if root == "." else root + "/Cargo.toml"
             config = tomllib.loads(self.blob(workspace_file))
             require(not ({"patch", "replace"} & config.keys()), "cargo-source-overrides")
             reads.add(workspace_file)
             reads.add("Cargo.lock" if root == "." else root + "/Cargo.lock")
             for entry in found["packages"]:
-                path = self.relative(entry["manifest_path"])
+                path = cargo_path(entry["manifest_path"])
                 self.blob(path)
                 manifests[path] = entry
                 reads.add(path)
@@ -730,11 +743,11 @@ class Evidence:
         defaults = set(found["workspace_default_members"])
         if not workspace and not package:
             current = command(["cargo", "locate-project", "--message-format", "plain"], cwd)
-            current = self.relative(current.decode().strip())
-            workspace_manifest = self.relative(Path(found["workspace_root"]) / "Cargo.toml")
+            current = cargo_path(current.decode().strip())
+            workspace_manifest = cargo_path(Path(found["workspace_root"]) / "Cargo.toml")
             if current != workspace_manifest and current in manifests:
                 defaults = {manifests[current]["id"]}
-        roots = [self.relative(entry["manifest_path"]) for entry in found["packages"]
+        roots = [cargo_path(entry["manifest_path"]) for entry in found["packages"]
                  if (entry["name"] == package if package else
                      workspace or entry["id"] in defaults)]
         require(roots and (not package or len(roots) == 1), "cargo-package-unresolved")
@@ -755,11 +768,18 @@ class Evidence:
             entry = manifests[manifest]
             scanned.add(manifest)
             scope = Path(manifest).parent.as_posix()
+            # Canonical target paths can hide the link that selected them.
+            reads.update(path for path in self.changed_links if under(path, scope))
+            target_dirs = {(Path(scope) / name).as_posix()
+                           for name in ("tests", "examples", "benches", "src/bin")}
+            # A linked directory can gain its first auto-discovered target.
+            for folder in target_dirs:
+                self.link_reads(folder, reads)
             for dependency in entry["dependencies"]:
                 # Cargo metadata gives a registry or Git dependency no path.
                 local = dependency.get("path")
                 require(isinstance(local, str), "cargo-external-dependency")
-                pending.append(self.relative(Path(local) / "Cargo.toml"))
+                pending.append(cargo_path(Path(local) / "Cargo.toml"))
             sources = set()
             # Target auto-discovery: src/main.rs, src/bin, tests, examples and
             # benches. https://doc.rust-lang.org/cargo/reference/cargo-targets.html#target-auto-discovery
@@ -769,7 +789,7 @@ class Evidence:
             for target in entry["targets"]:
                 require(not ({"custom-build", "proc-macro"} & set(target["kind"])),
                         "cargo-opaque-target")
-                source = self.relative(target["src_path"])
+                source = cargo_path(target["src_path"])
                 sources.add(source)
                 module_roots.add(Path(source).parent.as_posix())
                 sources.update(path for path in self.files if path.endswith(".rs") and
@@ -805,8 +825,6 @@ class Evidence:
             # https://doc.rust-lang.org/cargo/reference/manifest.html#the-build-field
             # Cargo follows a link at a target directory and finds targets
             # below it, so a path there is an input whatever its type.
-            target_dirs = {(Path(scope) / name).as_posix()
-                           for name in ("tests", "examples", "benches", "src/bin")}
             discovered.update(path for path in self.changed | self.files.keys() if (
                 path == (Path(scope) / "build.rs").as_posix()
                 or (Path(path).name == "Cargo.toml" and under(path, scope))
@@ -866,6 +884,11 @@ class Evidence:
                 ts_config, ts_alias = path, (folder, target)
                 break
 
+        def import_path(folder, path):
+            # The resolver can refuse a base link before returning its path.
+            self.link_reads(folder / path, reads)
+            return self.checkout_path(folder, path)[0]
+
         def import_alias(target, parent):
             if alias:
                 folder, replacement = root, alias[1:]
@@ -877,7 +900,7 @@ class Evidence:
             require_shape(literal(suffix) and not {".", ".."} & set(suffix.split("/")),
                           "vitest-opaque-import")
             path = replacement + "/" + suffix
-            imported, _ = self.checkout_path(folder, path)
+            imported = import_path(folder, path)
             # Vite tries the bare file, then its default extensions before
             # using package metadata or an index for a directory import.
             # New earlier candidates can redirect the import outside the
@@ -889,7 +912,7 @@ class Evidence:
                 # when the specifier's final component has no suffix.
                 require_shape("." not in Path(suffix).name, "vitest-module-unresolved")
                 for extension in VITEST_EXTENSIONS:
-                    candidate, _ = self.checkout_path(folder, path + extension)
+                    candidate = import_path(folder, path + extension)
                     if candidate in self.files:
                         return candidate
                     reads.update({candidate} & self.changed)
@@ -954,7 +977,7 @@ class Evidence:
                                   "vitest-opaque-import")
                     # Vite and Node resolve a specifier by name. A directory
                     # it passes through need not exist.
-                    imported, _ = self.checkout_path(parent.as_posix(), target)
+                    imported = import_path(parent, target)
                 # A shape refusal keeps every module the walk resolved, and
                 # the package files its resolution reads.
                 reads.add(imported)
@@ -1565,7 +1588,14 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
             elif args in (["vitest", "run"], ["./node_modules/.bin/vitest", "run"],
                           ["npx", "--no-install", "vitest", "run"]):
                 readers.append(set())
-                covered.append(evidence.vitest_reads(directory, readers[-1]))
+                try:
+                    covered.append(evidence.vitest_reads(directory, readers[-1]))
+                except ShapeUnreadable as error:
+                    # An incomplete import walk cannot rule out pending links,
+                    # including candidates Vite normalizes or probes by suffix.
+                    if evidence.changed_links - readers[-1]:
+                        raise Unreadable(f"vitest-changed-links-unread reason={error}") from error
+                    raise
             elif args[0] in {"npm", "pnpm"}:
                 env_keys = {key.upper() for _, key, _, _ in inherited + step_words}
                 try:
