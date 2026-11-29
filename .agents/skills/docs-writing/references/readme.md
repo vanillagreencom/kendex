@@ -2,7 +2,7 @@
 
 Read when writing, editing or reviewing a `README.md`.
 
-Read by a person choosing or using the repository, package, skill, plugin or Pi extension, and by an agent an `AGENTS.md` route, skill or workflow sends to it. Its sections, in this order, each only where the thing needs it:
+Write for the consumer's intended audience. Readers include people choosing or using the package and agents routed there by instructions. Include each section the package needs in this order.
 
 1. A brief description: what it is and who it is for.
 2. A screenshot, where the thing has a screen.
@@ -13,6 +13,6 @@ Read by a person choosing or using the repository, package, skill, plugin or Pi 
 7. Setup or customise: only the must-know settings.
 8. Licence.
 
-Use plain words throughout; keep technical terms only where the reader needs them to choose, install, or use the package. Another section only where the thing needs it. Never: internal vocabulary, invariants, internals, rationale, history, engineering detail, or a command listing `--help` already gives. Example: [examples/readme.md](../examples/readme.md).
+Use plain words. Include technical terms and engineering details readers need to choose, install or use the package. Keep design rationale and implementation history in their owning documents. When `--help` provides the command listing, refer readers there. Read [the README example](../examples/readme.md).
 
 When independent package parts need separate explanations under [the human-page split rule](human-page.md#when-to-split), keep How it works to one short paragraph and a pointer table. Each row names the person's question and links to its `documentation/HIW-<topic>.md` page. The end-to-end page owns the full explanation; the README introduces it without repeating its steps. Read [the finished HIW example](../examples/HIW-tasks.md) before writing a package page.
