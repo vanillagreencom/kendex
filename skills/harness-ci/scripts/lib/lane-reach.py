@@ -66,7 +66,7 @@ def literal(value):
 
 
 def shell_tokens(line):
-    if line.lstrip().startswith("#"):
+    if line.lstrip(" \t").startswith("#"):
         return []
     try:
         return shlex.split(line)
@@ -233,12 +233,21 @@ PLAIN_EXPANSION = re.compile(r"\$\{[^{}\s'\"`\\;&|<>()]*\}")
 
 
 def boundary_unproved(body):
-    # Whether bash could end the function before the line that is "}" alone,
-    # so lines after it would run at the top level. The rule reads no quote
-    # or comment: any brace outside a plain expansion counts, and so does a
-    # line continuation or a "<<", which can join lines or hide them.
-    return any(re.search(r"[{}]", PLAIN_EXPANSION.sub("", line)) or line.endswith("\\")
-               or "<<" in line for line in body)
+    # An earlier brace can end the function. An open construct can hide the
+    # line that is "}" alone and make the next definition look real.
+    for line in body:
+        if re.search(r"[{}]", PLAIN_EXPANSION.sub("", line)) or line.endswith("\\") or "<<" in line:
+            return True
+        if line.startswith("#"):
+            continue
+        # shlex has no Bash rules for ANSI-C quotes or command substitutions.
+        if any(marker in line for marker in ("$'", "`", "$(")):
+            return True
+        try:
+            shell_tokens(line)
+        except ComputedCommand:
+            return True
+    return False
 
 
 def lane_table(lines, lane):

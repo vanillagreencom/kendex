@@ -1546,6 +1546,29 @@ step_after() {
   true # it's" >"$repo/bin/check"
 git -C "$repo" commit -qam 'a step function closes after a continued heredoc'
 dispatch_fleet_brace_heredoc_base="$(git -C "$repo" rev-parse HEAD)"
+# The first brace and the phantom definition belong to a construct in an
+# unselected step. Bash reaches dispatch without defining step_phantom.
+while IFS='|' read -r construct opening closing; do
+  git -C "$repo" checkout -qb "fixture-dispatch-fleet-open-$construct" "$dispatch_fleet_base"
+  if [ "$construct" = nbsp-comment ]; then
+    opening=$'\xc2\xa0'"$opening"
+  fi
+  write_fleet_runner "    done
+  done
+  $opening
+}
+step_phantom() {
+  true
+$closing" | sed 's/^    lane-host-home-guard$/    phantom/' >"$repo/bin/check"
+  git -C "$repo" commit -qam "a step function holds a multiline $construct construct"
+done <<'ROWS'
+single|: '|#'
+nbsp-comment|#'|#'
+double|x='"' "|#"
+backtick|: `|#`
+substitution|: "$(printf '%s' "|#")"
+ansi-c|: $'\'|#'
+ROWS
 # find lists a fixture name holding a newline as two lines, so the runner
 # runs ./run.sh, a file no fixture names.
 git -C "$repo" checkout -qb fixture-fleet-newline "$dispatch_fleet_base"
@@ -1742,6 +1765,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     dispatch-fleet-brace) base="$dispatch_fleet_brace_base" ;;
     dispatch-fleet-brace-comment) base="$dispatch_fleet_brace_comment_base" ;;
     dispatch-fleet-brace-heredoc) base="$dispatch_fleet_brace_heredoc_base" ;;
+    dispatch-fleet-open-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     dispatch-fleet-newline) base="$dispatch_fleet_newline_base" ;;
     dispatch-fleet-queue-*) base="$dispatch_fleet_queue_base" ;;
     dispatch-fleet-*) base="$dispatch_fleet_base" ;;
@@ -1852,6 +1876,10 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   dispatch-fleet-brace*)
     assert_eq "$label lane other reads the top-level input at runtime" \
       "$(cat "$repo/bin/top.txt" "$repo/bin/other.txt")" "$(cd "$repo" && bin/check --lane check-other)" ;;
+  dispatch-fleet-open-*)
+    status=0
+    (cd "$repo" && bash bin/check --lane check-lane-host) >/dev/null 2>&1 || status=$?
+    assert_eq "$label Bash dispatch reaches an undefined step" 127 "$status" ;;
   dispatch-fleet-newline)
     assert_eq "$label lane other runs the split name's second line" \
       "$(cat "$repo/bin/other.txt")"$'\n'split "$(cd "$repo" && bin/check --lane check-other)" ;;
@@ -1958,6 +1986,10 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
             assert_eq "$label $implementation diagnostic" \
               "cause=unresolved-lane-dispatch command=bin/check --lane check-other reason=$reason" \
               "$(sed -n 's/^lane-reach: job=check-other //p' "$log")" ;;
+          dispatch-fleet-open-*)
+            assert_eq "$label $implementation diagnostic" \
+              'cause=unresolved-lane-dispatch command=bin/check --lane check-lane-host reason=runner-function-boundary-unproved function=step_tmux_guard' \
+              "$(sed -n 's/^lane-reach: job=check-lane-host //p' "$log")" ;;
           dispatch-fleet-queue-*)
             cause=queue-deferred
             [ "$label" != dispatch-fleet-queue-unproved ] || cause=queue-cause-unproved
@@ -2283,6 +2315,12 @@ dispatch-fleet-python|bin/unplaced.txt|||||||false|false|true|derived-reach
 dispatch-fleet-brace|bin/top.txt|||||||true|true|true|derived-reach
 dispatch-fleet-brace-comment|bin/top.txt|||||||true|true|true|derived-reach
 dispatch-fleet-brace-heredoc|bin/top.txt|||||||true|true|true|derived-reach
+dispatch-fleet-open-single|bin/other.txt|||||||true|true|true|derived-reach
+dispatch-fleet-open-nbsp-comment|bin/other.txt|||||||true|true|true|derived-reach
+dispatch-fleet-open-double|bin/other.txt|||||||true|true|true|derived-reach
+dispatch-fleet-open-backtick|bin/other.txt|||||||true|true|true|derived-reach
+dispatch-fleet-open-substitution|bin/other.txt|||||||true|true|true|derived-reach
+dispatch-fleet-open-ansi-c|bin/other.txt|||||||true|true|true|derived-reach
 dispatch-fleet-newline|run.sh|||||||false|false|true|derived-reach
 dispatch-fleet-queue-claimed|skills/review-gate/standard.json|||||pull_request||false|false|false|derived-reach
 dispatch-fleet-queue-derived|bin/host.txt|||||pull_request||false|false|false|derived-reach
