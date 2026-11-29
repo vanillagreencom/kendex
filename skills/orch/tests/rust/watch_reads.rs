@@ -2133,6 +2133,122 @@ fn an_open_terminal_close_the_watch_asked_is_settled_by_its_own_next_pass() {
     assert_eq!(close(&world)["outcome"], "confirmed", "{}", close(&world));
 }
 
+#[test]
+fn terminal_close_retries_supersession_after_completion_writes_done() {
+    if !isolated_row("terminal_close_retries_supersession_after_completion_writes_done") {
+        return;
+    }
+    let clock = FakeClock::new();
+    for (item, watch) in [("KEN-1", true), ("KEN-2", true), ("KEN-2", false)] {
+        let mut world = World::new();
+        let mut lane = cycle_lane(&world, false);
+        lane["repo"] = Value::Null;
+        lane["carried"] =
+            json!([{"item": "KEN-2", "tracker": "linear", "at": "2026-09-20T08:51:00Z"}]);
+        world.write_fleet(&json!({"issue_id": "oversee", "lanes": [lane], "fleet_log": []}));
+        let boxes = "## Done when\n- [x] Done\n  Evidence: merged\n";
+        let nodes: Vec<_> = ["KEN-1", "KEN-2"].into_iter().map(|id| {
+            let description = if id == item {
+                format!("{boxes}\n**Supersedes**:\n\n- KEN-3 (at-completion): Replaced scope\n")
+            } else {
+                boxes.to_owned()
+            };
+            json!({"identifier": id, "state": {"type": "completed"}, "description": description})
+        }).collect();
+        world.linear("statuses list", statuses());
+        world.linear("issues list", json!({"body": []}));
+        world.linear(
+            "issues bulk-get",
+            json!({"body": {"issues": {"nodes": nodes}}}),
+        );
+        let tracker = world.dir.path().join("completion-tracker");
+        write_executable(
+            &tracker,
+            format!(
+                r#"#!/bin/bash
+set -eu
+root=${{0%/*}}
+if [[ "$1 $2 ${{3-}}" != 'issues complete {item}' ]]; then
+    exec "$root/linear" "$@"
+fi
+case "${{4-}}" in
+    '')
+        echo started > "$root/superseded-state"
+        echo '{{"success":true,"identifier":"{item}"}}'
+        echo '{{"error":"supersession-incomplete","issue":"{item}","state":"Done","already_done":true,"retry":{{"resource":"issues","action":"complete","issue":"{item}","options":[]}}}}' >&2
+        exit 1
+        ;;
+    --retry-supersession)
+        if [[ -e "$root/blocked" ]]; then
+            echo '{{"error":"supersession-children","issue":"KEN-3","children":["KEN-4"]}}' >&2
+            exit 1
+        fi
+        echo canceled > "$root/superseded-state"
+        echo '{{"success":true,"identifier":"{item}","state":"Done"}}'
+        ;;
+    *) exit 2 ;;
+esac
+"#
+            ),
+        );
+        let original = std::process::Command::new(&tracker)
+            .args(["issues", "complete", item])
+            .output()
+            .unwrap();
+        let receipt: Value = serde_json::from_slice(&original.stderr).unwrap();
+        assert!(!original.status.success());
+        assert_eq!(receipt["error"], "supersession-incomplete");
+        assert_eq!(receipt["already_done"], true);
+        let blocked = world.dir.path().join("blocked");
+        std::fs::write(&blocked, "").unwrap();
+        let settings = world.settings(&[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())]);
+        if watch {
+            let mut body = tracker::body(world.context(settings, None));
+            let mut baseline = Baseline::default();
+            let first = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
+            assert!(rendered(&first).is_empty(), "{:?}", rendered(&first));
+            assert_eq!(world.fleet()["lanes"][0]["status"], "stopped");
+            assert!(baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1").is_some());
+            std::fs::remove_file(&blocked).unwrap();
+            let second = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
+            assert_eq!(rendered(&second), ["EVENT lane-closed KEN-1"]);
+            assert_eq!(baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1"), None);
+        } else {
+            let request = serde_json::from_value(json!({"item": "KEN-1"})).unwrap();
+            let env = agent_runtime::journal::Env {
+                now_secs: SINCE_EPOCH + 1240,
+                now_nanos: 0,
+                nonce: 7,
+                owner: world.context(settings.clone(), None).owner,
+            };
+            let close = || {
+                orch_runtime::effects::close_lane(
+                    &world.fleet_path(),
+                    &request,
+                    &settings,
+                    &env,
+                    Locking::FLOCK,
+                    &clock,
+                )
+            };
+            assert!(close().is_err());
+            assert_eq!(world.fleet()["lanes"][0]["status"], "stopped");
+            std::fs::remove_file(&blocked).unwrap();
+            assert_eq!(
+                close().unwrap().word,
+                orch_runtime::effects::CloseWord::Closed
+            );
+        }
+        assert_eq!(world.fleet()["lanes"][0]["status"], "done");
+        assert_eq!(
+            std::fs::read_to_string(world.dir.path().join("superseded-state"))
+                .unwrap()
+                .trim(),
+            "canceled"
+        );
+    }
+}
+
 /// The slot the heartbeat body reads names the open items with no open
 /// blocker that no lane holds and the queue does not name, sorted; an item
 /// joined to a running lane is held by that lane, unblocked or owed alike.

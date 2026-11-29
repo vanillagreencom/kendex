@@ -490,6 +490,13 @@ struct BulkNode {
     children: Nullable<ChildNodes>,
 }
 
+impl BulkNode {
+    fn may_owe_supersession(&self) -> bool {
+        self.state.kind == "completed"
+            && matches!(&self.description, Nullable::Present(d) if d.contains("**Supersedes**:"))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct StateType {
     #[serde(rename = "type")]
@@ -570,6 +577,73 @@ fn terminal_items(lane: &Lane) -> impl Iterator<Item = &str> {
         )
         .filter(|(tracker, item)| tracker_of(*tracker, item) == "linear")
         .map(|(_, item)| item)
+}
+
+/// Replay only the effect a Done update can leave behind. The Linear
+/// command rereads the item and owns the authority to cancel its targets.
+pub(crate) fn settle_supersessions<'a>(
+    settings: &Settings,
+    items: impl Iterator<Item = &'a str>,
+) -> Result<()> {
+    let linear = Linear {
+        cli: &settings.reads.tracker_cli,
+    };
+    for item in items {
+        if let Answered::Quota(_) = linear.call(
+            "retry-supersession",
+            &["issues", "complete", item, "--retry-supersession"],
+        )? {
+            return Err(refused(
+                "supersession-unsettled",
+                &[("item", item), ("cause", "quota")],
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A command-line close has no tracker batch to reuse, and can supply the
+/// tracker of the primary item when the lane record does not name one.
+pub(crate) fn settle_lane_supersessions(
+    settings: &Settings,
+    lane: &Lane,
+    primary: bool,
+) -> Result<()> {
+    let items: Vec<_> = primary
+        .then_some(lane.item.as_str())
+        .into_iter()
+        .chain(terminal_items(lane).filter(|item| *item != lane.item))
+        .collect();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let linear = Linear {
+        cli: &settings.reads.tracker_cli,
+    };
+    let mut args = vec!["issues", "bulk-get"];
+    args.extend(items.iter().copied());
+    args.push("--format=raw");
+    let Answered::Value(reply): Answered<BulkReply> =
+        linear.json("terminal-supersessions", &args)?
+    else {
+        return Err(refused(
+            "supersession-unsettled",
+            &[("item", &lane.item), ("cause", "quota")],
+        ));
+    };
+    let mut candidates = Vec::new();
+    for item in items {
+        let node = reply
+            .issues
+            .nodes
+            .iter()
+            .find(|node| node.identifier == item)
+            .ok_or_else(|| refused("tracker-item-unread", &[("item", item)]))?;
+        if node.may_owe_supersession() {
+            candidates.push(item);
+        }
+    }
+    settle_supersessions(settings, candidates.into_iter())
 }
 
 /// What the tracker says of a lane's item (`close-lane`'s `terminal-state`).
@@ -839,6 +913,7 @@ struct TrackerRead {
     triage: BTreeMap<String, String>,
     /// The tracker's terminal state of each linear-tracked lane item.
     terminal: BTreeMap<String, TerminalState>,
+    supersessions: BTreeSet<String>,
 }
 
 fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
@@ -939,7 +1014,8 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     }
     // The closes, last: every parked or stopped lane whose item the tracker
     // shows ended, with no refused close recorded under the same key.
-    let closes = close_terminal_lanes(ctx, tick, &fleet, &terminal)?;
+    let supersessions = tracker.as_ref().map(|read| &read.supersessions);
+    let closes = close_terminal_lanes(ctx, tick, &fleet, &terminal, supersessions)?;
     produced.events.extend(closes.events);
     produced.changes.extend(closes.changes);
     // A refused terminal read, due-ask close or owner-ask mailbox read is
@@ -1025,6 +1101,7 @@ fn read_tracker(
         .into_iter()
         .collect();
     let mut terminal = BTreeMap::new();
+    let mut supersessions = BTreeSet::new();
     if !lane_items.is_empty() {
         let mut args = vec!["issues", "bulk-get"];
         args.extend(lane_items.iter().copied());
@@ -1040,6 +1117,7 @@ fn read_tracker(
             let Some(node) = nodes.remove(*item) else {
                 return Err(refused("tracker-item-unread", &[("item", item)]));
             };
+            let supersession = node.may_owe_supersession();
             let state = match node.state.kind.as_str() {
                 kind if dropped(kind) => TerminalState::Canceled,
                 "completed" => {
@@ -1058,6 +1136,9 @@ fn read_tracker(
                 "" => return Err(invalid("terminal", "state_type", item)),
                 _ => TerminalState::Open,
             };
+            if supersession && state == TerminalState::Completed {
+                supersessions.insert((*item).to_owned());
+            }
             terminal.insert((*item).to_owned(), state);
         }
     }
@@ -1096,6 +1177,7 @@ fn read_tracker(
         inventory,
         triage,
         terminal,
+        supersessions,
     })))
 }
 
@@ -1516,6 +1598,7 @@ fn close_terminal_lanes(
     tick: &Tick,
     fleet: &FleetState,
     terminal: &BTreeMap<String, TerminalState>,
+    supersessions: Option<&BTreeSet<String>>,
 ) -> Result<Produced> {
     let mut produced = Produced::default();
     let mut carried: BTreeSet<String> = BTreeSet::new();
@@ -1561,9 +1644,19 @@ fn close_terminal_lanes(
         // cannot be recorded holds the close: its line is said once per
         // cause, and every pass asks again, since a GitHub read can clear on
         // any of them.
-        let cycle = match cycle_of(ctx, tick, lane) {
+        let cycle = match cycle_of(ctx, tick, lane)
+            .map_err(|cause| ("cycle", cause))
+            .and_then(|cycle| {
+                settle_supersessions(
+                    &ctx.settings,
+                    terminal_items(lane)
+                        .filter(|item| supersessions.is_some_and(|set| set.contains(*item))),
+                )
+                .map_err(|cause| ("supersession", cause.to_string()))?;
+                Ok(cycle)
+            }) {
             Ok(cycle) => cycle,
-            Err(cause) => {
+            Err((step, cause)) => {
                 if tick
                     .baseline
                     .get(TERMINAL_CLOSE_ROW, &lane.item)
@@ -1572,7 +1665,7 @@ fn close_terminal_lanes(
                 {
                     let _ = writeln!(
                         std::io::stderr(),
-                        "lane-close-failed item={} step=cycle cause={cause}",
+                        "lane-close-failed item={} step={step} cause={cause}",
                         lane.item
                     );
                     produced.changes.push(Change::Set {

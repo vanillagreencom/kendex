@@ -819,6 +819,14 @@ impl Close<'_> {
                 }
             }
         }
+        if let Ground::Terminal(terminal) = ground {
+            tracker::settle_lane_supersessions(
+                self.settings,
+                &self.lane,
+                self.who.tracker == "linear"
+                    && terminal.verdict == state::TerminalVerdict::Completed,
+            )?;
+        }
         if let Some((cause, done)) = boxes
             && let Some(completion) = self.boxes(cause, done, &mut landing.notes)
         {
