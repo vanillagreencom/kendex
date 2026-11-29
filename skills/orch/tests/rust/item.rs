@@ -2042,6 +2042,74 @@ mod dev_artifacts {
     }
 
     #[test]
+    fn standalone_receipts_follow_the_committed_default_branch_selector() {
+        let w = World::new();
+        w.with_origin();
+        git(
+            &w.wt,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        let settings = "kendex.settings.toml";
+        git(&w.wt, &["switch", "-q", "main"]);
+        fs::write(
+            w.wt.join(settings),
+            "[env]\nWORKTREE_DEFAULT_BRANCH = 'release'\n",
+        )
+        .unwrap();
+        git(&w.wt, &["add", settings]);
+        git(&w.wt, &["commit", "-qm", "select release for receipts"]);
+        git(&w.wt, &["push", "-q", "origin", "main"]);
+        git(&w.wt, &["switch", "-qc", "release"]);
+        fs::write(
+            w.wt.join(settings),
+            "[env]\nHARNESS_CI_STANDARD_PATHS = 'src/*'\n",
+        )
+        .unwrap();
+        git(&w.wt, &["add", settings]);
+        git(&w.wt, &["commit", "-qm", "protect consumer source"]);
+        git(&w.wt, &["push", "-q", "origin", "release"]);
+        git(&w.wt, &["switch", "-q", "work"]);
+
+        w.stamp("r1");
+        fs::write(
+            w.wt.join(settings),
+            "[env]\nWORKTREE_DEFAULT_BRANCH = 'main'\n",
+        )
+        .unwrap();
+        git(&w.wt, &["add", settings]);
+        git(&w.wt, &["commit", "-qm", "change the work branch setting"]);
+        fs::write(w.wt.join(".env.local"), "WORKTREE_DEFAULT_BRANCH=main\n").unwrap();
+        let path = "src/product.rs";
+        w.commit(path);
+        w.plant_receipt("r1", &w.failing_receipt("r1", "fix"));
+
+        for private in [false, true] {
+            let mut command = program(support::binary());
+            if !private {
+                command.arg("--no-private-env");
+            }
+            let answer = result(
+                &command
+                    .current_dir(&w.wt)
+                    .arg("--state-dir")
+                    .arg(&w.state)
+                    .env_remove("WORKTREE_DEFAULT_BRANCH")
+                    .args(["dev-return", "check", "--expect-items-from-round"])
+                    .args(w.identity("r1"))
+                    .output()
+                    .unwrap(),
+            );
+            assert_eq!(answer["reason"], "unapproved_additions", "{answer}");
+            assert_eq!(answer["files"], json!([path]));
+        }
+        assert_eq!(w.check("r1")["reason"], "valid");
+    }
+
+    #[test]
     fn standalone_receipts_use_the_same_policy_on_watchdog_and_resume() {
         let w = World::new();
         w.with_origin();

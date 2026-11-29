@@ -1800,11 +1800,31 @@ fn protected(path: &str) -> bool {
         && (stem.contains("helper") || stem.contains("test-util") || stem.contains("test_util"))
 }
 
-fn policy_base(settings: &Settings, worktree: &Path) -> Result<String> {
+fn protected_policy(
+    settings: &Settings,
+    worktree: &Path,
+) -> Result<(String, shared_settings::FileRung)> {
     const KEY: &str = "WORKTREE_DEFAULT_BRANCH";
     let configured = match std::env::var(KEY) {
         Ok(value) => value,
         Err(std::env::VarError::NotPresent) => {
+            let resolve = |path: &Path| {
+                fs::canonicalize(path).map_err(|e| {
+                    refuse("base-branch-unreadable", format!("{}: {e}", path.display()))
+                })
+            };
+            let common = resolve(&settings.roots.common)?;
+            if common.starts_with(resolve(worktree)?) {
+                // The default commit anchors standalone settings even when the worktree is on a lane branch.
+                let branch = default_policy_branch(worktree)?;
+                let anchored = policy_branch_data(worktree, &branch, true)?;
+                return match anchored.1.values.get(KEY).filter(|v| !v.is_empty()) {
+                    Some(value) if policy_branch_name(value) != branch => {
+                        policy_branch_data(worktree, policy_branch_name(value), true)
+                    }
+                    _ => Ok(anchored),
+                };
+            }
             let environment: Vec<_> = [shared_settings::ENV_FILE_KEY, shared_settings::HOME_KEY]
                 .into_iter()
                 .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
@@ -1813,38 +1833,45 @@ fn policy_base(settings: &Settings, worktree: &Path) -> Result<String> {
                 read: &[],
                 load: &[KEY],
             };
-            shared_settings::layered(
-                &settings.roots.common,
-                &environment,
-                settings.private_env,
-                &keys,
-            )?
-            .get(KEY)
-            .unwrap_or_default()
-            .to_owned()
+            shared_settings::layered(&common, &environment, settings.private_env, &keys)?
+                .get(KEY)
+                .unwrap_or_default()
+                .to_owned()
         }
         Err(error) => return Err(refuse("base-branch-unreadable", format!("{KEY}: {error}"))),
     };
     let branch = if configured.is_empty() {
-        let result = git_call(
-            worktree,
-            "policy-remote-head",
-            &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
-        )?;
-        match result.status.code() {
-            Some(0) => host::stdout_text(&result)
-                .strip_prefix("refs/remotes/origin/")
-                .filter(|branch| !branch.is_empty())
-                .unwrap_or("main")
-                .to_owned(),
-            Some(1) => "main".to_owned(),
-            _ => return Err(refuse("base-branch-unreadable", host::stderr_text(&result))),
-        }
+        default_policy_branch(worktree)?
     } else {
-        let name = configured.strip_prefix("origin/").unwrap_or(&configured);
-        let name = name.strip_prefix("refs/heads/").unwrap_or(name);
-        if name.is_empty() { "main" } else { name }.to_owned()
+        policy_branch_name(&configured).to_owned()
     };
+    policy_branch_data(worktree, &branch, false)
+}
+
+fn default_policy_branch(worktree: &Path) -> Result<String> {
+    let result = git_call(
+        worktree,
+        "policy-remote-head",
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    )?;
+    match result.status.code() {
+        Some(0) => Ok(host::stdout_text(&result)
+            .strip_prefix("refs/remotes/origin/")
+            .filter(|branch| !branch.is_empty())
+            .unwrap_or("main")
+            .to_owned()),
+        Some(1) => Ok("main".to_owned()),
+        _ => Err(refuse("base-branch-unreadable", host::stderr_text(&result))),
+    }
+}
+
+fn policy_branch_name(name: &str) -> &str {
+    let name = name.strip_prefix("origin/").unwrap_or(name);
+    let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+    if name.is_empty() { "main" } else { name }
+}
+
+fn policy_commit(worktree: &Path, branch: &str, standalone: bool) -> Result<String> {
     for prefix in ["refs/remotes/origin/", "refs/heads/"] {
         let reference = format!("{prefix}{branch}");
         let found = git_call(
@@ -1854,6 +1881,28 @@ fn policy_base(settings: &Settings, worktree: &Path) -> Result<String> {
         )?;
         match found.status.code() {
             Some(0) => {
+                if standalone && prefix == "refs/heads/" {
+                    let head = git_call(
+                        worktree,
+                        "policy-local-head",
+                        &["symbolic-ref", "--quiet", "HEAD"],
+                    )?;
+                    match head.status.code() {
+                        Some(0) if host::stdout_text(&head) == reference => {
+                            return Err(refuse(
+                                "base-branch-unreadable",
+                                format!(
+                                    "{reference} is checked out in {}. Supply WORKTREE_DEFAULT_BRANCH or fetch the base ref",
+                                    worktree.display()
+                                ),
+                            ));
+                        }
+                        Some(0 | 1) => {}
+                        _ => {
+                            return Err(refuse("base-branch-unreadable", host::stderr_text(&head)));
+                        }
+                    }
+                }
                 return git(
                     worktree,
                     &[
@@ -1884,6 +1933,25 @@ fn policy_base(settings: &Settings, worktree: &Path) -> Result<String> {
             worktree.display()
         ),
     ))
+}
+
+fn policy_branch_data(
+    worktree: &Path,
+    branch: &str,
+    standalone: bool,
+) -> Result<(String, shared_settings::FileRung)> {
+    let base = policy_commit(worktree, branch, standalone)?;
+    let root = Path::new(&base);
+    let read = |path: &Path| {
+        let name = path.strip_prefix(root).expect("settings root");
+        policy_blob(worktree, &base, &name.to_string_lossy())
+    };
+    let keys = shared_settings::Keys {
+        read: &[],
+        load: &[],
+    };
+    let rung = shared_settings::file_rung(root, &read, None, false, &keys)?;
+    Ok((base, rung))
 }
 
 fn policy_blob(worktree: &Path, base: &str, name: &str) -> agent_runtime::Result<Option<String>> {
@@ -1937,24 +2005,7 @@ fn declared_protected(
     worktree: &Path,
     paths: &[u8],
 ) -> std::result::Result<Vec<u8>, String> {
-    let base = policy_base(settings, worktree).map_err(|e| e.to_string())?;
-    let root = Path::new(&base);
-    let read = |path: &Path| {
-        policy_blob(
-            worktree,
-            &base,
-            &path
-                .strip_prefix(root)
-                .expect("settings root")
-                .to_string_lossy(),
-        )
-    };
-    let keys = shared_settings::Keys {
-        read: &[],
-        load: &[],
-    };
-    let rung =
-        shared_settings::file_rung(root, &read, None, false, &keys).map_err(|e| e.to_string())?;
+    let (base, rung) = protected_policy(settings, worktree).map_err(|e| e.to_string())?;
     let Some(globs) = rung
         .values
         .get("HARNESS_CI_STANDARD_PATHS")

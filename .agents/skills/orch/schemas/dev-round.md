@@ -157,7 +157,7 @@ Protected additions are:
 
 `unapproved_additions` returns every refused protected path in `files`.
 
-The worktree settings select the base branch. `--no-private-env` excludes the private file from that selection. The receipt check reads the protected path patterns from Git blobs on the selected branch tip and matches them with fixed Bash patterns.
+An explicit caller `WORKTREE_DEFAULT_BRANCH` selects the base branch. A linked worktree can read that setting from its separate main checkout. `--no-private-env` excludes that checkout's private file from the selection. A standalone check reads the selector from the ordinary default branch's committed settings. The receipt check reads the protected path patterns from Git blobs on the selected branch tip and matches them with fixed Bash patterns.
 
 An unreadable policy returns `reason: "protected_paths_unreadable"` with the cause in `hint`. Follow the [same-round retry](../workflows/dev-fix.md#2-delegate) after resolving the cause. A resume blocked by this reason refuses with the same key and cause.
 
