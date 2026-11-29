@@ -7,7 +7,8 @@
 # on state transitions idles for hours over a thread posted minutes after its
 # last pass; this reducer reports the standing state on every call.
 # A pass batches the initial read into one gh process and one jq reduction.
-# Listing pages stay in that gh process. Further thread-page depths each
+# Published settings add one reduction to use the shared settings parser.
+# Listing pages stay in the gh process. Further thread-page depths each
 # take one shared gh call and jq reduction, independent of the PR count.
 # The authoritative contract — attention kinds, output format, exit
 # codes, env — is print_usage below: run with --help.
@@ -110,9 +111,10 @@ targets (a stacked PR's base among them), is not an approval: that PR gets
 neither a disarmed nor an awaiting-stale line.
 
 One pass reads every PR in one gh call per repository. The open-PR listing
-may send several GraphQL requests inside that call. Each further thread-page
-depth takes one extra gh call and jq reduction shared by every PR that needs
-it. No subprocess starts per PR or per attention line.
+may send several GraphQL requests inside that call. Published settings add
+one jq reduction per repository pass. Each further thread-page depth takes
+one extra gh call and jq reduction shared by every PR that needs it. No
+subprocess starts per PR or per attention line.
 
 Output: one tab-separated line per finding on stdout:
   <pr-number> <TAB> <head-sha-8> <TAB> <kind> <TAB> <detail>
@@ -137,7 +139,9 @@ Refresh identity: on github.com, read kendex.settings.toml and
 .kendex/settings.toml from the watched repository's default branch.
 REVIEW_GATE_REFRESH_REVIEW must be overseer and both REVIEW_GATE_REFRESH_BRANCH
 and REVIEW_GATE_REFRESH_AUTHOR must match. The PR must target that default
-branch. An unreadable refresh policy is a global failure.
+branch. A repository alias gets ordinary attention only, since refresh
+approval uses the canonical slug. An unreadable refresh policy is a global
+failure.
 
 Consumers: orch's workflows treat this as the single state reducer for
 multi-PR watching (the orch runtime's verify-review operation remains the
@@ -326,9 +330,10 @@ def settings_text:
 def refresh_settings($repo):
   if ($policy_requested | not) or $repo == null then ""
   elif ($repo.url | type) != "string" then "global\twatch-refresh-settings-unreadable\tmissing repository URL"
-  elif ($repo.url | ascii_downcase | startswith("https://github.com/") | not) then ""
+  # GitHub resolves renamed repositories for ordinary review. Refresh
+  # approval receives the requested slug, which must bind to the policy.
   elif ($repo.url | ascii_downcase) != ("https://github.com/\($owner)/\($name)" | ascii_downcase)
-  then "global\twatch-refresh-settings-unreadable\trepository URL does not match GH_REPO"
+  then ""
   elif ($repo | has("rootSettings") and has("nestedSettings") | not)
   then "global\twatch-refresh-settings-unreadable\tmissing policy fields"
   elif $repo.rootSettings == null and $repo.nestedSettings == null then ""

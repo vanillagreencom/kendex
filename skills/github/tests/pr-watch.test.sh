@@ -173,7 +173,8 @@ printf '[env]\nREVIEW_GATE_REFRESH_REVIEW = "overseer"\nREVIEW_GATE_REFRESH_BRAN
 printf '[env]\nREVIEW_GATE_REFRESH_REVIEW = "overseer"\nREVIEW_GATE_REFRESH_BRANCH = "maintenance/catalog"\nREVIEW_GATE_REFRESH_AUTHOR = "widgets-refresh[bot]"\n' >"$CONSUMER_SETTINGS"
 REFRESH_ENV="$GREEN_ENV;STUB_OPEN_PRS=$REFRESH_PRS;STUB_POLICY_REPO=acme/widgets;STUB_ROOT_SETTINGS=$FLEET_SETTINGS"
 CONSUMER_ROW="$(jq -c '.head.ref="maintenance/catalog" | .user.login="widgets-refresh[bot]" | .auto_merge=null' <<<"$REFRESH_ROW")"
-CONSUMER_ENV="$GREEN_ENV;STUB_OPEN_PRS=[$CONSUMER_ROW];GH_REPO=acme/connected;STUB_POLICY_REPO=acme/connected;STUB_ROOT_SETTINGS=$CONSUMER_SETTINGS"
+CONSUMER_ENV="$GREEN_ENV;STUB_OPEN_PRS=[$CONSUMER_ROW];GH_REPO=acme/connected;STUB_POLICY_REPO=acme/connected;STUB_ROOT_SETTINGS=$CONSUMER_SETTINGS;STUB_DEFAULT_BRANCH=trunk;STUB_BASE_REF=trunk"
+CONSUMER_STALE="STUB_HEAD_DATE=$OLD;STUB_OPEN_PRS=[$(jq -c --arg at "$OLD" '.created_at=$at' <<<"$CONSUMER_ROW")]"
 git -C "$PROJECT" remote add origin https://github.com/acme/widgets.git
 cp "$FLEET_SETTINGS" "$PROJECT/kendex.settings.toml"
 WATCH_CWD="$PROJECT/sub"
@@ -181,20 +182,24 @@ table \
   "the connected consumer's declared app and branch report readiness from the fleet checkout|--awaiting-after 3600|$CONSUMER_ENV|rc=1 kinds=refresh-ready subjects=7~aaaaaaaa" \
   "the publisher identity from the fleet checkout is ordinary for the connected consumer|--awaiting-after 3600|$CONSUMER_ENV;STUB_OPEN_PRS=$REFRESH_PRS|rc=0 kinds=none" \
   "another watched repository cannot use this consumer's policy|--awaiting-after 3600|$CONSUMER_ENV;GH_REPO=acme/another|rc=0 kinds=none" \
-  "the same repository slug on another host keeps ordinary attention|--awaiting-after 3600|$CONSUMER_ENV;GH_HOST=github.example;STUB_HEAD_DATE=$OLD;STUB_OPEN_PRS=[$(jq -c --arg at "$OLD" '.created_at=$at' <<<"$CONSUMER_ROW")]|rc=1 kinds=awaiting-stale" \
+  "the same repository slug on another host keeps ordinary attention|--awaiting-after 3600|$CONSUMER_ENV;$CONSUMER_STALE;GH_HOST=github.example|rc=1 kinds=awaiting-stale" \
+  "a renamed repository keeps ordinary attention through its alias|--awaiting-after 3600|$CONSUMER_ENV;$CONSUMER_STALE;STUB_REPO_URL=https://github.com/acme/renamed|rc=1 kinds=awaiting-stale subjects=7~aaaaaaaa" \
   "a refresh PR against another base cannot use the default-branch policy|--awaiting-after 3600|$CONSUMER_ENV;STUB_BASE_REF=release|rc=0 kinds=none" \
   "caller variables cannot override the consumer's policy|--awaiting-after 3600|$CONSUMER_ENV;REVIEW_GATE_REFRESH_REVIEW=copilot;REVIEW_GATE_REFRESH_BRANCH=wrong;REVIEW_GATE_REFRESH_AUTHOR=wrong[bot]|rc=1 kinds=refresh-ready subjects=7~aaaaaaaa" \
   "missing published policy does not accept the caller or former publisher identity|--awaiting-after 3600|$GREEN_ENV;STUB_OPEN_PRS=$REFRESH_PRS;REVIEW_GATE_REFRESH_REVIEW=overseer;REVIEW_GATE_REFRESH_BRANCH=kendex/refresh;REVIEW_GATE_REFRESH_AUTHOR=vanillagreen-fleet-lanes[bot]|rc=0 kinds=none"
 printf '[env]\nREVIEW_GATE_REFRESH_REVIEW = "copilot"\n' >"$NESTED_SETTINGS"
-table "opting out keeps the ordinary review clock even with both identity settings|--awaiting-after 3600|$CONSUMER_ENV;STUB_NESTED_SETTINGS=$NESTED_SETTINGS;STUB_HEAD_DATE=$OLD;STUB_OPEN_PRS=[$(jq -c --arg at "$OLD" '.created_at=$at' <<<"$CONSUMER_ROW")]|rc=1 kinds=awaiting-stale"
+table "opting out keeps the ordinary review clock even with both identity settings|--awaiting-after 3600|$CONSUMER_ENV;$CONSUMER_STALE;STUB_NESTED_SETTINGS=$NESTED_SETTINGS|rc=1 kinds=awaiting-stale"
 printf '[env]\nREVIEW_GATE_REFRESH_BRANCH = "maintenance/catalog"\nREVIEW_GATE_REFRESH_AUTHOR = "widgets-refresh[bot]"\n' >"$NESTED_SETTINGS"
 table "branch and app alone keep ordinary review when the route is absent|--awaiting-after 3600|$CONSUMER_ENV;STUB_ROOT_SETTINGS=$NESTED_SETTINGS;REVIEW_GATE_REFRESH_REVIEW=overseer|rc=0 kinds=none"
 printf '[env]\nREVIEW_GATE_REFRESH_AUTHOR = "another[bot]"\n' >"$NESTED_SETTINGS"
 table "the higher-priority published settings file can change the consumer app|--awaiting-after 3600|$CONSUMER_ENV;STUB_NESTED_SETTINGS=$NESTED_SETTINGS|rc=0 kinds=none"
 printf '[env]\nREVIEW_GATE_REFRESH_AUTHOR = "first[bot]"\nREVIEW_GATE_REFRESH_AUTHOR = "second[bot]"\n' >"$NESTED_SETTINGS"
 table \
-  "malformed published settings report a global policy error|--awaiting-after 3600|$CONSUMER_ENV;STUB_NESTED_SETTINGS=$NESTED_SETTINGS|rc=2 kinds=none diagnostic=review-gate-error=watch-refresh-settings-unreadable+value=acme/connected" \
-  "a truncated policy blob reports a global policy error|--awaiting-after 3600|$CONSUMER_ENV;STUB_POLICY_BLOB={\"__typename\":\"Blob\",\"isBinary\":false,\"isTruncated\":true,\"text\":\"\"}|rc=2 kinds=none diagnostic=review-gate-error=watch-refresh-settings-unreadable+value=acme/connected"
+  "malformed published settings report a global policy error|--awaiting-after 3600|$CONSUMER_ENV;STUB_NESTED_SETTINGS=$NESTED_SETTINGS|rc=2 stdout=empty diagnostic=review-gate-error=watch-refresh-settings-unreadable+value=acme/connected" \
+  "a truncated policy blob reports a global policy error|--awaiting-after 3600|$CONSUMER_ENV;STUB_POLICY_BLOB={\"__typename\":\"Blob\",\"isBinary\":false,\"isTruncated\":true,\"text\":\"\"}|rc=2 stdout=empty diagnostic=review-gate-error=watch-refresh-settings-unreadable+value=acme/connected" \
+  "a policy blob without a default branch reports a global policy error|--awaiting-after 3600|$CONSUMER_ENV;STUB_DEFAULT_BRANCH=null|rc=2 stdout=empty diagnostic=review-gate-error=watch-refresh-settings-unreadable+value=acme/connected" \
+  "a reply missing the repository URL reports a global policy error|--awaiting-after 3600|$CONSUMER_ENV;STUB_POLICY_DROP=url|rc=2 stdout=empty diagnostic=review-gate-error=watch-refresh-settings-unreadable+value=acme/connected" \
+  "a reply missing a requested policy field reports a global policy error|--awaiting-after 3600|$CONSUMER_ENV;STUB_POLICY_DROP=nestedSettings|rc=2 stdout=empty diagnostic=review-gate-error=watch-refresh-settings-unreadable+value=acme/connected"
 SEPARATE="$TMP_ROOT/separate"
 git init -q --separate-git-dir="$TMP_ROOT/git-directory" "$SEPARATE"
 git -C "$SEPARATE" config gc.auto 0
