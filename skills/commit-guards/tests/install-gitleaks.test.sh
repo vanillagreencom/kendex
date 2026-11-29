@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pins scripts/install-gitleaks: it installs the archive its platform maps to
 # only when the archive and binary match their pinned SHA-256s, reuses only
-# verified cached bytes, clears other entries from DIR, and rides out a release
+# verified cached bytes, clears other entries from dedicated DIR, and rides out a release
 # outage of minutes but not one past its window. It refuses
 # and refuses an unpinned platform, a failed download or a dash-led DIR;
 # -h/--help and a dash-led DIR create and download nothing. The release
@@ -64,8 +64,9 @@ FIXTURE_BINARY_SHA="$(fixture_sha "$TMP_ROOT/archive/gitleaks")"
 # -w names the last status. --connect-timeout is accepted and not modeled,
 # since --max-time also bounds the stall it bounds. Unmodeled options exit 2.
 # sleep advances CLOCK, which the disposable script reads instead of SECONDS.
-# uname answers UNAME_S and UNAME_M.
+# uname answers UNAME_S and UNAME_M. find can return a partial inventory.
 FAKE_BIN="$TMP_ROOT/fake-bin"
+REAL_FIND="$(command -v find)"
 mkdir -p "$FAKE_BIN"
 cat >"$FAKE_BIN/curl" <<'SH'
 #!/usr/bin/env bash
@@ -135,7 +136,15 @@ cat >"$FAKE_BIN/uname" <<'SH'
 #!/usr/bin/env bash
 case "$1" in -s) echo "$UNAME_S" ;; -m) echo "$UNAME_M" ;; *) exit 64 ;; esac
 SH
-chmod +x "$FAKE_BIN/curl" "$FAKE_BIN/sleep" "$FAKE_BIN/uname"
+cat >"$FAKE_BIN/find" <<'SH'
+#!/usr/bin/env bash
+if [ "${INVENTORY_FAIL:-0}" -eq 1 ]; then
+  printf '%s\0' "$1/.partial"
+  exit 1
+fi
+exec "$REAL_FIND" "$@"
+SH
+chmod +x "$FAKE_BIN/curl" "$FAKE_BIN/sleep" "$FAKE_BIN/uname" "$FAKE_BIN/find"
 
 # copy NAME [FROM TO]...: a disposable copy of the script at $TMP_ROOT/NAME,
 # each FROM replaced by its TO on the one line holding it, in SCRIPT.
@@ -174,13 +183,19 @@ CLOCK="$TMP_ROOT/clock"
 CURL_LOG="$TMP_ROOT/curl.log"
 TRY_LOG="$TMP_ROOT/tries.log"
 OUT_LOG="$TMP_ROOT/out.log"
-run() { # DIR [NAME=VALUE...] — the exit status and the first stable line; the whole output in OUT_LOG
-  local dir=$1 rc=0
+run() { # [--dedicated] DIR [NAME=VALUE...] — exit status and first stable line
+  local rc=0
+  local args=("$1")
   shift
+  if [ "${args[0]}" = --dedicated ]; then
+    args+=("$1")
+    shift
+  fi
   : >"$CURL_LOG"
   : >"$TRY_LOG"
   printf '0\n' >"$CLOCK"
-  env PATH="$FAKE_BIN:$PATH" CLOCK="$CLOCK" CURL_LOG="$CURL_LOG" TRY_LOG="$TRY_LOG" FIXTURE="$TMP_ROOT/fixture.tar.gz" UNAME_S=Linux UNAME_M=x86_64 "$@" "$SCRIPT" "$dir" >"$OUT_LOG" 2>&1 || rc=$?
+  env PATH="$FAKE_BIN:$PATH" CLOCK="$CLOCK" CURL_LOG="$CURL_LOG" TRY_LOG="$TRY_LOG" FIXTURE="$TMP_ROOT/fixture.tar.gz" \
+    UNAME_S=Linux UNAME_M=x86_64 GITHUB_ACTIONS= RUNNER_TEMP= REAL_FIND="$REAL_FIND" "$@" "$SCRIPT" "${args[@]}" >"$OUT_LOG" 2>&1 || rc=$?
   printf 'rc=%s %s' "$rc" "$(awk '/^install-gitleaks: / && !seen { print; seen=1 }' "$OUT_LOG")"
 }
 # The latest second a failing download may end: its CI callers run it in a
@@ -194,7 +209,7 @@ in_budget() { awk -v b="$BUDGET_SECS" 'END { if (NR == 0) print "no-attempt"; el
 
 echo "=== a pinned archive installs once ==="
 copy_linux_pins pinned "$DARWIN_ARM_PIN" "$FIXTURE_SHA" "$DARWIN_ARM_BINARY_PIN" "$FIXTURE_BINARY_SHA"
-D="$TMP_ROOT/fresh"
+D="$TMP_ROOT/runner/gitleaks"
 assert_eq "an empty directory receives the binary" \
   "rc=0 install-gitleaks: installed=8.30.1:$D/gitleaks" "$(run "$D")"
 assert_eq "the archive is the Linux x64 release" \
@@ -207,13 +222,14 @@ OUTSIDE="$TMP_ROOT/outside"
 mkdir -p "$OUTSIDE" "$D/nested"
 printf '%s\n' untouched >"$OUTSIDE/marker"
 printf '%s\n' extra >"$D/extra"
+printf '%s\n' extra >"$D/"$'line\nbreak'
 printf '%s\n' nested >"$D/nested/other"
 ln -s "$OUTSIDE/marker" "$D/.gitleaks.install"
 ln -s "$OUTSIDE" "$D/linked-dir"
 [ -L "$D/.gitleaks.install" ]
 [ -L "$D/linked-dir" ]
-assert_eq "cache cleanup runs even with a valid binary" \
-  "rc=0 install-gitleaks: skip=$D/gitleaks" "$(run "$D")"
+assert_eq "the one-argument Actions cache call reuses and cleans a valid scanner" \
+  "rc=0 install-gitleaks: skip=$D/gitleaks" "$(run "$D" GITHUB_ACTIONS=true RUNNER_TEMP="$TMP_ROOT/runner")"
 assert_eq "only gitleaks remains after cache reuse" "gitleaks" "$(ls -A -- "$D")"
 assert_eq "cache cleanup preserves the linked-to file and directory" "marker:untouched" \
   "$(ls -A -- "$OUTSIDE"):$(cat -- "$OUTSIDE/marker")"
@@ -225,6 +241,7 @@ for kind in tampered symlink directory; do
   case "$kind" in
     tampered)
       printf '#!/bin/sh\nprintf "ran\\n" >"$CACHED_EXEC_LOG"\necho 8.30.1\n' >"$D/gitleaks"
+      printf '%s\n' extra >"$D/.extra"
       chmod +x "$D/gitleaks" ;;
     symlink)
       ln -s "$TMP_ROOT/archive/gitleaks" "$D/gitleaks"
@@ -232,12 +249,13 @@ for kind in tampered symlink directory; do
     directory) mkdir -p "$D/gitleaks/nested" ;;
   esac
   assert_eq "a $kind target is replaced from the pinned archive" \
-    "rc=0 install-gitleaks: installed=8.30.1:$D/gitleaks" "$(run "$D" CACHED_EXEC_LOG="$EXEC_LOG")"
+    "rc=0 install-gitleaks: installed=8.30.1:$D/gitleaks" "$(run --dedicated "$D" CACHED_EXEC_LOG="$EXEC_LOG")"
   assert_eq "the $kind target becomes an executable file with the pinned bytes" "yes" \
     "$([ ! -L "$D/gitleaks" ] && [ -f "$D/gitleaks" ] && [ -x "$D/gitleaks" ] && cmp -s "$D/gitleaks" "$TMP_ROOT/archive/gitleaks" && echo yes || echo no)"
 done
 assert_eq "the tampered binary that reports the pinned version never runs" "absent" \
   "$([ -e "$EXEC_LOG" ] && echo present || echo absent)"
+assert_eq "only gitleaks remains after replacing the tampered scanner" "gitleaks" "$(ls -A -- "$TMP_ROOT/tampered")"
 D="$TMP_ROOT/darwin"
 assert_eq "an arm64 Mac receives the binary" \
   "rc=0 install-gitleaks: installed=8.30.1:$D/gitleaks" "$(run "$D" UNAME_S=Darwin UNAME_M=arm64)"
@@ -261,14 +279,21 @@ D="$TMP_ROOT/restored-link"
 ln -s "$OUTSIDE" "$D"
 [ -L "$D" ]
 assert_eq "a symlink destination with trailing slash is refused" \
-  "rc=1 install-gitleaks: install-dir=$D" "$(run "$D/")"
+  "rc=1 install-gitleaks: install-dir=$D" "$(run --dedicated "$D/")"
 assert_eq "and leaves its target alone" "marker:untouched" "$(ls -A -- "$OUTSIDE"):$(cat -- "$OUTSIDE/marker")"
-D="$TMP_ROOT/bin"
+D="$HOME/.local/bin"
 mkdir -p "$D"
 printf '%s\n' shared >"$D/tool"
-assert_eq "a shared bin directory is refused" \
-  "rc=1 install-gitleaks: install-dir=$D" "$(run "$D")"
-assert_eq "and leaves its tools alone" "tool:shared" "$(ls -A -- "$D"):$(cat -- "$D/tool")"
+assert_eq "the published one-argument call installs in a shared bin even on Actions" \
+  "rc=0 install-gitleaks: installed=8.30.1:$D/gitleaks" "$(run "$D" GITHUB_ACTIONS=true RUNNER_TEMP="$TMP_ROOT/runner")"
+assert_eq "the shared bin keeps its other tool" "shared" "$(cat -- "$D/tool")"
+D="$TMP_ROOT/partial"
+mkdir -p "$D"
+printf '%s\n' untouched >"$D/.partial"
+assert_eq "a failed dedicated inventory refuses before publication" \
+  "rc=1 install-gitleaks: cleanup=$D" "$(run --dedicated "$D" INVENTORY_FAIL=1)"
+assert_eq "partial enumeration leaves the listed entry and publishes no scanner" \
+  ".partial:untouched" "$(ls -A -- "$D"):$(cat -- "$D/.partial")"
 D="$TMP_ROOT/bsd"
 assert_eq "an operating system with no pin is refused" \
   "rc=1 install-gitleaks: platform=FreeBSD" "$(run "$D" UNAME_S=FreeBSD)"
@@ -349,7 +374,7 @@ run "$TMP_ROOT/arch-map-dir" UNAME_S=Darwin UNAME_M=arm64 >/dev/null
 assert_eq "control: a wrong architecture map fetches the wrong release" \
   "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_darwin_x64.tar.gz" "$(cat "$CURL_LOG")"
 
-copy no-help '-h | --help) say usage help;' '--never) say usage help;'
+copy no-help '1:-h | 1:--help) say usage help;' '1:--never) say usage help;'
 assert_eq "control: without the help case --help is refused as a dash-led DIR" \
   "rc=2 install-gitleaks: usage=--help cwd=[] fetched=[]" "$(in_cwd "$TMP_ROOT/no-help-cwd" --help)"
 copy_linux_pins no-dash '-*) say usage "$1"' '--never) say usage "$1"'

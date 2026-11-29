@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# install-gitleaks DIR: installs the pinned gitleaks release as DIR/gitleaks,
+# install-gitleaks [--dedicated] DIR: installs the pinned release as DIR/gitleaks,
 # the tool the commit-guards secrets lane runs. lane-setup calls it on a lane
 # whose PATH holds no gitleaks that can run the lane's dir scan, and
 # skill-tests.yml before every step that runs the lane or its suite. A
-# DIR is reserved for this installer. A cache hit reuses only bytes that
-# match the pinned executable SHA-256 for this platform. A successful run
-# clears all other entries from DIR so it can safely be put on PATH.
+# A cache hit reuses only bytes that match the pinned executable SHA-256.
+# --dedicated and GitHub Actions' $RUNNER_TEMP/gitleaks clear other entries
+# on success. The ordinary DIR form preserves them for shared bin directories.
 #
 # The release archive is checked against the SHA-256 pinned below for its
 # platform before anything is extracted. Each message opens with an
@@ -48,26 +48,45 @@ say() { printf 'install-gitleaks: %s=%s\n' "$1" "$2"; } # KEY VALUE
 fail() { say "$1" "$2"; printf '%s\n' "$3"; exit 1; } # KEY VALUE EXPLANATION
 
 usage() {
-  printf '%s\n' 'usage: install-gitleaks DIR' \
-    'Use a dedicated directory. A successful install clears all entries other than verified gitleaks.' \
+  printf '%s\n' 'usage: install-gitleaks [--dedicated] DIR' \
+    'Use --dedicated DIR to clear all other entries on success. GitHub Actions uses this mode for $RUNNER_TEMP/gitleaks.' \
     'A DIR that starts with - is refused; write it as ./DIR.'
 }
+dedicated=false
+if [ "${1:-}" = --dedicated ]; then
+  dedicated=true
+  shift
+else
+  case "$#:${1:-}" in
+    1:-h | 1:--help) say usage help; usage; exit 0 ;;
+  esac
+fi
 [ $# -eq 1 ] && [ -n "$1" ] || { say usage "$#"; usage; exit 2; }
 case "$1" in
-  -h | --help) say usage help; usage; exit 0 ;;
   -*) say usage "$1"; usage; exit 2 ;;
 esac
 dir=$1
 # A trailing slash would make the directory test follow a restored symlink.
 while [ "$dir" != / ] && [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
-case "${dir##*/}" in
-  '' | . | .. | bin | sbin) fail install-dir "$dir" "Choose a dedicated gitleaks directory." ;;
-esac
-if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
-  fail install-dir "$dir" "The destination must be a real directory."
+runner_temp=${RUNNER_TEMP:-}
+# The published Actions step already invokes the one-argument form here.
+if [[ ${GITHUB_ACTIONS:-} == true && $runner_temp == /* && $dir == "${runner_temp%/}/gitleaks" ]]; then
+  dedicated=true
 fi
-if [ "$dir" -ef "$PWD" ] || [ "$dir" -ef "${HOME:-/}" ]; then
-  fail install-dir "$dir" "Choose a dedicated gitleaks directory."
+case "$dir" in
+  /*) dir_path=$dir ;;
+  *) dir_path=./$dir ;;
+esac
+if { [ -e "$dir" ] || [ -L "$dir" ]; } && [ ! -d "$dir" ]; then
+  fail install-dir "$dir" "The destination must be a directory."
+fi
+if [ "$dedicated" = true ]; then
+  case "${dir##*/}" in
+    '' | . | .. | bin | sbin) fail install-dir "$dir" "Choose a dedicated gitleaks directory." ;;
+  esac
+  if [ -L "$dir" ] || [ "$dir" -ef "$PWD" ] || [ "$dir" -ef "${HOME:-/}" ]; then
+    fail install-dir "$dir" "Choose a dedicated gitleaks directory."
+  fi
 fi
 
 os="$(uname -s)" || fail platform unreadable "uname -s did not answer."
@@ -99,11 +118,14 @@ digest() {
   printf '%s\n' "${line%% *}"
 }
 
-parent="$(dirname -- "$dir")" || fail install-dir "$dir" "Could not determine the parent directory."
-mkdir -p -- "$parent" || fail install-dir "$dir" "Could not create the parent directory."
-# Stage beside DIR so a cache cannot plant a link at the staging path and
-# publishing is a rename on the same filesystem.
-work="$(mktemp -d "$parent/.gitleaks.XXXXXXXX")" || fail scratch mktemp "Could not create a staging directory beside $dir."
+stage_root=$dir_path
+if [ "$dedicated" = true ]; then
+  # Keep staging outside the directory that a cache restores and find inventories.
+  stage_root=${dir_path%/*}
+  stage_root=${stage_root:-/}
+fi
+mkdir -p -- "$stage_root" || fail install-dir "$dir" "Could not create the staging parent directory."
+work="$(mktemp -d "$stage_root/.gitleaks.XXXXXXXX")" || fail scratch mktemp "Could not create a staging directory for $dir."
 trap 'rm -rf -- "$work"' EXIT
 # GitHub can answer 500 with a receive error (56), which curl's --retry does
 # not classify by HTTP status. Own that classification and keep a fixed delay
@@ -132,7 +154,10 @@ download_release() {
   tar -xOzf "$work/$asset" gitleaks >"$work/gitleaks" || fail extract "$asset" "The archive holds no gitleaks binary tar could extract."
 }
 
-target="$dir/gitleaks"
+target="${dir%/}/gitleaks"
+if [ "$dedicated" = false ] && [ ! -L "$target" ] && [ -d "$target" ]; then
+  fail install "$target" "The install path is occupied by a directory."
+fi
 # Hash the private copy that will be installed. A cache cannot retain a link
 # to the installed file or supply the executable mode.
 result=installed
@@ -146,13 +171,20 @@ else
 fi
 chmod 755 "$work/gitleaks" || fail install "$target" "Could not make the verified binary executable."
 mkdir -p -- "$dir" || fail install-dir "$dir" "The install directory could not be created."
-shopt -s dotglob nullglob
-for entry in "$dir"/*; do
-  if [ "$entry" = "$target" ] && [ ! -L "$entry" ] && [ ! -d "$entry" ]; then
-    continue
-  fi
-  rm -rf -- "${entry:?}" || fail cleanup "$entry" "Could not remove an untrusted destination entry."
-done
+if [ "$dedicated" = true ]; then
+  # Finish and check the listing before acting on it. A partial inventory
+  # would leave cached commands behind when CI adds DIR to PATH.
+  find "$dir_path" -mindepth 1 -maxdepth 1 ! -name gitleaks -print0 >"$work/entries" \
+    || fail cleanup "$dir" "Could not read the complete destination inventory."
+  while IFS= read -r -d '' entry; do
+    rm -rf -- "${entry:?}" || fail cleanup "$entry" "Could not remove an untrusted destination entry."
+  done <"$work/entries"
+fi
+if [ -L "$target" ]; then
+  rm -f -- "$target" || fail install "$target" "Could not remove the cached symlink."
+elif [ -d "$target" ]; then
+  rm -rf -- "$target" || fail install "$target" "Could not remove the cached directory."
+fi
 mv -f -- "$work/gitleaks" "$target" || fail install "$target" "The verified binary could not be put in place."
 if [ "$result" = skip ]; then
   say skip "$target"

@@ -115,9 +115,10 @@ SH
 #!/usr/bin/env bash
 set -eu
 printf '%s\n' "$*" >>install-gitleaks.log
-mkdir -p -- "$1"
-printf '#!/bin/sh\necho fixture-gitleaks\n' >"$1/gitleaks"
-chmod +x "$1/gitleaks"
+[ "$#" -eq 2 ] && [ "$1" = --dedicated ] || exit 2
+mkdir -p -- "$2"
+printf '#!/bin/sh\necho fixture-gitleaks\n' >"$2/gitleaks"
+chmod +x "$2/gitleaks"
 SH
   chmod +x "$R/skills/commit-guards/scripts/install-gitleaks"
   cat >"$R/fake-bin/rustc" <<'SH'
@@ -345,16 +346,27 @@ printf '%s\n' independent >"$R/home/.local/bin/tool"
 ln -s "$R/linked-directory" "$R/home/.local/bin/gitleaks"
 [ -L "$R/home/.local/bin/gitleaks" ]
 run_setup ./tools/lane-setup
-[ "$RC" -eq 0 ] && [ "$(cat "$R/install-gitleaks.log" 2>/dev/null)" = "$R/home/.local/share/kendex/gitleaks" ] && case "$OUT" in *"lane-setup: gitleaks=install reason=missing"*) true ;; *) false ;; esac \
+[ "$RC" -eq 0 ] && [ "$(cat "$R/install-gitleaks.log" 2>/dev/null)" = "--dedicated $R/home/.local/share/kendex/gitleaks" ] && case "$OUT" in *"lane-setup: gitleaks=install reason=missing"*) true ;; *) false ;; esac \
   && [ -L "$R/home/.local/bin/gitleaks" ] && [ "$("$R/home/.local/bin/gitleaks")" = fixture-gitleaks ] \
   && [ "$(cat "$R/home/.local/bin/tool")" = independent ] && [ -z "$(ls -A -- "$R/linked-directory")" ] \
   && ok "a lane with no gitleaks links its dedicated install from shared bin" \
   || bad "a lane with no gitleaks installs it" "rc=$RC log=$(cat "$R/install-gitleaks.log" 2>&1) out=$OUT"
+printf '#!/bin/sh\n: >"%s"\nexit 0\n' "$R/unverified-probed" >"$R/home/.local/share/kendex/gitleaks/gitleaks"
+: >"$R/install-gitleaks.log"
+EXTRA_BIN="$R/home/.local/bin"
+run_setup ./tools/lane-setup
+[ "$RC" -eq 0 ] && [ ! -e "$R/unverified-probed" ] \
+  && [ "$(cat "$R/install-gitleaks.log")" = "--dedicated $R/home/.local/share/kendex/gitleaks" ] \
+  && [ "$("$R/home/.local/bin/gitleaks")" = fixture-gitleaks ] \
+  && ok "lane setup verifies the managed scanner before executing it" \
+  || bad "lane setup verifies the managed scanner before executing it" "rc=$RC out=$OUT"
 fixture gitleaks-directory
 rm -- "${R:?}/fake-bin/gitleaks"
 mkdir -p "$R/home/.local/bin/gitleaks"
+printf '%s\n' original >"$R/home/.local/bin/gitleaks/sentinel"
 run_setup ./tools/lane-setup
-[ "$RC" -eq 1 ] && [ ! -e "$R/install-gitleaks.log" ] && [ -z "$(ls -A -- "$R/home/.local/bin/gitleaks")" ] \
+[ "$RC" -eq 1 ] && [ ! -e "$R/install-gitleaks.log" ] && [ -d "$R/home/.local/bin/gitleaks" ] \
+  && [ "$(cat "$R/home/.local/bin/gitleaks/sentinel")" = original ] \
   && ok "a directory at the link path is left alone" \
   || bad "a directory at the link path is left alone" "rc=$RC out=$OUT"
 # gitleaks 8.18.4, older than the dir scan, answers `dir` with an error and exit 1.
@@ -368,7 +380,7 @@ SH
 fixture gitleaks-old
 old_gitleaks
 run_setup ./tools/lane-setup
-[ "$RC" -eq 0 ] && [ "$(cat "$R/install-gitleaks.log" 2>/dev/null)" = "$R/home/.local/share/kendex/gitleaks" ] && case "$OUT" in *"lane-setup: gitleaks=install reason=unusable path=$R/fake-bin/gitleaks"*) true ;; *) false ;; esac \
+[ "$RC" -eq 0 ] && [ "$(cat "$R/install-gitleaks.log" 2>/dev/null)" = "--dedicated $R/home/.local/share/kendex/gitleaks" ] && case "$OUT" in *"lane-setup: gitleaks=install reason=unusable path=$R/fake-bin/gitleaks"*) true ;; *) false ;; esac \
   && ok "a gitleaks that cannot run dir is replaced by the pinned release" \
   || bad "a gitleaks that cannot run dir is replaced" "rc=$RC log=$(cat "$R/install-gitleaks.log" 2>&1) out=$OUT"
 

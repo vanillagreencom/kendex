@@ -116,23 +116,27 @@ else
 fi
 
 # gitleaks, which the commit-guards secrets lane runs at every commit and
-# its suite needs. One on PATH that answers `gitleaks dir --help`, the probe
-# the lane makes for the dir scan gitleaks 8.19 added, is kept; a lane with
-# none, or with an older one, gets the pinned release through ~/.local/bin.
+# its suite needs. Reverify the lane's install on reuse. For an independent
+# install, keep the capability probe for the dir scan gitleaks 8.19 added.
+gitleaks_dir="$HOME/.local/share/kendex/gitleaks"
+gitleaks_bin="$HOME/.local/bin"
+gitleaks_link="$gitleaks_bin/gitleaks"
 install_lane_gitleaks() {
-  local dir="$HOME/.local/share/kendex/gitleaks" bin="$HOME/.local/bin" link="$HOME/.local/bin/gitleaks"
-  if [ -d "$link" ] && [ ! -L "$link" ]; then
-    printf 'lane-setup: gitleaks=link-is-directory path=%s\n' "$link" >&2
+  if [ -d "$gitleaks_link" ] && [ ! -L "$gitleaks_link" ]; then
+    printf 'lane-setup: gitleaks=link-is-directory path=%s\n' "$gitleaks_link" >&2
     return 1
   fi
-  skills/commit-guards/scripts/install-gitleaks "$dir"
-  mkdir -p -- "$bin"
-  ln -sfn -- "$dir/gitleaks" "$link"
+  skills/commit-guards/scripts/install-gitleaks --dedicated "$gitleaks_dir"
+  mkdir -p -- "$gitleaks_bin"
+  ln -sfn -- "$gitleaks_dir/gitleaks" "$gitleaks_link"
 }
 
 gitleaks_path=""
 if ! gitleaks_path="$(command -v gitleaks)"; then
   printf 'lane-setup: gitleaks=install reason=missing\n'
+  install_lane_gitleaks
+elif [ "$gitleaks_path" -ef "$gitleaks_dir/gitleaks" ]; then
+  printf 'lane-setup: gitleaks=verify path=%s\n' "$gitleaks_path"
   install_lane_gitleaks
 elif ! gitleaks dir --help >/dev/null 2>&1; then
   printf 'lane-setup: gitleaks=install reason=unusable path=%s\n' "$gitleaks_path"
