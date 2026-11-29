@@ -7,6 +7,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import tomllib
 from collections import defaultdict
 from functools import cached_property
@@ -68,6 +69,7 @@ def literal(value):
 def node_command_names(line):
     names = set()
     command_position = True
+    assignment_unread = False
     lexer = shell_lexer(line, punctuation_chars=";&|")
     start = 0
     try:
@@ -82,14 +84,22 @@ def node_command_names(line):
                 break
             if token in SHELL_COMMAND_SEPARATORS and raw == token:
                 command_position = True
-            elif command_position and not SHELL_ASSIGNMENT.match(raw):
+            elif command_position:
+                if assignment := SHELL_ASSIGNMENT.match(raw):
+                    # shlex can split an expansion body into words. Keep reading
+                    # package manager names when those words leave the command uncertain.
+                    assignment_unread |= bool(SHELL_ASSIGNMENT_EXPANSION.search(raw, assignment.end()))
+                    continue
                 if token in NODE_COMMANDS:
                     names.add(token)
                 command_position = False
+            elif assignment_unread and token in {"npm", "pnpm"}:
+                names.add(token)
     except ValueError:
         # A trailing backslash can leave the command name in shlex's buffer.
         # The regular reader still refuses the broken physical line.
-        if command_position and lexer.token in NODE_COMMANDS:
+        if ((command_position and lexer.token in NODE_COMMANDS)
+                or (assignment_unread and lexer.token in {"npm", "pnpm"})):
             names.add(lexer.token)
     return names
 
@@ -169,6 +179,7 @@ NPM_CI = {"ci", "clean-install", "ic", "install-clean", "isntall-clean"}
 NODE_COMMANDS = {"npm", "pnpm", "vercel"}
 SHELL_COMMAND_SEPARATORS = {";", "&", "&&", "|", "||", "|&"}
 SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+SHELL_ASSIGNMENT_EXPANSION = re.compile(r"\$[({\[]|[<>]\(|`")
 NPM_EVENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:+-]*")
 PNPM_INSTALL_HOOKS = NPM_CI_SCRIPTS | {"pnpm:devPreinstall", "prepublishOnly"}
 PNPM_MANIFESTS = {"package.json", "package.json5", "package.yaml"}
@@ -1515,11 +1526,23 @@ def fresh_runner_vars(evidence, settings):
     path = "kendex.settings.toml"
     if path not in settings or path not in evidence.files:
         return set()
-    key = "HARNESS_CI_FRESH_RUNNER_VARS"
-    value = tomllib.loads(evidence.blob(path)).get("env", {}).get(key, "")
-    require(isinstance(value, str) and all(re.fullmatch(RUNNER_VARIABLE, name) for name in value.split()),
-            "invalid-fresh-runner-vars")
-    return {name.upper() for name in value.split()}
+    loader = Path(__file__).resolve().parents[3] / "change-scope/scripts/lib/kendex-env.sh"
+    # Reuse the settings grammar without loading lower-precedence files or
+    # letting a process environment attest to the runner.
+    with tempfile.NamedTemporaryFile(dir=evidence.work, prefix="runner-settings-") as root_settings:
+        root_settings.write(evidence.blob(path).encode())
+        root_settings.flush()
+        value = command([
+            "/bin/bash", "-c", '''
+. "$1" || exit 1
+unset HARNESS_CI_FRESH_RUNNER_VARS
+kendex_load_settings_file "$2" -- HARNESS_CI_FRESH_RUNNER_VARS || exit 1
+printf '%s' "${HARNESS_CI_FRESH_RUNNER_VARS-}"
+''', "read-runner-settings", str(loader), root_settings.name,
+        ], evidence.work, env={}).decode()
+    names = value.split()
+    require(all(re.fullmatch(RUNNER_VARIABLE, name) for name in names), "invalid-fresh-runner-vars")
+    return {name.upper() for name in names}
 
 
 def matrix_words(job, fallback_variable, scanner):

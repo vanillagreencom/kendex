@@ -490,6 +490,8 @@ or:false||pnpm install
 semicolon:true; pnpm install
 pipe:true | pnpm install
 environment:CI=true pnpm install
+computed:cd . && BUILD_REV=$(git rev-parse HEAD) pnpm install
+computed-npm:cd . && BUILD_REV=$(git rev-parse HEAD) npm ci
 npm:cd . && npm ci
 argument:echo '&&' pnpm install
 COMMANDS
@@ -556,6 +558,14 @@ git -C "$repo" checkout -qb fixture-web-site-setup-env
 printf 'HARNESS_CI_FRESH_RUNNER_VARS = "CI_RUNNER_2V"\n' >>"$repo/kendex.settings.toml"
 git -C "$repo" add kendex.settings.toml
 git -C "$repo" commit -qm 'declare the runner variable fresh on the base'
+while IFS='~' read -r variant declaration; do
+  git -C "$repo" checkout -qb "fixture-web-site-setup-$variant" fixture-web-site-setup-undeclared
+  printf '%s\n' "$declaration" >>"$repo/kendex.settings.toml"
+  git -C "$repo" commit -qam "runner attestation is unanswered for $variant"
+done <<'ATTESTATION'
+quoted-runner~"HARNESS_CI_FRESH_RUNNER_VARS" = "CI_RUNNER_2V"
+unrelated-runner~HARNESS_CI_FRESH_RUNNER_VARS = "CI_RUNNER_4V"
+ATTESTATION
 while IFS='~' read -r variant old new; do
   git -C "$repo" checkout -qb "fixture-web-site-setup-$variant" fixture-web-site-setup-env
   edit_workflow "$old" "$new"
@@ -2786,7 +2796,8 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
       refused_jobs='job=web cause=pnpm-config-unread' ;;
     web-site-upstream)
       refused_jobs='job=build cause=pnpm-config-unread,job=guards cause=opaque-runner,job=lint-typecheck cause=pnpm-config-unread,job=test cause=pnpm-config-unread' ;;
-    web-site-setup-undeclared|web-site-setup-other-runner) refused_jobs='job=lint-typecheck cause=opaque-runner' ;;
+    web-site-setup-undeclared|web-site-setup-other-runner|web-site-setup-quoted-runner|web-site-setup-unrelated-runner)
+      refused_jobs='job=lint-typecheck cause=opaque-runner' ;;
     npm-fresh-undeclared) refused_jobs='job=web cause=opaque-runner' ;;
     web-site-setup-unset-version)
       refused_jobs='job=build cause=opaque-action,job=lint-typecheck cause=opaque-action,job=test cause=opaque-action' ;;
@@ -3105,6 +3116,8 @@ pnpm-command-or|.gitignore|||true|
 pnpm-command-semicolon|.gitignore|||true|
 pnpm-command-pipe|.gitignore|||true|
 pnpm-command-environment|.gitignore|||true|
+pnpm-command-computed|.npmrc|||true|
+pnpm-command-computed-npm|.npmrc|||true|
 pnpm-command-npm|.gitignore|||true|
 pnpm-command-argument|.gitignore|||false|
 pnpm-ancestor-workspace|pnpm-workspace.yaml|||true|
@@ -3153,6 +3166,8 @@ web-site-render-docs|src/content/docs/overview.md||||
 web-site-render-code|src/app/layout.tsx||||
 web-site-setup-env|src/content/docs/overview.md||||
 web-site-setup-undeclared|src/content/docs/overview.md||||
+web-site-setup-quoted-runner|src/content/docs/overview.md||||
+web-site-setup-unrelated-runner|src/content/docs/overview.md||||
 web-site-setup-unset-version|src/content/docs/overview.md||||
 web-site-setup-step-env|src/content/docs/overview.md||||
 web-site-setup-job-env|src/content/docs/overview.md||||
