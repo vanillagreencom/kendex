@@ -689,6 +689,7 @@ pub fn relaunch_exit_path(marker: &Path) -> PathBuf {
 /// The relaunch runs in its checkout and publishes its status, account
 /// move and runtime replies together, so a later pass can settle it
 /// without interpreting an earlier attempt's output in the shared log.
+/// The mailbox halt check already requires jq before starting recovery.
 const RELAUNCH_WRAPPER: &str = r#"
 log="$1"; exit_file="$2"; launch_cwd="$3"; export AGENT_RUNTIME_TMUX_SESSION="$4"
 move="$5"; entry="$6"; state="$7"; close="$8"; launch="$9"
@@ -709,7 +710,11 @@ if [ "$rc" -eq 0 ] || [ "$rc" -eq 75 ]; then
 fi
 receipt=$(mktemp "${exit_file%/*}/.relaunch-exit.XXXXXX") || exit 1
 trap 'rm -f -- "$receipt"' EXIT
-printf '%s\n' "$rc" "$move" "${reply##*$'\n'}" "$stage" >"$receipt" &&
+printf '%s' "${reply##*$'\n'}" |
+    jq -Rsc --argjson exit "$rc" --argjson move "$move" --arg stage "$stage" '
+        {protocol: "orch-wall-relaunch-v1", exit: $exit, move: $move,
+         stage: $stage, reply: (try fromjson catch null)}
+    ' >"$receipt" 2>>"$log" &&
     mv -- "$receipt" "$exit_file" || exit 1
 exit "$rc"
 "#;
@@ -718,9 +723,7 @@ exit "$rc"
 struct RelaunchMove {
     to: String,
     from: String,
-    route: Option<RelaunchRoute>,
-    /// Provider note written by the first structured receipt.
-    note: Option<String>,
+    route: RelaunchRoute,
 }
 
 #[derive(Serialize, serde::Deserialize)]
@@ -2732,10 +2735,9 @@ pub fn relaunch_pending(marker: &Path, prepare: Duration, now: u64) -> RelaunchP
 /// yet: the marker stands, read against the item's launch intent, until the
 /// intent's reconcile settles it, a failure said once as
 /// `lane-prepare-failed ... reason=relaunch-failed log=`. While it stays
-/// open the marker reads as one with no status. A marker, a status or a
-/// removal that fails is the pass's
-/// partial failure, the marker kept for the next pass; a status that is no
-/// exit code is such a failure, never a result.
+/// open the marker reads as one with no status. An unreadable receipt or a
+/// failed release leaves the marker for retry. A terminal event is emitted
+/// after the marker is removed, so a retry cannot repeat the event.
 #[allow(
     clippy::disallowed_methods,
     reason = "the relaunch marker and its exit status, the watch's own files written for this reader, removed once their outcome is reported"
@@ -2805,6 +2807,7 @@ pub fn relaunch_outcomes(
             }
         };
         let destination = receipt.and_then(|r| r.destination);
+        let mut events = Vec::new();
         match outcome {
             RelaunchOutcome::Pending => {
                 let age = now.saturating_sub(fields.since);
@@ -2826,22 +2829,19 @@ pub fn relaunch_outcomes(
             }
             RelaunchOutcome::Confirmed => {
                 if let Some(moved) = destination {
-                    out.events.push(Event::LaneRelaunched {
+                    events.push(Event::LaneRelaunched {
                         item: fields.item.clone(),
                         lane: moved.to,
                         from: moved.from,
                     });
-                    out.events.push(Event::Tail(format!("log={}", fields.log)));
-                    let note = match moved.route {
-                        Some(RelaunchRoute::Provider { note }) => Some(note),
-                        Some(RelaunchRoute::Wall { .. } | RelaunchRoute::Restart) => None,
-                        None => moved.note,
-                    };
-                    out.events.extend(note.map(Event::Tail));
+                    events.push(Event::Tail(format!("log={}", fields.log)));
+                    if let RelaunchRoute::Provider { note } = moved.route {
+                        events.push(Event::Tail(note));
+                    }
                 }
             }
             RelaunchOutcome::Failed { exit, key } => {
-                out.events.push(Event::LanePrepareFailed {
+                events.push(Event::LanePrepareFailed {
                     item: fields.item.clone(),
                     reason: "relaunch-failed".to_owned(),
                     exit,
@@ -2850,10 +2850,10 @@ pub fn relaunch_outcomes(
                 if let Some(RelaunchRoute::Wall {
                     lane,
                     session_since,
-                }) = destination.and_then(|moved| moved.route)
+                }) = destination.map(|moved| moved.route)
                 {
                     if let Some(key) = key {
-                        out.events.push(Event::Tail(format!(
+                        events.push(Event::Tail(format!(
                             "wall-relaunch-refused lane={lane} reason={key}"
                         )));
                     }
@@ -2868,15 +2868,19 @@ pub fn relaunch_outcomes(
                             "wall-slot-release-failed item={} cause={cause}",
                             fields.item
                         ));
+                        continue;
                     }
                 }
             }
         }
-        for path in [&marker, &exit] {
-            if let Err(e) = std::fs::remove_file(path) {
-                failed(&mut out, "write", path, e.to_string());
-            }
+        if let Err(e) = std::fs::remove_file(&marker) {
+            failed(&mut out, "write", &marker, e.to_string());
+            continue;
         }
+        if let Err(e) = std::fs::remove_file(&exit) {
+            failed(&mut out, "write", &exit, e.to_string());
+        }
+        out.events.extend(events);
         out.changes.push(clear("wall-relaunch", &fields.item));
     }
     out
@@ -2899,10 +2903,24 @@ struct RelaunchReceipt {
     launch: Option<(String, bool)>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 enum RelaunchStage {
     Close,
     Launch,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "protocol")]
+enum RelaunchWire {
+    #[serde(rename = "orch-wall-relaunch-v1")]
+    V1 {
+        exit: i32,
+        stage: RelaunchStage,
+        #[serde(rename = "move")]
+        destination: RelaunchMove,
+        reply: Value,
+    },
 }
 
 impl RelaunchReceipt {
@@ -2920,12 +2938,15 @@ impl RelaunchReceipt {
             })
             .map(|(_, id)| id);
         let pending = self.rc == agent_runtime::effects::UNCONFIRMED_EXIT;
-        let failed = || RelaunchOutcome::Failed {
-            exit: (self.rc != 0 && !pending).then_some(self.rc),
+        let failed = |exit| RelaunchOutcome::Failed {
+            exit,
             key: refusal.map(|refusal| refusal.key.clone()),
         };
         if persisted.is_some() || pending {
             let id = persisted.or_else(|| self.launch.as_ref().map(|(id, _)| id));
+            if id.is_none() && self.stage.is_some() {
+                return Ok(failed(Some(self.rc)));
+            }
             let intent = fleet
                 .intents
                 .iter()
@@ -2958,7 +2979,7 @@ impl RelaunchReceipt {
             } else {
                 // If this is the close's refusal, its confirmation cannot
                 // prove a launch. The detached chain stopped at the close.
-                failed()
+                failed((self.rc != 0 && !pending).then_some(self.rc))
             });
         }
         Ok(
@@ -2972,7 +2993,7 @@ impl RelaunchReceipt {
             {
                 RelaunchOutcome::Confirmed
             } else {
-                failed()
+                failed((self.rc != 0).then_some(self.rc))
             },
         )
     }
@@ -2981,26 +3002,24 @@ impl RelaunchReceipt {
 /// Numeric receipts from earlier versions already announced their start.
 /// A new receipt retains the move and the final orch command's wire reply.
 fn parse_relaunch_receipt(text: &str) -> Result<RelaunchReceipt, String> {
-    let mut lines = text.trim_end_matches('\n').lines();
-    let rc = lines
-        .next()
-        .and_then(|line| line.parse().ok())
-        .ok_or_else(|| format!("no exit status: {text:?}"))?;
-    let destination = lines
-        .next()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    let reply = lines
-        .next()
-        .and_then(|line| serde_json::from_str::<crate::protocol::Reply<Value>>(line).ok())
+    if let Ok(rc) = text.trim().parse() {
+        return Ok(RelaunchReceipt {
+            rc,
+            stage: None,
+            destination: None,
+            refusal: None,
+            launch: None,
+        });
+    }
+    let RelaunchWire::V1 {
+        exit,
+        stage,
+        destination,
+        reply,
+    } = serde_json::from_str(text).map_err(|e| format!("invalid relaunch receipt: {e}"))?;
+    let reply = serde_json::from_value::<crate::protocol::Reply<Value>>(reply)
+        .ok()
         .filter(|reply| reply.protocol == crate::protocol::PROTOCOL);
-    let stage = match lines.next() {
-        Some("close") => Some(RelaunchStage::Close),
-        Some("launch") => Some(RelaunchStage::Launch),
-        Some(other) => return Err(format!("invalid relaunch stage: {other:?}")),
-        None => None,
-    };
     let (refusal, launch) = match reply {
         Some(reply) if reply.ok => {
             let launch = reply
@@ -3020,9 +3039,9 @@ fn parse_relaunch_receipt(text: &str) -> Result<RelaunchReceipt, String> {
         None => (None, None),
     };
     Ok(RelaunchReceipt {
-        rc,
-        stage,
-        destination,
+        rc: exit,
+        stage: Some(stage),
+        destination: Some(destination),
         refusal,
         launch,
     })

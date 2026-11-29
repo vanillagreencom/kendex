@@ -1398,21 +1398,26 @@ pub(super) fn launch_lane(
     // admits a launch or finds its own standing: every lane of the
     // request's kind, the one a relaunch replaces counted for what the
     // relaunch does not replace.
-    let wall_slot = record.and_then(wall_reservation).filter(|reservation| {
-        clock::epoch_secs(&reservation.until).is_none_or(|until| env.now_secs < until)
-    });
-    let replaces_wall_slot = match record.zip(wall_slot) {
-        Some((lane, reservation))
-            if clock::epoch_secs(&reservation.until).is_some()
-                && matches_wall_replacement(lane, r) =>
-        {
+    let reservation = record
+        .and_then(|lane| lane.reservation.as_ref())
+        .map(|hold| (hold, clock::epoch_secs(&hold.until)))
+        .filter(|(_, until)| until.is_none_or(|until| env.now_secs < until));
+    let wall_closed = match record.zip(reservation) {
+        Some((lane, _)) if lane.status == LaneStatus::Stopped => {
             confirmed_wall_close(path, lane, &intents)?
         }
         _ => false,
     };
+    // A wall can inherit a standing ordinary hold. Keep its reason and
+    // expiry, so a failed recovery can release only a hold it created.
+    let held_for_wall =
+        wall_closed || reservation.is_some_and(|(hold, _)| hold.reason == WALL_RESERVATION);
+    let replaces_wall_slot = wall_closed
+        && reservation.is_some_and(|(_, until)| until.is_some())
+        && record.is_some_and(|lane| matches_wall_replacement(lane, r));
     let replacing = own
         .as_ref()
-        .filter(|_| wall_slot.is_none() || replaces_wall_slot)
+        .filter(|_| !held_for_wall || replaces_wall_slot)
         .map(|ids| (r.item.as_str(), ids));
     let admission = if cloud {
         occupancy::cloud_occupancy(&lanes, &intents, replacing, env.now_secs, host, cap)

@@ -825,7 +825,15 @@ fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
 /// starts and ordinary resumes still see the cap, even for the closed item.
 #[test]
 fn a_confirmed_wall_close_allows_its_replacement_at_and_over_the_cap() {
-    for (cap, expired) in [("3", false), ("2", false), ("1", false), ("2", true)] {
+    for (cap, expired, prior_hold) in [
+        ("3", false, false),
+        ("2", false, false),
+        ("1", false, false),
+        ("3", false, true),
+        ("2", false, true),
+        ("1", false, true),
+        ("2", true, false),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let runner = Runner::new(&server, "stub-confirm");
@@ -840,6 +848,17 @@ fn a_confirmed_wall_close_allows_its_replacement_at_and_over_the_cap() {
         original["account"] = json!(old);
         let started = effect_report(&runner.op_fleet(&original));
         assert_eq!(started["intent"]["outcome"], "confirmed", "{started}");
+
+        let resume = json!({"reason": "resume", "until": clock::iso_utc(epoch_now() + 600)});
+        if prior_hold {
+            let reserved = reply(&runner.op_fleet(&json!({
+                "op": "reserve-lane",
+                "item": "KEN-W",
+                "reason": resume["reason"],
+                "until": resume["until"],
+            })));
+            assert_eq!(reserved["ok"], true, "{reserved}");
+        }
 
         let a = Owned::sleep();
         let b = Owned::sleep();
@@ -862,6 +881,9 @@ fn a_confirmed_wall_close_allows_its_replacement_at_and_over_the_cap() {
         })));
         assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
         assert_eq!(closed["lane"]["status"], "stopped", "{closed}");
+        if prior_hold {
+            assert_eq!(closed["lane"]["reservation"], resume, "{closed}");
+        }
 
         let mut replacement = launch_request("KEN-W", work);
         replacement["account"] = json!(new);

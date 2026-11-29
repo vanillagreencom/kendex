@@ -9892,12 +9892,9 @@ fn run_relaunch(fleet: &Fleet, relaunch: &Relaunch) -> std::process::Output {
     fleet.runner.apply_env(&mut command);
     let mut out = command.output().unwrap();
     if let Ok(receipt) = std::fs::read_to_string(overseer::relaunch_exit_path(&relaunch.marker)) {
-        out.stdout = receipt
-            .lines()
-            .nth(2)
-            .unwrap_or_default()
-            .as_bytes()
-            .to_vec();
+        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt["protocol"], "orch-wall-relaunch-v1");
+        out.stdout = serde_json::to_vec(&receipt["reply"]).unwrap();
         out.stderr.extend(std::fs::read(&relaunch.log).unwrap());
     }
     out
@@ -9910,83 +9907,86 @@ fn settled_relaunch(fleet: &Fleet, driver: &LaneDriver<'_>) -> Produced {
         driver.settings.watch.get().unwrap().prepare,
         driver.now,
         &driver.baseline,
-        &|request| {
-            ops::apply(
-                &driver.fleet_path,
-                &ops::Request::ReleaseLane(request),
-                &agent_runtime::journal::Env {
-                    now_secs: driver.now,
-                    now_nanos: u128::from(driver.now) * 1_000_000_000,
-                    nonce: 1,
-                    owner: None,
-                },
-                Locking::FLOCK,
-            )
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-        },
+        &|request| release_relaunch_slot(driver, request),
     )
+}
+
+fn release_relaunch_slot(driver: &LaneDriver<'_>, request: ops::ReleaseLane) -> Result<(), String> {
+    ops::apply(
+        &driver.fleet_path,
+        &ops::Request::ReleaseLane(request),
+        &agent_runtime::journal::Env {
+            now_secs: driver.now,
+            now_nanos: u128::from(driver.now) * 1_000_000_000,
+            nonce: 1,
+            owner: None,
+        },
+        Locking::FLOCK,
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 /// The detached job starts, but its launch transition refuses. Only the
 /// outcome pass can report that refusal, and it reports the runtime key.
 #[test]
 fn a_detached_wall_relaunch_reports_its_cap_refusal_without_claiming_success() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), "fleet");
-    let fleet = Fleet::new(&server);
-    let (pane, identity) = walled_claude(&server, dir.path(), "gh-4", BANNER);
-    fleet.set_lanes(vec![relaunchable(lane_record(
-        "KEN-4",
-        "gh-4",
-        "claude",
-        &server,
-        &pane,
-        Some(&identity),
-        dir.path(),
-    ))]);
-    let scripts = dir.path().join("scripts");
-    std::fs::create_dir_all(&scripts).unwrap();
-    write_executable(
-        &scripts.join("orch-runtime"),
-        r#"#!/bin/sh
+    let refusal = r#"{"protocol":"orch-runtime-v1","ok":false,"refusal":{"key":"cap-reached","fields":[],"text":"at capacity"}}"#;
+    for (stdout, code, key) in [(refusal, 1, Some("cap-reached")), ("{malformed", 75, None)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let fleet = Fleet::new(&server);
+        let (pane, identity) = walled_claude(&server, dir.path(), "gh-4", BANNER);
+        fleet.set_lanes(vec![relaunchable(lane_record(
+            "KEN-4",
+            "gh-4",
+            "claude",
+            &server,
+            &pane,
+            Some(&identity),
+            dir.path(),
+        ))]);
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(dir.path().join("launch-reply"), stdout).unwrap();
+        std::fs::write(dir.path().join("launch-status"), code.to_string()).unwrap();
+        write_executable(
+            &scripts.join("orch-runtime"),
+            r#"#!/bin/sh
 case "$7" in
   *.close.json) exit 0 ;;
-  *.json)
-    printf '%s\n' '{"protocol":"orch-runtime-v1","ok":false,"refusal":{"key":"cap-reached","fields":[],"text":"at capacity"}}'
-    exit 1 ;;
+  *.json) cat launch-reply; exit "$(cat launch-status)" ;;
 esac
 exit 2
 "#,
-    );
-    lane_driver!(server, fleet, readers, driver);
-    driver.scripts = scripts;
-    driver.pick = Pick::Lane("/home/me/.bclaude".to_owned());
-    let starting = driver.pass(&fleet.read());
-    let started = driver.relaunches.borrow();
-    assert_eq!(started.len(), 1, "{:?}", lines(&starting));
-    let relaunch = &started[0];
-    let out = run_relaunch(&fleet, relaunch);
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("\"key\":\"cap-reached\""));
-    let exit = overseer::relaunch_exit_path(&relaunch.marker);
-    if !exit.exists() {
-        // Earlier versions put only the exit code beside the marker.
-        std::fs::write(&exit, "1\n").unwrap();
+        );
+        lane_driver!(server, fleet, readers, driver);
+        driver.scripts = scripts;
+        driver.pick = Pick::Lane("/home/me/.bclaude".to_owned());
+        let starting = driver.pass(&fleet.read());
+        let started = driver.relaunches.borrow();
+        assert_eq!(started.len(), 1, "{:?}", lines(&starting));
+        let relaunch = &started[0];
+        let out = run_relaunch(&fleet, relaunch);
+        assert_eq!(out.status.code(), Some(code), "{}", stderr(&out));
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["refusal"]["key"].as_str(), key);
+        let mut reported = lines(&starting);
+        let settled = settled_relaunch(&fleet, &driver);
+        assert_eq!(settled.failed, None);
+        reported.extend(lines(&settled));
+        let mut expected = vec![format!(
+            "EVENT lane-prepare-failed KEN-4 reason=relaunch-failed exit={code} log={}",
+            relaunch.log.display()
+        )];
+        if let Some(key) = key {
+            expected.push(format!("wall-relaunch-refused lane=gh-4 reason={key}"));
+        }
+        assert_eq!(reported, expected);
+        assert!(!relaunch.marker.exists());
+        assert!(!overseer::relaunch_exit_path(&relaunch.marker).exists());
+        assert!(lines(&settled_relaunch(&fleet, &driver)).is_empty());
     }
-    let mut reported = lines(&starting);
-    reported.extend(lines(&settled_relaunch(&fleet, &driver)));
-    assert_eq!(
-        reported,
-        [
-            format!(
-                "EVENT lane-prepare-failed KEN-4 reason=relaunch-failed exit=1 log={}",
-                relaunch.log.display()
-            ),
-            "wall-relaunch-refused lane=gh-4 reason=cap-reached".to_owned(),
-        ]
-    );
-    assert!(lines(&settled_relaunch(&fleet, &driver)).is_empty());
 }
 
 /// A persisted refusal must read the exact intent before settling. A close
@@ -9994,11 +9994,39 @@ exit 2
 #[test]
 fn persisted_wall_refusals_follow_the_exact_intent_and_its_stage() {
     use agent_runtime::protocol::Outcome;
-    for (stage, op, final_outcome, launched) in [
-        ("launch", "launch-session", Outcome::Confirmed, true),
-        ("launch", "launch-session", Outcome::Failed, false),
-        ("close", "close-resources", Outcome::Confirmed, false),
-        ("close", "launch-session", Outcome::Confirmed, false),
+    for (stage, op, final_outcome, launched, hold, retry) in [
+        (
+            "launch",
+            "launch-session",
+            Outcome::Confirmed,
+            true,
+            None,
+            false,
+        ),
+        (
+            "launch",
+            "launch-session",
+            Outcome::Failed,
+            false,
+            None,
+            false,
+        ),
+        (
+            "close",
+            "close-resources",
+            Outcome::Confirmed,
+            false,
+            Some("wall-relaunch"),
+            true,
+        ),
+        (
+            "close",
+            "launch-session",
+            Outcome::Confirmed,
+            false,
+            Some("resume"),
+            false,
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
@@ -10014,6 +10042,10 @@ fn persisted_wall_refusals_follow_the_exact_intent_and_its_stage() {
             dir.path(),
         ));
         predecessor["session_since"] = json!(NOW_ISO);
+        let until = "2027-01-15T09:00:00Z";
+        if let Some(reason) = hold {
+            predecessor["reservation"] = json!({"reason": reason, "until": until});
+        }
         world.set_lanes(vec![predecessor]);
         let id = format!("{op}:KEN-4:old");
         let refusal = orch_runtime::error::Error::Persisted {
@@ -10064,6 +10096,14 @@ exit 1
             {"id": "other", "target": "KEN-4", "op": "launch-session", "created_at": "2027-01-16T00:00:00Z", "outcome": "confirmed"},
         ])).unwrap();
         let releases = RefCell::new(Vec::new());
+        let fail_release = std::cell::Cell::new(retry);
+        let held = || {
+            world.read().lanes[0]
+                .reservation
+                .as_ref()
+                .map(|hold| (hold.reason.clone(), hold.until.clone()))
+        };
+        let expected_hold = hold.map(|reason| (reason.to_owned(), until.to_owned()));
         let observe = |fleet: &FleetState| {
             overseer::relaunch_outcomes(
                 lanes::watch_state_dir(&driver.settings.claim_store),
@@ -10072,8 +10112,11 @@ exit 1
                 driver.now,
                 &driver.baseline,
                 &|request| {
-                    releases.borrow_mut().push(request);
-                    Ok(())
+                    releases.borrow_mut().push(request.session_since.clone());
+                    if fail_release.replace(false) {
+                        return Err("test record write failed".to_owned());
+                    }
+                    release_relaunch_slot(&driver, request)
                 },
             )
         };
@@ -10085,7 +10128,20 @@ exit 1
         );
         assert!(marker.exists() && exit.exists(), "{op}");
         assert!(releases.borrow().is_empty(), "{op}");
+        assert_eq!(held(), expected_hold, "{op}");
         fleet.intents[0].outcome = final_outcome;
+        if retry {
+            let failed = observe(&fleet);
+            assert!(lines(&failed).is_empty(), "settlement waits for release");
+            assert!(
+                failed
+                    .failed
+                    .as_deref()
+                    .is_some_and(|line| line.starts_with("wall-slot-release-failed "))
+            );
+            assert!(marker.exists() && exit.exists(), "the next pass can retry");
+            assert_eq!(held(), expected_hold, "{op}");
+        }
         let settled = observe(&fleet);
         let expected = if launched {
             vec![
@@ -10107,9 +10163,10 @@ exit 1
         if launched {
             assert!(released.is_empty());
         } else {
-            assert_eq!(released.len(), 1);
-            assert_eq!(released[0].session_since, NOW_ISO);
+            assert_eq!(released.as_slice(), vec![NOW_ISO; 1 + usize::from(retry)]);
         }
+        let after = expected_hold.filter(|(reason, _)| reason == "resume");
+        assert_eq!(held(), after, "{op}: reason-qualified release");
         assert!(lines(&observe(&fleet)).is_empty(), "{op}: one settlement");
     }
 }
