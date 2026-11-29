@@ -44,20 +44,20 @@ RENDER_HEADER = "kendex-owner-asks-v1\n"
 VIEWS = ("active", "snoozed")
 PAGE_READING = ("revision", "observedAt", "activeCount", "snoozedCount")
 # A first page reuses the last complete collection younger than this, so
-# consoles polling an unchanged list cost at most one collection a window,
-# about four Linear requests, however many poll.
+# consoles polling an unchanged list share one mailbox read per window.
 COLLECTION_SECONDS = 60
 # A Done click is the owner's claim. The delegate who reads it decides
 # completion, so the claim says so where the delegate reads it.
 DONE_CLAIM = "Done claim; delegate verification is still required."
 DELIVERY_UNCONFIRMED = "Delivery is not confirmed; retry with the same request identity and text."
-PRESENTATION_HELD = "New delegated presentations are on hold. Use the manual owner-ask route."
+PRESENTATION_HELD = "Mailbox retention is unproved. Use the manual owner-ask route."
 # The caller's mailbox code over each root's data. Each registered root
 # answers one record and each distinct mailbox one read, so the caller can
 # prove the read complete. jq carries every path and payload as a JSON
 # string: the line framing never meets a path's own bytes, and jq -c leaves
 # U+2028/U+2029 raw in strings, so each record ends at LF only.
-# Pending carries current questions and their text. The outward read carries
+# Pending carries current questions. The inward read records owner replies
+# that remove them from the owner's page. The outward read carries
 # the original snapshot header and the evidence that joins an ask to its
 # tracker comment or records a replacement. Action rechecks compare this
 # projection, including the header's logical count and first id.
@@ -115,7 +115,7 @@ for root in "$@"; do
         | [.[0], (.[1:][] | select(length > 0) | fromjson
             | select(.to == "owner" and (.kind == "ask" or (.kind == "notice" and .presentation.route != null)))
             | with_entries(select(.key | IN(
-                "id", "kind", "presentation", "tracker_posted", "tracker_comment", "identity", "replacement", "replaces")))
+                "id", "kind", "origin", "presentation")))
             | if .presentation then del(.presentation.question) else . end
             | tojson), ""]
         | join("\n"))}'
@@ -144,28 +144,17 @@ shift 3
 cd -- "$root"
 exec "$BASH" "$mail" "$verb" --item overseer "$@"
 """
-# The tracker questions still open. An item in a closed state has settled
-# every question on it, as an exact mailbox close settles one.
-TRACKER_QUESTIONS = r"""set -euo pipefail
-. "$1"
-exec jq -c --arg done "$2" "$OWNER_QUESTION_JQ"'
-  .tracker as $tracker | .closed as $closed | .replaced as $replaced | .replies as $replies
-  | {workspace: $tracker.workspace, requests: [
-      $tracker.requests | group_by(.issueUuid)[] | . as $requests | .[0].issueUuid as $issue
-      | ($tracker.discussions[$issue] | INDEX(.id)) as $rows
-      | (INDEX($requests[]; .comment.id)) as $questions
-      | ($issue | IN($tracker.closed_items[])) as $item_closed
-      | (reduce ($rows[] | .id as $id
-                 | if $replies | has($id) then select([$issue, .parent_id] == $replies[$id]) | .parent_id
-                   elif .ruling then .parent_id
-                   else select(.user_id == $tracker.owner and .opening != $done)
-                     | owner_question_parent($rows; $questions; false) end
-                 | select(. != null)) as $id
-           ({}; .[$id] = true)) as $answers
-      | $requests[] | .comment.id as $id
-      | select(.comment | owner_question_settled($answers[$id]; $item_closed or (($closed | has($id)) and
-          ($closed[$id] == null or $closed[$id] == $issue)); $replaced[$issue][$id]) | not)
-    ]}'
+# The repo being inspected supplies a path alone. The caller's sibling
+# package or the destination account's user-scope installation owns the read.
+ORIGIN_RETENTION = r"""set -euo pipefail
+root=$2
+runtime=$3
+if [ -z "$runtime" ]; then
+  case "${HOME:-}" in /*) ;; *) exit 2 ;; esac
+  cd -- "$HOME"
+  runtime="$HOME/.agents/skills/orch/scripts/orch-runtime"
+fi
+exec "$runtime" --no-private-env watch retention --mail-root "$root"
 """
 # lane-mail's refusals of an answer to an ask closed, or compacted after closing.
 CLOSED = re.compile(r"lane-mail: (?:resolved-already|ask-unknown)=")
@@ -233,8 +222,6 @@ def encoded(value):
 
 
 def rendered_row(row, observed):
-    question = " ".join(row["what"].split())
-    sentence = re.split(r"(?<=[.!?])\s+", question, maxsplit=1)[0]
     minutes = max(0, int((observed - instant(row["askedAt"])) / 60))
     if minutes < 1:
         age = "just now"
@@ -244,7 +231,8 @@ def rendered_row(row, observed):
         age = f"{minutes // 60}h ago"
     else:
         age = f"{minutes // (24 * 60)}d ago"
-    return {"question": sentence, "age": age, "asker": row["askedBy"]["name"],
+    return {"question": row.get("title", row["what"]), "summary": row.get("summary", ""),
+            "age": age, "asker": row["askedBy"]["name"],
             "link": row["link"], "status": row.get("statusText", ""),
             "state": row["state"]}
 
@@ -274,18 +262,9 @@ def http(value):
     return isinstance(value, str) and urlsplit(value).scheme in ("http", "https") and bool(urlsplit(value).netloc)
 
 
-def mirrored(ask):
-    """An outward row that names the tracker comment mirroring its ask."""
-    return ask.get("tracker_posted") is True and bool(ask.get("tracker_comment"))
-
-
 def tracker_reply_parent(route):
     # An outstanding request recorded by the old sender keeps its destination.
     return route["question"] if "question" in route else route["thread"]
-
-
-def tracker_question(workspace, issue, comment):
-    return ["linear", workspace, issue, comment]
 
 
 class Sources:
@@ -385,6 +364,7 @@ class Sources:
             own = next((answer["mailbox"] for answer in answers if answer["registered"] == self.session.home), None)
             for read in reads:
                 read["own"] = not target.host and read["root"] == own
+                read["aliases"] = [answer["registered"] for answer in answers if answer["mailbox"] == read["root"]]
         except (ValueError, TypeError, KeyError) as error:
             raise source_failure("mailbox/lane-mail", target.key, error) from error
         return reads
@@ -395,21 +375,6 @@ class Sources:
         if watch.mailbox_header(lines[0]) is None:
             raise Unavailable("The original mailbox read is incomplete.")
         return {"header": lines[0], "rows": [json.loads(line) for line in lines[1:] if line]}
-
-    def posted(self, comment_ids):
-        if not comment_ids:
-            return {}
-        return self.caller("linear", "linear.sh", ["comments", "bulk-get", *comment_ids])
-
-    def tracker(self):
-        """The owner tracker settings and, where they are set, the owner-requests view."""
-        config = self.caller("mailbox", "owner-tracker-settings")
-        if config["configured"]:
-            return config, self.caller("linear", "linear.sh",
-                                       ["comments", "owner-requests", "--email", config["email"], "--label", config["label"]])
-        if config["cause"] != "settings-unset":
-            raise Unavailable("The owner tracker settings could not be read.")
-        return config, None
 
     def destination(self, target):
         """Every overseer mailbox the destination's registered roots hold, read."""
@@ -433,57 +398,12 @@ class Sources:
                 diagnostic(error, "owner-asks-presentation-threads")
         return {}
 
-    def open_tracker(self, tracker, mailboxes, requests):
-        if tracker is None:
-            return None
-        closed, replaced = {}, {}
-        # Retained evidence suppresses stale mirrors and names compacted predecessors.
-        for mailbox in mailboxes:
-            pending = {ask["id"] for ask in mailbox["asks"]}
-            for ask in mailbox["outward"]["rows"]:
-                if mirrored(ask) and ask["id"] not in pending:
-                    closed[ask["tracker_comment"]] = (ask.get("identity") or {}).get("uuid")
-                if ask.get("replacement") == "in-force":
-                    for prior in ask.get("replaces", []):
-                        item = (prior.get("identity") or {}).get("uuid")
-                        if item and prior.get("tracker_comment"):
-                            replaced.setdefault(item, {})[prior["tracker_comment"]] = True
-        replies = {}
-        for entry in requests:
-            route = entry.get("route", {})
-            if route.get("source") == "linear":
-                item, question = route["issueUuid"], tracker_reply_parent(route)
-                # Legacy retries keep their saved parent without settling a different row.
-                payload = entry["payload"]
-                matches = payload["id"] == digest(tracker_question(tracker["workspace"], item, question))
-                replies[entry["key"]] = [item, question] if payload["action"] == "reply" and matches else None
-        result = self.call(watch.Destination("local", None, None), self.session.home, "mailbox", "lib/mailbox-append.sh",
-                           [DONE_CLAIM], shell_args=["-c", TRACKER_QUESTIONS, "owner-asks"],
-                           data=encoded({"tracker": tracker, "closed": closed, "replaced": replaced, "replies": replies}))
-        return json.loads(result.stdout)
-
     def collect(self, requests=()):
         targets = watch.destinations(self.settings)
-        # The tracker and each destination are read side by side, so the
-        # call's one deadline holds the longest chain of reads, not their sum.
-        with ThreadPoolExecutor(max_workers=1 + len(targets)) as pool:
-            tracker = pool.submit(self.tracker)
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
             reads = [pool.submit(self.destination, target) for target in targets]
             mailboxes = [mailbox for read in reads for mailbox in read.result()]
-            # Pending already carries confirmed posting IDs. Closed asks'
-            # outward evidence is still needed to suppress their mirrors.
-            posted = self.posted(list(dict.fromkeys(ask["tracker_comment"] for mailbox in mailboxes
-                                                    for ask in mailbox["asks"] if mirrored(ask))))
-            config, tracker = tracker.result()
-        for mailbox in mailboxes:
-            mailbox["links"] = {}
-            for ask in mailbox["asks"]:
-                if mirrored(ask):
-                    comment = posted.get(ask["tracker_comment"])
-                    if comment is not None:
-                        mailbox["links"][ask["id"]] = comment
-        return {"config": config, "tracker": self.open_tracker(tracker, mailboxes, requests), "mailboxes": mailboxes,
-                "posted": posted}
+        return {"mailboxes": mailboxes}
 
     def stable(self, requests):
         first, second = self.collect(requests), self.collect(requests)
@@ -498,6 +418,7 @@ class Sources:
         try:
             if route["source"] == "mailbox":
                 return self.answer(route, body, key)
+            # A retry recorded before the list migration keeps its original destination.
             return self.reply(route, body, key, retry)
         except (Unavailable, ValueError, TypeError, KeyError) as error:
             raise Unavailable(DELIVERY_UNCONFIRMED, error.diagnostic if isinstance(error, Unavailable)
@@ -532,29 +453,92 @@ class Sources:
         return self.call(target, root, "mailbox", "lane-mail", [root, verb, *args],
                          shell_args=["-c", script, "owner-asks"], data=data, check=check)
 
-    def present(self, destination, root, ask_id):
-        """Read an existing receipt while delegated presentation is on hold."""
+    def require_retention(self, target, root):
+        runtime = "" if target.host else str(watch.LIB.parents[2] / "orch/scripts/orch-runtime")
+        operation = "owner-asks-retention"
+        context = {"destination": target.key, "root": root}
+        try:
+            result = self.call(target, root, "mailbox", "lane-mail", [root, runtime],
+                               shell_args=["-c", ORIGIN_RETENTION, "owner-asks"], check=False)
+        except Unavailable as error:
+            raise Unavailable(PRESENTATION_HELD, error.diagnostic) from error
+        if result.returncode:
+            record = watch.child_failure(operation, result).record
+            raise Unavailable(PRESENTATION_HELD, dict(record, **context))
+        try:
+            reply = json.loads(result.stdout)
+            proof = reply["result"]
+            inventory, retention, causes = proof["inventory"], proof["retention"], proof["causes"]
+            if (reply["ok"] is not True or inventory not in ("complete", "incomplete")
+                    or retention not in ("proved", "unproved") or not isinstance(causes, list)
+                    or not all(isinstance(cause, str) for cause in causes)):
+                raise ValueError("invalid retention proof")
+        except (ValueError, TypeError, KeyError) as error:
+            raise Unavailable(PRESENTATION_HELD, dict(context, key=[operation, "invalid-reply"])) from error
+        if inventory != "complete" or retention != "proved":
+            raise Unavailable(PRESENTATION_HELD, dict(context, key=[operation, "unproved"],
+                                                      inventory=inventory, causes=causes))
+
+    def present(self, destination, root, ask_id, reserved=False):
+        """Claim the original ask and send one notice from the home relay."""
         target = self.target(destination)
-        pending = self.mailbox(target, root, "pending", ["--to", "owner"]).stdout
+        roots = self.registered(target)
+        if not target.host and self.session.home not in roots:
+            roots.append(self.session.home)
+        candidates = [root] if root in roots else roots
+        records = self.mailboxes(target, candidates)
+        record = next((record for record in records if root == record["root"] or root in record["aliases"]), None)
+        if record is None:
+            raise Unavailable("The original owner mailbox is not registered on this destination.")
+        root, pending = record["root"], record["pending"]
         original = next((row for row in map(json.loads, filter(None, pending.split("\n")))
                          if row["id"] == ask_id), None)
-        if original is None or not original.get("presentation"):
-            raise Unavailable(PRESENTATION_HELD)
-        status = self.presentation_status(target, root, ask_id, original["presentation"])
-        if status["delivery"] == "unconfirmed":
-            status["cause"] = PRESENTATION_HELD
-        return {"v": 1, "kind": "already-presented", **status}
+        if original is None:
+            raise Unavailable("The original owner ask is unavailable.")
+        home, local = self.session.home, self.target("local")
+        presenter = "jarvis-" + digest([original.get("origin") or [destination, root], ask_id, home])
+        receipt = original.get("presentation")
+        if receipt is not None:
+            status = self.presentation_status(target, root, ask_id, receipt, original.get("origin"))
+            if receipt["presenter"] != presenter or status["delivery"] == "confirmed":
+                return {"v": 1, "kind": "already-presented", **status}
+        self.require_retention(target, root)
+        if target.host or root != home:
+            self.require_retention(local, home)
+        if receipt is None:
+            args = ["--id", ask_id, "--presenter", presenter]
+            if reserved:
+                args.append("--reserved")
+            receipt = json.loads(self.mailbox(target, root, "present", args).stdout)
+        status = self.presentation_status(target, root, ask_id, receipt, original.get("origin"))
+        if receipt["presenter"] != presenter or status["delivery"] == "confirmed":
+            return {"v": 1, "kind": "already-presented", **status}
+        if receipt.get("reserved") and not original.get("reserved"):
+            self.mailbox(target, root, "reserve", ["--id", ask_id])
+            original["reserved"] = True
+        route = {"destination": destination, "root": root, "ask": ask_id}
+        if original.get("origin"):
+            route["origin"] = original["origin"]
+        self.mailbox(local, home, "present", ["--id", presenter, "--presenter", presenter],
+                     data=encoded({"route": route, "question": original}))
+        return {"v": 1, "kind": "presented", **status}
 
-    def presentation_status(self, target, root, ask_id, receipt):
+    def presentation_status(self, target, root, ask_id, receipt, origin=None):
         presenter = receipt["presenter"]
         thread = None
-        if not presenter.startswith("slack:"):
+        if presenter.startswith("slack:"):
+            if not target.host:
+                witnesses = self.home_threads({"rows": [{"presentation": receipt}]})
+                binding = matching_thread(receipt, witnesses.get(ask_id))
+                thread = binding["url"] if binding else None
+        else:
             try:
                 home = self.session.home
                 outward = self.events(self.mailbox(self.target("local"), home, "events", ["--box", "to-overseer"]).stdout)
                 mailbox = {"destination": "local", "root": home, "own": True, "outward": outward,
                            "relay_threads": self.home_threads(outward)}
-                thread = presentation_links([mailbox]).get((target.key, root, ask_id, presenter))
+                links = presentation_links([mailbox])
+                thread = links.get((origin, ask_id, presenter)) or links.get((target.key, root, ask_id, presenter))
             except Unavailable as error:
                 diagnostic(error, "owner-asks-presentation-threads")
         return {"presentation": {"presenter": presenter, "at": receipt["at"]}, "thread": thread,
@@ -564,9 +548,10 @@ class Sources:
         local, home = self.target("local"), self.session.home
         outgoing = self.events(self.mailbox(local, home, "events", ["--box", "to-overseer"]).stdout)["rows"]
         incoming = self.events(self.mailbox(local, home, "events", ["--box", "to-lane"]).stdout)["rows"]
-        notices = {row["id"]: row["presentation"] for row in outgoing
-                   if row["kind"] == "notice" and (row.get("presentation") or {}).get("route")}
-        delivered, undelivered = [], []
+        originals = {row["id"]: row["presentation"] for row in outgoing
+                     if row["kind"] == "notice" and (row.get("presentation") or {}).get("route")}
+        notices, undelivered = self.presented_routes(originals)
+        delivered = []
         for reply in incoming:
             parent = reply.get("parent") or {}
             presentation = notices.get(parent.get("envelope"))
@@ -583,7 +568,92 @@ class Sources:
             except Unavailable as error:
                 diagnostic(error, "owner-asks-deliver")
                 undelivered.append({"id": reply["id"], "cause": str(error)})
-        return {"v": 1, "kind": "deliveries", "delivered": delivered, "undelivered": undelivered}
+        outcomes, bindings, failures = self.presented_outcomes(local, home, notices, outgoing)
+        return {"v": 1, "kind": "deliveries", "delivered": delivered, "undelivered": undelivered + failures,
+                "followups": outcomes, "bindings": bindings}
+
+    def presented_routes(self, notices):
+        stable = {key: presentation for key, presentation in notices.items() if presentation["route"].get("origin")}
+        if not stable:
+            return notices, []
+        resolved = {key: presentation for key, presentation in notices.items() if key not in stable}
+        try:
+            mailboxes = self.collect()["mailboxes"]
+        except Unavailable as error:
+            diagnostic(error, "owner-asks-origin")
+            return resolved, [{"id": key, "cause": str(error)} for key in stable]
+        locations = {}
+        for mailbox in mailboxes:
+            for ask in mailbox["outward"]["rows"]:
+                presenter = (ask.get("presentation") or {}).get("presenter")
+                if ask["kind"] == "ask" and ask.get("origin") and presenter:
+                    identity = (ask["origin"], ask["id"], presenter)
+                    locations.setdefault(identity, set()).add((mailbox["destination"], mailbox["root"]))
+        unread = []
+        for notice, presentation in stable.items():
+            route = presentation["route"]
+            matches = locations.get((route["origin"], route["ask"], presentation["presenter"]), ())
+            if len(matches) != 1:
+                unread.append({"id": notice, "cause": "The original owner mailbox could not be uniquely located."})
+                continue
+            destination, root = next(iter(matches))
+            resolved[notice] = dict(presentation, route=dict(route, destination=destination, root=root))
+        return resolved, unread
+
+    def presented_outcomes(self, local, home, notices, outgoing):
+        sent = {row["id"] for row in outgoing}
+        groups = {}
+        for key, presentation in notices.items():
+            if not re.fullmatch(r"jarvis-[0-9a-f]{64}", key):
+                continue
+            route = presentation["route"]
+            groups.setdefault((route["destination"], route["root"]), []).append((key, presentation))
+        posted = self.home_threads({"rows": [row for row in outgoing if row["id"] in notices]})
+        confirmed, bindings, unconfirmed = [], [], []
+        for (destination, root), group in groups.items():
+            try:
+                target = self.target(destination)
+                asks = self.events(self.mailbox(target, root, "events", ["--box", "to-overseer"]).stdout)["rows"]
+                events = self.events(self.mailbox(target, root, "events", ["--box", "to-lane"]).stdout)["rows"]
+            except Unavailable as error:
+                diagnostic(error, "owner-asks-followups")
+                unconfirmed.extend({"id": key, "cause": str(error)} for key, _ in group)
+                continue
+            asks = {row["id"]: row for row in asks if row["kind"] == "ask"}
+            closed = {row["re"]: row["id"] for row in events if row.get("mail_class") == "close"}
+            for key, presentation in group:
+                ask = asks.get(presentation["route"]["ask"])
+                if ask is None:
+                    unconfirmed.append({"id": key, "cause": "The original owner ask is unavailable."})
+                    continue
+                binding = matching_thread(presentation, posted.get(key))
+                original = ask.get("presentation") or {}
+                if binding and (original.get("thread"), original.get("thread_ts")) != (binding["url"], binding["ts"]):
+                    try:
+                        result = self.mailbox(target, root, "present", ["--id", ask["id"], "--presenter", key,
+                                              "--thread-url", binding["url"], "--thread-ts", binding["ts"]])
+                        saved = json.loads(result.stdout)
+                        if (saved["thread"], saved["thread_ts"]) != (binding["url"], binding["ts"]):
+                            raise Unavailable("The originating mailbox did not confirm the Slack thread.")
+                        bindings.append(ask["id"])
+                    except (Unavailable, ValueError, KeyError) as error:
+                        diagnostic(error, "owner-asks-bindings")
+                        unconfirmed.append({"id": key, "cause": str(error)})
+                for kind, event, text in presentation_outcomes(ask, closed.get(ask["id"]), presentation):
+                    event_key = digest([kind, event])
+                    followup_id = key + "-" + event_key
+                    if followup_id in sent:
+                        continue
+                    try:
+                        result = self.mailbox(local, home, "present", ["--id", key, "--presenter", key],
+                                              data=encoded({"event": {"id": event_key, "kind": kind, "text": text}}))
+                        if json.loads(result.stdout)["id"] != followup_id:
+                            raise Unavailable("The home mailbox did not confirm the follow-up.")
+                        confirmed.append(followup_id)
+                    except (Unavailable, ValueError, KeyError) as error:
+                        diagnostic(error, "owner-asks-followups")
+                        unconfirmed.append({"id": key, "cause": str(error)})
+        return confirmed, bindings, unconfirmed
 
     def reply(self, route, body, key, retry):
         # KEY is the comment's own id, Linear's CommentCreateInput.id ("The
@@ -615,35 +685,62 @@ class Sources:
         return True
 
 
+def presentation_outcomes(ask, close, presentation):
+    if close:
+        yield "resolution", close, "This ask is complete."
+        return
+    clarification = ask.get("clarification") or {}
+    if clarification.get("delivery_id") and clarification.get("text"):
+        yield "clarification", clarification["delivery_id"], clarification["text"]
+    current = (ask.get("projection") or {}).get("binding") or {}
+    posted = ((presentation["question"].get("projection") or {}).get("binding") or {}).get("url")
+    if current.get("url") != posted and http(current.get("url")):
+        yield "issue", current["issue_id"], f"[Ask issue]({current['url']})"
+
+
+def matching_thread(presentation, binding):
+    if binding and (binding["ts"], binding["presenter"]) == (
+            presentation.get("thread_ts"), presentation.get("presenter")):
+        return binding
+    return None
+
+
 def presentation_links(mailboxes):
     links = {}
     for mailbox in mailboxes:
         for row in mailbox["outward"]["rows"]:
             presentation = row.get("presentation") or {}
             presenter = presentation.get("presenter", "")
-            binding = mailbox.get("relay_threads", {}).get(row["id"], {})
-            if not binding or (binding["ts"], binding["presenter"]) != (presentation.get("thread_ts"), presenter):
+            binding = matching_thread(presentation, mailbox.get("relay_threads", {}).get(row["id"]))
+            if not binding:
                 continue
             route = presentation.get("route")
             if row["kind"] == "ask" and presenter.startswith("slack:"):
                 key = mailbox["destination"], mailbox["root"], row["id"], presenter
             elif mailbox["own"] and row["kind"] == "notice" and route:
-                key = route["destination"], route["root"], route["ask"], presenter
+                key = ((route["origin"], route["ask"], presenter) if route.get("origin")
+                       else (route["destination"], route["root"], route["ask"], presenter))
             else:
                 continue
             links[key] = binding["url"]
     return links
 
 
+def issue_preview(text, evidence):
+    question = " ".join(text.split())
+    title, *remaining = re.split(r"(?<=[.!?])\s+", question, maxsplit=1)
+    rest = remaining[0] if remaining else ""
+    summary = "Required evidence: " + " ".join(evidence.split()) if evidence else rest
+
+    def fit(value, limit):
+        return value if len(value) <= limit else value[:limit - 1].rstrip() + "…"
+
+    return fit(title, 160), fit(summary, 220)
+
+
 def source_rows(source):
     """The rows by identity, and the conversation each one's answer goes to."""
     rows, routes = {}, {}
-    # Linear's GraphQL schema gives each comment an `id`, "the unique
-    # identifier of the entity", and every read runs the caller's one Linear
-    # credential: a comment id alone names its mirror.
-    mirrors = {ask["tracker_comment"] for mailbox in source["mailboxes"]
-               for ask in mailbox["asks"] if mirrored(ask)}
-
     def add(identity, kind, what, author, at, link, thread, route):
         instant(at)
         if (not printable(author["id"]) or not printable(author["name"])
@@ -661,38 +758,49 @@ def source_rows(source):
         destination, root = mailbox["destination"], mailbox["root"]
         for ask in mailbox["asks"]:
             presentation = ask.get("presentation") or {}
-            if ask["id"] in mailbox.get("answered", ()) or not (mailbox.get("own") or presentation):
+            projection = ask.get("projection") or {}
+            issue_url = (projection.get("binding") or {}).get("url")
+            reserved = ask.get("reserved") or ask.get("draft")
+            if ask["id"] in mailbox.get("answered", ()) or not (mailbox.get("own") or presentation or reserved or issue_url):
                 continue
             presenter = presentation.get("presenter")
-            thread = presented_threads.get((destination, root, ask["id"], presenter))
-            original = mailbox["links"].get(ask["id"]) if not presentation else None
-            link = {"label": "Slack thread", "url": thread} if thread else (
-                {"label": "Original ask", "url": original["url"]} if original else None)
-            identity = ["mailbox", destination, root, ask["id"]]
+            thread = (presented_threads.get((ask.get("origin"), ask["id"], presenter))
+                      or presented_threads.get((destination, root, ask["id"], presenter)))
+            link = {"label": "Slack thread", "url": thread} if thread else None
+            if not reserved and issue_url:
+                link = {"label": "Ask issue", "url": issue_url}
+            origin = ask.get("origin") if not ask.get("origin_inferred") else None
+            identity = ["mailbox", origin, ask["id"]] if origin else ["mailbox", destination, root, ask["id"]]
             route = {"source": "mailbox", "destination": destination, "root": root, "ask": ask["id"]}
+            ask_type = ask.get("ask_type", "decision")
+            title = (ask.get("do") or ask["text"]) if ask_type == "task" else ask["text"]
+            evidence = ask.get("evidence") if ask_type == "task" else None
+            what = title + ("\n\nRequired evidence: " + evidence if evidence else "")
             add(identity, "fleet-approval" if ask.get("draft") else "jarvis-ask",
-                ask["text"], {"id": ask["from"], "name": ask["from"]}, ask["at"], link, identity, route)
-            if ask.get("reserved") or ask.get("draft"):
+                what, {"id": ask["from"], "name": ask["from"]}, ask["at"], link, identity, route)
+            row = rows[digest(identity)]
+            row["askType"] = ask_type
+            if issue_url and not reserved:
+                row["title"], row["summary"] = issue_preview(title, evidence)
+                row["what"] = "\n".join(part for part in (row["title"], row["summary"]) if part)
+            cause = (ask.get("clarification") or {}).get("cause")
+            if cause == "closed-without-answer":
+                row["statusText"] = "Please say what you decided or did."
+            elif cause == "awaiting-answer-review":
+                row["statusText"] = "The asker is reviewing your answer."
+            if reserved:
                 if not thread:
                     status = "The Slack approval thread is unconfirmed. Wait for the asker to read back the exact action."
                 elif ask.get("draft") or "yes" in (ask.get("options") or ()):
                     status = "Type yes in the Slack thread after the asker reads back the exact action."
                 else:
                     status = "Reply in the Slack thread with one of the offered options."
-                rows[digest(identity)]["statusText"] = status
-            elif presentation and not thread:
-                rows[digest(identity)]["statusText"] = "The Slack thread is unconfirmed."
-    tracker = source["tracker"]
-    if tracker is not None:
-        for request in tracker["requests"]:
-            comment = request["comment"]
-            if comment["id"] in mirrors:
-                continue
-            add(tracker_question(tracker["workspace"], request["issueUuid"], comment["id"]), "tracker-item", comment["body"],
-                {"id": comment["user_id"], "name": comment["user"]}, comment["created_at"],
-                {"label": request["issue"], "url": comment["url"]},
-                ["linear", tracker["workspace"], request["issueUuid"], request["thread"]],
-                {"source": "linear", "issueUuid": request["issueUuid"], "question": comment["id"]})
+                row["statusText"] = " ".join(filter(None, (row.get("statusText"), status)))
+            elif "statusText" not in row:
+                if projection.get("cause"):
+                    row["statusText"] = "The ask issue is unconfirmed. " + str(projection["cause"])
+                elif presentation and not thread and not issue_url:
+                    row["statusText"] = "The Slack thread is unconfirmed."
     return rows, routes
 
 
@@ -711,6 +819,9 @@ class OwnerAsks:
                 or not isinstance(state.get("requests"), dict) or not isinstance(state.get("pageSnapshots", {}), dict)
                 or not isinstance(state.get("collection", {}), dict)):
             raise Unavailable("The main home's owner-action record could not be read.")
+        if "tracker" in state.get("collection", {}).get("source", {}):
+            state.pop("collection", None)
+            state.pop("pageSnapshots", None)
         return state
 
     def current(self, state, source):
@@ -837,7 +948,7 @@ class OwnerAsks:
         # still have to agree, even after no further rows fit.
         for pair in zip_longest(*(walk(view, page) for view, page in pages.items())):
             for view, row in filter(None, pair):
-                rendered = {"view": view, **rendered_row(row, observed)}
+                rendered = {"id": row["id"], "view": view, **rendered_row(row, observed)}
                 size = len(encoded(rendered).encode()) + bool(rows)
                 if size <= remaining:
                     rows.append(rendered)
@@ -959,10 +1070,13 @@ def main(args, session_type, refusal_type):
         owner = OwnerAsks(session, Sources(session, settings))
         with session.locked():
             if args.action == "present":
-                result = owner.sources.present(args.destination, args.root, args.id)
+                result = owner.sources.present(args.destination, args.root, args.id, args.reserved)
+                state = owner.read()
+                if state.pop("collection", None) is not None:
+                    session.write(state)
             elif args.action == "deliver":
                 result = owner.sources.deliver_presented()
-                if result["delivered"]:
+                if result["delivered"] or result["followups"] or result["bindings"]:
                     state = owner.read()
                     state.pop("collection", None)
                     session.write(state)

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 readonly ISSUE_BLOCKS_NODE_FIELDS='id type relatedIssue { id identifier title state { name type } }'
-readonly ISSUE_BLOCKED_BY_NODE_FIELDS='id type issue { id identifier title state { name type } }'
+readonly ISSUE_BLOCKED_BY_NODE_FIELDS='id type issue { id identifier title description state { name type } }'
 # Every nested connection carries pageInfo: lib/pages.sh completes an open one
 # and refuses a connection that does not say whether it is open.
 readonly ISSUE_BLOCKS_FIELDS="relations { pageInfo { hasNextPage endCursor } nodes { $ISSUE_BLOCKS_NODE_FIELDS } }"
@@ -12,9 +12,64 @@ readonly ISSUE_RELATION_FIELDS="$ISSUE_BLOCKS_FIELDS $ISSUE_BLOCKED_BY_FIELDS"
 # Linear's closed workflow-state types. A team's Duplicate state answers type
 # duplicate (tests/lib/fixtures/recorded/statuses-list.json).
 readonly STATE_TYPE_CLOSED_JQ='def state_type_closed: IN("completed", "canceled", "duplicate");'
+# Linear asks for a UUID in v4 format on issue, relation and comment creates.
+# Use distinct hash domains, retaining the v4 version and RFC 9562 variant
+# bits. JSON framing makes the ordered components unambiguous.
+linear_owner_ask_effect_uuid() {
+    local value digest nibble sha=(shasum -a 256)
+    if command -v sha256sum >/dev/null; then sha=(sha256sum); fi
+    value=$(jq -cn --args '$ARGS.positional' -- "$@") || return 1
+    digest=$(printf '%s' "$value" | "${sha[@]}") || return 1
+    nibble=$((16#${digest:16:1} & 3 | 8))
+    printf '%s-%s-4%s-%x%s-%s\n' "${digest:0:8}" "${digest:8:4}" "${digest:13:3}" "$nibble" "${digest:17:3}" "${digest:20:12}"
+}
+
+readonly OWNER_ASK_OUTCOME_MARKER='<!-- kendex-owner-ask-outcome: '
+# Decode historic rulings in bulk-list for retained mailbox reply aliases.
+readonly OWNER_RULING_JQ='def comment_uuid:
+  type == "string" and test("\\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\z");
+def ruling_id:
+  if comment_uuid then
+    .[0:1] as $first | ("0123456789abcdef" | index($first)) as $at | "89abcdef01234567"[$at:$at+1] + .[1:]
+  else null end;
+def ruling_body:
+  gsub("\r\n"; "\n") | sub("\\n+\\z"; "") | split("\n")
+  | if .[0] == "This question closed with no answer." then length == 1
+    else .[0] | IN("This question closed on its answer.", "This question closed on your answer.",
+      "This question closed at its deadline with no answer, so its recommendation stands.") end;
+def owner_ruling:
+  (.parent_id | ruling_id) as $id | $id != null and .id == $id and (.body | ruling_body);
+'
+
+
+# For both retained legacy and projected discussion imports, associate
+# outcome comments with the projection UUID that reserved their identity.
+linear_owner_ask_outcome_ids() {
+    local candidates id key expected verified='[]'
+    candidates=$(jq -rc --arg marker "$OWNER_ASK_OUTCOME_MARKER" '
+        .[] | .id as $id | (.body | split("\n")[0]) as $first
+        | select($first | startswith($marker) and endswith(" -->"))
+        | ($first | ltrimstr($marker) | rtrimstr(" -->")) as $key
+        | select($key | test("\\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\z"))
+        | [$id,$key] | @tsv
+        ' <<<"$1") || return 1
+    while IFS=$'\t' read -r id key; do
+        [[ -n "$key" ]] || continue
+        expected=$(linear_owner_ask_effect_uuid kendex-owner-ask-outcome "$key") || return 1
+        if [[ "$id" == "$expected" ]]; then
+            verified=$(jq -c --arg id "$id" '. + [$id]' <<<"$verified") || return 1
+        fi
+    done <<<"$candidates"
+    printf '%s\n' "$verified"
+}
+
+readonly OWNER_ASK_MARKER='<!-- kendex-owner-ask: '
 readonly ISSUE_RELATION_JQ='
+def issue_owner_ask:
+    .id as $id | ($id | type == "string") and
+      ((.description // "" | split("\n")[0]) == ("'"$OWNER_ASK_MARKER"'" + $id + " -->"));
 def issue_is_open: (.state.type | IN("completed", "canceled") | not);
-def issue_blocks_launch: issue_is_open and .state.name != "Verifying";
+def issue_blocks_launch: issue_is_open and (.state.name != "Verifying" or issue_owner_ask);
 def issue_blocks_relations($relations): [($relations // [])[] | select(.type == "blocks")];
 def issue_blocks_ids($relations): issue_blocks_relations($relations) | map(.relatedIssue.identifier);
 def issue_blocks_open_ids($relations): issue_blocks_relations($relations) | map(select(.relatedIssue | issue_is_open) | .relatedIssue.identifier);
@@ -88,6 +143,7 @@ format_issues_list() {
         title: (.title // ""),
         description: (.description // ""),
         in_pr_bundle: issue_in_pr_bundle(.description),
+        owner_ask: issue_owner_ask,
         state: (.state.name // ""),
         state_type: (.state.type // ""),
         agent: ((([(.labels.nodes // [])[].name | select(startswith("agent:"))] | first) // "") | sub("^agent:"; "")),
@@ -125,6 +181,7 @@ format_issue_single() {
         title: (.issue.title // ""),
         description: (.issue.description // ""),
         in_pr_bundle: issue_in_pr_bundle(.issue.description),
+        owner_ask: (.issue | issue_owner_ask),
         state: (.issue.state.name // ""),
         state_type: (.issue.state.type // ""),
         agent: ((([(.issue.labels.nodes // [])[].name | select(startswith("agent:"))] | first) // "") | sub("^agent:"; "")),
@@ -166,6 +223,7 @@ format_issue_with_bundle() {
                 uuid: $node.id,
                 title: ($node.title // ""),
                 description: ($node.description // ""),
+                owner_ask: ($node | issue_owner_ask),
                 state: ($node.state.name // ""),
                 state_type: ($node.state.type // ""),
                 assignee: ($node.assignee.name // ""),
@@ -191,6 +249,7 @@ format_issue_with_bundle() {
             title: (.issue.title // ""),
             description: (.issue.description // ""),
             in_pr_bundle: issue_in_pr_bundle(.issue.description),
+            owner_ask: (.issue | issue_owner_ask),
             state: (.issue.state.name // ""),
             state_type: (.issue.state.type // ""),
             agent: ((([(.issue.labels.nodes // [])[].name | select(startswith("agent:"))] | first) // "") | sub("^agent:"; "")),
@@ -231,6 +290,7 @@ format_issue_compact() {
         title: (.issue.title // ""),
         state: (.issue.state.name // ""),
         state_type: (.issue.state.type // ""),
+        owner_ask: (.issue | issue_owner_ask),
         agent: ((([(.issue.labels.nodes // [])[].name | select(startswith("agent:"))] | first) // "") | sub("^agent:"; "")),
         labels: [(.issue.labels.nodes // [])[] | .name],
         priority: (.issue.priority // 0),
@@ -254,6 +314,7 @@ format_issues_list_compact() {
         title: (.title // ""),
         state: (.state.name // ""),
         state_type: (.state.type // ""),
+        owner_ask: issue_owner_ask,
         agent: ((([(.labels.nodes // [])[].name | select(startswith("agent:"))] | first) // "") | sub("^agent:"; "")),
         labels: [(.labels.nodes // [])[] | .name],
         priority: (.priority // 0),

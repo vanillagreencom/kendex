@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# Jarvis consumes the same configuration judgement as owner-question posting.
+# Read the optional owner-ask destination without doing any tracker work.
 set -euo pipefail
 SCRIPT_DIR="$(cd -- "${BASH_SOURCE[0]%/*}" && pwd -P)"
 source "$SCRIPT_DIR/lib/mailbox-append.sh"
 configured=false
-if owner_tracker_settings "$SCRIPT_DIR"; then configured=true; fi
+if owner_tracker_settings "$SCRIPT_DIR" && [ "$OWNER_PROJECTION" -eq 1 ] &&
+   [ -n "${LINEAR_OWNER_ASK_TEAM:-}" ] && [ -n "${LINEAR_OWNER_ASK_PROJECT:-}" ] && [ -n "$OWNER_TRACKER_EMAIL" ]; then
+  configured=true
+fi
 jq -cn --argjson configured "$configured" --arg email "$OWNER_TRACKER_EMAIL" \
   --arg label "$OWNER_TRACKER_LABEL" --arg cause "$OWNER_TRACKER_SETTINGS_CAUSE" \
-  '{configured: $configured, email: $email, label: $label, cause: (if $configured then null else $cause end)}'
+  --arg team "${LINEAR_OWNER_ASK_TEAM:-}" --arg project "${LINEAR_OWNER_ASK_PROJECT:-}" \
+  '{configured: $configured, email: $email, label: $label, team: $team, project: $project,
+    cause: (if $configured then null else $cause end)}'

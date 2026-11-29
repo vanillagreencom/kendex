@@ -41,7 +41,15 @@ A blocking relation pointing at a Done or Canceled issue is **satisfied history,
 
 Normalized issue lists, gets and their `children` rows, bulk gets, relation reads, and session status keep each blocking relation in `blocked_by`. They list only nonterminal blockers in `blocked_by_open`.
 
-Safe gets and their `children` rows, safe lists and the `owed` selection also carry `blocked_by_launch`, the blockers that hold a launch: it leaves out a Verifying blocker too.
+Safe gets and their `children` rows, safe lists and the `owed` selection also carry `blocked_by_launch`. A Verifying blocker drops out of this field unless it is a projected owner ask. A projected owner ask holds the launch through Verifying.
+
+## Owner ask issues
+
+Set `LINEAR_OWNER_ASK_TEAM` and `LINEAR_OWNER_ASK_PROJECT` in the origin's settings to show mailbox asks as Linear issues. The project must accept issues for that team. `ORCH_OWNER_EMAIL`, with `KENDEX_USER_EMAIL` as fallback, selects the assignee independently of the team and project. The destination team's default open state, or its first unstarted state, is the initial state. Completion uses its only completed state or its completed state named Done.
+
+The mailbox owns the ask and records its reserved issue ID before calling `linear.sh owner-ask project`. The adapter reads back the issue, its owner and its native blockers by UUID. The waiting issue keeps its assignee. Repo workers using `issues activate` skip owner ask issues. A confirmed ask issue stays a blocker through its open states. A confirmed conversation URL appears as an issue attachment. The same URL can be added after issue creation when its thread is confirmed.
+
+Call `linear.sh owner-ask --help` for the adapter operations. `comments owner-questions --id ASK` computes the legacy comment ID offline for an outstanding reply alias. Use `comments bulk-list` with issue identifiers to read the comment and its replies. The safe format gives `bot_actor_id` as the automation actor's ID or explicit null for a human comment. An absent field leaves provenance unconfirmed. The safe format marks an adapter outcome comment with `owner_ask_outcome: true` after comparing its immutable ID against the projection identified in its body. For a resolved legacy ask whose original comment was found, `owner-ask settle-legacy` reads back the original issue and thread, then confirms the ruling at its reserved reply ID. It uses the origin's Linear credential.
 
 ## Option Behavior
 

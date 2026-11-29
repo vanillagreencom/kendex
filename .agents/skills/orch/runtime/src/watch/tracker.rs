@@ -4,12 +4,12 @@
 //! is never an empty set: a failed call, a chain the CLI left open at its
 //! page cap or a malformed member refuses the inventory with its cause,
 //! which the runner prints as `watch-step-failed step=tracker` and the
-//! duty's next run repeats. Owner marks already made in that pass stand.
+//! duty's next run repeats. Owner effects reported before a failed read stand.
 //!
 //! One body runs the reads in order: the tracker's own (the team's
 //! statuses, its open items once, the lane items' terminal states, the
-//! owner's tracker answers, the due tracker asks and the closed asks'
-//! tracker marks through the mailbox, the comments the triage key needs),
+//! owner answers pass and due tracker asks through the mailbox, and the
+//! comments the triage key needs),
 //! the GitHub-tracked lane items' ends
 //! (the tracker of those items is GitHub), then the closes the terminal
 //! verdicts call for, last so a refused read never discards a close's
@@ -21,9 +21,8 @@
 //!
 //! Baselines: the triage row keys an item on its state and its newest
 //! comment time; an item whose key is unchanged since the line that raised
-//! it prints nothing, and a moved key raises it once more. An owner ask's
-//! marks row keeps each tracker mark landed or its standing cause, so a
-//! failed mark is said once per cause and tried again.
+//! it prints nothing, and a moved key raises it once more. The owner-ask
+//! rows distinguish the standing causes of unconfirmed tracker effects.
 //!
 //! The results the heartbeat and verification duties read (the owed
 //! items, the Verifying items, the open unblocked items no lane holds) are
@@ -44,12 +43,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::mailbox::{Envelope, Mailbox, OwnerImportRead, OwnerImportReceipt, Resolved};
+use crate::mailbox::{Mailbox, OwnerImportRead, OwnerImportReceipt, Resolved};
 use crate::ops::{self, CloseOwnedResources, Delivery, Request, Terminal, admission};
-use crate::settings::{OwnerTracker, Settings};
+use crate::settings::Settings;
 use crate::state::{self, CycleRow, FleetState, Lane, LaneStatus, TerminalVerdict};
 use crate::verify::wire::Nullable;
-use crate::watch::events::OwnerMark;
 use crate::watch::{Body, Change, Event, Produced, Tick};
 use agent_runtime::journal::Env;
 
@@ -69,8 +67,7 @@ const TAG: &str = "tracker";
 pub const QUOTA_ROW: &str = "tracker-quota";
 pub const TRIAGE_ROW: &str = "triage";
 pub const TERMINAL_CLOSE_ROW: &str = "terminal-close";
-/// An owner ask's tracker marks, keyed by the ask's id; its `fleet` row is
-/// the floor the first mailbox read set.
+/// An owner ask's standing tracker cause, keyed by ask, issue and step.
 pub const OWNER_MARK_ROW: &str = "owner-ask-mark";
 /// The owner-tracker read's standing unread cause, keyed `fleet`.
 pub const OWNER_UNREAD_ROW: &str = "owner-tracker-unread";
@@ -369,7 +366,7 @@ impl Linear<'_> {
     /// `tracker-list-failed`; a quota receipt is the answer.
     #[allow(
         clippy::disallowed_methods,
-        reason = "the tracker duty reads the tracker through the linear CLI for its inventories and repairs an owner ask's description through it, no effect on a lane or a controller"
+        reason = "the tracker duty reads the tracker inventories through the Linear CLI"
     )]
     fn call(&self, read: &'static str, args: &[&str]) -> Result<Answered<Vec<u8>>> {
         let output = host::run_tagged(TAG, "linear", self.cli, read, args, TRACKER_TIMEOUT)
@@ -434,6 +431,8 @@ struct OpenItem {
     id: String,
     description: Nullable<String>,
     in_pr_bundle: bool,
+    #[serde(default)]
+    owner_ask: bool,
     priority: Nullable<u64>,
     state: String,
     state_type: String,
@@ -869,10 +868,7 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     };
     let mut tracker = None;
     let mut owner = OwnerPass::default();
-    if held.is_none()
-        && (ctx.settings.linear_team.is_some()
-            || ctx.settings.reads.owner_asks.configured().is_some())
-    {
+    if held.is_none() {
         match read_tracker(&linear, &fleet, ctx, tick, &mut owner) {
             Ok(Answered::Value(read)) => tracker = read,
             Ok(Answered::Quota(quota)) => {
@@ -1000,10 +996,8 @@ pub(super) fn verifying_read(
     Ok(Answered::Value(inventory))
 }
 
-/// The tracker's own reads, in order, each once: the team's open items
-/// (`read_list`), the lane items' terminal states, the owner's tracker
-/// answers, the due tracker asks and the closed asks' marks, and the
-/// newest comment of each triage candidate.
+/// Read the team's open items and lane terminal states, reconcile owner
+/// asks through the mailbox, and read the triage candidates' comments.
 fn read_tracker(
     linear: &Linear,
     fleet: &FleetState,
@@ -1067,37 +1061,7 @@ fn read_tracker(
             terminal.insert((*item).to_owned(), state);
         }
     }
-    // The owner's tracker answers, then the due tracker asks once the
-    // tracker was read: an unread tracker
-    // cannot establish that the person left a recommendation unanswered.
-    let reach = crate::effects::fleet_reach(&ctx.settings)?;
-    let mailbox = Mailbox::new(reach.mail_program);
-    let owner_read = quota!(read_owner_tracker_answers(
-        linear,
-        ctx,
-        &mailbox,
-        &reach.mail_root,
-        tick,
-        owner
-    )?);
-    // The marks run before this pass's own closes: the first pass's floor is
-    // then what stood closed before it, and a close made here is marked by
-    // the next pass.
-    if let Some(configured) = ctx.settings.reads.owner_asks.configured() {
-        quota!(mark_closed_owner_asks(
-            linear,
-            &mailbox,
-            &reach.mail_root,
-            configured,
-            tick,
-            owner
-        )?);
-    }
-    if owner_read == OwnerRead::Read {
-        owner
-            .failed
-            .extend(resolve_due_tracker_asks(&mailbox, &reach.mail_root));
-    }
+    quota!(reconcile_owner_tracker(ctx, tick, owner));
     // The triage candidates: open items created at or after the floor
     // whose verdict is not kept or canceled, keyed on state and newest
     // comment.
@@ -1106,7 +1070,7 @@ fn read_tracker(
         let acknowledged = fleet.acknowledged_issues();
         let candidates: Vec<&OpenItem> = items
             .iter()
-            .filter(|i| stamp_epoch(&i.created_at).is_some_and(|at| at >= since))
+            .filter(|i| !i.owner_ask && stamp_epoch(&i.created_at).is_some_and(|at| at >= since))
             .filter(|i| !acknowledged.contains(&i.id))
             .collect();
         if !candidates.is_empty() {
@@ -1188,7 +1152,7 @@ fn read_list(
     }
     let candidates: Vec<&str> = items
         .iter()
-        .filter(|i| !i.in_pr_bundle)
+        .filter(|i| !i.owner_ask && !i.in_pr_bundle)
         .map(|i| i.id.as_str())
         .collect();
     let mut state_types: BTreeMap<String, (String, String)> = items
@@ -1278,7 +1242,7 @@ fn inventory_of(
     let mut owed = Vec::new();
     let mut verifying = Vec::new();
     let mut open = BTreeMap::new();
-    for item in items {
+    for item in items.iter().filter(|item| !item.owner_ask) {
         let hold = item.hold();
         open.insert(item.id.clone(), hold);
         let container = containers.contains(&item.id);
@@ -1391,243 +1355,8 @@ fn startable(item: &OpenItem, by_id: &BTreeMap<&str, &OpenItem>, parents: &BTree
     }
 }
 
-// --- the owner's tracker answers and the due tracker asks -----------------------
+// --- owner asks ---------------------------------------------------------------
 
-/// How the owner-tracker read ended: off with no owner tracker configured,
-/// read whole, or unread with its cause, named on stderr on every such pass
-/// and as an `owner-tracker-unread` line once per standing cause as the
-/// pass goes on; the due tracker asks are resolved only after a whole read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum OwnerRead {
-    Disabled,
-    Read,
-    Unread(String),
-}
-
-/// `owner_action_line` (`mailbox-append.sh`): the owner's first name,
-/// the stored action, the mark of the ask's question where it has one and
-/// the description with any earlier action line removed; none where the
-/// assignee has no word.
-fn owner_action_line(
-    assignee: &str,
-    action: &str,
-    question: Option<&str>,
-    description: &str,
-) -> Option<String> {
-    let name = assignee.split_whitespace().next()?;
-    let mark = question
-        .filter(|q| !q.is_empty())
-        .map(question_mark)
-        .unwrap_or_default();
-    let body = strip_action_line(description);
-    Some(format!("**{name}, what you do:** {action}{mark}\n\n{body}"))
-}
-
-/// The end of an action line that names its question (`owner_action_line`).
-fn question_mark(question: &str) -> String {
-    format!(" `Owner question: {question}`")
-}
-
-/// The description past an action line of `action` marked with `question`,
-/// under any name, and the blank line after it (`owner_action_body`); none
-/// where the description opens with any other line.
-fn marked_action_body<'a>(description: &'a str, action: &str, question: &str) -> Option<&'a str> {
-    let rest = description[action_line_end(description)?..]
-        .strip_prefix(action)?
-        .strip_prefix(question_mark(question).as_str())?;
-    (rest.is_empty() || rest.starts_with(['\r', '\n'])).then(|| past_blank_line(rest))
-}
-
-/// The byte past the action line's `** ` where the description opens with
-/// one: `**<name>, what you do:** `.
-fn action_line_end(description: &str) -> Option<usize> {
-    let rest = description.strip_prefix("**")?;
-    let marker = ", what you do:** ";
-    let at = rest.find(marker)?;
-    let name = &rest[..at];
-    if name.is_empty() || name.contains(['*', '\r', '\n']) {
-        return None;
-    }
-    Some(2 + at + marker.len())
-}
-
-/// `owner_action_body`: the description without its action line, the rest
-/// of that line and the blank line after it.
-fn strip_action_line(description: &str) -> String {
-    let Some(end) = action_line_end(description).or_else(|| {
-        // The line form without the trailing space (`[^\r\n]*` after `**`).
-        let rest = description.strip_prefix("**")?;
-        let at = rest.find(", what you do:**")?;
-        let name = &rest[..at];
-        (!name.is_empty() && !name.contains(['*', '\r', '\n']))
-            .then_some(2 + at + ", what you do:**".len())
-    }) else {
-        return description.to_owned();
-    };
-    let rest = &description[end..];
-    // The rest of the line, then its end and the blank line after it.
-    let line_end = rest.find(['\r', '\n']).unwrap_or(rest.len());
-    past_blank_line(&rest[line_end..]).to_owned()
-}
-
-/// `rest`, from an action line's end, past that end and one blank line where
-/// both stand (`(\r?\n\r?\n)?`): a lone line end stays.
-fn past_blank_line(rest: &str) -> &str {
-    let newline = |text: &str| -> Option<usize> {
-        if text.starts_with("\r\n") {
-            Some(2)
-        } else if text.starts_with('\n') {
-            Some(1)
-        } else {
-            None
-        }
-    };
-    match newline(rest) {
-        Some(first) => newline(&rest[first..]).map_or(rest, |second| &rest[first + second..]),
-        None => rest,
-    }
-}
-
-fn read_owner_tracker_answers(
-    linear: &Linear,
-    ctx: &Context,
-    mailbox: &Mailbox,
-    root: &Path,
-    tick: &Tick,
-    owner_pass: &mut OwnerPass,
-) -> Result<Answered<OwnerRead>> {
-    let Some(owner) = ctx.settings.reads.owner_asks.configured() else {
-        owner_pass.keep_owner_read(tick, None);
-        return Ok(Answered::Value(OwnerRead::Disabled));
-    };
-    let unread = |owner_pass: &mut OwnerPass, cause: &str| {
-        let _ = writeln!(std::io::stderr(), "owner-tracker-unread cause={cause}");
-        owner_pass.keep_owner_read(tick, Some(cause));
-        Ok(Answered::Value(OwnerRead::Unread(cause.to_owned())))
-    };
-    let imported = match mailbox.owner_answers(
-        root,
-        &ctx.settings.reads.tracker_cli,
-        &owner.email,
-        &owner.label,
-    ) {
-        Ok(imported) => imported,
-        Err(_) => return unread(owner_pass, "mailbox"),
-    };
-    let mut quota = None;
-    for receipt in imported.receipts {
-        match receipt {
-            OwnerImportReceipt::Line { ask, issue, cause } => {
-                owner_pass.line_outcome(tick, &ask, &issue, cause)?;
-            }
-            OwnerImportReceipt::Delivered {
-                ask,
-                issue,
-                comment,
-            } => {
-                // An import can deliver several answers before a mark hits
-                // the quota. Name every unmarked delivery without more writes.
-                if quota.is_some() {
-                    owner_pass
-                        .events
-                        .push(unmarked(&ask, &issue, OwnerMark::Delivery, "quota"));
-                    continue;
-                }
-                let marked = linear.call(
-                    "owner-delivered",
-                    &[
-                        "comments", "create", &issue, "--parent", &comment, "--body", DELIVERED,
-                    ],
-                );
-                let cause = match &marked {
-                    Ok(Answered::Value(_)) => continue,
-                    Ok(Answered::Quota(_)) => "quota",
-                    Err(e) => e.key(),
-                };
-                owner_pass
-                    .events
-                    .push(unmarked(&ask, &issue, OwnerMark::Delivery, cause));
-                if let Ok(Answered::Quota(receipt)) = marked {
-                    quota = Some(receipt);
-                }
-            }
-        }
-    }
-    if let Some(quota) = quota {
-        return Ok(Answered::Quota(quota));
-    }
-    // A quota answers no read: the standing cause, if any, stays.
-    match imported.read {
-        OwnerImportRead::Disabled => {
-            owner_pass.keep_owner_read(tick, None);
-            Ok(Answered::Value(OwnerRead::Disabled))
-        }
-        OwnerImportRead::Read => {
-            owner_pass.keep_owner_read(tick, None);
-            Ok(Answered::Value(OwnerRead::Read))
-        }
-        OwnerImportRead::Unread(cause) => unread(owner_pass, &cause),
-        OwnerImportRead::Quota(quota) => Ok(Answered::Quota(quota)),
-    }
-}
-
-/// The due tracker asks: every due owner ask posted to the tracker closed
-/// with its recommendation through the mailbox client; another close
-/// winning the lock is no failure; a read or close that fails is the pass's
-/// partial failure, its causes keyed `ask-due-unread` and
-/// `ask-resolve-failed`, said by the runner.
-fn resolve_due_tracker_asks(mailbox: &Mailbox, root: &Path) -> Option<String> {
-    let due = match mailbox.due_owner_asks(root) {
-        Ok(due) => due,
-        Err(refusal) => return Some(format!("ask-due-unread cause={refusal}")),
-    };
-    let mut failed = Vec::new();
-    for ask in due {
-        if ask.tracker_posted != Some(true) || ask.id().is_empty() {
-            continue;
-        }
-        match mailbox.resolve_default(root, ask.id()) {
-            Ok(Resolved::Closed { .. } | Resolved::Already { .. }) => {}
-            Err(refusal) => {
-                failed.push(format!(
-                    "ask-resolve-failed id={} cause={refusal}",
-                    ask.id()
-                ));
-            }
-        }
-    }
-    (!failed.is_empty()).then(|| failed.join("\n"))
-}
-
-// --- the owner asks' tracker marks ----------------------------------------------
-
-/// The reply under a delivered owner comment. Ids stay in the mailbox: the
-/// comment it replies to names the answer.
-const DELIVERED: &str = "Delivered to the overseer that asked.";
-
-/// The item a closed ask's action-line write reads: its description and
-/// assignee name. Its labels and assignee are the mailbox's owner gate's.
-const OWNER_ASK_ITEM: &str =
-    "query OwnerAskItem($id: String!) { issue(id: $id) { description assignee { name } } }";
-
-#[derive(Debug, Deserialize)]
-struct OwnerAskItem {
-    issue: OwnerAskIssue,
-}
-
-#[derive(Debug, Deserialize)]
-struct OwnerAskIssue {
-    description: Option<String>,
-    assignee: Option<AssigneeName>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AssigneeName {
-    name: String,
-}
-
-/// What the owner-ask work of one pass hands back beside the tracker read:
-/// its lines, its rows and its partial failures.
 #[derive(Default)]
 struct OwnerPass {
     events: Vec<Event>,
@@ -1635,75 +1364,11 @@ struct OwnerPass {
     failed: Vec<String>,
 }
 
-/// One close step as the ask's row keeps it: landed, or standing with the
-/// cause it was said under.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Mark {
-    Landed,
-    Standing(String),
-}
-
-/// One owner ask's marks as its row keeps them, space-separated
-/// `step=state` words: each close step `ok` or its standing cause, absent
-/// while untried, and the line repair's standing cause.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct Marks {
-    ruling: Option<Mark>,
-    item: Option<Mark>,
-    line: Option<String>,
-}
-
-impl Marks {
-    fn of_marks_row(value: Option<&str>) -> Result<Marks> {
-        let mut marks = Marks::default();
-        for word in value.unwrap_or("").split_whitespace() {
-            let mark = |state: &str| match state {
-                "ok" => Mark::Landed,
-                cause => Mark::Standing(cause.to_owned()),
-            };
-            match word.split_once('=') {
-                Some(("ruling", state)) if !state.is_empty() => marks.ruling = Some(mark(state)),
-                Some(("item", state)) if !state.is_empty() => marks.item = Some(mark(state)),
-                Some(("line", cause)) if !cause.is_empty() && cause != "ok" => {
-                    marks.line = Some(cause.to_owned());
-                }
-                _ => return Err(invalid("owner-mark-row", "value", value.unwrap_or(""))),
-            }
-        }
-        Ok(marks)
-    }
-
-    fn marks_row(&self) -> String {
-        let mut words = Vec::new();
-        for (step, mark) in [("ruling", &self.ruling), ("item", &self.item)] {
-            match mark {
-                Some(Mark::Landed) => words.push(format!("{step}=ok")),
-                Some(Mark::Standing(cause)) => words.push(format!("{step}={cause}")),
-                None => {}
-            }
-        }
-        if let Some(cause) = &self.line {
-            words.push(format!("line={cause}"));
-        }
-        words.join(" ")
-    }
-}
-
-fn unmarked(ask: &str, issue: &str, step: OwnerMark, cause: &str) -> Event {
-    Event::OwnerAskUnmarked {
-        ask: ask.to_owned(),
-        issue: issue.to_owned(),
-        step,
-        cause: cause.to_owned(),
-    }
-}
-
 impl OwnerPass {
-    /// The owner-tracker read's standing cause moved to `cause`: a cause
-    /// not standing before is said and kept, and a read that ended with no
-    /// cause, whole or with no owner tracker to read, clears the row, so
-    /// the same cause after it is said again.
     fn keep_owner_read(&mut self, tick: &Tick, cause: Option<&str>) {
+        if let Some(cause) = cause {
+            let _ = writeln!(std::io::stderr(), "owner-tracker-unread cause={cause}");
+        }
         if tick.baseline.get(OWNER_UNREAD_ROW, FLEET) == cause {
             return;
         }
@@ -1725,355 +1390,118 @@ impl OwnerPass {
         });
     }
 
-    /// The row of `ask` moved from what the tick's baseline holds to
-    /// `marks`: set, cleared when nothing stands, untouched when unchanged.
-    fn keep_marks(&mut self, tick: &Tick, ask: &str, marks: &Marks) {
-        let before = tick.baseline.get(OWNER_MARK_ROW, ask);
-        let after = marks.marks_row();
-        if before == Some(after.as_str()) || (before.is_none() && after.is_empty()) {
-            return;
-        }
-        self.changes.push(if after.is_empty() {
-            Change::Clear {
-                kind: OWNER_MARK_ROW.to_owned(),
-                identity: ask.to_owned(),
+    fn observe_effects(&mut self, tick: &Tick, receipts: Vec<OwnerImportReceipt>) {
+        let mut effects = BTreeMap::new();
+        for receipt in receipts {
+            match receipt {
+                OwnerImportReceipt::Effect {
+                    ask,
+                    issue,
+                    step,
+                    cause,
+                } => {
+                    effects.insert((ask, issue, step), cause);
+                }
+                OwnerImportReceipt::Line { .. } | OwnerImportReceipt::Delivered { .. } => {}
             }
-        } else {
-            Change::Set {
-                kind: OWNER_MARK_ROW.to_owned(),
-                identity: ask.to_owned(),
-                value: after,
+        }
+        for ((ask, issue, step), cause) in effects {
+            let issue = if issue.is_empty() {
+                "-".to_owned()
+            } else {
+                issue
+            };
+            let identity = format!("{ask}/{issue}/{step}");
+            if tick.baseline.get(OWNER_MARK_ROW, &identity) == cause.as_deref() {
+                continue;
             }
-        });
-    }
-
-    /// The line repair's outcome for `ask` on `issue`: a cause not standing
-    /// before is said; a landed or unneeded repair ends a standing one.
-    fn line_outcome(
-        &mut self,
-        tick: &Tick,
-        ask: &str,
-        issue: &str,
-        cause: Option<String>,
-    ) -> Result<()> {
-        let mut marks = Marks::of_marks_row(tick.baseline.get(OWNER_MARK_ROW, ask))?;
-        if let Some(cause) = &cause
-            && marks.line.as_ref() != Some(cause)
-        {
-            self.events
-                .push(unmarked(ask, issue, OwnerMark::Line, cause));
-        }
-        marks.line = cause;
-        self.keep_marks(tick, ask, &marks);
-        Ok(())
-    }
-}
-
-/// The tracker marks of every owner ask posted to an item and closed by any
-/// route: the ruling comment, a reply under the question where its comment
-/// id is recorded, and one item write of labels, assignee and action line.
-/// The first pass records legacy closes as marked. Reserved questions need both steps.
-fn mark_closed_owner_asks(
-    linear: &Linear,
-    mailbox: &Mailbox,
-    root: &Path,
-    configured: &OwnerTracker,
-    tick: &Tick,
-    owner: &mut OwnerPass,
-) -> Result<Answered<()>> {
-    let envelopes = match mailbox.events(root) {
-        Ok(envelopes) => envelopes,
-        Err(refusal) => {
-            owner
-                .failed
-                .push(format!("owner-asks-unread cause={refusal}"));
-            return Ok(Answered::Value(()));
-        }
-    };
-    let asks: Vec<&Envelope> = envelopes
-        .iter()
-        .filter(|e| e.kind() == "ask" && e.to.as_deref() == Some("owner") && !e.id().is_empty())
-        .collect();
-    let closes: BTreeSet<&str> = envelopes
-        .iter()
-        .filter(|e| e.kind() == "resolution")
-        .filter_map(|e| e.re.as_deref())
-        .collect();
-    // A row of an ask no longer in the mailbox leaves with it.
-    let held: BTreeSet<&str> = asks.iter().map(|a| a.id()).collect();
-    for id in tick.baseline.identities(OWNER_MARK_ROW) {
-        if id != FLEET && !held.contains(id.as_str()) {
-            owner.changes.push(Change::Clear {
-                kind: OWNER_MARK_ROW.to_owned(),
-                identity: id,
+            self.changes.push(match cause {
+                Some(cause) => {
+                    self.events.push(Event::OwnerAskUnmarked {
+                        ask,
+                        issue,
+                        step,
+                        cause: cause.clone(),
+                    });
+                    Change::Set {
+                        kind: OWNER_MARK_ROW.to_owned(),
+                        identity,
+                        value: cause,
+                    }
+                }
+                None => Change::Clear {
+                    kind: OWNER_MARK_ROW.to_owned(),
+                    identity,
+                },
             });
         }
     }
-    let posted = |a: &&&Envelope| a.tracker_posted == Some(true) && a.issue.is_some();
-    let closed: Vec<&Envelope> = asks
-        .iter()
-        .filter(posted)
-        .filter(|a| closes.contains(a.id()))
-        .copied()
-        .collect();
-    let landed = Marks {
-        ruling: Some(Mark::Landed),
-        item: Some(Mark::Landed),
-        line: None,
-    };
-    let first = tick.baseline.get(OWNER_MARK_ROW, FLEET).is_none();
-    let args = ["comments", "owner-questions", "--prefix"];
-    let mut prefix = String::new();
-    if first && !closed.is_empty() {
-        prefix = quota!(linear.json("owner-question-prefix", &args)?);
+}
+
+/// The mailbox chooses whether the origin has a tracker to reconcile and
+/// owns its effects. Only a whole answer read permits deadline defaults.
+fn reconcile_owner_tracker(ctx: &Context, tick: &Tick, owner: &mut OwnerPass) -> Answered<()> {
+    let owner_settings = &ctx.settings.reads.owner_asks;
+    if !owner_settings.answer_pass_enabled() {
+        owner.keep_owner_read(tick, None);
+        return Answered::Value(());
     }
-    let floor = |ask: &Envelope| {
-        !ask.tracker_comment
-            .as_deref()
-            .unwrap_or("")
-            .starts_with(&prefix)
-    };
-    if first {
-        owner.changes.push(Change::Set {
-            kind: OWNER_MARK_ROW.to_owned(),
-            identity: FLEET.to_owned(),
-            value: "floor".to_owned(),
-        });
-        for ask in closed.iter().filter(|a| floor(a)) {
-            owner.keep_marks(tick, ask.id(), &landed);
+    let reach = crate::effects::fleet_mailbox(&ctx.settings);
+    let mailbox = Mailbox::new(reach.mail_program);
+    let root = &reach.mail_root;
+    let imported =
+        match mailbox.owner_answers(root, &ctx.settings.reads.tracker_cli, owner_settings) {
+            Ok(imported) => imported,
+            Err(_) => {
+                owner.keep_owner_read(tick, Some("mailbox"));
+                return Answered::Value(());
+            }
+        };
+    owner.observe_effects(tick, imported.receipts);
+    match imported.read {
+        OwnerImportRead::Disabled if owner_settings.selected() => {
+            owner.keep_owner_read(tick, Some("tracker-disabled"));
         }
+        OwnerImportRead::Disabled => owner.keep_owner_read(tick, None),
+        OwnerImportRead::Read => {
+            owner.keep_owner_read(tick, None);
+            owner.failed.extend(resolve_due_tracker_asks(
+                &mailbox,
+                root,
+                owner_settings.selected(),
+            ));
+        }
+        OwnerImportRead::Unread(cause) => owner.keep_owner_read(tick, Some(&cause)),
+        OwnerImportRead::Quota(quota) => return Answered::Quota(quota),
     }
-    let legacy_closes: Vec<_> = closed
-        .iter()
-        .copied()
-        .filter(|a| {
-            let row = tick.baseline.get(OWNER_MARK_ROW, a.id()).unwrap_or("");
-            floor(a)
-                || row.split_whitespace().next() == Some("ruling=ok")
-                || a.identity.is_none()
-                || a.tracker_comment.is_none()
-        })
-        .collect();
-    let open: Vec<&Envelope> = asks
-        .iter()
-        .filter(posted)
-        .filter(|a| !closes.contains(a.id()))
-        .copied()
-        .collect();
-    for &ask in &closed {
-        let mut marks = Marks::of_marks_row(tick.baseline.get(OWNER_MARK_ROW, ask.id()))?;
-        if floor(ask) || marks == landed {
+    Answered::Value(())
+}
+
+fn resolve_due_tracker_asks(
+    mailbox: &Mailbox,
+    root: &Path,
+    projection_selected: bool,
+) -> Option<String> {
+    let due = match mailbox.due_owner_asks(root) {
+        Ok(due) => due,
+        Err(refusal) => return Some(format!("ask-due-unread cause={refusal}")),
+    };
+    let mut failed = Vec::new();
+    for ask in due {
+        if ask.id().is_empty() || !ask.needs_tracker_for_deadline(projection_selected) {
             continue;
         }
-        let issue = ask.issue.as_deref().unwrap_or("");
-        marks.line = None;
-        if marks.ruling != Some(Mark::Landed) {
-            let answer = envelopes
-                .iter()
-                .rfind(|e| e.kind() == "answer" && e.re.as_deref() == Some(ask.id()));
-            let body = ruling_comment(answer);
-            let parent = ask.tracker_comment.as_deref().filter(|id| !id.is_empty());
-            let uuid = parent
-                .and(ask.identity.as_ref())
-                .map(|identity| identity.uuid.as_str())
-                .filter(|id| !id.is_empty());
-            // A ruling under its question takes the identity reserved for
-            // it, so a retry after an unconfirmed write reads that ruling
-            // back. The writer resolves a ref with no stored UUID, a moved
-            // item's former identifier included, to the item's own id.
-            let mut args = vec!["comments", "create", uuid.unwrap_or(issue), "--body", &body];
-            if let Some(parent) = parent {
-                args.extend(["--parent", parent, "--owner-ruling"]);
-            }
-            marks.ruling = Some(quota!(settle_mark(
-                linear.call("owner-ruling", &args),
-                &marks.ruling,
-                ask,
-                issue,
-                OwnerMark::Ruling,
-                owner
-            )?));
-        }
-        owner.keep_marks(tick, ask.id(), &marks);
-        if marks.item != Some(Mark::Landed) {
-            let written = clear_owner_item(
-                linear,
-                (mailbox, root),
-                ask,
-                issue,
-                &open,
-                &legacy_closes,
-                configured,
-            );
-            if !matches!(written, Ok(Answered::Value(false))) {
-                marks.item = Some(quota!(settle_mark(
-                    written,
-                    &marks.item,
-                    ask,
-                    issue,
-                    OwnerMark::Item,
-                    owner
-                )?));
+        match mailbox.resolve_default(root, ask.id()) {
+            Ok(Resolved::Closed { .. } | Resolved::Already { .. } | Resolved::Deferred) => {}
+            Err(refusal) => {
+                failed.push(format!(
+                    "ask-resolve-failed id={} cause={refusal}",
+                    ask.id()
+                ));
             }
         }
-        owner.keep_marks(tick, ask.id(), &marks);
     }
-    Ok(Answered::Value(()))
-}
-
-/// The reply under a closed ask's question, read from its latest answer.
-/// Ids stay in the mailbox. The opening says how the question closed. Who
-/// decided is a field, since a deadline's recommendation and Jarvis rule
-/// with delegated authority, not the owner's. It names only the sender the
-/// answer recorded: every answer's `from` is `owner`, whoever wrote it. The
-/// ruling comes last because the answer can span lines.
-fn ruling_comment(answer: Option<&Envelope>) -> String {
-    let Some(answer) = answer else {
-        return "This question closed with no answer.\n".to_owned();
-    };
-    let (opening, decided) = match (answer.by.as_deref(), answer.sender.as_deref()) {
-        (Some("default"), _) => (
-            "This question closed at its deadline with no answer, so its recommendation stands.",
-            "recommendation",
-        ),
-        (_, Some("owner")) => ("This question closed on your answer.", "owner"),
-        (_, Some("jarvis")) => ("This question closed on its answer.", "Jarvis"),
-        // lane-mail writes no other sender; an answer sent without one, a
-        // legacy answer with no `by` included, proves no author.
-        _ => ("This question closed on its answer.", "unrecorded"),
-    };
-    let mut body = format!("{opening}\n\n**Decided by**: {decided}\n");
-    if let Some(ruling) = answer.text.as_deref().filter(|t| !t.is_empty()) {
-        body.push_str(&format!("\n**Ruling**: {ruling}\n"));
-    }
-    body
-}
-
-/// One close step's outcome as its mark: a refusal whose cause was not the
-/// one standing before is said.
-fn settle_mark<T>(
-    written: Result<Answered<T>>,
-    before: &Option<Mark>,
-    ask: &Envelope,
-    issue: &str,
-    step: OwnerMark,
-    owner: &mut OwnerPass,
-) -> Result<Answered<Mark>> {
-    match written {
-        Ok(Answered::Value(_)) => Ok(Answered::Value(Mark::Landed)),
-        Ok(Answered::Quota(quota)) => Ok(Answered::Quota(quota)),
-        Err(e) => {
-            let mark = Mark::Standing(e.key().to_owned());
-            if before.as_ref() != Some(&mark) {
-                owner.events.push(unmarked(ask.id(), issue, step, e.key()));
-            }
-            Ok(Answered::Value(mark))
-        }
-    }
-}
-
-/// The closed `ask`'s item write: its owner label and assignee taken off by
-/// the mailbox's owner gate once no owner ask stands, given the `open` asks
-/// on the same item and the `legacy_closes` there whose unreserved
-/// questions it answers for, and its action line removed, or replaced by
-/// the latest open ask's, only where the description still opens with it. While another mailbox's question awaits
-/// a ruling there, as the gate reads the item's questions, the close stays
-/// unmarked.
-fn clear_owner_item(
-    linear: &Linear,
-    (mailbox, root): (&Mailbox, &Path),
-    ask: &Envelope,
-    issue: &str,
-    open: &[&Envelope],
-    legacy_closes: &[&Envelope],
-    configured: &OwnerTracker,
-) -> Result<Answered<bool>> {
-    let variables = serde_json::json!({ "id": issue }).to_string();
-    let item = quota!(linear.json::<OwnerAskItem>(
-        "owner-ask-item",
-        &[
-            "graphql",
-            "--query",
-            OWNER_ASK_ITEM,
-            "--variables",
-            &variables
-        ],
-    )?)
-    .issue;
-    let remaining: Vec<&Envelope> = open.iter().filter(|a| a.on_item_of(ask)).copied().collect();
-    let open_ids: Vec<&str> = remaining.iter().map(|a| a.id()).collect();
-    // A legacy close names a question by the ask ids the question lists,
-    // which hold only on the same item, or by its comment id, which names
-    // the comment wherever the close was recorded. Only a close on this
-    // item owns a label here.
-    let legacy: Vec<&Envelope> = legacy_closes
-        .iter()
-        .copied()
-        .filter(|a| a.id() != ask.id())
-        .collect();
-    let closed_ids: Vec<&str> = legacy
-        .iter()
-        .filter(|a| a.on_item_of(ask))
-        .map(|a| a.id())
-        .collect();
-    let named_ids: Vec<&str> = legacy
-        .iter()
-        .filter(|a| !a.on_item_of(ask) && a.tracker_comment.is_some())
-        .map(|a| a.id())
-        .collect();
-    let held = match mailbox.owner_gate(
-        root,
-        linear.cli,
-        (&configured.email, &configured.label),
-        ask.id(),
-        (&open_ids, &closed_ids, &named_ids),
-    ) {
-        Ok(held) => held,
-        Err(refusal) => {
-            if let crate::mailbox::Refusal::Exit { stderr, .. } = &refusal
-                && let Some(quota) = Quota::of_stderr(stderr)
-            {
-                return Ok(Answered::Quota(quota));
-            }
-            return Err(refused("owner-gate-unwritten", &[("issue", issue)]));
-        }
-    };
-    let name = item.assignee.map(|a| a.name).unwrap_or_default();
-    let original = item.description.unwrap_or_default();
-    // A line marked with this ask's question is its own under any name. A
-    // line written before the mark is known by its text alone, which another
-    // mailbox's ask can share, so it is taken only with no other question
-    // open on the item.
-    let owned = ask
-        .action
-        .as_deref()
-        .filter(|d| !d.is_empty())
-        .and_then(|action| {
-            ask.tracker_comment
-                .as_deref()
-                .and_then(|question| marked_action_body(&original, action, question))
-                .or_else(|| {
-                    let line = owner_action_line(&name, action, None, "").filter(|_| !held)?;
-                    original.strip_prefix(&line)
-                })
-        });
-    let description = match owned {
-        Some(body) => match remaining.last().and_then(|next| {
-            let action = next.action.as_deref().filter(|d| !d.is_empty())?;
-            owner_action_line(&name, action, next.tracker_comment.as_deref(), "")
-        }) {
-            Some(line) => format!("{line}{body}"),
-            None => body.to_owned(),
-        },
-        None => original.clone(),
-    };
-    if description != original {
-        quota!(linear.call(
-            "owner-ask-close",
-            &["issues", "update", issue, "--description", &description]
-        )?);
-    }
-    Ok(Answered::Value(!held))
+    (!failed.is_empty()).then(|| failed.join("\n"))
 }
 
 // --- the closes ---------------------------------------------------------------
@@ -2435,86 +1863,6 @@ mod tests {
         assert!(!quota.holds(0));
         let row: Quota = serde_json::from_str(&quota.row_value()).unwrap();
         assert_eq!(row, quota);
-    }
-
-    /// `owner_action_line` and `owner_action_body` (`mailbox-append.sh`):
-    /// the first name, the action, one blank line, the body; an earlier
-    /// action line is replaced; an assignee with no word repairs nothing.
-    #[test]
-    fn the_owner_action_line_opens_the_description_and_replaces_an_earlier_one() {
-        let body = "Engineering body.\n\nKeep these bytes.\n\n";
-        let action = "Post the message. Copy its link. The link closes this ask.";
-        let line = format!("**Maya, what you do:** {action}\n\n{body}");
-        assert_eq!(
-            owner_action_line("Maya Owner", action, None, body),
-            Some(line.clone())
-        );
-        assert!(action_line_end(&line).is_some());
-        assert!(action_line_end(body).is_none());
-        let replaced = format!("**Previous, what you do:** Old action.\n\n{body}");
-        assert_eq!(
-            owner_action_line("Maya Owner", action, None, &replaced),
-            Some(line.clone())
-        );
-        let marked = format!("**Maya, what you do:** {action} `Owner question: q-1`\n\n{body}");
-        assert_eq!(
-            owner_action_line("Maya Owner", action, Some("q-1"), &line),
-            Some(marked.clone())
-        );
-        // The blank line after an earlier action line goes with it only as
-        // a pair (`(\r?\n\r?\n)?`): a body on the very next line keeps its
-        // line end, and a CRLF pair is one pair.
-        assert_eq!(
-            strip_action_line("**Previous, what you do:** Old.\nbody\n"),
-            "\nbody\n"
-        );
-        assert_eq!(
-            strip_action_line("**Previous, what you do:** Old.\r\n\r\nbody"),
-            "body"
-        );
-        assert_eq!(owner_action_line("", action, None, body), None);
-    }
-
-    /// A marked action line is the ask's own under any name, its whole
-    /// line only: another question's mark, a longer action or an unmarked
-    /// line is not.
-    #[test]
-    fn a_marked_action_line_is_read_by_its_question_alone() {
-        let body = "Body.\n";
-        let rows: [(&str, Option<&str>); 7] = [
-            (
-                "**Maya, what you do:** Approve. `Owner question: q-1`\n\nBody.\n",
-                Some(body),
-            ),
-            (
-                "**Ann, what you do:** Approve. `Owner question: q-1`\r\n\r\nBody.\n",
-                Some(body),
-            ),
-            (
-                "**Maya, what you do:** Approve. `Owner question: q-1`",
-                Some(""),
-            ),
-            (
-                "**Maya, what you do:** Approve. `Owner question: q-2`\n\nBody.\n",
-                None,
-            ),
-            (
-                "**Maya, what you do:** Approve. Then merge. `Owner question: q-2`\n\nBody.\n",
-                None,
-            ),
-            ("**Maya, what you do:** Approve.\n\nBody.\n", None),
-            (
-                "**Maya, what you do:** Approve. `Owner question: q-1` and more\n\nBody.\n",
-                None,
-            ),
-        ];
-        for (description, expected) in rows {
-            assert_eq!(
-                marked_action_body(description, "Approve.", "q-1"),
-                expected,
-                "{description:?}"
-            );
-        }
     }
 
     /// A tracker stamp with fractional seconds reads as its whole second;

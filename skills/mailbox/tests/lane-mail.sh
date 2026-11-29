@@ -1680,7 +1680,7 @@ mutant_reader() {
 mutant_reader inbox-before-delivery '    if deliver == "1":' \
   '    if deliver == "1":
         if result["cursor"] is not None:
-            cursor_put(cursor, result["cursor"])'
+            put_line(cursor, result["cursor"])'
 DELIVERY_MUTANT="$LANE_MAIL_BIN"
 DELIVERY_COUNT=yes
 [[ -n "${BASHPID:-}" ]] || DELIVERY_COUNT=no
@@ -2046,7 +2046,7 @@ for half in before after; do
 done
 
 # One instrument counts the Bash processes and PATH commands for these verbs.
-# The fixture outputs were captured from the base before production edits.
+# The captured fixture bytes include the explicit decision subtype for older owner asks.
 source "$REPO_ROOT/skills/orch/tests/lib/process-count.sh"
 READ_COUNT=yes
 [[ -n "${BASHPID:-}" ]] || READ_COUNT=no

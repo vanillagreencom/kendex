@@ -4,9 +4,9 @@
 # and invalid post-merge box fields refuse; header length and machine detail
 # in the opening remain advisory.
 # An owner action placed on a stored legacy body is judged on its own length.
-# Inputs: linear scripts, this suite, its assertion library, and the mailbox
-# owner-action producer. Real create/update/bulk-description routes must use
-# the same guard; completion and metadata keep stored legacy text.
+# Inputs: linear scripts, this suite, and its assertion library.
+# Create and update routes share the guard. Completion and metadata keep
+# stored legacy text.
 
 set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
@@ -348,15 +348,9 @@ require_issue_reach "$OUTCOME"$'\n'"$REACH_LINE" 2 1 2>"$ERR_FILE" || rc=$?
 assert_ne 'the symptom rule still refuses review-born priority-2 without symptom' "$rc" 0
 
 echo "=== owner action: the next non-empty line opens the body ==="
-REPO_ROOT="$(git rev-parse --show-toplevel)"
-source "$REPO_ROOT/skills/mailbox/scripts/lib/mailbox-append.sh"
-# The question IDs the mailbox marks each action with (comments owner-questions --id).
 QUESTION=a54c6f77-50d1-4001-8000-000000000001
-NEWER=a54c6f77-50d1-4002-8000-000000000002
 ACTION_LINE="**Brad, what you do:** Run the check. Comment the result. \`Owner question: $QUESTION\`"
-OWNER_BODY="$(jq -nr --arg body "$OUTCOME" --arg question "$QUESTION" "$OWNER_ACTION_JQ"'
-  $body | owner_action_line("Brad Owner"; "Run the check. Comment the result."; $question)')"
-assert_eq "the owner ask builds the accepted description" "$OWNER_BODY" "$(printf '%s\n\n%s' "$ACTION_LINE" "$OUTCOME")"
+OWNER_BODY="$(printf '%s\n\n%s' "$ACTION_LINE" "$OUTCOME")"
 run_linear issues update CC-1 --description "$OWNER_BODY"
 assert_advised "an owner action before the outcome" issueUpdate
 assert "the owner action update writes the exact description" \
@@ -382,82 +376,17 @@ for length in 500 501; do
   else assert_eq "a 501-character owner action names its advisory" "$(advisories)" "issue-header-length 1 501"; fi
 done
 
-echo "=== owner action: posting, replacing and removing the mailbox line ==="
-# owner_ask_over STORED_FILE ACTION QUESTION — the description the mailbox
-# owner ask or repair writes over the stored body, with a trailing sentinel
-# the caller strips.
-owner_ask_over() {
-  jq -nr --rawfile body "$1" --arg action "$2" --arg question "$3" "$OWNER_ACTION_JQ"'
-    ($body | owner_action_line("Brad Owner"; $action; $question)) + "."'
-}
-# write_over STORED ACTION QUESTION — WRITTEN: the mailbox's description over
-# STORED, or STORED itself where ACTION is empty, as a rollback or the watch's
-# close writes the body back without the line.
-write_over() {
-  printf '%s' "$1" >"$FILED"
-  if [ -z "$2" ]; then WRITTEN="$1"; else WRITTEN="$(owner_ask_over "$FILED" "$2" "$3")"; WRITTEN="${WRITTEN%.}"; fi
-}
-printf '%s\n' '**Source**: x' "$REACH_LINE" '' "$OUTCOME" >"$FILED"
+echo "=== owner action: stored legacy bodies ==="
+# A retained description may have the old action marker over a header-first body.
+printf '%s\n' "$SOURCE_LINE" "$REACH_LINE" '' "$OUTCOME" >"$FILED"
 FILED_FIRST="$(cat "$FILED"; printf .)"; FILED_FIRST="${FILED_FIRST%.}"
-# Each body the guard accepts: the quoted opening, and one filed in the older
-# header-first form, which a stored body keeps.
-for stored_name in quoted header-first; do
-  if [ "$stored_name" = quoted ]; then STORED="$OUTCOME"; else STORED="$FILED_FIRST"; fi
-  write_over "$STORED" 'Run the check.' "$QUESTION"
-  POSTED="$WRITTEN"
-  assert_eq "the owner ask puts its marked line over the $stored_name body" "$POSTED" \
-    "**Brad, what you do:** Run the check. \`Owner question: $QUESTION\`"$'\n\n'"$STORED"
-  write_over "$POSTED" 'Read the new check.' "$NEWER"
-  REPLACED="$WRITTEN"
-  assert_eq "a newer ask replaces the marked line over the $stored_name body" "$REPLACED" \
-    "**Brad, what you do:** Read the new check. \`Owner question: $NEWER\`"$'\n\n'"$STORED"
-  while IFS='|' read -r step from action question; do
-    case "$from" in body) from="$STORED" ;; posted) from="$POSTED" ;; esac
-    write_over "$from" "$action" "$question"
-    # The earlier owner action row proves the quoted description is sent
-    # unchanged. Only the legacy body relies on preserving the stored text.
-    if [ "$stored_name" = quoted ]; then
-      run_header_guard "$WRITTEN" "$from"
-      assert_eq "the $step over the $stored_name body is accepted" "$RC" 0
-      assert_eq "the $step over the $stored_name body has no advisory" "$ERR" ""
-      continue
-    fi
-    run_linear issues update CC-1 --description "$WRITTEN"
-    assert_advised "the $step over the $stored_name body" issueUpdate
-    assert "the $step over the $stored_name body writes its exact description" \
-      jq -s -e --arg desc "$WRITTEN" \
-      'any(.[]; (.query | contains("issueUpdate")) and .variables.input.description == $desc)' "$CURL_LOG"
-  done <<ROWS
-post or repair|body|Run the check.|$QUESTION
-replace|posted|Read the new check.|$NEWER
-ROWS
-  # The rollback and the watch's close write the stored body back.
-  for marked in "$POSTED" "$REPLACED"; do
-    if [ "$stored_name" = quoted ]; then
-      run_header_guard "$STORED" "$marked"
-      assert_eq "the marked line's removal from the $stored_name body is accepted" "$RC" 0
-      assert_eq "the marked line's removal from the $stored_name body has no advisory" "$ERR" ""
-      continue
-    fi
-    printf '%s' "$marked" >"$FILED"
-    run_linear issues update CC-1 --description "$STORED"
-    assert_advised "the marked line's removal from the $stored_name body" issueUpdate
-    assert "the removal from the $stored_name body writes the stored body exactly" \
-      jq -s -e --arg desc "$STORED" \
-      'any(.[]; (.query | contains("issueUpdate")) and .variables.input.description == $desc)' "$CURL_LOG"
-  done
-done
-
-STORED="$FILED_FIRST"
-printf '%s' "$STORED" >"$FILED"
 OTHER_SOURCE='**Source**: y'
 run_linear issues update CC-1 --description "$(printf '%s\n\n%s\n%s' "$ACTION_LINE" "$OTHER_SOURCE" "$OUTCOME")"
 assert_opening_refused "an owner action over a header-first body other than the stored one" 3
 run_linear issues update CC-1 --description "$(printf '%s\n%s' "$OTHER_SOURCE" "$OUTCOME")"
 assert_opening_refused "a header-first body other than the stored one"
 LONG_ACTION_LINE="$(pad '**Brad, what you do:** ' 501)"
-LONG_ASK="$(owner_ask_over "$FILED" "${LONG_ACTION_LINE#'**Brad, what you do:** '}" "")"
-LONG_ASK="${LONG_ASK%.}"
+LONG_ASK="$LONG_ACTION_LINE"$'\n\n'"$FILED_FIRST"
 run_linear issues update CC-1 --description "$LONG_ASK"
 assert_advised "a 501-character owner action over the unchanged stored body" issueUpdate "issue-header-length 1 501"
 : >"$FILED"

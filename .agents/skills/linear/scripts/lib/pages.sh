@@ -181,7 +181,13 @@ linear_connection_fields() {
     issue:relations) printf '%s' "$ISSUE_BLOCKS_NODE_FIELDS" ;;
     issue:inverseRelations) printf '%s' "$ISSUE_BLOCKED_BY_NODE_FIELDS" ;;
     issue:children) linear_children_fields "${LINEAR_CHILD_DEPTH:-1}" ;;
-    issue:comments) printf '%s' 'id body createdAt updatedAt user { name email } user { id } parent { id } url' ;;
+    issue:comments)
+        if [[ "${LINEAR_OWNER_ASK_COMMENTS:-}" == 1 ]]; then
+            printf '%s' 'id body createdAt user { id } botActor { id }'
+        else
+            printf '%s' 'id body createdAt updatedAt user { name email } user { id } botActor { id } parent { id } url'
+        fi ;;
+    issue:history) printf '%s' 'id createdAt actorId botActor { id } fromState { id type } toStateId toState { id type }' ;;
     issue:attachments) printf '%s' 'id url title' ;;
     project:externalLinks|initiative:links) printf '%s' 'id label url' ;;
     project:relations) printf '%s' 'id type anchorType relatedAnchorType relatedProject { id name state progress }' ;;
@@ -192,7 +198,7 @@ linear_connection_fields() {
         else printf '%s' 'id name state'; fi ;;
     team:members) printf '%s' 'name email' ;;
     team:labels) printf '%s' 'name color' ;;
-    team:states) printf '%s' 'name type position' ;;
+    team:states) printf '%s' 'id name type position' ;;
     organization:teams) printf '%s' 'key' ;;
     projectMilestone:issues) printf '%s' 'id identifier title state { name }' ;;
     *) printf 'linear-pages: unknown-connection=%s:%s\n' "$1" "$2" >&2; return 1 ;;

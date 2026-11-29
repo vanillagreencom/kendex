@@ -1,285 +1,395 @@
-"""Drive the production owner-ask writer across a tracker-call barrier.
-
-The shell suite owns assertions. This driver returns observations from real
-mailbox reads. The parent bounds the driver and each writer is reaped before
-its case directory is removed.
-"""
-
+"""Exercise the shipped mailbox against a fixture for the optional Linear adapter."""
+from concurrent.futures import ThreadPoolExecutor
 import json
-from datetime import datetime, timezone
 import os
 from pathlib import Path
-import select
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
-from types import SimpleNamespace
 
-REPO = Path(__file__).resolve().parents[4]
-# The installed reader must use the selected source under test, so controls
-# reach its cache and shared definitions as well as the bound writer.
-INSTALLED = Path(sys.argv[2]) / "installed-skills"
-shutil.copytree(REPO / "skills/slack/scripts", INSTALLED / "slack/scripts")
-shutil.copytree(Path(sys.argv[1]) / "scripts", INSTALLED / "mailbox/scripts")
-sys.path.insert(0, str(INSTALLED / "slack/scripts/lib"))
-from relay import RootRelay
-from settings import Presence, Settings
-from store import Binding, write_binding
+TRACKER = r'''
+import json
+import os
+from pathlib import Path
+import sys
+import uuid
 
+root = Path(os.environ["FIXTURE"])
+command, verb, *refs = sys.argv[1:]
+with (root / "calls").open("a") as stream:
+    print(" ".join(sys.argv[1:]), file=stream)
+if command == "comments":
+    if verb == "owner-questions":
+        print(json.dumps("unconfirmed-question"))
+    elif verb == "react":
+        print("{}")
+    elif verb == "bulk-list":
+        missing = [ref for ref in refs[:-1] if ref == "MISSING-9"]
+        if missing:
+            print(json.dumps({"missing": missing}), file=sys.stderr)
+            sys.exit(1)
+        comments = json.loads((root / "legacy-comments").read_text())
+        print(json.dumps({ref: comments.get(ref, []) for ref in refs[:-1]}))
+    else:
+        sys.exit(2)
+    sys.exit(0)
 
-STUB = r'''#!/usr/bin/env bash
-set -euo pipefail
-if [[ "$1:$2" == users:list ]]; then
-  printf 'reached\n' > "$TRACKER_CASE/reached"
-  read -r release < "$TRACKER_CASE/release"
-fi
-if [[ "$1:$2" == issues:update ]]; then
-  # One call per record separator, one argument per unit separator: the
-  # description argument holds newlines.
-  { printf '%s\037' "$@"; printf '\036'; } >> "$TRACKER_CASE/updates"
-  # The Linear package's refusal of a description write to a GitHub-synced
-  # item (skills/linear issues.sh require_unsynced_description).
-  if [[ "$TRACKER_ROW" == synced* && " $* " == *" --description "* ]]; then
-    printf 'linear: refused=synced-description issue=%s github=acme/app#7 override=--synced-description\n' "$3" >&2
-    exit 1
-  fi
-fi
-case "$TRACKER_ROW:$1:$2:${4:-}" in
-  owner-read:users:list:*|workspace-read:teams:keys:*|assign:issues:update:--assignee|labels-read:graphql:--query:*|label:issues:update:--labels|comment:comments:create:*|synced-comment:comments:create:*) exit 1 ;;
-esac
-[[ "$TRACKER_ROW:$1:$2:${3:-}" != question-id:comments:owner-questions:--id ]] || exit 1
-case "$1:$2" in
-  teams:keys) printf '{"urlKey":"workspace","keys":["KEN"]}\n' ;;
-  users:list) printf '[{"id":"person","name":"Owner Person","email":"owner@example.test","display_name":"owner"}]\n' ;;
-  graphql:--query)
-    if [[ "$3" == "query OwnerTrackerComment("* ]]; then
-      printf '%s\n' '{"comment":{"bodyData":"{\"type\":\"doc\",\"content\":[{\"type\":\"suggestion_userMentions\",\"attrs\":{\"id\":\"person\"}}]}"}}'
-      exit 0
-    fi
-    [[ "$3" == "query OwnerTracker("* ]] || exit 1
-    if [[ "$TRACKER_ROW" == prepare ]]; then description=5; else description='"Item body"'; fi
-    printf '{"issue":{"description":%s,"assignee":null,"labels":{"pageInfo":{"hasNextPage":false},"nodes":[{"name":"skills"}]}}}\n' "$description" ;;
-  # The reserved ID an ask posts under; the item's open questions, none.
-  comments:owner-questions) if [[ "${3:-}" == --id ]]; then printf '"question-id"\n'; else printf '[]\n'; fi ;;
-  comments:create)
-    # The saved comment's body: the file the last argument names.
-    for body; do :; done
-    cp -- "$body" "$TRACKER_CASE/comment"
-    printf '{"success":true,"data":{"success":true,"comment":{"id":"question-id"}}}\n' ;;
-  issues:update) printf '{}\n' ;;
-  issues:bulk-get) printf '[{"id":"%s","uuid":"uuid-%s"}]\n' "$3" "$3" ;;
-  *) exit 1 ;;
-esac
+assert command == "owner-ask", command
+request = json.load(sys.stdin)
+if verb == "reserve":
+    print(json.dumps({"key": str(uuid.uuid5(uuid.NAMESPACE_URL, request["origin"] + request["id"]))}))
+elif verb == "events":
+    if (root / "events-unread").exists():
+        print("linear-owner-ask: cause=paging-failed", file=sys.stderr)
+        sys.exit(1)
+    blocked = (root / "binding-failed").read_text() if (root / "binding-failed").exists() else None
+    needs_repair = (root / "needs-project").read_text() if (root / "needs-project").exists() else None
+    bindings = [row | {"needs_project": row["id"] == needs_repair}
+                for row in request["bindings"] if row["id"] != blocked]
+    failures = [{"key": row["key"], "id": row["id"], "cause": "binding-conflict"}
+                for row in request["bindings"] if row["id"] == blocked]
+    rows = json.loads((root / "events").read_text()) if (root / "events").exists() else []
+    by_id = {item["id"]: item for item in bindings}
+    print(json.dumps({"bindings": bindings, "failures": failures, "events": [
+        row | {"key": by_id[row["id"]]["key"], "issue": by_id[row["id"]]["binding"]["issue_id"]}
+        for row in rows if row["id"] in by_id and (not by_id[row["id"]]["resolved"] or row["kind"] == "comment")
+    ]}))
+elif verb == "project":
+    path = root / ("projection-" + request["key"])
+    path.write_text(json.dumps(request))
+    if (root / "project-lost").exists():
+        print("linear-owner-ask: cause=create-unconfirmed", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({"key": request["key"], "issue_id": request["key"],
+                      "url": "https://linear.app/test/issue/BRAD-1",
+                      "relations": request["blocked_refs"],
+                      "conversation": {"url": request["url"]} if request.get("url") else None}))
+elif verb == "restore":
+    print('{"restored":true}')
+elif verb == "close":
+    (root / ("closed-" + request["key"])).write_text(json.dumps(request))
+    if (root / "close-lost").exists():
+        print("linear-owner-ask: cause=close-unconfirmed", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(request["binding"] | {"completed": True, "outcome_id": "outcome-" + request["id"]}))
+elif verb == "settle-legacy":
+    (root / ("settled-" + request["comment"])).write_text(json.dumps(request))
+    if (root / "settlement-lost").exists():
+        print("linear-owner-ask: cause=legacy-settlement-unconfirmed", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({"comment_id": request["comment"], "outcome_id": "outcome-" + request["comment"]}))
+else:
+    sys.exit(2)
 '''
 
 
-def run(source, scratch, bash):
-    facts = {"pending": True, "terminal": True, "projection": True, "outcome": True, "delivery": True, "bound": True}
-    # The owner assignee and label land before the description, which a
-    # synced item refuses; the stub's item never changes, so a failed
-    # comment's rollback finds nothing to take off.
-    labelled = ["issues", "update", "KEN-7", "--labels", "owner-gated,skills"]
-    # The action and its closing evidence, which no other part of the ask states.
-    action = "Merge the release branch and reply with the tag URL"
-    os.environ["SLACK_ORCH_DIR"] = str(REPO / "skills/orch")
-    for row in ("posted", "synced", "synced-comment", "owner-read", "workspace-read", "question-id", "assign",
-                "labels-read", "label", "comment", "prepare", "missing"):
-        with tempfile.TemporaryDirectory(dir=scratch) as directory:
-            root = Path(directory)
-            scripts = root / ".agents/skills/mailbox/scripts"
-            shutil.copytree(source / "scripts", scripts)
-            tracker = root / ".agents/skills/linear/scripts/linear.sh"
-            tracker.parent.mkdir(parents=True)
-            tracker.write_text(STUB)
-            tracker.chmod(0o755)
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            for key, value in (("gc.auto", "0"), ("maintenance.auto", "false")):
-                subprocess.run(["git", "-C", str(root), "config", key, value], check=True)
-            message = root / "question"
-            message.write_text("Approve this change?\nMore detail.\n")
-            env = {"PATH": os.environ["PATH"], "HOME": str(root), "TMPDIR": str(root),
-                   "ORCH_OWNER_EMAIL": "owner@example.test", "ORCH_OWNER_ASK_LABEL": "owner-gated",
-                   "TRACKER_CASE": str(root), "TRACKER_ROW": row}
-            clock = root / "clock"
-            clock.write_text(str(int(time.time())))
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            date = bin_dir / "date"
-            date.write_text(f'''#!{bash}
-set -euo pipefail
-if [[ "$*" == '-u +%s' ]]; then cat '{clock}'
-else exec '{shutil.which("date")}' "$@"; fi
-''')
-            date.chmod(0o755)
-            env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
-            os.environ.update(env)
-            os.environ["SLACK_LINEAR_DIR"] = str(tracker.parent.parent)
-            mail = [bash, str(scripts / "lane-mail")]
-            reached, release = root / "reached", root / "release"
-            for pipe in (reached, release):
-                os.mkfifo(pipe)
-            ready_fd = os.open(reached, os.O_RDWR)
-            release_fd = os.open(release, os.O_RDWR)
-            writer = subprocess.Popen([*mail, "ask", "--item", "overseer", "--to", "owner",
-                "--issue", "KEN-7", "--do", action, "--wait", "5", "--options", "approve,hold",
-                "--recommend", "approve", "--effect", "none", "--file", str(message)], cwd=root, env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+class Fixture:
+    def __init__(self, scratch, repo, bash):
+        self.root = scratch / "origin"
+        self.root.mkdir()
+        self.git("init", "-q")
+        self.git("config", "gc.auto", "0")
+        self.git("config", "maintenance.auto", "false")
+        self.git("-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture",
+                 "-c", "user.email=fixture@example.test",
+                 "commit", "--allow-empty", "-qm", "base")
+        self.env = {"PATH": os.environ["PATH"], "HOME": str(scratch), "TMPDIR": str(scratch),
+                    "XDG_CONFIG_HOME": str(scratch / "config"), "FIXTURE": str(scratch)}
+        self.scratch = scratch
+        self.mail = [bash, str(Path(os.environ.get("MAILBOX_UNDER_TEST", repo / "skills/mailbox")) /
+                              "scripts/lane-mail")]
+        self.tracker = scratch / "linear.sh"
+        self.tracker.write_text(f"#!{sys.executable}\n" + TRACKER)
+        self.tracker.chmod(0o755)
+        self.env["OVERSEE_WATCH_TRACKER"] = str(self.tracker)
+        self.question = scratch / "question"
+        self.question.write_text("Which release can ship?\n")
+        self.answer = scratch / "answer"
+        self.answer.write_text("Only the first.\n")
 
-            def read(verb, *args):
-                result = subprocess.run([*mail, verb, "--item", "overseer", *args],
-                                        cwd=root, env=env, capture_output=True, text=True, check=True, timeout=10)
-                return [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    @property
+    def box(self):
+        return self.root / "tmp/lane-mail/overseer"
 
-            try:
-                if not select.select([ready_fd], [], [], 10)[0]:
-                    raise RuntimeError("tracker barrier not reached")
-                os.read(ready_fd, 4096)
-                box = root / "tmp/lane-mail/overseer/to-overseer.jsonl"
-                before = [json.loads(line) for line in box.read_text().splitlines()]
-                ask = before[0]
-                at = int(datetime.strptime(ask["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
-                clock.write_text(str(at))
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), *args], check=True)
 
-                class RecordingSlack:
-                    def __init__(self):
-                        self.messages = []
+    def call(self, verb, *args, expect=0, cwd=None):
+        result = subprocess.run([*self.mail, verb, "--item", "overseer", *args],
+                                cwd=cwd or self.root, env=self.env,
+                                capture_output=True, text=True, timeout=40)
+        assert result.returncode == expect, (verb, result)
+        return result
 
-                    def post(self, method, **body):
-                        if method != "chat.postMessage":
-                            return {"ok": True}
-                        self.messages.append(body)
-                        return {"ts": f"{at}.{len(self.messages):06d}"}
+    def ask(self, *args, cwd=None):
+        return self.call("ask", "--to", "owner", "--options", "first,both", "--reserved",
+                         "--file", str(self.question), *args, cwd=cwd).stdout.strip().removeprefix("id=")
 
-                    def paged(self, *args, **kwargs):
-                        return []
+    def event(self, ask, kind, source_id, **fields):
+        path = self.scratch / "events"
+        rows = json.loads(path.read_text()) if path.exists() else []
+        rows.append({"id": ask, "kind": kind, "source_id": source_id, "idempotency_key": f"linear:{source_id}",
+                     "actor": "owner-uuid", "text": "What was decided?", "at": "2026-01-01T00:00:00Z"} | fields)
+        path.write_text(json.dumps(rows))
 
-                    def get(self, method, *, channel, message_ts):
-                        assert method == "chat.getPermalink" and channel == "COWNER"
-                        assert message_ts in {f"{at}.{index:06d}" for index in range(1, len(self.messages) + 1)}
-                        return {"permalink": f"https://workspace.slack.com/archives/{channel}/p{message_ts.replace('.', '')}"}
+    def read(self, verb="events", *args):
+        return [json.loads(line) for line in self.call(verb, *args).stdout.splitlines()]
 
-                api = RecordingSlack()
-                owner = "owner@example.test"
-                write_binding(root, Binding("COWNER", "owner", str(at), [owner], {owner: "UOWNER"}))
-                relay = RootRelay(root, Settings("fixture", "fixture", [owner], 15, 7, "fixture"),
-                                  Presence("", 600), api, lambda: int(clock.read_text()))
-                # Load the production imported reader, then replace only its
-                # clock. Parsing, projection and its cache remain production code.
-                relay.mail.events()
-                relay.mail.reader.__globals__["time"] = SimpleNamespace(
-                    time=lambda: int(clock.read_text()), monotonic=time.monotonic, sleep=time.sleep)
-                relay.poll("UBOT")
-                held = len(api.messages) == 0
-                message.write_text("Later notice.\n")
-                subprocess.run([*mail, "notice", "--item", "overseer", "--to", "owner", "--file", str(message)],
-                               cwd=root, env=env, capture_output=True, check=True, timeout=10)
-                notice = json.loads(box.read_text().splitlines()[-1])
-                public = {ask["id"]: "ask", notice["id"]: "notice"}
-                relay.poll("UBOT")
-                held &= len(api.messages) == 1 and "Later notice." in api.messages[0].get("markdown_text", "")
-                held &= ask["id"] not in relay.skipped and ask["id"] not in relay.state.carried
-                facts["delivery"] &= held
-                facts["pending"] &= (len(before) == 1 and ask["kind"] == "ask"
-                    and ask["issue"] == "KEN-7" and ask.get("tracker_pending") is True)
-                for verb, args in (("events", ()), ("pending", ()), ("drain", ("--after", "0"))):
-                    pending = read(verb, *args)
-                    if verb == "events":
-                        facts["pending"] &= all(e["id"] != ask["id"] for e in pending)
-                        continue
-                    pending = [e for e in pending if e["kind"] == "ask"]
-                    facts["pending"] &= (len(pending) == 1 and pending[0].get("tracker_pending") is True
-                                         and pending[0]["tracker_posted"] is False)
-                cursored = read("events", "--box", "to-overseer", "--after", "0")
-                facts["pending"] &= any(e["id"] == ask["id"] and e.get("tracker_pending") is True for e in cursored)
-                if row == "missing":
-                    writer.kill()
-                    os.write(release_fd, b"release\n")
-                    writer.communicate(timeout=10)
-                    unchanged = box.stat()
-                    cached_stamp = relay.mail.snapshots["stamp"]
-                    facts["bound"] &= relay.mail.snapshots["release_at"] == at + 300
-                    clock.write_text(str(at + 299))
-                    relay.poll("UBOT")
-                    facts["bound"] &= len(api.messages) == 1
-                    clock.write_text(str(at + 300))
-                    released = [e for e in read("events") if e["id"] == ask["id"]]
-                    facts["bound"] &= (len(released) == 1 and released[0]["tracker_posted"] is False
-                                       and "tracker_pending" not in released[0])
-                    # Both readers must release the ask on the clock alone,
-                    # before the relay appends its presentation records.
-                    imported = [e for e in relay.mail.events() if e["id"] == ask["id"]]
-                    current = box.stat()
-                    facts["bound"] &= (cached_stamp == relay.mail.snapshots["stamp"]
-                        and (unchanged.st_size, unchanged.st_mtime_ns, unchanged.st_ctime_ns)
-                        == (current.st_size, current.st_mtime_ns, current.st_ctime_ns)
-                        and len(imported) == 1 and imported[0]["tracker_posted"] is False
-                        and "tracker_pending" not in imported[0])
-                    relay.poll("UBOT")
-                    relay.poll("UBOT")
-                    facts["bound"] &= len(api.messages) == 2 and "More detail." in api.messages[-1].get("markdown_text", "")
-                    continue
-                os.write(release_fd, b"release\n")
-                out, err = writer.communicate(timeout=10)
-                if writer.returncode:
-                    raise RuntimeError(f"writer exit={writer.returncode}: {err}")
-                after = [json.loads(line) for line in box.read_text().splitlines()]
-                posted = row in ("posted", "synced")
-                cause = "comment" if row == "synced-comment" else row
-                outcome = after[-1]
-                facts["terminal"] &= (len(after) == 3 and after[0] == ask
-                    and outcome["kind"] == ("tracker-posted" if posted else "tracker-failed")
-                    and outcome.get("re") == ask["id"] and outcome.get("issue") == "KEN-7"
-                    and (outcome.get("tracker_label") == "owner-gated" if posted else outcome.get("cause") == cause)
-                    and out.strip() == "id=" + ask["id"])
-                if row in ("synced", "synced-comment"):
-                    updates = [call.split("\x1f")[:-1] for call in (root / "updates").read_text().split("\x1e")[:-1]]
-                    facts["terminal"] &= (updates[0] == [*labelled[:3], "--assignee", "person"]
-                        and updates[1] == labelled and updates[2][:4] == [*labelled[:3], "--description"]
-                        and updates[3:] == [] and "cause=rollback" not in err
-                        and (row != "synced" or action in (root / "comment").read_text()))
-                for verb, args in (("events", ()), ("pending", ()), ("drain", ("--after", "0"))):
-                    rows = read(verb, *args)
-                    expected_rows = {ask["id"]: "ask"} if verb == "pending" else public
-                    facts["projection"] &= (len(rows) == len(expected_rows)
-                        and {e["id"]: e["kind"] for e in rows} == expected_rows)
-                    envelopes = [e for e in rows if e["kind"] == "ask"]
-                    facts["projection"] &= (len(envelopes) == 1 and envelopes[0]["id"] == ask["id"]
-                        and envelopes[0]["tracker_posted"] is posted and "tracker_pending" not in envelopes[0])
-                    # The ask row names the failed operation, or the posted comment replies follow.
-                    facts["outcome"] &= (len(envelopes) == 1
-                        and envelopes[0].get("tracker_cause") == (None if posted else cause)
-                        and envelopes[0].get("tracker_comment") == ("question-id" if posted else None)
-                        and envelopes[0].get("tracker_action_line") == (False if row == "synced" else None))
-                events = [e for e in read("events") if e["kind"] == "ask"]
-                facts["projection"] &= len(events) == 1 and events[0]["line"] == 1 and events[0]["count"] == 3
-                cursor_rows = read("drain", "--after", "1")
-                facts["projection"] &= (len(cursor_rows) == 1
-                    and cursor_rows[0]["id"] == notice["id"] and cursor_rows[0]["kind"] == "notice")
-                imported_rows, _ = relay.mail._read_events()
-                facts["projection"] &= (len(imported_rows) == len(public)
-                    and {e["id"]: e["kind"] for e in imported_rows} == public)
-                relay.poll("UBOT")
-                relay.poll("UBOT")
-                due = ask["deadline"]
-                epoch = int(datetime.strptime(due, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
-                expected = ("<@UOWNER> Question from overseer:\n\nApprove this change?\nMore detail.\n\n"
-                            "**[\\[KEN-7\\]](https://linear.app/workspace/issue/KEN-7)**\n\n"
-                            "Options: approve, hold. Recommended: approve. It stands at "
-                            f"<!date^{epoch}^{{date_short_pretty}} at {{time}}|{due}> unless you reply in this thread.")
-                delivered = api.messages[-1].get("markdown_text", "")
-                facts["delivery"] &= (len(api.messages) == 2 and (delivered == expected if posted else
-                    "More detail." in delivered and "approve, hold" in delivered))
-            finally:
-                if writer.poll() is None:
-                    writer.kill()
-                    os.write(release_fd, b"cleanup\n")
-                writer.communicate(timeout=10)
-                os.close(ready_fd)
-                os.close(release_fd)
-    return facts
+    def row(self, ask):
+        return next(row for row in self.read() if row["id"] == ask)
+
+    def append(self, path, row):
+        self.box.mkdir(parents=True, exist_ok=True)
+        with (self.box / path).open("a") as stream:
+            stream.write(json.dumps(row) + "\n")
+
+    def configure(self):
+        self.env.update(LINEAR_OWNER_ASK_TEAM="BRAD", LINEAR_OWNER_ASK_PROJECT="Owner asks",
+                        ORCH_OWNER_EMAIL="owner@example.test")
+
+    def pass_(self, expected="read"):
+        result = self.call("owner-answers")
+        assert result.stdout.splitlines()[-1] == f"owner-answers: read={expected}", result
+        return result
+
+
+def record(fixture):
+    linked = fixture.scratch / "linked"
+    fixture.git("worktree", "add", "-q", "--detach", str(linked))
+    first = fixture.ask("--issue", "ENG-1")
+    task = fixture.call("ask", "--to", "owner", "--ask-type", "task", "--do", "Test the call",
+                        "--evidence", "Report whether the other person could hear you", "--wait", "0",
+                        "--issue", "ENG-1", "--blocks", "OPS-2", "--blocks", "PAT-3",
+                        "--source-ref", "Call 7", "--file", str(fixture.question),
+                        "--root", str(linked), cwd=linked).stdout.strip()[3:]
+    fixture.append("to-overseer.jsonl", {"id": "legacy", "kind": "ask", "to": "owner",
+                   "at": "2025-01-01T00:00:00Z", "text": "Older question."})
+    assert fixture.row("legacy")["ask_type"] == "decision"
+    task_row = fixture.row(task)
+    assert task_row["ask_type"] == "task" and "options" not in task_row
+    assert task_row["blocked_refs"] == ["OPS-2", "PAT-3"] and task_row["source_ref"] == "Call 7"
+    fixture.call("present", "--id", task, "--presenter", "slack:fixture", "--reserved")
+    assert fixture.row(first)["origin"] == task_row["origin"]
+    assert not fixture.read("pending", "--to", "owner", "--due")
+    fixture.call("resolve", "--id", task, "--default", expect=2)
+    fixture.pass_("disabled")
+    assert not (fixture.scratch / "calls").exists()
+
+    fixture.git("worktree", "remove", str(linked))
+    new_root = fixture.scratch / "moved"
+    fixture.root.rename(new_root)
+    fixture.root = new_root
+    successor = fixture.ask("--replaces", first)
+    assert fixture.row(successor)["origin"] == task_row["origin"]
+    assert {row["id"] for row in fixture.read("pending", "--to", "owner")} == {task, successor, "legacy"}
+    assert fixture.row(successor)["replaces"] == [{"id": first}]
+    assert next(row for row in fixture.read() if row.get("re") == first and row["kind"] == "resolution")["replaced_by"] == successor
+
+    clone = fixture.scratch / "separate"
+    subprocess.run(["git", "clone", "-q", str(new_root), str(clone)], check=True)
+    other = fixture.ask(cwd=clone)
+    assert next(row for row in json.loads("[" + (clone / "tmp/lane-mail/overseer/to-overseer.jsonl")
+                                         .read_text().strip() + "]") if row["id"] == other)["origin"] != task_row["origin"]
+
+    def close(key):
+        return fixture.call("resolve", "--id", task, "--text", str(fixture.answer),
+                            "--delivery-id", key, "--sender", "owner").stdout
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        receipts = list(pool.map(close, ("slack:one", "voice:two")))
+    assert receipts[0] == receipts[1] == close("slack:one") == close("voice:two")
+    exchange = [row for row in fixture.read() if row.get("re") == task]
+    assert [row["kind"] for row in exchange] == ["answer", "resolution", "answer"], exchange
+    assert exchange[1]["answer_id"] == exchange[0]["id"]
+    assert exchange[2]["late"] and exchange[2]["ask_status"] == "closed"
+    assert exchange[2]["owner_question"]["evidence"] == task_row["evidence"]
+    fixture.call("send", "--re", task, "--sender", "owner", "--delivery-id", "slack:delegated",
+                 "--presenter", "slack:fixture", "--file", str(fixture.answer))
+    delegated = next(row for row in fixture.read() if row.get("delivery_id") == "slack:delegated")
+    assert delegated["late"] and delegated["owner_question"]["reserved"]
+    assert delegated["owner_question"]["ask_type"] == "task"
+    assert delegated["owner_question"]["do"] == task_row["do"]
+    assert delegated["owner_question"]["evidence"] == task_row["evidence"]
+
+    interrupted = fixture.ask("--issue", "ENG-6")
+    fixture.append("to-lane.jsonl", {"id": "first-answer", "kind": "answer", "re": interrupted,
+                   "at": "2026-01-01T00:00:00Z", "from": "owner", "by": "text",
+                   "answer_source": "resolve", "delivery_id": "talk:interrupted", "text": "Yes."})
+    fixture.call("resolve", "--id", interrupted, "--text", str(fixture.answer),
+                 "--delivery-id", "talk:interrupted")
+    assert [row["kind"] for row in fixture.read() if row.get("re") == interrupted] == ["answer", "resolution"]
+
+    fixture.configure()
+    lost = fixture.scratch / "project-lost"
+    lost.touch()
+    fixture.pass_("unread")
+    key = fixture.row(successor)["projection"]["key"]
+    assert fixture.row(successor)["projection"]["binding"] is None
+    lost.unlink()
+    fixture.pass_()
+    assert fixture.row(successor)["projection"]["binding"]["issue_id"] == key
+    assert len(list(fixture.scratch.glob("projection-" + key))) == 1
+    following = fixture.ask("--replaces", successor)
+    fixture.pass_()
+    prior = fixture.row(successor)["projection"]["binding"]
+    replacement = fixture.row(following)["projection"]["binding"]
+    assert prior["completed"] is True and replacement.get("completed") is not True
+    outcome = json.loads((fixture.scratch / ("closed-" + prior["key"])).read_text())
+    assert "newer owner question" in outcome["outcome"] and replacement["url"] in outcome["outcome"]
+    fixture.call("resolve", "--id", following)
+    fixture.pass_()
+    assert fixture.row(following)["projection"]["binding"]["completed"] is True
+    repair = fixture.scratch / "needs-project"
+    repair.write_text(following)
+    calls = (fixture.scratch / "calls").read_text().splitlines().count("owner-ask project")
+    fixture.pass_()
+    repair.unlink()
+    assert (fixture.scratch / "calls").read_text().splitlines().count("owner-ask project") == calls + 1
+    assert fixture.row(following)["projection"]["binding"]["completed"] is True
+    assert fixture.row(following)["projection"]["binding"]["outcome_id"] == "outcome-" + following
+    deadline = fixture.call("ask", "--to", "owner", "--file", str(fixture.question), "--issue", "ENG-3",
+                            "--options", "first,both", "--recommend", "both", "--effect", "none", "--wait", "0"
+                            ).stdout.strip()[3:]
+    assert fixture.row(deadline)["owner_tracker_bound"]
+    fixture.pass_()
+    assert deadline in {row["id"] for row in fixture.read("pending", "--to", "owner", "--due", "--unanswered")}
+    fixture.answer.write_text("What is included in the first release?\n")
+    fixture.call("send", "--re", deadline, "--delivery-id", "slack:before-default", "--file", str(fixture.answer))
+    result = fixture.call("resolve", "--id", deadline, "--default", "--unanswered", expect=2)
+    assert result.stderr.startswith(f"lane-mail: answer-present={deadline} id=")
+    assert deadline in {row["id"] for row in fixture.read("pending", "--to", "owner")}
+    assert deadline not in {row["id"] for row in fixture.read("pending", "--to", "owner", "--due", "--unanswered")}
+    fixture.answer.write_text("first\n")
+    fixture.call("send", "--re", deadline, "--delivery-id", "slack:owner-choice", "--file", str(fixture.answer))
+    fixture.call("resolve", "--id", deadline, "--default")
+    fixture.pass_()
+    terminal = fixture.row(deadline)["projection"]["binding"]
+    outcome = json.loads((fixture.scratch / ("closed-" + terminal["key"])).read_text())
+    assert outcome["outcome"] == "Accepted choice: first.", outcome
+    torn_default = fixture.call("ask", "--to", "owner", "--file", str(fixture.question), "--issue", "ENG-4",
+                                "--options", "first,both", "--recommend", "both", "--effect", "none", "--wait", "0"
+                                ).stdout.strip()[3:]
+    fixture.append("to-lane.jsonl", {"id": "fallback-answer", "kind": "answer", "re": torn_default,
+                   "at": "2026-01-01T00:00:00Z", "from": "overseer", "by": "default",
+                   "answer_source": "resolve", "text": "both"})
+    assert torn_default in {row["id"] for row in fixture.read("pending", "--to", "owner", "--due", "--unanswered")}
+    fixture.call("resolve", "--id", torn_default, "--default", "--unanswered")
+    exchange = [row for row in fixture.read() if row.get("re") == torn_default]
+    assert [row["kind"] for row in exchange] == ["answer", "resolution"]
+    assert exchange[1]["answer_id"] == "fallback-answer"
+    print("owner record, checkout identity, concurrent close and lost publication passed")
+
+
+def answers(fixture):
+    fixture.env["ORCH_OWNER_EMAIL"] = "owner@example.test"
+    fixture.append("to-overseer.jsonl", {"id": "legacy", "kind": "ask", "to": "owner", "issue": "ENG-1",
+                   "at": "2026-01-01T00:00:00Z", "text": "Old question.", "tracker_pending": True})
+    fixture.append("to-overseer.jsonl", {"id": "legacy-tracker", "kind": "tracker-failed", "re": "legacy",
+                   "at": "2026-01-01T00:00:00Z", "issue": "ENG-1", "cause": "mention", "text": ""})
+    fixture.append("to-overseer.jsonl", {"id": "missing", "kind": "ask", "to": "owner", "issue": "MISSING-9",
+                   "at": "2026-01-01T00:00:00Z", "tracker_posted": True, "tracker_comment": "gone", "text": "Missing."})
+    comments = [
+        {"id": "unconfirmed-question", "user_email": "bot@example.test", "body": "The original question."},
+        {"id": "hand-read", "user_email": "owner@example.test", "body": "Already read.",
+         "parent_id": "unconfirmed-question", "bot_actor_id": None},
+        {"id": "other", "user_email": "stranger@example.test", "body": "Ignore.",
+         "parent_id": "unconfirmed-question", "bot_actor_id": None},
+        {"id": "adapter", "user_email": "owner@example.test", "body": "Owner ask outcome.",
+         "owner_ask_outcome": True, "bot_actor_id": None},
+        {"id": "similar", "user_email": "owner@example.test", "body": "Owner ask outcome.", "bot_actor_id": None},
+        {"id": "bot-comment", "user_email": "owner@example.test", "body": "Automated reply.",
+         "parent_id": "unconfirmed-question", "bot_actor_id": "fixture-bot"},
+        {"id": "unread-actor", "user_email": "owner@example.test", "body": "Unconfirmed reply.",
+         "parent_id": "unconfirmed-question"},
+    ]
+    for position, comment in enumerate(comments):
+        comment["created_at"] = f"2026-01-0{position + 1}T00:00:00Z"
+    comments_file = fixture.scratch / "legacy-comments"
+    comments_file.write_text(json.dumps({"ENG-1": comments}))
+    fixture.call("send", "--re", "legacy", "--sender", "owner", "--delivery-id", "linear:hand-read",
+                 "--file", str(fixture.answer))
+    resolved_answer = next(row for row in fixture.read() if row.get("delivery_id") == "linear:hand-read")
+    fixture.call("resolve", "--id", "legacy", "--answer-id", resolved_answer["id"])
+    settlement_lost = fixture.scratch / "settlement-lost"
+    settlement_lost.touch()
+    fixture.pass_("unread")
+    assert fixture.row("legacy").get("legacy_settlement") is None
+    settlement_lost.unlink()
+    result = fixture.pass_()
+    assert "closed with no answer" not in result.stdout + result.stderr
+    assert "hand-read" not in result.stdout
+    assert fixture.row("legacy")["legacy_comment"] == "unconfirmed-question"
+    assert fixture.row("legacy")["legacy_settlement"] == {
+        "comment_id": "unconfirmed-question", "outcome_id": "outcome-unconfirmed-question"}
+    settled = (fixture.scratch / "settled-unconfirmed-question").read_text()
+    assert "closed with no answer" not in settled
+    deliveries = {row.get("delivery_id") for row in fixture.read()}
+    assert "linear:similar" in deliveries
+    assert deliveries.isdisjoint({"linear:adapter", "linear:other", "linear:bot-comment", "linear:unread-actor"})
+    passes = (fixture.scratch / "calls").read_text().splitlines()
+    assert [line for line in passes if line.startswith("comments bulk-list")] == [
+        "comments bulk-list ENG-1 MISSING-9 --format=safe", "comments bulk-list ENG-1 --format=safe"] * 2
+    assert passes.count("owner-ask settle-legacy") == 2
+    comments.append({"id": "late", "user_email": "owner@example.test", "body": "Later words.",
+                     "parent_id": "unconfirmed-question", "created_at": "2026-01-08T00:00:00Z", "bot_actor_id": None})
+    comments_file.write_text(json.dumps({"ENG-1": comments}))
+    fixture.pass_()
+    fixture.pass_()
+    late = [row for row in fixture.read() if row.get("delivery_id") == "linear:late"]
+    assert len(late) == 1 and late[0]["re"] == "legacy" and late[0]["late"]
+    assert late[0]["owner_question"]["text"] == "Old question."
+
+    fixture.configure()
+    bare = fixture.ask("--issue", "ENG-1", "--blocks", "OPS-2")
+    filtered = fixture.ask("--issue", "ENG-1", "--blocks", "OPS-3")
+    fixture.pass_()
+    fixture.event(bare, "bare_close", "bare", current=True, candidate_ids=[])
+    fixture.event(filtered, "comment", "candidate", text="Only the first can ship.\n" * 6000)
+    fixture.event(filtered, "bare_close", "with-answer", current=True, candidate_ids=["linear:candidate"])
+    fixture.pass_()
+    fixture.pass_()
+    rows = fixture.read()
+    assert len([row for row in rows if row.get("owner_followup") == "clarification"]) == 1
+    assert fixture.row(bare)["clarification"]["cause"] == "closed-without-answer"
+    assert fixture.row(filtered)["clarification"]["cause"] == "awaiting-answer-review"
+    candidate = next(row for row in rows if row.get("delivery_id") == "linear:candidate")
+    assert candidate["text"] == "Only the first can ship.\n" * 6000
+    assert {bare, filtered} <= {row["id"] for row in fixture.read("pending", "--to", "owner")}
+    fixture.call("resolve", "--id", filtered, "--answer-id", candidate["id"], "--reason", "Approved first release.")
+    lost = fixture.scratch / "close-lost"
+    lost.touch()
+    fixture.pass_("unread")
+    assert fixture.row(filtered)["projection"]["binding"].get("completed") is not True
+    lost.unlink()
+    fixture.pass_()
+    fixture.pass_()
+    assert fixture.row(filtered)["projection"]["binding"]["completed"] is True
+    assert fixture.row(bare)["projection"]["binding"].get("completed") is not True
+    writes = (fixture.scratch / "calls").read_text().splitlines()
+    assert writes.count("owner-ask restore") == 2
+    assert writes.count("owner-ask close") == 2
+    peer = fixture.ask("--issue", "ENG-2")
+    fixture.pass_()
+    fixture.call("resolve", "--id", peer)
+    fixture.event(filtered, "comment", "peer-late", text="A separate owner reply.")
+    conflict = fixture.scratch / "binding-failed"
+    conflict.write_text(bare)
+    fixture.pass_("unread")
+    assert fixture.row(bare)["projection"]["import_cause"] == "binding-conflict"
+    assert fixture.row(peer)["projection"]["binding"]["completed"] is True
+    assert any(row.get("delivery_id") == "linear:peer-late" for row in fixture.read())
+    conflict.unlink()
+    fixture.pass_()
+    assert "import_cause" not in fixture.row(bare)["projection"]
+    fixture.call("resolve", "--id", bare)
+    (fixture.scratch / "events-unread").touch()
+    fixture.pass_("unread")
+    assert fixture.row(bare)["projection"]["binding"]["completed"] is True
+    print("legacy alias, hand-read retry, bare close, late reply and lost close passed")
 
 
 if __name__ == "__main__":
-    print(json.dumps(run(Path(sys.argv[1]), sys.argv[2], sys.argv[3])))
+    mode, root, bash = sys.argv[1:]
+    root = Path(root)
+    with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
+        {"record": record, "answers": answers}[mode](Fixture(Path(scratch), root, bash))

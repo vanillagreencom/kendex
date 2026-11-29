@@ -1,6 +1,6 @@
 # Watch delivery
 
-Read when an overseer starts, follows or stops the fleet watch, and when a lane arms its mailbox monitor or finishes. Read § Stop only at [oversee.md § 5](../workflows/oversee.md#5-stop). A lane reads § Lane mailbox monitor from [skill-rules.md § Lane mail](skill-rules.md#lane-mail) and [§ Lane finish](skill-rules.md#lane-finish).
+Read when an overseer starts, follows or stops the fleet watch, when a lane arms its mailbox monitor or finishes, or when an owner ask needs retention proof. Read § Stop only at [oversee.md § 5](../workflows/oversee.md#5-stop). A lane reads § Lane mailbox monitor from [skill-rules.md § Lane mail](skill-rules.md#lane-mail) and [§ Lane finish](skill-rules.md#lane-finish).
 
 Oversight stands from the watch's first launch until [oversee.md § 5](../workflows/oversee.md#5-stop). Every watch line reaches this session as the watch writes it. Where the harness has no asynchronous wake, the turn is the wait:
 
@@ -52,6 +52,14 @@ Read `result.claim.standing`:
 - A live claim from another pane belongs to that pane: read the fleet's current controller record before any recovery.
 
 Do not replace a watch because a follow ended.
+
+## Mailbox retention
+
+Run `orch-runtime watch retention --mail-root ROOT` on the host that holds the overseer mailbox. The command reads the live watches for that mailbox, including watches with their own state files.
+
+- `result.inventory` is `complete` when the command can identify every matching watch. `incomplete` carries its causes in `result.causes`.
+- `result.retention` is `proved` when the inventory is complete and each watch's cleanup program keeps a closed owner ask and its presentation binding. The command returns `unproved` if any watch or program cannot supply that proof.
+- `result.watches` lists the watch identities, state files, cleanup program paths and individual retention results the command can read.
 
 ## Repeat watch
 

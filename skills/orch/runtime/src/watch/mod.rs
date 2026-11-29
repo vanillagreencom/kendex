@@ -65,6 +65,8 @@ pub mod pr_watch;
 pub mod program;
 pub mod report;
 pub mod retention;
+#[path = "retention/inventory.rs"]
+pub mod retention_inventory;
 mod scratch;
 pub mod security;
 pub mod tracker;
@@ -174,6 +176,7 @@ pub struct Runner<'a> {
     clock: &'a dyn Clock,
     identity: Identity,
     record: Recorded,
+    cleanup: Option<claim::Cleanup>,
     flags: Flags,
     cadences: Cadences,
     mark_repeat: u32,
@@ -251,11 +254,18 @@ impl<'a> Runner<'a> {
             interval: flags.interval,
             since: flags.since.clone(),
         };
+        let cleanup = settings.reach.as_ref().and_then(|reach| {
+            Some(claim::Cleanup {
+                mail_root: reach.mail_root.to_str()?.to_owned(),
+                mail_program: reach.mail_program.to_str()?.to_owned(),
+            })
+        });
         let mut runner = Runner {
             paths,
             clock,
             identity,
             record,
+            cleanup,
             flags,
             cadences,
             mark_repeat: watch.mark_repeat,
@@ -331,6 +341,7 @@ impl<'a> Runner<'a> {
             origin: "hand",
             script: &self.record.script,
             cwd: &self.record.cwd,
+            cleanup: self.cleanup.as_ref(),
         };
         for _ in 0..CLAIM_TRIES {
             let mut takeover = None;
@@ -397,6 +408,7 @@ impl<'a> Runner<'a> {
                 origin: &standing.origin,
                 script: &self.record.script,
                 cwd: &self.record.cwd,
+                cleanup: self.cleanup.as_ref(),
             },
         )?;
         let key = |script: &str| {

@@ -30,28 +30,6 @@ pub enum Takeover {
     Gone,
 }
 
-/// Which of an owner ask's tracker marks did not land: the ruling comment
-/// and the item write of its close, the action line restored while it is
-/// open, the reply marking an answer delivered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OwnerMark {
-    Ruling,
-    Item,
-    Line,
-    Delivery,
-}
-
-impl OwnerMark {
-    fn word(self) -> &'static str {
-        match self {
-            OwnerMark::Ruling => "ruling",
-            OwnerMark::Item => "item",
-            OwnerMark::Line => "line",
-            OwnerMark::Delivery => "delivery",
-        }
-    }
-}
-
 impl Takeover {
     fn word(self) -> &'static str {
         match self {
@@ -309,12 +287,11 @@ pub enum Event {
         re: String,
         by: String,
     },
-    /// An owner ask's tracker mark that did not land on `issue`, said once
-    /// per cause; `cause` is the refusal's key.
+    /// A tracker effect the mailbox could not confirm for the owner ask.
     OwnerAskUnmarked {
         ask: String,
         issue: String,
-        step: OwnerMark,
+        step: String,
         cause: String,
     },
     /// The owner's tracker answers did not read, `cause` the read's word:
@@ -740,10 +717,7 @@ impl Event {
                 issue,
                 step,
                 cause,
-            } => format!(
-                "EVENT owner-ask-unmarked {ask} issue={issue} step={} cause={cause}",
-                step.word()
-            ),
+            } => format!("EVENT owner-ask-unmarked {ask} issue={issue} step={step} cause={cause}"),
             Event::OwnerTrackerUnread { cause } => {
                 format!("EVENT owner-tracker-unread cause={cause}")
             }

@@ -96,9 +96,12 @@ pub struct ItemRead {
     pub body: String,
     pub labels: Vec<String>,
     pub children: usize,
+    pub uuid: Option<String>,
     /// The review audit's in-PR bundle root, the one container launched
     /// (`skill-rules.md` § Containers; the linear package's `in_pr_bundle`).
     pub in_pr_bundle: bool,
+    /// Linear identified this issue as the projection of an owner ask.
+    pub owner_ask: bool,
     /// The container the item sits under, where the tracker reports one.
     pub parent_id: Option<String>,
     /// The items that block this one's launch as the tracker judges them
@@ -570,7 +573,7 @@ fn node_of(read: &ItemRead) -> ChainNode {
 fn launch_blockers(
     item: &str,
     read: &ItemRead,
-    reader: impl Fn(&str) -> std::result::Result<ItemRead, ReadFailure>,
+    mut reader: impl FnMut(&str) -> std::result::Result<ItemRead, ReadFailure>,
 ) -> Result<()> {
     let chain = chain(item, node_of(read), |parent| {
         reader(parent).map(|r| Some(node_of(&r)))
@@ -587,6 +590,57 @@ fn launch_blockers(
         item: item.to_owned(),
         blockers: chain.blockers.into_iter().collect(),
     })
+}
+
+/// A human can move a projected issue to Done before its mailbox answer
+/// settles. A confirmed relation still holds while the origin's ask is open.
+fn owner_ask_blockers(
+    settings: Option<&Settings>,
+    item: &str,
+    read: &ItemRead,
+    ancestors: &[(String, Option<String>)],
+) -> Result<()> {
+    let Some(settings) = settings.filter(|s| s.reads.owner_asks.selected()) else {
+        return Ok(());
+    };
+    let unread = |read: &str, cause: String| Error::LaunchBlockedUnread {
+        item: item.to_owned(),
+        read: read.to_owned(),
+        cause,
+    };
+    let uuids = std::iter::once((item, read.uuid.as_deref()))
+        .chain(
+            ancestors
+                .iter()
+                .map(|(id, uuid)| (id.as_str(), uuid.as_deref())),
+        )
+        .map(|(id, uuid)| {
+            uuid.filter(|uuid| !uuid.is_empty())
+                .ok_or_else(|| unread(id, "issue-uuid-missing".to_owned()))
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    let reach = crate::effects::fleet_mailbox(settings);
+    let blockers: BTreeSet<_> = crate::mailbox::Mailbox::new(reach.mail_program)
+        .pending_owner_asks(&reach.mail_root)
+        .map_err(|cause| unread("owner-mailbox", cause.to_string()))?
+        .iter()
+        .filter_map(|ask| ask.owner_projection_binding())
+        .filter(|binding| {
+            binding
+                .relations
+                .iter()
+                .any(|r| uuids.contains(r.issue_id.as_str()))
+        })
+        .map(|binding| binding.identifier.clone())
+        .collect();
+    if blockers.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::LaunchBlocked {
+            item: item.to_owned(),
+            blockers: blockers.into_iter().collect(),
+        })
+    }
 }
 
 /// The label that makes an item a container whatever its children.
@@ -612,7 +666,17 @@ pub(crate) fn container_cause(
     Ok(())
 }
 
-/// Whether the cause word a container refusal carries.
+fn refuse_owner_ask(item: &str, read: &ItemRead) -> Result<()> {
+    if read.owner_ask {
+        return Err(Error::ItemIneligible {
+            item: item.to_owned(),
+            cause: "owner-ask",
+        });
+    }
+    Ok(())
+}
+
+/// The cause word a container refusal carries.
 fn eligibility(item: &ItemRead) -> std::result::Result<(), &'static str> {
     container_cause(item.in_pr_bundle, item.children > 0, &item.labels)
 }
@@ -1234,16 +1298,27 @@ pub(super) fn relaunch_held(
         read,
         cause,
     };
-    let read;
-    let paths = match (&record.touched, tracker) {
-        (Some(paths), _) => paths.as_slice(),
-        (None, Some(tracker)) if !record.read_only => {
+    let item = match tracker {
+        Some(tracker) if tracker == "linear" || (record.touched.is_none() && !record.read_only) => {
             let reads = host
                 .admission
                 .as_ref()
                 .ok_or_else(|| unreadable("item", "admission-reads-unavailable".to_owned()))?;
             let item = (reads.item)(&reads.clis, tracker, &record.item, repo)
                 .map_err(|c| unreadable("item", c))?;
+            // A tracker issue may have become an owner ask since admission.
+            refuse_owner_ask(&record.item, &item)?;
+            if tracker == "linear" && !record.read_only {
+                owner_ask_blockers(host.accounts, &record.item, &item, &[])?;
+            }
+            Some(item)
+        }
+        _ => None,
+    };
+    let read;
+    let paths = match (&record.touched, item.as_ref()) {
+        (Some(paths), _) => paths.as_slice(),
+        (None, Some(item)) if !record.read_only => {
             read = location_paths(&item.body).map_err(|c| unreadable("location", c.into()))?;
             if read.is_empty() {
                 return Err(unreadable("location", "location-unnamed".to_owned()));
@@ -1297,6 +1372,7 @@ pub(super) fn judge(
         let reads = reads("item")?;
         let item = (reads.item)(&reads.clis, tracker, a.item, a.repo)
             .map_err(|c| unreadable("item", c))?;
+        refuse_owner_ask(a.item, &item)?;
         if let Err(cause) = eligibility(&item) {
             return Err(Error::ItemIneligible {
                 item: a.item.to_owned(),
@@ -1308,10 +1384,13 @@ pub(super) fn judge(
         // never joins their carrier, which would run its brief outside the
         // confinement it asked for.
         if tracker == "linear" && !a.read_only {
+            let mut ancestors = Vec::new();
             // A first launch whose every blocker one lane carries ships
             // with that lane where it stands live before its review.
             match launch_blockers(a.item, &item, |parent| {
-                (reads.item)(&reads.clis, tracker, parent, a.repo)
+                let read = (reads.item)(&reads.clis, tracker, parent, a.repo)?;
+                ancestors.push((parent.to_owned(), read.uuid.clone()));
+                Ok(read)
             }) {
                 Err(Error::LaunchBlocked { item, blockers }) if a.checkout().is_some() => {
                     match carrier(lanes, &blockers, a.repo) {
@@ -1320,6 +1399,9 @@ pub(super) fn judge(
                     }
                 }
                 other => other?,
+            }
+            if a.checkout().is_some() {
+                owner_ask_blockers(host.accounts, a.item, &item, &ancestors)?;
             }
         }
         location_paths(&item.body).map_err(|c| unreadable("location", c.into()))?;
@@ -1898,6 +1980,9 @@ struct LinearIssue {
     children: Vec<Value>,
     #[serde(default)]
     in_pr_bundle: bool,
+    uuid: Option<String>,
+    #[serde(default)]
+    owner_ask: bool,
     #[serde(default)]
     parent_id: String,
     blocked_by_launch: Option<Vec<String>>,
@@ -1964,7 +2049,9 @@ pub(super) fn read_item(
                 body: issue.description,
                 labels: issue.labels,
                 children: issue.children.len(),
+                uuid: issue.uuid,
                 in_pr_bundle: issue.in_pr_bundle,
+                owner_ask: issue.owner_ask,
                 parent_id: Some(issue.parent_id).filter(|p| !p.is_empty()),
                 blocked_by_launch: issue.blocked_by_launch,
             })
@@ -2008,7 +2095,9 @@ pub(super) fn read_item(
                 body: issue.body,
                 labels: issue.labels.into_iter().map(|l| l.name).collect(),
                 children: 0,
+                uuid: None,
                 in_pr_bundle: false,
+                owner_ask: false,
                 parent_id: None,
                 blocked_by_launch: None,
             })

@@ -130,47 +130,12 @@ When a box's deadline arrives with no evidence and no proved defect:
 
 - Select the reader through [communication-modes.md § Owner-only verification](../references/communication-modes.md#owner-only-verification). With no overseer, this pass takes an accessible tool reading and a delegate reading follows the delegate notice route.
 - For an owner-only reading or § 2's ask on a GitHub item, `[OWNER/REPO]#[N]`, use the [GitHub owner ask form in oversee-events.md § Verification](../references/oversee-events.md#github-owner-asks).
-- With an overseer, read the Linear item's comments first and reuse an open ask for this box. A new ask follows [communication-modes.md § Owner asks](../references/communication-modes.md#owner-asks).
-
-For a Linear owner-only box or § 2's ask with no overseer, ask directly through the linear skill:
-
-  1. Read the item and its comments.
-     - Reuse an open verification ask for this box.
-     - Where another box has an open owner ask on the item, leave this box pending until that ask closes.
-     - Resolve `ORCH_OWNER_EMAIL` and `ORCH_OWNER_ASK_LABEL` ([settings.md § Talking to you](../references/settings.md#talking-to-you)). Report an unset owner or label as a blocked ask.
-
-  2. Keep the current labels. Assign the owner and add the owner-ask label:
-
-     ```bash
-     .agents/skills/linear/scripts/linear.sh issues update [ITEM] --assignee [OWNER_EMAIL] --labels [FULL_LABEL_SET]
-     ```
-
-     Post the question, naming the box, the check, `Where:` and the deadline:
-
-     ```bash
-     .agents/skills/linear/scripts/linear.sh comments create [ITEM] --body-file [FILE]
-     ```
-
-     Record which box the ask covers. Keep the item Verifying.
-
-  3. On the next pass, read the owner's one-comment answer after that ask; the owner's email identifies it.
-     - For a reading, apply the answer acceptance rule of [communication-modes.md § Owner asks](../references/communication-modes.md#owner-asks). An accepted reading passes the check; a change request follows § 1's acceptance rule.
-     - For § 2's ask, act on the chosen option under § 2 step 3.
-     - An absent answer leaves the ask open.
-
-  4. Before closing the ask:
-     - Record the answer and the reading on the item.
-     - Complete a passing check under § 1's Completion.
-     - Read the labels fresh, remove only the owner-ask label, and clear the assignee:
-
-     ```bash
-     .agents/skills/linear/scripts/linear.sh issues update [ITEM] --labels [FULL_LABEL_SET] --clear-assignee
-     ```
-
-     Keep another open owner ask's assignment and label until that ask closes, as the mailbox's owner gate does (`lane-mail --help`, owner-gate).
+- Read `lane-mail pending --item overseer --to owner` for an ask covering the same box. If none exists, record one under [communication-modes.md § Owner asks](../references/communication-modes.md#owner-asks). Name the box, the check, where to run it and the evidence you need.
+- On a later pass without an overseer, run `lane-mail owner-answers --item overseer` to import Linear answers. Read the answer bound to the ask ID in `lane-mail events --item overseer`. Leave the box open if the evidence is still owed.
+- Apply § 2 step 3 to a choice. For a reading, record its evidence on the item and complete a passing check under § 1. Close the owner ask once its outcome is known.
 
 ## 4. Record the pass
 
 - Report the evidence comments, completed items, remaining boxes and blocked reads in the scheduler's run log or the overseer's report.
 - Leave waiting and blocked boxes open.
-- Name the open owner asks; the next pass reads their answers from the same items.
+- Name each open verification ask by mailbox ID.

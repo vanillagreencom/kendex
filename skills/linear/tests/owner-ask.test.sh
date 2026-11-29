@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# bash-runtime: 4
+# Surface: linear.sh owner-ask projects, imports, restores and closes mailbox asks.
+# Inputs: skills/linear/scripts/, skills/linear/tests/lib/owner-ask-fixture.py
+
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/assert.sh
+source "$SCRIPT_DIR/lib/assert.sh"
+assert_tmpdir TMP_ROOT
+SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
+mkdir -p "$TMP_ROOT/.agents/skills" "$TMP_ROOT/bin"
+cp -R "$SKILL_DIR" "$TMP_ROOT/.agents/skills/linear"
+git -C "$TMP_ROOT" init -q
+git -C "$TMP_ROOT" config gc.auto 0
+git -C "$TMP_ROOT" config maintenance.auto false
+cp "$SCRIPT_DIR/lib/owner-ask-fixture.py" "$TMP_ROOT/bin/curl"
+chmod +x "$TMP_ROOT/bin/curl"
+export OWNER_ASK_FIXTURE="$TMP_ROOT/fixture.db"
+export PATH="$TMP_ROOT/bin:$PATH" LINEAR_API_KEY_OVERRIDE=test-token
+export LINEAR_APP_TOKEN='' LINEAR_CLIENT_ID='' LINEAR_CLIENT_SECRET=''
+export LINEAR_OWNER_ASK_TEAM='11111111-1111-4111-a111-111111111111'
+export LINEAR_OWNER_ASK_PROJECT='22222222-2222-4222-a222-222222222222'
+export ORCH_OWNER_EMAIL='owner@example.test' LINEAR_TEAM="$LINEAR_OWNER_ASK_TEAM"
+export LINEAR_RETRY_BASE_DELAY=0
+cd "$TMP_ROOT"
+
+adapter() { "$BASH" .agents/skills/linear/scripts/linear.sh owner-ask "$@"; }
+fixture() { python3 "$SCRIPT_DIR/lib/owner-ask-fixture.py" "$@"; }
+fixture init
+ask() {
+    local identity
+    identity=$(jq -cn --arg id "$1" --arg text "$2" '{origin:"origin-fixture",id:$id,issue:"OTHER-1",
+       blocked_refs:["OTHER-2"],ask_type:"decision", text:$text,at:"2026-11-29T12:00:00Z"}') || return 1
+    adapter reserve <<<"$identity" | jq -c --argjson request "$identity" '$request + .'
+}
+
+first=$(ask one 'Should we continue?' | jq -c '. + {options:["Continue","Stop"],recommend:"Continue",url:"https://slack.example.test/thread"}')
+second=$(ask two 'Which result should we publish?')
+first_key=$(jq -r '.key' <<<"$first")
+second_key=$(jq -r '.key' <<<"$second")
+assert_jq "reserve makes a stable UUIDv4" "$first" '.key | test("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")'
+assert_ne "distinct asks on one issue keep distinct reservations" "$first_key" "$second_key"
+assert_eq "reservation is stable across independent invocations" "$first_key" \
+    "$(adapter reserve <<<"$first" | jq -r '.key')"
+assert_jq "reserving makes zero requests" "$(fixture readings)" '.requests == 0'
+if LINEAR_OWNER_ASK_TEAM='' LINEAR_OWNER_ASK_PROJECT='' adapter project <<<"$first" >disabled 2>disabled-error; then
+    echo "disabled projection made a write" >&2
+    exit 1
+fi
+assert_jq "disabled projection makes zero requests" "$(fixture readings)" '.requests == 0'
+
+# Both commands read absence before the fixture allows either create to commit.
+# The winning mutation's response is lost after the server persists the issue.
+export OWNER_ASK_CONCURRENT="$first_key" OWNER_ASK_LOSE_CREATE="$first_key"
+adapter project <<<"$first" >binding-a 2>error-a & a=$!
+adapter project <<<"$first" >binding-b 2>error-b & b=$!
+rc_a=0 rc_b=0
+wait "$a" || rc_a=$?
+wait "$b" || rc_b=$?
+if [[ "$rc_a" != 0 || "$rc_b" != 0 ]]; then cat error-a error-b >&2; exit 1; fi
+assert_eq "simultaneous and lost create return the same confirmed binding" "$(<binding-a)" "$(<binding-b)"
+assert_jq "one issue and two native relations after both requests" "$(fixture readings)" \
+    '.issues == 1 and .issue_creates == 2 and .lost_creates == 1 and .relations == 2'
+unset OWNER_ASK_CONCURRENT OWNER_ASK_LOSE_CREATE
+
+# A fresh process also recovers an unanswered create without another write.
+export OWNER_ASK_LOSE_CREATE="$second_key"
+binding2=$(adapter project <<<"$second")
+unset OWNER_ASK_LOSE_CREATE
+binding2_with_request=$(jq -c --argjson binding "$binding2" '. + {binding:$binding}' <<<"$second")
+assert_eq "lost create is read back from the reserved UUID" "$binding2" "$(adapter project <<<"$binding2_with_request")"
+assert_jq "two independent asks block both cross-team issues" "$(fixture readings)" \
+    '.issues == 2 and .relations == 4 and .issue_creates == 3 and .lost_creates == 2 and .source_unchanged'
+assert_jq "binding identifies the destination, owner, origin and blockers" "$binding2" \
+    '.issue_id == .key and (.owner_id | length) > 0 and (.origin_issue_id | length) > 0 and .origin_identifier == "OTHER-1" and (.relations | length) == 2'
+list=$("$BASH" .agents/skills/linear/scripts/linear.sh issues list --select owed --all-projects)
+assert_jq "safe selection classifies ask issues by exact UUID marker" "$list" \
+    'length == 4 and ([.[] | select(.owner_ask)] | length) == 2 and any(.[]; .id == "OTHER-1" and .owner_ask == false)'
+if LINEAR_TEAM='' "$BASH" .agents/skills/linear/scripts/linear.sh issues activate "$first_key" >activation 2>activation-error; then
+    echo "activation started an owner issue" >&2
+    exit 1
+fi
+assert_contains "the activation refusal names the owner ask" "$(<activation-error)" "refused=owner-ask"
+assert_jq "activation makes no state mutation" "$(fixture readings)" '.state_writes == 0'
+
+first_binding=$(<binding-a)
+event_request=$(jq -cn --argjson first "$first" --argjson second "$second" --argjson b1 "$first_binding" --argjson b2 "$binding2" '
+    {bindings:[($first | {origin,id,key,resolved:false,binding:$b1}),
+     ($second | {origin,id,key,resolved:false,binding:$b2})]}')
+fixture owner-events "$first_key" "$second_key"
+batch=$(adapter events <<<"$event_request")
+assert_jq "the bound read follows comment and history continuation for the owner" "$batch" \
+    '[.events[].kind] == ["comment","comment","bare_close"] and
+     all(.events[]; .idempotency_key == ("linear:" + .source_id)) and
+     any(.events[]; .kind == "bare_close" and .current and .candidate_ids == []) and (.bindings | length) == 2'
+assert_jq "events batches bound IDs into one request including both first pages" "$(fixture readings)" \
+    '.event_batches == 1 and .event_continuations == 2'
+restore_request=$(jq -c --argjson binding "$binding2" \
+    --arg event "$(jq -r '.events[] | select(.kind == "bare_close") | .idempotency_key' <<<"$batch")" \
+    '. + {binding:$binding,event_id:$event}' <<<"$second")
+assert_jq "a bare close restores the prior open state" "$(adapter restore <<<"$restore_request")" \
+    '.restored and .state_id == .open_state_id and .state_type == "unstarted"'
+adapter restore <<<"$restore_request" >/dev/null
+
+close_request=$(jq -c --argjson binding "$first_binding" '. + {binding:$binding, actor:"Owner",outcome:"Continue."}' <<<"$first")
+export OWNER_ASK_LOSE_OUTCOME=1 OWNER_ASK_LOSE_DONE=1
+closed=$(adapter close <<<"$close_request")
+unset OWNER_ASK_LOSE_OUTCOME OWNER_ASK_LOSE_DONE
+assert_jq "lost outcome and completion are confirmed by exact IDs" "$closed" \
+    '.completed and (.outcome_id | length) > 0 and .state_id == .done_state_id'
+assert_eq "repeated close returns the confirmed result" "$closed" "$(adapter close <<<"$close_request")"
+source_comments=$("$BASH" .agents/skills/linear/scripts/linear.sh comments bulk-list OTHER-1)
+assert_jq "only the exact adapter outcome ID is excluded from legacy owner replies" "$source_comments" \
+    '."OTHER-1" | length == 2 and any(.[]; .owner_ask_outcome == true)
+      and any(.[]; .id == "independent-owner" and .owner_ask_outcome != true
+        and (.body | startswith("<!-- kendex-owner-ask-outcome: ")))'
+fixture bulk-provenance
+hand_read=$(OWNER_ASK_BULK_PAGES=1 "$BASH" .agents/skills/linear/scripts/linear.sh comments bulk-list OTHER-1 --format=safe)
+assert_jq "a paged safe hand read distinguishes same-owner automation and unconfirmed provenance" "$hand_read" '
+    ."OTHER-1" | (map({key: .id, value: .}) | from_entries) as $rows
+    | $rows["independent-owner"] as $human | $rows["source-automation"] as $automated
+    | ($human.user_id | length) > 0 and $human.user_id == $automated.user_id
+      and ($human | has("bot_actor_id") and .bot_actor_id == null)
+      and $automated.bot_actor_id == "bot"
+      and ($rows["source-unread-provenance"] | type == "object" and (has("bot_actor_id") | not))'
+fixture archive-issue "$first_key"
+fixture late-comment "$first_key" "$(jq -r '.outcome_id' <<<"$closed")"
+settled=$(jq -c '.bindings[0].resolved = true' <<<"$event_request")
+assert_jq "an archived settled ask reads late owner replies and ignores events using the same actor" \
+    "$(adapter events <<<"$settled")" \
+    '([.events[] | select(.id == "one" and .kind == "comment")] | length) == 3 and
+     ([.events[] | select(.id == "one" and .kind == "bare_close")] | length) == 0'
+assert_jq "one outcome and two writes across both State actions" "$(fixture readings)" \
+    '.outcome_writes == 1 and .state_writes == 2 and .relations == 4 and .source_unchanged'
+
+refs=$("$BASH" .agents/skills/linear/scripts/linear.sh issues bulk-get OTHER-1 --format raw)
+assert_jq "both native blocker identities remain, with only the second still open" "$refs" \
+    ".issues.nodes[0].inverseRelations.nodes | length == 2
+      and any(.[]; .type == \"blocks\" and .issue.id == \"$first_key\" and .issue.state.type == \"completed\")
+      and any(.[]; .type == \"blocks\" and .issue.id == \"$second_key\" and .issue.state.type == \"unstarted\")"
+projected=$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$first_key" --format raw)
+assert_jq "the decision issue includes the question and choices" "$projected" \
+    '.issue.title == "Should we continue?" and (.issue.description | contains("- Continue") and
+       contains("Recommendation: Continue"))'
+assert_jq "the projection binds the one verified conversation URL" "$first_binding" \
+    '.conversation.url == "https://slack.example.test/thread" and (.conversation.id | length) > 0'
+
+
+missing=$(jq -er '.relations[0].id' <<<"$binding2")
+fixture remove-blocker "$missing"
+assert_jq "a removed adapter blocker is reported by the batched state read" "$(adapter events <<<"$settled")" \
+    '.bindings | any(.[]; .id == "two" and .needs_project == true)'
+assert_eq "repair restores the original relation UUID" "$binding2" "$(adapter project <<<"$binding2_with_request")"
+
+before_link=$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$second_key" --format raw |
+  jq -c '.issue.description')
+export OWNER_ASK_LOSE_ATTACHMENT='https://slack.example.test/thread-2'
+with_link=$(jq -c --arg url "$OWNER_ASK_LOSE_ATTACHMENT" '. + {url:$url}' <<<"$binding2_with_request")
+linked=$(adapter project <<<"$with_link")
+unset OWNER_ASK_LOSE_ATTACHMENT
+assert_jq "a late verified thread is attached and read back after a lost response" "$linked" \
+    '.conversation.url == "https://slack.example.test/thread-2" and (.conversation.id | length) > 0'
+assert_eq "replaying the late URL returns the same attachment" "$linked" "$(adapter project <<<"$with_link")"
+assert_eq "attaching the thread leaves the issue description unchanged" "$before_link" \
+    "$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$second_key" --format raw | jq -c '.issue.description')"
+assert_jq "there is one native attachment per conversation across retries" "$(fixture readings)" '.attachment_writes == 2'
+
+standalone=$(ask three 'Check the new report.' | jq -c 'del(.issue,.blocked_refs) | . + {
+  ask_type:"task", do:"Check the new report", evidence:"Report link",reference:"Report 19"}')
+standalone_binding=$(adapter project <<<"$standalone")
+assert_jq "a standalone task has no manufactured origin issue or blockers" "$standalone_binding" \
+    '.issue_id == .key and .origin_issue_id == null and .relations == []'
+fixture owner-completed-report "$(jq -r '.key' <<<"$standalone")"
+standalone_events=$(jq -c --argjson binding "$standalone_binding" '{bindings:[{origin,id,key,resolved:false,binding:$binding}]}' <<<"$standalone")
+assert_jq "a completion transition carries the owner's comment as a candidate, not a resolution" \
+    "$(adapter events <<<"$standalone_events")" '.events | map(.kind) == ["comment","bare_close"]
+    and .[1].current and .[1].candidate_ids == ["linear:report"]'
+request=$(jq -c --argjson binding "$standalone_binding" '. + {binding:$binding}' <<<"$standalone")
+assert_jq "a standalone task completes without an outcome comment" "$(adapter close <<<"$request")" \
+    '.completed and .outcome_id == null'
+
+child=$(ask four 'Continue with the waiting ask?' | jq -c --arg key "$second_key" '. + {issue:$key,blocked_refs:[]}')
+child_binding=$(adapter project <<<"$child")
+child_close=$(jq -c --argjson binding "$child_binding" '. + {binding:$binding,actor:"Owner",outcome:"Continue."}' <<<"$child")
+child_outcome=$(adapter close <<<"$child_close" | jq -r '.outcome_id')
+assert_jq "a projected ask excludes a different ask's verified outcome on its own issue" "$(adapter events <<<"$settled")" \
+    "all(.events[]; .source_id != \"$child_outcome\")"
+
+legacy=a54c6f77-50d1-4001-8000-000000000001
+fixture legacy-root "$legacy"
+legacy_request=$(jq -cn --arg root "$legacy"     '{origin:"old-origin",id:"prior-ask",issue:"OTHER-2",comment:$root,actor:"Owner",outcome:"Continue."}')
+export OWNER_ASK_LOSE_OUTCOME=1
+legacy_outcome=$(LINEAR_OWNER_ASK_TEAM='' LINEAR_OWNER_ASK_PROJECT='' adapter settle-legacy <<<"$legacy_request")
+unset OWNER_ASK_LOSE_OUTCOME
+assert_jq "a retained failure is settled under the exact original comment offline from projection settings" "$legacy_outcome" \
+    '.comment_id == "a54c6f77-50d1-4001-8000-000000000001" and .outcome_id == "254c6f77-50d1-4001-8000-000000000001"'
+assert_eq "a legacy replay keeps the already confirmed ruling" "$legacy_outcome" \
+    "$(adapter settle-legacy <<<"$(jq -c '.outcome = "A retry summary."' <<<"$legacy_request")")"
+if adapter settle-legacy <<<"$(jq -c '.issue = "OTHER-1"' <<<"$legacy_request")" >legacy-wrong 2>legacy-wrong-error; then
+    echo "legacy outcome accepted a parent on another issue" >&2
+    exit 1
+fi
+assert_contains "a legacy outcome refuses a parent from another issue" "$(<legacy-wrong-error)" "legacy-comment-binding-conflict"
+fixture replace-owner "$second_key"
+mixed=$(adapter events <<<"$settled")
+assert_jq "a conflicting owner binding leaves the other ask readable" "$mixed" \
+    '.failures == [{origin:"origin-fixture",id:"two",key:.failures[0].key,
+      cause:"issue-binding-conflict",subject:.failures[0].key}] and
+     (.bindings | map(.id)) == ["one"] and (.events | length) == 3'
+fixture remove-issue "$second_key"
+assert_jq "a confirmed missing issue leaves the other ask readable" "$(adapter events <<<"$settled")" \
+    '(.failures | map(.cause)) == ["bound-issue-missing"] and (.bindings | map(.id)) == ["one"]'
+if OWNER_ASK_FAIL_LOOKUP="$second_key" adapter events <<<"$settled" >unread 2>unread-error; then
+    echo "unread API lookup should refuse the whole batch" >&2
+    exit 1
+fi
+assert_eq "an unread API lookup prints no partial snapshot" "$(<unread)" ""

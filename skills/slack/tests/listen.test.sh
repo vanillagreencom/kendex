@@ -128,8 +128,20 @@ assert_eq "$(answers "$ROOT")" "$ASK text owner C001:$R1 keep
 $ASK text owner C001:$R2 and keep the tests" "both replies land once as answers to the ask"
 assert_eq "$(sk_reactions C001 "$R1") $(sk_reactions C001 "$R2")" "eyes eyes" "both answers get eyes"
 assert_eq "$(sk_lm "$ROOT" pending --item overseer --to owner | jq -r '.id')" "$ASK" "an answered ask stays pending"
-assert_eq "$(sk_state "[.messages.C001[] | select(.user == \"UBOT\" and .thread_ts == \"$ASK_TS\")] | length")" "0" "the relay posts no text in the ask's thread"
+assert_eq "$(sk_state "[.messages.C001[] | select(.user == \"UBOT\" and .thread_ts == \"$ASK_TS\")] | length")" "0" "the relay posts no text when it delivers a reply"
+sk_lm "$ROOT" notice --item overseer --to owner --ref "$ASK" \
+  --file "$(sk_text clarify 'What did you decide or do?')" >"$SK_TMP/clarification.out"
 sk_poll "$ROOT"
+sk_poll "$ROOT"
+assert_eq "$(sk_state '[.messages.C001[] | select(.text == "What did you decide or do?") | .thread_ts] | join(" ")')" \
+  "$ASK_TS" "a clarification notice reaches the original ask thread once"
+jq -cn --arg ask "$ASK" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  '{id: ($ask + "-projection"), re: $ask, kind: "owner-projection", at: $at, text: "",
+   projection: {binding: {url: "https://linear.app/fixture/issue/BRAD-1"}}}' >>"$(sk_box "$ROOT")/to-overseer.jsonl"
+sk_poll "$ROOT"
+sk_poll "$ROOT"
+assert_eq "$(sk_state '[.messages.C001[] | select(.text | contains("https://linear.app/fixture/issue/BRAD-1")) | .thread_ts] | join(" ")')" \
+  "$ASK_TS" "an issue confirmed after posting adds one link to the original thread"
 assert_eq "$(answers "$ROOT" | wc -l | tr -d ' ')" "2" "a replay lands no extra answer"
 sk_lm "$ROOT" resolve --item overseer --id "$ASK" >/dev/null
 assert_eq "$(sk_lm "$ROOT" pending --item overseer --to owner)" "" "explicit resolve drops the answered ask"
@@ -767,12 +779,9 @@ while read -r mode close; do
   assert_eq "$(jq -s --arg source "$LATE_CLOSE" '[.[] | select(.t == "resolved" and .source == $source)] | length' "$(sk_journal "$LATE")")" "1" "$mode/$close: restart and compaction retain closure consumption"
   LATE_REPLY="$(sk_inject "$LATE_CH" U001 'after close' "$LATE_TS")"
   sk_poll "$LATE" SLACK_THREAD_DAYS=1
-  if [ "$mode" = legacy ]; then
-    assert_has "$(directives "$LATE")" "$LATE_CH:$LATE_REPLY after close" "$mode/$close: the retained close routes a later reply as a directive"
-  else
-    assert_eq "$(jq -cr --arg key "$LATE_CH:$LATE_REPLY" 'select(.delivery_id == $key) | [.kind,.re,.sender,.text,.owner_question.text]' "$(sk_box "$LATE")/to-lane.jsonl")" \
-      "[\"answer\",\"$LATE_ASK\",\"owner\",\"after close\",\"Late close?\"]" "$mode/$close: the retained presentation routes a later reply to the closed ask"
-  fi
+  sk_poll "$LATE" SLACK_THREAD_DAYS=1
+  assert_eq "$(jq -cr --arg key "$LATE_CH:$LATE_REPLY" 'select(.delivery_id == $key) | [.kind,.re,.sender,.text,.owner_question.text,.ask_status]' "$(sk_box "$LATE")/to-lane.jsonl")" \
+    "[\"answer\",\"$LATE_ASK\",\"owner\",\"after close\",\"Late close?\",\"closed\"]" "$mode/$close: a retained ask routes a later reply once with its original question and closed status"
 done <<'ROWS'
 current explicit
 legacy explicit
@@ -1070,21 +1079,23 @@ sk_mutant resolve relay.py '(                outcome, answer_id = self\.mail\.an
 EPS="$(sk_new_root eps)"
 legacy_mailbox "$EPS" || exit 1
 sk_bind "$EPS"
-sk_lm "$EPS" ask --item overseer --to owner --file "$(sk_text q4 'Which?')" --options a,b --recommend a --effect none >/dev/null
+sk_lm "$EPS" ask --item overseer --to owner --file "$(sk_text q4 'Which?')" --options a,b --recommend a --effect none >"$SK_TMP/eps.out"
+EPS_ASK="$(sed 's/^id=//' "$SK_TMP/eps.out")"
 sk_poll "$EPS"
 EPS_CH="$(sk_channel "$EPS")"
 ASK4_TS="$(sk_state ".messages.${EPS_CH}[] | select(.text | contains(\"Which?\")) | .ts")"
 sk_inject "$EPS_CH" U001 'b' "$ASK4_TS" >/dev/null
 sk_poll "$EPS"
+EPS_PENDING="$(sk_lm "$EPS" pending --item overseer --to owner | jq -r '.id')"
 sk_inject "$EPS_CH" U001 'and another answer' "$ASK4_TS" >/dev/null
 sk_poll "$EPS"
 CONTROL_FAIL="$SK_FAIL"
 CONTROL_RC=0
 CONTROL_OUT="$(
-  assert_eq "$(answers "$EPS" | wc -l | tr -d ' ')" "2" "control probe: both replies remain answers"
+  assert_eq "$EPS_PENDING=$(answers "$EPS" | wc -l | tr -d ' ')" "$EPS_ASK=2" "control probe: the first reply leaves the ask open and both replies remain answers"
   [ "$SK_FAIL" = "$CONTROL_FAIL" ]
 )" || CONTROL_RC=$?
-assert_eq "$CONTROL_RC" "1" "control: restoring close on the first reply turns the two-answer assertion red"
+assert_eq "$CONTROL_RC" "1" "control: restoring close on the first reply fails the open-ask assertion"
 sk_bin_reset
 
 # Keep the resolution route and envelope, but suppress its journal append.

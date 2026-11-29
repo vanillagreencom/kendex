@@ -421,11 +421,9 @@ issue_supersession_valid() {
 # filing bar on or off.
 #
 # STORED is the issue's current description, which `issues update` passes. A
-# body equal to it apart from a leading owner action line only places,
-# replaces or removes that line, as the mailbox owner ask, its rollback and
-# close and the orch watch's repair do; it is judged on that line's length
-# alone, so an ask on a body filed in the older header-first form is written
-# without notes on text its writer did not author.
+# body equal to it apart from a retained legacy owner action line is judged
+# on that line alone. This lets a client update a historical description
+# without new advisories about unchanged header-first text.
 # Every other body, and every body with no STORED, takes the full check.
 ISSUE_HEADER_MAX=500
 require_issue_header_shape() {

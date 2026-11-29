@@ -728,7 +728,7 @@ fn a_launch_over_a_done_record_is_judged_as_a_first_launch() {
 /// `ORCH_DELIVERY=push-base` before the holder's review, and under `pr`
 /// with the holder in its review. Under `push-base` with the holder in its
 /// review it is relaunched, the publication taking the order, over its kept
-/// sets. Only the Location row plants an item, so the others read none.
+/// sets. Only the Location row needs paths from the item's current read.
 #[test]
 fn a_relaunch_meets_a_live_holder_of_its_recorded_path_and_is_never_joined() {
     let set: &[&str] = &["docs/x.md", "src/a.sh"];
@@ -751,6 +751,8 @@ fn a_relaunch_meets_a_live_holder_of_its_recorded_path_and_is_never_joined() {
         fleet.init_item("KEN-H", "ken-h");
         if touched.is_none() {
             fleet.item("KEN-R", "`docs/x.md`, `src/a.sh`", 0, &[]);
+        } else {
+            fleet.plant("KEN-R", json!({}));
         }
         let harness = Owned::sleep();
         let mut stopped = holder("KEN-R", "stopped", None, touched);
@@ -846,6 +848,7 @@ fn a_yielding_holder_whose_set_cannot_be_read_blocks_no_launch() {
     let fleet = Fleet::new();
     fleet.init_fleet();
     fleet.item("KEN-F", "`src/a.sh`", 0, &[]);
+    fleet.plant("KEN-R", json!({}));
     // KEN-S's item is planted nowhere, so its read fails.
     fleet.write_lanes(vec![
         holder("KEN-S", "stopped", None, None),
@@ -874,8 +877,8 @@ const RELEASED_BUNDLE_REPLY: &str = r#"{"id":"CC-8","identifier":"CC-8","uuid":"
 /// tracker cannot answer for refuses `launch-blocked-unread` naming it; a
 /// reply with no launch-blocker field refuses `launch-blocked-unread`
 /// naming its node, for the item itself and for an ancestor; a chain with
-/// no blocker admits; and a relaunch over a recorded lane reads no item at
-/// all.
+/// no blocker admits. A relaunch reads the item's current owner-ask binding
+/// without revisiting ancestors and the blockers judged at admission.
 #[test]
 fn a_launch_under_a_container_ancestor_holding_a_blocker_is_refused_before_any_record() {
     let fleet = Fleet::new();
@@ -940,9 +943,98 @@ fn a_launch_under_a_container_ancestor_holding_a_blocker_is_refused_before_any_r
     assert_eq!(admitted["ok"], true, "{admitted}");
     assert_eq!(
         reads_since(11),
-        Vec::<String>::new(),
-        "a recorded lane's relaunch keeps the item judgement of its admission"
+        vec![read("CC-7")],
+        "a relaunch rechecks the binding without rereading ancestors"
     );
+}
+
+#[test]
+fn an_owner_ask_issue_cannot_start_or_relaunch_a_lane() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    let launch_issue = |item| fleet.op(&launch(item, &fleet.state_dir()));
+    fleet.plant("CC-2", json!({}));
+    let launched = reply(&launch_issue("CC-2"));
+    assert_eq!(launched["ok"], true, "{launched}");
+    let before = fleet.fleet();
+    for (item, uuid) in [
+        ("CC-1", "e7f2fd18-c56c-4b4a-89eb-262808e89145"),
+        ("CC-2", "7d6dbfad-8fc9-4b62-8aed-45e04c3b80cf"),
+    ] {
+        fleet.plant(
+            item,
+            json!({
+                "id": uuid,
+                "description": format!("<!-- kendex-owner-ask: {uuid} -->\nShould we proceed?"),
+            }),
+        );
+        let (key, fields) = refusal(&launch_issue(item));
+        assert_eq!(key, "item-ineligible");
+        assert_eq!(fields, pairs(&[("item", item), ("cause", "owner-ask")]));
+        assert_eq!(fleet.fleet(), before, "{item} wrote no intent or lane");
+    }
+}
+
+#[test]
+fn a_bare_done_owner_ask_keeps_its_origin_blocked_until_the_mailbox_closes_it() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    let uuid = "de3cda2b-893c-474b-99fc-7dd70d130b62";
+    // A temporarily completed blocker is absent from blocked_by_launch.
+    fleet.plant(
+        "CC-1",
+        json!({
+            "id": uuid,
+            "inverseRelations": {"nodes": [{
+                "id": "relation-uuid", "type": "blocks",
+                "issue": {"id": "ask-uuid", "identifier": "OWNER-1", "title": "May we proceed?",
+                          "state": {"name": "Done", "type": "completed"}}
+            }]},
+        }),
+    );
+    fleet.item_under("CC-2", "CC-1", &[]);
+    fleet.item_under("CC-3", "CC-2", &[]);
+    let state = fleet.state_dir();
+    let owner_box = state.join("tmp/lane-mail/overseer");
+    std::fs::create_dir_all(&owner_box).unwrap();
+    let ask = json!({"id":"ask-1","kind":"ask","to":"owner","issue":"old-spelling","text":"May we proceed?"});
+    let binding = json!({
+        "kind":"owner-projection","re":"ask-1",
+        "projection":{
+            "key":"ask-uuid",
+            "binding":{
+                "issue_id":"ask-uuid",
+                "identifier":"OWNER-1",
+                "url":"https://linear.app/test/issue/OWNER-1",
+                "relations":[{"id":"relation-uuid","issue_id":uuid}]
+            }
+        }
+    });
+    std::fs::write(
+        owner_box.join("to-overseer.jsonl"),
+        format!("{ask}\n{binding}\n"),
+    )
+    .unwrap();
+    let selected = [
+        ("LINEAR_OWNER_ASK_TEAM", "OWNER"),
+        ("LINEAR_OWNER_ASK_PROJECT", "Owner asks"),
+    ];
+    let before = fleet.fleet();
+    for item in ["CC-1", "CC-3"] {
+        let (key, fields) = refusal(&fleet.op_with(&launch(item, &state), &selected));
+        assert_eq!(key, "launch-blocked");
+        assert_eq!(fields, pairs(&[("item", item), ("blockers", "OWNER-1")]));
+        assert_eq!(fleet.fleet(), before);
+    }
+    let resolution =
+        json!({"id":"answer-1","kind":"resolution","re":"ask-1","by":"explicit","closes":true});
+    std::fs::write(owner_box.join("to-lane.jsonl"), format!("{resolution}\n")).unwrap();
+    for item in ["CC-1", "CC-3"] {
+        assert_eq!(
+            reply(&fleet.op_with(&launch(item, &state), &selected))["ok"],
+            true
+        );
+    }
 }
 
 /// At the holder: a holder whose touched set cannot be read, its record
@@ -1360,6 +1452,7 @@ fn an_admitted_folder_entry_without_its_slash_holds_the_files_under_it() {
     }));
     assert_eq!(reply(&out)["ok"], true, "in scope: {}", stderr(&out));
 
+    fleet.plant("KEN-RS", json!({}));
     let mut stopped = holder("KEN-RS", "stopped", None, Some(&["src/sub"]));
     stopped["mail_root"] = json!(checkout);
     let mut live = holder("KEN-H", "running", Some(&harness), Some(&["src/sub/a.rs"]));

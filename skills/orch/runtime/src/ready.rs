@@ -28,7 +28,7 @@ use agent_runtime::harness::Harness;
 use agent_runtime::host;
 
 use crate::error::{Error, Result};
-use crate::settings::{ORCH_SETUP, OwnerAsks, Settings};
+use crate::settings::{ORCH_SETUP, Settings};
 
 /// A wrapper's exit for a runtime whose sources are unbuilt.
 const SETUP_REQUIRED: i32 = 69;
@@ -171,7 +171,7 @@ enum Need {
     /// probe judges it on `PATH`: present, and the kernel lets it make an
     /// unprivileged user namespace.
     Confined,
-    /// The owner-ask keys: each key the settings leave unset is lacking.
+    /// The missing keys for an opted-in owner-ask projection.
     OwnerAsks,
 }
 
@@ -309,13 +309,12 @@ fn judge_needs(duty: Duty, settings: &Settings, confined: bool) -> Result<Vec<Un
                 .map(|(name, cause, fix)| (program(name), cause, fix))
                 .into_iter()
                 .collect(),
-            Need::OwnerAsks => match &settings.reads.owner_asks {
-                OwnerAsks::Configured(_) => Vec::new(),
-                OwnerAsks::Unset(keys) => keys
-                    .iter()
-                    .map(|key| (Lack::Setting(key), "unset", format!("set-{key}")))
-                    .collect(),
-            },
+            Need::OwnerAsks => settings
+                .reads
+                .owner_asks
+                .missing()
+                .map(|key| (Lack::Setting(key), "unset", format!("set-{key}")))
+                .collect(),
         };
         lacking.extend(found.into_iter().map(|(lacks, cause, fix)| Unready {
             duty,

@@ -164,15 +164,13 @@ pub const EXTERNAL_TRIAGE_KEY: &str = "ORCH_EXTERNAL_TRIAGE";
 /// separated by whitespace, lowercased and deduplicated as the shell
 /// `orch_connected_repos` reads them.
 pub const CONNECTED_REPOS_KEY: &str = "ORCH_CONNECTED_REPOS";
-/// The owner's tracker account, whose comments answer a tracker-posted ask
-/// (`mailbox-append.sh` `owner_tracker_settings`); `KENDEX_USER_EMAIL`
-/// stands in when unset.
+/// The owner assigned to Linear ask issues.
 pub const OWNER_EMAIL_KEY: &str = "ORCH_OWNER_EMAIL";
 /// The fallback for `ORCH_OWNER_EMAIL`.
 pub const USER_EMAIL_KEY: &str = "KENDEX_USER_EMAIL";
-/// The label a tracker-posted ask carries; the owner-answer read is
-/// configured only with both the label and an email.
-pub const OWNER_ASK_LABEL_KEY: &str = "ORCH_OWNER_ASK_LABEL";
+/// The destination team and project that opt the mailbox into projection.
+pub const OWNER_ASK_TEAM_KEY: &str = "LINEAR_OWNER_ASK_TEAM";
+pub const OWNER_ASK_PROJECT_KEY: &str = "LINEAR_OWNER_ASK_PROJECT";
 /// The `harness[@host]:model:effort` entries a lane launch walks
 /// (`lane walk`); unset, a launch takes the model it names.
 pub const LANE_PREFERENCE_KEY: &str = "ORCH_LANE_PREFERENCE";
@@ -299,7 +297,8 @@ const READ_KEYS: &[&str] = &[
     CONNECTED_REPOS_KEY,
     OWNER_EMAIL_KEY,
     USER_EMAIL_KEY,
-    OWNER_ASK_LABEL_KEY,
+    OWNER_ASK_TEAM_KEY,
+    OWNER_ASK_PROJECT_KEY,
     STATE_DIR_KEY,
     CLOSE_SECS_KEY,
     WORKTREE_CLI_KEY,
@@ -460,32 +459,36 @@ pub enum Audit {
     Off,
 }
 
-/// The owner's tracker account and the label a tracker-posted ask carries,
-/// read together: the owner-answer read is configured only with both
-/// (`mailbox-append.sh` `owner_tracker_settings`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwnerTracker {
-    pub email: String,
-    pub label: String,
-}
-
-/// The owner-ask keys as `owner_tracker_settings` judges them: both set, or
-/// the keys left unset, in its order, the owner account named
-/// `ORCH_OWNER_EMAIL` though `KENDEX_USER_EMAIL` also sets it, as
-/// `lane-mail ask --issue` names them in its refusal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OwnerAsks {
-    Configured(OwnerTracker),
-    Unset(Vec<&'static str>),
+/// The owner-answer pass's settings at the watch's checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OwnerAsks {
+    team: Option<String>,
+    project: Option<String>,
+    email: Option<String>,
 }
 
 impl OwnerAsks {
-    /// The account and the label, where both are set.
-    pub fn configured(&self) -> Option<&OwnerTracker> {
-        match self {
-            OwnerAsks::Configured(owner) => Some(owner),
-            OwnerAsks::Unset(_) => None,
-        }
+    pub(crate) fn selected(&self) -> bool {
+        self.team.is_some() || self.project.is_some()
+    }
+
+    pub(crate) fn answer_pass_enabled(&self) -> bool {
+        self.selected() || self.email.is_some()
+    }
+
+    pub(crate) fn missing(&self) -> impl Iterator<Item = &'static str> {
+        self.values()
+            .into_iter()
+            .filter(|(_, value)| self.selected() && value.is_none())
+            .map(|(key, _)| key)
+    }
+
+    pub(crate) fn values(&self) -> [(&'static str, Option<&str>); 3] {
+        [
+            (OWNER_ASK_TEAM_KEY, self.team.as_deref()),
+            (OWNER_ASK_PROJECT_KEY, self.project.as_deref()),
+            (OWNER_EMAIL_KEY, self.email.as_deref()),
+        ]
     }
 }
 
@@ -1127,17 +1130,12 @@ pub fn load(
             connected_repos.push(entry);
         }
     }
-    let owner_asks = match (
-        get(OWNER_EMAIL_KEY).or_else(|| get(USER_EMAIL_KEY)),
-        get(OWNER_ASK_LABEL_KEY),
-    ) {
-        (Some(email), Some(label)) => OwnerAsks::Configured(OwnerTracker {
-            email: email.to_owned(),
-            label: label.to_owned(),
-        }),
-        (Some(_), None) => OwnerAsks::Unset(vec![OWNER_ASK_LABEL_KEY]),
-        (None, Some(_)) => OwnerAsks::Unset(vec![OWNER_EMAIL_KEY]),
-        (None, None) => OwnerAsks::Unset(vec![OWNER_ASK_LABEL_KEY, OWNER_EMAIL_KEY]),
+    let owner_asks = OwnerAsks {
+        team: get(OWNER_ASK_TEAM_KEY).map(str::to_owned),
+        project: get(OWNER_ASK_PROJECT_KEY).map(str::to_owned),
+        email: get(OWNER_EMAIL_KEY)
+            .or_else(|| get(USER_EMAIL_KEY))
+            .map(str::to_owned),
     };
     let reads = ReadSettings {
         tracker_cli: program(TRACKER_CLI_KEY, TRACKER_CLI_DEFAULT),
@@ -1731,8 +1729,7 @@ mod tests {
             .collect()
     }
 
-    /// The read duties' keys: each default and shape, and the owner tracker
-    /// configured only by both its halves, each half left unset named.
+    /// The read duties' keys and the opt-in projection settings.
     #[test]
     fn the_read_duties_keys_take_their_defaults_and_shapes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1745,7 +1742,7 @@ mod tests {
                 pr_watch_cli: roots.project.join(PR_WATCH_CLI_DEFAULT),
                 security_alert_token_file: None,
                 connected_repos: Vec::new(),
-                owner_asks: OwnerAsks::Unset(vec!["ORCH_OWNER_ASK_LABEL", "ORCH_OWNER_EMAIL"]),
+                owner_asks: OwnerAsks::default(),
             }
         );
         let settings = load(
@@ -1756,7 +1753,8 @@ mod tests {
                 (SECURITY_ALERT_TOKEN_FILE_KEY, "/run/token"),
                 (CONNECTED_REPOS_KEY, " Owner/Repo\tother/one owner/repo "),
                 (USER_EMAIL_KEY, "user@example.com"),
-                (OWNER_ASK_LABEL_KEY, "owner-ask"),
+                (OWNER_ASK_TEAM_KEY, "OWNER"),
+                (OWNER_ASK_PROJECT_KEY, "Owner asks"),
             ]),
             &FLAGS,
         )
@@ -1768,44 +1766,29 @@ mod tests {
                 pr_watch_cli: PathBuf::from("/opt/pr-watch.sh"),
                 security_alert_token_file: Some(PathBuf::from("/run/token")),
                 connected_repos: vec!["owner/repo".to_owned(), "other/one".to_owned()],
-                owner_asks: OwnerAsks::Configured(OwnerTracker {
-                    email: "user@example.com".to_owned(),
-                    label: "owner-ask".to_owned(),
-                }),
+                owner_asks: OwnerAsks {
+                    team: Some("OWNER".to_owned()),
+                    project: Some("Owner asks".to_owned()),
+                    email: Some("user@example.com".to_owned()),
+                },
             }
         );
-        // The owner's own key outranks the user email; a label alone or an
-        // email alone configures nothing and names the other half, the
-        // account by the owner's key whichever email key stands.
+        // An explicit owner email wins and does not select projection.
         let both = load(
             &roots,
             &env(&[
                 (OWNER_EMAIL_KEY, "owner@example.com"),
                 (USER_EMAIL_KEY, "user@example.com"),
-                (OWNER_ASK_LABEL_KEY, "owner-ask"),
             ]),
             &FLAGS,
         )
         .unwrap();
         assert_eq!(
-            both.reads.owner_asks.configured().map(|o| o.email.as_str()),
+            both.reads.owner_asks.email.as_deref(),
             Some("owner@example.com")
         );
-        for (half, unset) in [
-            (
-                (OWNER_EMAIL_KEY, "owner@example.com"),
-                "ORCH_OWNER_ASK_LABEL",
-            ),
-            ((USER_EMAIL_KEY, "user@example.com"), "ORCH_OWNER_ASK_LABEL"),
-            ((OWNER_ASK_LABEL_KEY, "l"), "ORCH_OWNER_EMAIL"),
-        ] {
-            let one = load(&roots, &env(&[half]), &FLAGS).unwrap();
-            assert_eq!(
-                one.reads.owner_asks,
-                OwnerAsks::Unset(vec![unset]),
-                "{half:?}"
-            );
-        }
+        assert!(!both.reads.owner_asks.selected());
+        assert!(both.reads.owner_asks.missing().next().is_none());
     }
 
     /// The three watch keys read through their own grammars, never the

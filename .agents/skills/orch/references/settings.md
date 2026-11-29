@@ -147,15 +147,17 @@ See [orch-env](../scripts/orch-env) for the mode and its composed defaults, [age
 | `PM_CREATE_AUTONOMY` | Audit creation and cancellation: project-management's README. |
 | `AGENT_RUNTIME_QUESTION_TOOL` | `off` or `overseer`: whether a launched controller keeps the harness's question dialog. |
 | `ORCH_ASK_WAIT_MINUTES` | Minutes an owner ask waits when `lane-mail` gets no `--wait`. |
-| `ORCH_OWNER_EMAIL` | The owner's tracker account, whose comments answer a tracker-posted ask. |
-| `ORCH_OWNER_ASK_LABEL` | The label a tracker-posted ask carries. |
+| `LINEAR_OWNER_ASK_TEAM` | Destination team for ask issues. |
+| `LINEAR_OWNER_ASK_PROJECT` | Destination project for ask issues. |
+| `ORCH_OWNER_EMAIL` | The Linear account assigned to ask issues. |
 | `ORCH_VERIFY_SCHEDULE` | Free text naming where and how often `/orch verify` runs, such as a routine or a cron job on the base checkout. |
 
 The keys' rules, in the table's order:
 
 - `ORCH_USER_MODE`: the default is `engineer`. An unrecognized value uses the default.
 - `AGENT_RUNTIME_QUESTION_TOOL`: a worker never keeps the dialog.
-- `ORCH_OWNER_EMAIL`: the answer read needs both this key and `ORCH_OWNER_ASK_LABEL`.
+- Set both destination keys to project owner asks into Linear. Leave both unset for a mailbox-only installation.
+- `KENDEX_USER_EMAIL` supplies the owner account when `ORCH_OWNER_EMAIL` is unset.
 - `ORCH_VERIFY_SCHEDULE`: it starts nothing.
 - `ORCH_VERIFY_SCHEDULE`: a Stop with open boxes needs it: [oversee.md](../workflows/oversee.md) § 5.
 

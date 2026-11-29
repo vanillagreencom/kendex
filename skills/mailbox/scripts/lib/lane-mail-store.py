@@ -15,6 +15,7 @@ import sys
 import subprocess
 import tempfile
 import time
+import uuid
 
 
 # The shared class and timestamp definitions come from mailbox-append.sh.
@@ -50,6 +51,7 @@ def damaged($box; $after): first(damaged_lines($box)[] | select(. > $after)) // 
 | if $damaged.line != null then {damaged: $damaged} else
 objects(.lane) as $lane | objects(.over) as $over
 | [$lane[].envelope | select(.kind == "answer") | .re // empty] as $answered
+| [$lane[].envelope | select(owner_response) | .re // empty] as $owner_responses
 | [$lane[].envelope | select(overseer_mail_class == "close") | .re] as $closed
 | (if $in.receipts and $in.item == "overseer" then
      [$over[].envelope] | mailbox_answers else {} end) as $replies
@@ -75,7 +77,8 @@ objects(.lane) as $lane | objects(.over) as $over
         | select(.kind != "ask" or
           ((if .to == "owner" then $closed else $closed + $answered end) | index($envelope.id) | not))
         | select($in.to == "" or .to == $in.to)
-        | select($in.due == false or (.reserved != true and
+        | select($in.unanswered == false or ($owner_responses | index($envelope.id) | not))
+        | select($in.due == false or (.reserved != true and .ask_type != "task" and .clarification == null and
           ((.deadline // "" | at_epoch) as $d | $d != null and $d <= now))) | tojson]
       + (if $in.receipts then
           ["receipts cursor=\($in.receipt) count=\($in.lane.count) first=\($in.lane.first)"]
@@ -109,7 +112,7 @@ def validate_mailbox(box):
     for path in (box.parent, box, box / "to-overseer.jsonl", box / "to-lane.jsonl",
                  box / "to-overseer.jsonl.numbering", box / "to-lane.jsonl.numbering",
                  box / "to-overseer.jsonl.set-aside", box / "to-lane.jsonl.set-aside",
-                 box / "to-lane.cursor", box / "to-lane.cursor.lock", box / "to-lane.watch"):
+                 box / "to-lane.cursor", box / "to-lane.cursor.lock", box / "to-lane.watch", box / "origin"):
         try:
             mode = os.lstat(path).st_mode
         except (FileNotFoundError, NotADirectoryError):
@@ -349,16 +352,27 @@ def read_snapshot(fd, path, files=None):
             "numbers": numbers, "count": len(rows) + record["dropped"], "first": record["first"]}
 
 
-def cursor_put(path, count):
-    """Atomically replace a line count without replacing any reader lock inode."""
+def put_line(path, value):
+    """Atomically write a metadata line without replacing any lock inode."""
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
         scratch = Path(stream.name)
         try:
-            stream.write(f"{count}\n")
+            stream.write(f"{value}\n")
             stream.close()
             os.replace(scratch, path)
         finally:
             scratch.unlink(missing_ok=True)
+
+
+def mailbox_origin(box):
+    """Load or create the origin under the existing to-overseer file lock."""
+    path = box / "origin"
+    try:
+        value = uuid.UUID(path.read_text().strip())
+    except FileNotFoundError:
+        value = uuid.uuid4()
+        put_line(path, value)
+    return value
 
 
 def read_seen(box):
@@ -374,7 +388,7 @@ def read_seen(box):
     return int(value) if value.isascii() and value.isdecimal() else 0
 
 
-def read_mail(box, item, verb, after, receipts, to, due, peek, ack, jq_defs, deliver, snapshot=None):
+def read_mail(box, item, verb, after, receipts, to, due, peek, ack, jq_defs, deliver, unanswered="0", snapshot=None):
     """Read both inherited locked mailboxes and classify them with one jq."""
     cursor = box / "to-lane.cursor"
     files = None
@@ -390,7 +404,7 @@ def read_mail(box, item, verb, after, receipts, to, due, peek, ack, jq_defs, del
     value, seen, absent = read_cursor(box, reads_cursor, files)
     if verb == "inbox" and not value:
         try:
-            cursor_put(cursor, 0)
+            put_line(cursor, 0)
         except OSError:
             if peek != "1":
                 print(f"error\x1fwrite-failed\x1f{cursor}\x1f")
@@ -411,7 +425,7 @@ def read_mail(box, item, verb, after, receipts, to, due, peek, ack, jq_defs, del
     data = {"lane": lane, "over": over, "item": item, "verb": verb, "after": after,
             "receipts": receipts == "1", "to": to, "due": due == "1", "peek": peek == "1",
             "ack": int(ack) if ack else None, "seen": seen, "over_seen": over_seen, "receipt": receipt,
-            "directives": directives}
+            "directives": directives, "unanswered": unanswered == "1"}
     result = subprocess.run(["jq", "-c", jq_defs + READ_JQ], input=json.dumps(data).encode(),
                             capture_output=True, check=True,
                             env={key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ})
@@ -436,7 +450,7 @@ def read_mail(box, item, verb, after, receipts, to, due, peek, ack, jq_defs, del
     if verb == "inbox":
         try:
             if result["cursor"] is not None:
-                cursor_put(cursor, result["cursor"])
+                put_line(cursor, result["cursor"])
         except OSError:
             if peek != "1":
                 print(f"error\x1fwrite-failed\x1f{cursor}\x1f")
@@ -556,6 +570,12 @@ def plan(box, dest, cutoff, seen, jq_defs, set_aside=False):
                       if obj and obj.get("kind") == "owner-presentation" and isinstance(obj.get("re"), str)}
     delivered = {obj.get("re") for obj in objects[1]
                  if obj and obj.get("kind") == "owner-delivered" and isinstance(obj.get("re"), str)}
+    projected_asks = {obj["re"] for obj in objects[0]
+                      if obj and obj.get("kind") == "owner-projection" and isinstance(obj.get("re"), str)}
+    # An unconfirmed old publication can still have a replyable comment.
+    legacy_asks = {obj["re"] for obj in objects[0] if obj and isinstance(obj.get("re"), str)
+                   and (obj.get("kind") in ("owner-legacy-alias", "owner-legacy-settlement", "tracker-failed") or
+                        obj.get("kind") == "tracker-posted" and obj.get("tracker_comment"))}
     protected = set()
     links = []
     keep = []
@@ -571,10 +591,15 @@ def plan(box, dest, cutoff, seen, jq_defs, set_aside=False):
             presented = parent.get("envelope") if isinstance(parent, dict) else None
             awaiting_delivery = (isinstance(presented, str) and presented in presentations
                                  and obj.get("id") not in delivered)
-            # A Slack thread can still receive a live reply after the usual
-            # mailbox retention window, even if the ask has closed.
-            bound = (b == 0 and obj and isinstance(obj.get("id"), str)
-                     and (obj["id"] in presented_asks or obj["id"] in presentations))
+            # A bound conversation or an interrupted publication may need
+            # the closed exchange after the usual retention window.
+            legacy_pending = (obj and obj.get("kind") == "ask" and obj.get("to") == "owner"
+                              and obj.get("tracker_pending") is True)
+            bound = (b == 0 and obj and
+                     (isinstance(obj.get("id"), str) and
+                      (obj["id"] in presented_asks or obj["id"] in presentations or
+                       obj["id"] in projected_asks or obj["id"] in legacy_asks or
+                       obj.get("projection_requested") is True or legacy_pending)))
             retain = (at is None or at >= cutoff or unread or open_ask or awaiting_delivery or bound
                       or (b == 1 and i == directive_to_keep))
             selected.append(retain)
@@ -662,7 +687,9 @@ def main():
     elif op == "snapshot":
         snapshot(int(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
     elif op == "cursor-put":
-        cursor_put(Path(sys.argv[2]), int(sys.argv[3]))
+        put_line(Path(sys.argv[2]), int(sys.argv[3]))
+    elif op == "origin":
+        print(mailbox_origin(Path(sys.argv[2])))
     elif op in ("read", "read-cached"):
         args = sys.argv[2:]
         snapshot_dir = args.pop(0) if op == "read-cached" else None

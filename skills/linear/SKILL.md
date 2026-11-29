@@ -35,6 +35,7 @@ tags: [integration]
 ## Commands
 
 - `issues get <ID>` answers the issue with its children to three levels.
+- Issue reads in safe and compact formats expose `owner_ask` for the mailbox projection.
 - Safe output flattens those children into `children` rows. Each row carries its `depth`, 0 for a direct child.
 - `pending_count` counts the open children.
 - A field `issues get` does not carry, such as the GitHub issues Linear's GitHub sync links the issue to (`syncedWith`), is a `graphql` read.
@@ -53,7 +54,7 @@ Schema reference over ctx7: `/websites/studio_apollographql_public_linear-api_va
 - When a brief cites a repository path that does not exist: [patterns/workflow-actions.md § Resolve a cited artifact](patterns/workflow-actions.md#resolve-a-cited-artifact).
 - When selecting, checking or renewing the credential a command uses, or when a write's attribution matters: [references/authentication.md](references/authentication.md).
 - When starting, stopping or reading the request journal: [references/request-journal.md](references/request-journal.md).
-- Before a write that attaches a file, records a relation, depends on an option's behavior or checks completion before merge: [references/writes.md](references/writes.md).
+- Before configuring the mailbox projection, attaching a file, recording a relation, checking an option or verifying completion before merge: [references/writes.md](references/writes.md).
 
 ## Reads
 

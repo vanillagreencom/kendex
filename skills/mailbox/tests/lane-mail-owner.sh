@@ -2,8 +2,7 @@
 # lane-mail's owner channel: the typed fields an overseer ask and notice carry,
 # `resolve` closing an owner ask exactly once, `--delivery-id` landing an ask or send
 # once under the lock, `events` reading both files, `pending --to` and
-# `--due`, and owner-answers over an owner listing past the kernel's limit for
-# one argument. Each case builds an overseer checkout under TMP_ROOT and drives the
+# `--due`. Each case builds an overseer checkout under TMP_ROOT and drives the
 # real script; the lane-side verbs are tests/lane-mail.sh. The must-fail
 # controls close the file, one per rule, each a copy of lane-mail or the
 # library it sources with that rule removed: the one resolution, the delivery
@@ -354,12 +353,16 @@ race_repeats() { # NAME MODE ACTION LIB
   if [ "$mode" = hosted ]; then args+=(--host); box="$REMOTE_DISK$box"; fi
   mkdir -p -- "${box%/*}" "$TMP_ROOT/repeat-home"
   : > "$box"
+  if [ "$action" = ask ]; then
+    printf 'd3433986-a084-4bbe-b9a4-bbbf6887f152\n' >"${box%/*}/origin"
+  fi
   printf 'one progress report\n' > "$TMP_ROOT/repeat.txt"
   hold_lock "$box" "$name" & holder=$!
   await_marker "$TMP_ROOT/$name.taken" || exit 1
   for n in 1 2; do
     (cd -- "$sender" && rc=0
       env -i GIT_CEILING_DIRECTORIES="$GIT_CEILING_DIRECTORIES" PATH="$TMP_ROOT/clock-bin:$PATH" HOME="$TMP_ROOT/repeat-home" LC_ALL=C \
+        AGENT_RUNTIME_CACHE="${AGENT_RUNTIME_CACHE:-}" \
         STUB_CLOCK="$STUB_CLOCK" STUB_REAL_DATE="$STUB_REAL_DATE" STUB_REAL_SLEEP="$STUB_REAL_SLEEP" \
         RACE_MARKER="$TMP_ROOT/$name-$n.waiting" ORCH_LANE_HOST="$FIXTURE_HOST" \
         LANE_HOST_STUB_LOG="$STUB_LOG" LANE_HOST_STUB_DIR="$REMOTE_DISK" LANE_HOST_STUB_LIB="$lib" \
@@ -960,7 +963,9 @@ lm resolve --item overseer --id "$ASK" --text "$(text a 'keep it')" --delivery-i
 assert_eq "$RC=$OUT=$(wc -l < "$BOX/to-lane.jsonl" | tr -d ' ')" "0=lane-mail: resolved id=$ASK by=text answer=$ANSWER=2" \
   "the same delivery resolving again gets the same line and appends nothing"
 lm resolve --item overseer --id "$ASK" --text "$(text a 'cut it')" --delivery-id slack:C1:2.2
-assert_eq "$RC=$ERR" "2=lane-mail: resolved-already=$ASK id=$ANSWER" "another delivery is refused as resolved already"
+assert_eq "$RC=$OUT" "0=lane-mail: resolved id=$ASK by=text answer=$ANSWER" "a later resolution attempt reports the first close"
+assert_eq "$(field "$BOX/to-lane.jsonl" 'select(.delivery_id == "slack:C1:2.2") | .late')" "true" \
+  "a distinct later answer carries the closed ask"
 lm resolve --item overseer --id "$ASK" --default
 assert_eq "$RC=$ERR" "2=lane-mail: resolved-already=$ASK id=$ANSWER" "the deadline's default cannot override the owner's answer"
 
@@ -993,7 +998,8 @@ assert_eq "$RC=$OUT" "0=" "the deadline drops the answered ask"
 lm send --item overseer --re "$ASK" --delivery-id slack:1 --file "$(text a 'keep it')"
 assert_eq "${ERR%% id=*}" "lane-mail: delivery-repeated=slack:1" "a replay after close still names the answer"
 lm send --item overseer --re "$ASK" --delivery-id slack:3 --file "$(text a 'more words')"
-assert_eq "${ERR%% id=*}" "lane-mail: resolved-already=$ASK" "new answer delivery after close is refused"
+assert_eq "$RC=$(field "$BOX/to-lane.jsonl" 'select(.late == true) | .ask_status')" "0=closed" \
+  "a keyed answer after close reaches the original closed ask"
 
 # Retained rows come from the pre-1.3 resolve --text/--default producer, with
 # no closes field. Their by is a string, so they read as owner answers, and
@@ -1117,84 +1123,6 @@ lm events --item overseer
 assert_eq "$RC=$(jq -r 'select(.box == "to-overseer") | "\(.line)/\(.count)"' <<<"$OUT" | paste -sd, -)" "0=1/5,4/5" \
   "events keeps physical offsets and counts across filtered lines left by an interrupted writer"
 
-# --- owner-answers over a large owner listing ----------------------------------
-# The lane holds a whole copy of the mailbox package and a tracker fixture where
-# that copy finds the optional Linear skill, so no row reaches a real tracker.
-# The fixture lists the owner's labelled items with every description, as
-# `issues list --format=safe` does.
-new_repo owner_listing
-rm -- "$LANE/.agents/skills/mailbox/scripts"
-cp -R "$REPO_ROOT/skills/mailbox/." "$LANE/.agents/skills/mailbox/"
-OWNER_MAIL="$LANE/.agents/skills/mailbox/scripts/lane-mail"
-TRACKER_DIR="$LANE/.agents/skills/linear/scripts"
-mkdir -p "$TRACKER_DIR"
-cat > "$TRACKER_DIR/linear.sh" <<'SH'
-#!/usr/bin/env bash
-set -euo pipefail
-FIXTURE="${BASH_SOURCE[0]%/*}"
-case "$1:$2" in
-  users:list) printf '[{"id":"owner","name":"Owner","email":"owner@example.test","display_name":"owner"}]\n' ;;
-  teams:keys) printf '{"urlKey":"workspace","keys":["KEN"]}\n' ;;
-  issues:list) cat "$FIXTURE/items" ;;
-  issues:bulk-get) printf '[{"id":"%s","uuid":"uuid-%s"}]\n' "$3" "$3" ;;
-  issues:update) printf '{}\n' ;;
-  graphql:--query)
-    case "$3" in
-      'query OwnerTrackerComment('*)
-        printf '%s\n' '{"comment":{"bodyData":"{\"type\":\"doc\",\"content\":[{\"type\":\"suggestion_userMentions\",\"attrs\":{\"id\":\"owner\"}}]}"}}' ;;
-      'query OwnerTracker('*) printf '{"issue":{"description":"Body","assignee":null,"labels":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}\n' ;;
-      *) exit 1 ;;
-    esac ;;
-  comments:owner-questions) printf '"question"\n' ;;
-  comments:create) printf '{"success":true,"data":{"comment":{"id":"question"}}}\n' ;;
-  comments:react) printf '{"success":true,"data":{"reaction":{"emoji":"eyes"}}}\n' ;;
-  comments:bulk-list) cat "$FIXTURE/comments" ;;
-  *) exit 1 ;;
-esac
-SH
-chmod +x "$TRACKER_DIR/linear.sh"
-# KEN-7 already opens with its action line, so the pass repairs no description.
-jq -cn '[{id: "KEN-7", uuid: "uuid-KEN-7", assignee: "Owner",
-    description: "**Owner, what you do:** Approve change\n\nBody"}]
-  + [range(100; 165) | {id: "KEN-\(.)", uuid: "uuid-KEN-\(.)", assignee: "Owner", description: ("Long body. " * 300)}]' \
-  > "$TRACKER_DIR/items"
-jq -cn '{"KEN-7": [{id: "question", body: "Question", user_email: "bot@example.test", created_at: "2026-01-02T00:00:00Z"}]}' \
-  > "$TRACKER_DIR/comments"
-owner_listing() { # ARGS... — lm through the lane's copy, owner tracker settings set.
-  ORCH_OWNER_EMAIL=owner@example.test ORCH_OWNER_ASK_LABEL=owner-gated LANE_MAIL_BIN="$OWNER_MAIL" lm "$@"
-}
-owner_listing ask --item overseer --to owner --issue KEN-7 --do 'Approve change' --options approve,hold \
-  --recommend approve --effect none --file "$(text listing-q 'Approve this change?')"
-LISTING_ASK="${OUT#id=}"
-assert_eq "$RC=$(jq -r 'select(.kind == "tracker-posted") | .re' < "$BOX/to-overseer.jsonl")" "0=$LISTING_ASK" \
-  "the item ask posts its question to the tracker fixture"
-# The bound: Linux refuses one argument past MAX_ARG_STRLEN, 131072 bytes.
-LISTING_BYTES="$(wc -c < "$TRACKER_DIR/items" | tr -d ' ')"
-assert_eq "$((LISTING_BYTES > 131072))" 1 "the owner listing passes the one-argument limit"
-
-# A refused start reads as exec in the unread line the orch runtime's
-# owner_answers reads (`KEN-3624-unread cause=`), not as a format fault. The
-# wrapper refuses only the open-questions read, as the kernel refuses an
-# oversized argument.
-REAL_JQ="$(command -v jq)"
-mkdir -p "$TMP_ROOT/jq-refused"
-printf '#!/usr/bin/env bash\n[[ "$1" != -cs || "${2:-}" != *" owner_questions" ]] || exit 126\nexec %q "$@"\n' "$REAL_JQ" \
-  > "$TMP_ROOT/jq-refused/jq"
-chmod +x "$TMP_ROOT/jq-refused/jq"
-PATH="$TMP_ROOT/jq-refused:$PATH" owner_listing owner-answers --item overseer
-assert_eq "$RC=${OUT##*$'\n'}=$(grep '^KEN-3624-unread ' "$TMP_ROOT/err")" \
-  "0=owner-answers: read=unread=KEN-3624-unread cause=exec" "a read the shell cannot start is unread with cause exec"
-
-jq -c '.["KEN-7"] += [{id: "answer", body: "Approved.", user_email: "owner@example.test", created_at: "2026-01-03T00:00:00Z"}]' \
-  "$TRACKER_DIR/comments" > "$TRACKER_DIR/comments.next"
-mv -- "$TRACKER_DIR/comments.next" "$TRACKER_DIR/comments"
-owner_listing owner-answers --item overseer
-assert_eq "$RC=${OUT##*$'\n'}=$(cat "$TMP_ROOT/err")" "0=owner-answers: read=read=" \
-  "a listing past the argument limit is read, with nothing on stderr"
-owner_listing inbox --item overseer --peek
-assert_eq "$RC=$(jq -rR 'fromjson? | objects | select(.kind == "answer") | [.re, .text] | join(":")' <<<"$OUT")" \
-  "0=$LISTING_ASK:Approved." "the owner's answer on the item reaches the ask"
-
 # --- controls, one per rule ---------------------------------------------------
 # mutant NAME OLD NEW — a private lane-mail with OLD, which occurs once,
 # replaced by NEW, beside links to the shipped rest; lm runs it until the next
@@ -1296,7 +1224,8 @@ assert_eq "$RC=$(wc -l < "$BOX/to-lane.jsonl" | tr -d ' ')" "0=3" \
 new_repo control_answered_deadline
 LANE_MAIL_BIN="$LANE_MAIL" owner_ask 'Cut?' cut,keep cut 0
 LANE_MAIL_BIN="$LANE_MAIL" lm send --item overseer --re "$ASK" --delivery-id slack:1 --file "$(text a 'keep')"
-mutant default-overrides '[ ! -s "$WORK_DIR/owner.answers" ] || return 0' ': "$WORK_DIR/owner.answers"'
+mutant default-overrides \
+  'if $by != "text" then (last($answers[] | select(owner_response)) // ($answers | last)) else null end' 'null'
 lm resolve --item overseer --id "$ASK" --default
 assert_eq "$(field "$BOX/to-lane.jsonl" 'select(.kind == "answer" and .by == "default") | .text')" "cut" \
   "control: bypassing the answered default guard adds a recommendation answer"
@@ -1324,9 +1253,10 @@ assert_eq "$RC=$(wc -l < "$BOX/to-lane.jsonl" | tr -d ' ')" "0=2" \
 new_repo control_answer_closed
 LANE_MAIL_BIN="$LANE_MAIL" owner_ask 'Which?' a,b a
 LANE_MAIL_BIN="$LANE_MAIL" lm resolve --item overseer --id "$ASK"
-mutant answer-after-close $'  lm_guard_resolve "$1"\n}' $'  : "$1"\n}'
+mutant answer-after-close $'  local line="$GUARDED_LINE" rc=0\n  lm_guard_resolve "$1" || rc=$?' '  local line="$GUARDED_LINE" rc=0'
 lm send --item overseer --re "$ASK" --delivery-id new:reply --file "$(text a 'b')"
-assert_eq "$RC" "0" "control: bypassing the answer close guard admits a reply after close"
+assert_eq "$RC=$(field "$BOX/to-lane.jsonl" 'select(.delivery_id == "new:reply") | .late')" "0=null" \
+  "control: bypassing the answer close check loses the later reply's status"
 
 new_repo control_answer_pending
 LANE_MAIL_BIN="$LANE_MAIL" owner_ask 'Which?' a,b a
@@ -1336,7 +1266,9 @@ lm pending --item overseer --to owner
 assert_eq "$RC=$OUT" "0=" "control: pending drops an answered ask when it judges answers as closes"
 
 new_repo control_answer_unknown
-mutant answer-without-ask $'      lm_ask "$MSGID"\n      BY=text' $'      : "$MSGID"\n      BY=text'
+mutant answer-without-ask \
+  $'    if [ -n "$MSGID" ] && [ "$ITEM" = overseer ]; then\n      lm_ask "$MSGID"' \
+  $'    if [ -n "$MSGID" ] && [ "$ITEM" = overseer ]; then\n      : "$MSGID"'
 lm send --item overseer --re unknown --delivery-id new:reply --file "$(text a 'b')"
 assert_eq "$RC" "0" "control: bypassing the owner ask lookup admits an answer with no ask"
 
@@ -1453,10 +1385,10 @@ lm events --item overseer
 assert_eq "$RC=$(jq -r '.line' <<<"$OUT")" "0=0" "control: without logical numbering an envelope has no usable cursor position"
 
 new_repo control_recommend
-mutant recommend-optional 'if [ "$VERB:$ITEM" = ask:overseer ]; then' 'if [ -n "$RECOMMEND" ]; then'
+mutant recommend-optional 'if [ "$VERB:$ITEM" = ask:overseer ] && [ "$ASK_TYPE" != task ]; then' 'if [ -n "$RECOMMEND" ]; then'
 lm ask --item overseer --to owner --options a,b --file "$(text q 'Which?')"
-assert_eq "$RC=$(field "$BOX/to-overseer.jsonl" 'has("deadline")')" "0=false" \
-  "control: with the rule judged only where a recommendation is given an owner ask lands with no deadline"
+assert_eq "$RC=$(field "$BOX/to-overseer.jsonl" 'has("recommend")')" "0=false" \
+  "control: gating decision checks on an existing recommendation admits an ask without one"
 
 new_repo control_events_cursor
 LANE_MAIL_BIN="$LANE_MAIL" lm send --item overseer --directive --file "$(text d 'Owner wrote.')"
@@ -1483,8 +1415,8 @@ assert_eq "$RC=$(field "$BOX/to-overseer.jsonl" '.attach')" "0=$LANE/elsewhere/x
 lm attach-check --attach "$LANE/elsewhere/x.md"
 assert_eq "$RC=$OUT" "0=lane-mail: attach=$LANE/elsewhere/x.md" \
   "control: without the directory rule attach-check accepts a file anywhere"
-mutant attach-check-root '  ask | notice | send | resolve | reserve | present | replace | peer | compact | attach-check)' \
-  '  ask | notice | send | resolve | reserve | present | replace | peer | compact)'
+mutant attach-check-root '  ask | notice | send | resolve | reserve | present | replace | peer | compact | attach-check | owner-answers)' \
+  '  ask | notice | send | resolve | reserve | present | replace | peer | compact | owner-answers)'
 attach_from_worktree
 assert_eq "$RC" 2 "control: without the main checkout's root attach-check from a worktree judges the worktree's directory"
 

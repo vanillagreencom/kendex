@@ -387,7 +387,9 @@ def owner_ask_line(row: Dict, label: str) -> str:
         details.append(f"<{url}|{escape(link['label'])}>")
     if row["status"]:
         details.append(escape(row["status"]))
-    return f"• {escape(row['question'])}\n  " + " · ".join(details)
+    summary = row.get("summary")
+    preview = f"\n  {escape(summary)}" if summary else ""
+    return f"• {escape(row['question'])}{preview}\n  " + " · ".join(details)
 
 
 def owner_ask_sections(output: str, limit: int, block_limit: int, hint: str = "") -> Optional[List[str]]:
@@ -446,6 +448,21 @@ def checked_owner_ask_sections(output: str, name: str, setting: str, limit: int,
             print_refusal(refusal)
             return [withheld(name, refusal.key)]
     return sections
+
+
+def projected_ask_link(envelope: Dict) -> str:
+    binding = (envelope.get("projection") or {}).get("binding") or {}
+    url = binding.get("url")
+    return f"[Ask issue]({url})" if isinstance(url, str) and re.fullmatch(r"https://[^()\s]+", url) else ""
+
+
+def ask_issue(envelope: Dict) -> str:
+    link = projected_ask_link(envelope)
+    if link:
+        return link
+    if envelope.get("tracker_posted") is True:
+        return str(envelope["issue"])
+    return ""
 
 
 def overdue_id(ask_id: str) -> str:
@@ -713,7 +730,7 @@ class RootRelay:
             if not self.state.held:
                 self.journal.append(t="hold", at=format_at(touched))
             self.post_events([routed for routed in self.routes(self.mail.events())
-                              if routed[1] in ("reply", "confirm")])
+                              if routed[1] in ("reply", "confirm", "presentation", "owner-followup", "resolution")])
         else:
             events = self.mail.events()
             if self.state.held:
@@ -1194,6 +1211,7 @@ class RootRelay:
         closures = {str(e["id"]): e for e in events
                     if e.get("box") == "to-lane" and e.get("mail_class") == "close"}
         closed = {e.get("re") for e in closures.values()}
+        closed.update(e.get("ref") for e in events if e.get("owner_followup") == "resolution")
         # An owner answer leaves its ask open until the overseer closes it,
         # but the owner is no longer the one it waits on.
         answered = {e.get("re") for e in events
@@ -1233,9 +1251,21 @@ class RootRelay:
                          or legacy_ask and self.mail.retains_presentations())):
                 routed.append((envelope, "confirm", {}))
             if presenting:
-                # Delegated notices can still acquire readback for posts that
-                # already landed. A pending notice sends nothing.
+                # New notices were admitted by the delegate's retention check.
+                # An old notice can recover its confirmed binding above.
+                if (re.fullmatch(r"jarvis-[0-9a-f]{64}", env_id) and presentation.get("presenter") == env_id
+                        and env_id not in closed and env_id not in state.carried
+                        and at_epoch(str(envelope["at"])) >= horizon):
+                    routed.append((envelope, "presentation", {}))
                 continue
+            if (envelope.get("owner_followup") == "resolution" and env_id not in state.resolutions
+                    and state.post_thread(str(envelope.get("ref"))) is not None):
+                routed.append((dict(envelope, re=envelope["ref"]), "resolution", {}))
+            if envelope.get("kind") == "ask" and env_id not in closed and self.state.post_thread(env_id) is not None:
+                link = projected_ask_link(envelope)
+                link_id = env_id + ":issue"
+                if link and link_id not in state.carried:
+                    routed.append((dict(envelope, id=link_id, ref=env_id, text=link), "owner-followup", {}))
             if env_id in closures:
                 thread_ts = state.by_envelope.get(str(envelope.get("re", "")))
                 if thread_ts in state.threads and env_id not in state.resolutions:
@@ -1268,6 +1298,14 @@ class RootRelay:
             # has no thread, gets a new message. A forwarded owner directive
             # has no other Slack surface either: post_notice threads it under
             # a root that quotes the request, posted with its first answer.
+            if owner and kind == "notice" and envelope.get("owner_followup"):
+                # The delegate copies this follow-up into the home mailbox
+                # when its own presentation owns the Slack thread.
+                presenter = (reference.get("presentation") or {}).get("presenter", "")
+                if reference.get("kind") != "ask" or not presenter.startswith("jarvis-"):
+                    if self.state.post_thread(str(ref)) is not None and at >= horizon:
+                        routed.append((envelope, "owner-followup", {}))
+                continue
             delivery_id = str(reference.get("delivery_id", ""))
             citation = forwarded(reference) if owner and kind == "notice" else None
             notice_parent = ref in owner_notices or envelope.get("re_owner_notice") is True
@@ -1321,6 +1359,10 @@ class RootRelay:
                 self.post_overdue(envelope)
             elif route == "confirm":
                 self.confirm_presentation(envelope)
+            elif route == "presentation":
+                self.post_presentation(envelope)
+            elif route == "owner-followup":
+                self.post_notice(envelope)
             elif route in ("notice", "reply"):
                 self.skipped.discard(str(envelope["id"]))
                 self.post_notice(envelope, record)
@@ -1347,7 +1389,7 @@ class RootRelay:
         anything else journals retry, fails this poll and leaves the envelope for the next."""
         # Slack documents that internal_error and fatal_error can follow a
         # successful chat.postMessage write, just like a lost response.
-        ambiguous = (kind in ("ask", "overdue") and err.error in ("internal_error", "fatal_error")
+        ambiguous = (kind in ("ask", "overdue", "presentation") and err.error in ("internal_error", "fatal_error")
                      and err.value.startswith("chat.postMessage "))
         if not read and (err.key == "slack-response-lost" or ambiguous):
             self._out(envelope, kind, "unknown")
@@ -1378,12 +1420,15 @@ class RootRelay:
         try:
             text, body_arg = outbound(self.path, text, file_comment=bool(attach))
             secret_check(text.encode(), f"id={env_id}")
-            if kind in ("ask", "overdue"):
+            if kind in ("ask", "overdue", "presentation"):
                 if len(text) > MARKDOWN_LIMIT and ask_post is not None:
                     ask, header = ask_post
-                    if ask.get("tracker_posted") is True:
+                    link = ask_issue(ask)
+                    if link:
                         question = ask.get("text", "").split("\n", 1)[0]
-                        tail = (str(ask["issue"]), deadline_clause(ask) if thread_ts is None else "")
+                        readback = ("Ask for a readback of the exact action before approving."
+                                    if ask.get("reserved") or ask.get("draft") else "")
+                        tail = (link, deadline_clause(ask) if thread_ts is None else "", readback)
                         written = " ".join(part for part in (header, question, *tail) if part) + conversation_link
                         text, body_arg = outbound(self.path, written)
                         if len(text) > MARKDOWN_LIMIT:
@@ -1413,7 +1458,12 @@ class RootRelay:
                 return self.api.upload(Path(attach).name, data, self.channel, text, thread_ts)
             root = progress["thread"] if progress else thread_ts
             start = progress["next"] if progress else 0
-            metadata = {"event_type": "kendex_owner_presentation", "event_payload": {"id": env_id}} if presentation else None
+            metadata = None
+            if presentation:
+                payload = {"id": env_id}
+                if kind == "ask" and projected_ask_link(envelope):
+                    payload["issue_link"] = True
+                metadata = {"event_type": "kendex_owner_presentation", "event_payload": payload}
             for index in range(start, len(parts)):
                 self._out(envelope, kind, "inflight")
                 ts = str(self.api.post("chat.postMessage", channel=self.channel, thread_ts=root,
@@ -1430,7 +1480,8 @@ class RootRelay:
             ask, _ = ask_post
             excerpt = written if isinstance(written, str) else "".join(
                 piece if isinstance(piece, str) else piece.text for piece in written)
-            self.bind_presentation(ask, {"ts": root, "text": excerpt}, "ask", presentation)
+            binding = "presentation" if kind == "presentation" else "ask"
+            self.bind_presentation(ask, {"ts": root, "text": excerpt}, binding, presentation)
         return root
 
     def recover_presentation(self, message: Dict, bot_user: str) -> None:
@@ -1440,13 +1491,17 @@ class RootRelay:
         metadata = message.get("metadata") or {}
         if metadata.get("event_type") != "kendex_owner_presentation":
             return
-        env_id = (metadata.get("event_payload") or {}).get("id")
+        payload = metadata.get("event_payload") or {}
+        env_id = payload.get("id")
         if not isinstance(env_id, str):
             return
         kind = self.state.unknown.get(env_id)
         at = format_at(float(message["ts"]))
         if kind in ("ask", "presentation"):
-            self.bind_presentation({"id": env_id, "at": at}, message, kind)
+            envelope = {"id": env_id, "at": at}
+            self.bind_presentation(envelope, message, kind)
+            if kind == "ask" and payload.get("issue_link") is True:
+                self._out(dict(envelope, id=env_id + ":issue"), "notice", "resolved", thread=message["ts"])
         elif kind == "overdue" and env_id.endswith(":overdue"):
             self.bind_presentation({"id": env_id[:-len(":overdue")], "at": at}, message, "ask")
             self._out({"id": env_id, "at": at}, "overdue", "resolved", thread=message["ts"])
@@ -1469,11 +1524,15 @@ class RootRelay:
         events = self.mail.events()
         closed = {e.get("re") for e in events if e["box"] == "to-lane" and e.get("mail_class") == "close"}
         for envelope in events:
-            if envelope["box"] != "to-overseer" or envelope["kind"] != "ask" or envelope.get("to") != "owner":
+            if envelope["box"] != "to-overseer" or envelope.get("to") != "owner":
                 continue
             presentation = envelope.get("presentation") or {}
+            delegated = envelope["kind"] == "notice" and "route" in presentation
+            if envelope["kind"] != "ask" and not delegated:
+                continue
             ts = presentation.get("thread_ts")
-            if (presentation.get("presenter") != self.presenter or not ts or not presentation.get("thread")
+            presenter = str(envelope["id"]) if delegated else self.presenter
+            if (presentation.get("presenter") != presenter or not ts or not presentation.get("thread")
                     or (thread_ts is not None and ts != thread_ts)):
                 continue
             thread = self.state.threads.get(ts)
@@ -1486,13 +1545,14 @@ class RootRelay:
                     # its resend before this binding makes it eligible.
                     self._out(dict(envelope, id=reminder), "overdue", "refused", reason=OVERDUE_HISTORY_UNKNOWN)
                 # Link publication still requires a Slack permalink read.
-                self.bind_presentation(envelope, {"ts": ts}, "ask", closed=env_id in closed)
+                kind = "presentation" if delegated else "ask"
+                self.bind_presentation(envelope, {"ts": ts}, kind, closed=env_id in closed)
 
     def bind_presentation(self, envelope: Dict, message: Dict, kind: str, retained: bool = True,
                           *, closed: bool = False) -> None:
         ask = kind == "ask"
         presenter = (self.presenter if ask else str(envelope["id"])) if retained else ""
-        self._out(envelope, "ask" if ask else "notice", "open" if ask and not closed else "resolved",
+        self._out(envelope, "ask" if ask else "notice", "resolved" if closed else "open",
                   thread=message["ts"], presenter=presenter,
                   parent=self.parent_of(message, "bot", str(envelope["id"])))
 
@@ -1521,9 +1581,16 @@ class RootRelay:
 
     def ask_pieces(self, envelope: Dict, header: str) -> List[Union[str, Verbatim]]:
         options = ", ".join(envelope.get("options") or [])
-        lines = [header, envelope.get("text", "")]
-        if envelope.get("tracker_posted") is True:
-            lines.append(str(envelope["issue"]))
+        question = envelope.get("text", "")
+        action = envelope.get("do") if envelope.get("ask_type") == "task" else None
+        lines = [header, action or question]
+        if action and question != action:
+            lines.append(question)
+        link = ask_issue(envelope)
+        if link:
+            lines.append(link)
+        if envelope.get("evidence"):
+            lines.append("Required evidence: " + envelope["evidence"])
         draft = envelope.get("draft")
         if draft:
             # The owner approves this exact text, so it is posted whole and
@@ -1556,7 +1623,8 @@ class RootRelay:
             if receipt is None or receipt.get("presenter") != self.presenter:
                 return False
             envelope = dict(envelope, presentation={"presenter": self.presenter})
-        header = f"{mention(self.binding)} Question from {envelope.get('from', 'overseer')}:"
+        label = "Task" if envelope.get("ask_type") == "task" else "Question"
+        header = f"{mention(self.binding)} {label} from {envelope.get('from', 'overseer')}:"
         pieces = self.ask_pieces(envelope, header)
         ref = envelope.get("ref")
         thread_ts = self.state.post_thread(str(ref)) if ref else None
@@ -1574,12 +1642,22 @@ class RootRelay:
                         ask_post=(envelope, header), conversation_link=conversation_link)
         if ts is None:
             return False
+        if projected_ask_link(envelope):
+            self._out(dict(envelope, id=str(envelope["id"]) + ":issue"), "notice", "resolved", thread=ts)
         if retained:
             self.confirm_presentation(envelope)
         # A reserved ask first posted past its deadline is its own reminder.
         if envelope.get("reserved") is True and at_epoch(str(envelope["deadline"])) <= self.clock():
             self._out(dict(envelope, id=overdue_id(str(envelope["id"]))), "overdue", "resolved", thread=ts)
         return True
+
+    def post_presentation(self, envelope: Dict) -> None:
+        question = dict(envelope["presentation"]["question"], id=envelope["id"], at=envelope["at"])
+        label = "Task" if question.get("ask_type") == "task" else "Question"
+        header = f"{mention(self.binding)} {label} from {question['from']}:"
+        pieces = self.ask_pieces(question, header)
+        if self._send(envelope, "presentation", pieces, None, presentation=True, ask_post=(question, header)):
+            self.confirm_presentation(envelope)
 
     def post_overdue(self, envelope: Dict) -> None:
         """A reserved ask past its deadline, posted again in its thread once,
@@ -1631,7 +1709,8 @@ class RootRelay:
                 return
             notice("notice-parent-unavailable", f"id={envelope['id']} ref={ref}", file=sys.stderr)
         attach = str(envelope.get("attach") or "")
-        landed = self._send(envelope, "notice", envelope.get("text", ""), thread_ts, attach, notice_followup=followup)
+        landed = self._send(envelope, "notice", envelope.get("text", ""), thread_ts, attach,
+                            notice_followup=followup or bool(envelope.get("owner_followup")))
         if landed is None:
             return
         if attach:

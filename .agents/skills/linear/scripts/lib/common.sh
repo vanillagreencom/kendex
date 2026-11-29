@@ -82,6 +82,7 @@ linear_settings_names=(
     KENDEX_ENV_FILE KENDEX_USER_EMAIL LINEAR_AGENT_LABELS LINEAR_API_KEY
     LINEAR_APP_ASSIGNABLE_CLIENT_ID LINEAR_APP_TOKEN LINEAR_CACHE_ROOT
     LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET LINEAR_FORMAT LINEAR_JOURNAL_DIR
+    LINEAR_OWNER_ASK_TEAM LINEAR_OWNER_ASK_PROJECT ORCH_OWNER_EMAIL
     LINEAR_REQUIRE_REACH LINEAR_RETRY_BASE_DELAY
     LINEAR_TAXONOMY_FILE LINEAR_TEAM LINEAR_TEAM_PREFIX
 )
@@ -1104,10 +1105,11 @@ linear_issue_refs() {
 # with `missing`, after the lookup's own error line. A lookup that fails any
 # other way (a quota, a 5xx, no answer) fails the read at once with no
 # `missing`, since whether that issue exists is unknown, and spends no
-# request on the refs after it.
-# Usage: read=$(linear_issue_refs_read "$fields" "$refs")
+# request on the refs after it. The owner ask event batch passes report-missing
+# to retain a conclusive missing list beside the still-readable issue rows.
+# Usage: read=$(linear_issue_refs_read "$fields" "$refs" [report-missing])
 linear_issue_refs_read() {
-    local fields="$1" refs="$2" query variables result rows answered unanswered ref row rc missing='[]'
+    local fields="$1" refs="$2" policy="${3:-}" query variables result rows answered unanswered ref row rc missing='[]'
     query="query IssueRefs(\$filter: IssueFilter!, \$after: String) {
         issues(filter: \$filter, first: 50, after: \$after, includeArchived: true) {
             pageInfo { hasNextPage endCursor }
@@ -1138,14 +1140,15 @@ linear_issue_refs_read() {
         rows=$(jq -cs '.[0] + [.[1]]' <<<"$rows"$'\n'"$row") || return 1
         answered=$(jq -cs --arg ref "$ref" '.[0] + {($ref): .[1].identifier}' <<<"$answered"$'\n'"$row") || return 1
     done <<<"$unanswered"
-    if [[ "$missing" != "[]" ]]; then
+    if [[ "$missing" != "[]" && "$policy" != report-missing ]]; then
         jq -c '{error: ("Issues not read: " + join(", ")), missing: .}' <<<"$missing" >&2
         return 1
     fi
-    jq -cs '.[0] as $refs | .[1] as $answered | .[2] as $rows
+    jq -cs --arg policy "$policy" --argjson missing "$missing" '.[0] as $refs | .[1] as $answered | .[2] as $rows
         | {nodes: ([$refs[] | $answered[.] as $id | $rows[] | select(.identifier == $id)] | reduce .[] as $row ([];
             if any(.[]; .id == $row.id) then . else . + [$row] end)),
-           refs: $answered}' <<<"$refs"$'\n'"$answered"$'\n'"$rows"
+           refs: $answered} | if $policy == "report-missing" then . + {missing:$missing} else . end
+    ' <<<"$refs"$'\n'"$answered"$'\n'"$rows"
 }
 
 # Normalize mutation response to consistent structure

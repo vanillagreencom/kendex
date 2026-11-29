@@ -36,8 +36,8 @@
 //! releases the claim and leaves the flags for the next start.
 
 use agent_runtime::record::FLEET_FILE_NAME;
-use std::io::Write;
-use std::os::unix::fs::MetadataExt;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -132,6 +132,15 @@ pub struct Claim {
     pub origin: String,
     pub script: String,
     pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<Cleanup>,
+}
+
+/// The overseer mailbox and the compaction program named by this watch's launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cleanup {
+    pub mail_root: String,
+    pub mail_program: String,
 }
 
 impl Claim {
@@ -155,9 +164,22 @@ fn record_error(path: &Path, op: &'static str, e: std::io::Error) -> WatchError 
 /// record of this state naming a pid with no start is a claim with no
 /// start, never read as free: [`read_live`] reads it by its pid.
 pub fn read(paths: &Paths) -> Result<Option<Claim>> {
-    let text = match std::fs::read_to_string(&paths.pid) {
+    read_record(paths, None)
+}
+
+/// The cleanup reader can run a program from a claim only if the opened
+/// record belongs to its own user.
+pub(crate) fn read_for_cleanup(paths: &Paths, uid: u32) -> Result<Option<Claim>> {
+    read_record(paths, Some(uid))
+}
+
+fn read_record(paths: &Paths, cleanup_owner: Option<u32>) -> Result<Option<Claim>> {
+    let text = match cleanup_owner.map_or_else(
+        || std::fs::read_to_string(&paths.pid),
+        |owner| cleanup_text(&paths.pid, owner),
+    ) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(record_error(&paths.pid, "read", e).into()),
     };
     let mut claim = Claim {
@@ -168,6 +190,7 @@ pub fn read(paths: &Paths) -> Result<Option<Claim>> {
         origin: String::new(),
         script: String::new(),
         cwd: String::new(),
+        cleanup: None,
     };
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -181,6 +204,7 @@ pub fn read(paths: &Paths) -> Result<Option<Claim>> {
             "origin" => claim.origin = value.to_owned(),
             "script" => claim.script = value.to_owned(),
             "cwd" => claim.cwd = value.to_owned(),
+            "cleanup" => claim.cleanup = serde_json::from_str(value).ok(),
             _ => {}
         }
     }
@@ -188,6 +212,29 @@ pub fn read(paths: &Paths) -> Result<Option<Claim>> {
         return Ok(None);
     }
     Ok(Some(claim))
+}
+
+fn cleanup_text(path: &Path, uid: u32) -> std::io::Result<String> {
+    let expected = std::fs::symlink_metadata(path)?;
+    let refused = || {
+        std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "watch claim ownership changed or untrusted",
+        )
+    };
+    let trusted =
+        |meta: &std::fs::Metadata| meta.is_file() && meta.uid() == uid && meta.mode() & 0o022 == 0;
+    if !trusted(&expected) {
+        return Err(refused());
+    }
+    let mut file = std::fs::File::open(path)?;
+    let opened = file.metadata()?;
+    if !trusted(&opened) || opened.dev() != expected.dev() || opened.ino() != expected.ino() {
+        return Err(refused());
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// Whether the record at `paths.pid` still names `identity`: the runner's
@@ -229,6 +276,7 @@ pub struct Record<'a> {
     pub origin: &'a str,
     pub script: &'a str,
     pub cwd: &'a str,
+    pub cleanup: Option<&'a Cleanup>,
 }
 
 /// How a write of the claim ended.
@@ -282,7 +330,7 @@ pub fn rewrite(paths: &Paths, record: &Record) -> Result<()> {
 
 /// The record's lines for `record` over `paths`' state file.
 fn text(paths: &Paths, record: &Record) -> String {
-    format!(
+    let mut text = format!(
         "pid={}\nstate={}\npane={}\norigin={}\nscript={}\ncwd={}\nstart={}\n",
         record.identity.pid,
         paths.state.display(),
@@ -291,7 +339,14 @@ fn text(paths: &Paths, record: &Record) -> String {
         record.script,
         record.cwd,
         record.identity.start
-    )
+    );
+    if let Some(cleanup) = record.cleanup {
+        let value = serde_json::to_string(cleanup).expect("serializable cleanup record");
+        text.push_str("cleanup=");
+        text.push_str(&value);
+        text.push('\n');
+    }
+    text
 }
 
 /// The pid-named temporary a record is written whole in before it lands.
@@ -310,6 +365,7 @@ fn whole(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .write(true)
         .create(true)
         .truncate(true)
+        .mode(0o600)
         .open(tmp)?;
     file.write_all(bytes)?;
     file.sync_data()
@@ -654,6 +710,7 @@ mod tests {
             origin: String::new(),
             script: String::new(),
             cwd: String::new(),
+            cleanup: None,
         };
         let identity = Identity {
             pid: 7,

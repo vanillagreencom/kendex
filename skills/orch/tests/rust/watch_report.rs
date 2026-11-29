@@ -4409,8 +4409,7 @@ esac
     world.plant("gh.json", &json!({}));
     // The owner asks as the mailbox writes them: a reserved one past its
     // deadline, one before it, one the owner answered, a recommended one
-    // with a deadline and a two-line text, and two whose tracker posts
-    // landed.
+    // with a deadline and a two-line text, and two with confirmed ask issues.
     let owner_box = world.path().join("tmp/lane-mail/overseer");
     std::fs::create_dir_all(&owner_box).unwrap();
     let ask = |id: &str, extra: Value| {
@@ -4426,9 +4425,13 @@ esac
         ask("1790000000-0-e", json!({"text":"Sign the lease?","reserved":true,"deadline":"2026-09-21T14:13:20Z"})),
         ask("1790000000-0-f", json!({"text":"Merge the pricing change?\nIt is small.","recommend":"yes","deadline":"2099-01-01T00:00:00Z"})),
         ask("1790000000-0-g", json!({"text":"First tracker ask","recommend":"yes","deadline":"2099-01-01T00:00:00Z","issue":"KEN-7"})),
-        json!({"kind":"tracker-posted","at":"2026-09-21T13:00:01Z","from":"overseer:repo","re":"1790000000-0-g","issue":"KEN-7","tracker_label":"owner-ask"}).to_string(),
+        json!({"kind":"owner-projection","at":"2026-09-21T13:00:01Z","re":"1790000000-0-g","projection":{
+            "key":"00000001-0000-4000-8000-000000000001","binding":{"issue_id":"00000001-0000-4000-8000-000000000001","identifier":"OWNER-1","url":"https://linear.app/test/issue/OWNER-1"}
+        }}).to_string(),
         ask("1790000000-0-h", json!({"text":"Second tracker ask","recommend":"yes","deadline":"2099-01-01T00:00:00Z","issue":"KEN-8"})),
-        json!({"kind":"tracker-posted","at":"2026-09-21T13:00:01Z","from":"overseer:repo","re":"1790000000-0-h","issue":"KEN-8","tracker_label":"owner-ask"}).to_string(),
+        json!({"kind":"owner-projection","at":"2026-09-21T13:00:01Z","re":"1790000000-0-h","projection":{
+            "key":"00000002-0000-4000-8000-000000000002","binding":{"issue_id":"00000002-0000-4000-8000-000000000002","identifier":"OWNER-2","url":"https://linear.app/test/issue/OWNER-2"}
+        }}).to_string(),
     ];
     std::fs::write(owner_box.join("to-overseer.jsonl"), rows.join("\n") + "\n").unwrap();
     std::fs::write(
@@ -4483,7 +4486,7 @@ esac
         "{body}"
     );
     for line in [
-        "- 2 on the tracker: KEN-7, KEN-8.\n",
+        "- 2 on the tracker: [OWNER-1](https://linear.app/test/issue/OWNER-1), [OWNER-2](https://linear.app/test/issue/OWNER-2).\n",
         "- Cut 2.0.0? (reserved, no default; overdue since 2026-09-21T14:13:20Z).\n",
         "- Delete the bucket? (reserved, no default; due 2099-01-01T00:00:00Z).\n",
         "- Sign the lease? (reserved, answered, awaiting close).\n",

@@ -992,6 +992,12 @@ enum WatchOp {
         #[command(flatten)]
         target: Target,
     },
+    /// Read whether every live watch of an overseer mailbox keeps closed asks
+    /// and their presentation bindings.
+    Retention {
+        #[arg(long)]
+        mail_root: PathBuf,
+    },
     /// Ask the claimed runner to stop and wait for its claim's release; a
     /// claim whose runner is gone is removed.
     Stop {
@@ -1808,7 +1814,10 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 if credential_selected {
                     Ok(())
                 } else {
-                    Err(reexec_with_github_auth(&ctx.settings))
+                    Err(reexec_with_github_auth(
+                        &ctx.settings,
+                        std::env::args_os().skip(1),
+                    ))
                 }
             };
             match action.as_str() {
@@ -2579,7 +2588,7 @@ const CREDENTIAL_SELECTED: &str = "--credential-selected";
     clippy::disallowed_methods,
     reason = "the command's one restart of itself under the ladder's selection"
 )]
-fn reexec_with_github_auth(settings: &Settings) -> Error {
+fn reexec_with_github_auth(settings: &Settings, args: impl IntoIterator<Item = OsString>) -> Error {
     let selected = match watch::github::select_sign_in(&settings.roots.project, &[]) {
         Ok(selected) => selected,
         Err(e) => return e,
@@ -2589,9 +2598,7 @@ fn reexec_with_github_auth(settings: &Settings) -> Error {
         Err(e) => return Error::Runtime(agent_runtime::Error::io("exe", PathBuf::from("."), e)),
     };
     let mut command = std::process::Command::new(&exe);
-    command
-        .args(std::env::args_os().skip(1))
-        .arg(CREDENTIAL_SELECTED);
+    command.args(args).arg(CREDENTIAL_SELECTED);
     for (name, value) in selected {
         if value.is_empty() {
             command.env_remove(name);
@@ -2672,6 +2679,12 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
     // names none has asked no server and alerted no mailbox.
     let named = match &op {
         WatchOp::Wall { file, harness } => return watch_wall(file, harness.as_deref()),
+        WatchOp::Retention { mail_root } => {
+            return Ok(serde_json::to_value(watch::retention_inventory::read(
+                mail_root,
+                watch_launch,
+            ))?);
+        }
         WatchOp::Run { reach, .. } => Some(reach.named()?),
         WatchOp::Start { .. }
         | WatchOp::Status { .. }
@@ -2682,7 +2695,9 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
     settings.reach = named;
     let clock = SystemClock;
     match op {
-        WatchOp::Wall { .. } => unreachable!("wall reads before settings"),
+        WatchOp::Wall { .. } | WatchOp::Retention { .. } => {
+            unreachable!("watch reads before settings")
+        }
         WatchOp::Run {
             target,
             interval,
@@ -2699,7 +2714,27 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 .transpose()?;
             if !credential_selected {
                 ready::admit(ready::Duty::Watch, &settings)?;
-                return Err(reexec_with_github_auth(&settings));
+            }
+            let path = target_path(&target, &settings);
+            let paths = watch::Paths::of(&path)?;
+            // Expose the resolved state to readers on another checkout. A
+            // fleet launched through --fleet can inherit its state directory
+            // from the launcher's environment, which the readers do not have.
+            if !credential_selected || target.file.as_ref() != Some(&paths.state) {
+                let mut words = run_words(Some(interval), Some(max_loops), since, repos);
+                if fresh {
+                    words.push("--fresh".to_owned());
+                }
+                let mut argv =
+                    effects::watch_argv(&paths.state, &settings, &watch_program(flags)?, &words)?;
+                if credential_selected {
+                    argv.push(CREDENTIAL_SELECTED.to_owned());
+                    return Err(become_watch(&argv));
+                }
+                return Err(reexec_with_github_auth(
+                    &settings,
+                    argv.into_iter().skip(1).map(Into::into),
+                ));
             }
             let recovery = origin.map(|repo| {
                 let line = format!("watch-repo-recovered repo={repo} source=origin");
@@ -2708,8 +2743,6 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 line
             });
             watch::github::install_sign_in(&settings.roots.project);
-            let path = target_path(&target, &settings);
-            let paths = watch::Paths::of(&path)?;
             let env = Env::system()?;
             let Some(owner) = env.owner.clone() else {
                 return Err(orch_runtime::error::WatchError::IdentityUnreadable.into());
@@ -2850,6 +2883,35 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
             Ok(serde_json::json!({ "lines": lines }))
         }
     }
+}
+
+/// Decode an observed watch command with the same parser the watch ran.
+fn watch_launch(words: &[String]) -> Option<watch::retention_inventory::Launch> {
+    use watch::retention_inventory::Launch;
+    let Cli {
+        state_dir,
+        verb: Verb::Watch {
+            op: WatchOp::Run { target, reach, .. },
+        },
+        ..
+    } = (match Cli::try_parse_from(words.iter().map(String::as_str)) {
+        Ok(cli) => cli,
+        Err(_) => return Some(Launch::default()),
+    })
+    else {
+        return None;
+    };
+    let state = match (target.file, state_dir) {
+        (Some(file), _) => Some(file),
+        (None, Some(dir)) if target.fleet => Some(record::fleet_path(&dir)),
+        (None, Some(dir)) => target.item.map(|item| state::item_path(&dir, &item)),
+        (None, None) => None,
+    };
+    Some(Launch {
+        state,
+        mail_root: reach.mail_root,
+        mail_program: reach.mail_program,
+    })
 }
 
 /// The program a watch this command starts runs: this executable, with the

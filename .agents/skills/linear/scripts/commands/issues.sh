@@ -731,7 +731,7 @@ labels { pageInfo { hasNextPage endCursor } nodes { name } }
         return
     elif [[ "$selection" == owed ]]; then
         jq "$ISSUE_RELATION_JQ"'[.issues.nodes[] | {id: .identifier, title, description,
-          in_pr_bundle: issue_in_pr_bundle(.description), priority, state: .state.name, state_type: .state.type, parent_id: (.parent.identifier // ""),
+          in_pr_bundle: issue_in_pr_bundle(.description), owner_ask: issue_owner_ask, priority, state: .state.name, state_type: .state.type, parent_id: (.parent.identifier // ""),
           created_at: .createdAt, blocked_by_open: issue_blocked_by_open_ids(.inverseRelations.nodes),
           blocked_by: issue_blocked_by_ids(.inverseRelations.nodes), blocked_by_launch: issue_blocked_by_launch_ids(.inverseRelations.nodes), labels: [(.labels.nodes // [])[] | .name]}]' <<<"$result"
         return
@@ -3224,13 +3224,12 @@ activate_issue() {
         agent_label="agent:$agent"
     fi
 
-    local user_email="${KENDEX_USER_EMAIL:-}"
-    local issue_result=""
-    if [ -n "$agent" ] || [ -n "$user_email" ]; then
-        # The label set and the assignee are both read off this answer, so a
-        # failed read stops here: past it, an empty answer drops the one and
-        # reports the other as kept.
-        issue_result=$(get_issue "$issue_id" --format=raw) || return 1
+    local user_email="${KENDEX_USER_EMAIL:-}" issue_result owner_ask
+    issue_result=$(get_issue "$issue_id" --format=raw) || return 1
+    owner_ask=$(jq -r "$ISSUE_RELATION_JQ"'.issue | issue_owner_ask' <<<"$issue_result") || return 1
+    if [[ "$owner_ask" == true ]]; then
+        printf 'linear: refused=owner-ask issue=%s\n' "$issue_id" >&2
+        return 1
     fi
 
     local update_args=(--state "In Progress")

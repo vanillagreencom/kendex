@@ -792,21 +792,29 @@ The watch prints each message line at least once. A stop between the print and i
 
 ### `owner-ask-closed`
 
-`EVENT owner-ask-closed [ASK_ID] by=[explicit|text|default]`: the ask's close record. An answered deadline closes with no default answer; the owner's words stand.
+`EVENT owner-ask-closed [ASK_ID] by=[explicit|text|default]` names the mailbox close record.
 
 ### `owner-ask-unmarked`
 
-`EVENT owner-ask-unmarked [ASK_ID] issue=[ITEM] step=[STEP] cause=[KEY]`: a tracker mark of an owner ask did not land on the item. The line prints once per cause. Correct what the key names.
+`EVENT owner-ask-unmarked [ASK_ID] issue=[ITEM] step=[STEP] cause=[KEY]` names an unconfirmed tracker effect for the ask. The watch prints the line when the cause first appears or changes. Correct the reported cause.
 
 ### `owner-tracker-unread`
 
-`EVENT owner-tracker-unread cause=[CAUSE]`: the watch's read of the owner's tracker answers did not finish. Owner comments on tracker items may not have reached the mailbox, and no due tracker ask closes on its recommendation. The line prints once while the cause stands, and again when the cause changes. A whole read ends it with no line. `cause=mailbox` is the watch's own call to `lane-mail owner-answers` failing. Every other cause is the word `owner-answers` names for its failed read step.
+`EVENT owner-tracker-unread cause=[CAUSE]` means the owner answers pass is incomplete. A due tracker ask waits for a whole read. The watch prints this event when the cause first appears or changes. A whole read clears it. `cause=mailbox` means the call to `lane-mail owner-answers` failed. `oversee-watch.err` beside the fleet state records the cause on every unread pass.
 
-Until the read is fixed, read the owner's asks by hand. Take as an answer only a comment `owner-answers` would deliver by its rules in `lane-mail --help`, its delivery-id check included, and act on it as [communication-modes.md § Answers](communication-modes.md#answers) says. Read each item's comments with its own `linear.sh comments list`: `comments bulk-list` refuses the whole batch when one item no longer exists.
+If you need a hand read before the watch recovers:
 
-Once the read is whole, the watch may deliver a comment already acted on by hand as `owner-ask-resolved`. Check it against what was already done before acting again.
+1. Read `lane-mail events --item overseer` at the origin. Use the confirmed `projection.binding.identifier` for a projected ask. For a retained legacy alias, use the original issue identifier and identify its question comment.
+2. Read comments for all targets in one `linear.sh comments bulk-list [ISSUE_IDENTIFIERS] --format=safe` call. If the read refuses with a `missing` list, retry once without the named identifiers.
+3. If the comments read succeeds and includes projected issues, run `linear.sh issues bulk-get [SURVIVING_PROJECTED_IDENTIFIERS] --format=safe`. Accept comments from those issues only when the returned `uuid` matches the binding's `issue_id`.
+4. Apply the author, automation, alias and delivery checks under `owner-answers` in `lane-mail --help`.
+5. Write each accepted comment to a file and record it before acting.
 
-Correct the cause. The watch writes the same `owner-tracker-unread cause=[CAUSE]` words to `oversee-watch.err` beside the fleet state on every unread pass.
+   ```bash
+   .agents/skills/mailbox/scripts/lane-mail send --item overseer --re [ASK_ID] --sender owner --delivery-id linear:[COMMENT_ID] --file [PATH]
+   ```
+
+6. Follow [communication-modes.md § Answers](communication-modes.md#answers) for the recorded answer.
 
 ### `peer-note`
 
