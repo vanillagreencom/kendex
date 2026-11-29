@@ -46,7 +46,6 @@ With no argument, `[DIR]` is `.`. `WT_PATH` is what `.agents/skills/orch/scripts
 .agents/skills/orch/scripts/git-context branch "[WORKTREE_PATH]"
 git -C "[WORKTREE_PATH]" status --porcelain
 git -C "[WORKTREE_PATH]" diff "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]"...HEAD --stat
-SUBMIT_HEAD="$(git -C "[WORKTREE_PATH]" rev-parse HEAD)" || exit 1
 ```
 
 Stop before pushing when any of these holds:
@@ -75,13 +74,19 @@ On `.result.answer` `skip`, skip the preflight run. On `run`, run it:
 - On `run` with no preflight script installed, report that in one line and continue.
 - A failing preflight blocks the push.
 
+Bind the candidate before reading its validation:
+
+```bash
+SUBMIT_CANDIDATE_HEAD="$(git -C "[WORKTREE_PATH]" rev-parse HEAD)" || exit 1
+```
+
 **Accepted dev round.** Read an accepted dev round's receipt through the runtime's acceptance check. Add `--expect-items-from-round` for a fix round:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime dev-return --text check --worktree [WORKTREE_PATH] --issue [ISSUE_ID] --round-id [DEV_ROUND_ID]
 ```
 
-Read only the receipt at its returned `path`, through `orch-runtime dev-return --text check --file [SELECTED_PATH]`.
+Read only the receipt at its returned `path`, through `orch-runtime dev-return --text check --file [SELECTED_PATH]`. Reuse it only where its `commit` matches `SUBMIT_CANDIDATE_HEAD`.
 
 - A valid `ci` receipt for the current commit accepts the completed local edits, with required CI pending after publication.
   - Start no `DEV_VALIDATE_CMD` for it.
@@ -98,9 +103,9 @@ Read only the receipt at its returned `path`, through `orch-runtime dev-return -
 **Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under the project's declaration:
 
 ```bash
-SUBMIT_TREE="$(git -C "[WORKTREE_PATH]" rev-parse "HEAD^{tree}")"
-SUBMIT_BASE="$(git -C "[WORKTREE_PATH]" merge-base HEAD "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]")"
-if ! SUBMIT_PROOF="$(.agents/skills/orch/scripts/orch-runtime read-proof --item [ISSUE_ID] --need submit --tree "$SUBMIT_TREE" --head "$SUBMIT_HEAD" --base "$SUBMIT_BASE")"; then
+SUBMIT_TREE="$(git -C "[WORKTREE_PATH]" rev-parse "$SUBMIT_CANDIDATE_HEAD^{tree}")" || exit 1
+SUBMIT_BASE="$(git -C "[WORKTREE_PATH]" merge-base "$SUBMIT_CANDIDATE_HEAD" "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]")" || exit 1
+if ! SUBMIT_PROOF="$(.agents/skills/orch/scripts/orch-runtime read-proof --item [ISSUE_ID] --need submit --tree "$SUBMIT_TREE" --head "$SUBMIT_CANDIDATE_HEAD" --base "$SUBMIT_BASE")"; then
   exit 1
 fi
 SUBMIT_PROOF_WORD="$(jq -r '.result.proof' <<<"$SUBMIT_PROOF")"
@@ -129,17 +134,44 @@ Start and poll the `missing` run as [dev SKILL.md § Long-Running Validation](..
 
 Retain the mode of the validation result this section accepts as `SUBMIT_VALIDATE_MODE`:
 
-- For an accepted dev receipt, it is the receipt's `validate_mode`.
-- For a `complete` or `pending` answer, it is `.result.rows[0].mode`, and `[RUN_DIR]` is `.result.rows[0].run_dir`.
-- For a run this submit starts, a `ci` run with `verdict=pending` included, bind `[RUN_DIR]` to its run directory. Read its mode from the run's own record:
+- For an accepted dev receipt, use its `validate_mode`.
+- For an accepted proof-row answer, use the mode below. Bind `[RUN_DIR]` to `.result.rows[0].run_dir`.
+
+```bash
+SUBMIT_VALIDATE_MODE="$(jq -er '
+  .result | select(.proof == "complete" or .proof == "pending") | .rows[0].mode
+  | select(type == "string" and length > 0)
+' <<<"$SUBMIT_PROOF")" || exit 1
+```
+
+- For a run this submit starts, including a `ci` run with `verdict=pending`, bind `[RUN_DIR]` to its run directory. Read the candidate's mode from that run:
 
 ```bash
 if ! SUBMIT_VALIDATE_RECORD="$(.agents/skills/orch/scripts/orch-runtime validate entry --record --run-dir "[RUN_DIR]")"; then
   exit 1
 fi
+if [[ " $SUBMIT_VALIDATE_RECORD " != *" head=$SUBMIT_CANDIDATE_HEAD "* ]]; then
+  printf 'submit-pr: validation-unconfirmed cause=run-head-changed\n' >&2
+  exit 1
+fi
 SUBMIT_VALIDATE_MODE="${SUBMIT_VALIDATE_RECORD%% *}"
 SUBMIT_VALIDATE_MODE="${SUBMIT_VALIDATE_MODE#validate-mode=}"
 ```
+
+Bind `SUBMIT_HEAD` only after accepting validation for the candidate:
+
+```bash
+SUBMIT_CURRENT_HEAD="$(git -C "[WORKTREE_PATH]" rev-parse HEAD)" || exit 1
+if [[ "$SUBMIT_CURRENT_HEAD" != "$SUBMIT_CANDIDATE_HEAD" ]]; then
+  printf 'submit-pr: validation-unconfirmed cause=worktree-head-changed\n' >&2
+  exit 1
+fi
+SUBMIT_HEAD="$SUBMIT_CANDIDATE_HEAD"
+```
+
+#### Refresh validation after a push
+
+After a confirmed push by this workflow or a workflow it invoked, compare the worktree's HEAD with `SUBMIT_HEAD`. If it changed, run § 1.1 through the accepted head and mode binding, then resume the calling step. Use the replacement head's accepted receipt or proof rows where they cover it. If § 1.1 cannot accept validation, take [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop) and hand back. A moved pull request head reported by a wait never supplies this binding.
 
 ### 1.2 Local Pre-PR Review
 
@@ -263,6 +295,8 @@ Record whether `autoMergeRequest` is set.
    - Route the exit as [merge-pr-restack.md](merge-pr-restack.md) step 3 does. The reply's `push` carries the worktree skill's own exit and output.
 
    A `worktree-push-base-conflict` refusal in that output pushed and rebased nothing; the guarded restack is its one rebase. Run [merge-pr-restack.md](merge-pr-restack.md) steps 1-3, then continue here. A red validation run there hands back instead.
+
+   After the push or restack succeeds, apply [Refresh validation after a push](#refresh-validation-after-a-push) when this invocation ran § 1.1. A caller taking steps 1-4 alone carries its own validation.
 
    - Regenerate any drafted publication text from the reconciled state.
    - Resolve every SHA taken from a review or QA artifact, such as a perf QA `benchmark_commit`, through `.rebase_map` before you publish it. Follow the chain until no key matches.
@@ -392,6 +426,7 @@ Bot prose is never a gate signal: never parse emoji reactions, sticky comments o
 
 - On `.unresolved_count == 0`, go to § 3.2.
 - Otherwise apply [§ 2's quick-change triage rule](#2-push-and-submit) before running `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 3 tail` with managed context. That workflow records its own results (its § 8) and counts its own pass (its § 6.3). Write neither here.
+- If the triage pushed commits, [refresh validation](#refresh-validation-after-a-push).
 
 Do not wait for a bot's re-review round.
 
@@ -449,6 +484,8 @@ Check that every staged file is a baseline file.
 git -C [WT_PATH] commit -m "[BASELINE_SUBJECT]"
 .agents/skills/worktree/scripts/worktree push [WT_PATH] --no-rebase
 ```
+
+After the push succeeds, [refresh validation](#refresh-validation-after-a-push).
 
 ---
 
@@ -558,7 +595,7 @@ The gate reads only GitHub-native review state, from any reviewer, human or bot.
 
 After any fix-up push, in order:
 
-1. Push, and take the Restart check.
+1. [Refresh validation](#refresh-validation-after-a-push) and take the Restart check.
 2. On a restart, wait for a new review of the new head.
 3. Triage, reply to and resolve every thread.
 4. Run § 5 Verify CI, then the § 6 merge gates.
@@ -591,6 +628,19 @@ jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] \
 .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/verify-pr-request-[ISSUE_ID].json"
 ```
 
+Retain the waiter's JSON reply in `SUBMIT_CI_REPLY`. Before routing a result for a head, require the accepted `SUBMIT_HEAD`. An unreadable result whose pull request read yielded no head takes the unreadable route. Route a `pr-not-open` refusal separately:
+
+```bash
+if ! jq -e --arg head "$SUBMIT_HEAD" '
+  .result | (.head == $head) or (.status == "unreadable" and .head == null)
+' >/dev/null <<<"$SUBMIT_CI_REPLY"; then
+  printf 'submit-pr: ci-uncovered cause=verification-head-unproved\n' >&2
+  exit 1
+fi
+```
+
+On a head mismatch, unarm through [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop) before returning.
+
 | Result | Action |
 |--------|--------|
 | `conflict` | Restack, as below |
@@ -602,7 +652,7 @@ jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] \
 
 - `conflict`: `mergeable` read `CONFLICTING` before the first call, so the base, not CI, is the blocker.
   1. Run [merge-pr-restack.md](merge-pr-restack.md) steps 1-3. A red run there hands back.
-  2. That push is a fix-up push: take the § 4 Restart check, then re-enter § 5 at its merge-state read.
+  2. [Refresh validation](#refresh-validation-after-a-push), take the § 4 Restart check, then re-enter § 5 at its merge-state read.
   3. Never route a conflict into § 5.1 or the budget row.
 - `verdict=none`: only the coverage check's exit 0 lets you record `ci: none` in workflow state and go to § 6.
 - `pending` or `unreadable` at the budget: if it repeats, `auto-recommended` records `ci-status-unconfirmed`. `ask` presents `Skip CI` \| `Retry` \| `Abort`, with `Retry` recommended.
@@ -610,7 +660,7 @@ jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] \
 
 A step accepted under an `authorization` (§ 4 step 1) takes the budget row's `auto-recommended` action under either mode.
 
-**Coverage check.** Retain the waiter's JSON reply in `SUBMIT_CI_REPLY`. Use the `SUBMIT_VALIDATE_MODE` § 1.1 retained. A pending `ci` result requires CI proof, including a run submit started without a dev receipt:
+**Coverage check.** Use the accepted `SUBMIT_VALIDATE_MODE`. A pending `ci` result requires CI proof, including a run submit started without a dev receipt:
 
 ```bash
 SUBMIT_CI_EMPTY="$(jq -er '
@@ -627,8 +677,8 @@ For `SUBMIT_VALIDATE_MODE=ci`, also read the passing validation context. A faile
 
 ```bash
 SUBMIT_CI_CONTEXT="$(.agents/skills/orch/scripts/orch-env DEV_VALIDATE_CI_CONTEXT '')" || exit 1
-if ! SUBMIT_CI_BASE="$(jq -er --arg head "$SUBMIT_HEAD" --arg context "$SUBMIT_CI_CONTEXT" '
-  .result | select(.status == "complete" and .verdict == "pass" and .head == $head)
+if ! SUBMIT_CI_BASE="$(jq -er --arg context "$SUBMIT_CI_CONTEXT" '
+  .result | select(.status == "complete" and .verdict == "pass")
   | select($context != "" and any(.checks[]; .name == $context and (.bucket == "pass" or .bucket == "skipping")))
   | .base | select(type == "string" and length > 0)
 ' <<<"$SUBMIT_CI_REPLY")"; then
@@ -659,10 +709,12 @@ if ! SUBMIT_CI_BEFORE="$(submit_ci_identity)" ||
   exit 1
 fi
 if [[ "$SUBMIT_LIVE_MODE" != validate-mode=ci ]]; then
-  printf 'submit-pr: ci-uncovered cause=no-required-ci\n' >&2
+  printf 'submit-pr: ci-uncovered cause=live-ci-coverage-unconfirmed\n' >&2
   exit 1
 fi
 ```
+
+A fallback mode cannot distinguish missing required CI from an unreadable coverage check. The resolver's reply proves live coverage only when it reports `validate-mode=ci`.
 
 ### 5.1 CI Failure Recovery
 
@@ -676,9 +728,10 @@ Take [publication.md § One rerun per head](../references/publication.md#one-rer
 
 **Run Workflow**: `⤵ workflows/ci-fix.md [PR_NUMBER] § 1-6 → § 5.1 tail` with context `worktree`, `lifecycle: "managed"` and `issue_id`. Ci-fix pushes, re-confirms the § 4 gate at the new head, and only then re-verifies CI. It reads the gate at the new head through the review call, whose `mode` is the item's recorded one.
 
+- After a confirmed push by ci-fix, [refresh validation](#refresh-validation-after-a-push) before accepting its § 4 result or routing its CI reply.
 - Record that mode as `GATE_MODE`, and its gate re-confirmation as the § 4 result. An unblocked `off` has no re-confirmation to record.
 - A returned `comments`, `changes_requested`, `copilot-error` or `blocked` routes through the § 4 step 1 table first. It re-enters § 5 once the approval gate is met.
-- Route a returned final CI result through the § 5 table.
+- Apply § 5's head check to the returned CI reply before routing it through that section's table.
 
 Keep routing failures back into ci-fix until CI passes or `MAX_CYCLES` is spent. At the cap:
 
@@ -707,7 +760,7 @@ Judge the four gates of [publication.md § Merge gates](../references/publicatio
 On `unresolved_count > 0`:
 
 1. Run one triage pass: `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 6.1 gate 3`, managed. The same `REVIEW_MAX_EXTERNAL_ROUNDS` cap on `pr_comment_review.iterations` bounds it.
-2. If that pass pushed commits, re-confirm the § 4 gate through its Restart check with a short [review wait](../references/gates.md#the-review-call) at the new head, then run § 5 again.
+2. If that pass pushed commits, [refresh validation](#refresh-validation-after-a-push), re-confirm the § 4 gate through its Restart check with a short [review wait](../references/gates.md#the-review-call) at the new head, then run § 5 again.
    - Skip the wait when `GATE_MODE` is `off`.
    - Write the call's request file as § 4 does, with `[MARK_READY]` `false`.
    - Run it with the shorter period, and route each reply by § 4 step 1's table:
