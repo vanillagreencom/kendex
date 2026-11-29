@@ -5,6 +5,7 @@
 #        git-diff-summary --staged
 
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 show_help() {
     cat << 'EOF'
@@ -16,9 +17,9 @@ with stats and risk flags. Designed for review routing decisions.
 Usage: git-diff-summary [-C path] [base-branch]
 
 Arguments:
-  base-branch    Compare against this branch (default: the remote default
-                 branch, e.g. origin/main; falls back to local main when
-                 no remote-tracking ref exists)
+  base-branch    Compare against this branch. Without an argument, use
+                 WORKTREE_DEFAULT_BRANCH or Git's recorded origin/HEAD.
+                 The selected ref must already be available locally.
   -C path        Run as if started in <path> (worktree support)
   --staged       Show only staged changes
   --head         Show uncommitted changes vs HEAD
@@ -43,25 +44,29 @@ Risk flags:
 EOF
 }
 
-# Default base for review scope. A stale local main must not widen scope to
-# unrelated commits, so prefer the already-fetched remote-tracking
-# ref of the repo's default branch. No network: never fetches, so offline/CI
-# calls keep working. Falls back to local main when the repo has no remote.
+# Use fetched refs for remote review scope so a stale local branch cannot
+# widen the diff. Without origin, an explicit project setting can name a
+# local branch. The recorded origin/HEAD keeps the default route offline.
 resolve_default_base() {
-    local head_ref
-    head_ref=$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null || true)
-    if [ -n "$head_ref" ] && git rev-parse --verify --quiet "$head_ref" >/dev/null; then
-        echo "${head_ref#refs/remotes/}"
-        return
+    local root ref remote_status=0
+    root=$(git rev-parse --show-toplevel) || return 1
+    # shellcheck source=lib/kendex-env.sh
+    source "$SCRIPT_DIR/lib/kendex-env.sh"
+    kendex_load_project_env "$root" -- WORKTREE_DEFAULT_BRANCH || return 1
+
+    if [ -n "${WORKTREE_DEFAULT_BRANCH:-}" ]; then
+        git remote get-url origin >/dev/null 2>&1 || remote_status=$?
+        case "$remote_status" in
+            0) ref="refs/remotes/origin/$WORKTREE_DEFAULT_BRANCH" ;;
+            2) ref="refs/heads/$WORKTREE_DEFAULT_BRANCH" ;;
+            *) return 1 ;;
+        esac
+    else
+        ref=$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null) || return 1
+        [[ "$ref" == refs/remotes/origin/?* ]] || return 1
     fi
-    local candidate
-    for candidate in origin/main origin/master; do
-        if git rev-parse --verify --quiet "refs/remotes/$candidate" >/dev/null; then
-            echo "$candidate"
-            return
-        fi
-    done
-    echo "main"
+    git check-ref-format "$ref" && git rev-parse --verify --quiet "$ref^{commit}" >/dev/null || return 1
+    printf '%s\n' "$ref"
 }
 
 # --- declaration-site test scoping ----------------------------
@@ -369,7 +374,10 @@ main() {
         diff_ref="$diff_args"
     else
         if [ -z "$base" ]; then
-            base=$(resolve_default_base)
+            if ! base=$(resolve_default_base); then
+                printf '%s\n' 'git-diff-summary: base-unavailable: pass an explicit base or make the selected default branch available locally' >&2
+                exit 1
+            fi
         fi
         diff_ref="${base}...HEAD"
     fi
