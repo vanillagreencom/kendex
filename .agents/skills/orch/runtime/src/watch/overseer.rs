@@ -2731,11 +2731,10 @@ pub fn relaunch_pending(marker: &Path, prepare: Duration, now: u64) -> RelaunchP
 /// carry the exit and log. A marker with no status `prepare` past its start
 /// is `lane-prepare-stuck ... reason=relaunch-pending` once per start (the
 /// `wall-relaunch` row keyed `<since>|stuck`, cleared when the status
-/// lands). A status of [`agent_runtime::effects::UNCONFIRMED_EXIT`] is no outcome
-/// yet: the marker stands, read against the item's launch intent, until the
-/// intent's reconcile settles it, a failure said once as
-/// `lane-prepare-failed ... reason=relaunch-failed log=`. While it stays
-/// open the marker reads as one with no status. An unreadable receipt or a
+/// lands). A receipt naming a persisted or unconfirmed intent waits for
+/// that intent to settle. A legacy numeric unconfirmed receipt waits for
+/// the item's launch intent. A versioned receipt with exit 75 and no
+/// intent ID reports failure. An unreadable receipt or a
 /// failed release leaves the marker for retry. A terminal event is emitted
 /// after the marker is removed, so a retry cannot repeat the event.
 #[allow(

@@ -918,6 +918,62 @@ fn a_confirmed_wall_close_allows_its_replacement_at_and_over_the_cap() {
     }
 }
 
+/// Ending the wall transfer restores the ordinary same-item exchange. A
+/// new operator reservation after the close is also an ordinary hold.
+#[test]
+fn an_ordinary_resume_can_exchange_its_hold_after_wall_recovery_ends() {
+    for new_hold in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let runner = Runner::new(&server, "stub-confirm");
+        runner.init_fleet();
+        let work = runner.state_dir();
+        let op = |request: &Value| runner.op_fleet_env(request, &[("ORCH_OVERSEER_LANES", "1")]);
+        let launch = launch_request("KEN-W", work);
+        let launched = effect_report(&op(&launch));
+        assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
+        let until = clock::iso_utc(epoch_now() + 600);
+        let reserve = json!({
+            "op": "reserve-lane", "item": "KEN-W", "reason": "resume", "until": until,
+        });
+        if !new_hold {
+            assert_eq!(reply(&op(&reserve))["ok"], true);
+        }
+        let closed = effect_report(&op(&json!({
+            "op": "close-owned-resources",
+            "item": "KEN-W",
+            "no_landing": {"reason": "usage-limit", "source": "wall-route"},
+        })));
+        assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+        assert_eq!(reply(&op(&launch))["refusal"]["key"], "cap-reached");
+        let ended = if new_hold {
+            op(&reserve)
+        } else {
+            op(&json!({
+                "op": "release-lane", "item": "KEN-W",
+                "session_since": closed["lane"]["session_since"],
+                "reason": "wall-relaunch",
+            }))
+        };
+        assert_eq!(reply(&ended)["ok"], true, "{}", stderr(&ended));
+        assert_eq!(
+            runner.fleet()["lanes"][0]["reservation"],
+            json!({"reason": "resume", "until": until})
+        );
+        assert_eq!(
+            reply(&op(&launch_request("KEN-FRESH", work)))["refusal"]["key"],
+            "cap-reached"
+        );
+
+        let resumed = op(&launch);
+        let reply = reply(&resumed);
+        assert_eq!(reply["ok"], true, "new_hold={new_hold}: {reply}");
+        let report = effect_report(&resumed);
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+        assert_eq!(report["lane"]["status"], "running", "{report}");
+    }
+}
+
 /// Through the executable: a stopped lane's relaunch the cap refuses is a
 /// wait from its first refusal to its admission. The first refusal stamps
 /// `capacity_wait` at its own time and a later one leaves that stamp; each

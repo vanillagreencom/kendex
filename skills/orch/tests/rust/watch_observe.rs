@@ -10043,11 +10043,16 @@ fn persisted_wall_refusals_follow_the_exact_intent_and_its_stage() {
         ));
         predecessor["session_since"] = json!(NOW_ISO);
         let until = "2027-01-15T09:00:00Z";
+        let id = format!("{op}:KEN-4:old");
         if let Some(reason) = hold {
             predecessor["reservation"] = json!({"reason": reason, "until": until});
+            predecessor["wall_transfer"] = if op == "close-resources" {
+                json!({"closing": id})
+            } else {
+                json!({"superseding": id})
+            };
         }
         world.set_lanes(vec![predecessor]);
-        let id = format!("{op}:KEN-4:old");
         let refusal = orch_runtime::error::Error::Persisted {
             intent: id.clone(),
             error: Box::new(agent_runtime::Error::refused("job-launch-failed", &[]).into()),
