@@ -487,11 +487,14 @@ fn check_cause(r: &RequestTransfer, current: &Overseer) -> Result<()> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
             };
-            let stopped = provider(Harness::named(recorded("harness"))?, recorded("model"));
+            let unknown = |side| Error::refused("transfer-provider-unknown", &[("side", side)]);
+            let stopped = provider(Harness::named(recorded("harness"))?, recorded("model"))
+                .ok_or_else(|| unknown("predecessor"))?;
             let successor = provider(
                 Harness::named(r.successor.harness.as_deref().unwrap_or_default())?,
                 r.successor.model.as_deref().unwrap_or_default(),
-            );
+            )
+            .ok_or_else(|| unknown("successor"))?;
             if successor == stopped {
                 return Err(Error::refused(
                     "successor-provider-stopped",
@@ -593,6 +596,11 @@ pub fn request_transfer(
     let mut intent = new_intent(EffectOp::RequestTransfer, &target, env)?;
     intent.original_pending = Some(standing).filter(|v| !v.is_null());
     intent.cause = Some(r.cause);
+    if r.cause == TransferCause::ProviderMove {
+        // Older worktrees read the same intent and can retire the predecessor.
+        intent.cause = Some(TransferCause::Walled);
+        record::set(&mut intent.extra, "transfer_reason", r.cause.word());
+    }
     push_intent(path, doc, &intent)?;
     Ok(TransferRequested {
         generation,
@@ -1416,15 +1424,20 @@ mod tests {
         let root = dir.path().display().to_string();
         doc[MEMBER]["harness"] = json!("pi");
         doc[MEMBER]["account"] = json!(root);
-        doc[MEMBER]["model"] = json!("anthropic/claude-sonnet-4-6");
-        let before = serde_json::to_string(&doc).unwrap();
-        for (model, refusal) in [
+        let anthropic = Some("anthropic/claude-sonnet-4-6");
+        let copilot = Some("github-copilot/claude-sonnet-4.6");
+        for (predecessor, model, refusal) in [
             (
-                "pi-claude/claude-sonnet-4-6",
+                anthropic,
+                Some("pi-claude/claude-sonnet-4-6"),
                 Some("successor-provider-stopped"),
             ),
-            ("github-copilot/claude-sonnet-4.6", None),
+            (anthropic, None, Some("transfer-provider-unknown")),
+            (None, copilot, Some("transfer-provider-unknown")),
+            (anthropic, copilot, None),
         ] {
+            doc[MEMBER]["model"] = json!(predecessor);
+            let before = serde_json::to_string(&doc).unwrap();
             fs::write(&path, &before).unwrap();
             let Request::RequestTransfer(mut request) = transfer(expected()) else {
                 panic!()
@@ -1432,14 +1445,20 @@ mod tests {
             request.cause = TransferCause::ProviderMove;
             request.successor.harness = Some("pi".into());
             request.successor.account = Some(root.clone());
-            request.successor.model = Some(model.into());
+            request.successor.model = model.map(str::to_owned);
             let result = run(&path, &Request::RequestTransfer(request));
             if let Some(key) = refusal {
-                assert_eq!(result.unwrap_err().key(), key, "{model}");
+                assert_eq!(
+                    result.unwrap_err().key(),
+                    key,
+                    "{predecessor:?} to {model:?}"
+                );
                 assert_eq!(fs::read_to_string(&path).unwrap(), before);
             } else {
                 result.unwrap();
-                assert_eq!(object(&path)["intents"][0]["cause"], "provider-move");
+                let stored = &fleet(&path).intents[0];
+                assert_eq!(stored.cause, Some(TransferCause::Walled));
+                assert_eq!(stored.extra["transfer_reason"], "provider-move");
             }
         }
     }

@@ -2775,12 +2775,16 @@ fn a_provider_stopped_controller_is_resumed_each_pass_then_moved_to_another_prov
     ) {
         return;
     }
-    for harness in [Harness::Claude, Harness::Pi] {
-        provider_stop_moves_overseer(harness);
+    for (harness, same_root) in [
+        (Harness::Claude, false),
+        (Harness::Pi, true),
+        (Harness::Pi, false),
+    ] {
+        provider_stop_moves_overseer(harness, same_root);
     }
 }
 
-fn provider_stop_moves_overseer(harness: Harness) {
+fn provider_stop_moves_overseer(harness: Harness, same_root: bool) {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().canonicalize().unwrap();
     let server = Server::start(&dir, "fleet");
@@ -2810,9 +2814,17 @@ fn provider_stop_moves_overseer(harness: Harness) {
     let mut record = overseer_at(&server, &pane, &window_of(&server, &pane), &dir);
     let pi_root = dir.join("pi");
     let pi_account = pi_root.display().to_string();
+    let pi_successor = if same_root {
+        format!("{pi_account}/")
+    } else {
+        dir.join("pi-spare").display().to_string()
+    };
     let pi_model = "github-copilot/claude-sonnet-4.6";
     if pi {
         std::fs::create_dir(&pi_root).unwrap();
+        if !same_root {
+            std::fs::create_dir(&pi_successor).unwrap();
+        }
         record["harness"] = json!("pi");
         record["model"] = json!("anthropic/claude-sonnet-4-6");
         record["account"] = json!(pi_account);
@@ -2832,7 +2844,7 @@ fn provider_stop_moves_overseer(harness: Harness) {
                 Harness::Pi,
                 pi_model,
                 "high",
-                &format!("{pi_account}/"),
+                &pi_successor,
             )))))
         } else {
             walk_codex(request)
@@ -2842,7 +2854,7 @@ fn provider_stop_moves_overseer(harness: Harness) {
     if pi {
         driver.settings.controller.preference_set = true;
         driver.settings.controller.preference =
-            format!("pi:anthropic/claude-sonnet-4-6:high,pi:{pi_model}:high");
+            format!("pi:anthropic/claude-sonnet-4-6:high,pi:1:high,pi:{pi_model}:high");
     }
     let key = format!("{} {pane}", server.pid);
     std::fs::write(&file, format!("{stop}\n")).unwrap();
@@ -2887,10 +2899,22 @@ fn provider_stop_moves_overseer(harness: Harness) {
         assert_eq!(moved.len(), 1);
         if pi {
             assert_eq!(preference, format!("pi:{pi_model}:high"));
-            assert_eq!(moved[0].cause.word(), "provider-move");
-            assert_eq!(moved[0].exclude_account, None);
             assert_eq!(moved[0].successor.harness.as_deref(), Some("pi"));
             assert_eq!(moved[0].successor.model.as_deref(), Some(pi_model));
+            assert_eq!(
+                moved[0].successor.account.as_deref(),
+                Some(pi_successor.as_str())
+            );
+            if same_root {
+                assert_eq!(moved[0].cause, TransferCause::ProviderMove);
+                assert_eq!(moved[0].exclude_account, None);
+            } else {
+                assert_eq!(moved[0].cause, TransferCause::Walled);
+                assert_eq!(
+                    moved[0].exclude_account.as_deref(),
+                    Some(pi_account.as_str())
+                );
+            }
         } else {
             assert_eq!(moved[0].cause, TransferCause::Walled);
             assert_eq!(
