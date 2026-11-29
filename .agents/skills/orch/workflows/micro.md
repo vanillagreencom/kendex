@@ -132,7 +132,7 @@ Create the record unless it stands, by [start-worktree.md § 1](start-worktree.m
 
    A refused policy read, or a non-zero exit from the check, escapes (§ Escape condition 2).
 
-2. Read the repository's selected contribution guide at its existing path, if it has one. Follow the repository's rules for who supplies version bumps, changelog fragments and tracked renders.
+2. Read the contribution guide named in the applicable repository instructions, such as `AGENTS.md`. If they name none, read the root `CONTRIBUTING.md` if it exists. Follow the repository's rules for who supplies version bumps, changelog fragments and tracked renders.
 
    **Make the edit** that the item's Done-when, or the directive, states. Put nothing else in the diff.
 
@@ -151,7 +151,7 @@ Create the record unless it stands, by [start-worktree.md § 1](start-worktree.m
    - Before step 5, commit elsewhere, or remove, any path the edit did not make.
    - If a path is in condition 3's class, record escape condition 3 and continue through step 5. The commit then escapes, and the wider tier continues from that local commit.
 
-5. **Commit the paths by name**, never with `-A`, so that the committed set is the one step 4 read. Use the repository's selected commit guide at its existing path to write `[COMMIT_MESSAGE]`. If it has no guide, follow its existing commit convention. Keep the item reference in the form the repository uses.
+5. **Commit the paths by name**, never with `-A`, so that the committed set is the one step 4 read. Write `[COMMIT_MESSAGE]` using the commit guidance in the repository instructions and contribution guide from step 2, including any separate commit guide they name. If they give no commit guidance, follow the repository's existing commit convention. Keep the item reference in the form the repository uses.
 
    ```bash
    git -C [WT_PATH] add [PATH]...
@@ -209,7 +209,7 @@ On the pull-request route, the body is the three lines below, in place of the te
 Closes [ISSUE_REF]
 ```
 
-`[ISSUE_TITLE]` for the create comes from the § 1 read. For a directed change it is the directive's first line.
+For a new micro pull request, override the title format in submit-pr.md § 2 step 4 and pass `--title "[PR_TITLE]"`. Follow the PR title guidance in the repository instructions and guides from § 2, including any PR guide they name. If they give no separate title guidance, use the commit's subject. Keep step 4's tracker ID rule. If the title guidance uses `[ISSUE_TITLE]`, take it from the § 1 read or the directive's first line.
 
 **Main checkout only.** Return to the base branch after publication:
 
