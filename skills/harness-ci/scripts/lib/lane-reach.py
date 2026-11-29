@@ -152,6 +152,18 @@ DEPENDENCY_GROUPS = {"dependencies", "devDependencies", "optionalDependencies", 
 NODE_PRELOAD = re.compile(
     r"(?:^|\s)(?:--(?:require|import|(?:experimental-)?loader)(?:=|\s+)|-r(?:=|\s+)?)([^\s]+)"
 )
+# GitHub Actions context property dereferences use this identifier grammar.
+# https://docs.github.com/en/actions/reference/workflows-and-actions/contexts
+CONTEXT_PROPERTY = r"[A-Za-z_][A-Za-z0-9_-]*"
+STEP_ENV_EXPRESSION = re.compile(
+    rf"\$\{{\{{\s*(?:github\.event_name|needs\.{CONTEXT_PROPERTY}\."
+    rf"(?:result|outputs\.{CONTEXT_PROPERTY})|matrix\.{CONTEXT_PROPERTY})\s*\}}\}}"
+)
+# Only these run-step keys are modeled as metadata. Other destinations can
+# make the same reference select an input the command reader cannot see.
+STEP_ENV_METADATA_KEYS = {"EVENT", "CLASSIFIED", "CHANGED_PATHS", "SHARD"}
+PNPM_ENV_KEYS = {"CI", "ENV", "PATH", "BASH_ENV", "HOME", "XDG_CONFIG_HOME", "NODE_OPTIONS"}
+PACKAGE_ENV_PREFIXES = ("PNPM_", "NPM_CONFIG_")
 CHECKOUT = r"actions/checkout@[^\s]+"
 CACHE_RESTORE = r"actions/cache/restore@[^\s]+"
 CACHE_ACTION = r"actions/cache(?:/restore)?@[^\s]+"
@@ -1304,7 +1316,7 @@ def literal_job_dispatches(job):
     return sorted(commands)
 
 
-def env_words(env, scope):
+def env_words(env, scope, *, run_step=False):
     # An absolute or home path can name the checkout from outside it. An
     # option word can join a path to its flag. BASH_ENV's value is one path.
     cause = f"opaque-{scope}-env"
@@ -1315,17 +1327,26 @@ def env_words(env, scope):
     require(not script or (literal(script) and not script.startswith("-")),
             f"{cause} key=BASH_ENV path={shlex.quote(script)}")
     preloads = set(NODE_PRELOAD.findall(env.get("NODE_OPTIONS", "")))
+    expressions = dict.fromkeys(key for key, value in env.items()
+                                if run_step and STEP_ENV_EXPRESSION.fullmatch(value))
+    for key in expressions:
+        require(key in STEP_ENV_METADATA_KEYS, f"{cause} key={key}")
     found = [(scope, key, word, key == "NODE_OPTIONS" and word in preloads)
-             for key, value in env.items() if key != "BASH_ENV"
+             for key, value in env.items() if key != "BASH_ENV" and key not in expressions
              for word in re.split(r"[\s=:,;]+", value) if word]
     require(all(literal(word) and not (word.startswith("-") and re.search(r"[/.]", word))
                 for _, _, word, _ in found), cause)
     require(preloads <= {word for _, _, word, preload in found if preload}, cause)
+    # Context references are not path words. Keep their presence for steps
+    # whose execution proof requires an environment without overrides.
+    found.extend((scope, key, None, False) for key in expressions)
     return found + ([(scope, "BASH_ENV", script, False)] if script else [])
 
 
 def input_reads(evidence, inputs, directory, reads, visited):
     for scope, key, word, preload in inputs:
+        if word is None:
+            continue
         try:
             path, passed = evidence.checkout_path(directory, word)
             reads.update({path} | passed)
@@ -1362,9 +1383,16 @@ def scratch_cache_key_paths(given):
     return paths
 
 
+def scanner_commands(run):
+    # Actions interpolates expressions before Bash parses comments. Keep an
+    # interpolated line in the match so a value cannot hide extra commands.
+    return "\n".join(line for line in run.split("\n")
+                     if not line.lstrip(" \t").startswith("#") or "${{" in line).strip()
+
+
 def scanner_step(steps, reads):
     installers = [number for number, step in enumerate(steps, 1)
-                  if GITLEAKS_PATH_SETUP.fullmatch(step.get("run", "").strip())]
+                  if GITLEAKS_PATH_SETUP.fullmatch(scanner_commands(step.get("run", "")))]
     if not installers:
         return None
     for step in steps[:installers[-1] - 1]:
@@ -1534,8 +1562,8 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
         condition = step.get("if", "true")
         require(isinstance(condition, str) and LITERAL_CONDITION.fullmatch(expression(condition.strip())),
                 "opaque-step-condition")
-        step_words = env_words(step.get("env", {}), "step")
         uses_action = "uses" in step
+        step_words = env_words(step.get("env", {}), "step", run_step=not uses_action)
         inputs = job_words + step_words if uses_action else inherited + step_words + matrix
         raw_directory = "." if uses_action else step.get("working-directory", default.get("working-directory", "."))
         directory = raw_directory
@@ -1580,7 +1608,7 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                 # continue-on-error changes the result of a failed step, not
                 # the commands it can execute in the checkout.
                 require(not (set(step) - step_keys - {"continue-on-error"}), "opaque-step")
-                require(not step_words, "opaque-step-env")
+                require(not any(word is not None for _, _, word, _ in step_words), "opaque-step-env")
                 if npm_directory_error is not None:
                     raise npm_directory_error
                 if uses_action:
@@ -2022,8 +2050,8 @@ def pnpm_reads(evidence, args, directory, reads, env_keys, proved_context, setup
                     or Path(path).name in {*PNPM_MANIFESTS, ".npmrc", "pnpm-workspace.yaml", "binding.gyp"})}
     reads.update(configs & evidence.changed)
     require(proved_context
-            and not env_keys & {"CI", "ENV", "PATH", "BASH_ENV", "HOME", "XDG_CONFIG_HOME", "NODE_OPTIONS"}
-            and not any(key.startswith(("PNPM_", "NPM_CONFIG_")) for key in env_keys), cause)
+            and not env_keys & PNPM_ENV_KEYS
+            and not any(key.startswith(PACKAGE_ENV_PREFIXES) for key in env_keys), cause)
     binding = (folder / "binding.gyp").as_posix()
     require_shape(not (configs & (evidence.files.keys() - {manifest_path, lock_path, workspace_path, binding})), cause)
     try:

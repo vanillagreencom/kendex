@@ -923,6 +923,11 @@ git -C "$repo" add -A
 git -C "$repo" commit -qm 'npm ci runs a literal postinstall script'
 npm_install_script_base="$(git -C "$repo" rev-parse HEAD)"
 
+git -C "$repo" checkout -qb fixture-npm-install-step-env "$npm_install_script_base"
+edit_workflow '      - run: npm ci\n' \
+  '      - env:\n          EVENT: ${{ github.event_name }}\n        run: true\n      - run: npm ci\n'
+git -C "$repo" commit -qam 'job metadata precedes a proved npm lifecycle read'
+
 git -C "$repo" checkout -qb fixture-npm-run "$npm_base"
 edit_workflow '      - run: npm ci\n' '      - working-directory: npm-project\n        run: npm run check:input\n'
 mkdir -p "$repo/npm-project/tools"
@@ -1165,9 +1170,22 @@ git -C "$repo" add -A
 git -C "$repo" commit -qm 'a verified scanner before the test lane'
 scanner_base="$(git -C "$repo" rev-parse HEAD)"
 scanner_node_setup='      - uses: actions/setup-node@v7\n        with:\n          node-version: 24\n'
-for variant in cached no-contract wrong-owner indirect attributes wrong-path implicit-shell opaque-prefix setup-cache setup-cache-after; do
+scanner_command='          .agents/skills/commit-guards/scripts/install-gitleaks "$RUNNER_TEMP/gitleaks"\n'
+scanner_path_command='          echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"\n'
+for variant in commented extra-command comment-expression step-env cached no-contract wrong-owner indirect attributes wrong-path implicit-shell opaque-prefix setup-cache setup-cache-after; do
   git -C "$repo" checkout -qb "fixture-scanner-$variant" "$scanner_base"
   case "$variant" in
+    commented)
+      edit_workflow "$scanner_command" '          # Install the verified scanner.\n'"$scanner_command" \
+        "$scanner_path_command" '          # Expose it to subsequent steps.\n'"$scanner_path_command" ;;
+    extra-command)
+      edit_workflow "$scanner_command" '          # Install the verified scanner.\n'"$scanner_command" \
+        "$scanner_path_command" '          cat ./tools/check-fixed.sh\n'"$scanner_path_command" ;;
+    comment-expression)
+      edit_workflow "$scanner_command" '          # Runner note ${{ needs.changes.outputs.note }}\n'"$scanner_command" ;;
+    step-env)
+      edit_workflow '      - shell: bash\n        run: |\n' \
+        '      - shell: bash\n        env:\n          EVENT: ${{ github.event_name }}\n        run: |\n' ;;
     cached)
       cache_step=$(cat <<'YAML'
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -1210,6 +1228,44 @@ YAML
   git -C "$repo" add -A
   git -C "$repo" commit -qm "scanner $variant"
 done
+
+# The unit step passes CI metadata beside the literal Vitest command. A
+# change to an unrelated module inside web/ proves the graph completed.
+git -C "$repo" checkout -qb fixture-vitest-step-env "$static_base"
+edit_workflow '      lanes: ${{ steps.classify.outputs.lanes }}\n' \
+  '      lanes: ${{ steps.classify.outputs.lanes }}\n      changed_paths: ${{ steps.classify.outputs.changed_paths }}\n' \
+  '    steps:\n      - uses: actions/checkout@v7\n      - working-directory: web\n        run: ./node_modules/.bin/vitest run\n' \
+  '    strategy:\n      matrix:\n        shard: [1, 2]\n    steps:\n      - uses: actions/checkout@v7\n      - name: unit tests\n        working-directory: web\n        env:\n          EVENT: ${{ github.event_name }}\n          CLASSIFIED: ${{ needs.changes.result }}\n          CHANGED_PATHS: ${{ needs.changes.outputs.changed_paths }}\n          SHARD: ${{ matrix.shard }}\n        run: ./node_modules/.bin/vitest run\n'
+git -C "$repo" commit -qam 'Vitest step receives event, result, changed paths and shard'
+while IFS='|' read -r variant new; do
+  git -C "$repo" checkout -qb "fixture-vitest-step-env-$variant" fixture-vitest-step-env
+  edit_workflow '          EVENT: ${{ github.event_name }}\n' "$new"$'\n'
+  git -C "$repo" commit -qam "Vitest step metadata: $variant"
+done <<'ROWS'
+compound|          EVENT: ${{ github.event_name || 'push' }}
+embedded|          EVENT: event-${{ github.event_name }}
+adjacent|          EVENT: ${{ github.event_name }}${{ matrix.shard }}
+unsupported|          EVENT: ${{ github.ref }}
+path|          EVENT: /checkout/event.txt
+option|          NODE_OPTIONS: -r./event.cjs
+bash-env|          BASH_ENV: ${{ needs.changes.outputs.changed_paths }}
+node-options|          NODE_OPTIONS: ${{ needs.changes.outputs.changed_paths }}
+npm-config|          npm_config_userconfig: ${{ needs.changes.outputs.changed_paths }}
+loader|          LD_PRELOAD: ${{ needs.changes.outputs.changed_paths }}
+path-key|          PATH: ${{ needs.changes.outputs.changed_paths }}
+ROWS
+
+git -C "$repo" checkout -qb fixture-vitest-step-env-node-ca fixture-vitest-step-env
+# Node reads the CA file at startup. The classifier fixture supplies only
+# the workflow reference and a tracked path outside Vitest's graph.
+# https://nodejs.org/api/cli.html#node_extra_ca_certsfile
+edit_workflow '      changed_paths: ${{ steps.classify.outputs.changed_paths }}\n' \
+  '      changed_paths: ${{ steps.classify.outputs.changed_paths }}\n      ca: ${{ steps.trust.outputs.path }}\n' \
+  '  shell:\n' '      - id: trust\n        run: echo "path=../tools/ca-fixture.pem" >> "$GITHUB_OUTPUT"\n  shell:\n' \
+  '          EVENT: ${{ github.event_name }}\n' '          NODE_EXTRA_CA_CERTS: ${{ needs.changes.outputs.ca }}\n'
+printf 'Fixture CA input\n' >"$repo/tools/ca-fixture.pem"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'an unmodeled environment key selects a CA file outside Vitest'
 
 # A consumer whose Rust and Vitest jobs the reader refuses keeps a reasoned
 # claim for each, beside a shell lane it proves. The Vitest job reads a file
@@ -1315,6 +1371,24 @@ git -C "$repo" checkout -qb fixture-cargo-registry "$opted_base"
 printf 'itoa = "1"\n' >>"$repo/cargo/bridge/Cargo.toml"
 git -C "$repo" commit -qam 'a scanned package has a registry dependency'
 cargo_registry_base="$(git -C "$repo" rev-parse HEAD)"
+git -C "$repo" checkout -qb fixture-cargo-rustdoc-env "$opted_base"
+# Cargo selects its doctest executable through RUSTDOC. The classifier must
+# retain the lane for this change without executing the workflow or its tool.
+# https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-reads
+edit_workflow '      lanes: ${{ steps.classify.outputs.lanes }}\n' \
+  '      lanes: ${{ steps.classify.outputs.lanes }}\n      rustdoc: ${{ steps.doc-tool.outputs.path }}\n' \
+  '  shell:\n' '      - id: doc-tool\n        run: echo "path=./primary/doc-tool" >> "$GITHUB_OUTPUT"\n  shell:\n' \
+  '      - working-directory: cargo\n        run: cargo test -p primary\n' \
+  '      - working-directory: cargo\n        env:\n          RUSTDOC: ${{ needs.changes.outputs.rustdoc }}\n        run: cargo test -p primary\n'
+printf '%s\n' '#!/bin/sh' 'exit 0' >"$repo/cargo/primary/doc-tool"
+chmod +x "$repo/cargo/primary/doc-tool"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'an expression selects a Rustdoc executable outside the Cargo sources'
+
+git -C "$repo" checkout -qb fixture-cargo-metadata-env fixture-cargo-rustdoc-env
+edit_workflow '          RUSTDOC: ' '          CHANGED_PATHS: '
+git -C "$repo" commit -qam 'the same job output is metadata under CHANGED_PATHS'
+
 git -C "$repo" checkout -qb fixture-cargo-suite "$opted_base"
 # An integration suite outside Cargo's target directories, which a tests link
 # can expose.
@@ -2185,6 +2259,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     vitest-alias-link) base="$(git -C "$repo" rev-parse fixture-vitest-alias-link)" ;;
     vitest-alias-*|vitest-setup-import) base="$vitest_literal_base" ;;
     vitest-ts-paths-shadow) base="$(git -C "$repo" rev-parse fixture-vitest-ts-paths)" ;;
+    vitest-step-env*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     vitest-ts-paths|vitest-computed-config|vitest-process|vitest-fetch|vitest-import-meta|vitest-node-builtin|vitest-file-url|\
     vitest-setup-suffix|vitest-pruned-alias|vitest-comment-boundary|vitest-scratch-path)
       base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
@@ -2209,6 +2284,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     refused-import-package|refused-import-tsconfig) base="$refused_import_package_base" ;;
     refused-runner) base="$refused_runner_base" ;;
     cargo-registry-dependency) base="$cargo_registry_base" ;;
+    cargo-rustdoc-env|cargo-metadata-env|npm-install-step-env) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     cargo-tests-link) base="$cargo_suite_base" ;;
     cargo-src-link|cargo-first-test-through-link) base="$cargo_link_base" ;;
     cargo-explicit-link|vitest-root-config|vitest-local-config|vitest-import-link*)
@@ -2525,15 +2601,17 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         "$(dispatch_workflow_jobs "$repo" "$SANDBOX/action" "$base" "$head" "$event" guards test)" ;;
     scanner-*)
       case "$label" in
-        scanner-direct) scanner_verdict=false; scanner_cause='' ;;
+        scanner-direct|scanner-commented) scanner_verdict=false; scanner_cause='' ;;
         scanner-prefix|scanner-tail) scanner_verdict=true; scanner_cause='' ;;
         scanner-installer-input) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=changed-installer-input' ;;
         scanner-cached) scanner_verdict=true; scanner_cause='opaque-gitleaks-cache-restore' ;;
         scanner-no-contract) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=installer-contract' ;;
         scanner-indirect|scanner-wrong-owner) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=installer-ownership' ;;
         scanner-attributes) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=installer-attributes' ;;
-        scanner-wrong-path) scanner_verdict=true; scanner_cause='opaque-runner' ;;
-        scanner-implicit-shell) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=step-context' ;;
+        scanner-wrong-path|scanner-extra-command|scanner-comment-expression)
+          scanner_verdict=true; scanner_cause='opaque-runner' ;;
+        scanner-implicit-shell|scanner-step-env)
+          scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=step-context' ;;
         scanner-opaque-prefix) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=unproved-prefix' ;;
         scanner-setup-cache|scanner-setup-cache-after)
           scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=cache-capable-setup' ;;
@@ -2580,6 +2658,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   case "$label" in
     cargo-external-child) refused_jobs='job=cargo cause=computed-path' ;;
     cargo-registry-dependency) refused_jobs='job=cargo cause=cargo-external-dependency' ;;
+    cargo-rustdoc-env) refused_jobs='job=cargo cause=opaque-step-env' ;;
     refused-shell-only|refused-vitest-package|refused-build-script|refused-added-target|refused-added-test)
       refused_jobs='job=cargo cause=opaque-action,job=web cause=vitest-opaque-source' ;;
     refused-vitest-config) refused_jobs='job=cargo cause=opaque-action,job=web cause=vitest-opaque-config' ;;
@@ -2626,6 +2705,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-runner-fixed-after-pnpm) refused_jobs='job=web cause=pnpm-config-unread' ;;
     literal-step-if-computed) refused_jobs='job=web cause=opaque-step-condition' ;;
     literal-step-env-computed) refused_jobs='job=web cause=opaque-step-env' ;;
+    vitest-step-env-*) refused_jobs='job=web cause=opaque-step-env' ;;
     literal-job-env-computed) refused_jobs='job=web cause=opaque-job-env' ;;
     literal-job-path) refused_jobs='job=web cause=opaque-job-env' ;;
     npm-run-claimed-*|npm-install-script-incomplete) refused_jobs='job=web cause=opaque-npm-job' ;;
@@ -2690,7 +2770,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     pnpm-proof-boot-config|pnpm-proof-npm-ci-prefix)
       web_evidence=unread ;;
     vitest-disabled-sibling|vitest-ts-paths|vitest-ts-paths-shadow|vitest-scratch-path|\
-    npm-run-input|npm-run-pre-input|npm-run-post-input|npm-install-script-input|npm-computed-directory)
+    npm-run-input|npm-run-pre-input|npm-run-post-input|npm-install-script-input|npm-install-step-env|npm-computed-directory)
       web_evidence=hit ;;
     npm-run-claimed-*|npm-install-script-incomplete) web_evidence=unread ;;
   esac
@@ -2762,6 +2842,10 @@ event-gate|tools/input.sh|true||false|false
 event-gate-unguarded|tools/input.sh||||
 vg-gates|tools/other/context.sh||||
 scanner-direct|tools/other/context.sh||||
+scanner-commented|tools/other/context.sh||||
+scanner-extra-command|tools/other/context.sh||||
+scanner-comment-expression|tools/other/context.sh||||
+scanner-step-env|tools/other/context.sh||||
 scanner-prefix|tools/check-fixed.sh||||
 scanner-tail|tools/check.sh||||
 scanner-installer-input|.agents/skills/commit-guards/scripts/install-gitleaks||||
@@ -2788,6 +2872,8 @@ cargo-linked-child|cargo/spare/src/input.txt|false|true|false|false
 cargo-parent-hop|cargo/spare/cache/only.txt|false|true|false|false
 cargo-passed-dependency|cargo/bridge/src/lib.rs|true|true|false|false
 cargo-unread|cargo/spare/src/lib.rs|false|false|false|false
+cargo-rustdoc-env|cargo/primary/doc-tool|false|true|false|false
+cargo-metadata-env|cargo/primary/doc-tool|false|false|false|false
 cargo-registry-dependency|tools/input.sh|true|true|true|true
 cargo-added-target|cargo/primary/tests/added.rs|false|true|false|false
 cargo-tests-link|cargo/primary/tests|false|true|false|false
@@ -2823,6 +2909,19 @@ cargo-tool-failure|tools/input.sh|true|true|true|true
 vitest-owner-unresolved|.codex/skills/math/SKILL.md|true||true|true|merge_group|true,derived-reach
 vitest-changed-unread|web/back\slash.mjs|false||true|false
 vitest-import|web/café.mjs|false||true|false
+vitest-step-env|web/spare-é.mjs|false||false|false
+vitest-step-env-compound|web/spare-é.mjs|false||true|false
+vitest-step-env-embedded|web/spare-é.mjs|false||true|false
+vitest-step-env-adjacent|web/spare-é.mjs|false||true|false
+vitest-step-env-unsupported|web/spare-é.mjs|false||true|false
+vitest-step-env-path|web/spare-é.mjs|false||true|false
+vitest-step-env-option|web/spare-é.mjs|false||true|false
+vitest-step-env-bash-env|web/spare-é.mjs|false||true|false
+vitest-step-env-node-options|web/spare-é.mjs|false||true|false
+vitest-step-env-node-ca|tools/ca-fixture.pem|false||true|false
+vitest-step-env-npm-config|web/spare-é.mjs|false||true|false
+vitest-step-env-loader|web/spare-é.mjs|false||true|false
+vitest-step-env-path-key|web/spare-é.mjs|false||true|false
 vitest-package-sibling|.codex/skills/math/sibling.mjs|||true||merge_group|true,derived-reach
 vitest-copilot-sibling|.github/skills/math/sibling.mjs|||true||merge_group|true,derived-reach
 vitest-disabled-sibling|.github/skills/math/sibling.mjs|||true|
@@ -2994,6 +3093,7 @@ npm-context-removed|npm-project|||true|
 npm-installed-bin|tools/unrelated.txt|||true|
 npm-install-script-unrelated|tools/unrelated.txt|||false|
 npm-install-script-input|tools/npm-input.config|||true|
+npm-install-step-env|tools/npm-input.config|||true|
 npm-install-script-incomplete|tools/npm-after.config|||true|
 npm-package-bin|tools/unrelated.txt|||true|
 npm-ancestor-bin|tools/unrelated.txt|||true|
