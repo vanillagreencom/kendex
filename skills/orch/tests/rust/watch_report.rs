@@ -4267,16 +4267,7 @@ fn report_render_reads_real_git_and_linear_formatters_and_names_its_window() {
         scripts.join("resolve-base-branch"),
     )
     .unwrap();
-    let libs = world.path().join(".agents/skills/github/scripts/lib");
-    std::fs::create_dir_all(&libs).unwrap();
-    std::os::unix::fs::symlink(
-        actual
-            .join("github/scripts/lib/gh-repo.sh")
-            .canonicalize()
-            .unwrap(),
-        libs.join("gh-repo.sh"),
-    )
-    .unwrap();
+    github_skill_under(world.path());
     let origin = world.path().join("source");
     std::fs::create_dir(&origin).unwrap();
     let git = |root: &Path, args: &[&str], at: Option<&str>| {
@@ -4623,16 +4614,7 @@ esac
         Some(&at),
     );
     let partial = project("partial-project", true);
-    let partial_libs = partial.join(".agents/skills/github/scripts/lib");
-    std::fs::create_dir_all(&partial_libs).unwrap();
-    std::os::unix::fs::symlink(
-        actual
-            .join("github/scripts/lib/gh-repo.sh")
-            .canonicalize()
-            .unwrap(),
-        partial_libs.join("gh-repo.sh"),
-    )
-    .unwrap();
+    github_skill_under(&partial);
     git(
         &partial,
         &[
