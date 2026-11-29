@@ -3848,7 +3848,8 @@ mod dev_artifacts {
         git(&w.wt, &["rebase", "-q", "origin/main"]);
         let child = w.head();
         let mapped = git(&w.wt, &["rev-parse", "HEAD^"]);
-        assert_ne!(mapped, git(&w.wt, &["rev-parse", "origin/main"]));
+        let merge_base = git(&w.wt, &["rev-parse", "origin/main"]);
+        assert_ne!(mapped, merge_base);
         w.commit("fix.txt");
 
         let run = w.range_run("mapped", &mapped);
@@ -3871,6 +3872,23 @@ mod dev_artifacts {
         fs::write(&map, &private_map).unwrap();
         refused(&w.range_write("r1", &from_child), "run-off-round");
 
+        // Two admitted attempts stand for the same tree. The later one's
+        // coverage starts at the merge base, so it wins receipt selection
+        // even though it cannot prove the tree from the mapped boundary.
+        let later = w.range_run("later", &merge_base);
+        w.record_start(&later, "start=2");
+        let mut doc = w.doc();
+        let stages = doc["stages"].as_array_mut().unwrap();
+        stages.push(World::ledger_stage(&run));
+        let current = doc.clone();
+        doc["stages"]
+            .as_array_mut()
+            .unwrap()
+            .push(World::ledger_stage(&later));
+        fs::write(w.item(), doc.to_string()).unwrap();
+        refused(&w.range_write("r1", &run), "run-off-round");
+
+        fs::write(w.item(), current.to_string()).unwrap();
         let written = result(&w.range_write("r1", &run));
         let check = w.check("r1");
         assert_eq!(check["verdict"], "accept", "{check}");

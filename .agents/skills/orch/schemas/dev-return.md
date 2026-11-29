@@ -184,14 +184,14 @@ A `fix` receipt that names a run must bind it to its round record ([dev-round.md
 - The run's HEAD contains the record's `base_sha`; or the base's tree is the run's tree; or the run's start record names that base as its `validate-base`; or the run's HEAD contains the base's rewritten commit in the worktree-private `kendex-rebase-map` (ordered hops per [workflow-state.md](workflow-state.md), `rebase_map` rules). Where no map file stands, the rewritten commit is the first one the item record's `rebase_map` maps the base to, hop by hop, that the worktree's HEAD contains.
 - A run directory whose start record names no tree, and a foreground record, prove their recorded HEAD's tree only while that HEAD is the worktree's HEAD and `git status --porcelain --untracked-files=all` prints nothing.
 - A `pass` also needs the round's proof: the runtime's proof reader, as `read-proof --need round` reads it, answers the tree `complete` or `pending`. A `no-verdict` needs the run itself to have ended `no-verdict`.
-- A `pass` the rules above refuse still binds from the receipt commit's merge base with `refs/remotes/origin/<base>` where all of these hold. A local base branch names no merge base.
+- A range `pass` the rules above refuse can still bind after a rewrite where all of these hold.
   - The receipt commit no longer contains the record's `base_sha`. Where it does, only a range from that base proves the round.
-  - The named run itself passed in `range` mode and is no docs-only run.
-  - The proof reader answers the tree `complete` from the merge base and selects the named run first. The run can compare directly from the merge base without a rebase map.
-  - A changed run can compare from a commit that contains the mapped round base and is an ancestor of both the run's HEAD and the receipt commit. On this route the reader also needs a range pass from the merge base at that comparison commit's tree.
-  - Each selected row is a range pass of its own command and is no docs-only run. A `pass-run` reuse is no such row, and a newer pass at the receipt tree that the receipt did not name refuses it.
+  - The proof reader answers the tree `complete` from one of the boundaries below and selects the named run first. Each selected row records its own declared range command passing with `docs_only=false`. A `pass-run` reuse supplies no proof on these routes.
+  - The named run can compare from the exact mapped round base when the mapping preserves it as a separate commit and both the run's HEAD and the receipt commit contain it. The round's receipt selector must select the named run. This route works without a remote merge base.
+  - The named run can compare directly from the receipt commit's merge base with `refs/remotes/origin/<base>` without a rebase map. A local base branch names no merge base.
+  - A changed run from a later commit on the mapped line, or from a folded image of the round base, needs a range pass from the merge base at its comparison commit's tree. The comparison commit must contain the mapped round base and be an ancestor of both the run's HEAD and the receipt commit.
 
-  Its refusal ends with `run-base=` and `merge-base=`, each a commit or `none`.
+  A range coverage refusal ends with `run-base=` and `merge-base=`, each a commit or `none`.
 
 The check then holds the receipt's mode to the round:
 

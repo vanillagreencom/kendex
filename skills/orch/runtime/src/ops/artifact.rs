@@ -1043,6 +1043,25 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
                     },
                 )
             {
+                // A later validation can own receipt selection even when it
+                // compares from a different boundary on the same tree.
+                if Some(boundary) != merge_base.as_deref() {
+                    let run_dir = r
+                        .validate_run_dir
+                        .as_deref()
+                        .expect("a recorded range base needs a run directory");
+                    let keyed = keyed_path(&r.id, run_dir)?;
+                    let (selected, _) = select_receipt(settings, &r.id, Some(&keyed))?;
+                    if selected != keyed {
+                        return Err(refuse(
+                            "run-off-round",
+                            format!(
+                                "the round selects another validation receipt: {}",
+                                selected.display()
+                            ),
+                        ));
+                    }
+                }
                 return Ok(tree);
             }
         }
@@ -2293,9 +2312,14 @@ fn check_answer(
     }
 }
 
-fn select_receipt(settings: &Settings, id: &Identity) -> Result<(PathBuf, Option<ValidateMode>)> {
+fn select_receipt(
+    settings: &Settings,
+    id: &Identity,
+    prospective: Option<&Path>,
+) -> Result<(PathBuf, Option<ValidateMode>)> {
     let bare = bare_path(id);
     let rows = stages(settings, &id.issue)?;
+    let present = |path: &Path| prospective == Some(path) || fs::symlink_metadata(path).is_ok();
     // The round's runs are its own validate rows, and any other row whose
     // run this round's receipt is keyed to. The writer binds a recorded run
     // by its directory whatever round the row names, and a restack import
@@ -2312,7 +2336,7 @@ fn select_receipt(settings: &Settings, id: &Identity) -> Result<(PathBuf, Option
         if s.round_id.as_deref() == Some(&id.round_id) {
             runs.push((index, s, keyed_path(id, Path::new(dir))?));
         } else if let Ok(keyed) = keyed_path(id, Path::new(dir))
-            && fs::symlink_metadata(&keyed).is_ok()
+            && present(&keyed)
         {
             runs.push((index, s, keyed));
         }
@@ -2322,17 +2346,14 @@ fn select_receipt(settings: &Settings, id: &Identity) -> Result<(PathBuf, Option
         .max_by_key(|(index, s, _)| (s.start, *index))
     {
         let mode = row.proof.as_ref().map(|p| p.mode);
-        if mode.is_some()
-            || fs::symlink_metadata(&keyed).is_ok()
-            || fs::symlink_metadata(&bare).is_err()
-        {
+        if mode.is_some() || present(&keyed) || !present(&bare) {
             return Ok((keyed, mode));
         }
         return Ok((bare, None));
     }
     let prefix = format!("dev-return-{}-{}-", id.issue, id.round_id);
     let mut candidates = Vec::new();
-    if fs::symlink_metadata(&bare).is_ok() {
+    if present(&bare) {
         candidates.push(bare.clone());
     }
     match fs::read_dir(id.worktree.join("tmp")) {
@@ -2348,6 +2369,11 @@ fn select_receipt(settings: &Settings, id: &Identity) -> Result<(PathBuf, Option
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(refuse("artifact-unreadable", e)),
+    }
+    if let Some(path) = prospective
+        && !candidates.iter().any(|candidate| candidate == path)
+    {
+        candidates.push(path.to_owned());
     }
     match candidates.len() {
         0 => Ok((bare, None)),
@@ -2464,7 +2490,7 @@ fn check_evaluate(settings: &Settings, r: &CheckReturn) -> Result<Answer> {
     };
     let (file, stage_mode) = match (&r.file, &id) {
         (Some(file), _) => (file.clone(), None),
-        (None, Some(id)) => select_receipt(settings, id)?,
+        (None, Some(id)) => select_receipt(settings, id, None)?,
         _ => return Err(refuse("required", "file or round")),
     };
     let Some(raw) = optional_text(&file)? else {
