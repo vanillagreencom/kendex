@@ -2817,7 +2817,15 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
             );
             watch::report::register(&mut runner, &path, &settings, repos.clone(), shared.clone());
             watch::retention::register(&mut runner, &path, &settings, locking)?;
-            watch::github::register(&mut runner, &path, &settings, since.clone(), repos, shared)?;
+            watch::github::register(
+                &mut runner,
+                &path,
+                &settings,
+                since.clone(),
+                repos,
+                shared,
+                (locking, &env),
+            )?;
             watch::mail::register(&mut runner, &path, &settings)?;
             let reconcile_settings = settings.clone();
             let nonce = env.nonce;

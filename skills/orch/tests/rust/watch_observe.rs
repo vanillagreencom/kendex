@@ -7338,6 +7338,13 @@ fn a_merge_before_the_launch_leaves_a_working_hosted_lane_open() {
     let mut github = github::body(github::Context {
         fleet: fleet.path(),
         settings: driver.settings.clone(),
+        locking: Locking::FLOCK,
+        env: agent_runtime::journal::Env {
+            now_secs: driver.now,
+            now_nanos: u128::from(driver.now) * 1_000_000_000,
+            nonce: 7,
+            owner: None,
+        },
         since: clock::epoch_secs(since),
         since_iso: Some(since.to_owned()),
         repos: Vec::new(),
