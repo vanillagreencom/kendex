@@ -407,8 +407,6 @@ def owner_ask_sections(output: str, limit: int, block_limit: int, hint: str = ""
             raise ValueError("counts")
         heading = (f"*Owner asks* · Read {escape(document['observedAt'])}\n"
                    f"Revision `{revision}`\n*Active* {active} · *Set aside* {snoozed}")
-        if "threadReadFailure" in document:
-            heading += "\n" + bounded(escape(document["threadReadFailure"]), 1024)
         labels = {"active": "Active", "snoozed": "Set aside"}
         lines = [(row["view"], owner_ask_line(row, labels[row["view"]])) for row in document["rows"]]
         if any(count < sum(view == scope for view, _ in lines) for scope, count in omitted.items()):
@@ -863,15 +861,18 @@ class RootRelay:
         self.discovered = self.discovered or complete
 
     def thread_refused(self, err: Refusal, thread_ts: str) -> bool:
-        """Record a missing post so catch-up stops reading it and confirmation retires it."""
+        """Report one thread's refusal without stopping the root. Slack's
+        thread_not_found closes only the journal's ask, not lane-mail's ask.
+        Authentication failure still stops the relay, and a rate limit the
+        catch-up, not just one thread. Returns whether the refusal needs no
+        later catch-up retry."""
         if err.key in ("slack-auth-failed", "slack-rate-limited"):
             raise err
         thread = self.state.threads.get(thread_ts)
         envelope = thread.envelope if thread is not None else ""
         notice("thread-read-failed", f"ts={thread_ts} id={envelope} reason={err.key} {err.value}")
         missing = err.key == "slack-api-failed" and err.error == "thread_not_found"
-        if missing and thread is not None and not thread.missing and (
-                thread.open or thread.kind == "notice" or thread.presenter):
+        if missing and thread is not None and not thread.missing and (thread.open or thread.kind == "notice"):
             self.journal.append(t="resolved", id=thread.envelope, reason="thread_not_found")
         return missing
 
@@ -1186,7 +1187,7 @@ class RootRelay:
     def routes(self, events: List[Dict], seen: int = 0) -> List[Tuple[Dict, str, Dict]]:
         """Each envelope not yet carried and what it takes: `ask`, `notice`, `reply`,
         `answer`, `resolution`, `seen` for an ask or notice the Jarvis session read on resume,
-        `confirm` to reconcile a presentation with its journal,
+        `confirm` for a recorded presentation thread,
         `overdue` for a posted reserved ask open past its deadline, or `skip`
         for another that never posts; answers carry their ask's record, and a
         reply to a forwarded directive carries that directive with its `citation`."""
@@ -1226,16 +1227,11 @@ class RootRelay:
             thread = state.threads.get(state.by_envelope.get(env_id, ""))
             legacy_ask = (envelope.get("kind") == "ask" and env_id not in closed
                           and not presentation and thread is not None and thread.kind == "ask")
-            if thread is not None and (presenting or presentation.get("presenter") == self.presenter
-                                       or legacy_ask and self.mail.retains_presentations()):
-                same_post = presentation.get("thread_ts") == thread.ts
-                if thread.missing:
-                    pending = (same_post and presentation.get("thread_missing") is not True
-                               and presentation.get("relay_root", str(self.path)) == str(self.path))
-                else:
-                    pending = not same_post or not thread.permalink
-                if pending:
-                    routed.append((envelope, "confirm", {}))
+            if (thread is not None and not thread.missing
+                    and (presentation.get("thread_ts") != thread.ts or not thread.permalink)
+                    and (presenting or presentation.get("presenter") == self.presenter
+                         or legacy_ask and self.mail.retains_presentations())):
+                routed.append((envelope, "confirm", {}))
             if presenting:
                 # Delegated notices can still acquire readback for posts that
                 # already landed. A pending notice sends nothing.
@@ -1491,8 +1487,6 @@ class RootRelay:
                     self._out(dict(envelope, id=reminder), "overdue", "refused", reason=OVERDUE_HISTORY_UNKNOWN)
                 # Link publication still requires a Slack permalink read.
                 self.bind_presentation(envelope, {"ts": ts}, "ask", closed=env_id in closed)
-                if presentation.get("thread_missing") is True:
-                    self.journal.append(t="resolved", id=env_id, reason="thread_not_found")
 
     def bind_presentation(self, envelope: Dict, message: Dict, kind: str, retained: bool = True,
                           *, closed: bool = False) -> None:
@@ -1503,34 +1497,27 @@ class RootRelay:
                   parent=self.parent_of(message, "bot", str(envelope["id"])))
 
     def confirm_presentation(self, envelope: Dict) -> None:
-        env_id = str(envelope["id"])
-        thread = self.state.by_envelope.get(env_id)
-        if thread is None:
-            return
-        try:
-            presentation = envelope.get("presentation")
-            bound = self.state.threads[thread]
-            if bound.missing:
-                if presentation:
-                    self.mail.present(env_id, presentation["presenter"], thread_ts=thread, missing=True)
-                return
-            if presentation is None:
-                # A previous relay already posted this ask and retained its
-                # binding. Give that binding a receipt without posting again.
-                presentation = self.mail.present(env_id, self.presenter)
-                if presentation is None or presentation.get("presenter") != self.presenter:
-                    return
-                self.bind_presentation(envelope, {"ts": thread}, "ask")
+        thread = self.state.post_thread(str(envelope["id"]))
+        if thread is not None:
+            try:
+                presentation = envelope.get("presentation")
+                if presentation is None:
+                    # A previous relay already posted this ask and retained its
+                    # binding. Give that binding a receipt without posting again.
+                    presentation = self.mail.present(str(envelope["id"]), self.presenter)
+                    if presentation is None or presentation.get("presenter") != self.presenter:
+                        return
+                    self.bind_presentation(envelope, {"ts": thread}, "ask")
                 bound = self.state.threads[thread]
-            if not bound.permalink:
-                permalink = self.api.get("chat.getPermalink", channel=self.channel, message_ts=thread)["permalink"]
-                self._out(envelope, bound.kind, "open" if bound.open else "resolved", thread=thread,
-                          presenter=bound.presenter, permalink=permalink)
-            self.mail.present(env_id, presentation["presenter"], bound.permalink, thread)
-        except Refusal as err:
-            # Confirming an existing post must never make it postable again.
-            if self.post_failed is None:
-                self.post_failed = Refusal(err.key, f"{err.value} id={env_id}")
+                if not bound.permalink:
+                    permalink = self.api.get("chat.getPermalink", channel=self.channel, message_ts=thread)["permalink"]
+                    self._out(envelope, bound.kind, "open" if bound.open else "resolved", thread=thread,
+                              presenter=bound.presenter, permalink=permalink)
+                self.mail.present(str(envelope["id"]), presentation["presenter"], bound.permalink, thread)
+            except Refusal as err:
+                # Confirming an existing post must never make it postable again.
+                if self.post_failed is None:
+                    self.post_failed = Refusal(err.key, f"{err.value} id={envelope['id']}")
 
     def ask_pieces(self, envelope: Dict, header: str) -> List[Union[str, Verbatim]]:
         options = ", ".join(envelope.get("options") or [])

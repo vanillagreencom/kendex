@@ -30,7 +30,7 @@ Jarvis's own questions enter the page when sent. An overseer's question enters w
 
 The main home's mailbox `owner-tracker-settings` command supplies the existing posting configuration judgement. An unconfigured tracker adds no tracker requests. A configured tracker uses Linear `comments owner-requests` with that judgement's email and label. Each comment mentioning the resolved owner's canonical profile URL is a separate request. Its immutable comment identity, author, creation time, parent and server URL remain the original request metadata. No owner, team, account, profile URL or view name is a package default.
 
-Jarvis reads the bound Slack relay's posting receipt from the common overseer mailbox, including when the relay ran in a linked checkout. For the Jarvis home mailbox, the receipt's permalink, presenter and thread stamp must also match a current relay record. List reads check the home's registered checkouts. For `present` on a direct ask from that mailbox, pass the relay's bound checkout as `--root`. A delegated ask also matches the Jarvis home's notice by destination, repository root and ask id. A presented ask stays accessible with an unconfirmed thread when that proof is absent. A reserved row says where approval counts. A tracker-only row links to its request comment. A mailbox ask links to its tracker mirror when it has no confirmed Slack thread and a mirror exists. An unread mailbox source makes the list unavailable.
+Jarvis verifies approval links in its own Slack channel. It matches the relay's ask or notice, presenter and thread stamp. A delegated ask also matches the notice's destination, repository root and ask id. A presented ask stays accessible with an unconfirmed thread when that proof is unavailable. A reserved row says where approval counts. A tracker-only row links to its request comment. A mailbox ask without a presentation links to its tracker mirror when one exists. An unread mailbox source makes the list unavailable.
 
 Cross-source suppression requires confirmed tracker posting and equality of the request comment identity. Distinct mailbox asks and distinct comments on one issue remain distinct. A mailbox ask's exact tracker mirror stays suppressed while the ask's tracker-posting record remains in the mailbox events, open or closed.
 
@@ -54,7 +54,7 @@ Next replaces the visible page; final pages alone have `complete=true` and a nul
 
 ## Slack rendering
 
-`render` walks the active and set-aside pages at one revision. It prints the reading time, canonical counts and whole rows with the first sentence, age, asker, conversation link and the status of the requested reply. The result begins with `kendex-owner-asks-v1` on its own line, followed by one JSON object for the Slack relay. A posting evidence read can fail while the asks remain readable. In that case the object includes `threadReadFailure` beside the rows, and stderr reports the cause for each failed checkout. When the page walk cannot complete, the object carries only `cause`. The command exits zero so the relay can display the cause. A capture limit can omit whole rows while preserving their canonical counts.
+`render` walks the active and set-aside pages at one revision. It prints the reading time, canonical counts and whole rows with the first sentence, age, asker, conversation link and the status of the requested reply. The result begins with `kendex-owner-asks-v1` on its own line, followed by one JSON object for the Slack relay. When the page walk cannot complete, the object carries only `cause`. The command exits zero so the relay can display the cause. A capture limit can omit whole rows while preserving their canonical counts.
 
 ## Reply and Done
 
@@ -76,7 +76,7 @@ A Slack reply through a presentation already bound to an ask can arrive after cl
 
 New delegated presentations are on hold at every origin. Use the manual owner-ask route. The `present` command reads an existing receipt using the destination, repository root and ask id from the original mailbox event. An ask without a receipt returns `unavailable` and directs the caller to the manual route. A notice already waiting to post stays held.
 
-The `present` receipt carries a confirmed thread or `delivery: unconfirmed` when the posting evidence is missing, unreadable or retired. A second presenter sees the first presentation's state. `deliver` reads replies bound to presentation notices and writes the owner's words to their original mailboxes with the Slack event's delivery identity. Run it from the home watch alongside `lane-mail owner-answers`. It reports undelivered replies until each originating mailbox confirms its copy. Repeating the command resumes unconfirmed deliveries.
+The `present` receipt carries a confirmed thread or `delivery: unconfirmed` when the relay has yet to establish it. A second presenter sees the first presentation's state. `deliver` reads replies bound to presentation notices and writes the owner's words to their original mailboxes with the Slack event's delivery identity. Run it from the home watch alongside `lane-mail owner-answers`. It reports undelivered replies until each originating mailbox confirms its copy. Repeating the command resumes unconfirmed deliveries.
 
 ## Receipts and Later
 

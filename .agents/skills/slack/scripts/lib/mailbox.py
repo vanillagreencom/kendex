@@ -289,12 +289,8 @@ class LaneMail:
             self._retention = stamp, supported
         return self._retention[1]
 
-    def present(self, ask_id: str, presenter: str, thread_url: str = "", thread_ts: str = "",
-                *, missing: bool = False) -> Optional[Dict]:
-        if missing:
-            args = ("--thread-missing", "--thread-ts", thread_ts)
-        else:
-            args = ("--thread-url", thread_url, "--thread-ts", thread_ts) if thread_url else ()
+    def present(self, ask_id: str, presenter: str, thread_url: str = "", thread_ts: str = "") -> Optional[Dict]:
+        args = ("--thread-url", thread_url, "--thread-ts", thread_ts) if thread_url else ()
         code, out, err = self._run("present", "--item", "overseer", "--id", ask_id, "--presenter", presenter, *args,
                                    presenter_bound=True)
         if code == 0:

@@ -42,7 +42,7 @@ Usage: lane-mail ask|notice|wait|inbox|watch --item ITEM [options]
        lane-mail attach-check --attach PATH
        lane-mail resolve --item overseer --id MSGID [--text PATH [--sender WHO] | --default] [options]
        lane-mail reserve --item overseer --id MSGID
-       lane-mail present --item overseer --id MSGID --presenter KEY [--reserved | --thread-url URL [--thread-ts TS] | --thread-missing --thread-ts TS] [--root ROOT]
+       lane-mail present --item overseer --id MSGID --presenter KEY [--reserved | --thread-url URL [--thread-ts TS]] [--root ROOT]
        lane-mail present --item overseer --id MSGID --owner-delivered [--root ROOT]
        lane-mail replace --item overseer --id MSGID [--root ROOT]
        lane-mail peer ask|send --repo REPO [--host] [options]
@@ -455,8 +455,6 @@ Owner channel, the overseer's own mailbox from any of its checkouts:
               before posting. A second presenter reads the first receipt.
               --thread-url URL and --thread-ts TS record the relay's current
               thread for that presenter, on the ask or its presentation notice.
-              --thread-missing --thread-ts TS retires the matching thread
-              without closing the ask or removing its reply binding.
               New delegated presentations use the manual owner-ask route.
               --id MSGID --owner-delivered records confirmation that the
               originating mailbox accepted the owner directive named by MSGID.
@@ -1020,7 +1018,6 @@ DEFAULT=0
 DELIVERY_ID=""
 PRESENTER=""
 THREAD_URL=""
-THREAD_MISSING=0
 OWNER_DELIVERED=0
 DRAFT=""
 RESERVED=0
@@ -1103,7 +1100,6 @@ while [ "$#" -gt 0 ]; do
     --delivery-id) need_val "$@"; DELIVERY_ID="$2"; shift 2 ;;
     --presenter) need_val "$@"; PRESENTER="$2"; shift 2 ;;
     --thread-url) need_val "$@"; THREAD_URL="$2"; shift 2 ;;
-    --thread-missing) THREAD_MISSING=1; shift ;;
     --owner-delivered) OWNER_DELIVERED=1; shift ;;
     --sender) need_val "$@"; SENDER="$2"; shift 2 ;;
     --thread-ts) need_val "$@"; THREAD_TS="$2"; shift 2 ;;
@@ -1140,7 +1136,7 @@ fi
 if [ "$VERB" = present ]; then
   for given in $OPTS_GIVEN; do
     case "$given" in
-      --item | --id | --root | --presenter | --thread-url | --thread-ts | --thread-missing | --reserved | --owner-delivered) ;;
+      --item | --id | --root | --presenter | --thread-url | --thread-ts | --reserved | --owner-delivered) ;;
       --file) refuse presentation-held "$given" ;;
       *) refuse option-unknown "$given" ;;
     esac
@@ -1253,7 +1249,7 @@ for given in $OPTS_GIVEN; do
         *) refuse option-unknown "$given" ;;
       esac
       [[ "$PRESENTER" =~ ^[A-Za-z0-9._:-]+$ ]] || refuse option-conflict "$given" ;;
-    --thread-url | --thread-missing | --owner-delivered)
+    --thread-url | --owner-delivered)
       [ "$VERB:$ITEM:$HOST" = present:overseer:0 ] || refuse option-unknown "$given" ;;
     --delivery-id)
       # An owner notice is judged on its text for a day, which a key would
@@ -1274,8 +1270,7 @@ for given in $OPTS_GIVEN; do
       # final newline, which would split the watch's one-line event.
       jq -en --arg source "$DATA_SOURCE" '$source | test("\\A[!-~]+\\z")' >/dev/null || refuse source-invalid "$DATA_SOURCE" ;;
     --thread-ts | --parent)
-      if [ "$given:$VERB:$ITEM" = --thread-ts:present:overseer ] &&
-         { [ -n "$THREAD_URL" ] || [ "$THREAD_MISSING" -eq 1 ]; }; then
+      if [ "$given:$VERB:$ITEM" = --thread-ts:present:overseer ] && [ -n "$THREAD_URL" ]; then
         continue
       fi
       [ "$VERB:$ITEM:$DIRECTIVE" = send:overseer:1 ] || refuse option-unknown "$given" ;;
@@ -2721,15 +2716,10 @@ lm_guard_owner_answer() { # FILE
 # Claim and confirm under the file's append lock. A second caller reads the
 # first receipt without changing who may post the question.
 lm_guard_presentation() { # FILE
-  jq -cRn --arg id "$MSGID" --arg kind "$PRESENT_KIND" --arg url "$THREAD_URL" --arg ts "$THREAD_TS" \
-    --arg root "$RELAY_ROOT" --arg missing "$THREAD_MISSING" '
+  jq -cRn --arg id "$MSGID" --arg kind "$PRESENT_KIND" --arg url "$THREAD_URL" --arg ts "$THREAD_TS" '
     [inputs | fromjson? | objects | select(.kind == $kind and .re == $id)] as $receipts
     | if $kind == "owner-presented" then
-        $receipts[-1] as $post
-        | ($post.thread == $url and ($post.thread_ts // "") == $ts) as $same_post
-        | if $missing == "1" then
-            ($post // {}) | select(($same_post | not) or .thread_missing == true or (.relay_root // $root) != $root)
-          else $post | select($same_post) end
+        $receipts[-1] | select(.thread == $url and (.thread_ts // "") == $ts)
       else $receipts[0] // empty end' \
     <"$1" >"$WORK_DIR/presentation.earlier" || return 2
   [ ! -s "$WORK_DIR/presentation.earlier" ]
@@ -3754,31 +3744,16 @@ case "$VERB" in
     [ -n "$MSGID" ] || refuse option-required --id
     PRESENT_BOX="$TO_OVERSEER"
     PRESENT_RESERVED=false
-    RELAY_ROOT=""
     if [ "$OWNER_DELIVERED" -eq 1 ]; then
-      [ -z "$THREAD_URL$PRESENTER" ] && [ "$RESERVED:$THREAD_MISSING" = 0:0 ] || refuse option-conflict --owner-delivered
+      [ -z "$THREAD_URL$PRESENTER" ] && [ "$RESERVED" -eq 0 ] || refuse option-conflict --owner-delivered
       PRESENT_KIND=owner-delivered
       PRESENT_BOX="$TO_LANE"
       lm_ref_find "$MSGID" "" "$TO_LANE" || refuse ref-unknown "$MSGID"
-    elif [ -n "$THREAD_URL" ] || [ "$THREAD_MISSING" -eq 1 ]; then
+    elif [ -n "$THREAD_URL" ]; then
       [ -n "$PRESENTER" ] || refuse option-required --presenter
-      [ "$RESERVED" -eq 0 ] || refuse option-conflict '--thread-url,--thread-missing,--reserved'
+      [ "$RESERVED" -eq 0 ] || refuse option-conflict '--thread-url,--reserved'
       [ -z "$THREAD_TS" ] || [[ "$THREAD_TS" =~ ^[0-9]+\.[0-9]+$ ]] || refuse option-conflict --thread-ts
-      if [ -n "$THREAD_TS" ]; then
-        RELAY_ROOT="$(git rev-parse --show-toplevel)" || refuse root-unresolved "$ITEM"
-        RELAY_ROOT="$(cd -P -- "$RELAY_ROOT" && pwd -P)" || refuse root-unresolved "$ITEM"
-      fi
       lm_ask_find "$MSGID" notice:owner || refuse ref-unknown "$MSGID"
-      if [ "$THREAD_MISSING" -eq 1 ]; then
-        [ -z "$THREAD_URL" ] && [ -n "$THREAD_TS" ] || refuse option-conflict --thread-missing
-        THREAD_URL="$(jq -r --arg presenter "$PRESENTER" --arg ts "$THREAD_TS" '
-          .presentation | select(.presenter == $presenter and .thread_ts == $ts) | .thread // empty' <<<"$ASK_JSON")" ||
-          refuse file-unreadable "$TO_OVERSEER"
-        if [ -z "$THREAD_URL" ]; then
-          printf '{}\n'
-          exit 0
-        fi
-      fi
       jq -e --arg presenter "$PRESENTER" --arg url "$THREAD_URL" '
         .presentation.presenter == $presenter and ($url | test("\\Ahttps://[^[:space:]]+\\z"))' <<<"$ASK_JSON" >/dev/null ||
         refuse option-conflict --thread-url
@@ -3794,15 +3769,14 @@ case "$VERB" in
     fi
     NOW="$(date -u +%s)" || refuse write-failed "$PRESENT_BOX"
     LINE="$(jq -cn --arg kind "$PRESENT_KIND" --arg id "$MSGID" --arg presenter "$PRESENTER" \
-      --arg stamp "$THREAD_TS" --arg nonce "$$-$RANDOM" --arg root "$RELAY_ROOT" --arg missing "$THREAD_MISSING" \
+      --arg stamp "$THREAD_TS" --arg nonce "$$-$RANDOM" \
       --arg thread "$THREAD_URL" --arg reserve "$RESERVED" --argjson reserved "$PRESENT_RESERVED" --argjson now "$NOW" '
         {id: ($id + "-" + $kind), kind: $kind, re: $id, at: ($now | todate), text: ""}
         + (if $presenter != "" then {presenter: $presenter} else {} end)
         + (if $reserve == "1" then {reserve: true} else {} end)
         + (if $kind == "owner-presentation" then {reserved: $reserved} else {} end)
         | if $thread != "" then .id += "-" + $nonce | .thread = $thread else . end
-        | if $stamp != "" then .thread_ts = $stamp | .relay_root = $root else . end
-        | if $missing == "1" then .thread_missing = true else . end')" || refuse write-failed "$PRESENT_BOX"
+        | if $stamp != "" then .thread_ts = $stamp else . end')" || refuse write-failed "$PRESENT_BOX"
     if ! lm_append_local "$PRESENT_BOX" "$LINE" lm_guard_presentation; then
       LINE="$(cat -- "$WORK_DIR/presentation.earlier")" || refuse file-unreadable "$PRESENT_BOX"
     fi

@@ -16,7 +16,6 @@ import fcntl
 import json
 import os
 import re
-import stat
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,11 +63,6 @@ def root_dir(root: Path) -> Path:
     return root / DIR
 
 
-def require_regular(path: Path) -> None:
-    if not stat.S_ISREG(path.stat().st_mode):
-        raise OSError(errno.EINVAL, "Expected a regular file", path)
-
-
 @dataclass
 class Binding:
     """The channel/journal lifetime. `bound_at` stays until its journal resets;
@@ -93,8 +87,9 @@ class Binding:
 
 def read_binding(root: Path) -> Binding:
     path = root_dir(root) / BINDING
+    if not path.is_file():
+        raise Refusal("root-unbound", str(root))
     try:
-        require_regular(path)
         raw = json.loads(path.read_text())
         float(raw["bound_at"])
         return Binding(
@@ -104,8 +99,6 @@ def read_binding(root: Path) -> Binding:
             owners=[str(o) for o in raw["owners"]],
             owner_ids={str(k): str(v) for k, v in raw["owner_ids"].items()},
         )
-    except FileNotFoundError as err:
-        raise Refusal("root-unbound", str(root)) from err
     except (ValueError, KeyError, TypeError, AttributeError) as err:
         raise Refusal("binding-invalid", str(path)) from err
 
@@ -332,18 +325,15 @@ def journal_exists(root: Path) -> bool:
 def read_journal(root: Path) -> State:
     state = State()
     path = root_dir(root) / JOURNAL
-    try:
-        require_regular(path)
-        handle = path.open()
-    except FileNotFoundError:
+    if not path.is_file():
         return state
-    with handle:
+    with path.open() as handle:
         for number, raw in enumerate(handle, 1):
             if not raw.strip():
                 continue
             try:
                 state.apply(json.loads(raw))
-            except (ValueError, KeyError, TypeError, AttributeError) as err:
+            except (ValueError, KeyError, TypeError) as err:
                 raise Refusal("journal-invalid", f"{path}:{number}") from err
     return state
 
@@ -363,14 +353,8 @@ def presentation_threads(root: Path) -> Dict:
     try:
         binding = read_binding(root)
         state = read_journal(root)
-    except Refusal as err:
-        if err.key == "root-unbound":
-            return {}
-        raise
-    except OSError as err:
-        raise Refusal("root-poll-failed", str(err)) from err
-    except UnicodeError as err:
-        raise Refusal("journal-invalid", str(root_dir(root) / JOURNAL)) from err
+    except (OSError, Refusal, ValueError):
+        return {}
     return {env_id: {"ts": thread.ts, "presenter": thread.presenter, "url": thread.permalink}
             for env_id, ts in state.by_envelope.items()
             for thread in (state.threads[ts],)

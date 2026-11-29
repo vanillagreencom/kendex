@@ -31,8 +31,7 @@ What one checkout keeps under `tmp/slack/`. The journal holds identifiers and bo
 
 - Repeat setup and owner changes retain `bound_at`. Only a journal reset starts a new time.
 - A relay whose `SLACK_OWNERS` differs from `owners` re-resolves the ids and rewrites the binding before it delivers anything more.
-- `listen --presentation-threads` gives Jarvis the current presentation stamps and Slack permalinks for the configured channel. A missing thread has no entry. An unreadable binding or journal refuses the read with its cause.
-- Jarvis takes the permalink from the common mailbox receipt. For the Jarvis home mailbox, the receipt names the posting checkout, with the Jarvis home as the fallback for receipts without a checkout. That checkout's current journal must match the receipt's envelope id, permalink, stamp and presenter. Direct asks from other origins use the common mailbox receipt. A Slack `thread_not_found` retires the matching receipt's link and keeps the ask and its reply binding.
+- `listen --presentation-threads` gives Jarvis the current presentation stamps and Slack permalinks for the configured channel. A missing thread has no entry. Jarvis matches a stamp and presenter to the mailbox receipt before using the relay's link.
 - Direct asks use presentation receipts when the bound mailbox's installed compactor retains them. An older compactor keeps the pre-presentation direct Slack route until the mailbox package is upgraded.
 - Delegated presentation is on hold. Previously posted notices can still be confirmed and their replies delivered.
 - An established presentation keeps its original binding through a cleanup-check failure, including when Slack deletes its root and the overdue reminder replaces it. A bound reply advances its journal delivery and Slack read mark only after its mailbox accepts it.

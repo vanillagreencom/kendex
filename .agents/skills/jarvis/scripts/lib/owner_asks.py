@@ -144,12 +144,6 @@ shift 3
 cd -- "$root"
 exec "$BASH" "$mail" "$verb" --item overseer "$@"
 """
-MAILBOX_SAME_HOME = r"""set -euo pipefail
-. "${1%/*}/lib/common-root.sh"
-root="$(mailbox_common_root "$2" && printf .)"
-home="$(mailbox_common_root "$3" && printf .)"
-if [ "$root" = "$home" ]; then printf 'same\n'; fi
-"""
 # The tracker questions still open. An item in a closed state has settled
 # every question on it, as an exact mailbox close settles one.
 TRACKER_QUESTIONS = r"""set -euo pipefail
@@ -188,6 +182,7 @@ budget=$2
 shift 2
 exec env JARVIS_OWNER_ASK_MAIN=1 JARVIS_OWNER_ASK_BUDGET="$budget" "$BASH" .agents/skills/jarvis/scripts/jarvis-session owner-asks "$@" --home "$home"
 ''' % {"reached": shlex.quote(REACHED)}
+
 
 class Unavailable(ValueError):
     """The source or consistency evidence needed for an answer is unread."""
@@ -421,68 +416,22 @@ class Sources:
         roots = self.registered(target)
         if not target.host and self.session.home not in roots:
             roots.append(self.session.home)
-        mailboxes = []
-        for record in self.mailboxes(target, roots):
-            outward = self.events(record["outward"])
-            mailbox = {"destination": target.key, "root": record["root"],
-                       "asks": [json.loads(line) for line in record["pending"].split("\n") if line],
-                       "own": record["own"], "answered": record["answered"], "outward": outward}
-            if record["own"]:
-                notices = (row for row in outward["rows"] if row["kind"] == "notice")
-                links, failures = self.home_threads([*mailbox["asks"], *notices])
-                mailbox["relay_links"] = links
-                mailbox["thread_read_failures"] = [str(error) for error in failures.values()]
-            mailboxes.append(mailbox)
+        mailboxes = [{"destination": target.key, "root": record["root"],
+                      "asks": [json.loads(line) for line in record["pending"].split("\n") if line],
+                      "own": record["own"], "answered": record["answered"],
+                      "outward": self.events(record["outward"])} for record in self.mailboxes(target, roots)]
+        for mailbox in mailboxes:
+            if mailbox["own"]:
+                mailbox["relay_threads"] = self.home_threads(mailbox["outward"])
         return mailboxes
 
-    def relay_threads(self, root):
-        operation, place = "slack/slack", "local:" + root
-        result = self.call(watch.Destination("local", None, None), root, "slack", "slack",
-                           ["listen", "--root", root, "--presentation-threads"], check=False)
-        if result.returncode:
-            refused = re.match(r"slack: ([a-z][a-z0-9-]*)=", result.stderr)
-            if refused:
-                code = refused[1]
-                detail = watch.Failure(operation, "refusal", code, result.stderr.strip())
-                cause = f"Slack thread evidence at {root} could not be read ({code})."
-                raise Unavailable(cause, dict(detail.record, destination=place))
-            raise source_failure(operation, place, watch.child_failure(operation, result))
-        try:
-            records = json.loads(result.stdout)
-            if not isinstance(records, dict):
-                raise ValueError("presentation-threads")
-        except ValueError as error:
-            raise source_failure(operation, place, error) from error
-        return records
-
-    def home_threads(self, rows):
-        """Corroborate each receipt at the checkout that wrote it."""
-        bindings, links, failures = {}, {}, {}
-        for row in rows:
-            receipt = row.get("presentation") or {}
-            url = posted_thread(receipt)
-            if not url:
-                continue
-            root = receipt.get("relay_root", self.session.home)
-            if root not in bindings and root not in failures:
-                try:
-                    bindings[root] = self.relay_threads(root)
-                except Unavailable as error:
-                    diagnostic(error, "owner-asks-presentation-threads")
-                    failures[root] = error
-            exact = {"url": url, "ts": receipt["thread_ts"], "presenter": receipt["presenter"]}
-            if bindings.get(root, {}).get(row["id"]) == exact:
-                links[row["id"]] = url
-        return links, failures
-
-    def same_home_mailbox(self, target, root):
-        if target.host:
-            return False
-        if root == self.session.home:
-            return True
-        result = self.call(target, root, "mailbox", "lane-mail", [root, self.session.home],
-                           shell_args=["-c", MAILBOX_SAME_HOME, "owner-asks"])
-        return result.stdout == "same\n"
+    def home_threads(self, outward):
+        if any((row.get("presentation") or {}).get("thread_ts") for row in outward["rows"]):
+            try:
+                return self.caller("slack", "slack", ["listen", "--root", self.session.home, "--presentation-threads"])
+            except Unavailable as error:
+                diagnostic(error, "owner-asks-presentation-threads")
+        return {}
 
     def open_tracker(self, tracker, mailboxes, requests):
         if tracker is None:
@@ -593,35 +542,23 @@ class Sources:
             raise Unavailable(PRESENTATION_HELD)
         status = self.presentation_status(target, root, ask_id, original["presentation"])
         if status["delivery"] == "unconfirmed":
-            status.setdefault("cause", PRESENTATION_HELD)
+            status["cause"] = PRESENTATION_HELD
         return {"v": 1, "kind": "already-presented", **status}
 
     def presentation_status(self, target, root, ask_id, receipt):
         presenter = receipt["presenter"]
-        status = {"presentation": {"presenter": presenter, "at": receipt["at"]}}
-        failures = {}
-        try:
-            home = self.session.home
-            if presenter.startswith("slack:"):
-                thread = posted_thread(receipt)
-                if thread and self.same_home_mailbox(target, root):
-                    links, failures = self.home_threads([{"id": ask_id, "presentation": receipt}])
-                    thread = links.get(ask_id)
-            else:
-                local = self.target("local")
-                outward = self.events(self.mailbox(local, home, "events", ["--box", "to-overseer"]).stdout)
-                route = {"destination": target.key, "root": root, "ask": ask_id}
-                notices = [row for row in outward["rows"] if row["kind"] == "notice"
-                           and (row.get("presentation") or {}).get("route") == route
-                           and row["presentation"].get("presenter") == presenter]
-                links, failures = self.home_threads(notices)
-                thread = delegated_threads(notices, links).get((target.key, root, ask_id, presenter))
-        except Unavailable as error:
-            diagnostic(error, "owner-asks-presentation-threads")
-            return {**status, "thread": None, "delivery": "unconfirmed", "cause": str(error)}
-        if not thread and failures:
-            status["cause"] = str(next(iter(failures.values())))
-        return {**status, "thread": thread, "delivery": "confirmed" if thread else "unconfirmed"}
+        thread = None
+        if not presenter.startswith("slack:"):
+            try:
+                home = self.session.home
+                outward = self.events(self.mailbox(self.target("local"), home, "events", ["--box", "to-overseer"]).stdout)
+                mailbox = {"destination": "local", "root": home, "own": True, "outward": outward,
+                           "relay_threads": self.home_threads(outward)}
+                thread = presentation_links([mailbox]).get((target.key, root, ask_id, presenter))
+            except Unavailable as error:
+                diagnostic(error, "owner-asks-presentation-threads")
+        return {"presentation": {"presenter": presenter, "at": receipt["at"]}, "thread": thread,
+                "delivery": "confirmed" if thread else "unconfirmed"}
 
     def deliver_presented(self):
         local, home = self.target("local"), self.session.home
@@ -678,23 +615,23 @@ class Sources:
         return True
 
 
-def posted_thread(presentation):
-    """The post the relay confirmed to lane-mail in the common mailbox."""
-    if presentation.get("thread_missing") is True:
-        return None
-    presenter, stamp, thread = (presentation.get(key, "") for key in ("presenter", "thread_ts", "thread"))
-    if all(printable(value) for value in (presenter, stamp, thread)) and thread.startswith("https://") and http(thread):
-        return thread
-
-
-def delegated_threads(rows, relay_links):
+def presentation_links(mailboxes):
     links = {}
-    for row in rows:
-        presentation = row.get("presentation") or {}
-        route = presentation.get("route")
-        thread = relay_links.get(row["id"])
-        if route and row["kind"] == "notice" and thread:
-            links[route["destination"], route["root"], route["ask"], presentation["presenter"]] = thread
+    for mailbox in mailboxes:
+        for row in mailbox["outward"]["rows"]:
+            presentation = row.get("presentation") or {}
+            presenter = presentation.get("presenter", "")
+            binding = mailbox.get("relay_threads", {}).get(row["id"], {})
+            if not binding or (binding["ts"], binding["presenter"]) != (presentation.get("thread_ts"), presenter):
+                continue
+            route = presentation.get("route")
+            if row["kind"] == "ask" and presenter.startswith("slack:"):
+                key = mailbox["destination"], mailbox["root"], row["id"], presenter
+            elif mailbox["own"] and row["kind"] == "notice" and route:
+                key = route["destination"], route["root"], route["ask"], presenter
+            else:
+                continue
+            links[key] = binding["url"]
     return links
 
 
@@ -719,8 +656,7 @@ def source_rows(source):
                      "link": link, "threadRef": digest(thread)}
         routes[key] = route
 
-    presented_threads = {key: thread for mailbox in source["mailboxes"] if mailbox.get("own")
-                         for key, thread in delegated_threads(mailbox["outward"]["rows"], mailbox.get("relay_links", {})).items()}
+    presented_threads = presentation_links(source["mailboxes"])
     for mailbox in source["mailboxes"]:
         destination, root = mailbox["destination"], mailbox["root"]
         for ask in mailbox["asks"]:
@@ -728,12 +664,8 @@ def source_rows(source):
             if ask["id"] in mailbox.get("answered", ()) or not (mailbox.get("own") or presentation):
                 continue
             presenter = presentation.get("presenter")
-            if (presenter or "").startswith("slack:"):
-                thread = (mailbox.get("relay_links", {}).get(ask["id"])
-                          if mailbox.get("own") else posted_thread(presentation))
-            else:
-                thread = presented_threads.get((destination, root, ask["id"], presenter))
-            original = mailbox["links"].get(ask["id"])
+            thread = presented_threads.get((destination, root, ask["id"], presenter))
+            original = mailbox["links"].get(ask["id"]) if not presentation else None
             link = {"label": "Slack thread", "url": thread} if thread else (
                 {"label": "Original ask", "url": original["url"]} if original else None)
             identity = ["mailbox", destination, root, ask["id"]]
@@ -891,10 +823,6 @@ class OwnerAsks:
         observed = instant(reading["observedAt"])
         rows = []
         document = {**reading, "rows": rows}
-        failures = [failure for mailbox in state["collection"]["source"]["mailboxes"]
-                    for failure in mailbox.get("thread_read_failures", ())]
-        if failures:
-            document["threadReadFailure"] = "\n".join(failures)[:1024]
         remaining = RENDER_BYTES - len((RENDER_HEADER + encoded(document) + "\n").encode())
         def walk(view, page):
             while True:
