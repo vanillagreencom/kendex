@@ -884,7 +884,11 @@ while IFS='|' read -r variant old new; do
   case "$variant" in
     *-computed|literal-job-path|literal-runner-os|literal-runner-arch|literal-runner-shell|literal-runner-label|literal-runner-fixed-after-pnpm)
       printf '%s\n' 'web tools/ci.config # reason: the web check reads its protected setting' \
-        >"$repo/.github/ci-lanes.conf" ;;
+        >"$repo/.github/ci-lanes.conf"
+      if [ "$variant" = literal-runner-fixed-after-pnpm ]; then
+        # Reach the pnpm refusal despite the claim for the later fixed script.
+        printf 'HARNESS_CI_FRESH_RUNNER_VARS = "CI_RUNNER_2V"\n' >>"$repo/kendex.settings.toml"
+      fi ;;
     literal-runner-script-args)
       printf '%s\n' '#!/usr/bin/env bash' 'echo "Checking the runner config"' \
         'cat "./tools/${RUNNER_ARCH}.config"' >"$repo/tools/check-runner.sh"
