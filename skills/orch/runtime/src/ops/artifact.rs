@@ -2,6 +2,7 @@
 //! Validation belongs to the tree it proves, independent of delegation time.
 
 use agent_runtime::record::{self, Locking};
+use agent_runtime::settings as shared_settings;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -309,39 +310,69 @@ fn committed_tree(worktree: &Path, head: &str) -> Result<String> {
     )
 }
 
-fn script(settings: &Settings, name: &str) -> PathBuf {
-    crate::watch::overseer::scripts_dir(&settings.roots.project).join(name)
+fn shared_script(root: &Path, name: &str) -> PathBuf {
+    crate::watch::overseer::scripts_dir(root).join(name)
 }
 
 fn shared_measure(
-    settings: &Settings,
+    script_root: &Path,
+    cwd: &Path,
     worktree: &Path,
-    command: &str,
-    commit: &str,
+    commit: Option<&str>,
 ) -> Result<String> {
-    let lib = script(settings, "../../change-scope/scripts/lib/branch-growth.sh");
-    let resolver = script(settings, "resolve-base-branch");
-    let lib = lib.display().to_string();
-    let resolver = resolver.display().to_string();
-    let code = format!(
-        "set -euo pipefail\n. \"$1\"\n[ \"${{BRANCH_GROWTH_CONTRACT:-0}}\" -ge 1 ] || exit 2\n{command} \"$2\" \"$3\" {commit} value\nprintf '%s\\n' \"$value\""
+    let lib = shared_script(
+        script_root,
+        "../../change-scope/scripts/lib/branch-growth.sh",
     );
-    let wt = worktree.display().to_string();
+    let resolver = shared_script(script_root, "resolve-base-branch");
+    let repo = std::path::absolute(worktree)
+        .map_err(|e| refuse("baseline-read", format!("{}: {e}", worktree.display())))?;
+    let code = r#"
+set -euo pipefail
+. "$1"
+[ "${BRANCH_GROWTH_CONTRACT:-0}" -ge 1 ] || exit 2
+if [ "$#" -eq 4 ]; then
+    branch_baseline_lines "$2" "$3" "$4" value
+else
+    branch_growth_base_ref "$2" "$3" value || {
+        status=$?
+        printf '%s\n' "${BRANCH_GROWTH_ERROR:-}" >&2
+        exit "$status"
+    }
+fi
+printf '%s\n' "$value"
+"#;
+    let operation = if commit.is_some() {
+        "branch-baseline"
+    } else {
+        "base-ref"
+    };
+    let (lib, repo, resolver) = (
+        lib.to_string_lossy(),
+        repo.to_string_lossy(),
+        resolver.to_string_lossy(),
+    );
+    let mut args = vec!["-c", code, "artifact", &lib, &repo, &resolver];
+    args.extend(commit);
     let out = call(
-        worktree,
+        cwd,
         Path::new("/bin/bash"),
-        "branch-measure",
-        &["-c", &code, "artifact", &lib, &wt, &resolver],
-        &[],
+        operation,
+        &args,
+        &[("BASH_ENV", OsStr::new(""))],
     )?;
     if !out.status.success() {
-        return Err(refuse("baseline-read", host::stderr_text(&out)));
+        let mut cause = host::stderr_text(&out);
+        if cause.is_empty() {
+            cause = format!("{operation} for {repo}: {} ({lib})", out.status);
+        }
+        return Err(refuse("baseline-read", cause));
     }
     Ok(host::stdout_text(&out).trim().to_owned())
 }
 
 fn base_ref(settings: &Settings, worktree: &Path) -> Result<String> {
-    shared_measure(settings, worktree, "branch_growth_base_ref", "")
+    shared_measure(&settings.roots.project, worktree, worktree, None)
 }
 
 fn round_path(id: &Identity) -> PathBuf {
@@ -1651,10 +1682,10 @@ pub fn write(settings: &Settings, r: &WriteReturn) -> Result<Answer> {
     }
     if r.kind == "implement" {
         let measured = shared_measure(
-            settings,
+            &settings.roots.project,
             &r.id.worktree,
-            "branch_baseline_lines",
-            &format!("'{}'", commit.replace('\'', "'\\''")),
+            &r.id.worktree,
+            Some(&commit),
         )?;
         let n = measured
             .parse::<u64>()
@@ -1769,6 +1800,260 @@ fn protected(path: &str) -> bool {
         && (stem.contains("helper") || stem.contains("test-util") || stem.contains("test_util"))
 }
 
+fn protected_policy(
+    settings: &Settings,
+    worktree: &Path,
+) -> Result<(String, shared_settings::FileRung)> {
+    const KEY: &str = "WORKTREE_DEFAULT_BRANCH";
+    let configured = match std::env::var(KEY) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => {
+            let resolve = |path: &Path| {
+                fs::canonicalize(path).map_err(|e| {
+                    refuse("base-branch-unreadable", format!("{}: {e}", path.display()))
+                })
+            };
+            let common = resolve(&settings.roots.common)?;
+            if common.starts_with(resolve(worktree)?) {
+                // The default commit anchors standalone settings even when the worktree is on a lane branch.
+                let branch = default_policy_branch(worktree)?;
+                let anchored = policy_branch_data(worktree, &branch, true)?;
+                return match anchored.1.values.get(KEY).filter(|v| !v.is_empty()) {
+                    Some(value) if policy_branch_name(value) != branch => {
+                        policy_branch_data(worktree, policy_branch_name(value), true)
+                    }
+                    _ => Ok(anchored),
+                };
+            }
+            let environment: Vec<_> = [shared_settings::ENV_FILE_KEY, shared_settings::HOME_KEY]
+                .into_iter()
+                .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
+                .collect();
+            let keys = shared_settings::Keys {
+                read: &[],
+                load: &[KEY],
+            };
+            shared_settings::layered(&common, &environment, settings.private_env, &keys)?
+                .get(KEY)
+                .unwrap_or_default()
+                .to_owned()
+        }
+        Err(error) => return Err(refuse("base-branch-unreadable", format!("{KEY}: {error}"))),
+    };
+    let branch = if configured.is_empty() {
+        default_policy_branch(worktree)?
+    } else {
+        policy_branch_name(&configured).to_owned()
+    };
+    policy_branch_data(worktree, &branch, false)
+}
+
+fn default_policy_branch(worktree: &Path) -> Result<String> {
+    let result = git_call(
+        worktree,
+        "policy-remote-head",
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    )?;
+    match result.status.code() {
+        Some(0) => Ok(host::stdout_text(&result)
+            .strip_prefix("refs/remotes/origin/")
+            .filter(|branch| !branch.is_empty())
+            .unwrap_or("main")
+            .to_owned()),
+        Some(1) => Ok("main".to_owned()),
+        _ => Err(refuse("base-branch-unreadable", host::stderr_text(&result))),
+    }
+}
+
+fn policy_branch_name(name: &str) -> &str {
+    let name = name.strip_prefix("origin/").unwrap_or(name);
+    let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+    if name.is_empty() { "main" } else { name }
+}
+
+fn policy_commit(worktree: &Path, branch: &str, standalone: bool) -> Result<String> {
+    for prefix in ["refs/remotes/origin/", "refs/heads/"] {
+        let reference = format!("{prefix}{branch}");
+        let found = git_call(
+            worktree,
+            "policy-base-ref",
+            &["show-ref", "--verify", "--quiet", &reference],
+        )?;
+        match found.status.code() {
+            Some(0) => {
+                if standalone && prefix == "refs/heads/" {
+                    let head = git_call(
+                        worktree,
+                        "policy-local-head",
+                        &["symbolic-ref", "--quiet", "HEAD"],
+                    )?;
+                    match head.status.code() {
+                        Some(0) if host::stdout_text(&head) == reference => {
+                            return Err(refuse(
+                                "base-branch-unreadable",
+                                format!(
+                                    "{reference} is checked out in {}. Supply WORKTREE_DEFAULT_BRANCH or fetch the base ref",
+                                    worktree.display()
+                                ),
+                            ));
+                        }
+                        Some(0 | 1) => {}
+                        _ => {
+                            return Err(refuse("base-branch-unreadable", host::stderr_text(&head)));
+                        }
+                    }
+                }
+                return git(
+                    worktree,
+                    &[
+                        "--no-replace-objects",
+                        "rev-parse",
+                        "--verify",
+                        &format!("{reference}^{{commit}}"),
+                    ],
+                );
+            }
+            Some(1) => {}
+            _ => {
+                return Err(refuse(
+                    "base-branch-unreadable",
+                    format!(
+                        "{reference} in {}: {}",
+                        worktree.display(),
+                        host::stderr_text(&found)
+                    ),
+                ));
+            }
+        }
+    }
+    Err(refuse(
+        "base-branch-unreadable",
+        format!(
+            "base branch '{branch}' has no local or origin ref in {}",
+            worktree.display()
+        ),
+    ))
+}
+
+fn policy_branch_data(
+    worktree: &Path,
+    branch: &str,
+    standalone: bool,
+) -> Result<(String, shared_settings::FileRung)> {
+    let base = policy_commit(worktree, branch, standalone)?;
+    let root = Path::new(&base);
+    let read = |path: &Path| {
+        let name = path.strip_prefix(root).expect("settings root");
+        policy_blob(worktree, &base, &name.to_string_lossy())
+    };
+    let keys = shared_settings::Keys {
+        read: &[],
+        load: &[],
+    };
+    let rung = shared_settings::file_rung(root, &read, None, false, &keys)?;
+    Ok((base, rung))
+}
+
+fn policy_blob(worktree: &Path, base: &str, name: &str) -> agent_runtime::Result<Option<String>> {
+    let path = format!("{base}:{name}");
+    let failure = |cause: &str| {
+        agent_runtime::Error::refused(
+            "base-settings-unreadable",
+            &[("source", &path), ("cause", cause)],
+        )
+    };
+    let listed = git(
+        worktree,
+        &[
+            "--no-replace-objects",
+            "ls-tree",
+            "--full-tree",
+            base,
+            "--",
+            name,
+        ],
+    )
+    .map_err(|e| failure(&e.to_string()))?;
+    if listed.is_empty() {
+        return Ok(None);
+    }
+    if !(listed.starts_with("100644 blob ") || listed.starts_with("100755 blob ")) {
+        return Err(failure("settings are not a regular blob"));
+    }
+    let output = git_call(
+        worktree,
+        "policy-blob",
+        &["--no-replace-objects", "cat-file", "blob", &path],
+    )
+    .map_err(|e| failure(&e.to_string()))?;
+    if !output.status.success() {
+        return Err(failure(&host::stderr_text(&output)));
+    }
+    let text = String::from_utf8(output.stdout).map_err(|e| failure(&e.to_string()))?;
+    if text.starts_with('\u{feff}') || text.contains('\0') {
+        return Err(failure("settings contain a byte-order mark or NUL"));
+    }
+    Ok(Some(text))
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the fixed matcher reads Git's NUL-separated paths on stdin"
+)]
+fn declared_protected(
+    settings: &Settings,
+    worktree: &Path,
+    paths: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    let (base, rung) = protected_policy(settings, worktree).map_err(|e| e.to_string())?;
+    let Some(globs) = rung
+        .values
+        .get("HARNESS_CI_STANDARD_PATHS")
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+    // Same whole-path Bash patterns as change-scope. Neither input is shell source.
+    let code = r#"
+set -efu
+shopt -s extglob
+globs=($1)
+while IFS= read -r -d '' path; do
+    for glob in ${globs[@]+"${globs[@]}"}; do
+        case "$path" in
+            $glob) printf '%s\0' "$path"; break ;;
+        esac
+    done
+done
+"#;
+    let out = host::run_tagged_fed(
+        "artifact",
+        "artifact-read",
+        Path::new("/bin/bash"),
+        "protected-paths",
+        &["-p", "-c", code, "artifact", globs],
+        Place {
+            cwd: None,
+            env: &[("BASH_ENV", OsStr::new(""))],
+        },
+        paths,
+        Duration::from_secs(120),
+    )
+    .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let mut cause = host::stderr_text(&out);
+        if cause.is_empty() {
+            cause = format!(
+                "match protected paths from {base} in {}: {}",
+                worktree.display(),
+                out.status
+            );
+        }
+        return Err(cause);
+    }
+    Ok(out.stdout)
+}
+
 /// The commits `from` became through the item record's `rebase_map`, one
 /// per recorded rewrite in order, each with the image the chain had just
 /// before the first rewrite up to it that folded it ([`proof::folds`]): a
@@ -1839,14 +2124,20 @@ fn projected_base(
     }
 }
 
+enum AdditionRefusal {
+    ComparisonFailed,
+    Unattributable,
+    PolicyUnreadable(String),
+}
+
 fn additions(
     settings: &Settings,
     id: &Identity,
     round: &Value,
-) -> Result<std::result::Result<Vec<String>, &'static str>> {
+) -> std::result::Result<Vec<String>, AdditionRefusal> {
     let base = round["base_sha"].as_str().expect("round schema");
     if git(&id.worktree, &["cat-file", "-t", base]).ok().as_deref() != Some("commit") {
-        return Ok(Err("comparison_failed"));
+        return Err(AdditionRefusal::ComparisonFailed);
     }
     // A fold leaves no commit in HEAD's history where the round began, so
     // the round starts at the base's last image before the fold: the fold's
@@ -1861,21 +2152,22 @@ fn additions(
                 .as_deref()
                 != Some("commit")
             {
-                return Ok(Err("comparison_failed"));
+                return Err(AdditionRefusal::ComparisonFailed);
             }
             (start, true)
         }
         Ok(Some((base, None))) => (base, false),
-        Ok(None) => return Ok(Err("additions_unattributable")),
-        Err(_) => return Ok(Err("comparison_failed")),
+        Ok(None) => return Err(AdditionRefusal::Unattributable),
+        Err(_) => return Err(AdditionRefusal::ComparisonFailed),
     };
     let renames = if folded {
         "--no-renames"
     } else {
         "--find-renames"
     };
-    let changed = match git(
+    let changed = match git_call(
         &id.worktree,
+        "git",
         &[
             "diff",
             renames,
@@ -1886,9 +2178,15 @@ fn additions(
             "HEAD",
         ],
     ) {
-        Ok(p) => p,
-        Err(_) => return Ok(Err("comparison_failed")),
+        Ok(out) if out.status.success() => out.stdout,
+        _ => return Err(AdditionRefusal::ComparisonFailed),
     };
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let declared = declared_protected(settings, &id.worktree, &changed)
+        .map_err(AdditionRefusal::PolicyUnreadable)?;
+    let declared: BTreeSet<_> = declared.split(|&byte| byte == 0).collect();
     let authorized: BTreeSet<_> = round["adds"]
         .as_array()
         .expect("round schema")
@@ -1896,14 +2194,18 @@ fn additions(
         .filter_map(Value::as_str)
         .collect();
     let unapproved: Vec<_> = changed
-        .split('\0')
-        .filter(|p| !p.is_empty() && protected(p) && !authorized.contains(p))
-        .map(str::to_owned)
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+        .filter_map(|path| {
+            let text = String::from_utf8_lossy(path);
+            ((protected(&text) || declared.contains(path)) && !authorized.contains(text.as_ref()))
+                .then(|| text.into_owned())
+        })
         .collect();
     if folded && !unapproved.is_empty() {
-        return Ok(Err("additions_unattributable"));
+        return Err(AdditionRefusal::Unattributable);
     }
-    Ok(Ok(unapproved))
+    Ok(unapproved)
 }
 
 fn check_answer(
@@ -2226,15 +2528,23 @@ fn check_evaluate(settings: &Settings, r: &CheckReturn) -> Result<Answer> {
     } else {
         Some("commit_unreachable")
     };
-    if let Some(round) = &round {
-        match additions(settings, id.as_ref().expect("round arguments"), round)? {
-            Err(reason) => return Ok(emit(reason, None, None, &[])),
+    let policy_failure = if let Some(round) = &round {
+        match additions(settings, id.as_ref().expect("round arguments"), round) {
+            Err(AdditionRefusal::ComparisonFailed) => {
+                return Ok(emit("comparison_failed", None, None, &[]));
+            }
+            Err(AdditionRefusal::Unattributable) => {
+                return Ok(emit("additions_unattributable", None, None, &[]));
+            }
+            Err(AdditionRefusal::PolicyUnreadable(cause)) => Some(cause),
             Ok(files) if !files.is_empty() => {
                 return Ok(emit("unapproved_additions", None, None, &files));
             }
-            Ok(_) => {}
+            Ok(_) => None,
         }
-    }
+    } else {
+        None
+    };
     let needs_items = expected.is_some() || v["kind"] == "fix" || v["bundled"] == true;
     let actual = v["items"]
         .as_array()
@@ -2257,6 +2567,10 @@ fn check_evaluate(settings: &Settings, r: &CheckReturn) -> Result<Answer> {
             })
             .map(|_| "--expect-items takes item numbers, not a count".to_owned());
         return Ok(emit("incomplete", None, hint, &[]));
+    }
+    // Recovery can settle an incomplete receipt even while policy is unreadable.
+    if let Some(cause) = policy_failure {
+        return Ok(emit("protected_paths_unreadable", None, Some(cause), &[]));
     }
     Ok(emit("valid", warning, None, &[]))
 }
@@ -2301,6 +2615,12 @@ pub fn resume(settings: &Settings, r: &ResumeReturn) -> Result<Answer> {
         },
     )?
     .value;
+    if checked["reason"] == "protected_paths_unreadable" {
+        return Err(refuse(
+            "protected_paths_unreadable",
+            checked["hint"].as_str().expect("policy read cause"),
+        ));
+    }
     if checked["verdict"] != verdict
         || checked["branch"] != git(&r.worktree, &["branch", "--show-current"])?
         || checked["branch"].as_str() != snapshot.doc.get("branch").and_then(Value::as_str)

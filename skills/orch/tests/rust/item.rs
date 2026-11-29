@@ -1930,6 +1930,352 @@ mod dev_artifacts {
     }
 
     #[test]
+    fn additions_use_the_committed_consumer_base_policy() {
+        let w = World::new();
+        w.with_origin();
+        let settings = "kendex.settings.toml";
+        let path = "src/product.rs";
+        git(&w.wt, &["switch", "-q", "main"]);
+        fs::write(
+            w.wt.join(settings),
+            "[env]\nHARNESS_CI_STANDARD_PATHS = 'src/free.rs'\n",
+        )
+        .unwrap();
+        fs::create_dir(w.wt.join(".kendex")).unwrap();
+        fs::write(
+            w.wt.join(".kendex/settings.toml"),
+            "[env]\nHARNESS_CI_STANDARD_PATHS = 'src/@(product|server).rs'\n",
+        )
+        .unwrap();
+        git(&w.wt, &["add", settings, ".kendex/settings.toml"]);
+        git(&w.wt, &["commit", "-qm", "protect the consumer's source"]);
+        git(&w.wt, &["push", "-q", "origin", "main"]);
+        git(&w.wt, &["switch", "-q", "work"]);
+
+        w.stamp("r1");
+        result(&w.call(
+            &["round", "stamp"],
+            "approved",
+            &["--item", "1", "repair", "app CLI", "--adds", path],
+        ));
+        fs::write(
+            w.wt.join(settings),
+            "[env]\nHARNESS_CI_STANDARD_PATHS = ''\n",
+        )
+        .unwrap();
+        git(&w.wt, &["add", settings]);
+        git(&w.wt, &["commit", "-qm", "clear the judged declaration"]);
+        w.commit(path);
+        w.commit("src/free.rs");
+
+        w.plant_receipt("r1", &w.failing_receipt("r1", "fix"));
+        let out = w
+            .command()
+            .env("HARNESS_CI_STANDARD_PATHS", "src/free.rs")
+            .args(["dev-return", "check", "--expect-items-from-round"])
+            .args(w.identity("r1"))
+            .output()
+            .unwrap();
+        let answer = result(&out);
+        assert_eq!(answer["reason"], "unapproved_additions", "{answer}");
+        assert_eq!(answer["files"], json!([path]));
+
+        w.plant_receipt("approved", &w.failing_receipt("approved", "fix"));
+        assert_eq!(w.check("approved")["reason"], "valid");
+        w.commit("tools/check");
+        w.plant_receipt("approved", &w.failing_receipt("approved", "fix"));
+        let answer = w.check("approved");
+        assert_eq!(answer["reason"], "unapproved_additions", "{answer}");
+        assert_eq!(answer["files"], json!(["tools/check"]));
+    }
+
+    #[test]
+    fn unreadable_policy_keeps_the_receipt_comparison_on_the_same_round() {
+        let w = World::new();
+        w.with_origin();
+        w.stamp("r1");
+        w.commit("src/product.rs");
+        w.plant_receipt("r1", &w.failing_receipt("r1", "fix"));
+
+        let settings = "kendex.settings.toml";
+        let set_base_policy = |policy| {
+            git(&w.wt, &["switch", "-q", "main"]);
+            fs::write(w.wt.join(settings), policy).unwrap();
+            git(&w.wt, &["add", settings]);
+            git(&w.wt, &["commit", "-qm", "set base policy"]);
+            git(&w.wt, &["push", "-q", "origin", "main"]);
+            git(&w.wt, &["switch", "-q", "work"]);
+        };
+        set_base_policy("[env\nHARNESS_CI_STANDARD_PATHS = 'src/*'\n");
+        let bad_base = git(&w.wt, &["rev-parse", "origin/main"]);
+        let original_round = fs::read(w.round_path("r1")).unwrap();
+        let path = w.receipt_path("r1");
+        for (base, detail) in [
+            ("main", bad_base.as_str()),
+            ("missing-base", "missing-base"),
+        ] {
+            let out = w
+                .command()
+                .env("WORKTREE_DEFAULT_BRANCH", base)
+                .args(["dev-return", "--text", "check", "--expect-items-from-round"])
+                .args(w.identity("r1"))
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(answer["reason"], "protected_paths_unreadable", "{answer}");
+            assert_eq!(answer["verdict"], "retry", "{answer}");
+            assert_eq!(answer["files"], json!([]));
+            assert_eq!(answer["path"], json!(path));
+            let hint = answer["hint"].as_str().unwrap();
+            assert!(hint.contains(detail), "{answer}");
+            if base == "missing-base" {
+                assert!(hint.contains(w.wt.to_str().unwrap()), "{answer}");
+            }
+            assert_eq!(fs::read(w.round_path("r1")).unwrap(), original_round);
+        }
+
+        set_base_policy("[env]\nHARNESS_CI_STANDARD_PATHS = 'src/*'\n");
+        let answer = w.check("r1");
+        assert_eq!(answer["reason"], "unapproved_additions", "{answer}");
+        assert_eq!(answer["files"], json!(["src/product.rs"]));
+    }
+
+    #[test]
+    fn standalone_receipts_follow_the_committed_default_branch_selector() {
+        let w = World::new();
+        w.with_origin();
+        git(
+            &w.wt,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        let settings = "kendex.settings.toml";
+        git(&w.wt, &["switch", "-q", "main"]);
+        fs::write(
+            w.wt.join(settings),
+            "[env]\nWORKTREE_DEFAULT_BRANCH = 'release'\n",
+        )
+        .unwrap();
+        git(&w.wt, &["add", settings]);
+        git(&w.wt, &["commit", "-qm", "select release for receipts"]);
+        git(&w.wt, &["push", "-q", "origin", "main"]);
+        git(&w.wt, &["switch", "-qc", "release"]);
+        fs::write(
+            w.wt.join(settings),
+            "[env]\nHARNESS_CI_STANDARD_PATHS = 'src/*'\n",
+        )
+        .unwrap();
+        git(&w.wt, &["add", settings]);
+        git(&w.wt, &["commit", "-qm", "protect consumer source"]);
+        git(&w.wt, &["push", "-q", "origin", "release"]);
+        git(&w.wt, &["switch", "-q", "work"]);
+
+        w.stamp("r1");
+        fs::write(
+            w.wt.join(settings),
+            "[env]\nWORKTREE_DEFAULT_BRANCH = 'main'\n",
+        )
+        .unwrap();
+        git(&w.wt, &["add", settings]);
+        git(&w.wt, &["commit", "-qm", "change the work branch setting"]);
+        fs::write(w.wt.join(".env.local"), "WORKTREE_DEFAULT_BRANCH=main\n").unwrap();
+        let path = "src/product.rs";
+        w.commit(path);
+        w.plant_receipt("r1", &w.failing_receipt("r1", "fix"));
+
+        for private in [false, true] {
+            let mut command = program(support::binary());
+            if !private {
+                command.arg("--no-private-env");
+            }
+            let answer = result(
+                &command
+                    .current_dir(&w.wt)
+                    .arg("--state-dir")
+                    .arg(&w.state)
+                    .env_remove("WORKTREE_DEFAULT_BRANCH")
+                    .args(["dev-return", "check", "--expect-items-from-round"])
+                    .args(w.identity("r1"))
+                    .output()
+                    .unwrap(),
+            );
+            assert_eq!(answer["reason"], "unapproved_additions", "{answer}");
+            assert_eq!(answer["files"], json!([path]));
+        }
+        assert_eq!(w.check("r1")["reason"], "valid");
+    }
+
+    #[test]
+    fn standalone_receipts_use_the_same_policy_on_watchdog_and_resume() {
+        let w = World::new();
+        w.with_origin();
+        let path = "tools/check";
+        result(&w.call(
+            &["round", "stamp"],
+            "r1",
+            &["--item", "1", "repair", "app CLI", "--adds", path],
+        ));
+        w.commit(path);
+        let mut receipt = w.failing_receipt("r1", "fix");
+        receipt["validate"] = json!("pass");
+        receipt["validate_mode"] = json!("ci");
+        receipt["validate_time"] = json!({"started_at":"2026-01-01T00:00:00Z","ended_at":"2026-01-01T00:00:01Z","seconds":1});
+        w.plant_receipt("r1", &receipt);
+        let mut state = w.doc();
+        state["tier"] = json!("standard");
+        state["stages"][0] =
+            json!({"kind":"fix","round_id":"r1","tier":"small","start":1,"end":2,"outcome":"pass"});
+        fs::write(w.item(), state.to_string()).unwrap();
+
+        let check = || {
+            result(&w.call(
+                &["dev-return", "check"],
+                "r1",
+                &["--wait", "1", "--expect-items-from-round"],
+            ))
+        };
+        let resume = || {
+            w.command()
+                .args(["dev-return", "resume", "--worktree"])
+                .arg(&w.wt)
+                .args(["--issue", "issue-8"])
+                .output()
+                .unwrap()
+        };
+
+        fs::remove_file(w.wt.join(".agents/skills/change-scope")).unwrap();
+        assert_eq!(check()["verdict"], "accept");
+        let answer = result(&resume());
+        assert_eq!(answer["action"], "continue", "{answer}");
+        assert_eq!(answer["round_id"], "r1");
+
+        git(&w.wt, &["switch", "-q", "main"]);
+        let setting = "kendex.settings.toml";
+        fs::write(w.wt.join(setting), "[env\n").unwrap();
+        git(&w.wt, &["add", setting]);
+        git(&w.wt, &["commit", "-qm", "set malformed policy"]);
+        git(&w.wt, &["push", "-q", "origin", "main"]);
+        git(&w.wt, &["switch", "-q", "work"]);
+
+        let answer = check();
+        assert_eq!(answer["reason"], "protected_paths_unreadable", "{answer}");
+        assert_eq!(answer["verdict"], "retry");
+        let outcome = resume();
+        refused(&outcome, "protected_paths_unreadable");
+        let reply: Value = serde_json::from_slice(&outcome.stdout).unwrap();
+        assert_eq!(
+            reply["refusal"]["fields"],
+            json!([["cause", answer["hint"]]])
+        );
+    }
+
+    #[test]
+    fn linked_receipts_use_the_trusted_worktree_base_setting() {
+        let w = World::new();
+        w.with_origin();
+        git(
+            &w.wt,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git(&w.wt, &["switch", "-qc", "release", "main"]);
+        fs::write(
+            w.wt.join("kendex.settings.toml"),
+            "[env]\nHARNESS_CI_STANDARD_PATHS = 'src/*'\n",
+        )
+        .unwrap();
+        git(&w.wt, &["add", "kendex.settings.toml"]);
+        git(&w.wt, &["commit", "-qm", "set release policy"]);
+        git(&w.wt, &["push", "-q", "origin", "release"]);
+        git(&w.wt, &["switch", "-q", "work"]);
+        fs::write(
+            w.wt.join("kendex.settings.toml"),
+            "[env]\nWORKTREE_DEFAULT_BRANCH = 'release'\n",
+        )
+        .unwrap();
+
+        let linked = w.root.join("linked");
+        git(
+            &w.wt,
+            &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()],
+        );
+        let identity = [
+            "--worktree",
+            linked.to_str().unwrap(),
+            "--issue",
+            "issue-8",
+            "--round-id",
+            "linked",
+        ];
+        let command = || {
+            let mut command = w.command();
+            command.env_remove("WORKTREE_DEFAULT_BRANCH");
+            command
+        };
+        result(
+            &command()
+                .args(["round", "stamp"])
+                .args(identity)
+                .args(["--item", "1", "repair", "app CLI"])
+                .output()
+                .unwrap(),
+        );
+        let path = "src/product.rs";
+        fs::create_dir(linked.join("src")).unwrap();
+        fs::write(linked.join(path), "change\n").unwrap();
+        git(&linked, &["add", path]);
+        git(&linked, &["commit", "-qm", "add consumer path"]);
+        let mut receipt = w.failing_receipt("linked", "fix");
+        receipt["branch"] = json!("linked");
+        receipt["commit"] = json!(git(&linked, &["rev-parse", "HEAD"]));
+        fs::write(
+            linked.join("tmp/dev-return-issue-8-linked.json"),
+            receipt.to_string(),
+        )
+        .unwrap();
+
+        let answer = result(
+            &command()
+                .args(["dev-return", "check", "--expect-items-from-round"])
+                .args(identity)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(answer["reason"], "unapproved_additions", "{answer}");
+        assert_eq!(answer["files"], json!([path]));
+
+        fs::write(w.wt.join(".env.local"), "WORKTREE_DEFAULT_BRANCH=main\n").unwrap();
+        let check = |private: bool, caller: Option<&str>| {
+            let mut command = program(support::binary());
+            if !private {
+                command.arg("--no-private-env");
+            }
+            command.current_dir(&w.wt).arg("--state-dir").arg(&w.state);
+            match caller {
+                Some(value) => command.env("WORKTREE_DEFAULT_BRANCH", value),
+                None => command.env_remove("WORKTREE_DEFAULT_BRANCH"),
+            };
+            result(
+                &command
+                    .args(["dev-return", "check", "--expect-items-from-round"])
+                    .args(identity)
+                    .output()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(check(false, None)["reason"], "unapproved_additions");
+        assert_eq!(check(true, None)["reason"], "valid");
+        assert_eq!(check(false, Some("main"))["reason"], "valid");
+    }
+
+    #[test]
     fn additions_classify_real_commits_and_allow_only_the_declared_paths() {
         for (path, protected) in [
             ("crates/p/lib.rs", true),
@@ -2358,6 +2704,49 @@ mod dev_artifacts {
                 .unwrap(),
             "git-failed",
         );
+    }
+
+    #[test]
+    fn unreadable_additions_policy_does_not_hide_an_incomplete_recovery() {
+        let w = World::new();
+        w.with_origin();
+        result(&w.call(
+            &["round", "stamp"],
+            "r1",
+            &[
+                "--item",
+                "1",
+                "repair parser",
+                "app CLI",
+                "--item",
+                "2",
+                "repair loader",
+                "app settings",
+            ],
+        ));
+        w.commit("src/product.rs");
+        git(&w.wt, &["switch", "-q", "main"]);
+        let setting = "kendex.settings.toml";
+        fs::write(w.wt.join(setting), "[env\n").unwrap();
+        git(&w.wt, &["add", setting]);
+        git(&w.wt, &["commit", "-qm", "set malformed policy"]);
+        git(&w.wt, &["push", "-q", "origin", "main"]);
+        git(&w.wt, &["switch", "-q", "work"]);
+
+        let report = format!(
+            "| 1 | Applied | repaired CLI |\nCommits: {}\nValidate: FAILING: lint",
+            w.head()
+        );
+        let transcript = w.transcript("r1", &report, "claude");
+        let out = w.call(
+            &["round", "recover"],
+            "r1",
+            &["--transcript", transcript.to_str().unwrap()],
+        );
+        let answer = result(&out);
+        assert_eq!(answer["state"], "redelegate", "{answer}");
+        assert_eq!(answer["reason"], "unparsed");
+        assert!(!w.receipt_path("r1").exists());
     }
 
     #[test]

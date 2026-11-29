@@ -235,6 +235,8 @@ Before stamping any group's round, apply [Finding occurrences § Query and admis
 
    A `ci` receipt accepts the local edits on the current commit. Required CI stays pending until the published head's run proves it. Acceptance starts no wait on the unpublished head.
 
+   Route `protected_paths_unreadable` through the retry table before stalled-round or validation handling.
+
    A round that meets the [Stalled round](../references/skill-rules.md#stalled-round) conditions goes to recovery as [dev-start.md § Stalled round](dev-start.md#stalled-round) runs it, whatever B reads. Never nudge or re-message its agent.
 
    Every other round takes the table below. Its stages close through [dev-start.md § Close The Round's Stages](dev-start.md#close-the-rounds-stages).
@@ -272,6 +274,7 @@ Each row's steps:
   3. Accept only when a valid receipt for THIS round appears.
 - **`wait`, fail.** Wait to the deadline, then escalate per [Round Closure](../references/skill-rules.md#round-closure).
 - **`retry`, any.** A receipt for THIS round exists but fails a gate. The reply's `reason` names the gate; the reasons below take their own action.
+  - Apply the `protected_paths_unreadable` row before interpreting `validate`.
   - A structurally valid receipt with a failing `validate` is final under [validation.md § Recovery](../../dev/references/validation.md#recovery), after any permitted in-round correction and rerun:
     1. Close The Round's Stages with `fail`, then Store Proposed Rules and Store Near-Ceiling Lines.
     2. Then end the workflow and report, without another validation round.
@@ -284,6 +287,7 @@ Each row's steps:
 
 | `reason` | Action |
 |---|---|
+| `protected_paths_unreadable` | Report `hint` and leave the existing round open. Repeat Check A for that round after the policy is readable. |
 | `unapproved_additions` | Start a fresh round that names each deliberate path the reply's `files` lists in `Adds:`, or order the files cut |
 | `comparison_failed` | Mint a fresh round; the dev agent has nothing to repair |
 | `additions_unattributable` | Settle the paths as [dev-round.md § Protected additions](../schemas/dev-round.md#protected-additions) states; the blocked round closes through the fresh round |
