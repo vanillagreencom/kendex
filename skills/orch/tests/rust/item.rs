@@ -218,7 +218,6 @@ mod dev_artifacts {
         _dir: tempfile::TempDir,
         root: PathBuf,
         wt: PathBuf,
-        policy: PathBuf,
         state: PathBuf,
     }
 
@@ -245,7 +244,6 @@ mod dev_artifacts {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let wt = root.join("wt");
-            let policy = root.join("policy");
             let state = root.join("state");
             fs::create_dir_all(wt.join("tmp")).unwrap();
             fs::create_dir(&state).unwrap();
@@ -256,24 +254,12 @@ mod dev_artifacts {
             fs::write(wt.join("app.txt"), "base\n").unwrap();
             git(&wt, &["add", ".gitignore", "app.txt"]);
             git(&wt, &["commit", "-qm", "base"]);
-            git(
-                &wt,
-                &[
-                    "worktree",
-                    "add",
-                    "-q",
-                    "--detach",
-                    policy.to_str().unwrap(),
-                ],
-            );
             git(&wt, &["switch", "-qc", "work"]);
             support::install_orch_scripts(&wt);
-            support::install_orch_scripts(&policy);
             let w = Self {
                 _dir: dir,
                 root,
                 wt,
-                policy,
                 state,
             };
             fs::write(w.item(), json!({"worktree":w.wt,"branch":"work","dev_round_id":"r1","stages":[{"kind":"dev","round_id":"r1","start":1,"end":null}]}).to_string()).unwrap();
@@ -323,12 +309,12 @@ mod dev_artifacts {
             ]
         }
         fn call(&self, verb: &[&str], round: &str, args: &[&str]) -> Output {
-            let mut command = self.command();
-            command.args(verb).args(self.identity(round)).args(args);
-            if verb.last() == Some(&"check") && args.contains(&"--expect-items-from-round") {
-                command.arg("--policy-checkout").arg(&self.policy);
-            }
-            command.output().unwrap()
+            self.command()
+                .args(verb)
+                .args(self.identity(round))
+                .args(args)
+                .output()
+                .unwrap()
         }
         fn stamp(&self, round: &str) -> Value {
             result(&self.call(
@@ -1952,10 +1938,16 @@ mod dev_artifacts {
         git(&w.wt, &["switch", "-q", "main"]);
         fs::write(
             w.wt.join(settings),
+            "[env]\nHARNESS_CI_STANDARD_PATHS = 'src/free.rs'\n",
+        )
+        .unwrap();
+        fs::create_dir(w.wt.join(".kendex")).unwrap();
+        fs::write(
+            w.wt.join(".kendex/settings.toml"),
             "[env]\nHARNESS_CI_STANDARD_PATHS = 'src/@(product|server).rs'\n",
         )
         .unwrap();
-        git(&w.wt, &["add", settings]);
+        git(&w.wt, &["add", settings, ".kendex/settings.toml"]);
         git(&w.wt, &["commit", "-qm", "protect the consumer's source"]);
         git(&w.wt, &["push", "-q", "origin", "main"]);
         git(&w.wt, &["switch", "-q", "work"]);
@@ -1981,8 +1973,6 @@ mod dev_artifacts {
             .command()
             .env("HARNESS_CI_STANDARD_PATHS", "src/free.rs")
             .args(["dev-return", "check", "--expect-items-from-round"])
-            .arg("--policy-checkout")
-            .arg(&w.policy)
             .args(w.identity("r1"))
             .output()
             .unwrap();
@@ -2028,8 +2018,6 @@ mod dev_artifacts {
                 .command()
                 .env("WORKTREE_DEFAULT_BRANCH", base)
                 .args(["dev-return", "--text", "check", "--expect-items-from-round"])
-                .arg("--policy-checkout")
-                .arg(&w.policy)
                 .args(w.identity("r1"))
                 .output()
                 .unwrap();
@@ -2054,8 +2042,9 @@ mod dev_artifacts {
     }
 
     #[test]
-    fn standalone_receipts_require_an_independent_binding_on_check_and_resume() {
+    fn standalone_receipts_use_the_same_policy_on_watchdog_and_resume() {
         let w = World::new();
+        w.with_origin();
         let path = "tools/check";
         result(&w.call(
             &["round", "stamp"],
@@ -2074,46 +2063,46 @@ mod dev_artifacts {
             json!({"kind":"fix","round_id":"r1","tier":"small","start":1,"end":2,"outcome":"pass"});
         fs::write(w.item(), state.to_string()).unwrap();
 
-        let check = |binding: Option<&Path>| {
-            let mut command = w.command();
-            command
-                .args(["dev-return", "check", "--expect-items-from-round"])
-                .args(w.identity("r1"));
-            if let Some(binding) = binding {
-                command.arg("--policy-checkout").arg(binding);
-            }
-            result(&command.output().unwrap())
+        let check = || {
+            result(&w.call(
+                &["dev-return", "check"],
+                "r1",
+                &["--wait", "1", "--expect-items-from-round"],
+            ))
         };
-        let resume = |binding: Option<&Path>| {
-            let mut command = w.command();
-            command
+        let resume = || {
+            w.command()
                 .args(["dev-return", "resume", "--worktree"])
                 .arg(&w.wt)
-                .args(["--issue", "issue-8"]);
-            if let Some(binding) = binding {
-                command.arg("--policy-checkout").arg(binding);
-            }
-            command.output().unwrap()
+                .args(["--issue", "issue-8"])
+                .output()
+                .unwrap()
         };
 
-        let alias = w.root.join("policy-alias");
-        std::os::unix::fs::symlink(&w.wt, &alias).unwrap();
-        for binding in [None, Some(alias.as_path())] {
-            let answer = check(binding);
-            assert_eq!(answer["reason"], "protected_paths_unreadable", "{answer}");
-            assert_eq!(answer["verdict"], "retry");
-            let outcome = resume(binding);
-            refused(&outcome, "protected_paths_unreadable");
-            let reply: Value = serde_json::from_slice(&outcome.stdout).unwrap();
-            assert_eq!(
-                reply["refusal"]["fields"],
-                json!([["cause", answer["hint"]]])
-            );
-        }
-        assert_eq!(check(Some(&w.policy))["verdict"], "accept");
-        let answer = result(&resume(Some(&w.policy)));
+        fs::remove_file(w.wt.join(".agents/skills/change-scope")).unwrap();
+        assert_eq!(check()["verdict"], "accept");
+        let answer = result(&resume());
         assert_eq!(answer["action"], "continue", "{answer}");
         assert_eq!(answer["round_id"], "r1");
+
+        git(&w.wt, &["switch", "-q", "main"]);
+        let setting = "kendex.settings.toml";
+        fs::write(w.wt.join(setting), "[env\n").unwrap();
+        git(&w.wt, &["add", setting]);
+        git(&w.wt, &["commit", "-qm", "set malformed policy"]);
+        git(&w.wt, &["push", "-q", "origin", "main"]);
+        git(&w.wt, &["switch", "-q", "work"]);
+
+        let answer = check();
+        assert_eq!(answer["reason"], "protected_paths_unreadable", "{answer}");
+        assert_eq!(answer["verdict"], "retry");
+        let outcome = resume();
+        refused(&outcome, "protected_paths_unreadable");
+        let reply: Value = serde_json::from_slice(&outcome.stdout).unwrap();
+        assert_eq!(
+            reply["refusal"]["fields"],
+            json!([["cause", answer["hint"]]])
+        );
     }
 
     #[test]
@@ -2193,6 +2182,29 @@ mod dev_artifacts {
         );
         assert_eq!(answer["reason"], "unapproved_additions", "{answer}");
         assert_eq!(answer["files"], json!([path]));
+
+        fs::write(w.wt.join(".env.local"), "WORKTREE_DEFAULT_BRANCH=main\n").unwrap();
+        let check = |private: bool, caller: Option<&str>| {
+            let mut command = program(support::binary());
+            if !private {
+                command.arg("--no-private-env");
+            }
+            command.current_dir(&w.wt).arg("--state-dir").arg(&w.state);
+            match caller {
+                Some(value) => command.env("WORKTREE_DEFAULT_BRANCH", value),
+                None => command.env_remove("WORKTREE_DEFAULT_BRANCH"),
+            };
+            result(
+                &command
+                    .args(["dev-return", "check", "--expect-items-from-round"])
+                    .args(identity)
+                    .output()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(check(false, None)["reason"], "unapproved_additions");
+        assert_eq!(check(true, None)["reason"], "valid");
+        assert_eq!(check(false, Some("main"))["reason"], "valid");
     }
 
     #[test]
@@ -2624,6 +2636,49 @@ mod dev_artifacts {
                 .unwrap(),
             "git-failed",
         );
+    }
+
+    #[test]
+    fn unreadable_additions_policy_does_not_hide_an_incomplete_recovery() {
+        let w = World::new();
+        w.with_origin();
+        result(&w.call(
+            &["round", "stamp"],
+            "r1",
+            &[
+                "--item",
+                "1",
+                "repair parser",
+                "app CLI",
+                "--item",
+                "2",
+                "repair loader",
+                "app settings",
+            ],
+        ));
+        w.commit("src/product.rs");
+        git(&w.wt, &["switch", "-q", "main"]);
+        let setting = "kendex.settings.toml";
+        fs::write(w.wt.join(setting), "[env\n").unwrap();
+        git(&w.wt, &["add", setting]);
+        git(&w.wt, &["commit", "-qm", "set malformed policy"]);
+        git(&w.wt, &["push", "-q", "origin", "main"]);
+        git(&w.wt, &["switch", "-q", "work"]);
+
+        let report = format!(
+            "| 1 | Applied | repaired CLI |\nCommits: {}\nValidate: FAILING: lint",
+            w.head()
+        );
+        let transcript = w.transcript("r1", &report, "claude");
+        let out = w.call(
+            &["round", "recover"],
+            "r1",
+            &["--transcript", transcript.to_str().unwrap()],
+        );
+        let answer = result(&out);
+        assert_eq!(answer["state"], "redelegate", "{answer}");
+        assert_eq!(answer["reason"], "unparsed");
+        assert!(!w.receipt_path("r1").exists());
     }
 
     #[test]
@@ -4403,7 +4458,6 @@ mod dev_artifacts {
             round_id: Some("r1".into()),
             expect_items: None,
             expect_items_from_round: false,
-            policy_checkout: None,
             wait: 3,
             interval: 2,
         };
@@ -4426,7 +4480,6 @@ mod dev_artifacts {
             round_id: Some("r1".into()),
             expect_items: None,
             expect_items_from_round: false,
-            policy_checkout: None,
             wait: 3,
             interval: 2,
         };

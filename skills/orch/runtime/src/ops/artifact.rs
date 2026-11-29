@@ -2,6 +2,7 @@
 //! Validation belongs to the tree it proves, independent of delegation time.
 
 use agent_runtime::record::{self, Locking};
+use agent_runtime::settings as shared_settings;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -42,9 +43,6 @@ pub struct ResumeReturn {
     pub worktree: PathBuf,
     #[arg(long)]
     pub issue: String,
-    /// Independently trusted checkout of the same consumer base for policy helpers.
-    #[arg(long)]
-    pub policy_checkout: Option<PathBuf>,
 }
 
 /// The word every refusal of `round stamp|cut|recover` under `--text`, and
@@ -149,9 +147,6 @@ pub struct CheckReturn {
     pub expect_items: Option<String>,
     #[arg(long)]
     pub expect_items_from_round: bool,
-    /// Independently trusted checkout of the same consumer base for policy helpers.
-    #[arg(long, requires = "expect_items_from_round")]
-    pub policy_checkout: Option<PathBuf>,
     #[arg(long, default_value_t = 0)]
     pub wait: u64,
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
@@ -1805,64 +1800,179 @@ fn protected(path: &str) -> bool {
         && (stem.contains("helper") || stem.contains("test-util") || stem.contains("test_util"))
 }
 
+fn policy_base(settings: &Settings, worktree: &Path) -> Result<String> {
+    const KEY: &str = "WORKTREE_DEFAULT_BRANCH";
+    let configured = match std::env::var(KEY) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => {
+            let environment: Vec<_> = [shared_settings::ENV_FILE_KEY, shared_settings::HOME_KEY]
+                .into_iter()
+                .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
+                .collect();
+            let keys = shared_settings::Keys {
+                read: &[],
+                load: &[KEY],
+            };
+            shared_settings::layered(
+                &settings.roots.common,
+                &environment,
+                settings.private_env,
+                &keys,
+            )?
+            .get(KEY)
+            .unwrap_or_default()
+            .to_owned()
+        }
+        Err(error) => return Err(refuse("base-branch-unreadable", format!("{KEY}: {error}"))),
+    };
+    let branch = if configured.is_empty() {
+        let result = git_call(
+            worktree,
+            "policy-remote-head",
+            &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+        )?;
+        match result.status.code() {
+            Some(0) => host::stdout_text(&result)
+                .strip_prefix("refs/remotes/origin/")
+                .filter(|branch| !branch.is_empty())
+                .unwrap_or("main")
+                .to_owned(),
+            Some(1) => "main".to_owned(),
+            _ => return Err(refuse("base-branch-unreadable", host::stderr_text(&result))),
+        }
+    } else {
+        let name = configured.strip_prefix("origin/").unwrap_or(&configured);
+        let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+        if name.is_empty() { "main" } else { name }.to_owned()
+    };
+    for prefix in ["refs/remotes/origin/", "refs/heads/"] {
+        let reference = format!("{prefix}{branch}");
+        let found = git_call(
+            worktree,
+            "policy-base-ref",
+            &["show-ref", "--verify", "--quiet", &reference],
+        )?;
+        match found.status.code() {
+            Some(0) => {
+                return git(
+                    worktree,
+                    &[
+                        "--no-replace-objects",
+                        "rev-parse",
+                        "--verify",
+                        &format!("{reference}^{{commit}}"),
+                    ],
+                );
+            }
+            Some(1) => {}
+            _ => {
+                return Err(refuse(
+                    "base-branch-unreadable",
+                    format!(
+                        "{reference} in {}: {}",
+                        worktree.display(),
+                        host::stderr_text(&found)
+                    ),
+                ));
+            }
+        }
+    }
+    Err(refuse(
+        "base-branch-unreadable",
+        format!(
+            "base branch '{branch}' has no local or origin ref in {}",
+            worktree.display()
+        ),
+    ))
+}
+
+fn policy_blob(worktree: &Path, base: &str, name: &str) -> agent_runtime::Result<Option<String>> {
+    let path = format!("{base}:{name}");
+    let failure = |cause: &str| {
+        agent_runtime::Error::refused(
+            "base-settings-unreadable",
+            &[("source", &path), ("cause", cause)],
+        )
+    };
+    let listed = git(
+        worktree,
+        &[
+            "--no-replace-objects",
+            "ls-tree",
+            "--full-tree",
+            base,
+            "--",
+            name,
+        ],
+    )
+    .map_err(|e| failure(&e.to_string()))?;
+    if listed.is_empty() {
+        return Ok(None);
+    }
+    if !(listed.starts_with("100644 blob ") || listed.starts_with("100755 blob ")) {
+        return Err(failure("settings are not a regular blob"));
+    }
+    let output = git_call(
+        worktree,
+        "policy-blob",
+        &["--no-replace-objects", "cat-file", "blob", &path],
+    )
+    .map_err(|e| failure(&e.to_string()))?;
+    if !output.status.success() {
+        return Err(failure(&host::stderr_text(&output)));
+    }
+    let text = String::from_utf8(output.stdout).map_err(|e| failure(&e.to_string()))?;
+    if text.starts_with('\u{feff}') || text.contains('\0') {
+        return Err(failure("settings contain a byte-order mark or NUL"));
+    }
+    Ok(Some(text))
+}
+
 #[allow(
     clippy::disallowed_methods,
-    reason = "the bounded shared matcher reads Git's NUL-separated paths on stdin"
+    reason = "the fixed matcher reads Git's NUL-separated paths on stdin"
 )]
 fn declared_protected(
     settings: &Settings,
     worktree: &Path,
-    policy_checkout: Option<&Path>,
     paths: &[u8],
 ) -> std::result::Result<Vec<u8>, String> {
-    let repo = fs::canonicalize(worktree).map_err(|e| format!("{}: {e}", worktree.display()))?;
-    // A standalone checkout is its own common root. Only the checker can
-    // appoint another checkout, never the receipt or the judged settings.
-    let checkout = policy_checkout.unwrap_or(&settings.roots.common);
-    let checkout = policy_path(&repo, checkout)?;
-    if !checkout.is_dir() {
-        return Err(format!(
-            "policy checkout is not a directory: {}",
-            checkout.display()
-        ));
-    }
-    let helper = |name| policy_path(&repo, &shared_script(&checkout, name));
-    let growth = helper("../../change-scope/scripts/lib/branch-growth.sh")?;
-    let resolver = helper("resolve-base-branch")?;
-    let scope = helper("../../change-scope/scripts/lib/change-scope.sh")?;
-    let loader = policy_path(&repo, &scope.with_file_name("kendex-env.sh"))?;
+    let base = policy_base(settings, worktree).map_err(|e| e.to_string())?;
+    let root = Path::new(&base);
+    let read = |path: &Path| {
+        policy_blob(
+            worktree,
+            &base,
+            &path
+                .strip_prefix(root)
+                .expect("settings root")
+                .to_string_lossy(),
+        )
+    };
+    let keys = shared_settings::Keys {
+        read: &[],
+        load: &[],
+    };
+    let rung =
+        shared_settings::file_rung(root, &read, None, false, &keys).map_err(|e| e.to_string())?;
+    let Some(globs) = rung
+        .values
+        .get("HARNESS_CI_STANDARD_PATHS")
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+    // Same whole-path Bash patterns as change-scope. Neither input is shell source.
     let code = r#"
-set -euo pipefail
+set -efu
 shopt -s extglob
-repo="$5"
-. "$4"
-kendex_load_project_env "$PWD" -- WORKTREE_DEFAULT_BRANCH KENDEX_ENV_FILE
-export WORKTREE_DEFAULT_BRANCH
-. "$2"
-[ "${BRANCH_GROWTH_CONTRACT:-0}" -ge 1 ] || {
-    printf 'unsupported branch-growth helper: %s\n' "$2" >&2
-    exit 1
-}
-branch_growth_base_ref "$repo" "$3" base || {
-    printf '%s\n' "${BRANCH_GROWTH_ERROR:-}" >&2
-    exit 1
-}
-BASE_SETTINGS_KEYS=HARNESS_CI_STANDARD_PATHS
-unset HARNESS_CI_STANDARD_PATHS
-. "$1"
-declare -F base_settings set_globs change_class_path_match >/dev/null || {
-    printf 'incomplete change-scope helper: %s\n' "$1" >&2
-    exit 1
-}
-work="$(mktemp -d)"
-trap 'rm -rf -- "${work:?}"' EXIT
-base_settings || { printf '%s\n' "$MEASURE_CAUSE" >&2; exit 1; }
-set_globs "${HARNESS_CI_STANDARD_PATHS:-}"
-printf -v globs '%s\n' ${GLOB_LIST[@]+"${GLOB_LIST[@]}"}
+globs=($1)
 while IFS= read -r -d '' path; do
-    if change_class_path_match "$path" "$globs"; then
-        printf '%s\0' "$path"
-    fi
+    for glob in ${globs[@]+"${globs[@]}"}; do
+        case "$path" in
+            $glob) printf '%s\0' "$path"; break ;;
+        esac
+    done
 done
 "#;
     let out = host::run_tagged_fed(
@@ -1870,18 +1980,9 @@ done
         "artifact-read",
         Path::new("/bin/bash"),
         "protected-paths",
-        &[
-            "-c",
-            code,
-            "artifact",
-            &scope.to_string_lossy(),
-            &growth.to_string_lossy(),
-            &resolver.to_string_lossy(),
-            &loader.to_string_lossy(),
-            &repo.to_string_lossy(),
-        ],
+        &["-p", "-c", code, "artifact", globs],
         Place {
-            cwd: Some(&checkout),
+            cwd: None,
             env: &[("BASH_ENV", OsStr::new(""))],
         },
         paths,
@@ -1892,27 +1993,14 @@ done
         let mut cause = host::stderr_text(&out);
         if cause.is_empty() {
             cause = format!(
-                "read protected paths in {} with helpers from {}: {}",
-                repo.display(),
-                checkout.display(),
+                "match protected paths from {base} in {}: {}",
+                worktree.display(),
                 out.status
             );
         }
         return Err(cause);
     }
     Ok(out.stdout)
-}
-
-fn policy_path(repo: &Path, path: &Path) -> std::result::Result<PathBuf, String> {
-    let target = fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if target.starts_with(repo) {
-        return Err(format!(
-            "{} is in the judged checkout {}. Use --policy-checkout with an independently trusted checkout",
-            target.display(),
-            repo.display()
-        ));
-    }
-    Ok(target)
 }
 
 /// The commits `from` became through the item record's `rebase_map`, one
@@ -1995,7 +2083,6 @@ fn additions(
     settings: &Settings,
     id: &Identity,
     round: &Value,
-    policy_checkout: Option<&Path>,
 ) -> std::result::Result<Vec<String>, AdditionRefusal> {
     let base = round["base_sha"].as_str().expect("round schema");
     if git(&id.worktree, &["cat-file", "-t", base]).ok().as_deref() != Some("commit") {
@@ -2046,7 +2133,7 @@ fn additions(
     if changed.is_empty() {
         return Ok(Vec::new());
     }
-    let declared = declared_protected(settings, &id.worktree, policy_checkout, &changed)
+    let declared = declared_protected(settings, &id.worktree, &changed)
         .map_err(AdditionRefusal::PolicyUnreadable)?;
     let declared: BTreeSet<_> = declared.split(|&byte| byte == 0).collect();
     let authorized: BTreeSet<_> = round["adds"]
@@ -2390,28 +2477,23 @@ fn check_evaluate(settings: &Settings, r: &CheckReturn) -> Result<Answer> {
     } else {
         Some("commit_unreachable")
     };
-    if let Some(round) = &round {
-        match additions(
-            settings,
-            id.as_ref().expect("round arguments"),
-            round,
-            r.policy_checkout.as_deref(),
-        ) {
+    let policy_failure = if let Some(round) = &round {
+        match additions(settings, id.as_ref().expect("round arguments"), round) {
             Err(AdditionRefusal::ComparisonFailed) => {
                 return Ok(emit("comparison_failed", None, None, &[]));
             }
             Err(AdditionRefusal::Unattributable) => {
                 return Ok(emit("additions_unattributable", None, None, &[]));
             }
-            Err(AdditionRefusal::PolicyUnreadable(cause)) => {
-                return Ok(emit("protected_paths_unreadable", None, Some(cause), &[]));
-            }
+            Err(AdditionRefusal::PolicyUnreadable(cause)) => Some(cause),
             Ok(files) if !files.is_empty() => {
                 return Ok(emit("unapproved_additions", None, None, &files));
             }
-            Ok(_) => {}
+            Ok(_) => None,
         }
-    }
+    } else {
+        None
+    };
     let needs_items = expected.is_some() || v["kind"] == "fix" || v["bundled"] == true;
     let actual = v["items"]
         .as_array()
@@ -2434,6 +2516,10 @@ fn check_evaluate(settings: &Settings, r: &CheckReturn) -> Result<Answer> {
             })
             .map(|_| "--expect-items takes item numbers, not a count".to_owned());
         return Ok(emit("incomplete", None, hint, &[]));
+    }
+    // Recovery can settle an incomplete receipt even while policy is unreadable.
+    if let Some(cause) = policy_failure {
+        return Ok(emit("protected_paths_unreadable", None, Some(cause), &[]));
     }
     Ok(emit("valid", warning, None, &[]))
 }
@@ -2473,7 +2559,6 @@ pub fn resume(settings: &Settings, r: &ResumeReturn) -> Result<Answer> {
             round_id: stage.round_id.clone(),
             expect_items: None,
             expect_items_from_round: stage.kind == StageKind::Fix,
-            policy_checkout: r.policy_checkout.clone(),
             wait: 0,
             interval: 1,
         },
@@ -3064,7 +3149,6 @@ pub fn recover(settings: &Settings, r: &RecoverRound, env: &Env) -> Result<Answe
             round_id: Some(r.id.round_id.clone()),
             expect_items: None,
             expect_items_from_round: fix,
-            policy_checkout: None,
             wait: 0,
             interval: 1,
         },

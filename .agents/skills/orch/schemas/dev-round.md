@@ -157,7 +157,7 @@ Protected additions are:
 
 `unapproved_additions` returns every refused protected path in `files`.
 
-The receipt check runs the policy helpers from the separate main checkout of a linked worktree. A standalone check takes `--policy-checkout` from the checker, naming an independently trusted checkout of the same consumer. Use that binding for rechecks and `dev-return resume`. The helper checkout supplies the worktree base setting. The base commit supplies the protected path patterns.
+The worktree settings select the base branch. `--no-private-env` excludes the private file from that selection. The receipt check reads the protected path patterns from Git blobs on the selected branch tip and matches them with fixed Bash patterns.
 
 An unreadable policy returns `reason: "protected_paths_unreadable"` with the cause in `hint`. Follow the [same-round retry](../workflows/dev-fix.md#2-delegate) after resolving the cause. A resume blocked by this reason refuses with the same key and cause.
 

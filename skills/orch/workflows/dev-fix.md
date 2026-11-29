@@ -215,7 +215,6 @@ Before stamping any group's round, apply [Finding occurrences § Query and admis
    ```
 
    - `--expect-items-from-round` holds the receipt's `items[]` to the step 4 record ([dev-return.md § Kind rules](../schemas/dev-return.md#kind-rules)).
-   - For a standalone checkout, bind the trusted consumer base checkout per [Gate-mode routing](../references/gates.md#gate-mode-routing). Use that checkout's `orch-runtime` entry point and pass its path as `--policy-checkout`. Keep this binding for rechecks and `dev-return resume`.
    - Exit 2 means the expected set cannot be established: mint and delegate a fresh round.
    - Never recreate the record after delegation, and never fall back to `--expect-items`.
    - The verdict words, and what the check records, are [dev-start.md § Check A](dev-start.md#check-a)'s; a fix round never answers `no-change`.
