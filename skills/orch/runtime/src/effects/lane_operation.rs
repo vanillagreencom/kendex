@@ -320,9 +320,7 @@ fn wait_hosted_job(
         match std::fs::read(&answer) {
             Ok(bytes) => {
                 let reply = serde_json::from_slice(&bytes)?;
-                // An open outcome keeps its runner record. Finish stopping
-                // the job before the next request reconciles that outcome.
-                if let Err(error) = job::stop_recorded(runner) {
+                if let Err(error) = job::finish_caller_bound(runner) {
                     let _ = writeln!(
                         std::io::stderr(),
                         "{}",
@@ -342,7 +340,7 @@ fn wait_hosted_job(
             Err(e) => return Err(agent_runtime::Error::io("job-answer", &answer, e).into()),
         }
         if ended {
-            job::stop_recorded(runner)?;
+            job::finish_caller_bound(runner)?;
             return Err(agent_runtime::Error::JobLaunchFailed {
                 intent: caller.id.clone(),
                 cause: "job exited before answering".to_owned(),
@@ -354,7 +352,7 @@ fn wait_hosted_job(
             if current.owner != caller.owner {
                 claimant = Some(current);
             } else if clock.now() >= deadline {
-                job::stop_recorded(runner)?;
+                job::finish_caller_bound(runner)?;
                 return Err(agent_runtime::Error::JobUnclaimed {
                     intent: caller.id.clone(),
                 }
@@ -372,7 +370,7 @@ fn wait_hosted_job(
 
 pub(super) fn run_hosted_job(run: &Run<'_>, caller: &Intent) -> Result<()> {
     let runner = record::job_record_path(&run.engine.state_dir, &caller.id);
-    let result = with_hosted_caller(run, caller, &runner, || {
+    with_hosted_caller(run, caller, &runner, || {
         let path = record::job_request_path(&run.engine.state_dir, &caller.id);
         let bytes =
             std::fs::read(&path).map_err(|e| agent_runtime::Error::io("job-request", path, e))?;
@@ -381,7 +379,10 @@ pub(super) fn run_hosted_job(run: &Run<'_>, caller: &Intent) -> Result<()> {
         let intent = read_intent(run.engine.path, &caller.id)?;
         let outcome = super::launch::launch_effect(run, &intent, &request)?;
         run.apply_outcome(outcome)
-    });
+    })
+}
+
+fn publish_hosted_answer(caller: &Intent, runner: &Path, result: Result<Applied>) -> Result<()> {
     let reply = match result {
         Ok(applied) => Reply::ok(applied),
         Err(error) => {
@@ -403,32 +404,36 @@ pub(super) fn run_hosted_job(run: &Run<'_>, caller: &Intent) -> Result<()> {
         .map_err(|e| agent_runtime::Error::io("job-answer", part, e).into())
 }
 
-fn with_hosted_caller<T>(
+fn with_hosted_caller(
     run: &Run<'_>,
     caller: &Intent,
     runner: &Path,
-    effect: impl FnOnce() -> Result<T>,
-) -> Result<T> {
+    effect: impl FnOnce() -> Result<Applied>,
+) -> Result<()> {
     let clock = run.engine.clock;
     let deadline = clock.now() + run.settings.engine.claim.get()?;
-    let handle = loop {
+    loop {
         let live = matches!(agent_runtime::effects::owner(caller), Reading::Live(_));
         if !live || clock.now() >= deadline {
-            return Err(agent_runtime::Error::JobUnclaimed {
-                intent: caller.id.clone(),
-            }
-            .into());
+            return publish_hosted_answer(
+                caller,
+                runner,
+                Err(agent_runtime::Error::JobUnclaimed {
+                    intent: caller.id.clone(),
+                }
+                .into()),
+            );
         }
         // The setsid child cannot start provider work until the caller has
         // recorded the identity by which the whole group can be stopped.
         match job::read_handle(runner) {
-            SidecarRead::Present(handle @ JobHandle::Unit { .. }) => break handle,
+            SidecarRead::Present(JobHandle::Unit { .. }) => break,
             SidecarRead::Present(JobHandle::Group(identity))
                 if run.engine.env.owner.as_ref().is_some_and(|owner| {
                     owner.pid == u64::from(identity.pid) && owner.start == identity.start
                 }) =>
             {
-                break JobHandle::Group(identity);
+                break;
             }
             SidecarRead::Present(_)
             | SidecarRead::Failed { .. }
@@ -436,55 +441,66 @@ fn with_hosted_caller<T>(
             | SidecarRead::Unreadable { .. } => {}
         }
         clock.sleep(HOSTED_POLL);
-    };
+    }
+    let exe =
+        std::env::current_exe().map_err(|e| agent_runtime::Error::io("current-exe", runner, e))?;
     let (done, completion) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
         scope.spawn(move || {
-            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                completion.recv_timeout(HOSTED_POLL)
-            {
+            loop {
+                let published = completion.recv_timeout(HOSTED_POLL)
+                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout);
                 if matches!(agent_runtime::effects::owner(caller), Reading::Gone) {
-                    if let Err(e) = stop_hosted_job(runner, handle) {
-                        let _ =
-                            writeln!(std::io::stderr(), "{}\n{e}", protocol::diagnostic_line(&e));
+                    let record = runner.to_string_lossy();
+                    match job::stop_from_worker(runner, &exe, &["stop-job", "--record", &record]) {
+                        Ok(()) => break,
+                        Err(e) => {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "{}\n{e}",
+                                agent_runtime::protocol::diagnostic_line(&e)
+                            );
+                            clock.sleep(HOSTED_POLL);
+                        }
                     }
+                } else if published {
                     break;
                 }
             }
         });
-        let result = effect();
+        let result = publish_hosted_answer(caller, runner, effect());
         drop(done);
         result
     })
 }
 
-fn stop_hosted_job(runner: &Path, handle: JobHandle) -> Result<()> {
-    match handle {
-        JobHandle::Unit { .. } => job::stop_recorded(runner).map(|_| ()).map_err(Error::from),
-        JobHandle::Group(_) | JobHandle::Pgid(_) => {
-            // The stopper must survive SIGTERM to the recorded group so it
-            // can finish SIGKILL escalation and confirm the group's end.
-            let exe = std::env::current_exe()
-                .map_err(|e| agent_runtime::Error::io("current-exe", runner, e))?;
-            let args = [
-                exe.to_string_lossy(),
-                "stop-job".into(),
-                "--record".into(),
-                runner.to_string_lossy(),
-            ];
-            let args = args.each_ref().map(|arg| arg.as_ref());
-            agent_runtime::host::start_detached(
-                "job",
-                "setsid",
-                Path::new("setsid"),
-                "stop",
-                &args,
-                agent_runtime::host::Place::default(),
-                None,
-            )?;
-            Ok(())
-        }
+pub(super) fn finish_abandoned_hosted_job(run: &Run<'_>, intent: &Intent) -> Result<bool> {
+    if intent.op != EffectOp::LaunchSession {
+        return Ok(false);
     }
+    let Some(caller) = intent.handed_from.as_ref().or(intent.owner.as_ref()) else {
+        return Ok(false);
+    };
+    let runner = record::job_record_path(&run.engine.state_dir, &intent.id);
+    if runner
+        .try_exists()
+        .map_err(|e| agent_runtime::Error::io("job-record", &runner, e))?
+        && let Ok(pid) = u32::try_from(caller.pid)
+        && matches!(
+            agent_runtime::process::still_runs(&Identity {
+                pid,
+                start: caller.start.clone()
+            }),
+            Reading::Gone
+        )
+    {
+        job::finish_caller_bound(&runner)?;
+        for extension in ["request", "answer.part", "answer", "err"] {
+            let _ = std::fs::remove_file(runner.with_extension(extension));
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// A close's start in the engine's set: the lane's launch record under the

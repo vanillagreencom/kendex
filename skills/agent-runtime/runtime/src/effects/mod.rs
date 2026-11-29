@@ -910,7 +910,11 @@ pub fn apply_outcome_with(
         job::deliver_owed(run, &r.intent, while_owner.clone())?;
         if !r.intent.open() {
             receipt::remove(&run.receipt_path(&r.intent.id));
-            job::remove_files(&run.state_dir, &r.intent.id);
+            // A caller-bound lane launcher still has to publish its answer
+            // and stop by the runner record even after the lane settles.
+            if r.intent.op != EffectOp::LaunchSession {
+                job::remove_files(&run.state_dir, &r.intent.id);
+            }
         }
     }
     Ok(r)

@@ -8304,6 +8304,53 @@ impl HostedLaunch {
         })
     }
 
+    fn hold_create(&self) -> (std::process::Child, PathBuf, u32) {
+        // Hold the actual provider before create so the test can read the job's
+        // ownership from the kernel while both launch processes are live.
+        let root = self.runner.state_dir();
+        let provider = self.scripts.join(PROVIDER);
+        let real = provider.with_extension("real");
+        std::fs::rename(&provider, &real).unwrap();
+        let fifo = root.join("create.fifo");
+        let mark = root.join("create.pid");
+        let part = root.join("create.pid.part");
+        mkfifo(&fifo);
+        write_executable(
+            &provider,
+            format!(
+                "#!/bin/bash\nif [ \"$1\" = create ]; then\n  exec 9<>'{}'\n  printf '%s\\n' \"$$\" > '{}'\n  mv '{}' '{}'\n  read -rt 120 -u 9 _ || exit 124\n  exec 9<&-\nfi\nexec '{}' \"$@\"\n",
+                fifo.display(),
+                part.display(),
+                part.display(),
+                mark.display(),
+                real.display(),
+            ),
+        );
+        let mut command = isolated();
+        command
+            .current_dir(root)
+            .args([
+                "--state-dir",
+                root.to_str().unwrap(),
+                "op",
+                "--fleet",
+                "--effect-exit",
+                "--request-json",
+                &self.request().to_string(),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        self.runner.apply_env(&mut command);
+        let mut child = command.spawn().unwrap();
+        await_hold(&mut child, &mark, "create");
+        let pid = std::fs::read_to_string(mark)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        (child, fifo, pid)
+    }
+
     /// Interrupt a real hosted launch at its first pane read, with the
     /// provider's worktree created and the window ready to reconcile.
     fn interrupt_launch(&self, server: &Server) {
@@ -8691,6 +8738,82 @@ fn hosted_mail_root_pending_at_close_is_unread() {
 }
 
 #[test]
+fn a_hosted_launch_stops_its_held_provider_when_the_caller_is_killed() {
+    use agent_runtime::effects::{Reading, SidecarRead, job};
+    use agent_runtime::process;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let world = HostedLaunch::ssh(&server, dir.path());
+    let refuse = world.tools.join("refuse-stop");
+    let refused = world.tools.join("stop-refused");
+    write_executable(
+        &world.tools.join("kill"),
+        format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then\n  rm '{}'\n  touch '{}'\n  exit 1\nfi\nkill \"$@\"\n",
+            refuse.display(),
+            refuse.display(),
+            refused.display(),
+        ),
+    );
+    let (mut caller, _, pid) = world.hold_create();
+    let fleet = world.runner.fleet();
+    let intent = fleet["intents"][0]["id"].as_str().unwrap();
+    let runner = agent_runtime::record::job_record_path(world.runner.state_dir(), intent);
+    let Reading::Live(provider) = process::identity(pid) else {
+        panic!("the held provider must be live before killing the caller");
+    };
+    assert!(matches!(job::read_handle(&runner), SidecarRead::Present(_)));
+    std::fs::write(&refuse, "").unwrap();
+    caller.kill().unwrap();
+    caller.wait().unwrap();
+
+    // The provider is still in its 120s hold, and create has a longer host
+    // bound. Observe the stop before giving reconciliation a chance to act.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if matches!(job::caller_bound_live(&runner), Reading::Gone)
+            && matches!(process::still_runs(&provider), Reading::Gone)
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let cleanup = job::stop_recorded(&runner);
+            panic!("the held provider survived caller cancellation: cleanup={cleanup:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        refused.exists(),
+        "the first recorded group stop must be refused"
+    );
+}
+
+#[test]
+fn a_hosted_launch_with_an_invalid_claim_bound_writes_no_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let world = HostedLaunch::new(&server, dir.path(), json!({}));
+    let before = world.runner.fleet();
+    let out = world
+        .runner
+        .op_fleet_env(&world.request(), &[("AGENT_RUNTIME_JOB_CLAIM_SECS", "0")]);
+    let answer = reply(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(answer["refusal"]["key"], "setting-invalid");
+    assert_eq!(
+        world.runner.fleet(),
+        before,
+        "a refused claim bound changed the fleet record"
+    );
+    assert_eq!(
+        answer["refusal"]["fields"],
+        json!([["key", "AGENT_RUNTIME_JOB_CLAIM_SECS"], ["value", "0"]])
+    );
+    assert!(world.calls().is_empty());
+}
+
+#[test]
 fn a_hosted_launch_runs_the_providers_verbs_and_opens_its_window_over_ssh() {
     use agent_runtime::effects::{JobHandle, SidecarRead, job};
 
@@ -8699,51 +8822,10 @@ fn a_hosted_launch_runs_the_providers_verbs_and_opens_its_window_over_ssh() {
     let world = HostedLaunch::ssh(&server, dir.path());
     let clone = world.clone().display().to_string();
     let panes_before = server.panes().len();
-    // Hold the actual provider before create so the test can read the job's
-    // ownership from the kernel while both launch processes are live.
+    let (child, fifo, provider_pid) = world.hold_create();
     let root = world.runner.state_dir();
-    let provider = world.scripts.join(PROVIDER);
-    let real = provider.with_extension("real");
-    std::fs::rename(&provider, &real).unwrap();
-    let fifo = root.join("create.fifo");
-    let mark = root.join("create.pid");
-    let part = root.join("create.pid.part");
-    mkfifo(&fifo);
-    write_executable(
-        &provider,
-        format!(
-            "#!/bin/bash\nif [ \"$1\" = create ]; then\n  exec 9<>'{}'\n  printf '%s\\n' \"$$\" > '{}'\n  mv '{}' '{}'\n  read -rt 120 -u 9 _ || exit 124\n  exec 9<&-\nfi\nexec '{}' \"$@\"\n",
-            fifo.display(),
-            part.display(),
-            part.display(),
-            mark.display(),
-            real.display(),
-        ),
-    );
-    let mut command = isolated();
-    command
-        .current_dir(root)
-        .args([
-            "--state-dir",
-            root.to_str().unwrap(),
-            "op",
-            "--fleet",
-            "--effect-exit",
-            "--request-json",
-            &world.request().to_string(),
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    world.runner.apply_env(&mut command);
-    let mut child = command.spawn().unwrap();
-    await_hold(&mut child, &mark, "create");
     let fleet = world.runner.fleet();
     let intent = fleet["intents"][0]["id"].as_str().unwrap();
-    let provider_pid: u32 = std::fs::read_to_string(&mark)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
     let runner = agent_runtime::record::job_record_path(root, intent);
     let handle = job::read_handle(&runner);
     let confined = match &handle {

@@ -914,6 +914,47 @@ pub fn stop_recorded(record: &Path) -> Result<Option<&'static str>> {
     }
 }
 
+/// Stop a caller-bound worker from inside its job. A group stopper runs in
+/// its own group so it survives stopping the worker and can finish escalation.
+/// `stop_words` names the caller's existing recorded-stop command.
+pub fn stop_from_worker(record: &Path, executable: &Path, stop_words: &[&str]) -> Result<()> {
+    match read_handle(record) {
+        SidecarRead::Present(JobHandle::Group(_)) => {
+            let out = host::run_tagged_in_own_group(
+                "job",
+                "stop-job",
+                executable,
+                "stop",
+                stop_words,
+                host::Place::default(),
+                UNIT_READ_TIMEOUT + KILL_GRACE,
+            )?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(Error::refused(
+                    "stop-failed",
+                    &[("cause", &call_line(&host::stderr_text(&out)))],
+                ))
+            }
+        }
+        _ => stop_recorded(record).map(|_| ()),
+    }
+}
+
+/// The waiter or a later reconcile owns removal after teardown. A stopped
+/// job consumes no more of its record, and a refusal leaves its stop identity.
+pub fn finish_caller_bound(record: &Path) -> Result<()> {
+    if !matches!(caller_bound_live(record), Reading::Gone) {
+        stop_recorded(record)?;
+    }
+    match std::fs::remove_file(record) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("job-record-remove", record, e)),
+    }
+}
+
 /// Hand a just-persisted transfer or stop to a detached job: write the
 /// request where the job reads it, start the job detached (a transient user
 /// unit where the manager lingers, a `setsid` group elsewhere; it holds the
@@ -1500,8 +1541,11 @@ pub fn read_handle(record: &Path) -> SidecarRead {
         },
         // A record that names no identity yet: the launcher has not written
         // the child's pid, so the job is unread rather than absent.
-        (_, _, _, _) => SidecarRead::Unreadable {
+        ("setsid", None, None, None) => SidecarRead::Unreadable {
             cause: IDENTITY_UNWRITTEN.to_owned(),
+        },
+        (_, _, _, _) => SidecarRead::Unreadable {
+            cause: "runner-identity-unreadable".to_owned(),
         },
     }
 }

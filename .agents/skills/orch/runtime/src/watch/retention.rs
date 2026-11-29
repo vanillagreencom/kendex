@@ -422,6 +422,15 @@ fn intent_files(dir: &Path, intents: &[Value], cutoff: u64) -> Result<Vec<Unit>>
         let end = intent.completed_at.as_deref().and_then(clock::epoch_secs);
         for file in INTENT_FILES.iter().map(|path| path(dir, &intent.id)) {
             if written(&file)?.is_some_and(|at| end.map_or(at, |end| end.max(at)) < cutoff) {
+                if intent.op == agent_runtime::intent::EffectOp::LaunchSession
+                    && file.extension().is_some_and(|ext| ext == "job")
+                    && !matches!(
+                        agent_runtime::effects::job::caller_bound_live(&file),
+                        agent_runtime::reading::Reading::Gone
+                    )
+                {
+                    continue;
+                }
                 out.push(Unit::IntentFile(file));
             }
         }

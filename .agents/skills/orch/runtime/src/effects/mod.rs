@@ -1009,14 +1009,19 @@ pub fn reconcile(
     clock: &dyn Clock,
 ) -> Result<ReconcileRun> {
     let run = Run::new(path, settings, env, locking, clock)?;
-    let open = open_intents(path)?;
     let mut reconciled = Vec::new();
     let mut refused = Vec::new();
-    for id in open {
-        match reconcile_intent(&run, &id) {
-            Ok(outcome) => reconciled.push(outcome.applied),
+    for intent in fleet(path)?.intents {
+        let outcome = if intent.open() {
+            reconcile_intent(&run, &intent.id).map(|outcome| Some(outcome.applied))
+        } else {
+            lane_operation::finish_abandoned_hosted_job(&run, &intent).map(|_| None)
+        };
+        match outcome {
+            Ok(Some(applied)) => reconciled.push(applied),
+            Ok(None) => {}
             Err(e) => refused.push(IntentRefused {
-                intent: id,
+                intent: intent.id,
                 refusal: e.key().to_owned(),
                 detail: e.to_string(),
             }),
@@ -1075,7 +1080,7 @@ struct Reconciled {
 }
 
 fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
-    let intent = read_intent(run.engine.path, intent_id)?;
+    let mut intent = read_intent(run.engine.path, intent_id)?;
     if intent.op.on_controller() {
         return with_controller(run, |ctl| {
             agent_runtime::controller::run::reconcile_intent(ctl, intent_id)
@@ -1085,6 +1090,22 @@ fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
             stale: Vec::new(),
             deferred: false,
         });
+    }
+    if lane_operation::finish_abandoned_hosted_job(run, &intent)? {
+        // The worker might have settled its intent before teardown won.
+        intent = read_intent(run.engine.path, intent_id)?;
+        if !intent.open() {
+            return Ok(Reconciled {
+                applied: ops::outcome_applied(agent_runtime::journal::OutcomeWritten {
+                    intent,
+                    recorded_now: false,
+                    reconciled: None,
+                    target: Default::default(),
+                })?,
+                stale: Vec::new(),
+                deferred: false,
+            });
+        }
     }
     // The owner the intent recorded at persist: a reconcile
     // that finds that process still live defers to it and records only the
@@ -1210,15 +1231,6 @@ fn fleet_tmux_session(path: &Path) -> Result<Option<String>> {
         .and_then(|t| t.get("session"))
         .and_then(Value::as_str)
         .map(str::to_owned))
-}
-
-fn open_intents(path: &Path) -> Result<Vec<String>> {
-    Ok(fleet(path)?
-        .intents
-        .into_iter()
-        .filter(|i| i.open())
-        .map(|i| i.id)
-        .collect())
 }
 
 fn lane_for_intent(path: &Path, intent_id: &str) -> Result<(Lane, String)> {
