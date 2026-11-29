@@ -275,6 +275,8 @@ class OwnerAsksContract(unittest.TestCase):
         self.now += owner_asks.COLLECTION_SECONDS
         self.source.data = projection(str(self.home))
         oversized = self.source.data["mailboxes"][0]["asks"][0]
+        # Keep the oversized row visible even when ask-000 was snoozed.
+        oversized["id"] = "oversized-ask"
         oversized["text"] = "x" * (16 * 1024)
         oversized.pop("projection")
         with self.assertRaises(owner_asks.Unavailable):
