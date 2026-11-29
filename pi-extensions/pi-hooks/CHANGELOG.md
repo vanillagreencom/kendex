@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 0.19.4
+
+- Pi shows the full session-start drift report in ordinary linked worktrees. In checkouts named by an orch lane marker, Pi follows the repository's refresh owner and keeps the full report available in authorized refresh lanes.
+
 ### 0.19.3
 
 - Every hook the carrier runs gets its registration's scope in `KENDEX_HOOK_SCOPE`, `project` or `global`, and that scope's root in `KENDEX_HOOK_ROOT`: the project directory, or the Pi agent directory. kendex's `ui-copy-note` hook reads its skills from that root, so a global install moved into a project checkout or reached through a symlinked folder never reads the project's copy.

@@ -11,7 +11,7 @@ A Pi extension that runs hooks installed by kendex. It checks tool calls, hands 
 - Run configured custom hooks.
 - Report clippy errors after Rust edits.
 - Report installation drift through the native check's `kendex-drift` message in lead sessions, not delegated children. Registered `SessionStart` hook output (`kendex-hook`) remains unchanged.
-- In a lane, report installation-repair suggestions as item counts and send a worktree notice even when the install is current. The overseer refreshes the base checkout after merge. A refresh lane, one whose launch wrote orch's refresh record, gets a notice that `kendex refresh` and `kendex apply` run there only with `--lane-refresh`, and its report whole. If lane detection fails, report the unknown status without drift details.
+- Send the full drift report in ordinary checkouts, including linked worktrees, and in marked orch lanes with a matching refresh record. A refresh lane uses `--lane-refresh` as its brief directs. Other marked lanes get the repository's refresh-owner guidance even when the install is current and see item counts in place of installation-repair suggestions. If lane detection fails, report the unknown status without drift details.
 - Wake an idle session the lane-mail hooks hand mail to.
 
 ## Install

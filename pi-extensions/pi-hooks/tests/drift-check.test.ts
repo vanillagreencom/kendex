@@ -75,8 +75,15 @@ const laneReports = [
 	{ name: "clean", code: 0, report: "", count: undefined },
 ] as const;
 
-for (const mode of ["linked", "marker", "main"] as const) {
-	for (const row of laneReports) {
+const checkoutCases = [
+	{ mode: "linked", linked: true, marked: true, reports: laneReports },
+	{ mode: "marker", linked: false, marked: true, reports: laneReports },
+	{ mode: "main", linked: false, marked: false, reports: laneReports },
+	{ mode: "ordinary linked", linked: true, marked: false, reports: [laneReports[1]] },
+] as const;
+
+for (const { mode, linked, marked, reports } of checkoutCases) {
+	for (const row of reports) {
 		test(`${mode} drift: ${row.name}`, async () => {
 			await withFake(String(row.code), row.report, async ({ binary, root, argsLog }) => {
 				runGit(["init", "-q", root], root);
@@ -84,20 +91,18 @@ for (const mode of ["linked", "marker", "main"] as const) {
 				runGit(["config", "maintenance.auto", "false"], root);
 				runGit(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"], root);
 				let cwd = root;
-				if (mode === "linked") {
+				if (linked) {
 					cwd = join(root, "linked");
 					runGit(["worktree", "add", "-q", "-b", "lane", cwd], root);
 				}
 				// lane-marker writes this root binding. A marker for another
-				// root must not apply the lane rule to the base checkout.
+				// root must not apply the lane rule to this checkout.
 				mkdirSync(join(root, ".git", "lane-mail"));
-				writeFileSync(join(root, ".git", "lane-mail", "item"), `${mode === "main" ? join(root, "other") : cwd}\n`);
+				writeFileSync(join(root, ".git", "lane-mail", "item"), `${marked ? cwd : join(root, "other")}\n`);
 				const result = await runDriftCheck(cwd, { timeoutMs: 5000, binary });
 				const message = driftMessage(result);
 				expect(readFileSync(argsLog, "utf8")).toBe("check --quiet --report-only\n");
-				if (mode === "main") {
-					// The must-fail control: the same advice remains actionable
-					// outside a lane. Nothing rewrites main-checkout output.
+				if (!marked) {
 					expect(message).toBe(row.code === 0 ? undefined : row.code === 1 ? row.report : `kendex-drift-incomplete: exit=2\nSome drift status is unknown.\n${row.report}`);
 				} else {
 					expect(message?.split("\n")[0]).toBe("session-drift-check: lane=1");
@@ -141,10 +146,9 @@ async function refreshRow(mode: "linked" | "marker", content: "root" | "empty" |
 			cwd = join(root, "linked");
 			runGit(["worktree", "add", "-q", "-b", "lane", cwd], root);
 			gitDir = join(root, ".git", "worktrees", "linked");
-		} else {
-			mkdirSync(join(root, ".git", "lane-mail"));
-			writeFileSync(join(root, ".git", "lane-mail", "item"), `${cwd}\n`);
 		}
+		mkdirSync(join(root, ".git", "lane-mail"));
+		writeFileSync(join(root, ".git", "lane-mail", "item"), `${cwd}\n`);
 		const record = join(gitDir, "lane-refresh");
 		if (content === "directory") mkdirSync(record);
 		else writeFileSync(record, content === "root" ? `${cwd}\n` : content === "other" ? `${join(root, "other")}\n` : "");
