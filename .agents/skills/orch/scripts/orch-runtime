@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # orch-runtime: hook-entry-no-build
 # Run the orch-runtime binary that matches the shipped sources beside this
-# script. Every argument goes to the binary; its --help is the contract.
+# script. The binary's --help is the public argument contract.
 # The mail hook's turn-end --hook-dir entry uses detached setup on exit 69.
 #
 # The binary is <cache>/bin/orch-runtime-<key>, the one scripts/setup placed
@@ -38,6 +38,18 @@ refuse() { # KEY FIELD=VALUE...
   exit 1
 }
 
+# Detached validation passes its starter's cache key before the executor
+# arguments. Keep using that binary if the current key is still unbuilt.
+starter_key=
+if [ "${1:-}" = --validation-starter-key ]; then
+  starter_key="${2:-}"
+  case "$starter_key" in
+    ''|*[!0-9a-f]*) refuse invalid-starter-key ;;
+  esac
+  [ "${#starter_key}" -eq 64 ] || refuse invalid-starter-key
+  shift 2
+fi
+
 # shellcheck source=../../agent-runtime/scripts/lib/key.sh
 . "$key_lib"
 
@@ -45,6 +57,18 @@ runtime="$(cd -- "$here/../runtime" 2>/dev/null && pwd -P)" || refuse runtime-mi
 cache="$(agent_runtime_cache)"
 key="$(agent_runtime_key "$runtime")"
 binary="$cache/bin/orch-runtime-$key"
+# The binary accepts this origin only at the PID this exec preserves.
+run_binary() {
+  ORCH_RUNTIME_WRAPPER="$$:$here/orch-runtime" exec "$@"
+}
+if [ ! -x "$binary" ] && [ -n "$starter_key" ]; then
+  starter="$cache/bin/orch-runtime-$starter_key"
+  if [ -f "$starter" ] && [ -x "$starter" ]; then
+    # If the starter disappears before exec, prepare the current key.
+    shopt -s execfail
+    run_binary "$starter" "$@" || shopt -u execfail
+  fi
+fi
 if [ ! -x "$binary" ] && [ "${1:-}:${2:-}" != turn-end:--hook-dir ]; then
   agent_runtime_prepare "$binary" "$here/setup" "$key" || exit 69
 fi
@@ -52,4 +76,4 @@ if [ ! -x "$binary" ]; then
   agent_runtime_setup_required "$binary" "$here/setup" "$key"
   exit 69
 fi
-exec "$binary" "$@"
+run_binary "$binary" "$@"

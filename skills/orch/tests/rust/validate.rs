@@ -3845,6 +3845,173 @@ fn a_detached_start_returns_at_its_budget_with_the_run_going_and_a_wait_reads_it
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn a_detached_validation_recovers_when_its_runtime_key_changes() {
+    for (case, admitted, host, keep_starter) in [
+        ("available starter", false, false, true),
+        ("ad hoc replacement", false, false, false),
+        ("admitted replacement", true, false, false),
+        ("cold host child", false, true, false),
+    ] {
+        let w = World::new();
+        // The local starter's install is outside the target checkout, whose
+        // wrapper has a different key. The provider starts the keyed program
+        // directly from the unit checkout's install.
+        let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let install = w.root.join("install");
+        let scripts = install.join("orch/scripts");
+        let runtime = install.join("orch/runtime");
+        let cache = w.root.join("cache");
+        for dir in [&scripts, &runtime.join("src"), &cache.join("bin")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let wrapper = scripts.join("orch-runtime");
+        std::os::unix::fs::symlink(catalog.join("orch/scripts/orch-runtime"), &wrapper).unwrap();
+        std::os::unix::fs::symlink(catalog.join("agent-runtime"), install.join("agent-runtime"))
+            .unwrap();
+        if host {
+            let unit_install = w.worktree.join(".agents/skills/orch");
+            fs::remove_file(&unit_install).unwrap();
+            std::os::unix::fs::symlink(install.join("orch"), &unit_install).unwrap();
+        }
+        fs::write(runtime.join("Cargo.toml"), "").unwrap();
+        let input = runtime.join("Cargo.lock");
+        let binary_for = |content| {
+            fs::write(&input, content).unwrap();
+            let out = program("bash")
+                .args(["-c", ". \"$1\"; agent_runtime_key \"$2\"", "key"])
+                .arg(install.join("agent-runtime/scripts/lib/key.sh"))
+                .arg(&runtime)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", stderr(&out));
+            cache
+                .join("bin")
+                .join(format!("orch-runtime-{}", text(&out)))
+        };
+        let new = binary_for("new");
+        let old = binary_for("old");
+        let built = support::binary();
+        support::copy_executable(&built, &old);
+        let marker = w.root.join("replacement-ran");
+        let pending = new.with_extension("pending");
+        support::write_executable(
+            if host || keep_starter { &pending } else { &new },
+            "#!/bin/sh\n: > \"$REPLACEMENT_RAN\"\nexec \"$REAL_ORCH\" \"$@\"\n",
+        );
+        let setup_ran = w.root.join("setup-ran");
+        support::write_executable(
+            &scripts.join("setup"),
+            "#!/bin/sh\nset -e\n: > \"$SETUP_RAN\"\n[ \"$PUBLISH_ON_SETUP\" = 1 ]\nmv -- \"$PENDING_ORCH\" \"$NEW_ORCH\"\n",
+        );
+        let real_git = program("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        assert!(real_git.status.success(), "{}", stderr(&real_git));
+        let tools = w.root.join("tools");
+        fs::create_dir(&tools).unwrap();
+        support::write_executable(&tools.join("cargo"), "#!/bin/sh\nexit 1\n");
+        // The first Git read comes from the starter. Record Fleet's view
+        // of argv[0] and change the cache before the job is launched.
+        let starter_argv = w.root.join("starter-argv");
+        support::write_executable(
+            &tools.join("git"),
+            r#"#!/bin/bash
+set -e
+if [ ! -e "$STARTER_ARGV" ]; then
+  IFS= read -r -d '' argv0 < "/proc/$PPID/cmdline"
+  printf '%s' "$argv0" > "$STARTER_ARGV"
+  printf new > "$RUNTIME_INPUT"
+  if [ "$KEEP_STARTER" = 0 ]; then rm -- "$OLD_ORCH"; fi
+fi
+exec "$REAL_GIT" "$@"
+"#,
+        );
+        let mut command = program(if host { &old } else { &wrapper });
+        command
+            .arg("--no-private-env")
+            .arg("--state-dir")
+            .arg(&w.state)
+            .args(["validate", "entry", "--worktree"])
+            .arg(&w.worktree)
+            .current_dir(&w.worktree)
+            .envs(w.env())
+            .env("PATH", tool_path(&[&tools]))
+            .env("AGENT_RUNTIME_CACHE", &cache)
+            .env("OLD_ORCH", &old)
+            .env("NEW_ORCH", &new)
+            .env("PENDING_ORCH", &pending)
+            .env("KEEP_STARTER", if keep_starter { "1" } else { "0" })
+            .env("PUBLISH_ON_SETUP", if host { "1" } else { "0" })
+            .env("SETUP_RAN", &setup_ran)
+            .env("STARTER_ARGV", &starter_argv)
+            .env("RUNTIME_INPUT", &input)
+            .env("REAL_GIT", text(&real_git))
+            .env("REAL_ORCH", &built)
+            .env("REPLACEMENT_RAN", &marker);
+        let host_dir = host.then(|| executor_dir(&w, "echo full", JOB_BOUND.as_secs()));
+        if let Some(dir) = &host_dir {
+            command.args(["--host-child", "--run-dir"]).arg(dir);
+            // A bare invocation can inherit another process's origin.
+            // Only the unit's wrapper can execute this replacement.
+            command.env(
+                "ORCH_RUNTIME_WRAPPER",
+                format!(
+                    "{}:{}/wrong/orch-runtime",
+                    std::process::id(),
+                    w.root.display()
+                ),
+            );
+        } else {
+            command.args(["--poll", "1", "--budget", "10"]);
+        }
+        if admitted {
+            let admission = ok(&w.op(
+                &json!({"op":"record-validation-admission","round_id":ROUND}),
+                &[],
+            ));
+            command.args(["--run-id", admission["report"]["run_id"].as_str().unwrap()]);
+        }
+        let out = command.output().unwrap();
+        assert_eq!(old.exists(), keep_starter, "{case}");
+        let dir = host_dir
+            .as_ref()
+            .map_or_else(|| directory(&out), |dir| dir.display().to_string());
+        assert!(
+            out.status.success(),
+            "{case}: {}\n{}\n{}",
+            text(&out),
+            stderr(&out),
+            run_file(&dir, "job.err")
+        );
+        let out = if host {
+            assert_eq!(directory(&out), dir);
+            w.entry(&["--wait", "--run-dir", &dir, "--budget", "10"], &[])
+        } else {
+            out
+        };
+        assert_eq!(
+            field(text(&out).lines().last().unwrap(), "validate"),
+            "pass",
+            "{case}: {}\n{}",
+            text(&out),
+            run_file(&dir, "job.err")
+        );
+        assert_eq!(
+            fs::read(&starter_argv).unwrap(),
+            old.as_os_str().as_encoded_bytes(),
+            "{case}"
+        );
+        assert_eq!(marker.exists(), !keep_starter, "{case}");
+        assert_eq!(setup_ran.exists(), host, "{case}");
+        if admitted {
+            assert_eq!(w.wait_marked(&dir)["outcome"], "pass");
+        }
+    }
+}
+
+#[test]
 fn a_foreground_stop_records_intent_before_signalling_and_closes_the_stage_stopped() {
     let w = World::new();
     let fifo = w.root.join("hold");

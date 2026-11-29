@@ -356,7 +356,7 @@ fn entry(
         let memory = super::memory_bound(&settings.validate)?;
         run::host_copy(dir, &worktree, &memory)?;
         let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        launch_child(dir, name, &memory)?;
+        launch_child(dir, name, &memory, Some(&settings.roots.project))?;
         return Ok(TextReply::new(
             format!("state=started run-dir={}", dir.display()),
             0,
@@ -536,7 +536,7 @@ fn entry(
             )
             .map_err(|e| files::unreadable("run-dir", e))?;
             if resolved.ran_nothing.is_none() && !req.foreground {
-                launch_child(&run_dir, &id, &memory)?;
+                launch_child(&run_dir, &id, &memory, None)?;
             }
             if req.foreground {
                 fs::write(
@@ -572,11 +572,17 @@ fn entry(
     clippy::disallowed_methods,
     reason = "the detached executor's one launch, through the shared recorded launcher"
 )]
-fn launch_child(run_dir: &Path, id: &str, memory: &super::MemoryBound) -> Result<()> {
-    let exe = std::env::current_exe().map_err(|e| files::unreadable("exe", e))?;
-    let exe = exe.display().to_string();
+fn launch_child(
+    run_dir: &Path,
+    id: &str,
+    memory: &super::MemoryBound,
+    host_checkout: Option<&Path>,
+) -> Result<()> {
+    let command =
+        super::launcher_command(host_checkout).map_err(|e| files::unreadable("exe", e))?;
+    let mut argv: Vec<&str> = command.iter().map(String::as_str).collect();
     let rd = run_dir.display().to_string();
-    let argv = [&*exe, "validate", "entry", "--child", "--run-dir", &rd];
+    argv.extend(["validate", "entry", "--child", "--run-dir", &rd]);
     let launch = agent_runtime::effects::job::launch_recorded(
         "validate",
         id,
