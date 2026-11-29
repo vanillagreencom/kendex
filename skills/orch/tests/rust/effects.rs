@@ -682,9 +682,14 @@ fn a_relaunch_brief_says_the_session_ended_without_a_handoff_only_where_none_sta
 /// stands running after each, with no close sent.
 #[test]
 fn lane_relaunch_refuses_by_key_with_nothing_closed() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), "fleet");
+    let sockets = dir.path().join("sockets");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&sockets)
+        .unwrap();
+    let server = Server::start(&sockets, "fleet");
     let runner = relaunch_world(dir.path(), &server, 99, CLASS);
     let fleet = runner.fleet();
     let harness = harness_pid(&runner, "KEN-1");
@@ -5182,26 +5187,18 @@ fn git(cwd: &Path, args: &[&str]) -> String {
 fn repository_fixture(dir: &Path) -> PathBuf {
     let repo = dir.join("repo");
     git(dir, &["init", "-q", "-b", "main", "repo"]);
-    std::fs::write(repo.join(".gitignore"), "tmp/\n").unwrap();
-    git(&repo, &["add", ".gitignore"]);
-    git(
-        &repo,
-        &[
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "user.name=t",
-            "commit",
-            "-q",
-            "-m",
-            "init",
-        ],
-    );
-    let repo_s = repo.display().to_string();
-    git(&repo, &["remote", "add", "origin", &repo_s]);
-    git(&repo, &["fetch", "-q", "origin"]);
-    git(&repo, &["remote", "set-head", "origin", "main"]);
+    seed_release_repository(&repo);
     repo
+}
+
+fn seed_release_repository(repo: &Path) {
+    std::fs::write(repo.join(".gitignore"), "tmp/\n").unwrap();
+    git(repo, &["add", ".gitignore"]);
+    commit(repo, "init");
+    let repo_s = repo.display().to_string();
+    git(repo, &["remote", "add", "origin", &repo_s]);
+    git(repo, &["fetch", "-q", "origin"]);
+    git(repo, &["remote", "set-head", "origin", "main"]);
 }
 
 /// A repository under `dir` with one checked-out linked worktree on branch
@@ -5213,8 +5210,13 @@ fn repository_fixture(dir: &Path) -> PathBuf {
 fn worktree_fixture(dir: &Path) -> (PathBuf, PathBuf) {
     let repo = repository_fixture(dir);
     let wt = dir.join("wt");
+    add_fixture_worktree(&repo, &wt);
+    (repo, wt)
+}
+
+fn add_fixture_worktree(repo: &Path, wt: &Path) {
     git(
-        &repo,
+        repo,
         &[
             "worktree",
             "add",
@@ -5224,7 +5226,6 @@ fn worktree_fixture(dir: &Path) -> (PathBuf, PathBuf) {
             "lane",
         ],
     );
-    (repo, wt)
 }
 
 /// A repository under `dir` with one linked worktree on branch `lane` as
@@ -6396,8 +6397,12 @@ impl MergedLane {
                 runner.state_dir().join("linear.log").display().to_string(),
             ),
         ];
+        let repo = runner.state_dir().to_path_buf();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        seed_release_repository(&repo);
         runner.init_fleet();
-        let (repo, wt) = worktree_fixture(dir.path());
+        let wt = dir.path().join("wt");
+        add_fixture_worktree(&repo, &wt);
         let launched = effect_report(&runner.op_fleet(&launch_request("KEN-W", &wt)));
         assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
         let view = launched["intent"]["seat_view"].as_str().unwrap_or_default();
