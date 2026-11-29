@@ -441,6 +441,11 @@ class Evidence:
     def head_files(self):
         return self.tree(self.head)
 
+    @cached_property
+    def changed_links(self):
+        return {path for path in self.changed
+                if "120000" in (self.files.get(path), self.head_files.get(path))}
+
     def relative(self, path):
         return Path(path).resolve().relative_to(self.checkout).as_posix()
 
@@ -659,9 +664,9 @@ class Evidence:
                 continue
             current.append(part)
             name = "/".join(current)
-            if name in self.changed and self.head_files.get(name) == "120000":
-                reads.add(name)
             if self.files.get(name) not in LINK_MODES:
+                if name in self.changed_links:
+                    reads.add(name)
                 continue
             reads.add(name)
             followed += 1
@@ -703,6 +708,12 @@ class Evidence:
         require(not any(re.search(r"(?:^|/)\.cargo/config(?:\.toml)?$", path)
                         for path in self.files), "cargo-config-unresolved")
 
+        def cargo_path(path):
+            # Cargo can name a path through a link outside the selected package.
+            path = Path(path)
+            self.link_reads(path.relative_to(self.checkout), reads)
+            return self.relative(path)
+
         def inventory(manifest=None):
             argv = ["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline", "--locked"]
             if manifest:
@@ -711,14 +722,14 @@ class Evidence:
             ids = {entry["id"] for entry in found["packages"]}
             require(ids and len(ids) == len(found["packages"]) and
                     ids == set(found["workspace_members"]), "incomplete-cargo-inventory")
-            root = self.relative(found["workspace_root"])
+            root = cargo_path(found["workspace_root"])
             workspace_file = "Cargo.toml" if root == "." else root + "/Cargo.toml"
             config = tomllib.loads(self.blob(workspace_file))
             require(not ({"patch", "replace"} & config.keys()), "cargo-source-overrides")
             reads.add(workspace_file)
             reads.add("Cargo.lock" if root == "." else root + "/Cargo.lock")
             for entry in found["packages"]:
-                path = self.relative(entry["manifest_path"])
+                path = cargo_path(entry["manifest_path"])
                 self.blob(path)
                 manifests[path] = entry
                 reads.add(path)
@@ -732,11 +743,11 @@ class Evidence:
         defaults = set(found["workspace_default_members"])
         if not workspace and not package:
             current = command(["cargo", "locate-project", "--message-format", "plain"], cwd)
-            current = self.relative(current.decode().strip())
-            workspace_manifest = self.relative(Path(found["workspace_root"]) / "Cargo.toml")
+            current = cargo_path(current.decode().strip())
+            workspace_manifest = cargo_path(Path(found["workspace_root"]) / "Cargo.toml")
             if current != workspace_manifest and current in manifests:
                 defaults = {manifests[current]["id"]}
-        roots = [self.relative(entry["manifest_path"]) for entry in found["packages"]
+        roots = [cargo_path(entry["manifest_path"]) for entry in found["packages"]
                  if (entry["name"] == package if package else
                      workspace or entry["id"] in defaults)]
         require(roots and (not package or len(roots) == 1), "cargo-package-unresolved")
@@ -758,8 +769,7 @@ class Evidence:
             scanned.add(manifest)
             scope = Path(manifest).parent.as_posix()
             # Canonical target paths can hide the link that selected them.
-            reads.update(path for path in self.changed if under(path, scope) and
-                         "120000" in (self.files.get(path), self.head_files.get(path)))
+            reads.update(path for path in self.changed_links if under(path, scope))
             target_dirs = {(Path(scope) / name).as_posix()
                            for name in ("tests", "examples", "benches", "src/bin")}
             # A linked directory can gain its first auto-discovered target.
@@ -769,7 +779,7 @@ class Evidence:
                 # Cargo metadata gives a registry or Git dependency no path.
                 local = dependency.get("path")
                 require(isinstance(local, str), "cargo-external-dependency")
-                pending.append(self.relative(Path(local) / "Cargo.toml"))
+                pending.append(cargo_path(Path(local) / "Cargo.toml"))
             sources = set()
             # Target auto-discovery: src/main.rs, src/bin, tests, examples and
             # benches. https://doc.rust-lang.org/cargo/reference/cargo-targets.html#target-auto-discovery
@@ -779,7 +789,7 @@ class Evidence:
             for target in entry["targets"]:
                 require(not ({"custom-build", "proc-macro"} & set(target["kind"])),
                         "cargo-opaque-target")
-                source = self.relative(target["src_path"])
+                source = cargo_path(target["src_path"])
                 sources.add(source)
                 module_roots.add(Path(source).parent.as_posix())
                 sources.update(path for path in self.files if path.endswith(".rs") and
@@ -1578,7 +1588,14 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
             elif args in (["vitest", "run"], ["./node_modules/.bin/vitest", "run"],
                           ["npx", "--no-install", "vitest", "run"]):
                 readers.append(set())
-                covered.append(evidence.vitest_reads(directory, readers[-1]))
+                try:
+                    covered.append(evidence.vitest_reads(directory, readers[-1]))
+                except ShapeUnreadable as error:
+                    # An incomplete import walk cannot rule out pending links,
+                    # including candidates Vite normalizes or probes by suffix.
+                    if evidence.changed_links - readers[-1]:
+                        raise Unreadable(f"vitest-changed-links-unread reason={error}") from error
+                    raise
             elif args[0] in {"npm", "pnpm"}:
                 env_keys = {key.upper() for _, key, _, _ in inherited + step_words}
                 try:
