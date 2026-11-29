@@ -74,13 +74,21 @@ A command's exit 3 or an unavailable host check prints `validate=no-verdict`: ne
 
 ## Apple gate
 
-`fleet-mac-run test` passes once for an item the Apple gate in `orch-runtime dev-return --text write --help` names, run through the orch job runner as [dev SKILL.md § Long-Running Validation](../SKILL.md#long-running-validation) sets out.
+Use the [Apple gate receipt rules](../../orch/schemas/dev-return.md#apple-gate) to check whether the configured workflow, delegated labels and changed paths require an Apple test for the item.
 
-- The gate names an item when the base branch holds its workflow and an entry of the delegation's `Labels:` line, or a path the branch changes, matches its trigger.
-- Fleet installs `fleet-mac-run` on the `PATH` of a lane in a repository it runs Apple builds for.
-- A nonzero exit, or no `fleet-mac-run` on `PATH`, is `FAILING: mac run test`.
-- A pass is the `--validate-note` line `mac run test: pass run=[RUN_ID]`, with the run id `fleet-mac-run` prints.
-- An item the gate does not name runs nothing here.
+Set `DEV_APPLE_TEST_CMD` in the project's `kendex.settings.toml` under `[env]` to use a consumer command. The command runs from the worktree root. It must run the workflow selected by `ORCH_APPLE_WORKFLOW` against the round's final staged contents, wait for the result, and exit zero only on success. On success it must identify that run unambiguously in its output with a nonempty, whitespace-free ID.
+
+From the worktree root, pass this command to the orch job runner as [dev SKILL.md § Long-Running Validation](../SKILL.md#long-running-validation) sets out. The settings reader supplies `fleet-mac-run test` when no command is set.
+
+```bash
+bash -c '
+  mac_test_command=$(.agents/skills/orch/scripts/orch-env DEV_APPLE_TEST_CMD "fleet-mac-run test") || exit $?
+  exec bash -e -o pipefail -c "$mac_test_command"
+'
+```
+
+- After a zero exit, use the ID of the successful run for this item from the job log in its `--validate-note` line `mac run test: pass run=[RUN_ID]`.
+- A nonzero exit or a missing successful run ID is `FAILING: mac run test`.
 
 ## Selection and time readings
 

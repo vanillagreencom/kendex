@@ -14,6 +14,7 @@
 # is the table; this suite pins the script that applies it. The same script
 # resolves the mode itself, so a ladder value that file does not define reads
 # back as `engineer` here rather than as itself.
+# Inputs: skills/dev/references/validation.md
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/git-env.sh"
@@ -219,6 +220,58 @@ push-main|1|
 ROWS
 got="$(cd "$proj_bare" && env -u ORCH_DELIVERY "$ORCH_ENV" ORCH_DELIVERY pr)"
 assert_eq "$got" pr 'unset delivery uses pull requests'
+
+# An Apple change in a consumer with a renamed workflow runs the configured
+# command. Execute the payload from the Apple gate, which dev gives its job runner.
+proj_apple="$TMP_ROOT/proj-apple"
+git init -q -b main "$proj_apple"
+git -C "$proj_apple" config gc.auto 0
+git -C "$proj_apple" config maintenance.auto false
+mkdir -p "$proj_apple"/{.agents/skills,.github/workflows,bin,ios}
+ln -s "$REPO_ROOT/skills/orch" "$proj_apple/.agents/skills/orch"
+cat > "$proj_apple/kendex.settings.toml" <<'TOML'
+[env]
+ORCH_APPLE_WORKFLOW = ".github/workflows/consumer-apple.yml"
+DEV_APPLE_TEST_CMD = "./bin/consumer-apple-test .github/workflows/consumer-apple.yml"
+TOML
+printf 'name: Consumer Apple tests\n' > "$proj_apple/.github/workflows/consumer-apple.yml"
+cat > "$proj_apple/bin/consumer-apple-test" <<'BASH'
+#!/usr/bin/env bash
+set -euo pipefail
+git cat-file -e "main:$1"
+[[ $(git show :ios/App.swift) == 'let build = 2' ]]
+printf '%s\n' 'run=consumer-42'
+exit "${2:-0}"
+BASH
+cat > "$proj_apple/bin/fleet-mac-run" <<'BASH'
+#!/usr/bin/env bash
+printf '%s\n' 'run=fleet-42'
+BASH
+chmod +x "$proj_apple/bin/consumer-apple-test" "$proj_apple/bin/fleet-mac-run"
+printf 'let build = 1\n' > "$proj_apple/ios/App.swift"
+git -C "$proj_apple" add .github kendex.settings.toml bin ios
+git -C "$proj_apple" -c user.name=Fixture -c user.email=fixture@example.com commit -qm base
+git -C "$proj_apple" checkout -qb work
+printf 'let build = 2\n' > "$proj_apple/ios/App.swift"
+git -C "$proj_apple" add ios/App.swift
+
+apple_payload=$(awk '
+  /^## Apple gate$/ { in_gate = 1; next }
+  /^## / && in_gate { exit }
+  /^```bash$/ && in_gate { in_payload = 1; next }
+  /^```$/ && in_payload { exit }
+  in_payload { print }
+' "$REPO_ROOT/skills/dev/references/validation.md")
+while IFS=';' read -r command want_status name; do
+  apple_env=(env -i "PATH=$proj_apple/bin:$PATH" "HOME=$TMP_ROOT")
+  [[ -z "$command" ]] || apple_env+=("DEV_APPLE_TEST_CMD=$command")
+  status=0
+  got="$(cd "$proj_apple" && "${apple_env[@]}" bash -ec "$apple_payload")" || status=$?
+  assert_eq "$status|$got" "$want_status|run=consumer-42" "$name"
+done <<'ROWS'
+;0;Apple gate runs the consumer command on the staged Apple change
+./bin/consumer-apple-test .github/workflows/consumer-apple.yml 23 | cat;23;Apple gate preserves runner failure through a successful formatter
+ROWS
 
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
