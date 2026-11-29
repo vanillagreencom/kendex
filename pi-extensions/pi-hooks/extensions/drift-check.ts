@@ -74,24 +74,25 @@ export async function runDriftCheck(cwd: string, options: DriftCheckOptions): Pr
 	if (git.exitCode !== 0) {
 		if (!git.stderr.includes("not a git repository")) return { kind: "lane-unknown", report: git.stderr };
 	} else {
-		const [root, gitDir, common, ...extra] = git.stdout.trimEnd().split("\n");
+		const paths = git.stdout.endsWith("\n") ? git.stdout.slice(0, -1) : git.stdout;
+		const [root, gitDir, common, ...extra] = paths.split("\n");
 		if (!root || !gitDir || !common || extra.length) return { kind: "lane-unknown", report: "git returned incomplete directory metadata." };
-		lane = gitDir !== common;
-		if (!lane) {
-			// lane-marker binds a root under the common git directory. Scanning
-			// roots also covers subagents that inherit no LANE_MAIL_ITEM.
-			const directory = join(common, "lane-mail");
-			try {
-				for (const marker of readdirSync(directory, { withFileTypes: true })) {
-					if (!marker.isFile()) throw new Error(`The lane marker is not a plain file: ${join(directory, marker.name)}`);
-					if (readFileSync(join(directory, marker.name), "utf8").replace(/\n$/, "") === root) { lane = true; break; }
+		// As in the shell hook, lane-marker binds the checkout's root under
+		// the common git directory even if the session has no LANE_MAIL_ITEM.
+		const directory = join(common, "lane-mail");
+		try {
+			for (const marker of readdirSync(directory, { withFileTypes: true })) {
+				const path = join(directory, marker.name);
+				if (!marker.isFile()) throw new Error(`The lane marker is not a plain file: ${path}`);
+				if (readFileSync(path, "utf8").replace(/\n$/, "") === root) {
+					lane = true;
+					break;
 				}
-			} catch (error) {
-				// Only an absent marker directory means no launched lane. A
-				// vanished or unreadable marker leaves the status unknown.
-				if (!(error instanceof Error && "code" in error && error.code === "ENOENT" && "path" in error && error.path === directory)) {
-					return { kind: "lane-unknown", report: String(error) };
-				}
+			}
+		} catch (error) {
+			// A vanished or unreadable marker leaves the status unknown.
+			if (!(error instanceof Error && "code" in error && error.code === "ENOENT" && "path" in error && error.path === directory)) {
+				return { kind: "lane-unknown", report: String(error) };
 			}
 		}
 		if (lane) {
@@ -133,7 +134,7 @@ export function driftMessage(result: DriftCheckResult): string | undefined {
 		case "lane": {
 			const rule = result.refresh
 				? "session-drift-check: lane=1\nsession-drift-check: lane-refresh=1\nThis worktree is a refresh lane. kendex refresh and kendex apply run here only with --lane-refresh, and the brief says which."
-				: "session-drift-check: lane=1\nThis worktree changes nothing about the install. The overseer refreshes the base checkout after merge. kendex refresh and kendex apply are never run here.";
+				: "session-drift-check: lane=1\nThis worktree changes nothing about the install. Follow the repository refresh owner. If a refresh workflow owns the outputs, the base checkout receives its committed outputs through sync-base after merge. If no refresh workflow exists and the fleet is local, the overseer refreshes the base checkout after merge. A hosted control VM never runs refresh; confirm an owner outside it. kendex refresh and kendex apply are never run here.";
 			let check = result.check;
 			if (!result.refresh && "report" in check && /fix:\s+kendex([\s\p{P}]|$)|kendex\s+(refresh|remove)([\s\p{P}]|$)/u.test(check.report)) {
 				// render_plain emits two-space items and a section overflow
