@@ -853,12 +853,15 @@ YAML
     opaque-prefix)
       edit_workflow '      - run: cat ./tools/check-fixed.sh\n' '      - uses: example/opaque@v1\n' ;;
     setup-cache)
-      edit_workflow '      - run: cat ./tools/check-fixed.sh\n' "$scanner_node_setup"
-      printf '%s\n' '{"packageManager":"npm@11.19.1"}' >"$repo/package.json" ;;
+      edit_workflow '      - run: cat ./tools/check-fixed.sh\n' "$scanner_node_setup" ;;
     setup-cache-after)
       edit_workflow '      - run: cat ./tools/check.sh\n' "$scanner_node_setup"'      - run: cat ./tools/check.sh\n'
-      printf '%s\n' '{"packageManager":"npm@11.19.1"}' >"$repo/package.json"
       printf 'cache=/tmp/fixture-cache\n' >"$repo/.npmrc" ;;
+  esac
+  case "$variant" in
+    setup-cache|setup-cache-after)
+      printf '%s\n' '{"packageManager":"npm@11.19.1"}' >"$repo/package.json"
+      printf '%s\n' '{"lockfileVersion":3,"requires":true,"packages":{"":{}}}' >"$repo/package-lock.json" ;;
   esac
   git -C "$repo" add -A
   git -C "$repo" commit -qm "scanner $variant"
@@ -1848,7 +1851,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     workflow-env-step-claimed) base="$(git -C "$repo" rev-parse fixture-workflow-env-step)" ;;
     workflow-env-*|workflow-defaults|event-gate*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     vg-gates) base="$vg_gates_base" ;;
-    scanner-direct|scanner-prefix|scanner-tail|scanner-installer-input|scanner-inventory-unread|scanner-lock-unread)
+    scanner-direct|scanner-prefix|scanner-tail|scanner-installer-input|scanner-*-unread|scanner-*-unread-installer)
       base="$scanner_base" ;;
     scanner-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     shared-runtime) base="$shared_runtime_base" ;;
@@ -2048,8 +2051,8 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   # Cargo fails on this run, which says nothing of the job's shape.
   [ "$label" != cargo-tool-failure ] || tools="$SANDBOX/failing-cargo:$tools"
   case "$label" in
-    scanner-inventory-unread) tools="$SANDBOX/ownership-read/.kendex-generated.json:$tools" ;;
-    scanner-lock-unread) tools="$SANDBOX/ownership-read/.kendex-lock.json:$tools" ;;
+    scanner-inventory-unread*) tools="$SANDBOX/ownership-read/.kendex-generated.json:$tools" ;;
+    scanner-lock-unread*) tools="$SANDBOX/ownership-read/.kendex-lock.json:$tools" ;;
   esac
   head="$(git -C "$repo" rev-parse HEAD)"
   cli="$CHANGE_CLASS"
@@ -2165,16 +2168,18 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         scanner-opaque-prefix) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=unproved-prefix' ;;
         scanner-setup-cache|scanner-setup-cache-after)
           scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=cache-capable-setup' ;;
-        scanner-inventory-unread)
+        scanner-inventory-unread*)
           scanner_verdict=true; scanner_cause='opaque-ownership-read operation=read-blob path=.kendex-generated.json reason=git-exit-42' ;;
-        scanner-lock-unread)
+        scanner-lock-unread*)
           scanner_verdict=true; scanner_cause='opaque-ownership-read operation=read-blob path=.kendex-lock.json reason=git-exit-42' ;;
       esac
+      scanner_cause_pattern='^lane-reach: job=test cause='
+      case "$label" in scanner-*-unread-installer) scanner_cause_pattern='^lane-reach: cause=' ;; esac
       for implementation in action local; do
         assert_eq "$label $implementation scanner verdict" "$scanner_verdict" \
           "$(verdict test "$SANDBOX/$implementation")"
         assert_eq "$label $implementation scanner refusal" "$scanner_cause" \
-          "$(sed -n 's/^lane-reach: job=test cause=//p' "$SANDBOX/$implementation-log")"
+          "$(sed -n "s/$scanner_cause_pattern//p" "$SANDBOX/$implementation-log")"
         if [ "$label" = scanner-prefix ] || [ "$label" = scanner-tail ]; then
           assert_eq "$label $implementation literal input read" hit \
             "$(sed -n 's/^lane: name=test verdict=true .* evidence=\([a-z]*\)$/\1/p' "$SANDBOX/$implementation-log")"
@@ -2388,6 +2393,8 @@ scanner-setup-cache|tools/other/context.sh||||
 scanner-setup-cache-after|.npmrc||||
 scanner-inventory-unread|tools/other/context.sh||||
 scanner-lock-unread|tools/other/context.sh||||
+scanner-inventory-unread-installer|.agents/skills/commit-guards/scripts/install-gitleaks||||
+scanner-lock-unread-installer|.agents/skills/commit-guards/scripts/install-gitleaks||||
 agent-pair|.codex/agents/auditor.toml|true||false|false
 command-pair|.claude/commands/audit.md.disabled|true||false|false
 shell-unresolved|shared.mjs|true|true|true|true

@@ -2053,7 +2053,12 @@ def derived(evidence, claimed, settings, declared, nightly, render_refusal):
         return keep_prerequisites(retain_all)
 
     owners = {name: {evidence.owner(name)} for name in evidence.changed if evidence.package_path(name)}
-    if any(None in packages for packages in owners.values()):
+    unresolved_owners = {name for name, packages in owners.items() if None in packages}
+    if unresolved_owners:
+        if unresolved_owners & evidence.files.keys():
+            ownership_read = evidence.base_ownership_read
+            if isinstance(ownership_read, Unreadable):
+                print(f"lane-reach: cause={str(ownership_read).splitlines()[0]}", file=sys.stderr)
         return keep_prerequisites(retain_all)
     if evidence.rendered:
         for name, packages in owners.items():
