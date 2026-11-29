@@ -570,6 +570,13 @@ def mailbox_events(bash, root, box, after=0):
     return header, [json.loads(row) for row in lines[1:] if row]
 
 
+def mailbox_peer_asks(bash, home):
+    # lane-mail peer ask records the same ID in the sender's outbox and the
+    # recipient's inbox. A peer answer names that ID in re.
+    _, rows = mailbox_events(bash, home, "to-overseer")
+    return {row["id"] for row in rows if row.get("kind") == "ask" and row.get("to") == "peer"}
+
+
 def mailbox_mark(bash, root, count):
     """Save count, lines of root's to-overseer.jsonl the Jarvis session took in a drained batch, for the Slack relay's hold resume."""
     checked([bash, lane_mail(), "events", "--item", "overseer", "--box", "to-overseer", "--after", str(count),
@@ -660,7 +667,7 @@ def mailbox_cursor(state, key, mailbox, own_lane):
     return record
 
 
-def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=()):
+def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=(), *, peer_asks=None):
     """One pass over every root. A local home read adds each owner row it reads to delivered.
 
     A satellite is no fleet contact: it reads its own home alone, as a
@@ -746,6 +753,11 @@ def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=N
                             continue
                         if envelope.get("kind") != "answer":
                             continue
+                        if envelope.get("mail_class") == "peer":
+                            if peer_asks is None:
+                                peer_asks = mailbox_peer_asks(bash, home)
+                            if envelope.get("re") not in peer_asks:
+                                continue
                         metadata = "%s %s re %s" % tuple(line_value(value, True) for value in
                             (envelope["id"], envelope["kind"], envelope.get("re", "")))
                     else:
@@ -1799,8 +1811,9 @@ class Watch:
 
     def remote(self, destination):
         args = ["--side", destination.key, "--cursor", json.dumps(self.cursors.get(destination.key, {})),
-                "--marks", json.dumps(self.state.get("owed", {}).get(destination.key, {}))]
-        return run(host_args(destination, "bash -s"), data=self.remote_command(args))
+                "--marks", json.dumps(self.state.get("owed", {}).get(destination.key, {})), "--peer-asks-stdin"]
+        peer_asks = sorted(mailbox_peer_asks(self.bash, self.home))
+        return run(host_args(destination, "bash -s"), data=self.remote_command(args) + json.dumps(peer_asks))
 
     def presence(self, side):
         try:
@@ -2322,6 +2335,7 @@ def main():
     parser.add_argument("--side", default="local")
     parser.add_argument("--cursor", default="{}")
     parser.add_argument("--marks", default="{}", help="the to-overseer count each root saves, as the loop owes it")
+    parser.add_argument("--peer-asks-stdin", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--presence", action="store_true")
     parser.add_argument("--satellite", action="store_true", help="require satellite settings at service start")
     parser.add_argument("--print", action="store_true", help="render the unit without installing it")
@@ -2341,7 +2355,8 @@ def main():
                 return sys.stdin.readline() == "renew\n"
             print(json.dumps({"kind":"results", "results":presence_roots(permitted)}), flush=True)
         else:
-            print(mail_pass(args.bash, home, args.side, json.loads(args.cursor), marks=json.loads(args.marks)), end="")
+            print(mail_pass(args.bash, home, args.side, json.loads(args.cursor), marks=json.loads(args.marks),
+                            peer_asks=set(json.load(sys.stdin)) if args.peer_asks_stdin else None), end="")
     else:
         settings = config(args.bash, home)
         if (args.mode == "install" or args.satellite) and role(settings).kind != "satellite":

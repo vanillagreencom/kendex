@@ -136,6 +136,52 @@ class Producer(unittest.TestCase):
         lines = result.stdout.splitlines()
         return self.module.mailbox_header(lines[0])[0], [json.loads(row) for row in lines[1:]]
 
+    def test_watch_delivers_answers_for_jarvis_or_the_owner(self):
+        other = self.project("other")
+        remote = self.project("remote")
+        self.settings["JARVIS_REMOTE_HOSTS"] = "fixture"
+        self.executable("ssh", '#!/bin/sh\ncd '+shlex.quote(str(remote))+' || exit\nexec '+shlex.quote(BASH)+' -s\n')
+
+        def peer_mail(sender, receiver, verb, words, *options):
+            payload = self.root / "peer-message"
+            payload.write_text(words)
+            result = self.command([REPO / "skills/mailbox/scripts/lane-mail", "peer", verb,
+                                   "--repo", receiver, "--file", payload, *options], sender)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.split("id=", 1)[1].split()[0]
+
+        foreign = peer_mail(self.peer, other, "ask", "Question from another overseer")
+        own = peer_mail(self.home, other, "ask", "Question from Jarvis")
+        owner = self.mail(self.peer, "ask", "Question for the owner", "--to", "owner",
+                          "--recommend", "yes", "--effect", "none", "--options", "yes,no")
+
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+
+            def acquire():
+                received = {}
+                for side, output, error, _ in self.acquire_all(watch, 0):
+                    self.assertIsNone(error, (side, error))
+                    watch.append(output)
+                    received[side] = re.findall(r"^EVENT mail .* file=to-lane .*\n(\S+) answer re (\S+)$", output, re.M)
+                    self.assertNotIn("cause", watch.cursors[side][str(self.peer)])
+                return received
+
+            acquire()
+            skipped = peer_mail(other, self.peer, "send", "Unrelated answer", "--re", foreign)
+            self.assertEqual(acquire(), {"local": [], "ssh:fixture": []})
+            for side in ("local", "ssh:fixture"):
+                self.assertEqual(watch.cursors[side][str(self.peer)]["to-lane"]["last_id"], skipped)
+
+            # Route the reply through the watched peer's mailbox while its
+            # referenced ask remains recorded under Jarvis's own checkout.
+            reply = peer_mail(other, self.peer, "send", "Answer for Jarvis", "--re", own)
+            owner_ask = owner.stdout.split("id=", 1)[1].split()[0]
+            answer = self.mail(self.peer, "send", "Answer from the owner", "--re", owner_ask)
+            expected = [(reply, own), (answer.stdout.split("id=", 1)[1].split()[0], owner_ask)]
+            self.assertEqual(acquire(), {"local": expected, "ssh:fixture": expected})
+            self.assertEqual(acquire(), {"local": [], "ssh:fixture": []})
+
     def test_initial_pass_boundary_uses_logical_positions(self):
         self.clock(-100 * 86400)
         self.mail(self.peer, "notice", "expired before adoption", "--to", "owner")
