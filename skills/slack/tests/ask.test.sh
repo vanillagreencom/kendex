@@ -94,7 +94,7 @@ create_tracker_ask() { # NAME CAUSE QUESTION [referenced] [ASK_OPTIONS...]
     set -- "$@" --ref "$ref"
   fi
   ASK="$(sk_lm "$ROOT" ask --item overseer --to owner --issue KEN-1 --file "$(sk_text "$name" "$question")" \
-    --options approve,hold --wait 60 "$@")" || return 1
+    --options approve,hold --wait 60 "$@")" || { bad "$name creates the owner ask"; return 1; }
   ASK="${ASK#id=}"
   jq -cn --arg ask "$ASK" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg cause "$cause" '
     {id: ($ask + "-projection"), re: $ask, kind: "owner-projection", at: $at, text: "",
