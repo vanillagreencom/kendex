@@ -38,6 +38,12 @@ assert_eq() {
   else
     FAIL=$((FAIL + 1))
     printf '  FAIL  %s\n        want: %s\n        got:  %s\n' "$label" "$want" "$got"
+    if [ -s "$TMP_ROOT/stderr" ]; then
+      printf '        stderr:\n'
+      sed 's/^/          /' "$TMP_ROOT/stderr"
+    else
+      printf '        stderr: (empty)\n'
+    fi
   fi
 }
 
@@ -143,7 +149,7 @@ run() { # [SUBJECT...]
   local rc=0
   [ "$#" -gt 0 ] || set -- "$CHECKER"
   (cd "$TMP_ROOT/repo" && env -u GH_TOKEN -u GITHUB_TOKEN -u GH_BOT_TOKEN -u GH_REPO -u GH_CONFIG_DIR -u KENDEX_ENV_FILE \
-    GH_REVIEW_REPLY_ACCOUNT_IDS="$REPLY_ACCOUNT_IDS" PATH="$TMP_ROOT/bin:$PATH" "$@" 7 >"$TMP_ROOT/stdout" 2>"$TMP_ROOT/stderr") || rc=$?
+    GH_REVIEW_REPLY_ACCOUNT_IDS="$REPLY_ACCOUNT_IDS" PATH="$TMP_ROOT/bin:$PATH" "$@" 7) >"$TMP_ROOT/stdout" 2>"$TMP_ROOT/stderr" || rc=$?
   # `rc=<n> <stdout lines joined by ` | `>`, the head written as {head} so a
   # row pins which head the verdict was for without spelling the sha.
   printf 'rc=%s %s' "$rc" "$(sed "s/$HEAD/{head}/g" "$TMP_ROOT/stdout" | paste -s -d '|' - | sed 's/|/ | /g')"
@@ -577,14 +583,15 @@ while IFS='|' read -r label args want; do
   [ -n "$label" ] || continue
   [ "$args" != - ] || args=""
   # shellcheck disable=SC2086 # the row's arguments split on purpose
-  out=$(cd "$TMP_ROOT/repo" && PATH="$TMP_ROOT/bin:$PATH" "$CHECKER" $args 2>&1 >/dev/null | sed -n 1p) || true
-  assert_eq "$out" "$want" "$label"
+  (cd "$TMP_ROOT/repo" && PATH="$TMP_ROOT/bin:$PATH" "$CHECKER" $args) >/dev/null 2>"$TMP_ROOT/stderr" || true
+  assert_eq "$(first_err)" "$want" "$label"
 done <<'ROWS'
 no argument is a usage error|-|check-review-replies: usage pr=
 a branch name is a usage error|feature-branch|check-review-replies: usage pr=feature-branch
 two numbers are a usage error|7 8|check-review-replies: usage pr=7
 ROWS
-assert_eq "$(PATH="$TMP_ROOT/bin:$PATH" "$CHECKER" --help | sed -n 1p)" "Usage: check-review-replies <PR_NUMBER>" "--help prints the usage"
+assert_eq "$(PATH="$TMP_ROOT/bin:$PATH" "$CHECKER" --help 2>"$TMP_ROOT/stderr" | sed -n 1p)" \
+  "Usage: check-review-replies <PR_NUMBER>" "--help prints the usage"
 
 echo "=== without review-gate ==="
 # The github skill alone, as a project without review-gate installs it.
@@ -610,7 +617,7 @@ chmod +x "$TMP_ROOT/authbin/gh"
 routed() { # SUBJECT... — run in a project whose only credential is its .env.local
   local rc=0
   (cd "$TMP_ROOT/project" && env -u GH_TOKEN -u GITHUB_TOKEN -u GH_BOT_TOKEN -u GH_REPO -u GH_CONFIG_DIR -u KENDEX_ENV_FILE -u GH_REVIEW_REPLY_ACCOUNT_IDS \
-    PATH="$TMP_ROOT/authbin:$PATH" "$@" 7 >"$TMP_ROOT/stdout" 2>"$TMP_ROOT/stderr") || rc=$?
+    PATH="$TMP_ROOT/authbin:$PATH" "$@" 7) >"$TMP_ROOT/stdout" 2>"$TMP_ROOT/stderr" || rc=$?
   printf 'rc=%s %s' "$rc" "$(sed "s/$HEAD/{head}/g" "$TMP_ROOT/stdout" | paste -s -d '|' - | sed 's/|/ | /g')"
 }
 world
