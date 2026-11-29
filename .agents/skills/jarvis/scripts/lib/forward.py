@@ -325,6 +325,10 @@ def close(entry, now, cause=None):
         entry["cause"] = cause
 
 
+def answer_expired(entry, now):
+    return now - entry["delivered_at"] >= ANSWER_WAIT_DAYS * 86400
+
+
 def replaced(state, first):
     """Record the main to-overseer's FIRST id; True when it names another mailbox.
 
@@ -510,6 +514,17 @@ class Forwarder:
         receipt lost, so its answer is read too and closes it.
         """
         state = self.outbox.read()
+        now = watch.epoch()
+        # A different main cannot supply an answer, so expire those rows locally.
+        expired = {entry["key"] for entry in state["entries"] if entry_state(entry) in ("delivered", "read")
+                   and "destination" in entry and entry["destination"] != self.destination
+                   and answer_expired(entry, now)}
+        if expired:
+            with self.outbox.locked() as current:
+                for entry in current["entries"]:
+                    if entry["key"] in expired and entry_state(entry) in ("delivered", "read"):
+                        close(entry, now, "answer-unseen")
+
         # Bound forwards only read the mailbox they were sent to. An older
         # delivered row keeps its existing read path because it cannot retry.
         keys = {entry["key"] for entry in state["entries"] if entry_state(entry) != "closed"
@@ -577,7 +592,7 @@ class Forwarder:
                     entry["read"] = True
                 elif line is not None:
                     entry["cause"] = "main-unread"
-                if now - entry["delivered_at"] >= ANSWER_WAIT_DAYS * 86400:
+                if answer_expired(entry, now):
                     close(entry, now, "answer-unseen")
             if latest is not None:
                 state["last_answer"] = latest[1]

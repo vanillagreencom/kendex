@@ -354,7 +354,7 @@ While the last collection cannot reach Jarvis main, drain prints `EVENT forward-
 - A drain that fails or times out under the loop raises `EVENT root-unreachable` once per cause.
 - The loop writes one `watch-loop: forward=` line to its stderr at each change of the collection's outcome: `reachable`, `unreachable`, `unchecked` or `failed`, with its `cause`.
 
-A read answer closes the forward and can appear as `last_answer`. A forward whose answer goes unread closes as `answer-unseen`: compaction dropped the answer, or Jarvis answered without `--ref`. Drain then prints `EVENT forward-failed` and reads Jarvis main no more for that request.
+A read answer closes the forward and can appear as `last_answer`. A delivered forward closes as `answer-unseen` after seven days when the drain finds no answer in its mailbox or its recorded main differs from the configured one. The drain then prints `EVENT forward-failed` and stops reading for that request.
 
 On a satellite, status adds `answers`, each kept forward's first matched final answer; the [forwarding owner](../scripts/lib/forward.py) declares its fields.
 

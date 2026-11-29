@@ -576,14 +576,29 @@ class Forward(MailWorld):
         record = self.record()
         delivered = self.delivered(record)
         self.answer(delivered["forwarded"], "Done.")
+        unanswered = self.record()
+        key = self.delivered(unanswered)["key"]
         calls = self.ssh_calls()
         other = dict(self.env, JARVIS_MAIN_HOST="other.example:" + str(self.main))
         drain = self.jarvis("forward-drain", env=other)
         self.assertEqual(drain.returncode, 0, drain.stderr)
         self.assertEqual(self.ssh_calls(), calls)
+        self.assertEqual({row["key"] for row in self.status()["requests"]}, {delivered["key"], key})
+        # An answer from the restored main still wins at the deadline.
+        self.age("delivered_at", 7, record)
         drain = self.jarvis("forward-drain")
         self.assertEqual(drain.returncode, 0, drain.stderr)
         self.assertEqual(self.status()["last_answer"]["request"], record["request"]["ref"])
+
+        self.age("delivered_at", 7, unanswered)
+        calls = self.ssh_calls()
+        drain = self.jarvis("forward-drain", env=other)
+        self.assertEqual(drain.returncode, 0, drain.stderr)
+        self.assertEqual(self.ssh_calls(), calls)
+        wait = self.jarvis("forward-wait", "--key", key, "--timeout", "1", env=other)
+        self.assertEqual(wait.returncode, 1, wait.stdout)
+        self.assertEqual(json.loads(wait.stdout)["cause"], "answer-unseen")
+        self.assertIn("key=%s cause=answer-unseen" % key, drain.stdout)
 
     def test_unavailable_main(self):
         rows = (("down", "down", "main-unreachable"), ("overseer absent", "unregistered", "overseer-absent"),
@@ -1428,7 +1443,7 @@ esac
             ("test_wait_returns_the_stored_outcome", "lib/forward.py",
              'signal.signal(number, interrupted)', 'pass'),
             ("test_session_grant_and_stop_isolation", "lib/forward.py",
-             'not live_session(entry["session"], self.settings["JARVIS_MAIN_HOST"])', 'False'),
+             'not live_session(entry["session"], self.destination)', 'False'),
             # A send that drops the delivery key lands a lost-receipt retry twice.
             ("test_retry_recovery", "lib/owner_note.py", ' --file "$note" ${1+"$@"})\n', ' --file "$note")\n'),
             # A key from the reference alone never lands a reused reference's later request.
