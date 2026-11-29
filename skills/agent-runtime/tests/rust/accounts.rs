@@ -607,6 +607,112 @@ fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
     }
 }
 
+#[test]
+fn a_codex_successor_reads_declared_claude_tokens_and_reports_unavailable_accounts() {
+    let mut world = World::new(&[]);
+    std::os::unix::fs::symlink(
+        account_fixtures().join("kendex-launch/kendex"),
+        world.path().join("bin/kendex"),
+    )
+    .unwrap();
+    let (signed, missing, unsigned) = (
+        world.dir("signed"),
+        world.dir("missing"),
+        world.dir("unsigned"),
+    );
+    for dir in [&signed, &missing, &unsigned] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let token = world.path().join("held.token");
+    let absent = world.path().join("absent.token");
+    world.env.extend([
+        (
+            settings::CONTROLLER_PREFERENCE_KEY.to_owned(),
+            "claude:opus:high".to_owned(),
+        ),
+        (
+            settings::ACCOUNT_DIRS_KEY.to_owned(),
+            format!("{signed}:{missing}:{unsigned}"),
+        ),
+        (
+            settings::ACCOUNT_TOKEN_FILES_KEY.to_owned(),
+            format!(
+                "{signed}={}, {missing}={}",
+                token.display(),
+                absent.display()
+            ),
+        ),
+    ]);
+    // A declared token takes precedence over a stored login, including when
+    // the declared file is missing.
+    std::fs::write(
+        Path::new(&missing).join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"stored"}}"#,
+    )
+    .unwrap();
+    let mut fleet: Value =
+        serde_json::from_str(include_str!("fixtures/workflow-state-oversee.json")).unwrap();
+    fleet["controller"]["harness"] = json!("codex");
+    fleet["controller"]["permission"] = json!("bypass");
+    std::fs::write(world.fleet_path(), fleet.to_string()).unwrap();
+    let successor = || {
+        let mut command = world.command();
+        command
+            .args(["controller", "successor", "--record"])
+            .arg(world.fleet_path())
+            .arg("--cwd")
+            .arg(world.path())
+            .args(["--predecessor", "%7"]);
+        World::reply(command)
+    };
+
+    std::fs::write(&token, "initial\n\n").unwrap();
+    let body = claude_body(json!(10), json!(20), &[]);
+    world.plant_answer("initial", "usage", &body, None);
+    let first = successor();
+    assert_eq!(first["walk"]["chosen"]["account"], signed, "{first}");
+    let cached = world.record_path("claude", "signed");
+    std::fs::File::open(cached)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(now() - 60)),
+        )
+        .unwrap();
+    std::fs::write(&token, "replacement\n").unwrap();
+    world.plant_answer("replacement", "usage", &json!({}), Some("503"));
+    let second = successor();
+    assert_eq!(second["walk"]["answer"], "none", "{second}");
+    let skipped = second["walk"]["skipped"].as_array().unwrap();
+    let row = |dir: &str| skipped.iter().find(|r| r["lane"] == dir).unwrap();
+    assert_eq!(row(&signed)["reason"], "unmeasured");
+    assert_eq!(row(&missing)["reason"], "not-signed-in");
+    assert_eq!(row(&unsigned)["reason"], "not-signed-in");
+    // The successor reply delivers the account-specific cause and path.
+    assert!(row(&signed)["detail"].as_str().unwrap().contains("503"));
+    assert!(
+        row(&missing)["detail"]
+            .as_str()
+            .unwrap()
+            .contains(absent.to_str().unwrap())
+    );
+    assert!(
+        row(&unsigned)["detail"]
+            .as_str()
+            .unwrap()
+            .contains(".credentials.json")
+    );
+    assert_eq!(
+        world
+            .curl_log()
+            .iter()
+            .map(String::as_str)
+            .filter(|line| line.starts_with("usage "))
+            .collect::<Vec<_>>(),
+        ["usage initial", "usage replacement"],
+    );
+}
+
 /// A setting declaring one home twice in two spellings judges no account
 /// for a session opening here, as the transfer refuses it, and reads none
 /// at all for a pick of a session opening elsewhere or billing no Claude

@@ -707,7 +707,8 @@ impl Roster {
         tokens: &settings::Judged<Vec<(String, PathBuf)>>,
         now: u64,
     ) -> std::result::Result<Vec<ResetHolder>, String> {
-        let Some((billed, rows)) = resolved(&self.rows, req, tokens, now)? else {
+        let Some((billed, rows)) = resolved(&self.rows, req, tokens, now, &mut BTreeMap::new())?
+        else {
             return Ok(Vec::new());
         };
         let today = today(now);
@@ -800,7 +801,8 @@ fn provider_reading(row: &AccountRow) -> bool {
 /// account: a held login or declared token lets the provider's reading
 /// stand, a sign-in nothing here reads leaves the account on this
 /// machine's own row, and an account holding none is no candidate, its rows
-/// dropped, as is a provider's row with no home listed here.
+/// dropped, as is a provider's row with no home listed here. A Claude
+/// successor reports why each dropped local candidate could not sign in.
 fn resolve(
     rows: &[AccountRow],
     billed: Harness,
@@ -808,6 +810,7 @@ fn resolve(
     req: &PickRequest,
     files: &usage::TokenFiles,
     now: u64,
+    missing_sign_ins: &mut BTreeMap<String, String>,
 ) -> Vec<AccountRow> {
     let signs: Vec<(&str, usage::SignIn)> = if req.opens_here {
         rows.iter()
@@ -897,7 +900,20 @@ fn resolve(
     }
     if req.opens_here {
         out.retain(|r| match sign(r) {
-            Some(usage::SignIn::Missing { .. }) => false,
+            Some(usage::SignIn::Missing { cause }) => {
+                if req.for_overseer
+                    && billed == Harness::Claude
+                    && r.configured
+                    && candidate(r, billed, req)
+                {
+                    let path = files.declared(&r.config_dir).map_or_else(
+                        || usage::credential_path(billed, &r.config_dir),
+                        |file| file.display().to_string(),
+                    );
+                    missing_sign_ins.insert(r.config_dir.clone(), format!("{cause} at {path}"));
+                }
+                false
+            }
             Some(
                 usage::SignIn::StoredLogin
                 | usage::SignIn::TokenFile(_)
@@ -1827,6 +1843,8 @@ pub enum PickAnswer {
         /// refusal: the read a caller repairs before a retry.
         refusals: Vec<(String, Value)>,
         exclusions: Vec<(String, String)>,
+        /// Details behind a Claude successor's rejected or unread accounts.
+        diagnostics: BTreeMap<String, String>,
         /// In an overseer's choice, the account a successor may still take
         /// where nothing measured has room ([`fallback`]); the overseer walk
         /// alone reads it.
@@ -1904,6 +1922,7 @@ impl PickAnswer {
                 walled_resets_at,
                 refusals,
                 exclusions,
+                diagnostics,
                 fallback: _,
             } => (
                 "none",
@@ -1914,6 +1933,7 @@ impl PickAnswer {
                     "walled_resets_at": walled_resets_at,
                     "refusals": refusals.iter().map(|(d, r)| json!({"config_dir": d, "refusal": r})).collect::<Vec<Value>>(),
                     "exclusions": exclusions.iter().map(|(d, r)| json!({"config_dir": d, "reason": r})).collect::<Vec<Value>>(),
+                    "diagnostics": diagnostics,
                 }),
             ),
             PickAnswer::Walled(j) => ("walled", j.record()),
@@ -2224,6 +2244,7 @@ fn resolved(
     req: &PickRequest,
     tokens: &settings::Judged<Vec<(String, PathBuf)>>,
     now: u64,
+    missing_sign_ins: &mut BTreeMap<String, String>,
 ) -> std::result::Result<Option<(Harness, Vec<AccountRow>)>, String> {
     let model = req.model.as_deref().unwrap_or("");
     let Some(billed) = req.harness.billed(model) else {
@@ -2235,10 +2256,8 @@ fn resolved(
             usage::TokenFiles::none()
         }
     };
-    Ok(Some((
-        billed,
-        resolve(rows, billed, model, req, &files, now),
-    )))
+    let rows = resolve(rows, billed, model, req, &files, now, missing_sign_ins);
+    Ok(Some((billed, rows)))
 }
 
 /// Whether a resolved row is billed under the launch's harness `billed`
@@ -2313,7 +2332,8 @@ pub fn pick(
 ) -> PickAnswer {
     let today = today(now);
     let model = req.model.as_deref().unwrap_or("");
-    let (billed, rows) = match resolved(rows, req, tokens, now) {
+    let mut diagnostics = BTreeMap::new();
+    let (billed, rows) = match resolved(rows, req, tokens, now, &mut diagnostics) {
         Ok(Some(resolved)) => resolved,
         Ok(None) => {
             return match (&req.lane, &req.provider_key) {
@@ -2399,6 +2419,34 @@ pub fn pick(
             model: model.to_owned(),
         };
     }
+    let mut exclusions: Vec<_> = judged
+        .iter()
+        .filter(|j| j.verdict != "room")
+        .map(|j| (j.row.config_dir.clone(), j.verdict.clone()))
+        .collect();
+    if req.for_overseer && billed == Harness::Claude {
+        exclusions.extend(
+            diagnostics
+                .keys()
+                .map(|dir| (dir.clone(), "not-signed-in".to_owned())),
+        );
+        exclusions.extend(
+            rows.iter()
+                .filter(|r| candidate(r, billed, req) && r.configured && left_out(r, req))
+                .map(|r| (r.config_dir.clone(), EXCLUDED.to_owned())),
+        );
+        for j in judged.iter().filter(|j| j.verdict == "unmeasured") {
+            let detail = j
+                .row
+                .detail
+                .clone()
+                .unwrap_or_else(|| match j.row.status.as_str() {
+                    "ok" => "no-eligible-usage-window".to_owned(),
+                    _ => j.row.status.clone(),
+                });
+            diagnostics.insert(j.row.config_dir.clone(), detail);
+        }
+    }
     PickAnswer::None {
         walled: walled.len() as u32,
         unmeasured,
@@ -2410,11 +2458,8 @@ pub fn pick(
                 Some((j.row.config_dir.clone(), refusal))
             })
             .collect(),
-        exclusions: judged
-            .iter()
-            .filter(|j| j.verdict != "room")
-            .map(|j| (j.row.config_dir.clone(), j.verdict.clone()))
-            .collect(),
+        exclusions,
+        diagnostics,
         fallback: fallback(&judged, req, now).map(Box::new),
     }
 }

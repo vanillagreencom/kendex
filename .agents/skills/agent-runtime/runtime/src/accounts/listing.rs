@@ -70,6 +70,7 @@ pub struct Ctx<'a> {
     today: String,
     pub notes: Vec<String>,
     retry_spent: bool,
+    token_files: Result<usage::TokenFiles, String>,
 }
 
 impl<'a> Ctx<'a> {
@@ -97,6 +98,7 @@ impl<'a> Ctx<'a> {
             today: super::today(now),
             notes: Vec::new(),
             retry_spent: false,
+            token_files: usage::token_files(settings.account_tokens).map_err(|e| e.to_string()),
         })
     }
 }
@@ -474,23 +476,48 @@ fn measure(ctx: &mut Ctx, account: &Found) -> Value {
             },
         )
     };
+    let declared = if harness == Harness::Claude {
+        match &ctx.token_files {
+            Ok(files) => files.declared(dir),
+            Err(cause) => return row(ctx, Reading::refused("error", cause.clone())),
+        }
+    } else {
+        None
+    };
     let mut renewed = false;
-    let (token, account_id, plan) = match harness {
-        Harness::Copilot | Harness::Pi => match copilot_token(harness, dir) {
+    let (token, account_id, plan) = match (harness, declared) {
+        (_, Some(file)) => match declared_bearer(file) {
+            Ok(token) => (token, String::new(), String::new()),
+            Err(cause) => {
+                let status = if cause == "declared-token-absent" {
+                    "no_credentials"
+                } else {
+                    "error"
+                };
+                return row(
+                    ctx,
+                    Reading::refused(status, format!("{cause} at {}", file.display())),
+                );
+            }
+        },
+        (Harness::Copilot | Harness::Pi, None) => match copilot_token(harness, dir) {
             Ok(token) => (token, String::new(), String::new()),
             Err(LoginUnread { status, why }) => return unread(ctx, status, &why),
         },
-        Harness::Claude | Harness::Codex => match usage::credential(harness, dir) {
+        (Harness::Claude | Harness::Codex, None) => match usage::credential(harness, dir) {
             Credential::Missing(path) => {
                 return row(
                     ctx,
                     Reading::refused("no_credentials", format!("no credential file at {path}")),
                 );
             }
-            Credential::Invalid(_) => {
+            Credential::Invalid(path) => {
                 return row(
                     ctx,
-                    Reading::refused("error", "credential file is not valid JSON".to_owned()),
+                    Reading::refused(
+                        "error",
+                        format!("credential file unreadable or invalid at {path}"),
+                    ),
                 );
             }
             Credential::NoToken { path, plan } => {
@@ -712,7 +739,7 @@ impl LoginUnread {
 /// next listing from posting.
 fn renewed_token(ctx: &mut Ctx, harness: Harness, dir: &str) -> Result<String, Box<Reading>> {
     let path = cache::record_path(&ctx.usage_dir, harness.name(), dir);
-    if !credential_newer(harness, dir, &path)
+    if !credential_newer(ctx, harness, dir, &path)
         && let Some(record) = cache::read(&path, harness.name(), dir)
         && let Some((refusal, age)) = cache::refusal(&record, "token", ctx.now)
     {
@@ -776,7 +803,7 @@ fn usage_reading(
 ) -> (Reading, GrantRead) {
     let path = cache::record_path(&ctx.usage_dir, harness.name(), dir);
     let record = |ctx: &mut Ctx| -> Option<Reading> {
-        if !renewed && credential_newer(harness, dir, &path) {
+        if !renewed && credential_newer(ctx, harness, dir, &path) {
             return None;
         }
         let record = cache::read(&path, harness.name(), dir)?;
@@ -813,15 +840,33 @@ fn usage_reading(
 
 /// Whether the credential file is newer than the record: a renewed login
 /// makes the figure another login's.
-fn credential_newer(harness: Harness, dir: &str, record: &Path) -> bool {
+fn credential_newer(ctx: &Ctx, harness: Harness, dir: &str, record: &Path) -> bool {
     let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    match (
-        modified(Path::new(&usage::credential_path(harness, dir))),
-        modified(record),
-    ) {
+    let declared = ctx
+        .token_files
+        .as_ref()
+        .ok()
+        .filter(|_| harness == Harness::Claude)
+        .and_then(|files| files.declared(dir));
+    let credential = match declared {
+        Some(file) => modified(file),
+        None => modified(Path::new(&usage::credential_path(harness, dir))),
+    };
+    match (credential, modified(record)) {
         (Some(credential), Some(record)) => credential > record,
         (_, _) => false,
     }
+}
+
+fn declared_bearer(file: &Path) -> Result<String, &'static str> {
+    // curl reads the bearer inside a quoted config value.
+    String::from_utf8(usage::declared_token(file)?)
+        .ok()
+        .filter(|s| {
+            s.bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+        })
+        .ok_or("declared-token-invalid")
 }
 
 fn served(figure: Box<cache::Figure>, status: &str, detail: String) -> Reading {
@@ -987,7 +1032,7 @@ fn claude_grants(
     let path = cache::grant_path(&ctx.usage_dir, harness.name(), dir);
     // An ordinary usage refusal can rewrite its own record. The grant
     // record must still be checked against the credential independently.
-    let record = (!credential_newer(harness, dir, &path))
+    let record = (!credential_newer(ctx, harness, dir, &path))
         .then(|| cache::read(&path, harness.name(), dir))
         .flatten();
     if let Some((refusal, _)) = record
@@ -1185,7 +1230,7 @@ fn refused_answer(
         expires_at: ctx.now + refusal_window(answer.retry_after.as_deref()),
     };
     let path = cache::record_path(&ctx.usage_dir, harness.name(), dir);
-    let keep = harness != Harness::Claude || renewed || !credential_newer(harness, dir, &path);
+    let keep = harness != Harness::Claude || renewed || !credential_newer(ctx, harness, dir, &path);
     if let Err(cause) =
         cache::write_refusal_keeping(&path, harness.name(), dir, refusal, ctx.now, keep)
     {

@@ -1019,6 +1019,7 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
                 walled,
                 unmeasured,
                 exclusions,
+                diagnostics,
                 fallback,
                 ..
             } => {
@@ -1030,7 +1031,11 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
                         .push(skip(&text, "no-candidate", named.as_deref()));
                 }
                 for (lane, reason) in exclusions {
-                    walked.skipped.push(skip(&text, reason, Some(lane)));
+                    let mut skipped = skip(&text, reason, Some(lane));
+                    if let Some(detail) = diagnostics.get(lane) {
+                        skipped["detail"] = json!(detail);
+                    }
+                    walked.skipped.push(skipped);
                 }
                 if keep_unmeasured
                     && refused_unmeasured.is_none()
