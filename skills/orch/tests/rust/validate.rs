@@ -3638,7 +3638,11 @@ fn an_admitted_entry_refuses_a_different_checkout_before_starting() {
         &[],
     );
     assert_eq!(
-        out.status.code(), Some(2), "{}\n{}", text(&out), stderr(&out)
+        out.status.code(),
+        Some(2),
+        "{}\n{}",
+        text(&out),
+        stderr(&out)
     );
     assert_eq!(
         keyed(&out),
@@ -3650,7 +3654,10 @@ fn an_admitted_entry_refuses_a_different_checkout_before_starting() {
     );
     let stage = registered.stage(run_dir.to_str().unwrap());
     assert_eq!(stage["refused"], "worktree-mismatch");
-    assert!(stage["proof"].is_null() && stage["job"].is_null(), "{stage}");
+    assert!(
+        stage["proof"].is_null() && stage["job"].is_null(),
+        "{stage}"
+    );
     assert!(!run_dir.exists());
 }
 
