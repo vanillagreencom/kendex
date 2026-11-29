@@ -309,7 +309,7 @@ A hosted lane stays in the watch until its `lane-closed` or `lane-close-refused`
 The close writes the cycle to the fleet log.
 
 - A `verdict=miss` line needs nothing more.
-- A `repeat-miss` line means three lanes missed one phase: file one CI or process issue in that repository naming the phase, the lanes and each lane's `causes` ([skill-rules.md § Coordination](skill-rules.md#coordination)).
+- A `repeat-miss` line means qualifying misses on one phase reached the [consumer's threshold](settings.md#reports). File one CI or process issue in that repository naming the phase, the lanes and each lane's `causes` ([skill-rules.md § Coordination](skill-rules.md#coordination)).
 
 When the close cannot record a cycle, the watch's stderr reads `lane-close-failed item=[ITEM] step=cycle cause=[CAUSE]`. The watch holds the close and asks again each pass. The stderr line is the report.
 

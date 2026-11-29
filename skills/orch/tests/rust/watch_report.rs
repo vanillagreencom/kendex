@@ -4253,6 +4253,34 @@ fn report_with_no_cadence_set_is_never_due_on_minutes() {
 }
 
 #[test]
+fn cycle_report_uses_consumer_yardsticks_and_keeps_recorded_misses() {
+    let world = World::new();
+    world.write_fleet(&json!({"issue_id":"oversee","lanes":[
+        {"item":"KEN-1","status":"done","cycle":{"class":"micro","lane_secs":1500,"verdict":"miss"}},
+        {"item":"KEN-2","status":"done","cycle":{"class":"micro","lane_secs":2100,"verdict":"met"}}
+    ]}));
+    std::fs::write(
+        world.path().join("kendex.settings.toml"),
+        "[env]\nORCH_REPORT_MICRO_SECS = \"1800\"\n",
+    )
+    .unwrap();
+    let output = program(binary())
+        .current_dir(world.path())
+        .arg("--state-dir")
+        .arg(world.path())
+        .args(["cycle", "report"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.starts_with("rollup class=micro items=2 "),
+        "{stdout}"
+    );
+    assert!(stdout.contains(" miss_share=1/2 misses=1 "), "{stdout}");
+}
+
+#[test]
 fn report_render_reads_real_git_and_linear_formatters_and_names_its_window() {
     let world = World::new();
     let _ = world.report_context();
@@ -4442,7 +4470,7 @@ esac
     // `named`: gh names the checkout's repository there, or names none. The
     // environment's GH_REPO names one either way, for other commands, and
     // is never the checkout's.
-    let render = |cwd: &Path, named: bool| {
+    let render_with = |cwd: &Path, named: bool, comparison: Option<&str>| {
         let view = if named {
             json!({"repo view": {"text": "owner/repo\n"}})
         } else {
@@ -4469,6 +4497,9 @@ esac
             .env("GH_FAKE_LOG", world.path().join("gh.args"))
             .env("OVERSEE_WATCH_TRACKER", &linear)
             .env("LANE_MAIL_CLI", world.real_report_mail());
+        if let Some(comparison) = comparison {
+            cmd.env("ORCH_REPORT_ESCAPE_WEEK", comparison);
+        }
         cmd.env("GH_REPO", "owner/repo");
         let output = cmd.output().unwrap();
         assert!(
@@ -4479,6 +4510,7 @@ esac
         let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
         reply["result"]["body"].as_str().unwrap().to_owned()
     };
+    let render = |cwd: &Path, named: bool| render_with(cwd, named, Some("2026-09-28"));
     let body = render(world.path(), true);
     let body = body.as_str();
     assert!(
@@ -4513,6 +4545,17 @@ esac
             .unwrap_or_default()
             .to_owned()
     };
+    for (comparison, suffix) in [
+        (Some("2026-09-21"), ", week of 2026-09-21 0"),
+        (Some("2099-01-05"), ""),
+        (Some(""), ""),
+        (None, ""),
+    ] {
+        assert_eq!(
+            escapes(&render_with(world.path(), true, comparison)),
+            format!("Escapes: this week 0, last week 1{suffix}"),
+        );
+    }
     for (written, cause) in [
         ("fail", "Linear read failed"),
         ("object", "the Linear label list did not parse"),
