@@ -833,9 +833,10 @@ jobs:
             options=("${acquire[@]}" -o Acquire::Retries=0
               -o "Dir::Etc::sourcelist=${APT_IMAGE_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}"
               -o Dir::Etc::sourceparts=/dev/null)
+            # Bound acquisition so a timeout cannot interrupt dpkg.
             if timeout 45s sudo apt-get "${options[@]}" update --error-on=any &&
-              timeout 45s sudo apt-get "${options[@]}" install -y libdbus-1-dev; then
-              exit 0
+              timeout 45s sudo apt-get "${options[@]}" install --download-only -y libdbus-1-dev; then
+              exec sudo apt-get "${options[@]}" install --no-download -y libdbus-1-dev
             fi
           fi
           tools/apt-install libdbus-1-dev
