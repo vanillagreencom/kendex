@@ -208,18 +208,22 @@ pub enum TransferCause {
     /// The controller's account is walled: the successor must not run on
     /// the spent account.
     Walled,
+    /// The watch moves to another provider on the same Pi root. The intent
+    /// records this reason separately and uses `Walled` to retire the predecessor.
+    ProviderMove,
     /// A refused succession left a standing handoff; a fresh session takes
     /// over from it, retiring the still-live predecessor first.
     RefusedRecovery,
 }
 
 impl TransferCause {
-    /// The cause's word as a request and the record carry it.
+    /// The cause's word as a request carries it.
     pub fn word(self) -> &'static str {
         match self {
             TransferCause::Live => "live",
             TransferCause::Dead => "dead",
             TransferCause::Walled => "walled",
+            TransferCause::ProviderMove => "provider-move",
             TransferCause::RefusedRecovery => "refused-recovery",
         }
     }

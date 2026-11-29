@@ -130,9 +130,8 @@ pub enum Leaving<'a> {
 /// The walk a succession that leaves `leaving` takes for `caller` on
 /// `harness`. Leaving the account, the account is left out of every pick
 /// and the caller's own entry is walked last, never kept. Leaving the
-/// provider, every entry on the caller's provider ([`provider`]) and the
-/// caller's own entry are left out, since another account of the same
-/// provider changes nothing; a preference the grammar refuses is walked as
+/// provider, only entries on a known, different provider ([`provider`])
+/// are walked. A preference the grammar refuses is walked as
 /// written, so the walk refuses it by its own rule. Either walk takes one
 /// account nothing measured where none has room.
 pub fn recovery_walk(caller: &Caller, harness: Harness, leaving: Leaving) -> WalkRequest {
@@ -150,7 +149,11 @@ pub fn recovery_walk(caller: &Caller, harness: Harness, leaving: Leaving) -> Wal
                 Ok(parsed) => parsed
                     .entries
                     .iter()
-                    .filter(|entry| provider(entry.harness, &entry.model) != own)
+                    .filter(|entry| {
+                        own.is_some_and(|own| {
+                            provider(entry.harness, &entry.model).is_some_and(|other| other != own)
+                        })
+                    })
                     .map(|entry| entry.text.as_str())
                     .collect::<Vec<_>>()
                     .join(","),
@@ -179,14 +182,21 @@ pub fn stop_walk(caller: &Caller, harness: Harness, leaving: Leaving) -> Option<
 /// Claude seat, an `openai-codex/` one on the ChatGPT Codex service Codex
 /// itself spends, and a `github-copilot/` one on the Copilot pool
 /// (`Harness::billed`, `Harness::pool`).
-fn provider(harness: Harness, model: &str) -> &str {
-    match (harness, model.split_once('/')) {
-        (Harness::Claude, _) | (Harness::Pi, Some(("pi-claude" | "anthropic", _))) => "anthropic",
-        (Harness::Codex, _) | (Harness::Pi, Some(("openai" | "openai-codex", _))) => "openai",
-        (Harness::Copilot, _) | (Harness::Pi, Some(("github-copilot", _))) => "github",
-        (Harness::Pi, Some((service, _))) => service,
-        (Harness::Pi, None) => "pi",
-    }
+pub(super) fn provider(harness: Harness, model: &str) -> Option<&str> {
+    Some(match harness {
+        Harness::Claude => "anthropic",
+        Harness::Codex => "openai",
+        Harness::Copilot => "github",
+        Harness::Pi => match model
+            .split_once('/')
+            .filter(|(p, m)| !p.is_empty() && !m.is_empty())?
+        {
+            ("pi-claude" | "anthropic", _) => "anthropic",
+            ("openai" | "openai-codex", _) => "openai",
+            ("github-copilot", _) => "github",
+            (service, _) => service,
+        },
+    })
 }
 
 /// An overseer succession's walk: the caller's source posture, the
@@ -821,7 +831,7 @@ mod tests {
     /// an account's walk leaves out the account and walks the caller last.
     #[test]
     fn a_recovery_walk_leaves_the_callers_account_or_every_entry_on_its_provider() {
-        let preference = "claude:standard:high,pi:pi-claude/opus:high,pi:anthropic/claude-x:high,codex:standard:high,pi:openai/gpt-5:high,copilot:standard:high,pi:github-copilot/gpt-5:high,pi:google/gemini:high";
+        let preference = "claude:standard:high,pi:pi-claude/opus:high,pi:anthropic/claude-x:high,pi:1:high,codex:standard:high,pi:openai/gpt-5:high,copilot:standard:high,pi:github-copilot/gpt-5:high,pi:google/gemini:high";
         let caller = |harness, account: &str, model: &str| Caller {
             harness: Some(harness),
             account: Some(account.to_owned()),
@@ -838,7 +848,7 @@ mod tests {
             &'a [&'a str],
             bool,
         );
-        let rows: [Row; 5] = [
+        let rows: [Row; 6] = [
             (
                 "claude account",
                 caller(Harness::Claude, "/a/a1", "opus"),
@@ -877,6 +887,14 @@ mod tests {
                     preference: "codex:standard:high,pi:openai-codex/gpt-5.5:high,copilot:standard:high",
                 },
                 Some("copilot:standard:high"),
+                &[],
+                false,
+            ),
+            (
+                "pi provider unknown",
+                caller(Harness::Pi, "/p/root", ""),
+                Leaving::Provider { preference },
+                Some(""),
                 &[],
                 false,
             ),
