@@ -2982,6 +2982,74 @@ fn the_reducer_runs_per_repository_with_gh_repo_and_a_rising_edge_is_news_once()
     assert_eq!(baseline, Baseline::default());
 }
 
+/// A published-policy failure leaves its repository's row in place while
+/// another repository's new attention reaches the event and baseline.
+#[test]
+fn unreadable_refresh_policy_does_not_hold_the_fleet_reducer_pass() {
+    let mut world = World::new();
+    quiet_github(&mut world);
+    quiet_audits(&mut world, "owner/consumer");
+    let clock = FakeClock::new();
+    let shared = Shared::default();
+    let mut ctx = world.github_context(
+        world.settings(&[("ORCH_CONNECTED_REPOS", "owner/repo")]),
+        None,
+        &["owner/consumer"],
+        shared.clone(),
+    );
+    // Use the reducer's process contract so this row exercises the fleet
+    // pass independently of the GraphQL paths the shell reducer reads.
+    ctx.pr_watch = world.dir.path().join("reducer-replies");
+    write_executable(
+        &ctx.pr_watch,
+        "#!/bin/sh\n\
+         case \"$GH_REPO\" in\n\
+         owner/repo) printf '12\\tabcdef01\\tchanges-requested\\tChanges requested.\\n'; exit 1 ;;\n\
+         owner/consumer) printf '%s\\n' 'review-gate-error=watch-refresh-settings-unreadable value=owner/consumer' 'Could not read the consumer refresh identity.' >&2; exit 2 ;;\n\
+         *) exit 127 ;;\n\
+         esac\n",
+    );
+    let mut body = github::body(ctx);
+    let mut baseline = Baseline::default();
+    baseline.apply(set("pr-watch", "owner/repo", "12\tthreads-open"));
+    baseline.apply(set(
+        "pr-watch",
+        "owner/consumer",
+        "13\trefresh-ready:aaaa0000",
+    ));
+
+    let produced = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
+    let events = rendered(&produced);
+    let healthy_notice = "owner/repo\t12\tabcdef01\tchanges-requested\tChanges requested.";
+    let diagnostic =
+        "owner/consumer\treview-gate-error=watch-refresh-settings-unreadable value=owner/consumer";
+    assert_eq!(events[0], "EVENT pr-watch rc=2");
+    assert_eq!(events[1], healthy_notice);
+    assert!(events.iter().any(|line| line == diagnostic), "{events:?}");
+    assert_eq!(
+        baseline.get("pr-watch", "owner/repo"),
+        Some("12\tchanges-requested")
+    );
+    assert_eq!(
+        baseline.get("pr-watch", "owner/consumer"),
+        Some("13\trefresh-ready:aaaa0000")
+    );
+
+    let repeated = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
+    assert!(repeated.events.is_empty());
+    let inventory = shared.lock().unwrap();
+    let context = inventory
+        .github
+        .as_ref()
+        .unwrap()
+        .pr_watch
+        .as_ref()
+        .unwrap();
+    assert_eq!(context.rc, 2);
+    assert_eq!(context.out, healthy_notice);
+    assert!(context.err.lines().any(|line| line == diagnostic));
+}
+
 /// The recorded bytes of a merge replay: a rolling refresh has no item, so
 /// its `refresh-ready` identity is kept by number once the reducer's line
 /// clears, until the pull request merges (one `EVENT merged 1144

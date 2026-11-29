@@ -10,9 +10,10 @@
 //!
 //! The row `pr-watch <repo>` holds the `<pr>\t<kind>` keys the last
 //! complete pass saw, `refresh-ready` and `ci-failed` with their head
-//! prefix, one per line. A reducer that exits nonzero with no line is its
-//! global failure: the pass is refused as `reducer-failed`, never read as
-//! no attention.
+//! prefix, one per line. Unreadable published refresh policy leaves the
+//! repository's row intact and reports its diagnostic in the pass context.
+//! Other reducer failures with empty stdout refuse the pass as
+//! `reducer-failed`.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -114,8 +115,17 @@ pub(super) fn pass(
             continue;
         }
         if out.is_empty() {
-            // The reducer's GLOBAL failure shape (`pr-watch.sh --help`):
-            // stderr alone, and nothing of this pass can be trusted.
+            // pr-watch.sh writes its own refusal after any stderr from gh.
+            // Only its published-policy refusal leaves the fleet pass usable.
+            let diagnostic = err
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("review-gate-error="));
+            let unreadable_policy_repo = diagnostic
+                .and_then(|line| line.strip_prefix("watch-refresh-settings-unreadable value="));
+            if rc == 2 && unreadable_policy_repo == Some(repo.as_str()) {
+                continue;
+            }
             return Err(refused(
                 "reducer-failed",
                 &[("repo", repo), ("exit", &rc.to_string()), ("cause", &err)],
