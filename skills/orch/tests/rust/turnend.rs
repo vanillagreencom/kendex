@@ -2339,11 +2339,12 @@ impl World {
 #[test]
 fn a_claude_turn_end_records_and_uses_the_sessions_declared_window() {
     let world = World::launched();
-    let model = "claude-haiku-4-5";
+    let haiku = "claude-haiku-4-5";
     let declaration = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
     let unlisted = "lane-mail-check: account=unlisted";
-    for (flag, limit, tokens, window, source, code, first) in [
+    for (model, flag, limit, tokens, window, source, code, first) in [
         (
+            haiku,
             ("DISABLE_COMPACT", "1"),
             "400,000",
             210_000,
@@ -2353,6 +2354,7 @@ fn a_claude_turn_end_records_and_uses_the_sessions_declared_window() {
             unlisted,
         ),
         (
+            haiku,
             ("DISABLE_COMPACT", " TrUe "),
             "400000",
             210_000,
@@ -2362,6 +2364,7 @@ fn a_claude_turn_end_records_and_uses_the_sessions_declared_window() {
             unlisted,
         ),
         (
+            "my-gateway-opus[1m]",
             ("DISABLE_COMPACT", "1"),
             "400000",
             320_001,
@@ -2371,6 +2374,7 @@ fn a_claude_turn_end_records_and_uses_the_sessions_declared_window() {
             "lane-mail-check: context=320001",
         ),
         (
+            haiku,
             ("DISABLE_AUTO_COMPACT", "1"),
             "400000",
             210_000,
@@ -2380,7 +2384,7 @@ fn a_claude_turn_end_records_and_uses_the_sessions_declared_window() {
             "lane-mail-check: context=210000",
         ),
     ] {
-        let row = format!("{flag:?} {limit:?} {tokens}");
+        let row = format!("{model} {flag:?} {limit:?} {tokens}");
         world.untold();
         let transcript = world.transcript("t.jsonl", &[claude_usage(model, tokens)]);
         let payload = json!({"session_id": "s1", "transcript_path": transcript}).to_string();

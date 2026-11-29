@@ -412,12 +412,8 @@ pub fn read_claude_hook(path: &Path) -> Result<(Usage, Option<&'static str>), St
     let mut source = None;
     if let Usage::Measured { model, window, .. } = &mut usage
         && let Ok(max_tokens) = std::env::var(CLAUDE_DECLARED_WINDOW_SOURCE)
-        && let Some(capacity) = claude_declared_context_capacity(
-            model,
-            &max_tokens,
-            disable_compact,
-            claude_env_flag("CLAUDE_CODE_DISABLE_1M_CONTEXT"),
-        )
+        && let Some(capacity) =
+            claude_declared_context_capacity(model, &max_tokens, disable_compact)
     {
         *window = Some(capacity);
         source = Some(CLAUDE_DECLARED_WINDOW_SOURCE);

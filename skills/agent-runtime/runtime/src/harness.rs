@@ -483,17 +483,14 @@ impl Harness {
     }
 }
 
-/// Accept a declared maximum where Claude Code's rules for recognized and
-/// unrecognized IDs agree. The hook's transcript supplies a model name but
-/// cannot tell how the running Claude Code resolved it, including gateway
-/// mappings. `DISABLE_COMPACT` is required for recognized IDs, and a visible
-/// `[1m]` can override a lower maximum for unrecognized IDs.
+/// With `DISABLE_COMPACT`, Claude Code applies a positive declaration before
+/// resolving the model's context window. The transcript alone cannot establish
+/// which models honor a declaration while compaction is enabled.
 /// https://code.claude.com/docs/en/model-config#which-ids-claude_code_max_context_tokens-applies-to
 pub(crate) fn claude_declared_context_capacity(
     model: &str,
     max_tokens: &str,
     disable_compact: bool,
-    disable_1m: bool,
 ) -> Option<u64> {
     if model.is_empty() || !disable_compact {
         return None;
@@ -525,9 +522,6 @@ pub(crate) fn claude_declared_context_capacity(
     };
     const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
     if tokens.fract() != 0.0 || !(1.0..=MAX_SAFE_INTEGER).contains(&tokens) {
-        return None;
-    }
-    if tokens < 1_000_000.0 && !disable_1m && model.to_ascii_lowercase().contains("[1m]") {
         return None;
     }
     Some(tokens as u64)
@@ -924,45 +918,26 @@ mod tests {
     #[test]
     fn a_claude_declaration_is_used_only_where_settings_allow_it() {
         let rows = [
-            ("claude-haiku-4-5", "400000", true, false, Some(400_000)),
-            ("claude-haiku-4-5", "400000", false, false, None),
-            ("my-gateway-opus", "400000", false, false, None),
-            ("my-gateway-opus[1M]", "400000", true, false, None),
-            ("my-gateway-opus[1M]", "400_000", true, true, Some(400_000)),
-            (
-                "my-gateway-opus[1M]",
-                "1_200_000",
-                true,
-                false,
-                Some(1_200_000),
-            ),
-            ("my-gateway-opus", "4e5", true, false, Some(400_000)),
-            ("claude-haiku-4-5", "400,000", true, false, Some(400_000)),
-            ("claude-haiku-4-5", "400 000", true, false, Some(400_000)),
-            (
-                "claude-haiku-4-5",
-                "400\u{00a0}000",
-                true,
-                false,
-                Some(400_000),
-            ),
-            (
-                "claude-haiku-4-5",
-                "400\u{202f}000",
-                true,
-                false,
-                Some(400_000),
-            ),
-            ("claude-haiku-4-5", "1,200_000", true, false, None),
-            ("claude-haiku-4-5", "40 00", true, false, None),
-            ("my-gateway-opus", "0", true, false, None),
-            ("my-gateway-opus", "invalid", true, false, None),
+            ("claude-haiku-4-5", "400000", true, Some(400_000)),
+            ("claude-haiku-4-5", "400000", false, None),
+            ("my-gateway-opus", "400000", false, None),
+            ("my-gateway-opus[1m]", "400000", true, Some(400_000)),
+            ("my-gateway-opus", "1_200_000", true, Some(1_200_000)),
+            ("my-gateway-opus", "4e5", true, Some(400_000)),
+            ("claude-haiku-4-5", "400,000", true, Some(400_000)),
+            ("claude-haiku-4-5", "400 000", true, Some(400_000)),
+            ("claude-haiku-4-5", "400\u{00a0}000", true, Some(400_000)),
+            ("claude-haiku-4-5", "400\u{202f}000", true, Some(400_000)),
+            ("claude-haiku-4-5", "1,200_000", true, None),
+            ("claude-haiku-4-5", "40 00", true, None),
+            ("my-gateway-opus", "0", true, None),
+            ("my-gateway-opus", "invalid", true, None),
         ];
-        for (model, tokens, disable_compact, disable_1m, expected) in rows {
+        for (model, tokens, disable_compact, expected) in rows {
             assert_eq!(
-                claude_declared_context_capacity(model, tokens, disable_compact, disable_1m),
+                claude_declared_context_capacity(model, tokens, disable_compact),
                 expected,
-                "{model} {tokens} {disable_compact} {disable_1m}"
+                "{model} {tokens} {disable_compact}"
             );
         }
     }
