@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use agent_runtime::intent::Intent;
 use agent_runtime::intent::Owner;
-use agent_runtime::journal::{Progress, ProgressRecorded, intents, yielded_to};
+use agent_runtime::journal::{Progress, ProgressRecorded, find_intent, yielded_to};
 use agent_runtime::record::{self, Document};
 
 /// The intent member the lane set is recorded under.
@@ -126,16 +126,7 @@ pub(in crate::ops) fn record_lane_progress(
     doc: &mut Document,
     r: &RecordLaneProgress,
 ) -> Result<ProgressRecorded> {
-    let intents = intents(path, doc)?;
-    let index = intents
-        .iter()
-        .position(|i| i.id == r.intent_id)
-        .ok_or_else(|| {
-            Error::Runtime(agent_runtime::Error::IntentUnknown {
-                id: r.intent_id.clone(),
-            })
-        })?;
-    let mut intent = intents[index].clone();
+    let (index, mut intent) = find_intent(path, doc, &r.intent_id)?;
     if let Some(owner) = yielded_to(&intent, r.while_owner.as_ref()) {
         return Ok(ProgressRecorded {
             intent,
@@ -164,15 +155,15 @@ pub(in crate::ops) fn record_lane_progress(
         Some(current) => current.revision + 1,
         None => 1,
     };
-    let before = doc.clone();
     let value = serde_json::to_value(&next)?;
     intent
         .extra
         .insert(LANE_OBLIGATIONS.to_owned(), value.clone());
     let rows = record::array_mut(path, doc, "intents")?;
     let row = record::element_mut(path, rows, index, "intents")?;
+    let before = row.clone();
     record::set(row, LANE_OBLIGATIONS, value);
-    let progress = if record::same_document(path, doc, &before)? {
+    let progress = if record::same_document(path, row, &before)? {
         Progress::Unchanged
     } else {
         Progress::Recorded

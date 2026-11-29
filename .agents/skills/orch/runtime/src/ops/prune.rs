@@ -1,7 +1,6 @@
-//! The retention duty's fleet transition: the lane records the duty judged
-//! past the retention and the fleet-log rows past its cutoff leave the fleet
-//! state. The judgement is the duty's (`watch::retention`), made on the disk
-//! it reads; the transition is a pure function of the record and the
+//! The retention duty's fleet transition drops expired lanes and log rows
+//! and closed intents without readers. The duty (`watch::retention`) plans
+//! against the disk it reads. The transition is a pure function of the record and the
 //! request. The transition is the judgement's commit: an item's rows leave,
 //! and the item is confirmed for the removal of its record, only while every
 //! row of the item still equals the row the judgement read; a row a writer
@@ -9,7 +8,9 @@
 //! one function, which the duty also reads before the transition to archive
 //! what it will drop.
 
-use agent_runtime::record::{self, Document};
+use agent_runtime::intent::{EffectOp, Intent};
+use agent_runtime::record::{Document, Locking};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use agent_runtime::clock;
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::Result;
-use agent_runtime::journal::Env;
+use agent_runtime::journal::{self, Env};
 
 fn field<'a>(record: &'a Value, key: &str) -> Option<&'a str> {
     record.get(key).and_then(Value::as_str)
@@ -51,76 +52,217 @@ pub struct RecordsPruned {
     pub fleet_log: usize,
 }
 
+pub(crate) struct RetentionRequest {
+    pub records: PruneRecords,
+    /// Closed intent rows exactly as the duty archived them.
+    pub intents: Vec<Value>,
+}
+
+pub(crate) struct RetentionPruned {
+    pub records: RecordsPruned,
+    pub intents: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Dropped {
     pub lanes: Vec<Value>,
     pub fleet_log: Vec<Value>,
+    pub intents: Vec<Value>,
 }
 
 impl Dropped {
     pub fn is_empty(&self) -> bool {
-        self.lanes.is_empty() && self.fleet_log.is_empty()
+        self.lanes.is_empty() && self.fleet_log.is_empty() && self.intents.is_empty()
     }
 
     /// The archive's `records.json`.
-    pub fn records(&self) -> Value {
-        serde_json::json!({"fleet_log": self.fleet_log, "lanes": self.lanes})
+    pub fn records(self) -> Value {
+        let mut records = Document::from_iter([
+            ("fleet_log".to_owned(), Value::Array(self.fleet_log)),
+            ("lanes".to_owned(), Value::Array(self.lanes)),
+        ]);
+        if !self.intents.is_empty() {
+            records.insert("intents".to_owned(), Value::Array(self.intents));
+        }
+        Value::Object(records)
     }
 }
 
-fn item_rows(lanes: &[Value], item: &str) -> Vec<Value> {
-    lanes
-        .iter()
-        .filter(|lane| field(lane, "item") == Some(item))
-        .cloned()
-        .collect()
+pub fn lane_intent(row: &Value) -> bool {
+    field(row, "op").is_some_and(|op| {
+        op == EffectOp::LaunchSession.word() || op == EffectOp::CloseResources.word()
+    })
 }
 
-/// The planned items whose rows in `lanes` still equal the plan's.
-fn confirmed<'a>(lanes: &[Value], r: &'a PruneRecords) -> Vec<&'a PlannedRows> {
-    r.lanes
-        .iter()
-        .filter(|planned| item_rows(lanes, &planned.item) == planned.rows)
-        .collect()
+pub fn open_intent(row: &Value) -> bool {
+    match row.get("reconciled") {
+        Some(Value::String(word)) if word == "intent-stale" => false,
+        None | Some(Value::Null) => !matches!(field(row, "outcome"), Some("confirmed" | "failed")),
+        Some(_) => true,
+    }
 }
 
-/// Whether the lane record at `index` leaves: every record but the first
-/// (its `launched_at` is the fleet start) of a confirmed item the request
-/// drops.
-fn lane_leaves(index: usize, lane: &Value, confirmed: &[&PlannedRows]) -> bool {
-    let item = field(lane, "item").unwrap_or("");
-    index > 0 && confirmed.iter().any(|p| p.drop && p.item == item)
+pub fn expired(path: &Path, row: &Value, cutoff: u64) -> Option<Intent> {
+    let end = field(row, "completed_at").and_then(clock::epoch_secs)?;
+    if end >= cutoff || open_intent(row) {
+        return None;
+    }
+    let intent = Intent::deserialize(row).ok()?;
+    let lane_set = super::LaneObligationRecord::of(path, &intent).ok()?;
+    (!intent.open()
+        && !intent
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.owner != "sent" && !notice.owner.starts_with("unsent:"))
+        && intent
+            .obligations
+            .as_ref()
+            .is_none_or(|set| set.standing.is_empty())
+        && lane_set.is_none_or(|set| set.standing.is_empty()))
+    .then_some(intent)
 }
 
-/// Whether the fleet log row leaves: its `at` parses and is before the
-/// cutoff; a row with no readable `at` stays.
-fn row_leaves(row: &Value, r: &PruneRecords) -> bool {
-    field(row, "at")
-        .and_then(clock::epoch_secs)
-        .is_some_and(|at| at < r.cutoff)
+pub fn controller_pending(doc: &Document) -> bool {
+    doc.get("controller")
+        .and_then(|row| row.get("pending"))
+        .is_some_and(|pending| !pending.is_null())
+        || doc.get("pending").is_some_and(|pending| !pending.is_null())
 }
 
-/// The selection, each array read as the record holds it.
-pub fn dropped(path: &Path, doc: &Document, r: &PruneRecords) -> Result<Dropped> {
-    let mut out = Dropped::default();
-    if let Some(lanes) = record::field::<Vec<Value>>(path, doc, "lanes")? {
-        let confirmed = confirmed(&lanes, r);
-        out.lanes = lanes
+pub fn queue(doc: &Document) -> impl Iterator<Item = &str> {
+    doc.get("launch_queue")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn array<'a>(path: &Path, doc: &'a Document, key: &str) -> Result<&'a [Value]> {
+    match doc.get(key) {
+        Some(Value::Array(rows)) => Ok(rows),
+        Some(Value::Null) | None => Ok(&[]),
+        Some(_) => Err(agent_runtime::Error::RecordShape {
+            path: path.to_path_buf(),
+            field: key.to_owned(),
+            reason: agent_runtime::error::ShapeReason::TypeMismatch,
+            cause: "expected an array".to_owned(),
+        }
+        .into()),
+    }
+}
+
+#[derive(Default)]
+struct Selection {
+    confirmed: Vec<String>,
+    lanes: Vec<usize>,
+    log: Vec<usize>,
+    intents: Vec<usize>,
+}
+
+fn selection(
+    path: &Path,
+    doc: &Document,
+    r: &PruneRecords,
+    expected_intents: &[Value],
+) -> Result<Selection> {
+    let lanes = array(path, doc, "lanes")?;
+    let intents = array(path, doc, "intents")?;
+    let mut held: BTreeSet<&str> = queue(doc).collect();
+    let mut open_controller = false;
+    for intent in intents {
+        if !open_intent(intent) {
+            continue;
+        }
+        if lane_intent(intent) {
+            held.extend(field(intent, "target"));
+        } else {
+            open_controller = true;
+        }
+    }
+    let mut lane_actions = BTreeMap::new();
+    let mut out = Selection::default();
+    for planned in &r.lanes {
+        let current = lanes
             .iter()
-            .enumerate()
-            .filter(|(index, lane)| lane_leaves(*index, lane, &confirmed))
-            .map(|(_, lane)| lane.clone())
-            .collect();
+            .filter(|lane| field(lane, "item") == Some(planned.item.as_str()));
+        if !held.contains(planned.item.as_str()) && current.eq(&planned.rows) {
+            lane_actions.insert(planned.item.as_str(), planned.drop);
+            out.confirmed.push(planned.item.clone());
+        }
     }
-    if let Some(rows) = record::field::<Vec<Value>>(path, doc, "fleet_log")? {
-        out.fleet_log = rows.into_iter().filter(|row| row_leaves(row, r)).collect();
+    out.lanes = lanes
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, lane)| {
+            field(lane, "item").and_then(|item| lane_actions.get(item)) == Some(&true)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    out.log = array(path, doc, "fleet_log")?
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            field(row, "at")
+                .and_then(clock::epoch_secs)
+                .is_some_and(|at| at < r.cutoff)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let planned: BTreeMap<_, _> = expected_intents
+        .iter()
+        .filter_map(|row| Some((field(row, "id")?, row)))
+        .collect();
+    for (index, row) in intents.iter().enumerate() {
+        let Some(expected) = field(row, "id").and_then(|id| planned.get(id)) else {
+            continue;
+        };
+        if *expected != row || expired(path, row, r.cutoff).is_none() {
+            continue;
+        }
+        let eligible = if lane_intent(row) {
+            field(row, "target").is_some_and(|item| lane_actions.contains_key(item))
+        } else {
+            !open_controller && !controller_pending(doc)
+        };
+        if eligible {
+            out.intents.push(index);
+        }
     }
     Ok(out)
 }
 
-/// The transition: what [`dropped`] selects leaves `lanes[]` and
-/// `fleet_log[]`, each array written back only when a member leaves, so a
-/// fresh fleet record (`state init --fleet` writes neither array) and a
+/// The selection, each array read as the record holds it.
+pub fn dropped(path: &Path, doc: &Document, r: &PruneRecords) -> Result<Dropped> {
+    let selected = selection(path, doc, r, &[])?;
+    let rows = |key, indices: Vec<usize>| -> Result<Vec<Value>> {
+        let source = array(path, doc, key)?;
+        Ok(indices
+            .into_iter()
+            .map(|index| source[index].clone())
+            .collect())
+    };
+    Ok(Dropped {
+        lanes: rows("lanes", selected.lanes)?,
+        fleet_log: rows("fleet_log", selected.log)?,
+        intents: Vec::new(),
+    })
+}
+
+fn retain(doc: &mut Document, key: &str, indices: &[usize]) {
+    if let Some(Value::Array(rows)) = doc.get_mut(key) {
+        let mut removed = indices.iter().peekable();
+        let mut index = 0;
+        rows.retain(|_| {
+            let keep = removed.next_if_eq(&&index).is_none();
+            index += 1;
+            keep
+        });
+    }
+}
+
+/// The transition: what [`dropped`] selects leaves the corresponding array, so a
+/// fresh fleet record with no arrays and a
 /// pass that drops nothing leave the document as found and the store
 /// writes nothing. The request's epoch second is the clock.
 pub fn prune_records(
@@ -129,33 +271,55 @@ pub fn prune_records(
     r: &PruneRecords,
     _env: &Env,
 ) -> Result<RecordsPruned> {
-    let lanes = record::field::<Vec<Value>>(path, doc, "lanes")?.unwrap_or_default();
-    let confirmed = confirmed(&lanes, r);
-    let mut pruned = RecordsPruned {
-        lanes: Vec::new(),
-        confirmed: confirmed.iter().map(|p| p.item.clone()).collect(),
-        fleet_log: 0,
+    prune(path, doc, r, &[]).map(|pruned| pruned.records)
+}
+
+/// Retention's archive is tied to one plan. A stale journal commit leaves
+/// it for the next pass to read and archive again.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the retention-only archive plan commits once through the journal"
+)]
+pub(crate) fn apply_retention(
+    path: &Path,
+    request: RetentionRequest,
+    locking: Locking,
+) -> Result<RetentionPruned> {
+    let checked = super::Request::PruneRecords(request.records);
+    super::target_kind(path, &checked)?;
+    let super::Request::PruneRecords(records) = checked else {
+        unreachable!("the retention request checks the prune-records target");
     };
-    let mut kept = Vec::with_capacity(lanes.len());
-    for (index, lane) in lanes.into_iter().enumerate() {
-        if lane_leaves(index, &lane, &confirmed) {
-            pruned
-                .lanes
-                .push(field(&lane, "item").unwrap_or("").to_owned());
-        } else {
-            kept.push(lane);
-        }
-    }
-    if !pruned.lanes.is_empty() {
-        record::set(doc, "lanes", kept);
-    }
-    if let Some(rows) = record::field::<Vec<Value>>(path, doc, "fleet_log")? {
-        let before = rows.len();
-        let kept: Vec<Value> = rows.into_iter().filter(|row| !row_leaves(row, r)).collect();
-        pruned.fleet_log = before - kept.len();
-        if pruned.fleet_log > 0 {
-            record::set(doc, "fleet_log", kept);
-        }
-    }
+    journal::commit(path, locking, &|| {}, |doc| {
+        crate::state::queue_read(path, doc)?;
+        prune(path, doc, &records, &request.intents)
+    })
+}
+
+fn prune(
+    path: &Path,
+    doc: &mut Document,
+    r: &PruneRecords,
+    expected_intents: &[Value],
+) -> Result<RetentionPruned> {
+    let selected = selection(path, doc, r, expected_intents)?;
+    let labels = |key, member, indices: &[usize]| -> Result<Vec<String>> {
+        let source = array(path, doc, key)?;
+        Ok(indices
+            .iter()
+            .filter_map(|&index| field(&source[index], member).map(str::to_owned))
+            .collect())
+    };
+    let pruned = RetentionPruned {
+        records: RecordsPruned {
+            lanes: labels("lanes", "item", &selected.lanes)?,
+            confirmed: selected.confirmed,
+            fleet_log: selected.log.len(),
+        },
+        intents: labels("intents", "id", &selected.intents)?,
+    };
+    retain(doc, "lanes", &selected.lanes);
+    retain(doc, "fleet_log", &selected.log);
+    retain(doc, "intents", &selected.intents);
     Ok(pruned)
 }

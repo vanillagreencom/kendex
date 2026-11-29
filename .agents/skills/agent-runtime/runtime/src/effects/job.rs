@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::obligations::{Discharge, JobEnd, JobHandle, SidecarRead};
-use super::{Bootstrap, Operation, POLL, Reading, Run, Word, fleet_view, read_intent};
+use super::{Bootstrap, Operation, POLL, Reading, Run, Word, fleet_view_matching, read_intent};
 use crate::controller::WatchJob;
 use crate::error::{Error, Result};
 use crate::intent::Intent;
@@ -2178,11 +2178,10 @@ pub fn send_unanswered_notices(run: &Run) -> Result<Vec<NoticeUnmarked>> {
 /// Send each notice `due` picks on a closed intent whose owner is gone, and
 /// mark it; `last` makes a send with no answer final.
 fn send_notices(run: &Run, due: fn(&Notice) -> bool, last: bool) -> Result<Vec<NoticeUnmarked>> {
-    let owed: Vec<Intent> = fleet_view(run.path)?
-        .intents
-        .into_iter()
-        .filter(|i| !i.open() && i.notice.as_ref().is_some_and(due))
-        .collect();
+    let owed = fleet_view_matching(run.path, |i| {
+        !i.open() && i.notice.as_ref().is_some_and(due)
+    })?
+    .intents;
     let mut unmarked = Vec::new();
     for intent in owed {
         match super::owner(&intent) {

@@ -17,7 +17,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -265,6 +265,12 @@ impl Guard {
 /// unversioned workflow state) starts here and then hands a versioned value to
 /// [`split_meta`].
 pub fn read_value(path: &Path) -> Result<Option<Value>> {
+    read_text(path)?
+        .map(|text| parse_value(path, &text))
+        .transpose()
+}
+
+fn read_text(path: &Path) -> Result<Option<String>> {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -273,11 +279,14 @@ pub fn read_value(path: &Path) -> Result<Option<Value>> {
     let mut text = String::new();
     file.read_to_string(&mut text)
         .map_err(|e| Error::io("read", path, e))?;
-    let value: Value = serde_json::from_str(&text).map_err(|source| Error::Json {
+    Ok(Some(text))
+}
+
+fn parse_value(path: &Path, text: &str) -> Result<Value> {
+    serde_json::from_str(text).map_err(|source| Error::Json {
         path: path.to_path_buf(),
         source,
-    })?;
-    Ok(Some(value))
+    })
 }
 
 /// Take `record_version` and `revision` off a record value, refusing a
@@ -439,6 +448,10 @@ pub fn write<T: Serialize>(
 /// Write `value` to a fresh temporary file beside `path`, created
 /// exclusively, then rename it over `path`.
 pub fn replace_atomically(path: &Path, value: &Value) -> Result<()> {
+    replace_serialized_atomically(path, value)
+}
+
+fn replace_serialized_atomically(path: &Path, value: &impl Serialize) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| Error::io("create-dir", parent, e))?;
     let base = path
@@ -458,17 +471,30 @@ pub fn replace_atomically(path: &Path, value: &Value) -> Result<()> {
             Err(e) => return Err(Error::io("create-temp", &candidate, e)),
         }
     };
-    let text = serde_json::to_string_pretty(value).map_err(|source| Error::Json {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let written = file
-        .write_all(text.as_bytes())
-        .and_then(|_| file.write_all(b"\n"))
-        .and_then(|_| file.sync_all());
+    let written = (|| {
+        let mut writer = BufWriter::new(&mut file);
+        serde_json::to_writer_pretty(&mut writer, value).map_err(|source| {
+            if source.is_io() {
+                Error::io("write-temp", &temp_path, source.into())
+            } else {
+                Error::Json {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            }
+        })?;
+        writer
+            .write_all(b"\n")
+            .and_then(|_| writer.flush())
+            .map_err(|e| Error::io("write-temp", &temp_path, e))
+    })()
+    .and_then(|_| {
+        file.sync_all()
+            .map_err(|e| Error::io("write-temp", &temp_path, e))
+    });
     if let Err(e) = written {
         let _ = fs::remove_file(&temp_path);
-        return Err(Error::io("write-temp", &temp_path, e));
+        return Err(e);
     }
     drop(file);
     if let Err(e) = fs::rename(&temp_path, path) {
@@ -596,10 +622,17 @@ fn shape(path: &Path, field: &str, reason: ShapeReason, cause: impl Into<String>
 pub fn field<T: DeserializeOwned>(path: &Path, doc: &Document, key: &str) -> Result<Option<T>> {
     match doc.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => serde_json::from_value(value.clone())
-            .map(Some)
-            .map_err(|e| shape(path, key, ShapeReason::TypeMismatch, e.to_string())),
+        Some(value) => decode_field(path, key, value).map(Some),
     }
+}
+
+/// Decode a field detached from its document with the same refusal as `field`.
+pub fn decode_field<'de, T: serde::Deserialize<'de>>(
+    path: &Path,
+    key: &str,
+    value: impl serde::Deserializer<'de, Error = serde_json::Error>,
+) -> Result<T> {
+    T::deserialize(value).map_err(|e| shape(path, key, ShapeReason::TypeMismatch, e.to_string()))
 }
 
 /// Null `key` where `doc` holds it; an absent optional field gains no null.
@@ -713,9 +746,12 @@ pub fn cksum(bytes: &[u8]) -> u32 {
 /// `record_version` or `revision` `record-stamped`. Every field is read
 /// when its reader needs it.
 pub fn read_document(path: &Path) -> Result<Option<Document>> {
-    let Some(value) = read_value(path)? else {
-        return Ok(None);
-    };
+    read_value(path)?
+        .map(|value| document(path, value))
+        .transpose()
+}
+
+fn document(path: &Path, value: Value) -> Result<Document> {
     let Value::Object(doc) = value else {
         return Err(shape(
             path,
@@ -738,7 +774,7 @@ pub fn read_document(path: &Path) -> Result<Option<Document>> {
             &[("path", &path.display().to_string()), ("key", key)],
         ));
     }
-    Ok(Some(doc))
+    Ok(doc)
 }
 
 /// Run `f` under the lock beside `path` (`<path>.lock`), bounded by
@@ -777,35 +813,115 @@ pub fn store(path: &Path, read: &Document, doc: &Document, locking: Locking) -> 
     locked(path, locking, || {
         match read_value(path)? {
             Some(Value::Object(current)) if current == *read => {}
-            _ => {
-                return Err(Error::refused(
-                    "record-changed",
-                    &[("path", &path.display().to_string())],
-                ));
-            }
+            _ => return Err(record_changed(path)),
         }
         if !unchanged {
-            replace_atomically(path, &Value::Object(doc.clone()))?;
+            replace_serialized_atomically(path, doc)?;
         }
         Ok(())
     })
+}
+
+fn record_changed(path: &Path) -> Error {
+    Error::refused("record-changed", &[("path", &path.display().to_string())])
+}
+
+/// Keep the read's text for the locked check while the caller edits its only
+/// parsed document. The ordered serialization detects a no-op independently
+/// of how the file was formatted.
+pub(crate) struct DocumentRead {
+    text: String,
+    ordered: Vec<u8>,
+}
+
+impl DocumentRead {
+    pub(crate) fn load(path: &Path) -> Result<Option<(Document, Self)>> {
+        let Some(text) = read_text(path)? else {
+            return Ok(None);
+        };
+        let doc = document(path, parse_value(path, &text)?)?;
+        let ordered = serialized(path, &doc)?;
+        Ok(Some((doc, Self { text, ordered })))
+    }
+
+    pub(crate) fn store(self, path: &Path, doc: &Document, locking: Locking) -> Result<()> {
+        let unchanged = matches_serialized(path, doc, &self.ordered)?;
+        drop(self.ordered);
+        locked(path, locking, || {
+            if !matches_file(path, self.text.as_bytes())? {
+                // An older writer can reformat a file without changing its
+                // value. Keep the same check as `store` for this slower path.
+                let Some(current) = read_value(path)? else {
+                    return Err(record_changed(path));
+                };
+                if current != parse_value(path, &self.text)? {
+                    return Err(record_changed(path));
+                }
+            }
+            drop(self.text);
+            if !unchanged {
+                replace_serialized_atomically(path, doc)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn matches_file(path: &Path, mut expected: &[u8]) -> Result<bool> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::io("open", path, e)),
+    };
+    let mut reader = BufReader::new(file);
+    loop {
+        let bytes = reader.fill_buf().map_err(|e| Error::io("read", path, e))?;
+        if bytes.is_empty() {
+            return Ok(expected.is_empty());
+        }
+        let Some(rest) = expected.strip_prefix(bytes) else {
+            return Ok(false);
+        };
+        expected = rest;
+        let count = bytes.len();
+        reader.consume(count);
+    }
 }
 
 /// Whether two documents are one record byte for byte, key order included:
 /// what the store's no-change check compares, and what a
 /// transition compares before it reports a record changed.
 pub fn same_document(path: &Path, a: &Document, b: &Document) -> Result<bool> {
-    Ok(serialized(path, a)? == serialized(path, b)?)
+    matches_serialized(path, b, &serialized(path, a)?)
 }
 
-/// The bytes the record writer puts on disk for `doc`, key order included:
-/// the form the no-change check compares, since two documents equal as
-/// values are different records once a key moved.
-fn serialized(path: &Path, doc: &Document) -> Result<Vec<u8>> {
-    serde_json::to_vec_pretty(doc).map_err(|source| Error::Json {
+pub(crate) fn serialized(path: &Path, doc: &Document) -> Result<Vec<u8>> {
+    serde_json::to_vec(doc).map_err(|source| Error::Json {
         path: path.to_path_buf(),
         source,
     })
+}
+
+pub(crate) fn matches_serialized(path: &Path, doc: &Document, expected: &[u8]) -> Result<bool> {
+    struct Comparison<'a>(Option<&'a [u8]>);
+
+    impl Write for Comparison<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.and_then(|rest| rest.strip_prefix(bytes));
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut comparison = Comparison(Some(expected));
+    serde_json::to_writer(&mut comparison, doc).map_err(|source| Error::Json {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(comparison.0.is_some_and(<[u8]>::is_empty))
 }
 
 /// How many fresh reads a re-applied write takes before a document that keeps
@@ -1221,6 +1337,47 @@ mod tests {
         set(&mut doc, "cycles", 7);
         store(&path, &read, &doc, Locking::FLOCK).unwrap();
         assert_eq!(document(&path)["cycles"], Value::from(7));
+    }
+
+    #[test]
+    fn journal_commits_check_concurrent_writers_even_on_no_ops() {
+        let dir = tempfile::tempdir().unwrap();
+        for (current, expected) in [
+            (DOC.trim_end(), Ok(())),
+            (
+                r#"{"phase":"dev","stages":[],"cycles":0,"issue_id":"KEN-1"}"#,
+                Ok(()),
+            ),
+            (
+                r#"{"phase":"dev","stages":[],"cycles":5,"issue_id":"KEN-1"}"#,
+                Err("record-changed"),
+            ),
+        ] {
+            let path = write_doc(dir.path(), DOC);
+            let result = crate::journal::commit(
+                &path,
+                Locking::FLOCK,
+                &|| fs::write(&path, current).unwrap(),
+                |_| Ok::<_, Error>(()),
+            );
+            assert_eq!(result.map_err(|e| e.key()), expected);
+            assert_eq!(fs::read_to_string(&path).unwrap(), current);
+        }
+    }
+
+    #[test]
+    fn journal_commits_persist_order_only_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_doc(dir.path(), DOC);
+        crate::journal::commit(&path, Locking::FLOCK, &|| {}, |doc| {
+            let cycles = doc.shift_remove("cycles").unwrap();
+            set(doc, "cycles", cycles);
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+        let current = document(&path);
+        assert_eq!(current["cycles"], Value::from(0));
+        assert_eq!(keys(&current).last().map(String::as_str), Some("cycles"));
     }
 
     /// A file stamped with the versioned form's meta keys is no document:

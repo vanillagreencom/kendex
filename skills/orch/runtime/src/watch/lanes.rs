@@ -1037,15 +1037,27 @@ fn lane_refused(key: &'static str, fields: &[(&str, &str)]) -> crate::error::Err
 
 /// The fleet state at `path` as a lane verb or the stray sweep reads it: a
 /// snapshot, never written back; no fleet state refuses `fleet-missing`.
+pub fn read_fleet(path: &Path) -> crate::error::Result<FleetState> {
+    read_fleet_if_present(path)?
+        .ok_or_else(|| lane_refused("fleet-missing", &[("path", &path.display().to_string())]))
+}
+
 #[allow(
     clippy::disallowed_methods,
-    reason = "a lane verb's or the stray sweep's one read of the fleet state, a snapshot it judges; it acts on nothing"
+    reason = "the watch's observation and lane readers take one fleet snapshot"
 )]
-pub fn read_fleet(path: &Path) -> crate::error::Result<FleetState> {
-    state::load(path)?
-        .map(|snapshot| <FleetState as state::Record>::view(path, &snapshot.doc))
-        .transpose()?
-        .ok_or_else(|| lane_refused("fleet-missing", &[("path", &path.display().to_string())]))
+pub(super) fn read_fleet_if_present(path: &Path) -> crate::error::Result<Option<FleetState>> {
+    let Some(mut snapshot) = state::load(path)? else {
+        return Ok(None);
+    };
+    // Move the journal into the typed view to release the raw snapshot
+    // before a duty starts work.
+    let intents = snapshot.doc.shift_remove("intents").unwrap_or(Value::Null);
+    let mut fleet = snapshot.view::<FleetState>(path)?;
+    drop(snapshot);
+    fleet.intents = agent_runtime::record::decode_field::<Option<_>>(path, "intents", intents)?
+        .unwrap_or_default();
+    Ok(Some(fleet))
 }
 
 /// The item's one in-flight lane record: none refuses `lane-missing`, two
