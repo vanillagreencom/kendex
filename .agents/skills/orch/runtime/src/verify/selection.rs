@@ -104,7 +104,8 @@
 //!    (`missing_required`); the runs are the bound runs and the runs of
 //!    every workflow a named context's member ran in, whatever their
 //!    event, each failure reading those its `Replacements` admits.
-//!    Otherwise every member and every run.
+//!    `judge` settles an empty required set for `verify-pr` before
+//!    selection. The other calls consider every member and every run.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -188,6 +189,21 @@ pub(super) struct AbsenceFacts {
     pub(super) gating_rules: usize,
     pub(super) protected: bool,
     pub(super) runs: usize,
+}
+
+impl AbsenceFacts {
+    pub(super) fn of(evidence: &Evidence, required: &RequiredEvidence) -> Self {
+        Self {
+            active_workflows: required.active_workflows(),
+            gating_rules: required.gating_rules(),
+            protected: required.protected(),
+            runs: evidence.runs().len(),
+        }
+    }
+
+    pub(super) fn no_ci(self) -> bool {
+        self.active_workflows == 0 && self.gating_rules == 0 && !self.protected && self.runs == 0
+    }
 }
 
 /// The selection the classification reads.
@@ -869,14 +885,7 @@ pub(super) fn select(evidence: &Evidence, caller: Caller) -> (Selection<'_>, Vec
         linked: Some(run.id()),
         replacements: Replacements::AnyRun,
     };
-    let absence = |req: &RequiredEvidence| {
-        Some(AbsenceFacts {
-            active_workflows: req.active_workflows(),
-            gating_rules: req.gating_rules(),
-            protected: req.protected(),
-            runs: evidence.runs().len(),
-        })
-    };
+    let absence = |req: &RequiredEvidence| Some(AbsenceFacts::of(evidence, req));
     let selection = match evidence.required() {
         Some(req) if unresolved.is_some() => Selection {
             members: unresolved

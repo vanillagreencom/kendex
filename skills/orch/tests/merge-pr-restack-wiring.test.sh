@@ -237,10 +237,26 @@ esac
 case "$2" in
   status) exit 0 ;;
   user) printf '{"login":"fixture"}\n' ;;
-  view) printf '{"state":"OPEN","baseRefName":"main"}\n' ;;
+  view)
+    base=${SUBMIT_FIXTURE_BASE:-main}
+    if [[ -n "${SUBMIT_FIXTURE_RETARGET:-}" ]]; then
+      if [[ -f "$SUBMIT_FIXTURE_RETARGET" ]]; then
+        base=uncovered
+      elif [[ "$*" == *--json\ baseRefName,state ]]; then
+        # The mode read sees the former base, then the PR is retargeted
+        # without changing its head.
+        touch "$SUBMIT_FIXTURE_RETARGET"
+      fi
+    fi
+    jq -cn --arg base "$base" --arg head "${SUBMIT_FIXTURE_HEAD:-}" \
+      '{number:42,state:"OPEN",baseRefName:$base,headRefOid:$head}' ;;
   'repos/o/r/rules/branches/main?per_page=100&page=1')
     printf '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI"}]}},{"type":"merge_queue"}]\n' ;;
-  'repos/o/r/branches/main') printf '{"name":"main","commit":{"sha":"0000000000000000000000000000000000000000","commit":{"committer":{"date":"2026-01-01T00:00:00Z"}}},"protected":true,"protection":{"enabled":true,"required_status_checks":{"enforcement_level":"off","contexts":[],"checks":[]}}}\n' ;;
+  'repos/o/r/rules/branches/other?per_page=100&page=1')
+    printf '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI"},{"context":"other-only"}]}},{"type":"merge_queue"}]\n' ;;
+  'repos/o/r/rules/branches/uncovered?per_page=100&page=1') printf '[]\n' ;;
+  'repos/o/r/rules/branches/unreadable?per_page=100&page=1') printf 'gh: HTTP 503\n' >&2; exit 1 ;;
+  'repos/o/r/branches/main'|'repos/o/r/branches/uncovered'|'repos/o/r/branches/other') printf '{"name":"main","commit":{"sha":"0000000000000000000000000000000000000000","commit":{"committer":{"date":"2026-01-01T00:00:00Z"}}},"protected":true,"protection":{"enabled":true,"required_status_checks":{"enforcement_level":"off","contexts":[],"checks":[]}}}\n' ;;
   *) exit 9 ;;
 esac
 SH
@@ -251,8 +267,9 @@ assert_eq "$CI_RESOLVED" validate-mode=ci 'a covered restack resolves to pending
 CI_OUT="$(PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CI_COMMAND" "$CI_WT" main -)" || fixture_failed ci-start
 CI_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$CI_OUT")"
 CI_RECORD="$(live "$RESTACK_DOC" "$RECORD" "$CI_WT" main "$CI_DIR")" || fixture_failed ci-record
+CI_HEAD="$(git -C "$CI_WT" rev-parse HEAD)"
 assert_contains "$CI_RECORD" 'validate-mode=ci selection=unreported verdict=pending' 'restack records pending proof, not a local pass'
-assert_contains "$CI_RECORD" "head=$(git -C "$CI_WT" rev-parse HEAD)" 'restack CI record binds the restacked head'
+assert_contains "$CI_RECORD" "head=$CI_HEAD" 'restack CI record binds the restacked head'
 # A docs-only branch resolves docs at the restack's base, and the document's
 # range start runs it as docs to a pass: no CI read, so no gh stands in.
 DOCS_WT="$(make_worktree docs-restack)" || fixture_failed docs-worktree
@@ -268,33 +285,144 @@ DOCS_RECORD="$(live "$RESTACK_DOC" "$RECORD" "$DOCS_WT" main "$DOCS_DIR")" || fi
 assert_eq "$(sed -n 's/^state=done .*\(validate=[A-Za-z-]*\).*$/\1/p' <<<"$DOCS_OUT") ${DOCS_RECORD%% *}" \
   'validate=pass validate-mode=docs' "the document's range start runs a docs-only head as docs to a pass"
 
-# Pending validation comes from an accepted receipt or a run submit starts.
-# Execute the workflow's binding and no-CI check against the real run record.
-submit_none_check() { # DOC SOURCE
-  local block binding mode=ci
-  block="$(awk '/^```bash/ {inside=1; block=""; next} /^```/ && inside {if (index(block, "submit-pr: ci-uncovered")) {printf "%s", block; exit} inside=0} inside {block=block $0 ORS}' "$1")"
-  [[ -n "$block" ]] || return 2
-  if [[ "$2" == run ]]; then
-    binding="$(awk '/^```bash/ {inside=1; block=""; next} /^```/ && inside {if (index(block, "SUBMIT_VALIDATE_RECORD=")) {printf "%s", block; exit} inside=0} inside {block=block $0 ORS}' "$1")"
-    [[ -n "$binding" ]] || return 2
+SUBMIT_DOC="$REPO_ROOT/skills/orch/workflows/submit-pr.md"
+submit_fence() { # NEEDLE
+  awk -v needle="$1" '
+    /^[[:space:]]*```bash/ {inside=1; block=""; next}
+    /^[[:space:]]*```/ && inside {if (index(block, needle)) {printf "%s", block; found=1; exit} inside=0}
+    inside {block=block $0 ORS}
+    END {if (!found) exit 2}
+  ' "$SUBMIT_DOC"
+}
+
+submit_ci_fence() { # NEEDLE
+  local block
+  block="$(submit_fence "$1")" || return 2
+  block="${block//\[BASE_BRANCH_FROM_PREVIOUS_COMMAND\]/main}"
+  block="${block//\[WORKTREE_PATH\]/$CI_WT}"
+  block="${block//\[PR_NUMBER\]/42}"
+  block="${block//\[ISSUE_ID\]/KEN-1}"
+  printf '%s\n' "$block"
+}
+
+submit_ci_fences() { # NEEDLES...
+  local needle
+  for needle in "$@"; do
+    submit_ci_fence "$needle" || return 2
+  done
+}
+
+run_submit_ci() { # BLOCK LIVE_BASE LIVE_HEAD RETARGET REPLY PRIOR_MODE
+  (cd "$CI_WT" && env -u ORCH_PR_ORDER -u DEV_VALIDATE_CI_CONTEXT "${INSTALL[@]}" \
+    PATH="$TMP_ROOT/ci-bin:$PATH" ORCH_STATE_DIR="$CI_WT/tmp" \
+    SUBMIT_HEAD="$CI_HEAD" SUBMIT_VALIDATE_MODE="$6" SUBMIT_CI_BASE= SUBMIT_CI_REPLY="$5" \
+    SUBMIT_FIXTURE_BASE="$2" SUBMIT_FIXTURE_HEAD="$3" SUBMIT_FIXTURE_RETARGET="$4" \
+    "$BASH" -euo pipefail -c "$1")
+}
+
+# Exercise the actual submit guard for the empty required-set results of
+# verify-pr. Pending validation may come from a dev receipt or submit's run.
+submit_empty_check() { # SOURCE MODE VERDICT
+  local block binding reply mode="$2"
+  block="$(submit_fence 'SUBMIT_CI_EMPTY=')" || return 2
+  if [[ "$1" == run ]]; then
+    binding="$(submit_fence 'SUBMIT_VALIDATE_RECORD=')" || return 2
     binding="${binding//.agents\/skills\/orch\/scripts\//$REPO_ROOT/skills/orch/scripts/}"
     binding="${binding//\[RUN_DIR\]/$CI_DIR}"
     block="$binding"$'\n'"$block"
     mode=
   fi
+  reply="$(jq -cn --arg verdict "$3" '{result:{status:"complete",verdict:$verdict,checks:[]}}')" || return 2
   # The record read runs the built runtime from its cache, which
   # AGENT_RUNTIME_CACHE names, else XDG_CACHE_HOME, else HOME's ~/.cache; an
   # empty value falls through to the next.
   env -i PATH="$PATH" HOME="$HOME" AGENT_RUNTIME_CACHE="${AGENT_RUNTIME_CACHE-}" XDG_CACHE_HOME="${XDG_CACHE_HOME-}" \
-    SUBMIT_VALIDATE_MODE="$mode" "$BASH" -uc "$block"
+    SUBMIT_CANDIDATE_HEAD="$CI_HEAD" SUBMIT_VALIDATE_MODE="$mode" SUBMIT_CI_REPLY="$reply" "$BASH" -euc "$block"
 }
-SUBMIT_DOC="$REPO_ROOT/skills/orch/workflows/submit-pr.md"
-for source in receipt run; do
-  none_rc=0
-  submit_none_check "$SUBMIT_DOC" "$source" > "$TMP_ROOT/submit-none-$source.out" 2> "$TMP_ROOT/submit-none-$source.err" || none_rc=$?
-  # Submit's caller consumes this keyed refusal, not the runner's read errors.
-  assert_eq "$none_rc $(sed -n 's/^submit-pr: ci-uncovered cause=//p' "$TMP_ROOT/submit-none-$source.err")" '1 no-required-ci' "a pending ci $source blocks submit when the live CI wait has verdict=none"
+for verdict in none pass; do
+  for source in receipt run; do
+    empty_rc=0
+    submit_empty_check "$source" ci "$verdict" 2> "$TMP_ROOT/submit-empty.err" || empty_rc=$?
+    assert_eq "$empty_rc $(sed -n 's/^submit-pr: ci-uncovered cause=//p' "$TMP_ROOT/submit-empty.err")" \
+      '1 no-required-ci' "a pending ci $source blocks submit on an empty $verdict verdict"
+  done
+  empty_rc=0
+  submit_empty_check receipt full "$verdict" || empty_rc=$?
+  assert_eq "$empty_rc" 0 "completed local validation admits an empty $verdict verdict"
 done
+
+# Execute the live coverage block before the workflow's actual arm command.
+# Only GitHub's mutation is replaced, so the read still uses ci_admission.
+SUBMIT_ARM="$TMP_ROOT/submit-arm"
+cat >"$SUBMIT_ARM" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*"
+SH
+chmod +x "$SUBMIT_ARM"
+submit_arm_check() { # LIVE_BASE HEAD RETARGET
+  local coverage arm
+  coverage="$(submit_ci_fence 'submit_ci_identity()')" || return 2
+  arm="$(submit_ci_fence 'pr-merge [PR_NUMBER] --auto --expected-head [HEAD_SHA]')" || return 2
+  arm="${arm//.agents\/skills\/github\/scripts\/github.sh/$SUBMIT_ARM}"
+  arm="${arm//\[HEAD_SHA\]/$CI_HEAD}"
+  run_submit_ci "$coverage"$'\n'"$arm" "$1" "$2" "$3" '' ci
+}
+for scenario in covered retargeted unreadable retarget-during-read moved-head; do
+  base=main head="$CI_HEAD" retarget= arm_rc=0
+  case "$scenario" in
+    covered) expected="0 -C $CI_WT pr-merge 42 --auto --expected-head $CI_HEAD" ;;
+    retargeted) base=uncovered; expected='1 live-ci-coverage-unconfirmed' ;;
+    unreadable) base=unreadable; expected='1 live-ci-coverage-unconfirmed' ;;
+    retarget-during-read) retarget="$TMP_ROOT/submit-retargeted"; expected='1 live-pr-coverage-unconfirmed' ;;
+    moved-head) head="$(git -C "$CI_WT" rev-parse HEAD^)"; expected='1 live-pr-coverage-unconfirmed' ;;
+  esac
+  arm_output="$(submit_arm_check "$base" "$head" "$retarget" 2> "$TMP_ROOT/submit-arm.err")" || arm_rc=$?
+  arm_cause="$(sed -n 's/^submit-pr: ci-uncovered cause=//p' "$TMP_ROOT/submit-arm.err")"
+  assert_eq "$arm_rc ${arm_output:-$arm_cause}" "$expected" "the $scenario PR can arm only with live CI coverage on the validated head"
+done
+
+# Route a settled required check through both post-wait fences. A stable
+# retarget to the other covered base would also resolve to CI, but that
+# branch's requirements were never checked by the waiter.
+POSTWAIT="$(submit_ci_fences 'verification-head-unproved' 'SUBMIT_CI_BASE=' 'submit_ci_identity()')" || fixture_failed post-wait-fences
+POSTWAIT+=$'\n''printf "merge-admitted %s %s\n" "$SUBMIT_HEAD" "$SUBMIT_VALIDATE_MODE"'
+submit_ci_reply() { # VERIFIED_HEAD
+  jq -cn --arg head "$1" '{result:{head:$head,base:"main",status:"complete",verdict:"pass",checks:[{name:"CI",bucket:"pass"}]}}'
+}
+SUBMIT_REPLY="$(submit_ci_reply "$CI_HEAD")"
+for base in main other; do
+  if [[ "$base" == main ]]; then
+    expected="0 merge-admitted $CI_HEAD ci"
+  else
+    expected='1 live-pr-coverage-unconfirmed'
+  fi
+  post_rc=0
+  post_output="$(run_submit_ci "$POSTWAIT" "$base" "$CI_HEAD" '' "$SUBMIT_REPLY" ci 2> "$TMP_ROOT/submit-post.err")" || post_rc=$?
+  post_cause="$(sed -n 's/^submit-pr: ci-uncovered cause=//p' "$TMP_ROOT/submit-post.err")"
+  assert_eq "$post_rc ${post_output:-$post_cause}" "$expected" "post-wait coverage binds the verifier's base when live base is $base"
+done
+
+# Simulate a workflow-owned replacement commit. An unsolicited verdict for
+# it cannot move the binding. The replacement's recorded validation can.
+"$RUNTIME" --state-dir "$CI_WT/tmp" state init --item KEN-1 --worktree "$CI_WT" >/dev/null || fixture_failed replacement-state
+printf '# replacement\n' >> "$CI_WT/check.sh"
+git -C "$CI_WT" add check.sh
+git -C "$CI_WT" -c user.name=t -c user.email=t@example.com commit -q -m replacement
+REPLACEMENT_HEAD="$(git -C "$CI_WT" rev-parse HEAD)"
+SUBMIT_REPLY="$(submit_ci_reply "$REPLACEMENT_HEAD")"
+post_rc=0
+run_submit_ci "$POSTWAIT" main "$REPLACEMENT_HEAD" '' "$SUBMIT_REPLY" full 2> "$TMP_ROOT/submit-post.err" || post_rc=$?
+assert_eq "$post_rc $(sed -n 's/^submit-pr: ci-uncovered cause=//p' "$TMP_ROOT/submit-post.err")" \
+  '1 verification-head-unproved' 'a replacement verdict alone cannot update accepted validation'
+
+REPLACEMENT_OUT="$(PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CI_COMMAND" "$CI_WT" main -)" || fixture_failed replacement-validation
+REPLACEMENT_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$REPLACEMENT_OUT")"
+STAGE="$(op_live "$RESTACK_DOC" restack-stage "$CI_WT" "$REPLACEMENT_DIR")" || fixture_failed replacement-stage
+[[ "$(jq -r '.result.stage' <<<"$STAGE")" == "$REPLACEMENT_DIR" ]] || fixture_failed replacement-stage-recorded
+REFRESH="$(submit_ci_fences 'SUBMIT_CANDIDATE_HEAD=' 'read-proof --item' '<<<"$SUBMIT_PROOF")" || exit 1' 'SUBMIT_HEAD="$SUBMIT_CANDIDATE_HEAD"')" || fixture_failed replacement-fences
+post_rc=0
+post_output="$(run_submit_ci "$REFRESH"$'\n'"$POSTWAIT" main "$REPLACEMENT_HEAD" '' "$SUBMIT_REPLY" full)" || post_rc=$?
+assert_eq "$post_rc $post_output" "0 merge-admitted $REPLACEMENT_HEAD ci" 'the accepted replacement proof updates both the head and validation mode'
 echo '=== step 3 proof: the block prints the reader reply and holds a missing answer ==='
 # merge_proof DOC WT [merge|submit] — run DOC's restack proof block for the
 # pushed HEAD of WT, reached by the merge caller (steps 1-4) or by

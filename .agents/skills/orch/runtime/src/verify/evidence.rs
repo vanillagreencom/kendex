@@ -379,8 +379,7 @@ impl RequiredEvidence {
         self.active_workflows
     }
 
-    /// Whether the set names anything to judge by; an empty set falls back
-    /// to every check.
+    /// Whether the readable set names any check or workflow.
     pub(super) fn names_anything(&self) -> bool {
         !self.contexts.is_empty() || !self.workflows.is_empty()
     }
@@ -1006,12 +1005,23 @@ fn base_requirement(gh: &Reader<'_>, repo: &str, base: &str) -> Read<BaseRequire
     }
     workflows.sort_by(|a, b| a.order_key().cmp(&b.order_key()));
     workflows.dedup_by(|a, b| a.order_key() == b.order_key());
-    let branch: Branch = gh.object(
+    let branch: serde_json::Value = gh.object(
         Endpoint::Protection,
         &format!("repos/{repo}/branches/{base}"),
     )?;
+    let invalid = || Cause::ResponseInvalid(Endpoint::Protection);
+    // Serde's struct decoding also accepts positional arrays. GitHub's
+    // protection fields must be objects before they can prove an empty set.
+    let protection = branch["protection"].as_object().ok_or_else(invalid)?;
+    if protection
+        .get("required_status_checks")
+        .is_some_and(|checks| !checks.is_object())
+    {
+        return Err(invalid());
+    }
+    let branch: Branch = serde_json::from_value(branch).map_err(|_| invalid())?;
     let Optional::Present(protection) = branch.protection else {
-        return Err(Cause::ResponseInvalid(Endpoint::Protection));
+        return Err(invalid());
     };
     match protection.required_status_checks {
         Optional::Absent => {}
@@ -1022,7 +1032,7 @@ fn base_requirement(gh: &Reader<'_>, repo: &str, base: &str) -> Read<BaseRequire
                 .chain(checks.checks.into_iter().map(|c| c.context));
             for context in named {
                 if context.is_empty() {
-                    return Err(Cause::ResponseInvalid(Endpoint::Protection));
+                    return Err(invalid());
                 }
                 contexts.insert(context);
             }

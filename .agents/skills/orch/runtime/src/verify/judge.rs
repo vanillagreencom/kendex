@@ -35,6 +35,28 @@ pub(super) struct Judged {
 
 /// The judgement's entry: `Evidence → Selection → Classification`.
 pub(super) fn judge(evidence: Evidence, caller: Caller) -> Judged {
+    if let Some(required) = evidence
+        .required()
+        .filter(|req| caller == Caller::VerifyPr && !req.names_anything())
+    {
+        let facts = AbsenceFacts::of(&evidence, required);
+        let judgement = if facts.no_ci()
+            && evidence.check_runs().is_empty()
+            && evidence.statuses().is_empty()
+        {
+            absent(facts)
+        } else {
+            Judgement::Final {
+                verdict: Verdict::Pass,
+                reason: "no required checks".to_owned(),
+                checks: Vec::new(),
+            }
+        };
+        return Judged {
+            judgement,
+            non_required: Vec::new(),
+        };
+    }
     let (selection, non_required) = select(&evidence, caller);
     Judged {
         judgement: classify(selection),
@@ -347,7 +369,7 @@ fn absent(facts: AbsenceFacts) -> Judgement {
     let described = format!(
         "active_workflows={active_workflows} gating_rules={gating_rules} protected={protected} runs={runs} checks=0"
     );
-    if active_workflows == 0 && gating_rules == 0 && !protected && runs == 0 {
+    if facts.no_ci() {
         return Judgement::Final {
             verdict: Verdict::None,
             reason: format!("no CI configured: {described}"),

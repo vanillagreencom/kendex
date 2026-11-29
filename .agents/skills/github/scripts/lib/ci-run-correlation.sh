@@ -295,29 +295,32 @@ classify_checks_rollup() {
 # REVIEW and, where set, resolved threads, which GitHub enforces itself and
 # never reports as a check on the head. `copilot_code_review`
 # only requests a review and gates no merge at all. Required workflows resolve
-# their source definitions and consumer check identities below. Other types, such as `code_scanning`,
-# `code_quality`, `code_coverage` and whatever GitHub adds next — gates the
-# merge on a check result whose context the rule never names, so naming a
-# required set beside one would drop that check's red to a warning. An
-# unrecognized type therefore turns the narrowing OFF rather than merging over
-# a check the read cannot see. Rule types: docs.github.com/en/rest/repos/rules
+# their source definitions and consumer check identities below. Scanning,
+# quality, coverage and license rules gate on results GitHub enforces
+# separately from status checks. An unrecognized type may gate on a check
+# this reader cannot identify, so it keeps the all-check fallback.
+# Rule types: https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch
+# Scanning: https://docs.github.com/en/code-security/concepts/code-scanning/merge-protection
 RULESET_CONTEXTS_JQ='
   [
-    "branch_name_pattern", "commit_author_email_pattern",
+    "branch_name_pattern", "code_coverage", "code_quality", "code_scanning",
+    "commit_author_email_pattern",
     "commit_message_pattern", "committer_email_pattern",
     "copilot_code_review", "creation",
     "deletion", "file_extension_restriction", "file_path_restriction",
-    "max_file_path_length", "max_file_size", "merge_queue",
+    "license_compliance_scanning", "max_file_path_length", "max_file_size", "merge_queue",
     "non_fast_forward", "pull_request", "required_deployments",
     "required_linear_history", "required_signatures",
     "required_status_checks", "tag_name_pattern", "update", "workflows"
   ] as $accounted
-  | .[]
+  | if type == "array" then .[] else {type: "invalid-response"} end
   | (.type // "") as $type
   | (select(($accounted | index($type)) == null) | "unnameable:" + $type)
   , (select($type == "required_status_checks")
-     | .parameters.required_status_checks[]?
-     | "ctx:" + (.context // ""))
+     | .parameters.required_status_checks
+     | if type == "array" and all(.[]; (.context | type == "string" and length > 0))
+       then .[] | "ctx:" + .context
+       else "unnameable:required_status_checks" end)
   , (select($type == "workflows")
      | if (.parameters.workflows | type) == "array" and (.parameters.workflows | length) > 0
        then .parameters.workflows[] | "workflow:" + tojson
@@ -350,8 +353,17 @@ required_contexts() {
         return 0
     fi
     if ! branch_json=$(gh api "repos/$path/branches/$base" 2>/dev/null) \
-        || ! jq -e 'type == "object" and has("protection")' >/dev/null 2>&1 <<<"$branch_json" \
-        || ! classic=$(jq -r '.protection.required_status_checks | (.contexts // []) + [(.checks // [])[] | .context] | .[] | "ctx:" + .' <<<"$branch_json" 2>/dev/null) \
+        || ! classic=$(jq -er '
+            def array_field($key):
+                if has($key) then .[$key] | if type == "array" then . else error("unreadable " + $key) end else [] end;
+            .protection
+            | if type != "object" or (has("enabled") and (.enabled | type) != "boolean") then error("unreadable protection")
+              elif has("required_status_checks") then .required_status_checks
+                | if type != "object" then error("unreadable status checks")
+                  else array_field("contexts") + [array_field("checks")[] | .context] end
+              else [] end
+            | map(if type == "string" and length > 0 then "ctx:" + . else error("unreadable context") end)
+            | join("\n")' <<<"$branch_json" 2>/dev/null) \
         || grep -q '^unnameable:' <<<"$rules"; then
         fallback=true
     fi
@@ -527,7 +539,7 @@ required_contexts() {
     printf '%s\n%s\n' "$rules" "$classic" | jq -R -s -c --argjson workflows "$bindings" --argjson fallback "$fallback" '
         (split("\n") | map(select(startswith("ctx:")) | ltrimstr("ctx:")) | unique) as $contexts
         | {state: "ready", contexts: $contexts, workflows: $workflows,
-           all_checks: ($fallback or (($contexts | length) == 0 and ($workflows | length) == 0))}'
+           all_checks: $fallback}'
 }
 
 # The `head-run: <ids>` line for a --check JSON (stdin): the run ids the CI

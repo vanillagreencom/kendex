@@ -92,6 +92,95 @@
 #          call saw, distinct values in order>`
 #   control optional mutant argv: the same row assertion must reject it
 
+# Shared with orch's verify integration suite. Each check pairs its name
+# with its Actions status or conclusion. A null branch or rules reply is
+# a transport failure. The two readers expose that failure differently.
+required_merge_cases() {
+  cat <<'REQUIRED_MERGE_CASES'
+[
+  {
+    "name": "five CodeQL checks on an unprotected base",
+    "branch": {"protection": {"enabled": false}},
+    "checks": [["Analyze (actions)", "in_progress"], ["Analyze (c-cpp)", "in_progress"],
+               ["Analyze (javascript-typescript)", "in_progress"], ["Analyze (python)", "in_progress"],
+               ["Analyze (rust)", "in_progress"]],
+    "expected": "pass",
+    "merge": true
+  },
+  {
+    "name": "red optional check on a base with no required checks",
+    "branch": {"protected": true, "protection": {"enabled": true}},
+    "checks": [["CodeQL", "failure"]],
+    "expected": "pass"
+  },
+  {
+    "name": "code scanning rule adds no required status check",
+    "branch": {"protected": true, "protection": {"enabled": false}},
+    "rules": [{"type": "code_scanning"}],
+    "checks": [["CodeQL", "failure"]],
+    "expected": "pass"
+  },
+  {
+    "name": "quality, coverage and license rules add no required status check",
+    "branch": {"protected": true, "protection": {"enabled": false}},
+    "rules": [{"type": "code_quality"}, {"type": "code_coverage"}, {"type": "license_compliance_scanning"}],
+    "checks": [["Scan", "failure"]],
+    "expected": "pass"
+  },
+  {
+    "name": "no CI configured",
+    "branch": {"protection": {"enabled": false}},
+    "checks": [],
+    "expected": "none"
+  },
+  {
+    "name": "running required ruleset check",
+    "branch": {"protection": {"enabled": false}},
+    "rules": [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "CI"}]}}],
+    "checks": [["CI", "in_progress"]],
+    "expected": "pending"
+  },
+  {
+    "name": "failed classic required check",
+    "branch": {"protected": true, "protection": {"enabled": true, "required_status_checks": {"contexts": ["CI"], "checks": []}}},
+    "checks": [["CI", "failure"]],
+    "expected": "fail"
+  },
+  {
+    "name": "branch protection read fails",
+    "branch": null,
+    "checks": [["CI", "in_progress"]],
+    "expected": "unreadable"
+  },
+  {
+    "name": "branch protection is missing",
+    "branch": {},
+    "checks": [["CI", "in_progress"]],
+    "expected": "unreadable"
+  },
+  {
+    "name": "branch protection is null",
+    "branch": {"protection": null},
+    "checks": [["CI", "in_progress"]],
+    "expected": "unreadable"
+  },
+  {
+    "name": "branch protection is an array",
+    "branch": {"protection": []},
+    "checks": [["CI", "in_progress"]],
+    "expected": "unreadable"
+  },
+  {
+    "name": "ruleset read fails",
+    "branch": {"protection": {"enabled": false}},
+    "rules": null,
+    "checks": [["CI", "in_progress"]],
+    "expected": "unreadable"
+  }
+]
+REQUIRED_MERGE_CASES
+}
+
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
 PR_MERGE="$REPO_ROOT/skills/github/scripts/commands/pr-merge.sh"
@@ -303,7 +392,7 @@ word() {
         cross-repository) W_ENV+=("STUB_WORKFLOW_SOURCE_REPO=org/source" 'STUB_GATE_RULES=[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Lint"}]}},{"type":"workflows","parameters":{"workflows":[{"path":".github/workflows/request-copilot-review.yml","repository_id":999}]}}]') ;;
         unnameable-active|unnameable-completed)
           W_ENV+=("STUB_WORKFLOW_SOURCE_REPO=org/source")
-          W_ENV+=('STUB_GATE_RULES=[{"type":"code_quality"},{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Lint"}]}},{"type":"workflows","parameters":{"workflows":[{"path":".github/workflows/request-copilot-review.yml","repository_id":999}]}}]')
+          W_ENV+=('STUB_GATE_RULES=[{"type":"future_check_gate"},{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Lint"}]}},{"type":"workflows","parameters":{"workflows":[{"path":".github/workflows/request-copilot-review.yml","repository_id":999}]}}]')
           if [[ "$v" == unnameable-active ]]; then
             W_ENV+=('STUB_WORKFLOW_RUNS=[{"total_count":1,"workflow_runs":[{"path":".github/workflows/request-copilot-review.yml","repository":{"id":123},"head_sha":"test-head","check_suite_id":500,"status":"in_progress"}]}]')
           fi
