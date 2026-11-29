@@ -86,12 +86,10 @@ COMMIT_GUARDS_PRE_COMMIT_LOCAL_PATHS = ""
 
 # Command text the command-safety hook refuses before a shell runs it, as
 # a POSIX extended regular expression. The hook reads it through this
-# skill's settings loader where the command-safety bundle installs it. The
-# default, which the hook also applies with no setting, refuses a systemd-run
-# MemoryMax= or MemoryHigh= cap in K or M, quoted or not: such a cap starved a
-# build into a kernel allocation failure that left a host's root volume
-# read-only. "^$" turns matching off; unreadable settings warn and allow.
-COMMAND_SAFETY_DENY_PATTERN = "(^|[^[:alnum:]_-])systemd-run[[:space:]][^&;|]*Memory(Max|High)=[[:punct:]]?[0-9]+[KkMm]([^[:alnum:]]|$)"
+# skill's settings loader where the command-safety bundle installs it.
+# Set a nonempty pattern to opt in. An absent setting or "^$" skips
+# project-pattern matching. Unreadable settings warn and allow this check.
+COMMAND_SAFETY_DENY_PATTERN = "^$"
 
 # Select command-safety's native Git history fence. Off preserves ordinary
 # reads. no-lazy-fetch requires literal global --no-lazy-fetch before reached

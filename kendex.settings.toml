@@ -5,6 +5,10 @@
 
 [env]
 
+# Small systemd memory caps can starve a build's cgroup and leave the host's
+# root volume read-only. Keep this policy on Kendex's own checkout.
+COMMAND_SAFETY_DENY_PATTERN = "(^|[^[:alnum:]_-])systemd-run[[:space:]][^&;|]*Memory(Max|High)=[[:punct:]]?[0-9]+[KkMm]([^[:alnum:]]|$)"
+
 # A lane publishes a draft and runs internal review while CI is pending, the
 # order for this repository's queue-only merges
 # (docs/decisions/D027-merge-queue-proves-every-change.md).
