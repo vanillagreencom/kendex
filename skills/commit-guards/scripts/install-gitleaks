@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# install-gitleaks DIR: installs the pinned gitleaks release as DIR/gitleaks,
+# install-gitleaks [--dedicated] DIR: installs the pinned release as DIR/gitleaks,
 # the tool the commit-guards secrets lane runs. lane-setup calls it on a lane
 # whose PATH holds no gitleaks that can run the lane's dir scan, and
 # skill-tests.yml before every step that runs the lane or its suite. A
-# DIR/gitleaks already at the pinned version is left alone.
+# A cache hit reuses only bytes that match the pinned executable SHA-256.
+# --dedicated and GitHub Actions' $RUNNER_TEMP/gitleaks clear other entries
+# on success. The ordinary DIR form preserves them for shared bin directories.
 #
 # The release archive is checked against the SHA-256 pinned below for its
 # platform before anything is extracted. Each message opens with an
@@ -30,13 +32,14 @@ RETRY_SECS=150
 RETRY_DELAY_SECS=10
 CONNECT_SECS=15
 ATTEMPT_SECS=60
-# The SHA-256 of each release archive, from the release's own checksums file.
-sha_for() { # ASSET — its pinned digest on stdout; 1 for an asset with no pin
+# Archive SHA-256 from the release's checksums file, then executable SHA-256
+# from its gitleaks member after checking that archive pin.
+pins_for() { # ASSET: archive and executable digests, or 1 if unpinned
   case "$1" in
-    gitleaks_8.30.1_linux_x64.tar.gz) echo 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb ;;
-    gitleaks_8.30.1_linux_arm64.tar.gz) echo e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080 ;;
-    gitleaks_8.30.1_darwin_x64.tar.gz) echo dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709 ;;
-    gitleaks_8.30.1_darwin_arm64.tar.gz) echo b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5 ;;
+    gitleaks_8.30.1_linux_x64.tar.gz) echo 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb 88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509 ;;
+    gitleaks_8.30.1_linux_arm64.tar.gz) echo e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080 00e91bbe655bd7c47753e8cfe61cb76ea1a5d7e7702fe161ee40102b46b3823b ;;
+    gitleaks_8.30.1_darwin_x64.tar.gz) echo dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709 cee01fea7173f1b779dff188e1c26ecbcb4027d394acc573b23aaf0be260e291 ;;
+    gitleaks_8.30.1_darwin_arm64.tar.gz) echo b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5 ba52fb1bfabbcde42f032afad3d6e0b19dff8ed105229a16e7caa338bbc0e84f ;;
     *) return 1 ;;
   esac
 }
@@ -44,21 +47,46 @@ sha_for() { # ASSET — its pinned digest on stdout; 1 for an asset with no pin
 say() { printf 'install-gitleaks: %s=%s\n' "$1" "$2"; } # KEY VALUE
 fail() { say "$1" "$2"; printf '%s\n' "$3"; exit 1; } # KEY VALUE EXPLANATION
 
-usage() { printf '%s\n' "usage: install-gitleaks DIR" "A DIR that starts with - is refused; write it as ./DIR."; }
+usage() {
+  printf '%s\n' 'usage: install-gitleaks [--dedicated] DIR' \
+    'Use --dedicated DIR to clear all other entries on success. GitHub Actions uses this mode for $RUNNER_TEMP/gitleaks.' \
+    'A DIR that starts with - is refused; write it as ./DIR.'
+}
+dedicated=false
+if [ "${1:-}" = --dedicated ]; then
+  dedicated=true
+  shift
+else
+  case "$#:${1:-}" in
+    1:-h | 1:--help) say usage help; usage; exit 0 ;;
+  esac
+fi
 [ $# -eq 1 ] && [ -n "$1" ] || { say usage "$#"; usage; exit 2; }
 case "$1" in
-  -h | --help) say usage help; usage; exit 0 ;;
   -*) say usage "$1"; usage; exit 2 ;;
 esac
 dir=$1
-
-current=""
-if [ -x "$dir/gitleaks" ]; then
-  current="$("$dir/gitleaks" version 2>/dev/null)" || current=""
+# A trailing slash would make the directory test follow a restored symlink.
+while [ "$dir" != / ] && [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+runner_temp=${RUNNER_TEMP:-}
+# The published Actions step already invokes the one-argument form here.
+if [[ ${GITHUB_ACTIONS:-} == true && $runner_temp == /* && $dir == "${runner_temp%/}/gitleaks" ]]; then
+  dedicated=true
 fi
-if [ "$current" = "$VERSION" ]; then
-  say skip "$dir/gitleaks"
-  exit 0
+case "$dir" in
+  /*) dir_path=$dir ;;
+  *) dir_path=./$dir ;;
+esac
+if { [ -e "$dir" ] || [ -L "$dir" ]; } && [ ! -d "$dir" ]; then
+  fail install-dir "$dir" "The destination must be a directory."
+fi
+if [ "$dedicated" = true ]; then
+  case "${dir##*/}" in
+    '' | . | .. | bin | sbin) fail install-dir "$dir" "Choose a dedicated gitleaks directory." ;;
+  esac
+  if [ -L "$dir" ] || [ "$dir" -ef "$PWD" ] || [ "$dir" -ef "${HOME:-/}" ]; then
+    fail install-dir "$dir" "Choose a dedicated gitleaks directory."
+  fi
 fi
 
 os="$(uname -s)" || fail platform unreadable "uname -s did not answer."
@@ -74,44 +102,92 @@ case "$arch" in
   *) fail platform "$arch" "No gitleaks release is pinned for this architecture." ;;
 esac
 asset="gitleaks_${VERSION}_${os}_${arch}.tar.gz"
-want="$(sha_for "$asset")" || fail platform "$os-$arch" "No gitleaks release is pinned for this platform."
+pins="$(pins_for "$asset")" || fail platform "$os-$arch" "No gitleaks release is pinned for this platform."
+read -r want binary_want <<<"$pins"
 
 if command -v sha256sum >/dev/null 2>&1; then
-  digest() { sha256sum -- "$1"; }
+  hash=(sha256sum)
 elif command -v shasum >/dev/null 2>&1; then
-  digest() { shasum -a 256 -- "$1"; }
+  hash=(shasum -a 256)
 else
-  fail digest-tool missing "Neither sha256sum nor shasum is on PATH, so the archive cannot be checked."
+  fail digest-tool missing "Neither sha256sum nor shasum is on PATH."
 fi
+digest() {
+  local line
+  line="$("${hash[@]}" <"$1")" || return 1
+  printf '%s\n' "${line%% *}"
+}
 
-work="$(mktemp -d)" || fail scratch mktemp "Could not create a scratch directory."
+stage_root=$dir_path
+if [ "$dedicated" = true ]; then
+  # Keep staging outside the directory that a cache restores and find inventories.
+  stage_root=${dir_path%/*}
+  stage_root=${stage_root:-/}
+fi
+mkdir -p -- "$stage_root" || fail install-dir "$dir" "Could not create the staging parent directory."
+work="$(mktemp -d "$stage_root/.gitleaks.XXXXXXXX")" || fail scratch mktemp "Could not create a staging directory for $dir."
 trap 'rm -rf -- "$work"' EXIT
 # GitHub can answer 500 with a receive error (56), which curl's --retry does
 # not classify by HTTP status. Own that classification and keep a fixed delay
 # so neither curl's result gate nor its doubling backoff cuts the window short
 # or overshoots the CI budget.
-start=$SECONDS
-while :; do
-  rc=0
-  code="$(curl -fsSL --connect-timeout "$CONNECT_SECS" --max-time "$ATTEMPT_SECS" \
-    -w '%{http_code}' -o "$work/$asset" \
-    "https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/$asset")" || rc=$?
-  elapsed=$((SECONDS - start))
-  [ "$rc" -ne 0 ] || break
-  case "$code:$rc" in
-    408:* | 429:* | 500:* | 502:* | 503:* | 504:* | 000:28 | [123]??:28) ;;
-    *) break ;;
-  esac
-  [ "$elapsed" -lt "$RETRY_SECS" ] || break
-  sleep "$RETRY_DELAY_SECS"
-done
-[ "$rc" -eq 0 ] || fail download "$asset" "The release archive could not be downloaded: curl exit $rc, last HTTP status ${code:-000} (000 is no response), after $elapsed s of retrying transient failures for up to $RETRY_SECS s."
-got="$(digest "$work/$asset")" || fail digest "$asset" "The archive's digest could not be computed."
-got="${got%% *}"
-[ "$got" = "$want" ] || fail checksum "$asset" "The archive's SHA-256 is $got, not the pinned $want. Nothing was installed."
-tar -xzf "$work/$asset" -C "$work" gitleaks || fail extract "$asset" "The archive holds no gitleaks binary tar could extract."
+download_release() {
+  local start rc code elapsed got
+  start=$SECONDS
+  while :; do
+    rc=0
+    code="$(curl -fsSL --connect-timeout "$CONNECT_SECS" --max-time "$ATTEMPT_SECS" \
+      -w '%{http_code}' -o "$work/$asset" \
+      "https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/$asset")" || rc=$?
+    elapsed=$((SECONDS - start))
+    [ "$rc" -ne 0 ] || break
+    case "$code:$rc" in
+      408:* | 429:* | 500:* | 502:* | 503:* | 504:* | 000:28 | [123]??:28) ;;
+      *) break ;;
+    esac
+    [ "$elapsed" -lt "$RETRY_SECS" ] || break
+    sleep "$RETRY_DELAY_SECS"
+  done
+  [ "$rc" -eq 0 ] || fail download "$asset" "The release archive could not be downloaded: curl exit $rc, last HTTP status ${code:-000} (000 is no response), after $elapsed s of retrying transient failures for up to $RETRY_SECS s."
+  got="$(digest "$work/$asset")" || fail digest "$asset" "The archive's digest could not be computed."
+  [ "$got" = "$want" ] || fail checksum "$asset" "The archive's SHA-256 is $got, not the pinned $want."
+  tar -xOzf "$work/$asset" gitleaks >"$work/gitleaks" || fail extract "$asset" "The archive holds no gitleaks binary tar could extract."
+}
+
+target="${dir%/}/gitleaks"
+if [ "$dedicated" = false ] && [ ! -L "$target" ] && [ -d "$target" ]; then
+  fail install "$target" "The install path is occupied by a directory."
+fi
+# Hash the private copy that will be installed. A cache cannot retain a link
+# to the installed file or supply the executable mode.
+result=installed
+if [ ! -L "$target" ] && [ -f "$target" ] && cat -- "$target" >"$work/gitleaks" \
+    && got="$(digest "$work/gitleaks")" && [ "$got" = "$binary_want" ]; then
+  result=skip
+else
+  download_release
+  got="$(digest "$work/gitleaks")" || fail digest "$asset" "The executable's digest could not be computed."
+  [ "$got" = "$binary_want" ] || fail binary-checksum "$asset" "The executable's SHA-256 is $got, not the pinned $binary_want."
+fi
+chmod 755 "$work/gitleaks" || fail install "$target" "Could not make the verified binary executable."
 mkdir -p -- "$dir" || fail install-dir "$dir" "The install directory could not be created."
-cp -- "$work/gitleaks" "$dir/.gitleaks.install" && chmod 755 "$dir/.gitleaks.install" \
-  && mv -f -- "$dir/.gitleaks.install" "$dir/gitleaks" \
-  || fail install "$dir/gitleaks" "The binary could not be put in place."
-say installed "$VERSION:$dir/gitleaks"
+if [ "$dedicated" = true ]; then
+  # Finish and check the listing before acting on it. A partial inventory
+  # would leave cached commands behind when CI adds DIR to PATH.
+  find "$dir_path" -mindepth 1 -maxdepth 1 ! -name gitleaks -print0 >"$work/entries" \
+    || fail cleanup "$dir" "Could not read the complete destination inventory."
+  while IFS= read -r -d '' entry; do
+    rm -rf -- "${entry:?}" || fail cleanup "$entry" "Could not remove an untrusted destination entry."
+  done <"$work/entries"
+fi
+if [ -L "$target" ]; then
+  rm -f -- "$target" || fail install "$target" "Could not remove the cached symlink."
+elif [ -d "$target" ]; then
+  rm -rf -- "$target" || fail install "$target" "Could not remove the cached directory."
+fi
+mv -f -- "$work/gitleaks" "$target" || fail install "$target" "The verified binary could not be put in place."
+if [ "$result" = skip ]; then
+  say skip "$target"
+else
+  say installed "$VERSION:$target"
+fi
