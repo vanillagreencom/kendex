@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # A stub whose process stands but never draws a composer marker, so the
 # launch's judge never settles and the bound passes (`unconfirmed`). Named
 # `claude` and run by bash directly so the kernel records the harness's

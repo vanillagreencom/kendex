@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # A stub harness named `claude` that asks what Claude Code asks once per
 # config dir before a bypassed session starts: launched with
 # `--dangerously-skip-permissions` while its CLAUDE_CONFIG_DIR's

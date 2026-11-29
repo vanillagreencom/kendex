@@ -75,7 +75,7 @@ def main():
         print(FOLDER_TRUST, flush=True)
         sys.stdin.read()
         return
-    file = Path(account) / "projects" / re.sub(r"[/.]", "-", cwd) / (session + ".jsonl")
+    file = Path(account) / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / (session + ".jsonl")
     file.parent.mkdir(parents=True, exist_ok=True)
     if not file.exists():
         file.write_text(json.dumps({"type": "permission-mode", "permissionMode": "default", "sessionId": session}) + "\n")

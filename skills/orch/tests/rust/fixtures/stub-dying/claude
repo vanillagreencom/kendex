@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # A stub that stands for a random fraction of a second without drawing its
 # composer, then exits: the harness that dies before its first draw, while
 # the pane still shows the shell's echo of the launch line. It prints that

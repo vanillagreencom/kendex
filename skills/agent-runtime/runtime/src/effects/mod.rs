@@ -470,6 +470,28 @@ impl<'a> Operation<'a> {
         &self.intent_id
     }
 
+    /// Read the transcript and its recorded checkout together before a resume.
+    pub fn resume_file(
+        &self,
+        harness: Harness,
+        home: &Path,
+        cwd: &Path,
+        id: &str,
+    ) -> Reading<crate::session::ResumeFile> {
+        crate::session::resume_file(harness, home, cwd, id)
+    }
+
+    /// Check the project the grant planner is about to share with Claude.
+    pub fn check_claude_project(&self, project: &Path, cwd: &Path) -> Result<()> {
+        crate::session::check_claude_project(project, cwd)
+    }
+
+    /// Check the executable the command will run before it relies on the
+    /// project-folder setting.
+    pub fn require_claude_project_version(&self, binary: &Path) -> Result<()> {
+        crate::harness::require_claude_project_version(binary)
+    }
+
     /// The command a local launch of `intent` runs, its context tier decided
     /// on this final intent ([`crate::launch::build_local`]): the decision
     /// starts the Copilot CLI to read its model list, so a caller of the
@@ -541,9 +563,19 @@ impl<'a> Operation<'a> {
     /// route. An unchanged set the recorded owner still holds is accepted, not
     /// yielded.
     fn write(&mut self) -> Result<()> {
+        self.write_progress(None)
+    }
+
+    /// Reserve the launch view in the existing intent before making it.
+    pub fn record_seat_view(&mut self, path: PathBuf) -> Result<()> {
+        self.write_progress(Some(path))
+    }
+
+    fn write_progress(&mut self, seat_view: Option<PathBuf>) -> Result<()> {
         let r = crate::journal::write_progress(
             self.run.path,
             &RecordProgress {
+                seat_view,
                 intent_id: self.intent_id.clone(),
                 phase: self.phase.clone(),
                 obligations: Some(self.obligations.record().clone()),
@@ -849,6 +881,7 @@ pub fn apply_outcome_with(
         let r = crate::journal::write_progress(
             run.path,
             &RecordProgress {
+                seat_view: None,
                 intent_id: outcome.intent_id.clone(),
                 phase: None,
                 obligations: Some(record_after),
@@ -1462,6 +1495,7 @@ mod tests {
         crate::journal::write_progress(
             &path,
             &RecordProgress {
+                seat_view: None,
                 intent_id: intent.id.clone(),
                 phase: None,
                 obligations: Some(replaced),
@@ -1553,6 +1587,7 @@ mod tests {
         crate::journal::write_progress(
             &path,
             &RecordProgress {
+                seat_view: None,
                 intent_id: intent.id.clone(),
                 phase: None,
                 obligations: Some(replacement),

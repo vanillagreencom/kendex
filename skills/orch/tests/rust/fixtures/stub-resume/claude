@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # A stub harness for the relaunch rows, named `claude`: on `--resume ID` it
 # requires the session file that id names for this directory under its config
 # dir, CLAUDE_CONFIG_DIR or else the implicit default under HOME, as Claude
@@ -16,7 +21,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-slug="${PWD//[\/.]/-}"
+slug="${CLAUDE_CODE_PROJECT_DIR_NAME:-${PWD//[\/.]/-}}"
 store="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 config_dir_set=false
 [ -z "${CLAUDE_CONFIG_DIR+x}" ] || config_dir_set=true
@@ -31,7 +36,7 @@ printf '\xe2\x9d\xaf\xc2\xa0\n'
 printf '  ? for shortcuts\n'
 mkdir -p "$store/projects/$slug"
 rows="$store/projects/$slug/$session.jsonl"
-[ -n "$resume" ] || printf '{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"%s"}\n' "$session" > "$rows"
+[ -n "$resume" ] || printf '{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"%s","cwd":"%s"}\n' "$session" "$PWD" > "$rows"
 home_seen="${HOME//\\/\\\\}"
 home_seen="${home_seen//\"/\\\"}"
 while IFS= read -r line; do

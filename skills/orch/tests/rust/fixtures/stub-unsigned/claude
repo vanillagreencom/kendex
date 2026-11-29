@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # A stub harness named `claude` for a session that is not signed in: it
 # behaves as stub-confirm (draws Claude Code's composer, takes
 # `--session-id`, records each line it reads as a user turn in a session
@@ -18,7 +23,7 @@ while [ $# -gt 0 ]; do
 done
 rows=""
 if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
-  slug="${PWD//[\/.]/-}"
+  slug="${CLAUDE_CODE_PROJECT_DIR_NAME:-${PWD//[\/.]/-}}"
   mkdir -p "$CLAUDE_CONFIG_DIR/projects/$slug"
   rows="$CLAUDE_CONFIG_DIR/projects/$slug/$session.jsonl"
   printf '{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"%s"}\n' "$session" > "$rows"

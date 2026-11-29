@@ -1491,16 +1491,12 @@ enum Binding {
 /// its session from a neighbour's.
 fn bound_session(rec: &LaunchRecord, home: &Path) -> Binding {
     if let Some(id) = &rec.fields.intent.session_id {
-        let Some(file) = session::fixed_file(rec.fields.harness, home, &rec.fields.intent.cwd, id)
-        else {
-            return Binding::Unbound;
-        };
-        match std::fs::metadata(&file) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => return Binding::Unbound,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Binding::Unbound,
-            Err(_) => return Binding::Unreadable("session-file-unreadable"),
-        }
+        let file =
+            match session::fixed_id_file(rec.fields.harness, home, &rec.fields.intent.cwd, id) {
+                Reading::Live(file) => file,
+                Reading::Gone => return Binding::Unbound,
+                Reading::Unreadable { cause } => return Binding::Unreadable(cause),
+            };
         return match session::identify(
             rec.fields.harness,
             &file,
@@ -1785,6 +1781,41 @@ fn paste_was_unsent(error: &Error) -> bool {
     )
 }
 
+struct PendingTranscript<'a> {
+    home: &'a Path,
+    cwd: &'a Path,
+    id: &'a str,
+}
+
+struct DeliveryTranscript<'a> {
+    file: PathBuf,
+    pending: Option<PendingTranscript<'a>>,
+}
+
+impl DeliveryTranscript<'_> {
+    fn texts_after(&mut self, harness: Harness, cursor: u64) -> Result<Vec<String>> {
+        if let Some(pending) = &self.pending {
+            match session::fixed_id_file(harness, pending.home, pending.cwd, pending.id) {
+                Reading::Live(file) => {
+                    self.file = file;
+                    self.pending = None;
+                }
+                Reading::Gone => return Ok(Vec::new()),
+                Reading::Unreadable { cause } => {
+                    return Err(Error::refused(
+                        "session-store-unreadable",
+                        &[
+                            ("home", &pending.home.display().to_string()),
+                            ("cause", cause),
+                        ],
+                    ));
+                }
+            }
+        }
+        session::user_texts_after(harness, &self.file, cursor)
+    }
+}
+
 /// A receipt matches text in the bound session after the cursor. Checking
 /// a receipt needs no idle composer because it types nothing.
 fn deliver(
@@ -1833,6 +1864,7 @@ fn deliver(
         host::load_line(&session.pane, text)
             .map_err(|e| Error::refused("paste-unsent", &[("cause", e.key())]))
     };
+    let mut pending = None;
     let file = match &session.file {
         SessionFile::Transport => {
             let Some(text) = text else {
@@ -1866,11 +1898,14 @@ fn deliver(
             };
             match session::fixed_id_file(harness, home, cwd, id) {
                 Reading::Live(path) => path,
-                // Not written yet: a harness whose fixed id names the path
-                // writes it with the first turn, which is the turn awaited;
-                // one that names no path has no file to confirm in.
+                // A fixed-id writer may create its file on the first
+                // turn. Keep the legacy path in an absent-file receipt,
+                // and locate the actual transcript as soon as it stands.
                 Reading::Gone => match session::fixed_file(harness, home, cwd, id) {
-                    Some(path) => path,
+                    Some(path) => {
+                        pending = Some(PendingTranscript { home, cwd, id });
+                        path
+                    }
                     None => {
                         return Ok(Delivery::Limit {
                             harness,
@@ -1889,6 +1924,7 @@ fn deliver(
     };
     let before = match turns_before {
         Some(n) => n,
+        None if pending.is_some() => 0,
         None => session::user_turns(harness, &file)? as u64,
     };
     if matches!(input, DeliveryInput::Read) {
@@ -1898,6 +1934,7 @@ fn deliver(
             turns: before,
         });
     }
+    let mut transcript = DeliveryTranscript { file, pending };
     let expected = text.map(session::normalize_user_text);
     let pasted = if let DeliveryInput::Paste(_) = input {
         load(text.expect("a paste has text"))?.paste()
@@ -1905,24 +1942,24 @@ fn deliver(
         Ok(())
     };
     let deadline = Instant::now() + bound;
-    let unconfirmed = |cause: &'static str| Delivery::Unconfirmed {
+    let unconfirmed = |file: &Path, cause: &'static str| Delivery::Unconfirmed {
         outcome: Outcome::Unconfirmed,
         cause,
         pane: pane_id.to_owned(),
-        file: file.clone(),
+        file: file.to_path_buf(),
         turns_before: before,
     };
     if let Err(error) = pasted {
         if paste_was_unsent(&error) {
             return Err(Error::refused("paste-unsent", &[("cause", error.key())]));
         }
-        return Ok(unconfirmed("paste-unanswered"));
+        return Ok(unconfirmed(&transcript.file, "paste-unanswered"));
     }
     loop {
-        let rows = match session::user_texts_after(harness, &file, before) {
+        let rows = match transcript.texts_after(harness, before) {
             Ok(rows) => rows,
             Err(_) if matches!(input, DeliveryInput::Paste(_)) => {
-                return Ok(unconfirmed("session-turns-unreadable"));
+                return Ok(unconfirmed(&transcript.file, "session-turns-unreadable"));
             }
             Err(error) => return Err(error),
         };
@@ -1940,22 +1977,25 @@ fn deliver(
                 },
                 pane: pane_id.to_owned(),
                 bytes: text.map(str::len),
-                file,
+                file: transcript.file,
                 turns_before: before,
                 turns_after: before + rows.len() as u64,
             });
         }
         match host::pane_fields(&session.pane.server, pane_id) {
             Reading::Live(_) => {}
-            Reading::Gone => return Ok(unconfirmed("pane-gone")),
-            Reading::Unreadable { .. } => return Ok(unconfirmed("pane-unreadable")),
+            Reading::Gone => return Ok(unconfirmed(&transcript.file, "pane-gone")),
+            Reading::Unreadable { .. } => {
+                return Ok(unconfirmed(&transcript.file, "pane-unreadable"));
+            }
         }
         if Instant::now() >= deadline {
-            return Ok(unconfirmed(if rows.is_empty() {
+            let cause = if rows.is_empty() {
                 "turn-pending"
             } else {
                 "turn-unmatched"
-            }));
+            };
+            return Ok(unconfirmed(&transcript.file, cause));
         }
         std::thread::sleep(TURN_POLL);
     }
@@ -3150,5 +3190,48 @@ fn main() {
             );
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_first_delivery_follows_the_id_to_the_transcript_its_writer_creates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cwd = root.join("checkout with spaces");
+        std::fs::create_dir(&cwd).unwrap();
+        let harness = Harness::Claude;
+        let id = "one-session";
+        let fallback = session::fixed_file(harness, &root, &cwd, id).unwrap();
+        let mut transcript = DeliveryTranscript {
+            file: fallback.clone(),
+            pending: Some(PendingTranscript {
+                home: &root,
+                cwd: &cwd,
+                id,
+            }),
+        };
+
+        assert!(transcript.texts_after(harness, 0).unwrap().is_empty());
+        let actual = session::claude_owned_project(&root, &cwd).join("one-session.jsonl");
+        std::fs::create_dir_all(actual.parent().unwrap()).unwrap();
+        std::fs::write(
+            &actual,
+            concat!(
+                r#"{"type":"user","message":{"content":"first delivered turn"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            transcript.texts_after(harness, 0).unwrap(),
+            ["first delivered turn"],
+        );
+        assert_eq!(transcript.file, actual);
+        assert!(!fallback.exists());
     }
 }

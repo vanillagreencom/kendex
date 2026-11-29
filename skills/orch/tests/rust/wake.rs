@@ -1888,11 +1888,6 @@ fi
 exec "$here/ssh-fixture" "$@"
 "#,
     );
-    std::fs::write(
-        launcher.state_dir().join("setup-token"),
-        "claude-token-row\n",
-    )
-    .unwrap();
     let claude = host.tools.join("claude");
     std::fs::remove_file(&claude).unwrap();
     write_executable(
@@ -1914,6 +1909,8 @@ done
 "#,
     );
     let mut launch = launch_request("KEN-1", launcher.state_dir());
+    let account = Path::new(launch["account"].as_str().unwrap());
+    std::fs::write(account.join("setup-token"), "claude-token-row\n").unwrap();
     launch["host"] = json!(host.provider());
     launch["repo"] = json!("o/r");
     let rows = host
@@ -1923,7 +1920,10 @@ done
     std::fs::write(&drop_on, rows.to_str().unwrap()).unwrap();
     let before = fleet.server.panes();
     let refused = effect_report(&launcher.op_fleet(&launch));
-    assert!(!drop_on.exists());
+    assert!(
+        !drop_on.exists(),
+        "the SSH rows refusal was not reached: {refused}"
+    );
     assert_eq!(refused["intent"]["outcome"], "failed", "{refused}");
     let cause = refused["intent"]["observation"]["cause"].as_str().unwrap();
     assert!(

@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # The stub harness the one-job suite launches in place of a model. Its `#!`
 # line names bash directly rather than `env`, so the kernel records this
 # script's own name, the basename of the program AGENT_RUNTIME_HARNESS_BINARIES

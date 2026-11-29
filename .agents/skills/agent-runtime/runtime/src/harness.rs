@@ -105,15 +105,13 @@ impl Harness {
         }
     }
 
-    /// What a session writes under the harness's home, which a confined
-    /// launch grants there and nothing more: the home also holds the
-    /// settings, hooks and extensions the operator's next session there
-    /// runs. A named folder that is a link is granted where it leads, since
-    /// an operator's seats share their session folders by link.
+    /// The home entries the grant planner must account for. Claude's list
+    /// identifies directories the seat view keeps local or shares for
+    /// transcript readback. Other harnesses use their existing home grants.
     pub fn home_writes(self) -> HomeWrites {
         match self {
             Harness::Claude => HomeWrites::Folders(&[
-                "projects",
+                crate::session::CLAUDE_PROJECTS,
                 "sessions",
                 "shell-snapshots",
                 "session-env",
@@ -124,7 +122,7 @@ impl Harness {
                 "paste-cache",
                 "telemetry",
             ]),
-            Harness::Copilot => HomeWrites::Folders(&["session-state"]),
+            Harness::Copilot => HomeWrites::Folders(&[crate::session::COPILOT_SESSION_STATE]),
             // Codex opens its state databases at the home's top level as it
             // starts, and refuses to start where it cannot. It only reads
             // its hook registration and scripts and its instructions. It
@@ -624,12 +622,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Ask the installed harness its version. A harness missing from PATH is a
 /// refusal; a binary that answers nothing readable records `None`.
 pub fn probe(harness: Harness) -> Result<Installed> {
-    probe_executable(harness, OsStr::new(harness.binary()))
+    probe_executable(harness, OsStr::new(harness.binary())).map(|(installed, _)| installed)
 }
 
-/// `probe` at `executable`: the harness's name as found on `PATH`, or a
-/// stand-in by path under test. The start is counted under `probe`.
-fn probe_executable(harness: Harness, executable: &OsStr) -> Result<Installed> {
+/// `probe` at `executable` also retains whether it exited successfully.
+fn probe_executable(harness: Harness, executable: &OsStr) -> Result<(Installed, bool)> {
     let caller = host::Caller {
         program: harness.binary(),
         operation: "version",
@@ -650,11 +647,14 @@ fn probe_executable(harness: Harness, executable: &OsStr) -> Result<Installed> {
                 .lines()
                 .find(|l| !l.trim().is_empty())
                 .map(|l| l.trim().to_owned());
-            Ok(Installed {
-                harness,
-                binary: harness.binary().to_owned(),
-                version: line,
-            })
+            Ok((
+                Installed {
+                    harness,
+                    binary: harness.binary().to_owned(),
+                    version: line,
+                },
+                out.status.success(),
+            ))
         }
         Err(host::Failed::Spawn(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             Err(Error::refused(
@@ -664,6 +664,55 @@ fn probe_executable(harness: Harness, executable: &OsStr) -> Result<Installed> {
         }
         Err(failed) => Err(failed.into_error(caller)),
     }
+}
+
+/// The first Claude Code release that honours the project-folder setting.
+/// https://code.claude.com/docs/en/sessions#name-the-project-directory-yourself
+const CLAUDE_PROJECT_MINIMUM: (u32, u32, u32) = (2, 1, 234);
+
+fn release_number(word: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = word.splitn(3, '.');
+    let number = |part: &str| {
+        if part.bytes().all(|byte| byte.is_ascii_digit()) {
+            part.parse::<u32>().ok()
+        } else {
+            None
+        }
+    };
+    Some((
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+        number(parts.next()?)?,
+    ))
+}
+
+pub(crate) fn require_claude_project_version(binary: &Path) -> Result<()> {
+    let read = probe_executable(Harness::Claude, binary.as_os_str());
+    let version = read
+        .as_ref()
+        .ok()
+        .and_then(|(installed, _)| installed.version.as_deref())
+        .and_then(|line| line.split_ascii_whitespace().next());
+    if read.as_ref().is_ok_and(|(_, success)| *success)
+        && version
+            .and_then(release_number)
+            .is_some_and(|release| release >= CLAUDE_PROJECT_MINIMUM)
+    {
+        return Ok(());
+    }
+
+    let (major, minor, patch) = CLAUDE_PROJECT_MINIMUM;
+    let minimum = format!("{major}.{minor}.{patch}");
+    let binary = binary.display().to_string();
+    let mut fields = vec![("minimum", minimum.as_str()), ("binary", binary.as_str())];
+    if let Some(version) = version {
+        fields.push(("version", version));
+    }
+    let detail = read.as_ref().err().map(ToString::to_string);
+    if let Some(detail) = detail.as_deref() {
+        fields.push(("detail", detail));
+    }
+    Err(Error::refused("claude-project-version", &fields))
 }
 
 /// The words that start a Copilot session on its long-context tier. Copilot
@@ -862,7 +911,8 @@ mod tests {
         let stub = dir.path().join("claude");
         host::write_executable(&stub, "#!/bin/sh\nprintf '\\n2.1.0 (Claude Code)\\n'\n");
         let before = host::counts().of("claude", Some("probe"));
-        let installed = probe_executable(Harness::Claude, stub.as_os_str()).unwrap();
+        let (installed, success) = probe_executable(Harness::Claude, stub.as_os_str()).unwrap();
+        assert!(success);
         assert!(matches!(installed.harness, Harness::Claude));
         assert_eq!(installed.binary, "claude");
         assert_eq!(installed.version.as_deref(), Some("2.1.0 (Claude Code)"));

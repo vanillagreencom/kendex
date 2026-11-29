@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # A stub harness that stands with no composer until its row lets it draw
 # one: it waits, at most 120 seconds, for `.stub-composer` in its working
 # directory, then draws Claude Code's composer marker (❯ then U+00A0) and

@@ -1471,7 +1471,7 @@ fn walled_stub(dir: &Path) -> PathBuf {
     write_executable(
         &path,
         format!(
-            "#!/bin/bash\nprintf '\\xe2\\x9d\\xaf\\xc2\\xa0\\n'\nprintf '  ? for shortcuts\\n'\nIFS= read -r line\nprintf '\\xe2\\x9d\\xaf %s\\n' \"$line\"\nprintf '%s\\n' '⏺ Working through the queue.' '{}' 'Run /usage-credits to raise it'\nprintf '\\xe2\\x9d\\xaf\\xc2\\xa0\\n'\nwhile IFS= read -r _line; do :; done\n",
+            "#!/bin/bash\nif [ \"${{1:-}}\" = --version ]; then\n  printf '%s\\n' '2.1.234 (Claude Code)'\n  exit 0\nfi\nprintf '\\xe2\\x9d\\xaf\\xc2\\xa0\\n'\nprintf '  ? for shortcuts\\n'\nIFS= read -r line\nprintf '\\xe2\\x9d\\xaf %s\\n' \"$line\"\nprintf '%s\\n' '⏺ Working through the queue.' '{}' 'Run /usage-credits to raise it'\nprintf '\\xe2\\x9d\\xaf\\xc2\\xa0\\n'\nwhile IFS= read -r _line; do :; done\n",
             BANNER.replace('\'', "'\\''")
         ),
     );
@@ -9668,15 +9668,20 @@ fn a_resumed_relaunch_whose_screen_redraws_its_wall_is_no_wall_on_the_new_accoun
     let new_account = seats.path().join("new-account");
     plant_credential(&new_account);
     let session = "0f6e2c1a-7d1b-4a0e-9f3c-2b5d8e1f4a6c";
-    let file =
+    let file = if cfg!(target_os = "linux") {
+        agent_runtime::session::claude_owned_project(&old_account, &checkout)
+            .join(format!("{session}.jsonl"))
+    } else {
         agent_runtime::effects::fixed_file(Harness::Claude, &old_account, &checkout, session)
-            .unwrap();
+            .unwrap()
+    };
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(
-        &file,
-        format!("{{\"type\":\"permission-mode\",\"sessionId\":\"{session}\"}}\n"),
-    )
-    .unwrap();
+    let permission = json!({
+        "type": "permission-mode",
+        "permissionMode": "bypassPermissions",
+        "sessionId": session,
+    });
+    std::fs::write(&file, format!("{permission}\n")).unwrap();
     std::os::unix::fs::symlink(old_account.join("projects"), new_account.join("projects")).unwrap();
     // The window name the launch records, so the replacement keeps the
     // lane's rows.
