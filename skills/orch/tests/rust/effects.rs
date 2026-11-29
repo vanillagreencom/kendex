@@ -12077,7 +12077,6 @@ fn a_pi_lane_on_a_claude_seat_keeps_pis_own_root_beside_the_seat() {
         "export const fields = { context_window: 0 };\n",
     )
     .unwrap();
-    install_pi_claude_fixture(&pi_root);
     request["item"] = json!("KEN-PI");
     let elsewhere = dir.path().join("server-pi-root");
     let set = tmux(
@@ -12185,7 +12184,6 @@ fn a_lane_on_a_named_claude_account_signs_in_as_that_account_alone() {
     let home = dir.path().join("home");
     let pi_root = home.join(".pi/agent");
     pi_root_ready(&pi_root);
-    install_pi_claude_fixture(&pi_root);
     let home = home.display().to_string();
     let binaries = format!(
         "claude={},pi={}",
@@ -12281,47 +12279,6 @@ fn pi_root_ready(root: &Path) {
     .unwrap();
 }
 
-const PI_FIXTURE_PROJECT: &str = "projects/bridge-fixture";
-
-/// These launch rows exercise the host's package discovery and grant planning.
-/// The resolver returns a fixed project child so no bridge mapping is duplicated.
-fn install_pi_claude_fixture(root: &Path) {
-    let name = "@vanillagreen/pi-claude-bridge";
-    let package = root.join("packages").join(name);
-    let bundle = package.join("bundle");
-    std::fs::create_dir_all(&bundle).unwrap();
-    std::fs::write(bundle.join("index.js"), "").unwrap();
-    std::fs::write(
-        package.join("package.json"),
-        json!({"name": name, "version": "5.0.8", "pi": {"extensions": ["./bundle/index.js"]}})
-            .to_string(),
-    )
-    .unwrap();
-    let settings = root.join("settings.json");
-    let mut doc: Value = std::fs::read_to_string(&settings)
-        .map(|text| serde_json::from_str(&text).unwrap())
-        .unwrap_or_else(|e| {
-            assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
-            json!({"packages": []})
-        });
-    doc["packages"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!(format!("./packages/{name}")));
-    std::fs::write(settings, doc.to_string()).unwrap();
-    std::fs::write(
-        bundle.join("transcript-path.js"),
-        format!(
-            "const {{ existsSync }} = require('node:fs');\n\
-             const {{ join }} = require('node:path');\n\
-             const [checkout, seat] = process.argv.slice(2);\n\
-             if (!existsSync(checkout) || existsSync(join(checkout, '.git')) || existsSync(seat) || process.env.HOME) process.exit(7);\n\
-             process.stdout.write(JSON.stringify(join(seat, {PI_FIXTURE_PROJECT:?})));\n"
-        ),
-    )
-    .unwrap();
-}
-
 #[test]
 fn a_pi_root_the_private_env_file_names_is_the_root_a_seat_lane_is_judged_and_run_on() {
     let dir = tempfile::tempdir().unwrap();
@@ -12383,7 +12340,6 @@ fn a_pi_root_the_private_env_file_names_is_the_root_a_seat_lane_is_judged_and_ru
     );
     assert_eq!(server.panes().len(), panes, "no window opened");
     pi_root_ready(&relocated);
-    install_pi_claude_fixture(&work.join(".pi"));
     let opened = launch("KEN-PR2");
     assert_ne!(opened["intent"]["outcome"], "failed", "{opened}");
     assert_eq!(
@@ -13893,7 +13849,6 @@ impl Confined {
     fn seated_pi_root(&mut self, home: &Path) -> PathBuf {
         let root = home.join("pi-root");
         pi_root_ready(&root);
-        install_pi_claude_fixture(&root);
         self.runner.env.extend(
             [
                 ("HOME", home.to_path_buf()),
@@ -14650,6 +14605,17 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
     let projects = outside.join("shared-projects");
     std::fs::create_dir_all(projects.join("sibling")).unwrap();
     std::os::unix::fs::symlink(&projects, seat.join("projects")).unwrap();
+    let resolver = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../pi-extensions/pi-claude-bridge/bundle/transcript-path.js");
+    let resolved = program("node")
+        .arg(resolver)
+        .arg(world.runner.state_dir())
+        .arg(&seat)
+        .output()
+        .unwrap();
+    assert!(resolved.status.success(), "{}", stderr(&resolved));
+    let project: PathBuf = serde_json::from_slice(&resolved.stdout).unwrap();
+    let project_child = project.strip_prefix(&seat).unwrap().to_str().unwrap();
     std::fs::create_dir_all(review.join("projects/review-sibling")).unwrap();
     let bin = outside.join("pi-bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -14683,7 +14649,7 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
         &format!(
             "{}\n{}\n{}\n(printf '%s\\n' pi-review > '{}') 2>/dev/null",
             folder_writes(&root, &["extensions", "packages", "sessions"]),
-            folder_writes(&seat, &["projects", PI_FIXTURE_PROJECT, "projects/sibling"]),
+            folder_writes(&seat, &["projects", project_child, "projects/sibling"]),
             folder_writes(&review, &["projects/review-sibling"]),
             copilot_review.display()
         ),
@@ -14712,10 +14678,10 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
     assert!(!root.join("extensions/probe").exists());
     assert!(report["intent"]["seat_view"].is_null(), "{report}");
     assert!(
-        probe.contains(&format!("folder={PI_FIXTURE_PROJECT} written")),
+        probe.contains(&format!("folder={project_child} written")),
         "{probe}"
     );
-    assert!(seat.join(PI_FIXTURE_PROJECT).join("probe").is_file());
+    assert!(project.join("probe").is_file());
     for name in ["projects", "projects/sibling", "projects/review-sibling"] {
         assert!(probe.contains(&format!("folder={name} refused")), "{probe}");
     }
@@ -14723,6 +14689,28 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
         std::fs::read_to_string(copilot_review).unwrap(),
         "pi-review\n"
     );
+
+    effect_report(&world.runner.op_fleet(&terminal_close("KEN-PR")));
+    let foreign = outside.join("foreign checkout");
+    std::fs::create_dir(&foreign).unwrap();
+    let foreign_id = "14d2afde-7fd0-4e30-882a-4dc19c91c934";
+    std::fs::write(
+        project.join(format!("{foreign_id}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"type":"user", "sessionId":foreign_id, "cwd":foreign})
+        ),
+    )
+    .unwrap();
+    request["item"] = json!("KEN-PF");
+    let panes = world.server.panes();
+    let refused = effect_report(&world.runner.op_fleet(&request));
+    assert_eq!(refused["intent"]["outcome"], "failed", "{refused}");
+    assert_eq!(
+        refused["intent"]["observation"]["cause"], "claude-project-owner",
+        "{refused}"
+    );
+    assert_eq!(world.server.panes(), panes);
 }
 
 /// A confined launch makes no folder in a Pi root on the host: Pi reads an

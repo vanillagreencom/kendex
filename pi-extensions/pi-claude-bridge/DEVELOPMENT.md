@@ -140,6 +140,8 @@ npm test               # unit, then the integration suites
 npm run test:usage     # A/B subscription-usage comparison against Claude Code direct
 ```
 
+When changing the transcript resolver, run `npm run build` here and use the resulting `bundle/transcript-path.js` bytes for `skills/agent-runtime/runtime/src/pi-claude-transcript-path.mjs` and its tracked render. The runtime executes those embedded bytes from stdin. Its `--legacy-cwd` result identifies the normalized spelling that an older bridge could write.
+
 - The integration suites (`tests/int-*.sh`, `tests/int-*.mjs`) need the `pi` CLI, a logged-in Claude Code, and `CLAUDE_BRIDGE_TESTING_ALT_MODEL` and `CLAUDE_BRIDGE_TESTING_ALT_PROVIDER` from `.env.test`.
 - `npm test` sources `.env.test` when present.
 - `test:usage` spends real subscription usage.

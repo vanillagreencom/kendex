@@ -178,9 +178,7 @@ fn absent_form(harness: Harness, entry: &str) -> Option<AbsentForm> {
         (Harness::Codex, "hooks.json") | (Harness::Pi, "kendex/hooks.json") => {
             Some(AbsentForm::File(EMPTY_HOOKS))
         }
-        (Harness::Codex, "rules") | (Harness::Pi, "kendex/hooks" | "packages" | "npm") => {
-            Some(AbsentForm::Folder)
-        }
+        (Harness::Codex, "rules") | (Harness::Pi, "kendex/hooks") => Some(AbsentForm::Folder),
         _ => None,
     }
 }
@@ -340,6 +338,7 @@ impl SeatViews {
         checkout: &Path,
         seat: &Path,
         project: &Path,
+        legacy_cwd: &Path,
     ) -> Result<Value> {
         let projects = seat.join(CLAUDE_PROJECTS);
         if project.parent() != Some(projects.as_path()) {
@@ -352,7 +351,7 @@ impl SeatViews {
         // The projects root may be linked. Its physical directory stays
         // read-only and only the owned immediate child gets a writable mount.
         let target = source.join(project.file_name().expect("projects child has a name"));
-        operation.check_claude_project(&target, checkout)?;
+        operation.check_pi_claude_project(&target, checkout, legacy_cwd)?;
         let mounted = seat_folder(target.clone(), &mut self.shared_dirs)?;
         if mounted != target {
             return Err(refused(
@@ -735,18 +734,6 @@ pub(super) fn of(
                         hold_folder(seat.join(folder), &mut writable, &mut kept)?;
                     }
                     let path = seat.join(entry);
-                    if answer == Answer::Confined
-                        && kind == Harness::Pi
-                        && matches!(*entry, "packages" | "npm")
-                        && std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir())
-                    {
-                        // The next launch runs its installed resolver on
-                        // the host. Hold package roots against replacement.
-                        return Err(refused(
-                            "grant-link-unheld",
-                            &[("path", &path.display().to_string())],
-                        ));
-                    }
                     if std::fs::symlink_metadata(&path).is_ok() {
                         read_only.push(path);
                     } else if let Some(form) = absent_form(kind, entry) {
@@ -819,8 +806,8 @@ pub(super) fn of(
             .named
             .as_deref()
             .ok_or_else(|| unavailable("pi-root-unavailable"))?;
-        let project = operation.pi_claude_transcript_path(pi_root, &root, &seat)?;
-        Some(views.pi_claude_project(operation, &root, &seat, &project)?)
+        let (project, legacy_cwd) = operation.pi_claude_transcript_path(pi_root, &root, &seat)?;
+        Some(views.pi_claude_project(operation, &root, &seat, &project, &legacy_cwd)?)
     } else {
         None
     };

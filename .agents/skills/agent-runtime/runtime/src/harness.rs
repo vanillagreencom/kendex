@@ -149,7 +149,6 @@ impl Harness {
                 "extensions",
                 "hooks",
                 "packages",
-                "npm",
                 "kendex/hooks.json",
                 "kendex/hooks",
             ]),

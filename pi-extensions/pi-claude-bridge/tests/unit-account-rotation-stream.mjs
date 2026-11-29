@@ -334,6 +334,10 @@ describe("managed account stream rotation", () => {
 		const bundle = new URL("../bundle/transcript-path.js", import.meta.url);
 		const output = execFileSync(process.execPath, [fileURLToPath(bundle), alias, seat], { encoding: "utf8", env: {} });
 		assert.equal(JSON.parse(output), getProjectDir(checkout, seat));
+		const legacy = execFileSync(process.execPath, ["--input-type=module", "-", checkout, seat, "--legacy-cwd"], {
+			encoding: "utf8", env: {}, input: readFileSync(bundle),
+		});
+		assert.deepEqual(JSON.parse(legacy), { project: getProjectDir(checkout, seat), legacyCwd: realpathSync.native(checkout).normalize("NFC") });
 	});
 
 	it("retries a rejected pre-output request on the next profile without leaking the first attempt", async () => {

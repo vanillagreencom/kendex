@@ -21,7 +21,7 @@
 //!
 //! A refusal is the launch's `failed` cause: its key, then its fields.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -37,13 +37,12 @@ const COPILOT_HOOKS: [&str; 3] = ["lane-mail-check", "lane-mail-compact", "lane-
 /// settings layers.
 const HOOKS_OFF_BOUND: Duration = Duration::from_secs(30);
 
-/// The lane mail wake as the carrier's manifest lists it and as a saved
-/// selection names it under the package root.
+/// The lane mail wake as the carrier's manifest lists it, and as a saved
+/// selection names it: by its path under the package root, or by its file
+/// name where Pi's matcher compares one.
 const WAKE_ENTRY: &str = "./extensions/lane-mail-wake.ts";
 const WAKE_FILE: &str = "extensions/lane-mail-wake.ts";
-const BRIDGE_PACKAGE: &str = "@vanillagreen/pi-claude-bridge";
-const BRIDGE_EXTENSION: &str = "bundle/index.js";
-const BRIDGE_RESOLVER: &str = "bundle/transcript-path.js";
+const WAKE_NAME: &str = "lane-mail-wake.ts";
 
 /// A file's text where it stands, `None` where it does not, else the cause.
 pub type Read<'a> = &'a dyn Fn(&str) -> Result<Option<String>, String>;
@@ -127,145 +126,6 @@ fn read_local(path: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn settings_document(read: Read, file: &str) -> Result<Option<Value>, String> {
-    let unreadable = |cause: String| format!("pi-settings-unreadable file={file} cause={cause}");
-    read(file)
-        .map_err(&unreadable)?
-        .map(|text| serde_json::from_str(&text).map_err(|e| unreadable(e.to_string())))
-        .transpose()
-}
-
-/// Resolve the registered bridge whose extension Pi loads. Use the same
-/// source identities and selection reader as the Pi hooks carrier.
-pub(in crate::effects) fn pi_bridge_resolver(
-    root: &Path,
-    worktree: &Path,
-) -> Result<PathBuf, &'static str> {
-    let user = root.join("settings.json");
-    let project = worktree.join(".pi/settings.json");
-    let (Some(user), Some(project)) = (user.to_str(), project.to_str()) else {
-        return Err("path-encoding");
-    };
-    let read =
-        |file| settings_document(&read_local, file).map_err(|_| "package-settings-unreadable");
-    let user_doc = read(user)?;
-    let project_doc = read(project)?;
-    let replaced: Vec<_> = project_doc
-        .iter()
-        .flat_map(entries)
-        .filter(|(_, object)| !amends(*object))
-        .filter_map(|(source, _)| Place::of(source, project))
-        .collect();
-    let mut selected = None;
-    for (file, scope, doc) in [
-        (project, "project", &project_doc),
-        (user, "global", &user_doc),
-    ] {
-        let mut sources: Vec<_> = doc.iter().flat_map(entries).collect();
-        // Pi keeps the last project occurrence and the first user occurrence.
-        if scope == "project" {
-            sources.reverse();
-        }
-        let mut seen = Vec::new();
-        for (source, object) in sources {
-            let Some(place) = Place::of(source, file) else {
-                continue;
-            };
-            if amends(object)
-                || (scope == "global" && replaced.contains(&place))
-                || seen.contains(&place)
-            {
-                continue;
-            }
-            let selection = Selection {
-                value: object.and_then(|o| o.get("extensions")),
-                file,
-                scope,
-            };
-            let amended = project_doc
-                .as_ref()
-                .filter(|_| scope == "global")
-                .and_then(|doc| amendment(doc, project, &place))
-                .map(|value| Selection {
-                    value,
-                    file: project,
-                    scope: "project",
-                });
-            if let Some(entry) = bridge_resolver(source, &place, &selection, amended.as_ref())?
-                && selected.replace(entry).is_some()
-            {
-                return Err("package-ambiguous");
-            }
-            seen.push(place);
-        }
-    }
-    selected.ok_or("package-unavailable")
-}
-
-fn bridge_resolver(
-    source: &str,
-    place: &Place,
-    selection: &Selection<'_>,
-    amended: Option<&Selection<'_>>,
-) -> Result<Option<PathBuf>, &'static str> {
-    if matches!(place, Place::Npm(name) if name != BRIDGE_PACKAGE) {
-        return Ok(None);
-    }
-    let install = place.install(selection.file, selection.scope).path;
-    let manifest = format!("{install}/package.json");
-    let Some(manifest) = read_local(&manifest).map_err(|_| "package-manifest-unreadable")? else {
-        return Ok(None);
-    };
-    let manifest: Value =
-        serde_json::from_str(&manifest).map_err(|_| "package-manifest-invalid")?;
-    if manifest.get("name").and_then(Value::as_str) != Some(BRIDGE_PACKAGE) {
-        return Ok(None);
-    }
-    let version = manifest
-        .get("version")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
-        .ok_or("package-version-unreadable")?;
-    // A different npm release can be installed on startup if the registered
-    // version differs. The helper must come from the package Pi can load.
-    if let Some(pin) = source
-        .strip_prefix("npm:")
-        .and_then(|spec| spec.strip_prefix(BRIDGE_PACKAGE))
-        .and_then(|spec| spec.strip_prefix('@'))
-        && pin != version
-        && pin != "latest"
-    {
-        return Err("package-version-unresolved");
-    }
-    let advertises = manifest
-        .pointer("/pi/extensions")
-        .and_then(Value::as_array)
-        .is_some_and(|paths| {
-            paths
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|path| path.strip_prefix("./").unwrap_or(path) == BRIDGE_EXTENSION)
-        });
-    if !advertises {
-        return Err("package-extension-unavailable");
-    }
-    let (loads, _) = extension_selection(selection, amended, &install, BRIDGE_EXTENSION)
-        .map_err(|_| "package-selection-unresolved")?;
-    if !loads {
-        return Ok(None);
-    }
-    let package = std::fs::canonicalize(install).map_err(|_| "package-unavailable")?;
-    if !package.join(BRIDGE_EXTENSION).is_file() {
-        return Err("package-extension-unavailable");
-    }
-    let entry = std::fs::canonicalize(package.join(BRIDGE_RESOLVER))
-        .map_err(|_| "package-resolver-unavailable")?;
-    if !entry.starts_with(&package) || !entry.is_file() {
-        return Err("package-resolver-unavailable");
-    }
-    Ok(Some(entry))
-}
-
 /// Pi's rules over its user settings under `root` and the worktree's
 /// project settings, then the first pi-hooks carrier those files load, the
 /// project's before the user's. Compaction is on unless the user file turns
@@ -277,8 +137,18 @@ fn bridge_resolver(
 fn pi(read: Read, root: &str, worktree: &str, location: Location) -> Result<(), String> {
     let user = format!("{root}/settings.json");
     let project = format!("{worktree}/.pi/settings.json");
-    let user_doc = settings_document(read, &user)?;
-    let project_doc = settings_document(read, &project)?;
+    let parsed = |file: &str| -> Result<Option<Value>, String> {
+        let unreadable =
+            |cause: String| format!("pi-settings-unreadable file={file} cause={cause}");
+        let Some(text) = read(file).map_err(unreadable)? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| unreadable(e.to_string()))
+    };
+    let user_doc = parsed(&user)?;
+    let project_doc = parsed(&project)?;
     let enabled = |doc: &Option<Value>| {
         doc.as_ref()
             .and_then(|d| d.get("compaction")?.get("enabled")?.as_bool())
@@ -421,8 +291,8 @@ struct Found<'a> {
     selection: Option<&'a Value>,
 }
 
-/// The `packages` entries of a settings document: a source string, or an
-/// object whose `source` is one, with the object.
+/// The `packages` entries of a settings document that name pi-hooks: a
+/// source string, or an object whose `source` is one, with the object.
 fn entries(doc: &Value) -> impl Iterator<Item = (&str, Option<&serde_json::Map<String, Value>>)> {
     doc.get("packages")
         .and_then(Value::as_array)
@@ -436,6 +306,7 @@ fn entries(doc: &Value) -> impl Iterator<Item = (&str, Option<&serde_json::Map<S
                 .map(|source| (source, Some(object))),
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => None,
         })
+        .filter(|(source, _)| names_carrier(source))
 }
 
 /// An entry `pi config --local` writes over the user's entry: it loads
@@ -457,7 +328,6 @@ fn empty(object: Option<&serde_json::Map<String, Value>>) -> bool {
 /// nothing either.
 fn switched_off(doc: &Value, file: &str) -> Vec<Place> {
     entries(doc)
-        .filter(|(source, _)| names_carrier(source))
         .filter(|(_, object)| !amends(*object) && empty(*object))
         .filter_map(|(source, _)| Place::of(source, file))
         .collect()
@@ -482,7 +352,7 @@ fn carrier<'a>(
     file: &str,
     replaced: &[Place],
 ) -> Result<Option<Found<'a>>, String> {
-    for (source, object) in entries(doc).filter(|(source, _)| names_carrier(source)) {
+    for (source, object) in entries(doc) {
         if amends(object) || empty(object) {
             continue;
         }
@@ -542,31 +412,9 @@ fn wake_selection(
     root: &str,
     location: Location,
 ) -> Result<(), String> {
-    let (loads, by) = extension_selection(entry, amendment, root, WAKE_FILE)?;
-    if loads {
-        return Ok(());
-    }
-    Err(format!(
-        // Once the selection loads the wake again, `pi config` or
-        // `pi config --local` for a project file, the item's `launch-lane`
-        // request sent again retries it.
-        "pi-mail-wake-off harness=pi entry={WAKE_FILE} file={} scope={} location={} retry=launch-lane",
-        by.file,
-        by.scope,
-        location.word(),
-    ))
-}
-
-fn extension_selection<'a>(
-    entry: &'a Selection<'_>,
-    amendment: Option<&'a Selection<'_>>,
-    root: &str,
-    extension: &str,
-) -> Result<(bool, &'a Selection<'a>), String> {
     let absolute = root
         .starts_with('/')
-        .then(|| format!("{}/{extension}", lexical(root)));
-    let file_name = extension.rsplit('/').next().unwrap_or(extension);
+        .then(|| format!("{}/{WAKE_FILE}", lexical(root)));
     let patterns = |selection: &Selection| -> Result<Vec<(Kind, bool)>, String> {
         let unresolved = |entry: &str| {
             format!(
@@ -608,9 +456,9 @@ fn extension_selection<'a>(
                 } else {
                     body.strip_prefix("./").unwrap_or(body)
                 };
-                let hit = body == extension
+                let hit = body == WAKE_FILE
                     || absolute.as_deref() == Some(body)
-                    || (glob && body == file_name);
+                    || (glob && body == WAKE_NAME);
                 Ok((kind, hit))
             })
             .collect()
@@ -638,7 +486,18 @@ fn extension_selection<'a>(
             )
         }
     };
-    Ok((loads, by))
+    if loads {
+        return Ok(());
+    }
+    Err(format!(
+        // Once the selection loads the wake again, `pi config` or
+        // `pi config --local` for a project file, the item's `launch-lane`
+        // request sent again retries it.
+        "pi-mail-wake-off harness=pi entry={WAKE_FILE} file={} scope={} location={} retry=launch-lane",
+        by.file,
+        by.scope,
+        location.word(),
+    ))
 }
 
 /// `path` with its `.` and `..` components resolved lexically, as Pi
@@ -783,81 +642,6 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-
-    #[test]
-    fn bridge_resolver_follows_package_registration_and_project_selection() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().canonicalize().unwrap();
-        let root = base.join("user");
-        let checkout = base.join("work tree");
-        let project = checkout.join(".pi");
-        let install = |package: PathBuf| {
-            std::fs::create_dir_all(package.join("bundle")).unwrap();
-            std::fs::write(
-                package.join("package.json"),
-                serde_json::json!({"name": BRIDGE_PACKAGE, "version": "5.0.8", "pi": {"extensions": [BRIDGE_EXTENSION]}}).to_string(),
-            ).unwrap();
-            std::fs::write(package.join(BRIDGE_EXTENSION), "").unwrap();
-            let entry = package.join(BRIDGE_RESOLVER);
-            std::fs::write(&entry, "").unwrap();
-            entry
-        };
-        let global_entry = install(root.join("npm/node_modules").join(BRIDGE_PACKAGE));
-        let project_entry = install(project.join("packages").join(BRIDGE_PACKAGE));
-        let npm = format!("npm:{BRIDGE_PACKAGE}");
-        let project_source = format!("./packages/{BRIDGE_PACKAGE}");
-        for (user_packages, project_packages, wanted) in [
-            (
-                serde_json::json!([]),
-                serde_json::json!([]),
-                Err("package-unavailable"),
-            ),
-            (
-                serde_json::json!([]),
-                serde_json::json!([project_source]),
-                Ok(&project_entry),
-            ),
-            (
-                serde_json::json!([npm]),
-                serde_json::json!([]),
-                Ok(&global_entry),
-            ),
-            (
-                serde_json::json!([npm]),
-                serde_json::json!([{"source": npm, "extensions": []}]),
-                Err("package-unavailable"),
-            ),
-            (
-                serde_json::json!([npm]),
-                serde_json::json!([{"source": npm, "autoload": false, "extensions": ["-bundle/index.js"]}]),
-                Err("package-unavailable"),
-            ),
-            (
-                serde_json::json!([format!("{npm}@5.0.7")]),
-                serde_json::json!([]),
-                Err("package-version-unresolved"),
-            ),
-            (
-                serde_json::json!([npm]),
-                serde_json::json!([project_source]),
-                Err("package-ambiguous"),
-            ),
-        ] {
-            for (place, packages) in [(&root, user_packages), (&project, project_packages)] {
-                std::fs::write(
-                    place.join("settings.json"),
-                    serde_json::json!({"packages": packages}).to_string(),
-                )
-                .unwrap();
-            }
-            assert_eq!(
-                pi_bridge_resolver(&root, &checkout)
-                    .as_ref()
-                    .map_err(|error| *error),
-                wanted
-            );
-        }
-    }
 
     const WAKE: &str = r#"{"version": "1.4.0", "pi": {"extensions": ["./extensions/hooks.ts", "./extensions/lane-mail-wake.ts"]}}"#;
     const NO_WAKE: &str =

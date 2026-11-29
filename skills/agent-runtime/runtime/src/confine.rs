@@ -359,17 +359,15 @@ pub fn linux_words(grants: &Grants) -> Vec<Word> {
     words
 }
 
-/// The Pi resolver needs its bundled file, the Node executable and its
-/// system libraries. Its checkout is a canonical path supplied as data.
+/// The Pi resolver reads its embedded program from stdin. It needs Node
+/// and its system libraries. Its checkout is a canonical path supplied as data.
 /// Make that directory visible for realpath without binding the checkout.
 pub(crate) fn pi_resolver_words<'a>(
     node: &'a str,
-    resolver: &'a str,
     checkout: &'a str,
     seat: &'a str,
 ) -> Vec<&'a str> {
     const NODE: &str = "/resolver/node";
-    const RESOLVER: &str = "/resolver/transcript-path.js";
     let mut words = vec![
         "--unshare-all",
         "--die-with-parent",
@@ -391,16 +389,15 @@ pub(crate) fn pi_resolver_words<'a>(
         "--ro-bind",
         node,
         NODE,
-        "--ro-bind",
-        resolver,
-        RESOLVER,
         "--chdir",
         "/",
         "--",
         NODE,
-        RESOLVER,
+        "--input-type=module",
+        "-",
         checkout,
         seat,
+        "--legacy-cwd",
     ]);
     words
 }

@@ -2170,7 +2170,20 @@ jobs:
       - name: pi-claude-bridge bundle matches a clean lockfile build
         if: matrix.shard == 'pi-claude-bridge'
         working-directory: pi-extensions/pi-claude-bridge
-        run: git diff --exit-code -- bundle/
+        run: |
+          git diff --exit-code -- bundle/
+          cmp bundle/transcript-path.js ../../skills/agent-runtime/runtime/src/pi-claude-transcript-path.mjs
+          cmp bundle/transcript-path.js ../../.agents/skills/agent-runtime/runtime/src/pi-claude-transcript-path.mjs
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.shard == 'pi-claude-bridge'
+        with:
+          node-version: 24.0.0
+
+      - name: pi-claude-bridge resolver on Node 24.0.0
+        if: matrix.shard == 'pi-claude-bridge'
+        working-directory: pi-extensions/pi-claude-bridge
+        run: node --import tsx --test --test-name-pattern='runs the bundled transcript resolver' tests/unit-account-rotation-stream.mjs
 
       - name: Report final job budget
         if: success()

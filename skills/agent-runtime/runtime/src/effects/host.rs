@@ -34,19 +34,19 @@ use crate::intent::{BoundSession, Obligation, OpenedPane, Phase, Role};
 const STARTUP_READ_BOUND: Duration = Duration::from_secs(30);
 
 impl Operation<'_> {
-    /// Run the selected bridge helper with the checkout as a path, leaving
+    /// Run the embedded bridge helper with the checkout as a path, leaving
     /// the real checkout, seats, home and network outside the probe.
     pub fn pi_claude_transcript_path(
         &self,
         pi_root: &Path,
         checkout: &Path,
         seat: &Path,
-    ) -> Result<PathBuf> {
+    ) -> Result<(PathBuf, PathBuf)> {
         let refusal = |cause: &str| {
             Error::refused(
                 "pi-claude-transcript-resolver",
                 &[
-                    ("pi-root", &pi_root.display().to_string()),
+                    ("checkout", &checkout.display().to_string()),
                     ("cause", cause),
                 ],
             )
@@ -54,27 +54,32 @@ impl Operation<'_> {
         if ![pi_root, checkout, seat].into_iter().all(Path::is_absolute) {
             return Err(refusal("expected-absolute-paths"));
         }
-        let entry = super::prepare::gate::pi_bridge_resolver(pi_root, checkout).map_err(refusal)?;
+        let pi_root = std::fs::canonicalize(pi_root).map_err(|_| refusal("pi-root-unreadable"))?;
         let node = std::env::var_os("PATH")
             .and_then(|path| {
                 std::env::split_paths(&path)
                     .filter(|dir| dir.is_absolute())
                     .find_map(|dir| {
                         let path = std::fs::canonicalize(dir.join("node")).ok()?;
-                        (path.is_file() && !path.starts_with(checkout)).then_some(path)
+                        (path.is_file()
+                            && !path.starts_with(checkout)
+                            && !path.starts_with(&pi_root))
+                        .then_some(path)
                     })
             })
             .ok_or_else(|| refusal("node-unavailable"))?;
-        let [node, entry, checkout, seat] = [node.as_path(), entry.as_path(), checkout, seat]
+        let [node, checkout_word, seat] = [node.as_path(), checkout, seat]
             .map(|path| path.to_str().ok_or_else(|| refusal("path-encoding")));
-        let words = crate::confine::pi_resolver_words(node?, entry?, checkout?, seat?);
-        let output = host::run_tagged_in_own_group(
+        let words = crate::confine::pi_resolver_words(node?, checkout_word?, seat?);
+        let output = host::run_tagged_fed_own_group(
             "pi-claude-transcript-path",
             crate::confine::WRAPPER,
             Path::new(crate::confine::WRAPPER),
             "resolve Claude bridge transcript directory",
             &words,
             host::Place::default(),
+            include_bytes!("../pi-claude-transcript-path.mjs"),
+            None,
             STARTUP_READ_BOUND,
         )
         .map_err(|error| {
@@ -93,17 +98,33 @@ impl Operation<'_> {
             return Err(Error::refused(
                 "pi-claude-transcript-resolver",
                 &[
-                    ("pi-root", &pi_root.display().to_string()),
+                    ("checkout", &checkout.display().to_string()),
                     ("cause", "resolver-failed"),
                     ("status", &output.status.to_string()),
                     ("diagnostic", pi_resolver_diagnostic(&output.stderr)),
                 ],
             ));
         }
-        serde_json::from_slice::<PathBuf>(&output.stdout)
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Answer {
+            project: PathBuf,
+            legacy_cwd: PathBuf,
+        }
+        serde_json::from_slice::<Answer>(&output.stdout)
             .ok()
-            .filter(|path| path.is_absolute())
+            .filter(|answer| answer.project.is_absolute() && answer.legacy_cwd.is_absolute())
+            .map(|answer| (answer.project, answer.legacy_cwd))
             .ok_or_else(|| refusal("invalid-resolver-answer"))
+    }
+
+    pub fn check_pi_claude_project(
+        &self,
+        project: &Path,
+        checkout: &Path,
+        legacy_cwd: &Path,
+    ) -> Result<()> {
+        session::check_pi_claude_project(project, checkout, legacy_cwd)
     }
 }
 

@@ -353,6 +353,14 @@ pub fn claude_owned_project(home: &Path, cwd: &Path) -> PathBuf {
 /// Check any standing transcript before lending its whole project writable.
 /// A link at the owned key could alias a different checkout's directory.
 pub fn check_claude_project(project: &Path, cwd: &Path) -> Result<()> {
+    check_project(project, cwd, None)
+}
+
+pub(crate) fn check_pi_claude_project(project: &Path, cwd: &Path, legacy_cwd: &Path) -> Result<()> {
+    check_project(project, cwd, Some(legacy_cwd))
+}
+
+fn check_project(project: &Path, cwd: &Path, legacy_cwd: Option<&Path>) -> Result<()> {
     let refuse = |path: &Path, reason: &str| {
         Error::refused(
             "claude-project-owner",
@@ -384,6 +392,30 @@ pub fn check_claude_project(project: &Path, cwd: &Path) -> Result<()> {
         }
         match identify(Harness::Claude, &file, None, Written::Opened)? {
             Some(session) if same_directory(cwd, &session.cwd) => {}
+            Some(session)
+                if legacy_cwd.is_some_and(|legacy| {
+                    legacy != cwd
+                        && session.cwd == legacy
+                        && file.file_stem() == Some(session.id.as_ref())
+                }) && fs::canonicalize(&session.cwd)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                // Pi's standing sessions are worker-writable. They cannot
+                // establish authority for an older bridge row's normalized cwd.
+                return Err(Error::refused(
+                    "claude-project-owner",
+                    &[
+                        ("project", &project.display().to_string()),
+                        ("path", &file.display().to_string()),
+                        ("checkout", &cwd.display().to_string()),
+                        ("reason", "legacy-pi-session-owner-unproved"),
+                        (
+                            "recovery",
+                            "Verify ownership independently and move the transcript to a private archive before relaunching",
+                        ),
+                    ],
+                ));
+            }
             Some(session) => return Err(refuse(&file, &session.cwd.display().to_string())),
             None if meta.len() == 0 => {}
             None if project.ends_with(claude_owned_key(cwd)) && claude_permission_only(&file)? => {}
@@ -2083,6 +2115,50 @@ mod tests {
         fs::remove_dir(&normalized).unwrap();
         std::os::unix::fs::symlink(&checkout, &normalized).unwrap();
         check_claude_project(&project, &checkout).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_legacy_pi_row_with_only_worker_writable_evidence_is_preserved_and_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let cwd = root.join("cafe\u{301}");
+        let legacy = root.join("caf\u{e9}");
+        let project = root.join("projects/child");
+        let sessions = root.join("pi/sessions").join(pi_slug(&cwd));
+        for dir in [&cwd, &project, &sessions] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let id = "52a8b00d-6d44-43b4-8c7f-1965a33cc21d";
+        let path = project.join(format!("{id}.jsonl"));
+        let transcript = format!(
+            "{}\n",
+            serde_json::json!({"type":"user", "sessionId":id, "cwd":legacy})
+        );
+        fs::write(&path, &transcript).unwrap();
+        let header = serde_json::json!({"type":"session", "id":"pi-main", "cwd":cwd});
+        let marker = serde_json::json!({"type":"custom", "customType":"claude-bridge-session", "data":{
+            "sessionId":id, "piSessionId":"pi-main", "cwd":cwd
+        }});
+        fs::write(sessions.join("main.jsonl"), format!("{header}\n{marker}\n")).unwrap();
+
+        let Error::Refused { key, fields } =
+            check_pi_claude_project(&project, &cwd, &legacy).unwrap_err()
+        else {
+            panic!("expected a refusal with recovery information");
+        };
+        assert_eq!(key, "claude-project-owner");
+        assert!(
+            fields.iter().any(
+                |(name, value)| name == "reason" && value == "legacy-pi-session-owner-unproved"
+            )
+        );
+        assert!(fields.contains(&("path".to_owned(), path.display().to_string())));
+        assert!(fields.iter().any(|(name, _)| name == "recovery"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), transcript);
+
+        std::os::unix::fs::symlink(&cwd, &legacy).unwrap();
+        check_pi_claude_project(&project, &cwd, &legacy).unwrap();
     }
 
     /// One row per harness, each a cut of the native probe's own session

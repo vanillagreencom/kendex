@@ -27,9 +27,11 @@ function getProjectDir(projectPath, claudeDir) {
 
 // src/transcript-path.ts
 import { isAbsolute } from "node:path";
-var [checkout, seat] = process.argv.slice(2);
+var [checkout, seat, mode] = process.argv.slice(2);
 if (!checkout || !seat || !isAbsolute(checkout) || !isAbsolute(seat)) {
   throw new Error("Pass an absolute checkout path and Claude config directory.");
 }
-process.stdout.write(`${JSON.stringify(getProjectDir(checkout, seat))}
+var project = getProjectDir(checkout, seat);
+var result = mode === "--legacy-cwd" ? { project, legacyCwd: normalizeProjectPath(checkout) } : project;
+process.stdout.write(`${JSON.stringify(result)}
 `);
