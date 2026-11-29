@@ -137,11 +137,17 @@ A repo's own plan rules.
 """
 TOML
 if bi_must render --repo "$override"; then
-  if python3 - "$override" <<'PY'; then
+  if python3 -B - "$BI_ROOT/skills/bot-instructions" "$override" <<'PY'; then
 from pathlib import Path
 import sys
 
-repo = Path(sys.argv[1])
+sys.path.insert(0, sys.argv[1] + "/scripts")
+from lib import spec, tree
+
+defaults = spec.load(tree.Worktree(sys.argv[1]), "SKILL.md", "schemas/renders.md").surfaces
+default = next(surface for surface in defaults if surface["name"] == "docs-architecture")
+default_line = default["instructions"].strip().splitlines()[0]
+repo = Path(sys.argv[2])
 destinations = {
     ".github/instructions/docs-architecture.instructions.md": 'applyTo: "docs/architecture/*.md"',
     ".macroscope/correctness/docs-architecture.md": '  - "docs/architecture/*.md"',
@@ -153,6 +159,7 @@ for path, scope in destinations.items():
     assert scope in text, path
     assert text.count("A repo's own plan rules.") == 1, path
     assert "docs/architecture/**" not in text, path
+    assert default_line not in text, f"{path}: default instructions leaked"
 PY
     ok "the consumer's architecture surface replaces the default on every surface route"
   else
