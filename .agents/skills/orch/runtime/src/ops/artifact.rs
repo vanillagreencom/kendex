@@ -841,26 +841,26 @@ fn merge_base(settings: &Settings, worktree: &Path, commit: &str) -> Result<Opti
     }
 }
 
-/// Whether the cited run proves the tree from `merge_base` using range
+/// Whether the cited run proves the tree from `base` using range
 /// passes. The caller can supply the tree of the changed run's base on the
 /// recorded rebased line, allowing one prior range pass. The proof reader
 /// handles admission and voiding, and the proof must start with the cited run.
-fn merge_base_pass(
+fn range_pass_from(
     rows: &[Stage],
     request: &proof::ReadProof,
     declared: &proof::Declaration,
     cited: usize,
-    merge_base: &str,
+    base: &str,
     tree_of: &mut dyn FnMut(&str) -> Option<String>,
 ) -> bool {
     let request = proof::ReadProof {
-        base: Some(merge_base.to_owned()),
+        base: Some(base.to_owned()),
         ..request.clone()
     };
     let answer = proof::read(rows, &[], &request, declared, tree_of, &mut |_| None);
     answer.proof == proof::Verdict::Complete
         && answer.rows.first().is_some_and(|row| row.index == cited)
-        && answer.rows.last().is_some_and(|row| row.base == merge_base)
+        && answer.rows.last().is_some_and(|row| row.base == base)
         && answer.rows.iter().all(|row| {
             row.mode == ValidateMode::Range
                 && rows[row.index].proof.as_ref().is_some_and(|p| !p.docs_only)
@@ -877,8 +877,9 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
     let tree = run_tree(&r.id, run)?;
     let carried = carries(settings, &r.id, run, base, &tree)?;
     // A completed range pass of a round whose base the receipt commit no
-    // longer contains may still bind from the merge base, directly or
-    // through a range proof on the round's recorded rebased line.
+    // longer contains may still bind from the projected round base or
+    // from the merge base, either directly or through a range proof on
+    // the round's recorded rebased line.
     // Where the commit still holds the round's base, a range from the
     // merge base can omit a path the round restored to the
     // base branch's content, so only the round's own base proves it. A
@@ -1006,24 +1007,33 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
         let worktree = &r.id.worktree;
         let merge_base = merge_base(settings, worktree, commit)?;
         let run_base = run_base.filter(|b| !b.is_empty());
-        if let (Some(merge_base), Some(from)) = (merge_base.as_deref(), run_base.as_deref()) {
-            let chained = if from != merge_base
+        if let Some(from) = run_base.as_deref() {
+            let projection = if Some(from) != merge_base.as_deref()
                 && carried
-                && let Some((mapped, _)) = projected_base(settings, &r.id.issue, worktree, base)?
+                && let Some((mapped, before_fold)) =
+                    projected_base(settings, &r.id.issue, worktree, base)?
+                && ancestor(worktree, &mapped, from)?
+                && ancestor(worktree, from, &run.head)?
+                && ancestor(worktree, from, commit)?
             {
-                ancestor(worktree, &mapped, from)?
-                    && ancestor(worktree, from, &run.head)?
-                    && ancestor(worktree, from, commit)?
+                Some((mapped, before_fold))
             } else {
-                false
+                None
             };
-            if (from == merge_base || chained)
-                && merge_base_pass(
+            // Only an exact mapping without a fold marks where the round began.
+            // A later or folded image can leave edits outside the cited run.
+            let (boundary, chained) = match projection.as_ref() {
+                Some((mapped, None)) if mapped == from => (Some(from), false),
+                Some(_) => (merge_base.as_deref(), true),
+                None => (merge_base.as_deref().filter(|&base| base == from), false),
+            };
+            if let Some(boundary) = boundary
+                && range_pass_from(
                     &rows,
                     &request,
                     &declared,
                     bound_run,
-                    merge_base,
+                    boundary,
                     &mut |head| {
                         if chained && head == from {
                             committed_tree(worktree, head).ok()
@@ -1033,6 +1043,25 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
                     },
                 )
             {
+                // A later validation can own receipt selection even when it
+                // compares from a different boundary on the same tree.
+                if Some(boundary) != merge_base.as_deref() {
+                    let run_dir = r
+                        .validate_run_dir
+                        .as_deref()
+                        .expect("a recorded range base needs a run directory");
+                    let keyed = keyed_path(&r.id, run_dir)?;
+                    let (selected, _) = select_receipt(settings, &r.id, Some(&keyed))?;
+                    if selected != keyed {
+                        return Err(refuse(
+                            "run-off-round",
+                            format!(
+                                "the round selects another validation receipt: {}",
+                                selected.display()
+                            ),
+                        ));
+                    }
+                }
                 return Ok(tree);
             }
         }
@@ -2283,9 +2312,14 @@ fn check_answer(
     }
 }
 
-fn select_receipt(settings: &Settings, id: &Identity) -> Result<(PathBuf, Option<ValidateMode>)> {
+fn select_receipt(
+    settings: &Settings,
+    id: &Identity,
+    prospective: Option<&Path>,
+) -> Result<(PathBuf, Option<ValidateMode>)> {
     let bare = bare_path(id);
     let rows = stages(settings, &id.issue)?;
+    let present = |path: &Path| prospective == Some(path) || fs::symlink_metadata(path).is_ok();
     // The round's runs are its own validate rows, and any other row whose
     // run this round's receipt is keyed to. The writer binds a recorded run
     // by its directory whatever round the row names, and a restack import
@@ -2302,7 +2336,7 @@ fn select_receipt(settings: &Settings, id: &Identity) -> Result<(PathBuf, Option
         if s.round_id.as_deref() == Some(&id.round_id) {
             runs.push((index, s, keyed_path(id, Path::new(dir))?));
         } else if let Ok(keyed) = keyed_path(id, Path::new(dir))
-            && fs::symlink_metadata(&keyed).is_ok()
+            && present(&keyed)
         {
             runs.push((index, s, keyed));
         }
@@ -2312,17 +2346,14 @@ fn select_receipt(settings: &Settings, id: &Identity) -> Result<(PathBuf, Option
         .max_by_key(|(index, s, _)| (s.start, *index))
     {
         let mode = row.proof.as_ref().map(|p| p.mode);
-        if mode.is_some()
-            || fs::symlink_metadata(&keyed).is_ok()
-            || fs::symlink_metadata(&bare).is_err()
-        {
+        if mode.is_some() || present(&keyed) || !present(&bare) {
             return Ok((keyed, mode));
         }
         return Ok((bare, None));
     }
     let prefix = format!("dev-return-{}-{}-", id.issue, id.round_id);
     let mut candidates = Vec::new();
-    if fs::symlink_metadata(&bare).is_ok() {
+    if present(&bare) {
         candidates.push(bare.clone());
     }
     match fs::read_dir(id.worktree.join("tmp")) {
@@ -2338,6 +2369,11 @@ fn select_receipt(settings: &Settings, id: &Identity) -> Result<(PathBuf, Option
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(refuse("artifact-unreadable", e)),
+    }
+    if let Some(path) = prospective
+        && !candidates.iter().any(|candidate| candidate == path)
+    {
+        candidates.push(path.to_owned());
     }
     match candidates.len() {
         0 => Ok((bare, None)),
@@ -2454,7 +2490,7 @@ fn check_evaluate(settings: &Settings, r: &CheckReturn) -> Result<Answer> {
     };
     let (file, stage_mode) = match (&r.file, &id) {
         (Some(file), _) => (file.clone(), None),
-        (None, Some(id)) => select_receipt(settings, id)?,
+        (None, Some(id)) => select_receipt(settings, id, None)?,
         _ => return Err(refuse("required", "file or round")),
     };
     let Some(raw) = optional_text(&file)? else {
