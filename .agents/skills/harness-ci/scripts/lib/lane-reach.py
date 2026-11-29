@@ -159,16 +159,11 @@ STEP_ENV_EXPRESSION = re.compile(
     rf"\$\{{\{{\s*(?:github\.event_name|needs\.{CONTEXT_PROPERTY}\."
     rf"(?:result|outputs\.{CONTEXT_PROPERTY})|matrix\.{CONTEXT_PROPERTY})\s*\}}\}}"
 )
+# Only these run-step keys are modeled as metadata. Other destinations can
+# make the same reference select an input the command reader cannot see.
+STEP_ENV_METADATA_KEYS = {"EVENT", "CLASSIFIED", "CHANGED_PATHS", "SHARD"}
 PNPM_ENV_KEYS = {"CI", "ENV", "PATH", "BASH_ENV", "HOME", "XDG_CONFIG_HOME", "NODE_OPTIONS"}
 PACKAGE_ENV_PREFIXES = ("PNPM_", "NPM_CONFIG_")
-# These values can load code or replace a command before the shell, Node or
-# Cargo reaches its literal arguments.
-# https://man7.org/linux/man-pages/man8/ld.so.8.html
-# https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-reads
-STEP_ENV_CONTROL_KEYS = PNPM_ENV_KEYS | {
-    "NODE_PATH", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC", "RUSTDOCFLAGS", "RUSTFLAGS",
-}
-STEP_ENV_CONTROL_PREFIXES = (*PACKAGE_ENV_PREFIXES, "BASH_FUNC_", "LD_", "DYLD_", "CARGO_")
 CHECKOUT = r"actions/checkout@[^\s]+"
 CACHE_RESTORE = r"actions/cache/restore@[^\s]+"
 CACHE_ACTION = r"actions/cache(?:/restore)?@[^\s]+"
@@ -1335,9 +1330,7 @@ def env_words(env, scope, *, run_step=False):
     expressions = dict.fromkeys(key for key, value in env.items()
                                 if run_step and STEP_ENV_EXPRESSION.fullmatch(value))
     for key in expressions:
-        name = key.upper()
-        require(name not in STEP_ENV_CONTROL_KEYS and not name.startswith(STEP_ENV_CONTROL_PREFIXES),
-                f"{cause} key={key}")
+        require(key in STEP_ENV_METADATA_KEYS, f"{cause} key={key}")
     found = [(scope, key, word, key == "NODE_OPTIONS" and word in preloads)
              for key, value in env.items() if key != "BASH_ENV" and key not in expressions
              for word in re.split(r"[\s=:,;]+", value) if word]

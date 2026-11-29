@@ -1255,6 +1255,18 @@ loader|          LD_PRELOAD: ${{ needs.changes.outputs.changed_paths }}
 path-key|          PATH: ${{ needs.changes.outputs.changed_paths }}
 ROWS
 
+git -C "$repo" checkout -qb fixture-vitest-step-env-node-ca fixture-vitest-step-env
+# Node reads the CA file at startup. The classifier fixture supplies only
+# the workflow reference and a tracked path outside Vitest's graph.
+# https://nodejs.org/api/cli.html#node_extra_ca_certsfile
+edit_workflow '      changed_paths: ${{ steps.classify.outputs.changed_paths }}\n' \
+  '      changed_paths: ${{ steps.classify.outputs.changed_paths }}\n      ca: ${{ steps.trust.outputs.path }}\n' \
+  '  shell:\n' '      - id: trust\n        run: echo "path=../tools/ca-fixture.pem" >> "$GITHUB_OUTPUT"\n  shell:\n' \
+  '          EVENT: ${{ github.event_name }}\n' '          NODE_EXTRA_CA_CERTS: ${{ needs.changes.outputs.ca }}\n'
+printf 'Fixture CA input\n' >"$repo/tools/ca-fixture.pem"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'an unmodeled environment key selects a CA file outside Vitest'
+
 # A consumer whose Rust and Vitest jobs the reader refuses keeps a reasoned
 # claim for each, beside a shell lane it proves. The Vitest job reads a file
 # before the step the reader refuses.
@@ -1372,6 +1384,10 @@ printf '%s\n' '#!/bin/sh' 'exit 0' >"$repo/cargo/primary/doc-tool"
 chmod +x "$repo/cargo/primary/doc-tool"
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'an expression selects a Rustdoc executable outside the Cargo sources'
+
+git -C "$repo" checkout -qb fixture-cargo-metadata-env fixture-cargo-rustdoc-env
+edit_workflow '          RUSTDOC: ' '          CHANGED_PATHS: '
+git -C "$repo" commit -qam 'the same job output is metadata under CHANGED_PATHS'
 
 git -C "$repo" checkout -qb fixture-cargo-suite "$opted_base"
 # An integration suite outside Cargo's target directories, which a tests link
@@ -2268,7 +2284,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     refused-import-package|refused-import-tsconfig) base="$refused_import_package_base" ;;
     refused-runner) base="$refused_runner_base" ;;
     cargo-registry-dependency) base="$cargo_registry_base" ;;
-    cargo-rustdoc-env|npm-install-step-env) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
+    cargo-rustdoc-env|cargo-metadata-env|npm-install-step-env) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     cargo-tests-link) base="$cargo_suite_base" ;;
     cargo-src-link|cargo-first-test-through-link) base="$cargo_link_base" ;;
     cargo-explicit-link|vitest-root-config|vitest-local-config|vitest-import-link*)
@@ -2857,6 +2873,7 @@ cargo-parent-hop|cargo/spare/cache/only.txt|false|true|false|false
 cargo-passed-dependency|cargo/bridge/src/lib.rs|true|true|false|false
 cargo-unread|cargo/spare/src/lib.rs|false|false|false|false
 cargo-rustdoc-env|cargo/primary/doc-tool|false|true|false|false
+cargo-metadata-env|cargo/primary/doc-tool|false|false|false|false
 cargo-registry-dependency|tools/input.sh|true|true|true|true
 cargo-added-target|cargo/primary/tests/added.rs|false|true|false|false
 cargo-tests-link|cargo/primary/tests|false|true|false|false
@@ -2901,6 +2918,7 @@ vitest-step-env-path|web/spare-é.mjs|false||true|false
 vitest-step-env-option|web/spare-é.mjs|false||true|false
 vitest-step-env-bash-env|web/spare-é.mjs|false||true|false
 vitest-step-env-node-options|web/spare-é.mjs|false||true|false
+vitest-step-env-node-ca|tools/ca-fixture.pem|false||true|false
 vitest-step-env-npm-config|web/spare-é.mjs|false||true|false
 vitest-step-env-loader|web/spare-é.mjs|false||true|false
 vitest-step-env-path-key|web/spare-é.mjs|false||true|false
