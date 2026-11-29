@@ -57,19 +57,22 @@
 # module declarations from FILE, including FILE itself. It reads no Cargo
 # metadata; the caller supplies the crate root.
 #   ROOT   the checkout to read; the current directory when omitted
-# stdout: one `<kind><TAB><path>` row per distinct read, sorted, the path
-# relative to ROOT. A manifest row appends `<TAB><owning Cargo.toml>` so
-# guard can run the reading crate without a separate path map.
+# With --modules, stdout gives tools/guard one sorted path relative to ROOT
+# per line. The workspace modes print one `<kind><TAB><path>` row per
+# distinct read, sorted, with paths relative to ROOT. A manifest row
+# appends `<TAB><owning Cargo.toml>` so guard can run the reading crate
+# without a separate path map.
 # A target row appends `<TAB><package><TAB><kind><TAB><name>` for CI.
 # Exit 0 with the rows, 2 when the source could not be read
 # or the arguments are wrong, and a read that did not run is never printed as
-# an empty set: a crates/ tree holding no Cargo.toml is one that could not be
-# read. A refusal is one stderr line:
+# an empty set. The workspace modes require a crates/ tree with at least
+# one Cargo.toml. A refusal is one stderr line:
 #   rust-reads: unreadable=<path>   ROOT, or the crates/ tree, could not be
 #                                   read or holds no crate
 #   rust-reads: unreadable=cli-smoke   Cargo metadata failed, the CLI smoke
 #                                   target is missing
 #   rust-reads: unreadable=<source> reader=cli-smoke  CLI source read failed
+#   rust-reads: unreadable=<source> reader=modules   module source read failed
 #   rust-reads: unreadable=<source> package=<package> target=<kind>/<name>
 #                                   Cargo test source read failed
 #   rust-reads: usage=<usage>       more than one argument
