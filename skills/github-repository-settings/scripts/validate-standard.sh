@@ -38,7 +38,9 @@ Reports, read-only, whether THIS repository's GitHub settings match the
 organization standard. Set GITHUB_STANDARD_PLATFORM_CHECKS to "true" to
 enable the report. "false", empty or absent skips the report. An enabled
 report requires GITHUB_STANDARD_REVIEW_WORKFLOW_REPOSITORY_ID, the numeric
-GitHub repository ID that hosts the required workflow. standard.json in
+GitHub repository ID that hosts the required workflow.
+GITHUB_STANDARD_REVIEW_WORKFLOW_PATH selects the path in that repository
+and defaults to .github/workflows/request-copilot-review.yml. standard.json in
 the skill holds the CI and gate contexts. The repository declares
 GITHUB_STANDARD_CONTEXTS, and the bypass actors its merge-queue and
 required-checks rulesets admit the optional
@@ -64,7 +66,7 @@ never advisory.
 
   standard-ruleset-source           pull_request, deletion,
                                     non_fast_forward and a workflows rule
-                                    requiring .github/workflows/request-copilot-review.yml
+                                    requiring the configured workflow path
                                     from the configured workflow repository,
                                     at any ref and sha, each come
                                     from an organization ruleset, and every
@@ -97,8 +99,7 @@ never advisory.
                                     thread resolved
   standard-copilot-review           a native rule requests a Copilot review,
                                     or an organization workflows rule pins
-                                    the configured workflow repository, path
-                                    .github/workflows/request-copilot-review.yml,
+                                    the configured workflow repository and path,
                                     ref refs/heads/main and a full commit SHA
   standard-bypass-actors            every bypass actor of a ruleset behind
                                     those rules is one the standard admits
@@ -215,6 +216,7 @@ WANT_WORKFLOW_REPOSITORY="$(rg_setting GITHUB_STANDARD_REVIEW_WORKFLOW_REPOSITOR
 if [[ ! "$WANT_WORKFLOW_REPOSITORY" =~ ^[1-9][0-9]*$ ]]; then
   die settings-value GITHUB_STANDARD_REVIEW_WORKFLOW_REPOSITORY_ID "Set the positive numeric GitHub repository ID of the required review workflow."
 fi
+WANT_WORKFLOW_PATH="$(rg_setting GITHUB_STANDARD_REVIEW_WORKFLOW_PATH .github/workflows/request-copilot-review.yml)" || exit 2
 if [ ! -r "$SCRIPT_DIR/lib/standard.sh" ] || ! . "$SCRIPT_DIR/lib/standard.sh" 2>/dev/null; then
   die standard-lib-load "$SCRIPT_DIR/lib/standard.sh" "could not load the standard library"
 fi
@@ -313,9 +315,10 @@ if read_api "repos/$FULL/rules/branches/$BRANCH_URI" 'if type == "array" then .[
   # the sha on each workflow change; the review row also requires the pin.
   # An unrelated required workflow satisfies neither.
   rules() {
-    jq -r --arg workflow_repository "$WANT_WORKFLOW_REPOSITORY" 'def review_entry:
+    jq -r --arg workflow_repository "$WANT_WORKFLOW_REPOSITORY" --arg workflow_path "$WANT_WORKFLOW_PATH" '
+      def review_entry:
         (.repository_id | type == "number" and tostring == $workflow_repository)
-        and .path == ".github/workflows/request-copilot-review.yml";
+        and .path == $workflow_path;
       def review_workflow:
       .type == "workflows"
       and .ruleset_source_type == "Organization"
@@ -334,7 +337,7 @@ if read_api "repos/$FULL/rules/branches/$BRANCH_URI" 'if type == "array" then .[
   # merge queue in its own rulesets and nowhere else, an organization ruleset
   # included. Any other source for a rule is a departure, and so is a shared
   # rule no organization ruleset holds.
-  SOURCE_FORM="pull_request, deletion, non_fast_forward and a workflows rule requiring .github/workflows/request-copilot-review.yml from repository $WANT_WORKFLOW_REPOSITORY in an organization ruleset, and required_status_checks and merge_queue from a repository ruleset"
+  SOURCE_FORM="pull_request, deletion, non_fast_forward and a workflows rule requiring $WANT_WORKFLOW_PATH from repository $WANT_WORKFLOW_REPOSITORY in an organization ruleset, and required_status_checks and merge_queue from a repository ruleset"
   departures="$(rules 'if length == 0 then "none" else (
     [.[] | select(if .type == "required_status_checks" or .type == "merge_queue" then .ruleset_source_type != "Repository" else .ruleset_source_type != "Organization" end) | "\(.ruleset_source_type):\(.ruleset_id):\(.type)"]
     + (["pull_request", "deletion", "non_fast_forward"] - [.[] | select(.ruleset_source_type == "Organization") | .type] | map("missing:\(.)"))
