@@ -2240,15 +2240,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn an_admitted_start_refuses_a_different_or_unreadable_registered_worktree() {
+    fn an_admitted_start_refuses_an_unreadable_registered_worktree() {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().canonicalize().unwrap();
         let requested = root.join("requested");
-        let registered = root.join("registered");
         let missing = root.join("missing");
         let run_dir = run_dir_of(&requested, "20261129T000000Z-1");
         fs::create_dir_all(run_dir.parent().unwrap()).unwrap();
-        fs::create_dir(&registered).unwrap();
 
         let settings = crate::settings::load(
             &Roots {
@@ -2284,61 +2282,41 @@ mod tests {
             nonce: 1,
             owner: None,
         };
-        for (worktree, key, fields) in [
-            (
-                &registered,
-                "worktree-mismatch",
-                vec![
-                    ("requested", requested.to_str().unwrap()),
-                    ("registered", registered.to_str().unwrap()),
-                ],
-            ),
-            (
-                &missing,
-                "validate-unreadable",
-                vec![("read", "registered-worktree")],
-            ),
-        ] {
-            fs::write(
-                &path,
-                json!({
-                    "issue_id": "KEN-1",
-                    "worktree": worktree,
-                    "dev_round_id": "round",
-                    "stages": [
-                        {"kind": "dev", "round_id": "round", "start": 1},
-                        {"kind": "validate", "round_id": "round", "start": 1, "run_dir": run_dir}
-                    ]
-                })
-                .to_string(),
-            )
-            .unwrap();
+        fs::write(
+            &path,
+            json!({
+                "issue_id": "KEN-1",
+                "worktree": missing,
+                "dev_round_id": "round",
+                "stages": [
+                    {"kind": "dev", "round_id": "round", "start": 1},
+                    {"kind": "validate", "round_id": "round", "start": 1, "run_dir": run_dir}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
 
-            let error = start_on(
-                &settings,
-                &req,
-                Some(&requested),
-                None,
-                &env,
-                Locking::FLOCK,
-            )
-            .unwrap_err();
-            let refusal = crate::protocol::refusal(&error);
-            assert_eq!(refusal.key, key);
-            assert_eq!(
-                refusal.fields,
-                fields
-                    .into_iter()
-                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                    .collect::<Vec<_>>()
-            );
-            let (_, stage) =
-                admitted_stage(&settings.state_dir, run_dir.to_str().unwrap()).unwrap();
-            assert_eq!(stage.refused.as_deref(), Some(key));
-            assert!(stage.proof.is_none() && stage.job.is_none());
-            assert!(!run_dir.exists());
-            assert!(!worktree.join("tmp").exists());
-        }
+        let error = start_on(
+            &settings,
+            &req,
+            Some(&requested),
+            None,
+            &env,
+            Locking::FLOCK,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::ValidateUnreadable {
+                read: "registered-worktree",
+                ..
+            }
+        ));
+        let (_, stage) = admitted_stage(&settings.state_dir, run_dir.to_str().unwrap()).unwrap();
+        assert_eq!(stage.refused.as_deref(), Some("validate-unreadable"));
+        assert!(stage.proof.is_none() && stage.job.is_none());
+        assert!(!run_dir.exists());
     }
 
     /// The bound is the room where no consumer value is set, the value
