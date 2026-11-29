@@ -8,12 +8,15 @@ usage() {
   cat <<'EOF'
 Usage: verification-scope [--worktree PATH] [--base-ref REF]
                           [--changed-file PATH]... [--docs-only]
+                          [--source-pattern PATHSPEC]...
 
 Resolve repository-aware paths for tpm-audit code and deliverable checks.
 Prefer --changed-file for PR-provided paths or --base-ref for a branch diff.
 Without either, tracked source roots are discovered across the repository,
 skipping the vendored .agents/ harness render tree. An explicit
 --changed-file or --base-ref path under .agents/ is still honored.
+In repository mode, repeat --source-pattern with quoted Git pathspecs
+relative to the repository root to replace the default source detection.
 
 Output: one JSON object on stdout with these fields:
   worktree                    Absolute repository root the paths resolve
@@ -48,6 +51,7 @@ worktree="."
 base_ref=""
 force_docs_only=false
 declare -a explicit_paths=()
+declare -a source_patterns=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -64,6 +68,11 @@ while [[ $# -gt 0 ]]; do
     --changed-file)
       [[ $# -ge 2 ]] || refuse argument-missing option=--changed-file "--changed-file requires a repository-relative path."
       explicit_paths+=("$2")
+      shift 2
+      ;;
+    --source-pattern)
+      [[ $# -ge 2 && -n "$2" ]] || refuse argument-missing option=--source-pattern "--source-pattern requires a Git pathspec."
+      source_patterns+=("$2")
       shift 2
       ;;
     --docs-only)
@@ -257,13 +266,13 @@ add_source_root() {
 if [[ "$mode" == "repository" ]]; then
   capture_git_paths \
     ls-files \
-    "git ls-files failed while discovering tracked source roots" \
-    ls-files -z
+    "git ls-files failed while discovering tracked source roots; check any supplied Git pathspecs" \
+    ls-files -z -- ${source_patterns[@]+"${source_patterns[@]}"}
   while IFS= read -r -d '' path; do
     if is_vendored_render "$path"; then
       continue
     fi
-    if is_source_file "$path"; then
+    if [[ ${#source_patterns[@]} -gt 0 ]] || is_source_file "$path"; then
       add_source_root "$(source_root_for_path "$path")"
     fi
   done <"$producer_output"
