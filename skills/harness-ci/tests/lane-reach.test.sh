@@ -19,7 +19,10 @@ python3 -c 'import tomllib, yaml'
 mkdir -p "$repo/.github/workflows" "$repo/tools/other" "$repo/web" "$repo/cargo" \
   "$repo/.agents/skills/math/scripts" "$repo/.codex/skills/math" "$SANDBOX/bin"
 write_workflow() {
-  local shape="$1" id cwd run lane needs
+  local shape="$1" id cwd run lane needs lanes='shell cargo web installed'
+  case "$shape" in
+    web-site-*) lanes='guards lint-typecheck test build' ;;
+  esac
   cat <<'YAML'
 name: CI
 on: [pull_request, merge_group, push]
@@ -27,10 +30,11 @@ jobs:
   changes:
     outputs:
       lanes: ${{ steps.classify.outputs.lanes }}
-      lane_shell: ${{ steps.lanes.outputs.lane_shell }}
-      lane_cargo: ${{ steps.lanes.outputs.lane_cargo }}
-      lane_web: ${{ steps.lanes.outputs.lane_web }}
-      lane_installed: ${{ steps.lanes.outputs.lane_installed }}
+YAML
+  for lane in $lanes; do
+    printf '      lane_%s: ${{ steps.lanes.outputs.lane_%s }}\n' "$lane" "$lane"
+  done
+  cat <<'YAML'
     steps:
       - id: classify
         uses: vanillagreencom/kendex/.github/actions/change-class@main
@@ -39,6 +43,9 @@ jobs:
           LANE_VERDICTS: ${{ steps.classify.outputs.lane_verdicts }}
         run: printf '%s\n' "$LANE_VERDICTS" >>"$GITHUB_OUTPUT"
 YAML
+  case "$shape" in
+    web-site-*) write_site_jobs "$shape" "$lanes"; return ;;
+  esac
   while IFS='|' read -r id cwd run; do
     case "$shape" in
       no-cargo|queue-prerequisite|deleted-workdir) [ "$id" != cargo ] || continue ;;
@@ -89,6 +96,68 @@ ROWS
       - uses: actions/checkout@v7
       - run: test -f ./README.md
 YAML
+}
+
+write_site_jobs() {
+  local shape="$1" lanes="$2" lane script runner
+  runner=ubuntu-latest
+  [ "$shape" != web-site-upstream ] || runner="\${{ vars.CI_RUNNER_2V || 'ubuntu-latest' }}"
+  for lane in $lanes; do
+    cat <<YAML
+  $lane:
+    needs: changes
+    if: \${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.lanes != 'false' && needs.changes.outputs.lane_$lane != 'false')) }}
+    runs-on: $runner
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: \${{ github.sha }}
+          persist-credentials: false
+YAML
+    if [ "$lane" = guards ]; then
+      if [ "$shape" = web-site-upstream ]; then
+        cat <<'YAML'
+      - run: .agents/skills/commit-guards/scripts/commit-guards all --base origin/main --skip-unscoped
+      - run: .agents/skills/doc-limits/scripts/doc-limits
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24.19.0
+      - run: node scripts/check-content-pages.mjs
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REPOSITORY: ${{ github.repository }}
+        run: gh repo clone "$REPOSITORY" "$RUNNER_TEMP/bot-policy" -- --depth 1 --single-branch --branch "$DEFAULT_BRANCH"
+      - env:
+          PACKAGE: .agents/skills/bot-instructions
+        run: |
+          if diff -r "$RUNNER_TEMP/bot-policy/$PACKAGE" "$PACKAGE" > /dev/null; then
+            checker="$RUNNER_TEMP/bot-policy/$PACKAGE"
+          else
+            echo "::warning::$PACKAGE differs from the default branch"
+            checker="$PACKAGE"
+          fi
+          "$checker/scripts/bot-instructions" check --repo "$GITHUB_WORKSPACE" --spec "$GITHUB_WORKSPACE/$PACKAGE"
+YAML
+      else
+        printf '%s\n' '      - run: cat ./src/content/pages.ts'
+      fi
+      continue
+    fi
+    script="$lane"
+    [ "$lane" != lint-typecheck ] || script=lint
+    cat <<YAML
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        with:
+          version: 11.28.5
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24.19.0
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run $script
+YAML
+  done
 }
 write_workflow full >"$repo/.github/workflows/ci.yml"
 
@@ -410,6 +479,281 @@ git -C "$repo" rm -q -- .github/ci-lanes.conf
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'setup actions and a shell step'
 pnpm_setup_base="$(git -C "$repo" rev-parse HEAD)"
+# kendex-web f459d22 supplies these job steps and the setup pins. The fixture
+# maps guards to a lane and substitutes the literal values of the version env
+# inputs. The positive case uses a literal runner and scripts with fixed reads.
+git -C "$repo" checkout -qb fixture-web-site-proved "$pnpm_setup_base"
+write_workflow web-site-proved >"$repo/.github/workflows/ci.yml"
+mkdir -p "$repo/src/content/docs"
+printf 'export const pages = []\n' >"$repo/src/content/pages.ts"
+printf 'export const other = 42\n' >"$repo/src/other.ts"
+printf 'export const test = 42\n' >"$repo/src/test.ts"
+printf '# Overview\n' >"$repo/src/content/docs/overview.md"
+printf 'HARNESS_CI_DOCS_PATHS = "src/content/docs/overview.md"\n' >>"$repo/kendex.settings.toml"
+printf '%s\n' '{"scripts":{"lint":"cat ./src/other.ts","test":"cat ./src/test.ts","build":"cat ./src/content/docs/overview.md"}}' \
+  >"$repo/package.json"
+printf 'packages: []\n' >"$repo/pnpm-workspace.yaml"
+printf "lockfileVersion: '9.0'\nimporters:\n  .: {}\n" >"$repo/pnpm-lock.yaml"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'script-free pnpm jobs shaped like kendex-web'
+
+git -C "$repo" checkout -qb fixture-web-site-upstream fixture-web-site-proved
+write_workflow web-site-upstream >"$repo/.github/workflows/ci.yml"
+cat >>"$repo/pnpm-workspace.yaml" <<'YAML'
+allowBuilds:
+  '@prisma/client': true
+  better-sqlite3: true
+  esbuild: true
+  unrs-resolver: true
+onlyBuiltDependencies:
+  - '@prisma/client'
+  - better-sqlite3
+  - esbuild
+  - unrs-resolver
+YAML
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'kendex-web configuration permits builds and has opaque guards'
+
+write_pnpm_peer_lock() {
+  if [ "$1" != peer-lock ]; then
+    # pnpm 12.15.0's generated boot document with the Ubuntu x64 binary.
+    cat <<'YAML'
+---
+lockfileVersion: '9.0'
+importers:
+  .:
+    configDependencies: {}
+    packageManagerDependencies:
+      pnpm:
+        specifier: 12.15.0
+        version: 12.15.0
+packages:
+  '@pnpm/exe.linux-x64@12.15.0':
+    resolution: {integrity: sha512-yc+QlZR+9+nr29J4fRzhMoapgxTBDndq/+peyoq1XUufnQFnfbXUMFudDIKzHi545linGqmOmXfn0NoufNgcOg==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+  pnpm@12.15.0:
+    resolution: {integrity: sha512-s5UdbW/0qfE9x89WzSjSuOs328ycaOUuHhGRhz6p+CoBcoerULqtxczElPA2xnwOR+sTYIwvo29HcRth6hKOYQ==}
+    engines: {node: '>=18'}
+    hasBin: true
+snapshots:
+  '@pnpm/exe.linux-x64@12.15.0':
+    optional: true
+  pnpm@12.15.0:
+    optionalDependencies:
+      '@pnpm/exe.linux-x64': 12.15.0
+---
+YAML
+  fi
+  # Generated by pnpm for react and react-dom 19.1.0.
+  cat <<'YAML'
+lockfileVersion: '9.0'
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+importers:
+  .:
+    dependencies:
+      react:
+        specifier: 19.1.0
+        version: 19.1.0
+      react-dom:
+        specifier: 19.1.0
+        version: 19.1.0(react@19.1.0)
+packages:
+  react-dom@19.1.0:
+    resolution: {integrity: sha512-Xs1hdnE+DyKgeHJeJznQmYMIBG3TKIHJJT95Q58nHLSrElKlGQqDTR2HQ9fx5CN/Gk6Vh/kupBTDLU11/nDk/g==}
+    peerDependencies:
+      react: ^19.1.0
+  react@19.1.0:
+    resolution: {integrity: sha512-FS+XFBNvn3GTAWq26joslQgWNoFu08F4kl0J4CgdNKADkdSGXQyTCnKteIAJy96Br6YbpEU1LSzV5dYtjMkMDg==}
+    engines: {node: '>=0.10.0'}
+  scheduler@0.26.0:
+    resolution: {integrity: sha512-NlHwttCI/l5gCPR3D1nNXtWABUmBwvZpEQiD4IXSbIDq8BzLIK/7Ir5gTFSGZDUu37K5cMNp0hFtzO38sC7gWA==}
+snapshots:
+  react-dom@19.1.0(react@19.1.0):
+    dependencies:
+      react: 19.1.0
+      scheduler: 0.26.0
+  react@19.1.0: {}
+  scheduler@0.26.0: {}
+YAML
+}
+
+while IFS='|' read -r variant commands; do
+  git -C "$repo" checkout -qb "fixture-pnpm-proof-$variant" fixture-web-site-proved
+  write_workflow web-only >"$repo/.github/workflows/ci.yml"
+  edit_workflow '      - working-directory: web\n        run: ./node_modules/.bin/vitest run\n' \
+    '      - uses: pnpm/action-setup@v6.1.1\n        with:\n          version: 11.28.5\n      - run: '"$commands"'\n      - run: cat ./src/content/docs/overview.md\n'
+  case "$variant" in
+    invalid-pin) edit_workflow 'pnpm/action-setup@v6.1.1' 'pnpm/action-setup@main' ;;
+    action-install)
+      edit_workflow '      - uses: pnpm/action-setup@v6.1.1\n' \
+        '      - run: true\n        continue-on-error: true\n      - uses: pnpm/action-setup@v6.1.1\n'
+      edit_workflow '          version: 11.28.5\n' '          version: 11.28.5\n          run_install: true\n'
+      printf 'module.exports = { hooks: {} }\n' >"$repo/.pnpmfile.cjs"
+      ;;
+    runner|mixed-runner*)
+      edit_workflow '    runs-on: ubuntu-latest\n' '    runs-on: self-hosted\n'
+      if [ "$variant" != runner ]; then
+        edit_workflow '      - uses: pnpm/action-setup@v6.1.1\n' \
+          '      - run: npm pkg get name\n      - uses: pnpm/action-setup@v6.1.1\n'
+      fi
+      case "$variant" in
+        mixed-runner-opaque-prefix)
+          edit_workflow '      - run: npm pkg get name\n' \
+            '      - run: true\n        continue-on-error: true\n      - run: npm pkg get name\n' ;;
+        mixed-runner-continued)
+          edit_workflow '      - run: pnpm install --frozen-lockfile --ignore-scripts\n' \
+            '      - run: |\n          pnpm install \\n            --frozen-lockfile --ignore-scripts\n' ;;
+      esac
+      if [ "$variant" != runner ]; then
+        printf "module.exports = require('./tools/pnpm-hook.cjs')\n" >"$repo/.pnpmfile.cjs"
+        printf 'module.exports = { hooks: {} }\n' >"$repo/tools/pnpm-hook.cjs"
+      fi
+      ;;
+    manager-conflict)
+      edit_workflow '          version: 11.28.5\n' '          version: 11.28.5\n          package_json_file: .github/setup.json\n'
+      printf '%s\n' '{"packageManager":"pnpm@11.28.5"}' >"$repo/.github/setup.json"
+      printf '%s\n' '{"packageManager":"pnpm@9.15.9"}' >"$repo/package.json"
+      ;;
+    dev-manager-conflict)
+      printf '%s\n' '{"devEngines":{"packageManager":{"name":"pnpm","version":"9.15.9","onFail":"download"}}}' >"$repo/package.json"
+      ;;
+    manager-old) edit_workflow '          version: 11.28.5\n' '          version: 9.15.9\n' ;;
+    manager-missing) edit_workflow '        with:\n          version: 11.28.5\n' '' ;;
+    npm-ci-prefix)
+      edit_workflow '      - uses: pnpm/action-setup@v6.1.1\n' \
+        '      - run: npm ci\n      - uses: pnpm/action-setup@v6.1.1\n'
+      edit_file "$repo/package.json" '{"scripts":' '{"devDependencies":{"semver":"7.7.2"},"scripts":'
+      printf '%s\n' '{"lockfileVersion":3,"packages":{"":{"devDependencies":{"semver":"7.7.2"}},"node_modules/semver":{"version":"7.7.2","resolved":"https://registry.npmjs.org/semver/-/semver-7.7.2.tgz","bin":{"semver":"bin/semver.js"}}}}' \
+        >"$repo/package-lock.json"
+      printf 'verifyDepsBeforeRun: false\n' >>"$repo/pnpm-workspace.yaml"
+      ;;
+    importer-meta)
+      printf '%s\n' '{"dependencies":{"chalk":"5.4.1"},"dependenciesMeta":{"chalk":{"injected":false}}}' >"$repo/package.json"
+      # Generated by pnpm 11.28.5 for this registry dependency.
+      cat >"$repo/pnpm-lock.yaml" <<'YAML'
+lockfileVersion: '9.0'
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+importers:
+  .:
+    dependencies:
+      chalk:
+        specifier: 5.4.1
+        version: 5.4.1
+    dependenciesMeta:
+      chalk:
+        injected: false
+packages:
+  chalk@5.4.1:
+    resolution: {integrity: sha512-zgVZuo2WcZgfUEmsn6eO3kINexW8RAE4maiQ8QNs8CtpPCSyMiYsULR3HQYkm3w8FIA3SberyMJMSldGsW+U3w==}
+    engines: {node: ^12.17.0 || ^14.13 || >=16.0.0}
+snapshots:
+  chalk@5.4.1: {}
+YAML
+      ;;
+    peer-lock|boot-lock|boot-config|boot-mismatch|peer-unresolved)
+      write_pnpm_peer_lock "$variant" >"$repo/pnpm-lock.yaml"
+      if [ "$variant" = peer-lock ]; then
+        printf '%s\n' '{"dependencies":{"react":"19.1.0","react-dom":"19.1.0"}}' >"$repo/package.json"
+      else
+        edit_workflow '          version: 11.28.5\n' '          version: 12.15.0\n'
+        printf '%s\n' '{"packageManager":"pnpm@12.15.0","dependencies":{"react":"19.1.0","react-dom":"19.1.0"}}' >"$repo/package.json"
+      fi
+      case "$variant" in
+        boot-config)
+          edit_file "$repo/pnpm-lock.yaml" '    configDependencies: {}\n' \
+            '    configDependencies:\n      pnpm-hook: {specifier: 1.0.0, version: 1.0.0}\n' ;;
+        boot-mismatch) edit_file "$repo/pnpm-lock.yaml" '        version: 12.15.0\n' '        version: 12.14.0\n' ;;
+        peer-unresolved)
+          edit_file "$repo/pnpm-lock.yaml" '        version: 19.1.0(react@19.1.0)\n' \
+            '        version: 19.1.1(react@19.1.0)\n' ;;
+      esac
+      ;;
+    hook) printf 'module.exports = { hooks: {} }\n' >"$repo/.pnpmfile.cjs" ;;
+    local) printf '%s\n' '{"dependencies":{"local":"file:./tools"}}' >"$repo/package.json" ;;
+    lifecycle) printf '%s\n' '{"scripts":{"pnpm:devPreinstall":"cat ./README.md"}}' >"$repo/package.json" ;;
+    workspace-link)
+      git -C "$repo" rm -q -- web/package.json
+      printf 'allowBuilds: {}\n' >"$repo/pnpm-workspace.yaml"
+      ln -s ../base "$repo/additional-project"
+      [ -L "$repo/additional-project" ]
+      ;;
+    workspace-glob)
+      git -C "$repo" rm -q -- web/package.json
+      printf 'packages: ["../base"]\n' >"$repo/pnpm-workspace.yaml"
+      ;;
+    verification-disabled)
+      printf 'allowBuilds: {esbuild: true}\nverifyDepsBeforeRun: false\n' >>"$repo/pnpm-workspace.yaml"
+      ;;
+    skip-builds|needs-build|implicit-reinstall|registry-install|modern-allowlist|legacy-allowlist)
+      printf '%s\n' '{"dependencies":{"esbuild":"0.28.0"},"scripts":{"test":"cat ./src/test.ts"}}' >"$repo/package.json"
+      cat >"$repo/pnpm-lock.yaml" <<'YAML'
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      esbuild:
+        specifier: 0.28.0
+        version: 0.28.0
+packages:
+  esbuild@0.28.0:
+    resolution: {integrity: sha512-sNR9MHpXSUV/XB4zmsFKN+QgVG82Cc7+/aaxJ8Adi8hyOac+EXptIp45QBPaVyX3N70664wRbTcLTOemCAnyqw==}
+snapshots:
+YAML
+      case "$variant" in
+        registry-install|*-allowlist) printf '  esbuild@0.28.0: {}\n' >>"$repo/pnpm-lock.yaml" ;;
+        *) printf '  esbuild@0.28.0:\n    requiresBuild: true\n' >>"$repo/pnpm-lock.yaml" ;;
+      esac
+      case "$variant" in
+        modern-allowlist) printf 'allowBuilds: {esbuild: true}\n' >>"$repo/pnpm-workspace.yaml" ;;
+        legacy-allowlist) printf 'onlyBuiltDependencies: [esbuild]\n' >>"$repo/pnpm-workspace.yaml" ;;
+      esac
+      ;;
+  esac
+  case "$variant" in
+    action-install|runner|mixed-runner*|manager-conflict|boot-config|npm-ci-prefix)
+      printf '%s\n' 'web src/other.ts # reason: the project check reads this source' >"$repo/.github/ci-lanes.conf" ;;
+  esac
+  git -C "$repo" add -A
+  git -C "$repo" commit -qm "pnpm proof fixture $variant"
+done <<'ROWS'
+registry-install|pnpm install --frozen-lockfile
+importer-meta|pnpm install --frozen-lockfile
+peer-lock|pnpm install --frozen-lockfile
+boot-lock|pnpm install --frozen-lockfile
+boot-config|pnpm install --frozen-lockfile --ignore-scripts
+boot-mismatch|pnpm install --frozen-lockfile
+peer-unresolved|pnpm install --frozen-lockfile
+invalid-pin|pnpm install --frozen-lockfile
+action-install|pnpm install --frozen-lockfile --ignore-scripts
+runner|pnpm install --frozen-lockfile --ignore-scripts
+mixed-runner|pnpm install --frozen-lockfile --ignore-scripts
+mixed-runner-opaque-prefix|pnpm install --frozen-lockfile --ignore-scripts
+mixed-runner-continued|pnpm install --frozen-lockfile --ignore-scripts
+manager-conflict|pnpm install --frozen-lockfile
+dev-manager-conflict|pnpm install --frozen-lockfile
+manager-old|pnpm install --frozen-lockfile
+manager-missing|pnpm install --frozen-lockfile
+npm-ci-prefix|pnpm run test
+modern-allowlist|pnpm install --frozen-lockfile
+legacy-allowlist|pnpm install --frozen-lockfile
+skip-builds|pnpm install --frozen-lockfile --ignore-scripts
+needs-build|pnpm install --frozen-lockfile
+implicit-reinstall|pnpm install --frozen-lockfile --ignore-scripts\n      - run: pnpm run test
+hook|pnpm install --frozen-lockfile --ignore-scripts
+local|pnpm install --frozen-lockfile --ignore-scripts
+lifecycle|pnpm install --frozen-lockfile
+workspace-link|pnpm install --frozen-lockfile --ignore-scripts
+workspace-glob|pnpm install --frozen-lockfile --ignore-scripts
+verification-disabled|pnpm run test
+exec|pnpm exec cat ./src/test.ts
+ROWS
+
 # Each variant of that job, as branch fixture-LABEL: its rows edit it in
 # order, and a file a row names that is absent starts empty.
 while IFS='|' read -r variant file old new; do
@@ -1910,6 +2254,9 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     pnpm-ancestor-*) base="$pnpm_ancestor_base" ;;
     pnpm-setup-*) base="$pnpm_setup_base" ;;
     pnpm-variant-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
+    pnpm-proof-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
+    web-site-proved-*) base="$(git -C "$repo" rev-parse fixture-web-site-proved)" ;;
+    web-site-upstream) base="$(git -C "$repo" rev-parse fixture-web-site-upstream)" ;;
     literal-matrix-read) base="$(git -C "$repo" rev-parse fixture-literal-matrix)" ;;
     literal-runner-fallback-read) base="$(git -C "$repo" rev-parse fixture-literal-runner-fallback-no-matrix)" ;;
     literal-step-read) base="$(git -C "$repo" rev-parse fixture-literal-step)" ;;
@@ -2081,6 +2428,28 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     assert_eq "$label $lane local parity" "$actual" "$(verdict "$lane" "$SANDBOX/local")"
   done
   case "$label" in
+    web-site-*)
+      case "$label" in
+        web-site-proved-docs) expected_jobs=build ;;
+        web-site-proved-code) expected_jobs=guards,lint-typecheck,test ;;
+        web-site-upstream) expected_jobs=guards,lint-typecheck,test,build ;;
+      esac
+      for implementation in action local; do
+        output="$SANDBOX/$implementation"
+        eligible=""
+        for lane in guards lint-typecheck test build; do
+          actual="$(verdict "$lane" "$output")"
+          case "$actual" in
+            true|false) valid_verdict=true ;;
+            *) valid_verdict="" ;;
+          esac
+          assert_eq "$label $implementation has a verdict for $lane" true "$valid_verdict"
+          [ "$actual" != true ] || eligible="$eligible,$lane"
+        done
+        assert_eq "$label $implementation selects lanes" "$expected_jobs" "${eligible#,}"
+        assert_eq "$label $implementation reaches the derived reader" derived-reach \
+          "$(sed -n 's/^lanes_cause=//p' "$output")"
+      done ;;
     dispatch-*)
       for implementation in action local; do
         output="$SANDBOX/$implementation"
@@ -2236,6 +2605,17 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     vitest-changed-unread) refused_jobs='job=web cause=vitest-changed-paths-unread' ;;
     pnpm-talk-*|pnpm-ancestor-*|pnpm-variant-pnpm) refused_jobs='job=web cause=pnpm-config-unread' ;;
     pnpm-variant-input|pnpm-variant-volta|pnpm-variant-newline) refused_jobs='job=web cause=opaque-action' ;;
+    pnpm-proof-invalid-pin|pnpm-proof-action-install) refused_jobs='job=web cause=opaque-action' ;;
+    pnpm-proof-mixed-runner|pnpm-proof-mixed-runner-continued) refused_jobs='job=web cause=opaque-shell-command' ;;
+    pnpm-proof-mixed-runner-opaque-prefix) refused_jobs='job=web cause=opaque-step' ;;
+    pnpm-proof-npm-ci-prefix) refused_jobs='job=web cause=opaque-pnpm-prefix' ;;
+    pnpm-proof-needs-build|pnpm-proof-implicit-reinstall|pnpm-proof-hook|pnpm-proof-local|pnpm-proof-lifecycle|\
+    pnpm-proof-workspace-link|pnpm-proof-workspace-glob|pnpm-proof-runner|pnpm-proof-*-conflict|\
+    pnpm-proof-manager-old|pnpm-proof-manager-missing|pnpm-proof-*-allowlist|pnpm-proof-boot-config|\
+    pnpm-proof-boot-mismatch|pnpm-proof-peer-unresolved)
+      refused_jobs='job=web cause=pnpm-config-unread' ;;
+    web-site-upstream)
+      refused_jobs='job=build cause=pnpm-config-unread,job=guards cause=opaque-runner,job=lint-typecheck cause=pnpm-config-unread,job=test cause=pnpm-config-unread' ;;
     literal-matrix-computed) refused_jobs='job=web cause=opaque-matrix' ;;
     literal-runner-os|literal-runner-arch|literal-runner-shell|literal-runner-label|literal-runner-computed)
       refused_jobs='job=web cause=opaque-runner' ;;
@@ -2270,7 +2650,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     # Each row holds only while the reader refuses these jobs for these causes.
     for implementation in action local; do
       assert_eq "$label $implementation refused jobs" "$refused_jobs" \
-        "$(sed -n 's/^lane-reach: \(job=[a-z]* cause=[a-z0-9-]*\).*/\1/p' "$SANDBOX/$implementation-log" | sort | paste -sd, -)"
+        "$(sed -n 's/^lane-reach: \(job=[a-z0-9_-]* cause=[a-z0-9-]*\).*/\1/p' "$SANDBOX/$implementation-log" | sort | paste -sd, -)"
     done
   fi
   npm_prefix_detail=''
@@ -2305,6 +2685,10 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   fi
   web_evidence=''
   case "$label" in
+    pnpm-proof-exec|pnpm-talk-node-version|pnpm-talk-workspace) web_evidence=hit ;;
+    pnpm-proof-action-install|pnpm-proof-runner|pnpm-proof-mixed-runner*|pnpm-proof-manager-conflict|\
+    pnpm-proof-boot-config|pnpm-proof-npm-ci-prefix)
+      web_evidence=unread ;;
     vitest-disabled-sibling|vitest-ts-paths|vitest-ts-paths-shadow|vitest-scratch-path|\
     npm-run-input|npm-run-pre-input|npm-run-post-input|npm-install-script-input|npm-computed-directory)
       web_evidence=hit ;;
@@ -2530,6 +2914,39 @@ pnpm-variant-input|.gitignore|||true|
 pnpm-variant-volta|.gitignore|||true|
 pnpm-variant-newline|.gitignore|||true|
 pnpm-variant-pnpm|prisma/schema.prisma|||true|
+pnpm-proof-registry-install|.gitignore|||false|
+pnpm-proof-importer-meta|.gitignore|||false|
+pnpm-proof-invalid-pin|.gitignore|||true|
+pnpm-proof-action-install|.pnpmfile.cjs|||true|
+pnpm-proof-runner|.gitignore|||true|
+pnpm-proof-mixed-runner|tools/pnpm-hook.cjs|||true|
+pnpm-proof-mixed-runner-opaque-prefix|tools/pnpm-hook.cjs|||true|
+pnpm-proof-mixed-runner-continued|tools/pnpm-hook.cjs|||true|
+pnpm-proof-manager-conflict|.gitignore|||true|
+pnpm-proof-dev-manager-conflict|.gitignore|||true|
+pnpm-proof-manager-old|.gitignore|||true|
+pnpm-proof-manager-missing|.gitignore|||true|
+pnpm-proof-modern-allowlist|.gitignore|||true|
+pnpm-proof-legacy-allowlist|.gitignore|||true|
+pnpm-proof-peer-lock|.gitignore|||false|
+pnpm-proof-boot-lock|.gitignore|||false|
+pnpm-proof-boot-config|.gitignore|||true|
+pnpm-proof-boot-mismatch|.gitignore|||true|
+pnpm-proof-peer-unresolved|.gitignore|||true|
+pnpm-proof-skip-builds|.gitignore|||false|
+pnpm-proof-needs-build|.gitignore|||true|
+pnpm-proof-implicit-reinstall|.gitignore|||true|
+pnpm-proof-hook|.gitignore|||true|
+pnpm-proof-local|.gitignore|||true|
+pnpm-proof-lifecycle|.gitignore|||true|
+pnpm-proof-workspace-link|.gitignore|||true|
+pnpm-proof-workspace-glob|.gitignore|||true|
+pnpm-proof-verification-disabled|.gitignore|||false|
+pnpm-proof-npm-ci-prefix|.gitignore|||true|
+pnpm-proof-exec|src/test.ts|||true|
+web-site-proved-docs|src/content/docs/overview.md||||
+web-site-proved-code|src/content/pages.ts src/other.ts src/test.ts||||
+web-site-upstream|src/content/docs/overview.md||||
 literal-matrix|tools/unrelated.txt|||false|
 literal-matrix-read|tools/ci.config|||true|
 literal-matrix-computed|tools/unrelated.txt|||true|
