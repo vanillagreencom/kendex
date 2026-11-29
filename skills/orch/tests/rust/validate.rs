@@ -3845,6 +3845,114 @@ fn a_detached_start_returns_at_its_budget_with_the_run_going_and_a_wait_reads_it
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn a_detached_validation_runs_the_replacement_after_its_starter_is_unlinked() {
+    for admitted in [false, true] {
+        let w = World::new();
+        // This install is outside the target checkout, whose wrapper has
+        // a different key. Use the shipped wrapper and key reader.
+        let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let install = w.root.join("install");
+        let scripts = install.join("orch/scripts");
+        let runtime = install.join("orch/runtime");
+        let cache = w.root.join("cache");
+        for dir in [&scripts, &runtime.join("src"), &cache.join("bin")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let wrapper = scripts.join("orch-runtime");
+        std::os::unix::fs::symlink(catalog.join("orch/scripts/orch-runtime"), &wrapper).unwrap();
+        std::os::unix::fs::symlink(catalog.join("agent-runtime"), install.join("agent-runtime"))
+            .unwrap();
+        fs::write(runtime.join("Cargo.toml"), "").unwrap();
+        let input = runtime.join("Cargo.lock");
+        let binary_for = |content| {
+            fs::write(&input, content).unwrap();
+            let out = program("bash")
+                .args(["-c", ". \"$1\"; agent_runtime_key \"$2\"", "key"])
+                .arg(install.join("agent-runtime/scripts/lib/key.sh"))
+                .arg(&runtime)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", stderr(&out));
+            cache
+                .join("bin")
+                .join(format!("orch-runtime-{}", text(&out)))
+        };
+        let new = binary_for("new");
+        let old = binary_for("old");
+        let built = support::binary();
+        fs::copy(&built, &old).unwrap();
+        let marker = w.root.join("replacement-ran");
+        support::write_executable(
+            &new,
+            "#!/bin/sh\n: > \"$REPLACEMENT_RAN\"\nexec \"$REAL_ORCH\" \"$@\"\n",
+        );
+        let real_git = program("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        assert!(real_git.status.success(), "{}", stderr(&real_git));
+        let tools = w.root.join("tools");
+        fs::create_dir(&tools).unwrap();
+        // The first Git read proves the old ELF is running. Simulate setup
+        // publishing the new key and removing the old ELF before launch.
+        support::write_executable(
+            &tools.join("git"),
+            "#!/bin/sh\nset -e\nif [ -e \"$OLD_ORCH\" ]; then\n  printf new > \"$RUNTIME_INPUT\"\n  rm -- \"$OLD_ORCH\"\nfi\nexec \"$REAL_GIT\" \"$@\"\n",
+        );
+        let mut command = program(&wrapper);
+        command
+            .arg("--no-private-env")
+            .arg("--state-dir")
+            .arg(&w.state)
+            .args([
+                "validate",
+                "entry",
+                "--poll",
+                "1",
+                "--budget",
+                "10",
+                "--worktree",
+            ])
+            .arg(&w.worktree)
+            .current_dir(&w.worktree)
+            .envs(w.env())
+            .env("PATH", tool_path(&[&tools]))
+            .env("AGENT_RUNTIME_CACHE", &cache)
+            .env("OLD_ORCH", &old)
+            .env("RUNTIME_INPUT", &input)
+            .env("REAL_GIT", text(&real_git))
+            .env("REAL_ORCH", &built)
+            .env("REPLACEMENT_RAN", &marker);
+        if admitted {
+            let admission = ok(&w.op(
+                &json!({"op":"record-validation-admission","round_id":ROUND}),
+                &[],
+            ));
+            command.args(["--run-id", admission["report"]["run_id"].as_str().unwrap()]);
+        }
+        let out = command.output().unwrap();
+        assert!(!old.exists(), "starter was not unlinked");
+        let dir = directory(&out);
+        assert!(
+            out.status.success(),
+            "admitted={admitted}: {}\n{}\n{}",
+            text(&out),
+            stderr(&out),
+            run_file(&dir, "job.err")
+        );
+        assert_eq!(
+            field(text(&out).lines().last().unwrap(), "validate"),
+            "pass"
+        );
+        assert!(marker.exists(), "the replacement did not run");
+        if admitted {
+            assert_eq!(w.wait_marked(&dir)["outcome"], "pass");
+        }
+    }
+}
+
+#[test]
 fn a_foreground_stop_records_intent_before_signalling_and_closes_the_stage_stopped() {
     let w = World::new();
     let fifo = w.root.join("hold");

@@ -1773,6 +1773,37 @@ fn consumer_value(settings: &crate::settings::ValidateSettings) -> Result<Option
     }
 }
 
+/// Re-enter the install that started this validation, so its wrapper can
+/// resolve the binary after setup replaces the cached executable. The
+/// wrapper passes its absolute path in argv[0], independent of the cwd and
+/// of the worktree being validated.
+fn launch_executable(host_checkout: Option<&Path>) -> std::io::Result<PathBuf> {
+    use crate::watch::program::key_of;
+
+    if let Some(argv0) = std::env::args_os().next()
+        && let Some((program, wrapper)) = argv0.to_str().and_then(|name| name.split_once(':'))
+        && key_of(Path::new(program)).is_some()
+    {
+        let wrapper = Path::new(wrapper);
+        if wrapper.is_absolute() && wrapper.file_name() == Some(OsStr::new("orch-runtime")) {
+            return Ok(wrapper.to_path_buf());
+        }
+    }
+    let exe = std::env::current_exe()?;
+    // The host provider runs the keyed binary from the unit checkout's
+    // setup directly. Linux appends " (deleted)" after an unlink.
+    if let Some(checkout) = host_checkout
+        && let Some(name) = exe.file_name().and_then(OsStr::to_str)
+        && key_of(Path::new(name.trim_end_matches(" (deleted)"))).is_some()
+    {
+        let wrapper = crate::watch::overseer::scripts_dir(checkout).join("orch-runtime");
+        if crate::ready::executable(&wrapper).is_none() {
+            return Ok(wrapper);
+        }
+    }
+    Ok(exe)
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the admitted validation launch uses the shared recorded launcher"
@@ -1785,7 +1816,7 @@ fn ask_launcher(
     round: &str,
     bounds: agent_runtime::effects::job::Bounds,
 ) -> Launch {
-    let exe = match std::env::current_exe() {
+    let exe = match launch_executable(None) {
         Ok(exe) => exe,
         Err(e) => {
             return Launch::Refused {

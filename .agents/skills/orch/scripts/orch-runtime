@@ -52,4 +52,6 @@ if [ ! -x "$binary" ]; then
   agent_runtime_setup_required "$binary" "$here/setup" "$key"
   exit 69
 fi
-exec "$binary" "$@"
+# Detached validation re-enters this install after a cache replacement.
+# Keep the key in argv[0] for setup's census of running binaries.
+exec -a "orch-runtime-$key:$here/orch-runtime" "$binary" "$@"
