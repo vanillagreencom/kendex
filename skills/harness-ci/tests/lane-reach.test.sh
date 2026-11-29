@@ -1859,7 +1859,8 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     for checkout in "$trusted" "$repo"; do
       expected=''
       [ "$checkout" != "$repo" ] || expected='linked: test'
-      listed="$(cd "$checkout/cargo" && CARGO_TARGET_DIR="$SANDBOX/${checkout##*/}-link-cargo-target" \
+      # Each row checks out different sources at the same paths, including symlinks.
+      listed="$(cd "$checkout/cargo" && CARGO_TARGET_DIR="$SANDBOX/$label-${checkout##*/}-cargo-target" \
         cargo test --offline --locked -p primary -- --list | sed -n '/^linked: test$/p')"
       assert_eq "$label actual Cargo lists the linked test at head" "$expected" "$listed"
     done ;;
