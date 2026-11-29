@@ -6106,9 +6106,7 @@ fn watch_world(dir: &Path) -> (std::path::PathBuf, Vec<(String, String)>) {
 
 /// The watch words a `start-controller` request carries for the fleet
 /// state `state`: the runtime wrapper beside it, `watch run --file` the
-/// state and the flags the workflow's launch composes. `--repo` is left out: the
-/// row claims the watch, and a repository would set the GitHub duty
-/// reading.
+/// state and the flags the workflow's launch composes.
 fn watch_words(state: &Path) -> Value {
     let wrapper = state.parent().unwrap().join("orch-runtime");
     json!([
@@ -6121,6 +6119,8 @@ fn watch_words(state: &Path) -> Value {
         "240",
         "--since",
         "2026-01-01T00:00:00Z",
+        "--repo",
+        "owner/watch-fixture",
     ])
 }
 
@@ -8869,7 +8869,7 @@ fn resume_controller_follows_the_base_once_its_start_judges_the_predecessor_gone
                 interval: 240,
                 max_loops: 25,
                 since: None,
-                repos: Vec::new(),
+                repos: vec!["owner/watch-fixture".to_owned()],
             })
             .unwrap(),
         )
@@ -8945,6 +8945,25 @@ fn resume_controller_follows_the_base_once_its_start_judges_the_predecessor_gone
         let mut env: Vec<(&str, &str)> =
             env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         env.push(("AGENT_RUNTIME_HARNESS_BINARIES", &binaries));
+        if checkout == Checkout::Behind {
+            let saved = std::fs::read(&paths.flags).unwrap();
+            let mut legacy: Value = serde_json::from_slice(&saved).unwrap();
+            legacy["repos"] = json!([]);
+            let legacy = legacy.to_string();
+            std::fs::write(&paths.flags, &legacy).unwrap();
+            let fleet = std::fs::read(&state).unwrap();
+            let panes = server.panes();
+            let out = runner.run_env(&["resume-controller", "--fleet"], &env);
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            assert_eq!(refusal_key(&out), "watch-repo-unresolved");
+            assert_eq!(std::fs::read(&state).unwrap(), fleet);
+            assert_eq!(std::fs::read_to_string(&paths.flags).unwrap(), legacy);
+            assert_eq!(server.panes(), panes);
+            assert_eq!(git(&project, &["rev-parse", "HEAD"]), behind);
+            assert!(!project.join(".git/started-head").exists());
+            assert!(!paths.pid.exists() && !paths.log.exists());
+            std::fs::write(&paths.flags, saved).unwrap();
+        }
         // The first resume follows and opens its runner, then holds
         // `watch-launch-failed`: the fake manager's bus is unreachable, and
         // the watch stderr its `setsid` fallback opens is a directory. The
@@ -9297,7 +9316,7 @@ fn resume_started_controller(mode: ResumeHome) {
                 interval: 240,
                 max_loops: 25,
                 since: None,
-                repos: Vec::new(),
+                repos: vec!["owner/watch-fixture".to_owned()],
             })
             .unwrap(),
         )
@@ -9534,7 +9553,7 @@ fn an_accountless_codex_controller_resumes_under_its_recorded_home() {
             interval: 240,
             max_loops: 25,
             since: None,
-            repos: Vec::new(),
+            repos: vec!["owner/watch-fixture".to_owned()],
         })
         .unwrap(),
     )
@@ -12692,7 +12711,7 @@ fn pi_root_marked(root: &Path) {
     .unwrap();
 }
 
-/// The reach a row's watch start names, as the fleet's own reach reads in
+/// The repository and reach a row's watch start names, as the fleet's own reach reads in
 /// the runner's world: the mailbox program a row plants, else the quiet
 /// stub, over the checkout `work`, and the fleet server.
 fn watch_reach(runner: &Runner, work: &Path) -> Vec<String> {
@@ -12703,6 +12722,8 @@ fn watch_reach(runner: &Runner, work: &Path) -> Vec<String> {
         .map(|(_, value)| std::path::PathBuf::from(value))
         .unwrap_or_else(|| lane_mail().to_path_buf());
     vec![
+        "--repo".to_owned(),
+        "owner/watch-fixture".to_owned(),
         "--mail-program".to_owned(),
         program.display().to_string(),
         "--mail-root".to_owned(),

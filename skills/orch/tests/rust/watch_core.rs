@@ -1916,6 +1916,9 @@ fn watch_run_with(dir: &Path, flags: &[&str], mail: &Path) -> Command {
         .arg(dir.join("tmux.sock"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if !flags.contains(&"--repo") {
+        command.args(["--repo", "owner/watch-fixture"]);
+    }
     command
 }
 
@@ -2238,8 +2241,14 @@ fn a_refused_intent_reaches_the_log_once_through_watch_run() {
     let mut fleet: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
     fleet["intents"] = json!([gone]);
     std::fs::write(&state, serde_json::to_string_pretty(&fleet).unwrap()).unwrap();
+    let bin = state_dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    link_fixture("gh/gh", &bin.join("gh"));
+    let reducer = real_github_script(&bin.join("pr-watch"), "pr-watch.sh");
+    plant_github(&bin, json!({"expired": [], "stored": "valid"}));
     let mut child = Owned(
-        watch_run_command(&state_dir, &[])
+        watch_run_command(&state_dir, &["--repo", SIGN_IN_REPO])
+            .env("OVERSEE_WATCH_PR_WATCH", reducer)
             .env("ORCH_REPORT_EVERY_MINUTES", "120")
             .spawn()
             .expect("spawn watch run"),
@@ -2621,14 +2630,16 @@ fn await_github_pass(
     }
 }
 
-fn stop_watch(state_dir: &Path, mut child: Owned) {
+fn stop_watch(state_dir: &Path, child: Owned) -> std::process::Output {
     let stop = watch_cmd(state_dir, &["watch", "stop", "--fleet"]);
     assert!(
         reply(&stop)["ok"].as_bool().unwrap_or(false),
         "{}",
         stderr(&stop)
     );
-    assert!(child.0.wait().unwrap().success());
+    let out = output(child);
+    assert!(out.status.success(), "{}", stderr(&out));
+    out
 }
 
 fn lines_of(path: &Path) -> Vec<String> {
@@ -2878,6 +2889,7 @@ impl ReachWorld {
         command
             .args(["--state-dir", &checkout.display().to_string()])
             .args(["watch", "run", "--file", &state.display().to_string()])
+            .args(["--repo", "owner/watch-fixture"])
             .args(["--interval", "1", "--since", "2026-01-01T00:00:00Z"])
             .args(reach)
             .env_remove("LANE_MAIL_CLI")
@@ -3214,7 +3226,7 @@ fn a_foreground_watch_start_refuses_with_no_recorded_flags_and_exits_as_its_run(
     assert!(init.status.success(), "init: {}", stderr(&init));
     let paths = Paths::of(&state_dir.join(FLEET_FILE_NAME)).unwrap();
     let holder = Owned::sleep();
-    let record = r#"{"interval":600,"max_loops":3,"since":null,"repos":[]}"#;
+    let record = r#"{"interval":600,"max_loops":3,"since":null,"repos":["owner/watch-fixture"]}"#;
     let rows: [(&str, Option<&str>, bool, &str); 2] = [
         ("no record", None, false, "watch-flags-unrecorded"),
         (
@@ -3246,6 +3258,89 @@ fn a_foreground_watch_start_refuses_with_no_recorded_flags_and_exits_as_its_run(
         assert!(log_lines(&paths).is_empty(), "{why}: nothing logged");
     }
     assert!(live(holder.pid()), "the holder was never touched");
+}
+
+#[test]
+fn a_foreground_watch_with_empty_recorded_repos_recovers_from_checkout_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = std::fs::canonicalize(dir.path()).unwrap();
+    let init = watch_cmd(&state_dir, &["state", "init", "--fleet"]);
+    assert!(init.status.success(), "init: {}", stderr(&init));
+    let paths = paths_in(&state_dir);
+    let recorded = r#"{"interval":1,"max_loops":1,"since":null,"repos":[]}"#;
+    std::fs::write(&paths.flags, recorded).unwrap();
+    let out = bounded_output(
+        Owned(foreground_start(&state_dir).spawn().unwrap()),
+        secs(20),
+        "a watch without a repository ran on",
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(reply(&out)["refusal"]["key"], "watch-repo-unresolved");
+    assert_eq!(std::fs::read_to_string(&paths.flags).unwrap(), recorded);
+    assert!(!paths.pid.exists() && !paths.log.exists());
+
+    git_checkout(&state_dir);
+    for args in [
+        ["config", "gc.auto", "0"],
+        ["config", "maintenance.auto", "false"],
+        [
+            "config",
+            "remote.origin.url",
+            "https://github.com/owner/checkout.git",
+        ],
+    ] {
+        let out = program("git")
+            .current_dir(&state_dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+    let mut child = Owned(
+        foreground_start(&state_dir)
+            .env("GH_REPO", "other/env")
+            .spawn()
+            .unwrap(),
+    );
+    await_claim(&mut child, &paths);
+    let expected = json!({"interval":1,"max_loops":1,"since":null,"repos":["owner/checkout"]});
+    await_lines(
+        &mut child,
+        &paths.flags,
+        "repaired repository flags",
+        |lines| {
+            serde_json::from_str::<Value>(&lines.join("\n")).is_ok_and(|flags| flags == expected)
+        },
+    );
+    let log = await_lines(&mut child, &paths.log, "two heartbeats", |lines| {
+        lines
+            .iter()
+            .filter(|line| line.starts_with("EVENT heartbeat "))
+            .count()
+            >= 2
+    });
+    let recovered = "watch-repo-recovered repo=owner/checkout source=origin";
+    let first = log
+        .iter()
+        .position(|line| line.starts_with("EVENT heartbeat "))
+        .unwrap();
+    assert_eq!(
+        log.get(first + 1).map(String::as_str),
+        Some(recovered),
+        "{log:?}"
+    );
+    assert_eq!(
+        log.iter().filter(|line| *line == recovered).count(),
+        1,
+        "{log:?}"
+    );
+    let out = stop_watch(&state_dir, child);
+    let err = stderr(&out);
+    assert_eq!(
+        err.lines().filter(|line| *line == recovered).count(),
+        1,
+        "{err}"
+    );
 }
 
 /// The key agent-runtime's `lib/key.sh` reads for the crate at `crate_dir`:

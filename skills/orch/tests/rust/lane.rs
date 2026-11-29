@@ -5776,6 +5776,9 @@ fn a_watch_pass_over_a_hold_park_wakes_nothing() {
         json!({"body":{"total_count":0,"incomplete_results":false,"items":[]}});
     replies["repos/o/r/actions/workflows?per_page=100&page=1"] =
         json!({"body":{"total_count":0,"workflows":[]}});
+    replies["repos/o/r/pulls?state=open&per_page=100&page=1"] = json!({"body":[]});
+    replies["repos/o/r/issues?state=open&per_page=100&page=1"] = json!({"body":[]});
+    replies["graphql pulls owner=o name=r"] = reducer_listing(Vec::new());
     std::fs::write(bin.join("gh.json"), replies.to_string()).unwrap();
     let err_path = fleet.state_dir().join("watch.stderr");
     let mut command = isolated();
@@ -5787,6 +5790,8 @@ fn a_watch_pass_over_a_hold_park_wakes_nothing() {
             "watch",
             "run",
             "--fleet",
+            "--repo",
+            "o/r",
             "--credential-selected",
             "--interval",
             "1",

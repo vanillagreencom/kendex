@@ -1148,6 +1148,19 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
     }
     out.push_str("\n```\nBlocked\n```\n\n");
     lane_blockers.extend(launch_holds(&doc, now));
+    if let Some(value) = baseline.get(super::heartbeat::OPEN_ROW, "fleet") {
+        let (at, rows): (u64, Vec<String>) = serde_json::from_str(value)?;
+        let at = clock::iso_utc(at);
+        for row in rows {
+            lane_blockers.push(format!(
+                "- {}; source: heartbeat; as of {at}.\n",
+                cell(&row)
+            ));
+        }
+    } else {
+        lane_blockers
+            .push("- Unread open pull requests; source: heartbeat; no completed reading.\n".into());
+    }
     let blocked = !lane_blockers.is_empty();
     for line in lane_blockers {
         out.push_str(&line);

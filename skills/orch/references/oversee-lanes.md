@@ -90,7 +90,8 @@ The other ends, each per [oversee-events.md § Event kinds](oversee-events.md#ev
   - The lane's own merge does not clear a dependency wait.
   - Recovery relaunch changes the record before it creates the harness, so a replay cannot launch a second copy.
 - The dependency pull request closed without merging: [`parked-closed`](oversee-events.md#parked-closed).
-- A `pr-watch` line on the parked pull request, `threads-open`, `changes-requested`, `ci-failed`, `disarmed`, `awaiting-stale`, `head-moved` or `error`: the lane is needed again. A parked pull request the heartbeat still lists open with no reducer line stays parked.
+- A `pr-watch` line on the parked pull request, `threads-open`, `changes-requested`, `ci-failed`, `disarmed`, `awaiting-stale`, `head-moved` or `error`: the lane is needed again.
+- For an `open-pr-idle` line, run the [heartbeat idle check](oversee-events.md#heartbeat) in that pass. Keep the lane parked while its live hold stands.
 - An ask park's answer: resume the lane through Recovery relaunch, then send the answer.
 
 Resume through [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch), with no separate provider `start` call. Its [§ Parked record](lane-directive.md#parked-record) states what the relaunch does for a parked lane.

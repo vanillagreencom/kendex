@@ -845,7 +845,7 @@ For the overseer, the watch tells the owner on its next pass, once per unread st
 
 `EVENT report-due reason=[minutes|issues] since=[UTC] [landed=[N]]`: the status report is due. While the same due stands with no report sent, the watch prints the line again each `ORCH_REPORT_EVERY_MINUTES`; with `ORCH_REPORT_EVERY_MINUTES=0`, once.
 
-1. Run `.agents/skills/orch/scripts/orch-runtime report render --state [OVERSEE_STATE] --repo [REPO]`, one `--repo` per watch `--repo` value.
+1. Read `repos` from `oversee-watch.flags` beside `[OVERSEE_STATE]`. Run `.agents/skills/orch/scripts/orch-runtime report render --state [OVERSEE_STATE] --repo [REPO]` with one `--repo` per recorded value, in order.
    - It reads the `ORCH_CONNECTED_REPOS` repositories after them.
    - The rendered body is the report's whole read of the fleet.
    - Read a record from its home by item only where a row needs explaining, and print no state file.
@@ -869,7 +869,14 @@ A refused `write`:
 `EVENT heartbeat loops=[N] interval=[N]s since=[UTC|none]`, then its body. The `account` and `lane-ended` lines just above it are this pass's: handle them first. Take the body's lines in order.
 
 1. The open pull request lines carry no arm or queue state.
-   - A parked record's pull request that the list shows open, with no reducer line on it, stays parked.
+   - Each line gives `idle=` in seconds since GitHub's `updated_at`, and `lane=` and `item=` from the last matching fleet record. `lane=none` means no match. `unread` and `ambiguous` require a fresh reading before judging ownership or age.
+   - `open-pr-idle [OWNER/REPO]#[N] idle=[SECONDS]s lane=[STATUS] item=[ITEM|-] [cause=lane-ended]` names a pull request with at least 12 hours since its last update and no active owning lane. `cause=lane-ended` preserves the running record's status while showing its session ended. Blocked in the report cites the heartbeat that read it.
+   - For each `open-pr-idle` line, re-read the pull request's open, ready, arm and queue state and the owning lane's current session and holds in this pass. Resolve `lane=ambiguous` before changing any lane. Leave an active running or preparing lane to its owner. For an armed or queued pull request, judge the existing merge attempt through § `pr-watch` and record what holds it. Follow [oversee-lanes.md § Parking a merge wait](oversee-lanes.md#parking-a-merge-wait) for a dependency park, `bot-fix` for security updates and § `pr-watch` for consumer refresh.
+   - For a pull request still idle and without a worker or an active hold, relaunch an owned lane through [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch), cut the remaining scope or close the pull request if the item permits it, or send one owner ask naming the blocker and the decision needed. Reuse an open ask. Record the action and cause for the status report.
+   - `open-prs empty` records an empty list. `open-prs unread` means the repository's list could not be read. `watch-repo-recovered repo=[OWNER/REPO] source=origin` on startup stderr and the first heartbeat records recovery from an omitted repository.
+   - On `watch-repo-unresolved`, restore a readable GitHub `origin` in the watch checkout and retry the regular `watch start --foreground` command.
+   - To seed explicit repos, keep the managed watch stopped. Run `.agents/skills/orch/scripts/orch-runtime watch start --file [OVERSEE_STATE] --repo [OWNER/REPO]` with the existing cadence and `--since` values. Use `watch status --file [OVERSEE_STATE]` to confirm a standing claim and check `repos` in `oversee-watch.flags`. Stop the temporary watch with `watch stop --file [OVERSEE_STATE]`, then resume the managed foreground command.
+   - A parked record's pull request stays parked while its live hold stands, or while the list shows it open and neither the reducer nor the idle check calls for action.
    - Its dequeue reads as a `disarmed` line under § `pr-watch`, never from this list.
 2. Take each hosted `running` lane whose pull request the list shows open and whose reducer lines name nothing. Run the park verb on it as [oversee-lanes.md § Parking a merge wait](oversee-lanes.md#parking-a-merge-wait) says.
    - This applies only on a fleet whose provider implements the `stop-sandbox` and `start` pair; the shipped `lane-host-ssh` does not.
