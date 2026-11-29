@@ -939,7 +939,8 @@ echo "=== --suite-reach holds a runtime's callers and Rust targets ==="
 # rt-helper by a quoted name; deppkg path-depends on it, and its suite runs
 # rt-bin through a variable path; otherpkg holds a fixture a Rust target of
 # rtpkg reads and a helper an rtpkg suite sources, each spelled from the
-# sibling package.
+# sibling package. The rtpkg library reaches a test module through its
+# report module. Its integration tests have a separate support module.
 mkdir -p "$R/skills/rtpkg/runtime/src" "$R/skills/rtpkg/scripts" "$R/skills/rtpkg/tests/rust/fixtures" "$R/skills/rtpkg/tests/fixtures" \
   "$R/skills/deppkg/runtime/src" "$R/skills/deppkg/tests/rust" \
   "$R/skills/otherpkg/tests/lib" "$R/skills/otherpkg/tests/fixtures" "$R/skills/otherpkg/scripts/lib"
@@ -947,16 +948,18 @@ printf '[package]\nname = "rtpkg"\n\n[lib]\nname = "rtpkg"\npath = "src/lib.rs"\
   >"$R/skills/rtpkg/runtime/Cargo.toml"
 printf '[package]\nname = "deppkg"\n\n[dependencies]\nrtpkg = { path = "../../rtpkg/runtime" }\n\n[[test]]\nname = "dt"\npath = "../tests/rust/dt.rs"\n' \
   >"$R/skills/deppkg/runtime/Cargo.toml"
-printf 'pub fn run() { sibling("rt-helper"); }\n' >"$R/skills/rtpkg/runtime/src/lib.rs"
+printf 'mod report;\npub fn run() { sibling("rt-helper"); }\n' >"$R/skills/rtpkg/runtime/src/lib.rs"
+printf '#[cfg(test)]\n#[path = "../../tests/rust/library.rs"]\nmod tests;\n' >"$R/skills/rtpkg/runtime/src/report.rs"
 printf 'fn main() {}\n' >"$R/skills/rtpkg/runtime/src/main.rs"
 printf 'fn main() {}\n' >"$R/skills/deppkg/runtime/src/lib.rs"
 printf '#!/usr/bin/env bash\necho helper\n' >"$R/skills/rtpkg/scripts/rt-helper"
 printf '#!/usr/bin/env bash\n. "$SCRIPT_DIR/../../otherpkg/scripts/lib/shared.sh"\nexec "$SCRIPT_DIR/rt-bin" "$@"\n' >"$R/skills/rtpkg/scripts/rt-caller"
 printf 'shared() { :; }\n' >"$R/skills/otherpkg/scripts/lib/shared.sh"
-printf '#[test]\nfn one() {}\n' >"$R/skills/rtpkg/tests/rust/one.rs"
+printf 'mod support;\n#[test]\nfn one() {}\n' >"$R/skills/rtpkg/tests/rust/one.rs"
 printf '#[test]\nfn two() { read("../otherpkg/tests/fixtures/data.txt"); }\n' >"$R/skills/rtpkg/tests/rust/two.rs"
 printf '#!/usr/bin/env bash\necho marker\n' >"$R/skills/rtpkg/scripts/rt-marker"
 printf 'pub fn support() { plant("rt-marker"); }\n' >"$R/skills/rtpkg/tests/rust/support.rs"
+printf '#[test]\nfn report() {}\n' >"$R/skills/rtpkg/tests/rust/library.rs"
 printf '{}\n' >"$R/skills/rtpkg/tests/rust/fixtures/f.json"
 printf '#[test]\nfn dt() {}\n' >"$R/skills/deppkg/tests/rust/dt.rs"
 printf 'data\n' >"$R/skills/rtpkg/tests/fixtures/x"
@@ -969,11 +972,12 @@ printf '#!/usr/bin/env bash\n"$BIN/rt-bin" status\nexit 1\n' >"$R/skills/deppkg/
 printf '#!/usr/bin/env bash\n. "$TEST_DIR/../../otherpkg/tests/lib/h.sh"\nexit 1\n' >"$R/skills/rtpkg/tests/h-user.test.sh"
 chmod +x "$R"/skills/rtpkg/scripts/* "$R"/skills/*/tests/*.sh
 RT=skills/rtpkg/tests
-RT_ALL="target deppkg/dt
-target deppkg/lib
-target rtpkg/lib
+RT_TARGETS="target rtpkg/lib
 target rtpkg/one
 target rtpkg/two"
+RT_ALL="target deppkg/dt
+target deppkg/lib
+$RT_TARGETS"
 # NAME|PATH|EXPECTED STDOUT
 RUNTIME_ROWS=(
   "a runtime source selects its callers' suites in every tree and every target it and its dependents build|skills/rtpkg/runtime/src/main.rs|skills/deppkg/tests/x.test.sh
@@ -990,15 +994,14 @@ $RT/rt-caller.test.sh"
   "a changed Rust target selects itself alone|skills/rtpkg/tests/rust/one.rs|target rtpkg/one"
   "a changed Rust test module selects every test target of its runtime and not its lib|skills/rtpkg/tests/rust/support.rs|target rtpkg/one
 target rtpkg/two"
-  "a changed Rust fixture selects every target of its runtime, its lib included|skills/rtpkg/tests/rust/fixtures/f.json|target rtpkg/lib
-target rtpkg/one
-target rtpkg/two"
+  "a changed Rust fixture selects every target of its runtime, its lib included|skills/rtpkg/tests/rust/fixtures/f.json|$RT_TARGETS"
   "a script only a Rust test module names selects every test target of its runtime and not its lib|skills/rtpkg/scripts/rt-marker|target rtpkg/one
 target rtpkg/two"
   "a path of no role selects its tree's whole set and its runtime's targets|skills/rtpkg/tests/fixtures/x|$RT/h-user.test.sh
 $RT/plain.test.sh
 $RT/rt-caller.test.sh
 $RT_ALL"
+  "a changed Rust test module compiled by the library selects its lib too|skills/rtpkg/tests/rust/library.rs|$RT_TARGETS"
 )
 for row in "${RUNTIME_ROWS[@]}"; do
   IFS='|' read -r label path want <<<"$row"
@@ -1034,11 +1037,23 @@ runtime_control "a script's source line read as no read" \
 runtime_control "another tree's runtime that offers no program name" \
   's/^  path_role "$home" "$rel" && \[ "$ROLE" = runtime \] || return 1$/  return 1/' 0
 runtime_control "a Rust test module that adds the lib" \
-  's/^        \[\[ \$rel =~ .* \]\] || REACH_TARGETS+=/        REACH_TARGETS+=/' 6
+  's/^        runtime_lib_uses "\$tree" "\$rel" || return 0$/        :/' 6
 runtime_control "a Rust fixture that adds no lib" \
-  's/^        \[\[ \$rel =~ .* \]\] || REACH_TARGETS+=.*$/        :/' 7
+  's/^      elif \[ -n "\$line" \]; then$/      else/' 7
 runtime_control "a joined Rust test module that adds the lib" \
-  's/^        \[\[ \$rel =~ .* \]\] || REACH_TARGETS+=/        REACH_TARGETS+=/' 8
+  's/^        runtime_lib_uses "\$tree" "\$rel" || return 0$/        :/' 8
+
+# Git reports the removed source while report.rs still declares the module.
+library_module="$RT/rust/library.rs"
+git -C "$R" add -- skills/rtpkg
+git -C "$R" commit -qm 'record the runtime fixture'
+git -C "$R" rm -q -- "$library_module"
+git -C "$R" commit -qm 'remove the library test source'
+deleted="$(git -C "$R" diff --name-only HEAD^ HEAD)"
+suite_reach "$GUARD" "$deleted"
+[ "$deleted" = "$library_module" ] && [ "$RC" -eq 0 ] && [ "$REACH" = "$RT_TARGETS" ] \
+  && ok "--suite-reach: a removed declared Rust test module keeps the library target" \
+  || bad "--suite-reach: a removed declared Rust test module keeps the library target" "path=$deleted rc=$RC reach=$REACH err=$REACH_ERR"
 reset_world
 
 for screen in copilot-dialog-trust.txt copilot-idle.txt; do

@@ -52,40 +52,52 @@
 # is not printed.
 #
 # Usage: tools/rust-reads [--cli-smoke] [--ci-targets] [ROOT]
+#        tools/rust-reads --modules FILE [ROOT]
+# --modules lists the repository paths of the Rust source files reached by
+# module declarations from FILE, including FILE itself. It reads no Cargo
+# metadata; the caller supplies the crate root.
 #   ROOT   the checkout to read; the current directory when omitted
-# stdout: one `<kind><TAB><path>` row per distinct read, sorted, the path
-# relative to ROOT. A manifest row appends `<TAB><owning Cargo.toml>` so
-# guard can run the reading crate without a separate path map.
+# With --modules, stdout gives tools/guard one sorted path relative to ROOT
+# per line. The workspace modes print one `<kind><TAB><path>` row per
+# distinct read, sorted, with paths relative to ROOT. A manifest row
+# appends `<TAB><owning Cargo.toml>` so guard can run the reading crate
+# without a separate path map.
 # A target row appends `<TAB><package><TAB><kind><TAB><name>` for CI.
 # Exit 0 with the rows, 2 when the source could not be read
 # or the arguments are wrong, and a read that did not run is never printed as
-# an empty set: a crates/ tree holding no Cargo.toml is one that could not be
-# read. A refusal is one stderr line:
+# an empty set. The workspace modes require a crates/ tree with at least
+# one Cargo.toml. A refusal is one stderr line:
 #   rust-reads: unreadable=<path>   ROOT, or the crates/ tree, could not be
 #                                   read or holds no crate
 #   rust-reads: unreadable=cli-smoke   Cargo metadata failed, the CLI smoke
 #                                   target is missing
 #   rust-reads: unreadable=<source> reader=cli-smoke  CLI source read failed
+#   rust-reads: unreadable=<source> reader=modules   module source read failed
 #   rust-reads: unreadable=<source> package=<package> target=<kind>/<name>
 #                                   Cargo test source read failed
 #   rust-reads: usage=<usage>       more than one argument
 set -euo pipefail
 
-cli_scope='' targets=''
+cli_scope='' targets='' module_root=''
+if [ "${1:-}" = --modules ] && [ "$#" -ge 2 ] && [ -n "$2" ]; then
+  module_root=$2
+  shift 2
+fi
 if [ "${1:-}" = --cli-smoke ]; then cli_scope=1; shift; fi
 if [ "${1:-}" = --ci-targets ]; then targets=1; shift; fi
 case $# in
   0) root=. ;;
   1) root=$1 ;;
-  *) echo "rust-reads: usage=tools/rust-reads [--cli-smoke] [--ci-targets] [ROOT]" >&2; exit 2 ;;
+  *) echo "rust-reads: usage=tools/rust-reads [--cli-smoke] [--ci-targets] [ROOT] | --modules FILE [ROOT]" >&2; exit 2 ;;
 esac
 cd -- "$root" 2>/dev/null || { printf 'rust-reads: unreadable=%s\n' "$root" >&2; exit 2; }
-[ -d crates ] || { echo 'rust-reads: unreadable=crates' >&2; exit 2; }
-
-# The manifest directories, for the awk pass to find each file's crate by.
-if ! manifests=$(find crates -type f -name Cargo.toml) || [ -z "$manifests" ]; then
-  echo 'rust-reads: unreadable=crates' >&2
-  exit 2
+manifests=''
+if [ -z "$module_root" ]; then
+  # The manifest directories let the awk pass find each file's crate.
+  if [ ! -d crates ] || ! manifests=$(find crates -type f -name Cargo.toml) || [ -z "$manifests" ]; then
+    echo 'rust-reads: unreadable=crates' >&2
+    exit 2
+  fi
 fi
 
 scope='' target_roots='' package_roots=''
@@ -171,10 +183,13 @@ if [ -n "$cli_scope" ]; then
   fi
 fi
 
-if rows=$(find crates -type f -name '*.rs' |
+if rows=$(
+  if [ -z "$module_root" ]; then find crates -type f -name '*.rs'; fi |
+  RUST_READS_MODULE_ROOT="$module_root" \
   RUST_READS_MANIFESTS="$manifests" RUST_READS_SCOPE="$scope" RUST_READS_TARGETS="$target_roots" \
     RUST_READS_PACKAGES="$package_roots" awk '
   BEGIN {
+    module_root = ENVIRON["RUST_READS_MODULE_ROOT"]
     n = split(ENVIRON["RUST_READS_MANIFESTS"], found, "\n")
     for (i = 1; i <= n; i++) {
       if (found[i] == "") continue
@@ -428,9 +443,17 @@ if rows=$(find crates -type f -name '*.rs' |
     }
     return text
   }
+  # The workspace modes already have an inventory. For an explicit crate
+  # root, check the flat candidate before using the directory form.
+  function flat_module_exists(file,   line, status) {
+    status = (getline line < file)
+    close(file)
+    return status >= 0
+  }
   function visit(file, modules,   line, status, closed, text, dir, path, name, attr, count, lines, i) {
     if (file == "" || visited[target, checkout, file]++) return
-    if (target == "" && !checkout) printf "cli-build\t%s\n", file
+    if (module_root != "") print file
+    else if (target == "" && !checkout) printf "cli-build\t%s\n", file
     else if (target != "" && manifest_dir(file) == "") emit("source", file)
     if (file !~ /\.rs$/) return
     if (file in source) text = source[file]
@@ -438,7 +461,8 @@ if rows=$(find crates -type f -name '*.rs' |
       while ((status = (getline line < file)) > 0) text = text line "\n"
       closed = close(file)
       if (status < 0 || closed != 0) {
-        if (target == "") printf "rust-reads: unreadable=%s reader=cli-smoke\n", file > "/dev/stderr"
+        if (module_root != "") printf "rust-reads: unreadable=%s reader=modules\n", file > "/dev/stderr"
+        else if (target == "") printf "rust-reads: unreadable=%s reader=cli-smoke\n", file > "/dev/stderr"
         else {
           split(target, reader, "\t")
           printf "rust-reads: unreadable=%s package=%s target=%s/%s\n", file, reader[1], reader[2], reader[3] > "/dev/stderr"
@@ -446,9 +470,11 @@ if rows=$(find crates -type f -name '*.rs' |
         exit 3
       }
     }
-    if (checkout) text = production(text)
-    scan(file, text)
-    if (target == "" && !checkout) return
+    if (module_root == "") {
+      if (checkout) text = production(text)
+      scan(file, text)
+      if (target == "" && !checkout) return
+    }
     dir = file
     sub(/\/[^\/]*$/, "", dir)
     if (modules == "") modules = dir
@@ -466,7 +492,8 @@ if rows=$(find crates -type f -name '*.rs' |
         path = resolve(dir, attr)
         attr = ""
         visit(path, "")
-      } else if (modules "/" name ".rs" in source) {
+      } else if (modules "/" name ".rs" in source ||
+                 (module_root != "" && flat_module_exists(modules "/" name ".rs"))) {
         visit(modules "/" name ".rs", modules "/" name)
       } else {
         visit(modules "/" name "/mod.rs", modules "/" name)
@@ -483,6 +510,15 @@ if rows=$(find crates -type f -name '*.rs' |
   }
   END {
     if (failed) exit 2
+    if (module_root != "") {
+      file = resolve(".", module_root)
+      if (file !~ /\.rs$/ || module_root ~ /^\//) {
+        printf "rust-reads: unreadable=%s reader=modules\n", module_root > "/dev/stderr"
+        exit 3
+      }
+      visit(file, "")
+      exit
+    }
     compiling = 1
     n = split(ENVIRON["RUST_READS_SCOPE"], roots, "\n")
     for (i = 1; i <= n; i++) {
@@ -519,6 +555,11 @@ else
   # Status 3 has already diagnosed the unreadable scoped source.
   [ "$status" -eq 3 ] || echo 'rust-reads: unreadable=crates' >&2
   exit 2
+fi
+
+if [ -n "$module_root" ]; then
+  LC_ALL=C sort -u <<<"$rows"
+  exit
 fi
 
 build=$(printf 'build\t%s\n' crates Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml .cargo \
