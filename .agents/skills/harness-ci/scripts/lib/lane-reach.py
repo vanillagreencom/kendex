@@ -137,7 +137,11 @@ PNPM_INSTALL_HOOKS = NPM_CI_SCRIPTS | {"pnpm:devPreinstall", "prepublishOnly"}
 PNPM_MANIFESTS = {"package.json", "package.json5", "package.yaml"}
 PNPM_REGISTRY_PACKAGE = re.compile(r"(?:@[\w.-]+/)?[\w.-]+@\d+\.\d+\.\d+(?:[-+][\w.+-]+)?")
 PNPM_REGISTRY_SPEC = re.compile(r"[\w.*+~^<>=| -]+")
-PNPM_VERSION = re.compile(r"(10|11|12)\.\d+\.\d+(?:\+sha(?:224|256|384|512)\.[0-9a-f]+)?")
+PNPM_VERSION = re.compile(r"(?:10|11|12)\.\d+\.\d+")
+PNPM_MANIFEST_PIN = re.compile(r"pnpm@(?P<version>[^+]+)(?:\+sha(?:224|256|384|512)\.[0-9a-f]+)?")
+# GitHub's standard hosted Ubuntu labels provision a fresh runner.
+# https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+PNPM_RUNNER = re.compile(r"ubuntu-(?:latest|(?:22|24|26)\.04(?:-arm)?)")
 DEPENDENCY_GROUPS = {"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"}
 # NODE_OPTIONS accepts the CLI's preload flags, including the -r short form.
 # https://nodejs.org/api/cli.html#node_optionsoptions
@@ -1094,7 +1098,7 @@ class Evidence:
         return self.changed
 
 
-def yaml_document(source, kind):
+def yaml_document(source, kind, *, multiple=False):
     # BaseLoader preserves GitHub job IDs such as "on", "no" and "yes".
     import yaml
 
@@ -1116,6 +1120,8 @@ def yaml_document(source, kind):
 
         DocumentLoader.add_constructor("tag:yaml.org,2002:bool", boolean)
     try:
+        if multiple:
+            return list(yaml.load_all(source, Loader=DocumentLoader))
         return yaml.load(source, Loader=DocumentLoader)
     except yaml.YAMLError as error:
         raise Unreadable(f"invalid-{kind}") from error
@@ -1635,7 +1641,8 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
         require_shape(set(job) <= job_keys, "opaque-job")
         require_shape(set(default) <= {"shell", "working-directory"}, "unsupported-job-default")
         return read_job_steps(evidence, job["steps"], step_inputs, step_keys, default,
-                              inherited, npm_scripts, ordinary, readers, scanner)
+                              inherited, npm_scripts, ordinary, readers, scanner,
+                              bool(PNPM_RUNNER.fullmatch(str(job.get("runs-on", "")))))
     except Unreadable as error:
         # Main retains jobs that invoke npm scripts. Narrow that result only
         # when the ordinary readers finish the whole job.
@@ -1646,13 +1653,14 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
         raise
 
 
-def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, npm_scripts, ordinary, readers, scanner):
+def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, npm_scripts,
+                   ordinary, readers, scanner, hosted_ubuntu):
     covered = []
     visited = set()
     opaque_action = None
     npm_shape = None
     proved_checkout = False
-    pnpm_version = ""
+    pnpm_setup = None
     for step_number, (step, inputs) in enumerate(zip(steps, step_inputs), 1):
         step_words, directory, step_reads, step_visited, directory_error = inputs
         require_shape(set(step) <= step_keys, "opaque-step")
@@ -1664,15 +1672,25 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                 proved_checkout = not step_words and (
                     proved_checkout or expression(step.get("if", "true").strip()) == "true"
                 )
-            elif not setup_reads(evidence, step, ordinary):
-                require_shape(not step["uses"].startswith("pnpm/action-setup@"),
-                              f"opaque-action action={step['uses']}")
-                opaque_action = step["uses"]
-            elif scanner is not None and setup_can_restore(step):
-                raise Unreadable("opaque-gitleaks-path reason=cache-capable-setup")
-            elif re.fullmatch(PNPM_SETUP, step["uses"]):
-                pnpm_version = (step.get("with", {}).get("version", "").strip()
-                                if expression(step.get("if", "true").strip()) == "true" else "")
+            else:
+                pnpm_action = step["uses"].startswith("pnpm/action-setup@")
+                cause = f"opaque-action action={step['uses']}"
+                try:
+                    accepted = setup_reads(evidence, step, ordinary)
+                except ShapeUnreadable as error:
+                    if pnpm_action:
+                        raise Unreadable(cause) from error
+                    raise
+                # Unsupported setup can run installs itself. A reasoned
+                # claim cannot establish what this action loaded.
+                require(accepted or not pnpm_action, cause)
+                if not accepted:
+                    opaque_action = step["uses"]
+                elif scanner is not None and setup_can_restore(step):
+                    raise Unreadable("opaque-gitleaks-path reason=cache-capable-setup")
+                elif pnpm_action:
+                    pnpm_setup = (step.get("with", {}) if proved_checkout and not step_words
+                                  and expression(step.get("if", "true").strip()) == "true" else None)
             continue
         require_shape(step.get("shell", default.get("shell", "bash")) == "bash",
                       "unsupported-shell")
@@ -1723,7 +1741,7 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
             elif args[0] == "pnpm":
                 env_keys = {key.upper() for _, key, _, _ in inherited + step_words}
                 pnpm_reads(evidence, args, directory, ordinary, env_keys,
-                           proved_checkout and opaque_action is None, pnpm_version)
+                           hosted_ubuntu and proved_checkout and opaque_action is None, pnpm_setup)
             elif args[0] == "npm":
                 env_keys = {key.upper() for _, key, _, _ in inherited + step_words}
                 try:
@@ -1953,7 +1971,7 @@ def node_inputs(evidence, folder, reads):
     return manifest_path
 
 
-def pnpm_reads(evidence, args, directory, reads, env_keys, checkout, version):
+def pnpm_reads(evidence, args, directory, reads, env_keys, proved_context, setup):
     folder = Path(directory)
     manifest_path = node_inputs(evidence, folder, reads)
     cause = f"pnpm-config-unread path={manifest_path} reason=dependency-builds-unproved"
@@ -1975,14 +1993,15 @@ def pnpm_reads(evidence, args, directory, reads, env_keys, checkout, version):
                and (Path(path).name.startswith((".pnpmfile.", "pnpm-lock."))
                     or Path(path).name in {*PNPM_MANIFESTS, ".npmrc", "pnpm-workspace.yaml", "binding.gyp"})}
     reads.update(configs & evidence.changed)
-    require_shape(checkout and not (env_keys & {"CI", "ENV", "PATH", "BASH_ENV", "HOME", "XDG_CONFIG_HOME"})
-                  and not any(key.startswith(("PNPM_", "NPM_CONFIG_")) for key in env_keys), cause)
+    require(proved_context
+            and not env_keys & {"CI", "ENV", "PATH", "BASH_ENV", "HOME", "XDG_CONFIG_HOME", "NODE_OPTIONS"}
+            and not any(key.startswith(("PNPM_", "NPM_CONFIG_")) for key in env_keys), cause)
     binding = (folder / "binding.gyp").as_posix()
     require_shape(not (configs & (evidence.files.keys() - {manifest_path, lock_path, workspace_path, binding})), cause)
     try:
         manifest = npm_json(evidence, manifest_path)
         workspace = pnpm_document(evidence, workspace_path) if workspace_path in evidence.files else {}
-        lock = pnpm_document(evidence, lock_path)
+        locks = pnpm_document(evidence, lock_path, multiple=True)
     except ShapeUnreadable as error:
         raise ShapeUnreadable(cause) from error
 
@@ -1999,15 +2018,19 @@ def pnpm_reads(evidence, args, directory, reads, env_keys, checkout, version):
         reads.update(manifest_inputs & evidence.changed)
         require_shape(not (manifest_inputs & evidence.files.keys()), cause)
 
-    packages = pnpm_registry_lock(lock, manifest, cause)
+    version = pnpm_effective_version(evidence, setup, manifest, cause)
+    require(len(locks) in {1, 2}, cause)
+    if len(locks) == 2:
+        try:
+            pnpm_boot_lock(locks[0], version, cause)
+        except ShapeUnreadable as error:
+            raise Unreadable(cause) from error
+    packages = pnpm_registry_lock(locks[-1], manifest, cause)
     # An earlier install's options do not apply to a later implicit install.
     # https://pnpm.io/settings/build#verifydepsbeforerun
     if "--ignore-scripts" not in options and (installing or workspace.get("verifyDepsBeforeRun") is not False):
         allowed = workspace.get("allowBuilds", {})
-        # Before pnpm 10 the absence of an allowlist allowed dependency builds.
-        # https://pnpm.io/blog/releases/10.0.0#dependency-lifecycle-scripts-are-not-executed-by-default
-        require_shape((not packages or PNPM_VERSION.fullmatch(version))
-                      and isinstance(allowed, dict) and all(value is False for value in allowed.values())
+        require_shape(isinstance(allowed, dict) and all(value is False for value in allowed.values())
                       and workspace.get("onlyBuiltDependencies", []) == []
                       and not any(entry.get("requiresBuild") for entry in packages)
                       and not PNPM_INSTALL_HOOKS & manifest.get("scripts", {}).keys()
@@ -2016,39 +2039,125 @@ def pnpm_reads(evidence, args, directory, reads, env_keys, checkout, version):
         pnpm_script_reads(evidence, command, directory, reads, manifest.get("scripts", {}), packages)
 
 
-def pnpm_document(evidence, path):
+def pnpm_manifest_version(manifest, cause):
+    legacy = manifest.get("packageManager")
+    if "packageManager" in manifest:
+        pin = PNPM_MANIFEST_PIN.fullmatch(legacy) if isinstance(legacy, str) else None
+        require(pin is not None, cause)
+        legacy = pin["version"]
+    engines = manifest.get("devEngines", {})
+    require(isinstance(engines, dict), cause)
+    manager = engines.get("packageManager")
+    if "packageManager" in engines:
+        require(isinstance(manager, dict) and set(manager) <= {"name", "version", "onFail"}
+                and manager.get("name") == "pnpm" and isinstance(manager.get("version"), str)
+                and manager.get("onFail", "download") in ("download", "error", "warn", "ignore"), cause)
+        require(legacy is None or manager["version"] == legacy, cause)
+        return manager["version"]
+    return legacy
+
+
+def pnpm_effective_version(evidence, setup, manifest, cause):
+    # The action may read a custom manifest while pnpm selects its own CLI from
+    # the working project's packageManager or devEngines.packageManager.
+    # https://github.com/pnpm/action-setup/blob/73e46992e05b19abd31f2f3c20e0e7370d762115/src/install-pnpm/run.ts
+    require(setup is not None, cause)
+    path = os.path.normpath(setup.get("package_json_file", "package.json").strip())
+    require(path.endswith(".json"), cause)
+    try:
+        setup_manifest = npm_json(evidence, path) if path in evidence.files else {}
+    except ShapeUnreadable as error:
+        raise Unreadable(cause) from error
+    setup_pin = pnpm_manifest_version(setup_manifest, cause)
+    project_pin = pnpm_manifest_version(manifest, cause)
+    version = setup.get("version", "").strip() or setup_pin
+    # pnpm 10 made dependency builds opt-in.
+    # https://github.com/pnpm/pnpm/releases/tag/v10.0.0
+    require(version is not None and PNPM_VERSION.fullmatch(version)
+            and setup_pin in (None, version) and project_pin in (None, version), cause)
+    return version
+
+
+def pnpm_document(evidence, path, *, multiple=False):
     source = evidence.blob(path)
     try:
-        document = yaml_document(source, "pnpm-config")
+        document = yaml_document(source, "pnpm-config", multiple=multiple)
     except (Unreadable, TypeError) as error:
         raise ShapeUnreadable("invalid-pnpm-config") from error
-    require_shape(isinstance(document, dict), "invalid-pnpm-config")
+    documents = document if multiple else [document]
+    # pnpm recognizes the boot block only with an explicit leading separator.
+    # https://github.com/pnpm/pnpm/blob/v12.15.0/pnpm11/lockfile/fs/src/yamlDocuments.ts
+    require(len(documents) < 2 or source.replace("\r\n", "\n").startswith("---\n"), "invalid-pnpm-config")
+    require_shape(all(isinstance(entry, dict) for entry in documents), "invalid-pnpm-config")
     return document
 
 
-def pnpm_registry_lock(lock, manifest, cause):
-    # v9 lockfile dependencies name the packages in packages and snapshots.
-    # A directory or Git resolution can read sources or prepare a package.
+def pnpm_lock_entries(lock, cause):
     importers = lock.get("importers", {})
     packages = lock.get("packages", {})
     snapshots = lock.get("snapshots", {})
     require_shape(lock.get("lockfileVersion") in ("9.0", 9.0)
                   and isinstance(importers, dict) and set(importers) <= {"."}
                   and isinstance(packages, dict) and isinstance(snapshots, dict)
-                  and not lock.get("patchedDependencies"), cause)
+                  and not lock.get("patchedDependencies") and not lock.get("pnpmfileChecksum"), cause)
     for name, entry in packages.items():
+        resolution = entry.get("resolution") if isinstance(entry, dict) else None
         require_shape(isinstance(name, str) and PNPM_REGISTRY_PACKAGE.fullmatch(name)
-                      and isinstance(entry, dict) and isinstance(entry.get("resolution"), dict)
-                      and set(entry["resolution"]) == {"integrity"}, cause)
-    for entry in [manifest, *importers.values(), *snapshots.values()]:
+                      and isinstance(resolution, dict) and set(resolution) == {"integrity"}
+                      and isinstance(resolution["integrity"], str) and bool(resolution["integrity"]), cause)
+    for key, entry in snapshots.items():
+        # Peer suffixes qualify the snapshot key. Its unpacked package and
+        # each installed dependency edge still resolve through registry data.
+        require_shape(isinstance(key, str) and key.split("(", 1)[0] in packages
+                      and re.fullmatch(r"[^()]+(?:\([A-Za-z0-9_@./+()-]+\))?", key)
+                      and isinstance(entry, dict), cause)
+        pnpm_lock_edges(entry, snapshots, cause)
+    return importers, packages, snapshots
+
+
+def pnpm_lock_edges(entry, snapshots, cause, *, importer=False):
+    for field in DEPENDENCY_GROUPS & entry.keys():
+        dependencies = entry[field]
+        require_shape(isinstance(dependencies, dict), cause)
+        for name, version in dependencies.items():
+            if importer:
+                require_shape(isinstance(version, dict) and set(version) == {"specifier", "version"}
+                              and isinstance(version["specifier"], str)
+                              and PNPM_REGISTRY_SPEC.fullmatch(version["specifier"]), cause)
+                version = version["version"]
+            # A reference is either a package/version key or a version with an
+            # optional peer suffix. Require its target and registry metadata.
+            # https://pnpm.io/lockfile-format
+            require_shape(isinstance(name, str) and isinstance(version, str)
+                          and (version in snapshots or f"{name}@{version}" in snapshots), cause)
+
+
+def pnpm_boot_lock(lock, version, cause):
+    # pnpm 12 records its own registry package and platform binaries in the
+    # leading document. Configuration dependencies can load hooks at startup.
+    # https://github.com/pnpm/pnpm/blob/v12.15.0/pnpm/docs/lockfile.md
+    require_shape(set(lock) == {"lockfileVersion", "importers", "packages", "snapshots"}, cause)
+    importers, packages, snapshots = pnpm_lock_entries(lock, cause)
+    manager = f"pnpm@{version}"
+    require_shape(importers == {".": {"configDependencies": {}, "packageManagerDependencies": {
+        "pnpm": {"specifier": version, "version": version},
+    }}} and manager in snapshots
+        and all(name == manager or re.fullmatch(rf"@pnpm/exe\.[a-z0-9-]+@{re.escape(version)}", name)
+                for name in packages)
+        and not any(entry.get("requiresBuild") for entry in [*packages.values(), *snapshots.values()]), cause)
+
+
+def pnpm_registry_lock(lock, manifest, cause):
+    importers, packages, snapshots = pnpm_lock_entries(lock, cause)
+    for entry in importers.values():
         require_shape(isinstance(entry, dict), cause)
-        for field in DEPENDENCY_GROUPS & entry.keys():
-            dependencies = entry[field]
-            require_shape(isinstance(dependencies, dict), cause)
-            for value in dependencies.values():
-                values = value.values() if isinstance(value, dict) else (value,)
-                require_shape(all(isinstance(spec, str) and PNPM_REGISTRY_SPEC.fullmatch(spec)
-                                  for spec in values), cause)
+        require_shape(not (entry.keys() - DEPENDENCY_GROUPS), cause)
+        pnpm_lock_edges(entry, snapshots, cause, importer=True)
+    for field in DEPENDENCY_GROUPS & manifest.keys():
+        dependencies = manifest[field]
+        require_shape(isinstance(dependencies, dict)
+                      and all(isinstance(spec, str) and PNPM_REGISTRY_SPEC.fullmatch(spec)
+                              for spec in dependencies.values()), cause)
     require_shape(isinstance(manifest.get("scripts", {}), dict), cause)
     return [*packages.values(), *snapshots.values()]
 
