@@ -67,9 +67,14 @@ git -C "$TMP_ROOT/https-bare-origin" remote add origin https://github.com/remote
 git -C "$TMP_ROOT/foreign-origin" remote add origin https://gitlab.example/group/github.com/owner/repo
 git -C "$TMP_ROOT/ssh-443" remote add origin ssh://git@ssh.github.com:443/remote-owner/remote-repo.git
 git -C "$TMP_ROOT/ssh-scp-alias" remote add origin git@github-key-one:remote-owner/remote-repo.git
-git -C "$TMP_ROOT/ssh-url-alias" remote add origin ssh://git@github-key-one:443/remote-owner/remote-repo.git
+git -C "$TMP_ROOT/ssh-url-alias" remote add origin ssh://git@github-key-port:443/remote-owner/remote-repo.git
 real_ssh="$(command -v ssh)"
-printf 'Host github-key-one\n  HostName github.com\n' >"$TMP_ROOT/ssh-config"
+cat >"$TMP_ROOT/ssh-config" <<'CONFIG'
+Match originalhost github-key-one user git
+  HostName github.com
+Match originalhost github-key-port user git exec "test %p = 443"
+  HostName github.com
+CONFIG
 {
   printf '%s\n' '#!/usr/bin/env bash'
   printf 'exec %q -F %q "$@"\n' "$real_ssh" "$TMP_ROOT/ssh-config"
@@ -181,6 +186,12 @@ assert_eq "$(cmp -s "$origin_lib" "$REPO_ROOT/.agents/skills/worktree/scripts/li
   "the tracked worktree render carries the same resolver"
 assert_eq "$(cmp -s "$origin_lib" "$REPO_ROOT/.agents/skills/github/scripts/lib/gh-origin.sh" && printf same)" same \
   "the tracked GitHub render carries the same resolver"
+
+mkdir -p "$TMP_ROOT/missing-origin-library"
+cp "$LIB" "$TMP_ROOT/missing-origin-library/gh-repo.sh"
+missing_rc=0
+"$BASH" -c 'source "$1"' bash "$TMP_ROOT/missing-origin-library/gh-repo.sh" 2>"$TMP_ROOT/missing-origin-library/err" || missing_rc=$?
+assert_eq "$missing_rc" 1 "sourcing the repository resolver reports a missing origin library"
 
 echo
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"

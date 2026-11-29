@@ -22,7 +22,9 @@ kendex_github_origin_candidate() { # ROOT configured|effective
   local uri='^(https?|ssh|git)://([^/@]*@)?([A-Za-z0-9][A-Za-z0-9.-]*)(:[0-9]+)?/(.+)$'
   local scp='^([^/@:]+@)?([A-Za-z0-9][A-Za-z0-9.-]*):([^/].*)$'
   local hostname='^[A-Za-z0-9][A-Za-z0-9.-]*$'
-  local operation="" absent="" scheme=""
+  local ipv4='^[0-9]+(\.[0-9]+){3}$'
+  local operation="" absent="" scheme="" user="" port=""
+  local ssh_options=()
   case "$mode" in
     configured)
       operation='git config --get-all remote.origin.url'
@@ -46,8 +48,10 @@ kendex_github_origin_candidate() { # ROOT configured|effective
   url="${url%%$'\n'*}"
   if [[ "$url" =~ $uri ]]; then
     scheme="${BASH_REMATCH[1]}" host="${BASH_REMATCH[3]}" slug="${BASH_REMATCH[5]}"
+    user="${BASH_REMATCH[2]}" port="${BASH_REMATCH[4]}"
   elif [[ "$url" =~ $scp ]]; then
     scheme=ssh host="${BASH_REMATCH[2]}" slug="${BASH_REMATCH[3]}"
+    user="${BASH_REMATCH[1]}"
     # Git treats a drive-qualified path as local on Windows.
     [[ "$url" != [A-Za-z]:* ]] || return 1
   else
@@ -57,12 +61,22 @@ kendex_github_origin_candidate() { # ROOT configured|effective
   slug="${slug%.git}"
   kendex_github_valid_slug "$slug" || return 1
 
-  # OpenSSH evaluates Host aliases locally. gh uses the same ssh -G
-  # interface before choosing a repository from Git remotes.
-  # https://github.com/cli/go-gh/blob/trunk/pkg/ssh/ssh.go
-  if [[ "$scheme" == ssh ]] && command -v ssh >/dev/null 2>&1; then
+  # OpenSSH evaluates aliases locally using the remote user and port.
+  # https://man.openbsd.org/ssh
+  if [[ "$scheme" == ssh ]]; then
+    if ! command -v ssh >/dev/null 2>&1; then
+      printf 'ssh is required to resolve origin hostname %s\n' "$host" >&2
+      return 2
+    fi
+    # OpenSSH can expand the remote login into a local Match exec command.
+    if [[ -n "$user" && ! "${user%@}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+      printf 'origin has an unsupported SSH login for %s\n' "$host" >&2
+      return 2
+    fi
     rc=0
-    ssh_config="$(ssh -G -T -- "$host" 2>&1)" || rc=$?
+    [[ -z "$user" ]] || ssh_options+=(-l "${user%@}")
+    [[ -z "$port" ]] || ssh_options+=(-p "${port#:}")
+    ssh_config="$(ssh -G -T ${ssh_options[@]+"${ssh_options[@]}"} -- "$host" 2>&1)" || rc=$?
     if [[ "$rc" != 0 ]]; then
       printf 'ssh -G for %s failed (exit %s): %s\n' "$host" "$rc" "$ssh_config" >&2
       return 2
@@ -72,11 +86,13 @@ kendex_github_origin_candidate() { # ROOT configured|effective
       host="${line#hostname }"
       break
     done <<<"$ssh_config"
-    if [[ "$line" != 'hostname '* || ! "$host" =~ $hostname ]]; then
-      printf 'ssh -G did not return a supported hostname\n' >&2
+    if [[ "$line" != 'hostname '* || -z "$host" ]]; then
+      printf 'ssh -G did not return a hostname\n' >&2
       return 2
     fi
   fi
+  # IP literals remain native Git destinations.
+  [[ "$host" =~ $hostname && ! "$host" =~ $ipv4 ]] || return 1
   host="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$host")" || return 2
   [[ "$host" != ssh.github.com ]] || host=github.com
   printf '%s/%s\n' "$host" "$slug"

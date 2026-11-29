@@ -518,8 +518,11 @@ unset GITHUB_READ_GH_TOKEN GITHUB_READ_GITHUB_TOKEN
 # gh treats environment tokens as host families. Bind them to the caller's
 # selected host before asking gh to use the origin's host.
 github_scope_host() { # HOST
-  local host="$1" caller_host=""
-  caller_host="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"${GH_HOST:-github.com}")" || return 1
+  local host="$1" caller_host="${GH_HOST:-}" caller_repo="${GH_REPO:-}"
+  if [[ -z "$caller_host" && "$caller_repo" == */*/* ]] && kendex_github_valid_slug "${caller_repo#*/}"; then
+    caller_host="${caller_repo%%/*}"
+  fi
+  caller_host="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"${caller_host:-github.com}")" || return 1
   if [[ "$caller_host" != "$host" ]]; then
     unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
   elif kendex_github_cloud_host "$host"; then
@@ -531,31 +534,17 @@ github_scope_host() { # HOST
   unset GH_REPO GITHUB_REPOSITORY
 }
 
-# A saved login or a host-bound environment credential identifies a custom
-# server. gh auth token reads only its local auth store and environment.
-# A token lookup can report absence when the keyring is unreadable. A saved
-# account still selects that server, so the missing credential is an error.
-# https://github.com/cli/cli/blob/v2.102.0/pkg/cmd/auth/token/token.go
+# A host-bound credential selects its server even when gh is missing.
+# Otherwise look up the saved account locally. gh auth status can probe the
+# network. A selected account with unavailable credentials fails at its read.
+# https://cli.github.com/manual/gh_config_get
 github_enterprise_selected() ( # HOST
-  local host="$1" detail="" rc=0
-  command -v gh >/dev/null 2>&1 || return 1
+  local host="$1" account=""
   github_scope_host "$host" || return 2
-  detail="$(gh auth token --hostname "$host" 2>&1 >/dev/null)" || rc=$?
-  case "$rc:$detail" in
-    0:*) return 0 ;;
-    "1:no oauth token found for $host")
-      rc=0
-      detail="$(gh config get user --host "$host" 2>&1)" || rc=$?
-      case "$rc:$detail" in
-        '1:could not find key "user"') return 1 ;;
-        0:*) printf 'gh auth token for %s found no credential for its saved account\n' "$host" >&2 ;;
-        *) printf 'gh config get user for %s failed (exit %s): %s\n' "$host" "$rc" "$detail" >&2 ;;
-      esac
-      return 2
-      ;;
-  esac
-  printf 'gh auth token for %s failed (exit %s): %s\n' "$host" "$rc" "$detail" >&2
-  return 2
+  [[ -z "${GH_ENTERPRISE_TOKEN:-}${GITHUB_ENTERPRISE_TOKEN:-}" ]] || return 0
+  command -v gh >/dev/null 2>&1 || return 1
+  account="$(gh config get user --host "$host" 2>/dev/null)" || return 1
+  [[ -n "$account" ]]
 )
 
 # Cache the decision and any diagnostic. Each caller assigns the consequence

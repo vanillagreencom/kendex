@@ -151,16 +151,7 @@ exec "$(command -v git)" "\$@"
 STUB
 chmod +x "$TMP_ROOT/failgit/git"
 
-# A PATH holding every tool the script reaches for EXCEPT gh: shadowing gh is
-# impossible, `command -v` answers from PATH alone. bash and sh are on the
-# list so a shebang resolved through PATH keeps working.
-mkdir -p "$TMP_ROOT/nogh"
-for tool in bash sh git grep sed awk cat cut tr sort uniq wc head tail find ln rm rmdir \
-            mkdir mv cp ls readlink realpath dirname basename mktemp date id \
-            hostname ps kill sleep touch chmod stat printf env flock jq paste; do
-  tool_path="$(command -v "$tool" 2>/dev/null || true)"
-  [[ -n "$tool_path" ]] && ln -sf "$tool_path" "$TMP_ROOT/nogh/$tool"
-done
+fixture_path_without_gh "$TMP_ROOT/nogh"
 
 # --- fixtures -----------------------------------------------------------------
 

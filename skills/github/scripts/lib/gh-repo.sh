@@ -5,7 +5,7 @@
 # Source this file; do not execute it directly.
 
 # shellcheck source=gh-origin.sh
-source "${BASH_SOURCE[0]%/*}/gh-origin.sh"
+source "${BASH_SOURCE[0]%/*}/gh-origin.sh" || return
 
 # Public GitHub's owner/name for callers whose API defaults to github.com.
 kendex_github_origin_slug() { # PROJECT_ROOT
