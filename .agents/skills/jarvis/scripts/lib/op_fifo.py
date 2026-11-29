@@ -251,24 +251,30 @@ refuse() { printf '%s\n' "$*" >&2; exit 1; }
 . "$1"
 cache="$(agent_runtime_cache)"
 key="$(agent_runtime_key "$2")"
-printf '%s/bin/%s-%s' "$cache" "$3" "$key"
+binary="$cache/bin/$3-$key"
+[ -x "$binary" ] || agent_runtime_fetch "$binary" >&2 || :
+printf '%s' "$binary"
 """
     lookup = runtime_call(operation, ["bash", "-euo", "pipefail", "-c", key_command, wrapper.name, KEY_SH,
                                       wrapper.parents[1] / "runtime", wrapper.name], home, env, deadline)
     if lookup.returncode or not lookup.stdout:
         unreadable_record(operation, "cause=runtime-key", lookup.stderr)
     binary = Path(home) / os.fsdecode(lookup.stdout)
-    if not os.access(binary, os.X_OK):
+    unbuilt = (wrapper.name + "-setup: runtime-unbuilt ").encode()
+    key_field = b"key=" + os.fsencode(binary.name.rpartition("-")[2])
+    setup_log = lookup.stderr
+    while not os.access(binary, os.X_OK):
+        if time.monotonic() >= deadline:
+            unreadable_record(operation, "cause=runtime-wait-expired", setup_log)
+        # Detached setup reports the claim's status on each call and deduplicates builds by key.
         setup = runtime_call(operation, [wrapper.with_name("setup"), "--detach"], home, env, deadline)
-        # orch's setup can report both builds. Only this key's unbuilt result ends its wait.
-        unbuilt = (wrapper.name + "-setup: runtime-unbuilt ").encode()
-        if setup.returncode or any(line.startswith(unbuilt) for line in setup.stdout.splitlines()):
-            unreadable_record(operation, "cause=runtime-unbuilt", setup.stdout + setup.stderr)
-        while not os.access(binary, os.X_OK):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                unreadable_record(operation, "cause=runtime-wait-expired", setup.stdout + setup.stderr)
-            time.sleep(min(0.1, remaining))
+        setup_log = lookup.stderr + setup.stdout + setup.stderr
+        if setup.returncode or any(line.startswith(unbuilt) and key_field in line.split()
+                                   for line in setup.stdout.splitlines()):
+            unreadable_record(operation, "cause=runtime-unbuilt", setup_log)
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and not os.access(binary, os.X_OK):
+            time.sleep(min(0.5, remaining))
     return binary
 
 
