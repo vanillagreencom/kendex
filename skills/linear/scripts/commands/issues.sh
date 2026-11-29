@@ -3394,22 +3394,26 @@ unblock_issue() {
 # Required effects after Done stay retryable through the same completion verb.
 # The filing cannot decide the disposition of children added before completion.
 supersession_comment_exists() {
-    local id="$1" target="$2" result variables status=0
+    local id="$1" target="$2" result variables diagnostics status=0
     variables=$(jq -cn --arg id "$id" '{id:$id}') || return 2
-    result=$(graphql_query 'query SupersessionComment($id: String!) { comment(id: $id) { id issue { id } } }' "$variables") || status=$?
-    case "$status" in
-        0) ;;
-        2) return 1 ;;
-        *) return 2 ;;
-    esac
-    jq -e --arg id "$id" --arg target "$target" '
-        if has("comment") and .comment == null then false
-        elif .comment.id == $id and .comment.issue.id == $target then true
-        else error("unreadable comment identity") end' <<<"$result" >/dev/null || {
-        status=$?
-        [[ "$status" -eq 1 ]] && return 1
-        return 2
-    }
+    diagnostics=$({
+        result=$(graphql_query 'query SupersessionComment($id: String!) { comment(id: $id) { id issue { id } } }' "$variables") || case $? in
+            2) exit 1 ;;
+            *) exit 2 ;;
+        esac
+        jq -e --arg id "$id" --arg target "$target" '
+            if has("comment") and .comment == null then false
+            elif .comment.id == $id and .comment.issue.id == $target then true
+            else error("unreadable comment identity") end' <<<"$result" >/dev/null || case $? in
+                1) exit 1 ;;
+                *) exit 2 ;;
+            esac
+    } 2>&1) || status=$?
+    # An absent comment permits the write. Only unread lookups report a failure.
+    if [ "$status" -ne 1 ] && [ -n "$diagnostics" ]; then
+        printf '%s\n' "$diagnostics" >&2
+    fi
+    return "$status"
 }
 
 confirm_supersession_comment() {

@@ -8238,6 +8238,48 @@ fn a_landing_the_close_cannot_record_holds_the_lane_until_a_disposal_gives_it_up
 
 // --- a merged lane whose work left its host -------------------------------------
 
+/// A merged close needs the Linear identity before it can repair boxes.
+#[test]
+fn a_close_preserves_a_failed_tracker_read_before_box_repair() {
+    for (stderr, key, cause) in [
+        (
+            r#"{"missing":["KEN-2"]}"#,
+            "tracker-list-failed",
+            r#"{"missing":["KEN-2"]}"#,
+        ),
+        (
+            r#"{"code":"RATELIMITED","quota":{"limit":"requests","status":"missing","reset":"unavailable","reset_epoch":null}}"#,
+            "supersession-unsettled",
+            "quota",
+        ),
+    ] {
+        let mut fleet = Fleet::boxes_world("Verifying", &done_when(false), "");
+        let mut lane = fleet.lane("KEN-1");
+        lane["carried"] =
+            json!([{"item": "KEN-2", "tracker": "linear", "at": "2026-01-29T16:00:00Z"}]);
+        fleet.write_lanes(vec![lane]);
+        let tracker = fleet.state_dir().join("linear.sh");
+        fleet.env.push((
+            "OVERSEE_WATCH_TRACKER".to_owned(),
+            tracker.display().to_string(),
+        ));
+        std::fs::write(
+            fleet.state_dir().join("linear.json"),
+            json!({"issues bulk-get": {"exit": 1, "stderr": stderr}}).to_string(),
+        )
+        .unwrap();
+
+        let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
+        assert_eq!(answer["refusal"]["key"], key, "{answer}");
+        assert_eq!(refusal_fields(&answer)["cause"], cause, "{answer}");
+        assert_eq!(fleet.lane("KEN-1")["status"], "running");
+        assert_eq!(
+            fleet.lines("linear.log"),
+            ["issues bulk-get KEN-1 KEN-2 --format=raw"]
+        );
+    }
+}
+
 /// A merged hosted lane whose work left nothing on its host closes whatever
 /// its screen reads: on a provider that captures its own pane drawn at the
 /// harness's working hint, or failing its capture, the lane ends on its

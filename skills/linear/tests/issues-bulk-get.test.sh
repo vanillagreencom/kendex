@@ -158,6 +158,12 @@ raw|0|1|.issues.nodes | map(.identifier) == ["KEN-2", "KEN-1"] and all(.[]; .tit
 comapct|1|0|
 ROWS
 
+out=$(cd -- "$TMP_ROOT" && env -i PATH="$TMP_ROOT/bin:$PATH" HOME="$TMP_ROOT" CALLS="$TMP_ROOT/calls" \
+    LINEAR_API_KEY_OVERRIDE=test-key "$BASH" .agents/skills/linear/scripts/linear.sh \
+    issues bulk-get OLD-7 KEN-1 --format=raw)
+assert_jq "raw bulk-get maps a historical identifier to its returned issue" "$out" \
+    '.refs["OLD-7"] == "KEN-4" and [.issues.nodes[].identifier] == ["KEN-4", "KEN-1"]'
+
 while IFS='|' read -r pages want_rc want_requests; do
     rc=0
     : >"$TMP_ROOT/calls"

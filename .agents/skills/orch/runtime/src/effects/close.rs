@@ -33,7 +33,7 @@ use crate::watch::hosted::{
     WorktreeHead,
 };
 use crate::watch::lanes::{self, LaneState};
-use crate::watch::tracker::{self, CloseRead, TerminalState};
+use crate::watch::tracker::{self, CloseRead, TerminalState, VerdictUnread};
 use agent_runtime::clock::Clock;
 use agent_runtime::harness::Harness;
 use agent_runtime::intent::Intent;
@@ -204,16 +204,27 @@ fn verdict(
     who: &Identity,
     waits: bool,
 ) -> Result<TerminalState> {
-    tracker::lane_verdict(read, lane, &who.tracker, who.repo.as_deref(), waits).map_err(|cause| {
-        refused(
-            "tracker-read-failed",
-            &[
-                ("item", &lane.item),
-                ("tracker", &who.tracker),
-                ("source", who.source()),
-                ("cause", &cause),
-            ],
-        )
+    tracker::lane_verdict(read, lane, &who.tracker, who.repo.as_deref(), waits).map_err(|error| {
+        let (cause, detail) = match error {
+            VerdictUnread::Cause(cause) => (cause, None),
+            VerdictUnread::Linear(error) => {
+                // Keep the quota cause callers defer on, with the read's own refusal.
+                let cause = if error.key() == "supersession-unsettled" {
+                    "quota"
+                } else {
+                    "read-failed"
+                };
+                (cause, Some(error.to_string()))
+            }
+        };
+        let mut fields = vec![
+            ("item", lane.item.as_str()),
+            ("tracker", who.tracker.as_str()),
+            ("source", who.source()),
+            ("cause", cause),
+        ];
+        fields.extend(detail.as_deref().map(|detail| ("detail", detail)));
+        refused("tracker-read-failed", &fields)
     })
 }
 
@@ -861,7 +872,7 @@ impl Close<'_> {
         }
         let mut refresh_primary = false;
         if let Some((cause, done)) = boxes
-            && let Some((key, completion)) = self.boxes(cause, done, &mut landing.notes)
+            && let Some((key, completion)) = self.boxes(cause, done, &mut landing.notes)?
         {
             refresh_primary = completion.may_have_written();
             match completion {
@@ -923,50 +934,54 @@ impl Close<'_> {
         cause: boxes::Cause,
         done: bool,
         notes: &mut Vec<String>,
-    ) -> Option<(Option<&str>, boxes::Completion)> {
+    ) -> Result<Option<(Option<&str>, boxes::Completion)>> {
         if self.who.tracker != "linear" {
-            return None;
+            return Ok(None);
         }
         let (pr, repo) = match &self.r.delivery {
             Some(ops::Delivery::Pr { pr, repo }) => (*pr, repo.clone()),
             Some(ops::Delivery::Commit { .. }) => {
                 notes.push("boxes-unread cause=direct-delivery".to_owned());
-                return None;
+                return Ok(None);
             }
-            None => (
-                self.lane
+            None => {
+                let Some(pr) = self
+                    .lane
                     .extra
                     .get("cycle")
                     .and_then(|c| c.get("pr"))
-                    .and_then(Value::as_u64)?,
-                None,
-            ),
+                    .and_then(Value::as_u64)
+                else {
+                    return Ok(None);
+                };
+                (pr, None)
+            }
         };
         let Some(repo) = repo.or_else(|| self.who.repo.clone()) else {
-            return Some((
+            return Ok(Some((
                 None,
                 boxes::Completion::Unsettled {
                     note: "boxes-unticked cause=repo-missing".to_owned(),
                     comment: None,
                     may_have_written: false,
                 },
-            ));
+            )));
         };
-        let Some(item) = self.read.primary_key() else {
-            return Some((
-                None,
-                boxes::Completion::Unsettled {
-                    note: "boxes-unticked cause=item-unread".to_owned(),
-                    comment: None,
-                    may_have_written: false,
-                },
-            ));
+        let item = match self.read.primary_key() {
+            Ok(item) => item,
+            Err(_)
+                if !self.who.may_have_linear_primary(self.item())
+                    || linear_cli_absent(&self.settings.reads.tracker_cli) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
         };
         let merged = boxes::Merged { repo: &repo, pr };
-        Some((
+        Ok(Some((
             Some(item),
             boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done),
-        ))
+        )))
     }
 
     /// The ground a lane whose work may be over closes on: its item ended

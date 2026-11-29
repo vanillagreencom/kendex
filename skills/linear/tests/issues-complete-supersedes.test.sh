@@ -39,6 +39,8 @@ case "$query" in
   *'comment(id:'*)
     if [ -f "$TRACKER_STATE.comment" ]; then
       jq -c --arg id "$(jq -r '.variables.id' <<<"$payload")" '{data: {comment: (if .id == $id then . else null end)}}' "$TRACKER_STATE.comment"
+    elif [ "$SCENARIO" = recovered-comment-cancel-fail ]; then
+      printf '%s' '{"errors":[{"message":"Entity not found: Comment"}]}'
     else
       printf '%s' '{"data":{"comment":null}}'
     fi ;;
@@ -211,5 +213,6 @@ assert 'retry confirms the disposition comment before attempting cancellation' j
 assert 'retry exposes the cancellation rejection as the cause' jq -Rse '
   (contains("linear-http: write=unconfirmed") | not) and
   (split("\n") | map(fromjson?)
-    | any(.[]; .error == "supersession-cancel" and .operation == "issueUpdate" and .issue == "CC-721")
-      and any(.[]; .data.success == false and (.error | contains("CC-721"))))' "$TMP_ROOT/retry.err"
+    | (map(select(.error? | strings | startswith("supersession-") | not)) | first
+        | .data.success == false and (.error | contains("CC-721")))
+      and any(.[]; .error == "supersession-cancel" and .operation == "issueUpdate" and .issue == "CC-721"))' "$TMP_ROOT/retry.err"

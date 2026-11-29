@@ -701,7 +701,7 @@ impl<'a> CloseRead<'a> {
         }
     }
 
-    fn read(&self) -> std::result::Result<&BulkReply, &Error> {
+    fn read(&self) -> Result<&BulkReply> {
         self.reply
             .get_or_init(|| {
                 if self.settlement.is_empty() || self.precheck_primary {
@@ -711,10 +711,23 @@ impl<'a> CloseRead<'a> {
                 }
             })
             .as_ref()
+            .map_err(|e| {
+                agent_runtime::Error::Refused {
+                    key: e.key(),
+                    fields: e.fields(),
+                }
+                .into()
+            })
     }
 
-    pub(crate) fn primary_key(&self) -> Option<&str> {
-        Some(&self.read().ok()?.node(self.item)?.identifier)
+    fn primary_node(&self) -> Result<&BulkNode> {
+        self.read()?
+            .node(self.item)
+            .ok_or_else(|| refused("tracker-item-unread", &[("item", self.item)]))
+    }
+
+    pub(crate) fn primary_key(&self) -> Result<&str> {
+        Ok(&self.primary_node()?.identifier)
     }
 
     /// Box repair is the only step here that can change the primary item's
@@ -723,10 +736,7 @@ impl<'a> CloseRead<'a> {
         if self.settlement.is_empty() {
             return Ok(());
         }
-        let reply = self.read().map_err(|e| agent_runtime::Error::Refused {
-            key: e.key(),
-            fields: e.fields(),
-        })?;
+        let reply = self.read()?;
         let carried = (self.precheck_primary && self.settlement.len() > 1)
             .then(|| self.bulk(&self.settlement[1..], "terminal-supersessions"))
             .transpose()?;
@@ -781,6 +791,11 @@ pub enum TerminalState {
     Open,
 }
 
+pub(crate) enum VerdictUnread {
+    Cause(&'static str),
+    Linear(Error),
+}
+
 /// One lane's item judged for the close (`close-lane`): its retained pull
 /// request waits first where `waits` (a parked record, a `pending_pr`, a
 /// parked status naming none), an open one holding the item open; then its
@@ -794,7 +809,7 @@ pub(crate) fn lane_verdict(
     tracker: &str,
     repo: Option<&str>,
     waits: bool,
-) -> std::result::Result<TerminalState, String> {
+) -> std::result::Result<TerminalState, VerdictUnread> {
     let gh = github::handle(Path::new("gh"));
     let mut boxes = false;
     if waits {
@@ -804,22 +819,22 @@ pub(crate) fn lane_verdict(
             .filter(|v| !v.is_null())
             .or_else(|| lane.extra.get("pending_pr").filter(|v| !v.is_null()));
         if record.is_none() && lane.status == LaneStatus::Parked {
-            return Err("parked-record-invalid".to_owned());
+            return Err(VerdictUnread::Cause("parked-record-invalid"));
         }
         if let Some(record) = record {
             boxes = true;
-            for (wait_repo, number) in pull_waits(record)? {
+            for (wait_repo, number) in pull_waits(record).map_err(VerdictUnread::Cause)? {
                 let pull = gh
                     .object::<crate::verify::wire::Pull>(
                         "terminal",
                         &format!("repos/{wait_repo}/pulls/{number}"),
                     )
-                    .map_err(|_| "pr-read-failed".to_owned())?
-                    .ok_or_else(|| "pr-read-failed".to_owned())?;
+                    .map_err(|_| VerdictUnread::Cause("pr-read-failed"))?
+                    .ok_or(VerdictUnread::Cause("pr-read-failed"))?;
                 match pull.state.as_str() {
                     "open" => return Ok(TerminalState::Open),
                     "closed" => {}
-                    _ => return Err("pr-state-invalid".to_owned()),
+                    _ => return Err(VerdictUnread::Cause("pr-state-invalid")),
                 }
             }
         }
@@ -827,17 +842,9 @@ pub(crate) fn lane_verdict(
     }
     match tracker {
         "linear" => {
-            let reply = match read.read() {
-                Ok(reply) => reply,
-                // The quota hold is its own cause: a caller defers on it.
-                Err(e) if e.key() == "supersession-unsettled" => return Err("quota".to_owned()),
-                Err(_) => return Err("read-failed".to_owned()),
-            };
-            let Some(node) = reply.node(&lane.item) else {
-                return Err("read-failed".to_owned());
-            };
+            let node = read.primary_node().map_err(VerdictUnread::Linear)?;
             match node.state.kind.as_str() {
-                "" => Err("no-state-type".to_owned()),
+                "" => Err(VerdictUnread::Cause("no-state-type")),
                 kind if dropped(kind) => Ok(TerminalState::Canceled),
                 "completed" if boxes => {
                     let description = match &node.description {
@@ -847,7 +854,7 @@ pub(crate) fn lane_verdict(
                     match all_boxes_checked(&read.linear, description) {
                         Ok(true) => Ok(TerminalState::Completed),
                         Ok(false) => Ok(TerminalState::Open),
-                        Err(_) => Err("checklist-unparsed".to_owned()),
+                        Err(_) => Err(VerdictUnread::Cause("checklist-unparsed")),
                     }
                 }
                 "completed" => Ok(TerminalState::Completed),
@@ -856,20 +863,20 @@ pub(crate) fn lane_verdict(
         }
         "github" => {
             if !lane.item.starts_with("issue-") {
-                return Err("key-not-issue".to_owned());
+                return Err(VerdictUnread::Cause("key-not-issue"));
             }
             let Some(repo) = repo.filter(|r| !r.is_empty()) else {
-                return Err("repo-missing".to_owned());
+                return Err(VerdictUnread::Cause("repo-missing"));
             };
             let with_repo = Lane {
                 repo: Some(repo.to_owned()),
                 ..lane.clone()
             };
-            github::terminal_of(&gh, &with_repo).map_err(|_| "read-failed".to_owned())
+            github::terminal_of(&gh, &with_repo).map_err(|_| VerdictUnread::Cause("read-failed"))
         }
-        "" if lane.item.starts_with("issue-") => Err("key-ambiguous".to_owned()),
+        "" if lane.item.starts_with("issue-") => Err(VerdictUnread::Cause("key-ambiguous")),
         "" if is_reading_lane(&lane.item) => Ok(TerminalState::Open),
-        _ => Err("tracker-unknown".to_owned()),
+        _ => Err(VerdictUnread::Cause("tracker-unknown")),
     }
 }
 
@@ -878,8 +885,8 @@ pub(crate) fn lane_verdict(
 /// the record names one; a park on the lane's own ask or a hold names none. A record
 /// naming no wait or hold, or a number or repository of the wrong shape, is
 /// `parked-record-invalid`.
-fn pull_waits(record: &serde_json::Value) -> std::result::Result<Vec<(String, u64)>, String> {
-    let invalid = || "parked-record-invalid".to_owned();
+fn pull_waits(record: &serde_json::Value) -> std::result::Result<Vec<(String, u64)>, &'static str> {
+    let invalid = || "parked-record-invalid";
     let repo = record
         .get("repo")
         .and_then(serde_json::Value::as_str)
