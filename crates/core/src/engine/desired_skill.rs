@@ -258,10 +258,7 @@ fn placement_variants(
 ) -> Result<(Vec<Variant>, Vec<PathBuf>)> {
     let mut variants = Vec::with_capacity(groups.len());
     let mut destinations = Vec::with_capacity(groups.len());
-    let mut probe = DesiredState {
-        agent_names: crate::source::agent_names::Uses::new(ctx.manifest),
-        ..DesiredState::default()
-    };
+    let mut probe = DesiredState::default();
     let owner_probe = render_variant(ctx, &mut probe, &groups[owner], enabled, base)?;
     for (index, group) in groups.iter().enumerate() {
         let destination = if method == Method::Copy {

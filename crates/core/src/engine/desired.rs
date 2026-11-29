@@ -937,9 +937,10 @@ pub(super) fn desired_state(
     judge_pins: bool,
     prune_retired: bool,
     removal_filter: Option<&[super::report_types::RemovalName]>,
-) -> Result<DesiredState> {
+    declarations: &crate::source::agent_names::Uses,
+) -> Result<(Manifest, DesiredState)> {
     let source_hashes = crate::hash::SourceHashes::default();
-    let first = compute(
+    let (effective, mut first) = compute(
         &source_hashes,
         env,
         scope,
@@ -950,11 +951,15 @@ pub(super) fn desired_state(
         judge_pins,
         prune_retired,
         removal_filter,
+        declarations,
     )?;
-    let Some(merged) = first.manifest_update else {
-        return Ok(first);
+    let Some(merged) = first.manifest_update.take() else {
+        if effective != *manifest {
+            first.manifest_update = Some(effective.clone());
+        }
+        return Ok((effective, first));
     };
-    let mut second = compute(
+    let (effective, mut second) = compute(
         &source_hashes,
         env,
         scope,
@@ -965,12 +970,14 @@ pub(super) fn desired_state(
         judge_pins,
         prune_retired,
         removal_filter,
+        declarations,
     )?;
-    second.manifest_update = Some(merged);
+    second.manifest_update = Some(effective.clone());
+    second.agent_names.extend(first.agent_names);
     for (key, retirement) in first.retired {
         second.retired.entry(key).or_insert(retirement);
     }
-    Ok(second)
+    Ok((effective, second))
 }
 
 #[derive(Default)]
@@ -994,6 +1001,41 @@ fn consumer_models(
     })
 }
 
+fn expand_with_agent_names(
+    env: &Env,
+    scope: &Scope,
+    manifest: &Manifest,
+    held: Option<&hold::HeldPins>,
+    declarations: &crate::source::agent_names::Uses,
+    fresh: impl Fn() -> DesiredState,
+) -> Result<(Manifest, super::expansion::Expansion, DesiredState)> {
+    if manifest.sources.contains_key(manifest::BUILTIN_SOURCE_NAME) {
+        manifest::check_source_alias(manifest::BUILTIN_SOURCE_NAME)?;
+    }
+    let expand = |manifest| -> Result<_> {
+        let mut state = fresh();
+        let expansion = super::expansion::expand(env, scope, manifest, held, &mut state);
+        state.refuse_catalog()?;
+        Ok((expansion, state))
+    };
+    let (mut expansion, mut state) = expand(manifest)?;
+    let mut effective = manifest.clone();
+    let mut agent_names = std::mem::take(&mut state.agent_names);
+    agent_names.use_expansion(manifest, declarations, |name| {
+        expansion.decl_of(ItemKind::Agent, name)
+    });
+    agent_names.references(&mut effective)?;
+    // Read the graph again only when migration changes an assignment or
+    // suppression that expansion consumes.
+    if effective.agent_skills != manifest.agent_skills
+        || effective.suppressed != manifest.suppressed
+    {
+        (expansion, state) = expand(&effective)?;
+    }
+    state.agent_names = agent_names;
+    Ok((effective, expansion, state))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute(
     source_hashes: &crate::hash::SourceHashes,
@@ -1006,27 +1048,24 @@ fn compute(
     judge_pins: bool,
     prune_retired: bool,
     removal_filter: Option<&[super::report_types::RemovalName]>,
-) -> Result<DesiredState> {
-    if manifest.sources.contains_key(manifest::BUILTIN_SOURCE_NAME) {
-        manifest::check_source_alias(manifest::BUILTIN_SOURCE_NAME)?;
-    }
-    let mut state = DesiredState {
-        agent_names: crate::source::agent_names::Uses::new(manifest),
-        judge_pins,
-        prune_retired,
-        removal_filter: removal_filter.map(<[_]>::to_vec),
-        recorded: lock.entries.keys().cloned().collect(),
-        recorded_available: recorded_available(env, scope, lock),
-        recorded_requires: recorded_requires(lock),
-        ..DesiredState::default()
-    };
+    declarations: &crate::source::agent_names::Uses,
+) -> Result<(Manifest, DesiredState)> {
+    let (effective, expansion, mut state) =
+        expand_with_agent_names(env, scope, manifest, held, declarations, || DesiredState {
+            judge_pins,
+            prune_retired,
+            removal_filter: removal_filter.map(<[_]>::to_vec),
+            recorded: lock.entries.keys().cloned().collect(),
+            recorded_available: recorded_available(env, scope, lock),
+            recorded_requires: recorded_requires(lock),
+            ..DesiredState::default()
+        })?;
+    let manifest = &effective;
     let mut updated_manifest = manifest.clone();
     let mut manifest_changed = false;
     // Everything is planned from the closure — what was declared, what the
     // installed bundles carry, and what those skills require — while the
     // manifest keeps holding only what was chosen.
-    let expansion = super::expansion::expand(env, scope, manifest, held, &mut state);
-    state.refuse_catalog()?;
     state.selector_bases = selector_bases(&expansion, manifest, held);
     state.held_readings = expansion.held_readings();
     state.kept_members =
@@ -1117,7 +1156,7 @@ fn compute(
     if manifest_changed {
         state.manifest_update = Some(updated_manifest);
     }
-    Ok(state)
+    Ok((effective, state))
 }
 
 fn selector_bases(

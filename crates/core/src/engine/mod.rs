@@ -864,12 +864,11 @@ fn desired_pass<'a>(
     Vec<HeldPin>,
 )> {
     let mut normalized = declared.clone();
-    let mut agent_names = crate::source::agent_names::Uses::new(declared);
-    agent_names.manifest(&mut normalized)?;
+    let agent_names = crate::source::agent_names::Uses::declarations(&mut normalized)?;
     let renamed = normalized != *declared;
     let (planning, held_pins) =
         desired::hold::held_planning(env, scope, &normalized, lock, options)?;
-    let mut state = desired_state(
+    let (effective, mut state) = desired_state(
         env,
         scope,
         planning.as_ref(),
@@ -879,10 +878,11 @@ fn desired_pass<'a>(
         options.judge_pins,
         options.prune_retired,
         options.removal_filter.as_deref(),
+        &agent_names,
     )?;
     state.agent_names.extend(agent_names);
     if renamed && state.manifest_update.is_none() {
-        state.manifest_update = Some(normalized.clone());
+        state.manifest_update = Some(effective.clone());
     }
     if let (Some(pins), Some(update)) = (&held_pins, state.manifest_update.as_mut()) {
         pins.unpin(update);
@@ -890,7 +890,7 @@ fn desired_pass<'a>(
     let held = held_pins
         .map(|pins| pins.read_by(&state.held_readings))
         .unwrap_or_default();
-    Ok((std::borrow::Cow::Owned(planning.into_owned()), state, held))
+    Ok((std::borrow::Cow::Owned(effective), state, held))
 }
 
 /// The record this pass will write, before any of it is filled in: the

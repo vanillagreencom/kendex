@@ -248,6 +248,9 @@ fn installable(
         // declared by name is not held back at all — the declaration
         // outranks the record of the removal.
         if manifest.is_held_back(member.kind, &member.name) {
+            state
+                .agent_names
+                .held_back(member.kind, &member.name, &config.provenance);
             held_back += 1;
             continue;
         }

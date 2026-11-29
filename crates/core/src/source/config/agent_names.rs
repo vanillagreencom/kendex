@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{CoreError, Result};
-use crate::manifest::{HookAgents, Manifest};
+use crate::manifest::{HookAgents, ItemDecl, Manifest};
 use crate::model::ItemKind;
 use crate::quality::Publisher;
 use crate::render::agent::{Selects, selects};
@@ -13,9 +13,11 @@ use crate::render::agent::{Selects, selects};
 const ALIASES: [(&str, &str); 2] = [("generalist", "maintainer"), ("engineer", "runtime")];
 
 fn replacement(name: &str) -> Option<&'static str> {
-    ALIASES
-        .iter()
-        .find_map(|(old, new)| (*old == name).then_some(*new))
+    alias(name).map(|(_, new)| new)
+}
+
+fn alias(name: &str) -> Option<(&'static str, &'static str)> {
+    ALIASES.into_iter().find(|(old, _)| *old == name)
 }
 
 pub(crate) fn resolve<'a>(name: &'a str, provenance: &str) -> &'a str {
@@ -35,11 +37,48 @@ fn publisher(manifest: &Manifest, source: &str) -> Publisher {
 #[derive(Debug, Default)]
 pub(crate) struct Uses {
     official: BTreeSet<&'static str>,
+    held_back: BTreeMap<&'static str, String>,
     settings: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Uses {
-    pub(crate) fn new(manifest: &Manifest) -> Self {
+    /// Rename explicit declaration keys before the planner selects pins.
+    pub(crate) fn declarations(manifest: &mut Manifest) -> Result<Self> {
+        let mut uses = Self {
+            official: ALIASES
+                .into_iter()
+                .filter(|(old, _)| {
+                    manifest
+                        .agents
+                        .get(*old)
+                        .is_some_and(|decl| publisher(manifest, &decl.source) == Publisher::Kendex)
+                })
+                .map(|(old, _)| old)
+                .collect(),
+            ..Self::default()
+        };
+        uses.keys(&mut manifest.agents, "kendex.toml: agents")?;
+        Ok(uses)
+    }
+
+    /// A suppressed agent is absent from the graph. One known supplier
+    /// is enough to protect the spelling that keeps it out.
+    pub(crate) fn held_back(&mut self, kind: ItemKind, name: &str, provenance: &str) {
+        if kind == ItemKind::Agent
+            && let Some((old, _)) = alias(name)
+        {
+            self.held_back
+                .entry(old)
+                .or_insert_with(|| provenance.to_owned());
+        }
+    }
+
+    pub(crate) fn use_expansion(
+        &mut self,
+        manifest: &Manifest,
+        declarations: &Self,
+        agent: impl Fn(&str) -> Option<ItemDecl>,
+    ) {
         let mut enabled = manifest
             .sources
             .iter()
@@ -47,25 +86,20 @@ impl Uses {
             .map(|(name, _)| publisher(manifest, name));
         let only_official = enabled.next() == Some(Publisher::Kendex)
             && enabled.all(|source| source == Publisher::Kendex);
-        Self {
-            official: ALIASES
-                .into_iter()
-                .filter(|(old, new)| {
-                    // The old name may belong to a different agent in this
-                    // scope. The new declaration also covers later passes
-                    // after the old key has already been migrated.
-                    manifest
-                        .agents
-                        .get(*old)
-                        .or_else(|| manifest.agents.get(*new))
-                        .map_or(only_official, |decl| {
+        self.official = ALIASES
+            .into_iter()
+            .filter(|(old, new)| {
+                // An explicit old key chose its catalog. A derived old
+                // name keeps its spelling even when it is held back.
+                declarations.official.contains(old)
+                    || !self.held_back.contains_key(old)
+                        && agent(old).is_none()
+                        && agent(new).map_or(only_official, |decl| {
                             publisher(manifest, &decl.source) == Publisher::Kendex
                         })
-                })
-                .map(|(old, _)| old)
-                .collect(),
-            settings: BTreeMap::new(),
-        }
+            })
+            .map(|(old, _)| old)
+            .collect();
     }
 
     fn record(&mut self, name: &str, setting: &str) {
@@ -105,8 +139,7 @@ impl Uses {
         Ok(())
     }
 
-    pub(crate) fn manifest(&mut self, manifest: &mut Manifest) -> Result<()> {
-        self.keys(&mut manifest.agents, "kendex.toml: agents")?;
+    pub(crate) fn references(&mut self, manifest: &mut Manifest) -> Result<()> {
         self.keys(&mut manifest.agent_skills, "kendex.toml: agent-skills")?;
         self.keys(
             &mut manifest.agent_launch_instructions,

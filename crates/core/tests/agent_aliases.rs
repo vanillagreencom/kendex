@@ -98,6 +98,8 @@ pub(super) fn publish_fixture(home: &Path, source: &Path, project: &Path) -> Env
             "user.email=t@t",
             "-c",
             "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
             "commit",
             "--quiet",
             "-m",
@@ -204,29 +206,54 @@ fn third_party_agents_keep_their_names_labels_and_settings() {
     }
 }
 
-#[test]
 #[allow(clippy::unwrap_used)]
-fn catalog_text_and_consumer_labels_use_their_own_provenance() {
-    let f = fixture(
-        "schema = 8\n[install]\nharnesses = ['claude']\nmethod = 'copy'\n\
-         [agents.generalist]\nsource = 'cat'\n\
-         [agents.maintainer]\nsource = 'official'\n\
-         [agents.runtime]\nsource = 'official'\n\
-         [skills.review]\nsource = 'cat'\n\
-         [skill-instructions]\nreview = 'Use agent:generalist and agent:engineer.'",
-    );
+fn mixed_catalog_fixture(consumer: &str) -> Fixture {
+    let mut f = fixture(&format!(
+        "schema = 8\n[install]\nharnesses = ['claude']\nmethod = 'copy'\n{consumer}"
+    ));
     fs::write(
         f.source.join("agents/generalist.md"),
         "---\nname: generalist\ndescription: Third-party agent\n---\nBody.\n",
     )
     .unwrap();
+    let third_party_config = f.source.join("kendex.toml");
+    let third_party = fs::read_to_string(&third_party_config).unwrap();
+    fs::write(
+        third_party_config,
+        format!("{third_party}\n[bundles.reviewers]\nagents = ['generalist']\n"),
+    )
+    .unwrap();
+    fs::write(
+        f.source.join("skills/review/SKILL.md"),
+        "---\nname: review\ndescription: Review changes\ndependencies:\n  agents: [generalist]\n---\nBody.\n",
+    )
+    .unwrap();
     let home = f.project.parent().unwrap();
     let official = home.join("git").join(DEFAULT_SOURCE_REPO);
     fs::create_dir_all(official.join("agents")).unwrap();
-    fs::copy(f.source.join("kendex.toml"), official.join("kendex.toml")).unwrap();
+    fs::write(
+        official.join("kendex.toml"),
+        format!("{third_party}\n[bundles.runners]\nagents = ['runtime']\n"),
+    )
+    .unwrap();
     for name in ["maintainer", "runtime"] {
         let path = format!("agents/{name}.md");
         fs::copy(f.source.join(&path), official.join(&path)).unwrap();
+    }
+    for (name, body) in [
+        (
+            "policy",
+            "dependencies:\n  agents: [runtime]\n---\nPublisher delegates to agent:generalist.\n",
+        ),
+        ("assigned", "---\nAssigned by the consumer.\n"),
+    ] {
+        let dir = official.join("skills").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Official {name}\n{body}"),
+        )
+        .unwrap();
     }
     let manifest = f.project.join("kendex.toml");
     let before = fs::read_to_string(&manifest).unwrap();
@@ -235,7 +262,26 @@ fn catalog_text_and_consumer_labels_use_their_own_provenance() {
         format!("{before}\n[sources.official]\nrepo = '{DEFAULT_SOURCE_REPO}'\n"),
     )
     .unwrap();
-    let env = publish_fixture(home, &official, &f.project);
+    f.env = publish_fixture(home, &official, &f.project);
+    f
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn catalog_text_and_consumer_labels_use_their_own_provenance() {
+    let f = mixed_catalog_fixture(
+        "[agents.maintainer]\nsource = 'official'\n\
+         [skills.review]\nsource = 'cat'\n\
+         [skills.policy]\nsource = 'official'\n\
+         [agent-additional-instructions]\n\
+         generalist = 'Third-party work stays here.'\n\
+         engineer = 'Official runtime work goes here.'\n\
+         [agent-skills]\nengineer = ['assigned']\n\
+         [skill-instructions]\n\
+         review = 'Use agent:generalist and agent:engineer.'\n\
+         policy = 'Consumer delegates to agent:generalist.'",
+    );
+    let manifest = f.project.join("kendex.toml");
     let settings = f.project.join("kendex.settings.toml");
     fs::write(
         &settings,
@@ -243,14 +289,37 @@ fn catalog_text_and_consumer_labels_use_their_own_provenance() {
     )
     .unwrap();
 
-    let report = audit(&env, &f.scope).unwrap();
+    let report = audit(&f.env, &f.scope).unwrap();
     assert_eq!(report.declaration_status, DeclarationStatus::Complete);
-    apply::execute(&env, &report.plan).unwrap();
+    apply::execute(&f.env, &report.plan).unwrap();
     assert_eq!(
         fs::read_to_string(settings).unwrap(),
         "[env]\nLINEAR_AGENT_LABELS = \"agent:generalist,agent:runtime\"\n"
     );
-    let installed = f.project.join(".claude/skills/review");
+    let planned = manifest::load_for_mutation(&manifest).unwrap().unwrap();
+    assert!(!planned.agents.contains_key("generalist"));
+    assert!(!planned.agents.contains_key("runtime"));
+    assert_eq!(planned.agent_skills["runtime"], ["assigned"]);
+    for (agent, instruction) in [
+        ("generalist", "Third-party work stays here."),
+        ("runtime", "Official runtime work goes here."),
+    ] {
+        let text = fs::read_to_string(f.project.join(".claude/agents").join(format!("{agent}.md")))
+            .unwrap();
+        assert!(text.contains(instruction));
+    }
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.name == "engineer" && warning.harness.is_none())
+    );
+    let skills = f.project.join(".claude/skills");
+    assert!(skills.join("assigned/SKILL.md").is_file());
+    let policy = fs::read_to_string(skills.join("policy/SKILL.md")).unwrap();
+    assert!(policy.contains("Publisher delegates to agent:maintainer."));
+    assert!(policy.contains("Consumer delegates to agent:generalist."));
+    let installed = skills.join("review");
     assert!(
         fs::read_to_string(installed.join("SKILL.md"))
             .unwrap()
@@ -261,6 +330,56 @@ fn catalog_text_and_consumer_labels_use_their_own_provenance() {
             fs::read(installed.join(path)).unwrap(),
             fs::read(f.source.join("skills/review").join(path)).unwrap()
         );
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn suppression_follows_the_supplier_of_the_legacy_agent() {
+    for (declarations, written, suppressed) in [
+        (
+            "[agents.maintainer]\nsource = 'official'\n[bundles.reviewers]\nsource = 'cat'",
+            Some("generalist"),
+            None,
+        ),
+        (
+            "[agents.maintainer]\nsource = 'official'\n[bundles.reviewers]\nsource = 'cat'\n[suppressed]\nagent = ['generalist']",
+            None,
+            Some("generalist"),
+        ),
+        (
+            "[agents.maintainer]\nsource = 'official'\n[skills.review]\nsource = 'cat'\n[suppressed]\nagent = ['generalist']",
+            None,
+            Some("generalist"),
+        ),
+        (
+            "[bundles.runners]\nsource = 'official'\n[suppressed]\nagent = ['engineer']",
+            None,
+            Some("runtime"),
+        ),
+    ] {
+        let f = mixed_catalog_fixture(declarations);
+        let report = audit(&f.env, &f.scope).unwrap();
+        apply::execute(&f.env, &report.plan).unwrap();
+        let manifest = manifest::load_for_mutation(&f.project.join("kendex.toml"))
+            .unwrap()
+            .unwrap();
+        let names = manifest
+            .suppressed
+            .get(&ItemKind::Agent)
+            .map_or(&[][..], Vec::as_slice);
+        assert!(
+            names.iter().map(String::as_str).eq(suppressed),
+            "{declarations}"
+        );
+        for name in ["generalist", "runtime"] {
+            let file = f.project.join(".claude/agents").join(format!("{name}.md"));
+            assert_eq!(
+                file.is_file(),
+                written == Some(name),
+                "{declarations}: {name}"
+            );
+        }
     }
 }
 

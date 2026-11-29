@@ -1444,7 +1444,7 @@ fn companion(
     harnesses: &[HarnessId],
     armed: bool,
     manifest: &Manifest,
-    state: &DesiredState,
+    state: &mut DesiredState,
     catalog: &OpenCatalog,
     path: &std::path::Path,
     source: &str,
@@ -1484,6 +1484,11 @@ fn companion(
         }
     }
     for (reason, tools) in refused {
+        if reason == NotWritten::KeptRemoved {
+            state
+                .agent_names
+                .held_back(dep_kind, &dep, &catalog.config.provenance);
+        }
         // A parent that is off runs nowhere, parked where it would run,
         // so no pin is short of it.
         if reason == NotWritten::OtherTools && armed {
