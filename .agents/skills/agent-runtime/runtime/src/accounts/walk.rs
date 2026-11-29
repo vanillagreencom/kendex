@@ -1025,7 +1025,9 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
             } => {
                 walked.walled += walled;
                 walked.unmeasured += unmeasured;
-                if exclusions.is_empty() {
+                if exclusions.iter().all(|(_, reason)| {
+                    matches!(reason.as_str(), super::EXCLUDED | super::NOT_SIGNED_IN)
+                }) {
                     walked
                         .skipped
                         .push(skip(&text, "no-candidate", named.as_deref()));

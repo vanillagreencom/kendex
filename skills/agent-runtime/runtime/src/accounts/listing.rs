@@ -21,6 +21,7 @@ use crate::clock;
 use crate::harness::Harness;
 use crate::host::{self, Place};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::cache::{self, FigureRead, REFUSAL_WINDOW_S, Refusal};
 use super::renewal;
@@ -70,7 +71,6 @@ pub struct Ctx<'a> {
     today: String,
     pub notes: Vec<String>,
     retry_spent: bool,
-    token_files: Result<usage::TokenFiles, String>,
 }
 
 impl<'a> Ctx<'a> {
@@ -98,7 +98,6 @@ impl<'a> Ctx<'a> {
             today: super::today(now),
             notes: Vec::new(),
             retry_spent: false,
-            token_files: usage::token_files(settings.account_tokens).map_err(|e| e.to_string()),
         })
     }
 }
@@ -127,13 +126,32 @@ pub fn list(
     named: Option<(Harness, &str)>,
     now: u64,
 ) -> Result<Listing, String> {
+    list_with(settings, accounts, provider, named, false, now)
+}
+
+pub(super) fn list_with(
+    settings: &Env,
+    accounts: &AccountSettings,
+    provider: Option<Provider>,
+    named: Option<(Harness, &str)>,
+    use_declared_tokens: bool,
+    now: u64,
+) -> Result<Listing, String> {
     let mut ctx = Ctx::new(settings, accounts, now)?;
+    let tokens = if use_declared_tokens {
+        usage::token_files(settings.account_tokens).map_err(|e| e.to_string())?
+    } else {
+        usage::TokenFiles::none()
+    };
     let host_pool = provider.as_ref().map_or("plan", |p| p.pool.as_str());
     let mut rows = Vec::new();
     let found = discover(&mut ctx, named)?;
     for account in &found {
         let pool = local_pool(account.harness, host_pool);
-        let mut row = measure(&mut ctx, account);
+        let declared = (account.harness == Harness::Claude)
+            .then(|| tokens.declared(&account.dir))
+            .flatten();
+        let mut row = measure(&mut ctx, account, declared);
         row["configured"] = json!(account.configured);
         finish(&ctx, &mut row, &pool);
         rows.push(row);
@@ -162,7 +180,7 @@ pub fn list(
             dir: entry.dir.clone(),
             configured: true,
         };
-        let mut row = measure(&mut ctx, &root);
+        let mut row = measure(&mut ctx, &root, None);
         finish(&ctx, &mut row, "copilot");
         rows.push(row);
     }
@@ -428,7 +446,7 @@ impl AccountRow {
 
 /// One local account's row: its credential read, its usage answered from
 /// its record or fetched under the host-wide lock.
-fn measure(ctx: &mut Ctx, account: &Found) -> Value {
+fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
     let dir = account.dir.as_str();
     let harness = account.harness;
     let alias = alias(ctx.accounts, dir);
@@ -475,14 +493,6 @@ fn measure(ctx: &mut Ctx, account: &Found) -> Value {
                 words: None,
             },
         )
-    };
-    let declared = if harness == Harness::Claude {
-        match &ctx.token_files {
-            Ok(files) => files.declared(dir),
-            Err(cause) => return row(ctx, Reading::refused("error", cause.clone())),
-        }
-    } else {
-        None
     };
     let mut renewed = false;
     let (token, account_id, plan) = match (harness, declared) {
@@ -559,7 +569,25 @@ fn measure(ctx: &mut Ctx, account: &Found) -> Value {
             }
         },
     };
-    let (mut reading, grants) = usage_reading(ctx, harness, dir, &token, &account_id, renewed);
+    let declared = declared.map(|file| {
+        let mut digest = Sha256::new();
+        digest.update(file.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        digest.update(token.as_bytes());
+        digest.finalize().into()
+    });
+    let query = UsageQuery {
+        harness,
+        key: cache::Key {
+            harness: harness.name(),
+            dir,
+            declared,
+        },
+        token: &token,
+        account_id: &account_id,
+        renewed,
+    };
+    let (mut reading, grants) = usage_reading(ctx, &query);
     reading.plan = match (harness, &reading.usage) {
         (Harness::Copilot | Harness::Pi, Some(Usage::Body(body))) => body
             .get("copilot_plan")
@@ -739,7 +767,7 @@ impl LoginUnread {
 /// next listing from posting.
 fn renewed_token(ctx: &mut Ctx, harness: Harness, dir: &str) -> Result<String, Box<Reading>> {
     let path = cache::record_path(&ctx.usage_dir, harness.name(), dir);
-    if !credential_newer(ctx, harness, dir, &path)
+    if !credential_newer(harness, dir, &path)
         && let Some(record) = cache::read(&path, harness.name(), dir)
         && let Some((refusal, age)) = cache::refusal(&record, "token", ctx.now)
     {
@@ -786,27 +814,34 @@ fn refusal_window(retry_after: Option<&str>) -> u64 {
         .unwrap_or(REFUSAL_WINDOW_S)
 }
 
-/// The account's usage: its record's figure where fresh enough, its
-/// record's live refusal, else one request under the host-wide lock, the
-/// record read again inside it so a caller that waited takes what the
-/// holder brought back instead of posting its own. A credential newer than
-/// the record is another login's figure, judged at each read, since the
-/// holder's answer makes the record newer than the login it read; a login
-/// this listing renewed itself is the same account, so its record stands.
-fn usage_reading(
-    ctx: &mut Ctx,
+struct UsageQuery<'a> {
     harness: Harness,
-    dir: &str,
-    token: &str,
-    account_id: &str,
+    key: cache::Key<'a>,
+    token: &'a str,
+    account_id: &'a str,
     renewed: bool,
-) -> (Reading, GrantRead) {
-    let path = cache::record_path(&ctx.usage_dir, harness.name(), dir);
+}
+
+impl UsageQuery<'_> {
+    fn credential_newer(&self, record: &Path) -> bool {
+        // The declared credential is checked by its fingerprint in Key::read.
+        self.key.declared.is_none() && credential_newer(self.harness, self.key.dir, record)
+    }
+}
+
+/// The account's usage: its fresh figure or live refusal, else a request
+/// under the host-wide lock. A waiter can use the holder's result if it
+/// belongs to the same credential. A stored credential newer than its
+/// record invalidates the read, except when this listing renewed it.
+fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> (Reading, GrantRead) {
+    let path = query.key.path(&ctx.usage_dir);
+    let harness = query.harness;
+    let dir = query.key.dir;
     let record = |ctx: &mut Ctx| -> Option<Reading> {
-        if !renewed && credential_newer(ctx, harness, dir, &path) {
+        if !query.renewed && query.credential_newer(&path) {
             return None;
         }
-        let record = cache::read(&path, harness.name(), dir)?;
+        let record = query.key.read(&path)?;
         match cache::figure(&record, harness, Some(ctx.serve_max_age), ctx.now) {
             FigureRead::Served(figure) => return Some(served(figure, "ok", String::new())),
             FigureRead::Reset(reset) => ctx
@@ -818,7 +853,7 @@ fn usage_reading(
         Some(refused_reading(&record, harness, &refusal, age, ctx.now))
     };
     if let Some(reading) = record(ctx) {
-        return (reading, claude_grants(ctx, harness, dir, None));
+        return (reading, claude_grants(ctx, query, None));
     }
     let url = match harness {
         Harness::Claude => ctx.accounts.claude_usage_url.clone(),
@@ -828,9 +863,9 @@ fn usage_reading(
     let usage_dir = ctx.usage_dir.clone();
     let (reading, notice) = cache::under_refresh_lock(&usage_dir, || {
         if let Some(reading) = record(ctx) {
-            return (reading, claude_grants(ctx, harness, dir, None));
+            return (reading, claude_grants(ctx, query, None));
         }
-        fetch(ctx, harness, dir, &url, token, account_id, renewed)
+        fetch(ctx, query, &url)
     });
     if let Some(notice) = notice {
         ctx.notes.push(notice);
@@ -840,18 +875,9 @@ fn usage_reading(
 
 /// Whether the credential file is newer than the record: a renewed login
 /// makes the figure another login's.
-fn credential_newer(ctx: &Ctx, harness: Harness, dir: &str, record: &Path) -> bool {
+fn credential_newer(harness: Harness, dir: &str, record: &Path) -> bool {
     let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let declared = ctx
-        .token_files
-        .as_ref()
-        .ok()
-        .filter(|_| harness == Harness::Claude)
-        .and_then(|files| files.declared(dir));
-    let credential = match declared {
-        Some(file) => modified(file),
-        None => modified(Path::new(&usage::credential_path(harness, dir))),
-    };
+    let credential = modified(Path::new(&usage::credential_path(harness, dir)));
     match (credential, modified(record)) {
         (Some(credential), Some(record)) => credential > record,
         (_, _) => false,
@@ -941,31 +967,24 @@ fn refused_reading(
     clippy::disallowed_methods,
     reason = "the listing's one bounded wait before its one retry of a refused cold account, on the refusal's own window"
 )]
-fn fetch(
-    ctx: &mut Ctx,
-    harness: Harness,
-    dir: &str,
-    url: &str,
-    token: &str,
-    account_id: &str,
-    renewed: bool,
-) -> (Reading, GrantRead) {
-    let failed = |ctx: &mut Ctx, reading| (reading, claude_grants(ctx, harness, dir, None));
-    let Some(mut answer) = request(harness, url, token, account_id, false) else {
+fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRead) {
+    let failed = |ctx: &mut Ctx, reading| (reading, claude_grants(ctx, query, None));
+    let request = || request(query.harness, url, query.token, query.account_id, false);
+    let Some(mut answer) = request() else {
         return failed(
             ctx,
             Reading::refused("unreachable", "usage query could not be run".to_owned()),
         );
     };
     if answer.code == Some(429) {
-        let refused = refused_answer(ctx, harness, dir, url, token, &answer, renewed);
+        let refused = refused_answer(ctx, query, url, &answer);
         if refused.usage.is_some() || ctx.retry_spent {
             return failed(ctx, refused);
         }
         ctx.retry_spent = true;
         let window = refusal_window(answer.retry_after.as_deref());
         std::thread::sleep(Duration::from_secs(window.min(RETRY_WAIT_MAX_S)));
-        answer = match request(harness, url, token, account_id, false) {
+        answer = match request() {
             Some(answer) => answer,
             None => {
                 let mut refused = refused;
@@ -977,7 +996,7 @@ fn fetch(
         };
     }
     if answer.code.is_some_and(|c| !(200..300).contains(&c)) {
-        let reading = refused_answer(ctx, harness, dir, url, token, &answer, renewed);
+        let reading = refused_answer(ctx, query, url, &answer);
         return failed(ctx, reading);
     }
     if answer.body.is_empty() {
@@ -1000,9 +1019,9 @@ fn fetch(
     };
     // Only the plain GET is known to carry the usage windows. Publish that
     // figure after saving the grant result so a waiter can see both.
-    let grants = claude_grants(ctx, harness, dir, Some((url, token)));
-    let path = cache::record_path(&ctx.usage_dir, harness.name(), dir);
-    let written = cache::write_figure(&path, harness.name(), dir, usage.clone(), ctx.now);
+    let grants = claude_grants(ctx, query, Some(url));
+    let path = query.key.path(&ctx.usage_dir);
+    let written = cache::write_figure_as(&path, query.key, usage.clone(), ctx.now);
     let (prior, rated_from) = spans(written.prior, written.rated_from, ctx.now);
     let reading = Reading {
         status: "ok".to_owned(),
@@ -1020,20 +1039,17 @@ fn fetch(
 
 type GrantRead = Result<Vec<super::LimitReset>, String>;
 
-fn claude_grants(
-    ctx: &mut Ctx,
-    harness: Harness,
-    dir: &str,
-    refresh: Option<(&str, &str)>,
-) -> GrantRead {
+fn claude_grants(ctx: &mut Ctx, query: &UsageQuery<'_>, refresh: Option<&str>) -> GrantRead {
+    let harness = query.harness;
+    let dir = query.key.dir;
     if harness != Harness::Claude {
         return Ok(Vec::new());
     }
-    let path = cache::grant_path(&ctx.usage_dir, harness.name(), dir);
+    let path = query.key.grant_path(&ctx.usage_dir);
     // An ordinary usage refusal can rewrite its own record. The grant
     // record must still be checked against the credential independently.
-    let record = (!credential_newer(ctx, harness, dir, &path))
-        .then(|| cache::read(&path, harness.name(), dir))
+    let record = (!query.credential_newer(&path))
+        .then(|| query.key.read(&path))
         .flatten();
     if let Some((refusal, _)) = record
         .as_ref()
@@ -1041,7 +1057,7 @@ fn claude_grants(
     {
         return Err(refusal.detail);
     }
-    let Some((url, token)) = refresh else {
+    let Some(url) = refresh else {
         let record = record.ok_or_else(|| "no cached grant response for this login".to_owned())?;
         if let Some(refusal) = record
             .refusal
@@ -1057,14 +1073,14 @@ fn claude_grants(
             }
         };
     };
-    let (grants, written) = match grant_answer(url, token, ctx.now) {
+    let (grants, written) = match grant_answer(url, query.token, ctx.now) {
         Ok(body) => (
             Ok(usage::claude_limit_resets(&body, ctx.now)),
-            cache::write_grants(&path, harness.name(), dir, body, ctx.now),
+            cache::write_grants(&path, query.key, body, ctx.now),
         ),
         Err(refusal) => (
             Err(refusal.detail.clone()),
-            cache::write_refusal_keeping(&path, harness.name(), dir, refusal, ctx.now, false),
+            cache::write_refusal_keeping(&path, query.key, refusal, ctx.now, false),
         ),
     };
     if let Err(cause) = written {
@@ -1205,19 +1221,17 @@ fn request(
 /// record while that figure is younger than five hours.
 fn refused_answer(
     ctx: &mut Ctx,
-    harness: Harness,
-    dir: &str,
+    query: &UsageQuery<'_>,
     url: &str,
-    token: &str,
     answer: &usage::Answer,
-    renewed: bool,
 ) -> Reading {
+    let harness = query.harness;
     let code = answer.code.unwrap_or(0);
     let mut status = usage::refusal_status(code, "refused");
     let mut detail = format!("usage query refused with HTTP {code}");
     if harness == Harness::Claude
         && matches!(code, 401 | 403)
-        && let Some(ended) = plan_ended(url, token)
+        && let Some(ended) = plan_ended(url, query.token)
     {
         status = "plan_ended".to_owned();
         detail = ended;
@@ -1229,11 +1243,9 @@ fn refused_answer(
         detail: detail.clone(),
         expires_at: ctx.now + refusal_window(answer.retry_after.as_deref()),
     };
-    let path = cache::record_path(&ctx.usage_dir, harness.name(), dir);
-    let keep = harness != Harness::Claude || renewed || !credential_newer(ctx, harness, dir, &path);
-    if let Err(cause) =
-        cache::write_refusal_keeping(&path, harness.name(), dir, refusal, ctx.now, keep)
-    {
+    let path = query.key.path(&ctx.usage_dir);
+    let keep = harness != Harness::Claude || query.renewed || !query.credential_newer(&path);
+    if let Err(cause) = cache::write_refusal_keeping(&path, query.key, refusal, ctx.now, keep) {
         ctx.notes.push(format!(
             "refusal-unrecorded dir={} cause={cause}",
             ctx.usage_dir.display()
@@ -1241,7 +1253,7 @@ fn refused_answer(
     }
     if status == "rate_limited"
         && keep
-        && let Some(record) = cache::read(&path, harness.name(), dir)
+        && let Some(record) = query.key.read(&path)
         && let FigureRead::Served(figure) =
             cache::figure(&record, harness, Some(FIVE_HOURS_S), ctx.now)
     {

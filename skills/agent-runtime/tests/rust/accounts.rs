@@ -482,10 +482,11 @@ fn named(dir: &str, req: PickRequest) -> PickRequest {
 /// walk's choice, its 429 fallback, the caller's keep (its named pick)
 /// and the roster's reading of which row stands all read it, so a home
 /// signed in only by its declared token file is chosen on the provider's
-/// measured room, taken as a 429 fallback and found by name, and a home
-/// holding nothing it signs in with is none of these, whatever the provider
-/// measured. A declared file that holds no token is no sign-in even beside
-/// a stored login; a login nothing reads leaves the home on its own row.
+/// measured room and found by name. A declared token's 429 fallback also
+/// needs a held stored login. A home holding nothing it signs in with is none of these,
+/// whatever the provider measured. A declared file that holds no token is
+/// no sign-in even beside a stored login; a login nothing reads leaves the
+/// home on its own row.
 /// Each row: the case, the home's credential file, its declared token file,
 /// then whether the chooser picks the home on a provider row of room,
 /// whether the fallback takes it on a provider row refused with a 429, and
@@ -505,8 +506,15 @@ fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
         (bool, bool, bool),
     );
     let credential = r#"{"claudeAiOauth":{"accessToken":"planted","subscriptionType":"max"}}"#;
+    let stored_login_held = cfg!(target_os = "linux");
     let rows: Vec<Row> = vec![
-        ("a token file only", None, Token::Held, (true, true, true)),
+        ("a token file only", None, Token::Held, (true, false, true)),
+        (
+            "a token file beside a stored login",
+            Some(credential),
+            Token::Held,
+            (true, stored_login_held, true),
+        ),
         (
             "a declared file holding no token beside a stored login",
             Some(credential),
@@ -517,9 +525,14 @@ fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
             "a stored login only",
             Some(credential),
             Token::None,
-            (true, true, true),
+            (stored_login_held, stored_login_held, true),
         ),
-        ("neither", None, Token::None, (false, false, false)),
+        (
+            "neither",
+            None,
+            Token::None,
+            (false, false, !stored_login_held),
+        ),
         (
             "a login nothing reads",
             Some("not json\n"),
@@ -643,13 +656,13 @@ fn a_codex_successor_reads_declared_claude_tokens_and_reports_unavailable_accoun
             ),
         ),
     ]);
-    // A declared token takes precedence over a stored login, including when
-    // the declared file is missing.
-    std::fs::write(
-        Path::new(&missing).join(".credentials.json"),
-        r#"{"claudeAiOauth":{"accessToken":"stored"}}"#,
-    )
-    .unwrap();
+    for dir in [&signed, &missing] {
+        std::fs::write(
+            Path::new(dir).join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"stored"}}"#,
+        )
+        .unwrap();
+    }
     let mut fleet: Value =
         serde_json::from_str(include_str!("fixtures/workflow-state-oversee.json")).unwrap();
     fleet["controller"]["harness"] = json!("codex");
@@ -666,20 +679,51 @@ fn a_codex_successor_reads_declared_claude_tokens_and_reports_unavailable_accoun
         World::reply(command)
     };
 
-    std::fs::write(&token, "initial\n\n").unwrap();
-    let body = claude_body(json!(10), json!(20), &[]);
-    world.plant_answer("initial", "usage", &body, None);
+    let write_token = |text: &str| {
+        std::fs::write(&token, text).unwrap();
+        std::fs::File::open(&token)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(60)),
+            )
+            .unwrap();
+    };
+    write_token("initial\n\n");
+    world.plant_answer(
+        "stored",
+        "usage",
+        &claude_body(json!(10), json!(20), &[]),
+        None,
+    );
+    world.plant_answer("stored", "usage-grants", &json!({}), Some("503"));
+    assert_eq!(listed_row(&world, "signed")["weekly_pct"], 20);
+    world.plant_answer(
+        "initial",
+        "usage",
+        &claude_body(json!(100), json!(100), &[]),
+        None,
+    );
+    world.plant_answer("initial", "usage-grants", &json!({}), None);
     let first = successor();
-    assert_eq!(first["walk"]["chosen"]["account"], signed, "{first}");
-    let cached = world.record_path("claude", "signed");
-    std::fs::File::open(cached)
-        .unwrap()
-        .set_times(
-            std::fs::FileTimes::new()
-                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(now() - 60)),
-        )
-        .unwrap();
-    std::fs::write(&token, "replacement\n").unwrap();
+    assert_eq!(first["walk"]["answer"], "none", "{first}");
+    assert!(
+        first["walk"]["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["lane"] == signed && row["reason"] == "walled" }),
+        "{first}"
+    );
+    assert_eq!(listed_row(&world, "signed")["weekly_pct"], 20);
+    let plain_pick = world.pick(&PickRequest {
+        lane: Some(signed.clone()),
+        ..claude(Some("opus"))
+    });
+    assert_eq!(plain_pick["answer"], "lane", "{plain_pick}");
+    assert_eq!(plain_pick["record"]["weekly_pct"], 20, "{plain_pick}");
+
+    write_token("replacement\n");
     world.plant_answer("replacement", "usage", &json!({}), Some("503"));
     let second = successor();
     assert_eq!(second["walk"]["answer"], "none", "{second}");
@@ -687,7 +731,14 @@ fn a_codex_successor_reads_declared_claude_tokens_and_reports_unavailable_accoun
     let row = |dir: &str| skipped.iter().find(|r| r["lane"] == dir).unwrap();
     assert_eq!(row(&signed)["reason"], "unmeasured");
     assert_eq!(row(&missing)["reason"], "not-signed-in");
-    assert_eq!(row(&unsigned)["reason"], "not-signed-in");
+    assert_eq!(
+        row(&unsigned)["reason"],
+        if cfg!(target_os = "linux") {
+            "not-signed-in"
+        } else {
+            "unmeasured"
+        }
+    );
     // The successor reply delivers the account-specific cause and path.
     assert!(row(&signed)["detail"].as_str().unwrap().contains("503"));
     assert!(
@@ -702,15 +753,46 @@ fn a_codex_successor_reads_declared_claude_tokens_and_reports_unavailable_accoun
             .unwrap()
             .contains(".credentials.json")
     );
-    assert_eq!(
-        world
-            .curl_log()
-            .iter()
-            .map(String::as_str)
-            .filter(|line| line.starts_with("usage "))
-            .collect::<Vec<_>>(),
-        ["usage initial", "usage replacement"],
+    write_token("sonnet-only\n");
+    world.plant_answer(
+        "sonnet-only",
+        "usage",
+        &json!({"seven_day_sonnet": {"utilization": 10, "resets_at": stamp(now() + 7 * 86_400)}}),
+        None,
     );
+    world.plant_answer("sonnet-only", "usage-grants", &json!({}), Some("503"));
+    let no_window = successor();
+    let skipped = no_window["walk"]["skipped"].as_array().unwrap();
+    let diagnostic = skipped.iter().find(|r| r["lane"] == signed).unwrap();
+    assert_eq!(diagnostic["reason"], "unmeasured");
+    assert_eq!(
+        diagnostic["detail"],
+        "no-eligible-usage-window; grant query refused with HTTP 503"
+    );
+
+    std::fs::remove_file(Path::new(&signed).join(".credentials.json")).unwrap();
+    write_token("room\n");
+    world.plant_answer(
+        "room",
+        "usage",
+        &claude_body(json!(10), json!(20), &[]),
+        None,
+    );
+    world.plant_answer("room", "usage-grants", &json!({}), None);
+    let with_room = successor();
+    assert_eq!(
+        with_room["walk"]["chosen"]["account"], signed,
+        "{with_room}"
+    );
+    assert_eq!(
+        with_room["walk"]["chosen"]["record"]["usage_rate_state"],
+        "one-sample"
+    );
+    let log = world.curl_log();
+    for token in ["initial", "sonnet-only", "room"] {
+        assert!(log.contains(&format!("usage-grants {token}")), "{log:?}");
+    }
+    assert!(log.contains(&"usage replacement".to_owned()), "{log:?}");
 }
 
 /// A setting declaring one home twice in two spellings judges no account

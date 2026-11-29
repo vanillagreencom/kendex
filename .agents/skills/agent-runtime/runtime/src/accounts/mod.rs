@@ -707,7 +707,8 @@ impl Roster {
         tokens: &settings::Judged<Vec<(String, PathBuf)>>,
         now: u64,
     ) -> std::result::Result<Vec<ResetHolder>, String> {
-        let Some((billed, rows)) = resolved(&self.rows, req, tokens, now, &mut BTreeMap::new())?
+        let Some(Resolved { billed, rows, .. }) =
+            resolved(&self.rows, req, tokens, now, &mut BTreeMap::new())?
         else {
             return Ok(Vec::new());
         };
@@ -756,13 +757,42 @@ pub fn roster_naming(
     named: Option<(Harness, &str)>,
     now: u64,
 ) -> std::result::Result<Roster, String> {
+    roster_with(settings, provider, named, false, now)
+}
+
+/// Measure the local accounts with the sign-in the pick's launch uses.
+pub fn roster_for_pick(
+    settings: &Env,
+    provider: Option<Provider>,
+    req: &PickRequest,
+    now: u64,
+) -> std::result::Result<Roster, String> {
+    let model = req.model.as_deref().unwrap_or("");
+    let named = req.harness.billed(model).zip(req.lane.as_deref());
+    roster_with(settings, provider, named, req.uses_declared_tokens(), now)
+}
+
+fn roster_with(
+    settings: &Env,
+    provider: Option<Provider>,
+    named: Option<(Harness, &str)>,
+    use_declared_tokens: bool,
+    now: u64,
+) -> std::result::Result<Roster, String> {
     let accounts = settings.accounts.get().map_err(|e| e.to_string())?;
     let host_word = provider
         .as_ref()
         .map_or(LOCAL, |p| p.host.as_str())
         .to_owned();
-    let listing = listing::list(settings, &accounts, provider, named, now)
-        .map_err(|cause| format!("host={host_word} {cause}"))?;
+    let listing = listing::list_with(
+        settings,
+        &accounts,
+        provider,
+        named,
+        use_declared_tokens,
+        now,
+    )
+    .map_err(|cause| format!("host={host_word} {cause}"))?;
     Roster::from_listing(listing, &accounts, &today(now))
         .ok_or_else(|| format!("host={host_word} parse=failed"))
 }
@@ -906,6 +936,9 @@ fn resolve(
                     && r.configured
                     && candidate(r, billed, req)
                 {
+                    if left_out(r, req) {
+                        return true;
+                    }
                     let path = files.declared(&r.config_dir).map_or_else(
                         || usage::credential_path(billed, &r.config_dir),
                         |file| file.display().to_string(),
@@ -1112,9 +1145,8 @@ pub struct PickRequest {
     /// unmeasured pool is never a lane's room.
     pub provider_key: Option<ProviderKey>,
     /// The session the pick places opens on this machine (an overseer, a
-    /// lane in a local window), so it signs in with this machine's stored
-    /// login of the account and never with the token a provider measured
-    /// the account through.
+    /// lane in a local window), so it signs in with the local account's
+    /// declared token file or stored login.
     pub opens_here: bool,
 }
 
@@ -1140,6 +1172,11 @@ impl PickRequest {
     /// The bound in percent used a request names, where it names one.
     pub fn bound(&self) -> Option<u32> {
         self.max_pct.or(self.min_headroom_pct.map(|t| 100 - t))
+    }
+
+    fn uses_declared_tokens(&self) -> bool {
+        self.opens_here
+            && self.harness.billed(self.model.as_deref().unwrap_or("")) == Some(Harness::Claude)
     }
 
     /// Whether the request is the launch question: the lane the caller is
@@ -2215,6 +2252,7 @@ fn judge(
 
 /// The verdict of an account a request's exclusion covers.
 const EXCLUDED: &str = "excluded";
+const NOT_SIGNED_IN: &str = "not-signed-in";
 
 /// Whether `req` is a controller's question about one account by name: the
 /// read of its own account at its trigger (`Caller::own_account`) and the
@@ -2232,6 +2270,12 @@ fn left_out(row: &AccountRow, req: &PickRequest) -> bool {
     req.exclude.iter().any(|d| wall::canon(d) == row.canon) || (row.excluded && !own_question(req))
 }
 
+struct Resolved {
+    billed: Harness,
+    rows: Vec<AccountRow>,
+    files: usage::TokenFiles,
+}
+
 /// What a pick for `req` reads of `rows` before it judges any account: the
 /// harness the request's model bills, and the rows resolved to the one
 /// reading per account a pick judges ([`resolve`]). `None` where the model
@@ -2245,19 +2289,22 @@ fn resolved(
     tokens: &settings::Judged<Vec<(String, PathBuf)>>,
     now: u64,
     missing_sign_ins: &mut BTreeMap<String, String>,
-) -> std::result::Result<Option<(Harness, Vec<AccountRow>)>, String> {
+) -> std::result::Result<Option<Resolved>, String> {
     let model = req.model.as_deref().unwrap_or("");
     let Some(billed) = req.harness.billed(model) else {
         return Ok(None);
     };
-    let files = match (req.opens_here, billed) {
-        (true, Harness::Claude) => usage::token_files(tokens).map_err(|e| e.to_string())?,
-        (true, Harness::Codex | Harness::Copilot | Harness::Pi) | (false, _) => {
-            usage::TokenFiles::none()
-        }
+    let files = if req.uses_declared_tokens() {
+        usage::token_files(tokens).map_err(|e| e.to_string())?
+    } else {
+        usage::TokenFiles::none()
     };
     let rows = resolve(rows, billed, model, req, &files, now, missing_sign_ins);
-    Ok(Some((billed, rows)))
+    Ok(Some(Resolved {
+        billed,
+        rows,
+        files,
+    }))
 }
 
 /// Whether a resolved row is billed under the launch's harness `billed`
@@ -2333,7 +2380,11 @@ pub fn pick(
     let today = today(now);
     let model = req.model.as_deref().unwrap_or("");
     let mut diagnostics = BTreeMap::new();
-    let (billed, rows) = match resolved(rows, req, tokens, now, &mut diagnostics) {
+    let Resolved {
+        billed,
+        rows,
+        files,
+    } = match resolved(rows, req, tokens, now, &mut diagnostics) {
         Ok(Some(resolved)) => resolved,
         Ok(None) => {
             return match (&req.lane, &req.provider_key) {
@@ -2428,7 +2479,7 @@ pub fn pick(
         exclusions.extend(
             diagnostics
                 .keys()
-                .map(|dir| (dir.clone(), "not-signed-in".to_owned())),
+                .map(|dir| (dir.clone(), NOT_SIGNED_IN.to_owned())),
         );
         exclusions.extend(
             rows.iter()
@@ -2436,14 +2487,12 @@ pub fn pick(
                 .map(|r| (r.config_dir.clone(), EXCLUDED.to_owned())),
         );
         for j in judged.iter().filter(|j| j.verdict == "unmeasured") {
-            let detail = j
-                .row
-                .detail
-                .clone()
-                .unwrap_or_else(|| match j.row.status.as_str() {
-                    "ok" => "no-eligible-usage-window".to_owned(),
-                    _ => j.row.status.clone(),
-                });
+            let detail = match (j.row.status.as_str(), j.binding.as_ref(), &j.row.detail) {
+                ("ok", None, Some(detail)) => format!("no-eligible-usage-window; {detail}"),
+                ("ok", None, None) => "no-eligible-usage-window".to_owned(),
+                (_, _, Some(detail)) => detail.clone(),
+                (status, _, None) => status.to_owned(),
+            };
             diagnostics.insert(j.row.config_dir.clone(), detail);
         }
     }
@@ -2460,15 +2509,14 @@ pub fn pick(
             .collect(),
         exclusions,
         diagnostics,
-        fallback: fallback(&judged, req, now).map(Box::new),
+        fallback: fallback(&judged, req, &files, now).map(Box::new),
     }
 }
 
 /// An overseer's choice with no account of room: the account whose usage
 /// query was refused with a 429 and kept no figure, or one the judge read
-/// too old to vouch for room ([`Judged::usage_stale`]), a sign-in standing
-/// for it ([`resolve`] drops one holding none from an overseer's walk,
-/// which opens here), and whose 5-hour window neither a session-limit
+/// too old to vouch for room ([`Judged::usage_stale`]), with a held stored
+/// login beside a declared token file, and whose 5-hour window neither a session-limit
 /// report nor its kept figure holds spent
 /// ([`AccountRow::session_spent_until`]), the fewest claims first,
 /// then listing order. A 429 from the usage endpoint shows the token was
@@ -2478,7 +2526,12 @@ pub fn pick(
 /// admits no start until its reset, and with no plan window read the judge
 /// reads it unmeasured rather than walled, so it is refused here. Nothing measured
 /// the account taken, so the walk names it unmeasured.
-fn fallback(judged: &[Judged], req: &PickRequest, now: u64) -> Option<Judged> {
+fn fallback(
+    judged: &[Judged],
+    req: &PickRequest,
+    files: &usage::TokenFiles,
+    now: u64,
+) -> Option<Judged> {
     if !req.for_overseer || req.lane.is_some() {
         return None;
     }
@@ -2489,6 +2542,9 @@ fn fallback(judged: &[Judged], req: &PickRequest, now: u64) -> Option<Judged> {
                 && j.row.usage_refused_429()
                 && (j.row.headroom_pct.is_none() || j.usage_stale)
                 && j.row.session_spent_until(now).is_none()
+                && (files.declared(&j.row.config_dir).is_none()
+                    || usage::stored_login(j.row.harness, &j.row.config_dir, now)
+                        == usage::StoredLogin::Held)
         })
         .min_by_key(|j| j.claims)
         .cloned()

@@ -68,7 +68,6 @@ pub fn roster(
         },
         host,
         None,
-        false,
         now,
         &mut Reads::default(),
     )?;
@@ -114,8 +113,8 @@ impl Reads {
 /// its rows whole, or its words alone.
 type Parse = fn(&mut Ctx, &str, &str) -> Vec<Value>;
 
-/// [`roster`] for a pick naming `named`: an overseer's pick judged on this
-/// machine's listing (`overseer`, `host` local) still reads the configured
+/// [`roster`] for a pick: an overseer's pick judged on this
+/// machine's listing (`host` local) still reads the configured
 /// provider's words, since a provider's reservation keeps an account from
 /// every placement whoever's figures judge it. `accounts` is the account
 /// settings as [`Settings::accounts_now`] read them for this reading.
@@ -123,8 +122,7 @@ fn roster_naming(
     settings: &Settings,
     accounts: &Judged<AccountSettings>,
     host: Option<&str>,
-    named: Option<(Harness, &str)>,
-    overseer: bool,
+    req: Option<&PickRequest>,
     now: u64,
     reads: &mut Reads,
 ) -> std::result::Result<Roster, String> {
@@ -136,7 +134,7 @@ fn roster_naming(
         None => provider
             .host
             .as_deref()
-            .filter(|h| overseer && remote(h))
+            .filter(|h| req.is_some_and(|req| req.for_overseer) && remote(h))
             .map(|host| (host, batch::host_words as Parse)),
     };
     let reading = match read {
@@ -146,7 +144,10 @@ fn roster_naming(
         ),
         None => None,
     };
-    accounts::roster_naming(&env, reading, named, now)
+    match req {
+        Some(req) => accounts::roster_for_pick(&env, reading, req, now),
+        None => accounts::roster(&env, reading, now),
+    }
 }
 
 /// The provider's reading under `host`: the pool its kind declares, then
@@ -685,16 +686,13 @@ fn pick_read(
     };
     let asked = lane_host.or(provider.host.as_deref());
     let lane_host = asked.filter(|h| *h != LOCAL && !h.is_empty());
-    let model = req.model.as_deref().unwrap_or("");
-    let named = req.harness.billed(model).zip(req.lane.as_deref());
     let roster = match roster_naming(
         settings,
         &Judged {
             read: Ok(accounts.clone()),
         },
         asked,
-        named,
-        req.for_overseer,
+        Some(req),
         now,
         reads,
     ) {
