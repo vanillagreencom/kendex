@@ -43,12 +43,14 @@ import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, extensionApi, g
 import { connectorsEnabledFor, isChildExecutedTool } from "./connectors.js";
 import { primeConnectorServers } from "./connector-runtime.js";
 import { cancelScheduledSessionPersistence, conversationFingerprint, restoreSharedSessionFromPi, schedulePersistSharedSession, syncSharedSession, trailingUserRunStart } from "./session-persistence.js";
+import { confinedTranscriptGrant, TRANSCRIPT_GRANT_MESSAGE } from "./transcript-path.js";
 import { STREAM_IDLE_BACKOFF_HINT_MS, activeStreamIdleWatchdogs, buildStreamIdleTimeoutErrorMessage, createStreamIdleWatchdog, formatDurationShort, streamIdleTimeoutMsFromEnv } from "./stream-idle-watchdog.js";
 import { RATE_LIMIT_TOKEN, formatResetTimestamp } from "./rate-limit.js";
 import { mapToolArgs } from "./tool-mapping.js";
 import { finalizeCurrentStream, finalizeToolUseTurnFromMcpInvocation, scheduleToolUseTurnEnd, updateTurnOutputModel } from "./assistant-stream.js";
 import {
 	accountSessionScope,
+	claudeDirForProfile,
 	classifyClaudeFailure,
 	CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL,
 	rateLimitResetFromInfo,
@@ -59,7 +61,7 @@ import {
 	safeRouterCall,
 	type ClaudeAccountRoute,
 } from "./account-router.js";
-import { BRIDGE_ACCOUNT_HOST } from "./account-host.js";
+import { BRIDGE_ACCOUNT_HOST, probeClaudeAccountProfile as runClaudeAccountProbe } from "./account-host.js";
 import { BRIDGE_BILLING_IDENTITY, CLAUDE_BILLING_IDENTITY_SYMBOL, beginBillingIdentityAttempt, deleteBillingIdentityLane } from "./billing-identity.js";
 import { registerBridgeCommands } from "./bridge-commands.js";
 import { consumeQuery, emitRateLimitEvent, type ClaudeAttemptFailure, type ConsumeQueryResult } from "./consume-query.js";
@@ -70,7 +72,12 @@ import { currentRequestLaneId, runInRequestLane } from "./request-lane.js";
 // Re-exports: the module decomposition must not change the bundle entry's
 // public surface — unit tests and downstream consumers import these from
 // bundle/index.js.
-export { probeClaudeAccountProfile } from "./account-host.js";
+export const probeClaudeAccountProfile: typeof runClaudeAccountProbe = async (input) => {
+	const grant = confinedTranscriptGrant(input.cwd, input.profile.configDir || claudeDirForProfile({}));
+	if (grant === null) throw new Error(TRANSCRIPT_GRANT_MESSAGE);
+	return runClaudeAccountProbe(grant ? { ...input, cwd: grant.checkout } : input);
+};
+const bridgeAccountHost = { ...BRIDGE_ACCOUNT_HOST, probeProfile: probeClaudeAccountProfile };
 export { __testSetSdkQueryFactory } from "./sdk-query.js";
 export { resolveConfiguredEffort } from "./query-options.js";
 export { classifyClaudeExecutableBytes, preflightClaudeExecutable, resolveClaudeExecutable, spawnClaudeCodeWithDiagnostics, wrapClaudeSpawnErrorForSdk, type ClaudeExecutableFileType, type ClaudeExecutablePreflightResult } from "./claude-executable.js";
@@ -484,7 +491,7 @@ function claimPrimaryInstance(): boolean {
 // replace-by-id), and logout-hiding is the provider's own auth check.
 function releaseProviderTokens(event: string): void {
 	const g = globalThis as Record<symbol, any>;
-	if (g[CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL] === BRIDGE_ACCOUNT_HOST) {
+	if (g[CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL] === bridgeAccountHost) {
 		g[CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL] = undefined;
 	}
 	// Billing identity is request-lane state. The shutdown handler removes its
@@ -686,7 +693,7 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 
 	// DEBUG: trace followUp message triggering
 	const lastMsgRole = context.messages[context.messages.length - 1]?.role;
-	const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
+	let cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
 	debug(`provider: streamClaudeAgentSdk called, activeQuery=${!!ctx().activeQuery}, lastMsgRole=${lastMsgRole}, isReentrant=${ctx().activeQuery !== null}`);
 
 	// --- Tool result delivery ---
@@ -947,6 +954,15 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 	const isReentrant = ctx().activeQuery !== null;
 	if (isReentrant) pushContext();
 	debug(`provider: fresh query setup, isReentrant=${isReentrant}, stackDepth=${stackDepth()}`);
+	const failFreshQuery = (error: AssistantMessage): AssistantMessageEventStream => {
+		if (isReentrant) popContext();
+		queueMicrotask(() => {
+			stream.push({ type: "error", reason: "error", error });
+			stream.end();
+			releaseEphemeralLane();
+		});
+		return stream;
+	};
 
 	// 2. Fresh child context — constructor already gave us clean Maps and empty
 	//    arrays. For a reused top-level context, clear explicitly.
@@ -1022,16 +1038,14 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 					status: "rejected",
 				});
 			}
-			const errorOutput = ctx().turnOutput!;
-			if (isReentrant) popContext();
-			queueMicrotask(() => {
-				stream.push({ type: "error", reason: "error", error: errorOutput });
-				stream.end();
-				releaseEphemeralLane();
-			});
-			return stream;
+			return failFreshQuery(ctx().turnOutput!);
 		}
 	}
+	// Check every route chosen by the router, including retry re-entry and model switches.
+	const grant = confinedTranscriptGrant(cwd, account && (account.configDir || claudeDirForProfile({})));
+	if (grant === null) return failFreshQuery(failedTurnOutput(model, "error", TRANSCRIPT_GRANT_MESSAGE));
+	if (grant) cwd = grant.checkout;
+
 	const queryModel = account?.modelId && account.modelId !== model.id
 		? { ...model, id: account.modelId, name: modelDisplayName(account.modelId) }
 		: model;
@@ -1094,7 +1108,7 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 	// trailing message; the child session id lives in the QueryContext only).
 	const syncResult = isReentrant
 		? { sessionId: null, promptStart: context.messages.length - 1 }
-		: syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope);
+		: syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, grant?.seat);
 	const { sessionId: resumeSessionId, promptStart } = syncResult;
 	// A FOREIGN-conversation query (conversation-fingerprint mismatch against
 	// the shared record — a subagent-shaped request arriving while the parent
@@ -1163,6 +1177,7 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 		claudeExecutable,
 	});
 	const { queryOptions } = built;
+	if (grant) queryOptions.env!.CLAUDE_CONFIG_DIR = grant.seat;
 	// A one-shot has no tools by design, so its empty set is not a gap to report.
 	if (!built.bridgedToolsPresent && !piOneShot) reportToolBridgeGap(context.messages.length);
 
@@ -1497,6 +1512,12 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 					}
 
 					const contOptions = { ...queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
+					if (grant && !confinedTranscriptGrant(cwd, grant.seat)) {
+						surfaceFailure({ message: TRANSCRIPT_GRANT_MESSAGE });
+						dropDeferredUserMessages("continuation-transcript-grant", steer);
+						markRebuildForThisQuery();
+						break;
+					}
 					// Runs carrying image blocks replay as blocks (wrapPromptStream) so
 					// the images survive; text-only runs stay plain strings.
 					const contQuery = sdkQueryFactory({ prompt: steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, options: contOptions });
@@ -1711,7 +1732,7 @@ export default function (pi: ExtensionAPI) {
 	// not swap the owner from under an in-flight probe.
 	if (claimPrimaryInstance()) {
 		const host = globalThis as Record<symbol, any>;
-		host[CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL] = BRIDGE_ACCOUNT_HOST;
+		host[CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL] = bridgeAccountHost;
 		// Published beside it so a reader finds a store that answers "no login
 		// confirmed yet" rather than nothing at all, and so both are owned by
 		// the same instance.

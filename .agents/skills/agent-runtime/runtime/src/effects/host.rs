@@ -31,6 +31,190 @@ use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::{BoundSession, Obligation, OpenedPane, Phase, Role};
 
+const PI_CLAUDE_PACKAGE: &str = "@vanillagreen/pi-claude-bridge";
+const STARTUP_READ_BOUND: Duration = Duration::from_secs(30);
+
+impl Operation<'_> {
+    /// Resolve through the same installed bridge package that writes Claude
+    /// transcripts. Only the user's Pi root is searched; the checkout is data.
+    pub fn pi_claude_transcript_path(
+        &self,
+        user_home: &Path,
+        pi_root: &Path,
+        checkout: &Path,
+        seat: &Path,
+    ) -> Result<PathBuf> {
+        let refuse = |cause| {
+            Error::refused(
+                "pi-claude-transcript-resolver",
+                &[
+                    ("pi-root", &pi_root.display().to_string()),
+                    ("cause", cause),
+                ],
+            )
+        };
+        let user_home = std::fs::canonicalize(user_home).map_err(|_| refuse("home-unreadable"))?;
+        let root = std::fs::canonicalize(pi_root)
+            .ok()
+            .filter(|path| {
+                path != &user_home && path.starts_with(&user_home) && !path.starts_with(checkout)
+            })
+            .ok_or_else(|| refuse("pi-root-outside-user-home"))?;
+        let entry =
+            pi_claude_entry(&root, checkout).ok_or_else(|| refuse("package-unavailable"))?;
+        let node = std::env::var_os("PATH")
+            .and_then(|path| {
+                std::env::split_paths(&path)
+                    .filter(|dir| dir.is_absolute())
+                    .find_map(|dir| {
+                        let path = std::fs::canonicalize(dir.join("node")).ok()?;
+                        (path.is_file() && !path.starts_with(checkout)).then_some(path)
+                    })
+            })
+            .ok_or_else(|| refuse("node-unavailable"))?;
+        let words = [entry.as_path(), checkout, seat]
+            .map(|path| path.to_str().ok_or_else(|| refuse("path-encoding")));
+        let [entry, checkout, seat] = words;
+        let output = host::run_tagged_alone(
+            "pi-claude-transcript-path",
+            "node",
+            &node,
+            "resolve Claude bridge transcript directory",
+            &[entry?, checkout?, seat?],
+            host::Place {
+                cwd: Some(&root),
+                env: &[],
+            },
+            STARTUP_READ_BOUND,
+        )?;
+        if !output.status.success() {
+            return Err(refuse("resolver-failed"));
+        }
+        serde_json::from_slice::<PathBuf>(&output.stdout)
+            .ok()
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| refuse("invalid-resolver-answer"))
+    }
+
+    /// Codex applies managed placement after CLI overrides. Read the exact
+    /// pinned executable's requirements without opening a session or stores.
+    pub fn build_codex_state(
+        &self,
+        intent: &crate::launch::LaunchIntent,
+        state: &Path,
+    ) -> Result<crate::launch::LaunchCommand> {
+        let (command, words) = crate::launch::build_codex_state(intent, state)?;
+        let refuse = |cause| Error::refused("codex-state-requirements", &[("cause", cause)]);
+        let program = Path::new(&command.program);
+        if !program.is_absolute() {
+            return Err(refuse("binary-not-pinned"));
+        }
+        let mut args: Vec<_> = words.iter().map(String::as_str).collect();
+        args.extend(["app-server", "--print-startup-config"]);
+        let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os()
+            .filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
+            .collect();
+        for name in &command.env_remove {
+            env.remove(name);
+        }
+        env.extend(
+            command
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.into())),
+        );
+        let env: Vec<_> = env
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_os_str()))
+            .collect();
+        let output = host::run_tagged_alone(
+            "codex-state-requirements",
+            "codex",
+            program,
+            "read Codex startup requirements",
+            &args,
+            host::Place {
+                cwd: Some(&command.cwd),
+                env: &env,
+            },
+            STARTUP_READ_BOUND,
+        )?;
+        if !output.status.success() {
+            return Err(refuse("startup-config-failed"));
+        }
+        check_codex_placement(&output.stdout, state)?;
+        Ok(command)
+    }
+}
+
+fn pi_claude_entry(root: &Path, checkout: &Path) -> Option<PathBuf> {
+    // These are the global layouts of `kendex update-pi` and `pi install npm:`.
+    let mut packages = ["packages", "npm/node_modules"]
+        .map(|dir| root.join(dir).join(PI_CLAUDE_PACKAGE))
+        .into_iter()
+        .filter(|path| std::fs::symlink_metadata(path).is_ok());
+    let installed = packages.next()?;
+    let package = std::fs::canonicalize(&installed).ok()?;
+    if packages.next().is_some() || package != installed || package.starts_with(checkout) {
+        return None;
+    }
+    let entry = std::fs::canonicalize(package.join("bundle/transcript-path.js")).ok()?;
+    (entry.starts_with(package) && entry.is_file()).then_some(entry)
+}
+
+fn check_codex_placement(output: &[u8], state: &Path) -> Result<()> {
+    let malformed = || {
+        Error::refused(
+            "codex-state-requirements",
+            &[("cause", "invalid-startup-config")],
+        )
+    };
+    let document: Value = serde_json::from_slice(output).map_err(|_| malformed())?;
+    match document.pointer("/configRequirements/requirements") {
+        Some(Value::Null) => Ok(()),
+        Some(Value::Object(requirements)) => {
+            for field in ["sqliteHome", "logDir"] {
+                if let Some(value) = requirements.get(field).filter(|value| !value.is_null()) {
+                    let uri = value.as_str().ok_or_else(malformed)?;
+                    if !local_path_uri_is(uri, state) {
+                        return Err(Error::refused(
+                            "codex-state-managed-placement",
+                            &[("field", field)],
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(malformed()),
+    }
+}
+
+/// Codex's local PathUri is a file URL. Compare its decoded path strictly
+/// with the prepared destination, including space and percent characters.
+fn local_path_uri_is(uri: &str, path: &Path) -> bool {
+    let Some(encoded) = uri
+        .strip_prefix("file://")
+        .filter(|rest| rest.starts_with('/'))
+    else {
+        return false;
+    };
+    let mut encoded = encoded.as_bytes().iter().copied();
+    for expected in path.as_os_str().as_encoded_bytes() {
+        let byte = match encoded.next() {
+            Some(b'%') => encoded.next().zip(encoded.next()).and_then(|(a, b)| {
+                Some((char::from(a).to_digit(16)? * 16 + char::from(b).to_digit(16)?) as u8)
+            }),
+            Some(b'?' | b'#') => None,
+            byte => byte,
+        };
+        if byte != Some(*expected) {
+            return false;
+        }
+    }
+    encoded.next().is_none()
+}
+
 /// The job record of the tmux server a fleet start made, beside the fleet
 /// state: the server's lifetime owner.
 pub const SERVER_RECORD: &str = "tmux-server.runner";
@@ -2501,6 +2685,61 @@ pub fn fixed_id_file(harness: Harness, home: &Path, cwd: &Path, id: &str) -> Rea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_startup_requirements_can_only_keep_the_private_store() {
+        let private = Path::new("/lane/a tree/100%/codex-state");
+        for (requirements, refusal) in [
+            (Value::Null, None),
+            (json!({"unrelated": true}), None),
+            (
+                json!({"sqliteHome": "file:///lane/a%20tree/100%25/codex-state"}),
+                None,
+            ),
+            (
+                json!({"logDir": "file:///operator/logs"}),
+                Some("codex-state-managed-placement"),
+            ),
+            (
+                json!({"sqliteHome": "file:///operator/sqlite"}),
+                Some("codex-state-managed-placement"),
+            ),
+            (
+                json!({"sqliteHome": ["unexpected"]}),
+                Some("codex-state-requirements"),
+            ),
+        ] {
+            let response = json!({"configRequirements": {"requirements": requirements}});
+            let result = check_codex_placement(response.to_string().as_bytes(), private);
+            assert_eq!(result.err().as_ref().map(Error::key), refusal);
+        }
+        assert_eq!(
+            check_codex_placement(b"{}", private).unwrap_err().key(),
+            "codex-state-requirements"
+        );
+    }
+
+    #[test]
+    fn only_an_unambiguous_installed_bridge_resolves_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let physical = dir.path().canonicalize().unwrap();
+        let pi = physical.join("pi");
+        let checkout = physical.join("checkout");
+        let package = pi.join("packages").join(PI_CLAUDE_PACKAGE);
+        let entry = package.join("bundle/transcript-path.js");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        assert_eq!(pi_claude_entry(&pi, &checkout), None);
+        std::fs::create_dir_all(&checkout).unwrap();
+        let checkout_entry = checkout.join("transcript-path.js");
+        std::fs::write(&checkout_entry, "").unwrap();
+        std::os::unix::fs::symlink(checkout_entry, &entry).unwrap();
+        assert_eq!(pi_claude_entry(&pi, &checkout), None);
+        std::fs::remove_file(&entry).unwrap();
+        std::fs::write(&entry, "").unwrap();
+        assert_eq!(pi_claude_entry(&pi, &checkout), Some(entry));
+        std::fs::create_dir_all(pi.join("npm/node_modules").join(PI_CLAUDE_PACKAGE)).unwrap();
+        assert_eq!(pi_claude_entry(&pi, &checkout), None);
+    }
 
     /// A window opens in the session the opener's request names, over the
     /// setting's, over the opener's fallback (a lane's fleet record's, a

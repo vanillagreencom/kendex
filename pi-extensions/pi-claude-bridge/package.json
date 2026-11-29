@@ -1,6 +1,6 @@
 {
   "name": "@vanillagreen/pi-claude-bridge",
-  "version": "5.0.7",
+  "version": "5.0.8",
   "description": "Pi provider bridge that runs Claude Code through the Claude Agent SDK, with opt-in forwarding for Pi prompt context.",
   "type": "module",
   "keywords": [
@@ -153,7 +153,7 @@
     "typescript": "^6.0.3"
   },
   "scripts": {
-    "build": "esbuild src/index.ts --bundle --preserve-symlinks --platform=node --format=esm --target=node22 --outfile=bundle/index.js --external:@earendil-works/pi-ai --external:@earendil-works/pi-coding-agent && esbuild src/connector-inventory.ts --bundle --preserve-symlinks --platform=node --format=esm --target=node22 --outfile=bundle/connector-inventory.js",
+    "build": "esbuild src/index.ts --bundle --preserve-symlinks --platform=node --format=esm --target=node22 --outfile=bundle/index.js --external:@earendil-works/pi-ai --external:@earendil-works/pi-coding-agent && esbuild src/connector-inventory.ts src/transcript-path.ts --bundle --preserve-symlinks --platform=node --format=esm --target=node22 --outdir=bundle",
     "prepack": "npm run build",
     "test:unit": "node --import tsx --test tests/unit-*.mjs",
     "test:ci": "npm run build && npm run test:unit",
@@ -195,6 +195,7 @@
   },
   "exports": {
     ".": "./bundle/index.js",
-    "./connector-inventory": "./bundle/connector-inventory.js"
+    "./connector-inventory": "./bundle/connector-inventory.js",
+    "./transcript-path": "./bundle/transcript-path.js"
   }
 }
