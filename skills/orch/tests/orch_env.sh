@@ -241,6 +241,7 @@ set -euo pipefail
 git cat-file -e "main:$1"
 [[ $(git show :ios/App.swift) == 'let build = 2' ]]
 printf '%s\n' 'run=consumer-42'
+exit "${2:-0}"
 BASH
 cat > "$proj_apple/bin/fleet-mac-run" <<'BASH'
 #!/usr/bin/env bash
@@ -261,9 +262,16 @@ apple_payload=$(awk '
   /^```$/ && in_payload { exit }
   in_payload { print }
 ' "$REPO_ROOT/skills/dev/references/validation.md")
-status=0
-got="$(cd "$proj_apple" && env -i "PATH=$proj_apple/bin:$PATH" "HOME=$TMP_ROOT" bash -ec "$apple_payload")" || status=$?
-assert_eq "$status|$got" '0|run=consumer-42' 'Apple gate runs the consumer command on the staged Apple change'
+while IFS=';' read -r command want_status name; do
+  apple_env=(env -i "PATH=$proj_apple/bin:$PATH" "HOME=$TMP_ROOT")
+  [[ -z "$command" ]] || apple_env+=("DEV_APPLE_TEST_CMD=$command")
+  status=0
+  got="$(cd "$proj_apple" && "${apple_env[@]}" bash -ec "$apple_payload")" || status=$?
+  assert_eq "$status|$got" "$want_status|run=consumer-42" "$name"
+done <<'ROWS'
+;0;Apple gate runs the consumer command on the staged Apple change
+./bin/consumer-apple-test .github/workflows/consumer-apple.yml 23 | cat;23;Apple gate preserves runner failure through a successful formatter
+ROWS
 
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

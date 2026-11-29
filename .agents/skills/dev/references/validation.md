@@ -74,7 +74,7 @@ A command's exit 3 or an unavailable host check prints `validate=no-verdict`: ne
 
 ## Apple gate
 
-The Apple gate in `orch-runtime dev-return --text write --help` names the item when the base branch holds the configured workflow and a delegated label or changed path matches its trigger. Run the Apple test only for an item the gate names.
+Use the [Apple gate receipt rules](../../orch/schemas/dev-return.md#apple-gate) to check whether the configured workflow, delegated labels and changed paths require an Apple test for the item.
 
 Set `DEV_APPLE_TEST_CMD` in the project's `kendex.settings.toml` under `[env]` to use a consumer command. The command runs from the worktree root. It must run the workflow selected by `ORCH_APPLE_WORKFLOW` against the round's final staged contents, wait for the result, and exit zero only on success. On success it must identify that run unambiguously in its output with a nonempty, whitespace-free ID.
 
@@ -83,7 +83,7 @@ From the worktree root, pass this command to the orch job runner as [dev SKILL.m
 ```bash
 bash -c '
   mac_test_command=$(.agents/skills/orch/scripts/orch-env DEV_APPLE_TEST_CMD "fleet-mac-run test") || exit $?
-  exec bash -ec "$mac_test_command"
+  exec bash -e -o pipefail -c "$mac_test_command"
 '
 ```
 
