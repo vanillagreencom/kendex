@@ -41,6 +41,9 @@ case "$query" in
       jq -c --arg id "$(jq -r '.variables.id' <<<"$payload")" '{data: {comment: (if .id == $id then . else null end)}}' "$TRACKER_STATE.comment"
     elif [ "$SCENARIO" = recovered-comment-cancel-fail ]; then
       printf '%s' '{"errors":[{"message":"Entity not found: Comment"}]}'
+    elif [ "$SCENARIO" = comment-lookup-auth-fail ]; then
+      printf '%s' '{}___HTTP_CODE___401'
+      exit 0
     else
       printf '%s' '{"data":{"comment":null}}'
     fi ;;
@@ -193,26 +196,39 @@ for scenario in done closed-children deep-closed-children related-only malformed
   fi
 done
 
-# A retry can send the disposition comment when Done was reached before it
-# was posted. The write is confirmed by its stable ID despite the lost reply.
+# A retry starts with the stable disposition comment lookup on an already-Done item.
 printf '%s\n' '**Supersedes**:' '' '- CC-721 (at-completion): Replaced scope' >"$TMP_ROOT/description"
-: >"$TMP_ROOT/recovered-comment.done"
-rc=0
-(cd "$TMP_ROOT" && PATH="$TMP_ROOT/bin:$PATH" LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=CC \
-  PAYLOAD_LOG="$TMP_ROOT/recovered-comment.jsonl" DESCRIPTION_FILE="$TMP_ROOT/description" \
-  SCENARIO=recovered-comment-cancel-fail TRACKER_STATE="$TMP_ROOT/recovered-comment" \
-  "$BASH" .agents/skills/linear/scripts/linear.sh issues complete CC-720 --retry-supersession) \
-  >"$TMP_ROOT/retry.out" 2>"$TMP_ROOT/retry.err" || rc=$?
-assert_ne 'cancellation refusal survives recovery of the comment' "$rc" 0
-assert 'retry confirms the disposition comment before attempting cancellation' jq -se '
-  [.[] | select(.query | test("commentCreate|comment\\(id:|issueUpdate"))] as $calls
-  | ($calls | length) == 4 and ($calls[0].query | contains("comment(id:"))
-    and $calls[1].variables.input.issueId == "CC-721"
-    and $calls[2].variables.id == $calls[1].variables.input.id
-    and $calls[3].variables.id == "CC-721" and $calls[3].variables.input.stateId == "Canceled"' "$TMP_ROOT/recovered-comment.jsonl"
-assert 'retry exposes the cancellation rejection as the cause' jq -Rse '
-  (contains("linear-http: write=unconfirmed") | not) and
-  (split("\n") | map(fromjson?)
-    | (map(select(.error? | strings | startswith("supersession-") | not)) | first
-        | .data.success == false and (.error | contains("CC-721")))
-      and any(.[]; .error == "supersession-cancel" and .operation == "issueUpdate" and .issue == "CC-721"))' "$TMP_ROOT/retry.err"
+for scenario in recovered-comment-cancel-fail comment-lookup-auth-fail; do
+  log="$TMP_ROOT/$scenario.jsonl"
+  : >"$TMP_ROOT/$scenario.done"
+  rc=0
+  (cd "$TMP_ROOT" && PATH="$TMP_ROOT/bin:$PATH" LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=CC \
+    PAYLOAD_LOG="$log" DESCRIPTION_FILE="$TMP_ROOT/description" \
+    SCENARIO="$scenario" TRACKER_STATE="$TMP_ROOT/$scenario" \
+    "$BASH" .agents/skills/linear/scripts/linear.sh issues complete CC-720 --retry-supersession) \
+    >"$TMP_ROOT/retry.out" 2>"$TMP_ROOT/retry.err" || rc=$?
+  assert_ne "$scenario refuses the retry" "$rc" 0
+  case "$scenario" in
+    recovered-comment-cancel-fail)
+      assert 'retry confirms the disposition comment before attempting cancellation' jq -se '
+        [.[] | select(.query | test("commentCreate|comment\\(id:|issueUpdate"))] as $calls
+        | ($calls | length) == 4 and ($calls[0].query | contains("comment(id:"))
+          and $calls[1].variables.input.issueId == "CC-721"
+          and $calls[2].variables.id == $calls[1].variables.input.id
+          and $calls[3].variables.id == "CC-721" and $calls[3].variables.input.stateId == "Canceled"' "$log"
+      assert 'retry exposes the cancellation rejection as the cause' jq -Rse '
+        (contains("linear-http: write=unconfirmed") | not) and
+        (split("\n") | map(fromjson?)
+          | (map(select(.error? | strings | startswith("supersession-") | not)) | first
+              | .data.success == false and (.error | contains("CC-721")))
+            and any(.[]; .error == "supersession-cancel" and .operation == "issueUpdate" and .issue == "CC-721"))' "$TMP_ROOT/retry.err" ;;
+    comment-lookup-auth-fail)
+      assert 'denied comment lookup stops before either mutation' jq -se '
+        any(.[]; (.query | contains("comment(id:")) and (.variables.id | type == "string"))
+        and all(.[]; .query | test("commentCreate|issueUpdate") | not)' "$log"
+      assert 'retry preserves the authentication error for the denied comment lookup' jq -Rse '
+        split("\n") | map(fromjson?)
+        | any(.[]; .error == "linear-auth: http=401 credential=api-key")
+          and any(.[]; .error == "supersession-comment" and .issue == "CC-721")' "$TMP_ROOT/retry.err" ;;
+  esac
+done

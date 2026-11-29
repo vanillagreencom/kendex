@@ -184,8 +184,8 @@ impl Identity {
     }
 }
 
-/// The configured command can be a name on PATH or a file path. Only an
-/// absent program lets a full close skip the settlement read.
+/// The configured command can be a name on PATH or a file path. Absence
+/// permits skipping supersession settlement, but leaves required boxes unread.
 fn linear_cli_absent(path: &Path) -> bool {
     if path
         .parent()
@@ -969,11 +969,18 @@ impl Close<'_> {
         };
         let item = match self.read.primary_key() {
             Ok(item) => item,
-            Err(_)
-                if !self.who.may_have_linear_primary(self.item())
-                    || linear_cli_absent(&self.settings.reads.tracker_cli) =>
-            {
+            Err(_) if !self.who.may_have_linear_primary(self.item()) => {
                 return Ok(None);
+            }
+            Err(_) if linear_cli_absent(&self.settings.reads.tracker_cli) => {
+                return Ok(Some((
+                    None,
+                    boxes::Completion::Unsettled {
+                        note: "boxes-unticked cause=item-unread".to_owned(),
+                        comment: None,
+                        may_have_written: false,
+                    },
+                )));
             }
             Err(error) => return Err(error),
         };
