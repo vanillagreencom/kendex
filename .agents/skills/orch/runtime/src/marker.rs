@@ -61,6 +61,11 @@ pub fn mailbox_path(root: &Path, item: &str) -> PathBuf {
     root.join("tmp").join("lane-mail").join(item)
 }
 
+/// The tmux pane identity carried by a context reading.
+pub(crate) fn pane_key(server: u32, pane: &str) -> String {
+    format!("{server} {pane}")
+}
+
 /// The worktree git directory and the common git directory a linked
 /// worktree's `.git` file names (`gitdir: <clone>/.git/worktrees/<name>`);
 /// `None` for any other content, a checkout's own `.git` directory
@@ -219,9 +224,35 @@ fn contained(path: &Path, kind: Kind) -> Result<()> {
 
 /// The resumed session whose context reading the mailbox keeps: the
 /// harness word and the session id as the mailbox records them.
+#[derive(Debug)]
 pub struct Resumed<'a> {
     pub harness: &'a str,
     pub session_id: &'a str,
+}
+
+/// A resumed session's retained reading, before the opener has a pane.
+#[derive(Debug)]
+pub struct KeptContext<'a> {
+    path: PathBuf,
+    resumed: Resumed<'a>,
+}
+
+impl KeptContext<'_> {
+    /// Bind the retained reading before the resumed harness can run a hook.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the launch marker owns retention of this mailbox reading; replace it whole before the harness can write"
+    )]
+    pub(crate) fn bind_pane(
+        &self,
+        pane: &agent_runtime::effects::Pane,
+    ) -> agent_runtime::Result<()> {
+        if let Some(mut reading) = context_kept(&self.path, &self.resumed)? {
+            reading["pane_key"] = pane_key(pane.server.pid, &pane.id).into();
+            agent_runtime::record::replace_atomically(&self.path, &reading)?;
+        }
+        Ok(())
+    }
 }
 
 /// Write the launch record for `item` into `worktree`: the marker holding
@@ -235,7 +266,12 @@ pub struct Resumed<'a> {
     clippy::disallowed_methods,
     reason = "the launch record's writer: the marker, the mailbox directory and the refresh record, written before the window the hook will judge opens"
 )]
-pub fn write(worktree: &Path, item: &str, refresh: bool, resumed: Option<Resumed>) -> Result<()> {
+pub fn write<'a>(
+    worktree: &Path,
+    item: &str,
+    refresh: bool,
+    resumed: Option<Resumed<'a>>,
+) -> Result<Option<KeptContext<'a>>> {
     let item = item_name(item)?;
     let Checkout {
         root,
@@ -270,9 +306,17 @@ pub fn write(worktree: &Path, item: &str, refresh: bool, resumed: Option<Resumed
         std::fs::create_dir_all(&dir).map_err(|e| write_failed(&dir, &e))?;
     }
     let context = mailbox.join(CONTEXT_RECORD);
-    if !context_kept(&context, resumed)? {
+    let kept = if let Some(resumed) = resumed
+        && context_kept(&context, &resumed)?.is_some()
+    {
+        Some(KeptContext {
+            path: context,
+            resumed,
+        })
+    } else {
         remove(&context)?;
-    }
+        None
+    };
     let root_line = format!("{}\n", root.display());
     replace(&marker, root_line.as_bytes())?;
     remove(&launch)?;
@@ -281,10 +325,10 @@ pub fn write(worktree: &Path, item: &str, refresh: bool, resumed: Option<Resumed
     } else {
         remove(&refresh_record)?;
     }
-    Ok(())
+    Ok(kept)
 }
 
-/// Whether the context reading at `context` is the resumed session's own:
+/// Read the context at `context` only if it is the resumed session's own:
 /// its `harness` and `session_id` equal the resumed identity. A reading
 /// that cannot be read refuses, since the launch cannot decide what the
 /// lane continues from.
@@ -292,18 +336,18 @@ pub fn write(worktree: &Path, item: &str, refresh: bool, resumed: Option<Resumed
     clippy::disallowed_methods,
     reason = "the context record is read by its path, three-valued: absent is nothing to keep"
 )]
-fn context_kept(context: &Path, resumed: Option<Resumed>) -> Result<bool> {
-    let Some(resumed) = resumed else {
-        return Ok(false);
-    };
+fn context_kept(
+    context: &Path,
+    resumed: &Resumed<'_>,
+) -> agent_runtime::Result<Option<serde_json::Value>> {
     let text = match std::fs::symlink_metadata(context) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return Ok(false),
+        Ok(meta) if !meta.is_file() => return Ok(None),
         Ok(_) => std::fs::read_to_string(context),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => Err(e),
     }
     .map_err(|e| {
-        refused(
+        agent_runtime::Error::refused(
             "marker-context-unreadable",
             &[
                 ("path", &context.display().to_string()),
@@ -314,7 +358,7 @@ fn context_kept(context: &Path, resumed: Option<Resumed>) -> Result<bool> {
     let value: serde_json::Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(e) => {
-            return Err(refused(
+            return Err(agent_runtime::Error::refused(
                 "marker-context-unreadable",
                 &[
                     ("path", &context.display().to_string()),
@@ -323,11 +367,9 @@ fn context_kept(context: &Path, resumed: Option<Resumed>) -> Result<bool> {
             ));
         }
     };
-    Ok(
-        value.get("harness").and_then(serde_json::Value::as_str) == Some(resumed.harness)
-            && value.get("session_id").and_then(serde_json::Value::as_str)
-                == Some(resumed.session_id),
-    )
+    let matches = value.get("harness").and_then(serde_json::Value::as_str) == Some(resumed.harness)
+        && value.get("session_id").and_then(serde_json::Value::as_str) == Some(resumed.session_id);
+    Ok(matches.then_some(value))
 }
 
 /// Replace `path` with `bytes` through a temporary file beside it, so a

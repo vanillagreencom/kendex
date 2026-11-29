@@ -570,7 +570,18 @@ fn lane_relaunch_brings_a_recorded_local_lane_back_from_its_record_alone() {
     let server = Server::start(&sockets, "fleet");
     let runner = relaunch_world(dir.path(), &server, 5, "light");
     let original = runner.fleet();
-    let account = original["lanes"][0]["account"].as_str().unwrap();
+    let original_lane = &original["lanes"][0];
+    let account = original_lane["account"].as_str().unwrap();
+    let context = runner.state_dir().join("tmp/lane-mail/KEN-1/context.json");
+    let mut reading = json!({
+        "harness": "claude",
+        "session_id": original_lane["session_id"],
+        "pane_key": format!("{} {}", server.pid, original_lane["launch"]["pane"].as_str().unwrap()),
+        "tokens": 42,
+        "window": 100,
+        "capacity_source": "transcript",
+    });
+    std::fs::write(&context, reading.to_string()).unwrap();
     end_server(&server, harness_pid(&runner, "KEN-1"));
     std::fs::remove_dir_all(&sockets).unwrap();
     let out = relaunch(&runner, dir.path(), "KEN-1", &[]);
@@ -607,6 +618,13 @@ fn lane_relaunch_brings_a_recorded_local_lane_back_from_its_record_alone() {
     assert_eq!(lane["class"], "light", "{lane}");
     assert_eq!(lane.get("class_missed"), None, "{lane}");
     assert_eq!(lane["launch"]["server"], started, "{lane}");
+    assert_eq!(lane["session_id"], original_lane["session_id"]);
+    reading["pane_key"] = json!(format!(
+        "{started} {}",
+        lane["launch"]["pane"].as_str().unwrap()
+    ));
+    let kept: Value = serde_json::from_slice(&std::fs::read(context).unwrap()).unwrap();
+    assert_eq!(kept, reading);
     let request: Value = serde_json::from_str(
         &std::fs::read_to_string(runner.state_dir().join("restart-relaunch-KEN-1.json")).unwrap(),
     )
@@ -3683,12 +3701,63 @@ fn a_relaunch_resumes_where_its_account_holds_the_session_and_starts_fresh_elsew
     );
     let rebound = switched["lane"]["session_id"].as_str().unwrap().to_owned();
     assert_ne!(rebound, bound, "a fresh session, not the old id");
+    let context = runner.state_dir().join("tmp/lane-mail/KEN-R/context.json");
+    let old_pane = switched["lane"]["launch"]["pane"].as_str().unwrap();
+    let mut reading = json!({
+        "harness": "claude",
+        "session_id": rebound,
+        "pane_key": format!("{} {old_pane}", server.pid),
+        "tokens": 42,
+    });
+    std::fs::write(&context, reading.to_string()).unwrap();
     effect_report(&runner.op_fleet(&terminal_close("KEN-R")));
-    // The same account again, its file standing: the bound session resumes.
-    let resumed = effect_report(&runner.op_fleet(&request(&b)));
+    // Hold the launching runtime's Enter reply after the harness registers
+    // so its real opening record and receipt go through crash recovery.
+    let hook = tmux(
+        &server.socket,
+        &[
+            "set-hook",
+            "-g",
+            "after-send-keys",
+            "wait-for orch-resume-hold",
+        ],
+    );
+    assert!(hook.status.success(), "{}", stderr(&hook));
+    let mut owner = runner.spawn_op_fleet(&request(&b), &[], runner.state_dir());
+    wait_for_phase(&runner, "launch-session:KEN-R", "opening");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (intent_id, pane) = loop {
+        let fleet = runner.fleet();
+        let intent = fleet["intents"].as_array().unwrap().last().unwrap();
+        if intent["phase"]["phase"] == "opening"
+            && let (Some(id), Some(pane)) =
+                (intent["id"].as_str(), intent["phase"]["pane"].as_str())
+            && receipt_path(&runner, id).is_file()
+        {
+            break (id.to_owned(), pane.to_owned());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the opening never registered: {intent}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    let released = tmux(&server.socket, &["wait-for", "-S", "orch-resume-hold"]);
+    assert!(released.status.success(), "{}", stderr(&released));
+    let clear = tmux(&server.socket, &["set-hook", "-gu", "after-send-keys"]);
+    assert!(clear.status.success(), "{}", stderr(&clear));
+    server.await_composer(&pane);
+    assert_eq!(read_receipt(&runner, &intent_id)["pane"], pane);
+    let resumed = runner.reconcile_one();
     assert_eq!(resumed["intent"]["outcome"], "confirmed", "{resumed}");
-    assert_eq!(resumed["intent"]["observation"]["route"], "resume");
+    assert_eq!(resumed["intent"]["observation"]["registered"]["pane"], pane);
     assert_eq!(resumed["lane"]["session_id"], rebound);
+    assert_ne!(pane, old_pane);
+    reading["pane_key"] = json!(format!("{} {pane}", server.pid));
+    let kept: Value = serde_json::from_slice(&std::fs::read(&context).unwrap()).unwrap();
+    assert_eq!(kept, reading);
     effect_report(&runner.op_fleet(&terminal_close("KEN-R")));
     // The same account with the session file gone: fresh again.
     std::fs::remove_file(project_dir(&b, runner.state_dir()).join(format!("{rebound}.jsonl")))
@@ -3700,6 +3769,7 @@ fn a_relaunch_resumes_where_its_account_holds_the_session_and_starts_fresh_elsew
         missing["intent"]["observation"]["route_cause"],
         "session-absent"
     );
+    assert!(!context.exists());
     let held = missing["lane"]["session_id"].as_str().unwrap().to_owned();
     effect_report(&runner.op_fleet(&terminal_close("KEN-R")));
     // Another account whose `projects` leads to `b`'s: the bound session

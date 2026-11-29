@@ -298,6 +298,23 @@ impl Operation<'_> {
         command: &LaunchCommand,
         opening: &Opening,
     ) -> Result<std::result::Result<Pane, OpenRefusal>> {
+        self.open_window_with(server, session, name, command, opening, |_| Ok(()))
+    }
+
+    /// Open a window as in [`Self::open_window`], running `before_line` after
+    /// the pane is recorded and before typing the line that registers the
+    /// receipt and starts the harness. A callback refusal uses the unsent
+    /// line's cleanup. Recovery of a registered harness therefore follows
+    /// a completed callback.
+    pub fn open_window_with(
+        &mut self,
+        server: &Server,
+        session: &str,
+        name: &str,
+        command: &LaunchCommand,
+        opening: &Opening,
+        before_line: impl FnOnce(&Pane) -> Result<()>,
+    ) -> Result<std::result::Result<Pane, OpenRefusal>> {
         let receipt_path = self.receipt_path();
         self.write()?;
         let line = match receipt::arm(&receipt_path)
@@ -338,7 +355,7 @@ impl Operation<'_> {
         };
         let refusal = match failed {
             Some(error) => error,
-            None => match host::send_line(&pane, &line) {
+            None => match before_line(&pane).and_then(|()| host::send_line(&pane, &line)) {
                 Ok(()) => return Ok(Ok(pane)),
                 Err(refusal) => refusal,
             },
