@@ -8,5 +8,5 @@ control_replace scripts/commands/issues.sh 1 \
 # superseded item is neither commented on nor canceled.
 control_expect "done comments naming the replacement before cancellation"
 control_replace scripts/commands/issues.sh 1 \
-    '        disposition_result=$("$BASH" "$SCRIPT_DIR/comments.sh" create "$superseded_id" --body "Superseded by $replacement.") || return 1' \
-    '        disposition_result=$("$SCRIPT_DIR/comments.sh" create "$superseded_id" --body "Superseded by $replacement.") || return 1'
+    '    if result=$("$BASH" "$SCRIPT_DIR/comments.sh" create "$target" --id "$id" --body "Superseded by $replacement.") &&' \
+    '    if result=$("$SCRIPT_DIR/comments.sh" create "$target" --id "$id" --body "Superseded by $replacement.") &&'

@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::mailbox::{Mailbox, OwnerImportRead, OwnerImportReceipt, Resolved};
-use crate::ops::{self, CloseOwnedResources, Delivery, Request, Terminal, admission};
+use crate::ops::{self, CloseOwnedResources, Delivery, Request, Terminal, admission, boxes};
 use crate::settings::Settings;
 use crate::state::{self, CycleRow, FleetState, Lane, LaneStatus, TerminalVerdict};
 use crate::verify::wire::Nullable;
@@ -73,6 +73,9 @@ pub const OWNER_MARK_ROW: &str = "owner-ask-mark";
 pub const OWNER_UNREAD_ROW: &str = "owner-tracker-unread";
 
 const HELD_CLOSE_PREFIX: &str = "held|";
+// A retryable refusal uses the report's close-refused format with a key no
+// terminal verdict can match.
+const SUPERSESSION_CLOSE_KEY: &str = "retry|supersession";
 
 pub(crate) fn held_close(value: &str) -> Option<&str> {
     value.strip_prefix(HELD_CLOSE_PREFIX)
@@ -521,15 +524,10 @@ struct CommentRow {
     created_at: String,
 }
 
-/// `done-when parse`: the boxes of a description's Done-when section.
+/// The completion parser also judges unchecked boxes outside the section.
 #[derive(Debug, Deserialize)]
 struct DoneWhen {
-    boxes: Vec<DoneWhenBox>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DoneWhenBox {
-    checked: bool,
+    completion_state: Option<String>,
 }
 
 fn is_word(text: &str) -> bool {
@@ -585,19 +583,16 @@ pub(crate) fn settle_supersessions<'a>(
     settings: &Settings,
     items: impl Iterator<Item = &'a str>,
 ) -> Result<()> {
-    let linear = Linear {
-        cli: &settings.reads.tracker_cli,
-    };
     for item in items {
-        if let Answered::Quota(_) = linear.call(
-            "retry-supersession",
-            &["issues", "complete", item, "--retry-supersession"],
-        )? {
-            return Err(refused(
-                "supersession-unsettled",
-                &[("item", item), ("cause", "quota")],
-            ));
-        }
+        let cause = match boxes::retry_supersession(settings, item) {
+            boxes::Supersession::Settled => continue,
+            boxes::Supersession::NotDone => "replacement-not-done".to_owned(),
+            boxes::Supersession::Unsettled(cause) => cause,
+        };
+        return Err(refused(
+            "supersession-unsettled",
+            &[("item", item), ("cause", &cause)],
+        ));
     }
     Ok(())
 }
@@ -639,7 +634,10 @@ pub(crate) fn settle_lane_supersessions(
             .iter()
             .find(|node| node.identifier == item)
             .ok_or_else(|| refused("tracker-item-unread", &[("item", item)]))?;
-        if node.may_owe_supersession() {
+        if node.may_owe_supersession()
+            && let Nullable::Present(description) = &node.description
+            && all_boxes_checked(&linear, description)?
+        {
             candidates.push(item);
         }
     }
@@ -1288,14 +1286,14 @@ fn read_list(
 /// linear package's parser; a description with no section
 /// has no open box.
 fn all_boxes_checked(linear: &Linear, description: &str) -> Result<bool> {
-    if !description.contains("## Done when") {
+    if !description.contains("## Done when") && !description.contains("[ ]") {
         return Ok(true);
     }
     match linear.json::<DoneWhen>(
         "done-when",
         &["done-when", "parse", "--description", description],
     )? {
-        Answered::Value(parsed) => Ok(parsed.boxes.iter().all(|b| b.checked)),
+        Answered::Value(parsed) => Ok(parsed.completion_state.as_deref() == Some("Done")),
         Answered::Quota(_) => Err(invalid("done-when", "quota", "unexpected")),
     }
 }
@@ -1609,6 +1607,26 @@ fn close_terminal_lanes(
         .enumerate()
     {
         carried.insert(lane.item.clone());
+        if let Err(cause) = settle_supersessions(
+            &ctx.settings,
+            terminal_items(lane)
+                .filter(|item| supersessions.is_some_and(|set| set.contains(*item))),
+        ) {
+            let value = format!("{SUPERSESSION_CLOSE_KEY}|{cause}");
+            if tick.baseline.get(TERMINAL_CLOSE_ROW, &lane.item) != Some(value.as_str()) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "lane-close-failed item={} step=supersession cause={cause}",
+                    lane.item
+                );
+                produced.changes.push(Change::Set {
+                    kind: TERMINAL_CLOSE_ROW.to_owned(),
+                    identity: lane.item.clone(),
+                    value,
+                });
+            }
+            continue;
+        }
         let Some(state) = terminal.get(&lane.item) else {
             continue;
         };
@@ -1644,19 +1662,9 @@ fn close_terminal_lanes(
         // cannot be recorded holds the close: its line is said once per
         // cause, and every pass asks again, since a GitHub read can clear on
         // any of them.
-        let cycle = match cycle_of(ctx, tick, lane)
-            .map_err(|cause| ("cycle", cause))
-            .and_then(|cycle| {
-                settle_supersessions(
-                    &ctx.settings,
-                    terminal_items(lane)
-                        .filter(|item| supersessions.is_some_and(|set| set.contains(*item))),
-                )
-                .map_err(|cause| ("supersession", cause.to_string()))?;
-                Ok(cycle)
-            }) {
+        let cycle = match cycle_of(ctx, tick, lane) {
             Ok(cycle) => cycle,
-            Err((step, cause)) => {
+            Err(cause) => {
                 if tick
                     .baseline
                     .get(TERMINAL_CLOSE_ROW, &lane.item)
@@ -1665,7 +1673,7 @@ fn close_terminal_lanes(
                 {
                     let _ = writeln!(
                         std::io::stderr(),
-                        "lane-close-failed item={} step={step} cause={cause}",
+                        "lane-close-failed item={} step=cycle cause={cause}",
                         lane.item
                     );
                     produced.changes.push(Change::Set {

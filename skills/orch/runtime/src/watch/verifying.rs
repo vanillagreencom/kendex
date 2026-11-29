@@ -122,6 +122,8 @@ fn reading_result(body: &str, box_heading: &str, marker: &str) -> bool {
 /// due keys joined by `|`, `-` with none due, `boxes=0` with no open box,
 /// [`INVALID_ROW`] for an item its checklist leaves unjudged.
 pub const DEADLINE_ROW: &str = "verifying-deadline";
+const SUPERSESSION_ROW: &str = "verifying-supersession";
+const ARMED: &str = "armed";
 
 /// The row value of an item read invalid.
 const INVALID_ROW: &str = "invalid";
@@ -1199,14 +1201,15 @@ pub(super) fn judge_item(
 /// row, and the due event hands the box to the verify pass. A GitHub
 /// item's met box is written again on each pass that reads it met, since
 /// its ticked body is the only record of it. Return the settlement for
-/// that GitHub tick so the caller can retain or update its mark.
+/// that GitHub tick so the caller can retain or update its mark. An unknown
+/// Linear write or a confirmed Done with effects owed returns its cause.
 fn write_owed(
     ctx: &Context,
     id: &str,
     issue: Option<&IssueItem>,
     judged: &str,
     owed: &Owed,
-) -> Option<IssueSettlement> {
+) -> std::result::Result<Option<IssueSettlement>, String> {
     let (settled, note) = match (owed, issue) {
         (
             Owed::Complete {
@@ -1215,13 +1218,18 @@ fn write_owed(
                 merged_at,
             },
             None,
-        ) => (
-            None,
-            format!(
-                "box={number} {}",
-                boxes::complete_reading(&ctx.settings, id, merged_at.as_deref(), *number, evidence)
-            ),
-        ),
+        ) => match boxes::complete_reading(
+            &ctx.settings,
+            id,
+            merged_at.as_deref(),
+            *number,
+            evidence,
+        ) {
+            boxes::ReadingCompletion::Known(note) => (None, format!("box={number} {note}")),
+            boxes::ReadingCompletion::Pending(cause) => {
+                return Err(format!("box={number} {cause}"));
+            }
+        },
         (Owed::Comment { text }, None) => (
             None,
             format!("comment={}", boxes::post(&ctx.settings, id, text)),
@@ -1250,7 +1258,20 @@ fn write_owed(
         }
     };
     let _ = writeln!(std::io::stderr(), "verifying-write issue={id} {note}");
-    settled
+    Ok(settled)
+}
+
+fn supersession_row(id: &str, value: Option<String>) -> Change {
+    let kind = SUPERSESSION_ROW.to_owned();
+    let identity = id.to_owned();
+    match value {
+        Some(value) => Change::Set {
+            kind,
+            identity,
+            value,
+        },
+        None => Change::Clear { kind, identity },
+    }
 }
 
 /// A met box's tick: its number, its Evidence line and the merge its
@@ -1487,11 +1508,36 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
             latest.github.is_some(),
         )
     };
-    if !tracker_read && !github_read {
+    let pending = tick.baseline.identities(SUPERSESSION_ROW);
+    if !tracker_read && !github_read && pending.is_empty() {
         // Nothing read yet: nothing to judge.
         return Ok(Produced::default());
     }
     let mut produced = Produced::default();
+    for id in pending {
+        let prior = tick.baseline.get(SUPERSESSION_ROW, &id);
+        if prior == Some(ARMED)
+            && items
+                .iter()
+                .any(|(item, issue)| issue.is_none() && item.id == id)
+        {
+            continue;
+        }
+        match boxes::retry_supersession(&ctx.settings, &id) {
+            boxes::Supersession::Settled | boxes::Supersession::NotDone => {
+                produced.changes.push(supersession_row(&id, None));
+            }
+            boxes::Supersession::Unsettled(cause) => {
+                if prior != Some(cause.as_str()) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "verifying-write issue={id} supersession-unsettled cause={cause}"
+                    );
+                    produced.changes.push(supersession_row(&id, Some(cause)));
+                }
+            }
+        }
+    }
     let mut event_lines: Vec<String> = Vec::new();
     let mut all_lines = Vec::new();
     let mut held: BTreeSet<String> = BTreeSet::new();
@@ -1596,6 +1642,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                     }
                     let prior_keys = prior.unwrap_or_default().split('|');
                     let mut saved = Vec::new();
+                    let mut completion_pending = false;
                     for (row, read_failed) in &due {
                         let box_word = row.split(' ').next().unwrap_or_default();
                         let old = prior_keys.clone().find(|key| {
@@ -1626,28 +1673,51 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                             Owed::Complete { .. } => marked != "met" || issue.is_some(),
                             Owed::Comment { .. } => !written,
                         }) {
-                            mark = match write_owed(
-                                ctx,
-                                &item.id,
-                                issue.as_ref(),
-                                &item.description,
-                                write,
-                            ) {
-                                Some(IssueSettlement::BodyUnconfirmed) => marked,
-                                Some(
+                            let completes_linear =
+                                issue.is_none() && matches!(write, Owed::Complete { .. });
+                            if completes_linear
+                                && (completion_pending
+                                    || tick.baseline.get(SUPERSESSION_ROW, &item.id) != Some(ARMED))
+                            {
+                                if tick.baseline.get(SUPERSESSION_ROW, &item.id).is_none() {
+                                    produced
+                                        .changes
+                                        .push(supersession_row(&item.id, Some(ARMED.to_owned())));
+                                }
+                                saved.push(format!("{deadline} read={marked}"));
+                                continue;
+                            }
+                            let result =
+                                write_owed(ctx, &item.id, issue.as_ref(), &item.description, write);
+                            if completes_linear {
+                                let pending = result.as_ref().err().cloned();
+                                completion_pending = pending.is_some();
+                                if let Some(cause) = &pending {
+                                    let _ = writeln!(
+                                        std::io::stderr(),
+                                        "verifying-write issue={} supersession-unsettled cause={cause}",
+                                        item.id
+                                    );
+                                }
+                                produced.changes.push(supersession_row(&item.id, pending));
+                            }
+                            mark = match result {
+                                Ok(Some(IssueSettlement::BodyUnconfirmed)) => marked,
+                                Ok(Some(
                                     IssueSettlement::LeftOpen
                                     | IssueSettlement::Close(IssueWrite::Refused),
-                                ) => {
+                                )) => {
                                     if marked == "met" {
                                         ""
                                     } else {
                                         marked
                                     }
                                 }
-                                Some(IssueSettlement::Close(
+                                Ok(Some(IssueSettlement::Close(
                                     IssueWrite::Written | IssueWrite::Unknown,
-                                ))
-                                | None => reading,
+                                )))
+                                | Ok(None) => reading,
+                                Err(_) => marked,
                             };
                         }
                         saved.push(format!("{deadline} read={mark}"));
@@ -1688,8 +1758,8 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
 }
 
 /// The row kinds this duty keeps.
-pub fn row_kinds() -> [&'static str; 1] {
-    [DEADLINE_ROW]
+pub fn row_kinds() -> [&'static str; 2] {
+    [DEADLINE_ROW, SUPERSESSION_ROW]
 }
 
 #[cfg(test)]
