@@ -188,7 +188,7 @@ if [[ "${1:-}" != path && "${1:-}" != exists && -f "$GITHUB_AUTH_LIB" ]]; then
   # shellcheck source=../../github/scripts/lib/gh-auth.sh
   source "$GITHUB_AUTH_LIB"
 fi
-# The github skill's repository reads, for the default branch: present
+# The github skill's repository reads, for the forge and default branch: present
 # together or not at all, as the skill installs them.
 GITHUB_REPO_LIB="$SCRIPT_DIR/../../github/scripts/lib/gh-repo.sh"
 GITHUB_SETTINGS_LIB="$SCRIPT_DIR/../../github/scripts/lib/repo-settings.sh"
@@ -198,6 +198,26 @@ if [[ "${1:-}" != path && "${1:-}" != exists && -f "$GITHUB_REPO_LIB" && -f "$GI
   # shellcheck source=../../github/scripts/lib/repo-settings.sh
   source "$GITHUB_SETTINGS_LIB"
 fi
+
+github_checkout_selected() {
+  if [[ "$GITHUB_CHECKOUT_READ" == false ]]; then
+    GITHUB_CHECKOUT_READ=true
+    if declare -F kendex_github_checkout_repo >/dev/null 2>&1; then
+      GITHUB_CHECKOUT_REPO="$(kendex_github_checkout_repo "$PROJECT_ROOT")" || GITHUB_CHECKOUT_REPO=""
+    fi
+  fi
+  [[ -n "$GITHUB_CHECKOUT_REPO" ]]
+}
+GITHUB_CHECKOUT_READ=false
+GITHUB_CHECKOUT_REPO=""
+
+# The CLI's configured default and inherited repository selectors can point
+# at a different repository. Ownership proof must use the chosen origin.
+# https://cli.github.com/manual/gh_pr
+github_checkout_pr() (
+  cd "$PROJECT_ROOT" || exit 1
+  github_read env -u GH_REPO -u GITHUB_REPOSITORY gh pr "$@" --repo "$GITHUB_CHECKOUT_REPO"
+)
 
 # A subshell, because kendex_github_git exports the router's credential choice
 # (GH_TOKEN, or neither token, and its KENDEX_GITHUB_* records) for the git it
@@ -1545,13 +1565,11 @@ resolve_default_branch() { # [optional]
     DEFAULT_BRANCH="$WORKTREE_DEFAULT_BRANCH"
     return 0
   fi
-  if declare -F kendex_github_default_branch >/dev/null 2>&1; then
+  if github_checkout_selected; then
     # The reader writes stderr only when it fails, so one capture holds the
     # branch or its diagnostic, which goes under this script's own record.
-    # It answers for this checkout, as merged_pr_for_branch does: an inherited
-    # GH_REPO would name another repository's default branch.
     github_read_auth
-    answer="$( (cd "$PROJECT_ROOT" && unset GH_REPO && github_read kendex_github_default_branch "$PROJECT_ROOT") 2>&1)" || rc=$?
+    answer="$(GH_HOST="${GITHUB_CHECKOUT_REPO%%/*}" GH_REPO="${GITHUB_CHECKOUT_REPO#*/}" github_read kendex_github_default_branch "$PROJECT_ROOT" 2>&1)" || rc=$?
     case "$rc" in
       0) DEFAULT_BRANCH="$answer"; return 0 ;;
       3) ;;
@@ -1564,7 +1582,7 @@ resolve_default_branch() { # [optional]
   recorded="$(git -C "$PROJECT_ROOT" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)" || recorded=""
   if [[ "$recorded" != origin/?* ]]; then
     [[ "${1:-}" == optional ]] && return 1
-    worktree_message default-branch-unknown "$PROJECT_ROOT" "Error: GitHub named no default branch (no GitHub repository, no github skill, or a failed read) and git holds no record of origin's HEAD; set WORKTREE_DEFAULT_BRANCH, or run: git -C \"$PROJECT_ROOT\" remote set-head origin --auto" >&2
+    worktree_message default-branch-unknown "$PROJECT_ROOT" "Error: Could not resolve the checkout's default branch; set WORKTREE_DEFAULT_BRANCH, or run: git -C \"$PROJECT_ROOT\" remote set-head origin --auto" >&2
     return 1
   fi
   DEFAULT_BRANCH="${recorded#origin/}"
@@ -2236,6 +2254,7 @@ open_pr_for_branch() {
   local output="" err_file="" rc=0
   GITHUB_ANSWER=""
   [[ -n "$branch" ]] || return 0
+  github_checkout_selected || return 0
   if ! command -v gh >/dev/null 2>&1; then
     worktree_message gh-required "ownership" "Error: gh is required for authoritative pull-request ownership discovery." >&2
     return 1
@@ -2248,7 +2267,7 @@ open_pr_for_branch() {
 
   # The answer is stdout alone: gh can write a hint to stderr on success, as
   # 2.105.0 does, and folded in, it reads as an open pull request.
-  output="$(github_read gh pr list --state open --head "$branch" --limit 1 --json number,url --jq '.[0] | select(.) | "\(.number)\t\(.url)"' 2>"$err_file")" || rc=$?
+  output="$(github_checkout_pr list --state open --head "$branch" --limit 1 --json number,url --jq '.[0] | select(.) | "\(.number)\t\(.url)"' 2>"$err_file")" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     worktree_message pr-query-failed "$branch" "Error: Could not query open pull requests for branch '$branch'; refusing to assume it is unowned." >&2
     [[ -n "$output" ]] && sed 's/^/  /' <<<"$output" >&2
@@ -2260,11 +2279,9 @@ open_pr_for_branch() {
   GITHUB_ANSWER="$output"
 }
 
-# Merge proof for a branch ancestry cannot see. Work that lands by squash — the
-# whole fleet, through the merge queue — is rewritten into a fresh commit, so
-# the branch tip is an ancestor of nothing and `merge-base --is-ancestor`
-# reports a merged branch as pending forever. The forge's merged PR is the
-# proof that survives the rewrite.
+# A squash merge rewrites the branch's work as a new commit. Git ancestry
+# alone cannot prove that the original branch tip landed. Where GitHub is
+# selected, the merged pull request carries the original tip.
 #
 # The proof is COMMIT identity, never the branch name. `issue_branch_name`
 # derives one name per issue, so every worktree ever made for an issue reuses
@@ -2283,6 +2300,10 @@ open_pr_for_branch() {
 merged_pr_for_branch() {
   local branch="$1" tip="" rows="" err_file="" detail="" oid="" number="" seen="" rc=0
   [[ -n "$branch" ]] || { GITHUB_ANSWER='no branch to look up'; return 2; }
+  if ! github_checkout_selected; then
+    GITHUB_ANSWER='no GitHub repository selected for this checkout'
+    return 2
+  fi
   if ! command -v gh >/dev/null 2>&1; then
     GITHUB_ANSWER='gh is not installed'
     return 2
@@ -2309,15 +2330,11 @@ merged_pr_for_branch() {
   # and fail the parse, turning the proof off for every branch at once.
   # Every merged PR sharing the name is scanned, not just the newest row.
   #
-  # The query answers for THIS checkout:
-  # an inherited GH_REPO / GITHUB_REPOSITORY redirect would let another
-  # repository's same-named branch at the same commit authorize a delete here,
-  # and a fork's PR is someone else's merge, so cross-repository rows are cut.
-  rows="$( (cd "$PROJECT_ROOT" && github_read env -u GH_REPO -u GITHUB_REPOSITORY \
-              gh pr list --state merged --head "$branch" \
+  # A fork's PR is someone else's merge, so cross-repository rows are cut.
+  rows="$(github_checkout_pr list --state merged --head "$branch" \
               --base "$DEFAULT_BRANCH" --limit 100 \
               --json number,headRefOid,isCrossRepository \
-              --jq '.[] | select(.isCrossRepository | not) | "\(.headRefOid) \(.number)"') 2>"$err_file" )" || rc=$?
+              --jq '.[] | select(.isCrossRepository | not) | "\(.headRefOid) \(.number)"' 2>"$err_file")" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     detail="$(tr '\n' ' ' <"$err_file")"
     rm -f "$err_file"
@@ -2360,9 +2377,8 @@ merged_fork_pr_at_tip() {
     GITHUB_ANSWER='could not create a scratch file for the gh diagnostic'
     return 2
   fi
-  row="$( (cd "$PROJECT_ROOT" && github_read env -u GH_REPO -u GITHUB_REPOSITORY \
-             gh pr view "$pr" --json state,baseRefName,headRefOid \
-             --jq '[.state, .baseRefName, .headRefOid] | @tsv') 2>"$err_file" )" || rc=$?
+  row="$(github_checkout_pr view "$pr" --json state,baseRefName,headRefOid \
+             --jq '[.state, .baseRefName, .headRefOid] | @tsv' 2>"$err_file")" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     detail="$(tr '\n' ' ' <"$err_file")"
     rm -f "$err_file"
@@ -2408,10 +2424,7 @@ merge_commit_for_pr() { # PR
     GITHUB_ANSWER='could not create a scratch file for the gh diagnostic'
     return 2
   fi
-  # Same isolation as merged_pr_for_branch: an inherited GH_REPO or
-  # GITHUB_REPOSITORY redirect would answer for another repository.
-  oid="$( (cd "$PROJECT_ROOT" && github_read env -u GH_REPO -u GITHUB_REPOSITORY \
-             gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid // ""') 2>"$err_file" )" || rc=$?
+  oid="$(github_checkout_pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid // ""' 2>"$err_file")" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     detail="$(tr '\n' ' ' <"$err_file")"
     rm -f -- "${err_file:?}"

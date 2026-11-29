@@ -153,7 +153,8 @@ step() {
       printf 'WORKTREE_BASE_DIR="../trees"\n' >"$MAIN/.env.local"
       # HEAD names main so the clone checks it out whatever the host's default branch is.
       git init -q --bare -b main "$ROOT/origin.git"
-      git -C "$MAIN" remote add origin "$ROOT/origin.git"
+      git -C "$MAIN" config "url.$ROOT/origin.git.insteadOf" https://github.com/fixture/repo.git
+      git -C "$MAIN" remote add origin https://github.com/fixture/repo.git
       git -C "$MAIN" push -q -u origin main
       OIDS="$OIDS base=$(git -C "$MAIN" rev-parse HEAD)"
       git clone -q "$ROOT/origin.git" "$FORK"

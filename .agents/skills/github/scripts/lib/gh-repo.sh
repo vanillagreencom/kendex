@@ -8,7 +8,7 @@
 # github.com URL, printed with no validation of its segments; exit 1 for a
 # checkout with no origin, one git cannot read, or an origin on another host.
 kendex_github_origin_slug() { # PROJECT_ROOT
-  local origin_url origin_status=0 repo
+  local origin_url origin_status=0
   origin_url=$(git -C "$1" remote get-url origin 2>/dev/null) || origin_status=$?
   # git answers 2 for "no such remote" — a checkout with no origin. Any
   # other status means git could not answer at all, most often because the
@@ -16,7 +16,28 @@ kendex_github_origin_slug() { # PROJECT_ROOT
   # caller refuses on that rather than falling back to a repository
   # nobody named.
   [ "$origin_status" -eq 0 ] || return 1
-  # github.com must sit where a hostname sits: at the start of the URL,
+  kendex_github_url_slug "$origin_url" github.com
+}
+
+# The host and repository worktree can use for checkout-local PR proof.
+# Git's configured origin selects the repository even when insteadOf uses a
+# different fetch transport. GH_HOST can identify a GitHub Enterprise host.
+# https://git-scm.com/docs/git-remote
+# https://cli.github.com/manual/gh_help_environment
+kendex_github_checkout_repo() { # PROJECT_ROOT
+  local origins origin slug host=github.com
+  origins=$(git -C "$1" config --get-all remote.origin.url 2>/dev/null) || return 1
+  origin="${origins%%$'\n'*}"
+  if ! slug=$(kendex_github_url_slug "$origin" "$host"); then
+    host="${GH_HOST:-}"
+    [ -n "$host" ] && slug=$(kendex_github_url_slug "$origin" "$host") || return 1
+  fi
+  printf '%s/%s\n' "$host" "$slug"
+}
+
+kendex_github_url_slug() { # URL HOST
+  local qualified repo
+  # The expected host must sit where a hostname sits: at the start of the URL,
   # right after the scheme, or right after userinfo that carries no "/".
   # A leading `.*` would accept the string anywhere, so an origin such as
   # https://gitlab.example/group/github.com/owner/repo resolves to
@@ -30,8 +51,10 @@ kendex_github_origin_slug() { # PROJECT_ROOT
   # for both SSH (git@github.com:owner/repo.git) and HTTPS origins, with
   # or without ".git", and safe for repo names that merely contain the
   # substring "git".
-  repo=$(printf '%s' "$origin_url" \
-    | sed -nE 's#^([A-Za-z][A-Za-z0-9+.-]*://)?([^/@]*@)?github\.com[:/]+([^/]+/[^/]+)$#\3#p')
+  qualified=$(printf '%s' "$1" \
+    | sed -nE 's#^([A-Za-z][A-Za-z0-9+.-]*://)?([^/@]*@)?([^/:]+)[:/]+([^/]+/[^/]+)$#\3/\4#p') || return 1
+  [ "${qualified%%/*}" = "$2" ] || return 1
+  repo="${qualified#*/}"
   repo="${repo%.git}"
   [ -n "$repo" ] || return 1
   printf '%s\n' "$repo"

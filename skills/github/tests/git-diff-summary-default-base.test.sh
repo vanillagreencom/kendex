@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# git-diff-summary without an explicit base must resolve against
-# the fetched remote default branch (origin/main), not a stale local main.
-# A stale local main must not widen review scope to unrelated commits.
+# The project policy or Git's recorded origin/HEAD selects the fetched
+# branch. Unproved defaults refuse, and an explicit base still wins.
 #
 # Run: bash skills/github/tests/git-diff-summary-default-base.test.sh
 set -euo pipefail
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE WORKTREE_DEFAULT_BRANCH
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
@@ -41,6 +41,8 @@ init_repo() {
     git_c "$repo" config user.email test@example.com
     git_c "$repo" config user.name test
     git_c "$repo" config commit.gpgsign false
+    git_c "$repo" config gc.auto 0
+    git_c "$repo" config maintenance.auto false
     printf 'base\n' > "$repo/README.md"
     git_c "$repo" add README.md
     git_c "$repo" commit -q -m init
@@ -79,21 +81,44 @@ explicit_json="$($SUMMARY -C "$clone_repo" main)"
 assert_eq "explicit base argument still respected (stale local main widens scope)" \
     "3" "$(jq -r '.files_changed' <<<"$explicit_json")"
 
-# Without origin/HEAD, fall back to origin/main.
-git_c "$clone_repo" remote set-head origin --delete
-no_head_json="$($SUMMARY -C "$clone_repo")"
-assert_eq "origin/main candidate used when origin/HEAD is unset" \
-    "1" "$(jq -r '.files_changed' <<<"$no_head_json")"
+# Keep origin/HEAD on main, but make the selected branch diverge and the
+# feature descend from it. The consumer's settings win over origin/HEAD.
+git_c "$origin_repo" switch -q -c release
+printf 'release work\n' >"$origin_repo/release.txt"
+printf '[env]\nWORKTREE_DEFAULT_BRANCH = "release"\n' >"$origin_repo/kendex.settings.toml"
+git_c "$origin_repo" add release.txt kendex.settings.toml
+git_c "$origin_repo" commit -q -m release
+git_c "$clone_repo" fetch -q origin
+git_c "$clone_repo" rebase -q origin/release
+configured_json="$("$SUMMARY" -C "$clone_repo")"
+assert_eq "configured base excludes unrelated release work" \
+    '["feature.txt"]' "$(jq -c '[.domains[].files[]] | sort' <<<"$configured_json")"
+explicit_json="$("$SUMMARY" -C "$clone_repo" origin/main)"
+assert_eq "an explicit base takes precedence over project settings" \
+    '["feature.txt","kendex.settings.toml","release.txt"]' "$(jq -c '[.domains[].files[]] | sort' <<<"$explicit_json")"
 
-# No remote at all: keep current behavior (local main).
+git_c "$clone_repo" branch missing origin/release
+status=0
+unproved="$(WORKTREE_DEFAULT_BRANCH=missing "$SUMMARY" -C "$clone_repo" 2>"$SANDBOX/err")" || status=$?
+assert_eq "a local branch cannot prove an unfetched configured remote base" "1" "$status"
+assert_eq "an unproved default emits no successful summary" "" "$unproved"
+
+git_c "$clone_repo" remote set-head origin --delete
+printf '[env]\nWORKTREE_DEFAULT_BRANCH = ""\n' >"$clone_repo/kendex.settings.toml"
+status=0
+unproved="$("$SUMMARY" -C "$clone_repo" 2>"$SANDBOX/err")" || status=$?
+assert_eq "origin/main existing does not prove the default without origin/HEAD" "1" "$status"
+assert_eq "missing origin/HEAD emits no successful summary" "" "$unproved"
+
+# No remote at all: a configured local branch supplies the base.
 local_repo="$SANDBOX/local-only"
 init_repo "$local_repo"
 git_c "$local_repo" checkout -q -b feature
 printf 'feature\n' > "$local_repo/feature.txt"
 git_c "$local_repo" add feature.txt
 git_c "$local_repo" commit -q -m "feature change"
-local_json="$($SUMMARY -C "$local_repo")"
-assert_eq "remoteless repo falls back to local main" \
+local_json="$(WORKTREE_DEFAULT_BRANCH=main "$SUMMARY" -C "$local_repo")"
+assert_eq "remoteless repo uses the configured local base" \
     '["feature.txt"]' "$(jq -c '[.domains[].files[]] | sort' <<<"$local_json")"
 
 printf '\npass: %d   fail: %d\n' "$PASS" "$FAIL"

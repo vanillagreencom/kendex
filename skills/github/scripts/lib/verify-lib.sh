@@ -370,6 +370,9 @@ verify_prs() {
     # which a fork's origin is not. `gh pr view` selects the same one; its PR
     # URL names that host and repository, and gh names every commit fetched.
     local pr_url host owner name repo_url base_json base_ref base_oid
+    local configured_base="${WORKTREE_DEFAULT_BRANCH:-}"
+    local base_query base_field
+    local base_args=()
     pr_url=$(gh pr view "${pr_nums[0]}" --json url --jq .url 2>/dev/null) || pr_url=""
     host="${pr_url#https://}"
     host="${host%%/*}"
@@ -384,12 +387,24 @@ verify_prs() {
         exit 1
     fi
     repo_url="https://$host/$owner/$name.git"
+    if [ -n "$configured_base" ]; then
+        # Read the exact configured branch from the same repository as the PRs.
+        # https://docs.github.com/en/graphql/reference/repos#repository
+        base_query='query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$ref){name target{oid}}}}'
+        base_field=ref
+        base_args=(-f "ref=refs/heads/$configured_base")
+    else
+        base_query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{name target{oid}}}}'
+        base_field=defaultBranchRef
+    fi
     if ! base_json=$(gh api --hostname "$host" graphql -f owner="$owner" -f name="$name" \
-            -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){defaultBranchRef{name target{oid}}}}' 2>/dev/null) \
-        || ! base_ref=$(jq -er '.data.repository.defaultBranchRef.name' <<<"$base_json" 2>/dev/null) \
-        || ! base_oid=$(jq -er '.data.repository.defaultBranchRef.target.oid' <<<"$base_json" 2>/dev/null) \
+            -f query="$base_query" ${base_args[@]+"${base_args[@]}"} 2>/dev/null) \
+        || ! base_ref=$(jq -er --arg field "$base_field" '.data.repository[$field].name' <<<"$base_json" 2>/dev/null) \
+        || ! base_oid=$(jq -er --arg field "$base_field" '.data.repository[$field].target.oid' <<<"$base_json" 2>/dev/null) \
+        || { [ -n "$configured_base" ] && [ "$base_ref" != "$configured_base" ]; } \
+        || ! git check-ref-format "refs/heads/$base_ref" \
         || ! fetch_verified "$repo_url" "refs/heads/$base_ref" "$base_oid"; then
-        add_issue "high" "baseline_fetch_failed" "Failed to fetch the default branch of $host/$owner/$name"
+        add_issue "high" "baseline_fetch_failed" "Failed to fetch ${configured_base:-the default branch} from $host/$owner/$name"
         output_results
         exit 1
     fi

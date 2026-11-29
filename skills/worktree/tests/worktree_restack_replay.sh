@@ -123,7 +123,8 @@ make_repo() {
 make_pair() {
   make_repo "$MAIN"
   git init -q --bare "$ROOT/origin.git"
-  git -C "$MAIN" remote add origin "$ROOT/origin.git"
+  git -C "$MAIN" config "url.$ROOT/origin.git.insteadOf" https://github.com/fixture/repo.git
+  git -C "$MAIN" remote add origin https://github.com/fixture/repo.git
   git -C "$MAIN" push -q -u origin main
   (cd "$MAIN" && "$WORKTREE_SCRIPT" create "$ISSUE" >/dev/null 2>&1)
 }

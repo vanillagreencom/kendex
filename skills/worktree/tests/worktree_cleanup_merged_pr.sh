@@ -188,7 +188,8 @@ make_repo() {
   git -C "$MAIN" commit -q -m base
   printf 'WORKTREE_BASE_DIR="../trees"\n' >"$MAIN/.env.local"
   git init -q --bare "$ROOT/origin.git"
-  git -C "$MAIN" remote add origin "$ROOT/origin.git"
+  git -C "$MAIN" config "url.$ROOT/origin.git.insteadOf" https://github.com/fixture/repo.git
+  git -C "$MAIN" remote add origin https://github.com/fixture/repo.git
   git -C "$MAIN" push -q -u origin main
 }
 
@@ -524,8 +525,10 @@ assert_eq "$(auth_once subshell "$subshell_mutant")" \
 
 build "map-control" tree squash map
 gh_env merged
-cp -R "$PACKAGE_DIR" "$ROOT/map-mutant"
-map_mutant="$ROOT/map-mutant/scripts/worktree"
+mkdir -p "$ROOT/map-mutant"
+cp -R "$PACKAGE_DIR" "$ROOT/map-mutant/worktree"
+cp -R "$PACKAGE_DIR/../github" "$ROOT/map-mutant/github"
+map_mutant="$ROOT/map-mutant/worktree/scripts/worktree"
 assert_eq "$(grep -cF 'if [[ -s "$CLEANUP_MAP_FILE" ]]; then' "$map_mutant")" "1" \
   "control: the cleanup map skip arm occurs once"
 sed -i.bak '/^[[:space:]]*if \[\[ -s "\$CLEANUP_MAP_FILE" \]\]; then$/,/^[[:space:]]*fi$/ s/^[[:space:]]*continue$/        : "mutant falls through"/' "$map_mutant"

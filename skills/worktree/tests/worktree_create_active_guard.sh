@@ -2,8 +2,7 @@
 # `worktree create` against active work: the ownership guards, the option
 # parsing and `--base <default>` as one table, then the concurrent claim.
 set -euo pipefail
-# The fixtures' origin is a local path that names no GitHub repository, so
-# the suite names the default branch.
+# The fixtures name their default branch without probing the API.
 export WORKTREE_DEFAULT_BRANCH=main
 # A pre-commit hook exports GIT_DIR and GIT_INDEX_FILE, which point every git
 # call below at the real repository; -C overrides neither.
@@ -19,6 +18,8 @@ TMP_ROOT="$(cd -- "$TMP_ROOT" && pwd -P)" || { echo "worktree_create_active_guar
 trap 'rm -rf -- "${TMP_ROOT:?}"' EXIT
 # The real git, resolved before any row puts a stub ahead of it on PATH.
 REAL_GIT="$(command -v git)"
+CASE="${1:-all}"
+[[ "$CASE" == all || "$CASE" == native-ownership ]] || exit 2
 
 PASS=0
 FAIL=0
@@ -57,7 +58,8 @@ make_repo() {
   git init -q --bare "$root/origin.git"
   git -C "$root/origin.git" config gc.auto 0
   git -C "$root/origin.git" config maintenance.auto false
-  git -C "$root/main" remote add origin "$root/origin.git"
+  git -C "$root/main" config "url.$root/origin.git.insteadOf" https://github.com/fixture/repo.git
+  git -C "$root/main" remote add origin https://github.com/fixture/repo.git
   git -C "$root/main" push -q -u origin main
 
   cat >"$root/bin/gh" <<'STUB'
@@ -68,9 +70,11 @@ set -euo pipefail
 # proof a squash-merged branch is not rebasable. This fixture's branch has no
 # merged pull request, so the merged query answers nothing.
 want_state=""
+selected_repo=""
 prev=""
 for arg in "$@"; do
   [[ "$prev" != "--state" ]] || want_state="$arg"
+  [[ "$prev" != "--repo" ]] || selected_repo="$arg"
   prev="$arg"
 done
 if [[ -f "${GH_STATE:?}/gh-hint" ]]; then
@@ -84,6 +88,13 @@ case "${1:-}:${2:-}" in
     fi
     if [[ -f "${GH_STATE:?}/slow-gh" ]]; then
       sleep 0.2
+    fi
+    if [[ "$want_state" == open && -f "${GH_STATE:?}/gh-default" ]]; then
+      selected_repo="${selected_repo:-${GH_REPO:-${GITHUB_REPOSITORY:-$(cat "$GH_STATE/gh-default")}}}"
+      if [[ "$selected_repo" != github.com/fixture/repo ]]; then
+        printf '43\thttps://github.com/other/foreign/pull/43\n'
+        exit 0
+      fi
     fi
     if [[ "$want_state" == open && -f "${GH_STATE:?}/open-pr" ]]; then
       printf '42\thttps://example.test/pull/42\n'
@@ -199,6 +210,11 @@ step() {
       git -C "$MAIN" branch -D "${1#second:}" >/dev/null
       ;;
     no-origin) git -C "$MAIN" remote remove origin ;;
+    git-only) git -C "$MAIN" remote set-url origin "$ROOT/origin.git" ;;
+    other-forge)
+      git -C "$MAIN" config --add "url.$ROOT/origin.git.insteadOf" https://gitlab.example/fixture/repo.git
+      git -C "$MAIN" remote set-url origin https://gitlab.example/fixture/repo.git
+      ;;
     # A local branch beside main with a commit of its own.
     local:*) own_branch "${1#local:}" ;;
     # A local branch at main's head, holding nothing main lacks.
@@ -232,6 +248,10 @@ step() {
       ;;
     fail-gh) touch "$ROOT/gh-state/fail-gh" ;;
     gh-hint) touch "$ROOT/gh-state/gh-hint" ;;
+    redirect-gh)
+      printf '%s\n' github.com/other/foreign >"$ROOT/gh-state/gh-default"
+      ROW_ENV+=("GH_REPO=other/foreign" "GITHUB_REPOSITORY=another/foreign")
+      ;;
     # A git whose every `fetch` fails, ahead of the real one on the row's PATH.
     fail-fetch)
       cat >"$ROOT/bin/git" <<'STUB'
@@ -435,6 +455,9 @@ an unregistered target directory is preserved, not replaced|orphan|create topic|
 BOT_NAME/<id> as a local branch is a candidate|local:robot/topic bot|create topic|75|-|dup:robot/topic:local|main=main@end/clean cfg=- trees= branches=robot/topic dirty=-
 BOT_NAME/<id> on the remote is a candidate|remote:robot/topic bot|create topic|75|-|dup:robot/topic:remote|main=main@end/clean cfg=- trees= branches=- dirty=-
 a failed PR query is uncertainty: nothing is created|fail-gh|create topic|1|-|gh-fail|main=main@end/clean cfg=- trees= branches=- dirty=-
+a Git-only origin can claim a branch without a GitHub response|git-only fail-gh|create topic|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-
+a branch on a different forge still owns its work through Git|other-forge fail-gh remote:topic|create topic|75|-|dup:topic:remote|main=main@end/clean cfg=- trees= branches=- dirty=-
+a foreign repository selected by gh cannot claim a branch on origin|redirect-gh|create topic|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-
 a hint on stderr beside an empty PR query is no open PR: the claim proceeds|gh-hint|create topic|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-
 an open PR read beside a hint on stderr still owns the branch|wt push open-pr dropped gh-hint|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=true trees= branches=- dirty=-
 --pr reads the PR head beside a hint on stderr|wt push open-pr dropped pr-json gh-hint|create topic --pr 42|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@pre branches=topic dirty=-
@@ -465,6 +488,7 @@ n=0
 while IFS= read -r row; do
   [[ -n "$row" ]] || continue
   IFS='|' read -r label fixture command rc out err want_state <<<"$row"
+  [[ "$CASE" == all || "$fixture" == git-only* || "$fixture" == other-forge* || "$fixture" == redirect-gh ]] || continue
   for field in "$label" "$fixture" "$command" "$rc" "$out" "$err" "$want_state"; do
     [[ -n "$field" ]] || { printf 'a row with an empty field asserts nothing: %s\n' "$row" >&2; exit 1; }
   done
@@ -480,6 +504,10 @@ while IFS= read -r row; do
   assert_eq "$(run "$command")" "rc=$rc out=$(out_text "$out") err=$(err_text "$err") $want_state" "$label"
 done <<<"$ROWS"
 [[ "$((PASS + FAIL))" -gt 0 ]] || { echo "no row was asserted (a probe run renders rows instead)" >&2; exit 2; }
+if [[ "$CASE" == native-ownership ]]; then
+  [[ "$FAIL" -eq 0 ]]
+  exit $?
+fi
 
 # --- a failed gh read's diagnostic -----------------------------------------------
 # The err column above pins the keyed record alone; gh's stderr is the

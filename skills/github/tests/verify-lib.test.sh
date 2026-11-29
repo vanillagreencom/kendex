@@ -29,7 +29,8 @@
 # off; the fork-origin world points origin at a fork and puts the PRs on a
 # GitHub Enterprise host.
 # Inputs: skills/github/scripts/lib/verify-lib.sh,
-# skills/github/scripts/git-https-auth skills/github/tests/lib/mutant-copy.sh
+# skills/github/scripts/git-https-auth skills/github/scripts/github.sh
+# skills/github/scripts/commands/pr-cross-check.sh skills/github/tests/lib/mutant-copy.sh
 # The control runs only individually-clean-joint-conflict against a detached-HEAD mutant.
 set -euo pipefail
 
@@ -316,7 +317,16 @@ case "${1:-} ${2:-}" in
     ;;
   "api --hostname")
     [[ "$3" == "$PR_HOST" && "$4" == graphql && "$*" == *" owner=fixture "*" name=base "* ]] || exit 98
-    printf '{"data":{"repository":{"defaultBranchRef":{"name":"main","target":{"oid":"%s"}}}}}\n' "$(truth refs/heads/main)"
+    if [[ "$*" == *"ref(qualifiedName:"* ]]; then
+      [[ "$*" == *" ref=refs/heads/release"* ]] || exit 99
+      if [[ "$MODE" == unproved-base ]]; then
+        printf '%s\n' '{"data":{"repository":{"ref":null}}}'
+      else
+        printf '{"data":{"repository":{"ref":{"name":"release","target":{"oid":"%s"}}}}}\n' "$(truth refs/heads/release)"
+      fi
+    else
+      printf '{"data":{"repository":{"defaultBranchRef":{"name":"main","target":{"oid":"%s"}}}}}\n' "$(truth refs/heads/main)"
+    fi
     ;;
   *) exit 97 ;;
 esac
@@ -335,9 +345,15 @@ verify_world() {
     # SSH access and no HTTPS credentials. Only test boundaries above replace
     # gh, Git and scratch acquisition.
     export KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never
-    unset ORCH_GH_READ_TOKEN_FILE
+    unset ORCH_GH_READ_TOKEN_FILE WORKTREE_DEFAULT_BRANCH
     export GH_VERIFY_CMD='"$BASH" "$FIXTURE/verify.sh"'
-    "$BASH" "$LIB" verify_prs 1 "$second"
+    if [[ "$MODE" == selected-base || "$MODE" == unproved-base ]]; then
+      unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN
+      export GH_VERIFY_CMD="$GH_VERIFY_CMD && test -f release-only"
+      "$BASH" "$TEST_DIR/../scripts/github.sh" pr-cross-check --verify --json 1 "$second"
+    else
+      "$BASH" "$LIB" verify_prs 1 "$second"
+    fi
   ) >"$FIXTURE/result.json" 2>"$FIXTURE/stderr" || VERIFY_STATUS=$?
 }
 
@@ -412,6 +428,27 @@ joint_conflict() {
 
 if [[ "$CASE" == all || "$CASE" == individually-clean-joint-conflict ]]; then
   joint_conflict
+fi
+
+if [[ "$CASE" == all || "$CASE" == selected-base ]]; then
+  make_world selected-base success
+  "$REAL_GIT" -C "$FIXTURE/repo" switch --quiet -c release
+  printf 'selected base\n' >"$FIXTURE/repo/release-only"
+  "$REAL_GIT" -C "$FIXTURE/repo" add release-only
+  "$REAL_GIT" -C "$FIXTURE/repo" commit --quiet -m release
+  "$REAL_GIT" -C "$FIXTURE/repo" push --quiet origin release
+  "$REAL_GIT" -C "$FIXTURE/repo" switch --quiet main
+  printf '[env]\nWORKTREE_DEFAULT_BRANCH = "release"\n' >"$FIXTURE/repo/kendex.settings.toml"
+  "$REAL_GIT" -C "$FIXTURE/repo" add kendex.settings.toml
+  "$REAL_GIT" -C "$FIXTURE/repo" commit --quiet -m settings
+  "$REAL_GIT" -C "$FIXTURE/repo" push --quiet origin main
+  verify_world selected-base
+  assert_eq "$VERIFY_STATUS" 0 'configured branch verification exits zero'
+  assert_json '.merge.success and .can_batch_merge and .builds.custom.success' 'the verified tree includes the configured base'
+
+  verify_world unproved-base
+  assert_eq "$VERIFY_STATUS" 1 'missing selected provider ref exits nonzero'
+  assert_json '.merge.success == false and .can_batch_merge == false and .prs == [] and [.issues[].type] == ["baseline_fetch_failed"]' 'unproved configured branch refuses before merging PRs'
 fi
 
 if [[ "$CASE" == all ]]; then
@@ -519,7 +556,7 @@ if [[ "$CASE" == all ]]; then
 fi
 
 case "$CASE" in
-  all|run-stack|individually-clean-joint-conflict) ;;
+  all|run-stack|individually-clean-joint-conflict|selected-base) ;;
   *) echo "verify-lib.test: case=unknown value=[$CASE]" >&2; exit 2 ;;
 esac
 

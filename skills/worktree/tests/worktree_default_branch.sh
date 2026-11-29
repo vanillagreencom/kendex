@@ -52,13 +52,6 @@ cat >"$TMP_ROOT/bin/gh" <<'STUB'
 set -euo pipefail
 printf '%s\n' "$*" >>"$GH_LOG"
 case "${1:-}:${2:-}" in
-  repo:view)
-    if [[ "$GH_SLUG" == - ]]; then
-      echo "none of the git remotes configured for this repository point to a known GitHub host" >&2
-      exit 1
-    fi
-    printf '%s\n' "$GH_SLUG"
-    ;;
   api:repos/*)
     if [[ "$2" != "repos/$GH_SLUG" ]]; then
       printf 'foreign\n'
@@ -95,7 +88,8 @@ printf 'WORKTREE_BASE_DIR="../trees"\n' >"$MAIN/.env.local"
 git init -q --bare "$TMP_ROOT/origin.git"
 git -C "$TMP_ROOT/origin.git" config gc.auto 0
 git -C "$TMP_ROOT/origin.git" config maintenance.auto false
-git -C "$MAIN" remote add origin "$TMP_ROOT/origin.git"
+git -C "$MAIN" config "url.$TMP_ROOT/origin.git.insteadOf" https://github.com/acme/widgets.git
+git -C "$MAIN" remote add origin https://github.com/acme/widgets.git
 git -C "$MAIN" push -q -u origin main
 git -C "$MAIN" checkout -q -b develop
 printf 'develop\n' >"$MAIN/file.txt"
@@ -131,7 +125,7 @@ mutant() { # NAME FROM TO [NEXT]
   cat -- "$TMP_ROOT/$1.edit" >"$script"
 }
 # shellcheck disable=SC2016 # each line is the script's own text, not expanded
-mutant read '    answer="$( (cd "$PROJECT_ROOT" && unset GH_REPO && github_read kendex_github_default_branch "$PROJECT_ROOT") 2>&1)" || rc=$?' '    answer=main'
+mutant read '    answer="$(GH_HOST="${GITHUB_CHECKOUT_REPO%%/*}" GH_REPO="${GITHUB_CHECKOUT_REPO#*/}" github_read kendex_github_default_branch "$PROJECT_ROOT" 2>&1)" || rc=$?' '    answer=main'
 # shellcheck disable=SC2016 # each line is the script's own text, not expanded
 mutant uncalled '    resolve_default_branch || exit 1' '    :' \
   '    # A default branch GitHub names can exist only as origin/NAME, after the'
@@ -172,6 +166,11 @@ echo "=== the default branch merged asks the forge about ==="
 while IFS='|' read -r label script env_words rc err reads base; do
   [[ -z "$label" ]] && continue
   if [[ "$label" == *"no record"* ]]; then git -C "$MAIN" remote set-head origin -d; fi
+  if [[ "$env_words" == "GH_SLUG=- "* ]]; then
+    git -C "$MAIN" remote set-url origin "$TMP_ROOT/origin.git"
+  else
+    git -C "$MAIN" remote set-url origin https://github.com/acme/widgets.git
+  fi
   got="$(run_verb "$script" "$env_words" merged lonely)"
   asked="$(sed -n 's/^pr list .*--base \([^ ]*\) .*/\1/p' "$GH_LOG" | paste -s -d , -)"
   assert_eq "$got base=${asked:--}" "rc=$rc err=$err reads=$reads base=$base" "$label"
@@ -182,10 +181,11 @@ must-fail: with the read replaced by main, develop's repository is asked about m
 a GH_REPO naming another repository still reads this checkout's default branch|real|GH_SLUG=acme/widgets GH_DEFAULT=develop GH_REPO=other/elsewhere|1|worktree-unmerged: lonely|1|develop
 WORKTREE_DEFAULT_BRANCH overrides, and GitHub is not asked|real|GH_SLUG=acme/widgets GH_DEFAULT=develop WORKTREE_DEFAULT_BRANCH=trunk|1|worktree-unmerged: lonely|0|trunk
 a default branch GitHub cannot name warns and takes git's record of origin's HEAD|real|GH_SLUG=acme/widgets GH_DEFAULT=FAIL|1|worktree-default-branch-unreadable: <root>;worktree-unmerged: lonely|1|main
-a checkout with no GitHub repository takes git's record of origin's HEAD|real|GH_SLUG=- GH_DEFAULT=develop|1|worktree-unmerged: lonely|0|main
+a checkout with no GitHub repository takes git's record of origin's HEAD|real|GH_SLUG=- GH_DEFAULT=develop|2|worktree-merge-unverified: lonely|0|-
 a failed GitHub read with no record refuses|real|GH_SLUG=acme/widgets GH_DEFAULT=FAIL|2|worktree-default-branch-unreadable: <root>;worktree-default-branch-unknown: <root>|1|-
 a checkout with no GitHub repository and no record refuses|real|GH_SLUG=- GH_DEFAULT=develop|2|worktree-default-branch-unknown: <root>|0|-
 ROWS
+git -C "$MAIN" remote set-url origin https://github.com/acme/widgets.git
 git -C "$MAIN" remote set-head origin main
 
 echo "=== a failed default-branch read names gh's words ==="
@@ -221,6 +221,7 @@ assert_eq "rc=$rc reads=$(grep -c '^api repos/' "$GH_LOG" || true) env=$(cat -- 
 # no default branch resolves, and only the create modes and the removals that
 # read one refuse.
 echo "=== with no default branch, only what reads it refuses ==="
+git -C "$MAIN" remote set-url origin "$TMP_ROOT/origin.git"
 git -C "$MAIN" remote set-head origin -d
 DETACHED="$TMP_ROOT/trees/detached"
 git -C "$MAIN" worktree add -q --detach "$DETACHED" main
@@ -247,6 +248,7 @@ DEV2="$TMP_ROOT/trees/dev2"
 assert_eq "$([[ -d $DEV2 ]] && echo kept || echo gone)" kept "the refused removal keeps dev2's tree"
 assert_eq "$(git -C "$MAIN" worktree list --porcelain | grep -Fxc "worktree $DEV2" || true)" 1 \
   "the refused removal keeps dev2's tree registered"
+git -C "$MAIN" remote set-url origin https://github.com/acme/widgets.git
 git -C "$MAIN" remote set-head origin main
 
 # The main checkout's develop now holds one commit origin/develop lacks, and

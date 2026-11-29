@@ -121,7 +121,8 @@ make_pair() {
   git init -q --bare "$ROOT/origin.git"
   git -C "$ROOT/origin.git" config gc.auto 0
   git -C "$ROOT/origin.git" config maintenance.auto false
-  git -C "$MAIN" remote add origin "$ROOT/origin.git"
+  git -C "$MAIN" config "url.$ROOT/origin.git.insteadOf" https://github.com/fixture/repo.git
+  git -C "$MAIN" remote add origin https://github.com/fixture/repo.git
   git -C "$MAIN" push -q -u origin main
   (cd "$MAIN" && "$WORKTREE_SCRIPT" create "$ISSUE" >/dev/null 2>&1)
 }
@@ -804,6 +805,7 @@ retained_output retained-output yes
 saved_script="$WORKTREE_SCRIPT"
 mkdir -p "$TMP_ROOT/output-control"
 cp -R "$PACKAGE_DIR" "$TMP_ROOT/output-control/worktree"
+cp -R "$PACKAGE_DIR/../github" "$TMP_ROOT/output-control/github"
 WORKTREE_SCRIPT="$TMP_ROOT/output-control/worktree/scripts/worktree"
 output_line='sed '\''s/^/  /'\'' <<<"$REBASE_OUTPUT" >&2'
 assert_eq "$(grep -cF "$output_line" "$WORKTREE_SCRIPT")" 2 "output control finds both captured-output relays"

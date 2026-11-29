@@ -14,8 +14,7 @@
 # launcher reads: 0 keeps the tree, 1 rebases it, 2 says the question went
 # unanswered.
 set -euo pipefail
-# The fixtures' origin is a local path that names no GitHub repository, so
-# the suite names the default branch.
+# The fixtures name their default branch without probing the API.
 export WORKTREE_DEFAULT_BRANCH=main
 # A pre-commit hook exports GIT_DIR and GIT_INDEX_FILE, which point every git
 # call below at the real repository; -C overrides neither.
@@ -101,7 +100,8 @@ git -C "$MAIN" add file.txt
 git -C "$MAIN" commit -q -m base
 printf 'WORKTREE_BASE_DIR="../trees"\n' >"$MAIN/.env.local"
 git init -q --bare "$TMP_ROOT/origin.git"
-git -C "$MAIN" remote add origin "$TMP_ROOT/origin.git"
+git -C "$MAIN" config "url.$TMP_ROOT/origin.git.insteadOf" https://github.com/fixture/repo.git
+git -C "$MAIN" remote add origin https://github.com/fixture/repo.git
 git -C "$MAIN" push -q -u origin main
 git -C "$MAIN" branch topic
 git -C "$MAIN" worktree add -q "$TMP_ROOT/trees/topic" topic
@@ -190,6 +190,11 @@ assert_eq "$(run_id detached "$TIP 42 $SQUASH" "$GH_PATH")" "rc=2 out= err=workt
 assert_eq "$(run_id lonely "$TIP 42 $SQUASH" "$GH_PATH")" "rc=0 out=<squash> err=" \
   "an id with no registered worktree is answered from the id's own branch name"
 
+git -C "$MAIN" remote set-url origin "$TMP_ROOT/origin.git"
+assert_eq "$(run "$TIP 42 $SQUASH" "$GH_PATH")" "rc=2 out= err=worktree-merge-unverified: topic" \
+  "a Git-only origin cannot use a GitHub squash result as merge proof"
+git -C "$MAIN" remote set-url origin https://github.com/fixture/repo.git
+
 echo
 echo "=== the credential the reads use ==="
 
@@ -252,6 +257,7 @@ echo "=== must-fail control: with the merge-commit check cut, an unreadable answ
 # nobody can resolve.
 mkdir -p "$TMP_ROOT/pkg"
 cp -R "$PACKAGE_DIR" "$TMP_ROOT/pkg/worktree"
+cp -R "$PACKAGE_DIR/../github" "$TMP_ROOT/pkg/github"
 MUTANT="$TMP_ROOT/pkg/worktree/scripts/worktree"
 assert_eq "$(grep -c 'if ! \[\[ "$oid" =~ \^\[0-9a-f\]{7,64}\$ \]\]; then' "$MUTANT")" "1" \
   "control finds the merge-commit check"
