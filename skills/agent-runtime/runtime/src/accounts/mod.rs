@@ -770,8 +770,7 @@ pub fn roster_for_pick(
     let model = req.model.as_deref().unwrap_or("");
     let billed = req.harness.billed(model);
     let named = billed.zip(req.lane.as_deref());
-    let use_declared_tokens =
-        billed == Some(Harness::Claude) && (req.opens_here || own_question(req));
+    let use_declared_tokens = billed.is_some_and(|billed| measures_declared_token(req, billed));
     roster_with(settings, provider, named, use_declared_tokens, now)
 }
 
@@ -821,18 +820,22 @@ fn provider_reading(row: &AccountRow) -> bool {
 /// provider's shared windows, its buckets as read,
 /// marked `scope: unread`, for every pick, a worker's and a controller's
 /// alike: the provider's line states no model window, so a pick that held
-/// out for one would find no Claude account it measures. The provider's words
+/// out for one would find no Claude account it measures. When a pick
+/// measures a declared local token, its own usage and refusals stand.
+/// The provider's words
 /// (`reserved`, `plan-ends`, `unified-status`), its Codex reset count, and
 /// its 5-hour window with its own reading age, where that window is the
 /// fuller and its reset ahead, stand whichever reading does, a row with no
-/// reading included. A Claude account keeps its local limit resets. An
+/// reading included. The provider's 5-hour window applies only where the
+/// pick measures no declared local token for that account. A Claude account
+/// keeps its local limit resets. An
 /// account with one reading keeps it. The roster reports both readings.
 ///
 /// A session that opens on this machine (`opens_here`) signs in as this
 /// machine reads the home's sign-in ([`usage::sign_in`] over `files`),
 /// never with the token a provider measured it through, read once per
-/// account: a held login or declared token lets the provider's reading
-/// stand, a sign-in nothing here reads leaves the account on this
+/// account: a held stored login lets the provider's reading stand,
+/// a sign-in nothing here reads leaves the account on this
 /// machine's own row, and an account holding none is no candidate, its rows
 /// dropped, as is a provider's row with no home listed here. A Claude
 /// successor reports why each dropped local candidate could not sign in.
@@ -881,6 +884,8 @@ fn resolve(
                         sign(&own),
                         Some(usage::SignIn::StoredLogin | usage::SignIn::TokenFile(_))
                     );
+                let measures_declared =
+                    own.harness == billed && files.declared(&own.config_dir).is_some();
                 let (reserved, plan_ends, limit_resets, rejected) = (
                     provider.reserved,
                     provider.plan_ends.clone(),
@@ -892,10 +897,12 @@ fn resolve(
                     provider.rejected,
                 );
                 let admission = provider.raw.get("unified_status").cloned();
-                let session = session_window(&provider)
+                let session = (!measures_declared)
+                    .then(|| session_window(&provider))
+                    .flatten()
                     .filter(|w| reset_epoch(w.resets_at.as_deref()).is_some_and(|at| at > now));
                 let session_age_s = provider.session_age_s;
-                let mut stands = if signed_in {
+                let mut stands = if signed_in && !measures_declared {
                     prefer(own, provider, billed, model)
                 } else {
                     own
@@ -2261,6 +2268,12 @@ fn own_question(req: &PickRequest) -> bool {
     req.for_overseer && req.lane.is_some()
 }
 
+/// Whether the pick measures the declared token of a configured Claude
+/// home. Only a session opening here also checks launch sign-in.
+fn measures_declared_token(req: &PickRequest, billed: Harness) -> bool {
+    billed == Harness::Claude && (req.opens_here || own_question(req))
+}
+
 /// Whether `req` leaves the account out by name: `--exclude-lane`'s
 /// directories, and the owner's exclusion, which keeps an account from
 /// every pick but a controller's question about its own account.
@@ -2277,10 +2290,8 @@ struct Resolved {
 /// What a pick for `req` reads of `rows` before it judges any account: the
 /// harness the request's model bills, and the rows resolved to the one
 /// reading per account a pick judges ([`resolve`]). `None` where the model
-/// bills no harness; the cause where the token files a session opening
-/// here on a Claude account signs in by do not read, since they are read
-/// whole before any account and a setting that does not read judges none,
-/// as the transfer refuses it.
+/// bills no harness. Where the request measures declared token files, an
+/// unreadable declaration refuses the whole pick, as the roster does.
 fn resolved(
     rows: &[AccountRow],
     req: &PickRequest,
@@ -2292,7 +2303,7 @@ fn resolved(
     let Some(billed) = req.harness.billed(model) else {
         return Ok(None);
     };
-    let files = if req.opens_here && billed == Harness::Claude {
+    let files = if measures_declared_token(req, billed) {
         usage::token_files(tokens).map_err(|e| e.to_string())?
     } else {
         usage::TokenFiles::none()

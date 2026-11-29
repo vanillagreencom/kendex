@@ -481,15 +481,15 @@ fn named(dir: &str, req: PickRequest) -> PickRequest {
 /// One sign-in reader decides for a session opening here: the overseer
 /// walk's choice, its 429 fallback, the caller's keep (its named pick)
 /// and the roster's reading of which row stands all read it, so a home
-/// signed in only by its declared token file is chosen on the provider's
+/// signed in only by its declared token file is chosen on that token's
 /// measured room and found by name. A declared token's 429 fallback also
 /// needs a held stored login. A home holding nothing it signs in with is none of these,
 /// whatever the provider measured. A declared file that holds no token is
 /// no sign-in even beside a stored login; a login nothing reads leaves the
 /// home on its own row.
 /// Each row: the case, the home's credential file, its declared token file,
-/// then whether the chooser picks the home on a provider row of room,
-/// whether the fallback takes it on a provider row refused with a 429, and
+/// then whether the chooser picks the home on a reading of room,
+/// whether the fallback takes it on a reading refused with a 429, and
 /// whether its named pick finds a record.
 #[test]
 fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
@@ -549,24 +549,29 @@ fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
         lane: lane.map(str::to_owned),
         ..claude(None)
     };
-    let listing = |provider: &str| {
-        let mut local = measured("tclaude", 0, 0);
+    let listing = |rate_limited: bool, declared: bool| {
+        let unmeasured = |row: &mut Value, status: &str| {
+            for key in ["headroom_pct", "wall", "session_5h_pct", "weekly_pct"] {
+                row[key] = Value::Null;
+            }
+            row["status"] = json!(status);
+            row["verdict"] = json!("unmeasured");
+            if status == "rate_limited" {
+                row["refused_endpoint"] = json!("usage");
+            }
+        };
+        let mut local = measured("tclaude", 30, 0);
         local["config_dir"] = json!(dir);
-        for key in ["headroom_pct", "wall", "session_5h_pct", "weekly_pct"] {
-            local[key] = Value::Null;
+        if !declared {
+            unmeasured(&mut local, "no_credentials");
+        } else if rate_limited {
+            unmeasured(&mut local, "rate_limited");
         }
-        local["status"] = json!("no_credentials");
-        local["verdict"] = json!("unmeasured");
         let mut remote = measured("tclaude", 20, 0);
         remote["config_dir"] = json!(dir);
         remote["measured_through"] = json!("host");
-        if provider == "429" {
-            for key in ["headroom_pct", "wall", "session_5h_pct", "weekly_pct"] {
-                remote[key] = Value::Null;
-            }
-            remote["status"] = json!("rate_limited");
-            remote["refused_endpoint"] = json!("usage");
-            remote["verdict"] = json!("unmeasured");
+        if rate_limited {
+            unmeasured(&mut remote, "rate_limited");
         }
         self::rows(&[local, remote], &world.settings)
     };
@@ -603,9 +608,11 @@ fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
                 now(),
             )
         };
-        let room = pick(&listing("room"), None);
-        let refused = pick(&listing("429"), None);
-        let named = pick(&listing("room"), Some(&dir));
+        let declared = matches!(declared, Token::Held);
+        let room_rows = listing(false, declared);
+        let room = pick(&room_rows, None);
+        let refused = pick(&listing(true, declared), None);
+        let named = pick(&room_rows, Some(&dir));
         assert_eq!(
             picked(&room),
             chosen.then(|| dir.clone()),
@@ -617,6 +624,127 @@ fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
             "{case}: {refused:?}"
         );
         assert_eq!(named != PickAnswer::NoRecord, found, "{case}: {named:?}");
+    }
+}
+
+/// The SSH provider's account line describes its own credential. The
+/// same home opens here on the local declared token. The chooser and the
+/// running controller's own reading use that token's usage and refusal.
+#[test]
+fn a_declared_claude_token_keeps_its_reading_in_an_ssh_fleet() {
+    let world = World::new(&[]);
+    let dir = world.dir("aclaude");
+    std::fs::create_dir_all(&dir).unwrap();
+    let token_path = world.path().join("local.token");
+    std::fs::write(&token_path, "local-declared-token\n").unwrap();
+    let tokens = Judged::of(
+        settings::ACCOUNT_TOKEN_FILES_KEY,
+        Ok(vec![(dir.clone(), token_path)]),
+    );
+    let settings = world.settings.accounts.get().unwrap();
+    let env = accounts::Env {
+        accounts: &world.settings.accounts,
+        account_state: &world.settings.account_state,
+        home: None,
+        copilot_home: None,
+        controller_preference: "",
+        account_tokens: &tokens,
+    };
+    let mut ctx = accounts::listing::Ctx::new(&env, &settings, now()).unwrap();
+    let session_reset = stamp(now() + 3600);
+    let weekly_reset = stamp(now() + 60 * 3600);
+    let local_room = || {
+        let mut local = measured("aclaude", 20, 10);
+        local["model_buckets"] = json!([{"label": "Opus", "pct": 20, "resets_at": weekly_reset}]);
+        local
+    };
+    let mut refused = measured("aclaude", 0, 0);
+    refused["status"] = json!("unreachable");
+    refused["detail"] = json!("usage query retry could not be run");
+    refused["refused_endpoint"] = json!("usage");
+    refused["verdict"] = json!("unmeasured");
+    for key in ["headroom_pct", "wall", "session_5h_pct", "weekly_pct"] {
+        refused[key] = Value::Null;
+    }
+    let provider_room = format!("model-pct=20\tmodel-label=Opus\tmodel-resets={weekly_reset}");
+    let provider_spent = format!(
+        "session-5h-pct=100\tsession-resets={session_reset}\tunified-status=allowed_warning\tplan-ends=2099-01-01"
+    );
+    let cases = [
+        (
+            measured("aclaude", 100, 10),
+            provider_room.as_str(),
+            "walled",
+            "walled",
+        ),
+        (local_room(), provider_spent.as_str(), "lane", "lane"),
+        (refused, provider_room.as_str(), "unmeasured", "unmeasured"),
+        (local_room(), "reserved=1", "reserved", "lane"),
+        (local_room(), "unified-status=rejected", "walled", "walled"),
+        (local_room(), "plan-ends=2020-01-01", "retired", "lane"),
+    ];
+    let pick = |rows: &[AccountRow], request: PickRequest| {
+        accounts::pick(
+            rows,
+            &request,
+            &FleetFacts::default(),
+            &settings,
+            &tokens,
+            now(),
+        )
+    };
+    for (mut local, fields, search, own) in cases {
+        local["config_dir"] = json!(dir);
+        let line = format!(
+            "account={dir}\tharness=claude\tweekly-pct=20\tweekly-resets={weekly_reset}\t{fields}"
+        );
+        let provider = accounts::batch::host_rows(&mut ctx, &line, "plan");
+        assert!(ctx.notes.is_empty(), "{:?}", ctx.notes);
+        let [provider] = provider.try_into().expect("one SSH account row");
+        let rows = rows(&[local, provider], &world.settings);
+        let launch = pick(
+            &rows,
+            PickRequest {
+                for_overseer: true,
+                opens_here: true,
+                ..claude(Some("opus"))
+            },
+        )
+        .reply();
+        if search == "lane" {
+            assert_eq!(launch["answer"], "lane", "{fields}: {launch}");
+            assert_eq!(launch["record"]["session_5h_pct"], 10, "{launch}");
+            assert_eq!(
+                launch["record"]["unified_status"], "allowed_warning",
+                "{launch}"
+            );
+        } else {
+            assert_eq!(
+                launch["record"]["exclusions"],
+                json!([{"config_dir": dir, "reason": search}]),
+                "{fields}: {launch}",
+            );
+        }
+        let current = pick(
+            &rows,
+            PickRequest {
+                for_overseer: true,
+                lane: Some(dir.clone()),
+                ..claude(Some("opus"))
+            },
+        )
+        .reply();
+        assert_eq!(current["answer"], own, "{fields}: {current}");
+        assert_eq!(current["record"]["measured_through"], "local", "{current}");
+        if own == "unmeasured" {
+            assert_eq!(
+                current["record"]["detail"], "usage query retry could not be run",
+                "{current}"
+            );
+        }
+        if search == "retired" {
+            assert_eq!(current["record"]["retire_date"], "2020-01-01", "{current}");
+        }
     }
 }
 
