@@ -54,7 +54,7 @@ Next replaces the visible page; final pages alone have `complete=true` and a nul
 
 ## Slack rendering
 
-`render` walks the active and set-aside pages at one revision. It prints the reading time, canonical counts and whole rows with the first sentence, age, asker, conversation link and approval status where present. The result begins with `kendex-owner-asks-v1` on its own line, followed by one JSON object for the Slack relay. A failed source or stale walk returns only a `cause` field in that object. The command exits zero so the relay can display the cause. A capture limit can omit whole rows while preserving their canonical counts.
+`render` walks the active and set-aside pages at one revision. It prints the reading time, canonical counts and whole rows with the first sentence, age, asker, conversation link and the status of the requested reply. The result begins with `kendex-owner-asks-v1` on its own line, followed by one JSON object for the Slack relay. A posting evidence read can fail while the asks remain readable. In that case the object includes `threadReadFailure` beside the rows, and stderr reports the cause for each failed checkout. When the page walk cannot complete, the object carries only `cause`. The command exits zero so the relay can display the cause. A capture limit can omit whole rows while preserving their canonical counts.
 
 ## Reply and Done
 
@@ -76,7 +76,7 @@ A Slack reply through a presentation already bound to an ask can arrive after cl
 
 New delegated presentations are on hold at every origin. Use the manual owner-ask route. The `present` command reads an existing receipt using the destination, repository root and ask id from the original mailbox event. An ask without a receipt returns `unavailable` and directs the caller to the manual route. A notice already waiting to post stays held.
 
-The `present` receipt carries a confirmed thread or `delivery: unconfirmed` when the relay has yet to establish it. A second presenter sees the first presentation's state. `deliver` reads replies bound to presentation notices and writes the owner's words to their original mailboxes with the Slack event's delivery identity. Run it from the home watch alongside `lane-mail owner-answers`. It reports undelivered replies until each originating mailbox confirms its copy. Repeating the command resumes unconfirmed deliveries.
+The `present` receipt carries a confirmed thread or `delivery: unconfirmed` when the posting evidence is missing, unreadable or retired. A second presenter sees the first presentation's state. `deliver` reads replies bound to presentation notices and writes the owner's words to their original mailboxes with the Slack event's delivery identity. Run it from the home watch alongside `lane-mail owner-answers`. It reports undelivered replies until each originating mailbox confirms its copy. Repeating the command resumes unconfirmed deliveries.
 
 ## Receipts and Later
 

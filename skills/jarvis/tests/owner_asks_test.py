@@ -310,12 +310,12 @@ class OwnerAsksContract(unittest.TestCase):
         ]
         mailbox["asks"] = [
             dict(template, id=f"ask-{index}", text=question, kind="ask",
-                 presentation={"presenter": presenter, "thread_ts": ts}, **fields)
-            for index, (question, fields, _, _) in enumerate(cases)
+                 presentation={"presenter": presenter, "thread_ts": ts, "thread": link}, **fields)
+            for index, (question, fields, link, _) in enumerate(cases)
         ]
         mailbox["outward"]["rows"] = mailbox["asks"]
-        mailbox["relay_threads"] = {
-            ask["id"]: {"presenter": presenter, "ts": ts, "url": link}
+        mailbox["relay_links"] = {
+            ask["id"]: link
             for ask, (_, _, link, _) in zip(mailbox["asks"], cases) if link
         }
         shown = {row["what"]: row for row in self.page()["rows"]}
@@ -900,12 +900,21 @@ class PublicOwnerAsks(MailWorld):
             self.elapse_window()
         result = subprocess.run(list(map(str, command)), env=self.env, text=True, input=payload,
                                 capture_output=True, cwd=self.home, timeout=20)
-        return result, json.loads(result.stdout)
+        output = result.stdout
+        if action == "render":
+            self.assertTrue(output.startswith(owner_asks.RENDER_HEADER), result.stderr + output)
+            output = output.removeprefix(owner_asks.RENDER_HEADER)
+        return result, json.loads(output)
 
     def test_canonical_empty_absence_and_unreadable_source(self):
         result, page = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual((page["activeCount"], page["snoozedCount"], page["rows"], page["complete"]), (0, 0, [], True))
+        result, document = self.run_cli("render")
+        self.assertEqual((result.returncode, document["revision"], document["rows"]), (0, page["revision"], []))
+        help_result = self.command([BASH, LIB.parent / "jarvis-session", "owner-asks", "render", "--help"], self.home)
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertIn("--home HOME", help_result.stdout)
         self.executable("kendex", "#!/bin/sh\nprintf 'kendex: registry=unreadable\\n' >&2\nexit 1\n")
         result, error = self.run_cli()
         self.assertNotEqual(result.returncode, 0)
@@ -916,6 +925,8 @@ class PublicOwnerAsks(MailWorld):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["key"], ["project-list", "refusal", "registry"])
         self.assertEqual(records[0]["destination"], "local")
+        result, unavailable = self.run_cli("render")
+        self.assertEqual((result.returncode, unavailable), (0, {"cause": error["cause"]}), result.stderr)
 
     def test_complete_discovery_preserves_registration_outcomes(self):
         for state in ("folder-not-found", "not-a-folder", "unreadable"):
@@ -1167,12 +1178,12 @@ os.execvp(argv[0], argv)
         mail = LIB.parents[2] / "mailbox/scripts/lane-mail"
         local_registry = self.registry.read_text()
         remote_registrations = remote_registry.read_text()
-        for destination, root, binding_root, channel, stamp in (
-            ("local", origin, linked, "C123", "1795800000.000001"),
-            ("ssh:fixture", remote, remote, "C456", "1795800000.000002"),
+        receipts = {}
+        for destination, root, binding_root, channel, stamp, options, question in (
+            ("local", origin, linked, "C123", "1795800000.000001", "A,B", "Which archive should we use?"),
+            ("ssh:fixture", remote, remote, "C456", "1795800000.000002", "yes,no", "Archive the files?"),
         ):
-            question = "Approval at " + destination
-            ask = self.mail(root, "ask", question, "--to", "owner", "--options", "a,b", "--reserved")
+            ask = self.mail(root, "ask", question, "--to", "owner", "--options", options, "--reserved")
             presenter = "slack:" + channel
             permalink = f"https://workspace.slack.com/archives/{channel}/p{stamp.replace('.', '')}"
             self.command([mail, "present", "--item", "overseer", "--id", ask, "--presenter", presenter],
@@ -1183,6 +1194,7 @@ os.execvp(argv[0], argv)
                 # A checkout record cannot replace the common mailbox's confirmed permalink.
                 self.write_relay_post(linked, ask, channel, presenter, stamp, permalink.replace("workspace.", "different."))
             expected[question] = permalink
+            receipts[destination] = (binding_root, presenter, stamp, ask, question, root)
             for registry, saved in ((self.registry, local_registry), (remote_registry, remote_registrations)):
                 registry.write_text(listing(*json.loads(saved), entry(self.root / "missing", "folder-not-found")))
             result, receipt = self.run_cli("present", None, None, "--destination", destination,
@@ -1194,7 +1206,27 @@ os.execvp(argv[0], argv)
         result, page = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual({row["what"]: row["link"]["url"] for row in page["rows"]}, expected)
-        self.assertTrue(all(row["statusText"].startswith("Type yes") for row in page["rows"]))
+        rows = {row["what"]: row for row in page["rows"]}
+        self.assertTrue(rows["Which archive should we use?"]["statusText"].startswith("Reply in the Slack thread"))
+        self.assertTrue(rows["Archive the files?"]["statusText"].startswith("Type yes"))
+        for destination, answer in (("local", "A"), ("ssh:fixture", "yes")):
+            binding_root, presenter, stamp, ask, question, root = receipts[destination]
+            if destination != "local":
+                self.command([mail, "present", "--item", "overseer", "--id", ask, "--presenter", presenter,
+                              "--thread-missing", "--thread-ts", stamp], binding_root).check_returncode()
+                result, receipt = self.run_cli("present", None, None, "--destination", destination,
+                                               "--root", binding_root, "--id", ask)
+                self.assertEqual((result.returncode, receipt["delivery"], receipt["thread"]),
+                                 (0, "unconfirmed", None), result.stderr)
+            result, page = self.run_cli()
+            row = next(row for row in page["rows"] if row["what"] == question)
+            self.assertEqual((row["kind"], row["askedBy"]["id"], row["state"]), ("jarvis-ask", "overseer", "open"))
+            self.assertEqual((row["link"] or {}).get("url"), expected[question] if destination == "local" else None)
+            self.assertEqual(row["threadRef"], rows[question]["threadRef"])
+            result, reply = self.act_cli("reply", row, "answer-" + destination, text=answer)
+            self.assertEqual((result.returncode, reply["kind"]), (0, "accepted"), result.stderr)
+            self.assertEqual([(record["re"], record["text"]) for record in self.box(root, "to-lane")
+                              if record["kind"] == "answer"], [(ask, answer)])
 
     def test_home_linked_thread_requires_a_current_exact_relay_record(self):
         linked = self.root / "home-linked"
@@ -1211,23 +1243,52 @@ os.execvp(argv[0], argv)
         args = [mail, "present", "--item", "overseer", "--id", ask, "--presenter", presenter]
         self.command(args, linked).check_returncode()
         self.command([*args, "--thread-url", url, "--thread-ts", stamp], linked).check_returncode()
-        for state in ("mismatch", "posted", "missing", "rebound"):
+        control = self.mail(self.home, "ask", "Other relay approval", "--to", "owner", "--options", "yes,no", "--reserved")
+        self.direct_presentation(self.home, control)
+        control_stamp = "1795800000.000002"
+        control_url = f"https://workspace.slack.com/archives/C123/p{control_stamp.replace('.', '')}"
+        self.command([mail, "present", "--item", "overseer", "--id", control, "--presenter", presenter,
+                      "--thread-url", control_url, "--thread-ts", control_stamp], self.home).check_returncode()
+        for state in ("mismatch", "posted", "missing", "rebound", "unreadable", "invalid-binding", "unbound"):
             with self.subTest(state=state):
+                home_journal = self.write_relay_post(self.home, control, channel, presenter, control_stamp, control_url)
+                with home_journal.open("a") as stream:
+                    stream.write(json.dumps(dict(json.loads(home_journal.read_text()), id=ask, thread=stamp, permalink=url)) + "\n")
                 journal = self.write_relay_post(linked, ask, channel, presenter, stamp, (
                     url.replace("workspace.", "different.") if state == "mismatch" else url))
+                binding = journal.with_name("binding.json")
                 if state == "missing":
                     with journal.open("a") as stream:
                         stream.write(json.dumps({"t": "resolved", "id": ask, "reason": "thread_not_found"}) + "\n")
                 if state == "rebound":
-                    binding = journal.with_name("binding.json")
                     binding.write_text(json.dumps(dict(json.loads(binding.read_text()), channel="C456")))
+                if state == "unreadable":
+                    journal.unlink()
+                    journal.mkdir()
+                if state == "invalid-binding":
+                    binding.write_text("{")
+                if state == "unbound":
+                    binding.unlink()
                 expected = url if state == "posted" else None
                 result, page = self.run_cli()
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                row, = page["rows"]
-                self.assertEqual((row["link"] or {}).get("url"), expected)
+                self.assertEqual({row["what"]: (row["link"] or {}).get("url") for row in page["rows"]},
+                                 {"Jarvis home approval": expected, "Other relay approval": control_url})
+                causes = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                          if line.startswith("jarvis-session: owner-asks-failure=")]
+                codes = {"unreadable": "root-poll-failed", "invalid-binding": "binding-invalid"}
+                self.assertEqual([(failure["destination"], failure["key"][-1]) for failure in causes],
+                                 [("local:" + str(linked), codes[state])] if state in codes else [])
+                if state in codes:
+                    result, document = self.run_cli("render")
+                    self.assertEqual((result.returncode, document["activeCount"]), (0, 2), result.stderr)
+                    self.assertIn(codes[state], document["threadReadFailure"])
                 result, receipt = self.run_cli("present", None, None, "--destination", "local", "--root", linked, "--id", ask)
                 self.assertEqual((result.returncode, receipt.get("thread")), (0, expected), result.stderr + result.stdout)
+                if state in codes:
+                    self.assertIn(codes[state], receipt["cause"])
+                if state == "unreadable":
+                    journal.rmdir()
 
     @staticmethod
     def write_relay_post(root, ask, channel, presenter, stamp, permalink, kind="ask"):
@@ -1663,10 +1724,21 @@ sys.exit(result.returncode)
 
     def test_presented_reply_recovers_at_both_delivery_boundaries(self):
         origin = make_project(self.root / "original")
+        linked = self.root / "home-linked"
+        self.command(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                      "commit", "-qm", "Fixture", "--allow-empty"], self.home).check_returncode()
+        self.command(["git", "worktree", "add", "--quiet", "--detach", linked], self.home).check_returncode()
+        self.registry.write_text(listing(self.home, entry(linked, main=self.home)))
         drop, broken = self.root / "drop", self.root / "broken"
+        remote_registry = self.root / "remote-registry"
+        self.register(remote_registry, origin)
         self.env.update(SSH_STREAM=str(self.root / "stream"), SSH_DROP=str(drop), SSH_BREAK=str(broken), SSH_BASH=BASH)
-        self.executable("ssh", "#!" + sys.executable + "\n" + self.DROPPING_SSH)
+        self.env["REMOTE_REGISTRY"] = str(remote_registry)
+        self.executable("ssh", "#!" + sys.executable + "\n" + 'import os, sys\n'
+                        'if sys.argv[2:] == ["kendex project list --json"]:\n'
+                        '    sys.stdout.write(open(os.environ["REMOTE_REGISTRY"]).read())\n    sys.exit()\n' + self.DROPPING_SSH)
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
+        self.tracker_api([])
         question = "Can the two changes ship?"
         ask = self.mail(origin, "ask", question, "--to", "owner", "--options", "first,both", "--reserved")
         mail = LIB.parents[2] / "mailbox/scripts/lane-mail"
@@ -1699,8 +1771,12 @@ sys.exit(result.returncode)
         self.assertEqual(self.box(self.home, "to-overseer"), [notice])
         thread = "https://workspace.slack.com/archives/C123/p1000001"
         self.command([mail, "present", "--item", "overseer", "--id", presenter, "--presenter", presenter,
-                      "--thread-url", thread, "--thread-ts", "1.000001"], self.home).check_returncode()
-        self.write_relay_post(self.home, presenter, "C123", presenter, "1.000001", thread, kind="notice")
+                      "--thread-url", thread, "--thread-ts", "1.000001"], linked).check_returncode()
+        self.write_relay_post(linked, presenter, "C123", presenter, "1.000001", thread, kind="notice")
+        result, page = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row, = page["rows"]
+        self.assertEqual((row["what"], row["link"]["url"]), (question, thread))
         self.registry.write_text(listing(self.home, entry(self.root / "unrelated", "folder-not-found")))
         result, receipt = self.run_cli("present", None, None, *args)
         self.assertEqual((result.returncode, receipt.get("delivery"), receipt.get("thread")),
@@ -2033,12 +2109,11 @@ def render_fixture(home, mode_file):
         mailbox, = mailbox_projection(home)["mailboxes"]
         ask, = mailbox["asks"]
         thread = "https://workspace.slack.com/archives/C123/p1793498400000001"
-        ask.update(kind="ask", reserved=True, presentation={
+        ask.update(kind="ask", reserved=True, options=["yes", "no"], presentation={
             "presenter": "slack:C123", "thread_ts": "1793498400.000001", "thread": thread,
         })
-        mailbox["relay_threads"] = [{ask["id"]: {
-            "url": thread, "ts": "1793498400.000001", "presenter": "slack:C123",
-        }}]
+        mailbox["relay_links"] = {ask["id"]: thread}
+        mailbox["thread_read_failures"] = ["Slack thread evidence at /fixture/relay could not be read (journal-invalid)."]
         source.data["mailboxes"] = [mailbox]
 
     class FixtureOwner(owner_asks.OwnerAsks):

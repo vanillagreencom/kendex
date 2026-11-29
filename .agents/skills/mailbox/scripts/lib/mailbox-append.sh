@@ -247,7 +247,9 @@ def owner_tracker_record($outcomes):
   | if .presentation != null then
       .id as $id
       | ([$outcomes[] | select(.re == $id and .kind == "owner-presented")] | last) as $post
-      | if $post != null then .presentation += {thread: $post.thread, thread_ts: $post.thread_ts} else . end
+      | if $post != null then
+          .presentation += ($post | {thread, thread_ts} + ({relay_root, thread_missing} | with_entries(select(.value != null))))
+        else . end
     elif .kind == "directive" and .parent.envelope != null then
       .id as $id
       | if any($outcomes[]; .re == $id and .kind == "owner-delivered")

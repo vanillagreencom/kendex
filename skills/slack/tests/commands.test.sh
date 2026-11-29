@@ -653,6 +653,7 @@ EOF
     assert_has "$rendered" 'Set aside · 1d ago · overseer:repo' "$surface shows age and original asker for the set-aside row"
     assert_has "$rendered" '<https://workspace.slack.com/archives/C123/p1793498400000001|Slack thread>' "$surface keeps the confirmed thread link"
     assert_has "$rendered" 'Type yes in the Slack thread' "$surface keeps approval status"
+    assert_has "$rendered" 'journal-invalid' "$surface shows the failed relay read beside the available rows"
     assert_eq "$(printf '%s\n' "$rendered" | awk '
       /^• Row [0-9][0-9] / {
         id = $3 + 0
@@ -692,11 +693,37 @@ EOF
   home_text="$(last_view)"
   for rendered in "$slash_text" "$home_text"; do
     assert_has "$rendered" 'secret-value' 'The display text is screened after decoding'
-    assert_lacks "$rendered" 'Near-limit ' 'No part of a refused reading reaches Slack'
+    assert_lacks "$rendered" 'Revision ' 'No heading from a refused reading reaches Slack'
+    assert_lacks "$rendered" 'Near-limit ' 'No row from a refused reading reaches Slack'
   done
   sk_relay_stop
   sk_bin_reset
 }
 owner_asks_rendering
+
+retired_presentation() {
+  local mode root channel id stamp
+  for mode in live replay; do
+    root="$(sk_new_root "retired-presentation-$mode")"
+    sk_bind "$root"
+    channel="$(sk_channel "$root")"
+    sk_poll "$root"
+    id="$(sk_lm "$root" ask --item overseer --to owner --reserved --options yes,no \
+      --file "$(sk_text retired-presentation 'Approve this step?')" | sed -n 's/^id=//p')"
+    sk_poll "$root"
+    stamp="$(sk_lm "$root" pending --item overseer --to owner | jq -er --arg id "$id" \
+      'select(.id == $id) | .presentation.thread_ts')"
+    sk_ctl /_test/delete "{\"channel\":\"$channel\",\"ts\":\"$stamp\"}" >/dev/null
+    if [ "$mode" = replay ]; then
+      # An earlier relay journaled the removal before mailbox retirement shipped.
+      jq -cn --arg id "$id" '{t:"resolved", id:$id, reason:"thread_not_found"}' >>"$(sk_journal "$root")"
+    fi
+    sk_poll "$root"
+    assert_eq "$(sk_lm "$root" pending --item overseer --to owner | jq -c --arg id "$id" \
+      'select(.id == $id) | [.presentation.thread_ts, .presentation.thread_missing]')" \
+      "[\"$stamp\",true]" "$mode: the relay retires the deleted Slack post and retains the open ask and its binding"
+  done
+}
+retired_presentation
 
 sk_summary
