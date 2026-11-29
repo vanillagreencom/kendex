@@ -531,10 +531,11 @@ pub struct DesiredState {
     /// a revision conflict. The rest it leaves out: a source that did not
     /// resolve, or not to a catalog, and an item its catalog does not
     /// offer or whose frontmatter will not read, since a lookup of one
-    /// readable item stands on its own catalog. Only the removal read
-    /// takes all of them as short and names them (`ops::read_ancestry`):
-    /// a removal decided on less than the catalogs carry could return once
-    /// they read. An apply reports each where it meets it.
+    /// readable item stands on its own catalog. The removal read names
+    /// every short read (`ops::read_ancestry`): a removal decided on less
+    /// than the catalogs carry could return once they read. Agent alias
+    /// migration also needs a complete expansion to infer the absence of
+    /// a legacy supplier. An apply reports each cause where it meets it.
     pub(super) short_reads: BTreeSet<String>,
     /// Compatibility stops the whole plan; ordinary unreadable sources do not.
     pub(super) catalog_refusal: Option<crate::error::CoreError>,
@@ -1021,7 +1022,9 @@ fn expand_with_agent_names(
     let (mut expansion, mut state) = expand(manifest)?;
     let mut effective = manifest.clone();
     let mut agent_names = std::mem::take(&mut state.agent_names);
-    agent_names.use_expansion(manifest, declarations, |name| {
+    let complete = state.declaration_status == super::DeclarationStatus::Complete
+        && state.short_reads.is_empty();
+    agent_names.use_expansion(manifest, declarations, complete, |name| {
         expansion.decl_of(ItemKind::Agent, name)
     });
     agent_names.references(&mut effective)?;

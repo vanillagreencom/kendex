@@ -6,13 +6,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{ensure_manifest_persisted, manifest_for_mutation};
-use crate::engine::{EngineReport, Held, PlanOptions, plan_scope};
+use crate::engine::{
+    CommandAssessment, EngineReport, Held, PlanOptions, plan_scope_with_advisories,
+};
 use crate::env::Env;
 use crate::error::{CoreError, Result};
 use crate::lock::{Lock, lock_path};
 use crate::manifest::{self, ItemDecl, Manifest, Method};
 use crate::model::{HarnessId, ItemKind, Scope};
-use crate::source::{self, find_item, list_items, source_config_for};
+use crate::source::{self, agent_names, find_item, list_items, source_config_for};
 
 #[derive(Debug, Default, Clone)]
 pub struct AddRequest {
@@ -159,6 +161,7 @@ pub(crate) struct PreparedAddition {
     declaring: BTreeSet<Held>,
     notes: Vec<String>,
     options: PlanOptions,
+    agent_names: agent_names::Uses,
 }
 
 impl PreparedAddition {
@@ -173,6 +176,7 @@ impl PreparedAddition {
             declaring: BTreeSet::new(),
             notes: Vec::new(),
             options: PlanOptions::for_additions([]),
+            agent_names: agent_names::Uses::default(),
         })
     }
 
@@ -229,6 +233,7 @@ impl PreparedAddition {
                 wanted,
                 notes,
                 &mut optional_offers,
+                &mut self.agent_names,
                 wanted.override_rev.as_deref().or(revision),
                 member_hold_at,
             )?);
@@ -280,7 +285,18 @@ impl PreparedAddition {
     }
 
     pub(crate) fn plan(self, env: &Env) -> Result<EngineReport> {
-        let mut report = plan_scope(env, &self.scope, &self.manifest, &self.lock, &self.options)?;
+        let mut report = plan_scope_with_advisories(
+            env,
+            &self.scope,
+            &self.manifest,
+            &self.lock,
+            &self.lock,
+            &self.options,
+            |state| {
+                CommandAssessment::Report.apply(state);
+                state.agent_names.extend(self.agent_names);
+            },
+        )?;
         report.notes.extend(self.notes);
         report
             .notes
@@ -398,6 +414,7 @@ fn add_from(
     wanted: &place::Wanted,
     notes: &mut Vec<String>,
     optional_offers: &mut Vec<(String, String)>,
+    agent_names: &mut agent_names::Uses,
     revision: Option<&str>,
     member_hold_at: Option<&str>,
 ) -> Result<BTreeSet<Held>> {
@@ -437,26 +454,12 @@ fn add_from(
         }
     }
 
+    let agents: Vec<_> = agents
+        .iter()
+        .map(|name| agent_names.add_request(name, &ready.provenance).to_owned())
+        .collect();
     if !request.no_auto_skills {
-        let available = list_items(&sealed, &config, ItemKind::Skill);
-        let mut expanded: BTreeSet<String> = skills.iter().cloned().collect();
-        for agent in &agents {
-            let path = find_item(&sealed, &config, ItemKind::Agent, agent).ok_or_else(|| {
-                CoreError::ItemNotInSource {
-                    name: agent.clone(),
-                    source_name: source_name.to_owned(),
-                }
-            })?;
-            let text = sealed.read_if_exists(&path)?.unwrap_or_default();
-            if let Ok(parsed) = crate::render::agent::parse_source_agent(&text) {
-                for skill in
-                    crate::mapping::upstream_skills(agent, parsed.role, &config, &available)
-                {
-                    expanded.insert(skill);
-                }
-            }
-        }
-        skills = expanded.into_iter().collect();
+        skills = skills_with_assignments(&sealed, &config, source_name, &agents, skills)?;
     }
 
     optional_offers.extend(optional_choices(
@@ -505,6 +508,7 @@ fn add_from(
                 lock,
                 kind,
                 &name,
+                &ready.provenance,
                 source_name,
                 request,
                 hold_at,
@@ -513,6 +517,35 @@ fn add_from(
         }
     }
     Ok(taken)
+}
+
+fn skills_with_assignments(
+    sealed: &crate::source_read::SealedSource,
+    config: &source::SourceConfig,
+    source_name: &str,
+    agents: &[String],
+    skills: Vec<String>,
+) -> Result<Vec<String>> {
+    let available = list_items(sealed, config, ItemKind::Skill);
+    let mut expanded: BTreeSet<String> = skills.into_iter().collect();
+    for agent in agents {
+        let path = find_item(sealed, config, ItemKind::Agent, agent).ok_or_else(|| {
+            CoreError::ItemNotInSource {
+                name: agent.clone(),
+                source_name: source_name.to_owned(),
+            }
+        })?;
+        let text = sealed.read_if_exists(&path)?.unwrap_or_default();
+        if let Ok(parsed) = crate::render::agent::parse_source_agent(&text) {
+            expanded.extend(crate::mapping::upstream_skills(
+                agent,
+                parsed.role,
+                config,
+                &available,
+            ));
+        }
+    }
+    Ok(expanded.into_iter().collect())
 }
 
 /// Declare each set this request installs whole, folding in the members it
@@ -645,14 +678,28 @@ fn declare(
     lock: &Lock,
     kind: ItemKind,
     name: &str,
+    provenance: &str,
     source_name: &str,
     request: &AddRequest,
     hold_at: Option<&str>,
 ) -> Result<()> {
     ensure_item_source(env, scope, manifest, lock, kind, name, source_name)?;
-    let decl = manifest
-        .declared_mut(kind)
-        .entry(name.to_owned())
+    let declarations = manifest.declared_mut(kind);
+    // Let the planner migrate an existing official declaration, including
+    // its consumer settings. Adding a second key would make it collide.
+    let key = if kind == ItemKind::Agent {
+        agent_names::legacy_name(name, provenance)
+            .filter(|old| {
+                declarations
+                    .get(*old)
+                    .is_some_and(|decl| decl.source == source_name)
+            })
+            .unwrap_or(name)
+    } else {
+        name
+    };
+    let decl = declarations
+        .entry(key.to_owned())
         .or_insert_with(|| ItemDecl::from_source(source_name));
     decl.source = source_name.to_owned();
     if let Some(harnesses) = &request.harnesses {

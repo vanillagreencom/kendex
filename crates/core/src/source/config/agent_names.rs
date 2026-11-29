@@ -26,6 +26,12 @@ pub(crate) fn resolve<'a>(name: &'a str, provenance: &str) -> &'a str {
         .unwrap_or(name)
 }
 
+pub(crate) fn legacy_name(name: &str, provenance: &str) -> Option<&'static str> {
+    ALIASES
+        .into_iter()
+        .find_map(|(old, new)| (name == new && resolve(old, provenance) == new).then_some(old))
+}
+
 fn publisher(manifest: &Manifest, source: &str) -> Publisher {
     crate::source::declared_provenance(manifest, source)
         .as_deref()
@@ -77,6 +83,7 @@ impl Uses {
         &mut self,
         manifest: &Manifest,
         declarations: &Self,
+        complete: bool,
         agent: impl Fn(&str) -> Option<ItemDecl>,
     ) {
         let mut enabled = manifest
@@ -90,9 +97,11 @@ impl Uses {
             .into_iter()
             .filter(|(old, new)| {
                 // An explicit old key chose its catalog. A derived old
-                // name keeps its spelling even when it is held back.
+                // name keeps its spelling even when it is held back. A
+                // short read cannot establish that a legacy owner is absent.
                 declarations.official.contains(old)
-                    || !self.held_back.contains_key(old)
+                    || complete
+                        && !self.held_back.contains_key(old)
                         && agent(old).is_none()
                         && agent(new).map_or(only_official, |decl| {
                             publisher(manifest, &decl.source) == Publisher::Kendex
@@ -107,6 +116,14 @@ impl Uses {
             .entry(name.to_owned())
             .or_default()
             .insert(setting.to_owned());
+    }
+
+    pub(crate) fn add_request<'a>(&mut self, name: &'a str, provenance: &str) -> &'a str {
+        let current = resolve(name, provenance);
+        if current != name {
+            self.record(name, "add: requested agent");
+        }
+        current
     }
 
     fn name(&mut self, name: &str, setting: &str) -> String {
@@ -299,6 +316,9 @@ impl Uses {
     }
 
     pub(crate) fn extend(&mut self, other: Self) {
+        // A manifest update can remove the item that proved its own alias,
+        // but the saved settings still need the decision from that pass.
+        self.official.extend(other.official);
         for (name, settings) in other.settings {
             self.settings.entry(name).or_default().extend(settings);
         }

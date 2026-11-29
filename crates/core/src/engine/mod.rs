@@ -213,7 +213,7 @@ fn assessed_desired_pass<'a>(
     lock: &Lock,
     lock_base: &Lock,
     options: &PlanOptions,
-    commands: CommandAssessment,
+    annotate: impl FnOnce(&mut desired::DesiredState),
 ) -> Result<(
     std::borrow::Cow<'a, Manifest>,
     desired::DesiredState,
@@ -224,7 +224,7 @@ fn assessed_desired_pass<'a>(
     // update reads from a copy with every other follower pinned at its
     // installed commit — the pins steer this pass and never reach the file.
     let (manifest, mut state, held) = desired_pass(env, scope, declared, lock, options)?;
-    commands.apply(&mut state);
+    annotate(&mut state);
     if lock_base.version == 11 {
         state.notes.push(
             "This scope has an expanded version 11 install record. An authorized apply or refresh rewrites it in compact version 12.".into(),
@@ -256,11 +256,25 @@ fn plan_scope_with_lock_base(
     options: &PlanOptions,
     commands: CommandAssessment,
 ) -> Result<EngineReport> {
+    plan_scope_with_advisories(env, scope, declared, lock, lock_base, options, |state| {
+        commands.apply(state);
+    })
+}
+
+fn plan_scope_with_advisories(
+    env: &Env,
+    scope: &Scope,
+    declared: &Manifest,
+    lock: &Lock,
+    lock_base: &Lock,
+    options: &PlanOptions,
+    annotate: impl FnOnce(&mut desired::DesiredState),
+) -> Result<EngineReport> {
     // Identity first: derived paths and the scope lock key off canonical.
     let scope = &scope.canonical();
     manifest::refuse_output_styles(env, scope, declared.output_styles.len())?;
     let (manifest, mut state, held) =
-        assessed_desired_pass(env, scope, declared, lock, lock_base, options, commands)?;
+        assessed_desired_pass(env, scope, declared, lock, lock_base, options, annotate)?;
     // Advisory scoring over what this plan would write, before the ops are
     // planned: the rows ride out on the report beside the plan.
     let safety = scoring::run(scope, &state);

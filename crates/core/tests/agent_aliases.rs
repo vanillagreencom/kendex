@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use crate::test_util::{rooted, source_path};
 use kendex_core::apply;
-use kendex_core::engine::{DeclarationStatus, EngineReport, adopt, audit, desired::native_dir};
+use kendex_core::engine::ops::{AddRequest, add, remove};
+use kendex_core::engine::{
+    Asked, DeclarationStatus, EngineReport, Held, adopt, audit, desired::native_dir,
+};
 use kendex_core::env::{Env, FakeOs};
 use kendex_core::manifest::{self, DEFAULT_SOURCE_REPO, HookAgents};
 use kendex_core::model::{HarnessId, ItemKind, Scope};
@@ -220,7 +223,7 @@ fn mixed_catalog_fixture(consumer: &str) -> Fixture {
     let third_party = fs::read_to_string(&third_party_config).unwrap();
     fs::write(
         third_party_config,
-        format!("{third_party}\n[bundles.reviewers]\nagents = ['generalist']\n"),
+        format!("{third_party}\n[bundles.reviewers]\nagents = ['generalist']\n[bundles.runners]\nagents = ['runtime']\n"),
     )
     .unwrap();
     fs::write(
@@ -357,6 +360,11 @@ fn suppression_follows_the_supplier_of_the_legacy_agent() {
             None,
             Some("runtime"),
         ),
+        (
+            "[bundles.runners]\nsource = 'cat'\n[suppressed]\nagent = ['engineer']",
+            Some("runtime"),
+            Some("engineer"),
+        ),
     ] {
         let f = mixed_catalog_fixture(declarations);
         let report = audit(&f.env, &f.scope).unwrap();
@@ -381,6 +389,196 @@ fn suppression_follows_the_supplier_of_the_legacy_agent() {
             );
         }
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_catalog_outage_cannot_reassign_a_kept_removed_agent() {
+    let mut readings = Vec::new();
+    for supplier in ["[bundles.reviewers]", "[skills.review]"] {
+        let f = mixed_catalog_fixture(&format!(
+            "[agents.maintainer]\nsource = 'official'\n{supplier}\nsource = 'cat'\n\
+             [agent-additional-instructions]\ngeneralist = 'Review for this project.'"
+        ));
+        let manifest = f.project.join("kendex.toml");
+        let settings = f.project.join("kendex.settings.toml");
+        let taxonomy = "[env]\nLINEAR_AGENT_LABELS = 'agent:generalist'\n";
+        fs::write(&settings, taxonomy).unwrap();
+        let agent = f.project.join(".claude/agents/generalist.md");
+        let report = audit(&f.env, &f.scope).unwrap();
+        apply::execute(&f.env, &report.plan).unwrap();
+        assert!(agent.is_file(), "{supplier}");
+        let report = remove(
+            &f.env,
+            &f.scope,
+            &["generalist".into()],
+            Some(ItemKind::Agent),
+            false,
+        )
+        .unwrap();
+        apply::execute(&f.env, &report.plan).unwrap();
+        assert!(!agent.exists(), "{supplier}");
+
+        let offline = f.source.with_extension("offline");
+        fs::rename(&f.source, &offline).unwrap();
+        for phase in ["offline", "restored"] {
+            if phase == "restored" {
+                fs::rename(&offline, &f.source).unwrap();
+            }
+            let report = audit(&f.env, &f.scope).unwrap();
+            apply::execute(&f.env, &report.plan).unwrap();
+            let saved = manifest::load_for_mutation(&manifest).unwrap().unwrap();
+            readings.push((
+                supplier,
+                phase,
+                saved.suppressed.get(&ItemKind::Agent).cloned(),
+                saved
+                    .agent_additional_instructions
+                    .get("generalist")
+                    .cloned(),
+                fs::read_to_string(&settings).unwrap(),
+                agent.exists(),
+            ));
+        }
+    }
+    let expected = |supplier, phase| {
+        (
+            supplier,
+            phase,
+            Some(vec!["generalist".to_owned()]),
+            Some("Review for this project.".to_owned()),
+            "[env]\nLINEAR_AGENT_LABELS = 'agent:generalist'\n".to_owned(),
+            false,
+        )
+    };
+    assert_eq!(
+        readings,
+        [
+            expected("[bundles.reviewers]", "offline"),
+            expected("[bundles.reviewers]", "restored"),
+            expected("[skills.review]", "offline"),
+            expected("[skills.review]", "restored"),
+        ]
+    );
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_qualified_legacy_add_changes_only_the_official_agent() {
+    for (declarations, third_party_installed, kept_removed) in [
+        ("[agents.generalist]\nsource = 'cat'", true, false),
+        (
+            "[bundles.reviewers]\nsource = 'cat'\n[suppressed]\nagent = ['generalist', 'maintainer']",
+            false,
+            true,
+        ),
+        (
+            "[agents.generalist]\nsource = 'official'\nenabled = false",
+            false,
+            false,
+        ),
+    ] {
+        let f = mixed_catalog_fixture(declarations);
+        // The legacy manifest in the last row has never been applied by a
+        // build that knows its replacement.
+        if third_party_installed {
+            let report = audit(&f.env, &f.scope).unwrap();
+            apply::execute(&f.env, &report.plan).unwrap();
+        }
+        let report = add(
+            &f.env,
+            &f.scope,
+            &AddRequest {
+                agents: vec!["official::generalist".into()],
+                ..AddRequest::default()
+            },
+        )
+        .unwrap();
+        let Asked::Named(asked) = &report.asked else {
+            panic!("Expected a named add");
+        };
+        assert_eq!(
+            asked.iter().collect::<Vec<_>>(),
+            [&Held::Item {
+                kind: ItemKind::Agent,
+                name: "maintainer".into()
+            }],
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.name == "generalist")
+        );
+        apply::execute(&f.env, &report.plan).unwrap();
+        let saved = manifest::load_for_mutation(&f.project.join("kendex.toml"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.agents["maintainer"].source, "official");
+        assert_eq!(
+            saved.agents["maintainer"].enabled,
+            third_party_installed || kept_removed
+        );
+        let agents_dir = f.project.join(".claude/agents");
+        assert_eq!(
+            agents_dir.join("generalist.md").is_file(),
+            third_party_installed
+        );
+        let names = saved
+            .suppressed
+            .get(&ItemKind::Agent)
+            .map_or(&[][..], Vec::as_slice);
+        assert!(
+            names
+                .iter()
+                .map(String::as_str)
+                .eq(kept_removed.then_some("generalist"))
+        );
+        assert_eq!(
+            saved
+                .agents
+                .get("generalist")
+                .map(|decl| decl.source.as_str()),
+            third_party_installed.then_some("cat")
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn an_upstream_skill_merge_keeps_the_first_pass_alias_proof() {
+    let f = mixed_catalog_fixture(
+        "[agents.generalist]\nsource = 'cat'\n[bundles.runners]\nsource = 'official'\n\
+         [agent-skills]\ngeneralist = []",
+    );
+    let report = audit(&f.env, &f.scope).unwrap();
+    apply::execute(&f.env, &report.plan).unwrap();
+    let manifest = f.project.join("kendex.toml");
+    let before = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{before}\n[suppressed]\nagent = ['engineer']\n"),
+    )
+    .unwrap();
+    let settings = f.project.join("kendex.settings.toml");
+    fs::write(&settings, "[env]\nLINEAR_AGENT_LABELS = 'agent:engineer'\n").unwrap();
+    let config = f.source.join("kendex.toml");
+    let before = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        before.replace("[agent-skills]", "[agent-skills]\ngeneralist = ['review']"),
+    )
+    .unwrap();
+
+    let report = audit(&f.env, &f.scope).unwrap();
+    apply::execute(&f.env, &report.plan).unwrap();
+    let saved = manifest::load_for_mutation(&manifest).unwrap().unwrap();
+    assert_eq!(saved.agent_skills["generalist"], ["review"]);
+    assert_eq!(saved.suppressed[&ItemKind::Agent], ["runtime"]);
+    assert_eq!(
+        fs::read_to_string(settings).unwrap(),
+        "[env]\nLINEAR_AGENT_LABELS = \"agent:runtime\"\n"
+    );
 }
 
 #[test]
