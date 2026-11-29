@@ -512,7 +512,7 @@ for variant in restore install derived-path; do
 YAML
       ) ;;
     derived-path)
-      steps="${steps/'runner.temp'/'runner.os'}" ;;
+      steps="${steps/runner.temp/runner.os}" ;;
   esac
   edit_workflow '    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v7\n      - run: cat ./tools/input.sh\n' \
     "$steps"$'\n'"$runner_cache_run"$'\n'
