@@ -1165,9 +1165,22 @@ git -C "$repo" add -A
 git -C "$repo" commit -qm 'a verified scanner before the test lane'
 scanner_base="$(git -C "$repo" rev-parse HEAD)"
 scanner_node_setup='      - uses: actions/setup-node@v7\n        with:\n          node-version: 24\n'
-for variant in cached no-contract wrong-owner indirect attributes wrong-path implicit-shell opaque-prefix setup-cache setup-cache-after; do
+scanner_command='          .agents/skills/commit-guards/scripts/install-gitleaks "$RUNNER_TEMP/gitleaks"\n'
+scanner_path_command='          echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"\n'
+for variant in commented extra-command comment-expression step-env cached no-contract wrong-owner indirect attributes wrong-path implicit-shell opaque-prefix setup-cache setup-cache-after; do
   git -C "$repo" checkout -qb "fixture-scanner-$variant" "$scanner_base"
   case "$variant" in
+    commented)
+      edit_workflow "$scanner_command" '          # Install the verified scanner.\n'"$scanner_command" \
+        "$scanner_path_command" '          # Expose it to subsequent steps.\n'"$scanner_path_command" ;;
+    extra-command)
+      edit_workflow "$scanner_command" '          # Install the verified scanner.\n'"$scanner_command" \
+        "$scanner_path_command" '          cat ./tools/check-fixed.sh\n'"$scanner_path_command" ;;
+    comment-expression)
+      edit_workflow "$scanner_command" '          # Runner note ${{ needs.changes.outputs.note }}\n'"$scanner_command" ;;
+    step-env)
+      edit_workflow '      - shell: bash\n        run: |\n' \
+        '      - shell: bash\n        env:\n          EVENT: ${{ github.event_name }}\n        run: |\n' ;;
     cached)
       cache_step=$(cat <<'YAML'
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -1210,6 +1223,32 @@ YAML
   git -C "$repo" add -A
   git -C "$repo" commit -qm "scanner $variant"
 done
+
+# The unit step passes CI metadata beside the literal Vitest command. A
+# change to an unrelated module inside web/ proves the graph completed.
+git -C "$repo" checkout -qb fixture-vitest-step-env "$static_base"
+edit_workflow '      lanes: ${{ steps.classify.outputs.lanes }}\n' \
+  '      lanes: ${{ steps.classify.outputs.lanes }}\n      changed_paths: ${{ steps.classify.outputs.changed_paths }}\n' \
+  '    steps:\n      - uses: actions/checkout@v7\n      - working-directory: web\n        run: ./node_modules/.bin/vitest run\n' \
+  '    strategy:\n      matrix:\n        shard: [1, 2]\n    steps:\n      - uses: actions/checkout@v7\n      - name: unit tests\n        working-directory: web\n        env:\n          EVENT: ${{ github.event_name }}\n          CLASSIFIED: ${{ needs.changes.result }}\n          CHANGED_PATHS: ${{ needs.changes.outputs.changed_paths }}\n          SHARD: ${{ matrix.shard }}\n        run: ./node_modules/.bin/vitest run\n'
+git -C "$repo" commit -qam 'Vitest step receives event, result, changed paths and shard'
+while IFS='|' read -r variant new; do
+  git -C "$repo" checkout -qb "fixture-vitest-step-env-$variant" fixture-vitest-step-env
+  edit_workflow '          EVENT: ${{ github.event_name }}\n' "$new"$'\n'
+  git -C "$repo" commit -qam "Vitest step metadata: $variant"
+done <<'ROWS'
+compound|          EVENT: ${{ github.event_name || 'push' }}
+embedded|          EVENT: event-${{ github.event_name }}
+adjacent|          EVENT: ${{ github.event_name }}${{ matrix.shard }}
+unsupported|          EVENT: ${{ github.ref }}
+path|          EVENT: /checkout/event.txt
+option|          NODE_OPTIONS: -r./event.cjs
+bash-env|          BASH_ENV: ${{ needs.changes.outputs.changed_paths }}
+node-options|          NODE_OPTIONS: ${{ needs.changes.outputs.changed_paths }}
+npm-config|          npm_config_userconfig: ${{ needs.changes.outputs.changed_paths }}
+loader|          LD_PRELOAD: ${{ needs.changes.outputs.changed_paths }}
+path-key|          PATH: ${{ needs.changes.outputs.changed_paths }}
+ROWS
 
 # A consumer whose Rust and Vitest jobs the reader refuses keeps a reasoned
 # claim for each, beside a shell lane it proves. The Vitest job reads a file
@@ -2185,6 +2224,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     vitest-alias-link) base="$(git -C "$repo" rev-parse fixture-vitest-alias-link)" ;;
     vitest-alias-*|vitest-setup-import) base="$vitest_literal_base" ;;
     vitest-ts-paths-shadow) base="$(git -C "$repo" rev-parse fixture-vitest-ts-paths)" ;;
+    vitest-step-env*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     vitest-ts-paths|vitest-computed-config|vitest-process|vitest-fetch|vitest-import-meta|vitest-node-builtin|vitest-file-url|\
     vitest-setup-suffix|vitest-pruned-alias|vitest-comment-boundary|vitest-scratch-path)
       base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
@@ -2525,15 +2565,17 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         "$(dispatch_workflow_jobs "$repo" "$SANDBOX/action" "$base" "$head" "$event" guards test)" ;;
     scanner-*)
       case "$label" in
-        scanner-direct) scanner_verdict=false; scanner_cause='' ;;
+        scanner-direct|scanner-commented) scanner_verdict=false; scanner_cause='' ;;
         scanner-prefix|scanner-tail) scanner_verdict=true; scanner_cause='' ;;
         scanner-installer-input) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=changed-installer-input' ;;
         scanner-cached) scanner_verdict=true; scanner_cause='opaque-gitleaks-cache-restore' ;;
         scanner-no-contract) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=installer-contract' ;;
         scanner-indirect|scanner-wrong-owner) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=installer-ownership' ;;
         scanner-attributes) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=installer-attributes' ;;
-        scanner-wrong-path) scanner_verdict=true; scanner_cause='opaque-runner' ;;
-        scanner-implicit-shell) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=step-context' ;;
+        scanner-wrong-path|scanner-extra-command|scanner-comment-expression)
+          scanner_verdict=true; scanner_cause='opaque-runner' ;;
+        scanner-implicit-shell|scanner-step-env)
+          scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=step-context' ;;
         scanner-opaque-prefix) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=unproved-prefix' ;;
         scanner-setup-cache|scanner-setup-cache-after)
           scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=cache-capable-setup' ;;
@@ -2626,6 +2668,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-runner-fixed-after-pnpm) refused_jobs='job=web cause=pnpm-config-unread' ;;
     literal-step-if-computed) refused_jobs='job=web cause=opaque-step-condition' ;;
     literal-step-env-computed) refused_jobs='job=web cause=opaque-step-env' ;;
+    vitest-step-env-*) refused_jobs='job=web cause=opaque-step-env' ;;
     literal-job-env-computed) refused_jobs='job=web cause=opaque-job-env' ;;
     literal-job-path) refused_jobs='job=web cause=opaque-job-env' ;;
     npm-run-claimed-*|npm-install-script-incomplete) refused_jobs='job=web cause=opaque-npm-job' ;;
@@ -2762,6 +2805,10 @@ event-gate|tools/input.sh|true||false|false
 event-gate-unguarded|tools/input.sh||||
 vg-gates|tools/other/context.sh||||
 scanner-direct|tools/other/context.sh||||
+scanner-commented|tools/other/context.sh||||
+scanner-extra-command|tools/other/context.sh||||
+scanner-comment-expression|tools/other/context.sh||||
+scanner-step-env|tools/other/context.sh||||
 scanner-prefix|tools/check-fixed.sh||||
 scanner-tail|tools/check.sh||||
 scanner-installer-input|.agents/skills/commit-guards/scripts/install-gitleaks||||
@@ -2823,6 +2870,18 @@ cargo-tool-failure|tools/input.sh|true|true|true|true
 vitest-owner-unresolved|.codex/skills/math/SKILL.md|true||true|true|merge_group|true,derived-reach
 vitest-changed-unread|web/back\slash.mjs|false||true|false
 vitest-import|web/café.mjs|false||true|false
+vitest-step-env|web/spare-é.mjs|false||false|false
+vitest-step-env-compound|web/spare-é.mjs|false||true|false
+vitest-step-env-embedded|web/spare-é.mjs|false||true|false
+vitest-step-env-adjacent|web/spare-é.mjs|false||true|false
+vitest-step-env-unsupported|web/spare-é.mjs|false||true|false
+vitest-step-env-path|web/spare-é.mjs|false||true|false
+vitest-step-env-option|web/spare-é.mjs|false||true|false
+vitest-step-env-bash-env|web/spare-é.mjs|false||true|false
+vitest-step-env-node-options|web/spare-é.mjs|false||true|false
+vitest-step-env-npm-config|web/spare-é.mjs|false||true|false
+vitest-step-env-loader|web/spare-é.mjs|false||true|false
+vitest-step-env-path-key|web/spare-é.mjs|false||true|false
 vitest-package-sibling|.codex/skills/math/sibling.mjs|||true||merge_group|true,derived-reach
 vitest-copilot-sibling|.github/skills/math/sibling.mjs|||true||merge_group|true,derived-reach
 vitest-disabled-sibling|.github/skills/math/sibling.mjs|||true|
