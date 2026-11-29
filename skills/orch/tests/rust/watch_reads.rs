@@ -1017,6 +1017,63 @@ const BOTH_PARKED: [(&str, &str, &str); 2] =
     [("KEN-1", "7", "owner/repo"), ("KEN-2", "8", "owner/repo")];
 
 #[test]
+fn a_dependency_only_park_finds_its_own_merge_on_the_relaunched_branch() {
+    if !isolated_row("a_dependency_only_park_finds_its_own_merge_on_the_relaunched_branch") {
+        return;
+    }
+    let mut world = World::new();
+    quiet_github(&mut world);
+    let relaunched_at = "2026-09-20T11:15:00Z";
+    let mut dependency = merged_pull(8, "ken-3");
+    dependency["merged_at"] = json!(relaunched_at);
+    world.gh("repos/owner/repo/pulls/8", json!({"body": dependency}));
+    let mut fleet = world.fleet();
+    fleet["lanes"] = json!([{
+        "item": "KEN-3", "status": "parked", "repo": "owner/repo",
+        "host": "cloud", "launched_at": "2026-09-20T11:00:00Z",
+        "session_since": "2026-09-20T11:00:00Z",
+        "parked": {"until_pr": 8, "repo": "owner/repo", "head": "parked-head"}
+    }]);
+    world.write_fleet(&fleet);
+    let mut body = github::body(world.github_context(
+        world.settings(&[("LINEAR_TEAM", "")]),
+        None,
+        &["owner/repo"],
+        Shared::default(),
+    ));
+    let clock = FakeClock::new();
+    let mut baseline = Baseline::default();
+    let now = agent_runtime::clock::epoch_secs("2026-09-20T11:30:00Z").unwrap();
+    let parked = pass_as(Duty::GitHub, &mut body, &mut baseline, &clock, now).unwrap();
+    assert_eq!(parked_merged(&parked), [("KEN-3", "8", "owner/repo")]);
+    assert_eq!(baseline.get(github::MERGED_ROW, "KEN-3"), None);
+
+    let mut old_merge = merged_pull(7, "ken-3");
+    old_merge["merged_at"] = json!("2026-09-20T11:10:00Z");
+    world.gh(
+        "repos/owner/repo/pulls?state=closed&head=owner%3Aken-3&per_page=100&page=1",
+        json!({"body": [old_merge, dependency, merged_pull(9, "ken-3")]}),
+    );
+    // Relaunch moves the park to pending_pr and refreshes session_since.
+    let lane = &mut fleet["lanes"][0];
+    lane.as_object_mut().unwrap().remove("parked");
+    lane["status"] = json!("running");
+    lane["session_since"] = json!(relaunched_at);
+    lane["pending_pr"] =
+        json!({"pr": null, "until_pr": 8, "repo": "owner/repo", "head": "parked-head"});
+    world.write_fleet(&fleet);
+    let merged = pass_as(Duty::GitHub, &mut body, &mut baseline, &clock, now + 240).unwrap();
+    assert_eq!(rendered(&merged), ["EVENT merged 9 ken-3 owner/repo"]);
+    let merge_at = agent_runtime::clock::epoch_secs("2026-09-20T11:20:00Z").unwrap();
+    assert_eq!(
+        baseline.get(github::MERGED_ROW, "KEN-3"),
+        Some(format!("owner/repo#9@{merge_at}").as_str())
+    );
+    let standing = pass_as(Duty::GitHub, &mut body, &mut baseline, &clock, now + 480).unwrap();
+    assert!(standing.events.is_empty());
+}
+
+#[test]
 fn parked_merges_fall_back_to_github_only_without_a_linear_team() {
     if !isolated_row("parked_merges_fall_back_to_github_only_without_a_linear_team") {
         return;

@@ -676,9 +676,12 @@ struct MergeItem {
     parked_key: Option<String>,
     /// The dependency's `(repo, number)` the record is parked until.
     until: Option<(String, u64)>,
-    /// A record carrying a dependency: its own `(repo, number)`, read by
-    /// number rather than searched.
+    /// A record carrying a dependency: its own repository and any
+    /// recorded pull request number.
     own: Option<(String, Option<u64>)>,
+    /// A relaunch starts a new attempt on the same branch. Earlier merges
+    /// on that branch cannot deliver it.
+    resumed_at: Option<u64>,
 }
 
 fn merge_items(lanes: &[Lane]) -> Vec<MergeItem> {
@@ -719,6 +722,11 @@ fn merge_items(lanes: &[Lane]) -> Vec<MergeItem> {
             parked_key,
             until,
             own,
+            resumed_at: lane
+                .session_since
+                .as_deref()
+                .filter(|_| parked.is_none())
+                .and_then(clock::epoch_secs),
         });
     }
     out
@@ -1185,9 +1193,9 @@ pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> Finishe
 }
 
 /// One lane item's own merged pull requests at or after the floor, per
-/// repository, as `(number, repository, merge epoch)`: its recorded pull request by
-/// number where its record carries a dependency, else its head branch and
-/// its mentions.
+/// repository, as `(number, repository, merge epoch)`. A dependency park
+/// names its own pull request by number. After relaunch without one, read
+/// the lane's branch in its repository for this attempt.
 fn own_merges(
     gh: &Gh,
     entry: &MergeItem,
@@ -1202,29 +1210,39 @@ fn own_merges(
             .as_deref()
             .and_then(|k| k.strip_prefix(&format!("{repo}#")))
             .and_then(|n| n.parse::<u64>().ok());
-        let pulls: Vec<Pull> = if let Some((own_repo, own_pr)) = &entry.own {
-            if own_repo != repo {
-                continue;
+        let (pulls, branch_since) = match &entry.own {
+            Some((own_repo, _)) if own_repo != repo => continue,
+            Some((_, Some(pr))) => {
+                let path = format!("repos/{repo}/pulls/{pr}");
+                let pull = gh.object::<Pull>("merged", &path)?.ok_or_else(|| {
+                    refused("github-read-failed", &[("read", "merged"), ("path", &path)])
+                })?;
+                (vec![pull], None)
             }
-            let Some(pr) = own_pr else { continue };
-            let path = format!("repos/{repo}/pulls/{pr}");
-            match gh.object::<Pull>("merged", &path)? {
-                Some(pull) => vec![pull],
-                None => {
-                    return Err(refused(
-                        "github-read-failed",
-                        &[("read", "merged"), ("path", &path)],
-                    ));
-                }
+            Some((_, None)) => {
+                let Some(since) = entry.resumed_at else {
+                    continue;
+                };
+                (
+                    branch_pulls(gh, repo, &entry.item, "closed", "merged")?,
+                    Some(since),
+                )
             }
-        } else {
-            own_pulls(gh, repo, &entry.item, inputs.since_iso)?
+            None => (own_pulls(gh, repo, &entry.item, inputs.since_iso)?, None),
         };
         for pull in pulls {
+            if branch_since.is_some()
+                && (!pull.head.branch.eq_ignore_ascii_case(&entry.item)
+                    || entry.until.as_ref().is_some_and(|(until_repo, until)| {
+                        until_repo == repo && *until == pull.number
+                    }))
+            {
+                continue;
+            }
             if !lane_own(&pull, &entry.item, owner, recorded_pr) {
                 continue;
             }
-            let Some(at) = merged_at(&pull, inputs.since) else {
+            let Some(at) = merged_at(&pull, inputs.since.max(branch_since)) else {
                 continue;
             };
             if !hits.iter().any(|(n, r, _)| *n == pull.number && r == repo) {
