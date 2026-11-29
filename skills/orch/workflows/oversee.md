@@ -298,7 +298,7 @@ Launch, follow and re-arm the watch's reader as [watch-delivery.md](../reference
 - Judgement rules for every event: [oversee-events.md § Judgement rules](../references/oversee-events.md#judgement-rules).
 - Handling per event kind: [oversee-events.md § Event kinds](../references/oversee-events.md#event-kinds).
 - A direct push: the lane's close records its merge cycle from the `close-lane` request's `delivery`, `{"commit":{"commit":"[SHA]"}}`. Name the pushed commit there per [oversee-events.md § Direct-push cycle records](../references/oversee-events.md#direct-push-cycle-records).
-- A lane that asks for a path outside its admitted set: [lane-launch.md § Shared files](../references/lane-launch.md#shared-files).
+- A lane that asks to widen its admitted set or confirms paths it can release takes [lane-launch.md § Shared files](../references/lane-launch.md#shared-files).
 
 ### Parking a merge wait
 

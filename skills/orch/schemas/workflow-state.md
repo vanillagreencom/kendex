@@ -389,7 +389,7 @@ The members' rules, in the table's order:
 - `restart_closed`: on a `stopped` lane, `lane relaunch` sends the launch alone, and `jarvis-session resume` selects the lane beside the `running` ones ([lane-directive.md § Recovery relaunch](../references/lane-directive.md#recovery-relaunch)).
 - `reservation`: `reserve-lane` or `park-lane` writes it; a relaunch, `release-lane` and a confirmed close drop it.
 - `touched`, `in_scope`, `carried`: [lane-directive.md § Launch gate](../references/lane-directive.md#launch-gate) and [§ Caps](../references/lane-directive.md#caps) state the judgement.
-- `touched_excluded`: narrowing writes it, including an empty array when the lane releases its last included path. A relaunch keeps it. A fresh launch over a `done` record clears it. [lane-launch.md § Shared files](../references/lane-launch.md#shared-files) owns the command and its brief.
+- `touched_excluded`: narrowing writes an array to mark the narrowed set. The array can be empty with or without paths left in `touched`. A relaunch keeps it. A fresh launch over a `done` record clears it. [lane-launch.md § Shared files](../references/lane-launch.md#shared-files) owns the command and its brief.
 - `unbounded`: a join or `admit-paths` writes it over a record that renders no `Admitted paths:` line, and while it stands the record renders none. A relaunch keeps it; a launch over a `done` record, judged afresh, removes it.
 - `obligation`: the parent pair is named together or null together.
 - `obligation`: a launch binds it on a record that carries none.

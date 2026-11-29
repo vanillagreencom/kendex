@@ -657,6 +657,30 @@ pub struct NarrowedPaths {
     pub exclude: Vec<String>,
 }
 
+/// The two persisted arrays of a lane's path set. An empty exclusion
+/// array marks a narrowed set, even if the included paths are also empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanePaths {
+    #[serde(rename = "touched", default, skip_serializing_if = "Option::is_none")]
+    include: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "touched_excluded"
+    )]
+    exclude: Option<Vec<String>>,
+}
+
+fn lane_paths<'de, D>(deserializer: D) -> std::result::Result<Option<LanePaths>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Deserialize the group before deciding whether it is absent. An
+    // optional flattened group can otherwise turn a bad field into None.
+    let paths = LanePaths::deserialize(deserializer)?;
+    Ok((paths.include.is_some() || paths.exclude.is_some()).then_some(paths))
+}
+
 /// One `lanes[]` record as read. The named fields are the ones the lane
 /// operations read or write; `extra` carries the rest for a report. Only
 /// `item` and `status` are required, the two every reader selects on; a
@@ -748,8 +772,12 @@ pub struct Lane {
     /// `read_only`, Ancestor gate and tier, and the set meets the holders
     /// standing now as a running lane's added path does. `None` on a record
     /// written with no judgement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub touched: Option<Vec<String>>,
+    #[serde(
+        flatten,
+        deserialize_with = "lane_paths",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub touched: Option<LanePaths>,
     /// The paths the launch named in scope: a file the brief names as an
     /// append-only addition, left out of the overlap judgement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -758,26 +786,8 @@ pub struct Lane {
     /// with the lane's branch beside `item`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carried: Vec<Carried>,
-    #[serde(flatten, deserialize_with = "lane_extra")]
+    #[serde(flatten)]
     pub extra: Map<String, Value>,
-}
-
-fn lane_extra<'de, D>(deserializer: D) -> std::result::Result<Map<String, Value>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let extra = Map::<String, Value>::deserialize(deserializer)?;
-    if let Some(excluded) = extra.get(TOUCHED_EXCLUDED)
-        && !excluded.is_null()
-        && !excluded
-            .as_array()
-            .is_some_and(|paths| paths.iter().all(Value::is_string))
-    {
-        return Err(serde::de::Error::custom(
-            "touched_excluded must be an array of paths",
-        ));
-    }
-    Ok(extra)
 }
 
 // The one reading of a lane's channel the runtime makes.
@@ -800,29 +810,25 @@ impl Lane {
 
     pub(crate) fn narrowed_paths(&self) -> Option<NarrowedPaths> {
         Some(NarrowedPaths {
-            exclude: self
-                .touched_excluded()?
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
+            exclude: self.touched_excluded()?.to_vec(),
             include: self.admitted_paths()?.to_vec(),
         })
     }
 
     /// The decoded exclusions. An empty array still marks a narrowed set.
-    pub(crate) fn touched_excluded(&self) -> Option<&[Value]> {
-        self.extra
-            .get(TOUCHED_EXCLUDED)
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
+    pub(crate) fn touched_excluded(&self) -> Option<&[String]> {
+        self.touched.as_ref()?.exclude.as_deref()
+    }
+
+    pub(crate) fn touched_paths(&self) -> Option<&[String]> {
+        self.touched.as_ref()?.include.as_deref()
     }
 
     pub(crate) fn admitted_paths(&self) -> Option<&[String]> {
         if self.extra.get(UNBOUNDED).and_then(Value::as_bool) == Some(true) {
             return None;
         }
-        let paths = self.touched.as_deref()?;
+        let paths = self.touched_paths()?;
         if self.read_only || (paths.is_empty() && self.touched_excluded().is_none()) {
             return None;
         }

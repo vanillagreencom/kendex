@@ -410,7 +410,7 @@ pub(super) enum Launch<'r> {
     First(&'r Path),
     /// A recorded lane's relaunch, bound on its own ([`bound`]): it carries
     /// its own record's work, so it never joins another lane.
-    Relaunch(&'r [Value]),
+    Relaunch(&'r [String]),
     /// Paths a running lane adds, bound when it was admitted.
     Added,
 }
@@ -440,14 +440,12 @@ pub(super) struct Judged {
     pub checkout_common: Option<PathBuf>,
 }
 
-/// A live holder before its review that a first launch ships with, at its
-/// index among the judged lanes, and what tied them: a shared path, or the
-/// candidate's launch blockers the holder carries. The tie is the refusal
-/// the launch answers where the holder turns out to own a pull request.
+/// A live holder a first launch ships with, or the live carrier of a
+/// launch that already joined. Replaying the reply admits no paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Join {
     pub holder: usize,
-    tie: Tie,
+    replayed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -488,9 +486,9 @@ fn join_unreachable(
     Error::from(agent_runtime::Error::refused("join-unreachable", &fields))
 }
 
-impl Join {
+impl Tie {
     fn refusal(&self, item: &str, holder: &str) -> Error {
-        match &self.tie {
+        match self {
             Tie::File(file) => Error::LaunchOverlap {
                 item: item.to_owned(),
                 file: file.clone(),
@@ -912,7 +910,7 @@ fn folders(root: Option<&Path>, entries: &[String]) -> Vec<String> {
 #[derive(Clone, Copy)]
 struct PathSet<'a> {
     include: &'a [String],
-    exclude: &'a [Value],
+    exclude: &'a [String],
 }
 
 impl<'a> PathSet<'a> {
@@ -924,7 +922,7 @@ impl<'a> PathSet<'a> {
     }
 
     fn exclusions(self) -> impl Iterator<Item = &'a str> {
-        self.exclude.iter().filter_map(Value::as_str)
+        self.exclude.iter().map(String::as_str)
     }
 
     // A separately admitted descendant can restore part of a release.
@@ -937,7 +935,7 @@ impl<'a> PathSet<'a> {
 impl<'a> From<&'a Lane> for PathSet<'a> {
     fn from(lane: &'a Lane) -> Self {
         Self {
-            include: lane.touched.as_deref().unwrap_or_default(),
+            include: lane.touched_paths().unwrap_or_default(),
             exclude: lane.touched_excluded().unwrap_or_default(),
         }
     }
@@ -970,11 +968,60 @@ fn shared(a: PathSet, b: PathSet, scope: &[String]) -> Vec<String> {
 /// Whether a holder record belongs to the request's repository: both name
 /// the same one, case apart, or neither names one, the fleet's own.
 fn same_repo(lane: &Lane, repo: Option<&str>) -> bool {
-    match (lane.repo.as_deref(), repo) {
+    repos_match(lane.repo.as_deref(), repo)
+}
+
+fn repos_match(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
         (None, None) => true,
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
         (None, Some(_)) | (Some(_), None) => false,
     }
+}
+
+/// A replay can still be a join even after every original tie was released.
+fn joined_carrier(
+    lanes: &[Lane],
+    intents: &[Intent],
+    a: &Admission,
+    env: &Env,
+    host: &Host,
+) -> Result<Option<usize>> {
+    let carriers = lanes.iter().enumerate().filter(|(_, lane)| {
+        holds(lane, a.repo)
+            && lane.carried.iter().any(|entry| {
+                entry.item == a.item
+                    && entry.tracker.as_deref() == a.tracker
+                    && repos_match(entry.repo.as_deref(), a.repo)
+            })
+    });
+    let mut first: Option<(usize, &Lane)> = None;
+    for (index, carrier) in carriers {
+        match holding(carrier, intents, env, host) {
+            Holding::Yields => continue,
+            Holding::Unknown(cause) => {
+                return Err(Error::HolderUnreadable {
+                    item: a.item.to_owned(),
+                    holder: carrier.item.clone(),
+                    read: "identity",
+                    cause,
+                });
+            }
+            Holding::Live => {}
+        }
+        if let Some((_, first)) = first {
+            return Err(Error::from(agent_runtime::Error::refused(
+                "join-carrier-ambiguous",
+                &[
+                    ("item", a.item),
+                    ("holder", &first.item),
+                    ("other_holder", &carrier.item),
+                ],
+            )));
+        }
+        first = Some((index, carrier));
+    }
+    Ok(first.map(|(index, _)| index))
 }
 
 /// How a holder stands: live blocks, unknown blocks as unreadable,
@@ -1343,7 +1390,9 @@ pub(super) fn relaunch_held(
         cause,
     };
     let item = match tracker {
-        Some(tracker) if tracker == "linear" || (record.touched.is_none() && !record.read_only) => {
+        Some(tracker)
+            if tracker == "linear" || (record.touched_paths().is_none() && !record.read_only) =>
+        {
             let reads = host
                 .admission
                 .as_ref()
@@ -1360,7 +1409,7 @@ pub(super) fn relaunch_held(
         _ => None,
     };
     let read;
-    let paths = match (&record.touched, item.as_ref()) {
+    let paths = match (record.touched_paths(), item.as_ref()) {
         (Some(_), _) => PathSet::from(record),
         (None, Some(item)) if !record.read_only => {
             read = location_paths(&item.body).map_err(|c| unreadable("location", c.into()))?;
@@ -1410,6 +1459,21 @@ pub(super) fn judge(
         Some(checkout) => bound(path, a.item, a.tracker, a.repo, checkout, host)?,
         None => None,
     };
+    if a.checkout().is_some()
+        && !a.read_only
+        && let Some(holder) = joined_carrier(lanes, intents, a, env, host)?
+    {
+        return Ok(Judged {
+            touched: Vec::new(),
+            classified: Vec::new(),
+            in_scope: Vec::new(),
+            join: Some(Join {
+                holder,
+                replayed: true,
+            }),
+            checkout_common,
+        });
+    }
     let mut body = None;
     let mut blocked = None;
     if let Some(tracker) = a.tracker {
@@ -1494,16 +1558,13 @@ pub(super) fn judge(
     let mut join = None;
     if let Some((index, blockers)) = blocked {
         let holder = &lanes[index];
-        let tied = Join {
-            holder: index,
-            tie: Tie::Blockers(blockers),
-        };
+        let tie = Tie::Blockers(blockers);
         let joins = matches!(holding(holder, intents, env, host), Holding::Live)
-            && before_review(path, holder, a.item, &tied.tie)?;
+            && before_review(path, holder, a.item, &tie)?;
         if !joins {
-            return Err(tied.refusal(a.item, &holder.item));
+            return Err(tie.refusal(a.item, &holder.item));
         }
-        join = Some(tied);
+        join = Some((index, tie));
     }
     let holder_unreadable =
         |holder: &str, read: &'static str, cause: String| Error::HolderUnreadable {
@@ -1524,7 +1585,7 @@ pub(super) fn judge(
             Holding::Unknown(cause) => Err(cause),
         };
         let read;
-        let held = match &lane.touched {
+        let held = match lane.touched_paths() {
             Some(_) => PathSet::from(lane),
             None => {
                 let tracker = lane.tracker.as_deref().ok_or_else(|| {
@@ -1561,7 +1622,7 @@ pub(super) fn judge(
         if first && let Some(route) = unreachable(lane) {
             branch_judged(lane, route, &tie, candidate, &in_scope, a.item, host)?;
         }
-        let joinable = first && join.as_ref().is_none_or(|j: &Join| j.holder == index);
+        let joinable = first && join.as_ref().is_none_or(|(holder, _)| *holder == index);
         let direct = match a.launch {
             Launch::First(_) => direct(host)?,
             Launch::Relaunch(_) => unreachable(lane).is_none() && direct(host)?,
@@ -1574,7 +1635,7 @@ pub(super) fn judge(
         };
         match before {
             Some(true) if joinable => {
-                join.get_or_insert(Join { holder: index, tie });
+                join.get_or_insert((index, tie));
             }
             Some(false) if direct => {}
             _ => {
@@ -1611,14 +1672,14 @@ pub(super) fn judge(
         })?;
         if let Some(OpenPulls { repo, pulls }) = read {
             // A holder that owns an open pull request is in its review.
-            if let Some(join) = &join {
-                let holder = &lanes[join.holder];
+            if let Some((index, tie)) = &join {
+                let holder = &lanes[*index];
                 let branch = holder_branch(path, &holder.item)?;
                 if pulls
                     .iter()
                     .any(|pull| names_pull(holder, branch.as_deref(), pull, &repo))
                 {
-                    return Err(join.refusal(a.item, &holder.item));
+                    return Err(tie.refusal(a.item, &holder.item));
                 }
             }
             if check_unowned && !pulls.is_empty() {
@@ -1667,14 +1728,17 @@ pub(super) fn judge(
             }
         }
     }
-    if let (Some(join), Some(checkout)) = (&join, a.checkout()) {
-        join_checkout(path, a.item, checkout, &lanes[join.holder], intents)?;
+    if let (Some((holder, _)), Some(checkout)) = (&join, a.checkout()) {
+        join_checkout(path, a.item, checkout, &lanes[*holder], intents)?;
     }
     Ok(Judged {
         touched,
         classified,
         in_scope,
-        join,
+        join: join.map(|(holder, _)| Join {
+            holder,
+            replayed: false,
+        }),
         checkout_common,
     })
 }
@@ -1841,6 +1905,11 @@ pub(super) fn join(
     host: &Host,
 ) -> Result<Lane> {
     let holder = lane_at(path, doc, index)?;
+    if judged.join.as_ref().is_some_and(|join| join.replayed)
+        || holder.carried.iter().any(|entry| entry.item == a.item)
+    {
+        return Ok(holder);
+    }
     let (touched, excluded) = widened(&holder, &judged.touched);
     if let Some(tier) = holder.extra.get("tier").and_then(Value::as_str) {
         let dir = a.checkout().unwrap_or(Path::new(""));
@@ -1857,14 +1926,12 @@ pub(super) fn join(
         }
     }
     let mut carried = holder.carried.clone();
-    if !carried.iter().any(|c| c.item == a.item) {
-        carried.push(Carried {
-            item: a.item.to_owned(),
-            tracker: a.tracker.map(str::to_owned),
-            repo: a.repo.map(str::to_owned),
-            at: env.iso(),
-        });
-    }
+    carried.push(Carried {
+        item: a.item.to_owned(),
+        tracker: a.tracker.map(str::to_owned),
+        repo: a.repo.map(str::to_owned),
+        at: env.iso(),
+    });
     let in_scope = union(
         holder.in_scope.as_deref().unwrap_or_default(),
         &judged.in_scope,
@@ -1995,6 +2062,22 @@ fn narrow(
     if lane.status != LaneStatus::Running {
         return Err(refused("lane-not-running"));
     }
+    // Micro work and cloud sessions edit directly, and surface records
+    // outside tmux do not launch with the delegated path bound.
+    let cycle = lane
+        .extra
+        .get("tier")
+        .and_then(Value::as_str)
+        .and_then(super::tier::Cycle::parse);
+    if lane.session_channel()
+        || lane.surface.as_deref() != Some("tmux")
+        || !matches!(
+            cycle,
+            Some(super::tier::Cycle::Small | super::tier::Cycle::Standard)
+        )
+    {
+        return Err(refused("lane-workflow-unsupported"));
+    }
     let include = lane
         .admitted_paths()
         .ok_or_else(|| refused("lane-unbounded"))?;
@@ -2020,7 +2103,7 @@ fn narrow(
 fn recorded_paths(path: &Path, doc: &Document, index: usize) -> Result<PathsAdmitted> {
     let lane = lane_at(path, doc, index)?;
     Ok(PathsAdmitted {
-        touched: lane.touched.clone().unwrap_or_default(),
+        touched: lane.touched_paths().unwrap_or_default().to_vec(),
         admitted_paths: lane.narrowed_paths(),
         in_scope: lane.in_scope.clone().unwrap_or_default(),
         lane: Some(Box::new(lane)),
@@ -2661,6 +2744,13 @@ mod tests {
         serde_json::from_value(doc).unwrap()
     }
 
+    fn delegating_holder(status: &str, touched: Vec<&str>) -> Lane {
+        let mut lane = holder("KEN-H", status, 11, Some(touched));
+        lane.surface = Some("tmux".into());
+        lane.extra.insert("tier".into(), json!("standard"));
+        lane
+    }
+
     fn admission<'r>(item: &'r str, paths: &'r [String]) -> Admission<'r> {
         Admission {
             item,
@@ -2882,7 +2972,7 @@ mod tests {
         };
         let still_runs = planted.still_runs();
         let host = planted.host(&still_runs);
-        let mut original = holder("KEN-H", "running", 11, Some(vec!["src/"]));
+        let mut original = delegating_holder("running", vec!["src/"]);
         original.extra.insert("pending_pr".into(), json!(7));
         doc["lanes"] = json!([original]);
         std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
@@ -2913,14 +3003,50 @@ mod tests {
             "item": "KEN-H", "remove_paths": [released, "src/other.rs"]
         }))
         .unwrap();
-        let applied = super::super::apply_on(
-            &path,
-            &super::super::Request::AdmitPaths(Box::new(request)),
-            &env(),
-            LOCK,
-            &host,
-        )
-        .unwrap();
+        let request = super::super::Request::AdmitPaths(Box::new(request));
+
+        for (status, tier, surface, kind, cause) in [
+            ("preparing", "standard", "tmux", "local", "lane-not-running"),
+            (
+                "running",
+                "micro",
+                "tmux",
+                "local",
+                "lane-workflow-unsupported",
+            ),
+            (
+                "running",
+                "standard",
+                "tmux",
+                super::super::CLOUD_KIND,
+                "lane-workflow-unsupported",
+            ),
+            (
+                "running",
+                "standard",
+                "gui",
+                "local",
+                "lane-workflow-unsupported",
+            ),
+        ] {
+            let mut refused = object(&path);
+            refused["lanes"][0]["status"] = json!(status);
+            refused["lanes"][0]["tier"] = json!(tier);
+            refused["lanes"][0]["surface"] = json!(surface);
+            refused["lanes"][0]["kind"] = json!(kind);
+            std::fs::write(&path, serde_json::to_vec(&refused).unwrap()).unwrap();
+            let error = super::super::apply_on(&path, &request, &env(), LOCK, &host).unwrap_err();
+            assert_eq!(error.key(), "admit-narrow");
+            assert!(
+                error
+                    .fields()
+                    .iter()
+                    .any(|(key, value)| key == "cause" && value == cause)
+            );
+            assert_eq!(object(&path), refused, "{status} {tier} {surface} {kind}");
+        }
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let applied = super::super::apply_on(&path, &request, &env(), LOCK, &host).unwrap();
         let mut narrowed = lane(&path, "KEN-H");
         let set = json!({"include": ["src/"], "exclude": [released, "src/other.rs"]});
         let super::super::Report::AdmitPaths(answer) = applied.report else {
@@ -2929,8 +3055,11 @@ mod tests {
         assert!(answer.recorded);
         assert_eq!(answer.touched, ["src/"], "the legacy reply stays an array");
         assert_eq!(serde_json::to_value(answer.admitted_paths).unwrap(), set);
-        assert_eq!(narrowed.touched.as_deref().unwrap(), ["src/"]);
-        assert_eq!(narrowed.extra[state::TOUCHED_EXCLUDED], set["exclude"]);
+        assert_eq!(narrowed.touched_paths().unwrap(), ["src/"]);
+        assert_eq!(
+            narrowed.touched_excluded().unwrap(),
+            [released, "src/other.rs"]
+        );
         assert_eq!(
             narrowed.admitted_line(),
             Some(format!("Admitted paths: {set}"))
@@ -2991,7 +3120,7 @@ mod tests {
     fn removing_the_last_path_keeps_a_bounded_empty_set() {
         let path = fleet_path();
         let mut doc = json!({
-            "lanes": [holder("KEN-H", "running", 11, Some(vec!["src/a.rs"]))]
+            "lanes": [delegating_holder("running", vec!["src/a.rs"])]
         })
         .as_object()
         .unwrap()
@@ -3161,6 +3290,47 @@ mod tests {
             &planted.host(&planted.still_runs()),
         );
         assert!(judged.is_ok(), "a done lane holds nothing: {judged:?}");
+
+        // Once all ties have been released, the recorded join still
+        // makes an unreadable carrier relevant to this first launch.
+        for (status, pid, repo, expected) in [
+            ("running", 13, None, Some("holder-unreadable")),
+            ("stopped", 12, None, None),
+            ("running", 13, Some("other/repo"), None),
+        ] {
+            let mut carrier = holder("KEN-H", status, pid, Some(vec![]));
+            carrier.repo = repo.map(str::to_owned);
+            carrier.carried.push(Carried {
+                item: "KEN-L".into(),
+                tracker: Some("linear".into()),
+                repo: carrier.repo.clone(),
+                at: env().iso(),
+            });
+            let result = judge(
+                &fleet_path(),
+                &[carrier],
+                &[],
+                &Admission {
+                    launch: Launch::First(Path::new("/nowhere")),
+                    ..admission("KEN-L", &[])
+                },
+                &env(),
+                &planted.host(&planted.still_runs()),
+            );
+            match expected {
+                Some(key) => {
+                    let refusal = result.unwrap_err();
+                    assert_eq!(refusal.key(), key);
+                    assert!(
+                        refusal
+                            .fields()
+                            .iter()
+                            .any(|(field, value)| { field == "read" && value == "identity" })
+                    );
+                }
+                None => assert_eq!(result.unwrap().join, None),
+            }
+        }
     }
 
     /// A live holder with no recorded set is read from its item, once, and
@@ -3372,7 +3542,7 @@ mod tests {
                 judged.join,
                 Some(Join {
                     holder: 0,
-                    tie: Tie::File("scripts/sandbox-shots.sh".into()),
+                    replayed: false,
                 }),
                 "{brief}"
             );
