@@ -3836,6 +3836,50 @@ mod dev_artifacts {
     }
 
     #[test]
+    fn a_range_run_from_the_privately_mapped_round_base_binds_without_a_prior_pass() {
+        let w = World::new();
+        w.with_origin();
+        w.commit("round-base.txt");
+        let round_base = w.head();
+        w.stamp("r1");
+        w.commit("restack.txt");
+        let old_child = w.head();
+        w.upstream("upstream.txt");
+        git(&w.wt, &["rebase", "-q", "origin/main"]);
+        let child = w.head();
+        let mapped = git(&w.wt, &["rev-parse", "HEAD^"]);
+        assert_ne!(mapped, git(&w.wt, &["rev-parse", "origin/main"]));
+        w.commit("fix.txt");
+
+        let run = w.range_run("mapped", &mapped);
+        let from_child = w.range_run("child", &child);
+        let map = w.wt.join(git(
+            &w.wt,
+            &["rev-parse", "--git-path", "kendex-rebase-map"],
+        ));
+        refused(&w.range_write("r1", &run), "run-off-round");
+        let entry = format!("rebase-map: {round_base} {mapped}\n");
+        for invalid_boundary in [
+            entry.clone(),
+            format!("rebase-hop:\n{entry}rebase-map: {old_child} {mapped}\n"),
+        ] {
+            fs::write(&map, invalid_boundary).unwrap();
+            refused(&w.range_write("r1", &run), "run-off-round");
+        }
+        // The restack records this hop in git while the fix round is open.
+        let private_map = format!("rebase-hop:\n{entry}rebase-map: {old_child} {child}\n");
+        fs::write(&map, &private_map).unwrap();
+        refused(&w.range_write("r1", &from_child), "run-off-round");
+
+        let written = result(&w.range_write("r1", &run));
+        let check = w.check("r1");
+        assert_eq!(check["verdict"], "accept", "{check}");
+        assert_eq!(check["path"], written["path"]);
+        assert_eq!(fs::read_to_string(&map).unwrap(), private_map);
+        assert!(w.doc().get("rebase_map").is_none());
+    }
+
+    #[test]
     fn a_changed_run_binds_to_a_range_pass_on_the_rounds_rebased_line() {
         let w = World::new();
         w.with_origin();

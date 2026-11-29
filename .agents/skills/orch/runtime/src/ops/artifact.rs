@@ -841,26 +841,26 @@ fn merge_base(settings: &Settings, worktree: &Path, commit: &str) -> Result<Opti
     }
 }
 
-/// Whether the cited run proves the tree from `merge_base` using range
+/// Whether the cited run proves the tree from `base` using range
 /// passes. The caller can supply the tree of the changed run's base on the
 /// recorded rebased line, allowing one prior range pass. The proof reader
 /// handles admission and voiding, and the proof must start with the cited run.
-fn merge_base_pass(
+fn range_pass_from(
     rows: &[Stage],
     request: &proof::ReadProof,
     declared: &proof::Declaration,
     cited: usize,
-    merge_base: &str,
+    base: &str,
     tree_of: &mut dyn FnMut(&str) -> Option<String>,
 ) -> bool {
     let request = proof::ReadProof {
-        base: Some(merge_base.to_owned()),
+        base: Some(base.to_owned()),
         ..request.clone()
     };
     let answer = proof::read(rows, &[], &request, declared, tree_of, &mut |_| None);
     answer.proof == proof::Verdict::Complete
         && answer.rows.first().is_some_and(|row| row.index == cited)
-        && answer.rows.last().is_some_and(|row| row.base == merge_base)
+        && answer.rows.last().is_some_and(|row| row.base == base)
         && answer.rows.iter().all(|row| {
             row.mode == ValidateMode::Range
                 && rows[row.index].proof.as_ref().is_some_and(|p| !p.docs_only)
@@ -877,8 +877,9 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
     let tree = run_tree(&r.id, run)?;
     let carried = carries(settings, &r.id, run, base, &tree)?;
     // A completed range pass of a round whose base the receipt commit no
-    // longer contains may still bind from the merge base, directly or
-    // through a range proof on the round's recorded rebased line.
+    // longer contains may still bind from the projected round base or
+    // from the merge base, either directly or through a range proof on
+    // the round's recorded rebased line.
     // Where the commit still holds the round's base, a range from the
     // merge base can omit a path the round restored to the
     // base branch's content, so only the round's own base proves it. A
@@ -1006,24 +1007,33 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
         let worktree = &r.id.worktree;
         let merge_base = merge_base(settings, worktree, commit)?;
         let run_base = run_base.filter(|b| !b.is_empty());
-        if let (Some(merge_base), Some(from)) = (merge_base.as_deref(), run_base.as_deref()) {
-            let chained = if from != merge_base
+        if let Some(from) = run_base.as_deref() {
+            let projection = if Some(from) != merge_base.as_deref()
                 && carried
-                && let Some((mapped, _)) = projected_base(settings, &r.id.issue, worktree, base)?
+                && let Some((mapped, before_fold)) =
+                    projected_base(settings, &r.id.issue, worktree, base)?
+                && ancestor(worktree, &mapped, from)?
+                && ancestor(worktree, from, &run.head)?
+                && ancestor(worktree, from, commit)?
             {
-                ancestor(worktree, &mapped, from)?
-                    && ancestor(worktree, from, &run.head)?
-                    && ancestor(worktree, from, commit)?
+                Some((mapped, before_fold))
             } else {
-                false
+                None
             };
-            if (from == merge_base || chained)
-                && merge_base_pass(
+            // Only an exact mapping without a fold marks where the round began.
+            // A later or folded image can leave edits outside the cited run.
+            let (boundary, chained) = match projection.as_ref() {
+                Some((mapped, None)) if mapped == from => (Some(from), false),
+                Some(_) => (merge_base.as_deref(), true),
+                None => (merge_base.as_deref().filter(|&base| base == from), false),
+            };
+            if let Some(boundary) = boundary
+                && range_pass_from(
                     &rows,
                     &request,
                     &declared,
                     bound_run,
-                    merge_base,
+                    boundary,
                     &mut |head| {
                         if chained && head == from {
                             committed_tree(worktree, head).ok()
