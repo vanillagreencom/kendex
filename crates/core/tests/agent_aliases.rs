@@ -236,7 +236,7 @@ fn mixed_catalog_fixture(consumer: &str) -> Fixture {
     fs::create_dir_all(official.join("agents")).unwrap();
     fs::write(
         official.join("kendex.toml"),
-        format!("{third_party}\n[bundles.runners]\nagents = ['runtime']\n"),
+        format!("{}\n[bundles.runners]\nagents = ['runtime']\n[bundles.maintainers]\nagents = ['maintainer']\n", third_party.replace("maintainer = []", "maintainer = ['assigned']")),
     )
     .unwrap();
     for name in ["maintainer", "runtime"] {
@@ -249,6 +249,10 @@ fn mixed_catalog_fixture(consumer: &str) -> Fixture {
             "dependencies:\n  agents: [runtime]\n---\nPublisher delegates to agent:generalist.\n",
         ),
         ("assigned", "---\nAssigned by the consumer.\n"),
+        (
+            "bootstrap",
+            "dependencies:\n  agents: [maintainer]\n---\nStart with the maintainer.\n",
+        ),
     ] {
         let dir = official.join("skills").join(name);
         fs::create_dir_all(&dir).unwrap();
@@ -343,27 +347,32 @@ fn suppression_follows_the_supplier_of_the_legacy_agent() {
         (
             "[agents.maintainer]\nsource = 'official'\n[bundles.reviewers]\nsource = 'cat'",
             Some("generalist"),
-            None,
+            &[][..],
         ),
         (
             "[agents.maintainer]\nsource = 'official'\n[bundles.reviewers]\nsource = 'cat'\n[suppressed]\nagent = ['generalist']",
             None,
-            Some("generalist"),
+            &["generalist"],
         ),
         (
             "[agents.maintainer]\nsource = 'official'\n[skills.review]\nsource = 'cat'\n[suppressed]\nagent = ['generalist']",
             None,
-            Some("generalist"),
+            &["generalist"],
         ),
         (
             "[bundles.runners]\nsource = 'official'\n[suppressed]\nagent = ['engineer']",
             None,
-            Some("runtime"),
+            &["runtime"],
         ),
         (
             "[bundles.runners]\nsource = 'cat'\n[suppressed]\nagent = ['engineer']",
             Some("runtime"),
-            Some("engineer"),
+            &["engineer"],
+        ),
+        (
+            "[bundles.runners]\nsource = 'official'\n[skills.review]\nsource = 'cat'\n[suppressed]\nagent = ['engineer', 'generalist']",
+            None,
+            &["runtime", "generalist"],
         ),
     ] {
         let f = mixed_catalog_fixture(declarations);
@@ -377,7 +386,10 @@ fn suppression_follows_the_supplier_of_the_legacy_agent() {
             .get(&ItemKind::Agent)
             .map_or(&[][..], Vec::as_slice);
         assert!(
-            names.iter().map(String::as_str).eq(suppressed),
+            names
+                .iter()
+                .map(String::as_str)
+                .eq(suppressed.iter().copied()),
             "{declarations}"
         );
         for name in ["generalist", "runtime"] {
@@ -465,15 +477,23 @@ fn a_catalog_outage_cannot_reassign_a_kept_removed_agent() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_qualified_legacy_add_changes_only_the_official_agent() {
-    for (declarations, third_party_installed, kept_removed) in [
-        ("[agents.generalist]\nsource = 'cat'", true, false),
+    for (declarations, enabled, third_party_installed, kept_removed) in [
+        ("[agents.generalist]\nsource = 'cat'", true, true, false),
         (
             "[bundles.reviewers]\nsource = 'cat'\n[suppressed]\nagent = ['generalist', 'maintainer']",
+            true,
             false,
             true,
         ),
         (
             "[agents.generalist]\nsource = 'official'\nenabled = false",
+            false,
+            false,
+            false,
+        ),
+        (
+            "[bundles.maintainers]\nsource = 'official'\n[suppressed]\nagent = ['generalist']",
+            true,
             false,
             false,
         ),
@@ -497,13 +517,10 @@ fn a_qualified_legacy_add_changes_only_the_official_agent() {
         let Asked::Named(asked) = &report.asked else {
             panic!("Expected a named add");
         };
-        assert_eq!(
-            asked.iter().collect::<Vec<_>>(),
-            [&Held::Item {
-                kind: ItemKind::Agent,
-                name: "maintainer".into()
-            }],
-        );
+        assert!(asked.contains(&Held::Item {
+            kind: ItemKind::Agent,
+            name: "maintainer".into()
+        }));
         assert!(
             report
                 .warnings
@@ -515,10 +532,7 @@ fn a_qualified_legacy_add_changes_only_the_official_agent() {
             .unwrap()
             .unwrap();
         assert_eq!(saved.agents["maintainer"].source, "official");
-        assert_eq!(
-            saved.agents["maintainer"].enabled,
-            third_party_installed || kept_removed
-        );
+        assert_eq!(saved.agents["maintainer"].enabled, enabled);
         let agents_dir = f.project.join(".claude/agents");
         assert_eq!(
             agents_dir.join("generalist.md").is_file(),
@@ -541,6 +555,8 @@ fn a_qualified_legacy_add_changes_only_the_official_agent() {
                 .map(|decl| decl.source.as_str()),
             third_party_installed.then_some("cat")
         );
+        assert_eq!(saved.skills["assigned"].source, "official");
+        assert!(f.project.join(".claude/skills/assigned/SKILL.md").is_file());
     }
 }
 
@@ -579,6 +595,150 @@ fn an_upstream_skill_merge_keeps_the_first_pass_alias_proof() {
         fs::read_to_string(settings).unwrap(),
         "[env]\nLINEAR_AGENT_LABELS = \"agent:runtime\"\n"
     );
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn an_upstream_skill_merge_can_reach_a_kept_removed_literal_agent() {
+    let f = mixed_catalog_fixture(
+        "[agents.maintainer]\nsource = 'official'\n[skills.bootstrap]\nsource = 'cat'\n\
+         [agent-skills]\ncoordinator = []\n[agent-additional-instructions]\ngeneralist = 'Local review.'",
+    );
+    fs::write(
+        f.source.join("agents/coordinator.md"),
+        "---\nname: coordinator\ndescription: Coordinate the review\n---\nBody.\n",
+    )
+    .unwrap();
+    let bootstrap = f.source.join("skills/bootstrap/SKILL.md");
+    fs::create_dir_all(bootstrap.parent().unwrap()).unwrap();
+    let bootstrap_start = "---\nname: bootstrap\ndescription: Start the review\ndependencies:\n";
+    fs::write(
+        &bootstrap,
+        format!("{bootstrap_start}  agents: [coordinator, generalist]\n---\nBody.\n"),
+    )
+    .unwrap();
+    let settings = f.project.join("kendex.settings.toml");
+    let taxonomy = "[env]\nLINEAR_AGENT_LABELS = 'agent:generalist'\n";
+    fs::write(&settings, taxonomy).unwrap();
+    let review_agent = f.project.join(".claude/agents/generalist.md");
+    let report = audit(&f.env, &f.scope).unwrap();
+    apply::execute(&f.env, &report.plan).unwrap();
+    assert!(review_agent.is_file());
+    let report = remove(
+        &f.env,
+        &f.scope,
+        &["generalist".into()],
+        Some(ItemKind::Agent),
+        false,
+    )
+    .unwrap();
+    apply::execute(&f.env, &report.plan).unwrap();
+    assert!(!review_agent.exists());
+
+    fs::write(
+        &bootstrap,
+        format!("{bootstrap_start}  agents: [coordinator]\n---\nBody.\n"),
+    )
+    .unwrap();
+    let config = f.source.join("kendex.toml");
+    let before = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        before.replace("[agent-skills]", "[agent-skills]\ncoordinator = ['review']"),
+    )
+    .unwrap();
+    let report = audit(&f.env, &f.scope).unwrap();
+    apply::execute(&f.env, &report.plan).unwrap();
+    let saved = manifest::load_for_mutation(&f.project.join("kendex.toml"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.agent_skills["coordinator"], ["review"]);
+    assert_eq!(saved.suppressed[&ItemKind::Agent], ["generalist"]);
+    assert_eq!(
+        saved.agent_additional_instructions["generalist"],
+        "Local review."
+    );
+    assert_eq!(fs::read_to_string(settings).unwrap(), taxonomy);
+    assert!(!review_agent.exists());
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_legacy_assignment_can_establish_another_official_alias() {
+    let f = mixed_catalog_fixture(
+        "[skills.bootstrap]\nsource = 'official'\n[agent-skills]\ngeneralist = ['policy']\n\
+         [suppressed]\nagent = ['engineer']",
+    );
+    let report = audit(&f.env, &f.scope).unwrap();
+    apply::execute(&f.env, &report.plan).unwrap();
+    let saved = manifest::load_for_mutation(&f.project.join("kendex.toml"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.agent_skills["maintainer"], ["policy"]);
+    assert_eq!(saved.suppressed[&ItemKind::Agent], ["runtime"]);
+    assert!(f.project.join(".claude/skills/policy/SKILL.md").is_file());
+    assert!(!f.project.join(".claude/agents/runtime.md").exists());
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn an_unread_supplier_defers_official_writes_with_unresolved_legacy_constraints() {
+    let denies_bash = |text: &String| {
+        text.lines()
+            .find_map(|line| line.strip_prefix("disallowedTools: "))
+            .is_some_and(|tools| tools.split(',').any(|tool| tool.trim() == "Bash"))
+    };
+    for restriction in [true, false] {
+        let f = mixed_catalog_fixture(if restriction {
+            "[skills.review]\nsource = 'cat'\n[agents.runtime]\nsource = 'official'\n\
+             [agent-frontmatter.claude.runtime]\ndeny-tools = ['Bash']"
+        } else {
+            "[skills.review]\nsource = 'cat'\n[bundles.runners]\nsource = 'official'\n\
+             [suppressed]\nagent = ['engineer']"
+        });
+        let runtime = f.project.join(".claude/agents/runtime.md");
+        let manifest = f.project.join("kendex.toml");
+        if restriction {
+            let report = audit(&f.env, &f.scope).unwrap();
+            apply::execute(&f.env, &report.plan).unwrap();
+            let before = fs::read_to_string(&manifest).unwrap();
+            fs::write(
+                &manifest,
+                before.replace(
+                    "agent-frontmatter.claude.runtime",
+                    "agent-frontmatter.claude.engineer",
+                ),
+            )
+            .unwrap();
+        }
+        let before = runtime
+            .is_file()
+            .then(|| fs::read_to_string(&runtime).unwrap());
+        assert_eq!(
+            before.as_ref().map(denies_bash),
+            restriction.then_some(true)
+        );
+        let offline = f.source.with_extension("offline");
+        fs::rename(&f.source, &offline).unwrap();
+        let report = audit(&f.env, &f.scope).unwrap();
+        apply::execute(&f.env, &report.plan).unwrap();
+        let after = runtime
+            .is_file()
+            .then(|| fs::read_to_string(&runtime).unwrap());
+        assert_eq!(after, before, "restriction={restriction}");
+
+        fs::rename(&offline, &f.source).unwrap();
+        let report = audit(&f.env, &f.scope).unwrap();
+        apply::execute(&f.env, &report.plan).unwrap();
+        let saved = manifest::load_for_mutation(&manifest).unwrap().unwrap();
+        if restriction {
+            assert!(saved.agent_frontmatter["claude"].contains_key("runtime"));
+            assert!(denies_bash(&fs::read_to_string(runtime).unwrap()));
+        } else {
+            assert_eq!(saved.suppressed[&ItemKind::Agent], ["runtime"]);
+            assert!(!runtime.exists());
+        }
+    }
 }
 
 #[test]

@@ -38,54 +38,33 @@ fn publisher(manifest: &Manifest, source: &str) -> Publisher {
         .map_or(Publisher::Other, Publisher::of)
 }
 
-/// A planning pass collects all affected settings before emitting one notice
-/// per old name. Repeated harness renders contribute no duplicate notice.
+/// Evidence from reads that can contribute agents to the expansion. A
+/// readable opt-out is evidence of a literal supplier, not a failed read.
 #[derive(Debug, Default)]
-pub(crate) struct Uses {
-    official: BTreeSet<&'static str>,
-    held_back: BTreeMap<&'static str, String>,
-    settings: BTreeMap<String, BTreeSet<String>>,
+pub(crate) struct Suppliers {
+    held_back: BTreeSet<&'static str>,
+    unread: BTreeSet<String>,
 }
 
-impl Uses {
-    /// Rename explicit declaration keys before the planner selects pins.
-    pub(crate) fn declarations(manifest: &mut Manifest) -> Result<Self> {
-        let mut uses = Self {
-            official: ALIASES
-                .into_iter()
-                .filter(|(old, _)| {
-                    manifest
-                        .agents
-                        .get(*old)
-                        .is_some_and(|decl| publisher(manifest, &decl.source) == Publisher::Kendex)
-                })
-                .map(|(old, _)| old)
-                .collect(),
-            ..Self::default()
-        };
-        uses.keys(&mut manifest.agents, "kendex.toml: agents")?;
-        Ok(uses)
+impl Suppliers {
+    pub(crate) fn unread(&mut self, source: &str) {
+        self.unread.insert(source.to_owned());
     }
 
-    /// A suppressed agent is absent from the graph. One known supplier
-    /// is enough to protect the spelling that keeps it out.
-    pub(crate) fn held_back(&mut self, kind: ItemKind, name: &str, provenance: &str) {
+    pub(crate) fn held_back(&mut self, kind: ItemKind, name: &str) {
         if kind == ItemKind::Agent
             && let Some((old, _)) = alias(name)
         {
-            self.held_back
-                .entry(old)
-                .or_insert_with(|| provenance.to_owned());
+            self.held_back.insert(old);
         }
     }
 
-    pub(crate) fn use_expansion(
-        &mut self,
+    pub(crate) fn decide(
+        &self,
         manifest: &Manifest,
-        declarations: &Self,
-        complete: bool,
+        declarations: &Uses,
         agent: impl Fn(&str) -> Option<ItemDecl>,
-    ) {
+    ) -> Ownership {
         let mut enabled = manifest
             .sources
             .iter()
@@ -93,22 +72,105 @@ impl Uses {
             .map(|(name, _)| publisher(manifest, name));
         let only_official = enabled.next() == Some(Publisher::Kendex)
             && enabled.all(|source| source == Publisher::Kendex);
-        self.official = ALIASES
+        let mut ownership = declarations.ownership.clone();
+        for (old, new) in ALIASES {
+            // An explicit legacy declaration chose its catalog. Preserve a
+            // competing literal identity, including one held back by removal.
+            if ownership.official.contains(old)
+                || self.held_back.contains(old)
+                || agent(old).is_some()
+            {
+                continue;
+            }
+            let current = agent(new).map(|decl| publisher(manifest, &decl.source));
+            if current == Some(Publisher::Other) {
+                continue;
+            }
+            if !self.unread.is_empty() {
+                ownership.unresolved.insert(old);
+            } else if current == Some(Publisher::Kendex) || only_official {
+                ownership.official.insert(old);
+            }
+        }
+        ownership
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Ownership {
+    official: BTreeSet<&'static str>,
+    unresolved: BTreeSet<&'static str>,
+}
+
+impl Ownership {
+    pub(crate) fn defer(&mut self, name: &'static str) {
+        self.official.remove(name);
+        self.unresolved.insert(name);
+    }
+
+    /// An assignment may change the supplier graph. Preview an eligible
+    /// rename only when it has one assignment. A collision is judged after
+    /// the catalog edits have settled and the alias ownership is established.
+    pub(crate) fn assignment_aliases(
+        &self,
+        manifest: &Manifest,
+    ) -> BTreeMap<&'static str, &'static str> {
+        ALIASES
             .into_iter()
             .filter(|(old, new)| {
-                // An explicit old key chose its catalog. A derived old
-                // name keeps its spelling even when it is held back. A
-                // short read cannot establish that a legacy owner is absent.
-                declarations.official.contains(old)
-                    || complete
-                        && !self.held_back.contains_key(old)
-                        && agent(old).is_none()
-                        && agent(new).map_or(only_official, |decl| {
-                            publisher(manifest, &decl.source) == Publisher::Kendex
-                        })
+                self.official.contains(old)
+                    && manifest.agent_skills.contains_key(*old)
+                    && !manifest.agent_skills.contains_key(*new)
             })
-            .map(|(old, _)| old)
-            .collect();
+            .collect()
+    }
+
+    pub(crate) fn affected_agents<'a>(
+        &'a self,
+        manifest: &'a Manifest,
+    ) -> impl Iterator<Item = (&'static str, &'static str)> + 'a {
+        ALIASES.into_iter().filter(|(old, new)| {
+            self.unresolved.contains(old)
+                && (manifest.is_held_back(ItemKind::Agent, old)
+                    && !manifest.agents.contains_key(*new)
+                    || manifest.agent_skills.contains_key(*old)
+                    || manifest.agent_launch_instructions.contains_key(*old)
+                    || manifest.agent_additional_instructions.contains_key(*old)
+                    || manifest
+                        .agent_frontmatter
+                        .values()
+                        .any(|agents| agents.contains_key(*old))
+                    || manifest.custom_hooks.iter().any(|hook| match &hook.agents {
+                        HookAgents::One(name) => name == old,
+                        HookAgents::Many(names) => names.iter().any(|name| name == old),
+                    }))
+        })
+    }
+}
+
+/// Notices are collected independently of the decision that authorizes a
+/// consumer rewrite. Each deprecated name is reported once per plan.
+#[derive(Debug, Default)]
+pub(crate) struct Uses {
+    pub(crate) ownership: Ownership,
+    settings: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Uses {
+    /// Rename explicit declaration keys before the planner selects pins.
+    pub(crate) fn declarations(manifest: &mut Manifest) -> Result<Self> {
+        let mut uses = Self::default();
+        uses.ownership
+            .official
+            .extend(ALIASES.into_iter().filter_map(|(old, _)| {
+                manifest
+                    .agents
+                    .get(old)
+                    .is_some_and(|decl| publisher(manifest, &decl.source) == Publisher::Kendex)
+                    .then_some(old)
+            }));
+        uses.keys(&mut manifest.agents, "kendex.toml: agents")?;
+        Ok(uses)
     }
 
     fn record(&mut self, name: &str, setting: &str) {
@@ -127,7 +189,7 @@ impl Uses {
     }
 
     fn name(&mut self, name: &str, setting: &str) -> String {
-        if self.official.contains(name)
+        if self.ownership.official.contains(name)
             && let Some(new) = replacement(name)
         {
             self.record(name, setting);
@@ -138,7 +200,7 @@ impl Uses {
 
     fn keys<T>(&mut self, values: &mut BTreeMap<String, T>, section: &str) -> Result<()> {
         for (old, new) in ALIASES {
-            if !self.official.contains(old) {
+            if !self.ownership.official.contains(old) {
                 continue;
             }
             if values.contains_key(old) && values.contains_key(new) {
@@ -156,7 +218,11 @@ impl Uses {
         Ok(())
     }
 
-    pub(crate) fn references(&mut self, manifest: &mut Manifest) -> Result<()> {
+    pub(crate) fn references(
+        &mut self,
+        manifest: &mut Manifest,
+        added: Option<&BTreeSet<crate::engine::Held>>,
+    ) -> Result<()> {
         self.keys(&mut manifest.agent_skills, "kendex.toml: agent-skills")?;
         self.keys(
             &mut manifest.agent_launch_instructions,
@@ -167,8 +233,26 @@ impl Uses {
             "kendex.toml: agent-additional-instructions",
         )?;
         if let Some(names) = manifest.suppressed.get_mut(&ItemKind::Agent) {
-            for name in names {
+            names.retain(|name| {
+                let restore = self.ownership.official.contains(name.as_str())
+                    && replacement(name).is_some_and(|new| {
+                        added.is_some_and(|added| {
+                            added.contains(&crate::engine::Held::Item {
+                                kind: ItemKind::Agent,
+                                name: new.to_owned(),
+                            })
+                        })
+                    });
+                if restore {
+                    self.record(name, "kendex.toml: suppressed.agent");
+                }
+                !restore
+            });
+            for name in names.iter_mut() {
                 *name = self.name(name, "kendex.toml: suppressed.agent");
+            }
+            if names.is_empty() {
+                manifest.suppressed.remove(&ItemKind::Agent);
             }
         }
         if let Some(forks) = manifest.forks.get_mut(&ItemKind::Agent) {
@@ -260,8 +344,8 @@ impl Uses {
                 .map_or(text.len(), |offset| name_start + offset);
             let name = text[name_start..name_end].trim_end_matches('.');
             let name_end = name_start + name.len();
-            let Some(new) =
-                replacement(name).filter(|_| official_catalog || self.official.contains(name))
+            let Some(new) = replacement(name)
+                .filter(|_| official_catalog || self.ownership.official.contains(name))
             else {
                 continue;
             };
@@ -278,6 +362,7 @@ impl Uses {
     /// Edit its value in place so comments and unrelated settings survive.
     pub(crate) fn settings(&mut self, text: &str, path: &std::path::Path) -> Result<String> {
         if !self
+            .ownership
             .official
             .iter()
             .any(|old| text.contains(&format!("agent:{old}")))
@@ -316,9 +401,6 @@ impl Uses {
     }
 
     pub(crate) fn extend(&mut self, other: Self) {
-        // A manifest update can remove the item that proved its own alias,
-        // but the saved settings still need the decision from that pass.
-        self.official.extend(other.official);
         for (name, settings) in other.settings {
             self.settings.entry(name).or_default().extend(settings);
         }

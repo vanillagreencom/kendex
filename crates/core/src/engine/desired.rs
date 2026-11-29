@@ -16,6 +16,8 @@ use super::desired_item::{build, no_harness_note};
 use super::desired_kinds;
 use super::desired_source::{read_catalog, resolve_source};
 use super::expansion::{Offer, OpenCatalog};
+use super::{PlanOptions, Reach};
+use crate::source::agent_names::{Ownership, Suppliers, Uses};
 
 type RenderedFiles<'a> = (&'a Path, Vec<(PathBuf, Vec<u8>)>);
 
@@ -414,7 +416,8 @@ pub enum RefusalKind {
 pub struct DesiredState {
     pub(super) command_dependencies:
         BTreeMap<String, Vec<super::deps::commands::CommandDependency>>,
-    pub(super) agent_names: crate::source::agent_names::Uses,
+    pub(super) agent_names: Uses,
+    pub(super) agent_suppliers: Suppliers,
     pub declaration_status: super::DeclarationStatus,
     pub items: Vec<Desired>,
     /// The selector each expansion owner read under. A synthetic hold
@@ -533,9 +536,8 @@ pub struct DesiredState {
     /// offer or whose frontmatter will not read, since a lookup of one
     /// readable item stands on its own catalog. The removal read names
     /// every short read (`ops::read_ancestry`): a removal decided on less
-    /// than the catalogs carry could return once they read. Agent alias
-    /// migration also needs a complete expansion to infer the absence of
-    /// a legacy supplier. An apply reports each cause where it meets it.
+    /// than the catalogs carry could return once they read. An apply
+    /// reports each cause where it meets it.
     pub(super) short_reads: BTreeSet<String>,
     /// Compatibility stops the whole plan; ordinary unreadable sources do not.
     pub(super) catalog_refusal: Option<crate::error::CoreError>,
@@ -564,7 +566,8 @@ pub struct DesiredState {
     /// and the finding the walk pushed says why. What becomes of a copy
     /// already installed there is the reason's ([`Withholding`]), behind
     /// invariant 4's conflict where the record is another catalog's
-    /// (`plan_pass::plan_rebound`).
+    /// (`plan_pass::plan_rebound`). An agent is also withheld when an
+    /// unresolved legacy opt-out or render constraint could apply to it.
     pub withheld: BTreeMap<(ItemKind, String, HarnessId), Withholding>,
     /// For each hook and tool withheld for a retirement
     /// ([`Withholding::Retired`]), the companions it runs with there whose
@@ -640,7 +643,8 @@ pub enum Withholding {
     /// does not refuse it. Whether that hook would run cannot be told, so
     /// nothing is written and nothing is taken: an installed copy keeps its
     /// record, as an orphan whose declaration's source is unreachable does,
-    /// and a companion this hook alone derives is not orphaned by it.
+    /// and a companion this hook alone derives is not orphaned by it. An
+    /// unresolved alias can similarly hold an agent's write.
     Unanswered,
     /// A hook it requires was retired by its catalog, or a hook it
     /// requires is withheld for that, or, for a retired hook kept as
@@ -916,69 +920,221 @@ pub(super) mod hold;
 #[cfg(test)]
 mod tests;
 
-/// The desired world, computed against the manifest that will be on disk
-/// once this plan applies. An upstream skill merge rewrites the manifest,
-/// and hashes and renderings must reflect that rewrite — otherwise the very
-/// next audit reads the merged manifest and calls a clean install stale. The
-/// merge is idempotent, so recomputing against it converges in one repeat.
-///
-/// `held` names the declarations a single-package update pinned itself, so
-/// the closure can tell them from the holds the person chose.
-///
-/// A prune takes a retired item's own declaration out of the manifest, so
-/// the repeat no longer meets it: what the first pass retired carries over.
-#[allow(clippy::too_many_arguments)]
+/// First settle catalog changes with consumer references and opt-outs still
+/// keyed as written. The settled supplier graph authorizes migration once;
+/// reshaping that graph to render a migrated opt-out cannot revoke its proof.
 pub(super) fn desired_state(
     env: &Env,
     scope: &Scope,
     manifest: &Manifest,
     lock: &Lock,
-    hold_upstream_skills: bool,
     held: Option<&hold::HeldPins>,
-    judge_pins: bool,
-    prune_retired: bool,
-    removal_filter: Option<&[super::report_types::RemovalName]>,
-    declarations: &crate::source::agent_names::Uses,
+    options: &PlanOptions,
+    declarations: &Uses,
 ) -> Result<(Manifest, DesiredState)> {
-    let source_hashes = crate::hash::SourceHashes::default();
-    let (effective, mut first) = compute(
-        &source_hashes,
-        env,
-        scope,
-        manifest,
-        lock,
-        hold_upstream_skills,
-        held,
-        judge_pins,
-        prune_retired,
-        removal_filter,
-        declarations,
-    )?;
-    let Some(merged) = first.manifest_update.take() else {
-        if effective != *manifest {
-            first.manifest_update = Some(effective.clone());
-        }
-        return Ok((effective, first));
-    };
-    let (effective, mut second) = compute(
-        &source_hashes,
-        env,
-        scope,
-        &merged,
-        lock,
-        hold_upstream_skills,
-        held,
-        judge_pins,
-        prune_retired,
-        removal_filter,
-        declarations,
-    )?;
-    second.manifest_update = Some(effective.clone());
-    second.agent_names.extend(first.agent_names);
-    for (key, retirement) in first.retired {
-        second.retired.entry(key).or_insert(retirement);
+    if manifest.sources.contains_key(manifest::BUILTIN_SOURCE_NAME) {
+        manifest::check_source_alias(manifest::BUILTIN_SOURCE_NAME)?;
     }
-    Ok((effective, second))
+    let planner = Planner {
+        env,
+        scope,
+        lock,
+        held,
+        options,
+        source_hashes: crate::hash::SourceHashes::default(),
+        recorded_available: recorded_available(env, scope, lock),
+        recorded_requires: recorded_requires(lock),
+    };
+    let mut settled = manifest.clone();
+    let mut assignments = AssignmentProjection::default();
+    let mut retired = BTreeMap::new();
+    loop {
+        let working = assignments.project(&settled);
+        let (expansion, expanded) = planner.expand(&working)?;
+        let mut state = render(&planner, &working, &expansion, expanded)?;
+        retired.append(&mut state.retired);
+        if let Some(update) = state.manifest_update.take() {
+            settled = assignments.catalog_update(&settled, update);
+            continue;
+        }
+        let ownership = state
+            .agent_suppliers
+            .decide(&settled, declarations, |name| {
+                expansion.decl_of(ItemKind::Agent, name)
+            });
+        let Some(ownership) = assignments.advance(&settled, ownership) else {
+            continue;
+        };
+        let (effective, mut state) =
+            planner.apply_agent_names(&settled, &working, ownership, state, &mut retired)?;
+        state.retired = retired;
+        if effective != *manifest {
+            state.manifest_update = Some(effective.clone());
+        }
+        return Ok((effective, state));
+    }
+}
+
+/// Keep a projected assignment's catalog additions private until the
+/// graph using them proves that the legacy key belongs to that supplier.
+#[derive(Default)]
+struct AssignmentProjection {
+    keys: BTreeMap<&'static str, &'static str>,
+    learned: BTreeMap<&'static str, Vec<String>>,
+    seen: BTreeSet<BTreeMap<&'static str, &'static str>>,
+    unresolved: BTreeSet<&'static str>,
+}
+
+impl AssignmentProjection {
+    fn project(&self, original: &Manifest) -> Manifest {
+        let mut projected = original.clone();
+        for (old, new) in &self.keys {
+            if let Some(raw) = projected.agent_skills.remove(*old) {
+                let skills = self.learned.get(old).cloned().unwrap_or(raw);
+                projected.agent_skills.insert((*new).to_owned(), skills);
+            }
+        }
+        projected
+    }
+
+    fn catalog_update(&mut self, original: &Manifest, mut update: Manifest) -> Manifest {
+        self.seen.clear();
+        self.unresolved.clear();
+        for (old, new) in &self.keys {
+            if let Some(skills) = update.agent_skills.remove(*new) {
+                self.learned.insert(old, skills);
+                update
+                    .agent_skills
+                    .insert((*old).to_owned(), original.agent_skills[*old].clone());
+            }
+        }
+        update
+    }
+
+    fn advance(&mut self, manifest: &Manifest, mut ownership: Ownership) -> Option<Ownership> {
+        loop {
+            for old in &self.unresolved {
+                ownership.defer(old);
+            }
+            let next = ownership.assignment_aliases(manifest);
+            if next == self.keys {
+                return Some(ownership);
+            }
+            if self.seen.insert(next.clone()) {
+                self.keys = next;
+                return None;
+            }
+            // An assignment cannot prove its own rename if moving it makes
+            // a competing supplier appear. Defer the keys in that cycle.
+            for old in self.keys.keys().chain(next.keys()) {
+                if self.keys.contains_key(old) != next.contains_key(old) {
+                    self.unresolved.insert(old);
+                }
+            }
+            self.seen.clear();
+        }
+    }
+}
+
+struct Planner<'a> {
+    env: &'a Env,
+    scope: &'a Scope,
+    lock: &'a Lock,
+    held: Option<&'a hold::HeldPins>,
+    options: &'a PlanOptions,
+    source_hashes: crate::hash::SourceHashes,
+    recorded_available: BTreeSet<String>,
+    recorded_requires: BTreeMap<(ItemKind, String, HarnessId), BTreeSet<(ItemKind, String)>>,
+}
+
+impl Planner<'_> {
+    fn expand(&self, manifest: &Manifest) -> Result<(super::expansion::Expansion, DesiredState)> {
+        let mut state = DesiredState {
+            judge_pins: self.options.judge_pins,
+            prune_retired: self.options.prune_retired,
+            removal_filter: self.options.removal_filter.clone(),
+            recorded: self.lock.entries.keys().cloned().collect(),
+            recorded_available: self.recorded_available.clone(),
+            recorded_requires: self.recorded_requires.clone(),
+            ..DesiredState::default()
+        };
+        let expansion =
+            super::expansion::expand(self.env, self.scope, manifest, self.held, &mut state);
+        state.refuse_catalog()?;
+        Ok((expansion, state))
+    }
+
+    fn apply_agent_names(
+        &self,
+        settled: &Manifest,
+        working: &Manifest,
+        ownership: Ownership,
+        mut state: DesiredState,
+        retired: &mut BTreeMap<(ItemKind, String), Retirement>,
+    ) -> Result<(Manifest, DesiredState)> {
+        let mut aliases = Uses::default();
+        aliases.ownership = ownership;
+        let added = self
+            .options
+            .update_only
+            .as_ref()
+            .filter(|targets| targets.reach == Reach::Declared);
+        let mut effective = settled.clone();
+        aliases.references(&mut effective, added.map(|targets| &targets.declarations))?;
+        effective.agent_skills.clone_from(&working.agent_skills);
+        if effective != *working
+            || aliases
+                .ownership
+                .affected_agents(&effective)
+                .next()
+                .is_some()
+        {
+            loop {
+                let (expansion, mut expanded) = self.expand(&effective)?;
+                defer_agent_writes(&effective, &expansion, &aliases.ownership, &mut expanded);
+                state = render(self, &effective, &expansion, expanded)?;
+                retired.append(&mut state.retired);
+                let Some(update) = state.manifest_update.take() else {
+                    break;
+                };
+                effective = update;
+            }
+        }
+        aliases.extend(state.agent_names);
+        state.agent_names = aliases;
+        Ok((effective, state))
+    }
+}
+
+fn defer_agent_writes(
+    manifest: &Manifest,
+    expansion: &super::expansion::Expansion,
+    ownership: &Ownership,
+    state: &mut DesiredState,
+) {
+    for (old, new) in ownership.affected_agents(manifest) {
+        let official = expansion
+            .decl_of(ItemKind::Agent, new)
+            .and_then(|decl| crate::source::declared_provenance(manifest, &decl.source))
+            .is_some_and(|provenance| {
+                crate::source::agent_names::legacy_name(new, &provenance).is_some()
+            });
+        if !official {
+            continue;
+        }
+        let harnesses = expansion.harnesses(ItemKind::Agent, new);
+        if harnesses.is_empty() {
+            continue;
+        }
+        state.withheld.extend(harnesses.into_iter().map(|harness| {
+            (
+                (ItemKind::Agent, new.to_owned(), harness),
+                Withholding::Unanswered,
+            )
+        }));
+        state.mark_incomplete();
+        state.notes.push(format!("agent {new}: keeping its recorded state until the owner of legacy name '{old}' can be established"));
+    }
 }
 
 #[derive(Default)]
@@ -1002,79 +1158,31 @@ fn consumer_models(
     })
 }
 
-fn expand_with_agent_names(
-    env: &Env,
-    scope: &Scope,
+fn render(
+    planner: &Planner<'_>,
     manifest: &Manifest,
-    held: Option<&hold::HeldPins>,
-    declarations: &crate::source::agent_names::Uses,
-    fresh: impl Fn() -> DesiredState,
-) -> Result<(Manifest, super::expansion::Expansion, DesiredState)> {
-    if manifest.sources.contains_key(manifest::BUILTIN_SOURCE_NAME) {
-        manifest::check_source_alias(manifest::BUILTIN_SOURCE_NAME)?;
-    }
-    let expand = |manifest| -> Result<_> {
-        let mut state = fresh();
-        let expansion = super::expansion::expand(env, scope, manifest, held, &mut state);
-        state.refuse_catalog()?;
-        Ok((expansion, state))
-    };
-    let (mut expansion, mut state) = expand(manifest)?;
-    let mut effective = manifest.clone();
-    let mut agent_names = std::mem::take(&mut state.agent_names);
-    let complete = state.declaration_status == super::DeclarationStatus::Complete
-        && state.short_reads.is_empty();
-    agent_names.use_expansion(manifest, declarations, complete, |name| {
-        expansion.decl_of(ItemKind::Agent, name)
-    });
-    agent_names.references(&mut effective)?;
-    // Read the graph again only when migration changes an assignment or
-    // suppression that expansion consumes.
-    if effective.agent_skills != manifest.agent_skills
-        || effective.suppressed != manifest.suppressed
-    {
-        (expansion, state) = expand(&effective)?;
-    }
-    state.agent_names = agent_names;
-    Ok((effective, expansion, state))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute(
-    source_hashes: &crate::hash::SourceHashes,
-    env: &Env,
-    scope: &Scope,
-    manifest: &Manifest,
-    lock: &Lock,
-    hold_upstream_skills: bool,
-    held: Option<&hold::HeldPins>,
-    judge_pins: bool,
-    prune_retired: bool,
-    removal_filter: Option<&[super::report_types::RemovalName]>,
-    declarations: &crate::source::agent_names::Uses,
-) -> Result<(Manifest, DesiredState)> {
-    let (effective, expansion, mut state) =
-        expand_with_agent_names(env, scope, manifest, held, declarations, || DesiredState {
-            judge_pins,
-            prune_retired,
-            removal_filter: removal_filter.map(<[_]>::to_vec),
-            recorded: lock.entries.keys().cloned().collect(),
-            recorded_available: recorded_available(env, scope, lock),
-            recorded_requires: recorded_requires(lock),
-            ..DesiredState::default()
-        })?;
-    let manifest = &effective;
+    expansion: &super::expansion::Expansion,
+    mut state: DesiredState,
+) -> Result<DesiredState> {
+    let Planner {
+        env,
+        scope,
+        lock,
+        held,
+        source_hashes,
+        ..
+    } = planner;
     let mut updated_manifest = manifest.clone();
     let mut manifest_changed = false;
     // Everything is planned from the closure — what was declared, what the
     // installed bundles carry, and what those skills require — while the
     // manifest keeps holding only what was chosen.
-    state.selector_bases = selector_bases(&expansion, manifest, held);
+    state.selector_bases = selector_bases(expansion, manifest, *held);
     state.held_readings = expansion.held_readings();
     state.kept_members =
-        super::bundles::kept_members(lock, manifest, &state.kept_bundles, &expansion);
-    let models = consumer_models(env, scope, manifest, &expansion)?;
-    let collisions = super::catalog::Collisions::find(&expansion, &mut state);
+        super::bundles::kept_members(lock, manifest, &state.kept_bundles, expansion);
+    let models = consumer_models(env, scope, manifest, expansion)?;
+    let collisions = super::catalog::Collisions::find(expansion, &mut state);
     // What the sources' current checkouts offer, read once. Item-level pins
     // do not widen this inventory.
     let scope_skills = super::ScopeSkills::of(env, scope, manifest)?;
@@ -1109,19 +1217,23 @@ fn compute(
                 name,
                 decl,
                 &provenance,
-                &expansion,
+                expansion,
                 &mut state,
             ) else {
                 continue;
             };
             let OpenCatalog { sealed, config, .. } = catalog;
-            state.record_read(kind, name, &provenance, &expansion);
+            state.record_read(kind, name, &provenance, expansion);
             let mut harnesses = planned.harnesses.clone();
             if harnesses.is_empty() {
                 no_harness_note(kind, name, decl, manifest, &mut state);
             }
-            harnesses.retain(|harness| collisions.allows(kind, name, *harness));
-            let reasons = reasons_for(kind, name, &harnesses, &expansion, &state.kept_members);
+            harnesses.retain(|harness| {
+                collisions.allows(kind, name, *harness)
+                    && (kind != ItemKind::Agent
+                        || !state.withheld.contains_key(&(kind, name.clone(), *harness)))
+            });
+            let reasons = reasons_for(kind, name, &harnesses, expansion, &state.kept_members);
             let ctx = ItemCtx {
                 source_hashes,
                 model_classes: &models.classes,
@@ -1130,11 +1242,11 @@ fn compute(
                 scope,
                 manifest,
                 lock,
-                hold_upstream_skills,
+                hold_upstream_skills: planner.options.hold_upstream_skills,
                 config: &config,
                 sealed: &sealed,
                 scope_skills: &scope_skills,
-                expansion: &expansion,
+                expansion,
                 name,
                 decl,
                 item_path: &item_path,
@@ -1159,7 +1271,7 @@ fn compute(
     if manifest_changed {
         state.manifest_update = Some(updated_manifest);
     }
-    Ok((effective, state))
+    Ok(state)
 }
 
 fn selector_bases(

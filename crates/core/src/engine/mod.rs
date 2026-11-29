@@ -887,11 +887,8 @@ fn desired_pass<'a>(
         scope,
         planning.as_ref(),
         lock,
-        options.hold_upstream_skills,
         held_pins.as_ref(),
-        options.judge_pins,
-        options.prune_retired,
-        options.removal_filter.as_deref(),
+        options,
         &agent_names,
     )?;
     state.agent_names.extend(agent_names);

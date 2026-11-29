@@ -190,6 +190,7 @@ fn installable(
 ) -> Vec<(ItemKind, String, ItemDecl, Vec<HarnessId>)> {
     // `Catalogs::read` named why it did not open.
     let Some(catalog) = catalogs.get(&decl.source, decl.rev.as_deref(), state) else {
+        state.agent_suppliers.unread(&decl.source);
         state.mark_incomplete();
         return Vec::new();
     };
@@ -213,6 +214,7 @@ fn installable(
         // so. Either way the removal pass keeps what this could not account
         // for.
         Err(problem) => {
+            state.agent_suppliers.unread(&decl.source);
             let note = match &problem {
                 crate::error::CoreError::UnreadableBundle { .. } => {
                     format!("bundle {name}: {problem}")
@@ -230,6 +232,9 @@ fn installable(
     // renamed in its catalog would otherwise uninstall what it brought in
     // from every consumer that declared it, and say so only in passing.
     let Some(bundle) = offered else {
+        if config.hides_content() {
+            state.agent_suppliers.unread(&decl.source);
+        }
         let offered = crate::source::bundles::names(config);
         let detail = super::desired::not_offered(&decl.source, "bundle", offered);
         let note = format!("bundle {name}: {detail}");
@@ -248,16 +253,22 @@ fn installable(
         // declared by name is not held back at all — the declaration
         // outranks the record of the removal.
         if manifest.is_held_back(member.kind, &member.name) {
-            state
-                .agent_names
-                .held_back(member.kind, &member.name, &config.provenance);
+            state.agent_suppliers.held_back(member.kind, &member.name);
             held_back += 1;
             continue;
         }
         // A retired member is planned, for the item pass to keep or prune.
-        if let Offer::NotOffered | Offer::Silent = catalog.offer(member.kind, &member.name) {
-            unoffered(name, &decl.source, member, state);
-            continue;
+        match catalog.offer(member.kind, &member.name) {
+            Offer::Silent => {
+                state.agent_suppliers.unread(&decl.source);
+                unoffered(name, &decl.source, member, state);
+                continue;
+            }
+            Offer::NotOffered => {
+                unoffered(name, &decl.source, member, state);
+                continue;
+            }
+            Offer::Item(..) | Offer::Retired(_) => {}
         }
         let mut member_decl = member_decl(decl);
         member_decl.rev = carried_rev(

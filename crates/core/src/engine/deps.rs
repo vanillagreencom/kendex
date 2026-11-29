@@ -904,7 +904,7 @@ fn wanted_by(
 ) -> Option<Wanted> {
     let own: CatalogKey = (parent_decl.source.clone(), parent_decl.rev.clone());
     let (env, scope) = (catalogs.env, catalogs.scope);
-    let catalog = catalogs.get(&own.0, own.1.as_deref(), state)?;
+    let catalog = supplier_catalog(catalogs, &own, state)?;
     let sealed = &catalog.sealed;
     let mut wanted = Wanted {
         armed: parent_decl.enabled,
@@ -918,7 +918,8 @@ fn wanted_by(
         state.retire_planned(expansion, kind, parent, &parent_decl.source, migration);
         return None;
     }
-    let Some((declared, dir)) = declared_by(catalog, manifest, kind, parent, offer, state) else {
+    let Some((declared, dir)) = declared_by(catalog, manifest, kind, parent, &own.0, offer, state)
+    else {
         return Some(wanted);
     };
     let header = hook_header(sealed, kind, &dir);
@@ -987,7 +988,8 @@ fn wanted_by(
             if on.is_empty() {
                 continue;
             }
-            let Some(dep) = resolve(kind, *dep_kind, name, parent, catalog, &own.0, found) else {
+            let Some(dep) = resolve(kind, *dep_kind, name, parent, catalog, &own.0, state, found)
+            else {
                 unresolved.extend(on.iter().copied());
                 continue;
             };
@@ -1021,6 +1023,18 @@ fn wanted_by(
     Some(wanted)
 }
 
+fn supplier_catalog<'a>(
+    catalogs: &'a mut Catalogs,
+    key: &CatalogKey,
+    state: &mut DesiredState,
+) -> Option<&'a OpenCatalog> {
+    let catalog = catalogs.get(&key.0, key.1.as_deref(), state);
+    if catalog.is_none() {
+        state.agent_suppliers.unread(&key.0);
+    }
+    catalog
+}
+
 /// What `parent` declares it needs, and the directory its catalog offers
 /// it at: an agent's assignment ([`agent_assignment`]), every other kind's
 /// own frontmatter. `None` where its catalog does not offer it or did not
@@ -1037,6 +1051,7 @@ fn declared_by(
     manifest: &Manifest,
     kind: ItemKind,
     parent: &str,
+    source: &str,
     offer: Offer<'_>,
     state: &mut DesiredState,
 ) -> Option<(Dependencies, std::path::PathBuf)> {
@@ -1057,12 +1072,14 @@ fn declared_by(
                 | ItemKind::OutputStyle => declared_dependencies(&catalog.sealed, kind, &dir)
                     .map(|declared| declared.ok_or("its frontmatter will not parse"))
                     .map_err(|_| {
+                        state.agent_suppliers.unread(source);
                         state.mark_incomplete();
                         "its file will not read"
                     }),
             };
             declared.map(|declared| {
                 let declared = declared.unwrap_or_else(|why| {
+                    state.agent_suppliers.unread(source);
                     state.read_short(format!("{} '{parent}': {why}", kind.name()));
                     Dependencies::default()
                 });
@@ -1070,7 +1087,10 @@ fn declared_by(
             })
         }
         Offer::Retired(_) | Offer::NotOffered => Err("its catalog does not offer it"),
-        Offer::Silent => Err("its catalog did not read"),
+        Offer::Silent => {
+            state.agent_suppliers.unread(source);
+            Err("its catalog did not read")
+        }
     };
     read.map_err(|why| {
         state.read_short(format!("{} '{parent}': {why}", kind.name()));
@@ -1354,18 +1374,21 @@ fn derive(
                 ));
                 Withholding::Requires
             }
-            Offer::Silent => silent(
-                &manifest_file,
-                kind,
-                dep_kind,
-                &dep,
-                parent,
-                &harnesses,
-                wanted.armed,
-                manifest,
-                source,
-                found,
-            ),
+            Offer::Silent => {
+                state.agent_suppliers.unread(source);
+                silent(
+                    &manifest_file,
+                    kind,
+                    dep_kind,
+                    &dep,
+                    parent,
+                    &harnesses,
+                    wanted.armed,
+                    manifest,
+                    source,
+                    found,
+                )
+            }
         };
         if withholds {
             wanted.withhold(harnesses.iter().copied(), because);
@@ -1485,9 +1508,7 @@ fn companion(
     }
     for (reason, tools) in refused {
         if reason == NotWritten::KeptRemoved {
-            state
-                .agent_names
-                .held_back(dep_kind, &dep, &catalog.config.provenance);
+            state.agent_suppliers.held_back(dep_kind, &dep);
         }
         // A parent that is off runs nowhere, parked where it would run,
         // so no pin is short of it.
@@ -1693,6 +1714,7 @@ fn hook_header(
 /// and what an install takes cannot drift apart. A hook is one file in one
 /// directory, so its name is its whole path and there is nothing to
 /// disambiguate: the catalog offers it or does not.
+#[allow(clippy::too_many_arguments)]
 fn resolve(
     kind: ItemKind,
     dep_kind: ItemKind,
@@ -1700,9 +1722,14 @@ fn resolve(
     parent: &str,
     catalog: &OpenCatalog,
     source: &str,
+    state: &mut DesiredState,
     found: &mut Vec<ItemWarning>,
 ) -> Option<String> {
-    let resolved = match catalog.offer(dep_kind, name) {
+    let offer = catalog.offer(dep_kind, name);
+    if matches!(offer, Offer::Silent) {
+        state.agent_suppliers.unread(source);
+    }
+    let resolved = match offer {
         // A retired name is the catalog's own answer, carried or not.
         Offer::Item(..) | Offer::Retired(_) => Ok(name.to_owned()),
         Offer::NotOffered | Offer::Silent if dep_kind == ItemKind::Skill => {
