@@ -461,7 +461,14 @@ fn entry(
             // they are installed.
             crate::provider::install(settings.dispatch.clone());
         }
-        let started = super::start_on(&settings, &req, host.as_deref(), env, locking)?;
+        let started = super::start_on(
+            &settings,
+            &req,
+            Some(&worktree),
+            host.as_deref(),
+            env,
+            locking,
+        )?;
         write_started(&started.started_line, started.mode, req.restack)?;
         let reach = crate::effects::fleet_mailbox(&settings);
         match &host {

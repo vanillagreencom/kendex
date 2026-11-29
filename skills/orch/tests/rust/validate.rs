@@ -3612,6 +3612,55 @@ fn a_base_a_restack_left_unreachable_and_pruned_is_refused_by_name_and_runs_noth
     assert_eq!(runs, 0, "a refused start leaves no run directory");
 }
 
+#[test]
+fn an_admitted_entry_refuses_a_different_checkout_before_starting() {
+    let registered = World::new();
+    let requested = World::at("requested");
+    assert_ne!(registered.head(), requested.commit("requested.rs"));
+    let run_dir =
+        orch_runtime::validate::run_dir_of(&requested.worktree, "20300101T000000Z-mismatch");
+    let admitted = ok(&registered.op(
+        &json!({"op":"record-validation-admission","round_id":ROUND,"run_dir":run_dir}),
+        &[],
+    ));
+    let id = admitted["report"]["run_id"].as_str().unwrap();
+    let out = registered.entry(
+        &[
+            "--worktree",
+            requested.worktree.to_str().unwrap(),
+            "--run-id",
+            id,
+            "--foreground",
+            "--reproduce",
+            "--poll",
+            "1",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}\n{}",
+        text(&out),
+        stderr(&out)
+    );
+    assert_eq!(
+        keyed(&out),
+        format!(
+            "validate: worktree-mismatch requested={} registered={}",
+            requested.worktree.display(),
+            registered.worktree.display(),
+        ),
+    );
+    let stage = registered.stage(run_dir.to_str().unwrap());
+    assert_eq!(stage["refused"], "worktree-mismatch");
+    assert!(
+        stage["proof"].is_null() && stage["job"].is_null(),
+        "{stage}"
+    );
+    assert!(!run_dir.exists());
+}
+
 /// An admitted entry run under its id and its round's base takes the
 /// narrowest declared mode, runs in the admitted directory, closes its stage
 /// with its verdict and marks the end notice; an id the round never admitted

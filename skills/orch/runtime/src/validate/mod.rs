@@ -1891,14 +1891,16 @@ pub fn start(
     env: &Env,
     locking: Locking,
 ) -> Result<StartReply> {
-    start_on(settings, req, None, env, locking)
+    start_on(settings, req, None, None, env, locking)
 }
 
-/// [`start`] with the run's executor on `host`, the provider `--host`
-/// resolved from its settings, or in this process tree's caller where none.
-pub fn start_on(
+/// The text entry supplies its canonical `--worktree` and, where set, the
+/// provider `--host` resolved from its settings. The JSON start names only
+/// the admission and takes its checkout from the item record.
+fn start_on(
     settings: &Settings,
     req: &StartRequest,
+    requested_worktree: Option<&Path>,
     host: Option<&str>,
     env: &Env,
     locking: Locking,
@@ -1917,6 +1919,7 @@ pub fn start_on(
     let error = match start_admitted(
         settings,
         req,
+        requested_worktree,
         host,
         env,
         locking,
@@ -1981,6 +1984,7 @@ pub fn start_on(
 fn start_admitted(
     settings: &Settings,
     req: &StartRequest,
+    requested_worktree: Option<&Path>,
     host: Option<&str>,
     env: &Env,
     locking: Locking,
@@ -1996,10 +2000,31 @@ fn start_admitted(
     let worktree = worktree
         .filter(|w| !w.is_empty())
         .ok_or_else(|| Error::WorktreeUnrecorded { path: path.clone() })?;
-    let worktree = fs::canonicalize(&worktree).map_err(|e| Error::ValidateUnreadable {
-        read: "worktree",
-        cause: format!("{worktree}: {e}"),
+    let worktree = fs::canonicalize(&worktree)
+        .map_err(|e| files::unreadable("registered-worktree", format!("{worktree}: {e}")))?;
+    let metadata = fs::metadata(&worktree).map_err(|e| {
+        files::unreadable(
+            "registered-worktree",
+            format!("{}: {e}", worktree.display()),
+        )
     })?;
+    if !metadata.is_dir() {
+        return Err(files::unreadable("registered-worktree", worktree.display()));
+    }
+    // The entry builds its run directory from --worktree. An explicitly
+    // admitted run directory can name another checkout than the item's.
+    if let Some(requested) = requested_worktree
+        && requested != worktree
+    {
+        return Err(agent_runtime::Error::refused(
+            "worktree-mismatch",
+            &[
+                ("requested", &requested.to_string_lossy()),
+                ("registered", &worktree.to_string_lossy()),
+            ],
+        )
+        .into());
+    }
     fs::create_dir_all(worktree.join("tmp")).map_err(|e| files::unreadable("tmp", e))?;
     let memory = memory_bound(&settings.validate)?;
     record::locked(&worktree.join("tmp/validation-start"), locking, || {
@@ -2204,9 +2229,95 @@ fn start_admitted(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the start rows create and inspect isolated admission and checkout fixtures"
+)]
 mod tests {
     use super::*;
     use agent_runtime::reading::Unreadable;
+    use agent_runtime::settings::Roots;
+    use serde_json::json;
+
+    #[test]
+    fn an_admitted_start_refuses_an_unreadable_registered_worktree() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let requested = root.join("requested");
+        let missing = root.join("missing");
+        let run_dir = run_dir_of(&requested, "20261129T000000Z-1");
+        fs::create_dir_all(run_dir.parent().unwrap()).unwrap();
+
+        let settings = crate::settings::load(
+            &Roots {
+                project: requested.clone(),
+                common: root.clone(),
+            },
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(root.join("state")),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let path = state::item_path(&settings.state_dir, "KEN-1");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let req = StartRequest {
+            item: None,
+            round: None,
+            run_dir: Some(run_dir.to_str().unwrap().to_owned()),
+            base: None,
+            mode: None,
+            cause: None,
+            caller: "dev".into(),
+            poll: POLL_DEFAULT,
+            fresh: false,
+            foreground: false,
+            reproduce: false,
+            restack: false,
+        };
+        let env = Env {
+            now_secs: 2,
+            now_nanos: 2_000_000_000,
+            nonce: 1,
+            owner: None,
+        };
+        fs::write(
+            &path,
+            json!({
+                "issue_id": "KEN-1",
+                "worktree": missing,
+                "dev_round_id": "round",
+                "stages": [
+                    {"kind": "dev", "round_id": "round", "start": 1},
+                    {"kind": "validate", "round_id": "round", "start": 1, "run_dir": run_dir}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let error = start_on(
+            &settings,
+            &req,
+            Some(&requested),
+            None,
+            &env,
+            Locking::FLOCK,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::ValidateUnreadable {
+                read: "registered-worktree",
+                ..
+            }
+        ));
+        let (_, stage) = admitted_stage(&settings.state_dir, run_dir.to_str().unwrap()).unwrap();
+        assert_eq!(stage.refused.as_deref(), Some("validate-unreadable"));
+        assert!(stage.proof.is_none() && stage.job.is_none());
+        assert!(!run_dir.exists());
+    }
 
     /// The bound is the room where no consumer value is set, the value
     /// where the room holds it; a room under the floor or under the value
