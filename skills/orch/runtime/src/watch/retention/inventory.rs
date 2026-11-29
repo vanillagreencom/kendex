@@ -79,16 +79,11 @@ fn runtime_argv(words: &[String]) -> bool {
         .is_some_and(runtime_name)
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the watch inventory cross-checks the process table for candidates with unreadable command lines"
-)]
-fn runtime_pids() -> Result<BTreeSet<u32>, Unreadable> {
-    Ok(process::table()?
-        .into_iter()
+fn runtime_pids(rows: Vec<process::Row>) -> BTreeSet<u32> {
+    rows.into_iter()
         .filter(|row| runtime_name(&row.name))
         .map(|row| row.pid)
-        .collect())
+        .collect()
 }
 
 struct MailboxDirectory {
@@ -176,7 +171,27 @@ fn effective_uid() -> Result<u32, String> {
 
 /// `parse_launch` uses the command's own parser. A candidate with old or
 /// unreadable arguments still prevents a proof if we cannot place its mailbox.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the watch inventory reads the host process table and rechecks candidates whose arguments were missing"
+)]
 pub fn read(root: &Path, parse_launch: impl Fn(&[String]) -> Option<Launch>) -> Proof {
+    read_with(
+        root,
+        parse_launch,
+        process::table,
+        process::command_lines,
+        process::identity,
+    )
+}
+
+fn read_with(
+    root: &Path,
+    parse_launch: impl Fn(&[String]) -> Option<Launch>,
+    read_table: impl FnOnce() -> Result<Vec<process::Row>, Unreadable>,
+    read_commands: impl FnOnce() -> Result<Vec<(u32, Vec<String>)>, Unreadable>,
+    read_identity: impl Fn(u32) -> Reading<process::Identity>,
+) -> Proof {
     let mut proof = Proof {
         retention: Retention::Proved,
         inventory: Inventory::Complete,
@@ -193,14 +208,14 @@ pub fn read(root: &Path, parse_launch: impl Fn(&[String]) -> Option<Launch>) -> 
             return proof;
         }
     };
-    let mut runtime_pids = match runtime_pids() {
-        Ok(pids) => pids,
+    let mut runtime_pids = match read_table() {
+        Ok(rows) => runtime_pids(rows),
         Err(error) => {
             proof.incomplete(format!("process-table-unreadable cause={}", error.cause));
             return proof;
         }
     };
-    let commands = match process::command_lines() {
+    let commands = match read_commands() {
         Ok(commands) => commands,
         Err(error) => {
             proof.incomplete(format!("process-commands-unreadable cause={}", error.cause));
@@ -226,11 +241,20 @@ pub fn read(root: &Path, parse_launch: impl Fn(&[String]) -> Option<Launch>) -> 
         }
     }
     for pid in runtime_pids {
-        proof.incomplete(format!("watch-command-unreadable pid={pid}"));
+        match read_identity(pid) {
+            Reading::Gone => {}
+            Reading::Live(_) | Reading::Unreadable { .. } => {
+                proof.incomplete(format!("watch-command-unreadable pid={pid}"));
+            }
+        }
     }
     proof.watches.sort_by_key(|watch| watch.pid);
     proof
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/rust/watch_retention_inventory.rs"]
+mod tests;
 
 fn watch_run(words: &[String]) -> bool {
     words
