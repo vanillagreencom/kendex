@@ -42,7 +42,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::settings::Settings;
-use crate::state::{self, FleetState, Lane, LaneStatus};
+use crate::state::{self, Lane, LaneStatus};
 use crate::verify::wire::{
     Issue, IssueText, Job, Nullable, Optional, Pull, RunStatus, RunsPage, WorkflowRun,
     WorkflowsPage,
@@ -911,24 +911,25 @@ pub fn register(
     Ok(())
 }
 
-/// The fleet record and its `alerts_triaged` verdicts, read once per pass.
+/// The lanes and alert verdicts from one fleet snapshot.
 #[allow(
     clippy::disallowed_methods,
     reason = "the GitHub duty's one read of the fleet record per pass: the lanes its inventories are about and the alert verdicts, which it judges and never writes"
 )]
-fn load_fleet(path: &Path) -> Result<(FleetState, Vec<Value>)> {
-    let snapshot = state::load(path)?.ok_or_else(|| {
+fn load_fleet(path: &Path) -> Result<(Vec<Lane>, Vec<Value>)> {
+    let mut snapshot = state::load(path)?.ok_or_else(|| {
         Error::Runtime(agent_runtime::Error::RecordMissing {
             path: path.to_path_buf(),
         })
     })?;
-    let fleet = snapshot.view::<FleetState>(path)?;
-    let verdicts = match snapshot.doc.get("alerts_triaged") {
+    let alerts = snapshot.doc.shift_remove("alerts_triaged");
+    let lanes = snapshot.into_fleet_matching(path, |_| false)?.lanes;
+    let verdicts = match alerts {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(rows)) => rows.clone(),
-        Some(other) => vec![other.clone()],
+        Some(Value::Array(rows)) => rows,
+        Some(other) => vec![other],
     };
-    Ok((fleet, verdicts))
+    Ok((lanes, verdicts))
 }
 
 /// The pass: the reads, under a sign-in this pass may renew once. A sign-in
@@ -1016,7 +1017,7 @@ fn sign_in_text(words: &str) -> String {
 }
 
 fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
-    let (fleet, verdicts) = load_fleet(&ctx.fleet)?;
+    let (lanes, verdicts) = load_fleet(&ctx.fleet)?;
     let (terminal, verifying) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         let verifying = latest
@@ -1030,7 +1031,7 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
     let inputs = Inputs {
         repos: &ctx.repos,
         settings: &ctx.settings,
-        lanes: &fleet.lanes,
+        lanes: &lanes,
         terminal: &terminal,
         verifying: &verifying,
         since: ctx.since,
@@ -1056,7 +1057,7 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
     inventory.bot_fix = security::pass(
         &gh,
         &ctx.settings,
-        &repositories(&ctx.repos, &fleet.lanes, &ctx.settings),
+        &repositories(&ctx.repos, &lanes, &ctx.settings),
         &verdicts,
         tick.baseline,
         &mut produced,

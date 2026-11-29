@@ -1824,6 +1824,7 @@ mod tests {
             Open,
             Relaunch,
             Notice,
+            Observation,
             ControllerPending,
         }
         for change in [
@@ -1831,6 +1832,7 @@ mod tests {
             Change::Open,
             Change::Relaunch,
             Change::Notice,
+            Change::Observation,
             Change::ControllerPending,
         ] {
             let world = tempfile::tempdir().unwrap();
@@ -1891,6 +1893,9 @@ mod tests {
                         Change::Notice => {
                             doc["intents"][0]["notice"] =
                                 json!({"key": "send", "text": "read this", "owner": "owed"})
+                        }
+                        Change::Observation => {
+                            doc["intents"][0]["observation"] = json!({"note": "changed"});
                         }
                         Change::ControllerPending => doc["controller"]["pending"] = json!({}),
                     }

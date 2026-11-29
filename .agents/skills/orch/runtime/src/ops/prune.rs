@@ -58,6 +58,8 @@ pub(crate) struct RetentionRequest {
     pub intents: Vec<Value>,
 }
 
+type ExpectedIntents = BTreeMap<String, Box<[u8]>>;
+
 pub(crate) struct RetentionPruned {
     pub records: RecordsPruned,
     pub intents: Vec<String>,
@@ -163,7 +165,7 @@ fn selection(
     path: &Path,
     doc: &Document,
     r: &PruneRecords,
-    expected_intents: &[Value],
+    expected_intents: &ExpectedIntents,
 ) -> Result<Selection> {
     let lanes = array(path, doc, "lanes")?;
     let intents = array(path, doc, "intents")?;
@@ -209,15 +211,14 @@ fn selection(
         })
         .map(|(index, _)| index)
         .collect();
-    let planned: BTreeMap<_, _> = expected_intents
-        .iter()
-        .filter_map(|row| Some((field(row, "id")?, row)))
-        .collect();
+    let mut current_row = Vec::new();
     for (index, row) in intents.iter().enumerate() {
-        let Some(expected) = field(row, "id").and_then(|id| planned.get(id)) else {
+        let Some(expected) = field(row, "id").and_then(|id| expected_intents.get(id)) else {
             continue;
         };
-        if *expected != row || expired(path, row, r.cutoff).is_none() {
+        current_row.clear();
+        serde_json::to_writer(&mut current_row, row)?;
+        if current_row.as_slice() != expected.as_ref() || expired(path, row, r.cutoff).is_none() {
             continue;
         }
         let eligible = if lane_intent(row) {
@@ -234,7 +235,7 @@ fn selection(
 
 /// The selection, each array read as the record holds it.
 pub fn dropped(path: &Path, doc: &Document, r: &PruneRecords) -> Result<Dropped> {
-    let selected = selection(path, doc, r, &[])?;
+    let selected = selection(path, doc, r, &ExpectedIntents::new())?;
     let rows = |key, indices: Vec<usize>| -> Result<Vec<Value>> {
         let source = array(path, doc, key)?;
         Ok(indices
@@ -271,7 +272,7 @@ pub fn prune_records(
     r: &PruneRecords,
     _env: &Env,
 ) -> Result<RecordsPruned> {
-    prune(path, doc, r, &[]).map(|pruned| pruned.records)
+    prune(path, doc, r, &ExpectedIntents::new()).map(|pruned| pruned.records)
 }
 
 /// Retention's archive is tied to one plan. A stale journal commit leaves
@@ -290,9 +291,19 @@ pub(crate) fn apply_retention(
     let super::Request::PruneRecords(records) = checked else {
         unreachable!("the retention request checks the prune-records target");
     };
+    // Keep the archived values as compact JSON while the journal reads
+    // the current fleet. Compare every field without relying on a hash.
+    let expected_intents: ExpectedIntents = request
+        .intents
+        .into_iter()
+        .filter_map(|row| {
+            let id = field(&row, "id")?.to_owned();
+            Some(serde_json::to_vec(&row).map(|bytes| (id, bytes.into_boxed_slice())))
+        })
+        .collect::<serde_json::Result<_>>()?;
     journal::commit(path, locking, &|| {}, |doc| {
         crate::state::queue_read(path, doc)?;
-        prune(path, doc, &records, &request.intents)
+        prune(path, doc, &records, &expected_intents)
     })
 }
 
@@ -300,7 +311,7 @@ fn prune(
     path: &Path,
     doc: &mut Document,
     r: &PruneRecords,
-    expected_intents: &[Value],
+    expected_intents: &ExpectedIntents,
 ) -> Result<RetentionPruned> {
     let selected = selection(path, doc, r, expected_intents)?;
     let labels = |key, member, indices: &[usize]| -> Result<Vec<String>> {

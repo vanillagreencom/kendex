@@ -205,14 +205,16 @@ fn terminal(state: TerminalState) -> Option<Terminal> {
 }
 
 /// The item's one lane record, with the tmux socket the controller record
-/// names, the record's intents and whether its mail root has a valid shape.
+/// names, the lane's open intents and whether its mail root has a valid shape.
 #[allow(
     clippy::disallowed_methods,
     reason = "the close verb's one read of the fleet record before it acts, a snapshot it judges; the close transition re-reads under the lock"
 )]
 fn read_lane(path: &Path, item: &str) -> Result<(Lane, Option<PathBuf>, Vec<Intent>, bool)> {
     let snapshot = state::load(path)?.ok_or_else(|| refused("lane-missing", &[("item", item)]))?;
-    let fleet = snapshot.view::<FleetState>(path)?;
+    let fleet = FleetState::view_matching(path, &snapshot.doc, |intent| {
+        intent.target == item && intent.open()
+    })?;
     let records: Vec<_> = fleet
         .lanes
         .iter()
@@ -334,6 +336,7 @@ pub fn close_lane(
     // Before any provider read or stop: the close transition refuses the
     // same, but only after the running lane's provider stop.
     crate::ops::lane::refuse_other_close(path, &intents, &r.item, asked)?;
+    drop(intents);
     let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
     let host = hosted::host_of(&lane).to_owned();
     let caps = if host == "local" {

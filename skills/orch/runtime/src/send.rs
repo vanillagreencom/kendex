@@ -32,7 +32,7 @@ use crate::ops::mail::{
 };
 use crate::ops::{self, Report, Request};
 use crate::settings::Settings;
-use crate::state::{self, FleetState, Lane, Record};
+use crate::state::{self, Lane};
 use agent_runtime::journal::Env;
 
 /// The directory under the state directory where a send keeps its receipt
@@ -229,17 +229,9 @@ pub(crate) fn send_notice(
 /// then writes a local inbox, which is the channel every non-cloud lane
 /// reads, and the acceptance reads the item's own checkout. A fleet that
 /// cannot be read is `Err`: it may hold the item's lane.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the one read of an item's lane record from the fleet record: the notice send's route and the acceptance's repository"
-)]
 pub(crate) fn lane_record(settings: &Settings, item: &str) -> Result<Option<Lane>> {
     let fleet = record::fleet_path(&settings.state_dir);
-    let Some(snapshot) = state::load(&fleet)? else {
-        return Ok(None);
-    };
-    let fleet = FleetState::view(&fleet, &snapshot.doc)?;
-    Ok(fleet.lanes.into_iter().find(|l| l.item == item))
+    Ok(read_lanes(&fleet)?.and_then(|lanes| lanes.into_iter().find(|l| l.item == item)))
 }
 
 /// Whether this call is `lane`'s lead: the harness process its launch names
@@ -367,7 +359,7 @@ fn send(
         .to_owned();
     // The route is read before the owed write, so a record that cannot be
     // read leaves no send owed that no program ran.
-    let fleet = fleet(path)?;
+    let lanes = require_lanes(path)?;
     let owed = apply(
         path,
         item,
@@ -389,8 +381,7 @@ fn send(
         Some((_, reach)) => (&reach.mail_program, Some(reach.mail_root.as_path())),
         None => (&settings.lane_mail_cli, None),
     };
-    let lane = fleet
-        .lanes
+    let lane = lanes
         .iter()
         .find(|l| l.item == item)
         .ok_or_else(|| Error::LaneMissing {
@@ -501,9 +492,9 @@ impl SendUnsettled {
 /// (the reconcile's continuation of a send whose mark the store refused).
 /// Nothing is sent: a lane with no kept receipt stays owed and is reported.
 pub fn settle(path: &Path, settings: &Settings, env: &Env, locking: Locking) -> Result<Settled> {
-    let fleet = fleet(path)?;
+    let lanes = require_lanes(path)?;
     let mut settled = Settled::default();
-    for lane in fleet.lanes.iter().filter(|lane| owed(&lane.extra)) {
+    for lane in lanes.iter().filter(|lane| owed(&lane.extra)) {
         let item = lane.item.clone();
         let Some(name) = lane.extra.get("directive_send").and_then(receipt_name) else {
             settled
@@ -580,19 +571,24 @@ fn apply(
     }
 }
 
-/// The send's and the reconcile's read of the fleet record.
+/// Routing and receipt settlement need lane rows after validating the fleet.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the fleet record read for the lane's route before its owed write, and by the settle for the lanes whose send stands owed"
+    reason = "the one fleet read for notice routing, a send's owed write, and receipt settlement"
 )]
-fn fleet(path: &Path) -> Result<state::FleetState> {
-    use state::Record;
-    let snapshot = state::load(path)?.ok_or_else(|| {
+fn read_lanes(path: &Path) -> Result<Option<Vec<Lane>>> {
+    let Some(snapshot) = state::load(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(snapshot.into_fleet_matching(path, |_| false)?.lanes))
+}
+
+fn require_lanes(path: &Path) -> Result<Vec<Lane>> {
+    read_lanes(path)?.ok_or_else(|| {
         Error::Runtime(agent_runtime::Error::RecordMissing {
             path: path.to_path_buf(),
         })
-    })?;
-    state::FleetState::view(path, &snapshot.doc)
+    })
 }
 
 /// Keep the receipt at `path` before the mark, so a refused mark loses

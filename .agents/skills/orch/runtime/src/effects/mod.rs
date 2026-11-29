@@ -607,7 +607,7 @@ pub fn register_controller(
     settings: &Settings,
     locking: Locking,
 ) -> Result<Value> {
-    fleet(path)?;
+    load(path)?.into_fleet_matching(path, |_| false)?;
     let (mut reply, harness) = agent_runtime::effects::register_controller(
         path,
         account,
@@ -1216,11 +1216,8 @@ fn load(path: &Path) -> Result<state::Snapshot> {
     })
 }
 
-/// The fleet record whole, as orch's lane and launch reads take it.
 fn fleet(path: &Path) -> Result<state::FleetState> {
-    use state::Record;
-    let snapshot = load(path)?;
-    state::FleetState::view(path, &snapshot.doc)
+    load(path)?.into_fleet(path)
 }
 
 fn fleet_tmux_session(path: &Path) -> Result<Option<String>> {
@@ -1234,17 +1231,13 @@ fn fleet_tmux_session(path: &Path) -> Result<Option<String>> {
 }
 
 fn lane_for_intent(path: &Path, intent_id: &str) -> Result<(Lane, String)> {
-    let body = fleet(path)?;
-    let intent = body
-        .intents
-        .iter()
-        .find(|i| i.id == intent_id)
-        .ok_or_else(|| {
-            Error::Runtime(agent_runtime::Error::IntentUnknown {
-                id: intent_id.to_owned(),
-            })
-        })?;
-    let item = intent.target.clone();
+    let body = load(path)?.into_fleet_matching(path, |intent| intent.id == intent_id)?;
+    let intent = body.intents.into_iter().next().ok_or_else(|| {
+        Error::Runtime(agent_runtime::Error::IntentUnknown {
+            id: intent_id.to_owned(),
+        })
+    })?;
+    let item = intent.target;
     let lane = body
         .lanes
         .into_iter()
@@ -1257,16 +1250,16 @@ fn lane_for_intent(path: &Path, intent_id: &str) -> Result<(Lane, String)> {
 /// names what runs in the lane's pane, since a relaunch writes the pane and
 /// the harness word on the lane only when it confirms.
 fn launch_intent_of(path: &Path, item: &str) -> Result<Option<Intent>> {
-    let launches: Vec<Intent> = fleet(path)?
-        .intents
-        .into_iter()
-        .filter(|i| i.op == EffectOp::LaunchSession && i.target == item)
-        .collect();
-    Ok(launches
-        .iter()
-        .find(|i| i.open())
-        .or(launches.last())
-        .cloned())
+    let launches = load(path)?
+        .into_fleet_matching(path, |intent| {
+            intent.op == EffectOp::LaunchSession && intent.target == item
+        })?
+        .intents;
+    let open = launches.iter().position(Intent::open);
+    Ok(match open {
+        Some(index) => launches.into_iter().nth(index),
+        None => launches.into_iter().next_back(),
+    })
 }
 
 /// Which harness runs the lane's pane: the one its launch intent selected,

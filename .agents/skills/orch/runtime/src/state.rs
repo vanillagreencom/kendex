@@ -144,6 +144,23 @@ impl Snapshot {
     pub fn view<T: Record>(&self, path: &Path) -> Result<T> {
         T::view(path, &self.doc)
     }
+
+    pub fn into_fleet(self, path: &Path) -> Result<FleetState> {
+        let mut doc = self.doc;
+        let intents = doc.shift_remove("intents").unwrap_or(Value::Null);
+        FleetState::read_with_intents(path, &doc, || {
+            Ok(record::decode_field::<Option<_>>(path, "intents", intents)?.unwrap_or_default())
+        })
+    }
+
+    /// A duty with a narrow intent read still validates every row.
+    pub fn into_fleet_matching(
+        self,
+        path: &Path,
+        matches: impl FnMut(&Intent) -> bool,
+    ) -> Result<FleetState> {
+        FleetState::view_matching(path, &self.doc, matches)
+    }
 }
 
 /// A typed read view of one kind of state file.
@@ -1203,23 +1220,49 @@ impl FleetState {
             })
             .collect()
     }
-}
 
-impl Record for FleetState {
-    fn view(path: &Path, doc: &Document) -> Result<Self> {
+    pub(crate) fn view_matching(
+        path: &Path,
+        doc: &Document,
+        matches: impl FnMut(&Intent) -> bool,
+    ) -> Result<Self> {
+        Self::read_with_intents(path, doc, || {
+            Ok(agent_runtime::journal::intents_matching(
+                path, doc, matches,
+            )?)
+        })
+    }
+
+    fn read_with_intents(
+        path: &Path,
+        doc: &Document,
+        intents: impl FnOnce() -> Result<Vec<Intent>>,
+    ) -> Result<Self> {
         Ok(FleetState {
             lanes: fleet_lanes(path, doc)?,
             overseer: field(path, doc, "controller")?,
             fleet_log: field(path, doc, "fleet_log")?.unwrap_or_default(),
             triaged: field(path, doc, "triaged")?.unwrap_or_default(),
             launch_queue: field(path, doc, "launch_queue")?.unwrap_or_default(),
-            intents: field(path, doc, "intents")?.unwrap_or_default(),
+            intents: intents()?,
+        })
+    }
+}
+
+impl Record for FleetState {
+    fn view(path: &Path, doc: &Document) -> Result<Self> {
+        Self::read_with_intents(path, doc, || {
+            Ok(field(path, doc, "intents")?.unwrap_or_default())
         })
     }
 }
 
 fn fleet_lanes(path: &Path, doc: &Document) -> Result<Vec<Lane>> {
-    let rows: Vec<Value> = field(path, doc, "lanes")?.unwrap_or_default();
+    let rows = match doc.get("lanes") {
+        Some(Value::Array(rows)) => rows,
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(other) => return record::decode_field(path, "lanes", other).map_err(Error::from),
+    };
     rows.iter()
         .enumerate()
         .map(|(index, row)| {
@@ -1698,6 +1741,51 @@ mod tests {
         assert!(fleet.triaged[2].is_string());
         assert_eq!(fleet.acknowledged_issues(), vec!["KEN-4411".to_owned()]);
         inspect(&path).unwrap();
+    }
+
+    #[test]
+    fn consuming_fleet_reads_keep_members_and_refusal_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), FLEET_FILE_NAME, fixtures::FLEET);
+        let mut read = snapshot(&path);
+        set(
+            &mut read.doc,
+            "intents",
+            serde_json::json!([
+                {
+                    "id": "held",
+                    "op": "launch-session",
+                    "target": "KEN-1",
+                    "created_at": "2026-11-29T00:00:00Z",
+                    "outcome": "not-started",
+                    "selection": {"harness": "codex"}
+                },
+                {
+                    "id": "closed",
+                    "op": "close-resources",
+                    "target": "KEN-2",
+                    "created_at": "2026-11-28T00:00:00Z",
+                    "outcome": "confirmed"
+                }
+            ]),
+        );
+        let mut expected = read.view::<FleetState>(&path).unwrap();
+        assert_eq!(read.clone().into_fleet(&path).unwrap(), expected);
+        expected.intents.truncate(1);
+        assert_eq!(
+            read.clone()
+                .into_fleet_matching(&path, Intent::open)
+                .unwrap(),
+            expected
+        );
+        read.doc["lanes"][0]["status"] = Value::from("closed");
+        read.doc["intents"] = Value::from("invalid");
+        for refusal in [
+            read.clone().into_fleet(&path).unwrap_err(),
+            read.into_fleet_matching(&path, |_| false).unwrap_err(),
+        ] {
+            assert_eq!(refusal.key(), "released-lane-status");
+        }
     }
 
     #[test]
