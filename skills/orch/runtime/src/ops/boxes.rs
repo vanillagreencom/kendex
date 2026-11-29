@@ -213,7 +213,7 @@ pub fn complete_reading(
         }
         Ok(out) => {
             let stderr = host::stderr_text(&out);
-            match SupersessionRetry::of(&stderr) {
+            match SupersessionRetry::of(&stderr, out.status.code()) {
                 Some(retry) => ReadingCompletion::Pending(retry.cause),
                 None if stderr
                     .lines()
@@ -380,7 +380,7 @@ fn settle(
         ))),
         Ok(out) => {
             let stderr = host::stderr_text(&out);
-            match SupersessionRetry::of(&stderr) {
+            match SupersessionRetry::of(&stderr, out.status.code()) {
                 Some(retry) => Some(Outcome::Supersession(retry)),
                 None => unsettled(&completion_note(&stderr, out.status.code())),
             }
@@ -408,13 +408,23 @@ fn diagnostic(stderr: &str, matches: impl Fn(&str) -> bool) -> Option<String> {
 }
 
 impl SupersessionRetry {
-    fn of(stderr: &str) -> Option<Self> {
+    fn of(stderr: &str, code: Option<i32>) -> Option<Self> {
         diagnostic(stderr, |key| key == "supersession-incomplete")?;
-        let cause = diagnostic(stderr, |key| {
-            key.starts_with("supersession-") && key != "supersession-incomplete"
+        Some(Self {
+            cause: supersession_cause(stderr, code),
         })
-        .unwrap_or_else(|| completion_note(stderr, None));
-        Some(Self { cause })
+    }
+}
+
+fn supersession_cause(stderr: &str, code: Option<i32>) -> String {
+    let outer = diagnostic(stderr, |key| {
+        key.starts_with("supersession-") && key != "supersession-incomplete"
+    });
+    let inner = diagnostic(stderr, |key| !key.starts_with("supersession-"));
+    match (outer, inner) {
+        (Some(outer), Some(inner)) => format!("{outer} cause={inner}"),
+        (Some(cause), None) | (None, Some(cause)) => cause,
+        (None, None) => completion_note(stderr, code),
     }
 }
 
@@ -436,10 +446,7 @@ pub(crate) fn retry_supersession(settings: &Settings, item: &str) -> Supersessio
             if diagnostic(&stderr, |key| key == "supersession-retry-not-done").is_some() {
                 return Supersession::NotDone;
             }
-            Supersession::Unsettled(
-                diagnostic(&stderr, |key| key.starts_with("supersession-"))
-                    .unwrap_or_else(|| completion_note(&stderr, out.status.code())),
-            )
+            Supersession::Unsettled(supersession_cause(&stderr, out.status.code()))
         }
         Err(e) => Supersession::Unsettled(e.to_string()),
     }

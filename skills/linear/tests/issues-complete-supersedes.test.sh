@@ -164,6 +164,9 @@ for scenario in done closed-children deep-closed-children related-only malformed
     assert "already-Done retry does not repeat the transition" jq -se '[.[] | select((.query | contains("issueUpdate")) and .variables.id == "CC-720")] | length == 1' "$log"
   fi
   if [ "$scenario" = cancel-fail ]; then
+    assert 'initial cancellation retains the target operation and nested tracker rejection' jq -se '
+      any(.[]; .error == "supersession-cancel" and .operation == "issueUpdate" and .issue == "CC-721" and .exit == 1)
+      and any(.[]; .data.success == false and (.error | contains("CC-721")))' "$TMP_ROOT/err"
     for attempt in cancel-fail done; do
       rc=0
       (cd "$TMP_ROOT" && PATH="$TMP_ROOT/bin:$PATH" LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=CC \
@@ -174,6 +177,9 @@ for scenario in done closed-children deep-closed-children related-only malformed
         assert_eq 'cancellation succeeds after the refusal clears' "$rc" 0
       else
         assert_ne 'cancellation refusal survives a retry' "$rc" 0
+        assert 'replayed cancellation retains the target operation and nested tracker rejection' jq -se '
+          any(.[]; .error == "supersession-cancel" and .operation == "issueUpdate" and .issue == "CC-721" and .exit == 1)
+          and any(.[]; .data.success == false and (.error | contains("CC-721")))' "$TMP_ROOT/retry.err"
       fi
     done
     assert 'replaying cancellation uses the single disposition comment' jq -se \

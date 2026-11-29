@@ -3450,7 +3450,7 @@ complete_superseded_issues() {
             fi
         fi
     done <<<"$description"
-    local superseded_id superseded_result superseded_terminal superseded_closed disposition_result pending_children target_id
+    local superseded_id superseded_result superseded_terminal superseded_closed disposition_result disposition_status pending_children target_id
     for superseded_id in ${superseded_ids[@]+"${superseded_ids[@]}"}; do
         if ! superseded_result=$(get_issue "$superseded_id" --format=raw); then
             jq -cn --arg issue "$superseded_id" '{error: "supersession-read", issue: $issue}' >&2
@@ -3473,9 +3473,11 @@ complete_superseded_issues() {
             jq -cn --arg issue "$superseded_id" '{error: "supersession-comment", issue: $issue}' >&2
             return 1
         fi
-        disposition_result=$(update_issue "$superseded_id" --state Canceled) || return 1
-        if ! jq -e '.success == true' <<<"$disposition_result" >/dev/null; then
-            jq -cn --arg issue "$superseded_id" '{error: "supersession-cancel", issue: $issue}' >&2
+        disposition_status=0
+        disposition_result=$(update_issue "$superseded_id" --state Canceled) || disposition_status=$?
+        if [ "$disposition_status" -ne 0 ] || ! jq -e '.success == true' <<<"$disposition_result" >/dev/null; then
+            jq -cn --arg issue "$superseded_id" --argjson status "$disposition_status" \
+                '{error: "supersession-cancel", operation: "issueUpdate", issue: $issue, exit: $status}' >&2
             return 1
         fi
     done

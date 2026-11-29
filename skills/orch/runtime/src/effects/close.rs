@@ -861,15 +861,14 @@ impl Close<'_> {
             }
         }
         if !matches!(ground, Ground::Keep(_)) {
-            let primary = self.who.tracker == "linear"
-                && matches!(
-                    ground,
-                    Ground::Terminal(Terminal {
-                        verdict: state::TerminalVerdict::Completed,
-                        ..
-                    })
-                );
-            tracker::settle_lane_supersessions(self.settings, &self.lane, primary)?;
+            // Close ground can keep the item files after an unread tracker
+            // verdict. A full close still removes the lane's retry route.
+            // Read after box repair because even an unanswered write can set Done.
+            tracker::settle_lane_supersessions(
+                self.settings,
+                &self.lane,
+                self.who.tracker == "linear",
+            )?;
         }
         landing.disposed = disposal
             .filter(|_| record || open)

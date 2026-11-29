@@ -496,7 +496,7 @@ struct BulkNode {
 impl BulkNode {
     fn may_owe_supersession(&self) -> bool {
         self.state.kind == "completed"
-            && matches!(&self.description, Nullable::Present(d) if d.contains("**Supersedes**:"))
+            && matches!(&self.description, Nullable::Present(d) if d.lines().any(|line| line == "**Supersedes**:"))
     }
 }
 
@@ -524,10 +524,37 @@ struct CommentRow {
     created_at: String,
 }
 
-/// The completion parser also judges unchecked boxes outside the section.
+/// The terminal verdict reads the section's ticks. The completion parser's
+/// separate verdict also checks evidence, outside boxes and verification fields.
 #[derive(Debug, Deserialize)]
 struct DoneWhen {
+    boxes: Vec<DoneWhenBox>,
     completion_state: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DoneWhenBox {
+    checked: bool,
+}
+
+impl DoneWhen {
+    fn checked(&self) -> bool {
+        self.boxes.iter().all(|b| b.checked)
+    }
+
+    fn replay(&self) -> ReplayEligibility {
+        if self.completion_state.as_deref() == Some("Done") {
+            ReplayEligibility::Ready
+        } else {
+            ReplayEligibility::ChecklistUnsettled
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReplayEligibility {
+    Ready,
+    ChecklistUnsettled,
 }
 
 fn is_word(text: &str) -> bool {
@@ -579,11 +606,17 @@ fn terminal_items(lane: &Lane) -> impl Iterator<Item = &str> {
 
 /// Replay only the effect a Done update can leave behind. The Linear
 /// command rereads the item and owns the authority to cancel its targets.
-pub(crate) fn settle_supersessions<'a>(
+fn settle_supersessions<'a>(
     settings: &Settings,
-    items: impl Iterator<Item = &'a str>,
+    items: impl Iterator<Item = (&'a str, ReplayEligibility)>,
 ) -> Result<()> {
-    for item in items {
+    for (item, eligibility) in items {
+        if matches!(eligibility, ReplayEligibility::ChecklistUnsettled) {
+            return Err(refused(
+                "supersession-checklist-unsettled",
+                &[("item", item)],
+            ));
+        }
         let cause = match boxes::retry_supersession(settings, item) {
             boxes::Supersession::Settled => continue,
             boxes::Supersession::NotDone => "replacement-not-done".to_owned(),
@@ -634,11 +667,13 @@ pub(crate) fn settle_lane_supersessions(
             .iter()
             .find(|node| node.identifier == item)
             .ok_or_else(|| refused("tracker-item-unread", &[("item", item)]))?;
+        if node.state.kind.is_empty() {
+            return Err(invalid("terminal-supersessions", "state_type", item));
+        }
         if node.may_owe_supersession()
             && let Nullable::Present(description) = &node.description
-            && all_boxes_checked(&linear, description)?
         {
-            candidates.push(item);
+            candidates.push((item, completion_checklist(&linear, description)?.replay()));
         }
     }
     settle_supersessions(settings, candidates.into_iter())
@@ -911,7 +946,7 @@ struct TrackerRead {
     triage: BTreeMap<String, String>,
     /// The tracker's terminal state of each linear-tracked lane item.
     terminal: BTreeMap<String, TerminalState>,
-    supersessions: BTreeSet<String>,
+    supersessions: BTreeMap<String, ReplayEligibility>,
 }
 
 fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
@@ -1099,7 +1134,7 @@ fn read_tracker(
         .into_iter()
         .collect();
     let mut terminal = BTreeMap::new();
-    let mut supersessions = BTreeSet::new();
+    let mut supersessions = BTreeMap::new();
     if !lane_items.is_empty() {
         let mut args = vec!["issues", "bulk-get"];
         args.extend(lane_items.iter().copied());
@@ -1125,7 +1160,13 @@ fn read_tracker(
                         Nullable::Present(d) => d,
                         Nullable::Absent | Nullable::Null => String::new(),
                     };
-                    if all_boxes_checked(linear, &description)? {
+                    let parsed = (supersession || description.contains("## Done when"))
+                        .then(|| completion_checklist(linear, &description))
+                        .transpose()?;
+                    if supersession && let Some(parsed) = &parsed {
+                        supersessions.insert((*item).to_owned(), parsed.replay());
+                    }
+                    if parsed.as_ref().is_none_or(DoneWhen::checked) {
                         TerminalState::Completed
                     } else {
                         TerminalState::Open
@@ -1134,9 +1175,6 @@ fn read_tracker(
                 "" => return Err(invalid("terminal", "state_type", item)),
                 _ => TerminalState::Open,
             };
-            if supersession && state == TerminalState::Completed {
-                supersessions.insert((*item).to_owned());
-            }
             terminal.insert((*item).to_owned(), state);
         }
     }
@@ -1286,14 +1324,18 @@ fn read_list(
 /// linear package's parser; a description with no section
 /// has no open box.
 fn all_boxes_checked(linear: &Linear, description: &str) -> Result<bool> {
-    if !description.contains("## Done when") && !description.contains("[ ]") {
+    if !description.contains("## Done when") {
         return Ok(true);
     }
-    match linear.json::<DoneWhen>(
+    Ok(completion_checklist(linear, description)?.checked())
+}
+
+fn completion_checklist(linear: &Linear, description: &str) -> Result<DoneWhen> {
+    match linear.json(
         "done-when",
         &["done-when", "parse", "--description", description],
     )? {
-        Answered::Value(parsed) => Ok(parsed.completion_state.as_deref() == Some("Done")),
+        Answered::Value(parsed) => Ok(parsed),
         Answered::Quota(_) => Err(invalid("done-when", "quota", "unexpected")),
     }
 }
@@ -1596,7 +1638,7 @@ fn close_terminal_lanes(
     tick: &Tick,
     fleet: &FleetState,
     terminal: &BTreeMap<String, TerminalState>,
-    supersessions: Option<&BTreeSet<String>>,
+    supersessions: Option<&BTreeMap<String, ReplayEligibility>>,
 ) -> Result<Produced> {
     let mut produced = Produced::default();
     let mut carried: BTreeSet<String> = BTreeSet::new();
@@ -1609,8 +1651,7 @@ fn close_terminal_lanes(
         carried.insert(lane.item.clone());
         if let Err(cause) = settle_supersessions(
             &ctx.settings,
-            terminal_items(lane)
-                .filter(|item| supersessions.is_some_and(|set| set.contains(*item))),
+            terminal_items(lane).filter_map(|item| Some((item, *supersessions?.get(item)?))),
         ) {
             let value = format!("{SUPERSESSION_CLOSE_KEY}|{cause}");
             if tick.baseline.get(TERMINAL_CLOSE_ROW, &lane.item) != Some(value.as_str()) {
