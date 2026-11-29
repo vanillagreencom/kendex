@@ -223,14 +223,15 @@ Accept from **A**, the receipt on disk, and **B**, git and the tracker. The agen
 
 ### Paths ask
 
-Before A, check for `[WORKTREE_PATH]/tmp/paths-ask-[ISSUE_ID]-[DEV_ROUND_ID].md`. The file means the round stopped before an edit to a path outside its `Admitted paths:` set and wrote no receipt ([dev SKILL.md § Round Contract](../../dev/SKILL.md#round-contract)). It lists every such path.
+Before A, check for `[WORKTREE_PATH]/tmp/paths-ask-[ISSUE_ID]-[DEV_ROUND_ID].md`. This is the list [dev § Round Contract](../../dev/SKILL.md#round-contract) writes when it stops an edit outside the current set. A CI fix uses the file [ci-fix.md § Edit bounds](ci-fix.md#edit-bounds) names.
 
 1. Send the file as one ask: `lane-mail ask --item [ISSUE_ID] --file [FILE]` ([skill-rules.md § Lane mail](../references/skill-rules.md#lane-mail)). Wait for the answer.
-2. An answer that admits the paths names the widened set. Delegate a fresh round, whose `Admitted paths:` line renders that set, through the delegating workflow's own step:
+2. A successful answer replaces the entire current `Admitted paths:` set. A direct CI fix takes its edit check again under [ci-fix.md § 3.1](ci-fix.md#31-direct-fixes). For a delegated fix or implementation, start a fresh round with the new set:
    - an implement round through § 2;
    - a fix round through [dev-fix.md § 2](dev-fix.md#2-delegate) step 4;
    - a PR-comment fix round through [review-pr-comments.md § 6.1](review-pr-comments.md#61-delegate-fixes).
-3. An answer that refuses a path changes the scope. Follow the overseer's direction, and delegate no edit to a refused path.
+   - a CI fix through [ci-fix.md § 3.2](ci-fix.md#32-delegated-fixes), with a fresh CI token.
+3. An answer that refuses a path changes the scope. Follow the overseer's direction before resuming, and leave refused paths out of all edits.
 
 A session that is not a lane delegates no `Admitted paths:` line, so its rounds write no such file.
 

@@ -76,12 +76,20 @@ Read the decision mode once for this workflow. Named stops follow [SKILL.md § T
 .agents/skills/orch/scripts/orch-env ORCH_DECISION_MODE ask
 ```
 
+### Edit bounds
+
+For both fix routes, take the current bound from [dev-start.md § 2](dev-start.md#2-delegate) step 9. A caller with no admitted bound continues its usual fix route.
+
+A bounded fix takes [dev § Round Contract](../../dev/SKILL.md#round-contract) before editing, including its starting tree and rollback for a path found after edits begin. Include the paths the fix will commit. Use `[STATE_KEY]` as its artifact key. A direct fix uses `ci-direct` in place of the round ID. A delegated fix uses its CI token.
+
+If the check stops the edit, take [dev-start.md § Paths ask](dev-start.md#paths-ask) with the file the check wrote. Recheck against the whole set in the answer before any edit resumes.
+
 ### 3.1 Direct Fixes
 
 1. Resolve the pull request's worktree as `[DIR]`. Read its issue with `github.sh pr-issue [PR_NUMBER] --format=text`, then run `.agents/skills/worktree/scripts/worktree exists` and `worktree path` for that issue.
 2. Where the worktree is missing, create it with `--pr [PR_NUMBER]`.
 3. `[WORKTREE_PATH]` is `.agents/skills/orch/scripts/git-context repo-root "[DIR]"`.
-4. Apply the fix, then commit and push:
+4. Take [§ Edit bounds](#edit-bounds) before applying the fix. Commit and push after the edit passes that check:
 
 ```bash
 git -C "[WORKTREE_PATH]" commit -am "fix([ISSUE_ID]): Resolve CI failure ([ERROR_TYPE])"
@@ -121,7 +129,7 @@ Stamp the round immediately before delegating, each command as its own tool call
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-round","step":"delegated","round":"ci"}'
    ```
 
-Arm the watchdog with the CI token and accept the round as [Round Closure](../references/skill-rules.md#round-closure) states for CI rounds. `[WORKTREE_PATH]` is § 3.1's. After accepting the round, publish it through the guarded `record-push` `branch` request of **Push** step 2 in [review-pr-comments.md § 6.1](review-pr-comments.md#61-delegate-fixes), whatever `pr_order` reads.
+Carry the current `Admitted paths:` line into the brief when [§ Edit bounds](#edit-bounds) holds a set. Arm the watchdog with the CI token. Before accepting the round, check `[WORKTREE_PATH]/tmp/paths-ask-[STATE_KEY]-[CI_ROUND_ID].md`. If present, take [dev-start.md § Paths ask](dev-start.md#paths-ask) before a new delegation. Otherwise accept as [Round Closure](../references/skill-rules.md#round-closure) states for CI rounds. `[WORKTREE_PATH]` is § 3.1's. After accepting the round, publish it through the guarded `record-push` `branch` request of **Push** step 2 in [review-pr-comments.md § 6.1](review-pr-comments.md#61-delegate-fixes), whatever `pr_order` reads.
 
 <delegation_format>
 CI failure on PR #[PR_NUMBER] ([BRANCH_NAME]).
@@ -133,9 +141,12 @@ Error output:
 [truncated error logs]
 
 Worktree: [WORKTREE_PATH]
+Artifact Key: [STATE_KEY]
+Round ID: [CI_ROUND_ID]
+[Where § Edit bounds holds a set: "Admitted paths: [SET]"]
 
 1. Analyze the error; if it is a test failure in concurrent code, check for flaky-test patterns first.
-2. Fix the issue, editing files under `[WORKTREE_PATH]` by absolute path.
+2. When the brief carries a bound, apply `dev/SKILL.md` § Round Contract before editing, including its path ask and rollback. Fix the issue within that bound when present, editing files under `[WORKTREE_PATH]` by absolute path.
 3. Run the project's validation command from `[WORKTREE_PATH]`.
 4. If the target failure is fixed but OTHER failures remain: still commit, and note them in the message.
 5. Stage and commit: `git -C [WORKTREE_PATH] add -A`, then `git -C [WORKTREE_PATH] commit -m "fix([ISSUE_ID]): [DESCRIPTION]"`, adding `-m "[validate: FAILING_CHECK]"` as the body, never to the header, when other failures remain.

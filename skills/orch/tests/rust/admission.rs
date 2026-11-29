@@ -1894,14 +1894,14 @@ fn replaying_a_join_preserves_released_paths_and_the_original_delivery() {
     let fleet = Fleet::new();
     fleet.init_fleet();
     let root = fleet.checkout("holder", None);
-    let harness = Owned::sleep();
+    let mut harness = Owned::sleep();
     let mut held = holder("KEN-H", "running", Some(&harness), Some(&["src/a.sh"]));
     held["mail_root"] = json!(root.display().to_string());
     held["surface"] = json!("tmux");
     held["tier"] = json!("standard");
     fleet.write_lanes(vec![held]);
     fleet.item("KEN-L", "`src/a.sh`, `src/b.sh`", 0, &[]);
-    let request = launch("KEN-L", &fleet.checkout("joiner", None));
+    let request = launch("KEN-L", &root);
 
     let out = fleet.op(&request);
     let answer = reply(&out);
@@ -1940,6 +1940,81 @@ fn replaying_a_join_preserves_released_paths_and_the_original_delivery() {
         );
         assert_eq!(inbox(&root, "KEN-H"), told, "replay delivers no mail");
     }
+
+    // Reopen the carrier on the same mailbox. The launch transition is
+    // real, but this fixture has no tmux server to start its harness.
+    end(&mut harness);
+    let mut done = fleet.lane("KEN-H");
+    done["status"] = json!("done");
+    fleet.write_lanes(vec![done]);
+    fleet.item("KEN-H", "`src/a.sh`", 0, &[]);
+    let carrier_request = launch("KEN-H", &root);
+    let out = fleet.op(&carrier_request);
+    let answer = reply(&out);
+    assert_eq!(
+        joined_or_launched(&answer)["op"],
+        "launch-lane",
+        "{}",
+        stderr(&out)
+    );
+    let mut opened = fleet.lane("KEN-H");
+    assert_eq!(opened["status"], "stopped");
+    assert_eq!(opened["touched"], json!(["src/a.sh"]));
+    assert_eq!(
+        opened.get("carried"),
+        None,
+        "the fresh phase retires earlier joins"
+    );
+    let phase = opened["join_phase"].as_str().unwrap().to_owned();
+
+    // Give the new phase a running identity so the same request can join
+    // it again and deliver to the mailbox that still holds the first key.
+    let mut new_harness = Owned::sleep();
+    opened["status"] = json!("running");
+    opened["launch"] = holder("KEN-H", "running", Some(&new_harness), None)["launch"].clone();
+    fleet.write_lanes(vec![opened]);
+    let out = fleet.op(&request);
+    let answer = reply(&out);
+    let report = joined_or_launched(&answer);
+    assert_eq!(report["op"], "joined", "{}", stderr(&out));
+    assert_eq!(report["holder"], "KEN-H");
+    assert_eq!(report["lane"]["touched"], json!(["src/a.sh", "src/b.sh"]));
+    let delivered = inbox(&root, "KEN-H");
+    assert_eq!(delivered.len(), 2, "a new phase delivers a new directive");
+    assert_eq!(delivered[0], told[0]);
+    assert_ne!(delivered[0]["delivery_id"], delivered[1]["delivery_id"]);
+    assert_eq!(delivered[1]["kind"], "directive");
+
+    let out = fleet.op(&request);
+    let answer = reply(&out);
+    assert_eq!(
+        joined_or_launched(&answer)["op"],
+        "joined",
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        inbox(&root, "KEN-H"),
+        delivered,
+        "new phase replay delivers once"
+    );
+
+    // Relaunch the same phase with its prior join and namespace intact.
+    end(&mut new_harness);
+    let mut stopped = fleet.lane("KEN-H");
+    let carried = stopped["carried"].clone();
+    stopped["status"] = json!("stopped");
+    fleet.write_lanes(vec![stopped]);
+    let out = fleet.op(&carrier_request);
+    let answer = reply(&out);
+    assert_eq!(
+        joined_or_launched(&answer)["op"],
+        "launch-lane",
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fleet.lane("KEN-H")["join_phase"], phase);
+    assert_eq!(fleet.lane("KEN-H")["carried"], carried);
 }
 
 /// A holder the join cannot judge or reach keeps the candidate out by

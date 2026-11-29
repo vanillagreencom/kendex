@@ -435,6 +435,8 @@ pub(super) struct Judged {
     pub in_scope: Vec<String>,
     /// The running lane a first launch joins in place of opening its own.
     pub join: Option<Join>,
+    /// The fresh admission stamp, used if the lane row replaces a phase.
+    phase: Option<String>,
     /// The launch checkout's canonical common git folder, as the binding
     /// read it; `None` where no checkout was read.
     pub checkout_common: Option<PathBuf>,
@@ -1471,6 +1473,7 @@ pub(super) fn judge(
                 holder,
                 replayed: true,
             }),
+            phase: None,
             checkout_common,
         });
     }
@@ -1739,6 +1742,7 @@ pub(super) fn judge(
             holder,
             replayed: false,
         }),
+        phase: a.checkout().map(|_| env.round_id()),
         checkout_common,
     })
 }
@@ -1829,14 +1833,26 @@ fn union(a: &[String], b: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Write a launch's judgement onto the lane record at `index`: the set it
-/// opens with replaces whatever an earlier opening left,
-/// [`state::UNBOUNDED`] included.
+const JOIN_PHASE: &str = "join_phase";
+
+/// Record a fresh phase's admission. A same-phase relaunch keeps its
+/// carried work and delivery namespace by leaving this writer alone.
 pub(super) fn record(path: &Path, doc: &mut Document, index: usize, judged: &Judged) -> Result<()> {
     let lane = lane_doc_mut(path, doc, index)?;
+    // A previous admission or join has already written one of these
+    // fields. Its directives may still stand in this mailbox, even if a
+    // send landed before the transition that carried it could commit.
+    if lane.contains_key("touched") || lane.contains_key("carried") {
+        let phase = judged
+            .phase
+            .as_deref()
+            .expect("fresh admission has a phase stamp");
+        record::set(lane, JOIN_PHASE, phase);
+    }
     set_paths(lane, &judged.touched, None)?;
     record::set(lane, "in_scope", serde_json::to_value(&judged.in_scope)?);
     record::delete(lane, state::UNBOUNDED);
+    record::delete(lane, "carried");
     Ok(())
 }
 
@@ -1905,9 +1921,7 @@ pub(super) fn join(
     host: &Host,
 ) -> Result<Lane> {
     let holder = lane_at(path, doc, index)?;
-    if judged.join.as_ref().is_some_and(|join| join.replayed)
-        || holder.carried.iter().any(|entry| entry.item == a.item)
-    {
+    if judged.join.as_ref().is_some_and(|join| join.replayed) {
         return Ok(holder);
     }
     let (touched, excluded) = widened(&holder, &judged.touched);
@@ -1954,8 +1968,9 @@ pub(super) fn join(
 
 /// The candidate's brief written to the holder's own inbox through the
 /// mailbox program its turn end reads, `lane-mail send --directive` on the
-/// holder's recorded root, under the delivery `join-<item>`: a repeated join
-/// lands once. The directive opens with `joined item=<item> holder=<holder>`,
+/// holder's recorded root, under a delivery key scoped to its phase. A
+/// repeated join lands once within a phase. The directive opens with
+/// `joined item=<item> holder=<holder>`,
 /// then the holder's widened `Admitted paths:` line where it renders one,
 /// which replaces the set its next dev round is delegated, so that round
 /// asks for none of the paths the join already admitted.
@@ -2005,13 +2020,17 @@ fn tell(path: &Path, a: &Admission, holder: &Lane, env: &Env, host: &Host) -> Re
             writeln!(f, "\n{brief}")
         })
         .map_err(|e| unsent(format!("write:{:?}", e.kind())))?;
+    let delivery = match holder.extra.get(JOIN_PHASE).and_then(Value::as_str) {
+        Some(phase) => format!("join-{phase}-{}", a.item),
+        None => format!("join-{}", a.item),
+    };
     let sent = crate::mailbox::Mailbox::new(crate::effects::fleet_mailbox(settings).mail_program)
         .bounded(crate::mailbox::BOUND)
         .send_directive(
             &holder.item,
             crate::mailbox::Route::Local { root: Some(root) },
             &file,
-            Some(&format!("join-{}", a.item)),
+            Some(&delivery),
             Some(root),
         );
     let _ = std::fs::remove_file(&file);
