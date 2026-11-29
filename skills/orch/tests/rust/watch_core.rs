@@ -2241,8 +2241,14 @@ fn a_refused_intent_reaches_the_log_once_through_watch_run() {
     let mut fleet: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
     fleet["intents"] = json!([gone]);
     std::fs::write(&state, serde_json::to_string_pretty(&fleet).unwrap()).unwrap();
+    let bin = state_dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    link_fixture("gh/gh", &bin.join("gh"));
+    let reducer = real_github_script(&bin.join("pr-watch"), "pr-watch.sh");
+    plant_github(&bin, json!({"expired": [], "stored": "valid"}));
     let mut child = Owned(
-        watch_run_command(&state_dir, &[])
+        watch_run_command(&state_dir, &["--repo", SIGN_IN_REPO])
+            .env("OVERSEE_WATCH_PR_WATCH", reducer)
             .env("ORCH_REPORT_EVERY_MINUTES", "120")
             .spawn()
             .expect("spawn watch run"),

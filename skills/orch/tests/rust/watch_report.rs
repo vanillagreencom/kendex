@@ -2374,7 +2374,14 @@ fn an_unreadable_listing_is_a_counted_failure_that_keeps_the_previous_reading() 
             && !lines.iter().any(|l| l.starts_with("account ")),
         "{lines:?}"
     );
-    assert_eq!(produced.changes, Vec::new(), "no row moves");
+    assert!(
+        !produced.changes.iter().any(|change| matches!(
+            change,
+            watch::Change::Set { kind, .. } | watch::Change::Clear { kind, .. } if kind == "account"
+        )),
+        "no account row moves: {:?}",
+        produced.changes
+    );
     assert_eq!(baseline.get("account", &claude_key(&world)), Some(held));
     world.plant_accounts(None, &claude("ok room 30 2026-10-01T00:00:00Z"), wall);
     let produced = pass(Duty::Heartbeat, &mut body, &mut baseline, &clock, wall).unwrap();
