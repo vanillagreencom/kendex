@@ -845,7 +845,20 @@ pub fn stop_group(identity: &Identity) -> Result<bool> {
 }
 
 pub fn recorded_live(record: &Path) -> Reading<()> {
+    live_handle(read_handle(record))
+}
+
+/// A caller-bound job waits for its final group identity before it acts.
+/// Once its caller has ended, a prewritten group record can never let it act.
+pub fn caller_bound_live(record: &Path) -> Reading<()> {
     match read_handle(record) {
+        SidecarRead::Unreadable { cause } if cause == IDENTITY_UNWRITTEN => Reading::Gone,
+        read => live_handle(read),
+    }
+}
+
+fn live_handle(read: SidecarRead) -> Reading<()> {
+    match read {
         SidecarRead::Present(JobHandle::Unit { unit }) => match unit_end(&unit) {
             Some(JobEnd::UnitGone | JobEnd::UnitEnded { .. }) => Reading::Gone,
             None => Reading::Unreadable {
@@ -898,6 +911,47 @@ pub fn stop_recorded(record: &Path) -> Result<Option<&'static str>> {
                 &[("record", &record.display().to_string())],
             ))
         }
+    }
+}
+
+/// Stop a caller-bound worker from inside its job. A group stopper runs in
+/// its own group so it survives stopping the worker and can finish escalation.
+/// `stop_words` names the caller's existing recorded-stop command.
+pub fn stop_from_worker(record: &Path, executable: &Path, stop_words: &[&str]) -> Result<()> {
+    match read_handle(record) {
+        SidecarRead::Present(JobHandle::Group(_)) => {
+            let out = host::run_tagged_in_own_group(
+                "job",
+                "stop-job",
+                executable,
+                "stop",
+                stop_words,
+                host::Place::default(),
+                UNIT_READ_TIMEOUT + KILL_GRACE,
+            )?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(Error::refused(
+                    "stop-failed",
+                    &[("cause", &call_line(&host::stderr_text(&out)))],
+                ))
+            }
+        }
+        _ => stop_recorded(record).map(|_| ()),
+    }
+}
+
+/// The waiter or a later reconcile owns removal after teardown. A stopped
+/// job consumes no more of its record, and a refusal leaves its stop identity.
+pub fn finish_caller_bound(record: &Path) -> Result<()> {
+    if !matches!(caller_bound_live(record), Reading::Gone) {
+        stop_recorded(record)?;
+    }
+    match std::fs::remove_file(record) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("job-record-remove", record, e)),
     }
 }
 
@@ -1487,11 +1541,16 @@ pub fn read_handle(record: &Path) -> SidecarRead {
         },
         // A record that names no identity yet: the launcher has not written
         // the child's pid, so the job is unread rather than absent.
+        ("setsid", None, None, None) => SidecarRead::Unreadable {
+            cause: IDENTITY_UNWRITTEN.to_owned(),
+        },
         (_, _, _, _) => SidecarRead::Unreadable {
-            cause: "identity-unwritten".to_owned(),
+            cause: "runner-identity-unreadable".to_owned(),
         },
     }
 }
+
+const IDENTITY_UNWRITTEN: &str = "identity-unwritten";
 
 /// What a launcher's `status=` word settles: `unwound-failed` with no group
 /// key holds the job as possibly started, since the launcher could not read
@@ -1941,7 +2000,7 @@ fn unit_state(load: &str, active: &str) -> Option<JobEnd> {
 /// Write the job's request exclusively: a standing file is another launch
 /// of the same intent, which never happens twice, so it is refused rather
 /// than replaced.
-fn write_request(path: &Path, request: &impl Serialize) -> std::io::Result<()> {
+pub fn write_request(path: &Path, request: &impl Serialize) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;

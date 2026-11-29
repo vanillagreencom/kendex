@@ -356,6 +356,49 @@ pub fn run(
     run_effect(&run, request, effect).map(Some)
 }
 
+/// The CLI waits for a newly admitted provider launch's reply while the
+/// job owns the provider's process tree and the persisted intent.
+pub struct HostedLaunchAnswer {
+    pub reply: crate::protocol::Reply<Applied>,
+    pub stderr: Option<std::fs::File>,
+}
+
+pub fn start_hosted_launch(
+    path: &Path,
+    request: &Request,
+    report: &Report,
+    settings: &Settings,
+    env: &Env,
+    locking: Locking,
+    clock: &dyn Clock,
+) -> Result<Option<HostedLaunchAnswer>> {
+    if let (Request::LaunchLane(request), Some(Effect::Persisted { intent })) =
+        (request, live_effect(report))
+        && request.hosted()
+    {
+        let run = Run::new(path, settings, env, locking, clock)?;
+        return lane_operation::start_hosted_job(&run, intent, request).map(Some);
+    }
+    Ok(None)
+}
+
+/// The job runs the effect of the intent its caller already persisted.
+pub fn run_hosted_launch_job(
+    path: &Path,
+    intent_id: &str,
+    settings: &Settings,
+    env: &Env,
+    locking: Locking,
+    clock: &dyn Clock,
+) -> Result<()> {
+    let intent = read_intent(path, intent_id)?;
+    if intent.op != EffectOp::LaunchSession {
+        return Err(refused("job-intent-invalid", &[("intent", intent_id)]));
+    }
+    let run = Run::new(path, settings, env, locking, clock)?;
+    lane_operation::run_hosted_job(&run, &intent)
+}
+
 /// The intent a persisted request's report names, where its operation has
 /// a live effect.
 pub fn persisted_intent(report: &Report) -> Option<&str> {
@@ -966,14 +1009,19 @@ pub fn reconcile(
     clock: &dyn Clock,
 ) -> Result<ReconcileRun> {
     let run = Run::new(path, settings, env, locking, clock)?;
-    let open = open_intents(path)?;
     let mut reconciled = Vec::new();
     let mut refused = Vec::new();
-    for id in open {
-        match reconcile_intent(&run, &id) {
-            Ok(outcome) => reconciled.push(outcome.applied),
+    for intent in fleet(path)?.intents {
+        let outcome = if intent.open() {
+            reconcile_intent(&run, &intent.id).map(|outcome| Some(outcome.applied))
+        } else {
+            lane_operation::finish_abandoned_hosted_job(&run, &intent).map(|_| None)
+        };
+        match outcome {
+            Ok(Some(applied)) => reconciled.push(applied),
+            Ok(None) => {}
             Err(e) => refused.push(IntentRefused {
-                intent: id,
+                intent: intent.id,
                 refusal: e.key().to_owned(),
                 detail: e.to_string(),
             }),
@@ -1032,7 +1080,7 @@ struct Reconciled {
 }
 
 fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
-    let intent = read_intent(run.engine.path, intent_id)?;
+    let mut intent = read_intent(run.engine.path, intent_id)?;
     if intent.op.on_controller() {
         return with_controller(run, |ctl| {
             agent_runtime::controller::run::reconcile_intent(ctl, intent_id)
@@ -1042,6 +1090,22 @@ fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
             stale: Vec::new(),
             deferred: false,
         });
+    }
+    if lane_operation::finish_abandoned_hosted_job(run, &intent)? {
+        // The worker might have settled its intent before teardown won.
+        intent = read_intent(run.engine.path, intent_id)?;
+        if !intent.open() {
+            return Ok(Reconciled {
+                applied: ops::outcome_applied(agent_runtime::journal::OutcomeWritten {
+                    intent,
+                    recorded_now: false,
+                    reconciled: None,
+                    target: Default::default(),
+                })?,
+                stale: Vec::new(),
+                deferred: false,
+            });
+        }
     }
     // The owner the intent recorded at persist: a reconcile
     // that finds that process still live defers to it and records only the
@@ -1082,7 +1146,21 @@ fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
         Reading::Gone => {}
     }
     let outcome = match intent.op {
-        agent_runtime::intent::EffectOp::LaunchSession => launch::reconcile_launch(run, &intent)?,
+        agent_runtime::intent::EffectOp::LaunchSession => {
+            // The recorded launch can still be stopping its provider
+            // descendants after its worker identity has gone.
+            let runner = agent_runtime::record::job_record_path(&run.engine.state_dir, &intent.id);
+            if !matches!(job::caller_bound_live(&runner), Reading::Gone) {
+                return deferred(run, intent, json!({"note": "launch-job-unsettled"})).map(
+                    |applied| Reconciled {
+                        applied,
+                        stale: Vec::new(),
+                        deferred: true,
+                    },
+                );
+            }
+            launch::reconcile_launch(run, &intent)?
+        }
         agent_runtime::intent::EffectOp::CloseResources => stop::reconcile_close(run, &intent)?,
         agent_runtime::intent::EffectOp::RequestTransfer
         | agent_runtime::intent::EffectOp::StartController
@@ -1153,15 +1231,6 @@ fn fleet_tmux_session(path: &Path) -> Result<Option<String>> {
         .and_then(|t| t.get("session"))
         .and_then(Value::as_str)
         .map(str::to_owned))
-}
-
-fn open_intents(path: &Path) -> Result<Vec<String>> {
-    Ok(fleet(path)?
-        .intents
-        .into_iter()
-        .filter(|i| i.open())
-        .map(|i| i.id)
-        .collect())
 }
 
 fn lane_for_intent(path: &Path, intent_id: &str) -> Result<(Lane, String)> {

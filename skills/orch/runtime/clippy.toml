@@ -78,6 +78,9 @@ disallowed-methods = [
     { path = "agent_runtime::session::fresh_session_id", reason = "a session id is minted only through the operation handle" },
     # the job launcher's record
     { path = "agent_runtime::effects::job::read_handle", reason = "the launcher's record is read only by the operation handle" },
+    { path = "agent_runtime::effects::job::write_request", reason = "a job's request is written only by the lane operation" },
+    { path = "agent_runtime::effects::job::stop_from_worker", reason = "the lane operation owns caller-loss cancellation" },
+    { path = "agent_runtime::effects::job::finish_caller_bound", reason = "the lane operation owns teardown of its caller-bound worker" },
     # records and the store: every write goes through the operation module's
     # entries or the state verbs' `store::run_write`, every read of a state
     # file through the store's reader

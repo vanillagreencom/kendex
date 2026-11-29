@@ -199,6 +199,10 @@ impl LaunchLane {
             .filter(|h| !h.is_empty() && *h != "local")
     }
 
+    pub(crate) fn hosted(&self) -> bool {
+        self.host().is_some_and(|host| host != CLOUD_KIND)
+    }
+
     /// Why the launch's harness runs outside this machine's confinement,
     /// `None` where it runs inside: a hosted or cloud lane runs under its
     /// host's, and a local one under agent-runtime's answer for its harness

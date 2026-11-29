@@ -575,9 +575,12 @@ pub fn judge_effect_settings(request: &Request, settings: &Settings) -> Result<(
         Ok(())
     };
     match request {
-        Request::LaunchLane(_) => {
+        Request::LaunchLane(launch) => {
             effect()?;
             settings.lane_output.get()?;
+            if launch.hosted() {
+                settings.engine.claim.get()?;
+            }
             Ok(())
         }
         Request::CloseOwnedResources(_) => effect(),
