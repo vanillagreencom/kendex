@@ -41,7 +41,6 @@ Read by section, only for the step that needs it: [Session command](#session-com
   - This route starts no repository overseer workflow.
 - To move a Jarvis session that runs outside this package onto it, run Start from inside that session with `--mode new --origin manual --adopt-pane PANE --adopt-pid PID`. PANE is its tmux pane, and PID is that pane's process.
   - Start refuses, before saving or stopping anything, when the home's record names a running or starting controller, or when PANE is missing or dead, its process is not PID, or PID runs no supported harness or two at the same nearest depth.
-  - The harness nearest PID names the session, so a Pi session's codex-bridge child is not a second one.
   - Start's own arguments select the successor's app, account, model and brief.
   - The command then follows [Succession](../workflows/session.md#succession): it saves `state/handoff.md` and ends that process by its process identity. It closes only that pane, and opens the home's `jarvis` session for the successor.
   - Start answers `handing-over`, and status reads as it does for succession.
