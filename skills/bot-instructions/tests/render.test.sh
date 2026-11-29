@@ -123,20 +123,42 @@ else
   bad "every default surface renders on every surface route with no manifest entry"
 fi
 
-# A repo surface cannot take a default's name: the two would render to one
-# file, and only the later write would survive.
-taken="$(bi_new_repo default-name-taken)" || exit 1
-cat >>"$taken/kendex.toml" <<'TOML'
+# The consumer's architecture entry supplies the scope and rules for all
+# four bots that read surfaces.
+override="$(bi_new_repo default-surface-override)" || exit 1
+bi_must_adopt --repo "$override" || exit 1
+cat >>"$override/kendex.toml" <<'TOML' || exit 1
 
 [[bot-instructions.surface]]
 name = "docs-architecture"
-globs = ["docs/**"]
+globs = ["docs/architecture/*.md"]
 instructions = """
 A repo's own plan rules.
 """
 TOML
-expect_clause toml-schema "renders in every repo" \
-  "a repo surface taking a default surface's name is refused" render --dry-run --repo "$taken"
+if bi_must render --repo "$override"; then
+  if python3 - "$override" <<'PY'; then
+from pathlib import Path
+import sys
+
+repo = Path(sys.argv[1])
+destinations = {
+    ".github/instructions/docs-architecture.instructions.md": 'applyTo: "docs/architecture/*.md"',
+    ".macroscope/correctness/docs-architecture.md": '  - "docs/architecture/*.md"',
+    ".coderabbit.yaml": "docs/architecture/*.md",
+    "best_practices.md": "Applies to docs/architecture/*.md.",
+}
+for path, scope in destinations.items():
+    text = (repo / path).read_text()
+    assert scope in text, path
+    assert text.count("A repo's own plan rules.") == 1, path
+    assert "docs/architecture/**" not in text, path
+PY
+    ok "the consumer's architecture surface replaces the default on every surface route"
+  else
+    bad "the consumer's architecture surface replaces the default on every surface route"
+  fi
+fi
 
 # A repo declaring no surface of its own still carries the default ones, so
 # the renders that turn on having any surface see them: Copilot's Path rules

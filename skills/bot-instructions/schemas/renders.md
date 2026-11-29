@@ -110,7 +110,7 @@ That read decodes strictly, and so does every other read in this package. **Text
 **Ordering is fixed, never sorted at render time.**
 
 - Doctrine blocks appear in the order each section below states.
-- `[[bot-instructions.surface]]` entries appear in TOML declaration order, followed by the spec copy's default surfaces in the order `SKILL.md` § Default surfaces declares them.
+- `[[bot-instructions.surface]]` entries appear in TOML declaration order, followed by the remaining defaults in the order given in [Default surfaces](../SKILL.md#default-surfaces).
 - Exclusion entries appear with the derived render trees first, in lexicographic order, then `[[bot-instructions.exclusions.path]]` entries in declaration order.
 
 **Repo text keeps its line breaks** except in CodeRabbit's `tone_instructions` scalar, which is one line by construction.

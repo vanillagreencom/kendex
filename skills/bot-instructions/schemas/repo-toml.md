@@ -293,8 +293,7 @@ Two classes are worth an entry in most repos, each with its own reason:
 
 A path set plus what a reviewer needs to know about it. Zero or more.
 
-- Every render appends the spec copy's default surfaces, `SKILL.md` § Default surfaces, which are judged by this table's keys and refusals.
-- A `name` one of them holds is refused here, because the two would render to one file.
+- The [default surface rules](../SKILL.md#default-surfaces) describe how these entries and the spec copy's defaults combine.
 
 | Key | Type | Required | Meaning |
 |-----|------|----------|---------|
@@ -306,10 +305,10 @@ A path set plus what a reviewer needs to know about it. Zero or more.
 
 `name`:
 
-- Lowercase, `[a-z0-9-]`, non-empty, unique.
+- Lowercase, `[a-z0-9-]`, non-empty.
 - `name` may not be `doctrine`, `correctness`, `ignore`, or `approvability`: each is a path this package or Macroscope already governs.
 - `.macroscope/correctness/correctness.md` is Macroscope's governing file, carrying the correctness run's prerequisites and timeouts, which a render over it would drop.
-- A `name` colliding with another surface is an error; the name is the generated filename, so no separate path-collision check exists.
+- Names must be unique within each list because they determine the generated filenames.
 
 `globs`:
 
