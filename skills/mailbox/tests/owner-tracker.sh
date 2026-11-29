@@ -63,9 +63,7 @@ close_rows() {
   assert_eq "$(jq '.comment_form' <<<"$CLOSE_FACTS")" true 'the question comment mentions the owner and carries no ask id'
   assert_eq "$(jq '.mention' <<<"$CLOSE_FACTS")" true 'a saved comment without the owner mention refuses by its key and records no post'
   assert_eq "$(jq '.comment_delete' <<<"$CLOSE_FACTS")" true 'a refused comment delete reports its key and retains the answer'
-  assert_eq "$(jq '.rollback_roots' <<<"$CLOSE_FACTS")" true 'rollback preserves later questions and one pass repairs the newest bound action'
-  assert_eq "$(jq '.repair_refusal' <<<"$CLOSE_FACTS")" true 'a refused gate repair still delivers the already read owner reply'
-  assert_eq "$(jq '.cross_project' <<<"$CLOSE_FACTS")" true 'both arrival orders preserve replies and the next pass repairs stale owner marks'
+  assert_eq "$(jq '.cross_project' <<<"$CLOSE_FACTS")" true 'close rechecks standing questions and both arrival orders preserve reply binding'
 }
 
 # A new ask that replaces an open one, each row judged on its own tracker.

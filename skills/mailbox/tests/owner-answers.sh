@@ -85,23 +85,11 @@ case "$1:$2" in
       *) exit 1 ;;
     esac ;;
   comments:owner-questions)
-    if [[ "$3" == --id ]]; then
-      if [[ -e "$FIXTURE/question-id" ]]; then jq -cn --rawfile id "$FIXTURE/question-id" '$id | rtrimstr("\\n")'
-      else printf '"question"\\n'; fi
-    else
-      issue="${3#uuid-}"
-      [[ "$4" == --email && "$5" == "owner@example.test" ]]
-      if [[ -e "$FIXTURE/question-for-$issue" && -e "$FIXTURE/comments" ]]; then
-        jq -c --arg issue "$issue" --arg id "$(<"$FIXTURE/question-for-$issue")" '
-          [.[$issue][]? | select(.id == $id and .parent_id == null) | {id, reserved: true, legacy_asks: []}]' "$FIXTURE/comments"
-      else printf '[]\\n'; fi
-    fi ;;
+    if [[ -e "$FIXTURE/question-id" ]]; then jq -cn --rawfile id "$FIXTURE/question-id" '$id | rtrimstr("\\n")'
+    else printf '"question"\\n'; fi ;;
   comments:create)
-    issue="${3#uuid-}"
-    id=question
-    if [[ -e "$FIXTURE/question-id" ]]; then id="$(<"$FIXTURE/question-id")"; fi
-    printf '%s\\n' "$id" > "$FIXTURE/question-for-$issue"
-    jq -cn --arg id "$id" '{success:true,data:{comment:{id:$id}}}' ;;
+    if [[ -e "$FIXTURE/question-id" ]]; then jq -cn --rawfile id "$FIXTURE/question-id" '{success:true,data:{comment:{id:($id | rtrimstr("\\n"))}}}'
+    else printf '{"success":true,"data":{"comment":{"id":"question"}}}\\n'; fi ;;
   comments:react)
     if [[ -e "$FIXTURE/react-fails" ]]; then cat "$FIXTURE/react-fails" >&2; exit 1; fi
     printf '{"success":true,"data":{"reaction":{"emoji":"eyes"}}}\\n' ;;
