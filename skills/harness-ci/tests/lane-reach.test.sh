@@ -923,6 +923,11 @@ git -C "$repo" add -A
 git -C "$repo" commit -qm 'npm ci runs a literal postinstall script'
 npm_install_script_base="$(git -C "$repo" rev-parse HEAD)"
 
+git -C "$repo" checkout -qb fixture-npm-install-step-env "$npm_install_script_base"
+edit_workflow '      - run: npm ci\n' \
+  '      - env:\n          EVENT: ${{ github.event_name }}\n        run: true\n      - run: npm ci\n'
+git -C "$repo" commit -qam 'job metadata precedes a proved npm lifecycle read'
+
 git -C "$repo" checkout -qb fixture-npm-run "$npm_base"
 edit_workflow '      - run: npm ci\n' '      - working-directory: npm-project\n        run: npm run check:input\n'
 mkdir -p "$repo/npm-project/tools"
@@ -1354,6 +1359,20 @@ git -C "$repo" checkout -qb fixture-cargo-registry "$opted_base"
 printf 'itoa = "1"\n' >>"$repo/cargo/bridge/Cargo.toml"
 git -C "$repo" commit -qam 'a scanned package has a registry dependency'
 cargo_registry_base="$(git -C "$repo" rev-parse HEAD)"
+git -C "$repo" checkout -qb fixture-cargo-rustdoc-env "$opted_base"
+# Cargo selects its doctest executable through RUSTDOC. The classifier must
+# retain the lane for this change without executing the workflow or its tool.
+# https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-reads
+edit_workflow '      lanes: ${{ steps.classify.outputs.lanes }}\n' \
+  '      lanes: ${{ steps.classify.outputs.lanes }}\n      rustdoc: ${{ steps.doc-tool.outputs.path }}\n' \
+  '  shell:\n' '      - id: doc-tool\n        run: echo "path=./primary/doc-tool" >> "$GITHUB_OUTPUT"\n  shell:\n' \
+  '      - working-directory: cargo\n        run: cargo test -p primary\n' \
+  '      - working-directory: cargo\n        env:\n          RUSTDOC: ${{ needs.changes.outputs.rustdoc }}\n        run: cargo test -p primary\n'
+printf '%s\n' '#!/bin/sh' 'exit 0' >"$repo/cargo/primary/doc-tool"
+chmod +x "$repo/cargo/primary/doc-tool"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'an expression selects a Rustdoc executable outside the Cargo sources'
+
 git -C "$repo" checkout -qb fixture-cargo-suite "$opted_base"
 # An integration suite outside Cargo's target directories, which a tests link
 # can expose.
@@ -2249,6 +2268,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     refused-import-package|refused-import-tsconfig) base="$refused_import_package_base" ;;
     refused-runner) base="$refused_runner_base" ;;
     cargo-registry-dependency) base="$cargo_registry_base" ;;
+    cargo-rustdoc-env|npm-install-step-env) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     cargo-tests-link) base="$cargo_suite_base" ;;
     cargo-src-link|cargo-first-test-through-link) base="$cargo_link_base" ;;
     cargo-explicit-link|vitest-root-config|vitest-local-config|vitest-import-link*)
@@ -2622,6 +2642,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   case "$label" in
     cargo-external-child) refused_jobs='job=cargo cause=computed-path' ;;
     cargo-registry-dependency) refused_jobs='job=cargo cause=cargo-external-dependency' ;;
+    cargo-rustdoc-env) refused_jobs='job=cargo cause=opaque-step-env' ;;
     refused-shell-only|refused-vitest-package|refused-build-script|refused-added-target|refused-added-test)
       refused_jobs='job=cargo cause=opaque-action,job=web cause=vitest-opaque-source' ;;
     refused-vitest-config) refused_jobs='job=cargo cause=opaque-action,job=web cause=vitest-opaque-config' ;;
@@ -2733,7 +2754,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     pnpm-proof-boot-config|pnpm-proof-npm-ci-prefix)
       web_evidence=unread ;;
     vitest-disabled-sibling|vitest-ts-paths|vitest-ts-paths-shadow|vitest-scratch-path|\
-    npm-run-input|npm-run-pre-input|npm-run-post-input|npm-install-script-input|npm-computed-directory)
+    npm-run-input|npm-run-pre-input|npm-run-post-input|npm-install-script-input|npm-install-step-env|npm-computed-directory)
       web_evidence=hit ;;
     npm-run-claimed-*|npm-install-script-incomplete) web_evidence=unread ;;
   esac
@@ -2835,6 +2856,7 @@ cargo-linked-child|cargo/spare/src/input.txt|false|true|false|false
 cargo-parent-hop|cargo/spare/cache/only.txt|false|true|false|false
 cargo-passed-dependency|cargo/bridge/src/lib.rs|true|true|false|false
 cargo-unread|cargo/spare/src/lib.rs|false|false|false|false
+cargo-rustdoc-env|cargo/primary/doc-tool|false|true|false|false
 cargo-registry-dependency|tools/input.sh|true|true|true|true
 cargo-added-target|cargo/primary/tests/added.rs|false|true|false|false
 cargo-tests-link|cargo/primary/tests|false|true|false|false
@@ -3053,6 +3075,7 @@ npm-context-removed|npm-project|||true|
 npm-installed-bin|tools/unrelated.txt|||true|
 npm-install-script-unrelated|tools/unrelated.txt|||false|
 npm-install-script-input|tools/npm-input.config|||true|
+npm-install-step-env|tools/npm-input.config|||true|
 npm-install-script-incomplete|tools/npm-after.config|||true|
 npm-package-bin|tools/unrelated.txt|||true|
 npm-ancestor-bin|tools/unrelated.txt|||true|

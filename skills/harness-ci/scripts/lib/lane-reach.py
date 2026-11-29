@@ -164,8 +164,9 @@ PACKAGE_ENV_PREFIXES = ("PNPM_", "NPM_CONFIG_")
 # These values can load code or replace a command before the shell, Node or
 # Cargo reaches its literal arguments.
 # https://man7.org/linux/man-pages/man8/ld.so.8.html
+# https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-reads
 STEP_ENV_CONTROL_KEYS = PNPM_ENV_KEYS | {
-    "NODE_PATH", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS",
+    "NODE_PATH", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC", "RUSTDOCFLAGS", "RUSTFLAGS",
 }
 STEP_ENV_CONTROL_PREFIXES = (*PACKAGE_ENV_PREFIXES, "BASH_FUNC_", "LD_", "DYLD_", "CARGO_")
 CHECKOUT = r"actions/checkout@[^\s]+"
