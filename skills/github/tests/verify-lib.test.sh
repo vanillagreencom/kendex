@@ -248,6 +248,9 @@ set -euo pipefail
 args=("$@")
 dir=""
 if [[ "${1:-}" == -C ]]; then dir="$2"; shift 2; fi
+if [[ "${1:-}" == merge ]]; then
+  printf '%s\n' "$2" >>"$FIXTURE/merge-calls"
+fi
 # Git's answer for the checkout: the spelling world prints the alias spelling,
 # as Git for Windows prints C:/... for an MSYS /tmp/... path.
 if [[ "$MODE" == spelling || "$MODE" == identity-failure ]] \
@@ -352,6 +355,7 @@ GH
 verify_world() {
   local second="${2:-2}"
   VERIFY_STATUS=0
+  : >"$FIXTURE/merge-calls"
   (
     cd -- "$FIXTURE/repo"
     export MODE="$1" TMPDIR="$FIXTURE/scratch" PATH="$FIXTURE/bin:$PATH"
@@ -470,21 +474,23 @@ if [[ "$CASE" == all || "$CASE" == selected-base ]]; then
   assert_json '.merge.success and .can_batch_merge and .builds.custom.success' 'a plain private setting selects the base through the router'
   mv -- "$FIXTURE/settings.saved" "$FIXTURE/repo/kendex.settings.toml"
 
-  while IFS='|' read -r mode status prs issue; do
+  while IFS='|' read -r mode status prs issue merges; do
     verify_world "$mode"
     assert_eq "$VERIFY_STATUS" "$status" "$mode exits with its documented status"
     assert_json ".merge.success == false and .can_batch_merge == false and [.prs[].number] == $prs and .builds == {} and [.issues[].type] == [\"$issue\"]" "$mode refuses with $issue"
+    [[ "$merges" != first ]] || merges="$FIRST_TIP"
+    assert_eq "$(<"$FIXTURE/merge-calls")" "${merges#-}" "$mode reaches Git merge only for proven targets"
     if [[ "$mode" == base-query-failure ]]; then
       diagnostic="$(<"$FIXTURE/stderr")"
       [[ "$diagnostic" == *"Resource not accessible by integration (HTTP 403)"* ]] && observed=kept || observed=missing
       assert_eq "$observed" kept 'the provider diagnostic reaches the reviewer'
     fi
   done <<'ROWS'
-unproved-base|1|[]|baseline_ref_unproved
-base-query-failure|1|[]|baseline_query_failed
-fetch-wrong-base|1|[]|baseline_fetch_failed
-wrong-target|0|[1]|pr_base_mismatch
-unread-target|0|[1]|pr_base_unreadable
+unproved-base|1|[]|baseline_ref_unproved|-
+base-query-failure|1|[]|baseline_query_failed|-
+fetch-wrong-base|1|[]|baseline_fetch_failed|-
+wrong-target|0|[1]|pr_base_mismatch|first
+unread-target|0|[1]|pr_base_unreadable|first
 ROWS
 fi
 

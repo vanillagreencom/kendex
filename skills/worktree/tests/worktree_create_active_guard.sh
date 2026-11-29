@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # `worktree create` against active work: the ownership guards, the option
 # parsing and `--base <default>` as one table, then the concurrent claim.
+# Inputs: skills/worktree/scripts/worktree skills/github/scripts/lib/gh-repo.sh
 set -euo pipefail
 # The fixtures name their default branch without probing the API.
 export WORKTREE_DEFAULT_BRANCH=main
@@ -83,12 +84,29 @@ if [[ -f "${GH_STATE:?}/gh-hint" ]]; then
 fi
 case "${1:-}:${2:-}" in
   auth:status)
+    # gh 2.45 predates auth status JSON (introduced in 2.81).
+    # https://github.com/cli/cli/releases/tag/v2.81.0
+    if [[ -f "${GH_STATE:?}/legacy-gh" && "$*" == *" --json "* ]]; then
+      printf '%s\n' 'unknown flag: --json' >&2
+      exit 1
+    fi
     if [[ -f "${GH_STATE:?}/auth-unreadable" ]]; then exit 43; fi
     if [[ -f "$GH_STATE/enterprise" && "$*" == *" --hostname enterprise.example "* ]]; then
       printf '%s\n' '{"hosts":{"enterprise.example":[]}}'
     else
       printf '%s\n' '{"hosts":{}}'
     fi
+    ;;
+  config:get)
+    # The host-specific user key is absent on an unconfigured host.
+    # https://github.com/cli/cli/blob/v2.45.0/pkg/cmd/config/get/get.go#L48-L71
+    [[ "$*" == "config get user --host "* ]] || exit 1
+    if [[ -f "${GH_STATE:?}/auth-unreadable" ]]; then exit 43; fi
+    if [[ -f "$GH_STATE/enterprise" && "$5" == enterprise.example ]]; then
+      printf 'fixture-user\n'
+      exit 0
+    fi
+    exit 1
     ;;
   pr:list)
     if [[ -f "${GH_STATE:?}/fail-gh" ]]; then
@@ -133,11 +151,13 @@ esac
 STUB
   cat >"$root/bin/ssh" <<'STUB'
 #!/bin/bash
-if [[ "$*" == "-G github-fixture" ]]; then
-  printf 'hostname github.com\n'
-else
-  exit 1
-fi
+case "$*" in
+  "-G github-fixture"|"-G ssh://git@github-fixture"|"-G ssh://git@github-qualified:2222")
+    printf 'hostname github.com\n'
+    ;;
+  "-G github-qualified") printf 'hostname github-qualified\n' ;;
+  *) exit 1 ;;
+esac
 STUB
   chmod +x "$root/bin/gh" "$root/bin/ssh"
 }
@@ -158,6 +178,7 @@ WT=""
 PRE=""
 END=""
 ROW_ENV=()
+ROW_PATH=""
 
 # Create the topic worktree through the script itself, so its shape is the
 # one `create` leaves rather than a hand-built approximation.
@@ -232,21 +253,42 @@ step() {
     no-origin) git -C "$MAIN" remote remove origin ;;
     git-only) git -C "$MAIN" remote set-url origin "$ROOT/origin.git" ;;
     other-forge)
-      git -C "$MAIN" config --add "url.$ROOT/origin.git.insteadOf" https://gitlab.example/fixture/repo.git
-      git -C "$MAIN" remote set-url origin https://gitlab.example/fixture/repo.git
+      git -C "$MAIN" config --add "url.$ROOT/origin.git.insteadOf" https://gitlab.com/fixture/repo.git
+      git -C "$MAIN" remote set-url origin https://gitlab.com/fixture/repo.git
+      ;;
+    legacy-gh) touch "$ROOT/gh-state/legacy-gh" ;;
+    no-gh)
+      ROW_PATH="$ROOT/no-gh"
+      mkdir -p "$ROW_PATH"
+      local tool tool_path
+      for tool in awk bash basename cat chmod cmp cp cut date diff dirname env find flock git \
+                  git-receive-pack git-upload-pack grep head hostname id jq ln ls mkdir mktemp mv paste \
+                  ps python3 readlink realpath rm rmdir sed sh sleep sort ssh stat tail touch tr uname uniq wc; do
+        tool_path="$(command -v "$tool" 2>/dev/null)" || continue
+        [[ "$tool_path" != /* ]] || ln -s "$tool_path" "$ROW_PATH/$tool"
+      done
       ;;
     provider:*)
       local url host=github.com
       case "${1#provider:}" in
         mixed-case) url=https://GitHub.com/fixture/repo.git ;;
+        www) url=https://www.github.com/fixture/repo.git ;;
         https-port) url=https://github.com:443/fixture/repo.git ;;
         ssh-port) url=ssh://git@github.com:22/fixture/repo.git ;;
+        ssh-public) url=ssh://git@ssh.github.com:443/fixture/repo.git ;;
+        git-plus-ssh) url=git+ssh://git@github.com/fixture/repo.git ;;
+        ssh-plus-git) url=ssh+git://git@github.com/fixture/repo.git ;;
         ssh-alias) url=git@github-fixture:fixture/repo.git ;;
+        qualified-alias) url=ssh://git@github-qualified:2222/fixture/repo.git ;;
         enterprise)
           host=enterprise.example
           url=https://enterprise.example/fixture/repo.git
-          ROW_ENV+=("GH_HOST=")
           touch "$ROOT/gh-state/enterprise"
+          ;;
+        enterprise-selected)
+          host=enterprise.example
+          url=https://enterprise.example/fixture/repo.git
+          ROW_ENV+=("GH_HOST=enterprise.example")
           ;;
         unread)
           url=https://enterprise.example/fixture/repo.git
@@ -362,7 +404,8 @@ build() {
   MAIN="$ROOT/main"
   TREES_DIR="$ROOT/trees"
   WT="$TREES_DIR/topic"
-  ROW_ENV=()
+  ROW_ENV=("GH_HOST=")
+  ROW_PATH=""
   make_repo "$ROOT"
   for word in "$@"; do step "$word"; done
   PRE="$(topic_head)"
@@ -426,9 +469,13 @@ alias_text() {
 
 run() {
   local -a argv
-  local rc=0
+  local rc=0 row_path="${ROW_PATH:-$ROOT/bin:$PATH}"
   read -r -a argv <<<"$1"
-  (cd "$MAIN" && env PATH="$ROOT/bin:$PATH" GH_STATE="$ROOT/gh-state" ${ROW_ENV[@]+"${ROW_ENV[@]}"} "$WORKTREE_SCRIPT" ${argv[@]+"${argv[@]}"} >"$ROOT/out" 2>"$ROOT/err") || rc=$?
+  if [[ -n "$ROW_PATH" ]] && PATH="$row_path" command -v gh >/dev/null; then
+    printf 'FIXTURE: gh is on the no-gh fixture PATH\n' >&2
+    return 2
+  fi
+  (cd "$MAIN" && env PATH="$row_path" GH_STATE="$ROOT/gh-state" ${ROW_ENV[@]+"${ROW_ENV[@]}"} "$WORKTREE_SCRIPT" ${argv[@]+"${argv[@]}"} >"$ROOT/out" 2>"$ROOT/err") || rc=$?
   printf 'rc=%s out=%s err=%s %s' "$rc" "$(alias_text usage <"$ROOT/out")" "$(alias_text <"$ROOT/err")" "$(state)"
 }
 
@@ -500,12 +547,20 @@ BOT_NAME/<id> on the remote is a candidate|remote:robot/topic bot|create topic|7
 a failed PR query is uncertainty: nothing is created|fail-gh|create topic|1|-|gh-fail|main=main@end/clean cfg=- trees= branches=- dirty=-
 a Git-only origin can claim a branch without a GitHub response|git-only fail-gh|create topic|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-
 a branch on a different forge still owns its work through Git|other-forge fail-gh remote:topic|create topic|75|-|dup:topic:remote|main=main@end/clean cfg=- trees= branches=- dirty=-
+a GitLab origin can claim a branch with gh 2.45 installed|other-forge legacy-gh|create topic|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-
+a GitLab origin can claim a branch without gh installed|other-forge no-gh|create topic|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-
 a foreign repository selected by gh cannot claim a branch on origin|redirect-gh|create topic|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-
 a mixed-case GitHub authority retains an open PR claim|provider:mixed-case open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
+the public www.github.com alias retains an open PR claim|provider:www legacy-gh open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
 a GitHub HTTPS URL with a port retains an open PR claim|provider:https-port open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
 a GitHub SSH URL with a port retains an open PR claim|provider:ssh-port open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
+the public GitHub SSH endpoint retains an open PR claim|provider:ssh-public open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
+the git+ssh transport retains an open PR claim|provider:git-plus-ssh open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
+the ssh+git transport retains an open PR claim|provider:ssh-plus-git open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
 an SSH alias resolving to GitHub retains an open PR claim|provider:ssh-alias open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
+an SSH alias matched by user and port retains an open PR claim|provider:qualified-alias open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
 an authenticated Enterprise origin retains an open PR claim without GH_HOST|provider:enterprise open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
+an Enterprise host selected by GH_HOST holds creation when PRs are unread|provider:enterprise-selected fail-gh|create topic|1|-|gh-fail|main=main@end/clean cfg=- trees= branches=- dirty=-
 an unread provider selection holds branch creation|provider:unread open-pr|create topic|1|-|provider-unread|main=main@end/clean cfg=- trees= branches=- dirty=-
 a hint on stderr beside an empty PR query is no open PR: the claim proceeds|gh-hint|create topic|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-
 an open PR read beside a hint on stderr still owns the branch|wt push open-pr dropped gh-hint|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=true trees= branches=- dirty=-

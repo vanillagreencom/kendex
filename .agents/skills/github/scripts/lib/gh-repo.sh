@@ -17,7 +17,7 @@ kendex_github_origin_slug() { # PROJECT_ROOT
   # nobody named.
   [ "$origin_status" -eq 0 ] || return 1
   fields=$(kendex_github_url_fields "$origin_url") || return 1
-  IFS=$'\t' read -r _ host slug <<<"$fields"
+  IFS=$'\t' read -r _ host _ slug <<<"$fields"
   [ "$host" = github.com ] && [[ "$slug" =~ ^[^/]+/[^/]+$ ]] || return 1
   printf '%s\n' "$slug"
 }
@@ -29,7 +29,7 @@ kendex_github_origin_slug() { # PROJECT_ROOT
 # https://git-scm.com/docs/git-remote
 # https://cli.github.com/manual/gh_help_environment
 kendex_github_checkout_repo() { # PROJECT_ROOT
-  local origins origin fields kind host slug ssh_config alias_host status=0
+  local origins origin fields kind host destination slug ssh_config alias_host status=0
   origins=$(git -C "$1" config --get-all remote.origin.url) || status=$?
   case "$status" in
     0) ;;
@@ -38,17 +38,17 @@ kendex_github_checkout_repo() { # PROJECT_ROOT
   esac
   origin="${origins%%$'\n'*}"
   fields=$(kendex_github_url_fields "$origin") || return 1
-  IFS=$'\t' read -r kind host slug <<<"$fields"
+  IFS=$'\t' read -r kind host destination slug <<<"$fields"
   # SSH aliases are resolved from effective OpenSSH config without connecting.
   # https://man.openbsd.org/ssh#G
   if [ "$kind" = ssh ] && [ "$host" != github.com ] && command -v ssh >/dev/null 2>&1; then
-    if ! ssh_config=$(ssh -G "$host" 2>/dev/null) \
-        || ! alias_host=$(awk '$1 == "hostname" && NF == 2 { print tolower($2); found=1; exit } END { if (!found) exit 1 }' <<<"$ssh_config"); then
+    if ! ssh_config=$(ssh -G "$destination" 2>/dev/null) \
+        || ! alias_host=$(awk '$1 == "hostname" && NF == 2 { print $2; found=1; exit } END { if (!found) exit 1 }' <<<"$ssh_config") \
+        || ! alias_host=$(kendex_github_normalize_host "$alias_host"); then
       printf 'could not read effective SSH hostname for %s\n' "$host"
       return 2
     fi
     host="$alias_host"
-    [ "$host" != ssh.github.com ] || host=github.com
   fi
 
   status=0
@@ -66,25 +66,41 @@ kendex_github_checkout_repo() { # PROJECT_ROOT
 }
 
 kendex_github_host_selected() { # HOST
-  local host="$1" configured_host answer
-  configured_host=$(printf '%s' "${GH_HOST:-}" | tr '[:upper:]' '[:lower:]') || return 2
-  case "$host" in
-    github.com|github.localhost|?*.ghe.com|"$configured_host") return 0 ;;
-  esac
+  local host="$1" configured_host="" user status=0
+  [ "$host" != github.com ] || return 0
+  if [ -n "${GH_HOST:-}" ]; then
+    configured_host=$(kendex_github_normalize_host "$GH_HOST") || configured_host=""
+  fi
+  [ "$host" != "$configured_host" ] || return 0
   command -v gh >/dev/null 2>&1 || return 1
-  # An exact unknown host returns an empty map before gh attempts any query.
-  # Known GitHub Enterprise hosts are listed even when authentication is bad.
-  # https://github.com/cli/cli/blob/v2.102.0/pkg/cmd/auth/status/status.go#L186-L233
-  answer=$(kendex_github_run_bounded "${KENDEX_GITHUB_AUTH_TIMEOUT:-10}" \
-    gh auth status --active --hostname "$host" --json hosts 2>/dev/null) || return 2
-  answer=$(jq -er --arg host "$host" '.hosts | objects | has($host) | tostring' <<<"$answer") || return 2
-  [ "$answer" = true ]
+  # Login records an active user for the host. This local config read does
+  # not use environment tokens or require a live authentication check.
+  # https://github.com/cli/cli/blob/v2.45.0/internal/config/config.go#L394-L422
+  # https://github.com/cli/cli/blob/v2.45.0/pkg/cmd/config/get/get.go#L48-L71
+  user=$(kendex_github_run_bounded "${KENDEX_GITHUB_AUTH_TIMEOUT:-10}" \
+    gh config get user --host "$host" 2>/dev/null) || status=$?
+  case "$status" in
+    0) [ -n "$user" ] ;;
+    1) return 1 ;; # No local user signal for this host.
+    *) return 2 ;;
+  esac
+}
+
+kendex_github_normalize_host() {
+  local host
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+  host=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]') || return 1
+  case "$host" in
+    www.github.com|ssh.github.com) host=github.com ;;
+  esac
+  printf '%s\n' "$host"
 }
 
 # Git's URL and scp-like forms. Only the authority can select the forge.
 # https://git-scm.com/docs/git-clone#_git_urls
+# https://github.com/git/git/blob/v2.53.0/connect.c#L687-L699
 kendex_github_url_fields() { # URL
-  local url="$1" kind authority host path
+  local url="$1" kind authority host path destination=-
   case "$url" in
     *://*)
       kind="${url%%://*}"
@@ -101,12 +117,15 @@ kendex_github_url_fields() { # URL
       ;;
     *) return 1 ;;
   esac
-  case "$kind" in ssh|git|http|https) ;; *) return 1 ;; esac
+  case "$kind" in
+    ssh|git+ssh|ssh+git) kind=ssh; destination="ssh://$authority" ;;
+    git|http|https) ;;
+    *) return 1 ;;
+  esac
   authority="${authority##*@}"
   host="${authority%%:*}"
-  [[ "$host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
-  host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]') || return 1
-  printf '%s\t%s\t%s\n' "$kind" "$host" "${path%.git}"
+  host=$(kendex_github_normalize_host "$host") || return 1
+  printf '%s\t%s\t%s\t%s\n' "$kind" "$host" "$destination" "${path%.git}"
 }
 
 # Resolve the owner/name slug every `gh --repo` argument and `repos/<slug>/`
