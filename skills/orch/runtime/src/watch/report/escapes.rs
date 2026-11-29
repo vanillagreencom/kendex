@@ -9,11 +9,14 @@ use super::Context;
 
 const REACH: u64 = 1_209_600;
 const WEEK: u64 = 604_800;
-const CAP: u64 = 1_790_553_600;
-const CAP_DATE: &str = "2026-09-28";
 
-fn monday(at: u64) -> u64 {
+pub(super) fn monday(at: u64) -> u64 {
     at.saturating_sub((at + WEEK - 345600) % WEEK)
+}
+
+fn first_week(now: u64, comparison: Option<u64>) -> u64 {
+    let recent = monday(now).saturating_sub(5 * WEEK);
+    comparison.map_or(recent, |week| recent.min(week))
 }
 
 fn numbers(text: &str, repo: &str) -> Vec<String> {
@@ -54,7 +57,13 @@ pub(super) fn epoch(text: &str) -> Result<u64, String> {
     u64::try_from(stamp.as_second()).map_err(|e| e.to_string())
 }
 
-fn weekly(log: &str, issues: &[Value], repo: &str, now: u64) -> Result<BTreeMap<u64, u64>, Unread> {
+fn weekly(
+    log: &str,
+    issues: &[Value],
+    repo: &str,
+    now: u64,
+    from: u64,
+) -> Result<BTreeMap<u64, u64>, Unread> {
     let mut merges = BTreeMap::new();
     let mut findings = Vec::new();
     for line in log.lines() {
@@ -110,13 +119,8 @@ fn weekly(log: &str, issues: &[Value], repo: &str, now: u64) -> Result<BTreeMap<
             }
         }
     }
-    let week = monday(now);
-    if week < CAP {
-        return Err(Unread::BeforeCap);
-    }
-    let from = week.saturating_sub(5 * WEEK).min(CAP);
     let mut weeks = BTreeMap::new();
-    for w in (from..=week).step_by(WEEK as usize) {
+    for w in (from..=monday(now)).step_by(WEEK as usize) {
         weeks.insert(w, 0);
     }
     for at in first.values().filter(|at| **at >= from && **at < now) {
@@ -129,7 +133,6 @@ fn weekly(log: &str, issues: &[Value], repo: &str, now: u64) -> Result<BTreeMap<
 /// each cause prints as the sentence [`Unread::sentence`] gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Unread {
-    BeforeCap,
     Base,
     FetchFailed(String),
     FetchTimedOut(String),
@@ -147,7 +150,6 @@ enum Unread {
 impl Unread {
     fn sentence(&self) -> String {
         match self {
-            Unread::BeforeCap => format!("the clock reads before the cap week {CAP_DATE}"),
             Unread::Base => "the base branch did not resolve".to_owned(),
             Unread::FetchFailed(base) => format!("git fetch origin {base} failed"),
             Unread::FetchTimedOut(base) => format!("git fetch origin {base} timed out"),
@@ -216,10 +218,7 @@ pub(super) fn command(
     Ok(host::stdout_text(&out))
 }
 
-fn read(ctx: &Context, now: u64) -> Result<BTreeMap<u64, u64>, Unread> {
-    if now < CAP {
-        return Err(Unread::BeforeCap);
-    }
+fn read(ctx: &Context, now: u64, from_week: u64) -> Result<BTreeMap<u64, u64>, Unread> {
     let root = &ctx.settings.roots.project;
     let scripts = root.join(".agents/skills/orch/scripts");
     let base = command(
@@ -247,10 +246,7 @@ fn read(ctx: &Context, now: u64) -> Result<BTreeMap<u64, u64>, Unread> {
         Failure::TimedOut => Unread::FetchTimedOut(base.clone()),
         Failure::NotStarted | Failure::Failed => Unread::FetchFailed(base.clone()),
     })?;
-    let from = monday(now)
-        .saturating_sub(5 * WEEK)
-        .min(CAP)
-        .saturating_sub(REACH);
+    let from = from_week.saturating_sub(REACH);
     let log = command(
         root,
         Path::new("git"),
@@ -316,19 +312,24 @@ fn read(ctx: &Context, now: u64) -> Result<BTreeMap<u64, u64>, Unread> {
         let value: Value = serde_json::from_str(&text).map_err(|_| Unread::Bugs)?;
         issues.extend(value.as_array().ok_or(Unread::Bugs)?.iter().cloned());
     }
-    weekly(&log, &issues, repo, now)
+    weekly(&log, &issues, repo, now, from_week)
 }
 
-pub(super) fn line(ctx: &Context, now: u64) -> String {
-    match read(ctx, now) {
+pub(super) fn line(ctx: &Context, now: u64, comparison: Option<u64>) -> String {
+    match read(ctx, now, first_week(now, comparison)) {
         Ok(weeks) => {
             let week = monday(now);
-            format!(
-                "Escapes: this week {}, last week {}, week of {CAP_DATE} {}",
+            let mut line = format!(
+                "Escapes: this week {}, last week {}",
                 weeks.get(&week).unwrap_or(&0),
                 weeks.get(&week.saturating_sub(WEEK)).unwrap_or(&0),
-                weeks.get(&CAP).unwrap_or(&0)
-            )
+            );
+            if let Some(comparison) = comparison.filter(|&at| at <= week) {
+                let date = agent_runtime::clock::iso_utc(comparison);
+                use std::fmt::Write as _;
+                let _ = write!(line, ", week of {} {}", &date[..10], weeks[&comparison]);
+            }
+            line
         }
         Err(cause) => format!("Escapes: unread ({})", cause.sentence()),
     }
@@ -350,11 +351,16 @@ mod tests {
             json!({"created_at":agent_runtime::clock::iso_utc(at+REACH),"description":"Source #2\n**Regressed-by**: owner/repo#2, unrelated/repo#3"}),
             json!({"created_at":agent_runtime::clock::iso_utc(at+2),"description":"Regressed-by: #1"}),
         ];
-        let weeks = weekly(&log, &issues, "owner/repo", at + REACH + 2).unwrap();
+        let now = at + REACH + 2;
+        let from = first_week(now, None);
+        let weeks = weekly(&log, &issues, "owner/repo", now, from).unwrap();
         assert_eq!(weeks[&monday(at)], 1);
         assert_eq!(weeks[&monday(at + REACH)], 1);
         assert_eq!(weeks.values().sum::<u64>(), 2);
-        assert_eq!(weekly("bad", &issues, "owner/repo", at), Err(Unread::Count));
+        assert_eq!(
+            weekly("bad", &issues, "owner/repo", now, from),
+            Err(Unread::Count)
+        );
         let never = agent_runtime::Error::NotStarted {
             program: "linear",
             operation: "read",
@@ -479,6 +485,7 @@ mod tests {
             .map(|(at, description)| json!({"created_at":at,"description":description}))
             .collect::<Vec<_>>();
         let now = epoch("2026-09-30T12:00:00Z").unwrap();
+        let comparison = epoch("2026-09-28T00:00:00Z").unwrap();
         let want = [
             ("2026-08-24T00:00:00Z", 1),
             ("2026-08-31T00:00:00Z", 2),
@@ -490,21 +497,27 @@ mod tests {
         .into_iter()
         .map(|(at, n)| (epoch(at).unwrap(), n))
         .collect::<BTreeMap<_, _>>();
-        assert_eq!(weekly(&log, &issues, "owner/repo", now).unwrap(), want);
+        let from = first_week(now, Some(comparison));
+        assert_eq!(
+            weekly(&log, &issues, "owner/repo", now, from).unwrap(),
+            want
+        );
+        let later = epoch("2027-01-13T12:00:00Z").unwrap();
         let later = weekly(
             &log,
             &issues,
             "owner/repo",
-            epoch("2027-01-13T12:00:00Z").unwrap(),
+            later,
+            first_week(later, Some(comparison)),
         )
         .unwrap();
-        assert_eq!(later[&CAP], 1);
+        assert_eq!(later[&comparison], 1);
         let changed = format!(
             "{log}\nnew\t{}\tRevert #17 (#19)",
             epoch("2026-09-30T06:00:00Z").unwrap()
         );
         assert_eq!(
-            weekly(&changed, &issues, "owner/repo", now).unwrap()[&CAP],
+            weekly(&changed, &issues, "owner/repo", now, from).unwrap()[&comparison],
             2
         );
     }

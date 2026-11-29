@@ -163,7 +163,7 @@ The keys' rules, in the table's order:
 
 ## Reports
 
-`Policy::read` in [watch/report.rs](../runtime/src/watch/report.rs) supplies defaults and judges the settings at the report. A value outside its form refuses the report.
+The report policies in [watch/report.rs](../runtime/src/watch/report.rs) supply defaults and validate these settings when the report or cycle uses them.
 
 | Key | What it changes |
 |---|---|
@@ -173,6 +173,15 @@ The keys' rules, in the table's order:
 | `ORCH_REPORT_UPCOMING` | Upcoming items a report lists. |
 | `ORCH_REPORT_QUIET_HOURS` | Owner-local hours in which the overseer writes and prints a report with no owner notice, and the Jarvis watch holds its controller notices until the hours end. Empty turns quiet hours off. |
 | `ORCH_OWNER_TIME_ZONE` | The zone the quiet hours and report times read in. |
+| `ORCH_REPORT_RENDER_SECS` | Lane-controlled seconds for a render change. Default `300`. |
+| `ORCH_REPORT_TRIVIAL_SECS` | Lane-controlled seconds for a trivial change. Default `300`. |
+| `ORCH_REPORT_MICRO_SECS` | Lane-controlled seconds for a micro change. Default `1200`. |
+| `ORCH_REPORT_SMALL_SECS` | Lane-controlled seconds for a small change. Default `1800`. |
+| `ORCH_REPORT_STANDARD_SECS` | Lane-controlled seconds for a standard change. Default `5400`. |
+| `ORCH_REPORT_REPEAT_MISSES` | Qualifying misses on one phase that ask for a process issue. Default `3`. Set `0` to turn the request off. |
+| `ORCH_REPORT_ESCAPE_WEEK` | An experiment week to compare alongside this and last week. Use the UTC Monday in `YYYY-MM-DD` form. Omitted, empty and future values leave out the comparison. |
+
+Cycle targets and the repeat-miss threshold take decimal digits for 0 through 4294967295, without a sign or leading zeros. Empty uses the default. A cycle records its target and verdict at close. A malformed target leaves the verdict unmeasured and a malformed threshold suppresses the filing request. Both add a note naming the setting and preserve measured cycle times. Both `cycle report` and `cycle rollup` refuse a malformed target for a class with a recorded cycle. A rollup's `misses` counts recorded misses. Its `miss_share` compares measured lane times with the current target.
 
 What stays immediate during `ORCH_REPORT_QUIET_HOURS`: [oversee-events.md](oversee-events.md), `report-due`.
 

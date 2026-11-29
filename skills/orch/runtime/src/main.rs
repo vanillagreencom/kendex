@@ -2264,9 +2264,9 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             let settings = resolve_settings(&flags)?;
             let fleet = record::fleet_path(&settings.state_dir);
             let lines = match &op {
-                CycleOp::Report => ops::cycle::rollup(&fleet, true)?,
+                CycleOp::Report => ops::cycle::rollup(&settings, &fleet, true)?,
                 CycleOp::Rollup => {
-                    ops::cycle::rollup_logged(&fleet, locking, &settings.store, &Env::system()?)?
+                    ops::cycle::rollup_logged(&settings, &fleet, locking, &Env::system()?)?
                 }
                 CycleOp::Stages { item } => ops::cycle::stages(&settings, &fleet, item)?,
             };

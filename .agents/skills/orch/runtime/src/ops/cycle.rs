@@ -11,8 +11,8 @@
 //! copy the merge saved, or the archive its host close kept. An unread class
 //! records null with its cause and the verdict `unclassified`; an unread
 //! state records null rounds with `rounds-unread`. The cycle line is the
-//! fleet log's `cycle` row, byte for byte, and the third counting miss on
-//! one phase among the fleet's records adds the `repeat-miss` line.
+//! fleet log's `cycle` row, byte for byte. When one phase reaches the
+//! configured count of misses, the record adds the `repeat-miss` line.
 
 use agent_runtime::record;
 use std::collections::BTreeMap;
@@ -29,27 +29,14 @@ use crate::settings::Settings;
 use crate::state::{self, CycleRow, FleetState, Lane};
 use crate::verify::ci_proof;
 use crate::watch::hosted::{self, Answer as HostAnswer};
+use crate::watch::report::{CYCLE_TARGETS, cycle_target, repeat_threshold};
 
 /// The word every note the recorder could not read opens with.
 const CYCLE: &str = "cycle";
 
-/// The class bases, lane-controlled seconds; only the recorded waits, a
-/// clean final-head CI run and the merge group are forgiven.
-pub const TARGETS: [(&str, i64); 5] = [
-    ("render", 300),
-    ("trivial", 300),
-    ("micro", 1200),
-    ("small", 1800),
-    ("standard", 5400),
-];
-
 /// The bound on one read the record makes.
 const BOUND: Duration = Duration::from_secs(300);
 const TAG: &str = "cycle";
-
-fn target_of(class: &str) -> Option<i64> {
-    TARGETS.iter().find(|(c, _)| *c == class).map(|(_, s)| *s)
-}
 
 fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
     agent_runtime::Error::refused(key, fields).into()
@@ -88,8 +75,8 @@ pub fn recorded(
     record(settings, gh, fleet, lane, delivery, now).map_err(|e| e.to_string())
 }
 
-/// The cycle of `lane` for `delivery`, its line and, where it makes the third
-/// counting miss on its phase, the repeat-miss line.
+/// The cycle of `lane` for `delivery`, its line and the repeat-miss line
+/// when the phase reaches the configured threshold.
 pub fn record(
     settings: &Settings,
     gh: &Path,
@@ -184,16 +171,25 @@ pub fn record(
     };
     let pauses = waits_of(lane, state.as_ref().ok().and_then(Option::as_ref))?;
     notes.extend(negative_notes(item, &timeline));
-    let mut cycle = compute(&Inputs {
-        lane,
-        timeline: &timeline,
-        rounds,
-        stages,
-        pauses: &pauses,
-        class: &class,
-        tier: tier.as_deref(),
-        escaped,
-    });
+    let base = note_policy_error(
+        cycle_target(settings, class.class.as_deref().unwrap_or_default()),
+        &mut notes,
+    )
+    .flatten();
+    let threshold = note_policy_error(repeat_threshold(settings), &mut notes).unwrap_or_default();
+    let mut cycle = compute_for_target(
+        &Inputs {
+            lane,
+            timeline: &timeline,
+            rounds,
+            stages,
+            pauses: &pauses,
+            class: &class,
+            tier: tier.as_deref(),
+            escaped,
+        },
+        base,
+    );
     // The pull request's number names it only beside its repository, which
     // may be a connected one rather than the lane's.
     if let (Delivery::Pr { .. }, Some(repo), Some(fields)) =
@@ -206,7 +202,7 @@ pub fn record(
     if let Some(cause) = &class.cause {
         notes.push(format!("{CYCLE}: class-unread cause={cause}"));
     }
-    if let Some(repeat) = repeat_miss(fleet, lane, &cycle)? {
+    if let Some(repeat) = repeat_miss(fleet, lane, &cycle, threshold)? {
         lines.push(repeat);
     }
     Ok(CycleRow {
@@ -214,6 +210,14 @@ pub fn record(
         lines,
         notes,
     })
+}
+
+/// A reporting error belongs in the cycle's notes. The lane can still close
+/// with the facts the recorder read.
+fn note_policy_error<T>(result: Result<T>, notes: &mut Vec<String>) -> Option<T> {
+    result
+        .inspect_err(|error| notes.push(format!("{CYCLE}: {error}")))
+        .ok()
 }
 
 /// The tier the launch recorded, and the warning a record carries that
@@ -1051,7 +1055,7 @@ fn gate_waits(t: &Value, pauses: &[(i64, Option<i64>)], from: i64, to: i64) -> V
     })
 }
 
-fn compute(input: &Inputs) -> Value {
+fn compute_for_target(input: &Inputs, base: Option<i64>) -> Value {
     let t = input.timeline;
     let s = t.get("stamps").cloned().unwrap_or(Value::Null);
     let stamp = |key: &str| s.get(key).cloned().unwrap_or(Value::Null);
@@ -1093,7 +1097,6 @@ fn compute(input: &Inputs) -> Value {
     let waited = window.map(|(l, m)| covered(input.pauses, l, m));
     let wt = waited.unwrap_or(0);
     let class = input.class.class.as_deref();
-    let base = class.and_then(target_of);
     let target = base.map(|b| b + mg + cc + wt);
     let lane_secs = actual.map(|a| a - mg - cc - wt);
     let missing: Vec<&str> = stamps
@@ -1223,11 +1226,11 @@ fn compute(input: &Inputs) -> Value {
         }
         Some(_) | None => Value::Null,
     };
-    let verdict = match (class, lane_secs) {
-        (None, _) => "unclassified",
-        (Some(_), None) => "unmeasured",
-        (Some(_), Some(_)) if miss => "miss",
-        (Some(_), Some(_)) => "met",
+    let verdict = match (class, base, lane_secs) {
+        (None, _, _) => "unclassified",
+        (Some(_), Some(_), Some(_)) if miss => "miss",
+        (Some(_), Some(_), Some(_)) => "met",
+        (Some(_), _, _) => "unmeasured",
     };
     let cause = if verdict == "miss" {
         match (&cause, phase) {
@@ -1422,10 +1425,18 @@ fn miss_cause(cycle: &Value) -> String {
         .unwrap_or_else(|| "unread".to_owned())
 }
 
-/// The bar fires on the record that makes the third counting miss on one
+/// The bar fires on the record that reaches the configured count on one
 /// phase: one that already counted on that phase, recorded again, makes
 /// nothing new.
-fn repeat_miss(fleet: &Path, lane: &Lane, cycle: &Value) -> Result<Option<String>> {
+fn repeat_miss(
+    fleet: &Path,
+    lane: &Lane,
+    cycle: &Value,
+    threshold: usize,
+) -> Result<Option<String>> {
+    if threshold == 0 {
+        return Ok(None);
+    }
     let Some(phase) = cycle.get("phase").and_then(Value::as_str) else {
         return Ok(None);
     };
@@ -1448,7 +1459,7 @@ fn repeat_miss(fleet: &Path, lane: &Lane, cycle: &Value) -> Result<Option<String
         })
         .filter(|(_, c)| counts(c) && c.get("phase").and_then(Value::as_str) == Some(phase))
         .collect();
-    if misses.len() != 3 {
+    if misses.len() != threshold {
         return Ok(None);
     }
     Ok(Some(format!(
@@ -1542,7 +1553,15 @@ fn stage_line(item: &str, r: &Value, extras: bool) -> String {
 /// The fleet's per-class rollup rows, one per class with a record, in the
 /// target table's order, then `unclassified`; `report` adds each recorded
 /// stage's row. No fleet state prints nothing.
-pub fn rollup(fleet: &Path, with_stages: bool) -> Result<Vec<String>> {
+pub fn rollup(settings: &Settings, fleet: &Path, with_stages: bool) -> Result<Vec<String>> {
+    rollup_with_target(fleet, with_stages, |class| cycle_target(settings, class))
+}
+
+fn rollup_with_target(
+    fleet: &Path,
+    with_stages: bool,
+    target: impl Fn(&str) -> Result<Option<i64>>,
+) -> Result<Vec<String>> {
     let lanes = load_lanes(fleet)?;
     let cycles: Vec<(&str, &Value)> = lanes
         .iter()
@@ -1554,7 +1573,10 @@ pub fn rollup(fleet: &Path, with_stages: bool) -> Result<Vec<String>> {
         })
         .collect();
     let mut rows = Vec::new();
-    let classes = TARGETS.iter().map(|(c, _)| *c).chain(["unclassified"]);
+    let classes = CYCLE_TARGETS
+        .iter()
+        .map(|(c, _, _)| *c)
+        .chain(["unclassified"]);
     for class in classes {
         let c: Vec<&Value> = cycles
             .iter()
@@ -1569,7 +1591,7 @@ pub fn rollup(fleet: &Path, with_stages: bool) -> Result<Vec<String>> {
         if c.is_empty() {
             continue;
         }
-        rows.push(rollup_row(class, &c));
+        rows.push(rollup_row(class, &c, target(class)?));
     }
     if with_stages {
         for (item, cycle) in &cycles {
@@ -1595,12 +1617,12 @@ pub fn rollup(fleet: &Path, with_stages: bool) -> Result<Vec<String>> {
     reason = "the rollup row's file beside the fleet record, the store's log route input, removed after its write"
 )]
 pub fn rollup_logged(
+    settings: &Settings,
     fleet: &Path,
     locking: record::Locking,
-    store: &crate::settings::StoreSettings,
     env: &agent_runtime::journal::Env,
 ) -> Result<Vec<String>> {
-    let lines = rollup(fleet, false)?;
+    let lines = rollup(settings, fleet, false)?;
     let file = fleet.with_file_name(format!(".cycle-rollup.{}.json", std::process::id()));
     for line in &lines {
         let class = line
@@ -1620,7 +1642,7 @@ pub fn rollup_logged(
         let written = super::store::run_write(
             fleet,
             locking,
-            store,
+            &settings.store,
             env,
             &super::store::Write::LogAppend { file: file.clone() },
         );
@@ -1641,7 +1663,7 @@ fn nearest(mut values: Vec<f64>, p: f64) -> String {
     text(Some(&json!(v))).trim_end_matches(".0").to_owned()
 }
 
-fn rollup_row(class: &str, c: &[&Value]) -> String {
+fn rollup_row(class: &str, c: &[&Value], target: Option<i64>) -> String {
     let measured = |key: &str| -> Vec<f64> {
         c.iter()
             .filter_map(|r| r.get(key))
@@ -1649,7 +1671,6 @@ fn rollup_row(class: &str, c: &[&Value]) -> String {
             .filter_map(|v| v.as_f64())
             .collect()
     };
-    let target = target_of(class);
     let lane = measured("lane_secs");
     let miss_share = match target {
         Some(t) if !lane.is_empty() => format!(
@@ -1737,6 +1758,17 @@ fn rollup_row(class: &str, c: &[&Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn target_of(class: &str) -> Option<i64> {
+        CYCLE_TARGETS
+            .iter()
+            .find(|(c, _, _)| *c == class)
+            .map(|(_, _, s)| i64::from(*s))
+    }
+
+    fn compute(input: &Inputs) -> Value {
+        compute_for_target(input, input.class.class.as_deref().and_then(target_of))
+    }
 
     /// The lane's launch, every stamp below seconds past it.
     const T0: i64 = 1_790_000_000;
@@ -2367,7 +2399,7 @@ mod tests {
         }
         assert_eq!(last["cause"], "draft", "draft work can cause the miss");
         assert!(
-            rollup_row("micro", &[&last]).contains(" draft=3197 "),
+            rollup_row("micro", &[&last], target_of("micro")).contains(" draft=3197 "),
             "the rollup counts draft seconds"
         );
     }
@@ -2864,7 +2896,8 @@ mod tests {
                 "{evidence}"
             );
             assert!(
-                rollup_row("standard", &[&c]).contains(&format!(" {}=1 ", want.replace('-', "_"))),
+                rollup_row("standard", &[&c], target_of("standard"))
+                    .contains(&format!(" {}=1 ", want.replace('-', "_"))),
                 "the rollup counts the missed input: {evidence}"
             );
             if want == "estimate-miss" {
@@ -2954,7 +2987,7 @@ mod tests {
             "no trust override; the durations stand"
         );
         assert!(
-            rollup_row("unclassified", &[&c])
+            rollup_row("unclassified", &[&c], None)
                 .starts_with("rollup class=unclassified items=1 median=1500 ")
         );
     }
@@ -3107,7 +3140,7 @@ mod tests {
                 tier: Some("micro"),
                 escaped: Some(false),
             });
-            let bar = repeat_miss(&self.path(), &lane, &c).unwrap();
+            let bar = repeat_miss(&self.path(), &lane, &c, 3).unwrap();
             let record = self.lanes.iter_mut().find(|l| l["item"] == item).unwrap();
             record["cycle"] = c;
             bar
@@ -3289,7 +3322,7 @@ mod tests {
             .chain([json!({"item": "KEN-99", "status": "running"})])
             .collect();
         fleet.write();
-        rollup(&fleet.path(), false).unwrap()
+        rollup_with_target(&fleet.path(), false, |class| Ok(target_of(class))).unwrap()
     }
 
     #[test]
@@ -3426,7 +3459,7 @@ rollup class=unclassified items=1 median=50 p90=50 lane_median=- open_median=- m
         );
         let none = Fleet::new();
         assert_eq!(
-            rollup(&none.path(), true).unwrap(),
+            rollup_with_target(&none.path(), true, |class| Ok(target_of(class))).unwrap(),
             Vec::<String>::new(),
             "no fleet state prints nothing"
         );

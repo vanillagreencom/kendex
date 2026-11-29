@@ -294,6 +294,40 @@
 # ORCH_REPORT_QUIET_HOURS = "0-7"
 # ORCH_OWNER_TIME_ZONE = "America/Los_Angeles"
 
+# Lane-controlled seconds for a render change.
+# Enter decimal digits for 0 through 4294967295, without a sign or leading
+# zeros. Empty uses the default shown here.
+ORCH_REPORT_RENDER_SECS = "300"
+
+# Lane-controlled seconds for a trivial change.
+# Enter decimal digits for 0 through 4294967295, without a sign or leading
+# zeros. Empty uses the default shown here.
+ORCH_REPORT_TRIVIAL_SECS = "300"
+
+# Lane-controlled seconds for a micro change.
+# Enter decimal digits for 0 through 4294967295, without a sign or leading
+# zeros. Empty uses the default shown here.
+ORCH_REPORT_MICRO_SECS = "1200"
+
+# Lane-controlled seconds for a small change.
+# Enter decimal digits for 0 through 4294967295, without a sign or leading
+# zeros. Empty uses the default shown here.
+ORCH_REPORT_SMALL_SECS = "1800"
+
+# Lane-controlled seconds for a standard change.
+# Enter decimal digits for 0 through 4294967295, without a sign or leading
+# zeros. Empty uses the default shown here.
+ORCH_REPORT_STANDARD_SECS = "5400"
+
+# Qualifying misses in one phase before the overseer files a process issue.
+# Enter decimal digits for 0 through 4294967295, without a sign or leading
+# zeros. Empty uses 3. 0 disables filing.
+ORCH_REPORT_REPEAT_MISSES = "3"
+
+# Past or current experiment week to compare with this and last week.
+# Use the UTC Monday in YYYY-MM-DD form. Empty omits the comparison.
+ORCH_REPORT_ESCAPE_WEEK = ""
+
 # Where and how often an existing scheduler runs /orch verify on the base
 # checkout: a Claude Code routine, a cron line that starts a harness, or the
 # overseer's watch while it runs. Free text only; this setting starts no

@@ -353,12 +353,6 @@ const READ_KEYS: &[&str] = &[
     QUEUE_WAIT_CONFIRM_POLLS_KEY,
     QUEUE_WAIT_PROBE_INTERVAL_KEY,
     QUEUE_WAIT_REACH_CMD_KEY,
-    crate::watch::report::ENABLED_KEY,
-    crate::watch::report::MINUTES_KEY,
-    crate::watch::report::ISSUES_KEY,
-    crate::watch::report::UPCOMING_KEY,
-    crate::watch::report::QUIET_HOURS_KEY,
-    crate::watch::report::ZONE_KEY,
     COPILOT_HOLD_SECS_KEY,
     "ORCH_OVERSEER_REVIEW_TOKEN_FILE",
     "ORCH_OVERSEER_REVIEW_LOGIN",
@@ -409,7 +403,12 @@ const APPROVAL_KEYS: &[&str] = &[
 /// Every key this runtime reads from the private env file: its own, the
 /// account readers' and the engine's.
 pub(crate) const KEYS: Keys = Keys {
-    read: &[READ_KEYS, shared::ACCOUNT_KEYS, shared::ENGINE_KEYS],
+    read: &[
+        READ_KEYS,
+        crate::watch::report::KEYS,
+        shared::ACCOUNT_KEYS,
+        shared::ENGINE_KEYS,
+    ],
     load: LOAD_KEYS,
 };
 
@@ -657,9 +656,8 @@ pub struct Settings {
     pub retention_days: Judged<u32>,
     pub queue_watch: QueueWatchSettings,
     pub archive_root: ArchiveRoot,
-    /// The report's keys as their text, an empty value kept, since an
-    /// empty value turns the timed report or quiet hours off and the report
-    /// alone judges them (`report::Policy::of`).
+    /// Report and cycle settings as raw text, including empty values.
+    /// Each consumer validates the keys it uses.
     pub report: Vec<(String, String)>,
     /// Every account key the load judged, the retirement statement left
     /// out (`retire` empty): an account reading takes the statement from
@@ -715,6 +713,12 @@ pub const ORCH_SETUP: &str = ".agents/skills/orch/scripts/setup";
 const LAUNCH_SETUPS: &[&str] = &[ORCH_SETUP];
 
 impl Settings {
+    pub(crate) fn report_value(&self, key: &str) -> Option<&str> {
+        self.report
+            .iter()
+            .find_map(|(k, v)| (k == key).then_some(v.as_str()))
+    }
+
     /// What every orch launch's preparation is handed: the homes an
     /// accountless launch inherits, as this load read them, and orch's
     /// one setup.
@@ -1031,7 +1035,8 @@ pub fn load(
         None => ArchiveRoot::Unplaced,
     };
     let report = crate::watch::report::KEYS
-        .into_iter()
+        .iter()
+        .copied()
         .filter_map(|key| values.raw(key).map(|v| (key.to_owned(), v.to_owned())))
         .collect();
     let pct = |key: &'static str, default: u32| values.pct(key, default);

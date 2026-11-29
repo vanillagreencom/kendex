@@ -31,16 +31,71 @@ pub const ISSUES_KEY: &str = "ORCH_REPORT_EVERY_ISSUES";
 pub const UPCOMING_KEY: &str = "ORCH_REPORT_UPCOMING";
 pub const QUIET_HOURS_KEY: &str = "ORCH_REPORT_QUIET_HOURS";
 pub const ZONE_KEY: &str = "ORCH_OWNER_TIME_ZONE";
-/// The report's settings, which the settings load carries as their text, an
-/// empty value kept, for the report alone to judge.
-pub const KEYS: [&str; 6] = [
+const REPEAT_MISSES_KEY: &str = "ORCH_REPORT_REPEAT_MISSES";
+const ESCAPE_WEEK_KEY: &str = "ORCH_REPORT_ESCAPE_WEEK";
+pub(crate) const CYCLE_TARGETS: [(&str, &str, u32); 5] = [
+    ("render", "ORCH_REPORT_RENDER_SECS", 300),
+    ("trivial", "ORCH_REPORT_TRIVIAL_SECS", 300),
+    ("micro", "ORCH_REPORT_MICRO_SECS", 1200),
+    ("small", "ORCH_REPORT_SMALL_SECS", 1800),
+    ("standard", "ORCH_REPORT_STANDARD_SECS", 5400),
+];
+/// Report and cycle keys the settings load preserves as raw text, including
+/// empty values. Each consumer validates the keys it uses.
+pub const KEYS: &[&str] = &[
     ENABLED_KEY,
     MINUTES_KEY,
     ISSUES_KEY,
     UPCOMING_KEY,
     QUIET_HOURS_KEY,
     ZONE_KEY,
+    REPEAT_MISSES_KEY,
+    ESCAPE_WEEK_KEY,
+    CYCLE_TARGETS[0].1,
+    CYCLE_TARGETS[1].1,
+    CYCLE_TARGETS[2].1,
+    CYCLE_TARGETS[3].1,
+    CYCLE_TARGETS[4].1,
 ];
+
+fn invalid(key: &str, value: &str) -> Error {
+    agent_runtime::Error::refused("settings-invalid", &[("key", key), ("value", value)]).into()
+}
+
+pub(crate) fn cycle_target(settings: &Settings, class: &str) -> Result<Option<i64>> {
+    CYCLE_TARGETS
+        .iter()
+        .find(|(name, _, _)| *name == class)
+        .map(|&(_, key, default)| cycle_number(settings, key, default).map(i64::from))
+        .transpose()
+}
+
+pub(crate) fn repeat_threshold(settings: &Settings) -> Result<usize> {
+    Ok(cycle_number(settings, REPEAT_MISSES_KEY, 3)? as usize)
+}
+
+fn cycle_number(settings: &Settings, key: &str, default: u32) -> Result<u32> {
+    let Some(text) = settings.report_value(key).filter(|text| !text.is_empty()) else {
+        return Ok(default);
+    };
+    text.parse::<u32>()
+        .ok()
+        .filter(|n| n.to_string() == text)
+        .ok_or_else(|| invalid(key, text))
+}
+
+fn escape_week(settings: &Settings) -> Result<Option<u64>> {
+    let Some(date) = settings
+        .report_value(ESCAPE_WEEK_KEY)
+        .filter(|date| !date.is_empty())
+    else {
+        return Ok(None);
+    };
+    clock::epoch_secs(&format!("{date}T00:00:00Z"))
+        .filter(|&at| at != 0 && escapes::monday(at) == at && &clock::iso_utc(at)[..10] == date)
+        .map(Some)
+        .ok_or_else(|| invalid(ESCAPE_WEEK_KEY, date))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
@@ -54,10 +109,6 @@ pub struct Policy {
 
 impl Policy {
     pub fn read(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let invalid = |key: &str, value: &str| -> Error {
-            agent_runtime::Error::refused("settings-invalid", &[("key", key), ("value", value)])
-                .into()
-        };
         let whole = |key: &str, default: &str, empty: bool| -> Result<u64> {
             let value = get(key).unwrap_or_else(|| default.to_owned());
             if empty && value.is_empty() {
@@ -112,13 +163,7 @@ impl Policy {
     /// The policy from the settings' text. A value outside its form refuses
     /// the report's verb and its duty's pass, and no other verb.
     pub fn of(settings: &Settings) -> Result<Self> {
-        Self::read(|key| {
-            settings
-                .report
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-        })
+        Self::read(|key| settings.report_value(key).map(str::to_owned))
     }
 
     pub fn quiet_at(&self, now: u64) -> Result<bool> {
@@ -792,6 +837,7 @@ fn launch_holds(doc: &Document, now: u64) -> Vec<String> {
 
 pub fn render(ctx: &Context, now: u64) -> Result<String> {
     let policy = Policy::of(&ctx.settings)?;
+    let comparison = escape_week(&ctx.settings)?;
     let doc = load_fleet(&ctx.fleet)?;
     let lanes = lanes(&doc)?;
     let window = window(ctx, &doc, None)?;
@@ -1075,7 +1121,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             cell(&e.to_string())
         )),
     }
-    out.push_str(&format!("\n{}\n", escapes::line(ctx, now)));
+    out.push_str(&format!("\n{}\n", escapes::line(ctx, now, comparison)));
     out.push_str("\n```\nIn progress\n```\n\n");
     let baseline = super::Baseline::load(&super::Paths::of(&ctx.fleet)?.baseline)?;
     let intents = intents(&doc)?;
