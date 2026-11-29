@@ -135,11 +135,9 @@ Run `watch-loop --home HOME --initial-pass PASS_FILE` once to start fresh contin
    - Adoption imports no pending send or reminder ledger; finish those obligations, or keep their explicit consumer handoff.
 3. Capture a successful, complete public pass for each destination to adopt.
    - Locally, run `.agents/skills/jarvis/scripts/vm-watch.sh --home HOME --side local > PASS_FILE`.
-   - Before capturing each remote pass, run `.agents/skills/jarvis/scripts/vm-watch.sh --home HOME --print-peer-asks > PEER_ASKS_FILE` on Jarvis main. Continue only if it succeeds. The file contains only a JSON array of peer ask IDs.
-   - Run the same current package's public pass on the declared remote machine through the authorized machine access route. Use `--side ssh:ALIAS --home REMOTE_HOME --peer-asks-stdin` and supply `PEER_ASKS_FILE` to the command's standard input. Use the destination's actual absolute home for `REMOTE_HOME`. The remote pass refuses missing or invalid ask IDs before it writes a cursor.
-   - On the control host, run it as `JARVIS_CONTROL_USER` when that is set.
-   - A remote loop's transported reader does not show that the matching package is installed there.
-   - Without the matching public pass, stop adoption or keep ordinary from-beginning acquisition. This procedure installs nothing.
+   - For each remote destination, use the authorized SSH alias on Jarvis main. Run `.agents/skills/jarvis/scripts/vm-watch.sh --home HOME --side ssh:ALIAS --remote-home REMOTE_HOME > PASS_FILE`. Use the destination's actual absolute home for `REMOTE_HOME`.
+   - The command uses the loop's SSH route, including `JARVIS_CONTROL_USER` when it is set for the control host. Jarvis main reads its own ask records after the remote read and emits the public pass.
+   - If capture fails, stop adoption or keep ordinary from-beginning acquisition.
 4. Reconcile every event in the captured outputs against the earlier reader's final results, by mail identity.
    - Hand every unhandled result to the session before adoption.
    - A pass begins with kept history, so its output can include mail already handled.

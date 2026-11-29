@@ -124,27 +124,28 @@ class Producer(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.split("id=", 1)[1].split()[0]
 
-    def initial_pass_result(self, side, home, peer_asks=None):
-        args = [BASH, self.scripts / "vm-watch.sh", "--home", home, "--side", side]
-        if side.startswith("ssh:"):
-            if peer_asks is not None:
-                args.append("--peer-asks-stdin")
-            return subprocess.run(["ssh", side.split(":", 1)[1], "bash -s"],
-                                  input="exec " + shlex.join(map(str, args)) + "\n" + (peer_asks or ""),
-                                  cwd=self.home, env=self.env, capture_output=True, text=True, timeout=30)
-        return self.command(args)
-
-    def initial_pass(self, side="local", home=None):
-        peer_asks = None
-        if side.startswith("ssh:"):
-            projection = self.command([BASH, self.scripts / "vm-watch.sh", "--home", self.home, "--print-peer-asks"])
-            self.assertEqual(projection.returncode, 0, projection.stderr)
-            peer_asks = projection.stdout
-        result = self.initial_pass_result(side, home or self.home, peer_asks)
+    def initial_pass(self, side="local", remote_home=None):
+        args = [BASH, self.scripts / "vm-watch.sh", "--home", self.home, "--side", side]
+        if remote_home is not None:
+            args.extend(["--remote-home", remote_home])
+        result = self.command(args)
         self.assertEqual(result.returncode, 0, result.stderr)
         path = self.root / (side.replace(":", "-") + ".pass")
         path.write_text(result.stdout)
         return path
+
+    def late_ssh_reply(self, responder, target, words):
+        payload = self.root / "late-message"
+        payload.write_text(words)
+        receipt = self.root / "late-answer"
+        native = [BASH, REPO / "skills/mailbox/scripts/lane-mail", "peer"]
+        ask = shlex.join(map(str, [*native, "ask", "--repo", responder, "--file", payload]))
+        answer = shlex.join(map(str, [*native, "send", "--repo", target, "--file", payload]))
+        hook = self.executable("late-reply", '#!/bin/sh\nset -e\n'
+                               'asked=$(cd '+shlex.quote(str(self.home))+' && '+ask+')\n'
+                               'cd '+shlex.quote(str(responder))+'\n'
+                               +answer+' --re "${asked#id=}" > '+shlex.quote(str(receipt))+'\n')
+        return hook, receipt
 
     def native_events(self, root, box):
         result = self.command([BASH, REPO / "skills/mailbox/scripts/lane-mail", "events",
@@ -157,7 +158,8 @@ class Producer(unittest.TestCase):
         other = self.project("other")
         remote = self.project("remote")
         self.settings["JARVIS_REMOTE_HOSTS"] = "fixture"
-        self.executable("ssh", '#!/bin/sh\ncd '+shlex.quote(str(remote))+' || exit\nexec '+shlex.quote(BASH)+' -s\n')
+        self.executable("ssh", '#!/bin/sh\n"${BEFORE_SSH:-true}" || exit\ncd '+shlex.quote(str(remote))
+                        +' || exit\nexec '+shlex.quote(BASH)+' -s\n')
 
         foreign = self.peer_mail(self.peer, other, "ask", "Question from another overseer")
         own = self.peer_mail(self.home, other, "ask", "Question from Jarvis")
@@ -190,6 +192,34 @@ class Producer(unittest.TestCase):
             expected = [(reply, own), (answer.stdout.split("id=", 1)[1].split()[0], owner_ask)]
             self.assertEqual(acquire(), {"local": expected, "ssh:fixture": expected})
             self.assertEqual(acquire(), {"local": [], "ssh:fixture": []})
+            hook, receipt = self.late_ssh_reply(other, self.peer, "Reply completed after SSH launch")
+            with patch.dict(os.environ, BEFORE_SSH=str(hook)):
+                [(_, output, error, _)] = watch.acquire(0, "ssh:fixture")
+            self.assertIsNone(error)
+            self.assertIn(receipt.read_text().split("id=", 1)[1].split()[0] + " answer re ", output)
+
+    def test_local_finalizes_peer_replies_after_every_root(self):
+        target = self.project("target")
+        responder = self.project("responder")
+        self.registry.write_text(listing(self.peer, target))
+        foreign_ask = self.peer_mail(self.peer, responder, "ask", "An earlier unrelated question")
+        foreign = self.peer_mail(responder, self.peer, "send", "An earlier unrelated reply", "--re", foreign_ask)
+        events = self.module.mailbox_events
+        late = []
+
+        def deliver_before_target(bash, root, box, after=0):
+            if root == target and box == "to-lane" and not late:
+                ask = self.peer_mail(self.home, responder, "ask", "Question asked while scanning")
+                late.append(self.peer_mail(responder, target, "send", "Reply sent while scanning", "--re", ask))
+            return events(bash, root, box, after)
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(self.module, "mailbox_events", deliver_before_target):
+            output = self.module.mail_pass(BASH, self.home, "local", {})
+        self.assertNotIn(f"{foreign} answer re ", output)
+        self.assertIn(f"{late[0]} answer re ", output)
+        roots = json.loads(output.splitlines()[-1][8:])["roots"]
+        self.assertEqual(roots[str(self.peer)]["to-lane"]["last_id"], foreign)
+        self.assertEqual(roots[str(target)]["to-lane"]["last_id"], late[0])
 
     def test_initial_pass_boundary_uses_logical_positions(self):
         self.clock(-100 * 86400)
@@ -245,21 +275,17 @@ class Producer(unittest.TestCase):
         self.registry.write_text(listing(*roots))
         self.settings.update(JARVIS_CONTROL_HOST="alpha", JARVIS_REMOTE_HOSTS="beta gamma",
                              JARVIS_WAKE_SETTLE_SECS="0")
-        self.executable("ssh", '#!/bin/sh\ncd '+shlex.quote(str(remote_home))+' || exit\nexec '+shlex.quote(BASH)+' -s\n')
+        self.env.update(JARVIS_CONTROL_HOST="alpha", JARVIS_REMOTE_HOSTS="beta gamma")
+        self.executable("ssh", '#!/bin/sh\n"${BEFORE_SSH:-true}" || exit\ncd '+shlex.quote(str(remote_home))
+                        +' || exit\nexec '+shlex.quote(BASH)+' -s\n')
         for root in roots:
             self.mail(root, "notice", "before " + str(root), "--to", "owner")
-        ask = self.peer_mail(self.home, equal, "ask", "Question recorded only on Jarvis main")
-        answer = self.peer_mail(equal, self.peer, "send", "Answer for the adoption handoff", "--re", ask)
-        for peer_asks, code in ((None, "peer-asks-missing"), ("", "peer-asks-invalid"), ("{}", "peer-asks-invalid")):
-            with self.subTest(peer_asks=peer_asks):
-                refused = self.initial_pass_result("ssh:alpha", remote_home, peer_asks)
-                self.assertNotEqual(refused.returncode, 0)
-                self.assertEqual(refused.stdout, "")
-                record = json.loads(refused.stderr.split("jarvis: failure=", 1)[1])
-                self.assertEqual(record["key"], ["mail-pass", "refusal", code])
         # The shim gives each destination the same full registry paths, as separate machine views.
-        remote_pass = self.initial_pass("ssh:alpha", remote_home)
-        self.assertIn(f"{answer} answer re {ask}\n", remote_pass.read_text())
+        hook, receipt = self.late_ssh_reply(equal, self.peer, "Answer for the adoption handoff")
+        with patch.dict(self.env, BEFORE_SSH=str(hook)):
+            remote_pass = self.initial_pass("ssh:alpha", remote_home)
+        answer = receipt.read_text().split("id=", 1)[1].split()[0]
+        self.assertIn(f"{answer} answer re ", remote_pass.read_text())
         captured = [self.initial_pass(), remote_pass]
         for root in roots:
             self.mail(root, "notice", "between alias captures " + str(root), "--to", "owner")
@@ -325,7 +351,8 @@ class Producer(unittest.TestCase):
         self.executable("ssh", '#!/bin/sh\nshift\ncd "$REMOTE_HOME" || exit 1\n'
                         'HOME="$REMOTE_HOME" REGISTRY="$REMOTE_REGISTRY" exec sh -c "$*"\n')
         self.env.update(REMOTE_HOME=str(self.root / "remote-home"), REMOTE_REGISTRY=str(remote_registry),
-                        ACCOUNT=str(self.root / "overseer-account"))
+                        ACCOUNT=str(self.root / "overseer-account"), JARVIS_CONTROL_HOST="alpha",
+                        JARVIS_CONTROL_USER="overseer")
         self.settings.update(JARVIS_CONTROL_HOST="alpha", JARVIS_CONTROL_USER="overseer")
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()), \
                 patch.object(self.module.Watch, "live", lambda watch, now=None: True):
@@ -336,11 +363,14 @@ class Producer(unittest.TestCase):
         self.assertEqual(re.findall(r"^EVENT mail repo=app file=to-overseer destination=ssh:alpha root=(\S+)$",
                                     output, re.M), [str(clones["account"])])
         self.assertIn("reply in the account clone", output)
+        self.assertEqual(self.initial_pass("ssh:alpha", clones["account"]).read_text(), output)
         self.assertEqual([tuple(row) for row in presence], [(str(clones["account"]), "ok", None)])
         self.assertEqual([clone.joinpath("hold").exists() for clone in clones.values()], [False, True])
 
     def test_initial_pass_refusals_leave_state_unchanged(self):
         self.mail(self.peer, "notice", "retained through refusal", "--to", "owner")
+        candidate = self.command([BASH, self.scripts / "vm-watch.sh", "--side", "ssh:alpha", "--mail-candidates"])
+        self.assertEqual(candidate.returncode, 0, candidate.stderr)
         captured = self.initial_pass()
         original = captured.read_bytes()
         footer = json.loads(original.splitlines()[-1][8:])
@@ -348,6 +378,7 @@ class Producer(unittest.TestCase):
             record = dict(footer, **fields)
             return original[:original.rfind(b"cursor: ")] + b"cursor: " + json.dumps(record).encode() + b"\n"
         cases = [("malformed", b"cursor: {invalid}\n", "pass-unread"),
+                 ("private-candidates", candidate.stdout.encode(), "pass-unread"),
                  ("later-invalid", b"cursor: {invalid}\n", "pass-unread"),
                  ("truncated", original[:-1], "pass-unread"),
                  ("two-passes", original * 2, "pass-unread"),
