@@ -10,6 +10,9 @@ TMP_ROOT="$(mktemp -d)" || { echo 'catalog-release-check: scratch=mktemp-failed'
 TMP_ROOT="$(cd -- "$TMP_ROOT" && pwd -P)" || { echo 'catalog-release-check: scratch=resolve-failed' >&2; exit 1; }
 trap 'rm -rf -- "${TMP_ROOT:?}"' EXIT
 mkdir -p "$TMP_ROOT/catalog/skills/demo" "$TMP_ROOT/bin"
+# The reusable workflow checks out the caller's catalog beside the Kendex helper.
+git -C "$TMP_ROOT/catalog" init --quiet
+git -C "$TMP_ROOT/catalog" remote add origin https://github.com/example/consumer-catalog
 if [ "$#" -gt 0 ]; then
   [ "$#" -eq 1 ] && [ -x "$1" ] || exit 2
   ln -s "$1" "$TMP_ROOT/bin/kendex.real"
@@ -56,6 +59,16 @@ for row in '7|0' '999|1'; do
     fi
   else
     bad "shipped schema $schema returns $expected, got $RC"
+  fi
+  if [ "$expected" -ne 0 ]; then
+    if [ "$RC" -eq 1 ] && [[ "$OUT" == *'leg=fresh feature='* ]] \
+      && [[ "$OUT" == *'catalog-release: remedy=release-engine'* ]] \
+      && [[ "$OUT" == *'latest released kendex'* && "$OUT" == *'wait for a release that supports it'* ]] \
+      && [[ "$OUT" != *'app-deploy'* ]]; then
+      ok 'fresh failure gives the catalog author the compatibility remedy'
+    else
+      bad 'fresh failure gives the catalog author the compatibility remedy'
+    fi
   fi
 done
 # Must-fail: retaining discovery but ignoring its refusal lets the same

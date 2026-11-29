@@ -33,11 +33,9 @@ import tomllib
 
 REFRESH = ["refresh", "--scope", "project", "--yes", "--leave"]
 VERIFY = ["verify", "--scope", "project"]
-# Each leg's remedy: a stable key, then what to do. A third-party catalog can
-# neither release kendex nor read its app-deploy skill, so the upgrade remedy
-# is stated in full here.
+# Each leg's remedy pairs a stable key with advice any catalog author can use.
 REMEDIES = {
-    "fresh": ("release-engine", "Release an engine that supports this catalog before merging it. See the kendex app-deploy skill § Catalog compatibility."),
+    "fresh": ("release-engine", "Make this catalog compatible with the latest released kendex, or wait for a release that supports it before merging."),
     "upgrade": ("keep-package", "The refresh from the base commit's catalog failed above. Where a package or bundle that catalog shipped is gone or renamed here, every existing install that declares it fails the same way: keep the package or bundle, a stub is enough, until a released kendex retires it."),
 }
 
