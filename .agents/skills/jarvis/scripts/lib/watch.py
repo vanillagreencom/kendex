@@ -776,7 +776,8 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                             envelope["id"], envelope["kind"], envelope.get("ref") or "",
                             ",".join(envelope.get("options") or []), envelope.get("recommend") or "", envelope.get("deadline") or ""))
                     text = line_value(envelope.get("text", ""), limit=4000)
-                    root_events.append((root, event("mail", repo=root.name, file=box) + metadata + "\n" + text + "\n", peer_ref))
+                    block = event("mail", repo=root.name, file=box) + metadata + "\n" + text + "\n"
+                    root_events.append((root, block) if peer_ref is None else (root, block, peer_ref))
             if len(boxes) > 1 or home_read:
                 receipts = checked([bash, lane_mail(), "drain", "--item", "overseer", "--after", "0", "--receipts"], root, operation="mailbox-receipts").split("\n")
                 _, cursor_read, lane_count, listed = mailbox_receipts(receipts)
@@ -797,7 +798,7 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                                          prior.get("owner_unread", []), unread_events)
                     # Page admission binds the shared mailbox; batch origins
                     # and acquisition cursors still belong to this home.
-                    root_events.extend((common, block, None) for block in unread_events)
+                    root_events.extend((common, block) for block in unread_events)
                     if owned:
                         next_root["owner_unread"] = owned
                     else:
@@ -806,7 +807,7 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                     oldest = unread[0][1]
                     if prior.get("unread") != oldest:
                         root_events.append((root, event("overseer-unread", repo=root.name, unread=len(unread),
-                                                       oldest=oldest, age=str((now-int(unread[0][2]))//60) + "min"), None))
+                                                       oldest=oldest, age=str((now-int(unread[0][2]))//60) + "min")))
                     next_root["unread"] = oldest
                 else:
                     next_root.pop("unread", None)
@@ -834,7 +835,8 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                 next_root.pop("cause", None)
             else:
                 next_root["cause"] = unmarked
-            events.extend(MailCandidate(key, block, str(binding), peer_ref) for binding, block, peer_ref in root_events)
+            events.extend(MailCandidate(key, block, str(binding), peer_ref[0] if peer_ref else None)
+                          for binding, block, *peer_ref in root_events)
             if delivered is not None:
                 delivered.extend(root_delivered)
         state[key] = next_root
