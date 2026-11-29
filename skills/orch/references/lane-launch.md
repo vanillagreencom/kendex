@@ -121,9 +121,10 @@ A launch on the tmux surface takes these steps in order, locally or on a remote 
    At exit 3 nothing launches: [lane-directive.md § No lane has room](lane-directive.md#no-lane-has-room) says what to read, wait on and report.
 
 4. **Launch.** Send one request per item.
+   - Choose the host under **Placement** below.
    - For a lane on this host, first create the item's worktree, the claim [oversee.md § 2](../workflows/oversee.md#2-select-work) step 5 names; it prints its path, the request's `mail_root`.
    - A hosted or `claude-cloud` request names this checkout as `mail_root`; the launch creates the lane's worktree and records its path.
-   - Write the brief file under [lane-directive.md § Brief file](lane-directive.md#brief-file), then the request with the harness file tool, and run it:
+   - Write the brief under [lane-directive.md § Brief file](lane-directive.md#brief-file), then write the request with the harness file tool.
 
    ```bash
    .agents/skills/worktree/scripts/worktree create [ITEM_KEY]
@@ -131,10 +132,6 @@ A launch on the tmux surface takes these steps in order, locally or on a remote 
 
    ```json
    {"op":"launch-lane","item":"[ITEM_KEY]","tracker":"[TRACKER]","repo":"[OWNER/REPO]","harness":"[HARNESS]","mail_root":"[WORKTREE_PATH]","account":"[CONFIG_DIR]","model":"[MODEL]","effort":"[EFFORT]","class":"[CLASS]","class_reason":"[CLASS_REASON]","brief_file":"[BRIEF_PATH]"}
-   ```
-
-   ```bash
-   .agents/skills/orch/scripts/orch-runtime op --fleet --effect-exit --request [REQUEST_FILE]
    ```
 
    - `[TRACKER]` is `linear` or `github`; the admission reads the item only where the request names its tracker.
@@ -155,10 +152,27 @@ A launch on the tmux surface takes these steps in order, locally or on a remote 
      - `judge_account: true` for an account named by hand rather than picked;
      - `over_cap` for a deliberate launch past the cap;
      - and `obligation` for the item's accepted lineage ([lane-directive.md § Obligation lineage](lane-directive.md#obligation-lineage)).
-   - Exit 0 confirms the launch. Exit 3 is a failed launch, its cause in `.result.effect.report.intent.observation`. Exit 75 is an intent left open, which its reconcile settles. Exit 1 is a refusal.
-   - A refusal whose stderr line names `persisted_intent=` recorded its intent: read that intent as [oversee.md § Controller start and adoption](../workflows/oversee.md#controller-start-and-adoption) says. One without it refused before anything was recorded.
-   - A first launch the admission joins exits 0 with no effect, its `.result.report.op` reading `joined`.
-   - [lane-directive.md § Launch gate](lane-directive.md#launch-gate) holds each refusal and what it licenses.
+   - Run a local or `claude-cloud` request in the foreground:
+
+   ```bash
+   .agents/skills/orch/scripts/orch-runtime op --fleet --effect-exit --request [REQUEST_FILE]
+   ```
+
+   - For a provider-hosted request, start a detached job from the control checkout. Read the long-call cap with `orch-env ORCH_LANE_HOST_MAX_CALLS 4` ([lane-host.md § Call bound](../schemas/lane-host.md#call-bound)). Keep at most that many of your hosted launch jobs in flight, counting jobs from earlier passes and any whose start is unconfirmed. The provider pool caps long calls across the home.
+   - Before each job start, including a retry, read available memory on the control host. Start only with at least 1 GB available and room under the cap. If either check prevents a start, collect any finished jobs and recheck before trying again.
+   - Give each job a fresh `tmp/waiter.*` directory as [waiter-launch.md § Launch](waiter-launch.md#launch) describes. Use its absolute path as `[RUN_DIR]` and keep the request and brief readable there or at their original paths until the job ends. Run one job per request:
+
+   ```bash
+   .agents/skills/orch/scripts/orch-runtime launch-job --name launch-[ITEM_KEY] --run [RUN_DIR]/launch -- .agents/skills/orch/scripts/orch-runtime op --fleet --effect-exit --request [REQUEST_FILE] < /dev/null
+   ```
+
+   - A `launch-job` exit of 0 means the job started. Exit 75 means it may have started. Keep the run on either exit and start other eligible items while it runs. On `job-launch-failed`, report the launcher cause and read any run files it left.
+   - As jobs finish, read each `launch.exit` and the `op` JSON reply in `launch.log`. Interpret the recorded exit through the `op` outcome rules below only when both reads succeed. While the outcome is unread and the recorded runner may still be live, keep the job in flight.
+   - When a launch job ends without a readable `op` outcome, report the interruption and any cause in `launch.log` or `launch.err`. If `op` may have run, inspect the fleet record and let reconcile settle any open launch intent as in [oversee.md § Controller start and adoption](../workflows/oversee.md#controller-start-and-adoption) before another launch of that item.
+   - Read the `op` outcome on either route. Exit 0 confirms the launch unless `.result.report.op` reads `joined`, which adds no lane. Exit 3 is a failed launch, with its cause in `.result.effect.report.intent.observation`. Exit 75 leaves an intent open for reconcile. Exit 1 is a refusal.
+   - An `op` refusal whose diagnostic names `persisted_intent=` recorded its intent. Read that intent as [oversee.md § Controller start and adoption](../workflows/oversee.md#controller-start-and-adoption) says. An `op` refusal with no such field recorded no intent for the request.
+   - A hosted `op` that exits 1 with `.refusal.key` `record-changed` gets one repeat of the same request in a fresh job under the same bounds. A repeat against a matching open intent reconciles that intent. Report a second `record-changed` and end the launch attempt.
+   - Route other refusals through [lane-directive.md § Launch gate](lane-directive.md#launch-gate).
 
 **Placement.**
 
