@@ -46,6 +46,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Load from the trusted runner before refresh replaces its installed files.
 source "$SCRIPT_DIR/../skills/review-gate/scripts/lib/arm-published-head.sh"
+source "$SCRIPT_DIR/../skills/github/scripts/lib/gh-repo.sh"
+source "$SCRIPT_DIR/../skills/github/scripts/lib/repo-settings.sh"
 source "$SCRIPT_DIR/lib/landing.sh"
 # The landing app's token bypasses the review rulesets and serves the one
 # landing push alone, so no child this run starts inherits it.
@@ -847,6 +849,13 @@ if len(body + report) > 65536:
     raise SystemExit("refresh-error=pull-body value=too-large")
 path.write_text(body + report, encoding="utf-8")
 ' "$pull_body" "$report_location" "$merge_note"
+# Resolve the method before publishing so an unreadable policy leaves the
+# proposed head available for the next run to publish and arm.
+if [ -z "$verify_report" ] &&
+    ! merge_method="$(kendex_github_merge_method "$GH_REPO" "$default" squash merge rebase)"; then
+  printf 'refresh-error=merge-method base=%s value=%s\n' "$default" "$merge_method" >&2
+  exit 1
+fi
 if [ "$state" = pushed ] || [ -n "$verify_report" ]; then
   # An old arm survives a push and could merge the replacement before review,
   # and a held head must not merge at all. Read lifecycle again after
@@ -936,7 +945,7 @@ if branch_rules="$(gh api "repos/$GH_REPO/rules/branches/$default")" &&
   merge_route=direct
 fi
 arm_status=0
-rg_arm_published_head "$GH_REPO" "$pr" "$head" squash "$merge_route" || arm_status=$?
+rg_arm_published_head "$GH_REPO" "$pr" "$head" "$merge_method" "$merge_route" || arm_status=$?
 if [ "$arm_status" -ne 0 ]; then
   if [ "$RG_ARM_RESULT" = merged ]; then
     printf 'refresh-error=merge pr=%s pushed=%s value=%s\n' "$pr" "$head" "$arm_status" >&2
