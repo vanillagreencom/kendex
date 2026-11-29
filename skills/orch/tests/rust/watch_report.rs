@@ -4259,25 +4259,214 @@ fn cycle_report_uses_consumer_yardsticks_and_keeps_recorded_misses() {
         {"item":"KEN-1","status":"done","cycle":{"class":"micro","lane_secs":1500,"verdict":"miss"}},
         {"item":"KEN-2","status":"done","cycle":{"class":"micro","lane_secs":2100,"verdict":"met"}}
     ]}));
+    for (target, share) in [("1800", Some("1/2")), ("", Some("2/2")), ("01", None)] {
+        std::fs::write(
+            world.path().join("kendex.settings.toml"),
+            format!("[env]\nORCH_REPORT_MICRO_SECS = \"{target}\"\n"),
+        )
+        .unwrap();
+        let output = program(binary())
+            .current_dir(world.path())
+            .arg("--state-dir")
+            .arg(world.path())
+            .args(["cycle", "report"])
+            .output()
+            .unwrap();
+        if let Some(share) = share {
+            assert!(output.status.success(), "{}", stderr(&output));
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                stdout.starts_with("rollup class=micro items=2 "),
+                "{stdout}"
+            );
+            assert!(
+                stdout.contains(&format!(" miss_share={share} misses=1 ")),
+                "{stdout}"
+            );
+        } else {
+            assert!(!output.status.success());
+            assert!(stderr(&output).contains("settings-invalid key=ORCH_REPORT_MICRO_SECS"));
+        }
+    }
+}
+
+#[test]
+fn cycle_recorder_applies_consumer_policy_and_keeps_landing_facts_when_it_is_unread() {
+    use orch_runtime::ops::{Delivery, cycle};
+
+    let world = World::new();
+    let root = world.path();
+    let git = |args: &[&str]| {
+        let out = program("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "gc.auto", "0"]);
+    git(&["config", "maintenance.auto", "false"]);
+    let repo = "vanillagreencom/kendex";
+    let workflow = ".github/workflows/skill-tests.yml";
+    let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for file in [
+        workflow,
+        ".github/actions/change-class/action.yml",
+        ".github/actions/change-class/classify",
+    ] {
+        let dest = root.join(file);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(catalog.join(file), dest).unwrap();
+    }
+    git(&["add", ".github"]);
+    git(&["commit", "-qm", "classifier producer"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&["commit", "--allow-empty", "-qm", "landing"]);
+    let merge = git(&["rev-parse", "HEAD"]);
+
+    let github = root.join(".agents/skills/github/scripts");
+    std::fs::create_dir_all(github.join("lib")).unwrap();
     std::fs::write(
-        world.path().join("kendex.settings.toml"),
-        "[env]\nORCH_REPORT_MICRO_SECS = \"1800\"\n",
+        github.join("lib/gh-repo.sh"),
+        format!("kendex_github_resolve_gh_repo() {{ printf '%s\\n' '{repo}'; }}\n"),
     )
     .unwrap();
-    let output = program(binary())
-        .current_dir(world.path())
-        .arg("--state-dir")
-        .arg(world.path())
-        .args(["cycle", "report"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{}", stderr(&output));
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        stdout.starts_with("rollup class=micro items=2 "),
-        "{stdout}"
+    let stamp = |time: &str| format!("2026-10-01T{time}:00Z");
+    let timeline = root.join("timeline.json");
+    world.plant(
+        "timeline.json",
+        &json!({
+            "pr": 7, "merge_commit": merge, "stamps": {
+                "first_commit": stamp("00:01"), "created": stamp("00:02"),
+                "gate_met": stamp("00:03"), "ci_green": stamp("00:04"),
+                "armed": stamp("00:05"), "merged": stamp("00:50")
+            }
+        }),
     );
-    assert!(stdout.contains(" miss_share=1/2 misses=1 "), "{stdout}");
+    write_executable(
+        &github.join("github.sh"),
+        format!("#!/bin/sh\ncat '{}'\n", timeline.display()),
+    );
+
+    // The same GitHub evidence stub used by the released class-reader tests.
+    let gh = root.join("proof-gh");
+    std::os::unix::fs::symlink(fixtures().join("ci-proof-gh"), &gh).unwrap();
+    let check = "Classify the diff";
+    let at = stamp("00:03");
+    let repository = json!({"id": 7, "full_name": repo});
+    world.plant("gh.json", &json!({
+        format!("repos/{repo}/commits/{merge}/check-runs?check_name=Classify%20the%20diff&filter=latest&per_page=100&page=1"):
+            {"body": {"total_count": 1, "check_runs": [{
+                "id": 72, "node_id": "CR_72", "name": check, "head_sha": merge,
+                "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success",
+                "check_suite": null, "started_at": at, "completed_at": at, "html_url": null, "details_url": null
+            }]}},
+        format!("repos/{repo}/actions/jobs/72"): {"body": {
+            "id": 72, "run_id": 20, "name": check, "head_sha": merge, "status": "completed",
+            "conclusion": "success", "started_at": at, "completed_at": at,
+            "check_run_url": format!("https://api.github.com/repos/{repo}/check-runs/72")
+        }},
+        format!("repos/{repo}/actions/runs/20"): {"body": {
+            "id": 20, "path": workflow, "head_sha": merge, "head_branch": null, "status": "completed",
+            "conclusion": "success", "workflow_id": 9, "event": "merge_group", "created_at": at,
+            "updated_at": at, "repository": repository, "head_repository": repository, "pull_requests": null
+        }},
+        format!("repos/{repo}/actions/jobs/72/logs"): {
+            "text": format!("base-rev: {base}\nhead-rev: {merge}\nclass: class=micro measured=true cause=production-small\n")
+        }
+    }));
+
+    let lane = json!({"item":"KEN-3","status":"stopped","kind":"claude-cloud","tier":null,
+        "repo":repo,"launched_at":stamp("00:00")});
+    let recorded = serde_json::from_value(lane.clone()).unwrap();
+    let delivery = Delivery::Pr {
+        pr: 7,
+        repo: Some(repo.to_owned()),
+    };
+    let prior = |item: &str| json!({"item":item,"status":"done","cycle":{"verdict":"miss","phase":"merged"}});
+    let roots = Roots {
+        project: root.to_owned(),
+        common: root.to_owned(),
+    };
+    for (target, threshold, preceding, want_target, verdict, repeat, error_key) in [
+        ("2400", "2", 1, json!(2400), "miss", true, None),
+        ("", "", 2, json!(1200), "miss", true, None),
+        ("2400", "0", 2, json!(2400), "miss", false, None),
+        (
+            "2400",
+            "-1",
+            2,
+            json!(2400),
+            "miss",
+            false,
+            Some("ORCH_REPORT_REPEAT_MISSES"),
+        ),
+        (
+            "01",
+            "2",
+            1,
+            Value::Null,
+            "unmeasured",
+            false,
+            Some("ORCH_REPORT_MICRO_SECS"),
+        ),
+    ] {
+        let mut lanes = vec![prior("KEN-1")];
+        if preceding == 2 {
+            lanes.push(prior("KEN-2"));
+        }
+        lanes.push(lane.clone());
+        world.write_fleet(&json!({"issue_id":"oversee","lanes":lanes}));
+        std::fs::write(root.join("kendex.settings.toml"), format!(
+            "[env]\nORCH_REPORT_MICRO_SECS = \"{target}\"\nORCH_REPORT_REPEAT_MISSES = \"{threshold}\"\n"
+        )).unwrap();
+        let settings = settings::load(
+            &roots,
+            &[],
+            &SettingsFlags {
+                state_dir: None,
+                private_env: true,
+            },
+        )
+        .unwrap();
+        let row = cycle::record(
+            &settings,
+            &gh,
+            &world.fleet_path(),
+            &recorded,
+            &delivery,
+            epoch(&stamp("00:51")),
+        )
+        .unwrap();
+        assert_eq!(row.cycle["class"], "micro", "{row:?}");
+        assert_eq!(row.cycle["target"], want_target);
+        assert_eq!(row.cycle["lane_secs"], 3000);
+        assert_eq!(row.cycle["verdict"], verdict);
+        let repeats: Vec<_> = row
+            .lines
+            .iter()
+            .filter(|line| line.starts_with("repeat-miss "))
+            .collect();
+        assert_eq!(
+            repeats.len(),
+            usize::from(repeat),
+            "target={target:?} threshold={threshold:?}"
+        );
+        if repeat && preceding == 1 {
+            assert!(repeats[0].contains("phase=merged items=KEN-1,KEN-3"));
+        }
+        let notes: Vec<_> = row
+            .notes
+            .iter()
+            .filter(|note| note.contains("settings-invalid"))
+            .collect();
+        assert_eq!(notes.len(), usize::from(error_key.is_some()), "{row:?}");
+        if let Some(key) = error_key {
+            assert!(notes[0].contains(key), "{row:?}");
+        }
+    }
 }
 
 #[test]
@@ -4323,6 +4512,16 @@ fn report_render_reads_real_git_and_linear_formatters_and_names_its_window() {
     git(&origin, &["init", "--quiet", "-b", "trunk"], None);
     git(&origin, &["config", "gc.auto", "0"], None);
     git(&origin, &["config", "maintenance.auto", "false"], None);
+    for (at, subject) in [
+        ("2026-09-01T09:00:00Z", "Ship the earlier experiment (#48)"),
+        ("2026-09-07T09:00:00Z", "Revert #48 (#49)"),
+    ] {
+        git(
+            &origin,
+            &["commit", "--quiet", "--allow-empty", "-m", subject],
+            Some(at),
+        );
+    }
     git(
         &origin,
         &[
@@ -4545,15 +4744,31 @@ esac
             .unwrap_or_default()
             .to_owned()
     };
-    for (comparison, suffix) in [
-        (Some("2026-09-21"), ", week of 2026-09-21 0"),
-        (Some("2099-01-05"), ""),
-        (Some(""), ""),
-        (None, ""),
-    ] {
+    let earlier = epoch("2026-09-07T00:00:00Z");
+    assert_eq!(
+        escapes(&render_with(world.path(), true, Some("2026-09-07"))),
+        "Escapes: this week 0, last week 1, week of 2026-09-07 1"
+    );
+    let expanded_reads = std::fs::read_to_string(world.path().join("report-linear.args")).unwrap();
+    let from = (week - 5 * 604_800).min(earlier) - 1_209_600;
+    let days = (now - from) / 86_400 + 2;
+    assert!(expanded_reads[reads.len()..].contains(&format!("--created-since {days}d ")));
+    for comparison in [Some("2099-01-05"), Some(""), None] {
         assert_eq!(
             escapes(&render_with(world.path(), true, comparison)),
-            format!("Escapes: this week 0, last week 1{suffix}"),
+            "Escapes: this week 0, last week 1",
+        );
+    }
+    let mut ctx = world.report_context();
+    for date in ["2026-09-29", "2026-02-30"] {
+        set_report(&mut ctx, "ORCH_REPORT_ESCAPE_WEEK", date);
+        let error = report::render(&ctx, now).unwrap_err();
+        assert_eq!(error.key(), "settings-invalid");
+        assert!(
+            error
+                .fields()
+                .iter()
+                .any(|(field, value)| field == "key" && value == "ORCH_REPORT_ESCAPE_WEEK")
         );
     }
     for (written, cause) in [
@@ -5682,11 +5897,6 @@ fn report_due_counts_distinct_direct_push_items_and_preserves_a_capped_old_windo
     assert!(
         body.contains("Earlier merges not listed; GitHub window starts 2026-09-25T14:00:00Z."),
         "{body}"
-    );
-    assert!(
-        report::render(&ctx, epoch("2026-09-21T12:00:00Z"))
-            .unwrap()
-            .contains("Escapes: unread (the clock reads before the cap week 2026-09-28)")
     );
     // The minutes trigger alone: due at its interval, not a second short.
     let one = |launched: u64| json!({"issue_id":"oversee","lanes":[{"item":"KEN-1","status":"done","launched_at":clock::iso_utc(launched)}]});

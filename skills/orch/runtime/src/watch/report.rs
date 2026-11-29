@@ -75,7 +75,7 @@ pub(crate) fn repeat_threshold(settings: &Settings) -> Result<usize> {
 }
 
 fn cycle_number(settings: &Settings, key: &str, default: u32) -> Result<u32> {
-    let Some(text) = settings.report_value(key) else {
+    let Some(text) = settings.report_value(key).filter(|text| !text.is_empty()) else {
         return Ok(default);
     };
     text.parse::<u32>()

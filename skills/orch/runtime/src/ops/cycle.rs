@@ -85,7 +85,6 @@ pub fn record(
     delivery: &Delivery,
     now: u64,
 ) -> Result<CycleRow> {
-    let threshold = repeat_threshold(settings)?;
     let item = lane.item.as_str();
     let (tier, tier_note) = launch_tier(lane);
     let repo = match delivery {
@@ -172,7 +171,12 @@ pub fn record(
     };
     let pauses = waits_of(lane, state.as_ref().ok().and_then(Option::as_ref))?;
     notes.extend(negative_notes(item, &timeline));
-    let base = cycle_target(settings, class.class.as_deref().unwrap_or_default())?;
+    let base = note_policy_error(
+        cycle_target(settings, class.class.as_deref().unwrap_or_default()),
+        &mut notes,
+    )
+    .flatten();
+    let threshold = note_policy_error(repeat_threshold(settings), &mut notes).unwrap_or_default();
     let mut cycle = compute_for_target(
         &Inputs {
             lane,
@@ -206,6 +210,14 @@ pub fn record(
         lines,
         notes,
     })
+}
+
+/// A reporting error belongs in the cycle's notes. The lane can still close
+/// with the facts the recorder read.
+fn note_policy_error<T>(result: Result<T>, notes: &mut Vec<String>) -> Option<T> {
+    result
+        .inspect_err(|error| notes.push(format!("{CYCLE}: {error}")))
+        .ok()
 }
 
 /// The tier the launch recorded, and the warning a record carries that
@@ -1214,11 +1226,11 @@ fn compute_for_target(input: &Inputs, base: Option<i64>) -> Value {
         }
         Some(_) | None => Value::Null,
     };
-    let verdict = match (class, lane_secs) {
-        (None, _) => "unclassified",
-        (Some(_), None) => "unmeasured",
-        (Some(_), Some(_)) if miss => "miss",
-        (Some(_), Some(_)) => "met",
+    let verdict = match (class, base, lane_secs) {
+        (None, _, _) => "unclassified",
+        (Some(_), Some(_), Some(_)) if miss => "miss",
+        (Some(_), Some(_), Some(_)) => "met",
+        (Some(_), _, _) => "unmeasured",
     };
     let cause = if verdict == "miss" {
         match (&cause, phase) {
@@ -3079,8 +3091,6 @@ mod tests {
         dir: tempfile::TempDir,
         lanes: Vec<Value>,
         states: BTreeMap<String, Value>,
-        target: i64,
-        threshold: usize,
     }
 
     impl Fleet {
@@ -3092,8 +3102,6 @@ mod tests {
                 dir: tempfile::tempdir().unwrap(),
                 lanes,
                 states: BTreeMap::new(),
-                target: target_of("micro").unwrap(),
-                threshold: 3,
             }
         }
 
@@ -3122,44 +3130,20 @@ mod tests {
             let lane = self.lane(item);
             let state = self.states.get(item).and_then(Value::as_object);
             let pauses = waits_of(&lane, state).unwrap();
-            let c = compute_for_target(
-                &Inputs {
-                    lane: &lane,
-                    timeline,
-                    rounds: Value::Null,
-                    stages: Value::Null,
-                    pauses: &pauses,
-                    class: &class("micro", "stub"),
-                    tier: Some("micro"),
-                    escaped: Some(false),
-                },
-                Some(self.target),
-            );
-            let bar = repeat_miss(&self.path(), &lane, &c, self.threshold).unwrap();
+            let c = compute(&Inputs {
+                lane: &lane,
+                timeline,
+                rounds: Value::Null,
+                stages: Value::Null,
+                pauses: &pauses,
+                class: &class("micro", "stub"),
+                tier: Some("micro"),
+                escaped: Some(false),
+            });
+            let bar = repeat_miss(&self.path(), &lane, &c, 3).unwrap();
             let record = self.lanes.iter_mut().find(|l| l["item"] == item).unwrap();
             record["cycle"] = c;
             bar
-        }
-    }
-
-    #[test]
-    fn cycle_record_respects_the_consumer_target_and_repeat_threshold() {
-        let mut fleet = Fleet::new();
-        fleet.target = 2400;
-        fleet.threshold = 2;
-        for (item, elapsed, verdict) in [
-            ("KEN-1", 2000, "met"),
-            ("KEN-2", 3000, "miss"),
-            ("KEN-3", 3000, "miss"),
-            ("KEN-4", 3000, "miss"),
-        ] {
-            let line = fleet.record(item, &timeline(elapsed, 300, 110));
-            assert_eq!(line.is_some(), item == "KEN-3", "{item}");
-            let c = fleet.lane(item);
-            let c = &c.extra["cycle"];
-            assert_eq!(c["target"], 2400);
-            assert_eq!(c["lane_secs"], elapsed);
-            assert_eq!(c["verdict"], verdict);
         }
     }
 
