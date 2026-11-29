@@ -932,7 +932,7 @@ pub fn register(
 /// The lanes and alert verdicts from one fleet snapshot.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the GitHub duty's one read of the fleet record per pass: the lanes its inventories are about and the alert verdicts, which it judges and never writes"
+    reason = "one fleet snapshot supplies the GitHub inventories and alert verdicts. A lane's pending pull request is written through the guarded store transition"
 )]
 fn load_fleet(path: &Path) -> Result<(Vec<Lane>, Vec<Value>)> {
     let mut snapshot = state::load(path)?.ok_or_else(|| {

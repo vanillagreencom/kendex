@@ -7229,6 +7229,20 @@ exec '{ssh}' "$@"
             assert_eq!(idle.failed, None);
             assert!(!has_owed(&idle));
             driver.baseline.apply(merge_row(dated));
+            if first == FirstCloseOut::LateLive {
+                // A failed work read during an unjudged turn can leave a
+                // lane-left retry alongside the previously reported idle.
+                for (kind, value) in [
+                    ("lane-left", "unjudged|reported"),
+                    ("close-pending", "lane-left|unjudged"),
+                ] {
+                    driver.baseline.apply(Change::Set {
+                        kind: kind.into(),
+                        identity: "gh-1".into(),
+                        value: value.into(),
+                    });
+                }
+            }
             driver.pass(&fleet.read())
         }
         FirstCloseOut::LateGone => {

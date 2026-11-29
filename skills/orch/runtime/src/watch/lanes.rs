@@ -1857,9 +1857,7 @@ fn observe_one(
             // GitHub can first see the merge after this idle line. Mark
             // the close check separately from the report so only pending
             // closes retry on an unchanged idle observation.
-            if already_reported
-                && (prior == merge_report || !has_merge || get(hosted::CLOSE_PENDING_ROW).is_some())
-            {
+            if already_reported && (prior == merge_report || !has_merge) {
                 return reading;
             }
             let (close_key, report) = if has_merge {
