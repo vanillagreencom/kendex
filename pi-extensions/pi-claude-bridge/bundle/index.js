@@ -47890,30 +47890,6 @@ function removeSessionFiles(jsonlPath) {
   const companionDir = jsonlPath.endsWith(".jsonl") ? jsonlPath.slice(0, -".jsonl".length) : jsonlPath;
   rmSync(companionDir, { recursive: true, force: true });
 }
-function deleteSession(sessionId, projectPath, claudeDir) {
-  const normalized = normalizeProjectPath(projectPath);
-  const jsonlPath = getSessionPath(sessionId, normalized, claudeDir);
-  removeSessionFiles(jsonlPath);
-}
-function createSession(opts) {
-  const sessionId = opts.sessionId ?? randomUUID();
-  const projectPath = normalizeProjectPath(opts.projectPath);
-  const jsonlPath = getSessionPath(sessionId, projectPath, opts.claudeDir);
-  return new Session({
-    sessionId,
-    projectPath,
-    jsonlPath,
-    cwd: opts.cwd ? normalizeProjectPath(opts.cwd) : projectPath,
-    version: opts.version,
-    gitBranch: opts.gitBranch,
-    model: opts.model
-  });
-}
-function openSession(opts) {
-  const projectPath = normalizeProjectPath(opts.projectPath);
-  const jsonlPath = getSessionPath(opts.sessionId, projectPath, opts.claudeDir);
-  return readSession(jsonlPath, projectPath);
-}
 function readSession(jsonlPath, projectPath) {
   const records = parseJsonlFile(jsonlPath);
   const firstMsg = records.find((r2) => r2.type === "user" || r2.type === "assistant");
@@ -47932,34 +47908,10 @@ function readSession(jsonlPath, projectPath) {
   });
 }
 
-// src/transcript-path.ts
-import { realpathSync as realpathSync3 } from "node:fs";
-import { basename, isAbsolute } from "node:path";
-var TRANSCRIPT_GRANT_MESSAGE = "Pi Claude needs a transcript grant for this checkout and Claude account. Relaunch Pi with the intended Claude account.";
-function confinedTranscriptGrant(cwd, claudeDir = getClaudeDir()) {
-  if (process.env.AGENT_RUNTIME_CONFINED !== "1") return void 0;
-  if (!isAbsolute(claudeDir)) return null;
-  try {
-    const grant = JSON.parse(process.env.KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT ?? "null");
-    const projectOverride = process.env.CLAUDE_CODE_PROJECT_DIR_NAME;
-    if (typeof grant?.checkout === "string" && grant.checkout === realpathSync3.native(cwd) && typeof grant.seat === "string" && grant.seat === realpathSync3.native(claudeDir) && grant.project === getProjectDir(grant.checkout, grant.seat) && grant.project === realpathSync3.native(grant.project) && (!projectOverride || projectOverride === basename(grant.project))) return { checkout: grant.checkout, seat: grant.seat, project: grant.project };
-  } catch {
-  }
-  return null;
-}
-if (import.meta.main && basename(import.meta.filename) === "transcript-path.js") {
-  const [checkout, seat] = process.argv.slice(2);
-  if (!checkout || !seat || !isAbsolute(checkout) || !isAbsolute(seat)) {
-    throw new Error("Pass an absolute checkout path and Claude config directory.");
-  }
-  process.stdout.write(`${JSON.stringify(getProjectDir(checkout, seat))}
-`);
-}
-
 // src/session-persistence.ts
-import { createHash as createHash2 } from "crypto";
-import { realpathSync as realpathSync5, statSync as statSync4 } from "fs";
-import { resolve as pathResolve } from "path";
+import { createHash as createHash2, randomUUID as randomUUID2 } from "crypto";
+import { realpathSync as realpathSync4, statSync as statSync4 } from "fs";
+import { basename, isAbsolute as isAbsolute2, resolve as pathResolve } from "path";
 
 // src/session-verify.ts
 import { closeSync as closeSync2, openSync as openSync2, readSync as readSync2, statSync as statSync2 } from "fs";
@@ -50768,6 +50720,18 @@ function classifyClaudeFailure(value) {
 
 // src/session-persistence.ts
 var BRIDGE_SESSION_CUSTOM_TYPE = "claude-bridge-session";
+var TRANSCRIPT_GRANT_MESSAGE = "Pi Claude needs a transcript grant for this checkout and Claude account. Relaunch Pi with the intended Claude account.";
+function confinedTranscriptGrant(cwd, claudeDir = getClaudeDir()) {
+  if (process.env.AGENT_RUNTIME_CONFINED !== "1") return void 0;
+  if (!isAbsolute2(claudeDir)) return null;
+  try {
+    const grant = JSON.parse(process.env.KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT ?? "null");
+    const projectOverride = process.env.CLAUDE_CODE_PROJECT_DIR_NAME;
+    if (typeof grant?.checkout === "string" && grant.checkout === realpathSync4.native(cwd) && typeof grant.seat === "string" && grant.seat === realpathSync4.native(claudeDir) && grant.project === getProjectDir(grant.checkout, grant.seat) && grant.physicalProject === realpathSync4.native(grant.project) && (!projectOverride || projectOverride === basename(grant.project))) return { checkout: grant.checkout, seat: grant.seat, project: grant.project, physicalProject: grant.physicalProject };
+  } catch {
+  }
+  return null;
+}
 function normalizedMessageText(message) {
   const content = message.content;
   const text = typeof content === "string" ? content : Array.isArray(content) ? content.map((block) => block.type === "text" ? block.text ?? "" : "").join("\n") : "";
@@ -50841,7 +50805,7 @@ function latestPersistedBridgeSession(sessionManager) {
 }
 function claudeSessionExists(sessionId, cwd, claudeDir) {
   try {
-    const session = openSession({ sessionId, projectPath: cwd, claudeDir });
+    const session = readSession(getSessionPath(sessionId, cwd, claudeDir), cwd);
     statSync4(session.jsonlPath);
     return true;
   } catch {
@@ -50851,7 +50815,7 @@ function claudeSessionExists(sessionId, cwd, claudeDir) {
 function canonicalize(p4) {
   if (!p4) return void 0;
   try {
-    return realpathSync5.native(p4);
+    return realpathSync4.native(p4);
   } catch {
     return pathResolve(p4);
   }
@@ -51042,7 +51006,7 @@ Please copy and paste this message into a new issue at https://github.com/vanill
 }
 function safeRealpath(p4) {
   try {
-    return realpathSync5(p4);
+    return realpathSync4(p4);
   } catch (e2) {
     return `<failed: ${e2.message}>`;
   }
@@ -51110,15 +51074,15 @@ function syncSharedSession(messages, cwd, customToolNameToSdk, modelId, account,
   const previousSessionId = sameAccount ? sharedSession?.sessionId : void 0;
   const previousCursor = sameAccount ? sharedSession?.cursor ?? 0 : 0;
   const preserveId = previousSessionId !== void 0 && !sharedSession?.forceRotate;
-  if (preserveId) {
-    deleteSession(previousSessionId, cwd, claudeDir);
-  }
-  const session = createSession({
+  const sessionId = preserveId ? previousSessionId : randomUUID2();
+  const session = new Session({
+    sessionId,
     projectPath: cwd,
-    claudeDir,
-    ...preserveId ? { sessionId: previousSessionId } : {},
-    ...modelId ? { model: modelId } : {}
+    jsonlPath: getSessionPath(sessionId, cwd, claudeDir),
+    cwd: canonicalize(cwd),
+    model: modelId
   });
+  if (preserveId) session.clear();
   importConvertedMessages(session, converted, priorMessages.length, cwd);
   session.save();
   verifyWrittenSession2(session.jsonlPath, session.sessionId, session.messages.length, cwd, claudeDir);

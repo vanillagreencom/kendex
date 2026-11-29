@@ -1,8 +1,8 @@
 import { type AssistantMessage, type Context } from "@earendil-works/pi-ai";
-import { confinedTranscriptGrant, createSession, deleteSession, openSession, repairToolPairing, TRANSCRIPT_GRANT_MESSAGE } from "./transcript-path.js";
-import { createHash } from "crypto";
+import { getClaudeDir, getProjectDir, getSessionPath, readSession, repairToolPairing, Session } from "cc-session-io";
+import { createHash, randomUUID } from "crypto";
 import { realpathSync, statSync } from "fs";
-import { resolve as pathResolve } from "path";
+import { basename, isAbsolute, resolve as pathResolve } from "path";
 import { extensionApi, getSharedSession, reportSyntheticToolResultRepair, safeNotify, setSharedSession, type SessionState } from "./bridge-state.js";
 import { displayPath } from "./config.js";
 import { convertPiMessages } from "./convert.js";
@@ -18,6 +18,35 @@ import { claudeDirForProfile, resolveClaudeAccountRouter, type AccountSessionSco
 // --- Session persistence ---
 
 const BRIDGE_SESSION_CUSTOM_TYPE = "claude-bridge-session";
+
+interface TranscriptGrant {
+	checkout: string;
+	seat: string;
+	project: string;
+	physicalProject: string;
+}
+
+export const TRANSCRIPT_GRANT_MESSAGE = "Pi Claude needs a transcript grant for this checkout and Claude account. Relaunch Pi with the intended Claude account.";
+
+/** Undefined for ordinary Pi, null when the confined launch cannot use this pair. */
+export function confinedTranscriptGrant(cwd: string, claudeDir = getClaudeDir()): TranscriptGrant | null | undefined {
+	if (process.env.AGENT_RUNTIME_CONFINED !== "1") return undefined;
+	if (!isAbsolute(claudeDir)) return null;
+	try {
+		const grant: Partial<TranscriptGrant> | null = JSON.parse(process.env.KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT ?? "null");
+		const projectOverride = process.env.CLAUDE_CODE_PROJECT_DIR_NAME;
+		if (
+			typeof grant?.checkout === "string" && grant.checkout === realpathSync.native(cwd) &&
+			typeof grant.seat === "string" && grant.seat === realpathSync.native(claudeDir) &&
+			grant.project === getProjectDir(grant.checkout, grant.seat) &&
+			grant.physicalProject === realpathSync.native(grant.project) &&
+			(!projectOverride || projectOverride === basename(grant.project))
+		) return { checkout: grant.checkout, seat: grant.seat, project: grant.project, physicalProject: grant.physicalProject };
+	} catch {
+		// The launch's grant is unreadable or one of its paths is unavailable.
+	}
+	return null;
+}
 
 // Persisted shape: SessionState MINUS claudeConfigDir. Config-dir paths are
 // account-identifying and travel with shared session archives, so only the
@@ -156,7 +185,7 @@ function latestPersistedBridgeSession(sessionManager: unknown): PersistedBridgeS
 
 function claudeSessionExists(sessionId: string, cwd: string, claudeDir: string | undefined): boolean {
 	try {
-		const session = openSession({ sessionId, projectPath: cwd, claudeDir });
+		const session = readSession(getSessionPath(sessionId, cwd, claudeDir), cwd);
 		statSync(session.jsonlPath);
 		return true;
 	} catch {
@@ -384,7 +413,7 @@ function convertMessagesForImport(
 // from the conversion above because the synthetic-result report names the
 // session file, which only exists once the rebuild has committed to creating one.
 function importConvertedMessages(
-	session: ReturnType<typeof createSession>,
+	session: Session,
 	converted: ConvertedTranscript,
 	messageCount: number,
 	cwd?: string,
@@ -651,8 +680,8 @@ export function syncSharedSession(
 	}
 
 	// REBUILD path. Convert first: the decision below is the CONVERTED RECORD
-	// COUNT, not the pi message count, and it has to be made before deleteSession
-	// or createSession runs. Pi carries history the Claude transcript cannot hold —
+	// COUNT, not the pi message count, and it has to be made before clearing
+	// or creating a session. Pi carries history the Claude transcript cannot hold —
 	// since Pi 0.86 a first turn arrives as [system, user], and `system` entries are
 	// dropped by convertPiMessages — so priors that look non-empty can convert to
 	// nothing. A rebuild on those created a session id, imported no records, wrote
@@ -670,21 +699,21 @@ export function syncSharedSession(
 	// JSONL from B's rebuild would destroy A's still-valid history.
 	const previousSessionId = sameAccount ? sharedSession?.sessionId : undefined;
 	const previousCursor = sameAccount ? sharedSession?.cursor ?? 0 : 0;
-	// preserveId: rebuild in place (deleteSession + createSession with the
-	// existing UUID), so prompt-cache UUIDs stay stable for log correlation
+	// preserveId: rebuild in place so prompt-cache UUIDs stay stable for log correlation
 	// and for any tools that key off them. Skipped only when there's a
 	// concurrent writer we shouldn't race — see forceRotate docs above.
 	const preserveId = previousSessionId !== undefined && !sharedSession?.forceRotate;
-	if (preserveId) {
-		// Wipe prior jsonl + companion dir (no-op if nothing to wipe).
-		deleteSession(previousSessionId!, cwd, claudeDir);
-	}
-	const session = createSession({
+	const sessionId = preserveId ? previousSessionId : randomUUID();
+	// The resolver encodes the project name. Session rows must retain the
+	// physical cwd for the launcher's transcript ownership check.
+	const session = new Session({
+		sessionId,
 		projectPath: cwd,
-		claudeDir,
-		...(preserveId ? { sessionId: previousSessionId } : {}),
-		...(modelId ? { model: modelId } : {}),
+		jsonlPath: getSessionPath(sessionId, cwd, claudeDir),
+		cwd: canonicalize(cwd),
+		model: modelId,
 	});
+	if (preserveId) session.clear();
 	importConvertedMessages(session, converted, priorMessages.length, cwd);
 	session.save();
 	verifyWrittenSession(session.jsonlPath, session.sessionId, session.messages.length, cwd, claudeDir);

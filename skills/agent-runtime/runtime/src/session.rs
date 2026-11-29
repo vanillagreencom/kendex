@@ -2053,6 +2053,38 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn claude_project_ownership_uses_physical_checkout_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let checkout = root.join("cafe\u{301}");
+        let normalized = root.join("caf\u{e9}");
+        let project = root.join("project");
+        fs::create_dir(&checkout).unwrap();
+        fs::create_dir(&project).unwrap();
+        let write = |cwd: &Path| {
+            let transcript = serde_json::json!({"type":"user", "sessionId":"fixture", "cwd":cwd});
+            fs::write(project.join("fixture.jsonl"), format!("{transcript}\n")).unwrap();
+        };
+
+        write(&checkout);
+        check_claude_project(&project, &checkout).unwrap();
+        write(&normalized);
+        assert_eq!(
+            check_claude_project(&project, &checkout).unwrap_err().key(),
+            "claude-project-owner"
+        );
+        fs::create_dir(&normalized).unwrap();
+        assert_eq!(
+            check_claude_project(&project, &checkout).unwrap_err().key(),
+            "claude-project-owner"
+        );
+        fs::remove_dir(&normalized).unwrap();
+        std::os::unix::fs::symlink(&checkout, &normalized).unwrap();
+        check_claude_project(&project, &checkout).unwrap();
+    }
+
     /// One row per harness, each a cut of the native probe's own session
     /// file: the rows that are user turns and the neighbours that are not.
     #[test]

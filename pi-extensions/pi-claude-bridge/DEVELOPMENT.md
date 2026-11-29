@@ -30,7 +30,7 @@ For maintainers and embedding hosts. What the bridge does for a Pi user is [READ
   - A user turn that resolves no Pi tools writes one `bridged_tools_absent` integrity entry per process and shows no notice.
   - A connectors session keeps its own restriction, held at runtime by `connectorBuiltinAllowlistHook`.
   - `tests/unit-query-options.mjs`, `tests/unit-transcript-contract.mjs`.
-- A rebuild decides on the count of Claude records `priorMessages` converts to, before `deleteSession` or `createSession` runs. Pi carries history the Claude transcript cannot hold, so non-empty priors can convert to nothing; that is a clean start, not a rebuild, and it writes no session file and stores no record. `src/session-persistence.ts::syncSharedSession`, `tests/unit-sync-shared-session.mjs`.
+- A rebuild counts the Claude records `priorMessages` converts to before clearing or writing a transcript, and keeps the physical checkout in the rows it writes. Pi carries history the Claude transcript cannot hold, so non-empty priors can convert to nothing. A clean start writes no session file and stores no record. `src/session-persistence.ts::syncSharedSession`, `tests/unit-sync-shared-session.mjs`.
 - A pending user message is live input, never imported history: a rebuild imports what precedes the trailing user run and sends that run as the prompt, as REUSE does (`src/session-persistence.ts::syncSharedSession`).
   - A history restart keeps that rule: its live prompt is the request the dying query was answering and the steers it captured, because a summary can have replaced them, then the user run the restart callback ends in, then `HISTORY_REPLACED_PROMPT`.
   - A captured steer that run already holds is sent once.

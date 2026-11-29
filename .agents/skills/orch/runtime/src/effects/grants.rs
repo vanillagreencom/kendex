@@ -11,12 +11,12 @@ use std::time::Duration;
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
 use agent_runtime::confine::{self, Answer, Cause, Grants, Host, SeatMount};
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
-use agent_runtime::harness::{Harness, HomeWrites, codex_state_store};
+use agent_runtime::harness::{Harness, HomeWrites};
 use agent_runtime::host;
 use agent_runtime::session::{
     CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, COPILOT_SESSION_STATE, claude_owned_key, claude_slug,
 };
-use agent_runtime::trust::{CLAUDE_STATE_FILE, account_of};
+use agent_runtime::trust::CLAUDE_STATE_FILE;
 use serde_json::{Value, json};
 
 use super::refused;
@@ -131,7 +131,6 @@ pub(super) struct Granted {
     claude_key: Option<String>,
     implicit_claude_home: Option<PathBuf>,
     pi_transcript: Option<Value>,
-    pub codex_state: Option<PathBuf>,
     /// The folders `ORCH_LANE_WRITABLE` granted.
     lane_writable: Vec<PathBuf>,
     /// A confined lane's own runtime cache, which its line names as
@@ -335,13 +334,6 @@ impl SeatViews {
         });
     }
 
-    fn codex_state(&mut self, view_root: &Path) -> PathBuf {
-        let path = view_root.join("codex-state");
-        self.directories.push(path.clone());
-        self.bind(path.clone(), path.clone(), true);
-        path
-    }
-
     fn pi_claude_project(
         &mut self,
         operation: &Operation,
@@ -356,25 +348,22 @@ impl SeatViews {
                 &[("project", &project.display().to_string())],
             ));
         }
-        // The bridge and wrapper must see the same spelling. A linked
-        // projects directory would send the bridge outside this seat.
         let source = seat_folder(projects.clone(), &mut self.shared_dirs)?;
-        if source != projects {
+        // The projects root may be linked. Its physical directory stays
+        // read-only and only the owned immediate child gets a writable mount.
+        let target = source.join(project.file_name().expect("projects child has a name"));
+        operation.check_claude_project(&target, checkout)?;
+        let mounted = seat_folder(target.clone(), &mut self.shared_dirs)?;
+        if mounted != target {
             return Err(refused(
                 "grant-link-unheld",
-                &[("path", &projects.display().to_string())],
+                &[("path", &target.display().to_string())],
             ));
         }
-        operation.check_claude_project(project, checkout)?;
-        let path = seat_folder(project.to_path_buf(), &mut self.shared_dirs)?;
-        if path != project {
-            return Err(refused(
-                "grant-link-unheld",
-                &[("path", &project.display().to_string())],
-            ));
-        }
-        self.bind(path.clone(), path, true);
-        Ok(json!({"checkout": checkout, "seat": seat, "project": project}))
+        self.bind(target.clone(), target.clone(), true);
+        Ok(
+            json!({"checkout": checkout, "seat": seat, "project": project, "physicalProject": target}),
+        )
     }
 
     fn add(
@@ -664,14 +653,6 @@ pub(super) fn of(
         (homes.sessions.as_deref(), harness),
         (account, billed),
         (homes.account.as_deref(), billed),
-        (
-            homes
-                .named
-                .as_deref()
-                .filter(|_| harness == Harness::Codex)
-                .map(account_of),
-            Harness::Codex,
-        ),
     ] {
         if let Some(home) = home.and_then(resolved) {
             seats.push((home, kind));
@@ -824,27 +805,6 @@ pub(super) fn of(
         answer
     };
     let mut views = SeatViews::default();
-    let codex_state = if answer == Answer::Confined && harness == Harness::Codex {
-        for (seat, kind) in &seats {
-            if *kind == Harness::Codex {
-                for path in seat_entries(seat)?
-                    .into_iter()
-                    .filter(|path| is_codex_store(path))
-                {
-                    // A trust home's stale link may have outlived its SQLite
-                    // sidecar. Bind existing originals without requiring it.
-                    if let Some(path) = resolved(&path)
-                        && !read_only.contains(&path)
-                    {
-                        read_only.push(path);
-                    }
-                }
-            }
-        }
-        Some(views.codex_state(&view_root))
-    } else {
-        None
-    };
     let pi_transcript = if answer == Answer::Confined
         && harness == Harness::Pi
         && harness.billed(request.model.as_deref().unwrap_or_default()) == Some(Harness::Claude)
@@ -859,10 +819,7 @@ pub(super) fn of(
             .named
             .as_deref()
             .ok_or_else(|| unavailable("pi-root-unavailable"))?;
-        let home = home
-            .as_deref()
-            .ok_or_else(|| unavailable("home-unavailable"))?;
-        let project = operation.pi_claude_transcript_path(home, pi_root, &root, &seat)?;
+        let project = operation.pi_claude_transcript_path(pi_root, &root, &seat)?;
         Some(views.pi_claude_project(operation, &root, &seat, &project)?)
     } else {
         None
@@ -995,7 +952,6 @@ pub(super) fn of(
         claude_key,
         implicit_claude_home,
         pi_transcript,
-        codex_state,
         kept,
         lane_writable,
         own_cache,
@@ -1109,7 +1065,7 @@ fn linked_seat(seat: &Path, writable: &[PathBuf], read_only: &[PathBuf]) -> Resu
             .map_err(|e| failed("grant-seats-unread", &path, e))?
             .file_type()
             .is_symlink();
-        if !link || read_only.contains(&path) || is_codex_store(&path) {
+        if !link || read_only.contains(&path) {
             continue;
         }
         let target =
@@ -1121,12 +1077,6 @@ fn linked_seat(seat: &Path, writable: &[PathBuf], read_only: &[PathBuf]) -> Resu
         }
     }
     Ok(false)
-}
-
-fn is_codex_store(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(codex_state_store)
 }
 
 /// The variable a variable-named folder is read from, absolute only.
@@ -1476,32 +1426,6 @@ pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stale_codex_sqlite_links_do_not_make_the_lane_unconfined() {
-        let root = tempfile::tempdir().unwrap();
-        let seat = root.path().join("seat");
-        std::fs::create_dir(&seat).unwrap();
-        for store in [
-            "logs_2",
-            "goals_1",
-            "memories_1",
-            "memories_v2_1",
-            "queue_1",
-            "state_5",
-            "thread_history_1",
-        ] {
-            for sidecar in ["", "-wal", "-shm", "-journal"] {
-                let name = format!("{store}.sqlite{sidecar}");
-                std::os::unix::fs::symlink(root.path().join(&name), seat.join(name)).unwrap();
-            }
-        }
-        assert!(!linked_seat(&seat, std::slice::from_ref(&seat), &[]).unwrap());
-        let shared_sessions = root.path().join("shared-sessions");
-        std::fs::create_dir(&shared_sessions).unwrap();
-        std::os::unix::fs::symlink(shared_sessions, seat.join("sessions")).unwrap();
-        assert!(linked_seat(&seat, std::slice::from_ref(&seat), &[]).unwrap());
-    }
 
     #[test]
     fn the_review_names_the_roster_s_other_harnesses() {

@@ -11462,7 +11462,6 @@ fn a_launch_binds_the_session_its_harness_writes_after_its_composer_is_up() {
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     let late = fixtures().join("stub-session-late");
-    let codex_stub = local_harness_fixture(runner.state_dir(), &late, "codex");
     runner
         .env
         .push(("HOME".to_owned(), home.display().to_string()));
@@ -11470,7 +11469,7 @@ fn a_launch_binds_the_session_its_harness_writes_after_its_composer_is_up() {
         "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
         format!(
             "codex={},copilot={}",
-            codex_stub.display(),
+            late.join("codex").display(),
             late.join("copilot").display()
         ),
     ));
@@ -12287,39 +12286,40 @@ const PI_FIXTURE_PROJECT: &str = "projects/bridge-fixture";
 /// These launch rows exercise the host's package discovery and grant planning.
 /// The resolver returns a fixed project child so no bridge mapping is duplicated.
 fn install_pi_claude_fixture(root: &Path) {
-    let bundle = root.join("packages/@vanillagreen/pi-claude-bridge/bundle");
+    let name = "@vanillagreen/pi-claude-bridge";
+    let package = root.join("packages").join(name);
+    let bundle = package.join("bundle");
     std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(bundle.join("index.js"), "").unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        json!({"name": name, "version": "5.0.8", "pi": {"extensions": ["./bundle/index.js"]}})
+            .to_string(),
+    )
+    .unwrap();
+    let settings = root.join("settings.json");
+    let mut doc: Value = std::fs::read_to_string(&settings)
+        .map(|text| serde_json::from_str(&text).unwrap())
+        .unwrap_or_else(|e| {
+            assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+            json!({"packages": []})
+        });
+    doc["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(format!("./packages/{name}")));
+    std::fs::write(settings, doc.to_string()).unwrap();
     std::fs::write(
         bundle.join("transcript-path.js"),
         format!(
-            "const path = require('node:path');\nprocess.stdout.write(JSON.stringify(path.join(process.argv[3], {PI_FIXTURE_PROJECT:?})));\n"
+            "const {{ existsSync }} = require('node:fs');\n\
+             const {{ join }} = require('node:path');\n\
+             const [checkout, seat] = process.argv.slice(2);\n\
+             if (!existsSync(checkout) || existsSync(join(checkout, '.git')) || existsSync(seat) || process.env.HOME) process.exit(7);\n\
+             process.stdout.write(JSON.stringify(join(seat, {PI_FIXTURE_PROJECT:?})));\n"
         ),
     )
     .unwrap();
-}
-
-/// Codex's configuration-only command reports no managed placement requirements.
-/// Keep it out of the interactive stub so the probe cannot record a launch.
-fn write_codex_fixture(path: &Path, interactive: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let startup = r#"#!/bin/bash
-if [ "${*: -2}" = 'app-server --print-startup-config' ]; then
-  printf '%s\n' '{"configRequirements":{"requirements":null}}'
-  exit 0
-fi
-"#;
-    write_executable(path, format!("{startup}{interactive}"));
-}
-
-fn local_harness_fixture(checkout: &Path, fixtures: &Path, harness: &str) -> PathBuf {
-    let original = fixtures.join(harness);
-    if harness != "codex" {
-        return original;
-    }
-    let path = checkout.join("tmp/test-harness/codex");
-    let interactive = std::fs::read_to_string(original).unwrap();
-    write_codex_fixture(&path, &interactive);
-    path
 }
 
 #[test]
@@ -12383,7 +12383,7 @@ fn a_pi_root_the_private_env_file_names_is_the_root_a_seat_lane_is_judged_and_ru
     );
     assert_eq!(server.panes().len(), panes, "no window opened");
     pi_root_ready(&relocated);
-    install_pi_claude_fixture(&relocated);
+    install_pi_claude_fixture(&work.join(".pi"));
     let opened = launch("KEN-PR2");
     assert_ne!(opened["intent"]["outcome"], "failed", "{opened}");
     assert_eq!(
@@ -12413,11 +12413,9 @@ fn a_codex_lane_with_no_account_runs_on_the_codex_home_the_fleet_server_hands_it
     runner
         .env
         .push(("HOME".to_owned(), home.display().to_string()));
-    let codex_stub =
-        local_harness_fixture(runner.state_dir(), &fixtures().join("stub-record"), "codex");
     runner.env.push((
         "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-        format!("codex={}", codex_stub.display()),
+        format!("codex={}", fixtures().join("stub-record/codex").display()),
     ));
     let work = runner.state_dir().to_path_buf();
     let set = |args: &[&str]| {
@@ -12669,12 +12667,14 @@ fn a_lane_with_no_account_runs_under_the_one_home_its_session_is_proved_and_reco
         runner
             .env
             .push(("HOME".to_owned(), home.display().to_string()));
-        let work = runner.state_dir().to_path_buf();
-        let stub = local_harness_fixture(&work, &fixtures().join("stub-record"), harness);
         runner.env.push((
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-            format!("{harness}={}", stub.display()),
+            format!(
+                "{harness}={}",
+                fixtures().join("stub-record").join(harness).display()
+            ),
         ));
+        let work = runner.state_dir().to_path_buf();
         let id = match harness {
             "claude" => "11111111-1111-4111-8111-111111111111".to_owned(),
             _ => format!("{harness}-session-1"),
@@ -13291,12 +13291,14 @@ fn every_lane_brief_states_its_resolved_lane_output_once() {
         runner
             .env
             .push(("HOME".to_owned(), home.display().to_string()));
-        let work = runner.state_dir().to_path_buf();
-        let stub = local_harness_fixture(&work, &fixtures().join("stub-record"), harness);
         runner.env.push((
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-            format!("{harness}={}", stub.display()),
+            format!(
+                "{harness}={}",
+                fixtures().join("stub-record").join(harness).display()
+            ),
         ));
+        let work = runner.state_dir().to_path_buf();
         let mut request = launch_request("KEN-U", &work);
         request["harness"] = json!(harness);
         match harness {
@@ -13523,12 +13525,14 @@ fn a_launch_with_no_brief_file_starts_its_lane_on_the_armed_start_brief() {
         runner
             .env
             .push(("HOME".to_owned(), home.display().to_string()));
-        let work = runner.state_dir().to_path_buf();
-        let stub = local_harness_fixture(&work, &fixtures().join("stub-record"), harness);
         runner.env.push((
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-            format!("{harness}={}", stub.display()),
+            format!(
+                "{harness}={}",
+                fixtures().join("stub-record").join(harness).display()
+            ),
         ));
+        let work = runner.state_dir().to_path_buf();
         let mut request = launch_request("KEN-U", &work);
         request["harness"] = json!(harness);
         if harness == "copilot" {
@@ -13673,12 +13677,14 @@ fn a_lane_declares_its_pinned_model_to_the_review_and_never_its_openers() {
         runner
             .env
             .push(("HOME".to_owned(), home.display().to_string()));
-        let work = runner.state_dir().to_path_buf();
-        let stub = local_harness_fixture(&work, &fixtures().join("stub-record"), harness);
         runner.env.push((
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-            format!("{harness}={}", stub.display()),
+            format!(
+                "{harness}={}",
+                fixtures().join("stub-record").join(harness).display()
+            ),
         ));
+        let work = runner.state_dir().to_path_buf();
         let mut request = launch_request("KEN-R", &work);
         request["harness"] = json!(harness);
         match harness {
@@ -14641,7 +14647,9 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
     plant_credential(&seat);
     let review = outside.join("claude-review");
     plant_credential(&review);
-    std::fs::create_dir_all(seat.join("projects/sibling")).unwrap();
+    let projects = outside.join("shared-projects");
+    std::fs::create_dir_all(projects.join("sibling")).unwrap();
+    std::os::unix::fs::symlink(&projects, seat.join("projects")).unwrap();
     std::fs::create_dir_all(review.join("projects/review-sibling")).unwrap();
     let bin = outside.join("pi-bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -15065,10 +15073,13 @@ fn a_lane_on_a_seat_whose_projects_is_a_link_writes_its_transcript_where_it_lead
     assert!(std::fs::symlink_metadata(outside.join("shared/absent")).is_err());
 }
 
-/// An ungranted rollout link still puts a Codex lane on the unconfined
-/// `linked-seat` route, which the record keeps after reconciliation. With
-/// only the read-only settings linked, the confined lane keeps its rollout
-/// writes and opens its database under the private state directory.
+/// A Codex seat whose state store and session folder are links into a
+/// folder no grant names, as every operator Codex seat's are, cannot hold a
+/// confined lane: Codex writes through the links into the read-only tree.
+/// The lane on it launches unconfined under the cause `linked-seat`, which
+/// its record names even after reconciliation, and writes through the links.
+/// A seat whose one link is its settings file, read-only by design, keeps its
+/// lane confined.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
@@ -15077,7 +15088,8 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
     world.runner.verify = Some(1);
     let (_outside, outside) = outside_tmp();
     let codex = world.runner.state_dir().join("probe-codex").join("codex");
-    write_codex_fixture(&codex, &probe_script(&fixtures().join("stub-record/codex")));
+    std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    write_executable(&codex, probe_script(&fixtures().join("stub-record/codex")));
     world.runner.env.push((
         "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
         format!("codex={}", codex.display()),
@@ -15097,21 +15109,6 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
     for name in ["state_5.sqlite", "sessions"] {
         symlink(shared.join(name), linked.join(name)).unwrap();
     }
-    let plain_store = plain.join("state_5.sqlite");
-    std::fs::write(&plain_store, "host state\n").unwrap();
-    let write_state = r#"
-state=
-for arg do
-    case "$arg" in
-        sqlite_home=\"*\") state=${arg#sqlite_home=\"}; state=${state%\"} ;;
-    esac
-done
-if [ -n "$state" ] && (printf 'worker state\n' > "$state/state_5.sqlite") 2>/dev/null; then
-    echo private-state=written
-else
-    echo private-state=refused
-fi
-"#;
     let claude = outside.join("claude-review");
     plant_credential(&claude);
     let project = claude
@@ -15131,8 +15128,7 @@ fi
         ("KEN-CU", &plain, json!({"state": "confined"})),
     ] {
         world.file_env(&seat.join("state_5.sqlite").display().to_string());
-        let rollouts = folder_writes(seat, &["sessions"]);
-        world.probe_env("PROBE_RUN", &format!("{rollouts}\n{write_state}"));
+        world.probe_env("PROBE_RUN", &folder_writes(seat, &["sessions"]));
         let mut request = launch_request(item, world.runner.state_dir());
         request["harness"] = json!("codex");
         request["account"] = json!(seat.display().to_string());
@@ -15159,27 +15155,13 @@ fi
             );
         }
         let probe = world.probe(item, 1);
-        let (shared_write, private_write) = if seat == &linked {
-            ("written", "refused")
-        } else {
-            ("refused", "written")
-        };
         assert!(
-            probe.contains(&format!("file=state_5.sqlite {shared_write}")),
-            "{item}: {probe}"
-        );
-        assert!(
-            probe.contains(&format!("private-state={private_write}")),
+            probe.contains("file=state_5.sqlite written"),
             "{item}: {probe}"
         );
         assert!(probe.contains("folder=sessions written"), "{item}: {probe}");
     }
     assert!(shared.join("sessions/probe").is_file());
-    assert!(plain.join("sessions/probe").is_file());
-    assert_eq!(
-        std::fs::read_to_string(plain_store).unwrap(),
-        "host state\n"
-    );
     // A read-only lane holds no path only while its grants hold it.
     let mut request = launch_request("KEN-CR", world.runner.state_dir());
     request["harness"] = json!("codex");

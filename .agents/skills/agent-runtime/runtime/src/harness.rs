@@ -49,25 +49,6 @@ pub enum HomeWrites {
     Whole(&'static [&'static str]),
 }
 
-/// The stores Codex v0.172.0 opens in `state/src/sqlite.rs`, including
-/// SQLite's WAL, shared-memory and rollback journal companions.
-pub fn codex_state_store(name: &str) -> bool {
-    let database = ["-wal", "-shm", "-journal"]
-        .into_iter()
-        .find_map(|suffix| name.strip_suffix(suffix))
-        .unwrap_or(name);
-    matches!(
-        database,
-        "logs_2.sqlite"
-            | "goals_1.sqlite"
-            | "memories_1.sqlite"
-            | "memories_v2_1.sqlite"
-            | "queue_1.sqlite"
-            | "state_5.sqlite"
-            | "thread_history_1.sqlite"
-    )
-}
-
 impl Harness {
     pub const ALL: [Harness; 4] = [
         Harness::Claude,
@@ -142,9 +123,9 @@ impl Harness {
                 "telemetry",
             ]),
             Harness::Copilot => HomeWrites::Folders(&[crate::session::COPILOT_SESSION_STATE]),
-            // Confined Codex lanes redirect SQLite and logs separately from
-            // this home, where sign-in and rollouts still write. Codex only
-            // reads its hook registration, scripts and instructions. It
+            // Codex opens its state databases at the home's top level as it
+            // starts, and refuses to start where it cannot. It only reads
+            // its hook registration and scripts and its instructions. It
             // writes its command rules only when a person answers an
             // approval prompt with a save option, appending to
             // `rules/default.rules`; a rule saved there allows or blocks

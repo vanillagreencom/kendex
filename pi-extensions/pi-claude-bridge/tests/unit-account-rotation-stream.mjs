@@ -5,10 +5,13 @@ import { waitFor } from "./lib/wait-for.mjs";
 import "./lib/debug-env.mjs";
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { getProjectDir } from "cc-session-io";
 
 import {
 	__testSetBridgeIntegrityState,
@@ -27,7 +30,6 @@ import { CLAUDE_ACCOUNT_ROUTER_SYMBOL } from "../src/account-router.ts";
 import { setConnectorCallAuditSink } from "../src/connector-audit.ts";
 import { ctx, deleteQueryLane, resetStack } from "../src/query-state.ts";
 import { runInRequestLane } from "../src/request-lane.ts";
-import { getProjectDir } from "../src/transcript-path.ts";
 import { assertSourceControl } from "./lib/source-control.mjs";
 import { piContext } from "./lib/transcript.mjs";
 
@@ -264,18 +266,24 @@ describe("legacy sessions (no account router)", () => {
 describe("managed account stream rotation", () => {
 	it("holds a confined retry on a different Claude seat before transcript rebuild or child start", async (t) => {
 		const root = realpathSync.native(diagDir);
-		const checkout = join(root, "work tree");
+		const checkoutName = "work tree cafe\u0301";
 		const alias = join(root, "checkout link");
 		const seat = join(root, "seat-a");
 		const otherSeat = join(root, "seat-b");
-		const project = getProjectDir(checkout, seat);
-		mkdirSync(checkout);
+		const sharedProjects = join(root, "shared projects");
+		mkdirSync(join(root, checkoutName));
+		const checkout = realpathSync.native(join(root, checkoutName));
 		symlinkSync(checkout, alias, "dir");
+		mkdirSync(seat);
+		mkdirSync(sharedProjects);
+		symlinkSync(sharedProjects, join(seat, "projects"), "dir");
+		const project = getProjectDir(checkout, seat);
 		mkdirSync(project, { recursive: true });
+		const physicalProject = realpathSync.native(project);
 		mkdirSync(otherSeat);
 		for (const [name, value] of Object.entries({
 			AGENT_RUNTIME_CONFINED: "1",
-			KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT: JSON.stringify({ checkout, seat, project }),
+			KENDEX_PI_BRIDGE_TRANSCRIPT_GRANT: JSON.stringify({ checkout, seat, project, physicalProject }),
 		})) {
 			const previous = process.env[name];
 			process.env[name] = value;
@@ -306,10 +314,26 @@ describe("managed account stream rotation", () => {
 
 		assert.deepEqual(observed.acquires[1]?.excludedProfileIds, ["a"]);
 		assert.deepEqual(children, [{ cwd: checkout, seat }]);
-		assert.ok(readdirSync(project).some((name) => name.endsWith(".jsonl")));
+		const transcript = readdirSync(physicalProject).find((name) => name.endsWith(".jsonl"));
+		assert.ok(transcript);
+		for (const row of readFileSync(join(physicalProject, transcript), "utf8").trimEnd().split("\n")) {
+			assert.equal(JSON.parse(row).cwd, checkout);
+		}
 		assert.deepEqual(readdirSync(otherSeat), []);
 		assert.deepEqual(events.map((event) => event.type), ["error"]);
 		assert.match(events[0].error.errorMessage, /Relaunch Pi with the intended Claude account/);
+	});
+
+	it("runs the bundled transcript resolver with an empty environment", () => {
+		const root = realpathSync.native(diagDir);
+		const checkout = join(root, "work tree cafe\u0301");
+		const alias = join(root, "checkout link");
+		const seat = join(root, "seat");
+		mkdirSync(checkout);
+		symlinkSync(checkout, alias, "dir");
+		const bundle = new URL("../bundle/transcript-path.js", import.meta.url);
+		const output = execFileSync(process.execPath, [fileURLToPath(bundle), alias, seat], { encoding: "utf8", env: {} });
+		assert.equal(JSON.parse(output), getProjectDir(checkout, seat));
 	});
 
 	it("retries a rejected pre-output request on the next profile without leaking the first attempt", async () => {

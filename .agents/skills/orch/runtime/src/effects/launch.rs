@@ -729,9 +729,9 @@ fn prepare_launch(
     intent.grants = Some(granted.grants.clone());
     let needs_project_version =
         harness == Harness::Claude && intent.env.contains_key(CLAUDE_PROJECT_NAME_VAR);
-    if (needs_project_version || granted.codex_state.is_some()) && intent.program.is_none() {
+    if needs_project_version && intent.program.is_none() {
         // Pin the probed executable so the pane's PATH cannot select a
-        // different binary after the check.
+        // different Claude after the check.
         let binary = crate::ready::on_path(harness.binary())
             .ok_or_else(|| refused("harness-binary-missing", &[("program", harness.binary())]))?;
         intent.program = Some(
@@ -740,10 +740,7 @@ fn prepare_launch(
         );
     }
     // A local lane signs in on this machine, so its build decides its tier.
-    let command = match &granted.codex_state {
-        Some(state) => operation.build_codex_state(&intent, state)?,
-        None => operation.build_local(&mut intent)?,
-    };
+    let command = operation.build_local(&mut intent)?;
     check_program(&command)?;
     if needs_project_version {
         operation.require_claude_project_version(Path::new(&command.program))?;

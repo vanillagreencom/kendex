@@ -359,6 +359,52 @@ pub fn linux_words(grants: &Grants) -> Vec<Word> {
     words
 }
 
+/// The Pi resolver needs its bundled file, the Node executable and its
+/// system libraries. Its checkout is a canonical path supplied as data.
+/// Make that directory visible for realpath without binding the checkout.
+pub(crate) fn pi_resolver_words<'a>(
+    node: &'a str,
+    resolver: &'a str,
+    checkout: &'a str,
+    seat: &'a str,
+) -> Vec<&'a str> {
+    const NODE: &str = "/resolver/node";
+    const RESOLVER: &str = "/resolver/transcript-path.js";
+    let mut words = vec![
+        "--unshare-all",
+        "--die-with-parent",
+        "--clearenv",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+    ];
+    for lib in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
+        words.extend(["--ro-bind-try", lib, lib]);
+    }
+    if node.starts_with("/nix/store/") {
+        words.extend(["--ro-bind", "/nix/store", "/nix/store"]);
+    }
+    words.extend([
+        "--dir",
+        checkout,
+        "--ro-bind",
+        node,
+        NODE,
+        "--ro-bind",
+        resolver,
+        RESOLVER,
+        "--chdir",
+        "/",
+        "--",
+        NODE,
+        RESOLVER,
+        checkout,
+        seat,
+    ]);
+    words
+}
+
 /// The variables the wrapper hands the harness for `grants`, each a shell
 /// name. They go in the wrapper's environment, which bwrap passes on,
 /// never as `--setenv` words: every local user reads a process's words

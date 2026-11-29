@@ -195,7 +195,6 @@
   },
   "exports": {
     ".": "./bundle/index.js",
-    "./connector-inventory": "./bundle/connector-inventory.js",
-    "./transcript-path": "./bundle/transcript-path.js"
+    "./connector-inventory": "./bundle/connector-inventory.js"
   }
 }
