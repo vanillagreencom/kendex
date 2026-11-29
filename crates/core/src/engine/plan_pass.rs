@@ -56,6 +56,7 @@ pub(super) fn plan_items(
     lock: &Lock,
     manifest: &crate::manifest::Manifest,
     options: &PlanOptions,
+    unsettled_pi_callers: &BTreeSet<String>,
     drift: &mut Vec<DriftRow>,
     ops: &mut Vec<PlannedOp>,
     config_edits: &mut config_edits::ConfigEditPlan,
@@ -115,7 +116,17 @@ pub(super) fn plan_items(
             options.overwrite_edited,
             &options.overwrite_edited_names,
         );
-        if !discard && holds::hold_local_edit(env, item, scope, lock, manifest, &mut sink) {
+        if !discard
+            && holds::hold_local_edit(
+                env,
+                item,
+                scope,
+                lock,
+                manifest,
+                unsettled_pi_callers.contains(&item.key),
+                &mut sink,
+            )
+        {
             continue;
         }
         let replace = named(

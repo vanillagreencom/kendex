@@ -263,8 +263,8 @@ fn plan_scope_with_lock_base(
     // Identity first: derived paths and the scope lock key off canonical.
     let scope = &scope.canonical();
     manifest::refuse_output_styles(env, scope, declared.output_styles.len())?;
-    let plan = |retained_pi_aliases: &BTreeSet<String>| {
-        let assessed = assessed_desired_pass(
+    let assess = |retained_pi_aliases: &BTreeSet<String>| {
+        assessed_desired_pass(
             env,
             scope,
             declared,
@@ -273,48 +273,115 @@ fn plan_scope_with_lock_base(
             options,
             commands,
             retained_pi_aliases,
-        )?;
-        plan_assessed_scope(env, scope, declared, lock, lock_base, options, assessed)
+        )
     };
-    let draft = plan(&BTreeSet::new())?;
-    let retained = retained_pi_aliases(env, scope, declared, lock, &draft);
+    let assessed = assess(&BTreeSet::new())?;
+    let aliases = PiAliasCandidates::new(env, scope, declared, lock, &assessed.1);
+    let plan = |assessed| {
+        plan_assessed_scope(
+            env,
+            scope,
+            declared,
+            lock,
+            lock_base,
+            options,
+            assessed,
+            &aliases.callers,
+        )
+    };
+    let (draft, orphans) = plan(assessed)?;
+    let retained = aliases.retained(&orphans);
     if retained.is_empty() {
         return Ok(draft);
     }
-    // Rebuild from the original declaration so the rendered bytes,
-    // manifest and record all use the removal pass's retained names.
-    plan(&retained)
+    // The same callers anchor the same recorded dependencies in both
+    // passes. Alias-only byte differences cannot release their edit holds.
+    let (settled, _) = plan(assess(&retained)?)?;
+    Ok(settled)
 }
 
-fn retained_pi_aliases(
-    env: &Env,
-    scope: &Scope,
-    declared: &Manifest,
-    incoming: &Lock,
-    report: &EngineReport,
-) -> BTreeSet<String> {
-    use crate::lock::{Reason, entry_key};
+struct PiAliasCandidates<'a> {
+    targets: BTreeMap<&'a str, String>,
+    callers: BTreeSet<String>,
+}
 
-    crate::source::agent_names::pi_allowlist_aliases(declared)
-        .filter(|name| {
-            let key = entry_key(ItemKind::Agent, name, HarnessId::Pi);
-            report.record.entries.contains_key(&key)
-                && report.drift.iter().any(|row| {
-                    row.kind == ItemKind::Agent
-                        && row.harness == HarnessId::Pi
-                        && row.name == *name
-                        && row.state == DriftState::Orphaned
-                })
-                && incoming.entries.get(&key).is_some_and(|entry| {
-                    entry.reasons.iter().any(|reason| {
-                        matches!(reason, Reason::RequiredBy { by } if by.kind == ItemKind::Skill)
-                    }) && desired::recorded_entry_available(env, scope, entry)
-                })
+impl<'a> PiAliasCandidates<'a> {
+    fn new(
+        env: &Env,
+        scope: &Scope,
+        declared: &'a Manifest,
+        lock: &Lock,
+        state: &desired::DesiredState,
+    ) -> Self {
+        use crate::lock::{Reason, entry_key};
+
+        let refs = || crate::source::agent_names::pi_allowlist_aliases(declared);
+        let names: BTreeSet<_> = refs().map(|(_, target)| target).collect();
+        let targets: BTreeMap<_, _> = names
+            .into_iter()
+            .filter_map(|name| {
+                let key = entry_key(ItemKind::Agent, name, HarnessId::Pi);
+                let entry = lock.entries.get(&key)?;
+                let from_skill = entry.reasons.iter().any(|reason| {
+                    matches!(reason, Reason::RequiredBy { by } if by.kind == ItemKind::Skill)
+                });
+                (from_skill
+                    && !state.items.iter().any(|item| item.key == key)
+                    && discoverable_pi_delegate(env, scope, entry))
+                .then_some((name, key))
+            })
+            .collect();
+        let requirers = removal::recorded_requirers(lock, targets.values());
+        let callers = refs()
+            .filter(|(_, target)| targets.contains_key(target))
+            .map(|(caller, _)| entry_key(ItemKind::Agent, caller, HarnessId::Pi))
+            .filter(|key| requirers.contains(key))
+            .collect();
+        Self { targets, callers }
+    }
+
+    fn retained(&self, orphans: &BTreeSet<String>) -> BTreeSet<String> {
+        self.targets
+            .iter()
+            .filter(|(_, key)| orphans.contains(*key))
+            .map(|(&name, _)| name.to_owned())
+            .collect()
+    }
+}
+
+/// The Pi agent loader uses the frontmatter name and description, and its
+/// delegate tool selects background agents only.
+fn discoverable_pi_delegate(env: &Env, scope: &Scope, entry: &crate::lock::LockEntry) -> bool {
+    if !entry.enabled {
+        return false;
+    }
+    owned::installed(env, scope, entry)
+        .files
+        .iter()
+        .any(|path| {
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("md") {
+                return false;
+            }
+            std::fs::read_to_string(path).is_ok_and(|text| {
+                crate::frontmatter::split(&text)
+                    .and_then(|(yaml, _)| crate::frontmatter::parse(yaml))
+                    .is_ok_and(|map| {
+                        let scalar = |key| map.get(key).and_then(crate::frontmatter::Value::as_str);
+                        let pane = scalar("pane").or_else(|| scalar("persistentPane"));
+                        scalar("name").is_some_and(|name| name.trim() == entry.name)
+                            && scalar("description")
+                                .is_some_and(|description| !description.trim().is_empty())
+                            && !pane.is_some_and(|value| {
+                                ["true", "yes", "1", "pane"]
+                                    .iter()
+                                    .any(|enabled| value.trim().eq_ignore_ascii_case(enabled))
+                            })
+                    })
+            })
         })
-        .map(str::to_owned)
-        .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_assessed_scope(
     env: &Env,
     scope: &Scope,
@@ -327,7 +394,8 @@ fn plan_assessed_scope(
         desired::DesiredState,
         Vec<HeldPin>,
     ),
-) -> Result<EngineReport> {
+    unsettled_pi_callers: &BTreeSet<String>,
+) -> Result<(EngineReport, BTreeSet<String>)> {
     // Advisory scoring over what this plan would write, before the ops are
     // planned: the rows ride out on the report beside the plan.
     let safety = scoring::run(scope, &state);
@@ -348,6 +416,7 @@ fn plan_assessed_scope(
         lock,
         &manifest,
         options,
+        unsettled_pi_callers,
         &mut drift,
         &mut ops,
         &mut config_edits,
@@ -371,7 +440,7 @@ fn plan_assessed_scope(
         &mut saved_settings,
     )?;
 
-    let (sweepable, said, retired) = plan_removals(
+    let removed = plan_removals(
         env,
         scope,
         &manifest,
@@ -388,8 +457,8 @@ fn plan_assessed_scope(
     scope_writes::record_entry_readings(&state, lock, &mut new_lock, &item_pass, &kept);
     stale::stale_instruction_rows(env, scope, lock, &new_lock, &state.items, &mut config_edits)?;
     let config = plan_config_edits(env, scope, config_edits, &mut new_lock, &mut ops)?;
-    let set_changes = set_changes(lock, &new_lock, &said, &state.retired);
-    let notices = desired::retired_notices(scope, &state, &retired);
+    let set_changes = set_changes(lock, &new_lock, &removed.said, &state.retired);
+    let notices = desired::retired_notices(scope, &state, &removed.retired);
     state.warnings.extend(notices);
     let repo_effects_leaving = repo_effects::leaving(env, scope, lock, &new_lock)?;
     let trees = generated_paths::Unrendered::of(env, scope, &state, &item_pass, lock, &new_lock)?;
@@ -414,8 +483,8 @@ fn plan_assessed_scope(
         set_changes,
         removed_settings_comments,
         repo_effects_leaving,
-        sweepable,
-        retired,
+        sweepable: removed.sweepable,
+        retired: removed.retired,
         kept: kept_members(lock, &new_lock, &options.uninstalled_bundles),
         safety,
         instruction_shims: planned_shims,
@@ -429,7 +498,10 @@ fn plan_assessed_scope(
         new_lock,
         held,
     };
-    report(env, scope, &manifest, lock, options, state, planned)
+    Ok((
+        report(env, scope, &manifest, lock, options, state, planned)?,
+        removed.retained,
+    ))
 }
 
 fn plan_claude_project_defaults(
@@ -684,7 +756,7 @@ fn plan_removals(
     new_lock: &mut Lock,
     kept: &mut item_plan::KeptAsIs,
     scope_notes: &mut Vec<String>,
-) -> Result<(Vec<SetChange>, set_change::Said, removal::Retired)> {
+) -> Result<removal::OrphanRemovals> {
     // Ahead of the guard, which keeps every path the new record holds.
     let kept_by_sets = plan_pass::plan_kept_members(lock, state, new_lock);
     // Trash ops all pass one guard: writes for this pass are already

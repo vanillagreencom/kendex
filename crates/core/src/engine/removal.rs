@@ -251,6 +251,14 @@ enum Verdict {
     Removed { named: bool, withheld: bool },
 }
 
+pub(super) struct OrphanRemovals {
+    pub(super) sweepable: Vec<super::SetChange>,
+    pub(super) said: Said,
+    pub(super) retired: Retired,
+    /// Records the orphan pass left installed, including silent holds.
+    pub(super) retained: BTreeSet<String>,
+}
+
 /// The conflict a held orphan leaves, naming the remedy that takes it.
 const EDITED: &str =
     "no longer wanted, but its files were edited on disk — remove it by name to confirm";
@@ -297,7 +305,7 @@ pub(super) fn orphans(
     config_edits: &mut super::config_edits::ConfigEditPlan,
     new_lock: &mut Lock,
     notes: &mut Vec<String>,
-) -> Result<(Vec<super::SetChange>, Said, Retired)> {
+) -> Result<OrphanRemovals> {
     let mut sweepable = Vec::new();
     let mut origins = Origins::default();
     let mut verdicts = verdicts(
@@ -395,8 +403,45 @@ pub(super) fn orphans(
         }
     }
     origins.notes(notes);
-    let retired = standings(lock, state, new_lock, &verdicts);
-    Ok((sweepable, said, retired))
+    Ok(OrphanRemovals {
+        sweepable,
+        said,
+        retired: standings(lock, state, new_lock, &verdicts),
+        retained: retained_orphans(&verdicts, new_lock),
+    })
+}
+
+fn retained_orphans(verdicts: &[(&String, Verdict)], lock: &Lock) -> BTreeSet<String> {
+    verdicts
+        .iter()
+        .map(|(key, _)| *key)
+        .filter(|key| lock.entries.contains_key(*key))
+        .cloned()
+        .collect()
+}
+
+/// Recorded ancestors of a possible retained orphan. Each one can keep the
+/// orphan through `keep_what_kept_records_require` if its own bytes are held.
+pub(super) fn recorded_requirers<'a>(
+    lock: &Lock,
+    keys: impl IntoIterator<Item = &'a String>,
+) -> BTreeSet<String> {
+    let mut pending: Vec<_> = keys.into_iter().cloned().collect();
+    let mut requirers = BTreeSet::new();
+    while let Some(key) = pending.pop() {
+        let Some(entry) = lock.entries.get(&key) else {
+            continue;
+        };
+        for reason in &entry.reasons {
+            if let Reason::RequiredBy { by } = reason {
+                let by_key = entry_key(by.kind, &by.name, by.harness);
+                if requirers.insert(by_key.clone()) {
+                    pending.push(by_key);
+                }
+            }
+        }
+    }
+    requirers
 }
 
 /// A record a kept set holds that [`settle_lacking`] takes leaves the new

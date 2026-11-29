@@ -250,21 +250,27 @@ impl Uses {
 }
 
 /// Legacy names the normal manifest pass would rewrite in a Pi allowlist.
-pub(crate) fn pi_allowlist_aliases(manifest: &Manifest) -> impl Iterator<Item = &str> {
+pub(crate) fn pi_allowlist_aliases(manifest: &Manifest) -> impl Iterator<Item = (&str, &str)> {
     manifest
         .agent_frontmatter
         .get(HarnessId::Pi.name())
         .into_iter()
-        .flat_map(BTreeMap::values)
-        .filter_map(|overrides| overrides.allowed_subagents.as_deref())
         .flatten()
-        .map(String::as_str)
-        .filter(|name| {
-            let source = manifest
-                .agents
-                .get(*name)
-                .map_or("", |decl| decl.source.as_str());
-            resolve(name, source) != *name
+        .flat_map(move |(caller, overrides)| {
+            overrides
+                .allowed_subagents
+                .iter()
+                .flatten()
+                .filter_map(move |name| {
+                    let source = |agent: &str| {
+                        manifest
+                            .agents
+                            .get(agent)
+                            .map_or("", |decl| decl.source.as_str())
+                    };
+                    (resolve(name, source(name)) != name)
+                        .then(|| (resolve(caller, source(caller)), name.as_str()))
+                })
         })
 }
 

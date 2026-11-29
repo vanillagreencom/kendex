@@ -214,6 +214,7 @@ pub(super) fn hold_local_edit(
     scope: &Scope,
     lock: &Lock,
     manifest: &crate::manifest::Manifest,
+    unsettled_pi_alias: bool,
     sink: &mut PlanSink,
 ) -> bool {
     let (Some((read_at, disk)), Some(compared)) = (
@@ -224,7 +225,9 @@ pub(super) fn hold_local_edit(
     };
     let exact_wanted = item.artifact.disk_hash();
     let wanted = item.rendered_hash.as_deref().unwrap_or(&exact_wanted);
-    if disk.matches(wanted) {
+    // A matching preview cannot settle the authorship of a Pi caller
+    // whose old record can keep the legacy delegate this pass is choosing.
+    if !unsettled_pi_alias && disk.matches(wanted) {
         return false;
     }
     // Bytes some apply provably wrote *at this location* are never an
@@ -237,9 +240,11 @@ pub(super) fn hold_local_edit(
     if wrote_here(env, scope, lock, &here, &disk) {
         return false;
     }
-    if absorb_fork_edit(
-        env, item, scope, lock, manifest, compared, &read_at, &disk, sink,
-    ) {
+    if !unsettled_pi_alias
+        && absorb_fork_edit(
+            env, item, scope, lock, manifest, compared, &read_at, &disk, sink,
+        )
+    {
         return true;
     }
     let recorded = lock
