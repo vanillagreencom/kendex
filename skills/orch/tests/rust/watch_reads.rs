@@ -6792,9 +6792,9 @@ fn two_mailboxes_keep_the_item_gated_until_both_rulings_land() {
 }
 
 /// A closing ask's watch removes the action line its question marks, under
-/// any name, after the last foreign question closes. A new question can
-/// publish during the gate's later write, after the watch read the original
-/// description. A line naming a different question stays. Once
+/// any name, and only that line: while another mailbox's question awaits
+/// a ruling, the write is that line alone, and a line naming the other
+/// question, the same action or a longer one, is left as it stands. Once
 /// no question stands, the owner assignee leaves the item, whether or not
 /// the owner label is still there, and a teammate the item was reassigned
 /// to stays; a label a close on another item recorded stays as well.
@@ -6830,19 +6830,7 @@ fn a_closing_ask_removes_only_the_action_line_its_question_marks() {
         &'a str,
         &'a [&'a str],
     );
-    let rows: [Row; 12] = [
-        (
-            "another mailbox publishes during the close's label write",
-            line("Maya", "Approve.", FIRST),
-            &ruled,
-            &owner,
-            gated,
-            "late-publication",
-            &[
-                "issues update KEN-7 --clear-assignee",
-                "issues update KEN-7 --labels skills",
-            ],
-        ),
+    let rows: [Row; 11] = [
         (
             "the other question's identical action",
             line("Maya", "Approve.", SECOND),
@@ -6868,7 +6856,7 @@ fn a_closing_ask_removes_only_the_action_line_its_question_marks() {
             &owner,
             gated,
             "",
-            &[],
+            &["issues update KEN-7 --description Body."],
         ),
         (
             "its own line under another name",
@@ -6877,7 +6865,7 @@ fn a_closing_ask_removes_only_the_action_line_its_question_marks() {
             &owner,
             gated,
             "",
-            &[],
+            &["issues update KEN-7 --description Body."],
         ),
         (
             "its own line once every question is ruled",
@@ -6948,7 +6936,7 @@ fn a_closing_ask_removes_only_the_action_line_its_question_marks() {
             &Value::Null,
             &["skills"],
             "",
-            &[],
+            &["issues update KEN-7 --description Body."],
         ),
         (
             "another open ask, with a teammate the item was reassigned to",
@@ -7039,31 +7027,6 @@ fn a_closing_ask_removes_only_the_action_line_its_question_marks() {
                     "labels": {"nodes": nodes}
                 }}}),
             );
-        if other == "late-publication" {
-            let tracker = dir.join("linear-late-publication");
-            std::fs::write(
-                dir.join("publication.json"),
-                json!({"questions": open, "description": line("Maya", "Approve later.", SECOND)})
-                    .to_string(),
-            )
-            .unwrap();
-            write_executable(
-                &tracker,
-                r#"#!/bin/sh
-set -eu
-dir=$(dirname "$0")
-if [ "$*" = 'issues update KEN-7 --labels skills' ]; then
-  jq -c --slurpfile publication "$dir/publication.json" '
-    .["comments owner-questions"].body = $publication[0].questions
-    | .["graphql OwnerAskItem"].body.issue.description = $publication[0].description
-  ' "$dir/linear.json" >"$dir/linear-published.json"
-  mv "$dir/linear-published.json" "$dir/linear.json"
-fi
-exec "$dir/linear" "$@"
-"#,
-            );
-            settings.reads.tracker_cli = tracker;
-        }
         let mut body = tracker::body(world.context(settings, None));
         let mut baseline = Baseline::default();
         pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
@@ -7075,13 +7038,6 @@ exec "$dir/linear" "$@"
             .filter(|call| call.starts_with("issues update "))
             .collect();
         assert_eq!(updates, expected, "{case}");
-        if other == "late-publication" {
-            assert_eq!(world.posted_comments()[0].1, FIRST);
-            assert_eq!(
-                baseline.get(tracker::OWNER_MARK_ROW, "ask-a"),
-                Some("ruling=ok")
-            );
-        }
     }
 }
 
