@@ -30,7 +30,7 @@ assert_eq() {
 # here for want of the file.
 mkdir -p "$TMP_ROOT/scripts/lib" "$TMP_ROOT/bin" "$TMP_ROOT/cwd"
 cp "$SKILL_ROOT/scripts/pr-watch.sh" "$TMP_ROOT/scripts/"
-cp "$SKILL_ROOT/scripts/lib/"{kendex-env,refresh-identity,gh-repo}.sh "$TMP_ROOT/scripts/lib/"
+cp "$SKILL_ROOT/scripts/lib/"{kendex-env,refresh-identity}.sh "$TMP_ROOT/scripts/lib/"
 chmod +x "$TMP_ROOT/scripts/pr-watch.sh"
 
 # Parametrized gh stub. It answers the watcher's three GraphQL reads (the
@@ -65,6 +65,10 @@ chmod +x "$TMP_ROOT/scripts/pr-watch.sh"
 #   STUB_COMMITS        the PR's listed commit count (default 1)
 #   STUB_CI_RAW         check-runs pages for the head commit
 #   STUB_CI_MORE        "yes" -> the CI suites answer another page
+#   STUB_POLICY_REPO   repository slug that owns the supplied policy files
+#   STUB_ROOT_SETTINGS, STUB_NESTED_SETTINGS  paths to published settings text
+#   STUB_POLICY_BLOB   if set, replace the root blob with this wire object
+#   STUB_BASE_REF      the PR's base ref (default main)
 #   STUB_CI_SUITE_FILTER_EMPTY "yes" -> the suite-name filter returns no
 #                       suites, as fleet#1298 did despite its CI check run
 #   STUB_READY_AT, STUB_REOPENED_AT, STUB_REREQUEST_AT  one timeline event
@@ -97,9 +101,15 @@ case "$*" in
     fi ;;
 esac
 [[ "${1:-}" == api && "${2:-}" == graphql ]] || { echo "unexpected gh command: $*" >&2; exit 1; }
-query="" prev="" request=""
+query="" prev="" request="" owner="" name=""
 for arg in "$@"; do
-  [[ "$prev" != -f || "$arg" != query=* ]] || query="${arg#query=}"
+  if [[ "$prev" == -f ]]; then
+    case "$arg" in
+      query=*) query="${arg#query=}" ;;
+      owner=*) owner="${arg#owner=}" ;;
+      name=*) name="${arg#name=}" ;;
+    esac
+  fi
   prev="$arg"
 done
 case "$*" in
@@ -130,8 +140,17 @@ if [[ "$kind" != round ]]; then
 fi
 ci="${STUB_CI_RAW:-}"
 [[ -n "$ci" ]] || ci='{"check_runs":[]}'
-answer="$(printf '%s\n' "$ci" | jq -nc --arg kind "$kind" --arg query "$query" --arg request "$request" '
+answer="$(printf '%s\n' "$ci" | jq -nc --arg kind "$kind" --arg query "$query" --arg request "$request" \
+  --arg repo "$owner/$name" --rawfile root "${STUB_ROOT_SETTINGS:-/dev/null}" \
+  --rawfile nested "${STUB_NESTED_SETTINGS:-/dev/null}" '
   def opt($v): if $v == "null" then null else $v end;
+  def blob($text): {__typename:"Blob", isBinary:false, isTruncated:false, text:$text};
+  def policy:
+    {url: "https://\($ENV.GH_HOST // "github.com")/\($repo)", defaultBranchRef:{name:"main"},
+     rootSettings: (if $ENV.STUB_POLICY_REPO != $repo then null
+       elif $ENV.STUB_POLICY_BLOB then $ENV.STUB_POLICY_BLOB | fromjson
+       elif $ENV.STUB_ROOT_SETTINGS then blob($root) else null end),
+     nestedSettings: (if $ENV.STUB_POLICY_REPO == $repo and $ENV.STUB_NESTED_SETTINGS then blob($nested) else null end)};
   def rows: ($ENV.STUB_OPEN_PRS // "[]") | try fromjson catch [];
   def generated: {pageInfo: {hasNextPage: (($ENV.STUB_THREADS_NEXTPAGE // "false") == "true")},
     nodes: [range(($ENV.STUB_UNRESOLVED // "0") | tonumber) | {isResolved: false}]};
@@ -177,7 +196,7 @@ answer="$(printf '%s\n' "$ci" | jq -nc --arg kind "$kind" --arg query "$query" -
       + (if has("state") then {state: (.state | if . == "open" then "OPEN" elif . == "closed" then "CLOSED" else . end)} else {} end)
       + (if has("draft") then {isDraft: .draft} else {} end)
       + (if (.head | type) == "object" and (.head | has("sha")) then {headRefOid: .head.sha} else {} end)
-      + {headRefName: (.head.ref? // null)}
+      + {headRefName: (.head.ref? // null), baseRefName: ($ENV.STUB_BASE_REF // "main")}
       + (if has("created_at") then {createdAt: .created_at} else {} end)
       + (if has("user") then {author: (.user | if type == "object"
           then {login: (if .type == "Bot" then .login | sub("\\[bot\\]$"; "") else .login end), __typename: (.type // "User")}
@@ -220,6 +239,9 @@ answer="$(printf '%s\n' "$ci" | jq -nc --arg kind "$kind" --arg query "$query" -
            | if $ENV.STUB_ROUND_QUEUED then .isInMergeQueue = ($ENV.STUB_ROUND_QUEUED == "true") else . end
            | if $ENV.STUB_ROUND_DROP then del(.[$ENV.STUB_ROUND_DROP]) else . end)} ) | from_entries)}}
    end) as $answer
+  | (if ($query | contains("rootSettings:object(expression:\"HEAD:kendex.settings.toml\")"))
+      and ($query | contains("nestedSettings:object(expression:\"HEAD:.kendex/settings.toml\")"))
+    then $answer | .data.repository += policy else $answer end) as $answer
   | if $kind != "round" and $ENV.STUB_REVIEW_RAW and (review_raw | has("errors"))
     then {errors: review_raw.errors} + $answer else $answer end')" || exit 1
 printf '%s\n' "$answer"
@@ -271,7 +293,7 @@ run_watch() {
   [[ -z "$env_list" ]] || IFS=';' read -ra env_args <<<"$env_list"
   set +e
   OUT=$(cd "$WATCH_CWD" && PATH="$TMP_ROOT/bin:$PATH" \
-    env GH_REPO=acme/widgets ${env_args[@]+"${env_args[@]}"} "$WATCH_BIN" "$@" 2>&1)
+    env GH_HOST=github.com GH_REPO=acme/widgets ${env_args[@]+"${env_args[@]}"} "$WATCH_BIN" "$@" 2>&1)
   RC=$?
   set -e
 }
