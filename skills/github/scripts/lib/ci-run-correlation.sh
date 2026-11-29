@@ -312,12 +312,14 @@ RULESET_CONTEXTS_JQ='
     "required_linear_history", "required_signatures",
     "required_status_checks", "tag_name_pattern", "update", "workflows"
   ] as $accounted
-  | .[]
+  | if type == "array" then .[] else {type: "invalid-response"} end
   | (.type // "") as $type
   | (select(($accounted | index($type)) == null) | "unnameable:" + $type)
   , (select($type == "required_status_checks")
-     | .parameters.required_status_checks[]?
-     | "ctx:" + (.context // ""))
+     | .parameters.required_status_checks
+     | if type == "array" and all(.[]; (.context | type == "string" and length > 0))
+       then .[] | "ctx:" + .context
+       else "unnameable:required_status_checks" end)
   , (select($type == "workflows")
      | if (.parameters.workflows | type) == "array" and (.parameters.workflows | length) > 0
        then .parameters.workflows[] | "workflow:" + tojson
@@ -350,8 +352,17 @@ required_contexts() {
         return 0
     fi
     if ! branch_json=$(gh api "repos/$path/branches/$base" 2>/dev/null) \
-        || ! jq -e 'type == "object" and has("protection")' >/dev/null 2>&1 <<<"$branch_json" \
-        || ! classic=$(jq -r '.protection.required_status_checks | (.contexts // []) + [(.checks // [])[] | .context] | .[] | "ctx:" + .' <<<"$branch_json" 2>/dev/null) \
+        || ! classic=$(jq -er '
+            def array_field($key):
+                if has($key) then .[$key] | if type == "array" then . else error("unreadable " + $key) end else [] end;
+            .protection
+            | if type != "object" or (has("enabled") and (.enabled | type) != "boolean") then error("unreadable protection")
+              elif has("required_status_checks") then .required_status_checks
+                | if type != "object" then error("unreadable status checks")
+                  else array_field("contexts") + [array_field("checks")[] | .context] end
+              else [] end
+            | map(if type == "string" and length > 0 then "ctx:" + . else error("unreadable context") end)
+            | join("\n")' <<<"$branch_json" 2>/dev/null) \
         || grep -q '^unnameable:' <<<"$rules"; then
         fallback=true
     fi
@@ -527,7 +538,7 @@ required_contexts() {
     printf '%s\n%s\n' "$rules" "$classic" | jq -R -s -c --argjson workflows "$bindings" --argjson fallback "$fallback" '
         (split("\n") | map(select(startswith("ctx:")) | ltrimstr("ctx:")) | unique) as $contexts
         | {state: "ready", contexts: $contexts, workflows: $workflows,
-           all_checks: ($fallback or (($contexts | length) == 0 and ($workflows | length) == 0))}'
+           all_checks: $fallback}'
 }
 
 # The `head-run: <ids>` line for a --check JSON (stdin): the run ids the CI

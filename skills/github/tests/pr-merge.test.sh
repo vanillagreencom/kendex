@@ -85,6 +85,46 @@ if [[ "${1-}" == --native ]]; then
   exit
 fi
 
+required_merge_contract() {
+  local cases case_json label rules branch checks verdict expected result merge
+  cases=$(required_merge_cases | jq -ce '.[]') || return 1
+  while IFS= read -r case_json; do
+    label=$(jq -er '.name' <<<"$case_json")
+    rules=$(jq -c 'if has("rules") then .rules else [] end' <<<"$case_json")
+    branch=$(jq -c '.branch' <<<"$case_json")
+    checks=$(jq -ce '.checks | map({name: .[0], state: (.[1] | ascii_upcase),
+      bucket: (.[1] | if . == "in_progress" then "pending" elif . == "failure" then "fail" else error("unknown check state") end)})' <<<"$case_json")
+    verdict=$(jq -er '.expected' <<<"$case_json")
+    merge=$(jq -r '.merge // false' <<<"$case_json")
+    case "$verdict" in
+      pass|none) expected='[true,[]]' ;;
+      pending|unreadable) expected='[false,["ci_pending"]]' ;;
+      fail) expected='[false,["ci_failed"]]' ;;
+      *) return 1 ;;
+    esac
+    build checks-exit:8 review:none post:MERGED merge-commit:merged-oid
+    W_ENV+=("STUB_CHECKS=$checks" "STUB_GATE_RULES=$rules" "STUB_CLASSIC_JSON=$branch")
+    [[ "$rules" != null ]] || W_ENV+=(STUB_RULES_EXIT=1)
+    [[ "$branch" != null ]] || W_ENV+=(STUB_BRANCH_EXIT=1)
+    result=$(run check)
+    assert_contains "$result" 'rc=0 out=' "$label returns readiness JSON"
+    assert_eq "$(jq -c '[.can_merge, [.issues[] | split(":")[0]]]' <"$TMPDIR/stdout")" \
+      "$expected" "$label readiness"
+    if [[ "$merge" == true ]]; then
+      result=$(run immediate)
+      assert_contains "$result" 'rc=0 out=' "$label merges"
+      assert_contains "$result" 'merge:squash,graphql:queue' "$label reaches the merge mutation"
+    fi
+  done <<<"$cases"
+}
+
+required_merge_contract
+if [[ "${1-}" == --required-set ]]; then
+  printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
+  [[ "$FAIL" -eq 0 ]]
+  exit
+fi
+
 # ci-classify-refusal and orch merge-pr consume the unknown: issue prefix.
 # The cause field distinguishes GitHub's UNKNOWN answer from an unreadable read.
 printf '\n \t\ngh: Server Error (HTTP 502)\nsecond diagnostic\n' >"$TMPDIR/mergeable.err"
@@ -122,7 +162,6 @@ pending checks block, transiently, one issue naming each|checks:pending2 checks-
 a failed check blocks permanently|checks:failed|check|0|merge=false transient=false $OPEN runs=- issues=[ci_failed: Lint (FAILURE)] warnings=[] $KEYS|blocked;head-run: none|calls=$CHECK auth=<unset>
 a red check the base branch does not require blocks nothing and is named as a warning|checks:optional-red required:Lint|check|0|merge=true transient=false $OPEN runs=- issues=[] warnings=[ci_optional_failed: CodeQL (FAILURE)] $KEYS|mergeable;head-run: none|calls=$CHECK auth=<unset>
 a red required context still blocks|checks:optional-red required:CodeQL|check|0|merge=false transient=false $OPEN runs=- issues=[ci_failed: CodeQL (FAILURE)] warnings=[] $KEYS|blocked;head-run: none|calls=$CHECK auth=<unset>
-a base that requires no context counts every check|checks:optional-red repo:no-rule|check|0|merge=false transient=false $OPEN runs=- issues=[ci_failed: CodeQL (FAILURE)] warnings=[] $KEYS|blocked;head-run: none|calls=$CHECK auth=<unset>
 a classic protection context supplies the required set too|checks:optional-red classic:Lint|check|0|merge=true transient=false $OPEN runs=- issues=[] warnings=[ci_optional_failed: CodeQL (FAILURE)] $KEYS|mergeable;head-run: none|calls=$CHECK auth=<unset>
 the legacy classic contexts array supplies it as well as checks[]|checks:optional-red classic-contexts:Lint|check|0|merge=true transient=false $OPEN runs=- issues=[] warnings=[ci_optional_failed: CodeQL (FAILURE)] $KEYS|mergeable;head-run: none|calls=$CHECK auth=<unset>
 a ruleset rule that gates on no check keeps the required set readable|checks:optional-red rule-type:pull_request|check|0|merge=true transient=false $OPEN runs=- issues=[] warnings=[ci_optional_failed: CodeQL (FAILURE)] $KEYS|mergeable;head-run: none|calls=$CHECK auth=<unset>
@@ -132,7 +171,7 @@ a ruleset read that errors discards the contexts classic protection did supply|c
 a branch-protection read that errors discards the contexts the ruleset did supply|checks:optional-red required:Lint branch:fail|check|0|merge=false transient=false $OPEN runs=- issues=[ci_failed: CodeQL (FAILURE)] warnings=[] $KEYS|blocked;head-run: none|calls=$CHECK auth=<unset>
 a required context that registered no check is pending, never a pass|checks:unregistered required:Lint|check|0|merge=false transient=true $OPEN runs=- issues=[ci_pending: Lint (missing)] warnings=[ci_optional_failed: CodeQL (FAILURE)] $KEYS|blocked;head-run: none|calls=$CHECK auth=<unset>
 an empty rollup with a required context is pending, not unconfigured|checks:none required:Lint|check|0|merge=false transient=true $OPEN runs=- issues=[ci_pending: Lint (missing)] warnings=[] $KEYS|blocked;head-run: none|calls=$CHECK auth=<unset>
-an empty rollup on a base that requires nothing stays unconfigured|checks:none|check|0|merge=true transient=false $OPEN runs=- issues=[] warnings=[ci_unconfigured: No status checks configured] $KEYS|mergeable;head-run: none|calls=$CHECK auth=<unset>
+an empty rollup on a base that requires nothing stays unconfigured|checks:none repo:no-rule|check|0|merge=true transient=false $OPEN runs=- issues=[] warnings=[ci_unconfigured: No status checks configured] $KEYS|mergeable;head-run: none|calls=$CHECK auth=<unset>
 an optional check still running blocks nothing either|checks:optional-pending checks-exit:8 required:Lint|check|0|merge=true transient=false $OPEN runs=- issues=[] warnings=[] $KEYS|mergeable;head-run: none|calls=$CHECK auth=<unset>
 a branch answer carrying no protection object is unreadable, so every check counts|checks:optional-red required:Lint repo:no-protection|check|0|merge=false transient=false $OPEN runs=- issues=[ci_failed: CodeQL (FAILURE)] warnings=[] $KEYS|blocked;head-run: none|calls=$CHECK auth=<unset>
 pending and failed together are not transient, both named|checks:mixed checks-exit:8|check|0|merge=false transient=false $OPEN runs=- issues=[ci_pending: Unit Tests (IN_PROGRESS);ci_failed: Lint (FAILURE)] warnings=[] $KEYS|blocked;head-run: none|calls=$CHECK auth=<unset>
@@ -291,11 +330,11 @@ a pull_request rule whose thread flag is missing is unverified, never a gate|che
 a pull_request rule whose stale flag is missing is unverified, never a gate|checks:ci-required post-auto approvals:1/true/null|auto|1|-|$UNVERIFIED
 a missing value in a rule beside a complete one is still unverified|checks:ci-required post-auto approvals:1/true/true,0/true/null|auto|1|-|$UNVERIFIED
 a ruleset read that fails refuses before an arm|checks:ci-required post-auto rules:fail|auto|1|-|pr-merge: merge-method-unreadable cause=rules|calls=$PRE auth=<unset>
---auto arms a PR whose required check is still pending: GitHub holds it|checks:pending2 checks-exit:8 post-auto approvals:1/true/true|auto|75|-|$ARMED
+--auto arms a PR whose required check is still pending: GitHub holds it|checks:pending2 checks-exit:8 post-auto classic:Cross-Platform approvals:1/true/true|auto|75|-|$ARMED
 --auto defers no reply-check blocker, which no GitHub rule holds an armed PR on|checks:ci-required replies:unreasoned post-auto approvals:1/true/true|auto|1|-|BLOCKED PR #123;review_replies:|calls=$CHECK auth=<unset>
 --auto refuses a reply check that reached no verdict as well|checks:ci-required replies:fail post-auto approvals:1/true/true|auto|1|-|BLOCKED PR #123;review_replies_unread:|calls=$CHECK auth=<unset>
 --auto refuses a PR whose state both lookups failed to read: its replies went unread|checks:ci-required state-err:401 post-auto approvals:1/true/true|auto|1|-|BLOCKED PR #123;gh_error:|calls=view:state,view:state auth=<unset>
-the same pending PR on a base requiring 0 approvals refuses before any mutation|checks:pending2 checks-exit:8 post-auto approvals:0/true/true|auto|1|-|$NO_APPROVAL
+the same pending PR on a base requiring 0 approvals refuses before any mutation|checks:pending2 checks-exit:8 post-auto classic:Cross-Platform approvals:0/true/true|auto|1|-|$NO_APPROVAL
 the immediate merge reads no approval rule: a base requiring 0 still merges|checks:ci-required post:MERGED merge-commit:merged-oid approvals:0/true/true|immediate|0|-|MERGED PR #123|calls=$PRE,merge:squash,graphql:queue auth=<unset>
 "
 

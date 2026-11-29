@@ -3670,6 +3670,82 @@ fn apply_refuses_the_verifications_as_transitions() {
 /// The pull request every `verify-pr` row names.
 const PR: u64 = 7;
 
+#[test]
+fn required_only_pull_request_follows_the_shared_merge_cases() {
+    let shell_fixture = include_str!("../../../github/tests/lib/pr-merge-world.sh");
+    let (_, body) = shell_fixture
+        .split_once("<<'REQUIRED_MERGE_CASES'\n")
+        .unwrap();
+    let (table, _) = body.split_once("\nREQUIRED_MERGE_CASES\n").unwrap();
+    let cases: Vec<Value> = serde_json::from_str(table).unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let label = case["name"].as_str().unwrap();
+        let mut gh = Github::bare();
+        let mut jobs = Vec::new();
+        let mut executions = Vec::new();
+        for (index, check) in case["checks"].as_array().unwrap().iter().enumerate() {
+            let id = 700 + index as u64;
+            let (state, conclusion) = match check[1].as_str().unwrap() {
+                "in_progress" => ("in_progress", Value::Null),
+                "failure" => ("completed", json!("failure")),
+                other => panic!("{label}: unhandled check state {other}"),
+            };
+            jobs.push(check_run_in(
+                Some(id),
+                id,
+                check[0].clone(),
+                state,
+                conclusion.clone(),
+            ));
+            executions.push(with(
+                run(id, HEAD, state, conclusion),
+                "event",
+                json!("pull_request"),
+            ));
+        }
+        if !jobs.is_empty() {
+            gh.answer(&workflows(1), workflows_page(1, &["active"]));
+        }
+        gh.pull(PR, HEAD, BASE, "OPEN")
+            .answer(&check_suites(HEAD, 1), check_suites_for(&jobs))
+            .answer(&check_runs(HEAD, 1), check_runs_page(jobs.len(), jobs))
+            .answer(&runs(HEAD, 1), runs_page(executions));
+        match case.get("rules") {
+            None => gh.answer(&rules(1), json!([])),
+            Some(Value::Null) => gh.fail(&rules(1)),
+            Some(value) => gh.answer(&rules(1), value.clone()),
+        };
+        if let Some(fields) = case["branch"].as_object() {
+            let mut answer = fixture("branch.json");
+            let answer_fields = answer.as_object_mut().unwrap();
+            answer_fields.remove("protection");
+            answer_fields.extend(fields.clone());
+            gh.answer(&branch(), answer);
+        } else {
+            gh.fail(&branch());
+        }
+
+        let expected = case["expected"].as_str().unwrap();
+        let (status, verdict) = match expected {
+            "none" | "pass" | "fail" => ("complete", Some(expected)),
+            "pending" | "unreadable" => (expected, None),
+            other => panic!("{label}: unhandled verdict {other}"),
+        };
+        let result = ok_result(&gh.verify_pr(PR, true));
+        assert_eq!(result["status"], status, "{label}: {result}");
+        assert_eq!(result["verdict"].as_str(), verdict, "{label}: {result}");
+        assert_eq!(
+            gh.state()["verification"]["verdict"].as_str(),
+            verdict,
+            "{label}"
+        );
+        if matches!(expected, "none" | "pass") {
+            assert!(checks(&result).is_empty(), "{label}: {result}");
+        }
+    }
+}
+
 /// Where the pull request's head moves to between two `verify-pr` calls:
 /// read by the second, unlike `MOVED`, which no row reads.
 const NEXT: &str = "d049a699ebe08c6b639fdc19855a7152ae768084";

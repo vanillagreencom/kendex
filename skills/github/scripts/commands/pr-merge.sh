@@ -283,9 +283,10 @@ Terminal and mutation rules:
   from its rulesets and classic protection. A red check outside that set is a
   ci_optional_failed: warning, which blocks nothing — GitHub merges over it. A
   required context that has registered no check on the head is ci_pending:
-  "<context> (missing)", the state GitHub itself is in while it waits. A base
-  that requires nothing, other unreadable protection or an unnameable rule
-  type counts every check. Required workflows contribute their check links
+  "<context> (missing)", the state GitHub itself is in while it waits. A
+  readable base that requires no checks has an empty required set. Other
+  unreadable protection or an unnameable rule type counts every check.
+  Required workflows contribute their check links
   from current completed runs on the head in the consumer repository.
   Their source repository, path and configured revision must be proved by
   the workflow file metadata. Distinct definitions cannot share an execution.

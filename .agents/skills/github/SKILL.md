@@ -103,7 +103,8 @@ The readiness check:
 - A pending required workflow or unregistered workflow jobs hold as ci_pending.
 - Unreadable workflow evidence refuses as ci_fetch_failed, even when every visible job passes.
 - A failed required workflow holds as ci_failed.
-- Other unreadable protection, unnameable rule types and a base that requires nothing count every check.
+- Readable protection with no required checks gives an empty required set.
+- Other unreadable protection and unnameable rule types count every check for `pr-merge`.
 - `--check`, the immediate merge and `--auto` run that readiness check.
 - `ci-classify-refusal` and `ci-rerun --required-only` read the same required set.
 - The orch runtime's `verify-pr` judges a head under `required_only` on that set, and otherwise counts every check.

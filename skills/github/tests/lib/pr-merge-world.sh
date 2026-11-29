@@ -92,6 +92,81 @@
 #          call saw, distinct values in order>`
 #   control optional mutant argv: the same row assertion must reject it
 
+# Shared with orch's verify integration suite. Each check pairs its name
+# with its Actions status or conclusion. A null branch or rules reply is
+# a transport failure. The two readers expose that failure differently.
+required_merge_cases() {
+  cat <<'REQUIRED_MERGE_CASES'
+[
+  {
+    "name": "five CodeQL checks on an unprotected base",
+    "branch": {"protection": {"enabled": false}},
+    "checks": [["Analyze (actions)", "in_progress"], ["Analyze (c-cpp)", "in_progress"],
+               ["Analyze (javascript-typescript)", "in_progress"], ["Analyze (python)", "in_progress"],
+               ["Analyze (rust)", "in_progress"]],
+    "expected": "pass",
+    "merge": true
+  },
+  {
+    "name": "red optional check on a base with no required checks",
+    "branch": {"protected": true, "protection": {"enabled": true}},
+    "checks": [["CodeQL", "failure"]],
+    "expected": "pass"
+  },
+  {
+    "name": "no CI configured",
+    "branch": {"protection": {"enabled": false}},
+    "checks": [],
+    "expected": "none"
+  },
+  {
+    "name": "running required ruleset check",
+    "branch": {"protection": {"enabled": false}},
+    "rules": [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "CI"}]}}],
+    "checks": [["CI", "in_progress"]],
+    "expected": "pending"
+  },
+  {
+    "name": "failed classic required check",
+    "branch": {"protected": true, "protection": {"enabled": true, "required_status_checks": {"contexts": ["CI"], "checks": []}}},
+    "checks": [["CI", "failure"]],
+    "expected": "fail"
+  },
+  {
+    "name": "branch protection read fails",
+    "branch": null,
+    "checks": [["CI", "in_progress"]],
+    "expected": "unreadable"
+  },
+  {
+    "name": "branch protection is missing",
+    "branch": {},
+    "checks": [["CI", "in_progress"]],
+    "expected": "unreadable"
+  },
+  {
+    "name": "branch protection is null",
+    "branch": {"protection": null},
+    "checks": [["CI", "in_progress"]],
+    "expected": "unreadable"
+  },
+  {
+    "name": "branch protection is an array",
+    "branch": {"protection": []},
+    "checks": [["CI", "in_progress"]],
+    "expected": "unreadable"
+  },
+  {
+    "name": "ruleset read fails",
+    "branch": {"protection": {"enabled": false}},
+    "rules": null,
+    "checks": [["CI", "in_progress"]],
+    "expected": "unreadable"
+  }
+]
+REQUIRED_MERGE_CASES
+}
+
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
 PR_MERGE="$REPO_ROOT/skills/github/scripts/commands/pr-merge.sh"
