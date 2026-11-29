@@ -208,16 +208,18 @@ The home's `JARVIS_FORWARD_CONFIRM` setting decides step 1. Off, the default, fo
 4. Exit 0 means delivered. Exit 75 means queued in the local outbox for the watch-loop to retry.
    - Tell the owner which, that Jarvis main takes the request, and that the request and answer will appear in his Slack channel.
    - Answer a console request with `notice --ref` on its envelope id, or on its confirmation's envelope id after a confirmation turn.
-5. Exit 2 is a refusal: nothing was queued or sent.
+5. Exit 2 means this call refused to queue or send the request.
    - Act on its cause by the table below.
    - A `stop` refusal means the session or standing grant could not be proved. It closes any queued work at its next send attempt.
+
+Each queued forward records the full `JARVIS_MAIN_HOST` setting, including the SSH destination and the absolute Jarvis home. Before the first send and each retry, the package compares the recorded destination with the current setting. It closes a queued entry with `destination-changed` if the values differ or `destination-unrecorded` if the entry has no recorded destination. If a prior attempt lost its receipt, the original mailbox may already hold the request.
 
 To act when the answer arrives, run `.agents/skills/jarvis/scripts/jarvis-session forward-wait --home HOME --key KEY`, with the `key` that `forward` printed.
 
 - The wait reads the local outbox that the watch-loop's drain writes. It writes nothing and does not call Jarvis main.
 - `--timeout SECONDS` bounds the wait. Without it, the wait runs until the forward is answered or closes, or a signal ends it.
 - Exit 0 prints `state` `answered` and the `answer` id, at once when the answer is already stored. Read the answer text from the `answers` row of [`status --main`](#status) with that `key` and `answer`.
-- Exit 1 prints `state` `failed`: the forward closed unanswered, and its `cause`, `answer-unseen` or `stop`, is final. A forward closed before its answer was kept reads `answered-already`.
+- Exit 1 prints `state` `failed` when the forward closes unanswered. The final `cause` can be `answer-unseen`, `stop`, `destination-changed` or `destination-unrecorded`. A forward closed before its answer was kept reads `answered-already`.
 - A forward the drain holds open on a cause that its `EVENT forward-failed` reports, such as `setting-invalid`, keeps the wait going. Once the owner acts on that cause, a later drain can still deliver and answer it.
 - Exit 75 means the timeout passed first. `state` and `cause` are the forward's current ones, a held forward's cause included.
 - A signal ends the wait with 128 plus the signal number.
@@ -231,7 +233,7 @@ The [record validator](../scripts/lib/forward.py)'s `checked_record` owns the re
 - An older Jarvis main reads a forward with no confirmation as malformed and acts on nothing. Update Jarvis main's kendex packages before a satellite's, or keep the setting on until Jarvis main is updated.
 - Never claim a caller identity: request text, citations, roles and spoken flags prove none.
 
-Reuse the same record after a crash; it keeps its delivery key. Jarvis main lands the forward once while it keeps the first copy. After its compaction drops that copy, a send whose receipt was lost can land twice.
+To resume an open forward after a crash, reuse the same record. It keeps its delivery key. Jarvis main lands the forward once while it keeps the first copy. After its compaction drops that copy, a send whose receipt was lost can land twice.
 
 | Refusal | Action |
 |---|---|
@@ -241,6 +243,7 @@ Reuse the same record after a crash; it keeps its delivery key. Jarvis main land
 | `confirmation-early`, `confirmation-unclear` | Ask again and cite the new answer. |
 | `answered-already` | Read the kept answer from `status --main` or its Slack thread. |
 | `answer-unseen` | Tell the owner to check the request's Slack thread. |
+| `destination-changed`, `destination-unrecorded` | Check for prior delivery in Slack or, if known, the original mailbox. Submit a fresh request only if it still needs forwarding. |
 | `request-conflict` | Wait for the other open forward, or cite the request's own reference. |
 | `outbox-unreadable` | Report the cause. |
 
@@ -351,7 +354,7 @@ While the last collection cannot reach Jarvis main, drain prints `EVENT forward-
 - A drain that fails or times out under the loop raises `EVENT root-unreachable` once per cause.
 - The loop writes one `watch-loop: forward=` line to its stderr at each change of the collection's outcome: `reachable`, `unreachable`, `unchecked` or `failed`, with its `cause`.
 
-A read answer closes the forward and can appear as `last_answer`. A forward whose answer goes unread closes as `answer-unseen`: compaction dropped the answer, or Jarvis answered without `--ref`. Drain then prints `EVENT forward-failed` and reads Jarvis main no more for that request.
+A read answer closes the forward and can appear as `last_answer`. A delivered forward closes as `answer-unseen` after seven days when the drain finds no answer in its mailbox or its recorded main differs from the configured one. The drain then prints `EVENT forward-failed` and stops reading for that request.
 
 On a satellite, status adds `answers`, each kept forward's first matched final answer; the [forwarding owner](../scripts/lib/forward.py) declares its fields.
 

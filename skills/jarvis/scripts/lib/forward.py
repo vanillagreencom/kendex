@@ -57,10 +57,9 @@ cd -- "$1"
 # The host refusal keys a forward names as its cause; any other refusal takes
 # the operation's own cause.
 HOST_CAUSES = ("mailbox-missing", "overseer-absent", "overseer-unreadable")
-# Causes the drain reports as `forward-failed`. The first four leave the
-# forward open, and a later drain's retry or read can still deliver and answer
-# it; only answer-unseen and stop close one.
-FAILURES = ("mailbox-missing", "send-failed", "setting-invalid", "receipts-missed", "answer-unseen", "stop")
+# Causes the drain reports as `forward-failed`, including terminal refusals.
+FAILURES = ("mailbox-missing", "send-failed", "setting-invalid", "receipts-missed", "answer-unseen", "stop",
+            "destination-changed", "destination-unrecorded")
 # The standard library has no portable file-change notice, so a wait reads
 # the outbox at this period: a local read, beside the drain's 5 s cadence
 # while an answer is due.
@@ -326,6 +325,10 @@ def close(entry, now, cause=None):
         entry["cause"] = cause
 
 
+def answer_expired(entry, now):
+    return now - entry["delivered_at"] >= ANSWER_WAIT_DAYS * 86400
+
+
 def replaced(state, first):
     """Record the main to-overseer's FIRST id; True when it names another mailbox.
 
@@ -370,6 +373,7 @@ class Forwarder:
         self.bash, self.home = bash, home
         self.settings = watch.config(bash, home)
         self.role = watch.role(self.settings)
+        self.destination = self.settings["JARVIS_MAIN_HOST"]
         confirmation = self.settings["JARVIS_FORWARD_CONFIRM"]
         self.forward_confirm = confirmation if confirmation in ("off", "on") else "invalid"
         self.outbox = Outbox(home, directory)
@@ -384,7 +388,7 @@ class Forwarder:
         """Verify the grant in the shell settings file selected by its originating forward."""
         if self.forward_confirm != "on":
             return False
-        scope = (self.home + "\n" + self.settings["JARVIS_MAIN_HOST"]).encode()
+        scope = (self.home + "\n" + self.destination).encode()
         key = "fleet.forward:" + hashlib.sha256(scope).hexdigest()
         confirmation = grant["confirmation"]
         return confirmation["key"] == key and saved_standing(grant["path"], confirmation)
@@ -436,17 +440,30 @@ class Forwarder:
 
     def send(self, keys=None):
         """Deliver each queued entry, oldest first, stopping at an unreachable main."""
-        queued = [entry for entry in self.outbox.read()["entries"]
-                  if entry_state(entry) == "queued" and (keys is None or entry["key"] in keys)
-                  and (entry.get("last_attempt") is None
-                       or watch.epoch() - entry["last_attempt"]["at"] >= watch.FORWARD_EVERY_SECS)]
+        queued, refused = [], {}
+        now = watch.epoch()
+        for entry in self.outbox.read()["entries"]:
+            if entry_state(entry) != "queued" or (keys is not None and entry["key"] not in keys):
+                continue
+            destination = entry.get("destination")
+            if destination != self.destination:
+                # A legacy row gives no evidence of which main was approved.
+                refused[entry["key"]] = "destination-changed" if destination else "destination-unrecorded"
+            elif (entry.get("last_attempt") is None
+                  or now - entry["last_attempt"]["at"] >= watch.FORWARD_EVERY_SECS):
+                queued.append(entry)
+        if refused:
+            with self.outbox.locked() as state:
+                for entry in state["entries"]:
+                    if entry["key"] in refused and entry_state(entry) == "queued":
+                        close(entry, now, refused[entry["key"]])
         if not queued:
             return
         fresh = {entry["key"] for entry in queued if entry.get("after") is None}
         stopped = self.take_cursor(fresh) if fresh else None
         unreachable = False
         for entry in queued:
-            if ((entry.get("session") and not live_session(entry["session"], self.settings["JARVIS_MAIN_HOST"]))
+            if ((entry.get("session") and not live_session(entry["session"], self.destination))
                     or (entry.get("standing") and not self.active_standing(entry["standing"]))):
                 with self.outbox.locked() as state:
                     current = find(state, entry["key"])
@@ -497,8 +514,23 @@ class Forwarder:
         receipt lost, so its answer is read too and closes it.
         """
         state = self.outbox.read()
+        now = watch.epoch()
+        # A different main cannot supply an answer, so expire those rows locally.
+        expired = {entry["key"] for entry in state["entries"] if entry_state(entry) in ("delivered", "read")
+                   and "destination" in entry and entry["destination"] != self.destination
+                   and answer_expired(entry, now)}
+        if expired:
+            with self.outbox.locked() as current:
+                for entry in current["entries"]:
+                    if entry["key"] in expired and entry_state(entry) in ("delivered", "read"):
+                        close(entry, now, "answer-unseen")
+
+        # Bound forwards only read the mailbox they were sent to. An older
+        # delivered row keeps its existing read path because it cannot retry.
         keys = {entry["key"] for entry in state["entries"] if entry_state(entry) != "closed"
-                and entry.get("after") is not None and entry.get("attempts", 0) > 0}
+                and entry.get("after") is not None and entry.get("attempts", 0) > 0
+                and (entry.get("destination") == self.destination
+                     or ("destination" not in entry and entry_state(entry) != "queued"))}
         if not keys:
             return
         after = min(entry["after"] for entry in state["entries"] if entry["key"] in keys)
@@ -560,7 +592,7 @@ class Forwarder:
                     entry["read"] = True
                 elif line is not None:
                     entry["cause"] = "main-unread"
-                if now - entry["delivered_at"] >= ANSWER_WAIT_DAYS * 86400:
+                if answer_expired(entry, now):
                     close(entry, now, "answer-unseen")
             if latest is not None:
                 state["last_answer"] = latest[1]
@@ -667,10 +699,11 @@ class Forwarder:
                    for each in state["entries"]):
                 raise Refusal("request-conflict", request["ref"])
             if entry is None:
-                # The text is frozen here: every retry sends the same bytes
-                # under one key, citing the first confirmation.
+                # Freeze what the first confirmation covers: the bytes, key
+                # and full main setting (SSH destination and absolute home).
                 state["entries"].append({
                     "key": key, "request": request["ref"], "request_at": request["at"], "request_sha256": digest,
+                    "destination": self.destination,
                     "confirmation": confirmation and confirmation["ref"],
                     "confirmed_at": confirmation and confirmation["at"],
                     "text": "forwarded-confirmation: caller=unproved\nrequest-text: "

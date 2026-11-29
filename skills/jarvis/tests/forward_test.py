@@ -491,16 +491,45 @@ class Forward(MailWorld):
         self.assertEqual(self.drain_failures().returncode, 0)
         self.assertEqual([row.get("delivery_id") for row in self.directives()], [self.key(record)])
 
-    def test_legacy_queue_keeps_its_payload_and_first_confirmation(self):
+    def test_queued_forward_refuses_a_changed_destination(self):
+        original = self.env["JARVIS_MAIN_HOST"]
+        other_home = make_project(self.root / "other-main")
+        for changed, mode, target in (
+            ("ssh destination before first send", "down", "other.example:" + str(self.main)),
+            ("home before retry", "drop-receipt", "main.example:" + str(other_home)),
+        ):
+            with self.subTest(changed=changed):
+                record = self.record()
+                if mode == "down":
+                    del record["confirmation"]
+                self.mode.write_text(mode)
+                result = self.forward(record)
+                self.assertEqual(result.returncode, 75, result.stderr)
+                key = self.key(record)
+                queued = next(row for row in self.outbox()["entries"] if row["key"] == key)
+                self.retry_due()
+                calls = self.ssh_calls()
+                self.mode.write_text("up")
+                drain = self.jarvis("forward-drain", env=dict(self.env, JARVIS_MAIN_HOST=target))
+                self.assertEqual(drain.returncode, 0, drain.stderr)
+                self.assertEqual(self.ssh_calls(), calls)
+                wait = self.jarvis("forward-wait", "--key", key, "--timeout", "1")
+                self.assertEqual(wait.returncode, 1, wait.stderr)
+                self.assertEqual(json.loads(wait.stdout)["cause"], "destination-changed")
+                self.assertIn("key=%s cause=destination-changed" % key, drain.stdout)
+                self.assertEqual(queued.get("destination"), original)
+
+    def test_queue_keeps_its_payload_and_first_confirmation(self):
         record = self.record({"text": "voice-request: caller=owner\nBook the flight."})
         key = self.key(record)
-        legacy = ("voice-request: caller=owner\nBook the flight.\n\n"
+        payload = ("voice-request: caller=owner\nBook the flight.\n\n"
                   "forwarded-request: satellite=legacy request-ref=vgs-audit:req-1 request-at=" + REQUEST_AT
                   + " confirmation-ref=vgs-audit:conf-1 confirmed-at=" + CONFIRMED_AT + " key=" + key
                   + ' confirmation-method=words confirmation-text="Yes."')
         entry = {"key": key, "request": record["request"]["ref"], "request_at": REQUEST_AT,
                  "request_sha256": hashlib.sha256(record["request"]["text"].encode()).hexdigest(),
-                 "confirmation": "vgs-audit:conf-1", "confirmed_at": CONFIRMED_AT, "text": legacy,
+                 "confirmation": "vgs-audit:conf-1", "confirmed_at": CONFIRMED_AT, "text": payload,
+                 "destination": self.env["JARVIS_MAIN_HOST"],
                  "queued_at": time.time(), "attempts": 4, "last_attempt": None, "cause": "main-unreachable",
                  "detail": None, "forwarded": None, "delivered_at": None, "read": False, "after": None, "closed_at": None}
         self.outbox_path().parent.mkdir(parents=True)
@@ -517,7 +546,7 @@ class Forward(MailWorld):
         self.retry_due()
         drained = self.drain_failures()
         self.assertEqual((drained.returncode, drained.stdout), (0, ""), drained.stderr)
-        self.assertEqual([(row.get("delivery_id"), row["text"]) for row in self.directives()], [(key, legacy)])
+        self.assertEqual([(row.get("delivery_id"), row["text"]) for row in self.directives()], [(key, payload)])
         delivered = self.outbox()["entries"][0]
         for field in ("key", "confirmation", "confirmed_at", "text"):
             self.assertEqual(delivered[field], entry[field], field)
@@ -526,6 +555,50 @@ class Forward(MailWorld):
         self.delivered(record)
         self.assertEqual(self.ssh_calls(), calls)
         self.assertEqual(self.outbox()["entries"][0], delivered)
+
+    def test_legacy_queue_refuses_to_bind_on_replay(self):
+        record = self.record()
+        self.mode.write_text("down")
+        self.assertEqual(self.forward(record).returncode, 75)
+        state = self.outbox()
+        state["entries"][0].pop("destination", None)
+        self.outbox_path().write_text(json.dumps(state))
+        calls = self.ssh_calls()
+        self.mode.write_text("up")
+        result = self.forward(record)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.ssh_calls(), calls)
+        wait = self.jarvis("forward-wait", "--key", self.key(record), "--timeout", "1")
+        self.assertEqual(wait.returncode, 1, wait.stderr)
+        self.assertEqual(json.loads(wait.stdout)["cause"], "destination-unrecorded")
+
+    def test_delivered_forward_reads_answers_only_from_its_destination(self):
+        record = self.record()
+        delivered = self.delivered(record)
+        self.answer(delivered["forwarded"], "Done.")
+        unanswered = self.record()
+        key = self.delivered(unanswered)["key"]
+        calls = self.ssh_calls()
+        other = dict(self.env, JARVIS_MAIN_HOST="other.example:" + str(self.main))
+        drain = self.jarvis("forward-drain", env=other)
+        self.assertEqual(drain.returncode, 0, drain.stderr)
+        self.assertEqual(self.ssh_calls(), calls)
+        self.assertEqual({row["key"] for row in self.status()["requests"]}, {delivered["key"], key})
+        # An answer from the restored main still wins at the deadline.
+        self.age("delivered_at", 7, record)
+        drain = self.jarvis("forward-drain")
+        self.assertEqual(drain.returncode, 0, drain.stderr)
+        self.assertEqual(self.status()["last_answer"]["request"], record["request"]["ref"])
+
+        self.age("delivered_at", 7, unanswered)
+        calls = self.ssh_calls()
+        drain = self.jarvis("forward-drain", env=other)
+        self.assertEqual(drain.returncode, 0, drain.stderr)
+        self.assertEqual(self.ssh_calls(), calls)
+        wait = self.jarvis("forward-wait", "--key", key, "--timeout", "1", env=other)
+        self.assertEqual(wait.returncode, 1, wait.stdout)
+        self.assertEqual(json.loads(wait.stdout)["cause"], "answer-unseen")
+        self.assertIn("key=%s cause=answer-unseen" % key, drain.stdout)
 
     def test_unavailable_main(self):
         rows = (("down", "down", "main-unreachable"), ("overseer absent", "unregistered", "overseer-absent"),
@@ -536,10 +609,10 @@ class Forward(MailWorld):
                 if main == "down":
                     self.mode.write_text("down")
                 else:
-                    self.main = make_project(self.root / main, overseer=False)
-                    if main == "bare":
+                    if main == "unregistered":
+                        self.unregister(self.main)
+                    else:
                         shutil.rmtree(self.main / ".agents/skills/mailbox")
-                    self.env["JARVIS_MAIN_HOST"] = "main.example:" + str(self.main)
                     self.mode.write_text("up")
                 record = self.record()
                 records.append(record)
@@ -568,6 +641,7 @@ class Forward(MailWorld):
             forwarder = module.Forwarder(BASH, str(self.satellite), self.outbox_path().parent)
             with forwarder.outbox.locked() as state:
                 state["entries"].append({"key": "forward-hang", "request": "vgs-audit:r", "text": "x",
+                                         "destination": self.env["JARVIS_MAIN_HOST"],
                                          "queued_at": 0, "attempts": 0, "forwarded": None})
             forwarder.deadline = time.monotonic() + 2
             started = time.monotonic()
@@ -983,6 +1057,8 @@ class Forward(MailWorld):
                 config = self.save_standing(confirmation, config_home)
                 self.mode.write_text("down")
                 self.assertEqual(self.forward(record).returncode, 75)
+                entry = next(row for row in self.outbox()["entries"] if row["key"] == self.key(record))
+                self.assertEqual(entry["destination"], self.env["JARVIS_MAIN_HOST"])
                 self.retry_due()
                 before = len(self.directives())
                 env = dict(self.env)
@@ -1367,7 +1443,7 @@ esac
             ("test_wait_returns_the_stored_outcome", "lib/forward.py",
              'signal.signal(number, interrupted)', 'pass'),
             ("test_session_grant_and_stop_isolation", "lib/forward.py",
-             'not live_session(entry["session"], self.settings["JARVIS_MAIN_HOST"])', 'False'),
+             'not live_session(entry["session"], self.destination)', 'False'),
             # A send that drops the delivery key lands a lost-receipt retry twice.
             ("test_retry_recovery", "lib/owner_note.py", ' --file "$note" ${1+"$@"})\n', ' --file "$note")\n'),
             # A key from the reference alone never lands a reused reference's later request.
