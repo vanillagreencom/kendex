@@ -1817,7 +1817,7 @@ pub(super) fn close_owned_resources(
             item: r.item.clone(),
         });
     }
-    let open = intents(path, doc)?;
+    let open = journal::intents_matching(path, doc, Intent::open)?;
     refuse_other_close(path, &open, &r.item, r.kind())?;
     match open_intent(&open, EffectOp::CloseResources, &r.item)? {
         Standing::Clear => {}
