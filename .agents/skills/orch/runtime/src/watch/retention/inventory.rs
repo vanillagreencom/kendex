@@ -4,13 +4,13 @@
 //! program supply the proof for each candidate.
 
 use std::cell::OnceCell;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use agent_runtime::host;
-use agent_runtime::process;
+use agent_runtime::process::{self, CommandLine};
 use agent_runtime::reading::{Reading, Unreadable};
 use serde::Serialize;
 
@@ -79,10 +79,16 @@ fn runtime_argv(words: &[String]) -> bool {
         .is_some_and(runtime_name)
 }
 
-fn runtime_pids(rows: Vec<process::Row>) -> BTreeSet<u32> {
+enum CommandProblem {
+    MissingRow,
+    Empty,
+    Unreadable(io::Error),
+}
+
+fn runtime_pids(rows: Vec<process::Row>) -> BTreeMap<u32, CommandProblem> {
     rows.into_iter()
         .filter(|row| runtime_name(&row.name))
-        .map(|row| row.pid)
+        .map(|row| (row.pid, CommandProblem::MissingRow))
         .collect()
 }
 
@@ -180,7 +186,7 @@ pub fn read(root: &Path, parse_launch: impl Fn(&[String]) -> Option<Launch>) -> 
         root,
         parse_launch,
         process::table,
-        process::command_lines,
+        process::command_line_readings,
         process::identity,
     )
 }
@@ -189,7 +195,7 @@ fn read_with(
     root: &Path,
     parse_launch: impl Fn(&[String]) -> Option<Launch>,
     read_table: impl FnOnce() -> Result<Vec<process::Row>, Unreadable>,
-    read_commands: impl FnOnce() -> Result<Vec<(u32, Vec<String>)>, Unreadable>,
+    read_commands: impl FnOnce() -> Result<Vec<(u32, CommandLine)>, Unreadable>,
     read_identity: impl Fn(u32) -> Reading<process::Identity>,
 ) -> Proof {
     let mut proof = Proof {
@@ -225,31 +231,60 @@ fn read_with(
     let own = std::process::id();
     let uid = OnceCell::new();
     runtime_pids.remove(&own);
-    for (pid, words) in commands {
-        let listed = runtime_pids.remove(&pid);
-        if pid != own && (listed || runtime_argv(&words)) && watch_run(&words) {
-            // The process reader decodes argv as text. A lossy word cannot
-            // prove that this watch reaches a different mailbox.
-            let launch = if words.iter().any(|word| word.contains('\u{fffd}')) {
-                Some(Launch::default())
-            } else {
-                parse_launch(&words)
-            };
-            if let Some(launch) = launch {
-                inspect(&mut proof, &requested, &uid, pid, launch);
+    for (pid, command) in commands {
+        if pid == own {
+            continue;
+        }
+        let problem = match command {
+            CommandLine::Arguments(words) => {
+                let listed = runtime_pids.remove(&pid).is_some();
+                if (listed || runtime_argv(&words)) && watch_run(&words) {
+                    // A lossy argument cannot prove the watch reaches a different mailbox.
+                    let launch = if words.iter().any(|word| word.contains('\u{fffd}')) {
+                        Some(Launch::default())
+                    } else {
+                        parse_launch(&words)
+                    };
+                    if let Some(launch) = launch {
+                        inspect(&mut proof, &requested, &uid, pid, launch);
+                    }
+                }
+                continue;
             }
+            CommandLine::Empty => CommandProblem::Empty,
+            CommandLine::Unreadable(error) => CommandProblem::Unreadable(error),
+        };
+        if let Some(pending) = runtime_pids.get_mut(&pid) {
+            *pending = problem;
         }
     }
-    for pid in runtime_pids {
-        match read_identity(pid) {
-            Reading::Gone => {}
-            Reading::Live(_) | Reading::Unreadable { .. } => {
-                proof.incomplete(format!("watch-command-unreadable pid={pid}"));
-            }
-        }
+    // Inspect readable launches before rechecking whether any remaining candidate has exited.
+    for (pid, problem) in runtime_pids {
+        incomplete_command(&mut proof, pid, read_identity(pid), problem);
     }
     proof.watches.sort_by_key(|watch| watch.pid);
     proof
+}
+
+fn incomplete_command(
+    proof: &mut Proof,
+    pid: u32,
+    identity: Reading<process::Identity>,
+    problem: CommandProblem,
+) {
+    let identity = match identity {
+        Reading::Gone => return,
+        Reading::Live(identity) => format!("Live start={}", identity.start),
+        Reading::Unreadable { cause } => format!("Unreadable identity-cause={cause}"),
+    };
+    let command = match problem {
+        CommandProblem::MissingRow => "missing-row".to_owned(),
+        CommandProblem::Empty => "empty".to_owned(),
+        CommandProblem::Unreadable(error) => format!("io-error command-line-cause={error}"),
+    };
+    proof.incomplete(format!(
+        "watch-command-unreadable pid={pid} command-line={command} identity={identity}"
+    ));
 }
 
 #[cfg(test)]
