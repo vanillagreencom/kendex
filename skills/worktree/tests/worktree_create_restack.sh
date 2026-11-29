@@ -657,10 +657,11 @@ done <<<"$ROWS"
 
 # Activity admission belongs to reuse, before either remote fast-forward or
 # base restack. An absent orch remains a supported standalone installation.
-# Copy the package, never its dependencies.
+# Copy the worktree skill and its required GitHub library, leaving orch absent.
 saved_activity_script="$WORKTREE_SCRIPT"
 mkdir -p "$TMP_ROOT/activity-packages"
 cp -R "$PACKAGE_DIR" "$TMP_ROOT/activity-packages/worktree"
+cp -R "$PACKAGE_DIR/../github" "$TMP_ROOT/activity-packages/github"
 WORKTREE_SCRIPT="$TMP_ROOT/activity-packages/worktree/scripts/worktree"
 build activity-standalone plain
 standalone_rc=0
@@ -862,8 +863,10 @@ done
 
 # Only the edit row runs against this copy. Its assertion must see the index
 # bytes actually replace the planted user edit, not merely another refusal.
-configured_control="$TMP_ROOT/configured-control"
+mkdir -p "$TMP_ROOT/configured-control"
+configured_control="$TMP_ROOT/configured-control/worktree"
 cp -R -- "$PACKAGE_DIR" "$configured_control"
+cp -R -- "$PACKAGE_DIR/../github" "$TMP_ROOT/configured-control/github"
 configured_mutant="$configured_control/scripts/worktree"
 configured_links="$configured_control/scripts/lib/links.sh"
 for mutation in dirty comparison symlink unlink; do
@@ -972,6 +975,7 @@ done
 saved_script="$WORKTREE_SCRIPT"
 mkdir -p "$TMP_ROOT/prepared-control"
 cp -R "$PACKAGE_DIR" "$TMP_ROOT/prepared-control/worktree"
+cp -R "$PACKAGE_DIR/../github" "$TMP_ROOT/prepared-control/github"
 WORKTREE_SCRIPT="$TMP_ROOT/prepared-control/worktree/scripts/worktree"
 prepared_from='remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" 2>/dev/null || true'
 prepared_to=": # $prepared_from"
@@ -997,6 +1001,7 @@ echo "=== must-fail control: with the emission cut, a completed restack records 
 build map-mutant clean
 mkdir -p "$ROOT/pkg"
 cp -R "$PACKAGE_DIR" "$ROOT/pkg/worktree"
+cp -R "$PACKAGE_DIR/../github" "$ROOT/pkg/github"
 mutant_script="$ROOT/pkg/worktree/scripts/worktree"
 assert_eq "$(grep -c 'emit_restack_rebase_map "\$WT_PATH"' "$mutant_script")" "3" \
   "control finds every restack map emission to remove"
@@ -1091,6 +1096,7 @@ kept_cut='elif [[ "$RESTACK" != true && "$REPLAY" != true && "$(git -C "$WT_PATH
 build kept-mutant cloud cloud-push advance-main reuse
 mkdir -p "$ROOT/pkg"
 cp -R "$PACKAGE_DIR" "$ROOT/pkg/worktree"
+cp -R "$PACKAGE_DIR/../github" "$ROOT/pkg/github"
 kept_mutant="$ROOT/pkg/worktree/scripts/worktree"
 assert_eq "$(grep -cF "$kept_arm" "$kept_mutant" || true)" "1" "control finds the kept-head arm"
 F="$kept_arm" T="$kept_cut" perl -0pi -e 's/\Q$ENV{F}\E/$ENV{T}/' -- "$kept_mutant"
@@ -1121,6 +1127,7 @@ keep_control() { # LABEL FIXTURE CHECK_CALL
   build "keep-$label" $fixture
   mkdir -p "$ROOT/pkg"
   cp -R "$PACKAGE_DIR" "$ROOT/pkg/worktree"
+  cp -R "$PACKAGE_DIR/../github" "$ROOT/pkg/github"
   mutant="$ROOT/pkg/worktree/scripts/worktree"
   assert_eq "$(F="$call" perl -0ne 'print scalar(() = /\Q$ENV{F}\E/g)' -- "$mutant")" "1" "$label control finds its exit's check"
   F="$call" perl -0pi -e '$t = $ENV{F}; $t =~ s/report_reused_worktree$/report_created_worktree; exit 0/; s/\Q$ENV{F}\E/$t/' -- "$mutant"

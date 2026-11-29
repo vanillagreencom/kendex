@@ -11,7 +11,8 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
-WORKTREE_SCRIPT="${WORKTREE_SCRIPT:-$(cd "$TEST_DIR/.." && pwd)/scripts/worktree}"
+PACKAGE_DIR="$(cd "$TEST_DIR/.." && pwd)"
+WORKTREE_SCRIPT="${WORKTREE_SCRIPT:-$PACKAGE_DIR/scripts/worktree}"
 TMP_ROOT="$(mktemp -d)" || { echo "worktree_create_active_guard: scratch=mktemp-failed" >&2; exit 1; }
 [[ -d $TMP_ROOT && ! -L $TMP_ROOT ]] || { echo "worktree_create_active_guard: scratch=not-a-directory value=[$TMP_ROOT]" >&2; exit 1; }
 TMP_ROOT="$(cd -- "$TMP_ROOT" && pwd -P)" || { echo "worktree_create_active_guard: scratch=resolve-failed" >&2; exit 1; }
@@ -19,7 +20,7 @@ trap 'rm -rf -- "${TMP_ROOT:?}"' EXIT
 # The real git, resolved before any row puts a stub ahead of it on PATH.
 REAL_GIT="$(command -v git)"
 CASE="${1:-all}"
-[[ "$CASE" == all || "$CASE" == native-ownership ]] || exit 2
+[[ "$CASE" == all || "$CASE" == native-ownership || "$CASE" == forge-selection ]] || exit 2
 
 PASS=0
 FAIL=0
@@ -81,6 +82,14 @@ if [[ -f "${GH_STATE:?}/gh-hint" ]]; then
   printf 'hint: if you need to wait for this pull request to be reviewed, merged, or closed\n' >&2
 fi
 case "${1:-}:${2:-}" in
+  auth:status)
+    if [[ -f "${GH_STATE:?}/auth-unreadable" ]]; then exit 43; fi
+    if [[ -f "$GH_STATE/enterprise" && "$*" == *" --hostname enterprise.example "* ]]; then
+      printf '%s\n' '{"hosts":{"enterprise.example":[]}}'
+    else
+      printf '%s\n' '{"hosts":{}}'
+    fi
+    ;;
   pr:list)
     if [[ -f "${GH_STATE:?}/fail-gh" ]]; then
       printf 'simulated gh failure\n' >&2
@@ -97,6 +106,9 @@ case "${1:-}:${2:-}" in
       fi
     fi
     if [[ "$want_state" == open && -f "${GH_STATE:?}/open-pr" ]]; then
+      if [[ -f "$GH_STATE/expected-repo" && "$selected_repo" != "$(<"$GH_STATE/expected-repo")" ]]; then
+        exit 44
+      fi
       printf '42\thttps://example.test/pull/42\n'
     fi
     ;;
@@ -119,7 +131,15 @@ case "${1:-}:${2:-}" in
     ;;
 esac
 STUB
-  chmod +x "$root/bin/gh"
+  cat >"$root/bin/ssh" <<'STUB'
+#!/bin/bash
+if [[ "$*" == "-G github-fixture" ]]; then
+  printf 'hostname github.com\n'
+else
+  exit 1
+fi
+STUB
+  chmod +x "$root/bin/gh" "$root/bin/ssh"
 }
 
 # --- create against active work: one table -------------------------------------
@@ -214,6 +234,28 @@ step() {
     other-forge)
       git -C "$MAIN" config --add "url.$ROOT/origin.git.insteadOf" https://gitlab.example/fixture/repo.git
       git -C "$MAIN" remote set-url origin https://gitlab.example/fixture/repo.git
+      ;;
+    provider:*)
+      local url host=github.com
+      case "${1#provider:}" in
+        mixed-case) url=https://GitHub.com/fixture/repo.git ;;
+        https-port) url=https://github.com:443/fixture/repo.git ;;
+        ssh-port) url=ssh://git@github.com:22/fixture/repo.git ;;
+        ssh-alias) url=git@github-fixture:fixture/repo.git ;;
+        enterprise)
+          host=enterprise.example
+          url=https://enterprise.example/fixture/repo.git
+          ROW_ENV+=("GH_HOST=")
+          touch "$ROOT/gh-state/enterprise"
+          ;;
+        unread)
+          url=https://enterprise.example/fixture/repo.git
+          touch "$ROOT/gh-state/auth-unreadable"
+          ;;
+      esac
+      git -C "$MAIN" config --add "url.$ROOT/origin.git.insteadOf" "$url"
+      git -C "$MAIN" remote set-url origin "$url"
+      printf '%s/fixture/repo\n' "$host" >"$ROOT/gh-state/expected-repo"
       ;;
     # A local branch beside main with a commit of its own.
     local:*) own_branch "${1#local:}" ;;
@@ -419,6 +461,7 @@ err_text() {
     transfer-mismatch) printf 'worktree-transfer-branch-mismatch: expected=other actual=topic' ;;
     incomplete) printf 'worktree-path-incomplete: <topic>' ;;
     gh-fail) printf 'worktree-pr-query-failed: topic' ;;
+    provider-unread) printf 'worktree-github-selection-unreadable: <main>' ;;
     pr-missing) printf 'worktree-pr-branch-missing: 42' ;;
     fetch-fail) printf 'worktree-ownership-fetch-failed: origin' ;;
     *+*) err_text "${1%%+*}"; printf ';'; err_text "${1#*+}" ;;
@@ -458,6 +501,12 @@ a failed PR query is uncertainty: nothing is created|fail-gh|create topic|1|-|gh
 a Git-only origin can claim a branch without a GitHub response|git-only fail-gh|create topic|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-
 a branch on a different forge still owns its work through Git|other-forge fail-gh remote:topic|create topic|75|-|dup:topic:remote|main=main@end/clean cfg=- trees= branches=- dirty=-
 a foreign repository selected by gh cannot claim a branch on origin|redirect-gh|create topic|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-
+a mixed-case GitHub authority retains an open PR claim|provider:mixed-case open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
+a GitHub HTTPS URL with a port retains an open PR claim|provider:https-port open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
+a GitHub SSH URL with a port retains an open PR claim|provider:ssh-port open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
+an SSH alias resolving to GitHub retains an open PR claim|provider:ssh-alias open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
+an authenticated Enterprise origin retains an open PR claim without GH_HOST|provider:enterprise open-pr|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-
+an unread provider selection holds branch creation|provider:unread open-pr|create topic|1|-|provider-unread|main=main@end/clean cfg=- trees= branches=- dirty=-
 a hint on stderr beside an empty PR query is no open PR: the claim proceeds|gh-hint|create topic|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-
 an open PR read beside a hint on stderr still owns the branch|wt push open-pr dropped gh-hint|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=true trees= branches=- dirty=-
 --pr reads the PR head beside a hint on stderr|wt push open-pr dropped pr-json gh-hint|create topic --pr 42|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@pre branches=topic dirty=-
@@ -488,7 +537,10 @@ n=0
 while IFS= read -r row; do
   [[ -n "$row" ]] || continue
   IFS='|' read -r label fixture command rc out err want_state <<<"$row"
-  [[ "$CASE" == all || "$fixture" == git-only* || "$fixture" == other-forge* || "$fixture" == redirect-gh ]] || continue
+  case "$CASE:$fixture" in
+    all:*|native-ownership:git-only*|native-ownership:other-forge*|native-ownership:redirect-gh|forge-selection:provider:*) ;;
+    *) continue ;;
+  esac
   for field in "$label" "$fixture" "$command" "$rc" "$out" "$err" "$want_state"; do
     [[ -n "$field" ]] || { printf 'a row with an empty field asserts nothing: %s\n' "$row" >&2; exit 1; }
   done
@@ -504,7 +556,16 @@ while IFS= read -r row; do
   assert_eq "$(run "$command")" "rc=$rc out=$(out_text "$out") err=$(err_text "$err") $want_state" "$label"
 done <<<"$ROWS"
 [[ "$((PASS + FAIL))" -gt 0 ]] || { echo "no row was asserted (a probe run renders rows instead)" >&2; exit 2; }
-if [[ "$CASE" == native-ownership ]]; then
+
+if [[ "$CASE" == all || "$CASE" == forge-selection ]]; then
+  mkdir -p "$TMP_ROOT/library-missing"
+  cp -R "$PACKAGE_DIR" "$TMP_ROOT/library-missing/worktree"
+  build missing-provider open-pr
+  assert_eq "$(WORKTREE_SCRIPT="$TMP_ROOT/library-missing/worktree/scripts/worktree" run 'create topic')" \
+    'rc=1 out= err=worktree-github-selection-unreadable: <main> main=main@end/clean cfg=- trees= branches=- dirty=-' \
+    "a GitHub origin holds creation when the required library is missing"
+fi
+if [[ "$CASE" != all ]]; then
   [[ "$FAIL" -eq 0 ]]
   exit $?
 fi
@@ -632,9 +693,10 @@ for row in \
 done
 
 mkdir -p "$TMP_ROOT/checkout-mutant"
-cp -R "$(dirname "$WORKTREE_SCRIPT")" "$TMP_ROOT/checkout-mutant/scripts"
+cp -R "$PACKAGE_DIR" "$TMP_ROOT/checkout-mutant/worktree"
+cp -R "$PACKAGE_DIR/../github" "$TMP_ROOT/checkout-mutant/github"
 # The existing-work guard is one rule shared by the incompatible modes.
-python3 - "$TMP_ROOT/checkout-mutant/scripts/worktree" <<'PY'
+python3 - "$TMP_ROOT/checkout-mutant/worktree/scripts/worktree" <<'PY'
 from pathlib import Path
 import sys
 path = Path(sys.argv[1])
@@ -645,7 +707,7 @@ path.write_text(text.replace(old, 'if false; then'))
 PY
 build checkout-mode-control wt
 WORKTREE_ORIGINAL="$WORKTREE_SCRIPT"
-WORKTREE_SCRIPT="$TMP_ROOT/checkout-mutant/scripts/worktree"
+WORKTREE_SCRIPT="$TMP_ROOT/checkout-mutant/worktree/scripts/worktree"
 assert_eq "$(run 'create topic --no-checkout --reuse' | sed 's/ out=.*//')" "rc=0" \
   "control: without the existing-work guard a checkout-free create accepts reuse"
 WORKTREE_SCRIPT="$WORKTREE_ORIGINAL"
@@ -732,8 +794,9 @@ for row in \
 done
 
 mkdir -p "$TMP_ROOT/claim-admission-mutant"
-cp -R "$(dirname "$WORKTREE_ORIGINAL")" "$TMP_ROOT/claim-admission-mutant/scripts"
-python3 - "$TMP_ROOT/claim-admission-mutant/scripts/worktree" <<'PY'
+cp -R "$PACKAGE_DIR" "$TMP_ROOT/claim-admission-mutant/worktree"
+cp -R "$PACKAGE_DIR/../github" "$TMP_ROOT/claim-admission-mutant/github"
+python3 - "$TMP_ROOT/claim-admission-mutant/worktree/scripts/worktree" <<'PY'
 from pathlib import Path
 import sys
 path = Path(sys.argv[1])
@@ -742,13 +805,13 @@ text = path.read_text()
 assert text.count(old) == 1
 path.write_text(text.replace(old, '\n          : # claim admission disabled\n'))
 PY
-WORKTREE_SCRIPT="$TMP_ROOT/claim-admission-mutant/scripts/worktree"
+WORKTREE_SCRIPT="$TMP_ROOT/claim-admission-mutant/worktree/scripts/worktree"
 claim_landing_row admission-control '--restack --replay' dirty-advance
 assert_eq "${LANDING_RESULT%% *} ${LANDING_RESULT#* err=* head=}" "rc=0 changed base=user base staged=staged working=staged,unstaged untracked=untracked" \
   "control: without the claim admission a dirty replay rewrites the branch"
 WORKTREE_SCRIPT="$WORKTREE_ORIGINAL"
 
-python3 - "$TMP_ROOT/checkout-mutant/scripts/worktree" <<'PY'
+python3 - "$TMP_ROOT/checkout-mutant/worktree/scripts/worktree" <<'PY'
 from pathlib import Path
 import sys
 path = Path(sys.argv[1])
@@ -757,7 +820,7 @@ text = path.read_text()
 assert text.count(old) == 1
 path.write_text(text.replace(old, ': # materialization disabled'))
 PY
-WORKTREE_SCRIPT="$TMP_ROOT/checkout-mutant/scripts/worktree"
+WORKTREE_SCRIPT="$TMP_ROOT/checkout-mutant/worktree/scripts/worktree"
 claim_landing_row control --reuse cloud
 assert_eq "$LANDING_RESULT" "rc=0 mode=checkout setup=yes head=stale source=base cloud=" \
   "control: skipping claim materialization misses the remote cloud commit"

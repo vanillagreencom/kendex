@@ -5,7 +5,8 @@ summary: "Git worktree management: create, list, remove isolated working copies 
 license: MIT
 user-invocable: true
 dependencies:
-  optional: [github, commit-guards, orch]
+  required: [github]
+  optional: [commit-guards, orch]
 argument-hint: "create <ID> [<branch>] [--base <branch>|--from <ref>|--pr <N>] [--reuse [--keep-on-conflict]|--restack] [--replay] [--hosted] | create <ID> --transfer <branch> (not with <branch>, --base, --from, --pr, --reuse, --restack, or --replay) | restack continue|skip|abort <ID|path> | list | remove <ID|path>"
 metadata:
   author: vanillagreen
@@ -22,6 +23,8 @@ tags: [git]
 ```
 
 Every command's contract is its `--help`: flags, exit codes, failure semantics and recovery. The top-level `worktree --help` gives the command index, the path and issue-ID rules, the configuration variables and setup-path hardening.
+
+The GitHub skill supplies the checkout repository reader. Native Git ownership checks work without the `gh` executable on other forges and filesystem remotes.
 
 ## Commands
 

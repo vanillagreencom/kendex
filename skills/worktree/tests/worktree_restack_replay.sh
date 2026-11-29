@@ -550,6 +550,7 @@ echo "=== must-fail control: with the keep cut, a conflicting --keep-on-conflict
 build keep-mutant conflict
 mkdir -p "$ROOT/pkg"
 cp -R "$(cd "$TEST_DIR/.." && pwd)" "$ROOT/pkg/worktree"
+cp -R "$(cd "$TEST_DIR/../.." && pwd)/github" "$ROOT/pkg/github"
 keep_mutant="$ROOT/pkg/worktree/scripts/worktree"
 assert_eq "$(grep -c 'keep_unrebased_worktree replay "\$CONFLICT_FILES"$' "$keep_mutant")" "1" \
   "control finds the replay arm's keep exit"
@@ -588,6 +589,7 @@ assert_eq "$(settings_read "$WORKTREE_SCRIPT" settings-fixed)" "rc=0 read=branch
   "the replay continue's commit-msg hook reads the branch's value, not the main checkout's"
 mkdir -p "$TMP_ROOT/settings-pkg"
 cp -R "$(cd "$TEST_DIR/.." && pwd)" "$TMP_ROOT/settings-pkg/worktree"
+cp -R "$(cd "$TEST_DIR/../.." && pwd)/github" "$TMP_ROOT/settings-pkg/github"
 cp -R "$(cd "$TEST_DIR/../.." && pwd)/commit-guards" "$TMP_ROOT/settings-pkg/commit-guards"
 settings_mutant="$TMP_ROOT/settings-pkg/worktree/scripts/worktree"
 sed -i.bak 's/(GIT_EDITOR=true without_committed_settings git -C "\$WT_PATH" cherry-pick --continue/(GIT_EDITOR=true git -C "$WT_PATH" cherry-pick --continue/' "$settings_mutant"

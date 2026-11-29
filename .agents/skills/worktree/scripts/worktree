@@ -200,15 +200,27 @@ if [[ "${1:-}" != path && "${1:-}" != exists && -f "$GITHUB_REPO_LIB" && -f "$GI
 fi
 
 github_checkout_selected() {
-  if [[ "$GITHUB_CHECKOUT_READ" == false ]]; then
-    GITHUB_CHECKOUT_READ=true
+  if [[ -z "$GITHUB_CHECKOUT_STATUS" ]]; then
+    GITHUB_CHECKOUT_STATUS=0
     if declare -F kendex_github_checkout_repo >/dev/null 2>&1; then
-      GITHUB_CHECKOUT_REPO="$(kendex_github_checkout_repo "$PROJECT_ROOT")" || GITHUB_CHECKOUT_REPO=""
+      GITHUB_CHECKOUT_REPO="$(kendex_github_checkout_repo "$PROJECT_ROOT")" || GITHUB_CHECKOUT_STATUS=$?
+    else
+      # A filesystem origin has no forge. Any other origin needs the
+      # required provider reader before we can skip pull request proof.
+      local origin rc=0
+      origin="$(git -C "$PROJECT_ROOT" config --get-all remote.origin.url 2>/dev/null)" || rc=$?
+      origin="${origin%%$'\n'*}"
+      if [[ "$rc" == 1 || ( "$rc" == 0 && "$origin" == /* && -d "$origin" ) ]]; then
+        GITHUB_CHECKOUT_STATUS=1
+      else
+        GITHUB_CHECKOUT_STATUS=2
+        GITHUB_CHECKOUT_REPO="required github skill repository reader is unavailable"
+      fi
     fi
   fi
-  [[ -n "$GITHUB_CHECKOUT_REPO" ]]
+  return "$GITHUB_CHECKOUT_STATUS"
 }
-GITHUB_CHECKOUT_READ=false
+GITHUB_CHECKOUT_STATUS=""
 GITHUB_CHECKOUT_REPO=""
 
 # The CLI's configured default and inherited repository selectors can point
@@ -1559,13 +1571,14 @@ resolve_worktree_base_dir TREES_DIR
 # 1 without the refusal, for a caller that works without the branch.
 DEFAULT_BRANCH=""
 resolve_default_branch() { # [optional]
-  local answer="" rc=0 recorded=""
+  local answer="" rc=0 recorded="" forge_status=0
   [[ -z "$DEFAULT_BRANCH" ]] || return 0
   if [[ -n "${WORKTREE_DEFAULT_BRANCH:-}" ]]; then
     DEFAULT_BRANCH="$WORKTREE_DEFAULT_BRANCH"
     return 0
   fi
-  if github_checkout_selected; then
+  github_checkout_selected || forge_status=$?
+  if [[ "$forge_status" == 0 ]]; then
     # The reader writes stderr only when it fails, so one capture holds the
     # branch or its diagnostic, which goes under this script's own record.
     github_read_auth
@@ -1582,6 +1595,10 @@ resolve_default_branch() { # [optional]
   recorded="$(git -C "$PROJECT_ROOT" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)" || recorded=""
   if [[ "$recorded" != origin/?* ]]; then
     [[ "${1:-}" == optional ]] && return 1
+    if [[ "$forge_status" == 2 ]]; then
+      worktree_message github-selection-unreadable "$PROJECT_ROOT" "Error: $GITHUB_CHECKOUT_REPO." >&2
+      return 1
+    fi
     worktree_message default-branch-unknown "$PROJECT_ROOT" "Error: Could not resolve the checkout's default branch; set WORKTREE_DEFAULT_BRANCH, or run: git -C \"$PROJECT_ROOT\" remote set-head origin --auto" >&2
     return 1
   fi
@@ -2251,10 +2268,18 @@ source "$SCRIPT_DIR/lib/base-reading.sh"
 # it has none.
 open_pr_for_branch() {
   local branch="$1"
-  local output="" err_file="" rc=0
+  local output="" err_file="" rc=0 forge_status=0
   GITHUB_ANSWER=""
   [[ -n "$branch" ]] || return 0
-  github_checkout_selected || return 0
+  github_checkout_selected || forge_status=$?
+  case "$forge_status" in
+    0) ;;
+    1) return 0 ;;
+    *)
+      worktree_message github-selection-unreadable "$PROJECT_ROOT" "Error: Cannot discover pull request ownership: $GITHUB_CHECKOUT_REPO." >&2
+      return 1
+      ;;
+  esac
   if ! command -v gh >/dev/null 2>&1; then
     worktree_message gh-required "ownership" "Error: gh is required for authoritative pull-request ownership discovery." >&2
     return 1
@@ -2298,12 +2323,14 @@ open_pr_for_branch() {
 # read. 1 and 2 leave a one-line reason in GITHUB_ANSWER; only exit 0
 # authorizes a delete.
 merged_pr_for_branch() {
-  local branch="$1" tip="" rows="" err_file="" detail="" oid="" number="" seen="" rc=0
+  local branch="$1" tip="" rows="" err_file="" detail="" oid="" number="" seen="" rc=0 forge_status=0
   [[ -n "$branch" ]] || { GITHUB_ANSWER='no branch to look up'; return 2; }
-  if ! github_checkout_selected; then
-    GITHUB_ANSWER='no GitHub repository selected for this checkout'
-    return 2
-  fi
+  github_checkout_selected || forge_status=$?
+  case "$forge_status" in
+    0) ;;
+    1) GITHUB_ANSWER='no GitHub repository selected for this checkout'; return 2 ;;
+    *) GITHUB_ANSWER="$GITHUB_CHECKOUT_REPO"; return 2 ;;
+  esac
   if ! command -v gh >/dev/null 2>&1; then
     GITHUB_ANSWER='gh is not installed'
     return 2

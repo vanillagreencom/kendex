@@ -27,6 +27,8 @@ Problems with a kendex-owned skill go through `kendex report`; check ownership i
 
 Every command's contract is its `--help`: flags, exit codes, failure semantics and recovery. The top-level `worktree --help` gives the command index, the path and issue-ID rules, the configuration variables and setup-path hardening.
 
+The GitHub skill supplies the checkout repository reader. Native Git ownership checks work without the `gh` executable on other forges and filesystem remotes.
+
 ## Commands
 
 | Command | Description |

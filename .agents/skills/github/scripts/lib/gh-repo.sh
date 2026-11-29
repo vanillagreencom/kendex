@@ -8,7 +8,7 @@
 # github.com URL, printed with no validation of its segments; exit 1 for a
 # checkout with no origin, one git cannot read, or an origin on another host.
 kendex_github_origin_slug() { # PROJECT_ROOT
-  local origin_url origin_status=0
+  local origin_url origin_status=0 fields host slug
   origin_url=$(git -C "$1" remote get-url origin 2>/dev/null) || origin_status=$?
   # git answers 2 for "no such remote" — a checkout with no origin. Any
   # other status means git could not answer at all, most often because the
@@ -16,48 +16,97 @@ kendex_github_origin_slug() { # PROJECT_ROOT
   # caller refuses on that rather than falling back to a repository
   # nobody named.
   [ "$origin_status" -eq 0 ] || return 1
-  kendex_github_url_slug "$origin_url" github.com
+  fields=$(kendex_github_url_fields "$origin_url") || return 1
+  IFS=$'\t' read -r _ host slug <<<"$fields"
+  [ "$host" = github.com ] && [[ "$slug" =~ ^[^/]+/[^/]+$ ]] || return 1
+  printf '%s\n' "$slug"
 }
 
 # The host and repository worktree can use for checkout-local PR proof.
 # Git's configured origin selects the repository even when insteadOf uses a
-# different fetch transport. GH_HOST can identify a GitHub Enterprise host.
+# different fetch transport. Exit 0 prints host/owner/repo, 1 is native Git,
+# and 2 prints the reason the selection is unread.
 # https://git-scm.com/docs/git-remote
 # https://cli.github.com/manual/gh_help_environment
 kendex_github_checkout_repo() { # PROJECT_ROOT
-  local origins origin slug host=github.com
-  origins=$(git -C "$1" config --get-all remote.origin.url 2>/dev/null) || return 1
+  local origins origin fields kind host slug ssh_config alias_host status=0
+  origins=$(git -C "$1" config --get-all remote.origin.url) || status=$?
+  case "$status" in
+    0) ;;
+    1) return 1 ;; # Git config's absent key status.
+    *) printf 'could not read remote.origin.url (git config exited %s)\n' "$status"; return 2 ;;
+  esac
   origin="${origins%%$'\n'*}"
-  if ! slug=$(kendex_github_url_slug "$origin" "$host"); then
-    host="${GH_HOST:-}"
-    [ -n "$host" ] && slug=$(kendex_github_url_slug "$origin" "$host") || return 1
+  fields=$(kendex_github_url_fields "$origin") || return 1
+  IFS=$'\t' read -r kind host slug <<<"$fields"
+  # SSH aliases are resolved from effective OpenSSH config without connecting.
+  # https://man.openbsd.org/ssh#G
+  if [ "$kind" = ssh ] && [ "$host" != github.com ] && command -v ssh >/dev/null 2>&1; then
+    if ! ssh_config=$(ssh -G "$host" 2>/dev/null) \
+        || ! alias_host=$(awk '$1 == "hostname" && NF == 2 { print tolower($2); found=1; exit } END { if (!found) exit 1 }' <<<"$ssh_config"); then
+      printf 'could not read effective SSH hostname for %s\n' "$host"
+      return 2
+    fi
+    host="$alias_host"
+    [ "$host" != ssh.github.com ] || host=github.com
+  fi
+
+  status=0
+  kendex_github_host_selected "$host" || status=$?
+  case "$status" in
+    0) ;;
+    1) return 1 ;;
+    *) printf 'could not read GitHub host configuration for %s\n' "$host"; return 2 ;;
+  esac
+  if ! [[ "$slug" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ && "${slug#*/}" != "." && "${slug#*/}" != ".." ]]; then
+    printf 'could not read a GitHub repository name from origin on %s\n' "$host"
+    return 2
   fi
   printf '%s/%s\n' "$host" "$slug"
 }
 
-kendex_github_url_slug() { # URL HOST
-  local qualified repo
-  # The expected host must sit where a hostname sits: at the start of the URL,
-  # right after the scheme, or right after userinfo that carries no "/".
-  # A leading `.*` would accept the string anywhere, so an origin such as
-  # https://gitlab.example/group/github.com/owner/repo resolves to
-  # owner/repo and kendex reads and writes GitHub with the operator's
-  # token for a checkout that is not on GitHub at all.
-  #
-  # Capture owner/repo greedily, then strip a trailing ".git" explicitly.
-  # GNU sed / POSIX ERE has no non-greedy quantifier, so a
-  # `[^/]+?(\.git)?$` pattern would greedily swallow ".git" into the slug.
-  # Do the suffix strip with bash parameter expansion instead — portable
-  # for both SSH (git@github.com:owner/repo.git) and HTTPS origins, with
-  # or without ".git", and safe for repo names that merely contain the
-  # substring "git".
-  qualified=$(printf '%s' "$1" \
-    | sed -nE 's#^([A-Za-z][A-Za-z0-9+.-]*://)?([^/@]*@)?([^/:]+)[:/]+([^/]+/[^/]+)$#\3/\4#p') || return 1
-  [ "${qualified%%/*}" = "$2" ] || return 1
-  repo="${qualified#*/}"
-  repo="${repo%.git}"
-  [ -n "$repo" ] || return 1
-  printf '%s\n' "$repo"
+kendex_github_host_selected() { # HOST
+  local host="$1" configured_host answer
+  configured_host=$(printf '%s' "${GH_HOST:-}" | tr '[:upper:]' '[:lower:]') || return 2
+  case "$host" in
+    github.com|github.localhost|?*.ghe.com|"$configured_host") return 0 ;;
+  esac
+  command -v gh >/dev/null 2>&1 || return 1
+  # An exact unknown host returns an empty map before gh attempts any query.
+  # Known GitHub Enterprise hosts are listed even when authentication is bad.
+  # https://github.com/cli/cli/blob/v2.102.0/pkg/cmd/auth/status/status.go#L186-L233
+  answer=$(kendex_github_run_bounded "${KENDEX_GITHUB_AUTH_TIMEOUT:-10}" \
+    gh auth status --active --hostname "$host" --json hosts 2>/dev/null) || return 2
+  answer=$(jq -er --arg host "$host" '.hosts | objects | has($host) | tostring' <<<"$answer") || return 2
+  [ "$answer" = true ]
+}
+
+# Git's URL and scp-like forms. Only the authority can select the forge.
+# https://git-scm.com/docs/git-clone#_git_urls
+kendex_github_url_fields() { # URL
+  local url="$1" kind authority host path
+  case "$url" in
+    *://*)
+      kind="${url%%://*}"
+      path="${url#*://}"
+      [[ "$path" == */* ]] || return 1
+      authority="${path%%/*}"
+      path="${path#*/}"
+      ;;
+    [A-Za-z]:[\\/]*|*::*|/*|./*|../*) return 1 ;;
+    *:*)
+      kind=ssh
+      authority="${url%%:*}"
+      path="${url#*:}"
+      ;;
+    *) return 1 ;;
+  esac
+  case "$kind" in ssh|git|http|https) ;; *) return 1 ;; esac
+  authority="${authority##*@}"
+  host="${authority%%:*}"
+  [[ "$host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+  host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]') || return 1
+  printf '%s\t%s\t%s\n' "$kind" "$host" "${path%.git}"
 }
 
 # Resolve the owner/name slug every `gh --repo` argument and `repos/<slug>/`

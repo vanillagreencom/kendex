@@ -372,6 +372,7 @@ verify_prs() {
     local pr_url host owner name repo_url base_json base_ref base_oid
     local configured_base="${WORKTREE_DEFAULT_BRANCH:-}"
     local base_query base_field
+    local base_label="${configured_base:-the default branch}"
     local base_args=()
     pr_url=$(gh pr view "${pr_nums[0]}" --json url --jq .url 2>/dev/null) || pr_url=""
     host="${pr_url#https://}"
@@ -398,13 +399,22 @@ verify_prs() {
         base_field=defaultBranchRef
     fi
     if ! base_json=$(gh api --hostname "$host" graphql -f owner="$owner" -f name="$name" \
-            -f query="$base_query" ${base_args[@]+"${base_args[@]}"} 2>/dev/null) \
-        || ! base_ref=$(jq -er --arg field "$base_field" '.data.repository[$field].name' <<<"$base_json" 2>/dev/null) \
-        || ! base_oid=$(jq -er --arg field "$base_field" '.data.repository[$field].target.oid' <<<"$base_json" 2>/dev/null) \
+            -f query="$base_query" ${base_args[@]+"${base_args[@]}"}); then
+        add_issue "high" "baseline_query_failed" "GitHub could not read $base_label in $host/$owner/$name"
+        output_results
+        exit 1
+    fi
+    if ! base_ref=$(jq -er --arg field "$base_field" '.data.repository[$field].name | strings' <<<"$base_json") \
+        || ! base_oid=$(jq -er --arg field "$base_field" '.data.repository[$field].target.oid | strings' <<<"$base_json") \
         || { [ -n "$configured_base" ] && [ "$base_ref" != "$configured_base" ]; } \
         || ! git check-ref-format "refs/heads/$base_ref" \
-        || ! fetch_verified "$repo_url" "refs/heads/$base_ref" "$base_oid"; then
-        add_issue "high" "baseline_fetch_failed" "Failed to fetch ${configured_base:-the default branch} from $host/$owner/$name"
+        || ! [[ "$base_oid" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+        add_issue "high" "baseline_ref_unproved" "GitHub returned no verified ref for $base_label in $host/$owner/$name"
+        output_results
+        exit 1
+    fi
+    if ! fetch_verified "$repo_url" "refs/heads/$base_ref" "$base_oid"; then
+        add_issue "high" "baseline_fetch_failed" "Could not fetch $base_ref at $base_oid from $host/$owner/$name"
         output_results
         exit 1
     fi
@@ -452,12 +462,23 @@ verify_prs() {
 # Merge PRs sequentially
     progress "Merging PRs sequentially..."
 
-    local all_merged=true head_oid
+    local all_merged=true pr_num pr_json pr_base head_oid
     for pr_num in "${pr_nums[@]}"; do
         echo -e "  Merging PR #$pr_num..." >&2
 
-        head_oid=$(gh pr view "$pr_num" --json headRefOid --jq .headRefOid 2>/dev/null) || head_oid=""
-        if [ -z "$head_oid" ] || ! fetch_verified "$repo_url" "refs/pull/$pr_num/head" "$head_oid"; then
+        if ! pr_json=$(gh pr view "$pr_num" --repo "$host/$owner/$name" --json headRefOid,baseRefName) \
+            || ! pr_base=$(jq -er '.baseRefName | strings | select(length > 0)' <<<"$pr_json"); then
+            add_issue "high" "pr_base_unreadable" "Could not read the target branch for PR #$pr_num, expected $base_ref"
+            all_merged=false
+            break
+        fi
+        if [ "$pr_base" != "$base_ref" ]; then
+            add_issue "high" "pr_base_mismatch" "PR #$pr_num targets $pr_base, expected $base_ref"
+            all_merged=false
+            break
+        fi
+        if ! head_oid=$(jq -er '.headRefOid | strings | select(length > 0)' <<<"$pr_json") \
+            || ! fetch_verified "$repo_url" "refs/pull/$pr_num/head" "$head_oid"; then
             add_issue "high" "pr_fetch_failed" "Failed to fetch the head gh reports for PR #$pr_num"
             all_merged=false
             break
