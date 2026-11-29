@@ -1281,7 +1281,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             bodies = [row["text"] for row in self.inbox() if row["kind"] == "directive"]
             self.assertEqual(sum(body.count("answer from equal host path") for body in bodies), 1)
 
-    def test_nested_project_reads_its_outer_mailbox_once(self):
+    def test_nested_project_reads_its_outer_mailbox_once(self, scenario=None):
         # A folder listed inside another project's git tree resolves to that
         # project's mailbox. Each row then moves the read to the folder.
         env_script = self.scripts / "lib/jarvis-env.sh"
@@ -1299,14 +1299,17 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         def header(root):
             return "EVENT mail repo=%s file=to-overseer destination=local root=%s\n" % (root.name, root)
 
-        for name, home, mailbox, change in (
+        for name, home_path, mailbox, change in (
                 # The outer project is unregistered.
-                ("outer-unlisted", self.project("outer-unlisted/home"), None, "unlist"),
+                ("outer-unlisted", "outer-unlisted/home", None, "unlist"),
                 # The home drops off the project list and reads its to-lane alone.
-                ("home-unlisted", self.project("home-unlisted/home"), "home", "unlist"),
+                ("home-unlisted", "home-unlisted/home", "home", "unlist"),
                 # The home's mailbox checkout does not resolve for two passes.
-                ("home-unresolved", self.home, "home", "unresolved")):
+                ("home-unresolved", None, "home", "unresolved")):
+            if scenario is not None and name != scenario:
+                continue
             with self.subTest(row=name):
+                home = self.project(home_path) if home_path is not None else self.home
                 mailbox = home if mailbox == "home" else self.project(name + "/outer")
                 nested = mailbox / "packaging/jarvis-home"
                 nested.mkdir(parents=True)
@@ -1354,6 +1357,8 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                 # second time when it takes the read over.
                 ("reader-read", (("all", "", "outer", ["outer"]), ("nested", "", "nested", []),
                                  ("all", "", "", [])))):
+            if scenario is not None and name != scenario:
+                continue
             with self.subTest(row=name):
                 outer = self.project(name + "/outer")
                 nested = outer / "packaging/jarvis-home"
@@ -2725,7 +2730,7 @@ with open(sys.argv[1], "ab") as out:
             finally:
                 harness.terminate()
 
-    def test_a_walled_controller_tells_the_owner_once_and_starts_one_succession(self):
+    def test_a_walled_controller_tells_the_owner_once_and_starts_one_succession(self, scenario=None):
         # The failure it stops: a controller whose every turn fails reads only
         # as a quiet one, so no one is told and no successor starts; or a wall
         # that pages and hands over on every pass. The notice is the owner's
@@ -2801,6 +2806,8 @@ with open(sys.argv[1], "ab") as out:
                 # The walled session resumed in another pane replaced nothing.
                 ("ended resumed", running, dict(ends=0),
                  [(auth, 0, [], 0), (dict(quiet, pane="%4"), 0, [signed_out + ["not read"]], 0)])):
+            if scenario is not None and name != scenario:
+                continue
             with self.subTest(row=name):
                 # Each row's own home: the mailbox refuses an owner notice
                 # whose text it delivered within the last 24 hours.
@@ -3760,88 +3767,90 @@ with open(sys.argv[1], "ab") as out:
         nested = "test_nested_project_reads_its_outer_mailbox_once"
         walled = "test_a_walled_controller_tells_the_owner_once_and_starts_one_succession"
         controller = '(session, pane) == (memory["session"], memory["pane"])'
-        # A row naming a file mutates that producer file, else watch.py.
-        for name, old, new, *where in (
+        # Table-driven checks replay just the scenario that detects the defect.
+        # Each mutation changes watch.py unless the row names another file.
+        for name, scenario, old, new, *where in (
                 # Each root sharing a mailbox reads it separately.
-                (nested, shared, "root) for"),
+                (nested, "outer-unlisted", shared, "root) for"),
                 # The first listed root reads a shared mailbox, not its own checkout.
-                (nested, "rank = (root != common, index)", "rank = (False, index)"),
+                (nested, "outer-unlisted", "rank = (root != common, index)", "rank = (False, index)"),
                 # A new reader of a mailbox starts from its own cursor.
-                (nested, "if last is not None:", "if False:"),
+                (nested, "outer-unlisted", "if last is not None:", "if False:"),
                 # A recovered home takes the to-lane cursor of the root that stood in.
-                (nested, 'side == "local" and root == home)', "False)"),
+                (nested, "home-unresolved", 'side == "local" and root == home)', "False)"),
                 # The last reader keeps no claim on the mailbox.
-                (nested, 'if field != "mailbox"}', 'if True}'),
+                (nested, "outer-unlisted", 'if field != "mailbox"}', 'if True}'),
                 # A root another root reads for keeps its own outcome.
-                (nested, "state[str(root)] = record", "pass"),
+                (nested, "nested-lookup", "state[str(root)] = record", "pass"),
                 # It clears its failure but does not take the reader's.
-                (nested, 'if "cause" in read else {}', "if False else {}"),
-                ("test_relay_transitions_and_restart", 'if current != "ok" and (previous is None or previous == "ok"):',
+                (nested, "reader-read", 'if "cause" in read else {}', "if False else {}"),
+                ("test_relay_transitions_and_restart", None, 'if current != "ok" and (previous is None or previous == "ok"):',
                  'if current != "ok":'),
-                ("test_legacy_host_migration", 'spans=[self.canonical_span(span) for span in pending["retained"]]',
+                ("test_legacy_host_migration", None, 'spans=[self.canonical_span(span) for span in pending["retained"]]',
                  'spans=pending["retained"]'),
-                ("test_remote_identity_restart", 'self.cursors[self.destination_key(record["side"])] = record["roots"]',
+                ("test_remote_identity_restart", None, 'self.cursors[self.destination_key(record["side"])] = record["roots"]',
                  'self.cursors["shared-remote" if record["side"].startswith("ssh:") else record["side"]] = record["roots"]'),
                 # The watch never pages a report the cursor has not seen.
-                ("test_report_deadline_restart_and_receipt", report, "if False and " + report[len("if "):]),
+                ("test_report_deadline_restart_and_receipt", None, report, "if False and " + report[len("if "):]),
                 # An idle interval with no waiting owner row checks nothing.
-                ("test_owner_unanswered_reminder", gate, gate.replace(" waiting ", " (waiting or True) ")),
+                ("test_owner_unanswered_reminder", None, gate, gate.replace(" waiting ", " (waiting or True) ")),
                 # A row delivered during a check waits for the next one.
-                ("test_owner_unanswered_reminder", keep, 'if row["id"] in listed]'),
+                ("test_owner_unanswered_reminder", None, keep, 'if row["id"] in listed]'),
                 # The window starts at the oldest waiting row.
-                ("test_owner_unanswered_reminder", window, window.replace("min(", "max(")),
+                ("test_owner_unanswered_reminder", None, window, window.replace("min(", "max(")),
                 # A home the project list omits still delivers owner rows.
-                ("test_owner_unanswered_reminder", unlisted, "alone = False"),
+                ("test_owner_unanswered_reminder", None, unlisted, "alone = False"),
                 # That home's read takes its to-lane alone.
-                ("test_owner_unanswered_reminder", 'boxes = ("to-lane",) if', 'boxes = ("to-lane", "to-overseer") if'),
+                ("test_owner_unanswered_reminder", None, 'boxes = ("to-lane",) if', 'boxes = ("to-lane", "to-overseer") if'),
                 # The loop reads its controller's wall.
-                ("test_a_walled_controller_tells_the_owner_once_and_starts_one_succession",
+                (walled, "auth",
                  'self.wall_pending = ("read", passes.submit(self.wall))', "self.wall_pending = None"),
                 # A wall already reported starts nothing again in its episode.
-                (walled, controller, "False"),
+                (walled, "auth", controller, "False"),
                 # A session resumed in another pane is another controller.
-                (walled, controller, 'session == memory["session"]'),
+                (walled, "resumed", controller, 'session == memory["session"]'),
                 # Another controller's wall is its own episode.
-                (walled, 'or not memory["noticed"]):', "or True):"),
+                (walled, "walled twice", 'or not memory["noticed"]):', "or True):"),
                 # An unwalled reading ends the episode, once its notice is sent.
-                (walled, 'if memory is not None and memory["noticed"] and reading is not None and kind is None:',
+                (walled, "recovered", 'if memory is not None and memory["noticed"] and reading is not None and kind is None:',
                  "if False:"),
-                (walled, 'if memory is not None and memory["noticed"] and reading is not None and kind is None:',
+                (walled, "notice unsent", 'if memory is not None and memory["noticed"] and reading is not None and kind is None:',
                  "if memory is not None and reading is not None and kind is None:"),
                 # A refused verdict read, an unreadable row and a missing runtime each report.
-                (walled, 'raise child_failure("controller-wall", verdict)', "return None"),
-                (walled, 'raise Failure("controller-wall", "rows", "unreadable", rows["cause"])', "return None"),
-                (walled, 'return error if error.record["key"][1:] == ["refusal", "dependency"] else None', "return None"),
+                (walled, "verdict read refused", 'raise child_failure("controller-wall", verdict)', "return None"),
+                (walled, "unreadable row", 'raise Failure("controller-wall", "rows", "unreadable", rows["cause"])', "return None"),
+                (walled, "status read refused",
+                 'return error if error.record["key"][1:] == ["refusal", "dependency"] else None', "return None"),
                 # An unsent notice stays owed.
-                (walled, '            return\n        if usage and not outcome_notice:',
+                (walled, "notice unsent", '            return\n        if usage and not outcome_notice:',
                  '        if usage and not outcome_notice:'),
                 # A succession with no answer tells its refusal.
-                (walled, '"No replacement started: " + answer.record["detail"][:200] + "."', '"No replacement started."'),
+                (walled, "no answer", '"No replacement started: " + answer.record["detail"][:200] + "."', '"No replacement started."'),
                 # A successor in control settles the notice its predecessor's loop owed.
-                (walled, 'if memory["outcome"] is None and reading is not None:', "if False:"),
+                (walled, "ended successor", 'if memory["outcome"] is None and reading is not None:', "if False:"),
                 # A successor is another session; the walled one in another pane is not.
-                (walled, 'reading[0] != memory["session"]', 'reading[:2] != (memory["session"], memory["pane"])'),
+                (walled, "ended resumed", 'reading[0] != memory["session"]', 'reading[:2] != (memory["session"], memory["pane"])'),
                 # Each episode's notice text is its own.
-                (walled, '+ " (read at " + at + "): every turn', '+ ": every turn'),
+                (walled, "recovered", '+ " (read at " + at + "): every turn', '+ ": every turn'),
                 # The mailbox's refusal of a resent text, in the minute or the day, is its receipt.
-                (walled, "(?:duplicate|owner-notice-repeated=overseer)", "(?:owner-notice-repeated=overseer)"),
-                (walled, "(?:duplicate|owner-notice-repeated=overseer)", "(?:duplicate)"),
+                (walled, "notice landed", "(?:duplicate|owner-notice-repeated=overseer)", "(?:owner-notice-repeated=overseer)"),
+                (walled, "notice landed hours ago", "(?:duplicate|owner-notice-repeated=overseer)", "(?:duplicate)"),
                 # A status read the runtime refuses reports, and presence stays silent on it.
-                (walled, "|| code=$?", "|| return 1", "jarvis/scripts/lib/jarvis-env.sh"),
-                ("test_a_refused_status_read_denies_presence_without_a_report",
+                (walled, "status read refused", "|| code=$?", "|| return 1", "jarvis/scripts/lib/jarvis-env.sh"),
+                ("test_a_refused_status_read_denies_presence_without_a_report", None,
                  '\n                    and not error.record["detail"].startswith(RUNTIME_REFUSED + " ")):', "):"),
                 # A satellite reads no other root.
-                ("test_satellite_is_no_fleet_contact", satellite, "listed = project_roots()"),
+                ("test_satellite_is_no_fleet_contact", None, satellite, "listed = project_roots()"),
                 # The control host's presence pass runs as JARVIS_CONTROL_USER.
-                ("test_control_user_passes", 'subprocess.Popen(host_args(destination, "bash -s"),',
+                ("test_control_user_passes", None, 'subprocess.Popen(host_args(destination, "bash -s"),',
                  'subprocess.Popen(["ssh", destination.host, "bash -s"],'),
                 # The local hold's interpreter imports from the home it runs in.
-                ("test_hold_paths_and_failed_renewal_reset", '[sys.executable, "-I", "-B", "-c"',
+                ("test_hold_paths_and_failed_renewal_reset", None, '[sys.executable, "-I", "-B", "-c"',
                  '[sys.executable, "-B", "-c"'),
                 # Each root's settings reader imports from the root it reads.
-                ("test_hold_paths_and_failed_renewal_reset", 'exec "$reader" -I -c', 'exec "$reader" -c',
+                ("test_hold_paths_and_failed_renewal_reset", None, 'exec "$reader" -I -c', 'exec "$reader" -c',
                  "slack/scripts/lib/settings.py")):
-            with self.subTest(row=name, planted=new):
+            with self.subTest(test=name, row=scenario, planted=new):
                 case = Producer(methodName=name)
                 case.setUp()
                 try:
@@ -3852,8 +3861,12 @@ with open(sys.argv[1], "ab") as out:
                     self.assertNotEqual(source, mutant)
                     path.write_text(mutant)
                     case.module = load(case.scripts / "lib/watch.py")
+                    check = getattr(case, name)
                     with self.assertRaises(AssertionError):
-                        getattr(case, name)()
+                        if scenario is None:
+                            check()
+                        else:
+                            check(scenario=scenario)
                 finally:
                     case.doCleanups()
 
