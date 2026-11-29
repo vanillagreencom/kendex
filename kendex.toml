@@ -196,6 +196,9 @@ skill-load-record = ""
 [retired.output-styles]
 STE = "Install the communication skill package and follow its user instruction at .agents/skills/communication/SKILL.md."
 
+[retired.pi-extensions]
+"@vanillagreen/pi-codex-bridge" = "Use Pi's native sign-in."
+
 # Skill mappings per agent — always loaded into context.
 [agent-skills]
 cpa = ["jarvis"]
