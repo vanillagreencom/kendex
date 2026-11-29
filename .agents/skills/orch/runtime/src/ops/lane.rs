@@ -651,6 +651,9 @@ pub struct ReserveLane {
 pub struct ReleaseLane {
     pub item: String,
     pub session_since: String,
+    /// A late recovery receipt may release only the hold its own close wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Record how far an open effect has got: its phase and the pane it holds,
@@ -1395,7 +1398,30 @@ pub(super) fn launch_lane(
     // admits a launch or finds its own standing: every lane of the
     // request's kind, the one a relaunch replaces counted for what the
     // relaunch does not replace.
-    let replacing = own.as_ref().map(|ids| (r.item.as_str(), ids));
+    let reservation = record
+        .and_then(|lane| lane.reservation.as_ref())
+        .map(|hold| (hold, clock::epoch_secs(&hold.until)))
+        .filter(|(_, until)| until.is_none_or(|until| env.now_secs < until));
+    let transfer = match record.zip(reservation) {
+        Some((lane, _)) => record::field::<WallTransfer>(path, &lane.extra, WALL_TRANSFER)?,
+        None => None,
+    };
+    let wall_closed = match (record, &transfer) {
+        (Some(lane), Some(WallTransfer::Closing(close))) if lane.status == LaneStatus::Stopped => {
+            confirmed_wall_close(path, lane, &intents, close)?
+        }
+        _ => false,
+    };
+    // A wall can inherit a standing ordinary hold. Keep its reason and
+    // expiry, so a failed recovery can release only a hold it created.
+    let held_for_wall = transfer.is_some();
+    let replaces_wall_slot = wall_closed
+        && reservation.is_some_and(|(_, until)| until.is_some())
+        && record.is_some_and(|lane| matches_wall_replacement(lane, r));
+    let replacing = own
+        .as_ref()
+        .filter(|_| !held_for_wall || replaces_wall_slot)
+        .map(|ids| (r.item.as_str(), ids));
     let admission = if cloud {
         occupancy::cloud_occupancy(&lanes, &intents, replacing, env.now_secs, host, cap)
     } else {
@@ -1532,7 +1558,7 @@ pub(super) fn launch_lane(
         env,
         host,
     )?;
-    if admission.occupancy >= cap && r.over_cap.is_none() {
+    if admission.occupancy >= cap && r.over_cap.is_none() && !replaces_wall_slot {
         let lanes = admission
             .charges
             .iter()
@@ -1658,6 +1684,8 @@ pub(super) fn launch_lane(
             record::delete(lane, "session_rows_at_launch");
             record::delete(lane, "prepare");
             record::delete(lane, "reservation");
+            record::delete(lane, WALL_TRANSFER);
+            record::delete(lane, "wall_slot");
             close_capacity_wait(path, lane, &at)?;
             unpark(path, lane, index, &at)?;
             if let Some(judged) = &judged {
@@ -1715,6 +1743,142 @@ pub(super) fn launch_lane(
         effect: Effect::Persisted { intent },
         admission,
     })))
+}
+
+pub(crate) const WALL_RESERVATION: &str = "wall-relaunch";
+const WALL_TRANSFER: &str = "wall_transfer";
+// The close and replacement run as one detached chain. If it disappears,
+// the lease expires even when the watch never sees a receipt.
+const WALL_RESERVATION_SECS: u64 = 30 * 60;
+
+/// The current reservation remains the only occupancy charge. This owner
+/// moves from the superseded launch to the close that will hand it off.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum WallTransfer {
+    Superseding(String),
+    Closing(String),
+}
+
+fn end_wall_transfer(lane: &mut Document) -> bool {
+    record::delete(lane, WALL_TRANSFER)
+        && lane
+            .get("reservation")
+            .and_then(|hold| hold["reason"].as_str())
+            == Some(WALL_RESERVATION)
+        && record::delete(lane, "reservation")
+}
+
+fn wall_close(reason: &str, source: &str) -> bool {
+    source == "wall-route"
+        && matches!(
+            RecoveryReason::read(reason),
+            Some(RecoveryReason::UsageLimit | RecoveryReason::AuthWall)
+        )
+}
+
+fn confirmed_wall_close(path: &Path, lane: &Lane, intents: &[Intent], id: &str) -> Result<bool> {
+    let Some(close) = intents
+        .iter()
+        .find(|intent| intent.id == id && intent.target == lane.item)
+    else {
+        return Ok(false);
+    };
+    if close.op != EffectOp::CloseResources || close.outcome != Outcome::Confirmed {
+        return Ok(false);
+    }
+    let members = LaneMembers::of(path, close)?;
+    Ok(members.lane_since == lane.session_since
+        && members.observed_status.is_none()
+        && matches!(members.close, Some(CloseGround::NoLanding { reason, source, park: None, .. })
+            if wall_close(&reason, &source)))
+}
+
+fn matches_wall_replacement(lane: &Lane, request: &LaunchLane) -> bool {
+    let (Some(spent), Some(_)) = (&request.exclude_account, &request.account) else {
+        return false;
+    };
+    lane.status == LaneStatus::Stopped
+        && (lane.kind.as_deref() == Some(CLOUD_KIND)) == (request.kind() == CLOUD_KIND)
+        && [lane.account.as_deref(), lane.home.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|account| !account.is_empty())
+            .is_some_and(|account| {
+                agent_runtime::accounts::wall::canon(account)
+                    == agent_runtime::accounts::wall::canon(spent)
+            })
+}
+
+/// Write the charge before the close effect can end execution, including
+/// before it supersedes a preparing launch. The same close cannot renew it.
+fn reserve_wall_slot(
+    path: &Path,
+    doc: &mut Document,
+    lane: &Lane,
+    request: &CloseOwnedResources,
+    transfer: WallTransfer,
+    env: &Env,
+    host: &Host,
+) -> Result<()> {
+    if !request
+        .no_landing
+        .as_ref()
+        .is_some_and(|close| close.park.is_none() && wall_close(&close.reason, &close.source))
+    {
+        return Ok(());
+    }
+    let reserved = lane
+        .reservation
+        .as_ref()
+        .is_some_and(|r| clock::epoch_secs(&r.until).is_none_or(|until| env.now_secs < until));
+    let launch_open = matches!(transfer, WallTransfer::Superseding(_));
+    let charged = if lane.status.in_flight() {
+        if lane.kind.as_deref() == Some(CLOUD_KIND) {
+            occupancy::cloud_charge(lane, launch_open, env.now_secs).is_some()
+        } else {
+            occupancy::lane_charge(
+                lane,
+                launch_open,
+                env.now_secs,
+                &occupancy::read_identities(lane, host),
+            )
+            .is_some()
+        }
+    } else {
+        reserved && follows_supersession(path, doc, lane)?
+    };
+    if !charged {
+        return Ok(());
+    }
+    let index = lane_index(doc, &lane.item).ok_or_else(|| Error::LaneMissing {
+        item: lane.item.clone(),
+    })?;
+    let row = lane_doc_mut(path, doc, index)?;
+    if !reserved {
+        let reservation = Reservation {
+            reason: WALL_RESERVATION.to_owned(),
+            until: clock::iso_utc(env.now_secs.saturating_add(WALL_RESERVATION_SECS)),
+        };
+        record::set(row, "reservation", serde_json::to_value(reservation)?);
+    }
+    record::set(row, WALL_TRANSFER, serde_json::to_value(transfer)?);
+    Ok(())
+}
+
+fn follows_supersession(path: &Path, doc: &Document, lane: &Lane) -> Result<bool> {
+    let Some(WallTransfer::Superseding(launch)) = record::field(path, &lane.extra, WALL_TRANSFER)?
+    else {
+        return Ok(false);
+    };
+    let intents = journal::intents_matching(path, doc, |intent| {
+        intent.id == launch && intent.target == lane.item && intent.op == EffectOp::LaunchSession
+    })?;
+    let Some(intent) = intents.first() else {
+        return Ok(false);
+    };
+    Ok(intent.outcome == Outcome::Failed
+        && LaneMembers::of(path, intent)?.lane_since == lane.session_since)
 }
 
 /// The ground a close request stands on, judged on the
@@ -1829,6 +1993,15 @@ pub(super) fn close_owned_resources(
             });
         }
         Standing::Supersedable(intent) => {
+            reserve_wall_slot(
+                path,
+                doc,
+                &lane,
+                r,
+                WallTransfer::Superseding(intent.id.clone()),
+                env,
+                host,
+            )?;
             return Ok(CloseRequested {
                 lane,
                 effect: Effect::Supersedes { intent },
@@ -1859,6 +2032,15 @@ pub(super) fn close_owned_resources(
         )?;
     }
     let mut intent = new_intent(EffectOp::CloseResources, &r.item, env)?;
+    reserve_wall_slot(
+        path,
+        doc,
+        &lane,
+        r,
+        WallTransfer::Closing(intent.id.clone()),
+        env,
+        host,
+    )?;
     LaneMembers {
         lane_since: lane.session_since.clone(),
         close: Some(ground),
@@ -2072,6 +2254,7 @@ pub(super) fn park_lane(
             record::set(lane, "parked", Value::Object(parked));
             sandbox_ended(lane);
             record::delete(lane, "pending_pr");
+            end_wall_transfer(lane);
             if let Some(reservation) = &r.reservation {
                 record::set(lane, "reservation", serde_json::to_value(reservation)?);
             }
@@ -2107,6 +2290,7 @@ pub(super) fn reserve_lane(
     };
     check_reservation(&r.item, &reservation, env)?;
     let lane = lane_doc_mut(path, doc, index)?;
+    record::delete(lane, WALL_TRANSFER);
     record::set(lane, "reservation", serde_json::to_value(&reservation)?);
     Ok(LaneReserved {
         lane: lane_at(path, doc, index)?,
@@ -2135,7 +2319,18 @@ pub(super) fn release_lane(
         });
     }
     let lane = lane_doc_mut(path, doc, index)?;
-    let released_now = record::delete(lane, "reservation");
+    let released_now = if r.reason.as_deref() == Some(WALL_RESERVATION) {
+        end_wall_transfer(lane)
+    } else if r.reason.as_deref().is_none_or(|reason| {
+        lane.get("reservation")
+            .and_then(|reservation| reservation["reason"].as_str())
+            == Some(reason)
+    }) {
+        record::delete(lane, WALL_TRANSFER);
+        record::delete(lane, "reservation")
+    } else {
+        false
+    };
     Ok(LaneReleased {
         lane: lane_at(path, doc, index)?,
         released_now,
@@ -2588,6 +2783,7 @@ pub(crate) enum RecoveryReason {
     ModelSwitch,
     UsageLimit,
     AuthWall,
+    ProviderStop,
     RestartRecovery,
 }
 
@@ -2603,6 +2799,7 @@ impl RecoveryReason {
                 json!({"reason": self, "source": "model-recovery", "interrupt": true})
             }
             Self::UsageLimit | Self::AuthWall => json!({"reason": self, "source": "wall-route"}),
+            Self::ProviderStop => json!({"reason": self, "source": "provider-route"}),
             Self::RestartRecovery => json!({"reason": self, "source": "overseer"}),
         }
     }
@@ -2617,8 +2814,8 @@ impl RecoveryReason {
 /// retired with the item's work and history intact, and records an
 /// attempt below `standard` retired for its outcome as `class_missed`. Only
 /// a `restart-recovery` close leaves [`state::RESTART_CLOSED`] on the lane;
-/// a close on any other ground takes it off. `failed`
-/// and `unconfirmed` move nothing.
+/// a close on any other ground takes it off. A wall hold survives only a
+/// confirmed or still-pending wall close.
 pub(super) fn record_close_outcome(
     path: &Path,
     doc: &mut Document,
@@ -2639,6 +2836,10 @@ pub(super) fn record_close_outcome(
             let standing = lanes(path, doc)?.swap_remove(index);
             let hosted = standing.provider_hosted();
             let lane = lane_doc_mut(path, doc, index)?;
+            if !matches!(record::field(path, lane, WALL_TRANSFER)?, Some(WallTransfer::Closing(id)) if id == intent.id)
+            {
+                end_wall_transfer(lane);
+            }
             match &members.close {
                 Some(CloseGround::NoLanding {
                     reason,
@@ -2737,7 +2938,15 @@ pub(super) fn record_close_outcome(
             log.extend(disposed);
             recorded.lane = Some(Box::new(lane_at(path, doc, index)?));
         }
-        Outcome::Failed | Outcome::Unconfirmed | Outcome::NotStarted => {}
+        Outcome::Failed => {
+            let lane = lane_doc_mut(path, doc, index)?;
+            if matches!(record::field(path, lane, WALL_TRANSFER)?, Some(WallTransfer::Closing(id)) if id == intent.id)
+            {
+                end_wall_transfer(lane);
+                recorded.lane = Some(Box::new(lane_at(path, doc, index)?));
+            }
+        }
+        Outcome::Unconfirmed | Outcome::NotStarted => {}
     }
     Ok(())
 }
@@ -3469,6 +3678,78 @@ mod tests {
         assert!(fleet(&path).lanes.is_empty());
     }
 
+    /// Superseding a preparing launch ends its preparation charge before
+    /// the close can settle. That gap must still charge the same slot.
+    #[test]
+    fn a_wall_close_keeps_its_preparing_slot_across_launch_supersession() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        fleet_with(&path, &[]);
+        let launch_on = |account: &str, exclude_account: Option<String>| {
+            Request::LaunchLane(Box::new(LaunchLane {
+                account: Some(account.to_owned()),
+                exclude_account,
+                effort: Some("high".to_owned()),
+                ..launch_fields("KEN-W")
+            }))
+        };
+        let host = kernel(1);
+        let nonce = std::cell::Cell::new(10);
+        let apply = |request: &Request| {
+            let env = Env {
+                nonce: nonce.replace(nonce.get() + 1),
+                ..env()
+            };
+            apply_on(&path, request, &env, LOCK, &host)
+        };
+        let Report::LaunchLane(open) = apply(&launch_on("/old", None)).unwrap().report else {
+            panic!("the predecessor must hold a preparing launch");
+        };
+        assert_eq!(open.lane.status, LaneStatus::Preparing);
+        let Effect::Persisted {
+            intent: predecessor,
+        } = open.effect
+        else {
+            panic!()
+        };
+        let close: Request = serde_json::from_value(json!({
+            "op": "close-owned-resources",
+            "item": "KEN-W",
+            "no_landing": {"reason": "usage-limit", "source": "wall-route"},
+        }))
+        .unwrap();
+        let Report::CloseOwnedResources(requested) = apply(&close).unwrap().report else {
+            panic!()
+        };
+        assert!(
+            matches!(requested.effect, Effect::Supersedes { intent } if intent.id == predecessor.id)
+        );
+        let Request::RecordOutcome(mut stopped) = outcome(&predecessor.id, Outcome::Failed) else {
+            panic!()
+        };
+        stopped.observation = Some(json!({"cause": "superseded-by-close"}));
+        run(&path, &Request::RecordOutcome(stopped)).unwrap();
+        assert_eq!(lane(&path, "KEN-W").status, LaneStatus::Stopped);
+        assert_eq!(apply(&launch("KEN-F")).unwrap_err().key(), "cap-reached");
+
+        // The effect's recorded close confirmation precedes the replacement.
+        let Report::CloseOwnedResources(requested) = apply(&close).unwrap().report else {
+            panic!()
+        };
+        let Effect::Persisted { intent: close } = requested.effect else {
+            panic!()
+        };
+        run(&path, &outcome(&close.id, Outcome::Confirmed)).unwrap();
+        assert_eq!(
+            apply(&launch_on("/new", None)).unwrap_err().key(),
+            "cap-reached"
+        );
+        assert!(
+            matches!(apply(&launch_on("/new", Some("/old".to_owned()))).unwrap().report,
+            Report::LaunchLane(replacement) if replacement.lane.status == LaneStatus::Preparing)
+        );
+    }
+
     /// A deliberate hold and its release: a stopped lane with a
     /// `resume` reservation charges until its term under an injected clock
     /// and not at or after it; `release-lane` bound to the attempt drops it,
@@ -3524,6 +3805,7 @@ mod tests {
             Request::ReleaseLane(ReleaseLane {
                 item: "KEN-R".into(),
                 session_since: since.into(),
+                reason: None,
             })
         };
         let err = apply_on(

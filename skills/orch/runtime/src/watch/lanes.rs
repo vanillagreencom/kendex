@@ -80,7 +80,7 @@ use super::Produced;
 use super::baseline::{Baseline, Change};
 use super::events::Event;
 use super::hosted::{self, Answer, Capabilities, Files, HostStatus, Hosts, PaneKind, Status};
-use super::overseer::{RelaunchPending, relaunch_pending};
+use super::overseer::{RelaunchPending, RelaunchRoute, relaunch_command, relaunch_pending};
 use super::verifying::is_reading_lane;
 use super::wake;
 use crate::effects::relaunch::{Close as RecordClose, Relaunch as RecordRelaunch};
@@ -335,8 +335,7 @@ pub struct Relaunch {
     pub spent: String,
     pub cwd: PathBuf,
     pub session: String,
-    /// The detached command, `sh -c` over the two requests, the close
-    /// first.
+    /// The detached command that publishes the close-and-launch outcome.
     pub args: Vec<String>,
     pub marker: PathBuf,
     pub log: PathBuf,
@@ -2091,12 +2090,12 @@ fn continue_lane(
             found,
         ) {
             (Action::MoveProvider, Some(Found::Destination(to))) => {
-                match move_provider(obs, harness, &to, pass, out) {
+                let note = format!(
+                    "provider-move cause={cause} since={}",
+                    clock::iso_utc(since)
+                );
+                match move_provider(obs, harness, &to, pass, &note) {
                     Ok(()) => {
-                        out.events.push(Event::Tail(format!(
-                            "provider-move cause={cause} since={}",
-                            clock::iso_utc(since)
-                        )));
                         out.changes.push(clear(PROVIDER_ROW, lane));
                         out.changes.push(clear(wake::RESUME_KIND, lane));
                         return;
@@ -2246,7 +2245,14 @@ fn restart_exited(obs: &Observed, pass: &Pass, out: &mut Produced) {
         args: relaunch_args(pass, close, &launch),
     };
     let account = account.unwrap_or_else(|| "-".to_owned());
-    match start_recovery(obs, pass, out, recovery, &account, &account) {
+    match start_recovery(
+        obs,
+        pass,
+        recovery,
+        &account,
+        &account,
+        RelaunchRoute::Restart,
+    ) {
         Ok(()) => out
             .changes
             .push(set(RESTART_ROW, lane, format!("started|{attempt}|{death}"))),
@@ -2262,7 +2268,7 @@ fn move_provider(
     harness: Harness,
     to: &Destination,
     pass: &Pass,
-    out: &mut Produced,
+    note: &str,
 ) -> Result<(), String> {
     let spent = obs.lane.account.clone().unwrap_or_else(|| "-".to_owned());
     let recovery = relaunch_request(
@@ -2270,12 +2276,21 @@ fn move_provider(
         harness,
         to,
         Leaves::Provider,
-        RecoveryReason::UsageLimit,
+        RecoveryReason::ProviderStop,
         None,
         pass,
     )
     .map_err(|cause| format!("context-unavailable cause={cause}"))?;
-    start_recovery(obs, pass, out, recovery, &to.account, &spent)
+    start_recovery(
+        obs,
+        pass,
+        recovery,
+        &to.account,
+        &spent,
+        RelaunchRoute::Provider {
+            note: note.to_owned(),
+        },
+    )
 }
 
 /// A line's key with the note the line carries, so a changed note is news
@@ -2565,7 +2580,7 @@ fn wall(
             && prior.get(3).is_some_and(|r| r != "lane-relaunched")
         {
             let mut notes = Vec::new();
-            let said = match route(obs, kind, reset_at.is_some(), pass, out, &mut notes) {
+            let said = match route(obs, kind, reset_at.is_some(), pass, &mut notes) {
                 Routed::Relaunched { .. } => {
                     let mut row = format!("{first_seen}|{hash}|{identity}|lane-relaunched");
                     // The passed wall's own-account resume goes with it.
@@ -2606,15 +2621,12 @@ fn wall(
     };
     let mut notes = Vec::new();
     let mut retry = String::new();
-    let told_at = out.events.len();
     match reset_at.filter(|_| passed) {
-        None => match route(obs, kind, reset_at.is_some(), pass, out, &mut notes) {
+        None => match route(obs, kind, reset_at.is_some(), pass, &mut notes) {
             Routed::Relaunched { tell } => {
-                // A move is the relaunch's line alone, but for the owner the
-                // table tells, once: the line goes before the relaunch's.
+                // The owner gets the auth notice while the move is pending.
                 if tell {
-                    out.events
-                        .insert(told_at, Event::UsageLimit { passed, line });
+                    out.events.push(Event::UsageLimit { passed, line });
                 }
                 out.changes.push(set(
                     "usage-limit",
@@ -2851,7 +2863,6 @@ fn route(
     kind: WallKind,
     reset: bool,
     pass: &Pass,
-    out: &mut Produced,
     notes: &mut Vec<String>,
 ) -> Routed {
     let lane = &obs.name;
@@ -2972,7 +2983,17 @@ fn route(
         Some(spent),
         pass,
     ) {
-        Ok(recovery) => match start_recovery(obs, pass, out, recovery, &to.account, spent) {
+        Ok(recovery) => match start_recovery(
+            obs,
+            pass,
+            recovery,
+            &to.account,
+            spent,
+            RelaunchRoute::Wall {
+                lane: lane.clone(),
+                session_since: obs.lane.session_since.clone(),
+            },
+        ) {
             Ok(()) => Routed::Relaunched { tell },
             Err(reason) => refused(notes, &reason),
         },
@@ -3300,55 +3321,32 @@ fn moved_start_brief(lane: &Lane, harness: Harness) -> Result<String, String> {
     ))
 }
 
-/// The runtime's own argv for a relaunch's requests through the one shell
-/// word, each exiting by its effect's outcome, never by its admission
-/// alone: the launch is asked only once the close's effect did not fail
-/// (an unconfirmed close leaves the launch's own transition to refuse a
-/// lane whose harness still runs), and the launch's status is the chain's:
-/// a replacement whose effect failed, or whose outcome is still open,
-/// leaves the status the outcome reader says or settles from the launch's
-/// intent. A close an earlier relaunch confirmed is not sent again.
+/// The detached wrapper applies the optional close before the replacement.
 fn relaunch_args(pass: &Pass, close: Option<&Path>, launch: &Path) -> Vec<String> {
-    let entry = pass.scripts.join("orch-runtime").display().to_string();
-    let state = pass.state_dir.display().to_string();
-    let launch = launch.display().to_string();
-    match close {
-        Some(close) => vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            "\"$1\" --state-dir \"$2\" op --fleet --effect-exit --request \"$3\"; rc=$?; [ \"$rc\" -eq 0 ] || [ \"$rc\" -eq 75 ] || exit \"$rc\"; exec \"$1\" --state-dir \"$2\" op --fleet --effect-exit --request \"$4\"".to_owned(),
-            "wall-relaunch".to_owned(),
-            entry,
-            state,
-            close.display().to_string(),
-            launch,
-        ],
-        None => vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            "exec \"$1\" --state-dir \"$2\" op --fleet --effect-exit --request \"$3\"".to_owned(),
-            "wall-relaunch".to_owned(),
-            entry,
-            state,
-            launch,
-        ],
-    }
+    vec![
+        pass.scripts.join("orch-runtime").display().to_string(),
+        pass.state_dir.display().to_string(),
+        close.map_or_else(String::new, |close| close.display().to_string()),
+        launch.display().to_string(),
+    ]
 }
 
 /// Start a composed relaunch of the observed lane: a hosted lane of any
 /// kind has its harness stopped through the provider first (its `stop
 /// --item --harness`), and a stop not confirmed refuses the relaunch as
 /// `stop-failed` with the status, or `stop-unanswered` where it gave no
-/// answer; then the marker the outcome reader settles, then the detached
-/// start, and `lane-relaunched` with its log. `Err` is the refusal's
-/// reason.
+/// answer. The marker binds the detached job to the outcome reader.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a job the launcher refused cannot settle its watch marker"
+)]
 fn start_recovery(
     obs: &Observed,
     pass: &Pass,
-    out: &mut Produced,
     recovery: Recovery,
     to: &str,
     spent: &str,
+    route: RelaunchRoute,
 ) -> Result<(), String> {
     let lane = &obs.name;
     let host = hosted::host_of(obs.lane);
@@ -3371,25 +3369,24 @@ fn start_recovery(
             marker.display()
         ));
     }
-    let relaunch = Relaunch {
+    let mut relaunch = Relaunch {
         item: obs.lane.item.clone(),
         window: lane.clone(),
         to: to.to_owned(),
         spent: spent.to_owned(),
         cwd: recovery.cwd,
         session: recovery.session,
-        args: recovery.args,
+        args: Vec::new(),
         marker,
-        log: log.clone(),
+        log,
     };
-    (pass.route.start)(&relaunch).map_err(|cause| format!("launch-failed cause={cause}"))?;
-    out.events.push(Event::LaneRelaunched {
-        item: obs.lane.item.clone(),
-        lane: relaunch.to,
-        from: relaunch.spent,
-    });
-    out.events
-        .push(Event::Tail(format!("log={}", log.display())));
+    relaunch.args = relaunch_command(&relaunch, route, recovery.args);
+    if let Err(cause) = (pass.route.start)(&relaunch) {
+        return Err(match std::fs::remove_file(&relaunch.marker) {
+            Ok(()) => format!("launch-failed cause={cause}"),
+            Err(e) => format!("launch-failed cause={cause} marker-unremoved={e}"),
+        });
+    }
     Ok(())
 }
 
@@ -4918,12 +4915,11 @@ mod tests {
                 start: &start,
             };
             route_passes(&wall_route, Baseline::default(), &[1_800_000_000], |pass| {
-                let mut out = Produced::default();
                 let mut notes = Vec::new();
-                let routed = route(&obs, WallKind::Usage, false, pass, &mut out, &mut notes);
+                let routed = route(&obs, WallKind::Usage, false, pass, &mut notes);
                 assert!(matches!(routed, Routed::Left), "{case}");
                 assert_eq!(notes, want, "{case}");
-                out
+                Produced::default()
             });
             assert_eq!(walks.get() > 0, asked, "{case}");
         }
