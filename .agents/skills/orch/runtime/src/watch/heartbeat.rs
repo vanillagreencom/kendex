@@ -45,16 +45,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::clock;
+use serde::Deserialize;
 
+use crate::state::Lane;
 use crate::verify::wire::Pull;
 
 use crate::ops::Host;
 use crate::ops::accounts;
 use crate::settings::Settings;
-use crate::watch::ended;
 use crate::watch::tracker::{OwedItem, Shared};
 use crate::watch::verifying::Lines;
-use crate::watch::{Body, Change, Event, Produced, Runner, Tick};
+use crate::watch::{Body, Change, Event, Produced, Runner, Tick, ended, github};
 use agent_runtime::accounts::{PickAnswer, PickRequest, Roster, text_or_dash};
 use agent_runtime::harness::Harness;
 use agent_runtime::journal::Env;
@@ -138,37 +139,87 @@ fn note(what: &str, cause: &str) {
 
 // --- the open pull requests ------------------------------------------------------------
 
-/// The repository's open pull requests: `<repo>\t<n>\t
-/// <head>\t<title>`, or `<repo>\tbot-fix pr=<n> alert=<alerts>` for one the
-/// GitHub duty's `bot-fix` row names. The list is read whole through the
-/// one paging reader; a list that could not be read whole is one `unread`
-/// line, never a shorter list.
-fn open_lines(ctx: &Context, repo: &str, bot_fix: &BTreeMap<String, String>) -> Vec<String> {
-    let gh = crate::watch::github::handle(&ctx.gh);
+pub(super) const OPEN_ROW: &str = "open-pr-idle";
+const IDLE_BOUND: u64 = 12 * 60 * 60;
+
+#[derive(Deserialize)]
+struct OpenPull {
+    // An absent GitHub `pull-request-simple` date leaves the row visible with unread age.
+    updated_at: Option<String>,
+    #[serde(flatten)]
+    pull: Pull,
+}
+
+fn owns_pull(lane: &Lane, pull: &Pull, repo: &str, primary_repo: Option<&str>) -> bool {
+    let recorded = github::recorded(lane);
+    let recorded_repo = recorded.as_ref().map(|(repo, _)| repo.as_str());
+    let lane_repo = lane.repo.as_deref().or(recorded_repo).or(primary_repo);
+    let number = recorded
+        .as_ref()
+        .filter(|(known, _)| known.eq_ignore_ascii_case(repo))
+        .map(|(_, n)| *n);
+    let owner = repo.split('/').next().unwrap_or(repo);
+    lane_repo.is_some_and(|known| known.eq_ignore_ascii_case(repo))
+        && github::lane_own(pull, &lane.item, owner, number)
+}
+
+fn open_lines(
+    ctx: &Context,
+    repo: &str,
+    lanes: Option<&BTreeMap<&str, &Lane>>,
+    bot_fix: &BTreeMap<String, String>,
+    now: u64,
+    idle: &mut Vec<String>,
+) -> Vec<String> {
+    let gh = github::handle(&ctx.gh);
     let path = format!("repos/{repo}/pulls?state=open");
-    let pulls: Vec<Pull> = match gh.list::<Pull>("open-pulls", &path) {
+    let pulls = match gh.list::<OpenPull>("open-pulls", &path) {
         Ok(Some(pulls)) => pulls,
-        Ok(None) => {
-            note("open-pulls", &format!("repo={repo} cause=not-found"));
-            return vec![format!("{repo}\topen-prs unread")];
-        }
-        Err(e) => {
-            note("open-pulls", &format!("repo={repo} cause={}", e.key()));
+        unread => {
+            let cause = unread.as_ref().err().map_or("not-found", |e| e.key());
+            note("open-pulls", &format!("repo={repo} cause={cause}"));
+            idle.push(format!("Unread open pull requests for {repo}"));
             return vec![format!("{repo}\topen-prs unread")];
         }
     };
-    pulls
-        .iter()
-        .map(
-            |pull| match bot_fix.get(&format!("{repo}#{}", pull.number)) {
-                Some(alerts) => format!("{repo}\tbot-fix pr={} alert={alerts}", pull.number),
-                None => format!(
-                    "{repo}\t{}\t{}\t{}",
-                    pull.number, pull.head.branch, pull.title
-                ),
-            },
-        )
-        .collect()
+    if pulls.is_empty() {
+        return vec![format!("{repo}\topen-prs empty")];
+    }
+    let mut lines = Vec::new();
+    for OpenPull { pull, updated_at } in pulls {
+        let number = pull.number;
+        let key = format!("{repo}#{number}");
+        let updated = updated_at.as_deref().and_then(super::tracker::stamp_epoch);
+        let age = updated.and_then(|updated| now.checked_sub(updated));
+        let primary = ctx.repos.first().map(String::as_str);
+        let mut owners = lanes
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter(|lane| owns_pull(lane, &pull, repo, primary));
+        let (status, item, without_worker) = match (owners.next(), owners.next()) {
+            (None, _) if lanes.is_none() => ("unread", "-", false),
+            (None, _) => ("none", "-", true),
+            (Some(lane), None) => (
+                lane.status.word(),
+                lane.item.as_str(),
+                !lane.status.in_flight(),
+            ),
+            (Some(_), Some(_)) => ("ambiguous", "-", false),
+        };
+        let age_word = age.map_or_else(|| "unread".to_owned(), |age| format!("{age}s"));
+        let facts = format!("idle={age_word} lane={status} item={item}");
+        let row = match bot_fix.get(&key) {
+            Some(alerts) => format!("{repo}\tbot-fix pr={number} alert={alerts}"),
+            None => format!("{repo}\t{number}\t{}\t{}", pull.head.branch, pull.title),
+        };
+        lines.push(format!("{row}\t{facts}"));
+        if without_worker && age.is_some_and(|age| age >= IDLE_BOUND) {
+            let row = format!("{key} {facts}");
+            lines.push(format!("open-pr-idle {row}"));
+            idle.push(row);
+        }
+    }
+    lines
 }
 
 // --- the roster -------------------------------------------------------------------------
@@ -403,7 +454,7 @@ fn run(ctx: &Context, tick: &Tick) -> Produced {
     // host reuse it. A roster that could not be read is the pass's partial
     // failure with the `account-unread` fields, said by the runner.
     let roster = accounts::roster(&ctx.settings, None, tick.wall);
-    let (mut events, changes, mut failed) = match &roster {
+    let (mut events, mut changes, mut failed) = match &roster {
         Ok(listing) => {
             let (events, changes) = check_accounts(listing, tick);
             (events, changes, None)
@@ -431,14 +482,15 @@ fn run(ctx: &Context, tick: &Tick) -> Produced {
         open: open_items.as_ref(),
         terminal: &terminal,
     };
-    match crate::watch::lanes::read_fleet(&ctx.path) {
+    let fleet = crate::watch::lanes::read_fleet(&ctx.path);
+    match &fleet {
         Ok(fleet) => {
             let scripts = crate::watch::overseer::scripts_dir(&ctx.settings.roots.project);
-            let listed = ended::listed(&scripts, &fleet, &items);
+            let listed = ended::listed(&scripts, fleet, &items);
             for cause in listed.failed {
                 fail(cause);
             }
-            events.extend(ended::events(&fleet, &items, &listed.stops, tick.baseline));
+            events.extend(ended::events(fleet, &items, &listed.stops, tick.baseline));
         }
         Err(e) => {
             fail(format!("ended-lanes-unread cause={e}"));
@@ -454,11 +506,30 @@ fn run(ctx: &Context, tick: &Tick) -> Produced {
         .as_ref()
         .map(|g| g.bot_fix.clone())
         .unwrap_or_default();
+    let lanes = fleet.as_ref().ok().map(|fleet| {
+        fleet
+            .lanes
+            .iter()
+            .map(|lane| (lane.item.as_str(), lane))
+            .collect()
+    });
+    let mut idle = Vec::new();
+    if lanes.is_none() {
+        idle.push("Fleet lane status unread".to_owned());
+    }
+    if ctx.repos.is_empty() {
+        body("open-prs empty".to_owned());
+    }
     for repo in &ctx.repos {
-        for line in open_lines(ctx, repo, &bot_fix) {
+        for line in open_lines(ctx, repo, lanes.as_ref(), &bot_fix, tick.wall, &mut idle) {
             body(line);
         }
     }
+    changes.push(Change::Set {
+        kind: OPEN_ROW.to_owned(),
+        identity: "fleet".to_owned(),
+        value: serde_json::json!([tick.wall, idle]).to_string(),
+    });
     match &roster {
         Err(_) => body("account-roster unread".to_owned()),
         Ok(listing) => {

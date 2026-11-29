@@ -582,7 +582,7 @@ impl Page for JobsPage {
 /// number is the recorded one, its head branch the key, the key in the
 /// conventional-commit scope that opens the title, or the first word
 /// after `Closes` on a body line.
-fn lane_own(pull: &Pull, item: &str, owner: &str, pr: Option<u64>) -> bool {
+pub(super) fn lane_own(pull: &Pull, item: &str, owner: &str, pr: Option<u64>) -> bool {
     let key = item.to_ascii_lowercase();
     let head_owner = match &pull.head.repo {
         Nullable::Present(repo) => repo.owner.login.to_ascii_lowercase(),
@@ -726,7 +726,7 @@ fn merge_items(lanes: &[Lane]) -> Vec<MergeItem> {
 
 /// A lane's recorded pull request as `(repo, number)`: its park, else its
 /// pending pull request, else its cycle's, the first record naming both.
-fn recorded(lane: &Lane) -> Option<(String, u64)> {
+pub(super) fn recorded(lane: &Lane) -> Option<(String, u64)> {
     ["parked", "pending_pr", "cycle"].iter().find_map(|key| {
         let record = lane.extra.get(*key)?;
         let repo = record.get("repo")?.as_str()?;

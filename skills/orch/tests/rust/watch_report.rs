@@ -1049,7 +1049,13 @@ fn the_heartbeat_body_carries_the_capacity_line_and_moves_no_due_time() {
         recorded_lines("heartbeat.out")
             .into_iter()
             .skip(1)
-            .map(|line| line.replace("config_dir=/home/u/", &format!("config_dir={home}"))),
+            .map(|line| {
+                if line.starts_with("owner/repo\t16\t") {
+                    format!("{line}\tidle=unread lane=none item=-")
+                } else {
+                    line.replace("config_dir=/home/u/", &format!("config_dir={home}"))
+                }
+            }),
     );
     want.extend([
         "tracker-quota status=future reset=2026-10-01T00:10:00Z limit=requests".to_owned(),
@@ -1636,6 +1642,191 @@ fn the_heartbeat_body_says_unread_for_every_list_no_duty_has_read() {
             "owed unread".to_owned(),
             "open-unblocked count=unread items=-".to_owned(),
         ]
+    );
+}
+
+#[test]
+fn heartbeat_and_report_name_idle_pull_requests_with_their_last_lane() {
+    if !isolated_row("heartbeat_and_report_name_idle_pull_requests_with_their_last_lane") {
+        return;
+    }
+    let world = World::new();
+    let now = epoch("2026-10-02T00:00:00Z");
+    let mut fleet = world.fleet();
+    fleet["lanes"] = json!([
+        {"item":"KEN-1","status":"done"},
+        {"item":"KEN-1","status":"running","pending_pr":{"repo":"owner/repo","pr":1}},
+        {"item":"KEN-2","status":"parked","parked":{"repo":"owner/repo","pr":2}},
+        {"item":"KEN-3","status":"stopped"},
+        {"item":"KEN-4","status":"stopped"},
+        {"item":"KEN-6","status":"stopped"},
+        {"item":"KEN-7","status":"running","pending_pr":{"repo":"owner/repo","pr":70}},
+        {"item":"KEN-8","status":"running","repo":"other/repo","pending_pr":{"repo":"other/repo","pr":7}},
+        {"item":"KEN-9","status":"preparing","pending_pr":{"repo":"owner/repo","pr":9}}
+    ]);
+    for lane in fleet["lanes"].as_array_mut().unwrap() {
+        lane["mail_root"] = json!(world.path());
+    }
+    world.write_fleet(&fleet);
+    let old = Some("2026-10-01T12:00:00Z");
+    let cases = [
+        (
+            1, "ken-1", "running", old, "43200s", "running", "KEN-1", false,
+        ),
+        (
+            2,
+            "park-branch",
+            "parked",
+            old,
+            "43200s",
+            "parked",
+            "KEN-2",
+            true,
+        ),
+        (
+            3,
+            "feature",
+            "fix(ken-3): land",
+            old,
+            "43200s",
+            "stopped",
+            "KEN-3",
+            true,
+        ),
+        (
+            4,
+            "ken-4",
+            "recent",
+            Some("2026-10-01T12:00:01Z"),
+            "43199s",
+            "stopped",
+            "KEN-4",
+            false,
+        ),
+        (5, "bot-branch", "bot", old, "43200s", "none", "-", true),
+        (
+            6,
+            "ken-6",
+            "fix(ken-7): two owners",
+            old,
+            "43200s",
+            "ambiguous",
+            "-",
+            false,
+        ),
+        (
+            7,
+            "ken-8",
+            "different repo",
+            old,
+            "43200s",
+            "none",
+            "-",
+            true,
+        ),
+        (
+            8,
+            "ken-3",
+            "missing date",
+            None,
+            "unread",
+            "stopped",
+            "KEN-3",
+            false,
+        ),
+        (
+            9,
+            "ken-9",
+            "preparing",
+            old,
+            "43200s",
+            "preparing",
+            "KEN-9",
+            false,
+        ),
+    ];
+    let pulls: Vec<Value> = cases.iter().map(|(number, branch, title, updated_at, ..)| {
+        json!({"number":number,"state":"open","title":title,"updated_at":updated_at,
+            "body":null,"merged_at":null,"merge_commit_sha":null,"author_association":"NONE",
+            "head":{"sha":"abc","ref":branch,"repo":{"full_name":"owner/repo","owner":{"login":"owner","type":"User"}}},
+            "base":{"ref":"main","sha":"def"},"user":null})
+    }).collect();
+    let open = "repos/owner/repo/pulls?state=open&per_page=100&page=1";
+    world.plant("gh.json", &json!({open: {"body": pulls}}));
+    let shared = Shared::default();
+    shared.lock().unwrap().github = Some(github::Inventory {
+        bot_fix: [("owner/repo#5".to_owned(), "alert-42".to_owned())].into(),
+        ..Default::default()
+    });
+    let mut heartbeat = heartbeat::body(heartbeat::Context {
+        settings: world.settings.clone(),
+        path: world.fleet_path(),
+        max_loops: 1,
+        interval: secs(240),
+        since: None,
+        repos: vec!["owner/repo".to_owned()],
+        gh: world.path().join("gh"),
+        shared,
+        verifying: Lines::default(),
+        locking: Locking::FLOCK,
+        nonce: 7,
+        owner: None,
+    });
+    let mut baseline = Baseline::default();
+    let clock = FakeClock::new();
+    let run = pass(Duty::Heartbeat, &mut heartbeat, &mut baseline, &clock, now).unwrap();
+    let log = rendered(&run);
+    baseline.store(&world.paths().baseline).unwrap();
+    let report = world.report_context();
+    let body = report::render(&report, now + 60).unwrap();
+    let blocked = section(&body, "Blocked");
+    for (number, branch, title, _, age, status, item, idle) in cases {
+        let facts = format!("idle={age} lane={status} item={item}");
+        let row = if number == 5 {
+            "owner/repo\tbot-fix pr=5 alert=alert-42".to_owned()
+        } else {
+            format!("owner/repo\t{number}\t{branch}\t{title}")
+        };
+        assert!(log.contains(&format!("{row}\t{facts}")), "{log:?}");
+        let key = format!("owner/repo#{number} {facts}");
+        assert_eq!(
+            log.iter()
+                .filter(|line| **line == format!("open-pr-idle {key}"))
+                .count(),
+            usize::from(idle),
+            "{log:?}"
+        );
+        assert_eq!(
+            blocked.contains(&format!(
+                "- {key}; source: heartbeat; as of 2026-10-02T00:00:00Z."
+            )),
+            idle,
+            "{blocked}"
+        );
+    }
+    assert_eq!(
+        lines(&world.path().join("gh.log"))
+            .iter()
+            .filter(|line| line.contains(open))
+            .count(),
+        1
+    );
+
+    world.plant("gh.json", &json!({open: {"body": []}}));
+    let run = pass(
+        Duty::Heartbeat,
+        &mut heartbeat,
+        &mut baseline,
+        &clock,
+        now + 240,
+    )
+    .unwrap();
+    assert!(rendered(&run).contains(&"owner/repo\topen-prs empty".to_owned()));
+    baseline.store(&world.paths().baseline).unwrap();
+    let body = report::render(&report, now + 241).unwrap();
+    assert!(
+        !section(&body, "Blocked").contains("source: heartbeat"),
+        "{body}"
     );
 }
 
@@ -2346,6 +2537,7 @@ fn an_owed_hosted_item_under_a_failed_accounts_read_is_unjudged() {
         let produced = pass(Duty::Heartbeat, &mut body, &mut baseline, &clock, wall).unwrap();
         let mut expected = vec![
             "EVENT heartbeat loops=25 interval=240s since=none".to_owned(),
+            "open-prs empty".to_owned(),
             format!("account-roster accounts={}", usize::from(local)),
         ];
         expected.push(if local {
