@@ -177,6 +177,13 @@ enum Verb {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    #[command(hide = true)]
+    HostedLaunchJob {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        intent: String,
+    },
     /// Start a command detached as a recorded job: a transient user unit
     /// where the user manager lingers, else a `setsid` group, the record
     /// `PATH.runner` written whole before the start. The job writes the
@@ -2015,6 +2022,19 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 locking,
                 &SystemClock,
             )?)?
+        }
+        Verb::HostedLaunchJob { file, intent } => {
+            // The caller already reported skipped settings before admission.
+            let settings = load_settings(&flags)?;
+            effects::run_hosted_launch_job(
+                &file,
+                &intent,
+                &settings,
+                &Env::system()?,
+                locking,
+                &SystemClock,
+            )?;
+            serde_json::Value::Null
         }
         Verb::LaunchJob {
             name,
@@ -4240,7 +4260,7 @@ fn applied_effect(
         if let Some(reach) = &notice_reach {
             orch_runtime::validate::run::deliver_owed(settings, reach, path, env, locking)?;
         }
-        let Some(outcome) = effects::run(
+        let hosted = effects::start_hosted_launch(
             path,
             request,
             &applied.report,
@@ -4248,8 +4268,27 @@ fn applied_effect(
             env,
             locking,
             &SystemClock,
-        )?
-        else {
+        )?;
+        let outcome = if let Some(hosted) = hosted {
+            if let Some(mut stderr) = hosted.stderr {
+                let _ = std::io::copy(&mut stderr, &mut std::io::stderr().lock());
+            }
+            match hosted.reply.result {
+                Some(applied) => Some(effects::Effected::Recorded(applied)),
+                None => answered(true, &serde_json::to_string(&hosted.reply)?, 1),
+            }
+        } else {
+            effects::run(
+                path,
+                request,
+                &applied.report,
+                settings,
+                env,
+                locking,
+                &SystemClock,
+            )?
+        };
+        let Some(outcome) = outcome else {
             return Ok(OpAnswer {
                 reply: serde_json::to_value(applied)?,
                 settled: None,

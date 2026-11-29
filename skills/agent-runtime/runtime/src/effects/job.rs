@@ -845,7 +845,20 @@ pub fn stop_group(identity: &Identity) -> Result<bool> {
 }
 
 pub fn recorded_live(record: &Path) -> Reading<()> {
+    live_handle(read_handle(record))
+}
+
+/// A caller-bound job waits for its final group identity before it acts.
+/// Once its caller has ended, a prewritten group record can never let it act.
+pub fn caller_bound_live(record: &Path) -> Reading<()> {
     match read_handle(record) {
+        SidecarRead::Unreadable { cause } if cause == IDENTITY_UNWRITTEN => Reading::Gone,
+        read => live_handle(read),
+    }
+}
+
+fn live_handle(read: SidecarRead) -> Reading<()> {
+    match read {
         SidecarRead::Present(JobHandle::Unit { unit }) => match unit_end(&unit) {
             Some(JobEnd::UnitGone | JobEnd::UnitEnded { .. }) => Reading::Gone,
             None => Reading::Unreadable {
@@ -1488,10 +1501,12 @@ pub fn read_handle(record: &Path) -> SidecarRead {
         // A record that names no identity yet: the launcher has not written
         // the child's pid, so the job is unread rather than absent.
         (_, _, _, _) => SidecarRead::Unreadable {
-            cause: "identity-unwritten".to_owned(),
+            cause: IDENTITY_UNWRITTEN.to_owned(),
         },
     }
 }
+
+const IDENTITY_UNWRITTEN: &str = "identity-unwritten";
 
 /// What a launcher's `status=` word settles: `unwound-failed` with no group
 /// key holds the job as possibly started, since the launcher could not read
@@ -1941,7 +1956,7 @@ fn unit_state(load: &str, active: &str) -> Option<JobEnd> {
 /// Write the job's request exclusively: a standing file is another launch
 /// of the same intent, which never happens twice, so it is refused rather
 /// than replaced.
-fn write_request(path: &Path, request: &impl Serialize) -> std::io::Result<()> {
+pub fn write_request(path: &Path, request: &impl Serialize) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;

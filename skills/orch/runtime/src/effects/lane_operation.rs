@@ -22,28 +22,33 @@
 
 mod worktree;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use agent_runtime::harness::Harness;
 use agent_runtime::reading::Reading;
 use serde_json::{Value, json};
 
-use super::{Run, lane_for_intent, read_intent};
+use super::{HostedLaunchAnswer, Run, lane_for_intent, read_intent};
 use crate::error::{Error, Result};
 use crate::mailbox::Mailbox;
 use crate::ops::{
-    self, Applied, CLOUD_KIND, LaneObligation, LaneObligationRecord, RecordLaneProgress, Report,
-    Request,
+    self, Applied, CLOUD_KIND, LaneObligation, LaneObligationRecord, LaunchLane,
+    RecordLaneProgress, Report, Request,
 };
+use crate::protocol::{self, Reply};
 use crate::settings::Settings;
 use crate::state::{Lane, LaneMembers};
 pub(super) use crate::watch::hosted::Unread;
-use agent_runtime::effects::{Bootstrap, EffectOutcome, Identity, Operation, Signalled, Word};
+use agent_runtime::effects::{
+    Bootstrap, EffectOutcome, Identity, JobHandle, Operation, SidecarRead, Signalled, Word, job,
+};
 use agent_runtime::intent::Intent;
 use agent_runtime::intent::Owner;
 use agent_runtime::intent::{EffectOp, PrincipalKeys, Role};
 use agent_runtime::journal::{OutcomeWritten, Progress};
-use agent_runtime::record::Locking;
+use agent_runtime::record::{self, Locking};
 
 pub(super) use worktree::{BranchKept, BranchRelease, KeptBranch, WorktreeRelease};
 
@@ -246,6 +251,240 @@ pub(super) fn open<'a>(run: &'a Run<'a>, intent: &Intent) -> Result<Operation<'a
         }
     };
     Operation::open(&run.engine, intent, bootstrap).map_err(Error::from)
+}
+
+const HOSTED_POLL: Duration = Duration::from_millis(200);
+
+pub(super) fn start_hosted_job(
+    run: &Run<'_>,
+    intent: &Intent,
+    request: &LaunchLane,
+) -> Result<HostedLaunchAnswer> {
+    let io = |op, path, error| Error::from(agent_runtime::Error::io(op, path, error));
+    let state = std::path::absolute(&run.engine.state_dir)
+        .map_err(|e| io("job-state", run.engine.state_dir.clone(), e))?;
+    let fleet = std::path::absolute(run.engine.path)
+        .map_err(|e| io("job-target", run.engine.path.to_path_buf(), e))?;
+    let exe = std::env::current_exe().map_err(|e| io("current-exe", fleet.clone(), e))?;
+    let request_path = record::job_request_path(&state, &intent.id);
+    let runner = record::job_record_path(&state, &intent.id);
+    let claim_bound = run.settings.engine.claim.get()?;
+    job::write_request(&request_path, request).map_err(|e| io("job-request", request_path, e))?;
+
+    let exe = exe.to_string_lossy();
+    let state = state.to_string_lossy();
+    let fleet = fleet.to_string_lossy();
+    let mut argv = vec![exe.as_ref(), "--state-dir", state.as_ref()];
+    if !run.settings.private_env {
+        argv.push("--no-private-env");
+    }
+    argv.extend([
+        "hosted-launch-job",
+        "--file",
+        fleet.as_ref(),
+        "--intent",
+        &intent.id,
+    ]);
+    let launched = job::launch_recorded(
+        "launch-lane",
+        &intent.id,
+        &runner,
+        &argv,
+        Some(&runner.with_extension("err")),
+        job::Bounds::default(),
+        run.engine.clock,
+    );
+    if let job::Launch::Refused { cause } = launched.answer() {
+        return Err(agent_runtime::Error::JobLaunchFailed {
+            intent: intent.id.clone(),
+            cause,
+        }
+        .into());
+    }
+    wait_hosted_job(run, intent, &runner, claim_bound)
+}
+
+fn wait_hosted_job(
+    run: &Run<'_>,
+    caller: &Intent,
+    runner: &Path,
+    claim_bound: Duration,
+) -> Result<HostedLaunchAnswer> {
+    let clock = run.engine.clock;
+    let answer = runner.with_extension("answer");
+    let stderr = runner.with_extension("err");
+    let deadline = clock.now() + claim_bound;
+    let mut claimant = None;
+    let mut ended = false;
+    loop {
+        match std::fs::read(&answer) {
+            Ok(bytes) => {
+                let reply = serde_json::from_slice(&bytes)?;
+                // An open outcome keeps its runner record. Finish stopping
+                // the job before the next request reconciles that outcome.
+                if let Err(error) = job::stop_recorded(runner) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "{}",
+                        agent_runtime::protocol::diagnostic_line(&error)
+                    );
+                }
+                let diagnostics = std::fs::File::open(&stderr).ok();
+                let _ = std::fs::remove_file(runner.with_extension("request"));
+                let _ = std::fs::remove_file(&answer);
+                let _ = std::fs::remove_file(&stderr);
+                return Ok(HostedLaunchAnswer {
+                    reply,
+                    stderr: diagnostics,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(agent_runtime::Error::io("job-answer", &answer, e).into()),
+        }
+        if ended {
+            job::stop_recorded(runner)?;
+            return Err(agent_runtime::Error::JobLaunchFailed {
+                intent: caller.id.clone(),
+                cause: "job exited before answering".to_owned(),
+            }
+            .into());
+        }
+        if claimant.is_none() {
+            let current = read_intent(run.engine.path, &caller.id)?;
+            if current.owner != caller.owner {
+                claimant = Some(current);
+            } else if clock.now() >= deadline {
+                job::stop_recorded(runner)?;
+                return Err(agent_runtime::Error::JobUnclaimed {
+                    intent: caller.id.clone(),
+                }
+                .into());
+            }
+        }
+        ended = claimant
+            .as_ref()
+            .is_some_and(|intent| matches!(agent_runtime::effects::owner(intent), Reading::Gone));
+        if !ended {
+            clock.sleep(HOSTED_POLL);
+        }
+    }
+}
+
+pub(super) fn run_hosted_job(run: &Run<'_>, caller: &Intent) -> Result<()> {
+    let runner = record::job_record_path(&run.engine.state_dir, &caller.id);
+    let result = with_hosted_caller(run, caller, &runner, || {
+        let path = record::job_request_path(&run.engine.state_dir, &caller.id);
+        let bytes =
+            std::fs::read(&path).map_err(|e| agent_runtime::Error::io("job-request", path, e))?;
+        let request: LaunchLane = serde_json::from_slice(&bytes)?;
+        job::claim(&run.engine, &caller.id)?;
+        let intent = read_intent(run.engine.path, &caller.id)?;
+        let outcome = super::launch::launch_effect(run, &intent, &request)?;
+        run.apply_outcome(outcome)
+    });
+    let reply = match result {
+        Ok(applied) => Reply::ok(applied),
+        Err(error) => {
+            let error = Error::Persisted {
+                intent: caller.id.clone(),
+                error: Box::new(error),
+            };
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}\n{error}",
+                protocol::diagnostic_line(&error)
+            );
+            Reply::refused(&error)
+        }
+    };
+    let part = runner.with_extension("answer.part");
+    job::write_request(&part, &reply)
+        .and_then(|()| std::fs::rename(&part, runner.with_extension("answer")))
+        .map_err(|e| agent_runtime::Error::io("job-answer", part, e).into())
+}
+
+fn with_hosted_caller<T>(
+    run: &Run<'_>,
+    caller: &Intent,
+    runner: &Path,
+    effect: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let clock = run.engine.clock;
+    let deadline = clock.now() + run.settings.engine.claim.get()?;
+    let handle = loop {
+        let live = matches!(agent_runtime::effects::owner(caller), Reading::Live(_));
+        if !live || clock.now() >= deadline {
+            return Err(agent_runtime::Error::JobUnclaimed {
+                intent: caller.id.clone(),
+            }
+            .into());
+        }
+        // The setsid child cannot start provider work until the caller has
+        // recorded the identity by which the whole group can be stopped.
+        match job::read_handle(runner) {
+            SidecarRead::Present(handle @ JobHandle::Unit { .. }) => break handle,
+            SidecarRead::Present(JobHandle::Group(identity))
+                if run.engine.env.owner.as_ref().is_some_and(|owner| {
+                    owner.pid == u64::from(identity.pid) && owner.start == identity.start
+                }) =>
+            {
+                break JobHandle::Group(identity);
+            }
+            SidecarRead::Present(_)
+            | SidecarRead::Failed { .. }
+            | SidecarRead::Absent
+            | SidecarRead::Unreadable { .. } => {}
+        }
+        clock.sleep(HOSTED_POLL);
+    };
+    let (done, completion) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                completion.recv_timeout(HOSTED_POLL)
+            {
+                if matches!(agent_runtime::effects::owner(caller), Reading::Gone) {
+                    if let Err(e) = stop_hosted_job(runner, handle) {
+                        let _ =
+                            writeln!(std::io::stderr(), "{}\n{e}", protocol::diagnostic_line(&e));
+                    }
+                    break;
+                }
+            }
+        });
+        let result = effect();
+        drop(done);
+        result
+    })
+}
+
+fn stop_hosted_job(runner: &Path, handle: JobHandle) -> Result<()> {
+    match handle {
+        JobHandle::Unit { .. } => job::stop_recorded(runner).map(|_| ()).map_err(Error::from),
+        JobHandle::Group(_) | JobHandle::Pgid(_) => {
+            // The stopper must survive SIGTERM to the recorded group so it
+            // can finish SIGKILL escalation and confirm the group's end.
+            let exe = std::env::current_exe()
+                .map_err(|e| agent_runtime::Error::io("current-exe", runner, e))?;
+            let args = [
+                exe.to_string_lossy(),
+                "stop-job".into(),
+                "--record".into(),
+                runner.to_string_lossy(),
+            ];
+            let args = args.each_ref().map(|arg| arg.as_ref());
+            agent_runtime::host::start_detached(
+                "job",
+                "setsid",
+                Path::new("setsid"),
+                "stop",
+                &args,
+                agent_runtime::host::Place::default(),
+                None,
+            )?;
+            Ok(())
+        }
+    }
 }
 
 /// A close's start in the engine's set: the lane's launch record under the

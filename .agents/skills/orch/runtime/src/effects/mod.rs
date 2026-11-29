@@ -356,6 +356,49 @@ pub fn run(
     run_effect(&run, request, effect).map(Some)
 }
 
+/// The CLI waits for a newly admitted provider launch's reply while the
+/// job owns the provider's process tree and the persisted intent.
+pub struct HostedLaunchAnswer {
+    pub reply: crate::protocol::Reply<Applied>,
+    pub stderr: Option<std::fs::File>,
+}
+
+pub fn start_hosted_launch(
+    path: &Path,
+    request: &Request,
+    report: &Report,
+    settings: &Settings,
+    env: &Env,
+    locking: Locking,
+    clock: &dyn Clock,
+) -> Result<Option<HostedLaunchAnswer>> {
+    if let (Request::LaunchLane(request), Some(Effect::Persisted { intent })) =
+        (request, live_effect(report))
+        && request.hosted()
+    {
+        let run = Run::new(path, settings, env, locking, clock)?;
+        return lane_operation::start_hosted_job(&run, intent, request).map(Some);
+    }
+    Ok(None)
+}
+
+/// The job runs the effect of the intent its caller already persisted.
+pub fn run_hosted_launch_job(
+    path: &Path,
+    intent_id: &str,
+    settings: &Settings,
+    env: &Env,
+    locking: Locking,
+    clock: &dyn Clock,
+) -> Result<()> {
+    let intent = read_intent(path, intent_id)?;
+    if intent.op != EffectOp::LaunchSession {
+        return Err(refused("job-intent-invalid", &[("intent", intent_id)]));
+    }
+    let run = Run::new(path, settings, env, locking, clock)?;
+    lane_operation::run_hosted_job(&run, &intent)
+}
+
 /// The intent a persisted request's report names, where its operation has
 /// a live effect.
 pub fn persisted_intent(report: &Report) -> Option<&str> {
@@ -1082,7 +1125,21 @@ fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
         Reading::Gone => {}
     }
     let outcome = match intent.op {
-        agent_runtime::intent::EffectOp::LaunchSession => launch::reconcile_launch(run, &intent)?,
+        agent_runtime::intent::EffectOp::LaunchSession => {
+            // The recorded launch can still be stopping its provider
+            // descendants after its worker identity has gone.
+            let runner = agent_runtime::record::job_record_path(&run.engine.state_dir, &intent.id);
+            if !matches!(job::caller_bound_live(&runner), Reading::Gone) {
+                return deferred(run, intent, json!({"note": "launch-job-unsettled"})).map(
+                    |applied| Reconciled {
+                        applied,
+                        stale: Vec::new(),
+                        deferred: true,
+                    },
+                );
+            }
+            launch::reconcile_launch(run, &intent)?
+        }
         agent_runtime::intent::EffectOp::CloseResources => stop::reconcile_close(run, &intent)?,
         agent_runtime::intent::EffectOp::RequestTransfer
         | agent_runtime::intent::EffectOp::StartController

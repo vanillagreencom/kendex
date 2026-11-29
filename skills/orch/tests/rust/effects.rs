@@ -8321,11 +8321,26 @@ impl HostedLaunch {
             &fixtures().join("tmux-hold"),
         );
         await_hold(&mut child, &mark, "capture-pane");
+        let fleet = self.runner.fleet();
+        let intent = fleet["intents"][0]["id"].as_str().unwrap();
+        let runner = agent_runtime::record::job_record_path(self.runner.state_dir(), intent);
+        assert!(matches!(
+            agent_runtime::effects::job::read_handle(&runner),
+            agent_runtime::effects::SidecarRead::Present(_)
+        ));
         child.kill().unwrap();
         child.wait().unwrap();
-        release_hold(&fifo, Duration::from_secs(10), || {
-            self.runner.fleet().to_string()
-        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !matches!(
+            agent_runtime::effects::job::caller_bound_live(&runner),
+            agent_runtime::reading::Reading::Gone
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "the launch job survived its caller"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let fleet = self.runner.fleet();
         let pane = fleet["intents"][0]["phase"]["pane"].as_str().unwrap();
         server.await_composer(pane);
@@ -8677,12 +8692,93 @@ fn hosted_mail_root_pending_at_close_is_unread() {
 
 #[test]
 fn a_hosted_launch_runs_the_providers_verbs_and_opens_its_window_over_ssh() {
+    use agent_runtime::effects::{JobHandle, SidecarRead, job};
+
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let world = HostedLaunch::ssh(&server, dir.path());
     let clone = world.clone().display().to_string();
     let panes_before = server.panes().len();
-    let report = effect_report(&world.runner.op_fleet(&world.request()));
+    // Hold the actual provider before create so the test can read the job's
+    // ownership from the kernel while both launch processes are live.
+    let root = world.runner.state_dir();
+    let provider = world.scripts.join(PROVIDER);
+    let real = provider.with_extension("real");
+    std::fs::rename(&provider, &real).unwrap();
+    let fifo = root.join("create.fifo");
+    let mark = root.join("create.pid");
+    let part = root.join("create.pid.part");
+    mkfifo(&fifo);
+    write_executable(
+        &provider,
+        format!(
+            "#!/bin/bash\nif [ \"$1\" = create ]; then\n  exec 9<>'{}'\n  printf '%s\\n' \"$$\" > '{}'\n  mv '{}' '{}'\n  read -rt 120 -u 9 _ || exit 124\n  exec 9<&-\nfi\nexec '{}' \"$@\"\n",
+            fifo.display(),
+            part.display(),
+            part.display(),
+            mark.display(),
+            real.display(),
+        ),
+    );
+    let mut command = isolated();
+    command
+        .current_dir(root)
+        .args([
+            "--state-dir",
+            root.to_str().unwrap(),
+            "op",
+            "--fleet",
+            "--effect-exit",
+            "--request-json",
+            &world.request().to_string(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    world.runner.apply_env(&mut command);
+    let mut child = command.spawn().unwrap();
+    await_hold(&mut child, &mark, "create");
+    let fleet = world.runner.fleet();
+    let intent = fleet["intents"][0]["id"].as_str().unwrap();
+    let provider_pid: u32 = std::fs::read_to_string(&mark)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let runner = agent_runtime::record::job_record_path(root, intent);
+    let handle = job::read_handle(&runner);
+    let confined = match &handle {
+        SidecarRead::Present(JobHandle::Unit { unit }) => {
+            let cgroup = |pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+            let provider = cgroup(provider_pid);
+            *unit == format!("orch-launch-lane-{}", intent.rsplit(':').next().unwrap())
+                && provider.trim_end().ends_with(&format!("/{unit}.service"))
+                && provider != cgroup(child.id())
+        }
+        SidecarRead::Present(JobHandle::Group(identity)) => {
+            identity.pid != child.id()
+                && matches!(
+                    agent_runtime::process::group_members(identity),
+                    agent_runtime::reading::Reading::Live(rows) if rows.iter().any(|row| row.pid == provider_pid)
+                )
+        }
+        SidecarRead::Present(JobHandle::Pgid(_))
+        | SidecarRead::Absent
+        | SidecarRead::Failed { .. }
+        | SidecarRead::Unreadable { .. } => false,
+    };
+    let caller_pid = child.id();
+    release_hold(&fifo, Duration::from_secs(10), || {
+        world.runner.fleet().to_string()
+    });
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        confined,
+        "the provider did not run in its recorded job: {handle:?}"
+    );
+    assert_eq!(fleet["intents"][0]["handed_from"]["pid"], caller_pid);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(reply(&out)["result"]["settled"]["outcome"], "confirmed");
+    let report = effect_report(&out);
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     let lane = &report["lane"];
     assert_eq!(lane["status"], "running", "{lane}");
@@ -9074,6 +9170,7 @@ fn a_hosted_launch_keeps_the_stderr_of_the_create_that_answered() {
             &built,
             "stub-confirm",
             "confirmed",
+            0,
             json!([cross, seed]),
             Value::Null,
         ),
@@ -9083,6 +9180,7 @@ fn a_hosted_launch_keeps_the_stderr_of_the_create_that_answered() {
             &unbuilt,
             "stub-confirm",
             "failed",
+            3,
             json!([cross, seed]),
             Value::Null,
         ),
@@ -9092,6 +9190,7 @@ fn a_hosted_launch_keeps_the_stderr_of_the_create_that_answered() {
             &built,
             "stub-confirm",
             "confirmed",
+            0,
             json!(ends),
             json!(5),
         ),
@@ -9101,11 +9200,12 @@ fn a_hosted_launch_keeps_the_stderr_of_the_create_that_answered() {
             &built,
             "stub-unconfirmed",
             "unconfirmed",
+            75,
             json!(ends),
             json!(5),
         ),
     ];
-    for (case, stderr, record, harness, outcome, lines, elided) in cases {
+    for (case, stderr, record, harness, outcome, status, lines, elided) in cases {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let mut world = HostedLaunch::new(&server, dir.path(), record.clone());
@@ -9122,7 +9222,25 @@ fn a_hosted_launch_keeps_the_stderr_of_the_create_that_answered() {
         answers[format!("create --item KEN-H --repo o/r --harness claude --account {account}")]["stderr"] =
             json!(stderr);
         std::fs::write(&answers_path, answers.to_string()).unwrap();
-        let report = effect_report(&world.runner.op_fleet(&world.request()));
+        let out = world.runner.run(&[
+            "op",
+            "--fleet",
+            "--effect-exit",
+            "--request-json",
+            &world.request().to_string(),
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(status),
+            "{case}: {}",
+            self::stderr(&out)
+        );
+        assert_eq!(
+            reply(&out)["result"]["settled"]["outcome"],
+            outcome,
+            "{case}"
+        );
+        let report = effect_report(&out);
         let observation = &report["intent"]["observation"];
         assert_eq!(report["intent"]["outcome"], outcome, "{case}: {report}");
         assert_eq!(observation["create_stderr"], lines, "{case}: {report}");
@@ -9199,7 +9317,14 @@ fn a_hosted_create_whose_answer_is_lost_holds_its_launch_until_a_close_confirms_
     let mut request = world.request();
     request["host"] = json!(host);
     let ended = world.runner.op_fleet(&request);
-    assert!(!ended.status.success(), "the asking op ended");
+    assert_eq!(
+        ended.status.code(),
+        Some(1),
+        "the waiting op reported the lost job"
+    );
+    let refusal = reply(&ended)["refusal"].clone();
+    assert_eq!(refusal["key"], "job-launch-failed");
+    assert!(stderr(&ended).starts_with("orch-runtime: job-launch-failed "));
     let reconciled = world.runner.reconcile_one();
     assert_ne!(reconciled["intent"]["outcome"], "failed", "{reconciled}");
     assert_eq!(
