@@ -83,10 +83,12 @@ setup_fixture() {
       git -C "$case_root" commit -qm "fixture: disconnected history"
       ;;
     render-repository)
-      mkdir -p "$case_root/src" \
+      mkdir -p "$case_root/src" "$case_root/lib" "$case_root/web app/src" \
         "$case_root/.agents/skills/alpha/scripts" \
         "$case_root/.agents/skills/beta/scripts"
       printf 'fn main() {}\n' >"$case_root/src/main.rs"
+      printf 'defmodule Catalog do\nend\n' >"$case_root/lib/catalog.ex"
+      printf '<main />\n' >"$case_root/web app/src/page.heex"
       printf '#!/usr/bin/env bash\ntrue\n' \
         >"$case_root/.agents/skills/alpha/scripts/alpha.sh"
       printf '#!/usr/bin/env bash\ntrue\n' \
@@ -121,6 +123,11 @@ run_success_case() {
     repository)
       result="$($RESOLVER --worktree "$case_root")"
       ;;
+    repository-patterns)
+      result="$($RESOLVER --worktree "$case_root" \
+        --source-pattern '*.ex' --source-pattern 'web app/**/*.heex' \
+        --source-pattern '*.sh')"
+      ;;
     changed-a)
       result="$($RESOLVER --worktree "$case_root" \
         --changed-file crate-a/src/lib.rs)"
@@ -139,6 +146,7 @@ run_success_case() {
       ;;
     explicit-render)
       result="$($RESOLVER --worktree "$case_root" \
+        --source-pattern '*.ex' \
         --changed-file .agents/skills/alpha/scripts/alpha.sh)"
       ;;
     *)
@@ -160,7 +168,8 @@ changed-crate-b^workspace^changed-b^.mode == "changed" and (.source_roots == ["c
 base-ref-crate-a^workspace-history^base-ref^.mode == "changed" and (.changed_files == ["crate-a/src/lib.rs"]) and (.source_roots == ["crate-a/src"]) and (.verification_paths == ["crate-a/src/lib.rs"])^base-ref mode did not return the exact changed crate scope
 changed-documentation^workspace^changed-documentation^.mode == "docs-only" and (.code_verification_required == false) and (.source_roots == []) and (.verification_paths == ["docs/audit.md"])^documentation mode did not return the exact documentation scope
 repository-excludes-renders^render-repository^repository^.source_roots == ["src"] and (.verification_paths == ["src"]) and (.verification_paths | map(startswith(".agents/")) | any | not)^repository discovery did not return the exact non-render scope
-explicit-render-path^render-repository^explicit-render^.verification_paths == [".agents/skills/alpha/scripts/alpha.sh"]^explicit render path was not preserved exactly
+repository-consumer-patterns^render-repository^repository-patterns^.mode == "repository" and .source_roots == ["lib", "web app/src"] and .verification_paths == .source_roots^repository discovery did not use the consumer's patterns or exclude renders
+explicit-render-path^render-repository^explicit-render^.mode == "changed" and .source_roots == [".agents/skills/alpha/scripts"] and .verification_paths == [".agents/skills/alpha/scripts/alpha.sh"]^explicit render path or its source root was not preserved exactly
 SUCCESS_ROWS
 
 [[ "$success_rows_executed" -gt 0 ]] \
