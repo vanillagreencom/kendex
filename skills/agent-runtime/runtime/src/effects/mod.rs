@@ -206,11 +206,15 @@ pub struct FleetView {
 /// The fleet record at `path`, read through the store's reader; a missing
 /// file refuses `record-missing`.
 pub fn fleet_view(path: &Path) -> Result<FleetView> {
-    let doc = crate::record::read_document(path)?.ok_or_else(|| Error::RecordMissing {
+    fleet_view_matching(path, |_| true)
+}
+
+fn fleet_view_matching(path: &Path, matches: impl FnMut(&Intent) -> bool) -> Result<FleetView> {
+    let mut doc = crate::record::read_document(path)?.ok_or_else(|| Error::RecordMissing {
         path: path.to_path_buf(),
     })?;
     Ok(FleetView {
-        intents: crate::record::field(path, &doc, "intents")?.unwrap_or_default(),
+        intents: crate::journal::take_intents_matching(path, &mut doc, matches)?,
         overseer: crate::record::field(path, &doc, crate::controller::MEMBER)?,
     })
 }
@@ -220,7 +224,7 @@ pub fn fleet_view(path: &Path) -> Result<FleetView> {
 /// pane or gave it back to its session as a shell, under the same id, so it
 /// is no handle of a controller's to retire, and a start may run in it.
 pub fn read_overseer(path: &Path) -> Result<Overseer> {
-    let mut overseer = fleet_view(path)?
+    let mut overseer = fleet_view_matching(path, |_| false)?
         .overseer
         .ok_or_else(|| Error::OverseerMissing {
             path: path.to_path_buf(),
@@ -233,10 +237,10 @@ pub fn read_overseer(path: &Path) -> Result<Overseer> {
 
 /// The intent `intent_id` as the fleet records it.
 pub fn read_intent(path: &Path, intent_id: &str) -> Result<Intent> {
-    fleet_view(path)?
+    fleet_view_matching(path, |intent| intent.id == intent_id)?
         .intents
         .into_iter()
-        .find(|i| i.id == intent_id)
+        .next()
         .ok_or_else(|| Error::IntentUnknown {
             id: intent_id.to_owned(),
         })
@@ -1051,6 +1055,23 @@ mod tests {
 
     fn process_row(id: &Identity, role: &str) -> Value {
         json!({"kind": "process", "pid": id.pid, "start": id.start, "role": role})
+    }
+
+    #[test]
+    fn a_targeted_fleet_read_still_refuses_an_unreadable_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, path, intent) = close_fixture(dir.path(), json!([]));
+        assert_eq!(read_intent(&path, &intent.id).unwrap(), intent);
+        let mut fleet = crate::record::read_value(&path).unwrap().unwrap();
+        fleet["intents"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "unreadable", "outcome": "confirmed"}));
+        std::fs::write(&path, serde_json::to_vec(&fleet).unwrap()).unwrap();
+        assert!(matches!(
+            read_intent(&path, &intent.id),
+            Err(Error::RecordShape { field, .. }) if field == "intents"
+        ));
     }
 
     /// A fleet under `dir` holding one open launch intent whose set is

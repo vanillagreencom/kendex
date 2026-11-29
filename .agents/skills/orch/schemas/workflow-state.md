@@ -258,7 +258,7 @@ The fleet record `workflow-state-oversee.json` holds the init object and the mem
 | `lanes` | object[] | `launch-lane`, `close-lane`, `park-lane`, `reserve-lane`, `release-lane`, `admit`, `state merge`, `record-surface-lane`, the watch | One record per lane ([§ Lane records](#lane-records)). |
 | `tmux` | object | `launch-lane` | `{session}`: the tmux session the fleet's lane windows open in. |
 | `controller` | object | agent-runtime's controller transitions, `orch-runtime register --fleet` | The overseer session ([§ Controller](#controller)). |
-| `intents` | object[] | agent-runtime's journal | One row per lane or controller operation with a live effect: its phase, obligations and outcome. |
+| `intents` | object[] | agent-runtime's journal | Operation rows with phase, obligations and outcome. The watch prunes settled rows under [§ Prune](#prune). |
 | `handoff` | object | `record-overseer-ledger` entry `handoff` | The overseer's own hand-off: `{handoff_file, pane_key, session_id, context, written_at}`. |
 | `last_backlog_audit` | object | `record-overseer-ledger` entry `backlog-audit` | `{at, backlog}`: the team Backlog count at the last full audit, stamped by the runtime. |
 | `launch_queue` | string[] | `record-overseer-ledger` entry `launch-queue` | The items the last selection chose and has not launched, in launch order, replaced whole. |
@@ -420,6 +420,7 @@ The retention is `ORCH_RECORD_RETENTION_DAYS` days past a record's stamp. [setti
 | Standing instructions, `standing[]` | The successor overseer, through `orch-runtime state get --fleet /standing`, and `orch-runtime report render`. | None: a row leaves when the overseer lifts it. |
 | Overseer handoff file, `handoffs/OVERSEER-HANDOFF.md` | The successor overseer, at [oversee-takeover.md § 1](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff). | None. |
 | Lane records, `lanes[]` | The watch, the close, the overseer, and every rollup of a lane's times. | Judged by the record's recorded end. |
+| Operation intents, `intents[]` | The watch, the effect journal and detached jobs. | [§ Prune](#prune). |
 | Lane status file, `tmp/lane-status-[ISSUE_ID].md` under the lane's `mail_root` | The overseer, through [oversee-reads.md § Bounded lane reads](../references/oversee-reads.md#bounded-lane-reads), and the watch. | Leaves with the lane's worktree. |
 | Lane mailbox, `tmp/lane-mail/[ISSUE_ID]/` | The lane and the overseer, through `lane-mail`, whose `--help` defines the envelope. | No retention removes it. |
 | Overseer mailbox, `tmp/lane-mail/overseer/` | The overseer, the owner relay and peers, through `lane-mail`. | Each retention pass runs `lane-mail compact --item overseer` before its prune. |
@@ -439,11 +440,11 @@ The records' rules, in the table's order:
 - Overseer handoff file: its shape is [communication-modes.md § Handoff](../references/communication-modes.md#handoff).
 - Overseer handoff file: a file under `handoffs/` named for an item leaves at the item's close-out.
 - Lane records: the recorded end is the latest confirmed close of the record's session, else its item's latest `close` row, else its `launched_at`.
-- Lane records: a record leaves once it reads ended, that end is past the retention, and its worktree reads released or `kept`.
-- Lane records: ended is status `done`, or a confirmed close of the current session on a record neither `stopped` nor `parked`.
+- A lane record leaves once it reads ended, that end is past the retention, and its worktree reads released or `kept`. The item stays while its launch is queued, its relaunch marker stands or an intent for it remains open.
+- A lane reads ended with status `done` or legacy `closed`. A confirmed close of its current session also proves the end unless the lane is `stopped` or `parked`.
 - Lane records: the kept worktree stays.
-- Lane records: once every record of an item has left, the item's record leaves too.
-- Lane records: the fleet's first record stays.
+- The item's record can leave once every lane record of the item qualifies for pruning.
+- The fleet's first lane record stays because the report can read it for the fleet start.
 - Lane status file: its shape is [lane-launch.md § Lane directive](../references/lane-launch.md#lane-directive)'s.
 - Lane status file: the item's close-out removes one standing directly in the state directory.
 - Lane mailbox: `worktree remove` moves it to the main checkout's `tmp/lane-mail/` (`worktree remove --help`).
@@ -471,25 +472,29 @@ STATE_READ="$(.agents/skills/orch/scripts/orch-runtime state get --fleet /fleet_
 
 ### Prune
 
-The watch's retention duty prunes the fleet record and its state directory on its cadence; no step prunes by hand. Where no fleet record stands, `state remove` runs the same pass after its close-out, less the scratch: only the watch's duty judges [§ Scratch](#scratch).
+The watch's [retention duty](../runtime/src/watch/retention.rs) prunes the fleet record and its state directory on its cadence. Where no fleet record stands, `state remove` runs a file-only pass after its close-out. The watch alone judges [§ Scratch](#scratch).
 
 The duty removes only these:
 
-- An item's record, once every lane record of the item has left, as the Lane records rules state.
+- An item's record under the lane-record rules above.
 - An item's record no lane record names, last written past the retention. It stays while it names a linked worktree that stands, by its `worktree` or by its `branch` checked out there.
-- A closed intent's `intents/[ID].pane`, `intents/[ID].request` and `intents/[ID].job`, once the intent's end and the file's own last write are past the retention. An open intent's files and a `.notice` stay.
+- A closed intent row with a readable `completed_at` past the retention, a settled notice and no standing obligations. A lane intent stays while the lane relies on its launch or close, its launch is queued, its relaunch marker stands or another intent for that item remains open. A controller intent stays while the watch baseline refers to its transfer or a controller operation is open or pending. A live handoff caller also keeps its intent. The watch's own settled controller intents follow the controller rules.
+- The removed intent's `intents/[ID].pane`, `intents/[ID].request` and `intents/[ID].job`. The row and all three paths stay while any of those files is within the retention or the job cannot be confirmed gone. A `.notice` belongs to the notice sender.
 - An owner progress report last written past the retention and sent. `report write` keeps its delivery attempt, `MM-DD-HH-MM.notice.json`, beside the report until the owner's notice is sent or none is owed; a report with its attempt standing stays.
 - At the watch's duty only, a scratch entry nothing uses, as [§ Scratch](#scratch) states.
 - A session rows file whose pane is gone: the tmux server answering at the ambient socket is that pid and holds no such pane. A file that `controller.session_rows`, `controller.pending.session_rows` or `pending.session_rows` names stays, as do a link and a file whose server does not answer.
 - Lane records and fleet-log rows past the retention.
 
+If a fleet record appears before the file-only pass reads the state, that pass leaves its rows in place. The older sidecar rule still applies to files of a closed intent. The file's last write and any readable completion time must be past the retention. A launch job record stays while its caller-bound job cannot be confirmed gone.
+
 Every other entry stays, whatever its age: an item's files while it has a record, every file under `handoffs/`, the mailboxes, the claim store, the watch's own records and every lock file. An entry [§ Item close-out](#item-close-out) names leaves at the item's close-out.
 
 The duty archives each unit before it goes:
 
-- The archive is `ORCH_ARCHIVE_ROOT/[REPO]/oversee/prune-[EPOCH]-[SUFFIX].tgz`, with the dropped rows as `records.json`. `[REPO]` is the main checkout's directory name.
+- The archive is `ORCH_ARCHIVE_ROOT/[REPO]/oversee/prune-[EPOCH]-[SUFFIX].tgz`. It stores the selected fleet rows as `records.json`. `[REPO]` is the main checkout's directory name.
 - With `ORCH_ARCHIVE_ROOT` empty, nothing is archived.
 - The duty reads each leaving record again under its lock. A record that moved keeps its item for the next pass.
+- The fleet transition checks the selected intent rows, their lane records, and open or pending work before removing them. The duty removes an intent's files only after the transition confirms that its row left and the files still match the plan.
 - A record whose lock the duty cannot take stays until a later pass, and fails this one.
 
 ### Scratch

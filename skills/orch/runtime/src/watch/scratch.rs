@@ -23,7 +23,7 @@
 //! owner of their own: the item records, the intents, the handoffs, the
 //! mailboxes, an item's run folder.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -43,21 +43,30 @@ const CITER_BYTES: u64 = 256 * 1024;
 /// The prefix of the folders a reader or a waiter is made in.
 const WAITER: &str = "waiter.";
 
-/// Every name a text spells: each run of `[A-Za-z0-9._-]` and each of its
-/// prefixes up to a `.`, so `tmp/brief.md.` at a sentence's end names
-/// `brief.md`. A run after a `\` is read with and without its first
-/// letter: a JSON or TOML string escapes a line break as `\n`, so a name
-/// opening a line of one is spelled after that letter. A longer name keeps
-/// a shorter one only where it extends it at a `.`, and a run read twice
-/// keeps one more, never less.
-#[derive(Debug, Default)]
-struct Names(HashSet<String>);
+/// The candidate names a text spells, kept here so that unrelated text
+/// cannot grow the set. A run of `[A-Za-z0-9._-]` cites itself and its
+/// prefixes up to a `.`, so `tmp/brief.md.` names `brief.md`. A run after
+/// a `\` is also read without its first letter for escapes like `\n`.
+struct Names<'a> {
+    cited: HashMap<&'a str, bool>,
+    longest: usize,
+}
 
 fn name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
 }
 
-impl Names {
+impl<'a> Names<'a> {
+    fn new(candidates: impl Iterator<Item = &'a str>) -> Self {
+        let cited: HashMap<_, _> = candidates.map(|name| (name, false)).collect();
+        let longest = cited.keys().map(|name| name.len()).max().unwrap_or(0);
+        Self { cited, longest }
+    }
+
+    fn cites(&self, name: &str) -> bool {
+        self.cited.get(name).copied().unwrap_or(false)
+    }
+
     fn read(&mut self, text: &str) {
         let mut start = None;
         for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
@@ -81,10 +90,20 @@ impl Names {
         if run.is_empty() {
             return;
         }
-        for (at, _) in run.match_indices('.').filter(|(at, _)| *at > 0) {
-            self.0.insert(run[..at].to_owned());
+        // A dot after the longest name can still delimit that name.
+        let prefix = &run[..run.len().min(self.longest + 1)];
+        for (at, _) in prefix.match_indices('.').filter(|(at, _)| *at > 0) {
+            self.mark(&run[..at]);
         }
-        self.0.insert(run.to_owned());
+        if run.len() <= self.longest {
+            self.mark(run);
+        }
+    }
+
+    fn mark(&mut self, name: &str) {
+        if let Some(cited) = self.cited.get_mut(name) {
+            *cited = true;
+        }
     }
 
     /// Each string a record holds, read as the text it is.
@@ -130,9 +149,9 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn used(&self, names: &Names, items: &BTreeSet<String>, cutoff: u64) -> bool {
+    fn used(&self, names: &Names<'_>, items: &BTreeSet<String>, cutoff: u64) -> bool {
         self.written >= cutoff
-            || names.0.contains(&self.name)
+            || names.cites(&self.name)
             || items
                 .iter()
                 .any(|item| crate::archive::names_item(&self.name, item))
@@ -194,10 +213,10 @@ fn head(path: &Path) -> Result<Option<String>> {
 
 /// The fleet record's pointers to the overseer handoff a controller's
 /// launch named (`--handoff`), which its successor and a recovery keep.
-const HANDOFF_POINTERS: [&str; 3] = [
-    "/controller/handoff",
-    "/controller/pending/handoff",
-    "/pending/handoff",
+const HANDOFF_POINTERS: [(&str, &str); 3] = [
+    ("controller", "/handoff"),
+    ("controller", "/pending/handoff"),
+    ("pending", "/handoff"),
 ];
 
 /// The texts that cite before any scratch does: the fleet record, each
@@ -206,10 +225,10 @@ const HANDOFF_POINTERS: [&str; 3] = [
 /// the main checkout's `tmp/`, where the overseer's `handoff --fleet`
 /// writes by default whatever the state directory, and the file the record
 /// names, a relative one under the main checkout, the overseer's cwd.
-fn seeds(input: &Inputs) -> Result<Names> {
-    let record = Value::Object(input.record.clone());
-    let mut names = Names::default();
-    names.read_value(&record);
+fn seeds(input: &Inputs, names: &mut Names<'_>) -> Result<()> {
+    for value in input.record.values() {
+        names.read_value(value);
+    }
     let mut files: Vec<PathBuf> = input
         .items
         .iter()
@@ -227,7 +246,7 @@ fn seeds(input: &Inputs) -> Result<Names> {
     files.extend(
         HANDOFF_POINTERS
             .iter()
-            .filter_map(|pointer| record.pointer(pointer).and_then(Value::as_str))
+            .filter_map(|(key, pointer)| input.record.get(*key)?.pointer(pointer)?.as_str())
             .map(|named| input.checkout.join(named)),
     );
     files.extend(
@@ -245,7 +264,7 @@ fn seeds(input: &Inputs) -> Result<Names> {
             names.read(&text);
         }
     }
-    Ok(names)
+    Ok(())
 }
 
 /// The entries of the main checkout's `tmp/` nothing uses.
@@ -283,7 +302,8 @@ pub(super) fn unused(input: &Inputs) -> Result<Judged> {
     if candidates.is_empty() {
         return Ok(Judged::default());
     }
-    let mut names = seeds(input)?;
+    let mut names = Names::new(candidates.iter().map(|c| c.name.as_str()));
+    seeds(input, &mut names)?;
     match agent_runtime::process::command_lines() {
         Ok(lines) => {
             for word in lines.iter().flat_map(|(_, words)| words) {
@@ -318,9 +338,9 @@ pub(super) fn unused(input: &Inputs) -> Result<Judged> {
     }
     Ok(Judged {
         paths: candidates
-            .into_iter()
+            .iter()
             .filter(|c| !c.used(&names, input.items, input.cutoff))
-            .map(|c| c.path)
+            .map(|c| c.path.clone())
             .collect(),
         unread: None,
     })
@@ -346,11 +366,26 @@ mod tests {
             ("\"Keep:\\nbrief.md\"", "brief.md", true),
             ("tmp/old-brief.md", "brief.md", false),
             ("tmp/brief.mdx", "brief.md", false),
+            ("tmp/brief.md.more.dots", "brief.md", true),
+            ("Keep:\\nbrief.md.more.dots", "brief.md", true),
             ("", "brief.md", false),
         ] {
-            let mut names = Names::default();
+            let mut names = Names::new(std::iter::once(name));
             names.read(text);
-            assert_eq!(names.0.contains(name), cited, "{text:?} {name}");
+            assert_eq!(names.cites(name), cited, "{text:?} {name}");
         }
+    }
+
+    #[test]
+    fn unrelated_words_do_not_grow_the_citation_set() {
+        let mut names = Names::new(["first.md", "second.md"].into_iter());
+        for index in 0..1_000 {
+            names.read(&format!("unrelated.{index}.md"));
+        }
+        names.read("Keep first.md and second.md.");
+        assert_eq!(
+            names.cited,
+            HashMap::from([("first.md", true), ("second.md", true)])
+        );
     }
 }

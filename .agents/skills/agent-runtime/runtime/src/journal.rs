@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::clock;
 use crate::controller::WatchJob;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, ShapeReason};
 use crate::intent::{
     EffectOp, Intent, LaunchIdentity, NOTICE_OWED, Notice, OWNER_LIVE, OWNER_UNREAD,
     ObligationRecord, Owner, Phase, PrincipalKeys, Reconciled,
@@ -260,18 +260,17 @@ fn attempt<T, E>(
     between: &dyn Fn(),
     transition: impl Fn(&mut Document) -> std::result::Result<T, E>,
 ) -> Result<std::result::Result<T, E>> {
-    let Some(read) = record::read_document(path)? else {
+    let Some((mut doc, read)) = record::DocumentRead::load(path)? else {
         return Err(Error::RecordMissing {
             path: path.to_path_buf(),
         });
     };
-    let mut doc = read.clone();
     let report = match transition(&mut doc) {
         Ok(report) => report,
         Err(refused) => return Ok(Err(refused)),
     };
     between();
-    record::store(path, &read, &doc, locking)?;
+    read.store(path, &doc, locking)?;
     Ok(Ok(report))
 }
 
@@ -368,6 +367,69 @@ pub(crate) fn write_outcome<E: From<Error>>(
 /// The intent rows of the fleet record at `path`.
 pub fn intents(path: &Path, doc: &Document) -> Result<Vec<Intent>> {
     Ok(record::field(path, doc, "intents")?.unwrap_or_default())
+}
+
+/// Every row must decode, even when the caller keeps only a few.
+pub fn intents_matching(
+    path: &Path,
+    doc: &Document,
+    matches: impl FnMut(&Intent) -> bool,
+) -> Result<Vec<Intent>> {
+    filter_intents(path, intent_rows(path, doc)?, matches)
+}
+
+pub(crate) fn take_intents_matching(
+    path: &Path,
+    doc: &mut Document,
+    matches: impl FnMut(&Intent) -> bool,
+) -> Result<Vec<Intent>> {
+    if intent_rows(path, doc)?.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(Value::Array(rows)) = doc.shift_remove("intents") else {
+        unreachable!("intent_rows checked the field");
+    };
+    filter_intents(path, rows, matches)
+}
+
+fn filter_intents<'de, D: serde::Deserializer<'de, Error = serde_json::Error>>(
+    path: &Path,
+    rows: impl IntoIterator<Item = D>,
+    mut matches: impl FnMut(&Intent) -> bool,
+) -> Result<Vec<Intent>> {
+    let mut kept = Vec::new();
+    for row in rows {
+        let intent = record::decode_field(path, "intents", row)?;
+        if matches(&intent) {
+            kept.push(intent);
+        }
+    }
+    Ok(kept)
+}
+
+fn intent_rows<'a>(path: &Path, doc: &'a Document) -> Result<&'a [Value]> {
+    match doc.get("intents") {
+        Some(Value::Array(rows)) => Ok(rows),
+        None | Some(Value::Null) => Ok(&[]),
+        Some(_) => Err(Error::RecordShape {
+            path: path.to_path_buf(),
+            field: "intents".to_owned(),
+            reason: ShapeReason::TypeMismatch,
+            cause: "expected an array".to_owned(),
+        }),
+    }
+}
+
+/// Validate the same journal as `intents` with just one decoded row kept.
+pub fn find_intent(path: &Path, doc: &Document, id: &str) -> Result<(usize, Intent)> {
+    let mut found = None;
+    for (index, row) in intent_rows(path, doc)?.iter().enumerate() {
+        let intent = record::decode_field::<Intent>(path, "intents", row)?;
+        if found.is_none() && intent.id == id {
+            found = Some((index, intent));
+        }
+    }
+    found.ok_or_else(|| Error::IntentUnknown { id: id.to_owned() })
 }
 
 /// The value of a typed member as the row holds it.
@@ -490,14 +552,7 @@ pub fn record_outcome<E: From<Error>>(
         return Err(Error::OutcomeInvalid { outcome: r.outcome }.into());
     }
     let at = env.iso();
-    let intents = intents(path, doc)?;
-    let index = intents
-        .iter()
-        .position(|i| i.id == r.intent_id)
-        .ok_or_else(|| Error::IntentUnknown {
-            id: r.intent_id.clone(),
-        })?;
-    let mut intent = intents[index].clone();
+    let (index, mut intent) = find_intent(path, doc, &r.intent_id)?;
     // The launcher-side handle closes only while it still owns the intent: a
     // job that claimed between the launcher's last read and this write keeps
     // its own record; `apply` retries this transition on a conflicting
@@ -542,7 +597,7 @@ pub fn record_outcome<E: From<Error>>(
     // The document as read, kept to compare the patched one against: an
     // outcome that changes nothing, a reconcile reading what the last one
     // read, must not move the file.
-    let before = doc.clone();
+    let before = record::serialized(path, doc)?;
     let mut recorded = OutcomeWritten {
         intent: intent.clone(),
         recorded_now: true,
@@ -633,7 +688,7 @@ pub fn record_outcome<E: From<Error>>(
     }
     // An outcome that left the document as it was is recorded nowhere, and the
     // store then writes nothing.
-    if record::same_document(path, doc, &before)? {
+    if record::matches_serialized(path, doc, &before)? {
         recorded.recorded_now = false;
     }
     recorded.reconciled = stale;
@@ -656,14 +711,7 @@ pub fn claim_intent(
         .owner
         .clone()
         .ok_or(Error::OwnerUnreadable { op: "claim-intent" })?;
-    let intents = intents(path, doc)?;
-    let index = intents
-        .iter()
-        .position(|i| i.id == r.intent_id)
-        .ok_or_else(|| Error::IntentUnknown {
-            id: r.intent_id.clone(),
-        })?;
-    let mut intent = intents[index].clone();
+    let (index, mut intent) = find_intent(path, doc, &r.intent_id)?;
     if !intent.open() {
         return Err(Error::IntentComplete {
             id: intent.id.clone(),
@@ -721,14 +769,7 @@ pub fn record_progress(
     doc: &mut Document,
     r: &RecordProgress,
 ) -> Result<ProgressRecorded> {
-    let intents = intents(path, doc)?;
-    let index = intents
-        .iter()
-        .position(|i| i.id == r.intent_id)
-        .ok_or_else(|| Error::IntentUnknown {
-            id: r.intent_id.clone(),
-        })?;
-    let mut intent = intents[index].clone();
+    let (index, mut intent) = find_intent(path, doc, &r.intent_id)?;
     if let Some(owner) = yielded_to(&intent, r.while_owner.as_ref()) {
         return Ok(ProgressRecorded {
             intent,
@@ -745,7 +786,6 @@ pub fn record_progress(
             outcome: intent.outcome,
         });
     }
-    let before = doc.clone();
     // The notice the outcome's write recorded `owed`, or one whose send got
     // no answer, is marked with how its send went; a notice already marked
     // otherwise, or none recorded, is left as it is, so a second sender
@@ -760,6 +800,7 @@ pub fn record_progress(
     }
     let rows = record::array_mut(path, doc, "intents")?;
     let row = record::element_mut(path, rows, index, "intents")?;
+    let before = row.clone();
     if let Some(notice) = &intent.notice
         && r.notice.is_some()
     {
@@ -806,7 +847,7 @@ pub fn record_progress(
         intent.obligations = Some(next.clone());
         record::set(row, "obligations", json(path, &next)?);
     }
-    if record::same_document(path, doc, &before)? {
+    if record::same_document(path, row, &before)? {
         return Ok(ProgressRecorded {
             intent,
             progress: Progress::Unchanged,

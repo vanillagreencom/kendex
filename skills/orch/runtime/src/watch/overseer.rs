@@ -57,7 +57,10 @@ use serde_json::{Value, json};
 use super::baseline::{Baseline, Change};
 use super::context::{self, Owned, Times};
 use super::events::{Event, OverseerCase};
-use super::lanes::{Readers as LaneReaders, Relaunch, WallRoute, banner_payload, watch_state_dir};
+use super::lanes::{
+    Readers as LaneReaders, Relaunch, WallRoute, banner_payload, read_fleet_if_present,
+    watch_state_dir,
+};
 use super::owner_alert::{self, Word};
 use super::wake;
 use super::{Body, Produced, Runner, Tick};
@@ -2900,11 +2903,7 @@ pub fn controller_marks(
     now: u64,
 ) -> crate::error::Result<Marks> {
     let harness = harness.map(Harness::named).transpose()?;
-    let record = crate::state::load(path)?
-        .map(|snapshot| {
-            <crate::state::FleetState as crate::state::Record>::view(path, &snapshot.doc)
-        })
-        .transpose()?
+    let record = read_fleet_if_present(path)?
         .as_ref()
         .and_then(|fleet| Record::read(fleet.overseer.as_ref()))
         .ok_or_else(|| {
@@ -3031,15 +3030,13 @@ struct Observation {
 /// watched (live, unwatched or unreadable), the lanes.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the observation duty's one read of the fleet state each pass, a snapshot it judges; its transfer request goes through `run_transfer` and its wall record through `ops::apply`"
+    reason = "the observation duty's transfer request goes through `run_transfer` and its wall record through `ops::apply`"
 )]
 fn body<'a>(ctx: Observation) -> Body<'a> {
     Box::new(move |tick: &Tick| {
-        let Some(snapshot) = crate::state::load(&ctx.path)? else {
+        let Some(fleet) = read_fleet_if_present(&ctx.path)? else {
             return Ok(Produced::default());
         };
-        let fleet =
-            <crate::state::FleetState as crate::state::Record>::view(&ctx.path, &snapshot.doc)?;
         let watch = ctx.settings.watch.get()?;
         let succession = ctx.settings.controller.succession.get()?;
         let readers = LaneReaders::kernel();
@@ -3246,6 +3243,45 @@ fn absorb(into: &mut Produced, from: Produced) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "writes the fleet fixture for the native observation reader"
+    )]
+    fn the_snapshot_keeps_transfer_intents_and_refuses_unreadable_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = agent_runtime::record::fleet_path(dir.path());
+        assert!(read_fleet_if_present(&path).unwrap().is_none());
+        assert_eq!(
+            crate::watch::lanes::read_fleet(&path).unwrap_err().key(),
+            "fleet-missing"
+        );
+
+        let intent = json!({
+            "id": "request-transfer:overseer:1-1",
+            "op": "request-transfer",
+            "target": "overseer",
+            "created_at": "2026-11-29T00:00:00Z",
+            "outcome": "not-started",
+        });
+        let record = json!({ "intents": [intent.clone()] });
+        std::fs::write(&path, record.to_string()).unwrap();
+        let fleet = read_fleet_if_present(&path).unwrap().unwrap();
+        let [transfer] = fleet.intents.as_slice() else {
+            panic!("expected one transfer intent");
+        };
+        assert_eq!(transfer.id, "request-transfer:overseer:1-1");
+        assert!(transfer.open());
+
+        let record = json!({ "intents": [intent, { "op": "request-transfer" }] });
+        std::fs::write(&path, record.to_string()).unwrap();
+        assert!(matches!(
+            read_fleet_if_present(&path),
+            Err(crate::error::Error::Runtime(agent_runtime::Error::RecordShape { field, .. }))
+                if field == "intents"
+        ));
+    }
 
     /// A relaunch the launcher may have started is never refused, since its
     /// marker already owns the outcome; a launch that started nothing is the
