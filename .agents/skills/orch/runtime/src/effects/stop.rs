@@ -114,7 +114,7 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
                 return Ok(close.refuse_or_hold(operation, cause, fields));
             }
             if provider_reads_gone(close.ground, &lane)
-                && let Err((cause, fields)) = close.hosted_gone(run)
+                && let Err((cause, fields)) = Close::hosted_gone(&item, close.hosted_state(run))
             {
                 return Ok(close.refuse_or_hold(operation, cause, fields));
             }
@@ -202,7 +202,7 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
 
 /// One close in progress: the lane, its recorded harness and the ground the
 /// close stands on.
-struct Close<'a> {
+pub(super) struct Close<'a> {
     settings: &'a Settings,
     item: &'a str,
     lane: &'a Lane,
@@ -398,16 +398,14 @@ impl Close<'_> {
         self.no_ask(operation)
     }
 
-    /// A hosted viewer's harness read gone before a close with no stated
-    /// ground goes on, as the op reads a recorded identity gone for any
-    /// other lane: the provider's status exited, or a host that holds no
-    /// lane of the item. A live harness refuses `lane-live` with its state,
-    /// a status read that failed `harness-unreadable` with its cause.
-    fn hosted_gone(&self, run: &Run) -> std::result::Result<(), (&'static str, Value)> {
-        let state = self.hosted_state(run);
+    /// A hosted viewer's harness must be gone before an unstated close acts.
+    pub(super) fn hosted_gone(
+        item: &str,
+        state: LaneState,
+    ) -> std::result::Result<(), (&'static str, Value)> {
         match &state {
             LaneState::Exited | LaneState::Gone => Ok(()),
-            LaneState::Unjudged { cause } if hosted::status_unowned(cause, self.item) => Ok(()),
+            LaneState::Unjudged { cause } if hosted::status_unowned(cause, item) => Ok(()),
             LaneState::Unreadable { cause } => Err(("harness-unreadable", json!({"cause": cause}))),
             LaneState::Unjudged { cause } if cause.starts_with("harness-probe-failed") => {
                 Err(("harness-unreadable", json!({"cause": cause})))
@@ -862,7 +860,7 @@ fn provider_stops(ground: Option<&CloseGround>, lane: &Lane) -> bool {
 /// before it acts: a close with no stated ground, which the op admits on a
 /// viewer's lane with no identity to read, while the provider's close it
 /// asks would end a live harness and its sandbox.
-fn provider_reads_gone(ground: Option<&CloseGround>, lane: &Lane) -> bool {
+pub(super) fn provider_reads_gone(ground: Option<&CloseGround>, lane: &Lane) -> bool {
     lane.viewer() && lane.provider_hosted() && matches!(ground, Some(CloseGround::Exited))
 }
 

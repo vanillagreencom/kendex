@@ -726,12 +726,19 @@ fn merge_items(lanes: &[Lane]) -> Vec<MergeItem> {
 
 /// A lane's recorded pull request as `(repo, number)`: its park, else its
 /// pending pull request, else its cycle's, the first record naming both.
-pub(crate) fn recorded(lane: &Lane) -> Option<(String, u64)> {
-    ["parked", "pending_pr", "cycle"].iter().find_map(|key| {
-        let record = lane.extra.get(*key)?;
-        let repo = record.get("repo")?.as_str()?;
-        Some((repo.to_ascii_lowercase(), record.get("pr")?.as_u64()?))
-    })
+pub(super) fn recorded(lane: &Lane) -> Option<(String, u64)> {
+    recorded_wait(lane).or_else(|| recorded_pr(lane.extra.get("cycle")?))
+}
+
+pub(crate) fn recorded_wait(lane: &Lane) -> Option<(String, u64)> {
+    ["parked", "pending_pr"]
+        .iter()
+        .find_map(|key| recorded_pr(lane.extra.get(*key)?))
+}
+
+fn recorded_pr(record: &Value) -> Option<(String, u64)> {
+    let repo = record.get("repo")?.as_str()?.to_ascii_lowercase();
+    Some((repo, record.get("pr")?.as_u64()?))
 }
 
 /// An item whose landing [`landings`] reads: the floor its merges are

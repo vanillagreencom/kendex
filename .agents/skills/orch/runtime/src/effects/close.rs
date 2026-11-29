@@ -516,7 +516,10 @@ fn landing(
     if who.tracker != "linear" {
         return None;
     }
-    let (pr, repo) = pull.or_else(|| wait.as_ref().map(|(repo, pr)| (*pr, Some(repo.as_str()))))?;
+    let (pr, repo) = wait
+        .as_ref()
+        .map(|(repo, pr)| (*pr, Some(repo.as_str())))
+        .or(pull)?;
     let Some(repo) = repo.or(who.repo.as_deref()) else {
         return Some(boxes::Completion::Unsettled {
             note: "boxes-unticked cause=repo-missing".to_owned(),
@@ -526,7 +529,7 @@ fn landing(
     let input = boxes::PullRef {
         repo,
         pr,
-        expect_merged: pull.is_some(),
+        expect_merged: wait.is_none(),
     };
     Some(boxes::complete(settings, item, &input, cause, done))
 }
@@ -536,7 +539,7 @@ pub fn prepare_owned_close(
     r: &CloseOwnedResources,
     settings: &Settings,
 ) -> Result<()> {
-    let (lane, _, intents, _) = read_lane(path, &r.item)?;
+    let (mut lane, socket, intents, _) = read_lane(path, &r.item)?;
     let terminal = r.terminal.as_ref().map(|t| t.verdict);
     if lane.status == LaneStatus::Done
         || r.no_landing.is_some()
@@ -552,9 +555,23 @@ pub fn prepare_owned_close(
     )?;
     let cycle = r.cycle.as_ref().map(|c| &c.cycle);
     let pull = cycle_pull(cycle.or_else(|| lane.extra.get("cycle")));
-    let wait = crate::watch::github::recorded(&lane).filter(|_| pull.is_none() && cycle.is_none());
-    if (pull.is_some() || wait.is_some()) && terminal.is_none() && r.ended.is_none() {
+    let wait = crate::watch::github::recorded_wait(&lane).filter(|_| cycle.is_none());
+    if who.tracker == "linear"
+        && (pull.is_some() || wait.is_some())
+        && terminal.is_none()
+        && r.ended.is_none()
+    {
         ops::lane::ended(&lane, &ops::Host::kernel())?;
+        if super::stop::provider_reads_gone(Some(&state::CloseGround::Exited), &lane) {
+            lane.harness.clone_from(&who.harness);
+            let reading = lanes::judge(settings, &lane, socket.as_deref(), None);
+            super::stop::Close::hosted_gone(&lane.item, reading).map_err(|(key, detail)| {
+                refused(
+                    key,
+                    &[("item", &lane.item), ("detail", &detail.to_string())],
+                )
+            })?;
+        }
     }
     if let Some(boxes::Completion::Unsettled { note, .. }) = landing(
         settings,
@@ -907,8 +924,8 @@ impl Close<'_> {
             }
             None => cycle_pull(self.lane.extra.get("cycle")),
         };
-        let wait = crate::watch::github::recorded(&self.lane)
-            .filter(|_| pull.is_none() && self.r.delivery.is_none());
+        let wait =
+            crate::watch::github::recorded_wait(&self.lane).filter(|_| self.r.delivery.is_none());
         if let Some(completion) = self::landing(
             self.settings,
             self.item(),

@@ -236,6 +236,14 @@ fn settle(
     cause: Cause,
 ) -> Option<Outcome> {
     let unsettled = |note: &str| Some(Outcome::Unsettled(note.to_owned()));
+    let read_pull = || {
+        let path = format!("repos/{}/pulls/{}", merged.repo, merged.pr);
+        match crate::watch::github::handle(gh).object::<Pull>(TAG, &path) {
+            Ok(Some(pull)) => Ok(pull),
+            Ok(None) => Err("boxes-unticked cause=pr-missing"),
+            Err(_) => Err("boxes-unticked cause=pr-unread"),
+        }
+    };
     let variables = serde_json::json!({ "id": item }).to_string();
     let read = [
         "graphql",
@@ -254,29 +262,29 @@ fn settle(
     if crate::watch::tracker::dropped(&issue.state.kind) {
         return None;
     }
+    let wait = (!merged.expect_merged).then(&read_pull);
+    match &wait {
+        Some(Ok(pull)) if matches!(pull.merged_at, Nullable::Null) => return None,
+        Some(Ok(pull)) if matches!(pull.merged_at, Nullable::Absent) => {
+            return unsettled("boxes-unticked cause=pr-unmerged");
+        }
+        Some(Err(note)) => return unsettled(note),
+        Some(Ok(_)) | None => {}
+    }
     let description = issue.description.unwrap_or_default();
     let open = match crate::watch::verifying::open_branch_boxes(settings, &description) {
         Ok(open) => open,
         Err(cause) => return unsettled(&format!("boxes-unticked cause={cause}")),
     };
-    // Linear can commit Done and report supersession-incomplete. A filed
-    // Done item must go through complete again to settle that obligation.
-    if open.is_empty()
-        && (issue.state.name == "Verifying"
-            || (issue.state.kind == "completed" && description.is_empty()))
-    {
+    if open.is_empty() && (issue.state.name == "Verifying" || issue.state.kind == "completed") {
         return None;
     }
-    let path = format!("repos/{}/pulls/{}", merged.repo, merged.pr);
-    let pull = match crate::watch::github::handle(gh).object::<Pull>(TAG, &path) {
-        Ok(Some(pull)) => pull,
-        Ok(None) => return unsettled("boxes-unticked cause=pr-missing"),
-        Err(_) => return unsettled("boxes-unticked cause=pr-unread"),
+    let pull = match wait.unwrap_or_else(read_pull) {
+        Ok(pull) => pull,
+        Err(note) => return unsettled(note),
     };
-    let merged_at = match &pull.merged_at {
-        Nullable::Present(at) => at,
-        Nullable::Null if !merged.expect_merged => return None,
-        Nullable::Absent | Nullable::Null => return unsettled("boxes-unticked cause=pr-unmerged"),
+    let Nullable::Present(merged_at) = &pull.merged_at else {
+        return unsettled("boxes-unticked cause=pr-unmerged");
     };
     let body = match &pull.body {
         Nullable::Present(body) => body.as_str(),
