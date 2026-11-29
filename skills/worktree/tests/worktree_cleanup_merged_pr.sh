@@ -14,8 +14,7 @@
 # tip, a second worktree, and a rewrite map, registration, and lease where the
 # row has them).
 set -euo pipefail
-# The fixtures' origin is a local path that names no GitHub repository, so
-# the suite names the default branch.
+# The fixture sets its default branch without a GitHub settings read.
 export WORKTREE_DEFAULT_BRANCH=main
 # A pre-commit hook exports GIT_DIR and GIT_INDEX_FILE, which point every git
 # call below at the real repository; -C overrides neither.
@@ -24,6 +23,8 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
+# shellcheck source=lib/github-origin.sh
+source "$TEST_DIR/lib/github-origin.sh"
 PACKAGE_DIR="$(cd "$TEST_DIR/.." && pwd)"
 WORKTREE_SCRIPT="${WORKTREE_SCRIPT:-$PACKAGE_DIR/scripts/worktree}"
 GUARD_SCRIPT="$PACKAGE_DIR/scripts/worktree-session-guard"
@@ -101,7 +102,7 @@ done
 [[ "$state" == "merged" ]] || exit 0
 # A redirected query answers for the repository it was pointed at, not this
 # checkout. GH_REDIRECT_OID is that other repository's same-named branch.
-if [[ -n "${GH_REPO:-}${GITHUB_REPOSITORY:-}" ]]; then
+if [[ "${GH_REPO:-}" != github.com/acme/widgets || "${GH_HOST:-}" != github.com || -n "${GITHUB_REPOSITORY:-}" ]]; then
   printf '%s %s\n' "${GH_REDIRECT_OID:-0000000}" 999
   exit 0
 fi
@@ -188,7 +189,7 @@ make_repo() {
   git -C "$MAIN" commit -q -m base
   printf 'WORKTREE_BASE_DIR="../trees"\n' >"$MAIN/.env.local"
   git init -q --bare "$ROOT/origin.git"
-  git -C "$MAIN" remote add origin "$ROOT/origin.git"
+  fixture_github_origin "$MAIN" "$ROOT/origin.git"
   git -C "$MAIN" push -q -u origin main
 }
 
@@ -208,6 +209,11 @@ step() {
     tree)
       make_repo
       add_branch_tree topic
+      ;;
+    git-only) git -C "$MAIN" remote set-url origin "$ROOT/origin.git" ;;
+    merge)
+      git -C "$MAIN" merge -q --no-ff -m 'merge topic' topic
+      git -C "$MAIN" push -q origin main
       ;;
     # Land the branch's content on main as a separate commit, exactly as a
     # squash merge does: the branch tip stays outside main's history forever.
@@ -297,7 +303,7 @@ gh_env() {
     merged-old) ROW_ENV=("GH_MERGED_PRS=topic main $MERGED 42") ;;
     side-base) ROW_ENV=("GH_MERGED_PRS=topic feature-x $TIP 42") ;;
     fork) ROW_ENV=("GH_MERGED_PRS=topic main $TIP 42 1") ;;
-    redirect) ROW_ENV=("GH_REPO=someone-else/other-repo" "GH_REDIRECT_OID=$TIP") ;;
+    redirect) ROW_ENV=("GH_REPO=someone-else/other-repo" "GH_HOST=other.example" "GITHUB_REPOSITORY=someone-else/other-repo" "GH_REDIRECT_OID=$TIP") ;;
     fail) ROW_ENV=("GH_FAIL=1") ;;
     stale-keyring) ROW_ENV=("GH_TOKEN=ghp_stale" "GH_MERGED_PRS=topic main $TIP 42") ;;
     stale-keyring-both)
@@ -428,6 +434,8 @@ a branch past its merged pull request is kept with its work|tree squash follow-u
 a pull request merged into another base collects nothing|tree|side-base|cleanup|0|-|unmerged|tree=present dirty=- branch=tip other=-
 a fork pull request does not vouch for this branch|tree|fork|cleanup|0|-|unmerged|tree=present dirty=- branch=tip other=-
 a GH_REPO redirect does not answer for this checkout|tree|redirect|cleanup|0|-|unmerged|tree=present dirty=- branch=tip other=-
+a Git-only origin keeps a squash tip even if gh could claim that exact tip|tree squash git-only|redirect|cleanup|0|-|unmerged|tree=present dirty=- branch=tip other=-
+a Git-only origin collects a topic in the native Git history|tree merge git-only|fail|cleanup|0|cleaned|-|tree=absent dirty=- branch=absent other=-
 a failed enumeration is not a clean sweep|tree|failing-git|cleanup|1|-|enumeration-failed|tree=present dirty=- branch=tip other=-
 remove keeps a branch past its merged pull request|tree squash follow-up scratch|merged-old|remove @topic|1|removed|kept-moved|tree=absent dirty=- branch=tip other=-
 remove deletes a squash-merged branch on the merged pull request|tree squash|merged|remove @topic|0|removed|deleted|tree=absent dirty=- branch=absent other=-

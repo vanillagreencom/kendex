@@ -2,8 +2,7 @@
 # `worktree create` against active work: the ownership guards, the option
 # parsing and `--base <default>` as one table, then the concurrent claim.
 set -euo pipefail
-# The fixtures' origin is a local path that names no GitHub repository, so
-# the suite names the default branch.
+# The fixture sets its default branch without a GitHub settings read.
 export WORKTREE_DEFAULT_BRANCH=main
 # A pre-commit hook exports GIT_DIR and GIT_INDEX_FILE, which point every git
 # call below at the real repository; -C overrides neither.
@@ -12,6 +11,8 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
+# shellcheck source=lib/github-origin.sh
+source "$TEST_DIR/lib/github-origin.sh"
 WORKTREE_SCRIPT="${WORKTREE_SCRIPT:-$(cd "$TEST_DIR/.." && pwd)/scripts/worktree}"
 TMP_ROOT="$(mktemp -d)" || { echo "worktree_create_active_guard: scratch=mktemp-failed" >&2; exit 1; }
 [[ -d $TMP_ROOT && ! -L $TMP_ROOT ]] || { echo "worktree_create_active_guard: scratch=not-a-directory value=[$TMP_ROOT]" >&2; exit 1; }
@@ -57,12 +58,13 @@ make_repo() {
   git init -q --bare "$root/origin.git"
   git -C "$root/origin.git" config gc.auto 0
   git -C "$root/origin.git" config maintenance.auto false
-  git -C "$root/main" remote add origin "$root/origin.git"
+  fixture_github_origin "$root/main" "$root/origin.git"
   git -C "$root/main" push -q -u origin main
 
   cat >"$root/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+printf '%s %s %s %s\n' "${GH_HOST:-}" "${GH_REPO:-}" "${1:-}" "${2:-}" >>"${GH_STATE:?}/calls"
 # --state is honoured: the script asks this command two different questions,
 # for OPEN pull requests as an ownership signal and for MERGED ones as the
 # proof a squash-merged branch is not rebasable. This fixture's branch has no
@@ -77,6 +79,7 @@ if [[ -f "${GH_STATE:?}/gh-hint" ]]; then
   printf 'hint: if you need to wait for this pull request to be reviewed, merged, or closed\n' >&2
 fi
 case "${1:-}:${2:-}" in
+  api:repos/acme/widgets) printf 'main\n' ;;
   pr:list)
     if [[ -f "${GH_STATE:?}/fail-gh" ]]; then
       printf 'simulated gh failure\n' >&2
@@ -232,6 +235,24 @@ step() {
       ;;
     fail-gh) touch "$ROOT/gh-state/fail-gh" ;;
     gh-hint) touch "$ROOT/gh-state/gh-hint" ;;
+    git-only) git -C "$MAIN" remote set-url origin "$ROOT/origin.git" ;;
+    other-forge)
+      local url=https://gitlab.example/github.com/acme/widgets.git
+      git -C "$MAIN" config "url.$ROOT/origin.git.insteadOf" "$url"
+      git -C "$MAIN" remote set-url origin "$url"
+      git init -q --bare "$ROOT/secondary.git"
+      git -C "$ROOT/secondary.git" config gc.auto 0
+      git -C "$ROOT/secondary.git" config maintenance.auto false
+      git -C "$MAIN" config "url.$ROOT/secondary.git.insteadOf" https://github.com/elsewhere/project.git
+      git -C "$MAIN" remote add secondary https://github.com/elsewhere/project.git
+      git -C "$MAIN" config --local remote.secondary.gh-resolved base
+      ;;
+    github-enterprise)
+      local url=ssh://git@github.corp.example:22/acme/widgets.git
+      git -C "$MAIN" config "url.$ROOT/origin.git.insteadOf" "$url"
+      git -C "$MAIN" remote set-url origin "$url"
+      git -C "$MAIN" config --local remote.origin.gh-resolved base
+      ;;
     # A git whose every `fetch` fails, ahead of the real one on the row's PATH.
     fail-fetch)
       cat >"$ROOT/bin/git" <<'STUB'
@@ -480,6 +501,28 @@ while IFS= read -r row; do
   assert_eq "$(run "$command")" "rc=$rc out=$(out_text "$out") err=$(err_text "$err") $want_state" "$label"
 done <<<"$ROWS"
 [[ "$((PASS + FAIL))" -gt 0 ]] || { echo "no row was asserted (a probe run renders rows instead)" >&2; exit 2; }
+
+# The origin controls which repository may supply PR evidence. The fake gh
+# is callable even in the Git-only fixtures and would refuse a PR lookup.
+echo "=== the origin selects ownership evidence ==="
+while IFS='|' read -r label fixture host rc out err want_state queries; do
+  n=$((n + 1))
+  # shellcheck disable=SC2086 # fixture is a list of steps
+  build "forge-$n" $fixture
+  git -C "$MAIN" remote set-head origin main
+  : >"$ROOT/gh-state/calls"
+  ROW_ENV+=(WORKTREE_DEFAULT_BRANCH= GH_HOST="$host" GH_REPO=elsewhere/project GITHUB_REPOSITORY=elsewhere/project)
+  assert_eq "$(run 'create topic') gh=$(awk '$3 == "pr" { print $1 "/" $2 }' "$ROOT/gh-state/calls" | sort -u)" \
+    "rc=$rc out=$(out_text "$out") err=$(err_text "$err") $want_state gh=$queries" "$label"
+  if [[ -z "$queries" ]]; then
+    assert_eq "$(cat "$ROOT/gh-state/calls")" "" "$label also skips GitHub default-branch discovery"
+  fi
+done <<'FORGE_ROWS'
+Git-only origin creates a worktree with no PR lookup|git-only fail-gh|other.example|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-|
+Other forge origin honors its live remote ref with no PR lookup|other-forge remote:topic fail-gh|gitlab.example|75|-|dup:topic:remote|main=main@end/clean cfg=- trees= branches=- dirty=-|
+GitHub origin supplies PR ownership even when inherited settings name another repository|open-pr|other.example|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-|github.com/github.com/acme/widgets
+GitHub Enterprise origin uses its explicit GitHub CLI selection|github-enterprise open-pr|other.example|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-|github.corp.example/github.corp.example/acme/widgets
+FORGE_ROWS
 
 # --- a failed gh read's diagnostic -----------------------------------------------
 # The err column above pins the keyed record alone; gh's stderr is the

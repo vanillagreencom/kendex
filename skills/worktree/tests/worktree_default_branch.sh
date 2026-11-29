@@ -18,6 +18,8 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
+# shellcheck source=lib/github-origin.sh
+source "$TEST_DIR/lib/github-origin.sh"
 PACKAGE_DIR="$(cd "$TEST_DIR/.." && pwd)"
 SKILLS_DIR="$(cd "$PACKAGE_DIR/.." && pwd)"
 WORKTREE_SCRIPT="$PACKAGE_DIR/scripts/worktree"
@@ -41,9 +43,9 @@ assert_eq() {
 }
 
 # --- the forge ----------------------------------------------------------------
-# GH_SLUG is what `gh repo view` names, `-` for a checkout gh finds no GitHub
-# repository for; GH_DEFAULT is the repository's default_branch, FAIL for a
-# read GitHub refuses; any other repository's default_branch is foreign.
+# GH_SLUG names the repository this stub serves. GH_DEFAULT is its
+# default_branch, or FAIL for a read GitHub refuses. Other repos answer
+# with the branch named foreign.
 # GH_HINT set writes gh 2.105.0's success hint to stderr beside an answer. No
 # merged pull request carries any branch.
 mkdir -p "$TMP_ROOT/bin"
@@ -52,13 +54,6 @@ cat >"$TMP_ROOT/bin/gh" <<'STUB'
 set -euo pipefail
 printf '%s\n' "$*" >>"$GH_LOG"
 case "${1:-}:${2:-}" in
-  repo:view)
-    if [[ "$GH_SLUG" == - ]]; then
-      echo "none of the git remotes configured for this repository point to a known GitHub host" >&2
-      exit 1
-    fi
-    printf '%s\n' "$GH_SLUG"
-    ;;
   api:repos/*)
     if [[ "$2" != "repos/$GH_SLUG" ]]; then
       printf 'foreign\n'
@@ -95,7 +90,7 @@ printf 'WORKTREE_BASE_DIR="../trees"\n' >"$MAIN/.env.local"
 git init -q --bare "$TMP_ROOT/origin.git"
 git -C "$TMP_ROOT/origin.git" config gc.auto 0
 git -C "$TMP_ROOT/origin.git" config maintenance.auto false
-git -C "$MAIN" remote add origin "$TMP_ROOT/origin.git"
+fixture_github_origin "$MAIN" "$TMP_ROOT/origin.git"
 git -C "$MAIN" push -q -u origin main
 git -C "$MAIN" checkout -q -b develop
 printf 'develop\n' >"$MAIN/file.txt"
@@ -131,7 +126,7 @@ mutant() { # NAME FROM TO [NEXT]
   cat -- "$TMP_ROOT/$1.edit" >"$script"
 }
 # shellcheck disable=SC2016 # each line is the script's own text, not expanded
-mutant read '    answer="$( (cd "$PROJECT_ROOT" && unset GH_REPO && github_read kendex_github_default_branch "$PROJECT_ROOT") 2>&1)" || rc=$?' '    answer=main'
+mutant read '    answer="$(github_read worktree_github_default_branch 2>&1)" || rc=$?' '    answer=main'
 # shellcheck disable=SC2016 # each line is the script's own text, not expanded
 mutant uncalled '    resolve_default_branch || exit 1' '    :' \
   '    # A default branch GitHub names can exist only as origin/NAME, after the'
@@ -158,6 +153,10 @@ run_verb() { # SCRIPT ENV_WORDS VERB [ARG...]
   local script="$1" env_words="$2" rc=0
   shift 2
   : >"$GH_LOG"
+  case "$env_words" in
+    *GH_SLUG=-*) git -C "$MAIN" remote set-url origin "$TMP_ROOT/origin.git" ;;
+    *) git -C "$MAIN" remote set-url origin https://github.com/acme/widgets.git ;;
+  esac
   [[ "$script" == real ]] && script="$WORKTREE_SCRIPT" || script="$TMP_ROOT/$script/worktree/scripts/worktree"
   # shellcheck disable=SC2086 # the row's environment is words
   (cd "$MAIN" && env -u WORKTREE_DEFAULT_BRANCH -u GH_REPO PATH="$TMP_ROOT/bin:$PATH" GH_LOG="$GH_LOG" $env_words \
@@ -182,11 +181,12 @@ must-fail: with the read replaced by main, develop's repository is asked about m
 a GH_REPO naming another repository still reads this checkout's default branch|real|GH_SLUG=acme/widgets GH_DEFAULT=develop GH_REPO=other/elsewhere|1|worktree-unmerged: lonely|1|develop
 WORKTREE_DEFAULT_BRANCH overrides, and GitHub is not asked|real|GH_SLUG=acme/widgets GH_DEFAULT=develop WORKTREE_DEFAULT_BRANCH=trunk|1|worktree-unmerged: lonely|0|trunk
 a default branch GitHub cannot name warns and takes git's record of origin's HEAD|real|GH_SLUG=acme/widgets GH_DEFAULT=FAIL|1|worktree-default-branch-unreadable: <root>;worktree-unmerged: lonely|1|main
-a checkout with no GitHub repository takes git's record of origin's HEAD|real|GH_SLUG=- GH_DEFAULT=develop|1|worktree-unmerged: lonely|0|main
+a checkout with no GitHub repository takes git's record of origin's HEAD|real|GH_SLUG=- GH_DEFAULT=develop|1|worktree-unmerged: lonely|0|-
 a failed GitHub read with no record refuses|real|GH_SLUG=acme/widgets GH_DEFAULT=FAIL|2|worktree-default-branch-unreadable: <root>;worktree-default-branch-unknown: <root>|1|-
 a checkout with no GitHub repository and no record refuses|real|GH_SLUG=- GH_DEFAULT=develop|2|worktree-default-branch-unknown: <root>|0|-
 ROWS
 git -C "$MAIN" remote set-head origin main
+git -C "$MAIN" remote set-url origin https://github.com/acme/widgets.git
 
 echo "=== a failed default-branch read names gh's words ==="
 got="$(run_verb real "GH_SLUG=acme/widgets GH_DEFAULT=FAIL" merged lonely)"

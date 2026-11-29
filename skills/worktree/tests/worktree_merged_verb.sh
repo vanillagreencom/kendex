@@ -14,8 +14,7 @@
 # launcher reads: 0 keeps the tree, 1 rebases it, 2 says the question went
 # unanswered.
 set -euo pipefail
-# The fixtures' origin is a local path that names no GitHub repository, so
-# the suite names the default branch.
+# The fixture sets its default branch without a GitHub settings read.
 export WORKTREE_DEFAULT_BRANCH=main
 # A pre-commit hook exports GIT_DIR and GIT_INDEX_FILE, which point every git
 # call below at the real repository; -C overrides neither.
@@ -24,6 +23,8 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
+# shellcheck source=lib/github-origin.sh
+source "$TEST_DIR/lib/github-origin.sh"
 PACKAGE_DIR="$(cd "$TEST_DIR/.." && pwd)"
 WORKTREE_SCRIPT="${WORKTREE_SCRIPT:-$PACKAGE_DIR/scripts/worktree}"
 TMP_ROOT="$(mktemp -d)" || { echo "worktree_merged_verb: scratch=mktemp-failed" >&2; exit 1; }
@@ -101,7 +102,7 @@ git -C "$MAIN" add file.txt
 git -C "$MAIN" commit -q -m base
 printf 'WORKTREE_BASE_DIR="../trees"\n' >"$MAIN/.env.local"
 git init -q --bare "$TMP_ROOT/origin.git"
-git -C "$MAIN" remote add origin "$TMP_ROOT/origin.git"
+fixture_github_origin "$MAIN" "$TMP_ROOT/origin.git"
 git -C "$MAIN" push -q -u origin main
 git -C "$MAIN" branch topic
 git -C "$MAIN" worktree add -q "$TMP_ROOT/trees/topic" topic
