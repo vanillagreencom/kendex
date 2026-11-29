@@ -1769,6 +1769,59 @@ fn protected(path: &str) -> bool {
         && (stem.contains("helper") || stem.contains("test-util") || stem.contains("test_util"))
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the bounded shared matcher reads Git's NUL-separated paths on stdin"
+)]
+fn declared_protected(settings: &Settings, worktree: &Path, paths: &[u8]) -> Result<Vec<u8>> {
+    let base = base_ref(settings, worktree).map_err(|e| refuse("protected-paths-unreadable", e))?;
+    let lib = script(settings, "../../change-scope/scripts/lib/change-scope.sh");
+    let code = r#"
+set -euo pipefail
+shopt -s extglob
+repo=.
+base="$2"
+BASE_SETTINGS_KEYS=HARNESS_CI_STANDARD_PATHS
+unset HARNESS_CI_STANDARD_PATHS
+. "$1"
+declare -F base_settings set_globs change_class_path_match >/dev/null || {
+    printf 'incomplete change-scope helper: %s\n' "$1" >&2
+    exit 1
+}
+work="$(mktemp -d)"
+trap 'rm -rf -- "${work:?}"' EXIT
+base_settings || { printf '%s\n' "$MEASURE_CAUSE" >&2; exit 1; }
+set_globs "${HARNESS_CI_STANDARD_PATHS:-}"
+printf -v globs '%s\n' ${GLOB_LIST[@]+"${GLOB_LIST[@]}"}
+while IFS= read -r -d '' path; do
+    if change_class_path_match "$path" "$globs"; then
+        printf '%s\0' "$path"
+    fi
+done
+"#;
+    let out = host::run_tagged_fed(
+        "artifact",
+        "artifact-read",
+        Path::new("/bin/bash"),
+        "protected-paths",
+        &["-c", code, "artifact", &lib.to_string_lossy(), &base],
+        Place {
+            cwd: Some(worktree),
+            env: &[("BASH_ENV", OsStr::new(""))],
+        },
+        paths,
+        Duration::from_secs(120),
+    )
+    .map_err(|e| refuse("protected-paths-unreadable", e))?;
+    if !out.status.success() {
+        return Err(refuse(
+            "protected-paths-unreadable",
+            host::stderr_text(&out),
+        ));
+    }
+    Ok(out.stdout)
+}
+
 /// The commits `from` became through the item record's `rebase_map`, one
 /// per recorded rewrite in order, each with the image the chain had just
 /// before the first rewrite up to it that folded it ([`proof::folds`]): a
@@ -1874,8 +1927,9 @@ fn additions(
     } else {
         "--find-renames"
     };
-    let changed = match git(
+    let changed = match git_call(
         &id.worktree,
+        "git",
         &[
             "diff",
             renames,
@@ -1886,9 +1940,14 @@ fn additions(
             "HEAD",
         ],
     ) {
-        Ok(p) => p,
-        Err(_) => return Ok(Err("comparison_failed")),
+        Ok(out) if out.status.success() => out.stdout,
+        _ => return Ok(Err("comparison_failed")),
     };
+    if changed.is_empty() {
+        return Ok(Ok(Vec::new()));
+    }
+    let declared = declared_protected(settings, &id.worktree, &changed)?;
+    let declared: BTreeSet<_> = declared.split(|&byte| byte == 0).collect();
     let authorized: BTreeSet<_> = round["adds"]
         .as_array()
         .expect("round schema")
@@ -1896,9 +1955,13 @@ fn additions(
         .filter_map(Value::as_str)
         .collect();
     let unapproved: Vec<_> = changed
-        .split('\0')
-        .filter(|p| !p.is_empty() && protected(p) && !authorized.contains(p))
-        .map(str::to_owned)
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+        .filter_map(|path| {
+            let text = String::from_utf8_lossy(path);
+            ((protected(&text) || declared.contains(path)) && !authorized.contains(text.as_ref()))
+                .then(|| text.into_owned())
+        })
         .collect();
     if folded && !unapproved.is_empty() {
         return Ok(Err("additions_unattributable"));

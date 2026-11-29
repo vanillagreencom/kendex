@@ -146,6 +146,7 @@ A map correspondence proves no validation result; the writer still binds the act
 
 Protected additions are:
 
+- paths matching `HARNESS_CI_STANDARD_PATHS` from the committed base branch tip, using the change-scope settings reader and path matcher;
 - root `crates/` and `tools/`;
 - a `scripts` directory anywhere under `skills/` or `.agents/skills/`;
 - a `src/test/` pair of directories, at the root or nested;
@@ -155,6 +156,8 @@ Protected additions are:
 - a file below a `test/`, `tests/` or `__tests__/` component whose basename before its first extension, a leading dot removed, holds lowercase `helper`, `test-util` or `test_util`.
 
 `unapproved_additions` returns every refused protected path in `files`.
+
+If the receipt check cannot read the base settings or their matcher, it refuses with the read failure.
 
 ## Stamp refusals
 

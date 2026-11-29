@@ -1930,6 +1930,60 @@ mod dev_artifacts {
     }
 
     #[test]
+    fn additions_use_the_committed_consumer_base_policy() {
+        let w = World::new();
+        w.with_origin();
+        let settings = "kendex.settings.toml";
+        let path = "src/product.rs";
+        git(&w.wt, &["switch", "-q", "main"]);
+        fs::write(
+            w.wt.join(settings),
+            "[env]\nHARNESS_CI_STANDARD_PATHS = 'src/@(product|server).rs'\n",
+        )
+        .unwrap();
+        git(&w.wt, &["add", settings]);
+        git(&w.wt, &["commit", "-qm", "protect the consumer's source"]);
+        git(&w.wt, &["push", "-q", "origin", "main"]);
+        git(&w.wt, &["switch", "-q", "work"]);
+
+        w.stamp("r1");
+        result(&w.call(
+            &["round", "stamp"],
+            "approved",
+            &["--item", "1", "repair", "app CLI", "--adds", path],
+        ));
+        fs::write(
+            w.wt.join(settings),
+            "[env]\nHARNESS_CI_STANDARD_PATHS = ''\n",
+        )
+        .unwrap();
+        git(&w.wt, &["add", settings]);
+        git(&w.wt, &["commit", "-qm", "clear the judged declaration"]);
+        w.commit(path);
+        w.commit("src/free.rs");
+
+        w.plant_receipt("r1", &w.failing_receipt("r1", "fix"));
+        let out = w
+            .command()
+            .env("HARNESS_CI_STANDARD_PATHS", "src/free.rs")
+            .args(["dev-return", "check", "--expect-items-from-round"])
+            .args(w.identity("r1"))
+            .output()
+            .unwrap();
+        let answer = result(&out);
+        assert_eq!(answer["reason"], "unapproved_additions", "{answer}");
+        assert_eq!(answer["files"], json!([path]));
+
+        w.plant_receipt("approved", &w.failing_receipt("approved", "fix"));
+        assert_eq!(w.check("approved")["reason"], "valid");
+        w.commit("tools/check");
+        w.plant_receipt("approved", &w.failing_receipt("approved", "fix"));
+        let answer = w.check("approved");
+        assert_eq!(answer["reason"], "unapproved_additions", "{answer}");
+        assert_eq!(answer["files"], json!(["tools/check"]));
+    }
+
+    #[test]
     fn additions_classify_real_commits_and_allow_only_the_declared_paths() {
         for (path, protected) in [
             ("crates/p/lib.rs", true),
@@ -1999,6 +2053,7 @@ mod dev_artifacts {
                 "linked",
             ],
         );
+        support::install_orch_scripts(&linked);
         let linked_identity = [
             "--worktree",
             linked.to_str().unwrap(),
