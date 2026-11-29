@@ -488,6 +488,37 @@ literal-job-env-computed|    runs-on: ubuntu-latest\n|    env:\n      CI_CONFIG:
 literal-job-path|    runs-on: ubuntu-latest\n|    env:\n      PATH: tools/bin\n    runs-on: ubuntu-latest\n
 ROWS
 
+# The scanner's cache inputs and executable setup have different effects.
+runner_cache_steps=$(cat <<'YAML'
+    runs-on: ${{ vars.CI_RUNNER_2V || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/gitleaks
+          key: gitleaks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/check-fixed.sh') }}
+YAML
+)
+runner_cache_run='      - run: cat ./tools/input.sh'
+for variant in restore install derived-path; do
+  git -C "$repo" checkout -qb "fixture-literal-runner-cache-$variant" "$literal_job_base"
+  steps="$runner_cache_steps"
+  case "$variant" in
+    install)
+      steps+=$'\n'$(cat <<'YAML'
+      - run: |
+          .agents/skills/commit-guards/scripts/install-gitleaks "$RUNNER_TEMP/gitleaks"
+          echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
+YAML
+      ) ;;
+    derived-path)
+      steps="${steps/'runner.temp'/'runner.os'}" ;;
+  esac
+  edit_workflow '    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v7\n      - run: cat ./tools/input.sh\n' \
+    "$steps"$'\n'"$runner_cache_run"$'\n'
+  git -C "$repo" commit -qam "scanner cache $variant"
+done
+
 # HTIO-57's checkout ref and Node setup, with a script-free install.
 git -C "$repo" checkout -qb fixture-npm "$literal_job_base"
 edit_workflow '      - uses: actions/checkout@v7\n      - run: cat ./tools/input.sh\n' \
@@ -2067,6 +2098,9 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-matrix-computed) refused_jobs='job=web cause=opaque-matrix' ;;
     literal-runner-os|literal-runner-arch|literal-runner-shell|literal-runner-label|literal-runner-computed)
       refused_jobs='job=web cause=opaque-runner' ;;
+    literal-runner-cache-restore) refused_jobs='job=web cause=opaque-action' ;;
+    literal-runner-cache-install) refused_jobs='job=web cause=opaque-gitleaks-path' ;;
+    literal-runner-cache-derived-path) refused_jobs='job=web cause=opaque-runner' ;;
     literal-runner-script-args) refused_jobs='job=web cause=opaque-shell-command' ;;
     literal-runner-fixed-after-pnpm) refused_jobs='job=web cause=pnpm-config-unread' ;;
     literal-step-if-computed) refused_jobs='job=web cause=opaque-step-condition' ;;
@@ -2350,6 +2384,9 @@ literal-runner-script-args|tools/ARM64.config|||true|
 literal-runner-fixed-after-pnpm|tools/unrelated.txt|||true|
 literal-runner-label|tools/unrelated.txt|||true|
 literal-runner-computed|tools/unrelated.txt|||true|
+literal-runner-cache-restore|tools/unrelated.txt|||true|
+literal-runner-cache-install|tools/unrelated.txt|||true|
+literal-runner-cache-derived-path|tools/unrelated.txt|||true|
 literal-step|tools/unrelated.txt|||false|
 literal-step-read|tools/env-lib.sh|||true|
 literal-step-if-computed|tools/unrelated.txt|||true|

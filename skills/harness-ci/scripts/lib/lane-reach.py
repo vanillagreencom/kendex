@@ -138,6 +138,16 @@ NODE_PRELOAD = re.compile(
     r"(?:^|\s)(?:--(?:require|import|(?:experimental-)?loader)(?:=|\s+)|-r(?:=|\s+)?)([^\s]+)"
 )
 CHECKOUT = r"actions/checkout@[^\s]+"
+CACHE_RESTORE = r"actions/cache/restore@[^\s]+"
+CACHE_SCRATCH_PATH = re.compile(r"\$\{\{\s*runner\.temp\s*\}\}/[A-Za-z0-9_+-][A-Za-z0-9_+-]*")
+CACHE_KEY_PART = re.compile(
+    r"[A-Za-z0-9_.+-]+|\$\{\{\s*(?:runner\.(?:os|arch)|"
+    r"hashFiles\(\s*'(?P<path>[A-Za-z0-9_./+-]+)'\s*\))\s*\}\}"
+)
+GITLEAKS_PATH_SETUP = re.compile(
+    r'(?:\./)?\.agents/skills/commit-guards/scripts/install-gitleaks[ \t]+"\$RUNNER_TEMP/gitleaks"[ \t]*\n'
+    r'[ \t]*echo[ \t]+"\$RUNNER_TEMP/gitleaks"[ \t]*>>[ \t]*"\$GITHUB_PATH"'
+)
 CHECKOUT_EVENT_REFS = {
     "merge_group": "github.sha",
     "push": "github.sha",
@@ -1293,7 +1303,23 @@ def expression(value):
     return value[3:-2].strip() if value.startswith("${{") and value.endswith("}}") else value
 
 
-def reads_runner_inputs(job, variable):
+def bounded_scratch_cache(step):
+    if not re.fullmatch(CACHE_RESTORE, step.get("uses", "")):
+        return False
+    given = step.get("with", {})
+    if (not isinstance(given, dict) or set(given) - {"path", "key"}
+            or not all(isinstance(value, str) for value in given.values())
+            or not CACHE_SCRATCH_PATH.fullmatch(given.get("path", ""))):
+        return False
+    key = given.get("key", "")
+    parts = list(CACHE_KEY_PART.finditer(key))
+    if not parts or "".join(part[0] for part in parts) != key:
+        return False
+    return all(component and not component.endswith(".")
+               for part in parts if part["path"] is not None for component in part["path"].split("/"))
+
+
+def require_bounded_runner_inputs(job, variable):
     # The runner context supports both property and index syntax. A step's
     # if also accepts an expression without braces.
     # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts
@@ -1317,18 +1343,29 @@ def reads_runner_inputs(job, variable):
             values = list(values.values())
         return isinstance(values, list) and any(interpolated(value) for value in values)
 
+    gitleaks_path_setup = False
     for step in job["steps"]:
         condition = step.get("if", "")
-        if isinstance(condition, str) and reads_runner(condition):
-            return True
+        require(not isinstance(condition, str) or not reads_runner(condition), "opaque-runner")
         run = step.get("run", "")
         # GitHub exports runner properties to shell steps as RUNNER_*.
         # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
         if isinstance(run, str) and re.search(r"\bRUNNER_[A-Z0-9_]+\b", run):
-            return True
-        if interpolated({key: value for key, value in step.items() if key not in {"if", "name", "id"}}):
-            return True
-    return interpolated(job.get("env", {}))
+            require(GITLEAKS_PATH_SETUP.fullmatch(run.strip()), "opaque-runner")
+            gitleaks_path_setup = True
+        metadata_keys = {"if", "name", "id"}
+        # The scratch path and cache key do not select repository paths from
+        # runner properties. The normal action reader still refuses archive
+        # restoration, whose members are not constrained by the input path.
+        # https://github.com/actions/toolkit/blob/main/packages/cache/src/internal/tar.ts
+        if bounded_scratch_cache(step):
+            metadata_keys.add("with")
+        require(not interpolated({key: value for key, value in step.items() if key not in metadata_keys}),
+                "opaque-runner")
+    require(not interpolated([job.get("env", {}), job.get("defaults", {})]), "opaque-runner")
+    # The installer runs an existing scanner before validating a download.
+    # GITHUB_PATH then changes command resolution for every later step.
+    require(not gitleaks_path_setup, "opaque-gitleaks-path")
 
 
 def runner_fallback(job):
@@ -1372,7 +1409,7 @@ def matrix_words(job, fallback_variable):
         # The template's fallback only proves the expression's shape. A
         # configured value can choose a runner with different properties.
         if fallback_variable is not None:
-            require(not reads_runner_inputs(job, fallback_variable), "opaque-runner")
+            require_bounded_runner_inputs(job, fallback_variable)
             continue
         reference = re.fullmatch(r"matrix\.([A-Za-z_][A-Za-z0-9_-]*)", expression(runner))
         require(reference and values.get(reference[1]), "opaque-runner")
