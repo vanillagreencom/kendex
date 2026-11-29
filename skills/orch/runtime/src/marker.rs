@@ -14,8 +14,10 @@ use std::time::Duration;
 
 use agent_runtime::host::{self, Place};
 use agent_runtime::reading::Reading;
+use serde_json::{Map, Value};
 
 use crate::error::Result;
+use crate::watch::context::ContextRecord;
 
 /// The bound on one `git rev-parse` of the lane's checkout.
 const GIT_BOUND: Duration = Duration::from_secs(30);
@@ -239,17 +241,12 @@ pub struct KeptContext<'a> {
 
 impl KeptContext<'_> {
     /// Bind the retained reading before the resumed harness can run a hook.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the launch marker owns retention of this mailbox reading; replace it whole before the harness can write"
-    )]
     pub(crate) fn bind_pane(
         &self,
         pane: &agent_runtime::effects::Pane,
     ) -> agent_runtime::Result<()> {
-        if let Some(mut reading) = context_kept(&self.path, &self.resumed)? {
-            reading["pane_key"] = pane_key(pane.server.pid, &pane.id).into();
-            agent_runtime::record::replace_atomically(&self.path, &reading)?;
+        if let Some(reading) = context_kept(&self.path, &self.resumed)? {
+            ContextRecord::rebind_pane(&self.path, reading, pane_key(pane.server.pid, &pane.id))?;
         }
         Ok(())
     }
@@ -339,7 +336,7 @@ pub fn write<'a>(
 fn context_kept(
     context: &Path,
     resumed: &Resumed<'_>,
-) -> agent_runtime::Result<Option<serde_json::Value>> {
+) -> agent_runtime::Result<Option<Map<String, Value>>> {
     let text = match std::fs::symlink_metadata(context) {
         Ok(meta) if !meta.is_file() => return Ok(None),
         Ok(_) => std::fs::read_to_string(context),
@@ -355,7 +352,7 @@ fn context_kept(
             ],
         )
     })?;
-    let value: serde_json::Value = match serde_json::from_str(&text) {
+    let value: Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(e) => {
             return Err(agent_runtime::Error::refused(
@@ -367,9 +364,12 @@ fn context_kept(
             ));
         }
     };
-    let matches = value.get("harness").and_then(serde_json::Value::as_str) == Some(resumed.harness)
-        && value.get("session_id").and_then(serde_json::Value::as_str) == Some(resumed.session_id);
-    Ok(matches.then_some(value))
+    let Value::Object(fields) = value else {
+        return Ok(None);
+    };
+    let matches = fields.get("harness").and_then(Value::as_str) == Some(resumed.harness)
+        && fields.get("session_id").and_then(Value::as_str) == Some(resumed.session_id);
+    Ok(matches.then_some(fields))
 }
 
 /// Replace `path` with `bytes` through a temporary file beside it, so a

@@ -1067,6 +1067,23 @@ fn open_and_confirm(
                 "cause": refusal.key(),
             })));
         }
+        Err(OpenRefusal::BeforeLine { refusal }) => {
+            let cause = refusal.key();
+            let detail = refusal.to_string();
+            let mut outcome = operation.settle(
+                Word::Failed,
+                json!({
+                    "phase": "opening",
+                    "note": "before-launch-line-failed",
+                    "callback": refusal_observation(&Error::from(refusal)),
+                    "detail": detail,
+                }),
+            );
+            if !outcome.notes("cause") {
+                outcome.annotate("cause", json!(cause));
+            }
+            return Ok(outcome);
+        }
         // The window opened and its line did not type. Its one pane was
         // closed by exact id: closed or gone, the launch fails with nothing
         // standing; a close the host did not answer for leaves the recorded
