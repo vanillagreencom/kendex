@@ -408,7 +408,7 @@ if: >-
 - The reader validates each step's environment from its working directory before a shape refusal can hand off to claims. An unproved directory keeps the lane eligible when relative environment inputs could load code from it.
 - A gated job's `strategy.matrix` can hold literal scalar axes and literal `include` or `exclude` rows. The reader includes the possible paths from all rows. A computed matrix keeps the lane eligible.
 - A gated job's `runs-on` can name a literal label, reference a literal matrix axis or use the template's `${{ vars.NAME || 'LABEL' }}` form with a literal fallback label. The configured variable can choose another runner. With that form, a runner read that could choose repository inputs keeps the lane eligible with `cause=opaque-runner`. Examples include a path built from `RUNNER_OS`, an environment value set from `runner['arch']` and a computed step condition on the runner choice. Other `runs-on` expressions also keep the lane eligible.
-- For `actions/cache/restore`, the runner-input check accepts a single `${{ runner.temp }}/NAME` scratch path and a key made of literal text, `runner.os`, `runner.arch` and `hashFiles` with one literal checkout-relative path per call. The job remains eligible with `cause=opaque-action` because the archive can supply unproved files. The two-line scanner setup that runs `.agents/skills/commit-guards/scripts/install-gitleaks "$RUNNER_TEMP/gitleaks"` and appends that directory to `GITHUB_PATH` keeps the lane eligible with `cause=opaque-gitleaks-path`. The installer can execute a restored scanner before verifying its checksum, and `GITHUB_PATH` changes how later steps find commands.
+- For `actions/cache/restore`, the runner-input check accepts a single `${{ runner.temp }}/NAME` scratch path and a key made of literal text, `runner.os`, `runner.arch` and `hashFiles` with one literal checkout-relative path per call. Archive extraction keeps the lane eligible with `cause=opaque-action`. The [verified scanner setup](#verified-scanner-setup) has a specific refusal when an earlier native cache step restores the scanner directory.
 - A step's `if:` can be a literal or a comparison of literals, with optional expression braces. The reader follows the step's inputs for either result. A computed condition keeps the lane eligible.
 - A top-level `defaults:` leaves the roster unreadable with `cause=opaque-workflow-defaults`.
 - A gated job uses the job and step keys `job_reads` in `lane-reach.py` accepts. It accepts `actions/checkout` with the default ref or an explicit ref that names the judged head. Use `github.sha` for a merge group or push and `github.event.pull_request.head.sha` for a pull request. The setup actions `actions/setup-node` and `pnpm/action-setup` take the literal inputs `SETUP_ACTIONS` lists.
@@ -565,6 +565,21 @@ Use [GitHub's native cache controls](https://docs.github.com/en/actions/referenc
 - Keep secrets, credentials, and signed outputs out of caches.
 - Read the repository's configured capacity before adding a large key. The default is 10 GB per repository unless its configured limit differs. Entries unused for 7 days expire. At capacity, GitHub removes entries in order of last access, oldest first.
 - A cache hit never replaces a build, test, or installer proof.
+
+### Verified scanner setup
+
+After a supported checkout, run the verified installer and append its dedicated runner directory in the same step:
+
+```yaml
+- shell: bash
+  run: |
+    .agents/skills/commit-guards/scripts/install-gitleaks "$RUNNER_TEMP/gitleaks"
+    echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
+```
+
+- Use the workspace root and an unconditional step with no environment overrides for the workflow, job, or step. An explicit Bash shell, set on the step or in the job's run defaults, stops the append if the installer fails. The rest of the job still takes the usual input checks. A preceding setup action that can restore its own archive leaves the scanner setup unproved.
+- The trusted base must hold the regular executable from the kendex commit-guards package, with the supported installer contract in its header. The reader checks the base inventory, lock, and checkout attributes. It counts the installer as a lane input. An unread or changed proof keeps the lane eligible with `cause=opaque-gitleaks-path` or the applicable prerequisite diagnostic.
+- A preceding native cache restore of `${{ runner.temp }}/gitleaks` keeps the lane eligible with `cause=opaque-gitleaks-cache-restore`. GitHub extracts archive members before the installer runs. The path and key identify a cache entry. The installer verifies the resulting scanner directory after extraction, so a matching writer or key cannot prove the preceding restore. [GitHub cache matching and access](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#cache-key-matching).
 
 ## The CI context
 

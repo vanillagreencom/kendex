@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Inputs: harness-ci scripts, change-scope and the change-class action.
+# Inputs: harness-ci scripts, change-scope and the change-class action,
+# skills/commit-guards/scripts/install-gitleaks.
 set -euo pipefail
 # The action and CLI spawn python3. Scope their venv to this suite's process tree.
 if [ -n "${LANE_REACH_PYTHON_BIN:-}" ]; then
@@ -778,6 +779,84 @@ jobs:
 YAML
 git -C "$repo" commit -qam 'vg guards and test allow workflow exceptions beside lane reach'
 vg_gates_base="$(git -C "$repo" rev-parse HEAD)"
+
+# Reuse the consumer-shaped gate with public synthetic scanner steps. The
+# positive path reads the actual shipped installer under committed ownership.
+scanner_installer=.agents/skills/commit-guards/scripts/install-gitleaks
+git -C "$repo" checkout -qb fixture-scanner-direct "$vg_gates_base"
+mkdir -p "$repo/${scanner_installer%/*}"
+install -m 755 "$root/skills/commit-guards/scripts/install-gitleaks" "$repo/$scanner_installer"
+python3 - "$repo" "$scanner_installer" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+repo = Path(sys.argv[1])
+inventory = repo / ".kendex-generated.json"
+inventory.write_text(json.dumps([*json.loads(inventory.read_text()), sys.argv[2]]) + "\n")
+lock = repo / ".kendex-lock.json"
+record = json.loads(lock.read_text())
+record["entries"]["skill:commit-guards:codex"] = {
+    "sourceRepo": "vanillagreencom/kendex",
+    "emitted": {"paths": [".agents/skills/commit-guards"]},
+}
+lock.write_text(json.dumps(record) + "\n")
+PY
+scanner_steps=$(cat <<'YAML'
+    runs-on: ${{ vars.CI_RUNNER_2V || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: cat ./tools/check-fixed.sh
+      - shell: bash
+        run: |
+          .agents/skills/commit-guards/scripts/install-gitleaks "$RUNNER_TEMP/gitleaks"
+          echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
+      - run: cat ./tools/check.sh
+YAML
+)
+edit_workflow '    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v7\n      - run: cat ./tools/check.sh\n' \
+  "$scanner_steps"$'\n'
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'a verified scanner before the test lane'
+scanner_base="$(git -C "$repo" rev-parse HEAD)"
+for variant in cached no-contract wrong-owner indirect attributes wrong-path implicit-shell opaque-prefix setup-cache; do
+  git -C "$repo" checkout -qb "fixture-scanner-$variant" "$scanner_base"
+  case "$variant" in
+    cached)
+      cache_step=$(cat <<'YAML'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/gitleaks
+          key: gitleaks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.agents/skills/commit-guards/scripts/install-gitleaks') }}
+YAML
+      )
+      # The raw restore stays opaque even if the shell is implicit and a
+      # reasoned lane claim exists for another file.
+      edit_workflow '      - shell: bash\n        run: |\n' "$cache_step"$'\n      - run: |\n'
+      printf '%s\n' 'test tools/input.sh # reason: the suite reads this input' >"$repo/.github/ci-lanes.conf" ;;
+    no-contract)
+      edit_file "$repo/$scanner_installer" '# kendex-ci-contract: gitleaks-runner-temp-v1\n' '' ;;
+    wrong-owner)
+      edit_file "$repo/.kendex-lock.json" '"sourceRepo": "vanillagreencom/kendex"' '"sourceRepo": "example/catalog"' ;;
+    indirect)
+      git -C "$repo" mv "$scanner_installer" tools/scanner-fixture
+      ln -s ../../../../tools/scanner-fixture "$repo/$scanner_installer"
+      [ -L "$repo/$scanner_installer" ] ;;
+    attributes)
+      printf '%s filter=scanner\n' "$scanner_installer" >"$repo/.gitattributes" ;;
+    wrong-path)
+      edit_workflow 'install-gitleaks "$RUNNER_TEMP/gitleaks"' 'install-gitleaks "$RUNNER_TEMP/other"' ;;
+    implicit-shell)
+      edit_workflow '      - shell: bash\n        run: |\n' '      - run: |\n' ;;
+    opaque-prefix)
+      edit_workflow '      - run: cat ./tools/check-fixed.sh\n' '      - uses: example/opaque@v1\n' ;;
+    setup-cache)
+      edit_workflow '      - run: cat ./tools/check-fixed.sh\n' '      - uses: actions/setup-node@v7\n        with:\n          cache: npm\n' ;;
+  esac
+  git -C "$repo" add -A
+  git -C "$repo" commit -qm "scanner $variant"
+done
+
 # A consumer whose Rust and Vitest jobs the reader refuses keeps a reasoned
 # claim for each, beside a shell lane it proves. The Vitest job reads a file
 # before the step the reader refuses.
@@ -1749,6 +1828,8 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     workflow-env-step-claimed) base="$(git -C "$repo" rev-parse fixture-workflow-env-step)" ;;
     workflow-env-*|workflow-defaults|event-gate*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     vg-gates) base="$vg_gates_base" ;;
+    scanner-direct|scanner-prefix|scanner-installer-input) base="$scanner_base" ;;
+    scanner-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     shared-runtime) base="$shared_runtime_base" ;;
     shell-symlink) base="$symlink_base" ;;
     refused-claim-shared|refused-claim-read) base="$refused_shared_base" ;;
@@ -2044,6 +2125,29 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
       done
       assert_eq "$label non-render merge group runs guards alone" guards \
         "$(dispatch_workflow_jobs "$repo" "$SANDBOX/action" "$base" "$head" "$event" guards test)" ;;
+    scanner-*)
+      case "$label" in
+        scanner-direct) scanner_verdict=false; scanner_cause='' ;;
+        scanner-prefix) scanner_verdict=true; scanner_cause='' ;;
+        scanner-installer-input) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=changed-installer-input' ;;
+        scanner-cached) scanner_verdict=true; scanner_cause='opaque-gitleaks-cache-restore' ;;
+        scanner-no-contract) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=installer-contract' ;;
+        scanner-indirect|scanner-wrong-owner) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=installer-ownership' ;;
+        scanner-attributes) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=installer-attributes' ;;
+        scanner-wrong-path) scanner_verdict=true; scanner_cause='opaque-runner' ;;
+        scanner-implicit-shell) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=step-context' ;;
+        scanner-opaque-prefix|scanner-setup-cache) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=unproved-prefix' ;;
+      esac
+      for implementation in action local; do
+        assert_eq "$label $implementation scanner verdict" "$scanner_verdict" \
+          "$(verdict test "$SANDBOX/$implementation")"
+        assert_eq "$label $implementation scanner refusal" "$scanner_cause" \
+          "$(sed -n 's/^lane-reach: job=test cause=//p' "$SANDBOX/$implementation-log")"
+        if [ "$label" = scanner-prefix ]; then
+          assert_eq "$label $implementation literal prefix read" hit \
+            "$(sed -n 's/^lane: name=test verdict=true .* evidence=\([a-z]*\)$/\1/p' "$SANDBOX/$implementation-log")"
+        fi
+      done ;;
   esac
   if [ -n "$ungated" ]; then
     for implementation in action local; do
@@ -2099,7 +2203,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-runner-os|literal-runner-arch|literal-runner-shell|literal-runner-label|literal-runner-computed)
       refused_jobs='job=web cause=opaque-runner' ;;
     literal-runner-cache-restore) refused_jobs='job=web cause=opaque-action' ;;
-    literal-runner-cache-install) refused_jobs='job=web cause=opaque-gitleaks-path' ;;
+    literal-runner-cache-install) refused_jobs='job=web cause=opaque-gitleaks-cache-restore' ;;
     literal-runner-cache-derived-path) refused_jobs='job=web cause=opaque-runner' ;;
     literal-runner-script-args) refused_jobs='job=web cause=opaque-shell-command' ;;
     literal-runner-fixed-after-pnpm) refused_jobs='job=web cause=pnpm-config-unread' ;;
@@ -2236,6 +2340,18 @@ workflow-defaults|tools/input.sh||||
 event-gate|tools/input.sh|true||false|false
 event-gate-unguarded|tools/input.sh||||
 vg-gates|tools/other/context.sh||||
+scanner-direct|tools/other/context.sh||||
+scanner-prefix|tools/check-fixed.sh||||
+scanner-installer-input|.agents/skills/commit-guards/scripts/install-gitleaks||||
+scanner-cached|tools/other/context.sh||||
+scanner-no-contract|tools/other/context.sh||||
+scanner-wrong-owner|tools/other/context.sh||||
+scanner-indirect|tools/other/context.sh||||
+scanner-attributes|tools/other/context.sh||||
+scanner-wrong-path|tools/other/context.sh||||
+scanner-implicit-shell|tools/other/context.sh||||
+scanner-opaque-prefix|tools/other/context.sh||||
+scanner-setup-cache|tools/other/context.sh||||
 agent-pair|.codex/agents/auditor.toml|true||false|false
 command-pair|.claude/commands/audit.md.disabled|true||false|false
 shell-unresolved|shared.mjs|true|true|true|true
