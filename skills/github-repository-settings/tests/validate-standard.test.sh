@@ -419,6 +419,7 @@ the native Copilot rule beside the workflow~. += [{"type": "copilot_code_review"
 a workflow in a different repository~.[3].parameters.workflows[0].repository_id = 7~$SOURCE_FAILURE
 the configured non-kendex workflow repository~.[3].parameters.workflows[0].repository_id = 7~~alternate
 the configured workflow path in a non-kendex repository~.[3].parameters.workflows[0] |= (.repository_id = 7 | .path = ".github/workflows/request-review.yml")~~alternate-path
+the default workflow path is rejected after an explicit override~.[3].parameters.workflows[0].repository_id = 7~$SOURCE_FAILURE~alternate-path
 the old workflow repository cannot satisfy a new setting~.~$SOURCE_FAILURE~alternate
 a repository id with the wrong type~.[3].parameters.workflows[0].repository_id = "1190866154"~$SOURCE_FAILURE
 a different workflow path~.[3].parameters.workflows[0].path = ".github/workflows/refresh-consumer.yml"~$SOURCE_FAILURE
