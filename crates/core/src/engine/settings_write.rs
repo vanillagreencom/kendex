@@ -177,8 +177,9 @@ pub(super) fn plan_settings_seed(
         ));
         return Ok((notes, vec![cannot_write(scope, file, problem)], Vec::new()));
     }
-    let (edits, said) = effective_edits(&answered, &options.supplied_settings, edits, supplied);
+    let (mut edits, said) = effective_edits(&answered, &options.supplied_settings, edits, supplied);
     notes.extend(said);
+    state.agent_names.settings_edits(&mut edits, &path);
     // What this pass may put in the file: a template's required keys where
     // its skill is arriving, plus the keys a save names or an install
     // supplies — a value has to have an assignment to land on, and most

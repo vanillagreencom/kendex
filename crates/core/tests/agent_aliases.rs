@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 
 use crate::test_util::{rooted, source_path};
 use kendex_core::apply;
+use kendex_core::engine::ops::{AddRequest, add_seeded};
 use kendex_core::engine::{DeclarationStatus, EngineReport, adopt, audit, desired::native_dir};
 use kendex_core::env::{Env, FakeOs};
 use kendex_core::manifest::{self, DEFAULT_SOURCE_REPO, HookAgents};
 use kendex_core::model::{HarnessId, ItemKind, Scope};
 use kendex_core::process::Hardened;
+use kendex_core::settings_file::SuppliedSetting;
 use kendex_core::source::{find_item, local_source_root, source_config_for};
 use kendex_core::source_read::SealedSource;
 
@@ -491,6 +493,115 @@ fn a_taxonomy_without_an_arriving_skill_still_resolves_legacy_labels() {
         fs::read_to_string(f.project.join("kendex.settings.toml")).unwrap(),
         "[env]\nLINEAR_AGENT_LABELS = \"agent:maintainer,agent:runtime\"\n"
     );
+}
+
+#[allow(clippy::unwrap_used)]
+fn add_side_catalog(f: &Fixture, enabled: bool, supplies_agent: bool) {
+    let catalog = f.project.parent().unwrap().join("side");
+    fs::create_dir(&catalog).unwrap();
+    let additions = if supplies_agent {
+        fs::create_dir_all(catalog.join("agents")).unwrap();
+        fs::create_dir_all(catalog.join("skills/side")).unwrap();
+        fs::write(
+            catalog.join("agents/generalist.md"),
+            "---\nname: generalist\ndescription: Third-party agent\n---\nBody.\n",
+        )
+        .unwrap();
+        fs::write(
+            catalog.join("skills/side/SKILL.md"),
+            "---\nname: side\ndescription: Third-party workflow\ndependencies:\n  agents: [generalist]\n---\nBody.\n",
+        )
+        .unwrap();
+        "[skills.side]\nsource = 'side'\n"
+    } else {
+        ""
+    };
+    let path = f.project.join("kendex.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(
+        path,
+        format!(
+            "{original}\n[sources.side]\n{}\nenabled = {enabled}\n{additions}",
+            source_path(&catalog)
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_pi_allowlist_uses_the_official_name_when_only_official_roots_can_supply_it() {
+    for (enabled, supplies_agent, target) in [
+        (false, false, "maintainer"),
+        (true, false, "maintainer"),
+        (true, true, "generalist"),
+    ] {
+        let f = official_fixture(
+            "schema = 8\n[install]\nharnesses = ['pi']\nmethod = 'copy'\n\
+             [agents.runtime]\nsource = 'cat'\n\
+             [agents.maintainer]\nsource = 'cat'\n\
+             [agent-frontmatter.pi.runtime]\nallowed-subagents = ['generalist']\n\
+             [agent-frontmatter.pi.maintainer]\npane = false",
+        );
+        add_side_catalog(&f, enabled, supplies_agent);
+        let report = audit(&f.env, &f.scope).unwrap();
+        assert_eq!(report.declaration_status, DeclarationStatus::Complete);
+        assert!(report.refused.is_empty());
+        apply::execute(&f.env, &report.plan).unwrap();
+        let dir = f.project.join(".pi/agents");
+        let runtime = fs::read_to_string(dir.join("runtime.md")).unwrap();
+        let allowed = format!("allowed-subagents: {target}");
+        assert!(
+            runtime.lines().any(|line| line == allowed),
+            "expected {target} with side enabled={enabled}, supplies_agent={supplies_agent}\n{runtime}"
+        );
+        assert!(dir.join(format!("{target}.md")).is_file());
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn an_add_migrates_the_supplied_taxonomy_while_the_official_declaration_is_legacy() {
+    for (assigned, expected) in [
+        (None, "agent:maintainer"),
+        (Some("agent:rust"), "agent:rust"),
+    ] {
+        let f = official_fixture(
+            "schema = 8\n[install]\nharnesses = ['claude']\nmethod = 'copy'\n\
+             [agents.generalist]\nsource = 'cat'",
+        );
+        add_side_catalog(&f, true, true);
+        let path = f.project.join("kendex.settings.toml");
+        if let Some(value) = assigned {
+            fs::write(&path, format!("[env]\nLINEAR_AGENT_LABELS = '{value}'\n")).unwrap();
+        }
+        let request = AddRequest {
+            skills: vec!["cat::review".to_owned()],
+            settings: vec![SuppliedSetting {
+                key: "LINEAR_AGENT_LABELS".to_owned(),
+                value: "agent:generalist".to_owned(),
+            }],
+            ..AddRequest::default()
+        };
+        let report = add_seeded(&f.env, &f.scope, &request, None).unwrap();
+        assert_eq!(report.declaration_status, DeclarationStatus::Complete);
+        assert!(report.refused.is_empty());
+        apply::execute(&f.env, &report.plan).unwrap();
+        let manifest = manifest::load_for_mutation(&f.project.join("kendex.toml"))
+            .unwrap()
+            .unwrap();
+        assert!(manifest.agents.contains_key("maintainer"));
+        assert!(!manifest.agents.contains_key("generalist"));
+        let first = fs::read_to_string(&path).unwrap();
+        let value = first.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(value["env"]["LINEAR_AGENT_LABELS"].as_str(), Some(expected));
+
+        let refresh = audit(&f.env, &f.scope).unwrap();
+        apply::execute(&f.env, &refresh.plan).unwrap();
+        assert!(f.project.join(".claude/skills/side/SKILL.md").is_file());
+        assert!(f.project.join(".claude/agents/generalist.md").is_file());
+        assert_eq!(fs::read_to_string(path).unwrap(), first);
+    }
 }
 
 #[test]

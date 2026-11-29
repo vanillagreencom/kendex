@@ -9,8 +9,10 @@ use crate::manifest::{HookAgents, LOCAL_SOURCE_NAME, Manifest};
 use crate::model::ItemKind;
 use crate::quality::Publisher;
 use crate::render::agent::{Selects, selects};
+use crate::settings_file::{SettingsEdit, SettingsEditValue};
 
 const ALIASES: [(&str, &str); 2] = [("generalist", "maintainer"), ("engineer", "runtime")];
+const LINEAR_AGENT_LABELS: &str = "LINEAR_AGENT_LABELS";
 
 fn replacement(name: &str) -> Option<&'static str> {
     ALIASES
@@ -48,26 +50,31 @@ impl Uses {
             .collect();
         // Bundles and the dependency walk can supply agents. Declarations
         // can also name a reserved source outside the subscription table.
-        let only_official = !official.is_empty()
-            && official.len() == manifest.sources.len()
-            && [
-                &manifest.agents,
-                &manifest.bundles,
-                &manifest.skills,
-                &manifest.hooks,
-            ]
-            .into_iter()
-            .flat_map(BTreeMap::values)
-            .all(|decl| official.contains(decl.source.as_str()));
+        let official_roots = [
+            &manifest.agents,
+            &manifest.bundles,
+            &manifest.skills,
+            &manifest.hooks,
+        ]
+        .into_iter()
+        .flat_map(BTreeMap::values)
+        .all(|decl| official.contains(decl.source.as_str()));
+        let only_official = !official.is_empty() && official.len() == manifest.sources.len();
         Self {
             official: ALIASES
                 .into_iter()
-                .filter(|(old, _)| {
-                    // An explicit current name alone leaves ownership of
-                    // the old name ambiguous in a mixed scope.
-                    manifest.agents.get(*old).map_or(only_official, |decl| {
-                        official.contains(decl.source.as_str())
-                    })
+                .filter(|(old, new)| {
+                    if let Some(decl) = manifest.agents.get(*old) {
+                        return official.contains(decl.source.as_str());
+                    }
+                    // An unused subscription cannot supply a competing agent.
+                    // Require an explicit official target in a mixed scope.
+                    official_roots
+                        && (only_official
+                            || manifest
+                                .agents
+                                .get(*new)
+                                .is_some_and(|decl| official.contains(decl.source.as_str())))
                 })
                 .map(|(old, _)| old)
                 .collect(),
@@ -244,7 +251,26 @@ impl Uses {
         output
     }
 
-    /// The consumer taxonomy is an existing setting, not a template default.
+    /// Use the original manifest's provenance for values this plan will write.
+    pub(crate) fn settings_edits(&mut self, edits: &mut [SettingsEdit], path: &std::path::Path) {
+        for edit in edits {
+            if let SettingsEditValue::Set { value } = &mut edit.value
+                && let Some(updated) = self.setting_value(&edit.key, value, path)
+            {
+                *value = updated;
+            }
+        }
+    }
+
+    fn setting_value(&mut self, key: &str, value: &str, path: &std::path::Path) -> Option<String> {
+        if key != LINEAR_AGENT_LABELS {
+            return None;
+        }
+        let updated = self.labels(value, &format!("{}: env.{key}", path.display()));
+        (updated != value).then_some(updated)
+    }
+
+    /// The consumer taxonomy belongs to the consumer's settings file.
     /// Edit its value in place so comments and unrelated settings survive.
     pub(crate) fn settings(&mut self, text: &str, path: &std::path::Path) -> Result<String> {
         if !self
@@ -262,7 +288,7 @@ impl Uses {
                 })?;
         let Some(item) = doc
             .get_mut("env")
-            .and_then(|env| env.get_mut("LINEAR_AGENT_LABELS"))
+            .and_then(|env| env.get_mut(LINEAR_AGENT_LABELS))
         else {
             return Ok(text.to_owned());
         };
@@ -272,13 +298,9 @@ impl Uses {
         let Some(original) = value.as_str() else {
             return Ok(text.to_owned());
         };
-        let updated = self.labels(
-            original,
-            &format!("{}: env.LINEAR_AGENT_LABELS", path.display()),
-        );
-        if original == updated {
+        let Some(updated) = self.setting_value(LINEAR_AGENT_LABELS, original, path) else {
             return Ok(text.to_owned());
-        }
+        };
         let decor = value.decor().clone();
         *value = toml_edit::Value::from(updated);
         *value.decor_mut() = decor;
