@@ -157,7 +157,7 @@ Protected additions are:
 
 `unapproved_additions` returns every refused protected path in `files`.
 
-If the receipt check cannot read the base settings or their matcher, it refuses with the read failure.
+The receipt check runs the policy helpers from the main checkout. An unreadable policy returns `reason: "protected_paths_unreadable"` with the cause in `hint`. Resolve the cause and check the same round again so its additions are still compared from its starting tree.
 
 ## Stamp refusals
 

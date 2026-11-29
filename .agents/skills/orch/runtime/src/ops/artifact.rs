@@ -309,39 +309,69 @@ fn committed_tree(worktree: &Path, head: &str) -> Result<String> {
     )
 }
 
-fn script(settings: &Settings, name: &str) -> PathBuf {
-    crate::watch::overseer::scripts_dir(&settings.roots.project).join(name)
+fn shared_script(root: &Path, name: &str) -> PathBuf {
+    crate::watch::overseer::scripts_dir(root).join(name)
 }
 
 fn shared_measure(
-    settings: &Settings,
+    script_root: &Path,
+    cwd: &Path,
     worktree: &Path,
-    command: &str,
-    commit: &str,
+    commit: Option<&str>,
 ) -> Result<String> {
-    let lib = script(settings, "../../change-scope/scripts/lib/branch-growth.sh");
-    let resolver = script(settings, "resolve-base-branch");
-    let lib = lib.display().to_string();
-    let resolver = resolver.display().to_string();
-    let code = format!(
-        "set -euo pipefail\n. \"$1\"\n[ \"${{BRANCH_GROWTH_CONTRACT:-0}}\" -ge 1 ] || exit 2\n{command} \"$2\" \"$3\" {commit} value\nprintf '%s\\n' \"$value\""
+    let lib = shared_script(
+        script_root,
+        "../../change-scope/scripts/lib/branch-growth.sh",
     );
-    let wt = worktree.display().to_string();
+    let resolver = shared_script(script_root, "resolve-base-branch");
+    let repo = std::path::absolute(worktree)
+        .map_err(|e| refuse("baseline-read", format!("{}: {e}", worktree.display())))?;
+    let code = r#"
+set -euo pipefail
+. "$1"
+[ "${BRANCH_GROWTH_CONTRACT:-0}" -ge 1 ] || exit 2
+if [ "$#" -eq 4 ]; then
+    branch_baseline_lines "$2" "$3" "$4" value
+else
+    branch_growth_base_ref "$2" "$3" value || {
+        status=$?
+        printf '%s\n' "${BRANCH_GROWTH_ERROR:-}" >&2
+        exit "$status"
+    }
+fi
+printf '%s\n' "$value"
+"#;
+    let operation = if commit.is_some() {
+        "branch-baseline"
+    } else {
+        "base-ref"
+    };
+    let (lib, repo, resolver) = (
+        lib.to_string_lossy(),
+        repo.to_string_lossy(),
+        resolver.to_string_lossy(),
+    );
+    let mut args = vec!["-c", code, "artifact", &lib, &repo, &resolver];
+    args.extend(commit);
     let out = call(
-        worktree,
+        cwd,
         Path::new("/bin/bash"),
-        "branch-measure",
-        &["-c", &code, "artifact", &lib, &wt, &resolver],
-        &[],
+        operation,
+        &args,
+        &[("BASH_ENV", OsStr::new(""))],
     )?;
     if !out.status.success() {
-        return Err(refuse("baseline-read", host::stderr_text(&out)));
+        let mut cause = host::stderr_text(&out);
+        if cause.is_empty() {
+            cause = format!("{operation} for {repo}: {} ({lib})", out.status);
+        }
+        return Err(refuse("baseline-read", cause));
     }
     Ok(host::stdout_text(&out).trim().to_owned())
 }
 
 fn base_ref(settings: &Settings, worktree: &Path) -> Result<String> {
-    shared_measure(settings, worktree, "branch_growth_base_ref", "")
+    shared_measure(&settings.roots.project, worktree, worktree, None)
 }
 
 fn round_path(id: &Identity) -> PathBuf {
@@ -1651,10 +1681,10 @@ pub fn write(settings: &Settings, r: &WriteReturn) -> Result<Answer> {
     }
     if r.kind == "implement" {
         let measured = shared_measure(
-            settings,
+            &settings.roots.project,
             &r.id.worktree,
-            "branch_baseline_lines",
-            &format!("'{}'", commit.replace('\'', "'\\''")),
+            &r.id.worktree,
+            Some(&commit),
         )?;
         let n = measured
             .parse::<u64>()
@@ -1773,13 +1803,20 @@ fn protected(path: &str) -> bool {
     clippy::disallowed_methods,
     reason = "the bounded shared matcher reads Git's NUL-separated paths on stdin"
 )]
-fn declared_protected(settings: &Settings, worktree: &Path, paths: &[u8]) -> Result<Vec<u8>> {
-    let base = base_ref(settings, worktree).map_err(|e| refuse("protected-paths-unreadable", e))?;
-    let lib = script(settings, "../../change-scope/scripts/lib/change-scope.sh");
+fn declared_protected(
+    settings: &Settings,
+    worktree: &Path,
+    paths: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    let repo = std::path::absolute(worktree).map_err(|e| format!("{}: {e}", worktree.display()))?;
+    // The receipt checker runs with access the judged worktree does not have.
+    let common = &settings.roots.common;
+    let base = shared_measure(common, common, &repo, None).map_err(|e| e.to_string())?;
+    let lib = shared_script(common, "../../change-scope/scripts/lib/change-scope.sh");
     let code = r#"
 set -euo pipefail
 shopt -s extglob
-repo=.
+repo="$3"
 base="$2"
 BASE_SETTINGS_KEYS=HARNESS_CI_STANDARD_PATHS
 unset HARNESS_CI_STANDARD_PATHS
@@ -1804,20 +1841,32 @@ done
         "artifact-read",
         Path::new("/bin/bash"),
         "protected-paths",
-        &["-c", code, "artifact", &lib.to_string_lossy(), &base],
+        &[
+            "-c",
+            code,
+            "artifact",
+            &lib.to_string_lossy(),
+            &base,
+            &repo.to_string_lossy(),
+        ],
         Place {
-            cwd: Some(worktree),
+            cwd: Some(common),
             env: &[("BASH_ENV", OsStr::new(""))],
         },
         paths,
         Duration::from_secs(120),
     )
-    .map_err(|e| refuse("protected-paths-unreadable", e))?;
+    .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err(refuse(
-            "protected-paths-unreadable",
-            host::stderr_text(&out),
-        ));
+        let mut cause = host::stderr_text(&out);
+        if cause.is_empty() {
+            cause = format!(
+                "read protected paths from {base} in {}: {}",
+                repo.display(),
+                out.status
+            );
+        }
+        return Err(cause);
     }
     Ok(out.stdout)
 }
@@ -1892,14 +1941,20 @@ fn projected_base(
     }
 }
 
+enum AdditionRefusal {
+    ComparisonFailed,
+    Unattributable,
+    PolicyUnreadable(String),
+}
+
 fn additions(
     settings: &Settings,
     id: &Identity,
     round: &Value,
-) -> Result<std::result::Result<Vec<String>, &'static str>> {
+) -> std::result::Result<Vec<String>, AdditionRefusal> {
     let base = round["base_sha"].as_str().expect("round schema");
     if git(&id.worktree, &["cat-file", "-t", base]).ok().as_deref() != Some("commit") {
-        return Ok(Err("comparison_failed"));
+        return Err(AdditionRefusal::ComparisonFailed);
     }
     // A fold leaves no commit in HEAD's history where the round began, so
     // the round starts at the base's last image before the fold: the fold's
@@ -1914,13 +1969,13 @@ fn additions(
                 .as_deref()
                 != Some("commit")
             {
-                return Ok(Err("comparison_failed"));
+                return Err(AdditionRefusal::ComparisonFailed);
             }
             (start, true)
         }
         Ok(Some((base, None))) => (base, false),
-        Ok(None) => return Ok(Err("additions_unattributable")),
-        Err(_) => return Ok(Err("comparison_failed")),
+        Ok(None) => return Err(AdditionRefusal::Unattributable),
+        Err(_) => return Err(AdditionRefusal::ComparisonFailed),
     };
     let renames = if folded {
         "--no-renames"
@@ -1941,12 +1996,13 @@ fn additions(
         ],
     ) {
         Ok(out) if out.status.success() => out.stdout,
-        _ => return Ok(Err("comparison_failed")),
+        _ => return Err(AdditionRefusal::ComparisonFailed),
     };
     if changed.is_empty() {
-        return Ok(Ok(Vec::new()));
+        return Ok(Vec::new());
     }
-    let declared = declared_protected(settings, &id.worktree, &changed)?;
+    let declared = declared_protected(settings, &id.worktree, &changed)
+        .map_err(AdditionRefusal::PolicyUnreadable)?;
     let declared: BTreeSet<_> = declared.split(|&byte| byte == 0).collect();
     let authorized: BTreeSet<_> = round["adds"]
         .as_array()
@@ -1964,9 +2020,9 @@ fn additions(
         })
         .collect();
     if folded && !unapproved.is_empty() {
-        return Ok(Err("additions_unattributable"));
+        return Err(AdditionRefusal::Unattributable);
     }
-    Ok(Ok(unapproved))
+    Ok(unapproved)
 }
 
 fn check_answer(
@@ -2290,8 +2346,16 @@ fn check_evaluate(settings: &Settings, r: &CheckReturn) -> Result<Answer> {
         Some("commit_unreachable")
     };
     if let Some(round) = &round {
-        match additions(settings, id.as_ref().expect("round arguments"), round)? {
-            Err(reason) => return Ok(emit(reason, None, None, &[])),
+        match additions(settings, id.as_ref().expect("round arguments"), round) {
+            Err(AdditionRefusal::ComparisonFailed) => {
+                return Ok(emit("comparison_failed", None, None, &[]));
+            }
+            Err(AdditionRefusal::Unattributable) => {
+                return Ok(emit("additions_unattributable", None, None, &[]));
+            }
+            Err(AdditionRefusal::PolicyUnreadable(cause)) => {
+                return Ok(emit("protected_paths_unreadable", None, Some(cause), &[]));
+            }
             Ok(files) if !files.is_empty() => {
                 return Ok(emit("unapproved_additions", None, None, &files));
             }

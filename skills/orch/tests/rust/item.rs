@@ -1984,6 +1984,58 @@ mod dev_artifacts {
     }
 
     #[test]
+    fn unreadable_policy_keeps_the_receipt_comparison_on_the_same_round() {
+        let w = World::new();
+        w.with_origin();
+        w.stamp("r1");
+        w.commit("src/product.rs");
+        w.plant_receipt("r1", &w.failing_receipt("r1", "fix"));
+
+        let settings = "kendex.settings.toml";
+        let set_base_policy = |policy| {
+            git(&w.wt, &["switch", "-q", "main"]);
+            fs::write(w.wt.join(settings), policy).unwrap();
+            git(&w.wt, &["add", settings]);
+            git(&w.wt, &["commit", "-qm", "set base policy"]);
+            git(&w.wt, &["push", "-q", "origin", "main"]);
+            git(&w.wt, &["switch", "-q", "work"]);
+        };
+        set_base_policy("[env\nHARNESS_CI_STANDARD_PATHS = 'src/*'\n");
+        let bad_base = git(&w.wt, &["rev-parse", "origin/main"]);
+        let original_round = fs::read(w.round_path("r1")).unwrap();
+        let path = w.receipt_path("r1");
+        for (base, detail) in [
+            ("main", bad_base.as_str()),
+            ("missing-base", "missing-base"),
+        ] {
+            let out = w
+                .command()
+                .env("WORKTREE_DEFAULT_BRANCH", base)
+                .args(["dev-return", "--text", "check", "--expect-items-from-round"])
+                .args(w.identity("r1"))
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(answer["reason"], "protected_paths_unreadable", "{answer}");
+            assert_eq!(answer["verdict"], "retry", "{answer}");
+            assert_eq!(answer["files"], json!([]));
+            assert_eq!(answer["path"], json!(path));
+            let hint = answer["hint"].as_str().unwrap();
+            assert!(hint.contains(detail), "{answer}");
+            if base == "missing-base" {
+                assert!(hint.contains(w.wt.to_str().unwrap()), "{answer}");
+            }
+            assert_eq!(fs::read(w.round_path("r1")).unwrap(), original_round);
+        }
+
+        set_base_policy("[env]\nHARNESS_CI_STANDARD_PATHS = 'src/*'\n");
+        let answer = w.check("r1");
+        assert_eq!(answer["reason"], "unapproved_additions", "{answer}");
+        assert_eq!(answer["files"], json!(["src/product.rs"]));
+    }
+
+    #[test]
     fn additions_classify_real_commits_and_allow_only_the_declared_paths() {
         for (path, protected) in [
             ("crates/p/lib.rs", true),
@@ -2053,7 +2105,6 @@ mod dev_artifacts {
                 "linked",
             ],
         );
-        support::install_orch_scripts(&linked);
         let linked_identity = [
             "--worktree",
             linked.to_str().unwrap(),
