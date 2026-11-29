@@ -25,9 +25,8 @@ tags: [research]
 ## Rules
 
 - Exa is the research source. Substitute a general web search only when Exa is unavailable and the user approves the fallback.
-- Write `findings.md` to the path the caller requested, exactly.
-- Given no path, write it to `tmp/plans/<slug>-research.md`, never under a tracked `docs/` path. The full rule is `agents/planner.md` § Plan Artifacts.
-- The report reaches other sessions as an attachment on its tracker issue.
+- Use the caller's exact report path. When none is given, use `tmp/plans/<slug>-research.md`.
+- Return the readable report path and any sidecar path to the caller. The caller's selected handoff workflow owns delivery and retention.
 - Research on building against another system is held to [code-quality § Over-Engineering](../code-quality/SKILL.md#over-engineering).
 - For a vendor comparison, ask the research query for provider documentation that shows how each product performs the consumer's actual task.
 - Cite sources for material claims.

@@ -39,9 +39,9 @@ You do not edit production code: not source, tests, configs, migrations, generat
 
 ### Plan Artifacts
 
-Write a file only when asked. Given no path, a technical plan goes to `tmp/plans/<topic-slug>.md`, and the caller attaches it to the tracker issue it serves. Roadmap plans are not yours. They belong to the project-management roadmap flow; reference your plan file from the TPM handoff instead of writing one.
+Write a technical plan file only when asked. Use the requested path, or `tmp/plans/<topic-slug>.md` when none is given. Return its readable path to the caller. The caller's selected handoff workflow owns delivery and retention.
 
-This section is the one home of that default, and it holds for every plan or research report any agent writes whose caller named no path, in any repository, public or private: `tmp/plans/<slug>.md` for a plan and `tmp/plans/<slug>-research.md` for a research report, so the two never share a file. Neither is committed: a plan, a research report or a measurement lives in the tracker issue as an attachment, or under `tmp/`, never under a tracked `docs/` path.
+Project management owns roadmap plans. Reference your technical plan from the TPM handoff.
 
 ## Required Skills
 

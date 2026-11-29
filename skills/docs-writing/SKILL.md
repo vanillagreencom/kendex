@@ -17,36 +17,19 @@ tags: [docs]
 
 # Docs Writing
 
-A repository's internal design documentation holds what the code cannot show: the principle behind a design, the rule an agent could break without noticing, a decision with its reason, a convention that differs from a tool default, and a pointer to the canonical code. Everything else lives in the code, its comments, the tests and git history.
-
-This skill governs repository markdown and documentation HTML. Policy and operating documents also follow § Writing.
+Use this skill to write, edit or review repository Markdown and documentation HTML. Policy and operating documents also follow § Writing.
 
 ## The standard
 
-- Write short sentences. Put one idea in each sentence. A condition and its exception are one idea, and so are a field and its grammar.
-- Give each instruction its own sentence or list item, in the order the reader follows them.
-- A table cell holds one fact. A rule with conditions moves out of its cell into a list under the table.
-- State a condition in full: "If the read fails, stop", not "Read fails: stop".
-- Use active voice. Name the actor. Say what the code does, not what is done.
-- Use plain words. Basic technical terms are fine: CLI, API, repo, PR, hook, lock, glob.
-- Use one term per thing, the same term every time.
-- State each fact once. In a reference read by section, state the fact in its home section and point to it from elsewhere. In other documents, point at the first statement instead of repeating it. A rule's "never" clause is part of the rule, not a second statement of it.
-- Write a heading that names the subject. A heading never makes a claim. A heading or rule name that other files cite stays as written, unless the same change updates every citer.
-- Write in the present tense. A rule states what holds.
-- Delete sales language, quips, metaphors, and hedges.
-- Delete a sentence nothing acts on.
-
-| Instead of | Write |
-|---|---|
-| A value you set is never overwritten and one you deleted is never put back. | kendex does not overwrite a value you set, and does not restore a value you removed. |
-| ## What you can count on | ## Features |
-| Simply run the apply command and you are good to go. | Run `kendex apply`. |
-| One place your whole setup finally lives, in harmony across every tool. | kendex installs packages into the directories each tool reads. |
-| It is generally recommended that callers should probably check the result. | Check the result. |
+- Write short sentences in active voice and present tense. Name the actor. Keep a condition with its exception.
+- Give each instruction its own sentence or list item in execution order. Give each table cell one fact. Write a conditional rule as prose below the table.
+- Use plain words and consistent terms. Keep technical terms the intended reader needs. Remove sales language, quips, metaphors and hedges.
+- Give each fact one home. Point other readers there.
+- Give headings subject names. Keep cited headings and rule names unless the same change updates their citers.
 
 ## Layout
 
-This is the default layout for a repository with no established structure. A repository's existing structure wins: a rewrite keeps the locations and names it finds and does not move established documents onto this layout.
+Use the repository's existing locations and names. Use this default layout where the repository has none.
 
 | Path | Reader | Holds | Required |
 |---|---|---|---|
@@ -60,40 +43,22 @@ This is the default layout for a repository with no established structure. A rep
 | `docs/decisions/INDEX.md` and `<DECISION_ID>-<slug>.md` | a reviewer or agent about to reverse a choice | decision records: the choice, why, the rejected option, when to revisit | where such choices exist |
 | `docs/images/` | a reader of a README or doc | the screenshots and images those files show | when used |
 | `docs/runbook.md` | an operator | step-by-step procedures for a running system | operated systems |
-| `.github/copilot-instructions.md` | Copilot features that support repository instructions, including code review | repository instructions and the review pointer | yes |
-| `.github/instructions/*.instructions.md` | Copilot features that support matching path instructions | path rules | yes |
-| `.github/instructions/code-review.md` | review agents following the generated pointer | shared review doctrine | yes |
 
-- Decision record names and locations follow decider.
-- The bot-instructions skill owns the render of the three `.github` files.
-- kendex writes the three `.github` files.
-- The bot-instructions skill also owns the cloud-agent exclusion of the `.github/instructions/*.instructions.md` files.
-- `.github/instructions/code-review.md` is not a native Copilot instruction file.
-
-Nothing else lives under `docs/`. A software implementation plan, research report, measurement or handoff is tracker or `tmp/` content (§ Plans and research). An assistant home's policy, memory and session records keep their owning locations and reading routes. When writing or rewriting those records, read [references/assistant-home.md](references/assistant-home.md). Product content a repository ships to its users, such as a help site, legal pages or an adapter reference, stays. That repository's `AGENTS.md` names it. A skill's reference docs stay in its `references/`.
+Keep product content, including help, legal and adapter docs, in the locations the repository declares in its `AGENTS.md`. Keep a skill's reference docs in its `references/`. For assistant-home policy, memory and session records, read [references/assistant-home.md](references/assistant-home.md) and follow their owning routes. For working artifacts, see § Plans and research.
 
 ### Reference rules
 
-- The root `AGENTS.md` gives each principle doc a task trigger, or routes to a nested `AGENTS.md` that gives the local trigger: "Before writing a plugin: `docs/architecture/plugins.md`".
-- A nested `AGENTS.md` names the principle doc for its folder.
-- The Copilot review instruction files point the review bot at the same principle docs for the matching paths. The bot-instructions skill renders them.
-- Decision records are not listed in `AGENTS.md`. Review and dev workflows find them by keyword with `decisions search`. A code comment cites a decision ID only where that code carries out the choice.
-- A code comment holds a local reason or an external cause at its site, per the code-quality skill's SKILL.md § Comments and Prose. Nothing points to it.
-- A README links to a doc only when a person needs it, such as "Writing a plugin".
-- An architecture topic document is referenced when a "Read when" line names the task that triggers reading it. A filename in a list, a link from another doc or a mention in prose is not a task route. Delete an architecture topic index that only repeats these routes. This rule does not replace decision discovery, skill reference loading or human navigation. Keep the decider index. Generated examples use their generator inventory. Human pages a site loads use the product-content declaration in `AGENTS.md`.
+- Give each principle doc a task trigger in the root or applicable nested `AGENTS.md`. Route from the root to nested instructions when the nested file owns the trigger.
+- Where the repository adopts review instructions, point its selected reviewers to the same principle docs for matching paths. Use the adopted package's render route for generated instructions. GitHub Copilot setup belongs to the repository's chosen review integration.
+- Find decisions by keyword with `decisions search`. Cite a decision ID in a code comment only where that code carries out the choice.
+- Link from a README when its reader needs the target.
+- Give architecture topics task-based reading routes. Delete an index that only repeats those routes. Keep the decider index, skill reference routes, generated example inventories and product navigation.
 
 ## Per file type
 
-Each finished example under [examples/](examples/) ends with a contrast drawn from a real failure and one sentence on why that failure fails the reader.
+Keep a passage when any intended reader needs it for their task. For an agent, keep a rule that prevents a real, costly mistake its tools, loaded instructions, workflow and ordinary competence leave possible. Move a passage to the file where its reader needs it. Keep license and notice text its license requires.
 
-A passage stays in a file only if a reader of that file needs it for their task. A file's readers are the ones its type's section names, where § Per file type has one. A file with two readers, such as a `DEVELOPMENT.md` or a runbook, keeps a passage that either reader needs. For an agent, a rule is needed only when the mistake it prevents is real and costly, and nothing else already prevents it: a command that refuses the wrong input, a rule the same agent already loads, a step of the workflow it runs, or ordinary competence. Move a passage that a reader of another file needs to that file under § Layout. Delete the rest. A licence or notice file keeps the text its licence requires.
-
-Before writing a file:
-
-- Find its type in this table.
-- Then read its section and its example.
-
-The first row whose path matches wins. `*` matches across `/`.
+Find the file's type in the first matching row. `*` matches across `/`. Read that section and example.
 
 | Path | Section | Example |
 |---|---|---|
@@ -111,75 +76,62 @@ The first row whose path matches wins. `*` matches across `/`.
 
 ### One home per fact
 
-When code or a tool's output owns a value, roster, inventory or procedure, point readers to that owner in place of a hand copy.
+Link to the owner of a value, inventory or procedure. Classify user help, operating steps, skill procedures and reference contracts by file type first. Route internal design claims in this order.
 
-For an internal design claim, ask the questions below in order. Stop at the first yes. First classify user help, operating steps, skill procedures and reference contracts by their file-type section.
-
-1. Is it one option kept over a named rejected alternative, whose reason the code cannot show and whose reasons and alternatives a doc's rules cite rather than repeat? A decision record: the choice, why, the rejected option and the revisit trigger, under the decider bar. Example: [examples/decision.md](examples/decision.md), one dismiss owner kept over per-component handling, cited by the design-system doc's rule.
-2. Is it the approach one reader's task runs under, or a rule followed while doing it? An architecture doc: the approach, its why and its rules. It states the current actionable rule. It cites any decision it rests on by ID, without repeating its reasons or alternatives. Examples: [examples/architecture-plugins.md](examples/architecture-plugins.md), a surface goes in a plugin and never imports another; [examples/architecture-design-system.md](examples/architecture-design-system.md), every value a component draws comes from the token file.
-3. Neither. A feature's behaviour, what a page, key or button does, lives in the code, its tests and the tracker item that asked for it. Counter-example: [examples/behaviour-spec.md](examples/behaviour-spec.md), a window written up control by control, with where each line goes.
+1. Put a choice that meets the decider bar in a decision record. Give the choice, reason, rejected alternative and revisit trigger.
+2. Put the approach that governs a task, its reason and its current rules in a principle doc. Cite the decision ID for the choice it follows.
+3. Keep feature behavior in code, tests and the tracker item where one exists. Keep a local reason or external cause at its code site. See [the behavior spec example](examples/behaviour-spec.md) for where each kind of claim goes.
 
 ### Rules
 
-Before writing an agent rule, state four things. A rule that cannot state all four is not written.
+Before adding an agent rule, identify the task step, what the agent reads at that step, the act it takes and the dated mistake the rule prevents. Put the case in the work item or commit. Put the rule where the agent needs it.
 
-- The moment: the step the agent is at when the case is in hand, named by what it does there, such as a command it runs, an event it receives, a template it fills or a message it writes. A subject is not a moment.
-- The carrier: what is already in front of the agent at that moment, such as the command's output, the event's line, the workflow step, the template or the brief. The rule's line lives there.
-- The act: what the agent does, in one sentence.
-- The harm: the real mistake it prevents, with one dated case. The case goes in the tracker item or commit that adds the rule, not in the file. § Per file type sets the bar.
+To fix a missed rule, use the first option that fits.
 
-Fix a rule an agent broke at its moment, by the first of these that fits:
+1. Remove the step that permits the mistake, or let the tool perform the act.
+2. Have that step's tool print the instruction as an advisory.
+3. Move the rule into the step.
+4. Ask what the agent should do at that step. For a judgment call, have the agent answer in its own words where the reader already looks. An inapplicable case names its reason. Leave the answer to human or agent review.
 
-1. The step that allows the mistake goes, or a tool does the act.
-2. The step's own tool prints the line as an advisory.
-3. The line moves from where it sits into the step.
-4. A rule that needs judgement becomes one question at the step.
-
-A second line for the same miss is not a fix.
-
-A rule that needs judgement is one question at its step. The agent answers it in one line of its own words, where its reader already looks. "Not applicable" with its reason is an answer. No tool counts, parses or refuses that line.
-
-A tool refuses only an exact case whose wrong pass cannot be undone. A new refusal also meets the code-quality skill's SKILL.md § Over-Engineering.
+A tool refuses only an exact case whose wrong pass cannot be undone. Apply code-quality's guidance on over-engineering before adding a refusal.
 
 ### Decision records
 
-Read by a reviewer or agent about to reverse a choice. The bar, the format and the workflows are the [decider](../decider/SKILL.md) skill's. This skill ships no second format. A principle doc states the current actionable rule. It cites the decision ID. It does not repeat the decision's reasons or alternatives. Example: [examples/decision.md](examples/decision.md).
+Read by a reviewer or agent about to reverse a choice. Follow the [decider skill](../decider/SKILL.md) for the admission bar, format and workflows.
 
 ### Runbooks
 
-Read by an operator, a person or an agent, maintaining or recovering a running system. A procedure names the task and when to use it, the target environment, required access and tools, and approval for effects that change service or data. Put steps in execution order. Give each step its expected reading and the condition that permits the next step. Name the source of the reading, such as a status page, command result or log. An unavailable reading is unresolved, not success.
+Write for an operator maintaining or recovering a running system. Name the task, trigger, target environment, prerequisites and approval for effects on service or data. Put steps in execution order. For each step, name the expected reading, its source and the condition to continue. Treat an unavailable reading as unresolved.
 
-State when the operator stops, how to leave or restore the system, and who receives a failure with its evidence. Describe recovery only where the system's current operating contract supports it. Finish with the end-state check and cleanup of temporary access, files or changed settings. Preserve evidence until its handoff is checked.
-
-Never: build and test instructions for package development, design rationale, incident history or a record of one run. Those facts keep their homes under § Layout and § Plans and research. Example: [examples/runbook.md](examples/runbook.md).
+Give stop and recovery steps the current operating contract supports. Name who receives a failure and its evidence. Check the end state and clean up temporary access, files and settings. Keep evidence readable through handoff. Keep the runbook focused on operating steps. See [the runbook example](examples/runbook.md).
 
 ### Documentation HTML
 
-Read in a browser. An offline page a skill or repository ships beside its markdown. It opens with no build step. It follows the rules of the equivalent markdown type. It uses local styles only, and no framework or external asset. Inline SVG is available where a diagram shows a relationship more clearly than prose. Never: a page served from a web root or built by an application bundler. Such a page is a product file.
+A standalone documentation page follows its equivalent Markdown type and opens offline without a build step. Use local styles and assets. Use inline SVG when a diagram clarifies the text. Pages built or served by the product follow its content rules.
 
 ### `CHANGELOG.md` and `changelog.d/`
 
-Read by a person reading a release. The `changelog-entries` lane owns the shape. Its release-version rule, the commit-guards skill's CHECKS.md § Release versions, owns the version and the fragment section. Follow the repository's `changelog.d/README.md`.
+Follow the repository's release-note conventions and selected changelog tool.
 
 ## Maintenance
 
-- Update a doc when a change makes a claim in it false. A code change alone owes no doc change.
-- A claim that a checker enforces something names the checker. A constraint without an enforcer names review, an operator step, or the gap.
-- This writing standard sets no fixed document-size limit. Harness limits still apply to loaded instructions, including imports. For example, [Codex limits combined project instructions](https://developers.openai.com/codex/guides/agents-md) to 32 KiB by default. The doc-limits check measures instruction files, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `SKILL.md`, and nothing else. Review holds every other rule. A rewrite's check by use also holds its cuts.
+- Update a doc when its claim changes.
+- Name the checker and the scope it enforces. For a rule without a checker, name how a reviewer or operator checks it, or state the gap.
+- Keep loaded instructions within the selected harness's limits, including imports.
 
 ## Plans and research
 
-A software implementation plan, research report, measurement or handoff is not repository content. Write it under `tmp/`. Attach it to the tracker issue it serves. Research that is the evidence behind a constraint still in force is attached to that constraint's issue. That attachment is verified readable. The constraint links to it. Every other research file is deleted when its work lands. An assistant home's sourced memory and live handoff follow their owning contracts, not this software-artifact rule.
+Use repository scratch, `tmp/` by default, for new working plans, research, measurements, handoffs and rewrite records. The consumer's selected handoff workflow owns delivery, durable location and retention. For a local handoff without a selected workflow, give the reader the readable scratch path. Assistant-home records follow their own contracts.
 
 ## Format
 
-- Write each paragraph on one line. Write each list item on one line. Neither holds a hard wrap. Blank lines separate paragraphs, list blocks, headings, and fences. Tables and fenced code stay as written. The commit-guards `md-reflow` script rewrites a file to this format. `md-reflow --check` names a file that departs from it.
-- Relative links in Markdown must resolve. The commit-guards skill's CHECKS.md § md-refs owns the checked forms.
-- A link sits in a sentence that says when to read its target or what the target holds.
-- Keep release and implementation narration out of agent-loaded markdown. Keep dates, attribution, source links and supersession that establish a current rule or qualify its evidence.
-- A rule a shipped kendex package states is never restated in the repo's own markdown. The repo installs the package. It customises the package through `kendex.toml`.
-- A repository's own file that says where a rule lives names the kendex package by its name at most, never a path, heading or line in the files kendex renders. Delete a reference that only says where a package's documentation is, with no rule behind it. A program input keeps its path: a command an agent or a program runs as written, a settings key a program reads, or a workflow that calls a script by path.
+- Follow the repository's format and validator. By default, keep paragraphs and list items on single lines. Separate blocks with blank lines and preserve tables and fenced code.
+- Resolve relative links. Say when to read each target or what it holds.
+- Keep dates, attribution, sources and supersession where they establish current rules or qualify evidence.
+- Reuse installed package rules through the package and its project settings. Keep literal paths in commands, settings and other program inputs that need them.
 
 ## Writing
 
-A focused change edits the affected text. A focused change whose paragraph adds a fact first takes § One home per fact. A focused change that adds or fixes an agent rule first takes § Rules. Converting a document onto this convention, restructuring it, or cutting what its readers do not need follows [workflows/rewrite.md](workflows/rewrite.md) at the scope asked for: one file, one folder or the repository. The workflow names each file's readers. It keeps only the rules they need. It checks the result on their tasks. Both verify each claim against its owning source. Both use code where code owns the claim. Both preserve the actor, scope, exceptions, required order, dates, attribution, supersession and evidence status. An unread source leaves verification unresolved; it does not establish or erase the claim. Both follow § Per file type. Both start from the example its table names for the file type.
+Make focused edits in place. For new facts use § One home per fact, and for new or repaired agent rules use § Rules. For conversion, restructuring or a sweep of reader needs, follow the [rewrite workflow](workflows/rewrite.md) at the requested scope.
+
+For every edit, verify each claim against its owner and preserve its actor, scope, conditions, exceptions, required order, dates, attribution, supersession and evidence status. Leave verification unresolved when the source is unread. Follow the guidance and example for the file type.
