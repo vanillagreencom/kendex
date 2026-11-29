@@ -656,8 +656,8 @@ pub struct Settings {
     pub retention_days: Judged<u32>,
     pub queue_watch: QueueWatchSettings,
     pub archive_root: ArchiveRoot,
-    /// The report's keys as their text, an empty value kept, since an
-    /// empty value can turn a feature off and the report alone judges them.
+    /// Report and cycle settings as raw text, including empty values.
+    /// Each consumer validates the keys it uses.
     pub report: Vec<(String, String)>,
     /// Every account key the load judged, the retirement statement left
     /// out (`retire` empty): an account reading takes the statement from

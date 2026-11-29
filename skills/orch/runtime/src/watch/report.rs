@@ -40,8 +40,8 @@ pub(crate) const CYCLE_TARGETS: [(&str, &str, u32); 5] = [
     ("small", "ORCH_REPORT_SMALL_SECS", 1800),
     ("standard", "ORCH_REPORT_STANDARD_SECS", 5400),
 ];
-/// The report's settings, which the settings load carries as their text, an
-/// empty value kept, for the report alone to judge.
+/// Report and cycle keys the settings load preserves as raw text, including
+/// empty values. Each consumer validates the keys it uses.
 pub const KEYS: &[&str] = &[
     ENABLED_KEY,
     MINUTES_KEY,

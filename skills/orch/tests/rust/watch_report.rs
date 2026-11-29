@@ -4294,6 +4294,11 @@ fn cycle_report_uses_consumer_yardsticks_and_keeps_recorded_misses() {
 fn cycle_recorder_applies_consumer_policy_and_keeps_landing_facts_when_it_is_unread() {
     use orch_runtime::ops::{Delivery, cycle};
 
+    if !isolated_row(
+        "cycle_recorder_applies_consumer_policy_and_keeps_landing_facts_when_it_is_unread",
+    ) {
+        return;
+    }
     let world = World::new();
     let root = world.path();
     let git = |args: &[&str]| {

@@ -181,7 +181,7 @@ The report policies in [watch/report.rs](../runtime/src/watch/report.rs) supply 
 | `ORCH_REPORT_REPEAT_MISSES` | Qualifying misses on one phase that ask for a process issue. Default `3`. Set `0` to turn the request off. |
 | `ORCH_REPORT_ESCAPE_WEEK` | An experiment week to compare alongside this and last week. Use the UTC Monday in `YYYY-MM-DD` form. Omitted, empty and future values leave out the comparison. |
 
-Cycle targets and the repeat-miss threshold take unsigned whole numbers up to 4294967295 without leading zeros. Empty uses the default. A cycle records its target and verdict at close. A malformed target leaves the verdict unmeasured and a malformed threshold suppresses the filing request. Both add a note naming the setting and preserve measured cycle times. A cycle report refuses a malformed target it needs. A rollup's `misses` counts recorded misses. Its `miss_share` compares measured lane times with the current target.
+Cycle targets and the repeat-miss threshold take decimal digits for 0 through 4294967295, without a sign or leading zeros. Empty uses the default. A cycle records its target and verdict at close. A malformed target leaves the verdict unmeasured and a malformed threshold suppresses the filing request. Both add a note naming the setting and preserve measured cycle times. Both `cycle report` and `cycle rollup` refuse a malformed target for a class with a recorded cycle. A rollup's `misses` counts recorded misses. Its `miss_share` compares measured lane times with the current target.
 
 What stays immediate during `ORCH_REPORT_QUIET_HOURS`: [oversee-events.md](oversee-events.md), `report-due`.
 
