@@ -26,12 +26,22 @@ write_workflow() {
   cat <<'YAML'
 name: CI
 on: [pull_request, merge_group, push]
+YAML
+  if [ "$shape" = web-site-setup-env ]; then
+    printf '%s\n' 'env:' '  PNPM_VERSION: 11.28.5' '  NODE_VERSION: 24.19.0'
+  fi
+  cat <<'YAML'
 jobs:
   changes:
     outputs:
       lanes: ${{ steps.classify.outputs.lanes }}
 YAML
+  if [ "$shape" = web-site-render-gate ]; then
+    printf '%s\n' '      change_class: ${{ steps.classify.outputs.change_class }}' \
+      '      lanes_cause: ${{ steps.classify.outputs.lanes_cause }}'
+  fi
   for lane in $lanes; do
+    [ "$shape:$lane" != web-site-render-gate:guards ] || continue
     printf '      lane_%s: ${{ steps.lanes.outputs.lane_%s }}\n' "$lane" "$lane"
   done
   cat <<'YAML'
@@ -99,14 +109,24 @@ YAML
 }
 
 write_site_jobs() {
-  local shape="$1" lanes="$2" lane script runner
-  runner=ubuntu-latest
-  [ "$shape" != web-site-upstream ] || runner="\${{ vars.CI_RUNNER_2V || 'ubuntu-latest' }}"
+  local shape="$1" lanes="$2" lane script runner condition pnpm_version node_version
+  pnpm_version=11.28.5 node_version=24.19.0
+  if [ "$shape" = web-site-setup-env ]; then
+    pnpm_version='${{ env.PNPM_VERSION }}' node_version='${{ env.NODE_VERSION }}'
+  fi
   for lane in $lanes; do
+    runner=ubuntu-latest
+    condition="\${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.lanes != 'false' && needs.changes.outputs.lane_$lane != 'false')) }}"
+    case "$shape:$lane" in
+      web-site-upstream:*|web-site-setup-env:lint-typecheck)
+        runner="\${{ vars.CI_RUNNER_2V || 'ubuntu-latest' }}" ;;
+      web-site-render-gate:guards)
+        condition="\${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.change_class != 'render' || needs.changes.outputs.lanes != 'false' || needs.changes.outputs.lanes_cause != 'render') }}" ;;
+    esac
     cat <<YAML
   $lane:
     needs: changes
-    if: \${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.lanes != 'false' && needs.changes.outputs.lane_$lane != 'false')) }}
+    if: $condition
     runs-on: $runner
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -149,10 +169,10 @@ YAML
     cat <<YAML
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
-          version: 11.28.5
+          version: $pnpm_version
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
-          node-version: 24.19.0
+          node-version: $node_version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm run $script
@@ -439,8 +459,7 @@ printf 'true\n' >"$repo/tools/wrap-lib.sh"
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'a workflow env wrapper sources a helper'
 # Talk's app job at talk a0ba803ae, with its root package files and scripts.
-# The reader refuses it at its first pnpm command, so its claim stands in for
-# what it reads.
+# Read every pnpm command before a shape refusal can fall back to the claim.
 git -C "$repo" checkout -qb fixture-pnpm "$static_base"
 write_workflow web-only >"$repo/.github/workflows/ci.yml"
 edit_workflow '      - uses: actions/checkout@v7\n      - working-directory: web\n        run: ./node_modules/.bin/vitest run\n' \
@@ -457,6 +476,23 @@ printf '%s\n' 'web src/* eslint.config.js # reason: eslint, tsc and jest read th
 git -C "$repo" add -A
 git -C "$repo" commit -qm "Talk's pnpm app job"
 pnpm_base="$(git -C "$repo" rev-parse HEAD)"
+while IFS= read -r command; do
+  variant="${command%%:*}"
+  git -C "$repo" checkout -qb "fixture-pnpm-command-$variant" "$pnpm_base"
+  edit_workflow 'runs-on: ubuntu-latest' 'runs-on: self-hosted'
+  edit_workflow '      - run: pnpm install --frozen-lockfile\n      - run: pnpm lint\n      - run: pnpm typecheck\n      - run: pnpm test\n' \
+    "      - run: ${command#*:}\n"
+  git -C "$repo" add .github/workflows/ci.yml
+  git -C "$repo" commit -qm "package manager at a shell command position: $variant"
+done <<'COMMANDS'
+cd:cd . && pnpm install
+or:false||pnpm install
+semicolon:true; pnpm install
+pipe:true | pnpm install
+environment:CI=true pnpm install
+npm:cd . && npm ci
+argument:echo '&&' pnpm install
+COMMANDS
 # A package runs its test from inside the workspace under a source-only claim.
 git -C "$repo" checkout -qb fixture-pnpm-ancestor "$pnpm_base"
 edit_workflow '      - run: pnpm install --frozen-lockfile\n      - run: pnpm lint\n      - run: pnpm typecheck\n      - run: pnpm test\n' \
@@ -497,8 +533,44 @@ printf "lockfileVersion: '9.0'\nimporters:\n  .: {}\n" >"$repo/pnpm-lock.yaml"
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'script-free pnpm jobs shaped like kendex-web'
 
+git -C "$repo" checkout -qb fixture-web-site-render-gate fixture-web-site-proved
+write_workflow web-site-render-gate >"$repo/.github/workflows/ci.yml"
+mkdir -p "$repo/src/app"
+printf 'export const app = 42\n' >"$repo/src/app/layout.tsx"
+printf '%s\n' '{"scripts":{"lint":"cat ./src/app/layout.tsx","test":"cat ./src/app/layout.tsx","build":"cat ./src/app/layout.tsx"}}' \
+  >"$repo/package.json"
+cat >"$repo/.github/ci-lanes.conf" <<'CLAIMS'
+guards src/content/docs/* # reason: the guards job checks product documentation
+lint-typecheck src/app/* # reason: lint reads application source
+test src/app/* # reason: tests exercise application source
+build src/app/* # reason: the build bundles application source
+CLAIMS
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'kendex-web render-only guards and reasoned product lanes'
+
+git -C "$repo" checkout -qb fixture-web-site-setup-undeclared fixture-web-site-proved
+write_workflow web-site-setup-env >"$repo/.github/workflows/ci.yml"
+git -C "$repo" add .github/workflows/ci.yml
+git -C "$repo" commit -qm 'kendex-web version inputs and an undeclared runner variable'
+git -C "$repo" checkout -qb fixture-web-site-setup-env
+printf 'HARNESS_CI_FRESH_RUNNER_VARS = "CI_RUNNER_2V"\n' >>"$repo/kendex.settings.toml"
+git -C "$repo" add kendex.settings.toml
+git -C "$repo" commit -qm 'declare the runner variable fresh on the base'
+while IFS='~' read -r variant old new; do
+  git -C "$repo" checkout -qb "fixture-web-site-setup-$variant" fixture-web-site-setup-env
+  edit_workflow "$old" "$new"
+  git -C "$repo" add .github/workflows/ci.yml
+  git -C "$repo" commit -qm "refuse $variant in setup inputs or runner"
+done <<'SETUP'
+unset-version~  PNPM_VERSION: 11.28.5\n~
+step-env~        with:\n          node-version: ${{ env.NODE_VERSION }}~        env:\n          NODE_VERSION: 24.17.0\n        with:\n          node-version: ${{ env.NODE_VERSION }}
+job-env~    runs-on: ${{ vars.CI_RUNNER_2V || 'ubuntu-latest' }}~    env:\n      PNPM_VERSION: 11.28.4\n    runs-on: ${{ vars.CI_RUNNER_2V || 'ubuntu-latest' }}
+other-runner~    runs-on: ${{ vars.CI_RUNNER_2V || 'ubuntu-latest' }}~    runs-on: ${{ vars.CI_RUNNER_2V }}
+SETUP
+
 git -C "$repo" checkout -qb fixture-web-site-upstream fixture-web-site-proved
 write_workflow web-site-upstream >"$repo/.github/workflows/ci.yml"
+printf 'HARNESS_CI_FRESH_RUNNER_VARS = "CI_RUNNER_2V"\n' >>"$repo/kendex.settings.toml"
 cat >>"$repo/pnpm-workspace.yaml" <<'YAML'
 allowBuilds:
   '@prisma/client': true
@@ -922,6 +994,16 @@ printf '%s\n' '{"scripts":{"postinstall":"cat ./tools/npm-input.config"}}' >"$re
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'npm ci runs a literal postinstall script'
 npm_install_script_base="$(git -C "$repo" rev-parse HEAD)"
+
+git -C "$repo" checkout -qb fixture-npm-fresh-undeclared "$npm_install_script_base"
+edit_workflow 'jobs:\n' 'env:\n  NODE_VERSION: 24.19.0\njobs:\n'
+edit_workflow '    runs-on: ubuntu-latest\n' '    runs-on: ${{ vars.CI_RUNNER_2V || '\''ubuntu-latest'\'' }}\n'
+edit_workflow '      - run: npm ci\n' \
+  '      - uses: actions/setup-node@v7\n        with:\n          node-version: ${{ env.NODE_VERSION }}\n      - run: npm ci\n'
+git -C "$repo" commit -qam 'npm lifecycle proof needs a fresh Ubuntu runner'
+git -C "$repo" checkout -qb fixture-npm-fresh-declared
+printf 'HARNESS_CI_FRESH_RUNNER_VARS = "CI_RUNNER_2V"\n' >>"$repo/kendex.settings.toml"
+git -C "$repo" commit -qam 'attest runner freshness for the npm job'
 
 git -C "$repo" checkout -qb fixture-npm-install-step-env "$npm_install_script_base"
 edit_workflow '      - run: npm ci\n' \
@@ -2330,9 +2412,10 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     pnpm-ancestor-*) base="$pnpm_ancestor_base" ;;
     pnpm-setup-*) base="$pnpm_setup_base" ;;
     pnpm-variant-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
-    pnpm-proof-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
+    pnpm-proof-*|pnpm-command-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     web-site-proved-*) base="$(git -C "$repo" rev-parse fixture-web-site-proved)" ;;
-    web-site-upstream) base="$(git -C "$repo" rev-parse fixture-web-site-upstream)" ;;
+    web-site-render-*) base="$(git -C "$repo" rev-parse fixture-web-site-render-gate)" ;;
+    web-site-upstream|web-site-setup-*|npm-fresh-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     literal-matrix-read) base="$(git -C "$repo" rev-parse fixture-literal-matrix)" ;;
     literal-runner-fallback-read) base="$(git -C "$repo" rev-parse fixture-literal-runner-fallback-no-matrix)" ;;
     literal-step-read) base="$(git -C "$repo" rev-parse fixture-literal-step)" ;;
@@ -2506,9 +2589,11 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   case "$label" in
     web-site-*)
       case "$label" in
-        web-site-proved-docs) expected_jobs=build ;;
+        web-site-proved-docs|web-site-setup-env) expected_jobs=build ;;
         web-site-proved-code) expected_jobs=guards,lint-typecheck,test ;;
-        web-site-upstream) expected_jobs=guards,lint-typecheck,test,build ;;
+        web-site-render-docs) expected_jobs=guards ;;
+        web-site-render-code) expected_jobs=lint-typecheck,test,build ;;
+        web-site-upstream|web-site-setup-*) expected_jobs=guards,lint-typecheck,test,build ;;
       esac
       for implementation in action local; do
         output="$SANDBOX/$implementation"
@@ -2525,6 +2610,11 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         assert_eq "$label $implementation selects lanes" "$expected_jobs" "${eligible#,}"
         assert_eq "$label $implementation reaches the derived reader" derived-reach \
           "$(sed -n 's/^lanes_cause=//p' "$output")"
+        case "$label" in
+          web-site-render-*|web-site-setup-env)
+            assert_eq "$label $implementation derives every job" '' \
+              "$(sed -n '/^lane-reach: .*cause=/p' "$SANDBOX/$implementation-log")" ;;
+        esac
       done ;;
     dispatch-*)
       for implementation in action local; do
@@ -2688,6 +2778,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     pnpm-proof-mixed-runner|pnpm-proof-mixed-runner-continued) refused_jobs='job=web cause=opaque-shell-command' ;;
     pnpm-proof-mixed-runner-opaque-prefix) refused_jobs='job=web cause=opaque-step' ;;
     pnpm-proof-npm-ci-prefix) refused_jobs='job=web cause=opaque-pnpm-prefix' ;;
+    pnpm-command-*) refused_jobs='job=web cause=computed-command' ;;
     pnpm-proof-needs-build|pnpm-proof-implicit-reinstall|pnpm-proof-hook|pnpm-proof-local|pnpm-proof-lifecycle|\
     pnpm-proof-workspace-link|pnpm-proof-workspace-glob|pnpm-proof-runner|pnpm-proof-*-conflict|\
     pnpm-proof-manager-old|pnpm-proof-manager-missing|pnpm-proof-*-allowlist|pnpm-proof-boot-config|\
@@ -2695,6 +2786,11 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
       refused_jobs='job=web cause=pnpm-config-unread' ;;
     web-site-upstream)
       refused_jobs='job=build cause=pnpm-config-unread,job=guards cause=opaque-runner,job=lint-typecheck cause=pnpm-config-unread,job=test cause=pnpm-config-unread' ;;
+    web-site-setup-undeclared|web-site-setup-other-runner) refused_jobs='job=lint-typecheck cause=opaque-runner' ;;
+    npm-fresh-undeclared) refused_jobs='job=web cause=opaque-runner' ;;
+    web-site-setup-unset-version)
+      refused_jobs='job=build cause=opaque-action,job=lint-typecheck cause=opaque-action,job=test cause=opaque-action' ;;
+    web-site-setup-step-env|web-site-setup-job-env) refused_jobs='job=lint-typecheck cause=opaque-action' ;;
     literal-matrix-computed) refused_jobs='job=web cause=opaque-matrix' ;;
     literal-runner-os|literal-runner-arch|literal-runner-shell|literal-runner-label|literal-runner-computed)
       refused_jobs='job=web cause=opaque-runner' ;;
@@ -3004,6 +3100,13 @@ dispatch-fleet-queue-unproved|skills/review-gate/scripts/x.txt|||||pull_request|
 pnpm-talk-gitignore|.gitignore|||false|
 pnpm-talk-node-version|.nvmrc|||true|
 pnpm-talk-workspace|pnpm-workspace.yaml|||true|
+pnpm-command-cd|.gitignore|||true|
+pnpm-command-or|.gitignore|||true|
+pnpm-command-semicolon|.gitignore|||true|
+pnpm-command-pipe|.gitignore|||true|
+pnpm-command-environment|.gitignore|||true|
+pnpm-command-npm|.gitignore|||true|
+pnpm-command-argument|.gitignore|||false|
 pnpm-ancestor-workspace|pnpm-workspace.yaml|||true|
 pnpm-ancestor-npmrc|.npmrc|||true|
 pnpm-ancestor-pnpmfile|.pnpmfile.cjs|||true|
@@ -3046,6 +3149,14 @@ pnpm-proof-exec|src/test.ts|||true|
 web-site-proved-docs|src/content/docs/overview.md||||
 web-site-proved-code|src/content/pages.ts src/other.ts src/test.ts||||
 web-site-upstream|src/content/docs/overview.md||||
+web-site-render-docs|src/content/docs/overview.md||||
+web-site-render-code|src/app/layout.tsx||||
+web-site-setup-env|src/content/docs/overview.md||||
+web-site-setup-undeclared|src/content/docs/overview.md||||
+web-site-setup-unset-version|src/content/docs/overview.md||||
+web-site-setup-step-env|src/content/docs/overview.md||||
+web-site-setup-job-env|src/content/docs/overview.md||||
+web-site-setup-other-runner|src/content/docs/overview.md||||
 literal-matrix|tools/unrelated.txt|||false|
 literal-matrix-read|tools/ci.config|||true|
 literal-matrix-computed|tools/unrelated.txt|||true|
@@ -3073,6 +3184,8 @@ literal-job-path|tools/path-input.config|||true|
 npm-ci-unrelated|tools/unrelated.txt|||false|
 npm-ci-config-input|.npmrc|||true|
 npm-run-unrelated|tools/unrelated.txt|||false|
+npm-fresh-undeclared|tools/unrelated.txt|||true|
+npm-fresh-declared|tools/unrelated.txt|||false|
 npm-run-input|tools/npm-input.config|||true|
 npm-run-pre-input|tools/npm-pre.config|||true|
 npm-run-post-input|tools/npm-post.config|||true|
