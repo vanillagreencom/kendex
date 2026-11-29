@@ -160,18 +160,19 @@ A launch on the tmux surface takes these steps in order, locally or on a remote 
 
    - For a provider-hosted request, start a detached job from the control checkout. Read the long-call cap with `orch-env ORCH_LANE_HOST_MAX_CALLS 4` ([lane-host.md § Call bound](../schemas/lane-host.md#call-bound)). Keep at most that many of your hosted launch jobs in flight, counting jobs from earlier passes and any whose start is unconfirmed. The provider pool caps long calls across the home.
    - Before each job start, including a retry, read available memory on the control host. Start only with at least 1 GB available and room under the cap. If either check prevents a start, collect any finished jobs and recheck before trying again.
-   - Give each job a fresh directory under `tmp/`, for example `mktemp -d tmp/lane-launch.XXXXXX`. Use its absolute path as `[RUN_DIR]` and keep the request and brief readable there or at their original paths until the job ends. Run one job per request:
+   - Give each job a fresh `tmp/waiter.*` directory as [waiter-launch.md § Launch](waiter-launch.md#launch) describes. Use its absolute path as `[RUN_DIR]` and keep the request and brief readable there or at their original paths until the job ends. Run one job per request:
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime launch-job --name launch-[ITEM_KEY] --run [RUN_DIR]/launch -- .agents/skills/orch/scripts/orch-runtime op --fleet --effect-exit --request [REQUEST_FILE] < /dev/null
    ```
 
-   - A `launch-job` exit of 0 means the job started. Exit 75 means it may have started. Keep the run on either exit and start other eligible items while it runs. Exit 1 with `job-launch-failed` means the job did not start. Report its cause.
-   - As jobs finish, read each `launch.exit` for the `op` exit and `launch.log` for its JSON reply and diagnostics. While `launch.exit` is absent or empty, keep the job in flight. If the runner recorded in `launch.runner` is confirmed stopped without an exit, report the interruption and read the fleet record and any persisted intent before taking another launch action.
+   - A `launch-job` exit of 0 means the job started. Exit 75 means it may have started. Keep the run on either exit and start other eligible items while it runs. On `job-launch-failed`, report the launcher cause and read any run files it left.
+   - As jobs finish, read each `launch.exit` and the `op` JSON reply in `launch.log`. Interpret the recorded exit through the `op` outcome rules below only when both reads succeed. While the outcome is unread and the recorded runner may still be live, keep the job in flight.
+   - When a launch job ends without a readable `op` outcome, report the interruption and any cause in `launch.log` or `launch.err`. If `op` may have run, inspect the fleet record and let reconcile settle any open launch intent as in [oversee.md § Controller start and adoption](../workflows/oversee.md#controller-start-and-adoption) before another launch of that item.
    - Read the `op` outcome on either route. Exit 0 confirms the launch unless `.result.report.op` reads `joined`, which adds no lane. Exit 3 is a failed launch, with its cause in `.result.effect.report.intent.observation`. Exit 75 leaves an intent open for reconcile. Exit 1 is a refusal.
-   - A refusal whose diagnostic names `persisted_intent=` recorded its intent. Read that intent as [oversee.md § Controller start and adoption](../workflows/oversee.md#controller-start-and-adoption) says. A refusal with no such field recorded no intent for the request.
-   - A hosted `op` that exits 1 with `.refusal.key` `record-changed` gets one repeat of the same request in a fresh job under the same bounds. A repeat against a matching open intent reconciles that intent. Route a second refusal through the launch gate.
-   - [lane-directive.md § Launch gate](lane-directive.md#launch-gate) holds each refusal and what it licenses.
+   - An `op` refusal whose diagnostic names `persisted_intent=` recorded its intent. Read that intent as [oversee.md § Controller start and adoption](../workflows/oversee.md#controller-start-and-adoption) says. An `op` refusal with no such field recorded no intent for the request.
+   - A hosted `op` that exits 1 with `.refusal.key` `record-changed` gets one repeat of the same request in a fresh job under the same bounds. A repeat against a matching open intent reconciles that intent. Report a second `record-changed` and end the launch attempt.
+   - Route other refusals through [lane-directive.md § Launch gate](lane-directive.md#launch-gate).
 
 **Placement.**
 
