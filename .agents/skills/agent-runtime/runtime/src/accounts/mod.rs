@@ -768,8 +768,11 @@ pub fn roster_for_pick(
     now: u64,
 ) -> std::result::Result<Roster, String> {
     let model = req.model.as_deref().unwrap_or("");
-    let named = req.harness.billed(model).zip(req.lane.as_deref());
-    roster_with(settings, provider, named, req.uses_declared_tokens(), now)
+    let billed = req.harness.billed(model);
+    let named = billed.zip(req.lane.as_deref());
+    let use_declared_tokens =
+        billed == Some(Harness::Claude) && (req.opens_here || own_question(req));
+    roster_with(settings, provider, named, use_declared_tokens, now)
 }
 
 fn roster_with(
@@ -1172,11 +1175,6 @@ impl PickRequest {
     /// The bound in percent used a request names, where it names one.
     pub fn bound(&self) -> Option<u32> {
         self.max_pct.or(self.min_headroom_pct.map(|t| 100 - t))
-    }
-
-    fn uses_declared_tokens(&self) -> bool {
-        self.opens_here
-            && self.harness.billed(self.model.as_deref().unwrap_or("")) == Some(Harness::Claude)
     }
 
     /// Whether the request is the launch question: the lane the caller is
@@ -2294,7 +2292,7 @@ fn resolved(
     let Some(billed) = req.harness.billed(model) else {
         return Ok(None);
     };
-    let files = if req.uses_declared_tokens() {
+    let files = if req.opens_here && billed == Harness::Claude {
         usage::token_files(tokens).map_err(|e| e.to_string())?
     } else {
         usage::TokenFiles::none()

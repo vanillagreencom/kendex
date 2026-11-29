@@ -15,7 +15,7 @@
 //! figure the record holds while that figure is younger than five hours.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::clock;
 use crate::harness::Harness;
@@ -68,6 +68,7 @@ pub struct Ctx<'a> {
     /// figure.
     pub serve_max_age: u64,
     pub now: u64,
+    started: Instant,
     today: String,
     pub notes: Vec<String>,
     retry_spent: bool,
@@ -95,10 +96,17 @@ impl<'a> Ctx<'a> {
             usage_dir,
             serve_max_age,
             now,
+            started: clock::Clock::now(&clock::SystemClock),
             today: super::today(now),
             notes: Vec::new(),
             retry_spent: false,
         })
+    }
+
+    fn usage_now(&self) -> u64 {
+        let elapsed =
+            clock::Clock::now(&clock::SystemClock).saturating_duration_since(self.started);
+        self.now.saturating_add(elapsed.as_secs())
     }
 }
 
@@ -849,8 +857,11 @@ fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> (Reading, GrantRead) 
                 .push(format!("usage-cache-reset account={dir} resets-at={reset}")),
             FigureRead::Miss => {}
         }
-        let (refusal, age) = cache::refusal(&record, "usage", ctx.now)?;
-        Some(refused_reading(&record, harness, &refusal, age, ctx.now))
+        // A caller may have been measuring other accounts or waiting on
+        // the lock since ctx.now. Use the clock at the refusal read.
+        let now = ctx.usage_now();
+        let (refusal, age) = cache::refusal(&record, "usage", now)?;
+        Some(refused_reading(&record, harness, &refusal, age, now))
     };
     if let Some(reading) = record(ctx) {
         return (reading, claude_grants(ctx, query, None));
@@ -956,13 +967,9 @@ fn refused_reading(
     reading
 }
 
-/// Refresh the usage endpoint: a refusal recorded in the account's
-/// record for its window, an answer recorded as the figure with the one it
-/// displaced beside it. A 429 with no kept figure to answer from is asked
-/// once more, after its window or five seconds whichever is shorter, by the
-/// first such account of the listing alone: a cold account refused once
-/// leaves every caller with nothing to decide on, and the retry is the one
-/// request posted inside the window the refusal recorded.
+/// Refresh the usage endpoint. The first 429 with no usable figure gets
+/// one retry after at most five seconds. Publish only the terminal result:
+/// a concurrent reader can serve the cache without taking the refresh lock.
 #[allow(
     clippy::disallowed_methods,
     reason = "the listing's one bounded wait before its one retry of a refused cold account, on the refusal's own window"
@@ -970,51 +977,64 @@ fn refused_reading(
 fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRead) {
     let failed = |ctx: &mut Ctx, reading| (reading, claude_grants(ctx, query, None));
     let request = || request(query.harness, url, query.token, query.account_id, false);
-    let Some(mut answer) = request() else {
-        return failed(
-            ctx,
-            Reading::refused("unreachable", "usage query could not be run".to_owned()),
-        );
-    };
-    if answer.code == Some(429) {
-        let refused = refused_answer(ctx, query, url, &answer);
-        if refused.usage.is_some() || ctx.retry_spent {
-            return failed(ctx, refused);
+    let mut answer = request();
+    let mut kept = None;
+    let mut retry_until = None;
+    if let Some(limited) = answer.as_ref().filter(|answer| answer.code == Some(429)) {
+        kept = kept_429_figure(ctx, query);
+        if kept.is_none() && !ctx.retry_spent {
+            ctx.retry_spent = true;
+            let window = refusal_window(limited.retry_after.as_deref());
+            retry_until = Some(ctx.usage_now().saturating_add(window));
+            std::thread::sleep(Duration::from_secs(window.min(RETRY_WAIT_MAX_S)));
+            answer = request();
         }
-        ctx.retry_spent = true;
-        let window = refusal_window(answer.retry_after.as_deref());
-        std::thread::sleep(Duration::from_secs(window.min(RETRY_WAIT_MAX_S)));
-        answer = match request() {
-            Some(answer) => answer,
-            None => {
-                let mut refused = refused;
-                refused
-                    .detail
-                    .push_str(", and the one retry could not be run");
-                return failed(ctx, refused);
-            }
-        };
     }
+    let unread = |ctx: &mut Ctx, status: &str, detail: String| {
+        let mut reading = Reading::refused(status, detail);
+        if let Some(expires_at) = retry_until {
+            remember_usage_refusal(
+                ctx,
+                query,
+                Refusal {
+                    endpoint: "usage".to_owned(),
+                    status: reading.status.clone(),
+                    code: None,
+                    detail: reading.detail.clone(),
+                    expires_at,
+                },
+            );
+            reading.refused_endpoint = Some("usage");
+        }
+        failed(ctx, reading)
+    };
+    let Some(answer) = answer else {
+        let detail = if retry_until.is_some() {
+            "usage query retry could not be run"
+        } else {
+            "usage query could not be run"
+        };
+        return unread(ctx, "unreachable", detail.to_owned());
+    };
     if answer.code.is_some_and(|c| !(200..300).contains(&c)) {
-        let reading = refused_answer(ctx, query, url, &answer);
+        let reading = refused_answer(ctx, query, url, &answer, kept);
         return failed(ctx, reading);
     }
     if answer.body.is_empty() {
-        return failed(
+        return unread(
             ctx,
-            Reading::refused(
-                "unreachable",
-                format!(
-                    "usage query answered HTTP {} with no body",
-                    answer.code.unwrap_or(0)
-                ),
+            "unreachable",
+            format!(
+                "usage query answered HTTP {} with no body",
+                answer.code.unwrap_or(0)
             ),
         );
     }
     let Ok(usage @ Value::Object(_)) = serde_json::from_str::<Value>(&answer.body) else {
-        return failed(
+        return unread(
             ctx,
-            Reading::refused("error", "usage response was not a JSON object".to_owned()),
+            "error",
+            "usage response was not a JSON object".to_owned(),
         );
     };
     // Only the plain GET is known to carry the usage windows. Publish that
@@ -1224,6 +1244,7 @@ fn refused_answer(
     query: &UsageQuery<'_>,
     url: &str,
     answer: &usage::Answer,
+    kept: Option<Box<cache::Figure>>,
 ) -> Reading {
     let harness = query.harness;
     let code = answer.code.unwrap_or(0);
@@ -1241,33 +1262,50 @@ fn refused_answer(
         status: status.clone(),
         code: Some(code.to_string()),
         detail: detail.clone(),
-        expires_at: ctx.now + refusal_window(answer.retry_after.as_deref()),
+        expires_at: ctx
+            .usage_now()
+            .saturating_add(refusal_window(answer.retry_after.as_deref())),
     };
+    remember_usage_refusal(ctx, query, refusal);
+    let mut reading = match kept {
+        Some(figure) => served(
+            figure,
+            "rate_limited",
+            format!("{detail}; these are the last figures it gave"),
+        ),
+        None => Reading::refused(&status, detail),
+    };
+    reading.refused_endpoint = Some("usage");
+    reading
+}
+
+fn keep_usage(ctx: &Ctx, query: &UsageQuery<'_>) -> bool {
+    query.harness != Harness::Claude
+        || query.renewed
+        || !query.credential_newer(&query.key.path(&ctx.usage_dir))
+}
+
+fn kept_429_figure(ctx: &Ctx, query: &UsageQuery<'_>) -> Option<Box<cache::Figure>> {
+    if !keep_usage(ctx, query) {
+        return None;
+    }
     let path = query.key.path(&ctx.usage_dir);
-    let keep = harness != Harness::Claude || query.renewed || !query.credential_newer(&path);
+    let record = query.key.read(&path)?;
+    match cache::figure(&record, query.harness, Some(FIVE_HOURS_S), ctx.usage_now()) {
+        FigureRead::Served(figure) => Some(figure),
+        FigureRead::Reset(_) | FigureRead::Miss => None,
+    }
+}
+
+fn remember_usage_refusal(ctx: &mut Ctx, query: &UsageQuery<'_>, refusal: Refusal) {
+    let path = query.key.path(&ctx.usage_dir);
+    let keep = keep_usage(ctx, query);
     if let Err(cause) = cache::write_refusal_keeping(&path, query.key, refusal, ctx.now, keep) {
         ctx.notes.push(format!(
             "refusal-unrecorded dir={} cause={cause}",
             ctx.usage_dir.display()
         ));
     }
-    if status == "rate_limited"
-        && keep
-        && let Some(record) = query.key.read(&path)
-        && let FigureRead::Served(figure) =
-            cache::figure(&record, harness, Some(FIVE_HOURS_S), ctx.now)
-    {
-        let mut reading = served(
-            figure,
-            "rate_limited",
-            format!("{detail}; these are the last figures it gave"),
-        );
-        reading.refused_endpoint = Some("usage");
-        return reading;
-    }
-    let mut reading = Reading::refused(&status, detail);
-    reading.refused_endpoint = Some("usage");
-    reading
 }
 
 /// Whether Claude's profile confirms an ended plan behind a usage 401 or

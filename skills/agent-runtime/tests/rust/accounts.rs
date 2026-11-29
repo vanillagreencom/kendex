@@ -668,14 +668,15 @@ fn a_codex_successor_reads_declared_claude_tokens_and_reports_unavailable_accoun
     fleet["controller"]["harness"] = json!("codex");
     fleet["controller"]["permission"] = json!("bypass");
     std::fs::write(world.fleet_path(), fleet.to_string()).unwrap();
-    let successor = || {
+    let successor = |args: &[&str]| {
         let mut command = world.command();
         command
             .args(["controller", "successor", "--record"])
             .arg(world.fleet_path())
             .arg("--cwd")
             .arg(world.path())
-            .args(["--predecessor", "%7"]);
+            .args(["--predecessor", "%7"])
+            .args(args);
         World::reply(command)
     };
 
@@ -705,7 +706,7 @@ fn a_codex_successor_reads_declared_claude_tokens_and_reports_unavailable_accoun
         None,
     );
     world.plant_answer("initial", "usage-grants", &json!({}), None);
-    let first = successor();
+    let first = successor(&[]);
     assert_eq!(first["walk"]["answer"], "none", "{first}");
     assert!(
         first["walk"]["skipped"]
@@ -723,9 +724,21 @@ fn a_codex_successor_reads_declared_claude_tokens_and_reports_unavailable_accoun
     assert_eq!(plain_pick["answer"], "lane", "{plain_pick}");
     assert_eq!(plain_pick["record"]["weekly_pct"], 20, "{plain_pick}");
 
+    let mut own_fleet = fleet.clone();
+    let controller = &mut own_fleet["controller"];
+    controller["harness"] = json!("claude");
+    controller["account"] = json!(signed);
+    controller["home"] = json!(signed);
+    controller["cwd"] = json!(world.path());
+    std::fs::write(world.fleet_path(), own_fleet.to_string()).unwrap();
+    let context = successor(&["--mark", "context"]);
+    assert_eq!(context["walk"]["answer"], "none", "{context}");
+    assert!(context["walk"]["chosen"].is_null(), "{context}");
+    std::fs::write(world.fleet_path(), fleet.to_string()).unwrap();
+
     write_token("replacement\n");
     world.plant_answer("replacement", "usage", &json!({}), Some("503"));
-    let second = successor();
+    let second = successor(&[]);
     assert_eq!(second["walk"]["answer"], "none", "{second}");
     let skipped = second["walk"]["skipped"].as_array().unwrap();
     let row = |dir: &str| skipped.iter().find(|r| r["lane"] == dir).unwrap();
@@ -761,7 +774,7 @@ fn a_codex_successor_reads_declared_claude_tokens_and_reports_unavailable_accoun
         None,
     );
     world.plant_answer("sonnet-only", "usage-grants", &json!({}), Some("503"));
-    let no_window = successor();
+    let no_window = successor(&[]);
     let skipped = no_window["walk"]["skipped"].as_array().unwrap();
     let diagnostic = skipped.iter().find(|r| r["lane"] == signed).unwrap();
     assert_eq!(diagnostic["reason"], "unmeasured");
@@ -779,7 +792,7 @@ fn a_codex_successor_reads_declared_claude_tokens_and_reports_unavailable_accoun
         None,
     );
     world.plant_answer("room", "usage-grants", &json!({}), None);
-    let with_room = successor();
+    let with_room = successor(&[]);
     assert_eq!(
         with_room["walk"]["chosen"]["account"], signed,
         "{with_room}"
@@ -5279,6 +5292,57 @@ fn a_cold_429_is_asked_once_more_by_the_first_cold_account_of_a_listing_alone() 
     };
     assert_eq!(record("aclaude")["refusal"], Value::Null);
     assert_eq!(record("bclaude")["refusal"]["code"], json!("429"));
+}
+
+#[test]
+fn a_cold_429_publishes_the_retry_outcome() {
+    for (body, response, status, cause, refusal_code) in [
+        (
+            "{}",
+            "exit",
+            "unreachable",
+            "retry could not be run",
+            Value::Null,
+        ),
+        (
+            "",
+            "200",
+            "unreachable",
+            "HTTP 200 with no body",
+            Value::Null,
+        ),
+        ("[", "200", "error", "not a JSON object", Value::Null),
+        ("{}", "429 300", "rate_limited", "HTTP 429", json!("429")),
+    ] {
+        let mut world = World::new(&[]);
+        world.plant_listing(&[measured("aclaude", 20, 10)]);
+        let record = world.record_path("claude", "aclaude");
+        std::fs::remove_file(&record).unwrap();
+        plant_fixture(&world, "token-aclaude.usage.json", body);
+        plant_fixture(
+            &world,
+            "token-aclaude.usage.status",
+            &format!("{response}\n"),
+        );
+        plant_fixture(&world, "token-aclaude.usage.first", "429 1\n");
+        let row = listed_row(&world, "aclaude");
+        assert_eq!(row["status"], status, "{row}");
+        assert!(row["detail"].as_str().unwrap().contains(cause), "{row}");
+        let cached: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert_eq!(cached["refusal"]["status"], status, "{cached}");
+        assert_eq!(cached["refusal"]["code"], refusal_code, "{cached}");
+        assert!(
+            cached["refusal"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains(cause),
+            "{cached}"
+        );
+        assert_eq!(
+            world.curl_log(),
+            ["usage token-aclaude", "usage token-aclaude"]
+        );
+    }
 }
 
 #[test]
