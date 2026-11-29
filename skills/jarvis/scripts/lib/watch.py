@@ -178,6 +178,14 @@ with tempfile.TemporaryDirectory(prefix='jarvis-pass-') as folder:
     return command + " 3<<'jarvis-files'\n" + payload + "\njarvis-files\n", None
 
 
+def remote_watch_command(args):
+    files = package_files(("jarvis/scripts/vm-watch.sh", "jarvis/scripts/lib/watch.py",
+                           "jarvis/scripts/lib/jarvis-env.sh", "slack/scripts/lib/settings.py",
+                           "slack/scripts/lib/refusals.py", "orch/scripts/lib/kendex-env.sh", *MAILBOX_FILES))
+    command, _ = remote_command(files, "jarvis/scripts/vm-watch.sh", args)
+    return command
+
+
 def note_routes(settings, repo, host=None, local=False):
     """Select without sending; only the legacy route discovers its fallback lazily."""
     declared = destinations(settings)
@@ -570,6 +578,13 @@ def mailbox_events(bash, root, box, after=0):
     return header, [json.loads(row) for row in lines[1:] if row]
 
 
+def mailbox_peer_asks(bash, home):
+    # lane-mail peer ask records the same ID in the sender's outbox and the
+    # recipient's inbox. A peer answer names that ID in re.
+    _, rows = mailbox_events(bash, home, "to-overseer")
+    return {row["id"] for row in rows if row.get("kind") == "ask" and row.get("to") == "peer"}
+
+
 def mailbox_mark(bash, root, count):
     """Save count, lines of root's to-overseer.jsonl the Jarvis session took in a drained batch, for the Slack relay's hold resume."""
     checked([bash, lane_mail(), "events", "--item", "overseer", "--box", "to-overseer", "--after", str(count),
@@ -660,7 +675,10 @@ def mailbox_cursor(state, key, mailbox, own_lane):
     return record
 
 
-def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=()):
+MailCandidate = namedtuple("MailCandidate", "root block binding peer_ref")
+
+
+def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=()):
     """One pass over every root. A local home read adds each owner row it reads to delivered.
 
     A satellite is no fleet contact: it reads its own home alone, as a
@@ -739,6 +757,7 @@ def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=N
                 elif boundary:
                     envelopes = envelopes[1:]
                 for envelope in envelopes:
+                    peer_ref = None
                     if box == "to-lane":
                         if side == "local" and root == home:
                             if owner_row(envelope):
@@ -746,6 +765,8 @@ def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=N
                             continue
                         if envelope.get("kind") != "answer":
                             continue
+                        if envelope.get("mail_class") == "peer":
+                            peer_ref = envelope.get("re") or ""
                         metadata = "%s %s re %s" % tuple(line_value(value, True) for value in
                             (envelope["id"], envelope["kind"], envelope.get("re", "")))
                     else:
@@ -755,7 +776,8 @@ def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=N
                             envelope["id"], envelope["kind"], envelope.get("ref") or "",
                             ",".join(envelope.get("options") or []), envelope.get("recommend") or "", envelope.get("deadline") or ""))
                     text = line_value(envelope.get("text", ""), limit=4000)
-                    root_events.append((root, event("mail", repo=root.name, file=box) + metadata + "\n" + text + "\n"))
+                    block = event("mail", repo=root.name, file=box) + metadata + "\n" + text + "\n"
+                    root_events.append((root, block) if peer_ref is None else (root, block, peer_ref))
             if len(boxes) > 1 or home_read:
                 receipts = checked([bash, lane_mail(), "drain", "--item", "overseer", "--after", "0", "--receipts"], root, operation="mailbox-receipts").split("\n")
                 _, cursor_read, lane_count, listed = mailbox_receipts(receipts)
@@ -800,10 +822,10 @@ def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=N
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 unmarked = failure("mailbox-mark", error).record
                 if not isinstance(prior.get("cause"), dict) or prior["cause"].get("key") != unmarked["key"]:
-                    events.append((root, event("root-unreachable", repo=root.name, cause=unmarked["detail"])))
+                    events.append(MailCandidate(key, event("root-unreachable", repo=root.name, cause=unmarked["detail"]), key, None))
         if cause:
             if not isinstance(prior.get("cause"), dict) or prior["cause"].get("key") != cause["key"]:
-                events.append((root, event("root-unreachable", repo=root.name, cause=cause["detail"])))
+                events.append(MailCandidate(key, event("root-unreachable", repo=root.name, cause=cause["detail"]), key, None))
                 next_root = dict(prior, cause=cause)
             else:
                 next_root = prior
@@ -813,7 +835,8 @@ def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=N
                 next_root.pop("cause", None)
             else:
                 next_root["cause"] = unmarked
-            events.extend((root, block, binding) for binding, block in root_events)
+            events.extend(MailCandidate(key, block, str(binding), peer_ref[0] if peer_ref else None)
+                          for binding, block, *peer_ref in root_events)
             if delivered is not None:
                 delivered.extend(root_delivered)
         state[key] = next_root
@@ -826,7 +849,39 @@ def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=N
             record = {"cause": read["cause"]} if "cause" in read else {}
             if record or str(root) in state:
                 state[str(root)] = record
+    return state, events
+
+
+def finalize_mail_pass(bash, home, side, states_and_events):
+    state, candidates = states_and_events
+    # A committed ask can arrive while any root is being acquired. Use its
+    # sender-side record only after every candidate and position is known.
+    peer_asks = mailbox_peer_asks(bash, home) if any(row.peer_ref is not None for row in candidates) else set()
+    events = [(row.root, row.block, row.binding)
+              for row in candidates if row.peer_ref is None or row.peer_ref in peer_asks]
     return pass_output(side, state, events)
+
+
+def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=()):
+    candidates = mail_candidates(bash, home, side, cursor, delivered, satellite, marks, batches)
+    return finalize_mail_pass(bash, home, side, candidates)
+
+
+def remote_mail_pass(bash, home, destination, cursor, marks, remote_home=None):
+    args = ["--side", destination.key, "--cursor", json.dumps(cursor), "--marks", json.dumps(marks), "--mail-candidates"]
+    if remote_home is not None:
+        args.extend(["--home", remote_home])
+    result = run(host_args(destination, "bash -s"), data=remote_watch_command(args))
+    if result.returncode:
+        raise child_failure("host-pass", result)
+    try:
+        state, rows = json.loads(result.stdout)
+        if not isinstance(state, dict) or not isinstance(rows, list):
+            raise ValueError("expected mailbox positions and candidates")
+        candidates = [MailCandidate(*row) for row in rows]
+    except (TypeError, ValueError) as error:
+        raise Failure("host-pass", "protocol", "mail-candidates-unread", error) from error
+    return finalize_mail_pass(bash, home, destination.key, (state, candidates))
 
 
 def decode_log(data, offset):
@@ -1789,19 +1844,6 @@ class Watch:
         self.state.pop("wall-notice_failure", None)
         self.save()
 
-    def remote_command(self, args):
-        # Carry exact dependency bytes, never target-local code or settings.
-        files = package_files(("jarvis/scripts/vm-watch.sh", "jarvis/scripts/lib/watch.py",
-                               "jarvis/scripts/lib/jarvis-env.sh", "slack/scripts/lib/settings.py",
-                               "slack/scripts/lib/refusals.py", "orch/scripts/lib/kendex-env.sh", *MAILBOX_FILES))
-        command, _ = remote_command(files, "jarvis/scripts/vm-watch.sh", args)
-        return command
-
-    def remote(self, destination):
-        args = ["--side", destination.key, "--cursor", json.dumps(self.cursors.get(destination.key, {})),
-                "--marks", json.dumps(self.state.get("owed", {}).get(destination.key, {}))]
-        return run(host_args(destination, "bash -s"), data=self.remote_command(args))
-
     def presence(self, side):
         try:
             if not self.live():
@@ -1827,7 +1869,7 @@ class Watch:
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
                                        text=True, bufsize=1)
             try:
-                process.stdin.write(self.remote_command(["--presence"]))
+                process.stdin.write(remote_watch_command(["--presence"]))
                 process.stdin.flush()
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
@@ -1867,10 +1909,8 @@ class Watch:
                 output = mail_pass(self.bash, self.home, side, self.cursors.get(side, {}), delivered, self.satellite,
                                    self.state.get("owed", {}).get(side, {}), [mark["id"] for mark in self.state.get("marks", [])])
             else:
-                result = self.remote(destination)
-                if result.returncode:
-                    raise child_failure("host-pass", result)
-                output = result.stdout
+                output = remote_mail_pass(self.bash, self.home, destination, self.cursors.get(destination.key, {}),
+                                          self.state.get("owed", {}).get(destination.key, {}))
             return [(side, output, None, delivered)]
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             return [(side, None, failure("host-pass" if destination.host else "local-pass", error).record, [])]
@@ -2322,7 +2362,10 @@ def main():
     parser.add_argument("--side", default="local")
     parser.add_argument("--cursor", default="{}")
     parser.add_argument("--marks", default="{}", help="the to-overseer count each root saves, as the loop owes it")
-    parser.add_argument("--presence", action="store_true")
+    pass_options = parser.add_mutually_exclusive_group()
+    pass_options.add_argument("--mail-candidates", action="store_true", help=argparse.SUPPRESS)
+    pass_options.add_argument("--remote-home", type=Path, help="absolute home on the declared SSH destination")
+    pass_options.add_argument("--presence", action="store_true")
     parser.add_argument("--satellite", action="store_true", help="require satellite settings at service start")
     parser.add_argument("--print", action="store_true", help="render the unit without installing it")
     parser.add_argument("--initial-pass", action="append", type=Path,
@@ -2341,7 +2384,20 @@ def main():
                 return sys.stdin.readline() == "renew\n"
             print(json.dumps({"kind":"results", "results":presence_roots(permitted)}), flush=True)
         else:
-            print(mail_pass(args.bash, home, args.side, json.loads(args.cursor), marks=json.loads(args.marks)), end="")
+            cursor, marks = json.loads(args.cursor), json.loads(args.marks)
+            if args.mail_candidates:
+                print(json.dumps(mail_candidates(args.bash, home, args.side, cursor, marks=marks)))
+            elif args.side.startswith("ssh:"):
+                if args.remote_home is None or not args.remote_home.is_absolute():
+                    raise Failure("mail-pass", "refusal", "remote-home-required", args.side)
+                destination = next((target for target in destinations(config(args.bash, home)) if target.key == args.side), None)
+                if destination is None:
+                    raise Failure("mail-pass", "refusal", "destination-unknown", args.side)
+                print(remote_mail_pass(args.bash, home, destination, cursor, marks, args.remote_home), end="")
+            else:
+                if args.remote_home is not None:
+                    raise Failure("mail-pass", "refusal", "destination-required", "--remote-home requires --side ssh:ALIAS")
+                print(mail_pass(args.bash, home, args.side, cursor, marks=marks), end="")
     else:
         settings = config(args.bash, home)
         if (args.mode == "install" or args.satellite) and role(settings).kind != "satellite":
