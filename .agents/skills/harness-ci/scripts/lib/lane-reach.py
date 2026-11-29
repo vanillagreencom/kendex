@@ -66,7 +66,7 @@ def literal(value):
 
 
 def shell_tokens(line):
-    if line.lstrip().startswith("#"):
+    if line.lstrip(" \t").startswith("#"):
         return []
     try:
         return shlex.split(line)

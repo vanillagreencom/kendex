@@ -1550,6 +1550,9 @@ dispatch_fleet_brace_heredoc_base="$(git -C "$repo" rev-parse HEAD)"
 # unselected step. Bash reaches dispatch without defining step_phantom.
 while IFS='|' read -r construct opening closing; do
   git -C "$repo" checkout -qb "fixture-dispatch-fleet-open-$construct" "$dispatch_fleet_base"
+  if [ "$construct" = nbsp-comment ]; then
+    opening=$'\xc2\xa0'"$opening"
+  fi
   write_fleet_runner "    done
   done
   $opening
@@ -1560,6 +1563,7 @@ $closing" | sed 's/^    lane-host-home-guard$/    phantom/' >"$repo/bin/check"
   git -C "$repo" commit -qam "a step function holds a multiline $construct construct"
 done <<'ROWS'
 single|: '|#'
+nbsp-comment|#'|#'
 double|x='"' "|#"
 backtick|: `|#`
 substitution|: "$(printf '%s' "|#")"
@@ -2312,6 +2316,7 @@ dispatch-fleet-brace|bin/top.txt|||||||true|true|true|derived-reach
 dispatch-fleet-brace-comment|bin/top.txt|||||||true|true|true|derived-reach
 dispatch-fleet-brace-heredoc|bin/top.txt|||||||true|true|true|derived-reach
 dispatch-fleet-open-single|bin/other.txt|||||||true|true|true|derived-reach
+dispatch-fleet-open-nbsp-comment|bin/other.txt|||||||true|true|true|derived-reach
 dispatch-fleet-open-double|bin/other.txt|||||||true|true|true|derived-reach
 dispatch-fleet-open-backtick|bin/other.txt|||||||true|true|true|derived-reach
 dispatch-fleet-open-substitution|bin/other.txt|||||||true|true|true|derived-reach
