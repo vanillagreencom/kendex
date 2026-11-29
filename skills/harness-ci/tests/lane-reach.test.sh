@@ -2439,8 +2439,11 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         eligible=""
         for lane in guards lint-typecheck test build; do
           actual="$(verdict "$lane" "$output")"
-          assert_eq "$label $implementation has a verdict for $lane" true \
-            "$(case "$actual" in true|false) printf true ;; esac)"
+          case "$actual" in
+            true|false) valid_verdict=true ;;
+            *) valid_verdict="" ;;
+          esac
+          assert_eq "$label $implementation has a verdict for $lane" true "$valid_verdict"
           [ "$actual" != true ] || eligible="$eligible,$lane"
         done
         assert_eq "$label $implementation selects lanes" "$expected_jobs" "${eligible#,}"
