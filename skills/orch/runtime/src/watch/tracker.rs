@@ -31,6 +31,7 @@
 
 use agent_runtime::intent::Owner;
 use agent_runtime::record::Locking;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -44,7 +45,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::mailbox::{Mailbox, OwnerImportRead, OwnerImportReceipt, Resolved};
-use crate::ops::{self, CloseOwnedResources, Delivery, Request, Terminal, admission, boxes};
+use crate::ops::{
+    self, CloseMode, CloseOwnedResources, Delivery, Request, Terminal, admission, boxes,
+};
 use crate::settings::Settings;
 use crate::state::{self, CycleRow, FleetState, Lane, LaneStatus, TerminalVerdict};
 use crate::verify::wire::Nullable;
@@ -471,11 +474,28 @@ impl OpenItem {
     }
 }
 
-/// `issues bulk-get --format=raw`: the public result, one node per asked
-/// identifier with its state type, description and children.
+/// `issues bulk-get --format=raw`: requested refs and their distinct
+/// issue nodes with state type, description and children.
 #[derive(Debug, Deserialize)]
 struct BulkReply {
     issues: BulkNodes,
+    refs: Option<BTreeMap<String, String>>,
+}
+
+impl BulkReply {
+    fn node(&self, requested: &str) -> Option<&BulkNode> {
+        let key = match &self.refs {
+            // Linear normalizes issue identifiers to uppercase and leaves
+            // UUIDs unchanged.
+            Some(refs) => refs
+                .get(requested)
+                .or_else(|| refs.get(&requested.to_ascii_uppercase()))?,
+            // Older Linear CLI versions only return the nodes. An exact
+            // identifier is the only identity that response can prove.
+            None => requested,
+        };
+        self.issues.nodes.iter().find(|node| node.identifier == key)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -583,7 +603,7 @@ fn invalid(read: &'static str, field: &str, value: &str) -> Error {
 
 /// The recorded tracker, or `linear` for an item whose key does not name
 /// a GitHub issue or a trackerless reading lane.
-fn tracker_of<'a>(tracker: Option<&'a str>, item: &str) -> &'a str {
+pub(crate) fn tracker_of<'a>(tracker: Option<&'a str>, item: &str) -> &'a str {
     match tracker {
         Some(tracker) => tracker,
         None if item.starts_with("issue-") || is_reading_lane(item) => "",
@@ -630,53 +650,127 @@ fn settle_supersessions<'a>(
     Ok(())
 }
 
-/// A command-line close has no tracker batch to reuse, and can supply the
-/// tracker of the primary item when the lane record does not name one.
-pub(crate) fn settle_lane_supersessions(
-    settings: &Settings,
-    lane: &Lane,
-    primary: bool,
-) -> Result<()> {
-    let items: Vec<_> = primary
-        .then_some(lane.item.as_str())
-        .into_iter()
-        .chain(terminal_items(lane).filter(|item| *item != lane.item))
-        .collect();
-    if items.is_empty() {
-        return Ok(());
-    }
-    let linear = Linear {
-        cli: &settings.reads.tracker_cli,
-    };
-    let mut args = vec!["issues", "bulk-get"];
-    args.extend(items.iter().copied());
-    args.push("--format=raw");
-    let Answered::Value(reply): Answered<BulkReply> =
-        linear.json("terminal-supersessions", &args)?
-    else {
-        return Err(refused(
-            "supersession-unsettled",
-            &[("item", &lane.item), ("cause", "quota")],
-        ));
-    };
-    let mut candidates = Vec::new();
-    for item in items {
-        let node = reply
-            .issues
-            .nodes
-            .iter()
-            .find(|node| node.identifier == item)
-            .ok_or_else(|| refused("tracker-item-unread", &[("item", item)]))?;
-        if node.state.kind.is_empty() {
-            return Err(invalid("terminal-supersessions", "state_type", item));
-        }
-        if node.may_owe_supersession()
-            && let Nullable::Present(description) = &node.description
-        {
-            candidates.push((item, completion_checklist(&linear, description)?.replay()));
+/// The Linear read shared by a command-line close's verdict, box repair,
+/// and supersession settlement. An `if-terminal` precheck judges the
+/// primary alone before deciding whether to read the carried items.
+pub(crate) struct CloseRead<'a> {
+    linear: Linear<'a>,
+    item: &'a str,
+    settlement: Vec<&'a str>,
+    precheck_primary: bool,
+    reply: OnceCell<Result<BulkReply>>,
+}
+
+impl<'a> CloseRead<'a> {
+    pub(crate) fn new(
+        settings: &'a Settings,
+        lane: &'a Lane,
+        primary: bool,
+        mode: &CloseMode,
+    ) -> Self {
+        let settlement = if matches!(mode, CloseMode::Close | CloseMode::IfTerminal) {
+            primary
+                .then_some(lane.item.as_str())
+                .into_iter()
+                .chain(terminal_items(lane).filter(|item| *item != lane.item))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            linear: Linear {
+                cli: &settings.reads.tracker_cli,
+            },
+            item: &lane.item,
+            settlement,
+            precheck_primary: primary && *mode == CloseMode::IfTerminal,
+            reply: OnceCell::new(),
         }
     }
-    settle_supersessions(settings, candidates.into_iter())
+
+    fn bulk(&self, items: &[&str], read: &'static str) -> Result<BulkReply> {
+        let mut args = vec!["issues", "bulk-get"];
+        args.extend_from_slice(items);
+        args.push("--format=raw");
+        match self.linear.json(read, &args)? {
+            Answered::Value(reply) => Ok(reply),
+            Answered::Quota(_) => Err(refused(
+                "supersession-unsettled",
+                &[("item", self.item), ("cause", "quota")],
+            )),
+        }
+    }
+
+    fn read(&self) -> std::result::Result<&BulkReply, &Error> {
+        self.reply
+            .get_or_init(|| {
+                if self.settlement.is_empty() || self.precheck_primary {
+                    self.bulk(&[self.item], "terminal")
+                } else {
+                    self.bulk(&self.settlement, "terminal-supersessions")
+                }
+            })
+            .as_ref()
+    }
+
+    pub(crate) fn primary_key(&self) -> Option<&str> {
+        Some(&self.read().ok()?.node(self.item)?.identifier)
+    }
+
+    /// Box repair is the only step here that can change the primary item's
+    /// state. Re-read that state by the key resolved before repair.
+    pub(crate) fn settle(&self, settings: &Settings, refresh_primary: bool) -> Result<()> {
+        if self.settlement.is_empty() {
+            return Ok(());
+        }
+        let reply = self.read().map_err(|e| agent_runtime::Error::Refused {
+            key: e.key(),
+            fields: e.fields(),
+        })?;
+        let carried = (self.precheck_primary && self.settlement.len() > 1)
+            .then(|| self.bulk(&self.settlement[1..], "terminal-supersessions"))
+            .transpose()?;
+        let mut seen = BTreeSet::new();
+        let mut candidates = Vec::new();
+        for item in &self.settlement {
+            let reply = if *item == self.item {
+                reply
+            } else {
+                carried.as_ref().unwrap_or(reply)
+            };
+            let node = reply
+                .node(item)
+                .ok_or_else(|| refused("tracker-item-unread", &[("item", item)]))?;
+            let key = &node.identifier;
+            if !seen.insert(key) {
+                continue;
+            }
+            let fresh;
+            let node = if refresh_primary && *item == self.item {
+                fresh = self.bulk(&[key], "terminal-supersessions")?;
+                fresh
+                    .issues
+                    .nodes
+                    .iter()
+                    .find(|node| node.identifier == *key)
+                    .ok_or_else(|| refused("tracker-item-unread", &[("item", key)]))?
+            } else {
+                node
+            };
+            if node.state.kind.is_empty() {
+                return Err(invalid("terminal-supersessions", "state_type", key));
+            }
+            if node.may_owe_supersession()
+                && let Nullable::Present(description) = &node.description
+            {
+                candidates.push((
+                    key.as_str(),
+                    completion_checklist(&self.linear, description)?.replay(),
+                ));
+            }
+        }
+        settle_supersessions(settings, candidates.into_iter())
+    }
 }
 
 /// What the tracker says of a lane's item (`close-lane`'s `terminal-state`).
@@ -695,7 +789,7 @@ pub enum TerminalState {
 /// is the cause word of a read that did not answer, as the tracker
 /// refusal names it.
 pub(crate) fn lane_verdict(
-    settings: &Settings,
+    read: &CloseRead<'_>,
     lane: &Lane,
     tracker: &str,
     repo: Option<&str>,
@@ -733,35 +827,24 @@ pub(crate) fn lane_verdict(
     }
     match tracker {
         "linear" => {
-            let linear = Linear {
-                cli: &settings.reads.tracker_cli,
-            };
-            let reply: BulkReply = match linear.json(
-                "terminal",
-                &["issues", "bulk-get", &lane.item, "--format=raw"],
-            ) {
-                Ok(Answered::Value(reply)) => reply,
+            let reply = match read.read() {
+                Ok(reply) => reply,
                 // The quota hold is its own cause: a caller defers on it.
-                Ok(Answered::Quota(_)) => return Err("quota".to_owned()),
+                Err(e) if e.key() == "supersession-unsettled" => return Err("quota".to_owned()),
                 Err(_) => return Err("read-failed".to_owned()),
             };
-            let Some(node) = reply
-                .issues
-                .nodes
-                .into_iter()
-                .find(|n| n.identifier == lane.item)
-            else {
+            let Some(node) = reply.node(&lane.item) else {
                 return Err("read-failed".to_owned());
             };
             match node.state.kind.as_str() {
                 "" => Err("no-state-type".to_owned()),
                 kind if dropped(kind) => Ok(TerminalState::Canceled),
                 "completed" if boxes => {
-                    let description = match node.description {
+                    let description = match &node.description {
                         Nullable::Present(d) => d,
-                        Nullable::Absent | Nullable::Null => String::new(),
+                        Nullable::Absent | Nullable::Null => "",
                     };
-                    match all_boxes_checked(&linear, &description) {
+                    match all_boxes_checked(&read.linear, description) {
                         Ok(true) => Ok(TerminalState::Completed),
                         Ok(false) => Ok(TerminalState::Open),
                         Err(_) => Err("checklist-unparsed".to_owned()),
@@ -785,6 +868,7 @@ pub(crate) fn lane_verdict(
             github::terminal_of(&gh, &with_repo).map_err(|_| "read-failed".to_owned())
         }
         "" if lane.item.starts_with("issue-") => Err("key-ambiguous".to_owned()),
+        "" if is_reading_lane(&lane.item) => Ok(TerminalState::Open),
         _ => Err("tracker-unknown".to_owned()),
     }
 }

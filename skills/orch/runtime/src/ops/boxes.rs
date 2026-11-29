@@ -134,7 +134,22 @@ pub enum Completion {
     Unsettled {
         note: String,
         comment: Option<String>,
+        may_have_written: bool,
     },
+}
+
+impl Completion {
+    pub(crate) fn may_have_written(&self) -> bool {
+        matches!(
+            self,
+            Self::Settled(Some(_))
+                | Self::Supersession(_)
+                | Self::Unsettled {
+                    may_have_written: true,
+                    ..
+                }
+        )
+    }
 }
 
 /// Complete `item`'s branch-provable boxes from `merged`'s evidence
@@ -156,8 +171,12 @@ pub fn complete(
         Some(Outcome::Unevidenced { note, comment }) => Completion::Unsettled {
             note,
             comment: Some(comment),
+            may_have_written: false,
         },
-        Some(Outcome::Unsettled(note)) => {
+        Some(Outcome::Unsettled {
+            note,
+            may_have_written,
+        }) => {
             let comment = done.then(|| {
                 format!(
                     "## Done-when boxes left open at close\n\n\
@@ -170,7 +189,11 @@ pub fn complete(
                     cause.word()
                 )
             });
-            Completion::Unsettled { note, comment }
+            Completion::Unsettled {
+                note,
+                comment,
+                may_have_written,
+            }
         }
     }
 }
@@ -256,7 +279,10 @@ enum Outcome {
         comment: String,
     },
     /// Boxes left unticked, held or unknown.
-    Unsettled(String),
+    Unsettled {
+        note: String,
+        may_have_written: bool,
+    },
 }
 
 fn settle(
@@ -266,7 +292,12 @@ fn settle(
     merged: &Merged<'_>,
     cause: Cause,
 ) -> Option<Outcome> {
-    let unsettled = |note: &str| Some(Outcome::Unsettled(note.to_owned()));
+    let unsettled = |note: &str| {
+        Some(Outcome::Unsettled {
+            note: note.to_owned(),
+            may_have_written: false,
+        })
+    };
     let variables = serde_json::json!({ "id": item }).to_string();
     let read = [
         "graphql",
@@ -382,14 +413,20 @@ fn settle(
             let stderr = host::stderr_text(&out);
             match SupersessionRetry::of(&stderr, out.status.code()) {
                 Some(retry) => Some(Outcome::Supersession(retry)),
-                None => unsettled(&completion_note(&stderr, out.status.code())),
+                None => Some(Outcome::Unsettled {
+                    note: completion_note(&stderr, out.status.code()),
+                    may_have_written: true,
+                }),
             }
         }
         Err(agent_runtime::Error::NotStarted { .. }) => {
             unsettled("boxes-unticked cause=tracker-unstarted")
         }
         // Started with no answer: the item may have moved.
-        Err(_) => unsettled("boxes-unknown cause=unanswered"),
+        Err(_) => Some(Outcome::Unsettled {
+            note: "boxes-unknown cause=unanswered".to_owned(),
+            may_have_written: true,
+        }),
     }
 }
 
@@ -420,7 +457,11 @@ fn supersession_cause(stderr: &str, code: Option<i32>) -> String {
     let outer = diagnostic(stderr, |key| {
         key.starts_with("supersession-") && key != "supersession-incomplete"
     });
-    let inner = diagnostic(stderr, |key| !key.starts_with("supersession-"));
+    let inner = stderr
+        .lines()
+        .find(|line| line.starts_with(WRITE_UNCONFIRMED))
+        .map(str::to_owned)
+        .or_else(|| diagnostic(stderr, |key| !key.starts_with("supersession-")));
     match (outer, inner) {
         (Some(outer), Some(inner)) => format!("{outer} cause={inner}"),
         (Some(cause), None) | (None, Some(cause)) => cause,

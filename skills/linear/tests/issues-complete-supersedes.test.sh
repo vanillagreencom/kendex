@@ -30,6 +30,10 @@ case "$query" in
       if jq -e 'has("id")' <<<"$input" >/dev/null; then
         jq -c '{id, issue: {id: .issueId}}' <<<"$input" >"$TRACKER_STATE.comment"
       fi
+      if [ "$SCENARIO" = recovered-comment-cancel-fail ]; then
+        printf '%s' '{"errors":[{"message":"fixture comment gateway error"}]}___HTTP_CODE___502'
+        exit 0
+      fi
       jq -cn --argjson input "$input" '{data:{commentCreate:{success:true,comment:{id:($input.id // "comment"),body:$input.body,issue:{identifier:"CC-721"}}}}}'
     fi ;;
   *'comment(id:'*)
@@ -45,7 +49,7 @@ case "$query" in
   *'issueUpdate(id:'*)
     id=$(jq -r '.variables.id' <<<"$payload")
     if [[ ( "$SCENARIO" = retry || "$SCENARIO" = cancel-fail ) && "$id" = CC-720 ]]; then touch "$TRACKER_STATE.done"; fi
-    if [[ ( "$SCENARIO" = cancel-fail && "$id" = CC-721 ) || "$SCENARIO" = complete-fail ]]; then
+    if [[ ( "$SCENARIO" = *cancel-fail && "$id" = CC-721 ) || "$SCENARIO" = complete-fail ]]; then
       printf '%s' '{"data":{"issueUpdate":{"success":false}}}'
     else
       jq -cn --arg id "$id" '{data:{issueUpdate:{success:true,issue:{id:$id,identifier:$id}}}}'
@@ -186,3 +190,26 @@ for scenario in done closed-children deep-closed-children related-only malformed
       '[.[] | select(.query | contains("commentCreate"))] | length == 1 and (.[0].variables.input.id | type == "string")' "$log"
   fi
 done
+
+# A retry can send the disposition comment when Done was reached before it
+# was posted. The write is confirmed by its stable ID despite the lost reply.
+printf '%s\n' '**Supersedes**:' '' '- CC-721 (at-completion): Replaced scope' >"$TMP_ROOT/description"
+: >"$TMP_ROOT/recovered-comment.done"
+rc=0
+(cd "$TMP_ROOT" && PATH="$TMP_ROOT/bin:$PATH" LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=CC \
+  PAYLOAD_LOG="$TMP_ROOT/recovered-comment.jsonl" DESCRIPTION_FILE="$TMP_ROOT/description" \
+  SCENARIO=recovered-comment-cancel-fail TRACKER_STATE="$TMP_ROOT/recovered-comment" \
+  "$BASH" .agents/skills/linear/scripts/linear.sh issues complete CC-720 --retry-supersession) \
+  >"$TMP_ROOT/retry.out" 2>"$TMP_ROOT/retry.err" || rc=$?
+assert_ne 'cancellation refusal survives recovery of the comment' "$rc" 0
+assert 'retry confirms the disposition comment before attempting cancellation' jq -se '
+  [.[] | select(.query | test("commentCreate|comment\\(id:|issueUpdate"))] as $calls
+  | ($calls | length) == 4 and ($calls[0].query | contains("comment(id:"))
+    and $calls[1].variables.input.issueId == "CC-721"
+    and $calls[2].variables.id == $calls[1].variables.input.id
+    and $calls[3].variables.id == "CC-721" and $calls[3].variables.input.stateId == "Canceled"' "$TMP_ROOT/recovered-comment.jsonl"
+assert 'retry exposes the cancellation rejection as the cause' jq -Rse '
+  (contains("linear-http: write=unconfirmed") | not) and
+  (split("\n") | map(fromjson?)
+    | any(.[]; .error == "supersession-cancel" and .operation == "issueUpdate" and .issue == "CC-721")
+      and any(.[]; .data.success == false and (.error | contains("CC-721"))))' "$TMP_ROOT/retry.err"
