@@ -12,10 +12,11 @@ use crate::model::{HarnessId, ItemKind, Scope};
 use crate::source::{SourceConfig, SourceState, list_items};
 use crate::source_read::SealedSource;
 
+use super::catalog::Collisions;
 use super::desired_item::{build, no_harness_note};
 use super::desired_kinds;
 use super::desired_source::{read_catalog, resolve_source};
-use super::expansion::{Offer, OpenCatalog};
+use super::expansion::{Expansion, Offer, OpenCatalog};
 
 type RenderedFiles<'a> = (&'a Path, Vec<(PathBuf, Vec<u8>)>);
 
@@ -1021,17 +1022,9 @@ fn compute(
     };
     let mut updated_manifest = manifest.clone();
     let mut manifest_changed = false;
-    // Everything is planned from the closure — what was declared, what the
-    // installed bundles carry, and what those skills require — while the
-    // manifest keeps holding only what was chosen.
-    let expansion = super::expansion::expand(env, scope, manifest, held, &mut state);
-    state.refuse_catalog()?;
-    state.selector_bases = selector_bases(&expansion, manifest, held);
-    state.held_readings = expansion.held_readings();
-    state.kept_members =
-        super::bundles::kept_members(lock, manifest, &state.kept_bundles, &expansion);
+    let (expansion, collisions, pi_manifest) =
+        render_inputs(env, scope, manifest, lock, held, &mut state)?;
     let models = consumer_models(env, scope, manifest, &expansion)?;
-    let collisions = super::catalog::Collisions::find(&expansion, &mut state);
     // What the sources' current checkouts offer, read once. Item-level pins
     // do not widen this inventory.
     let scope_skills = super::ScopeSkills::of(env, scope, manifest)?;
@@ -1085,7 +1078,11 @@ fn compute(
                 model_bindings: &models.bindings,
                 env,
                 scope,
-                manifest,
+                manifest: if kind == ItemKind::Agent {
+                    pi_manifest.as_ref().unwrap_or(manifest)
+                } else {
+                    manifest
+                },
                 lock,
                 hold_upstream_skills,
                 config: &config,
@@ -1117,6 +1114,100 @@ fn compute(
         state.manifest_update = Some(updated_manifest);
     }
     Ok(state)
+}
+
+/// Plan from the dependency closure while keeping the persisted manifest
+/// limited to what the person chose.
+fn render_inputs(
+    env: &Env,
+    scope: &Scope,
+    manifest: &Manifest,
+    lock: &Lock,
+    held: Option<&hold::HeldPins>,
+    state: &mut DesiredState,
+) -> Result<(Expansion, Collisions, Option<Manifest>)> {
+    let expansion = super::expansion::expand(env, scope, manifest, held, state);
+    state.refuse_catalog()?;
+    state.selector_bases = selector_bases(&expansion, manifest, held);
+    state.held_readings = expansion.held_readings();
+    state.kept_members =
+        super::bundles::kept_members(lock, manifest, &state.kept_bundles, &expansion);
+    let collisions = Collisions::find(&expansion, state);
+    let pi_manifest =
+        pi_render_manifest(env, scope, manifest, lock, &expansion, &collisions, state);
+    Ok((expansion, collisions, pi_manifest))
+}
+
+fn pi_render_manifest(
+    env: &Env,
+    scope: &Scope,
+    manifest: &Manifest,
+    lock: &Lock,
+    expansion: &Expansion,
+    collisions: &Collisions,
+    state: &mut DesiredState,
+) -> Option<Manifest> {
+    if !state.short_reads.is_empty()
+        || state.declaration_status != super::DeclarationStatus::Complete
+    {
+        return None;
+    }
+    let pi = HarnessId::Pi;
+    let kind = ItemKind::Agent;
+    state.agent_names.pi_render_manifest(
+        manifest,
+        |name| {
+            expansion.decl_of(kind, name).is_some()
+                || lock
+                    .entries
+                    .contains_key(&crate::lock::entry_key(kind, name, pi))
+        },
+        |name| {
+            let decl = expansion.decl_of(kind, name)?;
+            if !decl.enabled
+                || !expansion.harnesses(kind, name).contains(&pi)
+                || !collisions.allows(kind, name, pi)
+                || state.withheld.contains_key(&(kind, name.to_owned(), pi))
+            {
+                return None;
+            }
+            let provenance = readable_agent_provenance(env, scope, manifest, name, &decl)?;
+            let recorded = lock.entries.get(&crate::lock::entry_key(kind, name, pi));
+            if recorded.is_some_and(|entry| entry.source_repo != provenance) {
+                return None;
+            }
+            Some(provenance)
+        },
+    )
+}
+
+/// An expanded declaration can reserve a name even if its catalog gives no
+/// usable agent. Require the selected offer before accepting a replacement.
+fn readable_agent_provenance(
+    env: &Env,
+    scope: &Scope,
+    manifest: &Manifest,
+    name: &str,
+    decl: &ItemDecl,
+) -> Option<String> {
+    let SourceState::Ready(source) =
+        crate::source::resolve_at(env, scope, &decl.source, manifest, decl.rev.as_deref()).ok()?
+    else {
+        return None;
+    };
+    let sealed = SealedSource::open(&source.root).ok()?;
+    let config = crate::source::source_config_for(&sealed, &source.provenance).ok()?;
+    let catalog = OpenCatalog {
+        sealed,
+        config,
+        offered: Default::default(),
+    };
+    let Offer::Item(_, path) = catalog.offer(ItemKind::Agent, name) else {
+        return None;
+    };
+    let text = catalog.sealed.read_to_string(&path).ok()?;
+    crate::render::agent::parse_source_agent(&text).ok()?;
+    Some(source.provenance)
 }
 
 fn selector_bases(

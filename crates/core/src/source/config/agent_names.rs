@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{CoreError, Result};
 use crate::manifest::{HookAgents, LOCAL_SOURCE_NAME, Manifest};
-use crate::model::ItemKind;
+use crate::model::{HarnessId, ItemKind};
 use crate::quality::Publisher;
 use crate::render::agent::{Selects, selects};
 use crate::settings_file::{SettingsEdit, SettingsEditValue};
@@ -120,6 +120,12 @@ impl Uses {
     }
 
     pub(crate) fn manifest(&mut self, manifest: &mut Manifest) -> Result<()> {
+        let explicit: BTreeSet<_> = self
+            .official
+            .iter()
+            .copied()
+            .filter(|old| manifest.agents.contains_key(*old))
+            .collect();
         self.keys(&mut manifest.agents, "kendex.toml: agents")?;
         self.keys(&mut manifest.agent_skills, "kendex.toml: agent-skills")?;
         self.keys(
@@ -140,6 +146,9 @@ impl Uses {
             for (agent, overrides) in agents {
                 if let Some(names) = &mut overrides.allowed_subagents {
                     for name in names {
+                        if harness == HarnessId::Pi.name() && !explicit.contains(name.as_str()) {
+                            continue;
+                        }
                         *name = self.name(
                             name,
                             &format!(
@@ -192,6 +201,51 @@ impl Uses {
             }
         }
         Ok(())
+    }
+
+    /// Apply the managed supplier decision to Pi's rendering input. The
+    /// original manifest retains allowlists whose provenance came from expansion.
+    pub(crate) fn pi_render_manifest(
+        &mut self,
+        manifest: &Manifest,
+        legacy_reserved: impl Fn(&str) -> bool,
+        canonical_provenance: impl Fn(&str) -> Option<String>,
+    ) -> Option<Manifest> {
+        let pi = HarnessId::Pi.name();
+        let agents = manifest.agent_frontmatter.get(pi)?;
+        let aliases: BTreeMap<_, _> = ALIASES
+            .into_iter()
+            .filter(|(old, new)| {
+                agents.values().any(|overrides| {
+                    overrides
+                        .allowed_subagents
+                        .as_ref()
+                        .is_some_and(|names| names.iter().any(|name| name == old))
+                }) && !legacy_reserved(old)
+                    && canonical_provenance(new)
+                        .is_some_and(|source| Publisher::of(&source) == Publisher::Kendex)
+            })
+            .collect();
+        if aliases.is_empty() {
+            return None;
+        }
+        let mut rendered = manifest.clone();
+        for (agent, overrides) in rendered.agent_frontmatter.get_mut(pi)? {
+            if let Some(names) = &mut overrides.allowed_subagents {
+                for name in names {
+                    if let Some(new) = aliases.get(name.as_str()) {
+                        self.record(
+                            name,
+                            &format!(
+                                "kendex.toml: agent-frontmatter.{pi}.{agent}.allowed-subagents"
+                            ),
+                        );
+                        *name = (*new).to_owned();
+                    }
+                }
+            }
+        }
+        Some(rendered)
     }
 
     /// Saved opt-outs retain their existing compatibility rule. An explicit

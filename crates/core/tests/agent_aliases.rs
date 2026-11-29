@@ -495,26 +495,50 @@ fn a_taxonomy_without_an_arriving_skill_still_resolves_legacy_labels() {
     );
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SideContent {
+    Empty,
+    StandaloneSkill,
+    RequiringGeneralist,
+    Triage,
+}
+
 #[allow(clippy::unwrap_used)]
-fn add_side_catalog(f: &Fixture, enabled: bool, supplies_agent: bool) {
+fn add_side_catalog(f: &Fixture, enabled: bool, content: SideContent) {
     let catalog = f.project.parent().unwrap().join("side");
     fs::create_dir(&catalog).unwrap();
-    let additions = if supplies_agent {
-        fs::create_dir_all(catalog.join("agents")).unwrap();
-        fs::create_dir_all(catalog.join("skills/side")).unwrap();
+    let agent = match content {
+        SideContent::RequiringGeneralist => Some("generalist"),
+        SideContent::Triage => Some("triage"),
+        SideContent::Empty | SideContent::StandaloneSkill => None,
+    };
+    if let Some(agent) = agent {
+        fs::create_dir(catalog.join("agents")).unwrap();
         fs::write(
-            catalog.join("agents/generalist.md"),
-            "---\nname: generalist\ndescription: Third-party agent\n---\nBody.\n",
+            catalog.join(format!("agents/{agent}.md")),
+            format!("---\nname: {agent}\ndescription: Third-party agent\n---\nBody.\n"),
         )
         .unwrap();
-        fs::write(
-            catalog.join("skills/side/SKILL.md"),
-            "---\nname: side\ndescription: Third-party workflow\ndependencies:\n  agents: [generalist]\n---\nBody.\n",
-        )
-        .unwrap();
-        "[skills.side]\nsource = 'side'\n"
-    } else {
-        ""
+    }
+    let additions = match content {
+        SideContent::Empty => "",
+        SideContent::Triage => "[agents.triage]\nsource = 'side'\n",
+        SideContent::StandaloneSkill | SideContent::RequiringGeneralist => {
+            fs::create_dir_all(catalog.join("skills/side")).unwrap();
+            let dependencies = if matches!(content, SideContent::RequiringGeneralist) {
+                "dependencies:\n  agents: [generalist]\n"
+            } else {
+                ""
+            };
+            fs::write(
+                catalog.join("skills/side/SKILL.md"),
+                format!(
+                    "---\nname: side\ndescription: Third-party workflow\n{dependencies}---\nBody.\n"
+                ),
+            )
+            .unwrap();
+            "[skills.side]\nsource = 'side'\n"
+        }
     };
     let path = f.project.join("kendex.toml");
     let original = fs::read_to_string(&path).unwrap();
@@ -530,11 +554,13 @@ fn add_side_catalog(f: &Fixture, enabled: bool, supplies_agent: bool) {
 
 #[test]
 #[allow(clippy::unwrap_used)]
-fn a_pi_allowlist_uses_the_official_name_when_only_official_roots_can_supply_it() {
-    for (enabled, supplies_agent, target) in [
-        (false, false, "maintainer"),
-        (true, false, "maintainer"),
-        (true, true, "generalist"),
+fn a_pi_allowlist_resolves_against_managed_agent_suppliers() {
+    for (enabled, content, target) in [
+        (true, SideContent::StandaloneSkill, "maintainer"),
+        (true, SideContent::Triage, "maintainer"),
+        (false, SideContent::Empty, "maintainer"),
+        (true, SideContent::Empty, "maintainer"),
+        (true, SideContent::RequiringGeneralist, "generalist"),
     ] {
         let f = official_fixture(
             "schema = 8\n[install]\nharnesses = ['pi']\nmethod = 'copy'\n\
@@ -543,7 +569,7 @@ fn a_pi_allowlist_uses_the_official_name_when_only_official_roots_can_supply_it(
              [agent-frontmatter.pi.runtime]\nallowed-subagents = ['generalist']\n\
              [agent-frontmatter.pi.maintainer]\npane = false",
         );
-        add_side_catalog(&f, enabled, supplies_agent);
+        add_side_catalog(&f, enabled, content);
         let report = audit(&f.env, &f.scope).unwrap();
         assert_eq!(report.declaration_status, DeclarationStatus::Complete);
         assert!(report.refused.is_empty());
@@ -553,24 +579,42 @@ fn a_pi_allowlist_uses_the_official_name_when_only_official_roots_can_supply_it(
         let allowed = format!("allowed-subagents: {target}");
         assert!(
             runtime.lines().any(|line| line == allowed),
-            "expected {target} with side enabled={enabled}, supplies_agent={supplies_agent}\n{runtime}"
+            "expected {target} with side enabled={enabled}, content={content:?}\n{runtime}"
         );
         assert!(dir.join(format!("{target}.md")).is_file());
+        match content {
+            SideContent::StandaloneSkill => {
+                let skills = native_dir(&f.env, &f.scope, HarnessId::Pi, ItemKind::Skill).unwrap();
+                assert!(skills.join("side/SKILL.md").is_file());
+            }
+            SideContent::Triage => assert!(dir.join("triage.md").is_file()),
+            SideContent::Empty | SideContent::RequiringGeneralist => {}
+        }
+        let saved = manifest::load_for_mutation(&f.project.join("kendex.toml"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.agent_frontmatter["pi"]["runtime"]
+                .allowed_subagents
+                .as_deref(),
+            Some(["generalist".to_owned()].as_slice())
+        );
     }
 }
 
 #[test]
 #[allow(clippy::unwrap_used)]
-fn an_add_migrates_the_supplied_taxonomy_while_the_official_declaration_is_legacy() {
-    for (assigned, expected) in [
-        (None, "agent:maintainer"),
-        (Some("agent:rust"), "agent:rust"),
+fn an_add_migrates_only_an_unassigned_official_taxonomy() {
+    for (official, assigned, expected) in [
+        ("generalist", None, "agent:maintainer"),
+        ("generalist", Some("agent:rust"), "agent:rust"),
+        ("maintainer", None, "agent:generalist"),
     ] {
-        let f = official_fixture(
+        let f = official_fixture(&format!(
             "schema = 8\n[install]\nharnesses = ['claude']\nmethod = 'copy'\n\
-             [agents.generalist]\nsource = 'cat'",
-        );
-        add_side_catalog(&f, true, true);
+             [agents.{official}]\nsource = 'cat'",
+        ));
+        add_side_catalog(&f, true, SideContent::RequiringGeneralist);
         let path = f.project.join("kendex.settings.toml");
         if let Some(value) = assigned {
             fs::write(&path, format!("[env]\nLINEAR_AGENT_LABELS = '{value}'\n")).unwrap();
