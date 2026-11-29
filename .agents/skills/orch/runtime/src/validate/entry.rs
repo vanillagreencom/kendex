@@ -578,10 +578,10 @@ fn launch_child(
     memory: &super::MemoryBound,
     host_checkout: Option<&Path>,
 ) -> Result<()> {
-    let exe = super::launch_executable(host_checkout).map_err(|e| files::unreadable("exe", e))?;
-    let exe = exe.display().to_string();
+    let command = super::launcher_command(host_checkout).map_err(|e| files::unreadable("exe", e))?;
+    let mut argv: Vec<&str> = command.iter().map(String::as_str).collect();
     let rd = run_dir.display().to_string();
-    let argv = [&*exe, "validate", "entry", "--child", "--run-dir", &rd];
+    argv.extend(["validate", "entry", "--child", "--run-dir", &rd]);
     let launch = agent_runtime::effects::job::launch_recorded(
         "validate",
         id,

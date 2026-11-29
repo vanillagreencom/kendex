@@ -148,9 +148,9 @@ prune() (
   done
   [ -n "$candidates" ] || exit 0
 
-  # A placed program runs with its own path as argv[0] (the wrappers exec
-  # it, and the runtime's own exec passes its path), so its key is in the
-  # arguments ps prints for every process; ps prints itself at the least.
+  # Each wrapper execs the placed program with its keyed path as argv[0].
+  # A detached validation wrapper also names its starter key until it execs.
+  # Read all arguments for each process; ps prints itself at the least.
   # -ww: without it procps cuts each line at an exported COLUMNS, which can
   # fall inside the key.
   procs="$(ps -A -ww -o args= 2>/dev/null)" && [ -n "$procs" ] || skip processes-unread

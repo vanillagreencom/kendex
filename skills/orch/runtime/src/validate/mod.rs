@@ -1773,20 +1773,30 @@ fn consumer_value(settings: &crate::settings::ValidateSettings) -> Result<Option
     }
 }
 
-/// Re-enter the install that started this validation, so its wrapper can
-/// resolve the binary after setup replaces the cached executable. The
-/// wrapper passes its absolute path in argv[0], independent of the cwd and
-/// of the worktree being validated.
-fn launch_executable(host_checkout: Option<&Path>) -> std::io::Result<PathBuf> {
+/// Re-enter the starter's install so the detached job can resolve the
+/// cache when it runs. The private prefix carries the starter key in case
+/// setup has yet to place the current key's binary.
+fn launcher_command(host_checkout: Option<&Path>) -> std::io::Result<Vec<String>> {
     use crate::watch::program::key_of;
 
-    if let Some(argv0) = std::env::args_os().next()
-        && let Some((program, wrapper)) = argv0.to_str().and_then(|name| name.split_once(':'))
-        && key_of(Path::new(program)).is_some()
+    let through_wrapper = |wrapper: &Path, key: &str| {
+        vec![
+            wrapper.display().to_string(),
+            "--validation-starter-key".into(),
+            key.into(),
+        ]
+    };
+    // A job can inherit the marker, but only the process the wrapper
+    // exec'd can use its origin. The worktree and cwd never supply it.
+    if let Ok(origin) = std::env::var("ORCH_RUNTIME_WRAPPER")
+        && let Some((pid, wrapper)) = origin.split_once(':')
+        && pid.parse::<u32>().ok() == Some(std::process::id())
+        && let Some(argv0) = std::env::args_os().next()
+        && let Some(key) = key_of(Path::new(&argv0))
     {
         let wrapper = Path::new(wrapper);
         if wrapper.is_absolute() && wrapper.file_name() == Some(OsStr::new("orch-runtime")) {
-            return Ok(wrapper.to_path_buf());
+            return Ok(through_wrapper(wrapper, key));
         }
     }
     let exe = std::env::current_exe()?;
@@ -1794,14 +1804,14 @@ fn launch_executable(host_checkout: Option<&Path>) -> std::io::Result<PathBuf> {
     // setup directly. Linux appends " (deleted)" after an unlink.
     if let Some(checkout) = host_checkout
         && let Some(name) = exe.file_name().and_then(OsStr::to_str)
-        && key_of(Path::new(name.trim_end_matches(" (deleted)"))).is_some()
+        && let Some(key) = key_of(Path::new(name.strip_suffix(" (deleted)").unwrap_or(name)))
     {
         let wrapper = crate::watch::overseer::scripts_dir(checkout).join("orch-runtime");
         if crate::ready::executable(&wrapper).is_none() {
-            return Ok(wrapper);
+            return Ok(through_wrapper(&wrapper, key));
         }
     }
-    Ok(exe)
+    Ok(vec![exe.display().to_string()])
 }
 
 #[allow(
@@ -1816,8 +1826,8 @@ fn ask_launcher(
     round: &str,
     bounds: agent_runtime::effects::job::Bounds,
 ) -> Launch {
-    let exe = match launch_executable(None) {
-        Ok(exe) => exe,
+    let command = match launcher_command(None) {
+        Ok(command) => command,
         Err(e) => {
             return Launch::Refused {
                 cause: format!("exe-unreadable cause={e}"),
@@ -1832,9 +1842,8 @@ fn ask_launcher(
         agent_runtime::controller::run::reach_words(&crate::effects::fleet_mailbox(settings));
     let state = settings.state_dir.display().to_string();
     let rd = run_dir.display().to_string();
-    let executable = exe.display().to_string();
-    let mut args = vec![
-        &*executable,
+    let mut args: Vec<&str> = command.iter().map(String::as_str).collect();
+    args.extend([
         "--state-dir",
         &state,
         "validate",
@@ -1845,7 +1854,7 @@ fn ask_launcher(
         round,
         "--run-dir",
         &rd,
-    ];
+    ]);
     args.extend(reach.iter().map(String::as_str));
     let name = format!(
         "validate-{}",
