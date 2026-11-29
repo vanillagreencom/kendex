@@ -1514,6 +1514,7 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
     npm_job = any(NPM_COMMAND.match(line) for step in job["steps"]
                   for line in step.get("run", "").splitlines())
     npm_scripts = {}
+    last_pnpm_command = None
     npm_checkout = False
     npm_context_error = None
     if set(job) - job_keys or set(default) - {"shell", "working-directory"}:
@@ -1546,9 +1547,18 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                 directory_error = error
         if directory_error is None:
             input_reads(evidence, inputs, directory, step_reads, step_visited)
+        pnpm_action = step.get("uses", "").startswith("pnpm/action-setup@")
+        if pnpm_action:
+            # Unsupported setup can install dependencies before the ordinary
+            # reader reaches it. Claims cannot substitute for those reads.
+            cause = f"opaque-action action={step['uses']}"
+            try:
+                require(setup_reads(evidence, step, step_reads), cause)
+            except ShapeUnreadable as error:
+                raise Unreadable(cause) from error
         # Keep known reads at their original step, but check for unreadable
         # code inputs before any earlier refusal can let a claim stand in.
-        step_inputs.append((step_words, directory, step_reads, step_visited, directory_error))
+        step_inputs.append((step_words, directory, step_reads, step_visited, directory_error, pnpm_action))
         npm_directory, npm_directory_error = directory, directory_error
         if npm_job and is_shape(directory_error):
             # Use the same checkout-relative directory proof for GitHub's
@@ -1598,6 +1608,8 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
                 continue
             if args[:1] == ["vercel"] and all(literal(word) or word == ":" for word in args):
                 reject_vercel(args)
+            if args[:1] == ["pnpm"]:
+                last_pnpm_command = (step_number, line_number)
             if len(args) > 1 and args[0] == "npm":
                 options = any(word.startswith("-") for word in args[1:])
                 require(not options or args[1:] == ["ci", "--no-audit"], "opaque-npm-options")
@@ -1641,7 +1653,7 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
         require_shape(set(job) <= job_keys, "opaque-job")
         require_shape(set(default) <= {"shell", "working-directory"}, "unsupported-job-default")
         return read_job_steps(evidence, job["steps"], step_inputs, step_keys, default,
-                              inherited, npm_scripts, ordinary, readers, scanner,
+                              inherited, npm_scripts, last_pnpm_command, ordinary, readers, scanner,
                               bool(PNPM_RUNNER.fullmatch(str(job.get("runs-on", "")))))
     except Unreadable as error:
         # Main retains jobs that invoke npm scripts. Narrow that result only
@@ -1653,7 +1665,7 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
         raise
 
 
-def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, npm_scripts,
+def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, npm_scripts, last_pnpm_command,
                    ordinary, readers, scanner, hosted_ubuntu):
     covered = []
     visited = set()
@@ -1662,7 +1674,7 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
     proved_checkout = False
     pnpm_setup = None
     for step_number, (step, inputs) in enumerate(zip(steps, step_inputs), 1):
-        step_words, directory, step_reads, step_visited, directory_error = inputs
+        step_words, directory, step_reads, step_visited, directory_error, pnpm_action = inputs
         require_shape(set(step) <= step_keys, "opaque-step")
         if "uses" in step:
             require(step_number != scanner, "opaque-gitleaks-path reason=step-context")
@@ -1673,18 +1685,7 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                     proved_checkout or expression(step.get("if", "true").strip()) == "true"
                 )
             else:
-                pnpm_action = step["uses"].startswith("pnpm/action-setup@")
-                cause = f"opaque-action action={step['uses']}"
-                try:
-                    accepted = setup_reads(evidence, step, ordinary)
-                except ShapeUnreadable as error:
-                    if pnpm_action:
-                        raise Unreadable(cause) from error
-                    raise
-                # Unsupported setup can run installs itself. A reasoned
-                # claim cannot establish what this action loaded.
-                require(accepted or not pnpm_action, cause)
-                if not accepted:
+                if not (pnpm_action or setup_reads(evidence, step, ordinary)):
                     opaque_action = step["uses"]
                 elif scanner is not None and setup_can_restore(step):
                     raise Unreadable("opaque-gitleaks-path reason=cache-capable-setup")
@@ -1752,6 +1753,10 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                 except Unreadable as error:
                     if not is_shape(error):
                         raise
+                    # The npm fallback skips later commands. It cannot
+                    # discharge pnpm's execution-context and install checks.
+                    if last_pnpm_command is not None and (step_number, line_number) < last_pnpm_command:
+                        raise Unreadable(str(error)) from error
                     # A later install can expose unproved lock inputs.
                     npm_shape = npm_shape or error
             else:
@@ -2151,13 +2156,21 @@ def pnpm_registry_lock(lock, manifest, cause):
     importers, packages, snapshots = pnpm_lock_entries(lock, cause)
     for entry in importers.values():
         require_shape(isinstance(entry, dict), cause)
-        require_shape(not (entry.keys() - DEPENDENCY_GROUPS), cause)
+        require_shape(not (entry.keys() - DEPENDENCY_GROUPS - {"dependenciesMeta"}), cause)
         pnpm_lock_edges(entry, snapshots, cause, importer=True)
     for field in DEPENDENCY_GROUPS & manifest.keys():
         dependencies = manifest[field]
         require_shape(isinstance(dependencies, dict)
                       and all(isinstance(spec, str) and PNPM_REGISTRY_SPEC.fullmatch(spec)
                               for spec in dependencies.values()), cause)
+    # pnpm copies this field from the project manifest into its importer.
+    # https://pnpm.io/lockfile-format#importers
+    for entry in (manifest, *importers.values()):
+        metadata = entry.get("dependenciesMeta", {})
+        dependencies = set().union(*(entry[field].keys() for field in DEPENDENCY_GROUPS & entry.keys()))
+        require_shape(isinstance(metadata, dict) and metadata.keys() <= dependencies
+                      and all(isinstance(value, dict) and value.keys() == {"injected"}
+                              and value["injected"] is False for value in metadata.values()), cause)
     require_shape(isinstance(manifest.get("scripts", {}), dict), cause)
     return [*packages.values(), *snapshots.values()]
 
