@@ -23,7 +23,7 @@ use agent_runtime::launch::{
 };
 use agent_runtime::reading::Reading;
 use agent_runtime::rows;
-use agent_runtime::session::{self, same_directory};
+use agent_runtime::session::{self, CLAUDE_PROJECT_NAME_VAR, ResumeFile, same_directory};
 use agent_runtime::trust;
 use serde_json::{Value, json};
 
@@ -239,6 +239,8 @@ enum Route {
         /// home's store may not hold it (an account's own home is that
         /// account, unchanged).
         home: Option<Kept>,
+        /// The file that established ownership, where there was a store to read.
+        file: Option<PathBuf>,
     },
     /// On the same account, the destination home's session store could not
     /// be read, or the bound session belongs to another directory: the
@@ -268,8 +270,8 @@ impl Route {
 }
 
 /// The fixed-id lookup a route reads the destination store with: the
-/// directory the session's own file records, where the file stands.
-type Owner<'a> = &'a dyn Fn(Harness, &Path, &Path, &str) -> Reading<Option<PathBuf>>;
+/// file and the directory it records, where the file stands.
+type Owner<'a> = &'a dyn Fn(Harness, &Path, &Path, &str) -> Reading<ResumeFile>;
 
 /// The route a launch of `lane` takes under `r`: a lane bound to no
 /// session, or whose harness word differs, or whose item holds a standing
@@ -292,7 +294,13 @@ type Owner<'a> = &'a dyn Fn(Harness, &Path, &Path, &str) -> Reading<Option<PathB
 /// the home a fresh launch picks (`served`, the fleet server's, else the
 /// inherited home or the default). A resume runs under the home its
 /// session was found under.
-fn relaunch_route(run: &Run, lane: &Lane, r: &LaunchLane, served: Option<&Path>) -> Result<Route> {
+fn relaunch_route(
+    run: &Run,
+    operation: &Operation,
+    lane: &Lane,
+    r: &LaunchLane,
+    served: Option<&Path>,
+) -> Result<Route> {
     let handoff = standing_handoff(run, &lane.item)?;
     let switched = lane.account != r.account;
     let destination = match (switched, &lane.home, &r.account, Harness::parse(&r.harness)) {
@@ -315,12 +323,15 @@ fn relaunch_route(run: &Run, lane: &Lane, r: &LaunchLane, served: Option<&Path>)
         r,
         handoff,
         destination.as_ref().map(|kept| kept.home.as_path()),
-        &agent_runtime::effects::session_owner,
+        &|harness, home, cwd, id| operation.resume_file(harness, home, cwd, id),
     );
     Ok(match route {
-        Route::Resume { session_id, .. } => Route::Resume {
+        Route::Resume {
+            session_id, file, ..
+        } => Route::Resume {
             session_id,
             home: destination,
+            file,
         },
         Route::Fresh { .. } | Route::Refuse { .. } => route,
     })
@@ -383,10 +394,16 @@ fn route_of(
         Harness::Claude => lane.mail_root.as_deref().map(Path::new),
         Harness::Codex | Harness::Copilot | Harness::Pi => Some(Path::new("")),
     };
-    if let (Some(home), Some(cwd)) = (destination, cwd) {
+    let file = if let (Some(home), Some(cwd)) = (destination, cwd) {
         match owner(harness, home, cwd, &session_id) {
-            Reading::Live(None) => {}
-            Reading::Live(Some(recorded)) if same_directory(&recorded, Path::new(&r.mail_root)) => {
+            Reading::Live(ResumeFile {
+                path,
+                cwd: recorded,
+            }) if recorded
+                .as_deref()
+                .is_none_or(|recorded| same_directory(recorded, Path::new(&r.mail_root))) =>
+            {
+                Some(path)
             }
             Reading::Unreadable {
                 cause: session::CLAUDE_PROJECT_AMBIGUOUS,
@@ -405,12 +422,12 @@ fn route_of(
             // does not prove this lane's session under the request's account
             // starts fresh. The refusals stay on the same account, where a
             // fresh start could run beside a session that may stand.
-            Reading::Live(Some(_)) | Reading::Gone | Reading::Unreadable { .. } if switched => {
+            Reading::Live(_) | Reading::Gone | Reading::Unreadable { .. } if switched => {
                 return Route::Fresh {
                     cause: Some("account-switched"),
                 };
             }
-            Reading::Live(Some(_)) => {
+            Reading::Live(_) => {
                 return Route::Refuse {
                     cause: "session-owned-elsewhere",
                 };
@@ -422,11 +439,14 @@ fn route_of(
             }
             Reading::Unreadable { cause } => return Route::Refuse { cause },
         }
-    }
+    } else {
+        None
+    };
     match handoff {
         Some(Relaunch::Resume) | None => Route::Resume {
             session_id,
             home: None,
+            file,
         },
         Some(Relaunch::Fresh) => Route::Fresh {
             cause: Some("session-retired"),
@@ -577,11 +597,20 @@ fn prepare_launch(
         && let Route::Resume {
             session_id,
             home: Some(home),
+            file,
         } = route
     {
         let expected =
             session::claude_owned_project(&home.home, &cwd).join(format!("{session_id}.jsonl"));
-        match session::fixed_id_file(harness, &home.home, &cwd, session_id) {
+        // Older lane records may omit their checkout. Only those skipped
+        // the route's ownership read and still need a fixed-id lookup here.
+        let read = match file {
+            Some(path) => Reading::Live(path.clone()),
+            None => operation
+                .resume_file(harness, &home.home, &cwd, session_id)
+                .map(|record| record.path),
+        };
+        match read {
             Reading::Live(file) if file == expected => {}
             Reading::Live(file) => {
                 return Err(refused(
@@ -689,8 +718,8 @@ fn prepare_launch(
         });
     }
     let granted = super::grants::of(
+        operation,
         settings,
-        &r.item,
         &cwd,
         harness,
         r.account.as_deref().map(Path::new),
@@ -701,9 +730,24 @@ fn prepare_launch(
         intent.env.insert(name, value);
     }
     intent.grants = Some(granted.grants.clone());
+    let needs_project_version =
+        harness == Harness::Claude && intent.env.contains_key(CLAUDE_PROJECT_NAME_VAR);
+    if needs_project_version && intent.program.is_none() {
+        // Pin the probed executable so the pane's PATH cannot select a
+        // different Claude after the check.
+        let binary = crate::ready::on_path(harness.binary())
+            .ok_or_else(|| refused("harness-binary-missing", &[("program", harness.binary())]))?;
+        intent.program = Some(
+            std::path::absolute(&binary)
+                .map_err(|e| agent_runtime::Error::io("resolve harness binary", &binary, e))?,
+        );
+    }
     // A local lane signs in on this machine, so its build decides its tier.
     let command = operation.build_local(&mut intent)?;
     check_program(&command)?;
+    if needs_project_version {
+        operation.require_claude_project_version(Path::new(&command.program))?;
+    }
     Ok(LaunchPrep {
         granted,
         target: Target::new(&settings.engine.harness_binaries, harness)?,
@@ -886,7 +930,7 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
         Surface::Local(fleet) => fleet.served.as_deref(),
         Surface::Cloud | Surface::Hosted(_) => None,
     };
-    let mut route = relaunch_route(run, &lane, r, served)?;
+    let mut route = relaunch_route(run, &operation, &lane, r, served)?;
     // A destination session store that could not be read, or a bound
     // session another directory owns, refuses before any window opens,
     // nothing recorded.
@@ -2980,6 +3024,13 @@ mod tests {
 
     const BOUND_TEST: Duration = Duration::from_secs(10);
 
+    fn resume_file(cwd: Option<PathBuf>) -> ResumeFile {
+        ResumeFile {
+            path: PathBuf::from("/transcript.jsonl"),
+            cwd,
+        }
+    }
+
     /// The relaunch router. A bound session resumes under the same harness
     /// and account when the destination home holds its file; a request on
     /// another account whose home lacks the file starts fresh with
@@ -3000,10 +3051,15 @@ mod tests {
         let lane = bound_lane(&a.display().to_string(), Some(&cwd));
         let same = request(&a.display().to_string(), &cwd);
         let other = request(&b.display().to_string(), &cwd);
-        let owner = &agent_runtime::effects::session_owner;
+        let owner = &|harness, home: &Path, cwd: &Path, id: &str| {
+            agent_runtime::effects::session_owner(harness, home, cwd, id).map(|cwd| ResumeFile {
+                path: file.clone(),
+                cwd,
+            })
+        };
         assert!(matches!(
             route_of(&lane, &same, None, Some(&a), owner),
-            Route::Resume { session_id, .. } if session_id == id
+            Route::Resume { session_id, file: Some(path), .. } if session_id == id && path == file
         ));
         assert!(matches!(
             route_of(&lane, &same, Some(Relaunch::Resume), Some(&a), owner),
@@ -3122,7 +3178,7 @@ mod tests {
             "Codex and Copilot are looked up with no directory; Claude with none recorded is not"
         );
         asked.borrow_mut().clear();
-        *answer.borrow_mut() = Reading::Live(None);
+        *answer.borrow_mut() = Reading::Live(resume_file(None));
         assert!(matches!(
             route_of(&bound("claude", Some(&cwd)), &request("claude"), None, Some(&home), &owner),
             Route::Resume { session_id, .. } if session_id == id
@@ -3191,9 +3247,13 @@ mod tests {
         };
         // The store's answer, and the route on the same account and on a
         // switch to `b` with `b` as the destination.
-        let rows: [(Reading<Option<PathBuf>>, _, _); 5] = [
-            (Reading::Live(Some(cwd.clone())), resume, resume),
-            (Reading::Live(None), resume, resume),
+        let rows = [
+            (
+                Reading::Live(resume_file(Some(cwd.clone()))),
+                resume,
+                resume,
+            ),
+            (Reading::Live(resume_file(None)), resume, resume),
             (Reading::Gone, ("fresh", Some("session-absent")), switched),
             (
                 Reading::Unreadable {
@@ -3203,7 +3263,7 @@ mod tests {
                 switched,
             ),
             (
-                Reading::Live(Some(other.clone())),
+                Reading::Live(resume_file(Some(other.clone()))),
                 ("refuse", Some("session-owned-elsewhere")),
                 switched,
             ),
@@ -3226,7 +3286,8 @@ mod tests {
         }
         // A switch whose destination holds the session keeps the standing
         // handoff's word.
-        let holds = |_: Harness, _: &Path, _: &Path, _: &str| Reading::Live(Some(cwd.clone()));
+        let holds =
+            |_: Harness, _: &Path, _: &Path, _: &str| Reading::Live(resume_file(Some(cwd.clone())));
         assert_eq!(
             said(route_of(
                 &lane,
@@ -3249,7 +3310,7 @@ mod tests {
         );
         // Switches the store is never asked about: no account named (the
         // record's home handed in), no destination, another harness.
-        let unasked = |_: Harness, _: &Path, _: &Path, _: &str| -> Reading<Option<PathBuf>> {
+        let unasked = |_: Harness, _: &Path, _: &Path, _: &str| -> Reading<ResumeFile> {
             panic!("a switch the store cannot decide asked it")
         };
         let mut accountless = switch.clone();
@@ -3351,15 +3412,17 @@ mod tests {
         lane.harness = Some("codex".to_owned());
         let mut r = request(&account, &cwd);
         r.harness = "codex".to_owned();
-        let elsewhere =
-            |_: Harness, _: &Path, _: &Path, _: &str| Reading::Live(Some(other.clone()));
+        let elsewhere = |_: Harness, _: &Path, _: &Path, _: &str| {
+            Reading::Live(resume_file(Some(other.clone())))
+        };
         assert!(matches!(
             route_of(&lane, &r, None, Some(&home), &elsewhere),
             Route::Refuse {
                 cause: "session-owned-elsewhere"
             }
         ));
-        let own = |_: Harness, _: &Path, _: &Path, _: &str| Reading::Live(Some(cwd.clone()));
+        let own =
+            |_: Harness, _: &Path, _: &Path, _: &str| Reading::Live(resume_file(Some(cwd.clone())));
         assert!(matches!(
             route_of(&lane, &r, None, Some(&home), &own),
             Route::Resume { .. }
@@ -3367,7 +3430,9 @@ mod tests {
         // A spelling that resolves to the lane's directory is its own.
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&cwd, &link).unwrap();
-        let linked = |_: Harness, _: &Path, _: &Path, _: &str| Reading::Live(Some(link.clone()));
+        let linked = |_: Harness, _: &Path, _: &Path, _: &str| {
+            Reading::Live(resume_file(Some(link.clone())))
+        };
         assert!(matches!(
             route_of(&lane, &r, None, Some(&home), &linked),
             Route::Resume { .. }

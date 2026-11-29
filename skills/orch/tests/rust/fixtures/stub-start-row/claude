@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # A stub harness named `claude`, as stub-confirm is, that first runs the
 # SessionStart hook STUB_SESSION_START names as Claude Code runs a command
 # hook: through a shell of its own, the payload on standard input in the

@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # A stub that stands on Claude Code's folder-trust question and never
 # draws its composer, the question's lines as Claude Code 2.1.330 drew them
 # (agent-runtime's tests/rust/fixtures/claude-folder-trust.txt). It proves

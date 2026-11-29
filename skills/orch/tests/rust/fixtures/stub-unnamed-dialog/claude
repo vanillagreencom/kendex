@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # A stub that stands on a dialog no recorded first-run drawing names and
 # never draws its composer. It proves only its own text. Named `claude` and
 # run by bash directly so the kernel records the harness's process name for

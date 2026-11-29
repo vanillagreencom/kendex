@@ -13484,7 +13484,7 @@ fn launch_record_of(cwd: &Path) -> Value {
 #[cfg(target_os = "linux")]
 fn probe_script(harness: &Path) -> String {
     format!(
-        "#!/bin/bash\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec {harness} \"$@\" >&3 2>&3 3>&-\n",
+        "#!/bin/bash\n[ \"${{1:-}}\" != --version ] || exec '{harness}' \"$@\"\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
         harness = harness.display()
     )
 }
@@ -14240,6 +14240,36 @@ fn the_implicit_claude_view_reads_the_original_trust_and_credential_paths() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn a_confined_claude_launch_refuses_the_selected_binary_without_project_directory_support() {
+    let mut world = Confined::new();
+    let worktree = world.runner.state_dir();
+    let seat = worktree.join("version-seat");
+    plant_credential(&seat);
+    let selected = worktree.join("older/claude");
+    std::fs::create_dir_all(selected.parent().unwrap()).unwrap();
+    write_executable(
+        &selected,
+        format!(
+            "#!/bin/bash\nif [ \"${{1:-}}\" = --version ]; then\n  printf '%s\\n' '2.1.233 (Claude Code)'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+            stub("stub-confirm").display()
+        ),
+    );
+    world.runner.stub = selected.clone();
+    let mut request = launch_request("KEN-OLD", world.runner.state_dir());
+    request["account"] = json!(seat);
+    let panes = world.server.panes();
+    let report = effect_report(&world.runner.op_fleet(&request));
+    let observation = &report["intent"]["observation"];
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(observation["cause"], "claude-project-version", "{report}");
+    assert_eq!(observation["minimum"], "2.1.234", "{report}");
+    assert_eq!(observation["version"], "2.1.233", "{report}");
+    assert_eq!(observation["binary"], json!(selected), "{report}");
+    assert_eq!(world.server.panes(), panes, "{report}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn a_confined_claude_resume_refuses_a_named_legacy_session_without_moving_it() {
     use agent_runtime::session::{CLAUDE_PROJECT_NAME_VAR, claude_owned_project};
 
@@ -14277,6 +14307,10 @@ fn a_confined_claude_resume_refuses_a_named_legacy_session_without_moving_it() {
     assert_eq!(observation["cause"], "claude-legacy-resume", "{refused}");
     assert_eq!(observation["session"], id, "{refused}");
     assert_eq!(observation["path"], json!(legacy), "{refused}");
+    let recovery = observation["recovery"].as_str().unwrap();
+    for part in ["relaunch", "fresh", "handoff", "launch-lane"] {
+        assert!(recovery.contains(part), "{refused}");
+    }
     assert_eq!(world.server.panes().len(), panes.len(), "{refused}");
     assert_eq!(std::fs::read_to_string(&legacy).unwrap(), history);
     assert!(
@@ -14356,13 +14390,15 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
             "claude copilot".to_owned(),
         ),
     ]);
+    let copilot_review = copilot.join("session-state/pi-review");
     world.probe_env(
         "PROBE_RUN",
         &format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n(printf '%s\\n' pi-review > '{}') 2>/dev/null",
             folder_writes(&root, &["extensions", "packages", "sessions"]),
             folder_writes(&seat, &["projects"]),
             folder_writes(&review, &["projects"]),
+            copilot_review.display()
         ),
     );
     let mut request = launch_request("KEN-PR", world.runner.state_dir());
@@ -14370,6 +14406,10 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
     request["model"] = json!("pi-claude/fable");
     request["account"] = json!(seat.display().to_string());
     let report = effect_report(&world.runner.op_fleet(&request));
+    assert_eq!(
+        report["intent"]["observation"]["confinement"]["state"], "confined",
+        "{report}"
+    );
     assert!(
         matches!(
             report["intent"]["outcome"].as_str(),
@@ -14386,6 +14426,10 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
     assert!(report["intent"]["seat_view"].is_null(), "{report}");
     assert!(seat.join("projects/probe").is_file());
     assert!(review.join("projects/probe").is_file());
+    assert_eq!(
+        std::fs::read_to_string(copilot_review).unwrap(),
+        "pi-review\n"
+    );
 }
 
 /// A confined launch makes no folder in a Pi root on the host: Pi reads an

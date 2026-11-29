@@ -67,6 +67,7 @@ disallowed-methods = [
     { path = "std::process::Child::try_wait", reason = "a child is read only inside agent-runtime's one runner" },
     # the native session stores
     { path = "agent_runtime::session::resume_owner", reason = "a session store is read only through the operation handle" },
+    { path = "agent_runtime::session::check_claude_project", reason = "ownership of the transcripts the grant planner shares is checked through the operation handle" },
     { path = "agent_runtime::session::lead_ids", reason = "a session store is read only through the operation handle" },
     { path = "agent_runtime::session::new_leads", reason = "a session store is read only through the operation handle" },
     { path = "agent_runtime::session::user_turns", reason = "a session file is read only through the operation handle" },

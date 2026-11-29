@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
 use agent_runtime::confine::{self, Answer, Cause, Grants, Host, SeatMount};
-use agent_runtime::effects::prepare::LaunchHome;
+use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
 use agent_runtime::host;
 use agent_runtime::session::{
@@ -313,6 +313,12 @@ struct SeatViews {
     private_targets: Vec<PathBuf>,
 }
 
+struct ClaudeProject<'a> {
+    cwd: &'a Path,
+    repository: &'a Path,
+    key: &'a str,
+}
+
 impl SeatViews {
     fn bind(&mut self, source: PathBuf, destination: PathBuf, writable: bool) {
         self.mounts.push(SeatMount {
@@ -324,11 +330,11 @@ impl SeatViews {
 
     fn add(
         &mut self,
+        operation: &Operation,
         view_root: &Path,
         seat: &Path,
         kind: Harness,
-        checkout_dirs: (&Path, &Path),
-        transcript_slug: &str,
+        project: &ClaudeProject,
         implicit_state: Option<&Path>,
     ) -> Result<()> {
         let mut key = DefaultHasher::new();
@@ -387,7 +393,7 @@ impl SeatViews {
             );
         }
         if kind == Harness::Claude {
-            self.claude_projects(seat, &backing, checkout_dirs, transcript_slug)?;
+            self.claude_projects(operation, seat, &backing, project)?;
         } else {
             let destination = seat.join(shared);
             let source = seat_folder(destination.clone(), &mut self.shared_dirs)?;
@@ -398,19 +404,23 @@ impl SeatViews {
 
     fn claude_projects(
         &mut self,
+        operation: &Operation,
         seat: &Path,
         backing: &Path,
-        (cwd, repository): (&Path, &Path),
-        slug: &str,
+        &ClaudeProject {
+            cwd,
+            repository,
+            key,
+        }: &ClaudeProject,
     ) -> Result<()> {
         // The writer and observer use the owned key. The Git-root memory
         // path remains private for review processes using Claude defaults.
         let projects = seat.join(CLAUDE_PROJECTS);
         let source = seat_folder(projects.clone(), &mut self.shared_dirs)?;
         self.bind(source.clone(), projects.clone(), false);
-        let destination = projects.join(slug);
-        let project_path = source.join(slug);
-        agent_runtime::session::check_claude_project(&project_path, cwd)?;
+        let destination = projects.join(key);
+        let project_path = source.join(key);
+        operation.check_claude_project(&project_path, cwd)?;
         let project = seat_folder(project_path, &mut self.shared_dirs)?;
         self.bind(project.clone(), destination.clone(), true);
         let local = backing.join("memory");
@@ -420,7 +430,7 @@ impl SeatViews {
         // exists. The shared directory lets it create the transcript itself.
         self.claude_memory(seat, cwd, &project, destination, &local, true)?;
         let memory_slug = claude_slug(repository);
-        if memory_slug != slug {
+        if memory_slug != key {
             let memory = seat_folder(source.join(&memory_slug), &mut self.shared_dirs)?;
             self.claude_memory(
                 seat,
@@ -513,15 +523,15 @@ fn seat_read_failed(path: &Path, e: std::io::Error) -> crate::error::Error {
     reason = "the launch's reads of the paths it grants and of `gh auth token`, before the window; it writes nothing"
 )]
 pub(super) fn of(
+    operation: &Operation,
     settings: &Settings,
-    item: &str,
     mail_root: &Path,
     harness: Harness,
     account: Option<&Path>,
     homes: &LaunchHome,
     lane: &Lane,
 ) -> Result<Granted> {
-    let item = crate::marker::item_name(item)?;
+    let item = crate::marker::item_name(&lane.item)?;
     // The display and the read-only checkout are the record's: a relaunch
     // or a recovery keeps what the first launch was granted.
     let desktop = lane
@@ -745,6 +755,11 @@ pub(super) fn of(
             &root
         };
         let native_slug = claude_owned_key(mail_root);
+        let project = ClaudeProject {
+            cwd: mail_root,
+            repository,
+            key: &native_slug,
+        };
         let implicit = if harness == Harness::Claude && homes.cleared {
             homes.sessions.as_deref()
         } else {
@@ -764,11 +779,11 @@ pub(super) fn of(
                     .and_then(Path::parent)
                     .map(|root| root.join(CLAUDE_STATE_FILE));
                 views.add(
+                    operation,
                     &view_root,
                     seat,
                     *kind,
-                    (mail_root, repository),
-                    &native_slug,
+                    &project,
                     implicit_state.as_deref(),
                 )?;
                 if *kind == Harness::Claude {

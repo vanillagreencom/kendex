@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # A wrapper named `claude` that hands the harness another config dir than
 # the one its launch named, as an account shim on PATH can, then runs
 # stub-confirm in its place under that environment.

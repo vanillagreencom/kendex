@@ -134,6 +134,23 @@ pub fn resume_owner(
     cwd: &Path,
     id: &str,
 ) -> Reading<Option<PathBuf>> {
+    resume_file(harness, home, cwd, id).map(|record| record.cwd)
+}
+
+/// The file that established ownership. A short Claude transcript may
+/// name no working directory before it records its first turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeFile {
+    pub path: PathBuf,
+    pub cwd: Option<PathBuf>,
+}
+
+pub(crate) fn resume_file(
+    harness: Harness,
+    home: &Path,
+    cwd: &Path,
+    id: &str,
+) -> Reading<ResumeFile> {
     if harness == Harness::Pi {
         return Reading::Gone;
     }
@@ -143,12 +160,18 @@ pub fn resume_owner(
         Reading::Unreadable { cause } => return Reading::Unreadable { cause },
     };
     match identify(harness, &file, None, Written::Turned) {
-        Ok(Some(lead)) => Reading::Live(Some(lead.cwd)),
+        Ok(Some(lead)) => Reading::Live(ResumeFile {
+            path: file,
+            cwd: Some(lead.cwd),
+        }),
         Ok(None) => match harness {
             // A Claude file under the project's directory records its
             // directory in its rows; one too short to carry a row yet is
             // the directory's own.
-            Harness::Claude => Reading::Live(None),
+            Harness::Claude => Reading::Live(ResumeFile {
+                path: file,
+                cwd: None,
+            }),
             Harness::Codex | Harness::Copilot | Harness::Pi => Reading::Gone,
         },
         Err(_) => Reading::Unreadable {

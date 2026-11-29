@@ -470,6 +470,28 @@ impl<'a> Operation<'a> {
         &self.intent_id
     }
 
+    /// Read the transcript and its recorded checkout together before a resume.
+    pub fn resume_file(
+        &self,
+        harness: Harness,
+        home: &Path,
+        cwd: &Path,
+        id: &str,
+    ) -> Reading<crate::session::ResumeFile> {
+        crate::session::resume_file(harness, home, cwd, id)
+    }
+
+    /// Check the project the grant planner is about to share with Claude.
+    pub fn check_claude_project(&self, project: &Path, cwd: &Path) -> Result<()> {
+        crate::session::check_claude_project(project, cwd)
+    }
+
+    /// Check the executable the command will run before it relies on the
+    /// project-folder setting.
+    pub fn require_claude_project_version(&self, binary: &Path) -> Result<()> {
+        crate::harness::require_claude_project_version(binary)
+    }
+
     /// The command a local launch of `intent` runs, its context tier decided
     /// on this final intent ([`crate::launch::build_local`]): the decision
     /// starts the Copilot CLI to read its model list, so a caller of the

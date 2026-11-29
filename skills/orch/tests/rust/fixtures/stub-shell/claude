@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # A stub that hands its terminal to an interactive shell whose prompt is
 # Claude Code's composer marker: a pane whose screen says idle while a
 # shell holds it, which must never read idle whatever it draws. Named

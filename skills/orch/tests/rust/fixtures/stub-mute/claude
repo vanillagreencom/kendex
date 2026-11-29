@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # A stub that draws Claude Code's composer marker and reads its stdin
 # without recording a user turn anywhere: a harness that lost the pasted
 # brief. A succession to it must never publish. Named `claude`

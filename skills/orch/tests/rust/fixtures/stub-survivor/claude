@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.234 (Claude Code)'
+  exit 0
+fi
+
 # A stub harness for the orch-runtime evidence rows, named `claude` so the
 # kernel records the harness's own process name for it: stub-confirm's
 # composer and session rows, with the hangup tmux sends on a pane or window
