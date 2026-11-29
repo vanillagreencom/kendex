@@ -50,9 +50,9 @@ use agent_runtime::intent::{OpenedPane, Phase};
 /// the branch it cloned and how it publishes.
 const CLOUD_SESSION_TEXT: &str = include_str!("cloud-session.txt");
 /// The cloud session words' git-hooks sentence where the repository's
-/// committed policy runs the `git-hooks` stage. A missing installer is
-/// reported, never read as the policy's answer.
-const CLOUD_HOOKS_RUN: &str = "This repository's policy runs its git hooks: arm the commit hooks with .agents/skills/commit-guards/scripts/install-git-hooks before your first commit. If that installer is missing, say so in one line under ## Lane status in the pull request body and commit anyway.";
+/// committed policy runs the `git-hooks` stage. Reporting in the session
+/// lets a lane explain a setup failure without bypassing required hooks.
+const CLOUD_HOOKS_RUN: &str = "This repository's policy requires git hooks. Ensure they are armed before any commit. Follow the repository's hook setup instructions, or use .agents/skills/commit-guards/scripts/install-git-hooks if available and the repository gives no setup instructions. If you cannot arm the required hooks, report the blocker in this cloud session and end your turn without making any commit, including an empty commit or a reporting commit.";
 /// The same sentence where the policy leaves the stage out.
 const CLOUD_HOOKS_SKIP: &str =
     "This repository's policy runs no git hooks: arm none and run no hook installer.";
@@ -2988,6 +2988,29 @@ mod tests {
                 ),
                 "{mode:?}"
             );
+        }
+    }
+
+    #[test]
+    fn cloud_prompt_follows_the_selected_git_hooks_stage() {
+        for (stages_word, expected_instruction) in [
+            (
+                "git-hooks",
+                "If you cannot arm the required hooks, report the blocker in this cloud session and end your turn without making any commit, including an empty commit or a reporting commit.",
+            ),
+            ("", "arm none and run no hook installer."),
+        ] {
+            let stages = Stages::of(
+                &[(crate::policy::STAGES_KEY.to_owned(), stages_word.to_owned())].into(),
+            )
+            .unwrap();
+            let prompt = cloud_prompt("Review KEN-1.", "ken-1", &stages, LaneOutput::Quiet);
+            let (before_first_commit, _) = prompt.split_once("git commit --allow-empty").unwrap();
+            assert!(
+                before_first_commit.contains(expected_instruction),
+                "expected hook instruction before first commit for ORCH_STAGES={stages_word:?}: {expected_instruction}"
+            );
+            assert!(!prompt.contains("commit anyway"));
         }
     }
 
