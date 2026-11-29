@@ -290,7 +290,7 @@ fn plan_scope_with_lock_base(
         )
     };
     let (draft, orphans) = plan(assessed)?;
-    let retained = aliases.retained(&orphans);
+    let retained = aliases.preserved_spellings(&orphans);
     if retained.is_empty() {
         return Ok(draft);
     }
@@ -301,6 +301,7 @@ fn plan_scope_with_lock_base(
 }
 
 struct PiAliasCandidates<'a> {
+    live_literals: BTreeSet<String>,
     targets: BTreeMap<&'a str, String>,
     callers: BTreeSet<String>,
 }
@@ -318,8 +319,10 @@ impl<'a> PiAliasCandidates<'a> {
         let agent_names = crate::source::agent_names::Uses::new(declared);
         let refs = || agent_names.pi_allowlist_aliases(declared);
         let names: BTreeSet<_> = refs().map(|(_, target)| target).collect();
+        let live_literals = Self::live_literals(declared, state, &names);
         let targets: BTreeMap<_, _> = names
             .into_iter()
+            .filter(|&name| !live_literals.contains(name))
             .filter_map(|name| {
                 let key = entry_key(ItemKind::Agent, name, HarnessId::Pi);
                 let entry = lock.entries.get(&key)?;
@@ -338,14 +341,43 @@ impl<'a> PiAliasCandidates<'a> {
             .map(|(caller, _)| entry_key(ItemKind::Agent, caller, HarnessId::Pi))
             .filter(|key| requirers.contains(key))
             .collect();
-        Self { targets, callers }
+        Self {
+            live_literals,
+            targets,
+            callers,
+        }
     }
 
-    fn retained(&self, orphans: &BTreeSet<String>) -> BTreeSet<String> {
+    fn live_literals(
+        declared: &Manifest,
+        state: &desired::DesiredState,
+        candidates: &BTreeSet<&str>,
+    ) -> BTreeSet<String> {
+        use crate::quality::Publisher;
+
+        candidates
+            .iter()
+            .filter_map(|&name| {
+                if declared.agents.contains_key(name) {
+                    return None;
+                }
+                // The desired read identifies the current supplier even if
+                // it has no Pi copy. A retired item uses orphan retention.
+                let package = (ItemKind::Agent, name.to_owned());
+                let provenance = state.processed.get(&package)?;
+                (Publisher::of(provenance) == Publisher::Other
+                    && !state.retired.contains_key(&package))
+                .then_some(package.1)
+            })
+            .collect()
+    }
+
+    fn preserved_spellings(&self, orphans: &BTreeSet<String>) -> BTreeSet<String> {
         self.targets
             .iter()
             .filter(|(_, key)| orphans.contains(*key))
             .map(|(&name, _)| name.to_owned())
+            .chain(self.live_literals.iter().cloned())
             .collect()
     }
 }

@@ -467,21 +467,26 @@ fn third_party_agents_keep_their_names_labels_and_settings() {
     }
 }
 
-#[test]
 #[allow(clippy::unwrap_used)]
-fn catalog_text_and_consumer_labels_use_their_own_provenance() {
-    let f = fixture(
-        "schema = 8\n[install]\nharnesses = ['claude']\nmethod = 'copy'\n\
+fn mixed_catalog_fixture(review_harnesses: &str) -> Fixture {
+    let mut f = fixture(&format!(
+        "schema = 8\n[install]\nharnesses = ['claude', 'pi']\nmethod = 'copy'\n\
          [agents.maintainer]\nsource = 'official'\n\
          [agents.engineer]\nsource = 'official'\n\
-         [skills.review]\nsource = 'cat'\n\
+         [agent-frontmatter.pi.engineer]\nallowed-subagents = ['generalist']\n\
+         [skills.review]\nsource = 'cat'\nharnesses = [{review_harnesses}]\n\
          [skills.guide]\nsource = 'official'\n\
          [skill-instructions]\nreview = 'Use agent:generalist and agent:engineer.'\n\
          guide = 'Consumer delegates to agent:generalist.'",
-    );
+    ));
     fs::write(
         f.source.join("agents/generalist.md"),
         "---\nname: generalist\ndescription: Third-party agent\n---\nBody.\n",
+    )
+    .unwrap();
+    fs::write(
+        f.source.join("skills/review/kendex.settings.toml.example"),
+        "[env]\nLINEAR_AGENT_LABELS = \"agent:generalist,agent:engineer\"\nREVIEW_DELEGATES = \"agent:engineer\" # required\n",
     )
     .unwrap();
     fs::write(
@@ -507,40 +512,72 @@ fn catalog_text_and_consumer_labels_use_their_own_provenance() {
         format!("{before}\n[sources.official]\nrepo = '{DEFAULT_SOURCE_REPO}'\n"),
     )
     .unwrap();
-    let env = publish_fixture(home, &official, &f.project);
-    let settings = f.project.join("kendex.settings.toml");
+    f.env = publish_fixture(home, &official, &f.project);
     fs::write(
-        &settings,
+        f.project.join("kendex.settings.toml"),
         "[env]\nLINEAR_AGENT_LABELS = 'agent:generalist,agent:engineer'\n",
     )
     .unwrap();
+    f
+}
 
-    let report = audit(&env, &f.scope).unwrap();
-    assert_eq!(report.declaration_status, DeclarationStatus::Complete);
-    apply::execute(&env, &report.plan).unwrap();
-    let saved = manifest::load_for_mutation(&manifest).unwrap().unwrap();
-    assert!(!saved.agents.contains_key("generalist"));
-    assert!(saved.agents.contains_key("runtime"));
-    assert!(f.project.join(".claude/agents/generalist.md").is_file());
-    assert_eq!(
-        fs::read_to_string(settings).unwrap(),
-        "[env]\nLINEAR_AGENT_LABELS = \"agent:generalist,agent:runtime\"\n"
-    );
-    let installed = f.project.join(".claude/skills/review");
-    assert!(
-        fs::read_to_string(installed.join("SKILL.md"))
+#[test]
+#[allow(clippy::unwrap_used)]
+fn catalog_text_and_consumer_labels_use_their_own_provenance() {
+    for (review_harnesses, installs_pi_delegate) in [("'claude', 'pi'", true), ("'claude'", false)]
+    {
+        let f = mixed_catalog_fixture(review_harnesses);
+        let options = PlanOptions {
+            arriving_skills: ["review".to_owned()].into(),
+            ..PlanOptions::current()
+        };
+        let report = plan_apply(&f.env, &f.scope, &options).unwrap();
+        assert_eq!(report.declaration_status, DeclarationStatus::Complete);
+        apply::execute(&f.env, &report.plan).unwrap();
+        let saved = manifest::load_for_mutation(&f.project.join("kendex.toml"))
             .unwrap()
-            .contains("Use agent:generalist and agent:runtime.")
-    );
-    for path in ["templates/issue.md", "kendex.settings.toml.example"] {
+            .unwrap();
+        assert!(!saved.agents.contains_key("generalist"));
+        assert!(saved.agents.contains_key("runtime"));
+        assert!(f.project.join(".claude/agents/generalist.md").is_file());
+        let agents = native_dir(&f.env, &f.scope, HarnessId::Pi, ItemKind::Agent).unwrap();
+        assert_eq!(agents.join("generalist.md").is_file(), installs_pi_delegate);
         assert_eq!(
-            fs::read(installed.join(path)).unwrap(),
-            fs::read(f.source.join("skills/review").join(path)).unwrap()
+            saved.agent_frontmatter["pi"]["runtime"]
+                .allowed_subagents
+                .as_deref(),
+            Some(["generalist".to_owned()].as_slice())
         );
+        assert_eq!(
+            pi_frontmatter(&agents.join("runtime.md")).string_list("allowed-subagents"),
+            Some(vec!["generalist".to_owned()])
+        );
+        let settings = fs::read_to_string(f.project.join("kendex.settings.toml")).unwrap();
+        let settings: toml::Value = toml::from_str(&settings).unwrap();
+        assert_eq!(
+            settings["env"]["LINEAR_AGENT_LABELS"].as_str(),
+            Some("agent:generalist,agent:runtime")
+        );
+        assert_eq!(
+            settings["env"]["REVIEW_DELEGATES"].as_str(),
+            Some("agent:engineer")
+        );
+        let installed = f.project.join(".claude/skills/review");
+        assert!(
+            fs::read_to_string(installed.join("SKILL.md"))
+                .unwrap()
+                .contains("Use agent:generalist and agent:runtime.")
+        );
+        for path in ["templates/issue.md", "kendex.settings.toml.example"] {
+            assert_eq!(
+                fs::read(installed.join(path)).unwrap(),
+                fs::read(f.source.join("skills/review").join(path)).unwrap()
+            );
+        }
+        let guide = fs::read_to_string(f.project.join(".claude/skills/guide/SKILL.md")).unwrap();
+        assert!(guide.contains("Publisher delegates to agent:maintainer."));
+        assert!(guide.contains("Consumer delegates to agent:generalist."));
     }
-    let guide = fs::read_to_string(f.project.join(".claude/skills/guide/SKILL.md")).unwrap();
-    assert!(guide.contains("Publisher delegates to agent:maintainer."));
-    assert!(guide.contains("Consumer delegates to agent:generalist."));
 }
 
 #[test]
