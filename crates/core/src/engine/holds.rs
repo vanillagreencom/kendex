@@ -214,6 +214,7 @@ pub(super) fn hold_local_edit(
     scope: &Scope,
     lock: &Lock,
     manifest: &crate::manifest::Manifest,
+    unsettled_pi_alias: bool,
     sink: &mut PlanSink,
 ) -> bool {
     let (Some((read_at, disk)), Some(compared)) = (
@@ -224,7 +225,9 @@ pub(super) fn hold_local_edit(
     };
     let exact_wanted = item.artifact.disk_hash();
     let wanted = item.rendered_hash.as_deref().unwrap_or(&exact_wanted);
-    if disk.matches(wanted) {
+    // A matching preview cannot settle the authorship of a Pi caller
+    // whose old record can keep the legacy delegate this pass is choosing.
+    if !unsettled_pi_alias && disk.matches(wanted) {
         return false;
     }
     // Bytes some apply provably wrote *at this location* are never an
@@ -238,7 +241,16 @@ pub(super) fn hold_local_edit(
         return false;
     }
     if absorb_fork_edit(
-        env, item, scope, lock, manifest, compared, &read_at, &disk, sink,
+        env,
+        item,
+        scope,
+        lock,
+        manifest,
+        compared,
+        &read_at,
+        &disk,
+        unsettled_pi_alias,
+        sink,
     ) {
         return true;
     }
@@ -323,6 +335,7 @@ fn absorb_fork_edit(
     compared: &std::path::Path,
     read_at: &std::path::Path,
     disk: &crate::hash::RenderedIdentity,
+    unsettled_pi_alias: bool,
     sink: &mut PlanSink,
 ) -> bool {
     if !item.recorded_fork {
@@ -378,12 +391,17 @@ fn absorb_fork_edit(
         name: item.name.clone(),
         harness: item.harness,
     });
-    sink.new_lock.entries.insert(
-        item.key.clone(),
-        LockEntry {
-            rendered_hash: Some(disk.persisted().to_owned()),
-            ..entry.clone()
-        },
-    );
+    let captured = LockEntry {
+        rendered_hash: Some(disk.persisted().to_owned()),
+        ..entry.clone()
+    };
+    if unsettled_pi_alias {
+        // Capture updates the bytes the record vouches for and carries
+        // the old dependency edges. A capture on one alias render and an
+        // edit hold on the other must both keep those edges.
+        sink.kept.keep(sink.new_lock, &item.key, &captured);
+    } else {
+        sink.new_lock.entries.insert(item.key.clone(), captured);
+    }
     true
 }
