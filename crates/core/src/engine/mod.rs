@@ -880,7 +880,10 @@ fn desired_pass<'a>(
         options.prune_retired,
         options.removal_filter.as_deref(),
     )?;
-    state.agent_names.extend(agent_names);
+    // The raw declaration chose the publisher. Keep that decision for the
+    // settings write after its legacy key has been normalized.
+    agent_names.extend(state.agent_names);
+    state.agent_names = agent_names;
     if renamed && state.manifest_update.is_none() {
         state.manifest_update = Some(normalized.clone());
     }

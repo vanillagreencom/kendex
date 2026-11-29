@@ -1011,7 +1011,6 @@ fn compute(
         manifest::check_source_alias(manifest::BUILTIN_SOURCE_NAME)?;
     }
     let mut state = DesiredState {
-        agent_names: crate::source::agent_names::Uses::new(manifest),
         judge_pins,
         prune_retired,
         removal_filter: removal_filter.map(<[_]>::to_vec),

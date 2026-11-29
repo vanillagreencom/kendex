@@ -18,7 +18,7 @@ Three operations add keys to a consumer's `kendex.settings.toml`:
 - A save from the app writes the key it names, marked or not, inserting the assignment when there is none.
 - `kendex add --setting KEY=VALUE` writes a key a package installed in the project declares, marked or not, in the same write as the arrival's seeds and under the declaration a save would use. It writes only where the file assigns the key nowhere: an assigned key keeps its value, and the plan names it where the two differ. A key no package there declares, and a value the loaders would refuse, stop the add before it writes.
 
-Compatibility is a separate write: the [source-aware agent resolver](../architecture/sources.md) replaces complete legacy `agent:` tokens in an existing `[env].LINEAR_AGENT_LABELS` value, including on refresh without an arriving skill. It preserves comments and unrelated settings and emits one warning per old name with the affected setting. It does not restore deleted keys. The owner is `crates/core/src/source/config/agent_names.rs`; `crates/core/tests/agent_aliases.rs` proves the alias-only write.
+The [agent name migration](../architecture/sources.md) replaces complete legacy `agent:` tokens from the official catalog in an existing `[env].LINEAR_AGENT_LABELS` value, including on refresh without an arriving skill. It preserves comments and unrelated settings and warns once per old name with the affected setting. It leaves deleted keys absent.
 
 Mark a key `# required` only when the consumer has to decide it and no default could stand in; a key whose empty or shipped value already does something sensible is not one, however important. Everything else stays declared and unmarked, so no arrival writes it.
 
