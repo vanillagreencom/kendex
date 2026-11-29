@@ -34,6 +34,7 @@ use account_planters::*;
 use agent_runtime::accounts::{
     self, AccountRow, EndSource, FleetFacts, PickAnswer, PickRequest, Roster, Word,
 };
+use agent_runtime::controller::views::{AccountState, Caller, MarkKind};
 use agent_runtime::harness::Harness;
 use agent_runtime::reading::Reading;
 use agent_runtime::settings::{self, AccountSettings, Judged, Keys};
@@ -663,10 +664,20 @@ fn a_declared_claude_token_keeps_its_reading_in_an_ssh_fleet() {
     refused["detail"] = json!("usage query retry could not be run");
     refused["refused_endpoint"] = json!("usage");
     refused["verdict"] = json!("unmeasured");
-    for key in ["headroom_pct", "wall", "session_5h_pct", "weekly_pct"] {
+    for key in [
+        "headroom_pct",
+        "wall",
+        "session_5h_pct",
+        "weekly_pct",
+        "binding_bucket",
+        "binding_resets_at",
+        "usage_age_s",
+        "resets",
+    ] {
         refused[key] = Value::Null;
     }
     let provider_room = format!("model-pct=20\tmodel-label=Opus\tmodel-resets={weekly_reset}");
+    let provider_rejection = format!("{provider_room}\tunified-status=rejected");
     let provider_spent = format!(
         "session-5h-pct=100\tsession-resets={session_reset}\tunified-status=allowed_warning\tplan-ends=2099-01-01"
     );
@@ -678,7 +689,13 @@ fn a_declared_claude_token_keeps_its_reading_in_an_ssh_fleet() {
             "walled",
         ),
         (local_room(), provider_spent.as_str(), "lane", "lane"),
-        (refused, provider_room.as_str(), "unmeasured", "unmeasured"),
+        (
+            refused.clone(),
+            provider_room.as_str(),
+            "unmeasured",
+            "unmeasured",
+        ),
+        (refused, provider_rejection.as_str(), "walled", "walled"),
         (local_room(), "reserved=1", "reserved", "lane"),
         (local_room(), "unified-status=rejected", "walled", "walled"),
         (local_room(), "plan-ends=2020-01-01", "retired", "lane"),
@@ -741,6 +758,46 @@ fn a_declared_claude_token_keeps_its_reading_in_an_ssh_fleet() {
                 current["record"]["detail"], "usage query retry could not be run",
                 "{current}"
             );
+        }
+        if fields == provider_rejection {
+            let record = &current["record"];
+            assert_eq!(record["unified_status"], "rejected", "{current}");
+            assert_eq!(
+                record["detail"], "usage query retry could not be run",
+                "{current}"
+            );
+            assert_eq!(record["refused_endpoint"], "usage", "{current}");
+            for key in [
+                "wall",
+                "headroom_pct",
+                "weekly_pct",
+                "session_5h_pct",
+                "binding_resets_at",
+            ] {
+                assert!(record[key].is_null(), "{key}: {current}");
+            }
+            let caller = Caller {
+                harness: Some(Harness::Claude),
+                account: Some(dir.clone()),
+                model: Some("opus".to_owned()),
+                ..Caller::default()
+            };
+            let read = caller.own_account(
+                Harness::Claude,
+                &mut |req| pick(&rows, req.clone()),
+                20,
+                now(),
+            );
+            assert_eq!(
+                read.state,
+                AccountState::AtTrigger,
+                "explicit provider rejection"
+            );
+            assert_eq!(read.reached(0), Some(MarkKind::Headroom));
+            assert_eq!(read.headroom, None);
+            assert_eq!(read.headroom_field(), "unreadable");
+            assert!(read.resets.is_empty());
+            assert_eq!(read.status, "unreachable");
         }
         if search == "retired" {
             assert_eq!(current["record"]["retire_date"], "2020-01-01", "{current}");

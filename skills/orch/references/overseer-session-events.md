@@ -107,8 +107,9 @@ The watch tells the owner of each death once, through the overseer mailbox's own
 
 ### `overseer-mark`
 
-`EVENT overseer-mark [PANE] kind=[context|headroom|rate|memory] value=[N] mark=[N] succession=[on|off]`: `orch-runtime marks --fleet` reached a mark on the recorded controller.
+`EVENT overseer-mark [PANE] kind=[context|headroom|rate|memory] value=[N|unreadable] mark=[N] succession=[on|off]`: `orch-runtime marks --fleet` reached a mark on the recorded controller.
 
+- A provider rejection reaches the headroom mark with `value=unreadable` when the usage reading supplies no percentage.
 - The line repeats every `ORCH_OVERSEER_MARK_REPEAT` passes while the mark stands.
 - The line under it names the step:
   - `succession=on`: hand the session over at the next safe point through [oversee.md § Succession](../workflows/oversee.md#succession), with the line's `kind` as the successor choice's `--mark`.

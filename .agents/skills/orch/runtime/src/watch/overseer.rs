@@ -568,7 +568,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     if account_mark == Some(MarkKind::Headroom) {
         let mut m = reached(
             MarkKind::Headroom,
-            account.headroom.unwrap_or(0).to_string(),
+            account.headroom_field(),
             trigger.to_string(),
         );
         m.reserve_only = account.reserve_only;

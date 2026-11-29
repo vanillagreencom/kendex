@@ -813,23 +813,17 @@ fn provider_reading(row: &AccountRow) -> bool {
 /// or a holding with no figure and no refusal) leaves this machine's
 /// measured reading in place; a Pi root's provider row stands only where it
 /// read the pool, else this machine's reading stands where it holds a
-/// figure, measured or stated; a
-/// Claude row the provider measured with no window scoped to `model` is
-/// judged on this machine's reading where it read the account `ok` and holds
-/// any model window, whatever its label, unmarked; and otherwise on the
-/// provider's shared windows, its buckets as read,
-/// marked `scope: unread`, for every pick, a worker's and a controller's
-/// alike: the provider's line states no model window, so a pick that held
-/// out for one would find no Claude account it measures. When a pick
-/// measures a declared local token, its own usage and refusals stand.
-/// The provider's words
-/// (`reserved`, `plan-ends`, `unified-status`), its Codex reset count, and
-/// its 5-hour window with its own reading age, where that window is the
-/// fuller and its reset ahead, stand whichever reading does, a row with no
-/// reading included. The provider's 5-hour window applies only where the
-/// pick measures no declared local token for that account. A Claude account
-/// keeps its local limit resets. An
-/// account with one reading keeps it. The roster reports both readings.
+/// figure, measured or stated. When a Claude pick specifies a model and
+/// compares paired usage rows, a provider reading without that model's
+/// window yields to an `ok` local figure with any model window. If the
+/// measured provider's shared windows stand instead, the record carries
+/// `scope: unread`. An account with one row keeps that reading.
+/// For each paired account using a declared local token, the local usage
+/// and refusals stand. For each remaining pair the provider's fuller
+/// 5-hour window and its age apply while its reset is ahead.
+/// The provider's words (`reserved`, `plan-ends`, `unified-status`) and
+/// Codex reset count still apply. A Claude account keeps its local limit
+/// resets. The roster reports both readings.
 ///
 /// A session that opens on this machine (`opens_here`) signs in as this
 /// machine reads the home's sign-in ([`usage::sign_in`] over `files`),
@@ -918,9 +912,8 @@ fn resolve(
                 if row.harness == Harness::Claude || stands.limit_resets.is_empty() {
                     stands.limit_resets = limit_resets;
                 }
-                // The provider's 5-hour window walls the account until its
-                // reset whichever reading stands, and this machine's reading
-                // of a model window can stand over it (`prefer`).
+                // Carry the provider's fuller 5-hour window for this pair.
+                // The session lookup above skips a declared-token account.
                 if let Some(window) = session
                     .filter(|w| number(&stands.raw, SESSION.field).is_none_or(|pct| w.pct > pct))
                     && let Value::Object(raw) = &mut stands.raw

@@ -349,9 +349,9 @@ The account listing asks `accounts` under `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S` ([
 | `credit-remaining`, `credit-available`, `credit-overage-limit-reached`, `credit-spend-control-reached` | A Codex credit. |
 
 - A `harness=claude` row with no `session-5h-pct` whose `model-pct` has no `model-label` states its 5-hour window there, with `model-resets` its reset. Fleet's line takes that form until it names the window.
-- When a local launch or running controller's account check measures a declared Claude token, that token's usage windows and refusals govern the pick. The provider's account-wide words still apply.
-- For other picks, the provider's 5-hour window, with its reset and observation age, stands over the chosen reading when it is fuller and its reset is ahead.
-- For other Claude picks, a provider row with no window scoped to the target model is judged on its shared windows and marked `scope: unread`. If this machine read the account `ok` and holds any model window for it, that local reading stands unmarked.
+- When a local launch or running controller's account check measures a declared Claude token, that token's windows and refusals govern that account. The provider's account-wide words still apply.
+- For each remaining local and provider pair, the provider's 5-hour window, with its reset and observation age, stands over the chosen reading when it is fuller and its reset is ahead.
+- When a Claude pick specifies a model and compares paired usage rows, a provider reading with no window for that model yields to an `ok` local figure with any model window. If the measured provider's shared windows stand instead, the record carries `scope: unread`. A lone provider row keeps its usage record as read.
 - Only `ok` and `rate_limited` rows are measured. A row whose usage read backs off says `rate_limited`, with its last reading's percentages while that reading is fresh. Any other `status` word leaves the account unmeasured.
 - A `detail` starting `api-credit-` marks a Pi row as an API grant.
 - A Pi API grant sits on a `harness=pi` row with no `monthly-pct`: all four fields together, dollars as non-negative decimals with at most two places, a limit above zero, the expiry a timestamp.
