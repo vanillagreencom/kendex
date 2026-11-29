@@ -3,6 +3,7 @@
 # Classification rows run the real classifier; the other rows replace it.
 # Held-render rows use a
 # real kendex, an isolated HOME and a local catalog.
+# Inputs: skills/github/
 set -euo pipefail
 REAL_KENDEX=""
 # Check the runner requirement before sandbox.sh clears consumer settings.
@@ -26,8 +27,7 @@ done
 unset inherited
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 . "$TEST_DIR/lib/refresh-fixture.sh"
-mkdir -p "$PRISTINE/.agents/skills/github/scripts/lib"
-cp "$SKILL_DIR/../github/scripts/lib/"{gh-repo,repo-settings}.sh "$PRISTINE/.agents/skills/github/scripts/lib/"
+cp -R "$SKILL_DIR/../github" "$PRISTINE/.agents/skills/github"
 commit "$PRISTINE"
 if python3 - "$REFRESH_DIR/refresh-consumer.sh" "$TMP" <<'SOURCE_CASES'
 import copy, json, os, pathlib, re, subprocess, sys

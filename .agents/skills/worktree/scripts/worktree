@@ -155,6 +155,7 @@ source "$SCRIPT_DIR/lib/kendex-env.sh"
 # committed_settings_keys.
 CALLER_ENV_NAMES=""
 case "${1:-}" in path|exists) ;; *) CALLER_ENV_NAMES="$(compgen -e)" ;; esac
+readonly CALLER_GH_HOST="${GH_HOST:-}" CALLER_GH_REPO="${GH_REPO:-}"
 # The names worktree takes from the project's files: its own settings and
 # the private file's selector, then the list of each sibling package that
 # stands beside it: github's, which its GitHub reads take, and
@@ -518,7 +519,7 @@ unset GITHUB_READ_GH_TOKEN GITHUB_READ_GITHUB_TOKEN
 # gh treats environment tokens as host families. Bind them to the caller's
 # selected host before asking gh to use the origin's host.
 github_scope_host() { # HOST
-  local host="$1" caller_host="${GH_HOST:-}" caller_repo="${GH_REPO:-}"
+  local host="$1" caller_host="$CALLER_GH_HOST" caller_repo="$CALLER_GH_REPO"
   if [[ -z "$caller_host" && "$caller_repo" == */*/* ]] && kendex_github_valid_slug "${caller_repo#*/}"; then
     caller_host="${caller_repo%%/*}"
   fi
@@ -535,15 +536,27 @@ github_scope_host() { # HOST
 }
 
 # A host-bound credential selects its server even when gh is missing.
-# Otherwise look up the saved account locally. gh auth status can probe the
-# network. A selected account with unavailable credentials fails at its read.
+# gh config get reads the saved account offline without checking the keyring.
+# gh config list omits user. Older gh (v2.4) succeeds with empty stdout for a
+# missing key. Current gh uses exit 1 for both a missing key and a failed
+# configuration read, so only its exact missing-key result proves absence.
 # https://cli.github.com/manual/gh_config_get
+# https://github.com/cli/cli/blob/v2.102.0/pkg/cmd/config/get/get.go
 github_enterprise_selected() ( # HOST
   local host="$1" account=""
   github_scope_host "$host" || return 2
   [[ -z "${GH_ENTERPRISE_TOKEN:-}${GITHUB_ENTERPRISE_TOKEN:-}" ]] || return 0
   command -v gh >/dev/null 2>&1 || return 1
-  account="$(gh config get user --host "$host" 2>/dev/null)" || return 1
+  account="$(
+    local diagnostic="" rc=0
+    { diagnostic="$(GH_NO_UPDATE_NOTIFIER=1 gh config get user --host "$host" 2>&1 >&3)" || rc=$?; } 3>&1
+    case "$rc" in
+      (0) exit 0 ;;
+      (1) [[ "$diagnostic" != 'could not find key "user"' ]] || exit 1 ;;
+    esac
+    printf 'gh config get user for %s failed (exit %s)\n' "$host" "$rc" >&2
+    exit 2
+  )" || return "$?"
   [[ -n "$account" ]]
 )
 

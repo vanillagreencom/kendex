@@ -77,9 +77,15 @@ Match originalhost github-key-port user git exec "test %p = 443"
 CONFIG
 {
   printf '%s\n' '#!/usr/bin/env bash'
+  printf '%s\n' 'if [[ "${STUB_SSH_FAIL:-}" == 1 ]]; then exit 42; fi'
   printf 'exec %q -F %q "$@"\n' "$real_ssh" "$TMP_ROOT/ssh-config"
 } >"$TMP_ROOT/bin/ssh"
 chmod +x "$TMP_ROOT/bin/ssh"
+mkdir -p "$TMP_ROOT/no-ssh"
+for exe in bash git tr; do
+  ln -s "$(command -v "$exe")" "$TMP_ROOT/no-ssh/$exe"
+done
+ln -s "$TMP_ROOT/bin/gh" "$TMP_ROOT/no-ssh/gh"
 
 # run_resolve ENV ROOT LIB FN — call FN with ENV (a comma-separated list of
 # `env` arguments) against ROOT, after sourcing LIB. Sets OUT and RC.
@@ -141,6 +147,8 @@ table \
   'an SSH-over-443 URL names the public GitHub repository||ssh-443|rc=0 out=remote-owner/remote-repo' \
   'an SCP alias names the resolved GitHub repository||ssh-scp-alias|rc=0 out=remote-owner/remote-repo' \
   'an ssh URL alias names the resolved GitHub repository||ssh-url-alias|rc=0 out=remote-owner/remote-repo' \
+  "the configured SSH host identifies public GitHub without OpenSSH|PATH=$TMP_ROOT/no-ssh|origin-repo|rc=0 out=remote-owner/remote-repo" \
+  'an invoked SSH lookup that fails leaves the checkout unreadable|STUB_SSH_FAIL=1|origin-repo|rc=3 out=empty' \
   'an origin on another host carrying github.com in its path resolves nothing||foreign-origin|rc=1 out=empty' \
   'no GH_REPO, no gh answer and no origin resolves nothing, never a default||no-remote|rc=1 out=empty'
 

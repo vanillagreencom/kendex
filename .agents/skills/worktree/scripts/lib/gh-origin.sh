@@ -62,12 +62,9 @@ kendex_github_origin_candidate() { # ROOT configured|effective
   kendex_github_valid_slug "$slug" || return 1
 
   # OpenSSH evaluates aliases locally using the remote user and port.
+  # Git can use a transport rewrite when OpenSSH is absent.
   # https://man.openbsd.org/ssh
-  if [[ "$scheme" == ssh ]]; then
-    if ! command -v ssh >/dev/null 2>&1; then
-      printf 'ssh is required to resolve origin hostname %s\n' "$host" >&2
-      return 2
-    fi
+  if [[ "$scheme" == ssh ]] && command -v ssh >/dev/null 2>&1; then
     # OpenSSH can expand the remote login into a local Match exec command.
     if [[ -n "$user" && ! "${user%@}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
       printf 'origin has an unsupported SSH login for %s\n' "$host" >&2

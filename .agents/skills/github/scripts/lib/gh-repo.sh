@@ -8,9 +8,15 @@
 source "${BASH_SOURCE[0]%/*}/gh-origin.sh" || return
 
 # Public GitHub's owner/name for callers whose API defaults to github.com.
+# Exit 1 means inapplicable. Exit 3 carries an unreadable operation on stderr.
 kendex_github_origin_slug() { # PROJECT_ROOT
-  local candidate=""
-  candidate="$(kendex_github_origin_candidate "$1" effective)" || return "$?"
+  local candidate="" rc=0
+  candidate="$(kendex_github_origin_candidate "$1" effective)" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) return 1 ;;
+    *) return 3 ;;
+  esac
   [[ "${candidate%%/*}" == github.com ]] || return 1
   printf '%s\n' "${candidate#*/}"
 }
@@ -29,9 +35,8 @@ kendex_github_origin_slug() { # PROJECT_ROOT
 #
 # Arguments: the project root whose origin remote the fallback reads.
 # Stdout: the resolved slug, or the rejected candidate on exit 2.
-# Exit: 0 resolved, 1 nothing resolved, 2 resolved to something that is not
-# owner/name — two segments of the characters GitHub issues for an owner and a
-# repository name, around a single slash.
+# Exit: 0 resolved, 1 nothing resolved, 2 invalid owner/name as judged by
+# kendex_github_valid_slug, 3 unreadable origin with a diagnostic on stderr.
 kendex_github_resolve_gh_repo() {
   local project_root="${1:?kendex_github_resolve_gh_repo: project_root required}"
   local repo
@@ -41,7 +46,7 @@ kendex_github_resolve_gh_repo() {
   else
     repo=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)
     if [ -z "$repo" ]; then
-      repo=$(kendex_github_origin_slug "$project_root") || return 1
+      repo=$(kendex_github_origin_slug "$project_root") || return "$?"
     fi
   fi
 
