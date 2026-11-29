@@ -7114,11 +7114,22 @@ fn a_hosted_idle_retry_reports_the_previously_unread_close_out_path_once() {
     hosted_idle_close_out(FirstCloseOut::Undated);
 }
 
+#[test]
+fn a_hosted_lane_closes_when_its_merge_arrives_after_its_idle_line() {
+    if !isolated_row("a_hosted_lane_closes_when_its_merge_arrives_after_its_idle_line") {
+        return;
+    }
+    hosted_idle_close_out(FirstCloseOut::LateGone);
+    hosted_idle_close_out(FirstCloseOut::LateLive);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FirstCloseOut {
     Live,
     Refused,
     Undated,
+    LateGone,
+    LateLive,
 }
 
 fn hosted_idle_close_out(first: FirstCloseOut) {
@@ -7175,13 +7186,13 @@ exec '{ssh}' "$@"
         value,
     };
     let dated = format!("o/r#7@{merged}");
-    driver
-        .baseline
-        .apply(merge_row(if first == FirstCloseOut::Undated {
-            "o/r#7".into()
-        } else {
-            dated.clone()
-        }));
+    match first {
+        FirstCloseOut::Live | FirstCloseOut::Refused => {
+            driver.baseline.apply(merge_row(dated.clone()));
+        }
+        FirstCloseOut::Undated => driver.baseline.apply(merge_row("o/r#7".into())),
+        FirstCloseOut::LateGone | FirstCloseOut::LateLive => {}
+    }
     assert!(event_lines(&driver.pass(&fleet.read())).is_empty());
     if first == FirstCloseOut::Refused {
         std::fs::write(&refuse, "").unwrap();
@@ -7189,6 +7200,11 @@ exec '{ssh}' "$@"
     let idle = driver.pass(&fleet.read());
     let header = "EVENT idle-after-return gh-1";
     assert_eq!(event_lines(&idle), [header], "{first:?}");
+    let assert_closed = |finished: &Produced| {
+        assert_eq!(finished.failed, None);
+        assert_eq!(lines(finished), ["EVENT lane-closed issue-1", "kept=none"]);
+        assert_eq!(fleet.read().lanes[0].status, state::LaneStatus::Done);
+    };
     let owed = format!("close-out-owed item=issue-1 path={}", record.display());
     let has_owed = |produced: &Produced| lines(produced).contains(&owed);
     let assert_refused = |produced: &Produced| {
@@ -7209,11 +7225,17 @@ exec '{ssh}' "$@"
             std::fs::remove_file(&refuse).unwrap();
             driver.pass(&fleet.read())
         }
-        FirstCloseOut::Undated => {
+        FirstCloseOut::Undated | FirstCloseOut::LateLive => {
             assert_eq!(idle.failed, None);
             assert!(!has_owed(&idle));
             driver.baseline.apply(merge_row(dated));
             driver.pass(&fleet.read())
+        }
+        FirstCloseOut::LateGone => {
+            std::fs::remove_file(&record).unwrap();
+            driver.baseline.apply(merge_row(dated));
+            assert_closed(&driver.pass(&fleet.read()));
+            return;
         }
     };
     let said = lines(&told);
@@ -7239,10 +7261,7 @@ exec '{ssh}' "$@"
     assert_eq!(repeated.failed, None);
 
     std::fs::remove_file(&record).unwrap();
-    let finished = driver.pass(&fleet.read());
-    assert_eq!(finished.failed, None);
-    assert_eq!(lines(&finished), ["EVENT lane-closed issue-1", "kept=none"]);
-    assert_eq!(fleet.read().lanes[0].status, state::LaneStatus::Done);
+    assert_closed(&driver.pass(&fleet.read()));
 }
 
 #[test]
