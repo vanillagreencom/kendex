@@ -1332,11 +1332,15 @@ jobs:
               continue
             fi
             units=0
+            simulate_warm_build=false
             while read -r kind name executable; do
               listing="$("$executable" --list --format terse </dev/null)" || { echo "$manifest list $kind $name" >>"$out/failed"; continue; }
               has_test "$listing" || continue
               if [ "$kind" = lib ]; then
                 unit "$package.lib" cargo test --locked --manifest-path "$manifest" --lib
+              elif [ "$package/$kind/$name" = agent-runtime/test/integration ]; then
+                simulate_warm_build=true
+                unit "$package.$kind.$name" bash -c 'cd -- "$1" && exec "$2"' _ "${manifest%/*}" "$executable"
               else
                 unit "$package.$kind.$name" cargo test --locked --manifest-path "$manifest" "--$kind" "$name"
               fi
@@ -1355,6 +1359,16 @@ jobs:
                 fi
                 ;;
             esac
+            # Exercise the debug-only restore even on a cache miss. The
+            # compiled integration binary runs without a second Cargo call.
+            target_tmp="${manifest%/*}/target/tmp"
+            if "$simulate_warm_build"; then
+              if [ -e "$target_tmp" ] || [ -L "$target_tmp" ]; then rmdir -- "$target_tmp"; fi
+              printf 'runtime-warm-build: package=%s build=ready target/tmp=absent\n' "$package"
+            fi
+            # A fresh Cargo build creates this directory. A restored build
+            # can reuse the test executables without creating it again.
+            mkdir -p -- "$target_tmp"
             [ "$units" -gt 0 ] || echo "$manifest no-test ${args[*]-}" >>"$out/failed"
           done
           bash skills/orch/tests/run-all.sh --battery "$RUNNER_TEMP/rust-targets/tests" || echo "run-all.sh exit=$?" >>"$out/failed"
