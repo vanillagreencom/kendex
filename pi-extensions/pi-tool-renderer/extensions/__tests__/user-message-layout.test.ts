@@ -5,6 +5,7 @@ import { useWorld } from "./helpers/world.js";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { clearPackageConfigCache } from "../tool-renderer/package-config.js";
+import { stableRenderWidth } from "../tool-renderer/ansi.js";
 
 const world = useWorld();
 
@@ -67,13 +68,45 @@ test("user Markdown reuses one layout and invalidates for width, content, themes
 	}
 });
 
-test("user layouts bypass oversized content and drop old component layouts at the count bound", () => {
+test("user layouts bypass oversized content and keep every message's layout past 256 messages", () => {
 	const theme = { fg: (_token: string, text: string) => text };
 	const component = { text: "first", markdownTheme: getMarkdownTheme() };
 	const first = __test.renderRawUserMessageLines(component, 80, theme);
-	for (let index = 0; index < 256; index++) __test.renderRawUserMessageLines({ text: "next", markdownTheme: component.markdownTheme }, 80, theme);
-	expect(__test.renderRawUserMessageLines(component, 80, theme)).not.toBe(first);
+	for (let index = 0; index < 600; index++) __test.renderRawUserMessageLines({ text: "next", markdownTheme: component.markdownTheme }, 80, theme);
+	expect(__test.renderRawUserMessageLines(component, 80, theme)).toBe(first);
 	component.text = "a".repeat(64 * 1024 + 1);
 	const oversized = __test.renderRawUserMessageLines(component, 80, theme);
 	expect(__test.renderRawUserMessageLines(component, 80, theme)).not.toBe(oversized);
+});
+
+test("framed user cards are reused while their lines and width match and the frame fits the cache", () => {
+	const theme = { fg: (_token: string, text: string) => text };
+	const ui = { theme };
+	class Message {
+		text = "hello";
+		markdownTheme = getMarkdownTheme();
+		render(_width = 60) { return ["upstream"]; }
+	}
+	const handlers = new Map<string, (...args: unknown[]) => void>();
+	installUserMessageRenderer({ on: (event: string, handler: (...args: unknown[]) => void) => handlers.set(event, handler) } as never, Message);
+	const component = new Message();
+	try {
+		handlers.get("session_start")!({}, { cwd: world().cwd, hasUI: true, ui });
+		const first = component.render(60);
+		expect(component.render(60)).toBe(first);
+		expect(component.render(50)).not.toBe(first);
+		component.text = "changed";
+		expect(component.render(50).join("\n")).toContain("changed");
+
+		component.text = "short  \n".repeat(500) + "last";
+		const width = 120;
+		const rawWidth = stableRenderWidth(width, world().cwd) - 2;
+		const raw = __test.renderRawUserMessageLines(component, rawWidth, theme, world().cwd);
+		const oversized = component.render(width);
+		expect(oversized.reduce((size, line) => size + line.length, 0)).toBeGreaterThan(65_536);
+		expect(__test.renderRawUserMessageLines(component, rawWidth, theme, world().cwd)).toBe(raw);
+		expect(component.render(width)).not.toBe(oversized);
+	} finally {
+		handlers.get("session_shutdown")!();
+	}
 });
