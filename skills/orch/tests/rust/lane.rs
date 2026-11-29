@@ -825,7 +825,7 @@ fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
 /// starts and ordinary resumes still see the cap, even for the closed item.
 #[test]
 fn a_confirmed_wall_close_allows_its_replacement_at_and_over_the_cap() {
-    for cap in ["2", "1"] {
+    for (cap, expired) in [("3", false), ("2", false), ("1", false), ("2", true)] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let runner = Runner::new(&server, "stub-confirm");
@@ -868,11 +868,20 @@ fn a_confirmed_wall_close_allows_its_replacement_at_and_over_the_cap() {
         for unrelated in [launch_request("KEN-FRESH", work), replacement.clone()] {
             let denied = reply(&op(&unrelated));
             assert_eq!(denied["refusal"]["key"], "cap-reached", "{denied}");
-            assert_eq!(refusal_fields(&denied)["occupancy"], "2", "{denied}");
+            assert_eq!(refusal_fields(&denied)["occupancy"], "3", "{denied}");
             assert_eq!(refusal_fields(&denied)["cap"], cap, "{denied}");
         }
 
         replacement["exclude_account"] = json!(old);
+        if expired {
+            let mut fleet = runner.fleet();
+            fleet["lanes"][0]["reservation"]["until"] = json!("2026-01-29T15:00:00Z");
+            runner.write_fleet(&fleet);
+            let denied = reply(&op(&replacement));
+            assert_eq!(denied["refusal"]["key"], "cap-reached", "{denied}");
+            assert_eq!(refusal_fields(&denied)["occupancy"], "2", "{denied}");
+            continue;
+        }
         let out = op(&replacement);
         let answer = reply(&out);
         assert_eq!(answer["ok"], true, "cap={cap}: {answer}");

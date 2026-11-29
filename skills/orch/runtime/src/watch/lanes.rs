@@ -80,7 +80,7 @@ use super::Produced;
 use super::baseline::{Baseline, Change};
 use super::events::Event;
 use super::hosted::{self, Answer, Capabilities, Files, HostStatus, Hosts, PaneKind, Status};
-use super::overseer::{RelaunchPending, relaunch_command, relaunch_pending};
+use super::overseer::{RelaunchPending, RelaunchRoute, relaunch_command, relaunch_pending};
 use super::verifying::is_reading_lane;
 use super::wake;
 use crate::effects::relaunch::{Close as RecordClose, Relaunch as RecordRelaunch};
@@ -2245,7 +2245,14 @@ fn restart_exited(obs: &Observed, pass: &Pass, out: &mut Produced) {
         args: relaunch_args(pass, close, &launch),
     };
     let account = account.unwrap_or_else(|| "-".to_owned());
-    match start_recovery(obs, pass, recovery, &account, &account, None) {
+    match start_recovery(
+        obs,
+        pass,
+        recovery,
+        &account,
+        &account,
+        RelaunchRoute::Restart,
+    ) {
         Ok(()) => out
             .changes
             .push(set(RESTART_ROW, lane, format!("started|{attempt}|{death}"))),
@@ -2269,12 +2276,21 @@ fn move_provider(
         harness,
         to,
         Leaves::Provider,
-        RecoveryReason::UsageLimit,
+        RecoveryReason::ProviderStop,
         None,
         pass,
     )
     .map_err(|cause| format!("context-unavailable cause={cause}"))?;
-    start_recovery(obs, pass, recovery, &to.account, &spent, Some(note))
+    start_recovery(
+        obs,
+        pass,
+        recovery,
+        &to.account,
+        &spent,
+        RelaunchRoute::Provider {
+            note: note.to_owned(),
+        },
+    )
 }
 
 /// A line's key with the note the line carries, so a changed note is news
@@ -2967,7 +2983,17 @@ fn route(
         Some(spent),
         pass,
     ) {
-        Ok(recovery) => match start_recovery(obs, pass, recovery, &to.account, spent, None) {
+        Ok(recovery) => match start_recovery(
+            obs,
+            pass,
+            recovery,
+            &to.account,
+            spent,
+            RelaunchRoute::Wall {
+                lane: lane.clone(),
+                session_since: obs.lane.session_since.clone(),
+            },
+        ) {
             Ok(()) => Routed::Relaunched { tell },
             Err(reason) => refused(notes, &reason),
         },
@@ -3295,39 +3321,14 @@ fn moved_start_brief(lane: &Lane, harness: Harness) -> Result<String, String> {
     ))
 }
 
-/// The runtime's own argv for a relaunch's requests through the one shell
-/// word, each exiting by its effect's outcome, never by its admission
-/// alone: the launch is asked only once the close's effect did not fail
-/// (an unconfirmed close leaves the launch's own transition to refuse a
-/// lane whose harness still runs), and the launch's status is the chain's:
-/// a replacement whose effect failed, or whose outcome is still open,
-/// leaves the status the outcome reader says or settles from the launch's
-/// intent. A close an earlier relaunch confirmed is not sent again.
+/// The detached wrapper applies the optional close before the replacement.
 fn relaunch_args(pass: &Pass, close: Option<&Path>, launch: &Path) -> Vec<String> {
-    let entry = pass.scripts.join("orch-runtime").display().to_string();
-    let state = pass.state_dir.display().to_string();
-    let launch = launch.display().to_string();
-    match close {
-        Some(close) => vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            "\"$1\" --state-dir \"$2\" op --fleet --effect-exit --request \"$3\"; rc=$?; [ \"$rc\" -eq 0 ] || [ \"$rc\" -eq 75 ] || exit \"$rc\"; exec \"$1\" --state-dir \"$2\" op --fleet --effect-exit --request \"$4\"".to_owned(),
-            "wall-relaunch".to_owned(),
-            entry,
-            state,
-            close.display().to_string(),
-            launch,
-        ],
-        None => vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            "exec \"$1\" --state-dir \"$2\" op --fleet --effect-exit --request \"$3\"".to_owned(),
-            "wall-relaunch".to_owned(),
-            entry,
-            state,
-            launch,
-        ],
-    }
+    vec![
+        pass.scripts.join("orch-runtime").display().to_string(),
+        pass.state_dir.display().to_string(),
+        close.map_or_else(String::new, |close| close.display().to_string()),
+        launch.display().to_string(),
+    ]
 }
 
 /// Start a composed relaunch of the observed lane: a hosted lane of any
@@ -3345,7 +3346,7 @@ fn start_recovery(
     recovery: Recovery,
     to: &str,
     spent: &str,
-    note: Option<&str>,
+    route: RelaunchRoute,
 ) -> Result<(), String> {
     let lane = &obs.name;
     let host = hosted::host_of(obs.lane);
@@ -3379,7 +3380,7 @@ fn start_recovery(
         marker,
         log,
     };
-    relaunch.args = relaunch_command(&relaunch, note, recovery.args);
+    relaunch.args = relaunch_command(&relaunch, route, recovery.args);
     if let Err(cause) = (pass.route.start)(&relaunch) {
         return Err(match std::fs::remove_file(&relaunch.marker) {
             Ok(()) => format!("launch-failed cause={cause}"),
