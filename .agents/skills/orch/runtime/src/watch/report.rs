@@ -3,6 +3,7 @@
 
 use agent_runtime::intent::{EffectOp, Intent};
 use agent_runtime::record::Document;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use crate::error::{Error, Result};
 use crate::mailbox::{Mailbox, Refusal};
 use crate::settings::{LINEAR_TEAM_KEY, Settings};
 use crate::state::{self, Lane, LaneStatus};
+use crate::watch::github::Completion;
 use crate::watch::tracker::{Answered, TrackerInventory};
 use crate::watch::{Body, Change, Event, Produced, Runner, Tick};
 
@@ -381,22 +383,34 @@ fn window(ctx: &Context, doc: &Document, session_start: Option<u64>) -> Result<W
     })
 }
 
-fn completions(
+struct Landing<'a> {
+    completion: Completion,
+    direct_row: Option<&'a Value>,
+}
+
+fn fleet_log(doc: &Document) -> &[Value] {
+    doc.get("fleet_log")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn completions<'a>(
     ctx: &Context,
-    doc: &Document,
+    doc: &'a Document,
     since: u64,
     now: u64,
-) -> Result<Vec<super::github::Completion>> {
+) -> Result<Vec<Landing<'a>>> {
     let gh = super::github::handle(&ctx.gh);
     let lanes = lanes(doc)?;
     let repos = super::github::repositories(&ctx.repos, &lanes, &ctx.settings);
-    let mut rows = super::github::report_merges(&gh, &repos, &lanes, since, now)?;
-    for row in doc
-        .get("fleet_log")
-        .and_then(Value::as_array)
+    let mut rows: Vec<_> = super::github::report_merges(&gh, &repos, &lanes, since, now)?
         .into_iter()
-        .flatten()
-    {
+        .map(|completion| Landing {
+            completion,
+            direct_row: None,
+        })
+        .collect();
+    for row in fleet_log(doc) {
         if field(row, "kind") != Some("cycle") {
             continue;
         }
@@ -407,16 +421,19 @@ fn completions(
             continue;
         };
         if at >= since && at < now && text.starts_with("cycle item=") && text.contains(" commit=") {
-            rows.push(super::github::Completion {
-                item: field(row, "item").unwrap_or("-").to_owned(),
-                repo: String::new(),
-                number: 0,
-                at,
-                title: "direct push".to_owned(),
+            rows.push(Landing {
+                completion: Completion {
+                    item: field(row, "item").unwrap_or("-").to_owned(),
+                    repo: String::new(),
+                    number: 0,
+                    at,
+                    title: "direct push".to_owned(),
+                },
+                direct_row: Some(row),
             });
         }
     }
-    rows.sort_by_key(|r| r.at);
+    rows.sort_by_key(|r| r.completion.at);
     Ok(rows)
 }
 
@@ -555,6 +572,7 @@ pub struct Count {
     doc: Document,
     marker: u64,
     floor: u64,
+    fleet: PathBuf,
 }
 
 pub fn due(ctx: &Context, now: u64, session: Option<&Session>) -> Result<Option<String>> {
@@ -623,32 +641,68 @@ pub fn cadence(ctx: &Context, now: u64, session: Option<&Session>) -> Result<Cad
         policy,
         doc,
         marker,
+        fleet: session
+            .and_then(|session| session.fleet.clone())
+            .unwrap_or_else(|| ctx.fleet.clone()),
     }))
 }
 
-/// The landed-item count: distinct items landed in the window, each
-/// landing's item and the items joined to its lane, one recent item enough
-/// where the lookback cut an older window.
+/// The landed-item count: distinct items landed in the window, including
+/// those joined to a completed phase. One recent item is enough where the
+/// lookback cut an older window.
 pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
     let Count {
         policy,
         doc,
         marker,
         floor,
+        fleet,
     } = owed;
     let rows = completions(ctx, &doc, floor, now)?;
     let lanes = lanes(&doc)?;
-    let count = rows
-        .iter()
-        .flat_map(|r| {
-            let joined = lanes
-                .iter()
-                .filter(|l| l.item == r.item)
-                .flat_map(|l| l.carried.iter().map(|c| c.item.as_str()));
-            std::iter::once(r.item.as_str()).chain(joined)
-        })
-        .collect::<BTreeSet<_>>()
-        .len() as u64;
+    let mut items = BTreeSet::new();
+    let fleet_repo = LazyCell::new(|| {
+        let resolver = crate::repo::resolver(&ctx.settings.roots.project);
+        let dir = fleet.parent().filter(|dir| !dir.as_os_str().is_empty());
+        crate::repo::origin(&resolver, dir.unwrap_or(Path::new("."))).ok()
+    });
+    for landing in &rows {
+        let completion = &landing.completion;
+        items.insert(completion.item.as_str());
+        let row = landing.direct_row.or_else(|| {
+            let delivery = format!("pr={}", completion.number);
+            fleet_log(&doc).iter().rev().find(|row| {
+                if row.get("carried_items").is_none()
+                    || state::cycle_summary(row)
+                        != Some((completion.item.as_str(), delivery.as_str()))
+                {
+                    return false;
+                }
+                let repo = match row.get("repo") {
+                    Some(repo) => repo.as_str(),
+                    // The legacy cycle recorder read an unqualified PR in
+                    // the fleet's checkout. Its origin can prove that scope.
+                    None => fleet_repo.as_deref(),
+                };
+                repo.is_some_and(|repo| repo.eq_ignore_ascii_case(&completion.repo))
+            })
+        });
+        if let Some(snapshot) = row.and_then(|row| row.get("carried_items")) {
+            let bad_snapshot =
+                || unjudged(&[("cause", "cycle-carried-items"), ("item", &completion.item)]);
+            for item in snapshot.as_array().ok_or_else(bad_snapshot)? {
+                items.insert(item.as_str().ok_or_else(bad_snapshot)?);
+            }
+        } else {
+            items.extend(
+                lanes
+                    .iter()
+                    .filter(|lane| lane.item == completion.item)
+                    .flat_map(|lane| lane.carried.iter().map(|carried| carried.item.as_str())),
+            );
+        }
+    }
+    let count = items.len() as u64;
     Ok(
         (count >= policy.issues || (floor > marker && count > 0)).then(|| {
             format!(
@@ -1092,14 +1146,14 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             if rows.is_empty() {
                 out.push_str("- None recorded in the window.\n");
             }
-            for super::github::Completion {
-                item,
-                repo,
-                number,
-                title,
-                ..
-            } in rows
-            {
+            for landing in rows {
+                let Completion {
+                    item,
+                    repo,
+                    number,
+                    title,
+                    ..
+                } = landing.completion;
                 let state = if verifying.contains(&item) {
                     "; Verifying"
                 } else {

@@ -1085,6 +1085,20 @@ impl CycleRow {
     }
 }
 
+/// The item and leading delivery token of a cycle summary, as
+/// `ops::cycle::line_of` writes it. Diagnostic rows have no delivery.
+pub(crate) fn cycle_summary(row: &Value) -> Option<(&str, &str)> {
+    if row.get("kind")?.as_str()? != "cycle" {
+        return None;
+    }
+    let item = row.get("item")?.as_str()?;
+    let mut words = row.get("text")?.as_str()?.split_ascii_whitespace();
+    if words.next()? != "cycle" || words.next()?.strip_prefix("item=")? != item {
+        return None;
+    }
+    Some((item, words.next()?))
+}
+
 /// The model class an assignment runs at: kendex's four class words, in
 /// descending order, ASCII case folded as kendex's `ModelClass::parse`
 /// folds them. kendex's parser also takes the Claude family names

@@ -1835,9 +1835,67 @@ fn union(a: &[String], b: &[String]) -> Vec<String> {
 
 const JOIN_PHASE: &str = "join_phase";
 
+/// Preserve membership on the retiring phase's completion before reusing
+/// its lane row. The close recorded the delivery in both the lane's
+/// cycle and its fleet-log summary. The latest matching summary is the
+/// one owned by that cycle, even for cycle records without stamps.
+fn snapshot_carried(path: &Path, doc: &mut Document, index: usize) -> Result<()> {
+    let lane = lane_doc_mut(path, doc, index)?;
+    let (Some(item), Some(cycle)) = (lane.get("item").and_then(Value::as_str), lane.get("cycle"))
+    else {
+        return Ok(());
+    };
+    let (delivery, repo) = if let Some(commit) = cycle.get("commit").and_then(Value::as_str) {
+        (format!("commit={commit}"), None)
+    } else if let Some(pr) = cycle.get("pr").and_then(Value::as_u64) {
+        (
+            format!("pr={pr}"),
+            cycle.get("repo").and_then(Value::as_str).map(str::to_owned),
+        )
+    } else {
+        return Ok(());
+    };
+    let item = item.to_owned();
+    let carried = record::field::<Vec<Carried>>(path, lane, "carried")?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| Value::String(entry.item))
+        .collect();
+    let Some(row) = doc
+        .get_mut("fleet_log")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|row| {
+            state::cycle_summary(row) == Some((item.as_str(), delivery.as_str()))
+                && (delivery.starts_with("commit=")
+                    || row.get("repo").is_none_or(|recorded| {
+                        recorded
+                            .as_str()
+                            .zip(repo.as_deref())
+                            .is_some_and(|(recorded, repo)| recorded.eq_ignore_ascii_case(repo))
+                    }))
+        })
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    if !row.contains_key("carried_items") {
+        record::set(row, "carried_items", Value::Array(carried));
+        if !row.contains_key("repo")
+            && let Some(repo) = repo
+        {
+            record::set(row, "repo", repo);
+        }
+    }
+    Ok(())
+}
+
 /// Record a fresh phase's admission. A same-phase relaunch keeps its
 /// carried work and delivery namespace by leaving this writer alone.
 pub(super) fn record(path: &Path, doc: &mut Document, index: usize, judged: &Judged) -> Result<()> {
+    snapshot_carried(path, doc, index)?;
     let lane = lane_doc_mut(path, doc, index)?;
     // A previous admission or join has already written one of these
     // fields. Its directives may still stand in this mailbox, even if a
