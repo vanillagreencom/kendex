@@ -55,7 +55,7 @@ set -euo pipefail
 printf '%s\n' "$*" >>"$GH_LOG"
 case "${1:-}:${2:-}" in
   api:repos/*)
-    if [[ "$2" != "repos/$GH_SLUG" ]]; then
+    if [[ "${GH_HOST:-}" != github.com || "$2" != "repos/$GH_SLUG" ]]; then
       printf 'foreign\n'
     elif [[ "$GH_DEFAULT" == FAIL ]]; then
       echo "gh: Not Found (HTTP 404)" >&2
@@ -126,7 +126,7 @@ mutant() { # NAME FROM TO [NEXT]
   cat -- "$TMP_ROOT/$1.edit" >"$script"
 }
 # shellcheck disable=SC2016 # each line is the script's own text, not expanded
-mutant read '    answer="$(github_read worktree_github_default_branch 2>&1)" || rc=$?' '    answer=main'
+mutant read '        answer="$(github_read worktree_github_default_branch 2>&1)" || rc=$?' '        answer=main'
 # shellcheck disable=SC2016 # each line is the script's own text, not expanded
 mutant uncalled '    resolve_default_branch || exit 1' '    :' \
   '    # A default branch GitHub names can exist only as origin/NAME, after the'
@@ -135,7 +135,7 @@ mutant eager-create '    [[ -z "$BRANCH" ]] || resolve_default_branch || exit 1'
   '    if [[ -n "$BRANCH" && "$BRANCH" == "$DEFAULT_BRANCH" ]]; then'
 # shellcheck disable=SC2016 # each line is the script's own text, not expanded
 mutant authed '  if [[ -n "${WORKTREE_DEFAULT_BRANCH:-}" ]]; then' \
-  '  github_read_auth; if [[ -n "${WORKTREE_DEFAULT_BRANCH:-}" ]]; then' \
+  '  github_ownership_repo && github_read_auth; if [[ -n "${WORKTREE_DEFAULT_BRANCH:-}" ]]; then' \
   '    DEFAULT_BRANCH="$WORKTREE_DEFAULT_BRANCH"'
 
 # --- the rows -------------------------------------------------------------------
@@ -178,7 +178,7 @@ done <<'ROWS'
 GitHub's default branch is the one the forge is asked about|real|GH_SLUG=acme/widgets GH_DEFAULT=develop|1|worktree-unmerged: lonely|1|develop
 a hint gh writes to stderr beside the answer leaves GitHub's default branch the answer|real|GH_SLUG=acme/widgets GH_DEFAULT=develop GH_HINT=1|1|worktree-unmerged: lonely|1|develop
 must-fail: with the read replaced by main, develop's repository is asked about main|read|GH_SLUG=acme/widgets GH_DEFAULT=develop|1|worktree-unmerged: lonely|0|main
-a GH_REPO naming another repository still reads this checkout's default branch|real|GH_SLUG=acme/widgets GH_DEFAULT=develop GH_REPO=other/elsewhere|1|worktree-unmerged: lonely|1|develop
+a GH_HOST and GH_REPO naming another server and repository still read this checkout's default branch|real|GH_SLUG=acme/widgets GH_DEFAULT=develop GH_HOST=other.example GH_REPO=other/elsewhere|1|worktree-unmerged: lonely|1|develop
 WORKTREE_DEFAULT_BRANCH overrides, and GitHub is not asked|real|GH_SLUG=acme/widgets GH_DEFAULT=develop WORKTREE_DEFAULT_BRANCH=trunk|1|worktree-unmerged: lonely|0|trunk
 a default branch GitHub cannot name warns and takes git's record of origin's HEAD|real|GH_SLUG=acme/widgets GH_DEFAULT=FAIL|1|worktree-default-branch-unreadable: <root>;worktree-unmerged: lonely|1|main
 a checkout with no GitHub repository takes git's record of origin's HEAD|real|GH_SLUG=- GH_DEFAULT=develop|1|worktree-unmerged: lonely|0|-
