@@ -457,9 +457,8 @@ impl Harness {
         }
     }
 
-    /// The context capacity a harness declares for a model, in tokens: the
-    /// model limit used by orch's full-window check. An adapter's measured
-    /// window can set an earlier handoff mark. Claude Code's table is
+    /// The fallback context capacity for a model, in tokens. A session's
+    /// declared limit takes precedence. The fleet's Claude fallback table is
     /// `CLAUDE_CONTEXT_CAPACITY`, walked in order on the lowercased model,
     /// the first row that matches, the default for a model matching none:
     /// an exact id first, so a model with a measured window is read at it,
@@ -482,6 +481,34 @@ impl Harness {
             Harness::Codex | Harness::Copilot | Harness::Pi => None,
         }
     }
+}
+
+/// Accept a declared maximum where Claude Code's rules for recognized and
+/// unrecognized IDs agree. The hook's transcript supplies a model name but
+/// cannot tell how the running Claude Code resolved it, including gateway
+/// mappings. `DISABLE_COMPACT` is required for recognized IDs, and a visible
+/// `[1m]` can override a lower maximum for unrecognized IDs.
+/// https://code.claude.com/docs/en/model-config#which-ids-claude_code_max_context_tokens-applies-to
+pub(crate) fn claude_declared_context_capacity(
+    model: &str,
+    max_tokens: &str,
+    disable_compact: bool,
+    disable_1m: bool,
+) -> Option<u64> {
+    if model.is_empty() || !disable_compact {
+        return None;
+    }
+    // Claude Code documents digit separators and scientific notation for
+    // numeric environment variables. Keep the count in its safe integer range.
+    let tokens: f64 = max_tokens.trim().replace('_', "").parse().ok()?;
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    if tokens.fract() != 0.0 || !(1.0..=MAX_SAFE_INTEGER).contains(&tokens) {
+        return None;
+    }
+    if tokens < 1_000_000.0 && !disable_1m && model.to_ascii_lowercase().contains("[1m]") {
+        return None;
+    }
+    Some(tokens as u64)
 }
 
 pub(crate) fn claude_settings(compaction_off: bool, bypass_consent: bool) -> String {
@@ -586,7 +613,7 @@ impl ModelMatch {
     }
 }
 
-/// Claude Code's declared capacity per model, in the order the walk reads
+/// The fleet's fallback capacity per Claude model, in the order the walk reads
 /// them: the ids with a measured 1,000,000-token window before the family
 /// that would read them at 200,000.
 const CLAUDE_CONTEXT_CAPACITY: [(ModelMatch, u64); 7] = [
@@ -599,7 +626,7 @@ const CLAUDE_CONTEXT_CAPACITY: [(ModelMatch, u64); 7] = [
     (ModelMatch::Family("haiku"), 200_000),
 ];
 
-/// Claude Code's capacity for a model matching no row of the table.
+/// The fleet's fallback for a Claude model matching no row of the table.
 const CLAUDE_CONTEXT_DEFAULT: u64 = 200_000;
 
 impl fmt::Display for Harness {
@@ -866,6 +893,34 @@ const COMM_LEN: usize = 15;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claude_declaration_is_used_only_where_settings_allow_it() {
+        let rows = [
+            ("claude-haiku-4-5", "400000", true, false, Some(400_000)),
+            ("claude-haiku-4-5", "400000", false, false, None),
+            ("my-gateway-opus", "400000", false, false, None),
+            ("my-gateway-opus[1M]", "400000", true, false, None),
+            ("my-gateway-opus[1M]", "400_000", true, true, Some(400_000)),
+            (
+                "my-gateway-opus[1M]",
+                "1_200_000",
+                true,
+                false,
+                Some(1_200_000),
+            ),
+            ("my-gateway-opus", "4e5", true, false, Some(400_000)),
+            ("my-gateway-opus", "0", true, false, None),
+            ("my-gateway-opus", "invalid", true, false, None),
+        ];
+        for (model, tokens, disable_compact, disable_1m, expected) in rows {
+            assert_eq!(
+                claude_declared_context_capacity(model, tokens, disable_compact, disable_1m),
+                expected,
+                "{model} {tokens} {disable_compact} {disable_1m}"
+            );
+        }
+    }
 
     /// The rows are the spellings orch records: a measured id, a family word
     /// inside a full id or a class alias, a measured id with the `[1m]`

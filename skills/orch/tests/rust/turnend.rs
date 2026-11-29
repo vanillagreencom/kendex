@@ -2336,6 +2336,40 @@ impl World {
     }
 }
 
+#[test]
+fn a_claude_turn_end_records_and_uses_the_sessions_declared_window() {
+    let world = World::launched();
+    let model = "claude-haiku-4-5";
+    let transcript = world.transcript("t.jsonl", &[claude_usage(model, 210_000)]);
+    let payload = json!({"session_id": "s1", "transcript_path": transcript}).to_string();
+    for (flag, window, source, code) in [
+        (
+            "DISABLE_COMPACT",
+            400_000,
+            json!("CLAUDE_CODE_MAX_CONTEXT_TOKENS"),
+            0,
+        ),
+        ("DISABLE_AUTO_COMPACT", 200_000, Value::Null, 2),
+    ] {
+        let out = world.turn_in(
+            &world.lane,
+            &world.hooks("claude"),
+            &[],
+            &payload,
+            &[
+                (flag, "1"),
+                ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "400000"),
+                ("ORCH_HANDOFF_CONTEXT_PCT", "80"),
+            ],
+        );
+        let record = world.record();
+        assert_eq!(record["window"], window, "{flag}");
+        assert_eq!(record["model"], model, "{flag}");
+        assert_eq!(record["capacity_source"], source, "{flag}");
+        assert_eq!(out.code, code, "{flag}: {}", out.stderr);
+    }
+}
+
 /// The record a lane's turn end leaves, and the context mark judged on it:
 /// a reading below the mark passes and is recorded; one strictly past the
 /// share of the window, or at the token count the setting names, whichever

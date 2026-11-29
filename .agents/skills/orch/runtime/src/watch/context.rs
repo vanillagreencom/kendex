@@ -23,6 +23,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use agent_runtime::clock;
+use agent_runtime::context::CLAUDE_DECLARED_WINDOW_SOURCE;
 use agent_runtime::harness::Harness;
 use agent_runtime::reading::Reading;
 use serde_json::{Map, Value};
@@ -166,14 +167,20 @@ impl ContextRecord {
         ))
     }
 
-    /// Whether the session has filled a known hard limit. A Claude record
-    /// can carry its auto-compact point, so prefer the named model's capacity.
-    /// A Claude record with no model can still give its limit, as Codex and Pi
-    /// do. Copilot can compact at its window. `None` if a reading is absent.
+    /// Whether the session has filled a known hard limit. A Claude window
+    /// sourced from the session's declaration is its hard limit. An older
+    /// or unsourced Claude record can carry the auto-compact point, so use
+    /// the model fallback where possible. Copilot can compact at its window.
+    /// `None` if a reading is absent.
     pub fn window_full(&self, harness: Harness) -> Option<bool> {
         let window = self.window.filter(|w| *w > 0);
         let limit = match harness {
             Harness::Copilot => return Some(false),
+            Harness::Claude
+                if self.capacity_source.as_deref() == Some(CLAUDE_DECLARED_WINDOW_SOURCE) =>
+            {
+                window
+            }
             Harness::Claude => self
                 .model
                 .as_deref()
@@ -464,6 +471,13 @@ mod tests {
         );
         for (tokens, full) in [(970_000, false), (1_000_000, true)] {
             let reading = record(tokens, Some(967_000), Some("claude-fable-5-2"));
+            assert_eq!(reading.window_full(Harness::Claude), Some(full), "{tokens}");
+        }
+        for (tokens, full) in [(399_999, false), (400_000, true)] {
+            let reading = ContextRecord {
+                capacity_source: Some(CLAUDE_DECLARED_WINDOW_SOURCE.to_owned()),
+                ..record(tokens, Some(400_000), Some("claude-haiku-4-5"))
+            };
             assert_eq!(reading.window_full(Harness::Claude), Some(full), "{tokens}");
         }
         assert_eq!(
