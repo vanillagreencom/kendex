@@ -16,10 +16,7 @@ Actions:
   list       List comments on an issue
   bulk-list  List the comments of several issues in one read
   bulk-get   Read comment URLs by comment ID
-  owner-requests  Complete owner-mentioned requests in the assigned, labelled view
-  owner-questions ISSUE --email EMAIL  Read possible questions awaiting a ruling
-  owner-questions --id ASK  The question comment ID reserved for the ask, as a JSON
-                        string, read offline
+  owner-questions --id ASK  Read the legacy comment ID for a retained mailbox ask
   create     Create a new comment
   react COMMENT_ID --emoji NAME  Add your reaction to a comment
   update  Update an existing comment
@@ -50,24 +47,11 @@ Bulk Get:
                         One object keyed by comment ID, with a url field in
                         each value. Absent comments have no entry.
 
-Owner Requests:
-  comments.sh owner-requests --email EMAIL --label LABEL
-                        Jarvis's canonical request projection. Uses the
-                        exact-email resolver, existing issues filters and
-                        complete comment reader. Preserves every distinct
-                        request mentioning that user's canonical profile URL.
-                        A successful complete read defines current view
-                        membership; failed reads publish no partial result.
-                        closed_items names each item whose state type is
-                        closed.
-
 Create Options:
   --body <text>         Comment body (required unless --body-file or --attach is set)
   --body-file <path>    Read comment body from file (preferred for markdown)
   --parent <id>         Parent comment ID for replies
-  --no-attribution      Post the body as supplied, with no attribution line,
-                        so its first line is the caller's: an owner ask
-                        opens with the owner's mention
+  --no-attribution      Post the body as supplied, with no attribution line
   --id <uuid>           The new comment's own ID, a UUID v4 the caller mints.
                         Linear keeps an ID unique, so a create resent after an
                         unconfirmed answer cannot post a second comment; read
@@ -108,27 +92,16 @@ Examples:
   comments.sh delete <comment-id>
 EOF
 }
-case "${1:-help}" in help|--help|-h) show_help; exit 0 ;; esac
+case "${1:-help}" in
+    help|--help|-h) show_help; exit 0 ;;
+    owner-questions) LINEAR_SKIP_API_KEY_RESOLUTION=1 ;;
+esac
 
 source "$SCRIPT_DIR/../lib/common.sh"
 source "$SCRIPT_DIR/../lib/attachments.sh"
 
 # Ruling UUIDs flip the high bit, outside this reserved question prefix.
 readonly OWNER_QUESTION_PREFIX=a54c6f77-50d1
-readonly OWNER_RULING_JQ='def comment_uuid:
-  type == "string" and test("\\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\z");
-def ruling_id:
-  if comment_uuid then
-    .[0:1] as $first | ("0123456789abcdef" | index($first)) as $at | "89abcdef01234567"[$at:$at+1] + .[1:]
-  else null end;
-def ruling_body:
-  gsub("\r\n"; "\n") | sub("\\n+\\z"; "") | split("\n")
-  | if .[0] == "This question closed with no answer." then length == 1
-    else .[0] | IN("This question closed on its answer.", "This question closed on your answer.",
-      "This question closed at its deadline with no answer, so its recommendation stands.") end;
-def owner_ruling:
-  (.parent_id | ruling_id) as $id | $id != null and .id == $id and (.body | ruling_body);
-def mentions($url): [scan("https?://[^\\s<>\"()\\[\\]]+") | sub("[.,;!?]+$"; "")] | index($url) != null;'
 
 owner_question_id() {
     local hash hash_command=(shasum -a 256)
@@ -255,6 +228,7 @@ bulk_list_comments() {
                         updatedAt
                         user { name email }
                         user { id }
+                        botActor { id }
                         parent { id }
                         url
                     }
@@ -262,11 +236,31 @@ bulk_list_comments() {
     local result
     result=$(linear_issue_refs_read "$fields" "$id_json") || return 1
 
-    jq -s --arg format "$FORMAT" "$COMMENT_SAFE_JQ$OWNER_RULING_JQ"'
+    local listing
+    listing=$(jq -s --arg format "$FORMAT" "$COMMENT_SAFE_JQ$OWNER_RULING_JQ"'
         .[0] as $ids | .[1].refs as $refs
         | (.[1].nodes | map({key: .identifier, value: .comments.nodes}) | from_entries) as $read
         | reduce $ids[] as $i ({}; .[$i] = $read[$refs[$i]])
-        | if $format == "raw" then . else map_values(map(comment_safe | .ruling = owner_ruling)) end' <<<"$id_json"$'\n'"$result"
+        | if $format == "raw" then . else map_values(map(
+            (if has("botActor") and (.botActor == null or (.botActor.id | type == "string" and length > 0))
+              then {bot_actor_id: .botActor.id} else {} end) as $actor
+            | comment_safe + $actor | .ruling = owner_ruling)) end' <<<"$id_json"$'\n'"$result") || return 1
+    if [[ "$FORMAT" == raw ]]; then
+        printf '%s\n' "$listing"
+    else
+        flag_owner_ask_outcomes "$listing"
+    fi
+}
+
+# A legacy mailbox may read an outcome on its waiting item under the same
+# credential as an owner reply. Only the adapter's immutable ID proves it.
+flag_owner_ask_outcomes() {
+    local listing="$1" comments verified
+    comments=$(jq -c '[.[][]]' <<<"$listing") || return 1
+    verified=$(linear_owner_ask_outcome_ids "$comments") || return 1
+    jq -cs '.[1] as $verified | .[0] |
+      map_values(map(if .id as $id | $verified | index($id) != null then .owner_ask_outcome = true else . end))
+    ' <<<"$listing"$'\n'"$verified"
 }
 
 bulk_get_comments() {
@@ -286,80 +280,17 @@ bulk_get_comments() {
     jq -c '.comments.nodes | map({key: .id, value: {url}}) | from_entries' <<<"$result"
 }
 
-owner_requests() {
-    local email="" label="" owner workspace comment_fields variables items
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --email|--label)
-                linear_require_option_value "$@" || return 1
-                if [[ "$1" == --email ]]; then email="$2"; else label="$2"; fi
-                shift 2 ;;
-            *) echo '{"error":"owner-requests requires --email and --label"}' >&2; return 1 ;;
-        esac
-    done
-    [[ -n "$email" && -n "$label" ]] || { echo '{"error":"owner-requests requires --email and --label"}' >&2; return 1; }
-    owner=$(find_user_by_email "$email") || return 1
-    jq -e '.id != null and (.url | type == "string" and startswith("https://"))' <<<"${owner:-null}" >/dev/null || {
-        echo '{"error":"owner-profile-unavailable"}' >&2; return 1;
-    }
-    workspace=$("$BASH" "$SCRIPT_DIR/teams.sh" keys) || return 1
-    # Read each issue and its discussion in the same paginated query.
-    # The pager uses the same comment fields to complete each open connection.
-    linear_list_option --max
-    parse_filter --assignee "$email" --label "$label" || return 1
-    variables=$(jq -cn --argjson filter "$FILTER_JSON" --argjson archive "$INCLUDE_ARCHIVED_JSON" \
-        '{filter: $filter, includeArchived: $archive}') || return 1
-    comment_fields=$(linear_connection_fields issue comments) || return 1
-    items=$(linear_list_read '
-      query ListIssues($filter: IssueFilter, $first: Int, $includeArchived: Boolean, $after: String) {
-        issues(filter: $filter, first: $first, includeArchived: $includeArchived, after: $after) {
-          pageInfo { hasNextPage endCursor }
-          nodes {
-            id identifier state { type }
-            comments { pageInfo { hasNextPage endCursor } nodes { '"$comment_fields"' } }
-          }
-        }
-      }' "$variables" issues) || return 1
-    # An item in a closed state type, by the one table that names them, has
-    # settled every question on it.
-    jq -cs "$COMMENT_SAFE_JQ$OWNER_RULING_JQ$STATE_TYPE_CLOSED_JQ"'
-      .[0] as $owner | .[1] as $workspace |
-      (.[2].issues.nodes | map(.comments |= (.nodes | map(comment_safe)))) as $items |
-      {workspace: $workspace.urlKey, owner: $owner.id,
-       closed_items: [$items[] | if (.state.type | type) == "string" then . else error("item-state-unavailable") end
-          | select(.state.type | state_type_closed) | .id],
-       discussions: ($items | map({key: .id, value: (.comments | map({id, parent_id, user_id,
-          ruling: owner_ruling,
-          opening: (.body | split("\n")[0] | rtrimstr("\r"))}))}) | from_entries),
-       requests: [$items[] | . as $issue | .comments[] | select(.body | mentions($owner.url))
-          | if .user_id == "" or .user == "" or .created_at == "" or .url == "" then error("request-metadata-unavailable") else . end
-          | {issue: $issue.identifier, issueUuid: $issue.id, comment: ., thread: (.parent_id // .id)}]}' \
-      <<<"$owner"$'\n'"$workspace"$'\n'"$items"
-}
-
+# The old publisher could leave a comment after an unconfirmed write. A
+# retained ask can recover that reply alias with its original comment UUID.
 owner_questions() {
-    if [[ "$#" -eq 1 && "$1" == --prefix ]]; then jq -n --arg prefix "$OWNER_QUESTION_PREFIX-" '$prefix'; return; fi
-    # The mailbox marks the item's displayed action with this ID before the
-    # question posts under it.
     if [[ "$#" -eq 2 && "$1" == --id && -n "$2" ]]; then
         local question
         question=$(owner_question_id "$2") || return 1
-        jq -n --arg id "$question" '$id'; return
+        jq -n --arg id "$question" '$id'
+    else
+        printf '%s\n' 'comments owner-questions: pass --id ASK for a retained legacy reply alias' >&2
+        return 1
     fi
-    if [[ "$#" -ne 3 || "$2" != --email || -z "$3" ]]; then
-        echo '{"error":"owner-questions requires ISSUE --email EMAIL"}' >&2; return 1
-    fi
-    local owner comments profile
-    owner=$(find_user_by_email "$3") || return 1
-    profile=$(jq -er '.url | strings | select(startswith("https://"))' <<<"${owner:-null}") || return 1
-    comments=$(list_comments "$1" --format=safe) || return 1
-    jq -ce --arg prefix "$OWNER_QUESTION_PREFIX-" --arg profile "$profile" "$OWNER_RULING_JQ"'
-        if type == "array" and all(.[]; (.id | type) == "string") then . else error("invalid-owner-comments") end
-        | [.[] | select(owner_ruling) | .parent_id] as $ruled
-        | [.[] | select(.parent_id == null and (.id as $id | $ruled | index($id) == null))
-          | (.id | comment_uuid and startswith($prefix)) as $reserved
-          | select($reserved or (.body | mentions($profile)))
-          | {id, reserved: $reserved, legacy_asks: [.body | split("\n")[] | select(startswith("ask=")) | ltrimstr("ask=")]}]' <<<"$comments"
 }
 
 # The line a new comment opens with, naming who posts it, read once per post
@@ -394,7 +325,7 @@ create_comment() {
     local body_file=""
     local parent_id=""
     local attributed=1
-    local comment_id="" owner_ruling=0 owner_question=""
+    local comment_id=""
     local attach_paths=()
 
     while [[ $# -gt 0 ]]; do
@@ -404,8 +335,6 @@ create_comment() {
             --parent) parent_id="$2"; shift 2 ;;
             --no-attribution) attributed=0; shift ;;
             --id) comment_id="$2"; shift 2 ;;
-            --owner-ruling) owner_ruling=1; shift ;;
-            --owner-question) linear_require_option_value "$@" || return 1; owner_question="$2"; shift 2 ;;
             --attach)
                 if [ -z "${2-}" ]; then
                     echo '{"error": "--attach requires a path argument"}' >&2
@@ -428,26 +357,13 @@ create_comment() {
     if [[ -n "$body_file" ]]; then
         read_body_file "$body_file"
     fi
-    if [[ "$owner_ruling" -eq 1 ]]; then
-        [[ -z "$comment_id" ]] && comment_id=$(jq -ern --arg parent "$parent_id" "$OWNER_RULING_JQ"' $parent | ruling_id') || {
-            echo '{"error":"invalid-owner-ruling-identity"}' >&2; return 1;
-        }
-    fi
-    if [[ -n "$owner_question" ]]; then
-        [[ -z "$comment_id" && -z "$parent_id" ]] && comment_id=$(owner_question_id "$owner_question") || {
-            echo '{"error":"invalid-owner-question-identity"}' >&2; return 1;
-        }
-    fi
-
     local comment_issue_id="$issue_id"
-    # An unresolved issue would strand uploaded files without a comment. A
-    # ruling writes to, and reads back against, the item's own id: a moved
-    # item's comment never names the former identifier a caller kept, and
-    # issue(id:) resolves that identifier (linear_issue_refs_read).
+    # Resolve the item before uploading files so a failed lookup cannot
+    # strand files without a comment to link them.
     if [ ${#attach_paths[@]} -gt 0 ]; then
         attach_preflight_files "${attach_paths[@]}" || return 1
     fi
-    if [ ${#attach_paths[@]} -gt 0 ] || [[ "$owner_ruling" -eq 1 ]]; then
+    if [ ${#attach_paths[@]} -gt 0 ]; then
         local issue_result
         issue_result=$(graphql_query 'query GetIssue($id: String!) { issue(id: $id) { id } }' \
             "$(jq -cn --arg id "$issue_id" '{id: $id}')") || return 1
@@ -519,20 +435,7 @@ create_comment() {
     }'
 
     local result
-    if [[ "$owner_ruling" -eq 0 && -z "$owner_question" ]]; then
-        result=$(graphql_query "$mutation" "{\"input\": $input_json}")
-    elif ! result=$(graphql_query "$mutation" "{\"input\": $input_json}") ||
-        ! jq -e --arg id "$comment_id" '.commentCreate | .success == true and .comment.id == $id' <<<"$result" >/dev/null; then
-        local query='query OwnerRuling($id: String!) { comment(id: $id) { id body parent { id } issue { id identifier } } }'
-        result=$(graphql_query "$query" "$(jq -cn --arg id "$comment_id" '{id: $id}')") || return 1
-        jq -e --arg id "$comment_id" --arg item "$comment_issue_id" --arg parent "$parent_id" --argjson body "$escaped_body" "$COMMENT_ATTRIBUTION_JQ$OWNER_RULING_JQ"'
-          def clean: gsub("\r\n"; "\n") | sub("\n+\\z"; "");
-          .comment | if .id == $id and (if $parent == "" then .parent == null and
-            (.issue.id == $item or .issue.identifier == ($item | ascii_upcase)) and (.body | clean) == ($body | clean)
-            else .parent.id == $parent and .issue.id == $item and (.body | unattributed | ruling_body) end)
-          then {success: true, data: {comment: {id}}} else error(if $parent == "" then "owner-question-unconfirmed" else "owner-ruling-unconfirmed" end) end' <<<"$result"
-        return
-    fi
+    result=$(graphql_query "$mutation" "{\"input\": $input_json}") || return 1
     normalize_mutation_response "$result" "commentCreate" "comment"
 }
 
@@ -646,9 +549,6 @@ case "$action" in
         ;;
     bulk-get)
         bulk_get_comments "$@"
-        ;;
-    owner-requests)
-        owner_requests "$@"
         ;;
     owner-questions)
         owner_questions "$@"

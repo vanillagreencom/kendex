@@ -311,7 +311,7 @@ A container is never orchestrated and never gets a PR.
 - Read current Linear facts with `issues get --format=safe` before each launch or implementation delegation.
 - Every selected issue walks its full `parent_id` chain, and the gate applies to the final selection.
 
-Dispatch requires two things: the item's own `state_type` is non-terminal, and the union of its `blocked_by_launch` with every container ancestor's `blocked_by_launch` is empty.
+Dispatch requires a non-terminal item and an empty union of its `blocked_by_launch` with every container ancestor's `blocked_by_launch`. Leave any issue whose tracker read reports `owner_ask: true` for the owner.
 
 - This field leaves out completed, canceled and post-merge Verifying blockers. In Progress and Backlog blockers still hold dispatch.
 - The safe `issues list` carries `blocked_by_launch`. [Oversee selection](../workflows/oversee.md#2-select-work) also applies the `blocked` label rule. The heartbeat's `open-unblocked` line uses those same relation and label rules on the item itself.
@@ -321,13 +321,13 @@ Dispatch requires two things: the item's own `state_type` is non-terminal, and t
 A selected issue whose live read reports `in_pr_bundle` is the work item, delegated with its children. For it:
 
 - Also read the complete descendant tree through the project-management skill's dependencies reference, § Reading a Full Subtree.
-- Read each non-terminal descendant the session will implement with `issues get --format=safe`, and include its external `blocked_by_launch`.
+- Read each non-terminal descendant the session will implement with `issues get --format=safe`, and include its external `blocked_by_launch`. Skip descendants bound to owner asks.
 - Leave out blockers that belong to the same bundle: the delegated session orders that work.
 - Any remaining launch blocker stops dispatch.
 
 A missing or incomplete parent, descendant or blocker read stops dispatch. `blocked_by` is relation history and decides nothing.
 
-A fleet launch's admission applies the gate again, before any lane is recorded. The runtime reads the item and each container ancestor up its `parent_id` chain, and refuses a launch with a blocker or with a node it could not read whole.
+A fleet launch's admission applies the gate again before recording a lane. When Linear projection is enabled, the issuing fleet also reads its pending asks. A confirmed relation holds the work at its origin until the mailbox closes the ask.
 
 ### Sequencing
 

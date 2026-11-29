@@ -246,10 +246,11 @@
 # `lane-mail --help` states what the deadline does for each form of
 # question. An ask's own --wait overrides it.
 # ORCH_ASK_WAIT_MINUTES = "120"
-# Item asks need a label and a resolved owner email. What the route does:
-# references/communication-modes.md § Owner asks.
+# Optional Linear projection for owner asks. Set both destination keys.
+# See references/settings.md § Talking to you.
+# LINEAR_OWNER_ASK_TEAM = "OWNER"
+# LINEAR_OWNER_ASK_PROJECT = "Owner asks"
 # ORCH_OWNER_EMAIL = "owner@example.com"
-# ORCH_OWNER_ASK_LABEL = "owner-gated"
 # KENDEX_USER_EMAIL = "owner@example.com"
 
 # Defaults for decision, merge and issue-creation autonomy.

@@ -3533,6 +3533,7 @@ fn claim_as(fleet: &Fleet, cwd: &Path, identity: &Identity) {
             origin: "hand",
             script: "/w/orch-runtime",
             cwd: &cwd.display().to_string(),
+            cleanup: None,
         },
     )
     .unwrap();

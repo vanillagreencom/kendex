@@ -1903,15 +1903,26 @@ fn watch_run_command(dir: &Path, flags: &[&str]) -> Command {
 /// [`watch_run_command`] with its start naming the mailbox program `mail`.
 fn watch_run_with(dir: &Path, flags: &[&str], mail: &Path) -> Command {
     let state = dir.join(FLEET_FILE_NAME);
+    watch_run_reaching(dir, &["--file", state.to_str().unwrap()], flags, mail, dir)
+}
+
+fn watch_run_reaching(
+    dir: &Path,
+    target: &[&str],
+    flags: &[&str],
+    mail: &Path,
+    root: &Path,
+) -> Command {
     let mut command = isolated();
     watch_env(&mut command, dir);
     command
-        .args(["watch", "run", "--file", &state.display().to_string()])
+        .args(["watch", "run"])
+        .args(target)
         .args(flags)
         .arg("--mail-program")
         .arg(mail)
         .arg("--mail-root")
-        .arg(dir)
+        .arg(root)
         .arg("--socket")
         .arg(dir.join("tmux.sock"))
         .stdout(Stdio::piped())
@@ -1998,6 +2009,143 @@ fn await_claim(child: &mut Owned, paths: &Paths) {
         }
         assert!(Instant::now() < deadline, "the runner never claimed");
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn retention_lists_the_default_and_named_watch_on_one_mailbox_and_refuses_mixed_versions() {
+    let world = tempfile::tempdir().unwrap();
+    let root = world.path().canonicalize().unwrap();
+    let fresh = watch_cmd(
+        &root,
+        &["watch", "retention", "--mail-root", root.to_str().unwrap()],
+    );
+    let fresh = &reply(&fresh)["result"];
+    assert_eq!(fresh["inventory"], "complete", "{fresh}");
+    assert_eq!(fresh["retention"], "proved", "{fresh}");
+    assert_eq!(fresh["watches"], json!([]), "{fresh}");
+
+    let alias = root.join("alias");
+    std::fs::create_dir_all(&alias).unwrap();
+    std::os::unix::fs::symlink(root.join("tmp"), alias.join("tmp")).unwrap();
+    let dangling = watch_cmd(
+        &root,
+        &["watch", "retention", "--mail-root", alias.to_str().unwrap()],
+    );
+    let dangling = &reply(&dangling)["result"];
+    assert_eq!(dangling["inventory"], "incomplete", "{dangling}");
+    assert_eq!(dangling["retention"], "unproved", "{dangling}");
+    std::fs::create_dir(root.join("tmp")).unwrap();
+
+    let init = watch_cmd(&root, &["state", "init", "--fleet"]);
+    assert!(init.status.success(), "default state: {}", stderr(&init));
+    let default_paths = paths_in(&root);
+    let mut default = Owned(
+        watch_run_reaching(
+            &root,
+            &["--fleet"],
+            &["--state-dir", root.to_str().unwrap()],
+            &lane_mail(),
+            &root,
+        )
+        .spawn()
+        .unwrap(),
+    );
+    await_claim(&mut default, &default_paths);
+
+    let read = || {
+        let out = watch_cmd(
+            &root,
+            &["watch", "retention", "--mail-root", alias.to_str().unwrap()],
+        );
+        assert!(out.status.success(), "retention: {}", stderr(&out));
+        reply(&out)["result"].clone()
+    };
+    let initial = read();
+    assert_eq!(initial["inventory"], "complete", "{initial}");
+    assert_eq!(initial["retention"], "proved", "{initial}");
+    assert_eq!(initial["watches"].as_array().unwrap().len(), 1, "{initial}");
+    assert_eq!(initial["watches"][0]["pid"], default.pid(), "{initial}");
+    assert_eq!(
+        initial["watches"][0]["state"],
+        json!(default_paths.state),
+        "{initial}"
+    );
+
+    let named_dir = root.join("named");
+    std::fs::create_dir(&named_dir).unwrap();
+    let named_state = named_dir.join("second-watch.json");
+    let target = ["--file", named_state.to_str().unwrap()];
+    std::fs::copy(&default_paths.state, &named_state).unwrap();
+    let old_mail = named_dir.join("legacy-lane-mail");
+    write_executable(
+        &old_mail,
+        "#!/bin/sh\ncase \"$1\" in\n  presentation-retention) exit 2 ;;\n  compact) printf 'compacted item=overseer to-lane=0 to-overseer=0\\n' ;;\nesac\n",
+    );
+    let named_paths = Paths::of(&named_state).unwrap();
+    let mut named = Owned(
+        watch_run_reaching(&root, &target, &[], &old_mail, &alias)
+            .spawn()
+            .unwrap(),
+    );
+    await_claim(&mut named, &named_paths);
+
+    let mixed = read();
+    assert_eq!(mixed["inventory"], "complete", "{mixed}");
+    assert_eq!(mixed["retention"], "unproved", "{mixed}");
+    let watches = mixed["watches"].as_array().unwrap();
+    assert_eq!(watches.len(), 2, "{mixed}");
+    let second = watches
+        .iter()
+        .find(|row| row["pid"] == named.pid())
+        .unwrap();
+    assert_eq!(second["state"], json!(named_state), "{mixed}");
+    assert_eq!(second["mail_program"], json!(old_mail), "{mixed}");
+    assert_eq!(second["retention"], "unproved", "{mixed}");
+
+    // Legacy watches wrote the identity and no cleanup line.
+    std::fs::create_dir_all(root.join("tmp/lane-mail/overseer")).unwrap();
+    let claim = watch::claim::read(&named_paths).unwrap().unwrap();
+    let identity = Identity {
+        pid: claim.pid,
+        start: claim.start.unwrap(),
+    };
+    watch::claim::rewrite(
+        &named_paths,
+        &watch::claim::Record {
+            identity: &identity,
+            pane: &claim.pane,
+            origin: &claim.origin,
+            script: &claim.script,
+            cwd: &claim.cwd,
+            cleanup: None,
+        },
+    )
+    .unwrap();
+    let incomplete = read();
+    assert_eq!(incomplete["inventory"], "incomplete", "{incomplete}");
+    assert_eq!(incomplete["retention"], "unproved", "{incomplete}");
+    assert_eq!(
+        incomplete["watches"].as_array().unwrap().len(),
+        2,
+        "{incomplete}"
+    );
+    let second = incomplete["watches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["pid"] == named.pid())
+        .unwrap();
+    assert_eq!(second["mail_program"], json!(old_mail), "{incomplete}");
+    assert_eq!(second["cause"], "watch-cleanup-unrecorded", "{incomplete}");
+
+    for (child, target) in [(named, &target[..]), (default, &["--fleet"][..])] {
+        let mut args = vec!["watch", "stop"];
+        args.extend_from_slice(target);
+        let stopped = watch_cmd(&root, &args);
+        assert!(stopped.status.success(), "watch stop: {}", stderr(&stopped));
+        let out = output(child);
+        assert!(out.status.success(), "watch run: {}", stderr(&out));
     }
 }
 

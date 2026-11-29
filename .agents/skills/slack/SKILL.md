@@ -61,10 +61,15 @@ What each verb does, every setting, and every keyed line: `slack --help`.
 - `slack post` text without `--file`, and the relay's ask, notice and answer posts, go out as standard Markdown, which Slack renders: `**bold**`, lists, headings, links and code blocks.
 - Slack takes at most 12,000 characters of standard Markdown.
   - `slack post` refuses a final linked body past that cap as `text-too-long`. Send the long part as a file.
-  - The relay also refuses oversized new and overdue questions after expansion and secret checks, before sending. Shorten the question or link its detail in a file, issue or report.
-  - The complete question, including its draft, options and deadline, must fit the cap.
+  - The relay checks the full question, options or required evidence, draft and deadline before it sends. If the text exceeds the cap, it can post a short question and the confirmed ask issue link. Otherwise, shorten the question or link the detail in a file, issue or report.
 - A file's comment, the text beside `--file` or a notice's `--attach`, is written in standard Markdown like any post. It is outside the 12,000-character cap, and Slack's own message limits still bound it.
 - Repeat `post --file` for related files in one share with one comment. An input or upload failure shares no partial group.
+
+## Owner asks
+
+The relay presents each admitted ask in one Slack thread. The owner can answer in that thread. A notice that references the bound ask follows it there, including a request to explain a bare close in Linear. The mailbox resolution marks the bound thread complete. If the existing Jarvis watch presents an overseer's ask through the home relay, its replies and follow-ups use the same binding.
+
+The native `/asks` and App Home commands can both use Jarvis's `owner-asks render`. The renderer reads active and set-aside questions at one revision. App Home reads again on open. A reply to `/asks` is a snapshot.
 
 ## Doctor row
 

@@ -223,6 +223,115 @@ class Compaction(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.tracker_confirmation(mutant)
 
+    def test_closed_owner_bindings(self):
+        repo, box = self.world()
+        origin = "14934c56-6a77-4cb8-aa05-30f1ca499804"
+        self.rows(box, "to-overseer", [
+            {"id": ask, "kind": "ask", "to": "owner", "at": OLD, "origin": origin, "text": f"{ask} question"}
+            for ask in ("legacy", "waiting", "settled", "unbound")
+        ] + [
+            {"id": "alias", "kind": "owner-legacy-alias", "re": "legacy", "comment": "question", "at": OLD},
+            {"id": "receipt", "kind": "owner-projection", "re": "waiting", "at": OLD,
+             "projection": {"key": "waiting-id", "binding": {"issue_id": "waiting-id"}}},
+            {"id": "completed", "kind": "owner-projection", "re": "settled", "at": OLD,
+             "projection": {"key": "settled-id", "binding": {"issue_id": "settled-id", "completed": True}}},
+        ])
+        self.rows(box, "to-lane", [
+            {"id": f"{ask}-close", "kind": "resolution", "re": ask, "at": OLD}
+            for ask in ("legacy", "waiting", "settled", "unbound")
+        ])
+        (box / "origin").write_text(origin + "\n")
+        (box / "to-lane.cursor").write_text("4\n")
+        self.run_cli(repo, "compact")
+        rows = [json.loads(row) for row in self.run_cli(repo, "events").stdout.splitlines()]
+        self.assertEqual({row["id"] for row in rows}, {
+            "legacy", "legacy-close", "waiting", "waiting-close", "settled", "settled-close"})
+        self.assertEqual(rows[0]["legacy_comment"], "question")
+        self.assertEqual(rows[1]["projection"]["key"], "waiting-id")
+        tracker = self.bin / "linear"
+        tracker.write_text('''#!/bin/sh
+case "$1:$2" in
+  comments:react) printf '{}\\n' ;;
+  owner-ask:events) jq '{bindings, events: [{id:"settled", issue:"settled-id", source_id:"late", actor:"owner",
+    idempotency_key:"linear:late", kind:"comment", text:"A late answer."}]}' ;;
+  owner-ask:close) jq '.binding + {completed:true, key}' ;;
+  *) exit 1 ;;
+esac
+''')
+        tracker.chmod(0o755)
+        self.env.update(OVERSEE_WATCH_TRACKER=str(tracker), LINEAR_OWNER_ASK_TEAM="BRAD",
+                        LINEAR_OWNER_ASK_PROJECT="Owner asks", ORCH_OWNER_EMAIL="owner@example.test")
+        self.run_cli(repo, "owner-answers")
+        self.run_cli(repo, "owner-answers")
+        rows = [json.loads(row) for row in self.run_cli(repo, "events").stdout.splitlines()]
+        late = [row for row in rows if row.get("delivery_id") == "linear:late"]
+        self.assertEqual(len(late), 1)
+        self.assertEqual((late[0]["re"], late[0]["ask_status"], late[0]["owner_question"]["text"]),
+                         ("settled", "closed", "settled question"))
+
+    def test_closed_legacy_recovery(self):
+        repo, box = self.world()
+        asks = [
+            {"id": ask, "kind": "ask", "to": "owner", "at": OLD, "issue": issue, "text": f"{ask} question"}
+            for ask, issue in (("failed", "ENG-1"), ("interrupted", "ENG-2"))
+        ]
+        asks[1]["tracker_pending"] = True
+        failure = {"id": "failed-post", "kind": "tracker-failed", "re": "failed",
+                   "at": OLD, "issue": "ENG-1", "cause": "post-unconfirmed"}
+        closes = [{"id": f"{ask['id']}-close", "kind": "resolution", "re": ask["id"],
+                   "at": OLD, "from": "overseer:fixture", "by": "explicit"} for ask in asks]
+        self.rows(box, "to-overseer", [*asks, failure])
+        self.rows(box, "to-lane", closes)
+        (box / "to-lane.cursor").write_text("2\n")
+
+        tracker = self.bin / "linear"
+        tracker.write_text('''#!/bin/sh
+case "$1:$2" in
+  comments:bulk-list) cat "$LEGACY_COMMENTS" ;;
+  comments:owner-questions) jq -cn --arg ask "$4" '"question-" + $ask' ;;
+  comments:react) printf '{}\\n' ;;
+  owner-ask:settle-legacy)
+    request="$(cat)" || exit 1
+    printf '%s\\n' "$request" >>"$LEGACY_SETTLEMENTS" || exit 1
+    printf '%s\\n' "$request" | jq '{comment_id: .comment, outcome_id: ("outcome-" + .comment)}' ;;
+  *) exit 1 ;;
+esac
+''')
+        tracker.chmod(0o755)
+        comments = self.home / "legacy-comments.json"
+        settlements = self.home / "legacy-settlements.jsonl"
+        self.env.update(OVERSEE_WATCH_TRACKER=str(tracker), ORCH_OWNER_EMAIL="owner@example.test",
+                        LEGACY_COMMENTS=str(comments), LEGACY_SETTLEMENTS=str(settlements))
+        comments.write_text(json.dumps({ask["issue"]: [] for ask in asks}))
+
+        self.run_cli(repo, "compact")
+        for name, envelopes in (("to-overseer", [*asks, failure]), ("to-lane", closes)):
+            self.assertEqual([json.loads(line) for line in (box / f"{name}.jsonl").read_text().splitlines()],
+                             envelopes)
+        self.assertIn("read=read", self.run_cli(repo, "owner-answers").stdout)
+        self.assertFalse(settlements.exists())
+
+        comments.write_text(json.dumps({ask["issue"]: [
+            {"id": f"question-{ask['id']}", "body": ask["text"], "user_email": "bot@example.test", "created_at": OLD},
+            {"id": f"reply-{ask['id']}", "body": "A late reply.", "user_email": "owner@example.test",
+             "created_at": FRESH, "parent_id": f"question-{ask['id']}"}
+        ] for ask in asks}))
+        self.assertIn("read=read", self.run_cli(repo, "owner-answers").stdout)
+        self.assertIn("read=read", self.run_cli(repo, "owner-answers").stdout)
+        requests = [json.loads(line) for line in settlements.read_text().splitlines()]
+        self.assertEqual([(row["id"], row["issue"], row["comment"]) for row in requests], [
+            (ask["id"], ask["issue"], f"question-{ask['id']}") for ask in asks])
+        rows = [json.loads(line) for line in self.run_cli(repo, "events").stdout.splitlines()]
+        for ask in asks:
+            ask_id = ask["id"]
+            saved = next(row for row in rows if row["id"] == ask_id)
+            self.assertEqual(saved["legacy_settlement"], {"comment_id": f"question-{ask_id}",
+                                                         "outcome_id": f"outcome-question-{ask_id}"})
+            late = [row for row in rows if row.get("delivery_id") == f"linear:reply-{ask_id}"]
+            self.assertEqual(len(late), 1)
+            self.assertEqual((late[0]["re"], late[0]["ask_status"], late[0]["owner_question"]["text"]),
+                             (ask_id, "closed", ask["text"]))
+
     def test_events_after_compaction(self):
         for name, replacement in (("physical-filter", "$physical > ($after | tonumber)"),
                                   ("missing-filter", "true")):

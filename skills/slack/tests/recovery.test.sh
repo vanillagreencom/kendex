@@ -137,13 +137,22 @@ CH="$(sk_channel "$ROOT")"
 sk_poll "$ROOT"
 BOX="$(sk_box "$ROOT")"
 mkdir -p "$BOX"
-# A notice queued before the hold, without a corresponding Slack post.
+# A legacy notice with no confirmed post or retention proof.
 jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg root "$ROOT" '
   {id:"jarvis-held",kind:"notice",from:"overseer",to:"owner",at:$at,text:"Do not post the queued delegation.",
    presentation:{presenter:"jarvis-held",route:{destination:"local",root:$root,ask:"held-ask"},
                  question:{text:"Which part can go ahead?",options:["first","both"],reserved:true}}}' >>"$BOX/to-overseer.jsonl"
 sk_poll "$ROOT"
-assert_eq "$(asks "$CH" 'Do not post the queued delegation.')" 0 "a queued delegation never starts a new Slack post"
+assert_eq "$(asks "$CH" 'Which part can go ahead?')" 0 "a legacy notice without a retention claim starts no Slack post"
+
+PRESENTER="jarvis-$(printf '%064d' 1)"
+jq -cn --arg root "$ROOT" '{route:{destination:"local",root:$root,ask:"settled-ask"},
+  question:{id:"settled-ask",from:"overseer",text:"A settled question should not post."}}' >"$SK_TMP/presentation"
+jq -cn --arg event "$(printf '%064d' 2)" '{event:{id:$event,kind:"resolution",text:"This ask is complete."}}' >"$SK_TMP/resolution"
+sk_lm "$ROOT" present --item overseer --id "$PRESENTER" --presenter "$PRESENTER" --file "$SK_TMP/presentation" >/dev/null || exit 1
+sk_lm "$ROOT" present --item overseer --id "$PRESENTER" --presenter "$PRESENTER" --file "$SK_TMP/resolution" >/dev/null || exit 1
+sk_poll "$ROOT"
+assert_eq "$(asks "$CH" 'A settled question should not post.')" 0 "a delegated ask resolved before its first post sends no stale prompt"
 
 printf '%s' '{"recipient":"release@example.test","medium":"email","text":"Release exactly this note."}' >"$SK_TMP/approved-draft"
 ASK="$(sk_lm "$ROOT" ask --item overseer --to owner --file "$(sk_text original 'Send this release draft?')" \

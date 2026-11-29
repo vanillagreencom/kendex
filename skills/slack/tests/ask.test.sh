@@ -18,6 +18,8 @@ sk_fake_start
 echo "=== slack draft ask ==="
 
 LINK='**[\[KEN-1\]](https://linear.app/workspace/issue/KEN-1)**'
+PROJECTED_LINK='[Ask issue](https://linear.app/workspace/issue/BRAD-1)'
+READBACK='Ask for a readback of the exact action before approving.'
 MARKDOWN_DRAFT='Hello,
 
 [Reset password](https://example.invalid) before KEN-123 ships: run ```make```.'
@@ -73,8 +75,8 @@ ask_deadline() { # ROOT ASK_ID
   printf 'It stands at <!date^%s^{date_short_pretty} at {time}|%s> unless you reply in this thread.' "$deadline" "$at"
 }
 
-create_tracker_ask() { # NAME FAILURE QUESTION [referenced] [ASK_OPTIONS...]
-  local name="$1" phase="$2" question="$3" scripts ask_rc=0 notice
+create_tracker_ask() { # NAME CAUSE QUESTION [referenced] [ASK_OPTIONS...]
+  local name="$1" cause="$2" question="$3"
   shift 3
   ROOT="$(sk_tracker_root "$name" Team '')" || return 1
   sk_bind "$ROOT"
@@ -91,51 +93,15 @@ create_tracker_ask() { # NAME FAILURE QUESTION [referenced] [ASK_OPTIONS...]
     TRACKER_REF_LINK="https://workspace.slack.com/archives/$CH/p${ref_ts/./}"
     set -- "$@" --ref "$ref"
   fi
-  scripts="$ROOT/.agents/skills/mailbox/scripts"
-  rm -- "${scripts:?}"
-  cp -R "${SK_LANE_MAIL%/*}" "$scripts"
-  mkdir -p "$ROOT/.agents/skills/linear/scripts"
-  cat >"$ROOT/.agents/skills/linear/scripts/linear.sh" <<'STUB'
-#!/usr/bin/env bash
-set -euo pipefail
-case "${TRACKER_FAILURE:-}:$1:$2:${4:-}" in
-  assign:issues:update:--assignee|labels-read:graphql:--query:*|label:issues:update:--labels|comment:comments:create:*) exit 1 ;;
-esac
-case "$1:$2" in
-  users:list) echo '[{"id":"87654321-4321-4321-4321-cba987654321","name":"Riley Other","email":"other@example.test"},{"id":"12345678-1234-1234-1234-123456789abc","name":"Maya Owner","email":"owner@example.com","display_name":"maya"}]' ;;
-  teams:keys) echo '{"urlKey":"workspace","keys":["KEN"]}' ;;
-  graphql:--query)
-    case "$3" in
-      'query OwnerTrackerComment('*) echo '{"comment":{"bodyData":"{\"type\":\"doc\",\"content\":[{\"type\":\"suggestion_userMentions\",\"attrs\":{\"id\":\"12345678-1234-1234-1234-123456789abc\"}}]}"}}' ;;
-      *) echo '{"issue":{"description":"","assignee":{"name":"Maya Owner"},"labels":{"pageInfo":{"hasNextPage":false},"nodes":[{"name":"skills"}]}}}' ;;
-    esac ;;
-  issues:update) echo '{}' ;;
-  comments:owner-questions) echo '"question-id"' ;;
-  comments:create) echo '{"success":true,"data":{"success":true,"comment":{"id":"question-id"}}}' ;;
-  issues:bulk-get) echo '[{"id":"KEN-1","uuid":"00000001-0000-4000-8000-000000000001"}]' ;;
-  *) exit 1 ;;
-esac
-STUB
-  chmod +x "$ROOT/.agents/skills/linear/scripts/linear.sh"
-  ASK="$(cd "$ROOT" && env ORCH_OWNER_EMAIL=owner@example.com ORCH_OWNER_ASK_LABEL=owner-gated LINEAR_TEAM=KEN \
-    TRACKER_FAILURE="$phase" "$scripts/lane-mail" ask --item overseer --to owner \
-    --issue KEN-1 --do 'Approve the action. Your reply closes this ask.' --file "$(sk_text "$name" "$question")" \
-    --options approve,hold --wait 60 "$@" 2>"$ROOT/tracker.err")" || ask_rc=$?
-  assert_eq "$ask_rc" 0 "$name creates the owner ask"
-  case "$ASK" in
-    id=?*) ok "$name returns its owner ask id" ;;
-    *) bad "$name returns its owner ask id" "$ASK"; return 1 ;;
-  esac
+  ASK="$(sk_lm "$ROOT" ask --item overseer --to owner --issue KEN-1 --file "$(sk_text "$name" "$question")" \
+    --options approve,hold --wait 60 "$@")" || return 1
   ASK="${ASK#id=}"
-  if [ -n "$phase" ]; then
-    notice="$(sed -n '1p' "$ROOT/tracker.err")"
-    assert_eq "$(field "$notice" issue)|$(field "$notice" cause)" "KEN-1|$phase" \
-      "$name reaches its selected tracker failure"
-  fi
-  local posted=false
-  [ -n "$phase" ] || posted=true
-  assert_eq "$(jq -s --arg id "$ASK" 'any(.[]; .kind == "tracker-posted" and .re == $id)' \
-    "$(sk_box "$ROOT")/to-overseer.jsonl")" "$posted" "$name records the intended tracker posting result"
+  jq -cn --arg ask "$ASK" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg cause "$cause" '
+    {id: ($ask + "-projection"), re: $ask, kind: "owner-projection", at: $at, text: "",
+     projection: (if $cause == "" then
+       {binding: {issue_id: "00000001-0000-4000-8000-000000000001",
+         url: "https://linear.app/workspace/issue/BRAD-1"}}
+       else {cause: $cause} end)}' >>"$(sk_box "$ROOT")/to-overseer.jsonl"
 }
 
 tracker_ask() { # NAME FAILURE
@@ -152,17 +118,15 @@ $question"
   if [ -z "$phase" ]; then
     expected="$expected
 
-$LINK"
+$PROJECTED_LINK"
   fi
   assert_eq "$actual" "$expected
 
 Options: approve, hold. Recommended: approve. $deadline" \
     "$1 posts the whole question, options, recommendation and deadline"
 }
-tracker_ask tracker-posted
-for failure in assign labels-read label comment; do
-  tracker_ask "tracker-fallback-$failure" "$failure"
-done
+tracker_ask tracker-bound
+tracker_ask tracker-unavailable unavailable
 
 echo "=== slack referenced ask ==="
 # A linked ask stays separate from the directive, so its reply answers the ask.
@@ -308,7 +272,7 @@ if create_tracker_ask tracker-overflow '' "$LONG_TRACKER_ASK" referenced --recom
   sk_poll "$ROOT"
   OVERFLOW_POST="$(sk_state ".messages.${CH}[] | select(.text | contains(\"Question from overseer:\"))")"
   assert_eq "$(jq -r '.text' <<<"$OVERFLOW_POST")" \
-    "<@U001> <@U002> Question from overseer: Approve action? $LINK $DEADLINE
+    "<@U001> <@U002> Question from overseer: Approve action? $PROJECTED_LINK $DEADLINE
 
 [Referenced conversation]($TRACKER_REF_LINK)" \
     'the short root keeps the first line, item link, deadline and referenced conversation'
@@ -328,7 +292,7 @@ if create_tracker_ask tracker-overflow-replacement '' "$LONG_TRACKER_ASK" --rese
     sk_poll "$ROOT"
     past_deadline
     assert_eq "$(sk_state ".messages.${CH}[] | select(.text | contains(\"Overdue, no default\")) | .text")" \
-      "<@U001> <@U002> Overdue, no default. Question from overseer: Approve action? $LINK No default: this decision waits for your reply in this thread, due <!date^946684800^{date_short_pretty} at {time}|2000-01-01T00:00:00Z>." \
+      "<@U001> <@U002> Overdue, no default. Question from overseer: Approve action? $PROJECTED_LINK No default: this decision waits for your reply in this thread, due <!date^946684800^{date_short_pretty} at {time}|2000-01-01T00:00:00Z>. $READBACK" \
       'a replacement root preserves the short question, item link and reserved deadline'
     reply_to_reminder
     assert_eq "$(answers_to_ask)" 1 'a reply in the replacement thread answers the original item ask'
@@ -344,7 +308,7 @@ if create_tracker_ask tracker-overflow-reminder '' "$LONG_TRACKER_ASK" --reserve
     past_deadline
     assert_eq "$(reminders)" 1 'an oversized reserved ask gets one reminder in its original thread'
     assert_eq "$(sk_state ".messages.${CH}[] | select(.thread_ts == \"$ASK_TS\" and (.text | contains(\"Overdue, no default\"))) | .text")" \
-      "<@U001> <@U002> Overdue, no default: Approve action? $LINK" \
+      "<@U001> <@U002> Overdue, no default: Approve action? $PROJECTED_LINK $READBACK" \
       'the short in-thread reminder keeps the first line and item link'
   else
     bad 'the oversized reserved ask opens a thread for the reminder'
@@ -357,17 +321,17 @@ if create_tracker_ask tracker-overflow-line '' "$LONG_TRACKER_LINE" referenced -
   DEADLINE="$(ask_deadline "$ROOT" "$ASK")" || bad 'the long-first-line item ask records a deadline'
   sk_poll "$ROOT"
   assert_eq "$(sk_state ".messages.${CH}[] | select(.text | contains(\"Question from overseer:\")) | .text")" \
-    "<@U001> <@U002> Question from overseer: $LINK $DEADLINE
+    "<@U001> <@U002> Question from overseer: $PROJECTED_LINK $DEADLINE
 
 [Referenced conversation]($TRACKER_REF_LINK)" \
     'the permalink takes precedence over the first line when the short root would exceed the cap'
 fi
 
-if create_tracker_ask tracker-overflow-unconfirmed comment "$LONG_TRACKER_ASK" --recommend approve --effect none; then
+if create_tracker_ask tracker-overflow-unconfirmed unavailable "$LONG_TRACKER_ASK" --recommend approve --effect none; then
   sk_poll "$ROOT"
   assert_eq "$(asks "$CH" 'Question from overseer:')|$(jq -r --arg id "$ASK" \
     'select(.t == "out" and .id == $id and .state == "refused") | .reason' "$(sk_journal "$ROOT")")" \
-    '0|text-too-long' 'tracker comment failure leaves the oversized ask refused without a short post'
+    '0|text-too-long' 'an unconfirmed issue leaves the oversized ask refused without a short post'
 fi
 
 SECRET_ASK="$(printf 'Approve action?\n%12000s\n%s%s' '' 'xoxb-' '0123456789abcdefghij')"

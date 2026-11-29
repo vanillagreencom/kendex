@@ -49,7 +49,7 @@ An overseer's question to the owner is one owner ask through the mailbox skill's
 
 1. Write the question with communication's [question template](../../communication/references/questions.md) for the Technical choice, to a file with the harness file tool.
    - The template's recommendation is the option the ask records as `recommend`.
-   - A chat-only ask's relay renders the options, the recommendation and the deadline from the ask's fields. An item ask's comment renders them, and its relay line points at the item with the question's first line and the deadline.
+   - The relay renders the ask from its mailbox fields and links to its Linear issue when the projection is confirmed.
    - Leave the recommendation out of the file: the CEO template's `**Recommended:**` line and the Engineer template's `with [RECOMMENDED_OPTION] recommended`. Where the template gives each option its text, give the reason for the recommended option there.
 2. Choose the deadline. `--wait [MINUTES]` sets it for one ask; without it the ask takes `ORCH_ASK_WAIT_MINUTES`. An ask sent during the owner's night gets no reply before morning. Set its deadline after the owner's morning, unless the ask can stand on its recommended option as the safe choice.
 3. Send it, and show one chat line naming the ask:
@@ -62,20 +62,18 @@ An overseer's question to the owner is one owner ask through the mailbox skill's
 
 ### Item asks
 
-`--issue [ITEM]` puts the ask on the tracker item as well as in chat. What `lane-mail` writes on the item: `lane-mail --help`.
+`--issue [ITEM]` names the work that spawned the ask. Repeat `--blocks [ITEM]` for other waiting issues. An enabled [Linear projection](settings.md#talking-to-you) assigns the owner a separate ask issue and makes it block those issues. For an independent obligation, use `--source-ref` to record where it arose.
 
-The item write needs `ORCH_OWNER_ASK_LABEL` and `ORCH_OWNER_EMAIL` ([settings.md](settings.md)). If either is unset, `lane-mail` refuses the ask `item-ask-unconfigured`, names each unset key and appends nothing. Set the key and send the ask again. The overseer reads the same unset keys at takeover ([oversee-takeover.md § 1](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff), step 8).
+Use `--ask-type task --do [ACTION] --evidence [TEXT]` for a task, with the evidence that would let you close it. Word the action as communication's [action requests](../../communication/references/questions.md#action-requests).
 
-An item ask requires `--do [TEXT]`, worded as communication's [action requests](../../communication/references/questions.md#action-requests). An ask with no item stays in chat and creates no issue.
-
-To change a question already asked, send the new question as a new ask. What it replaces, and what becomes of the earlier question comment: [mailbox § Replacing an owner question](../../mailbox/SKILL.md#replacing-an-owner-question).
+To correct a question, send the replacement with `--replaces [ASK_ID]`. Use the original ask ID for replies to the original wording.
 
 ### Answers
 
-- The person answers with one comment on the issue and changes no state.
-- `ok`, `yes` or `done`, alone and in any case, accepts the recommendation or approves the action a reserved ask proposes.
-- Any other text is a change request: the overseer acts on it and answers on the same issue.
-- Each long watch pass reads that person's new comments after the ask's comment.
+- The owner can answer in the bound conversation or leave a comment on the ask issue.
+- For a decision, `ok`, `yes` or `done` alone accepts the recommendation or approves the action named in a reserved ask.
+- Read any other text for the decision, completion evidence or a request for follow-up. An ask stays open until its outcome is clear.
+- The watch imports answers from the bound ask issue. If the owner moves it to Done without an answer, the watch asks what they decided or completed.
 
 The owner can answer more than once. Each answer lands as `lane-mail send --item overseer --re [ASK_ID] --file [PATH]` with its own delivery id. The ask stays open in `lane-mail pending --item overseer --to owner`. The watch in [oversee.md](../workflows/oversee.md) § 4 reports each answer as `owner-ask-resolved` with its answer id.
 
@@ -85,17 +83,14 @@ Record who wrote each answer with `--sender` on `send --re` or `resolve --text`:
 
 - Pass `--sender owner` only for words that came directly from the owner, per § Recording.
 - Pass `--sender jarvis` for an answer Jarvis gave under delegated authority.
-- Leave it out where neither is proved. The ruling comment then names the sender as unrecorded.
-- If lane-mail refuses `option-unknown=--sender`, that repository's lane-mail predates the option:
-  - For `--sender owner`, run the same command without `--sender`. Where that repository's orch watch also predates the option, the ruling comment names the owner. Where only its lane-mail predates it, the comment names the sender as unrecorded.
-  - For `--sender jarvis`, keep the answer and send it again unchanged once that repository's orch and mailbox packages are both updated. Never send it without `--sender`: an orch watch that predates the option names the owner for every answer that carries no sender.
+- Leave it out where neither sender is proved. The answer records the sender as unrecorded.
 
 ### Closing
 
 - Close the ask once you hold the ruling: `lane-mail resolve --item overseer --id [ASK_ID]`.
-- At the deadline the watch runs `resolve --default` on each ask `pending --due` lists. Where nobody answered, that closes the ask on its recommendation.
+- At the deadline the watch closes an eligible unanswered decision on its recommendation. An owner reply leaves the ask open until the asker records its outcome.
 - Record the ruling per § Recording. Then send `lane-mail notice --item overseer --to owner --ref [ASK_ID] --file [PATH]` naming it, so the relay posts the ruling where the question was asked.
-- After the close, send a later chat answer as `lane-mail send --item overseer --directive --file [PATH]`. A tracker comment reaches only the open ask whose question it answers: [mailbox § Replacing an owner question](../../mailbox/SKILL.md#replacing-an-owner-question).
+- After a close or replacement, record a later owner reply under the original ask ID with `lane-mail send --item overseer --re [ASK_ID] --sender owner --delivery-id [KEY] --file [PATH]`. Use `linear:[COMMENT_ID]` for a Linear comment. The Slack relay supplies the bound presenter with `--presenter`, the owner sender and the Slack event's delivery ID. The reply carries the original question and its closed status.
 
 For an owner request the relay delivered, `--ref [ENVELOPE_ID]` on the reply binds it to that request's delivery id. Answer it under [§ Owner delivery](#owner-delivery).
 

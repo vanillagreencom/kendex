@@ -174,7 +174,7 @@ On every surface the watch reports a lane's questions as `lane-question` and new
 
    ```bash
    .agents/skills/linear/scripts/linear.sh issues list --team "[TEAM]" --state "[STATES]" --select owed --max > tmp/oversee-select-source.json
-   jq -r '.[] | [.id, .state, (.priority // 0), .in_pr_bundle, .parent_id, (.blocked_by_launch | join(",")), (.labels | join(","))] | @tsv' tmp/oversee-select-source.json
+   jq -r '.[] | select(.owner_ask != true) | [.id, .state, (.priority // 0), .in_pr_bundle, .parent_id, (.blocked_by_launch | join(",")), (.labels | join(","))] | @tsv' tmp/oversee-select-source.json
    rm -f tmp/oversee-select-source.json
    ```
 

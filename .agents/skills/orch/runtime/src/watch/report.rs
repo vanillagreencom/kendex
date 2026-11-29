@@ -12,7 +12,7 @@ use agent_runtime::{clock, host};
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
-use crate::mailbox::{Envelope, Mailbox, Refusal};
+use crate::mailbox::{Mailbox, Refusal};
 use crate::settings::{LINEAR_TEAM_KEY, Settings};
 use crate::state::{self, Lane, LaneStatus};
 use crate::watch::tracker::{Answered, TrackerInventory};
@@ -1207,22 +1207,22 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         .filter_map(|e| e.re.as_deref())
         .collect();
     let mut waiting = Vec::new();
-    let posted: Vec<&Envelope> = asks
+    let posted: Vec<String> = asks
         .iter()
-        .filter(|ask| ask.tracker_posted == Some(true))
+        .filter_map(|ask| ask.owner_projection_binding())
+        .map(|binding| format!("[{}]({})", binding.identifier, binding.url))
         .collect();
     if !posted.is_empty() {
-        let issues: Vec<&str> = posted
-            .iter()
-            .filter_map(|ask| ask.issue.as_deref())
-            .collect();
         waiting.push(format!(
             "- {} on the tracker: {}.\n",
             posted.len(),
-            cell(&issues.join(", "))
+            posted.join(", ")
         ));
     }
-    for ask in asks.iter().filter(|ask| ask.tracker_posted != Some(true)) {
+    for ask in asks
+        .iter()
+        .filter(|ask| ask.owner_projection_binding().is_none())
+    {
         let status = if ask.reserved == Some(true) {
             if answered.contains(ask.id()) {
                 " (reserved, answered, awaiting close)".to_owned()

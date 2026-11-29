@@ -14,16 +14,6 @@ trap 'rm -rf -- "${TMP_ROOT:?}"' EXIT
 rc=0
 python3 "$ROOT/skills/mailbox/tests/lib/lane-mail-compact.py" "$ROOT" "$TMP_ROOT" || rc=$?
 assert_eq "$rc" 0 'mailbox compaction contract and must-fail controls'
-# An open replacement's exchange through compaction, against a stateful tracker.
-REPLACE_FACTS="$(python3 "$ROOT/skills/mailbox/tests/lib/owner-replace.py" compact \
-  "$ROOT/skills/mailbox" "$TMP_ROOT" "$BASH")"
-assert_eq "$(jq -c 'with_entries(select(.key | startswith("error:")))' <<<"$REPLACE_FACTS")" '{}' \
-  'the compaction replacement case runs to its observation'
-assert_eq "$(jq '.replacement_retained' <<<"$REPLACE_FACTS")" true \
-  "an open replacement keeps its predecessor's exchange and delivery rows, and an answer is delivered once"
-assert_eq "$(jq '.aged_out_unrepeated' <<<"$REPLACE_FACTS")" true \
-  'an unrelated closed ask on the item ages out, and its answer is not delivered again'
-
 HOME_BOX="$TMP_ROOT/delegate"
 ORIGIN="$TMP_ROOT/origin"
 for fixture in "$HOME_BOX" "$ORIGIN"; do

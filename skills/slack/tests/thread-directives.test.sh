@@ -54,7 +54,7 @@ ANSWER="$(sk_inject "$CH" U001 yes "$ASK_TS")"
 sk_event "$ROOT" "$CH" "$ANSWER"
 assert_eq "$(jq -r --arg d "$CH:$ANSWER" 'select(.delivery_id == $d) | [.kind, has("thread_ts"), has("parent")] | @json' "$(sk_box "$ROOT")/to-lane.jsonl")" '["answer",false,false]' "an open ask answer carries no pointer"
 # Legacy journal roots have envelopes without cached parents or presentation
-# bindings. Their replies to a closed ask use the ordinary directive route.
+# bindings. An ask's envelope still identifies the original closed question.
 mkdir -p "$ROOT/tmp/progress-reports"
 printf '# Report\n' > "$ROOT/tmp/progress-reports/replay.md"
 sk_lm "$ROOT" notice --item overseer --to owner --attach "$ROOT/tmp/progress-reports/replay.md" --file "$(sk_text report 'Retained report.')" >/dev/null
@@ -70,8 +70,13 @@ for root in "$POST" "$ASK_TS" "$REPORT_TS" "$TOP"; do
   mv -- "$SK_TMP/legacy-journal" "$(sk_journal "$ROOT")"
   REPLAY="$(sk_inject "$CH" U001 'Retained context.' "$root")"
   sk_event "$ROOT" "$CH" "$REPLAY"
-  assert_eq "$(jq -r --arg d "$CH:$REPLAY" 'select(.delivery_id == $d) | .parent.envelope // ""' "$(sk_box "$ROOT")/to-lane.jsonl")" "$envelope" \
-    "replay preserves only the envelope of a relay-posted root $root"
+  if [ "$root" = "$ASK_TS" ]; then
+    assert_eq "$(jq -cr --arg d "$CH:$REPLAY" 'select(.delivery_id == $d) | [.kind,.re,.ask_status,.owner_question.text]' "$(sk_box "$ROOT")/to-lane.jsonl")" \
+      "[\"answer\",\"$ASK_ID\",\"closed\",\"Proceed?\"]" "a replayed ask envelope routes the late reply to the original question"
+  else
+    assert_eq "$(jq -r --arg d "$CH:$REPLAY" 'select(.delivery_id == $d) | .parent.envelope // ""' "$(sk_box "$ROOT")/to-lane.jsonl")" "$envelope" \
+      "replay preserves only the envelope of a relay-posted root $root"
+  fi
 done
 
 NONOWNER="$(sk_inject "$CH" U999 'Not mine.' "$PARENT")"

@@ -28,6 +28,7 @@ use agent_runtime::host::{self, Place};
 use serde::{Deserialize, Serialize};
 
 use crate::ops::mail::DirectiveSend;
+use crate::settings::{OwnerAsks, TRACKER_CLI_KEY};
 use crate::state::Lane;
 
 /// How a session takes a data notice, said in every text that hands over
@@ -249,9 +250,13 @@ pub struct Envelope {
     pub answered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracker_posted: Option<bool>,
-    /// An owner ask alone (`pending --to owner`): the tracker item it was
-    /// posted to, the action it asks for, the comment and label it was
-    /// posted under.
+    /// The ask's destination in Linear as folded by `pending --to owner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<OwnerProjection>,
+    /// The mailbox has a projection or legacy answer route to reconcile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_tracker_bound: bool,
+    /// The originating work item, kept separately from the projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "do")]
@@ -277,6 +282,29 @@ pub struct Envelope {
     pub mailbox: Option<String>,
 }
 
+/// A reserved projection now in reconciliation, with its confirmed binding
+/// once the adapter reads it back.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OwnerProjection {
+    pub key: String,
+    pub binding: Option<OwnerProjectionBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OwnerProjectionBinding {
+    pub issue_id: String,
+    pub identifier: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<OwnerProjectionRelation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OwnerProjectionRelation {
+    pub id: String,
+    pub issue_id: String,
+}
+
 impl Envelope {
     pub fn id(&self) -> &str {
         self.id.as_deref().unwrap_or("")
@@ -286,22 +314,12 @@ impl Envelope {
         self.kind.as_deref().unwrap_or("")
     }
 
-    /// Whether this open owner ask is on the item of the `closed` one. Two
-    /// refs name one item where the tracker gave them one UUID, whatever
-    /// spelling each was recorded under; the closed ask's identity is its
-    /// own, else the one this ask's `replaces` entry for it recorded. An
-    /// ask with no identity is compared by its item ref as written.
-    pub fn on_item_of(&self, closed: &Envelope) -> bool {
-        let closing = closed.identity.as_ref().or_else(|| {
-            self.replaces
-                .iter()
-                .find(|r| r.id == closed.id())
-                .and_then(|r| r.identity.as_ref())
-        });
-        match (closing, self.identity.as_ref()) {
-            (Some(closing), Some(open)) => closing.uuid == open.uuid,
-            _ => closed.issue.is_some() && closed.issue == self.issue,
-        }
+    pub(crate) fn owner_projection_binding(&self) -> Option<&OwnerProjectionBinding> {
+        self.projection.as_ref()?.binding.as_ref()
+    }
+
+    pub(crate) fn needs_tracker_for_deadline(&self, projection_selected: bool) -> bool {
+        projection_selected || self.owner_tracker_bound || self.tracker_posted == Some(true)
     }
 }
 
@@ -409,6 +427,8 @@ pub enum Resolved {
     Closed { by: String, answer: String },
     /// Another close won the mailbox lock first; `id` names its record.
     Already { id: String },
+    /// An answer or a reservation won the race with automatic closure.
+    Deferred,
 }
 
 #[derive(Debug)]
@@ -422,6 +442,12 @@ pub enum OwnerImportRead {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum OwnerImportReceipt {
+    Effect {
+        ask: String,
+        issue: String,
+        step: String,
+        cause: Option<String>,
+    },
     Line {
         ask: String,
         issue: String,
@@ -929,7 +955,7 @@ impl Mailbox {
     /// `pending --item overseer --to owner --due`: the owner asks whose
     /// deadline has passed and whose form lets it close them.
     pub fn due_owner_asks(&self, root: &Path) -> Result<Vec<Envelope>, Refusal> {
-        self.owner_asks(root, &["--due"])
+        self.owner_asks(root, &["--due", "--unanswered"])
     }
 
     /// `pending --item ITEM --root ROOT`: the lane's open asks and the
@@ -972,16 +998,17 @@ impl Mailbox {
         &self,
         root: &Path,
         tracker: &Path,
-        email: &str,
-        label: &str,
+        owner: &OwnerAsks,
     ) -> Result<OwnerImport, Refusal> {
         const VERB: &str = "owner-answers";
         let root_text = root.display().to_string();
-        let env = [
-            ("OVERSEE_WATCH_TRACKER", tracker.as_os_str()),
-            ("ORCH_OWNER_EMAIL", std::ffi::OsStr::new(email)),
-            ("ORCH_OWNER_ASK_LABEL", std::ffi::OsStr::new(label)),
-        ];
+        let mut env = vec![(TRACKER_CLI_KEY, tracker.as_os_str())];
+        env.extend(
+            owner
+                .values()
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|value| (key, std::ffi::OsStr::new(value)))),
+        );
         let answer = self.call_in(
             VERB,
             &["--item", "overseer", "--root", &root_text],
@@ -1028,53 +1055,7 @@ impl Mailbox {
         Ok(OwnerImport { read, receipts })
     }
 
-    /// `owner-gate --item overseer --id ASK` at the main checkout `root`:
-    /// the owner label and assignee taken off the closed `ask`'s item once
-    /// no owner ask stands there, by the mailbox's one rule for them, which
-    /// never adds either. The
-    /// asks are `(open, closed, named)`: the open and closed ones the caller
-    /// judged to be this mailbox's on that item, and the closed ones
-    /// recorded under another item whose comment id can still name a
-    /// question there. The owner account is `(email, label)`. Answers
-    /// whether another mailbox's question stands there. A refusal keeps the
-    /// tracker's stderr, where a quota receipt reads.
-    pub fn owner_gate(
-        &self,
-        root: &Path,
-        tracker: &Path,
-        (email, label): (&str, &str),
-        ask: &str,
-        (open, closed, named): (&[&str], &[&str], &[&str]),
-    ) -> Result<bool, Refusal> {
-        const VERB: &str = "owner-gate";
-        let root_text = root.display().to_string();
-        let mut args = vec!["--item", "overseer", "--root", &root_text, "--id", ask];
-        for id in open {
-            args.extend(["--open-ask", id]);
-        }
-        for id in closed {
-            args.extend(["--closed-ask", id]);
-        }
-        for id in named {
-            args.extend(["--named-ask", id]);
-        }
-        let env = [
-            ("OVERSEE_WATCH_TRACKER", tracker.as_os_str()),
-            ("ORCH_OWNER_EMAIL", std::ffi::OsStr::new(email)),
-            ("ORCH_OWNER_ASK_LABEL", std::ffi::OsStr::new(label)),
-        ];
-        let answer = self.call_in(VERB, &args, &env, Some(root))?;
-        let stdout = answer.ok(VERB)?;
-        match stdout.trim_end() {
-            "owner-gate: held=true" => Ok(true),
-            "owner-gate: held=false" => Ok(false),
-            line => Err(reply(VERB, "owner-gate-held", line)),
-        }
-    }
-
-    /// `resolve --item overseer --id ID --default`: close a due ask with its
-    /// recommendation. Run from inside the checkout, as every overseer
-    /// write is.
+    /// Close a due decision only while its default is still eligible.
     pub fn resolve_default(&self, root: &Path, id: &str) -> Result<Resolved, Refusal> {
         const VERB: &str = "resolve";
         let root = root.display().to_string();
@@ -1088,14 +1069,21 @@ impl Mailbox {
                 "--id",
                 id,
                 "--default",
+                "--unanswered",
             ],
         )?;
         if !answer.success {
-            if let Some(keyed) = answer.keyed()
-                && let Some(rest) = keyed_value(&keyed, "resolved-already")
-                && let Some(id) = id_field(rest)
-            {
-                return Ok(Resolved::Already { id });
+            if let Some(keyed) = answer.keyed() {
+                if let Some(rest) = keyed_value(&keyed, "resolved-already")
+                    && let Some(id) = id_field(rest)
+                {
+                    return Ok(Resolved::Already { id });
+                }
+                if keyed_value(&keyed, "answer-present").is_some()
+                    || keyed_value(&keyed, "ask-reserved").is_some()
+                {
+                    return Ok(Resolved::Deferred);
+                }
             }
             return Err(answer.refused(VERB));
         }
@@ -1268,6 +1256,17 @@ impl Mailbox {
         )?
         .ok(VERB)
         .map(drop)
+    }
+
+    /// Ask the program bound to this client whether its compactor keeps
+    /// the original owner ask and its presentation binding after closure.
+    pub fn presentation_retention(&self, root: &Path) -> Result<(), Refusal> {
+        const VERB: &str = "presentation-retention";
+        let answer = self.call_on(VERB, &[], None, Some(root))?.ok(VERB)?;
+        if answer.trim() != "owner-presentation" {
+            return Err(reply(VERB, "retention-marker", answer.trim()));
+        }
+        Ok(())
     }
 
     /// `events --item overseer` at the main checkout `root`: both of the

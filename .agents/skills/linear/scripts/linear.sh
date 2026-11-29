@@ -18,6 +18,7 @@ Usage: ./linear.sh <resource> <action> [options]
 Resources:
   issues          Issue operations (list, get, create, update, list-relations, add-relation)
   comments        Comment operations (list, create/update; supports --body-file)
+  owner-ask       Mailbox projection and retained outcome recovery
   projects        Project operations (list, create, update, list-dependencies, add-dependency, post-update, list-updates)
   initiatives     Initiative operations (list, get, create, add-project)
   milestones      Project milestone operations (list, get, create)
@@ -220,7 +221,7 @@ case "$resource" in
         esac
         exit 1
         ;;
-    issues|comments|projects|initiatives|milestones|labels|project-labels|teams|users|cycles|statuses|documents|graphql|attachments|session-status|auth-check|auth-mint)
+    issues|comments|owner-ask|projects|initiatives|milestones|labels|project-labels|teams|users|cycles|statuses|documents|graphql|attachments|session-status|auth-check|auth-mint)
         script="$SCRIPT_DIR/commands/${resource}.sh"
         if [ -f "$script" ]; then
             exec "$BASH" "$script" "$@"

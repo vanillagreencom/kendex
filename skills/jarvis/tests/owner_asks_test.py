@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib.request import Request, urlopen
 
 from mail_world import BASH, MailWorld, REPO, control_account, entry, listing, make_project
 
@@ -35,160 +36,55 @@ def request_comment(key="request-1", text="Question"):
 
 
 def projection(home, count=1):
-    comments = [request_comment("request-" + str(i), "Question " + str(i)) for i in range(count)]
-    return {"home": home, "config": {"configured": True}, "mailboxes": [],
-            "tracker": {"workspace": "example", "issues": [{"uuid": "issue-uuid", "comments": comments}],
-                        "requests": [{"issue": "KEN-1", "issueUuid": "issue-uuid", "thread": comment["id"], "comment": comment}
-                                     for comment in comments]}}
+    asks = [{"id": f"ask-{i:03d}", "text": f"Question {i}", "kind": "ask",
+             "from": "Original asker", "at": "2026-11-01T03:00:00Z",
+             "projection": {"binding": {"url": f"https://linear.app/example/issue/BRAD-{i + 1}"}}}
+            for i in range(count)]
+    return {"mailboxes": [{"destination": "local", "root": home, "own": True, "asks": asks,
+                           "outward": {"rows": asks.copy()}}]}
 
 
 def mailbox_projection(home):
-    ask = {"id": "mail-ask", "from": "overseer:repo", "at": "2026-11-01T02:00:00Z", "text": "Mailbox question"}
-    return {"home": home, "config": {"configured": False}, "tracker": None,
-            "mailboxes": [{"destination": "local", "root": "/canonical/repo", "own": True, "asks": [ask],
-                           "outward": {"rows": [ask]},
-                           "links": {ask["id"]: {"url": "https://linear.app/example/issue/KEN-1#comment-mirror"}}}]}
+    ask = {"id": "mail-ask", "from": "overseer:repo", "at": "2026-11-01T02:00:00Z",
+           "text": "Mailbox question"}
+    return {"mailboxes": [{"destination": "local", "root": "/canonical/repo", "own": True,
+                           "asks": [ask], "outward": {"rows": [ask]}}]}
 
 
-# Linear's GraphQL endpoint for the readers the list uses, over the issues
-# in TRACKER_DATABASE: {"issues": {IDENTIFIER: [comment rows]}, "assigned":
-# [the owner's labelled view], "states": {IDENTIFIER: state type, started
-# where absent}, "former": {FORMER IDENTIFIER: IDENTIFIER}}, a moved issue's
-# earlier identifier that issue(id:) and a create still resolve. A .mode
-# file beside it fails, truncates or omits the assigned view. Each request appends its operation to a .log file
-# beside it and each filtered comment request to .comment-ids. Past
-# TRACKER_REQUEST_LIMIT requests, the tracker refuses. A
-# create appends its input and Authorization header to a .writes file and,
-# while a .create file lists outcomes, takes the first: "lost" stores the
-# comment and answers HTTP 500, "failed" answers 500 alone. As Linear keeps a
-# comment id unique, a create naming a stored id is refused.
+# A fake Linear request route for a saved pre-migration reply. Any access
+# leaves a log, including an unexpected fresh tracker read.
 TRACKER_API = r'''
-import json, os, re, sys
+import json, os, sys
 from pathlib import Path
 config = sys.stdin.read()
 payload = json.loads(json.loads(next(line[7:] for line in config.splitlines() if line.startswith('data = '))))
 query, variables = payload['query'], payload.get('variables') or {}
 path = Path(os.environ['TRACKER_DATABASE'])
-database = json.loads(path.read_text())
-mode_path = path.with_suffix('.mode')
-mode = mode_path.read_text() if mode_path.exists() else 'present'
-operation = next(name for name in ('GetUserByEmail', 'TeamKeys', 'ListIssues', 'GetIssueWithBundle', 'GetIssue', 'ListComments',
-                                   'IssueRefs', 'BulkGetComments', 'CreateComment', 'OwnerReply', 'OwnerRuling') if name in query)
-if operation == 'IssueRefs':
-    operation += ' ' + variables['filter']['id']['in'][0].split('-')[0]
-elif operation == 'ListIssues' and 'comments {' in query:
-    operation += ' with comments'
 with path.with_suffix('.log').open('a') as log:
-    log.write(operation + '\n')
-if len(path.with_suffix('.log').read_text().splitlines()) > int(os.environ.get('TRACKER_REQUEST_LIMIT', '1000000')):
-    print('___HTTP_CODE___403', end='')
-    sys.exit(0)
-def connection(nodes):
-    return {'nodes': nodes, 'pageInfo': {'hasNextPage': False, 'endCursor': None}}
-def comment(row):
-    return dict(id=row['id'], body=row['body'], createdAt=row['created_at'], updatedAt=row['updated_at'],
-                user={'id': row['user_id'], 'name': row['user'], 'email': row['user_email']},
-                parent={'id': row['parent_id']} if row['parent_id'] else None, url=row['url'])
-def issue(identifier, **fields):
-    return dict(id=identifier + '-uuid', identifier=identifier, url='https://linear.app/example/issue/' + identifier, **fields)
-def comments(identifier):
-    return connection(list(map(comment, database['issues'][identifier])))
-def stored(key):
-    return next(((identifier, row) for identifier, rows in database['issues'].items() for row in rows if row['id'] == key),
-                (None, None))
-if operation == 'CreateComment':
+    log.write(query.splitlines()[0] + '\n')
+if 'CreateComment' in query:
     fields = variables['input']
-    authorization = next(line for line in config.splitlines() if 'Authorization: ' in line)
     with path.with_suffix('.writes').open('a') as writes:
-        writes.write(json.dumps({'input': fields, 'authorization': authorization}) + '\n')
-    create = path.with_suffix('.create')
-    outcomes = create.read_text().split() if create.exists() else []
-    outcome = outcomes.pop(0) if outcomes else 'stored'
-    create.write_text(' '.join(outcomes))
-    if stored(fields.get('id'))[1] is not None:
-        print(json.dumps({'errors': [{'message': 'Comment id is taken'}]}) + '___HTTP_CODE___200', end='')
-        sys.exit(0)
-    if outcome != 'failed':
-        issue_ref = fields['issueId']
-        identifier = issue_ref[:-len('-uuid')] if issue_ref.endswith('-uuid') else database.get('former', {}).get(issue_ref, issue_ref)
-        actor = 'app-id' if 'Bearer tracker-app-fixture' in authorization else 'owner-id'
-        comment_id = fields.get('id') or 'minted-%d' % len(database['issues'][identifier])
-        database['issues'][identifier].append({
-            'id': comment_id, 'body': fields['body'],
-            'user_id': actor, 'user': 'Owner' if actor == 'owner-id' else 'Application', 'user_email': 'owner@example.test',
-            'created_at': '2026-11-02T00:00:00Z', 'updated_at': '2026-11-02T00:00:00Z',
-            'parent_id': fields.get('parentId'), 'url': 'https://linear.app/example/issue/' + identifier + '#reply'})
-        path.write_text(json.dumps(database))
-    if outcome in ('lost', 'failed'):
-        print('___HTTP_CODE___500', end='')
-        sys.exit(0)
-    identifier, row = stored(comment_id)
-    if outcome == 'malformed':
-        row = dict(row, id='wrong-receipt-id')
+        writes.write(json.dumps({'input': fields}) + '\n')
+    comment = {'id': fields['id'], 'body': fields['body'], 'parent_id': fields.get('parentId')}
+    records = json.loads(path.read_text())
+    records.append(comment)
+    path.write_text(json.dumps(records))
     data = {'commentCreate': {'success': True, 'comment': {
-        'id': row['id'], 'body': row['body'], 'createdAt': row['created_at'], 'updatedAt': row['updated_at'],
-        'user': {'name': row['user'], 'email': row['user_email']}, 'issue': {'identifier': identifier, 'updatedAt': row['updated_at']}}}}
-elif operation in ('OwnerReply', 'OwnerRuling'):
-    identifier, row = stored(variables['id'])
-    if row is None:
+        'id': fields['id'], 'body': fields['body'],
+        'createdAt': '2026-11-02T00:00:00Z', 'updatedAt': '2026-11-02T00:00:00Z',
+        'user': {'name': 'Owner', 'email': 'owner@example.test'}, 'issue': {'identifier': 'KEN-1'}}}}
+elif 'OwnerReply' in query:
+    stored = next((record for record in json.loads(path.read_text()) if record['id'] == variables['id']), None)
+    if stored is None:
         print(json.dumps({'errors': [{'message': 'Entity not found: Comment'}]}) + '___HTTP_CODE___200', end='')
         sys.exit(0)
-    data = {'comment': {'id': row['id'], 'body': row['body'], 'parent': {'id': row['parent_id']} if row['parent_id'] else None,
-                        'issue': {'id': identifier + '-uuid', 'identifier': identifier}}}
-elif 'GetUserByEmail' in query:
-    data = {'users': connection([dict(id='owner-id', name='Owner', email='owner@example.test',
-                                     url='https://linear.app/example/profiles/owner')])}
-elif 'TeamKeys' in query:
-    data = {'organization': {'urlKey': 'example', 'teams': connection([])}}
-elif 'ListIssues' in query:
-    if mode == 'failed':
-        print('___HTTP_CODE___403', end='')
-        sys.exit(0)
-    issues = connection([] if mode == 'omitted' else [
-        issue(identifier, updatedAt='2026-11-01T01:00:00Z', state={'type': database.get('states', {}).get(identifier, 'started')})
-        for identifier in database['assigned']])
-    if 'comments {' in query:
-        for node in issues['nodes']:
-            node['comments'] = comments(node['identifier'])
-    if mode == 'incomplete':
-        issues['pageInfo'] = {'hasNextPage': True, 'endCursor': None}
-    data = {'issues': issues}
-elif operation == 'GetIssue':
-    ref = variables['id']
-    identifier = ref[:-len('-uuid')] if ref.endswith('-uuid') else database.get('former', {}).get(ref, ref)
-    if identifier not in database['issues']:
-        print(json.dumps({'errors': [{'message': 'Entity not found: Issue'}]}) + '___HTTP_CODE___200', end='')
-        sys.exit(0)
-    data = {'issue': {'id': identifier + '-uuid'}}
-elif 'GetIssueWithBundle' in query:
-    data = {'issue': issue(variables['id'], labels=connection([]), relations=connection([]),
-                           inverseRelations=connection([]), children=connection([]))}
-elif 'ListComments' in query:
-    data = {'issue': issue(variables['issueId'], comments=comments(variables['issueId']))}
-elif operation == 'BulkGetComments':
-    ids = variables['filter']['id']['in']
-    cursor = variables.get('after') if re.search(r'\bafter\s*:\s*\$after\b', query) else None
-    with path.with_suffix('.comment-ids').open('a') as log:
-        log.write(json.dumps({'after': cursor, 'ids': ids}) + '\n')
-    selected = set(ids)
-    matches = [row for rows in database['issues'].values() for row in rows if row['id'] in selected]
-    offset = int(cursor or 0)
-    end = offset + variables['first']
-    page = connection([comment(row) for row in matches[offset:end]])
-    if end < len(matches):
-        page['pageInfo'] = {'hasNextPage': True, 'endCursor': str(end)}
-    data = {'comments': page}
-elif 'IssueRefs' in query:
-    # Linear's page of 50, the size the reader asks for.
-    refs = variables['filter']['id']['in']
-    offset = int(variables.get('after') or 0)
-    page = connection([issue(ref, comments=comments(ref)) for ref in refs[offset:offset + 50]])
-    if offset + 50 < len(refs):
-        page['pageInfo'] = {'hasNextPage': True, 'endCursor': str(offset + 50)}
-    data = {'issues': page}
+    data = {'comment': {'id': stored['id'], 'parent': {'id': stored['parent_id']}, 'issue': {'id': 'KEN-1-uuid'}}}
+elif 'GetIssue' in query:
+    data = {'issue': {'id': 'KEN-1-uuid'}}
 else:
     raise RuntimeError(query)
-print(json.dumps({'data': data})+'___HTTP_CODE___200', end='')
+print(json.dumps({'data': data}) + '___HTTP_CODE___200', end='')
 '''
 
 
@@ -245,35 +141,9 @@ class OwnerAsksContract(unittest.TestCase):
     def later(self, row, request_id, owner=None, **fields):
         return self.act("later", row, request_id, owner, **fields)
 
-    def test_distinct_comments_exact_mirrors_and_original_metadata(self):
-        data = projection(str(self.home), 2)
-        first = data["tracker"]["requests"][0]["comment"]
-        ask = {"id": "actual-mail-id", "from": "overseer:repo", "at": "2026-10-30T01:00:00Z", "text": "Mailbox original",
-               "tracker_posted": True, "issue": "KEN-1", "tracker_comment": first["id"]}
-        data["mailboxes"] = [{"destination": "local", "root": "/canonical/repo", "own": True, "asks": [ask], "outward": {"rows": [ask]},
-                              "links": {ask["id"]: {"url": first["url"]}}}]
-        rows, _ = owner_asks.source_rows(data)
-        self.assertEqual(len(rows), 2)
-        mailbox_row, = (row for row in rows.values() if row["kind"] == "jarvis-ask")
-        self.assertEqual(mailbox_row["link"], {"label": "Original ask", "url": first["url"]})
-        self.assertNotIn("statusText", mailbox_row)
-        self.assertEqual({row["askedBy"]["id"] for row in rows.values()}, {"overseer:repo", "requester"})
-        self.assertEqual({row["askedAt"] for row in rows.values()}, {"2026-10-30T01:00:00Z", first["created_at"]})
-        for linked in (False, True):
-            with self.subTest(confirmed=linked):
-                ask["tracker_posted"] = linked
-                ask["tracker_comment"] = "unrelated"
-                rows, _ = owner_asks.source_rows(data)
-                self.assertEqual(len(rows), 3)
-        data["mailboxes"][0]["asks"].append(dict(ask, id="another-real-ask"))
-        data["mailboxes"][0]["links"]["another-real-ask"] = {"url": first["url"]}
-        self.assertEqual(len(owner_asks.source_rows(data)[0]), 4)
-
-    def test_mailbox_ask_links_are_its_tracker_mirror_or_null(self):
-        # Beside a linked ask, one with no tracker mirror lists with a null
-        # link; a mirror link that is not HTTP is never shown.
-        mirror = "https://linear.app/example/issue/KEN-1#comment-mirror"
-        cases = [("mirror", {"url": mirror}, mirror), ("unposted", None, None),
+    def test_mailbox_ask_links_are_its_projected_issue_or_null(self):
+        issue = "https://linear.app/example/issue/BRAD-1"
+        cases = [("bound", {"url": issue}, issue), ("unposted", None, None),
                  ("not-http", {"url": "javascript:alert(1)"}, owner_asks.Unavailable)]
         for name, link, expected in cases:
             with self.subTest(link=name):
@@ -282,15 +152,35 @@ class OwnerAsksContract(unittest.TestCase):
                 mailbox = data["mailboxes"][0]
                 beside = dict(mailbox["asks"][0], id="beside-ask", text="Linked neighbour")
                 mailbox["asks"].append(beside)
-                mailbox["links"] = {beside["id"]: {"url": mirror}}
+                beside["projection"] = {"binding": {"url": issue}}
                 if link is not None:
-                    mailbox["links"]["mail-ask"] = link
+                    mailbox["asks"][0]["projection"] = {"binding": link}
                 if expected is owner_asks.Unavailable:
                     with self.assertRaises(owner_asks.Unavailable):
                         self.page()
                     continue
                 links = {row["what"]: row["link"] and row["link"]["url"] for row in self.page()["rows"]}
-                self.assertEqual(links, {"Mailbox question": expected, "Linked neighbour": mirror})
+                self.assertEqual(links, {"Mailbox question": expected, "Linked neighbour": issue})
+
+    def test_task_preview_and_identity_survive_an_origin_move(self):
+        data = mailbox_projection(str(self.home))
+        mailbox, = data["mailboxes"]
+        ask, = mailbox["asks"]
+        ask.update(ask_type="task", do="Read the monitor test.", evidence="The current display status.",
+                   projection={"binding": {"url": "https://linear.app/example/issue/BRAD-1"}})
+        before, = owner_asks.source_rows(data)[0].values()
+        ask.update(origin="origin-id", origin_inferred=True)
+        inferred, = owner_asks.source_rows(data)[0].values()
+        self.assertEqual(inferred["id"], before["id"])
+        del ask["origin_inferred"]
+        registered, = owner_asks.source_rows(data)[0].values()
+        mailbox.update(destination="ssh:new-host", root="/moved/repo",
+                       own=False)
+        ask["presentation"] = {"presenter": "slack:C123"}
+        moved, = owner_asks.source_rows(data)[0].values()
+        self.assertEqual(moved["id"], registered["id"])
+        self.assertEqual((moved["title"], moved["summary"], moved["askType"]),
+                         ("Read the monitor test.", "Required evidence: The current display status.", "task"))
 
     def test_owner_ask_page_shows_the_reply_requested_in_slack(self):
         self.source.data = data = mailbox_projection(str(self.home))
@@ -328,7 +218,7 @@ class OwnerAsksContract(unittest.TestCase):
         self.source.data = projection(str(self.home), 70)
         first = self.page()
         self.now += 1
-        changed = self.source.data["tracker"]["requests"].pop()
+        changed = self.source.data["mailboxes"][0]["asks"].pop()
         ids = []
         pages = [first]
         for _ in range(2):
@@ -348,7 +238,7 @@ class OwnerAsksContract(unittest.TestCase):
         self.assertIsNone(pages[-1]["nextCursor"])
         self.assertEqual(len(ids), 70)
         self.assertEqual(len(set(ids)), 70)
-        self.source.data["tracker"]["requests"].append(changed)
+        self.source.data["mailboxes"][0]["asks"].append(changed)
         self.assertEqual(self.page("snoozed")["revision"], first["revision"])
         self.assertEqual(self.page(cursor=first["nextCursor"]), pages[1])
 
@@ -363,7 +253,7 @@ class OwnerAsksContract(unittest.TestCase):
         self.assertEqual(self.source.collections, 2)
 
         self.now += owner_asks.COLLECTION_SECONDS
-        self.source.data["tracker"]["requests"].pop()
+        self.source.data["mailboxes"][0]["asks"].pop()
         other_view = self.page("snoozed")
         self.assertEqual(other_view["activeCount"], 69)
         self.assertNotEqual(other_view["revision"], refreshed["revision"])
@@ -384,7 +274,9 @@ class OwnerAsksContract(unittest.TestCase):
 
         self.now += owner_asks.COLLECTION_SECONDS
         self.source.data = projection(str(self.home))
-        self.source.data["tracker"]["requests"][0]["comment"]["body"] = "x" * (16 * 1024)
+        oversized = self.source.data["mailboxes"][0]["asks"][0]
+        oversized["text"] = "x" * (16 * 1024)
+        oversized.pop("projection")
         with self.assertRaises(owner_asks.Unavailable):
             self.page()
 
@@ -411,8 +303,8 @@ class OwnerAsksContract(unittest.TestCase):
         self.source.data = projection(str(self.home), 40)
         first = self.page()
         self.assertFalse(first["complete"])
-        # A comment that asks nothing changes the raw read, not the rows.
-        self.source.data["tracker"]["issues"][0]["comments"].append(request_comment("unrelated", "Not a question"))
+        # An outward record that adds no open ask leaves the revision stable.
+        self.source.data["mailboxes"][0]["outward"]["rows"].append({"id": "unrelated"})
         self.now += owner_asks.COLLECTION_SECONDS
         refreshed = self.page(owner=self.new_owner())
         self.assertEqual(self.source.collections, 2)
@@ -426,7 +318,7 @@ class OwnerAsksContract(unittest.TestCase):
         first = self.page()
         self.assertEqual(self.source.collections, 1)
         # A change inside the window shows on the first page after it.
-        self.source.data["tracker"]["requests"].pop()
+        self.source.data["mailboxes"][0]["asks"].pop()
         self.now += owner_asks.COLLECTION_SECONDS - 1
         for view in ("active", "snoozed"):
             self.assertEqual(self.page(view, owner=self.new_owner())["revision"], first["revision"])
@@ -440,8 +332,9 @@ class OwnerAsksContract(unittest.TestCase):
         self.source.data = projection(str(self.home), 2)
         self.now += owner_asks.COLLECTION_SECONDS
         listed = self.page()
-        self.source.data["tracker"]["requests"].pop()
-        stale = self.act("reply", listed["rows"][0], "stale-reply", text="Yes")
+        removed = self.source.data["mailboxes"][0]["asks"].pop()
+        retained, = [row for row in listed["rows"] if row["what"] != removed["text"]]
+        stale = self.act("reply", retained, "stale-reply", text="Yes")
         self.assertEqual((stale["kind"], stale["state"]), ("refused", "open"))
         self.assertEqual(self.source.collections, 5)
         current = self.page()
@@ -507,9 +400,8 @@ class OwnerAsksContract(unittest.TestCase):
         self.assertEqual((stale["kind"], stale["state"]), ("refused", "snoozed"))
 
     def test_reply_and_done_go_once_through_the_rows_own_conversation(self):
-        # Each source's row answers through its own conversation: a mailbox
-        # ask through its mailbox, a tracker item under its question.
-        worlds = [("tracker", projection, {"source": "linear", "issueUuid": "issue-uuid", "question": "request-0"}),
+        worlds = [("projected", projection,
+                   {"source": "mailbox", "destination": "local", "root": str(self.home), "ask": "ask-000"}),
                   ("mailbox", mailbox_projection,
                    {"source": "mailbox", "destination": "local", "root": "/canonical/repo", "ask": "mail-ask"})]
         actions = [("reply", "Use the second option.", "open", "Use the second option."),
@@ -558,7 +450,7 @@ class OwnerAsksContract(unittest.TestCase):
                 self.assertIsNone(self.owner.read()["requests"].get("uncertain", {}).get("receipt", "unsaved"))
                 # The list moved on meanwhile; the retry still names the saved
                 # delivery, with its identity, and no revision test.
-                self.source.data["tracker"]["requests"][0]["comment"]["body"] += " edited"
+                self.source.data["mailboxes"][0]["asks"][0]["text"] += " edited"
                 receipt = self.act(action, row, "uncertain", text="Yes")
                 self.assertEqual(receipt["kind"], "accepted")
                 first, retry = self.source.deliveries
@@ -580,7 +472,7 @@ class OwnerAsksContract(unittest.TestCase):
         self.now += 60
         self.assertEqual(self.page()["rows"][0]["state"], "checking")
         self.now += owner_asks.COLLECTION_SECONDS
-        self.source.data["tracker"]["requests"] = []
+        self.source.data["mailboxes"][0]["asks"] = []
         self.assertEqual(self.page()["rows"], [])
         self.assertEqual(self.owner.read()["deltas"], {})
 
@@ -598,11 +490,8 @@ class OwnerAsksContract(unittest.TestCase):
         restored = self.page()["rows"][0]
         self.assertEqual((restored["state"], restored["snoozedUntil"]), ("open", None))
         self.assertEqual((restored["id"], restored["askedAt"], restored["link"]), (snoozed["id"], row["askedAt"], row["link"]))
-        # A complete read alone owns membership, for either source: a tracker
-        # view that omits the request, a read mailbox that no longer holds the
-        # ask (closed, or compacted after closing) and a root no longer read.
+        # A complete read alone owns membership.
         omissions = [
-            ("tracker", projection, lambda data: data["tracker"].update(requests=[])),
             ("mailbox-closed", mailbox_projection, lambda data: data["mailboxes"][0].update(asks=[])),
             ("mailbox-root-unread", mailbox_projection, lambda data: data.update(mailboxes=[])),
         ]
@@ -722,14 +611,12 @@ class OwnerAsksContract(unittest.TestCase):
                     self.assertEqual(argv[0], BASH)
                     self.assertIn(str(packages / "mailbox/scripts/lane-mail"), argv)
 
-    def test_tracker_and_destinations_are_read_side_by_side(self):
-        # Each chain's first read waits, bounded, until every chain has
-        # started: the tracker, the local destination and one remote host.
-        # Read in turn, a chain that starts first waits out its bound.
+    def test_mailbox_destinations_are_read_side_by_side(self):
+        # A sequential read waits out its bound before the other destination starts.
         session = self.owner.session
         session.deadline = owner_asks.time.monotonic() + 60
         sources = owner_asks.Sources(session, {"JARVIS_MAIN_HOST": "", "JARVIS_REMOTE_HOSTS": "r1"})
-        started = {chain: threading.Event() for chain in ("tracker", "local", "ssh:r1")}
+        started = {chain: threading.Event() for chain in ("local", "ssh:r1")}
         waited = []
 
         def meet(own):
@@ -738,15 +625,11 @@ class OwnerAsksContract(unittest.TestCase):
             if not all(event.wait(max(0, bound - owner_asks.time.monotonic())) for event in started.values()):
                 waited.append(own)
 
-        def settings(package, script, args=()):
-            meet("tracker")
-            return {"configured": False, "cause": "settings-unset"}
-
         def registered(target):
             meet(target.key)
             return []
 
-        with patch.object(sources, "caller", side_effect=settings), patch.object(sources, "registered", side_effect=registered):
+        with patch.object(sources, "caller", side_effect=AssertionError("unexpected tracker read")), patch.object(sources, "registered", side_effect=registered):
             with patch.object(sources, "mailboxes", return_value=[]):
                 self.assertEqual(sources.collect()["mailboxes"], [])
         self.assertEqual(waited, [])
@@ -798,10 +681,10 @@ class OwnerAsksContract(unittest.TestCase):
                  'common="$(mailbox_common_root "$root")"',
                  "PublicOwnerAsks.test_each_registered_folder_answers_through_its_own_mailbox", "(folder='trailing\\n')"),
                 ("jarvis/scripts/lib/owner_asks.py", 'or link is not None and not http(link["url"]))', 'or False)',
-                 "OwnerAsksContract.test_mailbox_ask_links_are_its_tracker_mirror_or_null", "(link='not-http')"),
+                 "OwnerAsksContract.test_mailbox_ask_links_are_its_projected_issue_or_null", "(link='not-http')"),
                 # One chain waits for a worker until another chain ends.
-                ("jarvis/scripts/lib/owner_asks.py", "max_workers=1 + len(targets)", "max_workers=2",
-                 "OwnerAsksContract.test_tracker_and_destinations_are_read_side_by_side", None),
+                ("jarvis/scripts/lib/owner_asks.py", "max_workers=len(targets)", "max_workers=1",
+                 "OwnerAsksContract.test_mailbox_destinations_are_read_side_by_side", None),
                 # The main runs its own full deadline inside the satellite's.
                 ("jarvis/scripts/lib/owner_asks.py", 'JARVIS_OWNER_ASK_BUDGET="$budget" ', "",
                  "PublicOwnerAsks.test_satellite_returns_the_main_answer_given_inside_its_budget", None),
@@ -812,19 +695,10 @@ class OwnerAsksContract(unittest.TestCase):
                 ("jarvis/scripts/lib/owner_asks.py", 'self.answer(route, reply["text"], None, delivery)',
                  'self.answer(route, reply["text"], None, str(uuid.uuid4()))',
                  "PublicOwnerAsks.test_presented_reply_recovers_at_both_delivery_boundaries", None),
-                # A reply Linear mints its own id for.
-                ("jarvis/scripts/lib/owner_asks.py", '"--id", key, "--no-attribution"', '"--no-attribution"',
-                 "PublicOwnerAsks.test_tracker_answers_post_once_with_the_main_credential", "(action='reply', create='stored')"),
-                # The owner's text posted under an agent's attribution line.
-                ("jarvis/scripts/lib/owner_asks.py", '"--id", key, "--no-attribution", "--body-file"', '"--id", key, "--body-file"',
-                 "PublicOwnerAsks.test_tracker_answers_post_once_with_the_main_credential", "(action='reply', create='stored')"),
                 # A host shell left running after the bootstrap, which reads
                 # the owner's text that follows the command as script.
                 ("jarvis/scripts/lib/watch.py", 'command = ("exec python3 -I -c "', 'command = ("python3 -I -c "',
                  "PublicOwnerAsks.test_failed_answer_runs_none_of_its_text", None),
-                # A retry that resends without reading whether the first landed.
-                ("jarvis/scripts/lib/owner_asks.py", "        if retry:\n            read = ", "        if False:\n            read = ",
-                 "PublicOwnerAsks.test_tracker_answers_post_once_with_the_main_credential", "(action='reply', create='lost')"),
                 # The intent written only after the send.
                 ("jarvis/scripts/lib/owner_asks.py", "        self.session.write(state)\n        return self.deliver(state, entry, retry=False)",
                  "        return self.deliver(state, entry, retry=False)",
@@ -835,7 +709,8 @@ class OwnerAsksContract(unittest.TestCase):
                 ("jarvis/scripts/lib/owner_asks.py", 'state["deltas"][key] = {"checking": True}', 'state["deltas"][key] = {}',
                  "OwnerAsksContract.test_done_checking_survives_later_and_ends_with_membership", None),
                 ("jarvis/scripts/lib/owner_asks.py", "if result.returncode == 2 and CLOSED.match(result.stderr):", "if False:",
-                 "PublicOwnerAsks.test_answer_to_a_closed_ask_adds_nothing", None),
+                 "PublicOwnerAsks.test_late_reply_reaches_a_closed_ask_and_an_unknown_ask_is_refused",
+                 "(ask_state='unknown')"),
                 ("jarvis/scripts/lib/owner_asks.py",
                  'for name in $(compgen -e); do case $name in GIT_TRACE*) unset "$name" ;; esac; done\n    ', "",
                  "PublicOwnerAsks.test_each_registered_folder_answers_through_its_own_mailbox", "(folder='outside-git-traced')"),
@@ -868,7 +743,7 @@ class OwnerAsksContract(unittest.TestCase):
 class PublicOwnerAsks(MailWorld):
     def setUp(self):
         super().setUp()
-        self.home = make_project(self.root / "main", overseer=self._testMethodName != "test_runtime_ruling_survives_tracker_actor_change")
+        self.home = make_project(self.root / "main")
         for package in ("jarvis", "linear", "slack"):
             directory = self.home / ".agents/skills" / package
             directory.symlink_to(REPO / "skills" / package, target_is_directory=True)
@@ -968,10 +843,28 @@ class PublicOwnerAsks(MailWorld):
         self.assertEqual({row["question"]: (row["link"], row["status"]) for row in rendered["rows"]},
                          {question: (link, status) for question, (_, _, link, status, _) in expected.items()})
 
+        first_ask, _, first_link, _, _ = expected[cases[0][0]]
+        args = ("--destination", "local", "--root", self.home, "--id", first_ask)
+        result, receipt = self.run_cli("present", None, None, *args)
+        self.assertEqual((result.returncode, receipt["delivery"], receipt["thread"]), (0, "confirmed", first_link["url"]), result.stderr)
+        with (relay / "journal.jsonl").open("a") as journal:
+            journal.write(json.dumps({"t": "resolved", "id": first_ask, "reason": "thread_not_found"}) + "\n")
+        result, receipt = self.run_cli("present", None, None, *args)
+        self.assertEqual((result.returncode, receipt["delivery"], receipt["thread"]), (0, "unconfirmed", None), result.stderr)
+        result, page = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
         for index, (question, (ask, _, _, _, answer)) in enumerate(expected.items()):
             row = next(row for row in page["rows"] if row["what"] == question)
             result, receipt = self.act_cli("reply", row, f"mixed-page-{index}", text=answer)
             self.assertEqual((result.returncode, receipt["kind"]), (0, "accepted"), result.stderr)
+            result, page = self.run_cli()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(any(row["what"] == question for row in page["rows"]))
+            pending = self.command([mail, "pending", "--item", "overseer", "--to", "owner"], self.home)
+            pending.check_returncode()
+            self.assertIn(ask, {json.loads(line)["id"] for line in pending.stdout.splitlines()})
+            self.command([mail, "resolve", "--item", "overseer", "--id", ask], self.home).check_returncode()
             result, page = self.run_cli()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(any(row["what"] == question for row in page["rows"]))
@@ -989,11 +882,9 @@ class PublicOwnerAsks(MailWorld):
                 self.assertEqual(record["key"], ["project-list", "registration-unreadable", state])
                 self.assertNotIn("activeCount", error)
 
-    def tracker_api(self, comments, issues=None, assigned=("KEN-1",), states=None, former=None):
-        """Linear's API for the caller's reads, answered from COMMENTS on issue KEN-1 and any further ISSUES."""
+    def tracker_api(self, comments):
         database = self.root / "tracker.json"
-        database.write_text(json.dumps({"issues": dict(issues or {}, **{"KEN-1": comments}), "assigned": list(assigned),
-                                        "states": dict(states or {}), "former": dict(former or {})}))
+        database.write_text(json.dumps(comments))
         self.env.update(TRACKER_DATABASE=str(database), LINEAR_API_KEY_OVERRIDE="fixture", LINEAR_FORMAT="raw")
         self.executable("curl", "#!" + sys.executable + "\n" + TRACKER_API)
         return database
@@ -1083,7 +974,7 @@ class PublicOwnerAsks(MailWorld):
                 self.assertFalse(marker.exists(), "local-source-checkout-executed: " + name)
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
                 row, = page["rows"]
-                self.assertEqual((row["what"], row["askedAt"]), (what, self.box(local, "to-overseer")[0]["at"]))
+                self.assertEqual((row["what"], row["askedAt"]), (what, next(row["at"] for row in self.box(local, "to-overseer") if row["kind"] == "ask")))
                 self.assertIsNone(row["link"])
 
     def test_remote_list_runs_caller_code_on_checkout_data(self):
@@ -1227,8 +1118,7 @@ os.execvp(argv[0], argv)
                          [(active, "Question still open")])
         outward = reader.events(record["outward"])
         self.assertEqual(outward["header"], full.stdout.partition("\n")[0])
-        self.assertEqual([(ask["id"], ask.get("tracker_comment")) for ask in outward["rows"]],
-                         [(active, None), (closed, "closed-mirror")])
+        self.assertEqual([ask["id"] for ask in outward["rows"]], [active, closed])
         self.assertTrue(all("text" not in ask for ask in outward["rows"]))
 
     def test_mailbox_reads_leave_their_stdin_unread(self):
@@ -1294,212 +1184,6 @@ print(json.dumps(owner._presence('ssh:fixture')))
                 self.assertEqual(hold.exists(), expected == "ok")
                 self.assertFalse(marker.exists())
 
-    def test_tracker_view_membership_and_exact_mirror(self):
-        (self.home / "kendex.settings.toml").write_text(
-            '[env]\nORCH_OWNER_EMAIL="owner@example.test"\nORCH_OWNER_ASK_LABEL="owner-waiting"\n')
-        original = request_comment("request", "https://linear.app/example/profiles/owner Question")
-        database = self.tracker_api([original])
-        mode_path = database.with_suffix(".mode")
-        result, page = self.run_cli()
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        row, = page["rows"]
-        self.assertEqual((row["kind"], row["askedBy"]["id"], row["askedAt"], row["link"]["url"]),
-                         ("tracker-item", original["user_id"], original["created_at"], original["url"]))
-        payload = json.dumps({"requestId": "membership-later", "expectedRevision": row["revision"],
-                              "until": owner_asks.iso(owner_asks.time.time() + 3600)})
-        result, receipt = self.run_cli("later", None, payload, "--id", row["id"])
-        self.assertEqual((result.returncode, receipt["state"]), (0, "snoozed"))
-        state_path, = (self.root / "runtime").rglob("owner-asks.json")
-        self.elapse_window()
-        before = state_path.read_bytes()
-        for mode in ("failed", "incomplete"):
-            with self.subTest(mode=mode):
-                mode_path.write_text(mode)
-                result, unavailable = self.run_cli()
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(unavailable["kind"], "unavailable")
-                self.assertEqual(state_path.read_bytes(), before)
-        mode_path.write_text("omitted")
-        result, page = self.run_cli()
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertEqual((page["activeCount"], page["snoozedCount"], page["rows"], page["complete"]), (0, 0, [], True))
-        self.assertEqual(json.loads(state_path.read_text())["deltas"], {})
-
-        # The real mailbox fold and both real Linear readers consume the
-        # tracker-posted record: the request comment is the ask's mirror.
-        mode_path.write_text("present")
-        ask = self.mail(self.home, "ask", "Mirrored owner ask", "--to", "owner", "--options", "a,b", "--reserved")
-        self.mirror(self.home, ask, "request")
-        result, mirrored = self.run_cli()
-        self.assertEqual(result.returncode, 0, "safe-mirror-read: " + result.stderr + result.stdout)
-        self.assertEqual(mirrored["activeCount"], 1)
-        self.assertEqual((mirrored["rows"][0]["kind"], mirrored["rows"][0]["what"], mirrored["rows"][0]["link"]["url"]),
-                         ("jarvis-ask", "Mirrored owner ask", original["url"]))
-        self.command([LIB.parents[2] / "mailbox/scripts/lane-mail", "resolve", "--item", "overseer", "--id", ask],
-                     self.home).check_returncode()
-        comment_reads = Path(self.env["TRACKER_DATABASE"]).with_suffix(".comment-ids")
-        comment_reads.write_text("")
-        result, page = self.run_cli()
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertEqual((page["activeCount"], page["rows"]), (0, []))
-        self.assertEqual(comment_reads.read_text(), "")
-
-    def test_tracker_asks_settle_by_exact_question_comment(self):
-        (self.home / "kendex.settings.toml").write_text(
-            '[env]\nORCH_OWNER_EMAIL="owner@example.test"\nORCH_OWNER_ASK_LABEL="owner-waiting"\n')
-        mention = "https://linear.app/example/profiles/owner "
-        answered = request_comment("answered", mention + "Answered through a reply chain")
-        replaced = request_comment("replaced", "**Replaced** by a newer question. Answer that one only.\n\n~~" + mention + "Old question~~")
-        waiting = request_comment("waiting", mention + "Still needs an answer")
-        unstruck = request_comment("unstruck", "**Replaced** by a newer question. Answer that one only.\n\n" + mention + "A real question")
-        discussion = dict(request_comment("discussion", "Could you confirm?"), parent_id="answered")
-        owner = {"user_id": "owner-id", "user": "Owner", "user_email": "owner@example.test"}
-        reply = dict(request_comment("reply", "Proceed"), parent_id="discussion", **owner)
-        no_answer = "This question closed with no answer.\n"
-        nonowner_reply = dict(request_comment("nonowner", "I can help"), parent_id="waiting")
-        quoted_mark = dict(request_comment("quoted-mark", no_answer), parent_id="waiting", user_id="peer")
-        malformed_mark = dict(request_comment("malformed-mark", no_answer + "That closure was premature."), parent_id="waiting")
-        wrong_item_reply = dict(request_comment("wrong-item", "Proceed"), parent_id="waiting", **owner)
-        top_level_answer = dict(request_comment("top-level", "Proceed"), **owner)
-        done_claim = dict(request_comment("claim", owner_asks.DONE_CLAIM + "\n\nDone evidence"), parent_id="waiting", **owner)
-        database = self.tracker_api([answered, replaced, waiting, unstruck, discussion, reply, nonowner_reply,
-                                     quoted_mark, malformed_mark, top_level_answer, done_claim],
-                                    {"KEN-2": [wrong_item_reply]}, assigned=["KEN-1", "KEN-2"])
-
-        result, page = self.run_cli()
-
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertEqual({row["link"]["url"] for row in page["rows"]}, {waiting["url"], unstruck["url"]})
-        self.assertEqual(page["activeCount"], 2)
-
-        displayed = next(row for row in page["rows"] if row["link"]["url"] == waiting["url"])
-        world = json.loads(database.read_text())
-        world["issues"]["KEN-1"].append(dict(request_comment("owner-answer", "Proceed"), parent_id=waiting["id"], **owner))
-        database.write_text(json.dumps(world))
-        actions = [("reply", {"text": "Proceed"}), ("done", {"text": "Evidence"}),
-                   ("later", {"until": owner_asks.iso(owner_asks.time.time() + 3600)})]
-        for action, fields in actions:
-            with self.subTest(settled_before=action):
-                result, receipt = self.act_cli(action, displayed, "settled-" + action, **fields)
-                self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")), (0, "refused", None))
-        self.assertFalse(database.with_suffix(".writes").exists())
-
-    def test_a_closed_item_settles_its_questions(self):
-        # The item's own state settles its questions, with no ruling, reply
-        # or mailbox record on any of them.
-        (self.home / "kendex.settings.toml").write_text(
-            '[env]\nORCH_OWNER_EMAIL="owner@example.test"\nORCH_OWNER_ASK_LABEL="owner-waiting"\n')
-        mention = "https://linear.app/example/profiles/owner "
-        states = {"KEN-1": "started", "KEN-2": "completed", "KEN-3": "canceled", "KEN-4": "duplicate", "KEN-5": "backlog"}
-        questions = {identifier: dict(request_comment(identifier.lower(), mention + "Question on " + identifier),
-                                      url="https://linear.app/example/issue/" + identifier + "#question")
-                     for identifier in states}
-        self.tracker_api([questions["KEN-1"]], {identifier: [question] for identifier, question in questions.items()
-                                                if identifier != "KEN-1"},
-                         assigned=list(states), states=states)
-
-        result, page = self.run_cli()
-
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertEqual(({row["link"]["url"] for row in page["rows"]}, page["activeCount"]),
-                         ({questions["KEN-1"]["url"], questions["KEN-5"]["url"]}, 2))
-
-    def test_runtime_ruling_survives_tracker_actor_change(self):
-        (self.home / "kendex.settings.toml").write_text(
-            '[env]\nORCH_OWNER_EMAIL="owner@example.test"\nORCH_OWNER_ASK_LABEL="owner-waiting"\n')
-        issue, question_id = "KEN-7", "01234567-89ab-4def-8123-456789abcdef"
-        bodies = {
-            "explicit": "This question closed with no answer.\n",
-            "text": "This question closed on your answer.\n\n**Decided by**: owner\n\n**Ruling**: Approved.\n",
-            "default": "This question closed at its deadline with no answer, so its recommendation stands.\n"
-                       "\n**Decided by**: recommendation\n\n**Ruling**: yes\n",
-            "legacy": "This question closed on its answer.\n\n**Decided by**: unrecorded\n\n**Ruling**: Historical answer.\n",
-            # A legacy ask keeps no item UUID, only the ref it was asked
-            # under, which the item has since moved from.
-            "parent-only": "This question closed with no answer.\n",
-        }
-        former = "OLD-7"
-        # The orch watch integration supplies the actual argv for each
-        # outcome. The standalone Jarvis suite also drives the shipped writer.
-        native_args = json.loads(os.environ.get("KENDEX_TEST_RULING_ARGS", "null"))
-        argv_by_kind = native_args if native_args is not None else {
-            kind: ["comments", "create", former if kind == "parent-only" else issue + "-uuid", "--body", body,
-                   "--parent", question_id, "--owner-ruling"]
-            for kind, body in bodies.items()}
-        self.assertEqual(set(argv_by_kind), set(bodies))
-        # Exercise the default attribution serializer without building a second
-        # watch binary just to resolve unrelated lane attribution in this fixture.
-        writer = self.root / "writer" / "linear"
-        shutil.copytree(LIB.parents[2] / "linear", writer)
-        linear = writer / "scripts/linear.sh"
-        mention = "https://linear.app/example/profiles/owner "
-        peer = request_comment("11111111-2222-4333-8444-555555555555", mention + "Peer discussion")
-        direct = request_comment("direct", mention + "Owner replies in Linear")
-        owner_reply = dict(request_comment("owner-reply", "Proceed"), parent_id=direct["id"], user_id="owner-id")
-        cases = [(kind, "prior-actor") for kind in bodies] + [("explicit", "app-id")]
-        for kind, asker in cases:
-            with self.subTest(ruling=kind, asker=asker):
-                question = dict(request_comment(question_id, mention + "Closed question"), user_id=asker)
-                database = self.tracker_api([], {issue: [question, peer, direct, owner_reply]}, assigned=[issue],
-                                            former={former: issue})
-                self.env.pop("LINEAR_API_KEY_OVERRIDE")
-                self.env["LINEAR_APP_TOKEN"] = "tracker-app-fixture"
-                args = argv_by_kind[kind]
-                # A lost answer leaves the write unconfirmed: only its readback settles it.
-                database.with_suffix(".create").write_text({"text": "malformed", "parent-only": "lost"}.get(kind, ""))
-                result = self.command([BASH, linear, *args], self.home)
-                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                copied = self.command([BASH, linear, "comments", "create", issue, "--body", bodies[kind],
-                                       "--parent", peer["id"], "--no-attribution"], self.home)
-                self.assertEqual(copied.returncode, 0, copied.stderr + copied.stdout)
-                world = json.loads(database.read_text())
-                ruling, = [row for row in world["issues"][issue] if row["parent_id"] == question_id]
-                self.assertEqual(ruling["user_id"], "app-id")
-                self.assertEqual(ruling["body"].split("\n\n", 1)[1], bodies[kind] + "\n")
-                result, page = self.run_cli()
-                self.assertEqual((result.returncode, page.get("activeCount")), (0, 1), result.stderr + result.stdout)
-                self.assertEqual(page["rows"][0]["link"]["url"], peer["url"])
-
-                if kind in ("explicit", "parent-only") and asker == "prior-actor":
-                    # The watch's retry of a write it saw fail posts nothing more.
-                    repeated = self.command([BASH, linear, *args], self.home)
-                    self.assertEqual(repeated.returncode, 0, repeated.stderr + repeated.stdout)
-                    self.assertEqual(json.loads(repeated.stdout)["data"]["comment"]["id"], ruling["id"])
-                    self.assertEqual(json.loads(database.read_text()), world)
-                if kind == "explicit" and asker == "prior-actor":
-                    ruling["parent_id"] = peer["id"]
-                    database.write_text(json.dumps(world))
-                    collision = self.command([BASH, linear, *args], self.home)
-                    self.assertNotEqual(collision.returncode, 0)
-                    result, page = self.run_cli()
-                    self.assertEqual((result.returncode, page.get("activeCount")), (0, 2))
-
-    def test_replacement_outcome_uses_the_predecessors_exact_comment_and_item(self):
-        (self.home / "kendex.settings.toml").write_text(
-            '[env]\nORCH_OWNER_EMAIL="owner@example.test"\nORCH_OWNER_ASK_LABEL="owner-waiting"\n')
-        mention = "https://linear.app/example/profiles/owner "
-        old = request_comment("earlier", mention + "Earlier question")
-        waiting = request_comment("waiting", mention + "Another question")
-        self.tracker_api([old, waiting])
-        ask = self.mail(self.home, "ask", "Replacement question", "--to", "owner", "--options", "a,b", "--reserved")
-        self.command([LIB.parents[2] / "mailbox/scripts/lane-mail", "resolve", "--item", "overseer", "--id", ask],
-                     self.home).check_returncode()
-        path = self.home / "tmp/lane-mail/overseer/to-overseer.jsonl"
-        records = [json.loads(line) for line in path.read_text().split("\n") if line]
-        replacing = next(record for record in records if record["id"] == ask)
-        replacing["replaces"] = [
-            {"id": "old-ask", "tracker_comment": old["id"], "identity": {"identifier": "KEN-99", "uuid": "KEN-1-uuid"}},
-            {"id": "other-ask", "tracker_comment": waiting["id"], "identity": {"identifier": "KEN-1", "uuid": "KEN-2-uuid"}},
-        ]
-        outcome = {"kind": "replacement", "from": replacing["from"], "re": ask, "at": replacing["at"], "text": ""}
-        for status, expected in (("incomplete", [old, waiting]), ("in-force", [waiting])):
-            with self.subTest(outcome=status):
-                event = dict(outcome, id=ask + "-replacement-" + status, outcome=status)
-                path.write_text("".join(json.dumps(record) + "\n" for record in [*records, event]))
-                result, page = self.run_cli()
-                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                self.assertEqual({row["link"]["url"] for row in page["rows"]}, {comment["url"] for comment in expected})
-
     def act_cli(self, action, row, request_id, **fields):
         payload = json.dumps(dict({"requestId": request_id, "expectedRevision": row["revision"]}, **fields))
         return self.run_cli(action, None, payload, "--id", row["id"])
@@ -1553,9 +1237,11 @@ sys.exit(result.returncode)
         roots = {"local": self.home, "ssh:fixture": clone}
         asks = {name: self.mail(root, "ask", "Asked at " + name, "--to", "owner", "--options", "a,b", "--reserved")
                 for name, root in roots.items()}
+        delegated = self.mail(clone, "ask", "Decision delegated to Jarvis", "--to", "owner", "--options", "a,b",
+                              "--recommend", "a", "--effect", "none")
         result, page = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([row["what"] for row in page["rows"]], ["Asked at local"])
+        self.assertCountEqual([row["what"] for row in page["rows"]], ["Asked at local", "Asked at ssh:fixture"])
         self.direct_presentation(clone, asks["ssh:fixture"])
         for name, root in roots.items():
             with self.subTest(destination=name):
@@ -1597,7 +1283,10 @@ sys.exit(result.returncode)
                 pending = self.command([LIB.parents[2] / "mailbox/scripts/lane-mail", "pending", "--item", "overseer",
                                         "--to", "owner"], root)
                 pending.check_returncode()
-                self.assertEqual({json.loads(line)["id"] for line in pending.stdout.splitlines()}, {asks[name], done})
+                expected = {asks[name], done}
+                if name != "local":
+                    expected.add(delegated)
+                self.assertEqual({json.loads(line)["id"] for line in pending.stdout.splitlines()}, expected)
         self.assertEqual({line.split("\t", 1)[0] for line in sudo_log.read_text().splitlines()}, {"overseer"})
         self.assertFalse(writes.exists())
         self.assertNotIn(b"main-linear-key", stream.read_bytes())
@@ -1630,9 +1319,14 @@ sys.exit(result.returncode)
 
     def test_presented_reply_recovers_at_both_delivery_boundaries(self):
         origin = make_project(self.root / "original")
+        registry = self.root / "remote-registry"
+        self.register(registry, origin)
         drop, broken = self.root / "drop", self.root / "broken"
-        self.env.update(SSH_STREAM=str(self.root / "stream"), SSH_DROP=str(drop), SSH_BREAK=str(broken), SSH_BASH=BASH)
-        self.executable("ssh", "#!" + sys.executable + "\n" + self.DROPPING_SSH)
+        self.env.update(SSH_STREAM=str(self.root / "stream"), SSH_DROP=str(drop), SSH_BREAK=str(broken), SSH_BASH=BASH,
+                        REMOTE_REGISTRY=str(registry))
+        self.executable("ssh", "#!" + sys.executable + "\n" + 'import os, sys\n'
+                        'if sys.argv[2:] == ["kendex project list --json"]:\n'
+                        '    sys.stdout.write(open(os.environ["REMOTE_REGISTRY"]).read())\n    sys.exit()\n' + self.DROPPING_SSH)
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
         question = "Can the two changes ship?"
         ask = self.mail(origin, "ask", question, "--to", "owner", "--options", "first,both", "--reserved")
@@ -1648,7 +1342,7 @@ sys.exit(result.returncode)
         # These rows record a presentation from before the hold. The current
         # receipt reader and answer delivery can recover it without posting.
         presenter = "jarvis-established"
-        at = original[0]["at"]
+        at = next(row["at"] for row in original if row["kind"] == "ask")
         claim = {"id": ask + "-owner-presentation", "kind": "owner-presentation", "re": ask,
                  "at": at, "text": "", "presenter": presenter, "reserved": True}
         with (origin / "tmp/lane-mail/overseer/to-overseer.jsonl").open("a") as stream:
@@ -1688,20 +1382,159 @@ sys.exit(result.returncode)
         self.assertEqual((answer["re"], answer["sender"], answer["delivery_id"], answer["text"], answer["owner_question"]["text"]),
                          (ask, "owner", "C123:1.000002", "Only the first one.", question))
 
-    def test_new_local_delegated_presentation_is_held(self):
-        origin = make_project(self.root / "local-overseer")
+    def untrusted_runtime(self, checkout):
+        scripts = checkout / ".agents/skills/orch/scripts"
+        scripts.unlink()
+        scripts.mkdir()
+        stamp = checkout / "ran-untrusted-orch"
+        runtime = scripts / "orch-runtime"
+        proved = json.dumps({"ok": True, "result": {"retention": "proved", "inventory": "complete", "watches": []}})
+        runtime.write_text(f"#!/bin/sh\ntouch '{stamp}'\nprintf '%s\\n' '{proved}'\n")
+        runtime.chmod(0o755)
+        return stamp
+
+    def test_unproved_origin_retention_keeps_delegated_presentation_held(self):
+        origin = make_project(self.root / "remote-overseer")
+        stamp = self.untrusted_runtime(origin)
+        registry = self.root / "remote-registry"
+        self.register(registry, origin)
+        self.env["REMOTE_REGISTRY"] = str(registry)
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
+        self.executable("ssh", '#!' + BASH + '\nset -euo pipefail\n'
+                        '[ "$1" = fixture ] || exit 96\n'
+                        'if [ "$2" = "kendex project list --json" ]; then cat "$REMOTE_REGISTRY"; exit; fi\n'
+                        'exec "$BASH" -c "$2"\n')
+        # The fixture SSH process uses the scratch account's HOME with no
+        # trusted global orch installation. The checkout's own wrapper lies.
         ask = self.mail(origin, "ask", "Should this safe step go ahead?", "--to", "owner",
                         "--options", "yes,no", "--recommend", "no", "--effect", "none")
         original = self.box(origin, "to-overseer")
-        result, receipt = self.run_cli("present", None, "Please consider the original question.",
-                                       "--destination", "local", "--root", origin, "--id", ask, "--reserved")
+        result, receipt = self.run_cli("present", None, None,
+                                       "--destination", "ssh:fixture", "--root", origin, "--id", ask, "--reserved")
         self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
         self.assertIn("manual owner-ask route", receipt["cause"])
         self.assertEqual(self.box(origin, "to-overseer"), original)
         self.assertEqual(self.box(self.home, "to-overseer"), [])
+        self.assertFalse(stamp.exists())
+        self.register(registry)
+        result, receipt = self.run_cli("present", None, None,
+                                       "--destination", "ssh:fixture", "--root", origin, "--id", ask)
+        self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
+        self.assertIn("not registered", receipt["cause"])
+        self.assertFalse(stamp.exists())
 
-    def test_answer_to_a_closed_ask_adds_nothing(self):
-        # A delegate's close that lands between the list and the answer.
+    def test_stopped_session_retains_delegated_ask_and_thread(self):
+        origin = make_project(self.root / "origin")
+        self.register(self.registry, self.home, origin)
+        ask = self.mail(origin, "ask", "Read the monitor test.", "--to", "owner", "--ask-type", "task",
+                        "--do", "Read the monitor test.", "--evidence", "The monitor's status.")
+        runtime = LIB.parents[2] / "orch/scripts/orch-runtime"
+        for checkout in (origin, self.home):
+            result = self.command([runtime, "--no-private-env", "watch", "retention", "--mail-root", checkout], self.home)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            proof = json.loads(result.stdout)["result"]
+            self.assertEqual((proof["retention"], proof["inventory"], proof["watches"]), ("proved", "complete", []), proof)
+        args = ("--destination", "local", "--root", origin, "--id", ask)
+        stamp = self.untrusted_runtime(origin)
+
+        port = self.root / "slack-port"
+        process = subprocess.Popen([sys.executable, str(REPO / "skills/slack/tests/lib/fake_slack.py"),
+                                    "--port-file", str(port), "--token", "bot-fixture",
+                                    "--app-token", "app-fixture", "--user", "owner@example.test=U001"],
+                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(process.wait, timeout=5)
+        self.addCleanup(process.terminate)
+        end = time.monotonic() + 5
+        while not port.exists() and process.poll() is None and time.monotonic() < end:
+            time.sleep(0.02)
+        base = "http://127.0.0.1:" + port.read_text().strip()
+        self.env.update(SLACK_API_URL=base, SLACK_BOT_TOKEN="bot-fixture", SLACK_OWNERS="owner@example.test",
+                        XDG_CONFIG_HOME=str(self.root / "config"),
+                        KENDEX_USER_HANDLE="owner", SLACK_POLL_SECONDS="1")
+        slack = LIB.parents[2] / "slack/scripts/slack"
+        def relay(*arguments):
+            result = self.command([slack, *arguments, "--root", self.home], self.home)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        def control(path, body=None):
+            data = None if body is None else json.dumps(body).encode()
+            with urlopen(Request(base + "/_test/" + path, data, {"Content-Type": "application/json"}), timeout=5) as response:
+                return json.load(response)
+        relay("setup")
+        relay("listen", "--once")
+        channel = json.loads((self.home / "tmp/slack/binding.json").read_text())["channel"]
+        result, receipt = self.run_cli("present", None, None, *args)
+        self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
+        relay("listen", "--once")
+        post, = [message for message in control("state")["messages"][channel] if "Read the monitor test." in message["text"]]
+        self.assertIn("The monitor's status.", post["text"])
+        result, again = self.run_cli("present", None, None, *args)
+        self.assertEqual((result.returncode, again["kind"], again["delivery"]), (0, "already-presented", "confirmed"), result.stderr)
+
+        original, = [row for row in self.box(origin, "to-overseer") if row["kind"] == "ask"]
+        record = {"id": "clarification", "kind": "owner-clarification", "re": ask, "at": original["at"], "text": "",
+                  "clarification": {"delivery_id": "linear:bare-close", "cause": "closed-without-answer",
+                                    "text": "What did you decide or do?", "restored": True}}
+        with (origin / "tmp/lane-mail/overseer/to-overseer.jsonl").open("a") as stream:
+            stream.write(json.dumps(record) + "\n")
+        result, clarified = self.run_cli("deliver")
+        self.assertEqual((result.returncode, len(clarified["followups"])), (0, 1), result.stderr)
+        self.assertEqual(clarified["bindings"], [ask])
+        mail = LIB.parents[2] / "mailbox/scripts/lane-mail"
+        pending = self.command([mail, "pending", "--item", "overseer", "--to", "owner"], origin)
+        self.assertEqual(pending.returncode, 0, pending.stderr)
+        binding = json.loads(pending.stdout)["presentation"]
+        self.assertEqual((binding["thread"], binding["thread_ts"]), (again["thread"], post["ts"]))
+        relay("listen", "--once")
+        relay("listen", "--once")
+        clarification, = [message for message in control("state")["messages"][channel]
+                           if message["text"] == "What did you decide or do?"]
+        self.assertEqual(clarification["thread_ts"], post["ts"])
+        result, page = self.run_cli()
+        self.assertEqual((result.returncode, page["activeCount"]), (0, 1), result.stderr)
+
+        moved = self.root / "moved-origin"
+        origin.rename(moved)
+        origin = moved
+        self.register(self.registry, self.home)
+        moved_registry = self.root / "moved-registry"
+        self.register(moved_registry, origin)
+        self.env["REMOTE_REGISTRY"] = str(moved_registry)
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
+        self.executable("ssh", '#!' + BASH + '\nset -euo pipefail\n'
+                        '[ "$1" = fixture ] || exit 96\n'
+                        'if [ "$2" = "kendex project list --json" ]; then cat "$REMOTE_REGISTRY"; exit; fi\n'
+                        'exec "$BASH" -c "$2"\n')
+        result, moved_receipt = self.run_cli("present", None, None,
+                                            "--destination", "ssh:fixture", "--root", origin, "--id", ask)
+        self.assertEqual((result.returncode, moved_receipt["kind"], moved_receipt["thread"]),
+                         (0, "already-presented", again["thread"]), result.stderr)
+        self.assertFalse((moved / stamp.name).exists())
+
+        owner = control("message", {"channel": channel, "user": "U001", "thread_ts": post["ts"], "text": "Monitor is on."})
+        relay("listen", "--once")
+        result, delivered = self.run_cli("deliver")
+        self.assertEqual((result.returncode, len(delivered["delivered"])), (0, 1), result.stderr)
+        answer, = [row for row in self.box(origin, "to-lane") if row["kind"] == "answer"]
+        self.assertEqual((answer["re"], answer["delivery_id"], answer["text"]), (ask, channel + ":" + owner["ts"], "Monitor is on."))
+        self.command([mail, "resolve", "--item", "overseer", "--id", ask, "--answer-id", answer["id"]], origin).check_returncode()
+        result, closed = self.run_cli("deliver")
+        self.assertEqual((result.returncode, len(closed["followups"]), closed["delivered"]), (0, 1, []), result.stderr)
+        relay("listen", "--once")
+        result, replayed = self.run_cli("deliver")
+        self.assertEqual((result.returncode, replayed["followups"], replayed["delivered"]), (0, [], []), result.stderr)
+        marks = [json.loads(line) for line in (self.home / "tmp/slack/journal.jsonl").read_text().splitlines()]
+        self.assertEqual([row["source"] for row in marks if row["t"] == "resolved"], closed["followups"])
+        followup, = [message for message in control("state")["messages"][channel] if message["text"] == "This ask is complete."]
+        self.assertEqual(followup["thread_ts"], post["ts"])
+        late = control("message", {"channel": channel, "user": "U001", "thread_ts": post["ts"], "text": "Second detail."})
+        relay("listen", "--once")
+        result, arrived = self.run_cli("deliver")
+        self.assertEqual((result.returncode, len(arrived["delivered"]), arrived["followups"]), (0, 1, []), result.stderr)
+        late_answer, = [row for row in self.box(origin, "to-lane") if row.get("delivery_id") == channel + ":" + late["ts"]]
+        self.assertEqual((late_answer["re"], late_answer["ask_status"], late_answer["text"]), (ask, "closed", "Second detail."))
+
+    def test_late_reply_reaches_a_closed_ask_and_an_unknown_ask_is_refused(self):
+        # The close can land between the list and the owner's reply.
         ask = self.mail(self.home, "ask", "Question", "--to", "owner", "--options", "a,b", "--reserved")
         self.direct_presentation(self.home, ask)
         self.command([LIB.parents[2] / "mailbox/scripts/lane-mail", "resolve", "--item", "overseer", "--id", ask],
@@ -1713,95 +1546,19 @@ sys.exit(result.returncode)
             sources = owner_asks.Sources(session, {"JARVIS_MAIN_HOST": ""})
             route = {"source": "mailbox", "destination": "local", "root": str(self.home), "ask": ask,
                      "presenter": "slack:C123"}
-            try:
-                delivered = sources.deliver(route, "Too late", "late-key", False)
-            except owner_asks.Unavailable as error:
-                delivered = error
-            self.assertIs(delivered, False)
-        self.assertEqual([row["kind"] for row in self.box(self.home, "to-lane")], ["resolution"])
-
-    def test_tracker_answers_post_once_with_the_main_credential(self):
-        (self.home / "kendex.settings.toml").write_text(
-            '[env]\nORCH_OWNER_EMAIL="owner@example.test"\nORCH_OWNER_ASK_LABEL="owner-waiting"\n')
-        original = request_comment("request", "https://linear.app/example/profiles/owner Question")
-        cases = [("reply", "stored", "open"), ("reply", "lost", "open"), ("reply", "failed", "open"), ("done", "lost", "checking")]
-        # The main home's one credential; an inherited one would outrank it.
-        self.env = {key: value for key, value in self.env.items() if not key.startswith("LINEAR_")}
-        for action, outcome, shown in cases:
-            with self.subTest(action=action, create=outcome):
-                database = self.tracker_api([original])
-                self.env["LINEAR_API_KEY_OVERRIDE"] = "main-linear-key"
-                writes, create = database.with_suffix(".writes"), database.with_suffix(".create")
-                writes.unlink(missing_ok=True)
-                create.write_text("" if outcome == "stored" else outcome)
-                for state in (self.root / "runtime").rglob("owner-asks.json"):
-                    state.unlink()
-                result, page = self.run_cli()
-                row, = page["rows"]
-                request = action + "-" + outcome
-                result, receipt = self.act_cli(action, row, request, text="Answer " + outcome)
-                if outcome != "stored":
-                    self.assertEqual((result.returncode, receipt.get("kind")), (1, "unavailable"))
-                    result, receipt = self.act_cli(action, row, request, text="Answer " + outcome)
-                self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")), (0, "accepted", shown), result.stderr)
-                replies = [comment for comment in json.loads(database.read_text())["issues"]["KEN-1"]
-                           if comment["parent_id"] == original["id"]]
-                self.assertEqual(len(replies), 1)
-                # The owner's own text, opened by no agent attribution line.
-                text = "Answer " + outcome
-                self.assertEqual(replies[0]["body"].rstrip("\n"), owner_asks.DONE_CLAIM + "\n\n" + text if action == "done" else text)
-                sent = [json.loads(line) for line in writes.read_text().splitlines()]
-                self.assertEqual({(write["input"]["id"], write["input"]["issueId"], write["input"]["parentId"]) for write in sent},
-                                 {(replies[0]["id"], "KEN-1-uuid", original["id"])})
-                self.assertTrue(all("main-linear-key" in write["authorization"] for write in sent), sent)
-                self.assertEqual(len(sent), 2 if outcome == "failed" else 1)
-
-    def test_tracker_reply_settles_selected_question(self):
-        (self.home / "kendex.settings.toml").write_text(
-            '[env]\nORCH_OWNER_EMAIL="owner@example.test"\nORCH_OWNER_ASK_LABEL="owner-waiting"\n')
-        mention = "https://linear.app/example/profiles/owner "
-        outer = request_comment("outer", mention + "Outer question")
-        for case, parent, actor in (("nested", outer["id"], "owner-id"), ("application", None, "app-id")):
-            with self.subTest(case=case):
-                question = dict(request_comment("selected", mention + "Answer this question"), parent_id=parent)
-                database = self.tracker_api([outer, question], {"KEN-2": []}, assigned=["KEN-1", "KEN-2"])
-                if actor == "app-id":
-                    self.env.pop("LINEAR_API_KEY_OVERRIDE")
-                    self.env["LINEAR_APP_TOKEN"] = "tracker-app-fixture"
-                result, page = self.run_cli()
-                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                selected, = [row for row in page["rows"] if row["link"]["url"] == question["url"]]
-                if parent is not None:
-                    self.assertEqual(len({row["threadRef"] for row in page["rows"]}), 1)
-                result, receipt = self.act_cli("reply", selected, case, text="Proceed")
-                self.assertEqual((result.returncode, receipt.get("kind")), (0, "accepted"))
-                world = json.loads(database.read_text())
-                reply, = [comment for comment in world["issues"]["KEN-1"] if comment["body"].rstrip("\n") == "Proceed"]
-                self.assertEqual((reply["parent_id"], reply["user_id"]), (question["id"], actor))
-
-                if actor == "app-id":
-                    moved = copy.deepcopy(world)
-                    moved["issues"]["KEN-1"][-1]["parent_id"] = outer["id"]
-                    database.write_text(json.dumps(moved))
-                    result, page = self.run_cli()
-                    self.assertEqual((result.returncode, page.get("activeCount")), (0, 2))
-                    moved = copy.deepcopy(world)
-                    moved["issues"]["KEN-2"].append(moved["issues"]["KEN-1"].pop())
-                    database.write_text(json.dumps(moved))
-                    result, page = self.run_cli()
-                    self.assertEqual((result.returncode, page.get("activeCount")), (0, 2))
-                    database.write_text(json.dumps(world))
-
-                result, page = self.run_cli()
-                self.assertEqual((result.returncode, page.get("activeCount")), (0, 1), result.stderr + result.stdout)
-                remaining, = page["rows"]
-                self.assertEqual(remaining["link"]["url"], outer["url"])
-                if actor == "app-id":
-                    result, receipt = self.act_cli("done", remaining, "application-done", text="Evidence")
-                    self.assertEqual((result.returncode, receipt.get("state")), (0, "checking"))
-                    result, page = self.run_cli()
-                    checking, = page["rows"]
-                    self.assertEqual((result.returncode, checking["state"]), (0, "checking"))
+            self.assertIs(sources.deliver(route, "Late evidence", "late-key", False), True)
+            self.assertIs(sources.deliver(route, "Late evidence", "late-key", True), True)
+            with self.subTest(ask_state="unknown"):
+                try:
+                    delivered = sources.deliver(dict(route, ask="unknown-ask"), "No route", "unknown-key", False)
+                except owner_asks.Unavailable as error:
+                    delivered = error
+                self.assertIs(delivered, False)
+        rows = self.box(self.home, "to-lane")
+        self.assertEqual([row["kind"] for row in rows], ["resolution", "answer"])
+        late = rows[1]
+        self.assertEqual((late["re"], late["ask_status"], late["delivery_id"], late["text"],
+                          late["owner_question"]["text"]), (ask, "closed", "owner-ask-late-key", "Late evidence", "Question"))
 
     def test_legacy_nested_reply_retries_at_its_saved_parent(self):
         (self.home / "kendex.settings.toml").write_text(
@@ -1812,7 +1569,9 @@ sys.exit(result.returncode)
         database = self.tracker_api([outer, inner])
         result, page = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        selected, = [row for row in page["rows"] if row["link"]["url"] == inner["url"]]
+        self.assertEqual(page["rows"], [])
+        self.assertFalse(database.with_suffix(".log").exists())
+        selected = {"id": "older-tracker-row", "revision": "older-tracker-revision"}
         path, = (self.root / "runtime").rglob("owner-asks.json")
         state = json.loads(path.read_text())
         request = {"requestId": "legacy", "expectedRevision": selected["revision"], "text": "Proceed"}
@@ -1827,87 +1586,9 @@ sys.exit(result.returncode)
         write, = [json.loads(line)["input"] for line in database.with_suffix(".writes").read_text().splitlines()]
         self.assertEqual((write["id"], write["parentId"]), (comment, outer["id"]))
         result, page = self.run_cli()
-        self.assertEqual((result.returncode, page.get("activeCount")), (0, 2))
+        self.assertEqual((result.returncode, page.get("activeCount")), (0, 0))
 
-    def test_list_reads_this_homes_tracker_and_mailboxes_within_its_budget(self):
-        # The main home's tracker as read on 2026-11-22: posted owner asks on
-        # 171 issues in the 30 days before and 22 open owner-gated items, here
-        # through four overseer mailboxes. Extend the posted workload to one
-        # more than Linear's largest page (250, lib/pages.sh). A whole `linear.sh issues get` took
-        # 0.42 s on that home, so this tracker answers the requests 14 s holds
-        # at that cost and refuses the next one. The list runs with a deadline
-        # no CPU load reaches: the request count, not this runner's clock,
-        # decides the claim.
-        comment_page_size, assigned, mailboxes = 250, 22, 4
-        posted = comment_page_size + 1
-        limit = int(owner_asks.CALL_SECONDS / 0.42)
-        (self.home / "kendex.settings.toml").write_text(
-            '[env]\nORCH_OWNER_EMAIL="owner@example.test"\nORCH_OWNER_ASK_LABEL="owner-waiting"\n')
-        requests = {"OWN-%d" % n: [request_comment("waiting-%d" % n, "https://linear.app/example/profiles/owner Waiting %d" % n)]
-                    for n in range(assigned)}
-        issues = ["ASK-%d" % n for n in range(posted)]
-        continuation_issue = issues[0]
-        mirrors = {issue: [request_comment("mirror-" + issue, "Posted ask on " + issue)]
-                   for issue in [*issues[1:], continuation_issue]}
-        for issue in issues[:mailboxes]:
-            mirrors[issue][:0] = [request_comment(f"unrelated-{issue}-{n}") for n in range(75)]
-        log = self.tracker_api([], dict(requests, **mirrors), assigned=list(requests)).with_suffix(".log")
-        comment_reads = log.with_suffix(".comment-ids")
-        expected_ids = sorted("mirror-" + issue for issue in issues)
-        self.env.update(TRACKER_REQUEST_LIMIT=str(limit))
-        roots = [make_project(self.root / ("mailbox-%d" % n)) for n in range(mailboxes)]
-        for number, root in enumerate(roots):
-            template = self.mail(root, "ask", "Template", "--to", "owner", "--options", "a,b", "--reserved")
-            path = root / "tmp/lane-mail/overseer/to-overseer.jsonl"
-            records = [json.loads(line) for line in path.read_text().split("\n") if line]
-            envelope, = [record for record in records if record["id"] == template]
-            stem = template.rsplit("-", 1)[0]
-            rows = []
-            for issue in issues[number::mailboxes]:
-                # The continuation mirror belongs to the earliest visible ask.
-                at = "2026-10-30T00:00:00Z" if issue == continuation_issue else "2026-10-31T00:00:00Z"
-                ask = dict(envelope, id="%s-%d" % (stem, len(rows) // 4 + 1), at=at,
-                           issue=issue, text="Asked on " + issue)
-                rows += [ask, {"id": ask["id"] + "-tracker", "kind": "tracker-posted", "at": ask["at"], "from": ask["from"],
-                               "re": ask["id"], "issue": issue, "tracker_label": "owner-waiting",
-                               "tracker_comment": "mirror-" + issue, "text": ""},
-                         {"id": ask["id"] + "-claim", "kind": "owner-presentation", "re": ask["id"],
-                          "at": at, "presenter": "slack:C123", "text": ""},
-                         {"id": ask["id"] + "-thread", "kind": "owner-presented", "re": ask["id"],
-                          "at": at, "thread": "https://workspace.slack.test/archives/C123/" + issue, "text": ""}]
-            path.write_text("".join(json.dumps(record) + "\n" for record in rows))
-        self.register(self.registry, self.home, *roots)
-        for view in ("active", "snoozed"):
-            with self.subTest(view=view), patch.dict(os.environ, dict(self.env, JARVIS_BASH=BASH), clear=True):
-                log.write_text("")
-                comment_reads.write_text("")
-                self.elapse_window()
-                session = Session(str(self.home))
-                session.path = session.path.with_name("owner-asks.json")
-                session.deadline = owner_asks.time.monotonic() + 600
-                owner = owner_asks.OwnerAsks(session, owner_asks.Sources(session, owner_asks.watch.config(BASH, str(self.home))))
-                try:
-                    with session.locked():
-                        page = owner.page(owner.read(), view, None)
-                except owner_asks.Unavailable as error:
-                    self.fail("unavailable after %d tracker requests: %s" % (len(log.read_text().splitlines()), error))
-                operations = log.read_text().splitlines()
-                self.assertLessEqual(len(operations), limit)
-                reads = [json.loads(line) for line in comment_reads.read_text().splitlines()]
-                self.assertEqual([read['after'] for read in reads], [None, str(comment_page_size)])
-                for read in reads:
-                    self.assertEqual(sorted(read['ids']), expected_ids)
-                self.assertEqual([operation for operation in operations if operation.startswith(("ListIssues", "IssueRefs"))],
-                                 ["ListIssues with comments"])
-                self.assertFalse({"ListComments", "GetIssueWithBundle"} & set(operations))
-                self.assertEqual((page["activeCount"], page["snoozedCount"]), (posted + assigned, 0))
-                self.assertEqual(bool(page["rows"]), view == "active")
-                # Remote mailbox receipts alone cannot confirm an approval link.
-                if view == "active":
-                    self.assertEqual(page["rows"][0]["what"], "Asked on " + continuation_issue)
-                self.assertTrue(all(row["link"] is None for row in page["rows"]))
-
-    # ssh -o BatchMode=yes -o ConnectTimeout=N DEST COMMAND, as forward.host_call spells it, run here.
+    # ssh -o BatchMode=yes -o ConnectTimeout=N DEST COMMAND, as forward.host_call spells it.
     SSH = '#!' + BASH + '\nset -euo pipefail\nshift 4\nshift\nexec ' + BASH + ' -c "$1"\n'
 
     def satellite_list(self, main, seconds):
@@ -1964,6 +1645,44 @@ sys.exit(result.returncode)
         self.assertEqual((remote["homeId"], remote["revision"]), (main["homeId"], main["revision"]))
         self.assertEqual(len(list((self.root / "runtime").rglob("owner-asks.json"))), 1)
 
+    def test_satellite_lists_remote_owner_reserved_asks_and_refuses_unread_origin(self):
+        satellite = make_project(self.root / "satellite", overseer=False)
+        (satellite / "kendex.settings.toml").write_text('[env]\nJARVIS_MAIN_HOST="main:' + str(self.home) + '"\n')
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_CONTROL_HOST="vg-control"\nJARVIS_CONTROL_USER="overseer"\n')
+        account = self.root / "overseer-account"
+        origin = make_project(account / "dev" / "origin")
+        control_account(self.executable, self.bin, account, [origin])
+        hops = self.root / "ssh-hops"
+        self.env.update(ACCOUNT=str(account), SSH_HOPS=str(hops))
+        self.executable("ssh", '#!' + BASH + '''
+set -euo pipefail
+if [ "$1" = -o ]; then shift 4; fi
+case "$1" in main | vg-control) ;; *) exit 96 ;; esac
+printf '%s\n' "$1" >> "$SSH_HOPS"
+exec "$BASH" -c "$2"
+''')
+        questions = {"Approve deployment?", "Approve the account change?"}
+        for question in sorted(questions):
+            self.mail(origin, "ask", question, "--to", "owner", "--options", "yes,no", "--reserved")
+        self.mail(origin, "ask", "Delegate can decide.", "--to", "owner", "--options", "yes,no",
+                  "--recommend", "no", "--effect", "none")
+        self.assertEqual(self.box(satellite, "to-overseer"), [])
+        self.assertEqual(self.box(self.home, "to-overseer"), [])
+        self.assertFalse(any(row["kind"] == "owner-presentation" for row in self.box(origin, "to-overseer")))
+
+        result, page = self.run_cli(home=satellite)
+        self.assertEqual((result.returncode, page.get("complete"), page.get("activeCount"), page.get("snoozedCount")),
+                         (0, True, 2, 0), result.stderr + result.stdout)
+        self.assertEqual({row["what"] for row in page["rows"]}, questions)
+        self.assertTrue(all(row["link"] is None and "unconfirmed" in row["statusText"] for row in page["rows"]))
+        self.assertEqual(hops.read_text().splitlines(), ["main", "vg-control", "vg-control"])
+
+        self.register(account / "registry", origin, state="unreadable")
+        result, error = self.run_cli(home=satellite)
+        self.assertEqual((result.returncode, error["kind"]), (1, "unavailable"), result.stderr)
+        self.assertNotIn("complete", error)
+        self.assertIn("project-list evidence at ssh:vg-control", error["cause"])
+
 
 def render_fixture(home, mode_file):
     """A fixed source revision for the Slack suite's actual command adapter."""
@@ -1984,11 +1703,18 @@ def render_fixture(home, mode_file):
     now = owner_asks.instant("2026-11-02T03:00:00Z")
     source = CanonicalFixture(home, 1 if mode == "near-limit" else 64)
     if mode == "near-limit":
-        source.data["tracker"]["requests"][0]["comment"]["body"] = "Near-limit " + "x" * 3695 + " end."
+        ask = source.data["mailboxes"][0]["asks"][0]
+        ask["text"] = "Near-limit " + "x" * 3695 + " end."
+        ask.pop("projection")
     else:
-        for number, request in enumerate(source.data["tracker"]["requests"]):
+        for number, request in enumerate(source.data["mailboxes"][0]["asks"]):
             length = 4200 if number == 63 else 800
-            request["comment"]["body"] = f"Row {number:02} " + "x" * length + " end. Second sentence."
+            request["text"] = f"Row {number:02} " + "x" * length + " end."
+            if number == 0:
+                request["text"] = "Row 00 Confirm the setup. The full question is on the issue."
+                request["at"] = "2026-11-01T02:03:00Z"
+            else:
+                request.pop("projection")
         mailbox, = mailbox_projection(home)["mailboxes"]
         ask, = mailbox["asks"]
         thread = "https://workspace.slack.com/archives/C123/p1793498400000001"
@@ -1998,7 +1724,7 @@ def render_fixture(home, mode_file):
         mailbox["relay_threads"] = {ask["id"]: {
             "url": thread, "ts": "1793498400.000001", "presenter": "slack:C123",
         }}
-        source.data["mailboxes"] = [mailbox]
+        source.data["mailboxes"].insert(0, mailbox)
 
     class FixtureOwner(owner_asks.OwnerAsks):
         def __init__(self, session, sources):

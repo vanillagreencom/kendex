@@ -84,7 +84,7 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
 - `launch-blocked`, `launch-blocked-unread`, `overseer-unjudged`, `cap-unreadable`: never launch around it. A lane whose brief changes no repository file launches `read_only` beside its item's launch blockers ([§ A read-only launch](#a-read-only-launch)).
 - `overseer-foreign`: launch from that repository's fleet, or list it in `ORCH_CONNECTED_REPOS`, as `route` says.
 - `item-foreign`: file it in its own tracker and follow `route` and [peer-mail.md](peer-mail.md#addressing).
-- `item-ineligible`: the item is a container; launch its unblocked children.
+- `item-ineligible`: leave an issue bound to an owner ask for the owner (`cause=owner-ask`). For a container, select its eligible children.
 - `launch-overlap`: launch once that lane stops. A first launch may instead name the file in `in_scope` where the brief adds to it append-only; a relaunch, and the recovery close before it, keep the record's scope (§ Recovery relaunch).
 - `join-unreachable`: the holder is hosted or a cloud session, which no join reaches. Launch once that lane stops.
   - A hosted lane that carries the launch's blockers refuses with no branch read, naming them as `blockers`.

@@ -654,14 +654,14 @@ EOF
     assert_has "$rendered" '<https://workspace.slack.com/archives/C123/p1793498400000001|Slack thread>' "$surface keeps the confirmed thread link"
     assert_has "$rendered" 'Type yes in the Slack thread' "$surface keeps approval status"
     assert_eq "$(printf '%s\n' "$rendered" | awk '
-      /^• Row [0-9][0-9] / {
-        id = $3 + 0
+      /^• Row 00 Confirm the setup/ {
         getline
-        if (index($0, "Active · 1d ago · Original asker · <https://linear.app/example/issue/KEN-1#comment-request-" id "|KEN-1>")) found = 1
+        summary = $0
+        getline
+        if (index(summary, "The full question is on the issue.") && index($0, "Active · 1d ago · Original asker · <https://linear.app/example/issue/BRAD-1|Ask issue>")) found = 1
       }
       END { print found + 0 }')" 1 "$surface shows the age, asker and link on their own active row"
-    assert_lacks "$rendered" 'Second sentence' "$surface renders the first sentence"
-    assert_eq "$(printf '%s\n' "$rendered" | awk '/^• Row / && !/ end\.$/ { broken++ } END { print broken + 0 }')" 0 "$surface omits rows whole"
+    assert_eq "$(printf '%s\n' "$rendered" | awk '/^• Row / && !/^• Row 00 / && !/ end\.$/ { broken++ } END { print broken + 0 }')" 0 "$surface omits rows whole"
   done
   printf 'near-limit\n' > "$CMD/owner-mode"
   slash_text="$(reply "$(slash /asks U001)")"

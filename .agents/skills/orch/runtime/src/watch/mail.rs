@@ -105,9 +105,8 @@ pub struct Config {
     pub interval: Duration,
     pub mark_repeat: u32,
     pub unread: Duration,
-    /// The owner tracker is configured: a due ask posted to the tracker is
-    /// the tracker duty's, closed only after its whole read of the owner's
-    /// answers on the item.
+    /// The projection is selected. The tracker duty closes due decisions
+    /// after reading the owner's answers.
     pub tracker_asks: bool,
 }
 
@@ -123,7 +122,7 @@ impl Config {
             interval: watch.mail_interval,
             mark_repeat: watch.mark_repeat,
             unread: watch.directive_unread,
-            tracker_asks: settings.reads.owner_asks.configured().is_some(),
+            tracker_asks: settings.reads.owner_asks.selected(),
         })
     }
 
@@ -1084,11 +1083,8 @@ impl MailDuty {
         turn.set(tick.baseline, DIRECTIVE, item, row.render());
     }
 
-    /// Close the owner asks whose deadline has passed with their
-    /// recommendation, but a tracker-posted one where the owner tracker is
-    /// configured; another close winning the
-    /// lock is no failure, any other refusal names the ask and the box is
-    /// still read. The next read reports each close.
+    /// Close due decisions that do not need a tracker read. The next
+    /// mailbox read reports each close.
     fn resolve_due_asks(&self, turn: &mut Turn) {
         let asks = match self.mailbox.due_owner_asks(&self.config.common_root) {
             Ok(asks) => asks,
@@ -1096,11 +1092,11 @@ impl MailDuty {
         };
         for ask in asks {
             let id = ask.id();
-            if id.is_empty() || (self.config.tracker_asks && ask.tracker_posted == Some(true)) {
+            if id.is_empty() || ask.needs_tracker_for_deadline(self.config.tracker_asks) {
                 continue;
             }
             match self.mailbox.resolve_default(&self.config.common_root, id) {
-                Ok(Resolved::Closed { .. } | Resolved::Already { .. }) => {}
+                Ok(Resolved::Closed { .. } | Resolved::Already { .. } | Resolved::Deferred) => {}
                 Err(refusal) => turn.refuse(OVERSEER_TARGET, format!("ask={id} {refusal}")),
             }
         }
