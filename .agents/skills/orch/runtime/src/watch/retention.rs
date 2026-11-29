@@ -709,12 +709,13 @@ struct Plan {
     unjudged: Option<String>,
 }
 
-/// The places a pass reads beside the state directory, and the tmux server
-/// a session rows file's pane is judged on.
+/// The directories a pass reads and the tmux server that can judge a pane
+/// named by a session rows file.
 struct Places<'a> {
     progress: PathBuf,
     overseer: PathBuf,
     server: Option<PathBuf>,
+    relaunch_dir: &'a Path,
     /// The main checkout whose scratch the pass judges, `None` for a pass
     /// that judges none.
     scratch: Option<Checkout>,
@@ -747,7 +748,7 @@ fn plan(
     let fleet_log = array(record, "fleet_log");
     let lanes = array(record, "lanes");
     let relaunching = match places.baseline {
-        Some(_) => relaunching(&paths.dir)?,
+        Some(_) => relaunching(places.relaunch_dir)?,
         None => BTreeSet::new(),
     };
     let held: BTreeSet<&str> = prune::queue(record)
@@ -1059,6 +1060,7 @@ fn judged_pass(
             progress: settings.store.progress_report_dir.clone(),
             overseer: crate::watch::mail::overseer_dir(&reach.mail_root),
             server: reach.socket,
+            relaunch_dir: super::lanes::watch_state_dir(&settings.claim_store),
             scratch: watch
                 .as_ref()
                 .and_then(|pass| pass.scratch)
@@ -1530,6 +1532,71 @@ mod tests {
             "created_at": at,
             "completed_at": at,
         })
+    }
+
+    #[test]
+    fn retention_reads_wall_relaunch_markers_from_the_claim_store() {
+        let world = tempfile::tempdir().unwrap();
+        let root = world.path().canonicalize().unwrap();
+        let fleet_dir = root.join("fleet");
+        let watch_dir = root.join("watch");
+        std::fs::create_dir(&fleet_dir).unwrap();
+        let fleet = fleet_dir.join(record::FLEET_FILE_NAME);
+        let old = clock::iso_utc(NOW - 10 * SECS_PER_DAY);
+        let item = "KEN-1";
+        let anchor = json!({"item": "KEN-0", "status": "running", "launched_at": old});
+        let lane = json!({"item": item, "status": "done", "launched_at": old});
+        let launch = intent(
+            "last-launch",
+            EffectOp::LaunchSession,
+            item,
+            "confirmed",
+            &old,
+        );
+        std::fs::write(
+            &fleet,
+            serde_json::to_vec(&json!({"lanes": [&anchor, &lane], "intents": [&launch]})).unwrap(),
+        )
+        .unwrap();
+        let marker = crate::ops::wall::relaunch_marker_path(&watch_dir, item);
+        crate::ops::wall::write_relaunch_marker(
+            &marker,
+            item,
+            NOW,
+            &watch_dir.join("relaunch.log"),
+        )
+        .unwrap();
+        let ctx = Context {
+            fleet: fleet.clone(),
+            paths: Paths::of(&fleet).unwrap(),
+            settings: settings_at(
+                &root,
+                &fleet_dir,
+                &[(
+                    crate::settings::CLAIM_STATE_DIR_KEY,
+                    watch_dir.to_str().unwrap(),
+                )],
+            ),
+            locking: Locking::FLOCK,
+        };
+        let baseline = Baseline::default();
+        let tick = Tick {
+            duty: crate::schedule::Duty::Retention,
+            now: Instant::now(),
+            wall: NOW,
+            baseline: &baseline,
+            clock: &agent_runtime::clock::SystemClock,
+        };
+        prune(&ctx, &tick).unwrap();
+        let protected = state::load(&fleet).unwrap().unwrap().doc;
+        assert_eq!(protected["lanes"], json!([anchor, lane]));
+        assert_eq!(protected["intents"], json!([launch]));
+
+        std::fs::remove_file(marker).unwrap();
+        prune(&ctx, &tick).unwrap();
+        let released = state::load(&fleet).unwrap().unwrap().doc;
+        assert_eq!(released["lanes"], json!([anchor]));
+        assert_eq!(released["intents"], json!([]));
     }
 
     #[test]
