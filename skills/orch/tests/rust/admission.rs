@@ -685,7 +685,8 @@ fn a_launch_over_a_done_record_is_judged_as_a_first_launch() {
     let mut harness = Owned::sleep();
     let mut live = holder("KEN-H", "running", Some(&harness), Some(&["src/a.sh"]));
     live["repo"] = json!("o/r");
-    let mut done = holder("KEN-L", "done", None, Some(&["old/path.rs"]));
+    let mut done = holder("KEN-L", "done", None, Some(&["src/"]));
+    done["touched_excluded"] = json!(["src/a.sh"]);
     done["repo"] = json!("o/r");
     fleet.write_lanes(vec![live, done]);
     fleet.gh_api(&gh_map(&[fake_pull(7, "ken-h", &["src/a.sh"])]));
@@ -714,6 +715,11 @@ fn a_launch_over_a_done_record_is_judged_as_a_first_launch() {
         lane["touched"],
         json!(["docs/x.md", "src/a.sh"]),
         "the item's set, never the done record's"
+    );
+    assert_eq!(
+        lane.get("touched_excluded"),
+        None,
+        "a fresh launch clears the release"
     );
     assert_eq!(fleet.lane_count(), 2, "the record's slot is taken");
     assert_eq!(fleet.lane("KEN-H"), before["lanes"][0]);
@@ -1881,6 +1887,59 @@ fn a_launch_beside_a_running_lane_before_its_review_joins_it_and_its_lane_is_tol
         pairs(&[("item", "KEN-M"), ("file", "src/a.sh"), ("holder", "KEN-H")])
     );
     assert_eq!(inbox(&root, "KEN-H").len(), 1);
+}
+
+#[test]
+fn replaying_a_join_preserves_released_paths_and_the_original_delivery() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    let root = fleet.checkout("holder", None);
+    let harness = Owned::sleep();
+    let mut held = holder("KEN-H", "running", Some(&harness), Some(&["src/a.sh"]));
+    held["mail_root"] = json!(root.display().to_string());
+    held["surface"] = json!("tmux");
+    held["tier"] = json!("standard");
+    fleet.write_lanes(vec![held]);
+    fleet.item("KEN-L", "`src/a.sh`, `src/b.sh`", 0, &[]);
+    let request = launch("KEN-L", &fleet.checkout("joiner", None));
+
+    let out = fleet.op(&request);
+    let answer = reply(&out);
+    assert_eq!(
+        joined_or_launched(&answer)["op"],
+        "joined",
+        "{}",
+        stderr(&out)
+    );
+    let told = inbox(&root, "KEN-H");
+    assert_eq!(told.len(), 1);
+
+    for (released, remaining) in [("src/b.sh", vec!["src/a.sh"]), ("src/a.sh", Vec::new())] {
+        let release = fleet.admit(&json!({"item":"KEN-H","remove_paths":[released]}));
+        let release_answer = reply(&release);
+        assert_eq!(
+            release_answer["result"]["admitted_paths"],
+            json!({"include": remaining, "exclude": []}),
+            "{}",
+            stderr(&release)
+        );
+        let carrier = fleet.lane("KEN-H");
+        let out = fleet.op(&request);
+        let answer = reply(&out);
+        let report = joined_or_launched(&answer);
+        assert_eq!(report["op"], "joined", "{report} {}", stderr(&out));
+        assert_eq!(report["holder"], "KEN-H");
+        assert_eq!(report["lane"]["touched"], carrier["touched"]);
+        assert_eq!(report["lane"]["touched_excluded"], json!([]));
+        assert_eq!(fleet.lane("KEN-H"), carrier, "the carrier is unchanged");
+        assert_eq!(fleet.lane_count(), 1, "replay opens no second lane");
+        assert_eq!(
+            fleet.fleet()["intents"],
+            json!([]),
+            "replay opens no intent"
+        );
+        assert_eq!(inbox(&root, "KEN-H"), told, "replay delivers no mail");
+    }
 }
 
 /// A holder the join cannot judge or reach keeps the candidate out by
