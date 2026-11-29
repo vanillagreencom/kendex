@@ -46,6 +46,7 @@ With no argument, `[DIR]` is `.`. `WT_PATH` is what `.agents/skills/orch/scripts
 .agents/skills/orch/scripts/git-context branch "[WORKTREE_PATH]"
 git -C "[WORKTREE_PATH]" status --porcelain
 git -C "[WORKTREE_PATH]" diff "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]"...HEAD --stat
+SUBMIT_HEAD="$(git -C "[WORKTREE_PATH]" rev-parse HEAD)" || exit 1
 ```
 
 Stop before pushing when any of these holds:
@@ -97,7 +98,6 @@ Read only the receipt at its returned `path`, through `orch-runtime dev-return -
 **Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under the project's declaration:
 
 ```bash
-SUBMIT_HEAD="$(git -C "[WORKTREE_PATH]" rev-parse HEAD)"
 SUBMIT_TREE="$(git -C "[WORKTREE_PATH]" rev-parse "HEAD^{tree}")"
 SUBMIT_BASE="$(git -C "[WORKTREE_PATH]" merge-base HEAD "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]")"
 if ! SUBMIT_PROOF="$(.agents/skills/orch/scripts/orch-runtime read-proof --item [ISSUE_ID] --need submit --tree "$SUBMIT_TREE" --head "$SUBMIT_HEAD" --base "$SUBMIT_BASE")"; then
@@ -357,7 +357,7 @@ Record whether `autoMergeRequest` is set.
       git -C "[WORKTREE_PATH]" rev-parse HEAD
       ```
 
-   4. Arm:
+   4. Before arming a head whose `SUBMIT_VALIDATE_MODE` is `ci`, run [Live CI coverage](#live-ci-coverage) with `SUBMIT_CI_BASE` empty. It must prove that the PR is open at the head § 1.1 accepted and its current base still requires the declared CI. A mismatch in the prepared head calls for § 1.1 on that head. A failed coverage read takes the refused-arm route below, including confirmation that an earlier arm was removed. Arm only after coverage passes:
 
       ```bash
       env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-merge [PR_NUMBER] --auto --expected-head [HEAD_SHA]
@@ -578,7 +578,7 @@ Its JSON's `mergeable` routes first:
 - `CONFLICTING` takes the `conflict` row of the table below.
 - `MERGEABLE`, and `UNKNOWN` while GitHub still computes mergeability, go on to the first call.
 
-The runtime's `verify-pr` operation gives the pull request's CI verdict. One call reads the pull request's current head, base and state. It reads that head as the `verify-head` of [base-publication.md § 5](base-publication.md#5-verify-the-published-head) reads a pinned head, and records the verdict itself with `source: verify-pr`. Its judgement adds one rule: under a required set, a workflow job's check counts only from a run GitHub evaluates for a pull request or a run a required workflow rule binds.
+The runtime's `verify-pr` operation reads the pull request's current head, base and state. It reads that head as the `verify-head` of [base-publication.md § 5](base-publication.md#5-verify-the-published-head) reads a pinned head, and records the verdict with `source: verify-pr`. Under `required_only`, a workflow job counts only from a run GitHub evaluates for a pull request or a run a required workflow rule binds. A readable empty required set lets the merge wait finish even when optional CI is active. The reply then has `verdict=pass` and an empty `checks` list, or `verdict=none` when the repository has no CI for the head.
 
 - Run it through [Waiter launch](../references/waiter-launch.md), within the lane's CI budget `CI_WAIT_MAX_SECS`.
 - Repeat it while `result.status` is `pending` or `unreadable`, no more often than every 180 seconds.
@@ -594,7 +594,7 @@ jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] \
 | Result | Action |
 |--------|--------|
 | `conflict` | Restack, as below |
-| `status=complete`, `verdict=pass` | Go to § 6 |
+| `status=complete`, `verdict=pass` | Apply the coverage check below, then go to § 6 |
 | `status=complete`, `verdict=none` | Run the coverage check below |
 | `status=complete`, `verdict=fail` | Go to § 5.1 |
 | `status=pending` or `status=unreadable` at the budget | Run the call once more, as below |
@@ -610,10 +610,55 @@ jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] \
 
 A step accepted under an `authorization` (§ 4 step 1) takes the budget row's `auto-recommended` action under either mode.
 
-**Coverage check.** For `verdict=none`, use the `SUBMIT_VALIDATE_MODE` § 1.1 retained. A pending `ci` result requires CI proof, including a run submit started without a dev receipt. With no required CI, stop before § 6:
+**Coverage check.** Retain the waiter's JSON reply in `SUBMIT_CI_REPLY`. Use the `SUBMIT_VALIDATE_MODE` § 1.1 retained. A pending `ci` result requires CI proof, including a run submit started without a dev receipt:
 
 ```bash
-if [[ "$SUBMIT_VALIDATE_MODE" == ci ]]; then
+SUBMIT_CI_EMPTY="$(jq -er '
+  .result | select(.status == "complete" and (.verdict == "pass" or .verdict == "none"))
+  | select((.checks | type) == "array") | (.verdict == "none" or (.checks | length == 0)) | tostring
+' <<<"$SUBMIT_CI_REPLY")" || exit 1
+if [[ "$SUBMIT_VALIDATE_MODE" == ci && "$SUBMIT_CI_EMPTY" == true ]]; then
+  printf 'submit-pr: ci-uncovered cause=no-required-ci\n' >&2
+  exit 1
+fi
+```
+
+For `SUBMIT_VALIDATE_MODE=ci`, also read the passing validation context. A failed read or verdict that does not prove this context stops before § 6:
+
+```bash
+SUBMIT_CI_CONTEXT="$(.agents/skills/orch/scripts/orch-env DEV_VALIDATE_CI_CONTEXT '')" || exit 1
+if ! SUBMIT_CI_BASE="$(jq -er --arg head "$SUBMIT_HEAD" --arg context "$SUBMIT_CI_CONTEXT" '
+  .result | select(.status == "complete" and .verdict == "pass" and .head == $head)
+  | select($context != "" and any(.checks[]; .name == $context and (.bucket == "pass" or .bucket == "skipping")))
+  | .base | select(type == "string" and length > 0)
+' <<<"$SUBMIT_CI_REPLY")"; then
+  printf 'submit-pr: ci-uncovered cause=required-context-unproved\n' >&2
+  exit 1
+fi
+```
+
+Then apply [Live CI coverage](#live-ci-coverage) on `SUBMIT_CI_BASE`. On a failed coverage check, confirm any earlier arm was removed through [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop) before returning. A new head needs § 1.1. A retarget needs a new § 5 read of the current base.
+
+#### Live CI coverage
+
+The read-only validation resolver checks whether the current base requires `DEV_VALIDATE_CI_CONTEXT` and, for queue-only work, the merge queue. Read the open pull request's head and base on both sides of that resolution so a retarget or push during the read cannot carry the earlier answer forward. For § 5, the live base must also match the verifier's base.
+
+```bash
+submit_ci_identity() {
+  local view
+  view="$(.agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state,headRefOid,baseRefName)" || return 1
+  jq -er --argjson number [PR_NUMBER] --arg head "$SUBMIT_HEAD" --arg base "${SUBMIT_CI_BASE:-}" '
+    select(.number == $number and .state == "OPEN" and .headRefOid == $head)
+    | .baseRefName | select(type == "string" and length > 0 and ($base == "" or . == $base))
+  ' <<<"$view"
+}
+if ! SUBMIT_CI_BEFORE="$(submit_ci_identity)" ||
+   ! SUBMIT_LIVE_MODE="$(.agents/skills/orch/scripts/orch-runtime validate entry --resolve-mode --worktree "[WORKTREE_PATH]" --base "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]")" ||
+   ! SUBMIT_CI_AFTER="$(submit_ci_identity)" || [[ "$SUBMIT_CI_BEFORE" != "$SUBMIT_CI_AFTER" ]]; then
+  printf 'submit-pr: ci-uncovered cause=live-pr-coverage-unconfirmed\n' >&2
+  exit 1
+fi
+if [[ "$SUBMIT_LIVE_MODE" != validate-mode=ci ]]; then
   printf 'submit-pr: ci-uncovered cause=no-required-ci\n' >&2
   exit 1
 fi

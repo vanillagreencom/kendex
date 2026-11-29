@@ -114,6 +114,20 @@ required_merge_cases() {
     "expected": "pass"
   },
   {
+    "name": "code scanning rule adds no required status check",
+    "branch": {"protected": true, "protection": {"enabled": false}},
+    "rules": [{"type": "code_scanning"}],
+    "checks": [["CodeQL", "failure"]],
+    "expected": "pass"
+  },
+  {
+    "name": "quality, coverage and license rules add no required status check",
+    "branch": {"protected": true, "protection": {"enabled": false}},
+    "rules": [{"type": "code_quality"}, {"type": "code_coverage"}, {"type": "license_compliance_scanning"}],
+    "checks": [["Scan", "failure"]],
+    "expected": "pass"
+  },
+  {
     "name": "no CI configured",
     "branch": {"protection": {"enabled": false}},
     "checks": [],
@@ -378,7 +392,7 @@ word() {
         cross-repository) W_ENV+=("STUB_WORKFLOW_SOURCE_REPO=org/source" 'STUB_GATE_RULES=[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Lint"}]}},{"type":"workflows","parameters":{"workflows":[{"path":".github/workflows/request-copilot-review.yml","repository_id":999}]}}]') ;;
         unnameable-active|unnameable-completed)
           W_ENV+=("STUB_WORKFLOW_SOURCE_REPO=org/source")
-          W_ENV+=('STUB_GATE_RULES=[{"type":"code_quality"},{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Lint"}]}},{"type":"workflows","parameters":{"workflows":[{"path":".github/workflows/request-copilot-review.yml","repository_id":999}]}}]')
+          W_ENV+=('STUB_GATE_RULES=[{"type":"future_check_gate"},{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Lint"}]}},{"type":"workflows","parameters":{"workflows":[{"path":".github/workflows/request-copilot-review.yml","repository_id":999}]}}]')
           if [[ "$v" == unnameable-active ]]; then
             W_ENV+=('STUB_WORKFLOW_RUNS=[{"total_count":1,"workflow_runs":[{"path":".github/workflows/request-copilot-review.yml","repository":{"id":123},"head_sha":"test-head","check_suite_id":500,"status":"in_progress"}]}]')
           fi

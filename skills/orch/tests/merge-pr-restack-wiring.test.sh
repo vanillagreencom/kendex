@@ -237,10 +237,23 @@ esac
 case "$2" in
   status) exit 0 ;;
   user) printf '{"login":"fixture"}\n' ;;
-  view) printf '{"state":"OPEN","baseRefName":"main"}\n' ;;
+  view)
+    base=${SUBMIT_FIXTURE_BASE:-main}
+    if [[ -n "${SUBMIT_FIXTURE_RETARGET:-}" ]]; then
+      if [[ -f "$SUBMIT_FIXTURE_RETARGET" ]]; then
+        base=uncovered
+      elif [[ "$*" == *--json\ baseRefName,state ]]; then
+        # The mode read sees the former base, then the PR is retargeted
+        # without changing its head.
+        touch "$SUBMIT_FIXTURE_RETARGET"
+      fi
+    fi
+    jq -cn --arg base "$base" --arg head "${SUBMIT_FIXTURE_HEAD:-}" \
+      '{number:42,state:"OPEN",baseRefName:$base,headRefOid:$head}' ;;
   'repos/o/r/rules/branches/main?per_page=100&page=1')
     printf '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI"}]}},{"type":"merge_queue"}]\n' ;;
-  'repos/o/r/branches/main') printf '{"name":"main","commit":{"sha":"0000000000000000000000000000000000000000","commit":{"committer":{"date":"2026-01-01T00:00:00Z"}}},"protected":true,"protection":{"enabled":true,"required_status_checks":{"enforcement_level":"off","contexts":[],"checks":[]}}}\n' ;;
+  'repos/o/r/rules/branches/uncovered?per_page=100&page=1') printf '[]\n' ;;
+  'repos/o/r/branches/main'|'repos/o/r/branches/uncovered') printf '{"name":"main","commit":{"sha":"0000000000000000000000000000000000000000","commit":{"committer":{"date":"2026-01-01T00:00:00Z"}}},"protected":true,"protection":{"enabled":true,"required_status_checks":{"enforcement_level":"off","contexts":[],"checks":[]}}}\n' ;;
   *) exit 9 ;;
 esac
 SH
@@ -268,32 +281,83 @@ DOCS_RECORD="$(live "$RESTACK_DOC" "$RECORD" "$DOCS_WT" main "$DOCS_DIR")" || fi
 assert_eq "$(sed -n 's/^state=done .*\(validate=[A-Za-z-]*\).*$/\1/p' <<<"$DOCS_OUT") ${DOCS_RECORD%% *}" \
   'validate=pass validate-mode=docs' "the document's range start runs a docs-only head as docs to a pass"
 
-# Pending validation comes from an accepted receipt or a run submit starts.
-# Execute the workflow's binding and no-CI check against the real run record.
-submit_none_check() { # DOC SOURCE
-  local block binding mode=ci
-  block="$(awk '/^```bash/ {inside=1; block=""; next} /^```/ && inside {if (index(block, "submit-pr: ci-uncovered")) {printf "%s", block; exit} inside=0} inside {block=block $0 ORS}' "$1")"
-  [[ -n "$block" ]] || return 2
-  if [[ "$2" == run ]]; then
-    binding="$(awk '/^```bash/ {inside=1; block=""; next} /^```/ && inside {if (index(block, "SUBMIT_VALIDATE_RECORD=")) {printf "%s", block; exit} inside=0} inside {block=block $0 ORS}' "$1")"
-    [[ -n "$binding" ]] || return 2
+SUBMIT_DOC="$REPO_ROOT/skills/orch/workflows/submit-pr.md"
+submit_fence() { # NEEDLE
+  awk -v needle="$1" '
+    /^[[:space:]]*```bash/ {inside=1; block=""; next}
+    /^[[:space:]]*```/ && inside {if (index(block, needle)) {printf "%s", block; found=1; exit} inside=0}
+    inside {block=block $0 ORS}
+    END {if (!found) exit 2}
+  ' "$SUBMIT_DOC"
+}
+
+# Exercise the actual submit guard for the empty required-set results of
+# verify-pr. Pending validation may come from a dev receipt or submit's run.
+submit_empty_check() { # SOURCE MODE VERDICT
+  local block binding reply mode="$2"
+  block="$(submit_fence 'SUBMIT_CI_EMPTY=')" || return 2
+  if [[ "$1" == run ]]; then
+    binding="$(submit_fence 'SUBMIT_VALIDATE_RECORD=')" || return 2
     binding="${binding//.agents\/skills\/orch\/scripts\//$REPO_ROOT/skills/orch/scripts/}"
     binding="${binding//\[RUN_DIR\]/$CI_DIR}"
     block="$binding"$'\n'"$block"
     mode=
   fi
+  reply="$(jq -cn --arg verdict "$3" '{result:{status:"complete",verdict:$verdict,checks:[]}}')" || return 2
   # The record read runs the built runtime from its cache, which
   # AGENT_RUNTIME_CACHE names, else XDG_CACHE_HOME, else HOME's ~/.cache; an
   # empty value falls through to the next.
   env -i PATH="$PATH" HOME="$HOME" AGENT_RUNTIME_CACHE="${AGENT_RUNTIME_CACHE-}" XDG_CACHE_HOME="${XDG_CACHE_HOME-}" \
-    SUBMIT_VALIDATE_MODE="$mode" "$BASH" -uc "$block"
+    SUBMIT_VALIDATE_MODE="$mode" SUBMIT_CI_REPLY="$reply" "$BASH" -euc "$block"
 }
-SUBMIT_DOC="$REPO_ROOT/skills/orch/workflows/submit-pr.md"
-for source in receipt run; do
-  none_rc=0
-  submit_none_check "$SUBMIT_DOC" "$source" > "$TMP_ROOT/submit-none-$source.out" 2> "$TMP_ROOT/submit-none-$source.err" || none_rc=$?
-  # Submit's caller consumes this keyed refusal, not the runner's read errors.
-  assert_eq "$none_rc $(sed -n 's/^submit-pr: ci-uncovered cause=//p' "$TMP_ROOT/submit-none-$source.err")" '1 no-required-ci' "a pending ci $source blocks submit when the live CI wait has verdict=none"
+for verdict in none pass; do
+  for source in receipt run; do
+    empty_rc=0
+    submit_empty_check "$source" ci "$verdict" 2> "$TMP_ROOT/submit-empty.err" || empty_rc=$?
+    assert_eq "$empty_rc $(sed -n 's/^submit-pr: ci-uncovered cause=//p' "$TMP_ROOT/submit-empty.err")" \
+      '1 no-required-ci' "a pending ci $source blocks submit on an empty $verdict verdict"
+  done
+  empty_rc=0
+  submit_empty_check receipt full "$verdict" || empty_rc=$?
+  assert_eq "$empty_rc" 0 "completed local validation admits an empty $verdict verdict"
+done
+
+# Execute the live coverage block before the workflow's actual arm command.
+# Only GitHub's mutation is replaced, so the read still uses ci_admission.
+SUBMIT_ARM="$TMP_ROOT/submit-arm"
+cat >"$SUBMIT_ARM" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*"
+SH
+chmod +x "$SUBMIT_ARM"
+submit_arm_check() { # LIVE_BASE HEAD RETARGET
+  local coverage arm
+  coverage="$(submit_fence 'submit_ci_identity()')" || return 2
+  coverage="${coverage//\[BASE_BRANCH_FROM_PREVIOUS_COMMAND\]/main}"
+  coverage="${coverage//\[WORKTREE_PATH\]/$CI_WT}"
+  coverage="${coverage//\[PR_NUMBER\]/42}"
+  arm="$(submit_fence 'pr-merge [PR_NUMBER] --auto --expected-head [HEAD_SHA]')" || return 2
+  arm="${arm//.agents\/skills\/github\/scripts\/github.sh/$SUBMIT_ARM}"
+  arm="${arm//\[WORKTREE_PATH\]/$CI_WT}"
+  arm="${arm//\[PR_NUMBER\]/42}"
+  arm="${arm//\[HEAD_SHA\]/$CI_HEAD}"
+  (cd "$CI_WT" && env -u ORCH_PR_ORDER -u DEV_VALIDATE_CI_CONTEXT "${INSTALL[@]}" \
+    PATH="$TMP_ROOT/ci-bin:$PATH" SUBMIT_HEAD="$CI_HEAD" SUBMIT_CI_BASE= \
+    SUBMIT_FIXTURE_BASE="$1" SUBMIT_FIXTURE_HEAD="$2" SUBMIT_FIXTURE_RETARGET="$3" \
+    "$BASH" -euo pipefail -c "$coverage"$'\n'"$arm")
+}
+CI_HEAD="$(git -C "$CI_WT" rev-parse HEAD)"
+for scenario in covered retargeted retarget-during-read moved-head; do
+  base=main head="$CI_HEAD" retarget= arm_rc=0
+  case "$scenario" in
+    covered) expected="0 -C $CI_WT pr-merge 42 --auto --expected-head $CI_HEAD" ;;
+    retargeted) base=uncovered; expected='1 no-required-ci' ;;
+    retarget-during-read) retarget="$TMP_ROOT/submit-retargeted"; expected='1 live-pr-coverage-unconfirmed' ;;
+    moved-head) head="$(git -C "$CI_WT" rev-parse HEAD^)"; expected='1 live-pr-coverage-unconfirmed' ;;
+  esac
+  arm_output="$(submit_arm_check "$base" "$head" "$retarget" 2> "$TMP_ROOT/submit-arm.err")" || arm_rc=$?
+  arm_cause="$(sed -n 's/^submit-pr: ci-uncovered cause=//p' "$TMP_ROOT/submit-arm.err")"
+  assert_eq "$arm_rc ${arm_output:-$arm_cause}" "$expected" "the $scenario PR can arm only with live CI coverage on the validated head"
 done
 echo '=== step 3 proof: the block prints the reader reply and holds a missing answer ==='
 # merge_proof DOC WT [merge|submit] — run DOC's restack proof block for the

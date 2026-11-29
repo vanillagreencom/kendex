@@ -295,19 +295,20 @@ classify_checks_rollup() {
 # REVIEW and, where set, resolved threads, which GitHub enforces itself and
 # never reports as a check on the head. `copilot_code_review`
 # only requests a review and gates no merge at all. Required workflows resolve
-# their source definitions and consumer check identities below. Other types, such as `code_scanning`,
-# `code_quality`, `code_coverage` and whatever GitHub adds next — gates the
-# merge on a check result whose context the rule never names, so naming a
-# required set beside one would drop that check's red to a warning. An
-# unrecognized type therefore turns the narrowing OFF rather than merging over
-# a check the read cannot see. Rule types: docs.github.com/en/rest/repos/rules
+# their source definitions and consumer check identities below. Scanning,
+# quality, coverage and license rules gate on results GitHub enforces
+# separately from status checks. An unrecognized type may gate on a check
+# this reader cannot identify, so it keeps the all-check fallback.
+# Rule types: https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch
+# Scanning: https://docs.github.com/en/code-security/concepts/code-scanning/merge-protection
 RULESET_CONTEXTS_JQ='
   [
-    "branch_name_pattern", "commit_author_email_pattern",
+    "branch_name_pattern", "code_coverage", "code_quality", "code_scanning",
+    "commit_author_email_pattern",
     "commit_message_pattern", "committer_email_pattern",
     "copilot_code_review", "creation",
     "deletion", "file_extension_restriction", "file_path_restriction",
-    "max_file_path_length", "max_file_size", "merge_queue",
+    "license_compliance_scanning", "max_file_path_length", "max_file_size", "merge_queue",
     "non_fast_forward", "pull_request", "required_deployments",
     "required_linear_history", "required_signatures",
     "required_status_checks", "tag_name_pattern", "update", "workflows"
