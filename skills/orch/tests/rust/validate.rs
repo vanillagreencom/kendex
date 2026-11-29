@@ -126,15 +126,7 @@ impl World {
     /// `run` with each key of `unset` left out of the child's environment,
     /// unless `extra` names it.
     fn run_without(&self, args: &[&str], extra: &[(&str, &str)], unset: &[&str]) -> Output {
-        let mut command = support::isolated();
-        command
-            .arg("--state-dir")
-            .arg(&self.state)
-            .args(args)
-            .current_dir(&self.worktree);
-        for (k, v) in self.env() {
-            command.env(k, v);
-        }
+        let mut command = self.command(args);
         for k in unset {
             command.env_remove(k);
         }
@@ -142,6 +134,17 @@ impl World {
             command.env(k, v);
         }
         command.output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> std::process::Command {
+        let mut command = support::isolated();
+        command
+            .arg("--state-dir")
+            .arg(&self.state)
+            .args(args)
+            .current_dir(&self.worktree)
+            .envs(self.env());
+        command
     }
 
     fn start(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
@@ -7629,6 +7632,64 @@ fn a_stop_of_a_live_host_run_ends_it_on_its_host() {
         !lane.unit().exists(),
         "the host's run is stopped and its unit removed"
     );
+}
+
+/// The explicit stop and the executor both receive a successful host stop
+/// answer before either can publish the release receipt.
+#[test]
+fn overlapping_host_stops_both_publish_the_release_receipt() {
+    let lane = HostLane::new(LONG_COMMAND);
+    let provider = lane.host.provider();
+    let gate = lane.w.root.join("release-gate");
+    fs::create_dir(&gate).unwrap();
+    let shim = lane.w.root.join("gated-provider");
+    support::write_executable(
+        &shim,
+        r#"#!/bin/bash
+if [[ $1 != validate || ${!#} != --stop ]]; then
+    exec "$RELEASE_PROVIDER" "$@"
+fi
+answer=$("$RELEASE_PROVIDER" "$@") || exit $?
+: > "$RELEASE_GATE/ready-$$"
+deadline=$((SECONDS + 30))
+while (( SECONDS < deadline )); do
+    set -- "$RELEASE_GATE"/ready-*
+    if (( $# == 2 )); then
+        printf '%s\n' "$answer"
+        exit 0
+    fi
+    sleep 0.02
+done
+exit 1
+"#,
+    );
+    let shim = shim.to_str().unwrap();
+    let extra = [
+        ("RELEASE_PROVIDER", provider.as_str()),
+        ("RELEASE_GATE", gate.to_str().unwrap()),
+    ];
+    let mut holder = Owned(lane.spawn(shim, "40", &extra));
+    until(|| lane.host_run().join("runner").exists());
+    let mut stop = Owned(
+        lane.w
+            .command(&["validate", "stop", "--run-dir", &lane.dir])
+            .envs(extra)
+            .env("ORCH_VALIDATE_HOST", shim)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    until(|| stop.0.try_wait().unwrap().is_some() && holder.0.try_wait().unwrap().is_some());
+    let status = stop.0.wait().unwrap();
+    let error = std::io::read_to_string(stop.0.stderr.take().unwrap()).unwrap();
+    assert_eq!(holder.0.wait().unwrap().code(), Some(1));
+    assert_eq!(fs::read_dir(&gate).unwrap().count(), 2);
+    let log = run_file(&lane.dir, "log");
+    assert_eq!(status.code(), Some(0), "{error}\n{log}");
+    assert!(!log.contains("host-stop-failed"), "{log}");
+    assert_eq!(run_file(&lane.dir, "host-released"), "released=stopped\n");
+    assert!(!lane.unit().exists());
 }
 
 /// Two stops of one unit that overlap, as the executor's own end and the
