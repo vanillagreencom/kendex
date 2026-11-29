@@ -3872,6 +3872,18 @@ mod dev_artifacts {
         fs::write(&map, &private_map).unwrap();
         refused(&w.range_write("r1", &from_child), "run-off-round");
 
+        let write_and_check = || {
+            let written = result(&w.range_write("r1", &run));
+            let check = w.check("r1");
+            assert_eq!(check["verdict"], "accept", "{check}");
+            assert_eq!(check["path"], written["path"]);
+            PathBuf::from(written["path"].as_str().unwrap())
+        };
+        // The ad-hoc range run has a run directory and no ledger row.
+        // Remove its receipt so the admitted attempts start with a fresh path.
+        let unadmitted = write_and_check();
+        fs::remove_file(unadmitted).unwrap();
+
         // Two admitted attempts stand for the same tree. The later one's
         // coverage starts at the merge base, so it wins receipt selection
         // even though it cannot prove the tree from the mapped boundary.
@@ -3889,10 +3901,7 @@ mod dev_artifacts {
         refused(&w.range_write("r1", &run), "run-off-round");
 
         fs::write(w.item(), current.to_string()).unwrap();
-        let written = result(&w.range_write("r1", &run));
-        let check = w.check("r1");
-        assert_eq!(check["verdict"], "accept", "{check}");
-        assert_eq!(check["path"], written["path"]);
+        write_and_check();
         assert_eq!(fs::read_to_string(&map).unwrap(), private_map);
         assert!(w.doc().get("rebase_map").is_none());
     }
