@@ -15,9 +15,9 @@ use std::fs;
 
 /// A skill declared by hand, which no refresh has installed.
 const LINEAR: &str = "\n[skills.linear]\nsource = \"catalog\"\nharnesses = [\"claude\"]\n";
-/// A setting under the retired agent name `engineer`: every plan of the
-/// scope renames it and plans a manifest save for it.
-const LEGACY: &str = "\n[agent-additional-instructions]\nengineer = \"Prefer small commits.\"\n";
+/// The declaration selects the official publisher even when it is disabled,
+/// so the legacy agent and its settings exercise an independent plan save.
+const LEGACY: &str = "\n[sources.official]\nrepo = 'vanillagreencom/kendex'\nenabled = false\n\n[agents.engineer]\nsource = 'official'\n\n[agent-additional-instructions]\nengineer = \"Prefer small commits.\"\n";
 /// An optional-dependency entry that chooses nothing, which no removal
 /// touches.
 const NO_CHOICE: &str = "\n[optional-dependencies]\ndev = []\n";

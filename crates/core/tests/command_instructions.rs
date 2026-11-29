@@ -42,16 +42,20 @@ fn command_tools(scope: &Scope) -> Vec<HarnessId> {
 /// that takes one, with `extra` appended to its manifest.
 #[allow(clippy::unwrap_used)]
 fn fixture(extra: &str) -> Fixture {
+    fixture_from(extra, None)
+}
+
+#[allow(clippy::unwrap_used)]
+fn fixture_from(extra: &str, repo: Option<&str>) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let home = rooted(&tmp);
-    let env = Env::fake(&home, FakeOs::Linux);
     let project = home.join("dev/app");
     fs::create_dir_all(project.join(".claude")).unwrap();
     let scope = Scope::Project {
         root: project.clone(),
     };
 
-    let source = home.join("catalog");
+    let source = repo.map_or_else(|| home.join("catalog"), |repo| home.join("git").join(repo));
     fs::create_dir_all(source.join("commands")).unwrap();
     fs::write(source.join("commands/code-scrub.md"), SCRUB).unwrap();
     fs::write(source.join("kendex.toml"), "is_source_catalog = true\n").unwrap();
@@ -65,13 +69,16 @@ fn fixture(extra: &str) -> Fixture {
         project.join("kendex.toml"),
         format!(
             "schema = 8\n\n[sources.cat]\n{}\n\n[install]\nharnesses = [{harnesses}]\nmethod = \"copy\"\n\n[commands.code-scrub]\nsource = \"cat\"\n\n{extra}",
-            source_path(&source)
+            repo.map_or_else(|| source_path(&source), |repo| format!("repo = '{repo}'"))
         ),
     )
     .unwrap();
 
     Fixture {
-        env,
+        env: match repo {
+            Some(_) => super::agent_aliases::publish_fixture(&home, &source, &project),
+            None => Env::fake(&home, FakeOs::Linux),
+        },
         scope,
         project,
         source,
@@ -189,8 +196,9 @@ fn unset_instructions_leave_every_copy_as_it_was() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_legacy_agent_label_renders_under_the_current_name() {
-    let f = fixture(
+    let f = fixture_from(
         "[command-instructions]\ncode-scrub = \"Hand the risky part to agent:engineer.\"\n",
+        Some(kendex_core::manifest::DEFAULT_SOURCE_REPO),
     );
     let report = audit(&f.env, &f.scope).unwrap();
     assert!(

@@ -13,7 +13,7 @@ use kendex_core::env::{Env, FakeOs};
 use kendex_core::frontmatter::{self, Map, Value};
 use kendex_core::manifest::{self, DEFAULT_SOURCE_REPO, HookAgents};
 use kendex_core::model::{HarnessId, ItemKind, Scope};
-use kendex_core::source::{find_item, local_source_root, source_config, source_config_for};
+use kendex_core::source::{find_item, local_source_root, source_config_for};
 use kendex_core::source_read::SealedSource;
 
 struct Fixture {
@@ -33,7 +33,6 @@ fn fixture(consumer: &str) -> Fixture {
 fn catalog_fixture(consumer: &str, repo: Option<&str>) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let home = rooted(&tmp);
-    let mut env = Env::fake(&home, FakeOs::Linux);
     let project = home.join("project");
     let source = repo.map_or_else(|| home.join("catalog"), |repo| home.join("git").join(repo));
     fs::create_dir_all(project.join(".claude")).unwrap();
@@ -72,32 +71,40 @@ fn catalog_fixture(consumer: &str, repo: Option<&str>) -> Fixture {
         ),
     )
     .unwrap();
-    if repo.is_some() {
-        git(&source, &["init", "--quiet", "-b", "main"]);
-        git(&source, &["add", "-A"]);
-        git(
-            &source,
-            &["-c", "commit.gpgsign=false", "commit", "-qm", "fixture"],
-        );
-        env = env.with_var(
-            "KENDEX_GIT_BASE",
-            &format!("file://{}", home.join("git").display()),
-        );
-        let manifest = manifest::load_for_mutation(&project.join("kendex.toml"))
-            .unwrap()
-            .unwrap();
-        let synced = kendex_core::remote::sync_sources(&env, &manifest).unwrap();
-        assert!(synced.failures.is_empty(), "{:?}", synced.failures);
-    }
     Fixture {
         _tmp: tmp,
-        env,
+        env: if repo.is_some() {
+            publish_fixture(&home, &source, &project)
+        } else {
+            Env::fake(&home, FakeOs::Linux)
+        },
         scope: Scope::Project {
             root: project.clone(),
         },
         project,
         source,
     }
+}
+
+/// Serve the declared GitHub catalog from a fixture repo under `home/git`.
+#[allow(clippy::unwrap_used)]
+pub(super) fn publish_fixture(home: &Path, source: &Path, project: &Path) -> Env {
+    git(source, &["init", "--quiet", "-b", "main"]);
+    git(source, &["add", "-A"]);
+    git(
+        source,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "fixture"],
+    );
+    let env = Env::fake(home, FakeOs::Linux).with_var(
+        "KENDEX_GIT_BASE",
+        &format!("file://{}", home.join("git").display()),
+    );
+    let manifest = manifest::load_for_mutation(&project.join("kendex.toml"))
+        .unwrap()
+        .unwrap();
+    let synced = kendex_core::remote::sync_sources(&env, &manifest).unwrap();
+    assert!(synced.failures.is_empty(), "{:?}", synced.failures);
+    env
 }
 
 #[test]
@@ -384,7 +391,8 @@ fn pi_frontmatter(path: &Path) -> Map {
 fn lookup_reads_old_names_through_the_catalog_resolver() {
     let f = fixture("schema = 8");
     let sealed = SealedSource::open(&f.source).unwrap();
-    let config = source_config(&sealed, "cat").unwrap();
+    let config =
+        source_config_for(&sealed, "https://github.com/VanillaGreenCom/Kendex.git").unwrap();
     for (old, new) in [("generalist", "maintainer"), ("engineer", "runtime")] {
         assert_eq!(
             find_item(&sealed, &config, ItemKind::Agent, old),
@@ -404,8 +412,181 @@ fn lookup_reads_old_names_through_the_catalog_resolver() {
 
 #[test]
 #[allow(clippy::unwrap_used)]
-fn a_legacy_consumer_renders_with_skills_labels_templates_and_one_warning_per_name() {
+fn third_party_agents_keep_their_names_labels_and_settings() {
     let f = fixture(include_str!("fixtures/agent_aliases.toml"));
+    for name in ["generalist", "engineer"] {
+        fs::write(
+            f.source.join("agents").join(format!("{name}.md")),
+            format!("---\nname: {name}\ndescription: Third-party agent\n---\nBody.\n"),
+        )
+        .unwrap();
+    }
+    let settings = "[env]\nLINEAR_AGENT_LABELS = 'agent:generalist,agent:engineer'\n";
+    fs::write(f.project.join("kendex.settings.toml"), settings).unwrap();
+    let sealed = SealedSource::open(&f.source).unwrap();
+    let config = source_config_for(&sealed, "someone/kendex").unwrap();
+    for name in ["generalist", "engineer"] {
+        assert_eq!(
+            find_item(&sealed, &config, ItemKind::Agent, name),
+            Some(f.source.join("agents").join(format!("{name}.md")))
+        );
+    }
+
+    let report = audit(&f.env, &f.scope).unwrap();
+    assert_eq!(report.declaration_status, DeclarationStatus::Complete);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .all(|warning| warning.kind != ItemKind::Agent)
+    );
+    apply::execute(&f.env, &report.plan).unwrap();
+    let manifest = kendex_core::manifest::load_for_mutation(&f.project.join("kendex.toml"))
+        .unwrap()
+        .unwrap();
+    for name in ["generalist", "engineer"] {
+        assert!(manifest.agents.contains_key(name));
+        assert_eq!(manifest.agent_skills[name], ["review"]);
+        assert!(
+            f.project
+                .join(".claude/agents")
+                .join(format!("{name}.md"))
+                .is_file()
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(f.project.join("kendex.settings.toml")).unwrap(),
+        settings
+    );
+    let installed = f.project.join(".claude/skills/review");
+    for path in ["templates/issue.md", "kendex.settings.toml.example"] {
+        assert_eq!(
+            fs::read(installed.join(path)).unwrap(),
+            fs::read(f.source.join("skills/review").join(path)).unwrap()
+        );
+    }
+}
+
+#[allow(clippy::unwrap_used)]
+fn mixed_catalog_fixture(review_harnesses: &str) -> Fixture {
+    let mut f = fixture(&format!(
+        "schema = 8\n[install]\nharnesses = ['claude', 'pi']\nmethod = 'copy'\n\
+         [agents.maintainer]\nsource = 'official'\n\
+         [agents.engineer]\nsource = 'official'\n\
+         [agent-frontmatter.pi.engineer]\nallowed-subagents = ['generalist']\n\
+         [skills.review]\nsource = 'cat'\nharnesses = [{review_harnesses}]\n\
+         [skills.guide]\nsource = 'official'\n\
+         [skill-instructions]\nreview = 'Use agent:generalist and agent:engineer.'\n\
+         guide = 'Consumer delegates to agent:generalist.'",
+    ));
+    fs::write(
+        f.source.join("agents/generalist.md"),
+        "---\nname: generalist\ndescription: Third-party agent\n---\nBody.\n",
+    )
+    .unwrap();
+    fs::write(
+        f.source.join("skills/review/kendex.settings.toml.example"),
+        "[env]\nLINEAR_AGENT_LABELS = \"agent:generalist,agent:engineer\"\nREVIEW_DELEGATES = \"agent:engineer\" # required\n",
+    )
+    .unwrap();
+    fs::write(
+        f.source.join("skills/review/SKILL.md"),
+        "---\nname: review\ndescription: Review changes\ndependencies:\n  agents: [generalist]\n---\nBody.\n",
+    )
+    .unwrap();
+    let home = f.project.parent().unwrap();
+    let official = home.join("git").join(DEFAULT_SOURCE_REPO);
+    fs::create_dir_all(official.join("agents")).unwrap();
+    fs::copy(f.source.join("kendex.toml"), official.join("kendex.toml")).unwrap();
+    let guide = official.join("skills/guide");
+    fs::create_dir_all(&guide).unwrap();
+    fs::write(guide.join("SKILL.md"), "---\nname: guide\ndescription: Guide the project\n---\nPublisher delegates to agent:generalist.\n").unwrap();
+    for name in ["maintainer", "runtime"] {
+        let path = format!("agents/{name}.md");
+        fs::copy(f.source.join(&path), official.join(&path)).unwrap();
+    }
+    let manifest = f.project.join("kendex.toml");
+    let before = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{before}\n[sources.official]\nrepo = '{DEFAULT_SOURCE_REPO}'\n"),
+    )
+    .unwrap();
+    f.env = publish_fixture(home, &official, &f.project);
+    fs::write(
+        f.project.join("kendex.settings.toml"),
+        "[env]\nLINEAR_AGENT_LABELS = 'agent:generalist,agent:engineer'\n",
+    )
+    .unwrap();
+    f
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn catalog_text_and_consumer_labels_use_their_own_provenance() {
+    for (review_harnesses, installs_pi_delegate) in [("'claude', 'pi'", true), ("'claude'", false)]
+    {
+        let f = mixed_catalog_fixture(review_harnesses);
+        let options = PlanOptions {
+            arriving_skills: ["review".to_owned()].into(),
+            ..PlanOptions::current()
+        };
+        let report = plan_apply(&f.env, &f.scope, &options).unwrap();
+        assert_eq!(report.declaration_status, DeclarationStatus::Complete);
+        apply::execute(&f.env, &report.plan).unwrap();
+        let saved = manifest::load_for_mutation(&f.project.join("kendex.toml"))
+            .unwrap()
+            .unwrap();
+        assert!(!saved.agents.contains_key("generalist"));
+        assert!(saved.agents.contains_key("runtime"));
+        assert!(f.project.join(".claude/agents/generalist.md").is_file());
+        let agents = native_dir(&f.env, &f.scope, HarnessId::Pi, ItemKind::Agent).unwrap();
+        assert_eq!(agents.join("generalist.md").is_file(), installs_pi_delegate);
+        assert_eq!(
+            saved.agent_frontmatter["pi"]["runtime"]
+                .allowed_subagents
+                .as_deref(),
+            Some(["generalist".to_owned()].as_slice())
+        );
+        assert_eq!(
+            pi_frontmatter(&agents.join("runtime.md")).string_list("allowed-subagents"),
+            Some(vec!["generalist".to_owned()])
+        );
+        let settings = fs::read_to_string(f.project.join("kendex.settings.toml")).unwrap();
+        let settings: toml::Value = toml::from_str(&settings).unwrap();
+        assert_eq!(
+            settings["env"]["LINEAR_AGENT_LABELS"].as_str(),
+            Some("agent:generalist,agent:runtime")
+        );
+        assert_eq!(
+            settings["env"]["REVIEW_DELEGATES"].as_str(),
+            Some("agent:engineer")
+        );
+        let installed = f.project.join(".claude/skills/review");
+        assert!(
+            fs::read_to_string(installed.join("SKILL.md"))
+                .unwrap()
+                .contains("Use agent:generalist and agent:runtime.")
+        );
+        for path in ["templates/issue.md", "kendex.settings.toml.example"] {
+            assert_eq!(
+                fs::read(installed.join(path)).unwrap(),
+                fs::read(f.source.join("skills/review").join(path)).unwrap()
+            );
+        }
+        let guide = fs::read_to_string(f.project.join(".claude/skills/guide/SKILL.md")).unwrap();
+        assert!(guide.contains("Publisher delegates to agent:maintainer."));
+        assert!(guide.contains("Consumer delegates to agent:generalist."));
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_legacy_consumer_renders_with_skills_labels_templates_and_one_warning_per_name() {
+    let f = catalog_fixture(
+        include_str!("fixtures/agent_aliases.toml"),
+        Some(DEFAULT_SOURCE_REPO),
+    );
     fs::write(f.project.join("kendex.settings.toml"), "# consumer settings\n[env]\nKEEP = 'untouched' # consumer\nLINEAR_AGENT_LABELS = 'agent:generalist,agent:engineer,agent:rust' # taxonomy\n").unwrap();
     let report = audit(&f.env, &f.scope).unwrap();
     assert_eq!(report.declaration_status, DeclarationStatus::Complete);
@@ -570,7 +751,7 @@ fn assert_custom_hooks(
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_taxonomy_without_an_arriving_skill_still_resolves_legacy_labels() {
-    let f = fixture("schema = 8");
+    let f = catalog_fixture("schema = 8", Some(DEFAULT_SOURCE_REPO));
     fs::write(
         f.project.join("kendex.settings.toml"),
         "[env]\nLINEAR_AGENT_LABELS = \"agent:generalist,agent:engineer\"\n",
@@ -602,7 +783,10 @@ fn two_settings_for_one_agent_are_refused_before_writes() {
             "[agent-additional-instructions]\ngeneralist = 'old'\nmaintainer = 'new'\n",
         ),
     ] {
-        let f = fixture(&format!("schema = 8\n{settings}"));
+        let f = catalog_fixture(
+            &format!("schema = 8\n{settings}"),
+            Some(DEFAULT_SOURCE_REPO),
+        );
         let before = fs::read(f.project.join("kendex.toml")).unwrap();
         let result = audit(&f.env, &f.scope);
         assert!(
