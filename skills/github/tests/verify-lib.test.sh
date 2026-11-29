@@ -29,7 +29,8 @@
 # off; the fork-origin world points origin at a fork and puts the PRs on a
 # GitHub Enterprise host.
 # Inputs: skills/github/scripts/lib/verify-lib.sh,
-# skills/github/scripts/git-https-auth skills/github/tests/lib/mutant-copy.sh
+# skills/github/scripts/git-https-auth skills/github/scripts/github.sh
+# skills/github/scripts/commands/pr-cross-check.sh skills/github/tests/lib/mutant-copy.sh
 # The control runs only individually-clean-joint-conflict against a detached-HEAD mutant.
 set -euo pipefail
 
@@ -247,6 +248,9 @@ set -euo pipefail
 args=("$@")
 dir=""
 if [[ "${1:-}" == -C ]]; then dir="$2"; shift 2; fi
+if [[ "${1:-}" == merge ]]; then
+  printf '%s\n' "$2" >>"$FIXTURE/merge-calls"
+fi
 # Git's answer for the checkout: the spelling world prints the alias spelling,
 # as Git for Windows prints C:/... for an MSYS /tmp/... path.
 if [[ "$MODE" == spelling || "$MODE" == identity-failure ]] \
@@ -310,13 +314,37 @@ case "${1:-} ${2:-}" in
     [[ "$MODE:$3" != head-mismatch:2 ]] || oid="$BASE_TIP"
     case "$*" in
       *"--json url "*) printf 'https://%s/fixture/base/pull/%s\n' "$PR_HOST" "$3" ;;
-      *"--json headRefOid "*) printf '%s\n' "$oid" ;;
+      *"--json headRefOid,baseRefName")
+        [[ "$*" == *" --repo $PR_HOST/fixture/base "* ]] || exit 96
+        base="${PR_BASE:-main}"
+        case "$MODE:$3" in
+          wrong-target:2) base=main ;;
+          unread-target:2) base="" ;;
+        esac
+        jq -n --arg head "$oid" --arg base "$base" '{headRefOid: $head, baseRefName: $base}'
+        ;;
+      *"--json headRefOid "*) printf '%s\n' "$oid" ;;  # Prior verifier in the regression control.
       *) exit 96 ;;
     esac
     ;;
   "api --hostname")
     [[ "$3" == "$PR_HOST" && "$4" == graphql && "$*" == *" owner=fixture "*" name=base "* ]] || exit 98
-    printf '{"data":{"repository":{"defaultBranchRef":{"name":"main","target":{"oid":"%s"}}}}}\n' "$(truth refs/heads/main)"
+    if [[ "$*" == *"ref(qualifiedName:"* ]]; then
+      [[ "$*" == *" ref=refs/heads/release"* ]] || exit 99
+      case "$MODE" in
+        unproved-base) printf '%s\n' '{"data":{"repository":{"ref":null}}}' ;;
+        base-query-failure)
+          printf '%s\n' 'Resource not accessible by integration (HTTP 403)' >&2
+          exit 1
+          ;;
+        fetch-wrong-base)
+          printf '{"data":{"repository":{"ref":{"name":"release","target":{"oid":"%s"}}}}}\n' "$BASE_TIP"
+          ;;
+        *) printf '{"data":{"repository":{"ref":{"name":"release","target":{"oid":"%s"}}}}}\n' "$(truth refs/heads/release)" ;;
+      esac
+    else
+      printf '{"data":{"repository":{"defaultBranchRef":{"name":"main","target":{"oid":"%s"}}}}}\n' "$(truth refs/heads/main)"
+    fi
     ;;
   *) exit 97 ;;
 esac
@@ -327,6 +355,7 @@ GH
 verify_world() {
   local second="${2:-2}"
   VERIFY_STATUS=0
+  : >"$FIXTURE/merge-calls"
   (
     cd -- "$FIXTURE/repo"
     export MODE="$1" TMPDIR="$FIXTURE/scratch" PATH="$FIXTURE/bin:$PATH"
@@ -335,9 +364,16 @@ verify_world() {
     # SSH access and no HTTPS credentials. Only test boundaries above replace
     # gh, Git and scratch acquisition.
     export KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never
-    unset ORCH_GH_READ_TOKEN_FILE
+    unset ORCH_GH_READ_TOKEN_FILE WORKTREE_DEFAULT_BRANCH
     export GH_VERIFY_CMD='"$BASH" "$FIXTURE/verify.sh"'
-    "$BASH" "$LIB" verify_prs 1 "$second"
+    case "$MODE" in
+      selected-base | private-base | unproved-base | base-query-failure | fetch-wrong-base | wrong-target | unread-target)
+        unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN
+        export PR_BASE=release GH_VERIFY_CMD="$GH_VERIFY_CMD && test -f release-only"
+        "$BASH" "$TEST_DIR/../scripts/github.sh" pr-cross-check --verify --json 1 "$second"
+        ;;
+      *) "$BASH" "$LIB" verify_prs 1 "$second" ;;
+    esac
   ) >"$FIXTURE/result.json" 2>"$FIXTURE/stderr" || VERIFY_STATUS=$?
 }
 
@@ -414,6 +450,50 @@ if [[ "$CASE" == all || "$CASE" == individually-clean-joint-conflict ]]; then
   joint_conflict
 fi
 
+if [[ "$CASE" == all || "$CASE" == selected-base ]]; then
+  make_world selected-base success
+  "$REAL_GIT" -C "$FIXTURE/repo" switch --quiet -c release
+  printf 'selected base\n' >"$FIXTURE/repo/release-only"
+  "$REAL_GIT" -C "$FIXTURE/repo" add release-only
+  "$REAL_GIT" -C "$FIXTURE/repo" commit --quiet -m release
+  "$REAL_GIT" -C "$FIXTURE/repo" push --quiet origin release
+  "$REAL_GIT" -C "$FIXTURE/repo" switch --quiet main
+  printf '[env]\nWORKTREE_DEFAULT_BRANCH = "release"\n' >"$FIXTURE/repo/kendex.settings.toml"
+  "$REAL_GIT" -C "$FIXTURE/repo" add kendex.settings.toml
+  "$REAL_GIT" -C "$FIXTURE/repo" commit --quiet -m settings
+  "$REAL_GIT" -C "$FIXTURE/repo" push --quiet origin main
+  "$REAL_GIT" -C "$FIXTURE/repo" config --add "url.$FIXTURE/origin.insteadOf" https://github.com/fixture/base.git
+  verify_world selected-base
+  assert_eq "$VERIFY_STATUS" 0 'configured branch verification exits zero'
+  assert_json '.merge.success and .can_batch_merge and .builds.custom.success' 'the verified tree includes the configured base'
+
+  mv -- "$FIXTURE/repo/kendex.settings.toml" "$FIXTURE/settings.saved"
+  printf 'WORKTREE_DEFAULT_BRANCH=release\n' >"$FIXTURE/repo/.env.local"
+  verify_world private-base
+  assert_eq "$VERIFY_STATUS" 0 'private branch verification exits zero'
+  assert_json '.merge.success and .can_batch_merge and .builds.custom.success' 'a plain private setting selects the base through the router'
+  mv -- "$FIXTURE/settings.saved" "$FIXTURE/repo/kendex.settings.toml"
+
+  while IFS='|' read -r mode status prs issue merges; do
+    verify_world "$mode"
+    assert_eq "$VERIFY_STATUS" "$status" "$mode exits with its documented status"
+    assert_json ".merge.success == false and .can_batch_merge == false and [.prs[].number] == $prs and .builds == {} and [.issues[].type] == [\"$issue\"]" "$mode refuses with $issue"
+    [[ "$merges" != first ]] || merges="$FIRST_TIP"
+    assert_eq "$(<"$FIXTURE/merge-calls")" "${merges#-}" "$mode reaches Git merge only for proven targets"
+    if [[ "$mode" == base-query-failure ]]; then
+      diagnostic="$(<"$FIXTURE/stderr")"
+      [[ "$diagnostic" == *"Resource not accessible by integration (HTTP 403)"* ]] && observed=kept || observed=missing
+      assert_eq "$observed" kept 'the provider diagnostic reaches the reviewer'
+    fi
+  done <<'ROWS'
+unproved-base|1|[]|baseline_ref_unproved|-
+base-query-failure|1|[]|baseline_query_failed|-
+fetch-wrong-base|1|[]|baseline_fetch_failed|-
+wrong-target|0|[1]|pr_base_mismatch|first
+unread-target|0|[1]|pr_base_unreadable|first
+ROWS
+fi
+
 if [[ "$CASE" == all ]]; then
   make_world accumulated-success success
   verify_world normal
@@ -464,7 +544,7 @@ if [[ "$CASE" == all ]]; then
   make_world pr-fetch-failure success
   verify_world normal 99
   assert_eq "$VERIFY_STATUS" 0 'fetch failure preserves JSON exit convention'
-  assert_json '.merge.success == false and .can_batch_merge == false and [.prs[].number] == [1] and [.issues[].type] == ["pr_fetch_failed"] and .builds == {}' 'missing head stops before stale FETCH_HEAD merge'
+  assert_json '.merge.success == false and .can_batch_merge == false and [.prs[].number] == [1] and [.issues[].type] == ["pr_base_unreadable"] and .builds == {}' 'missing PR metadata stops before stale FETCH_HEAD merge'
   assert_released
   assert_preserved
 
@@ -505,8 +585,8 @@ if [[ "$CASE" == all ]]; then
   # scratch. Retain the fetch, then plant the original detachment defect.
   source "$TEST_DIR/lib/mutant-copy.sh"
   mutant="$(mutant_copy_edit "$TMP_ROOT/detach-control" \
-    '        if [ -z "$head_oid" ] || ! fetch_verified "$repo_url" "refs/pull/$pr_num/head" "$head_oid"; then' \
-    '        if [ -z "$head_oid" ] || ! { fetch_verified "$repo_url" "refs/pull/$pr_num/head" "$head_oid" && git checkout --quiet --detach FETCH_HEAD; }; then' \
+    '            || ! fetch_verified "$repo_url" "refs/pull/$pr_num/head" "$head_oid"; then' \
+    '            || ! { fetch_verified "$repo_url" "refs/pull/$pr_num/head" "$head_oid" && git checkout --quiet --detach FETCH_HEAD; }; then' \
     lib/verify-lib.sh)"
   control_status=0
   "$BASH" "$0" individually-clean-joint-conflict "$mutant" "$TMP_ROOT/control-result" >"$TMP_ROOT/control.log" 2>&1 || control_status=$?
@@ -519,7 +599,7 @@ if [[ "$CASE" == all ]]; then
 fi
 
 case "$CASE" in
-  all|run-stack|individually-clean-joint-conflict) ;;
+  all|run-stack|individually-clean-joint-conflict|selected-base) ;;
   *) echo "verify-lib.test: case=unknown value=[$CASE]" >&2; exit 2 ;;
 esac
 

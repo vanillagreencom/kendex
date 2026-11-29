@@ -5,6 +5,7 @@
 #        git-diff-summary --staged
 
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 show_help() {
     cat << 'EOF'
@@ -16,9 +17,9 @@ with stats and risk flags. Designed for review routing decisions.
 Usage: git-diff-summary [-C path] [base-branch]
 
 Arguments:
-  base-branch    Compare against this branch (default: the remote default
-                 branch, e.g. origin/main; falls back to local main when
-                 no remote-tracking ref exists)
+  base-branch    Compare against this branch. Without an argument, use
+                 WORKTREE_DEFAULT_BRANCH or Git's recorded origin/HEAD.
+                 The selected ref must already be available locally.
   -C path        Run as if started in <path> (worktree support)
   --staged       Show only staged changes
   --head         Show uncommitted changes vs HEAD
@@ -43,25 +44,43 @@ Risk flags:
 EOF
 }
 
-# Default base for review scope. A stale local main must not widen scope to
-# unrelated commits, so prefer the already-fetched remote-tracking
-# ref of the repo's default branch. No network: never fetches, so offline/CI
-# calls keep working. Falls back to local main when the repo has no remote.
+# Use fetched refs for remote review scope so a stale local branch cannot
+# widen the diff. A configured branch uses origin if present, the sole
+# remote after a rename, or a local branch when no remotes are configured.
+# Without a setting, Git's recorded origin/HEAD supplies the branch.
 resolve_default_base() {
-    local head_ref
-    head_ref=$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null || true)
-    if [ -n "$head_ref" ] && git rev-parse --verify --quiet "$head_ref" >/dev/null; then
-        echo "${head_ref#refs/remotes/}"
-        return
-    fi
-    local candidate
-    for candidate in origin/main origin/master; do
-        if git rev-parse --verify --quiet "refs/remotes/$candidate" >/dev/null; then
-            echo "$candidate"
-            return
+    local root ref remotes remote oid
+    root=$(git rev-parse --show-toplevel) || return 1
+    # shellcheck source=lib/kendex-env.sh
+    source "$SCRIPT_DIR/lib/kendex-env.sh"
+    kendex_load_project_env "$root" -- WORKTREE_DEFAULT_BRANCH || return 1
+
+    if [ -n "${WORKTREE_DEFAULT_BRANCH:-}" ]; then
+        [ "$WORKTREE_DEFAULT_BRANCH" != HEAD ] || return 1
+        remotes=$(git remote) || return 1
+        case $'\n'"$remotes"$'\n' in
+            *$'\n'origin$'\n'*) remote=origin ;;
+            $'\n\n') remote="" ;;
+            *$'\n'*$'\n'*$'\n'*) return 2 ;;
+            *) remote="$remotes" ;;
+        esac
+        if [ -n "$remote" ]; then
+            ref="refs/remotes/$remote/$WORKTREE_DEFAULT_BRANCH"
+        else
+            ref="refs/heads/$WORKTREE_DEFAULT_BRANCH"
         fi
-    done
-    echo "main"
+    else
+        ref=$(git symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null) || return 1
+        [[ "$ref" == refs/remotes/origin/?* ]] || return 1
+    fi
+    git check-ref-format "$ref" || return 1
+    # Read the name, object and symbolic target together. The exact match
+    # excludes prefix matches, and the diff keeps the proved object even
+    # if a later fetch moves the ref. https://git-scm.com/docs/git-for-each-ref
+    oid=$(git for-each-ref --format='%(refname)%09%(objectname)%09%(objecttype)%09%(symref)' -- "$ref" |
+        awk -F '\t' -v ref="$ref" '$1 == ref && $3 == "commit" && $4 == "" { print $2 }') || return 1
+    [ -n "$oid" ] || return 1
+    printf '%s\n' "$oid"
 }
 
 # --- declaration-site test scoping ----------------------------
@@ -343,6 +362,7 @@ is_cfg_test_declared() {
 
 main() {
     local base=""
+    local base_status=0
     local diff_args=""
     local git_dir=""
 
@@ -369,7 +389,18 @@ main() {
         diff_ref="$diff_args"
     else
         if [ -z "$base" ]; then
-            base=$(resolve_default_base)
+            base=$(resolve_default_base) || base_status=$?
+            case "$base_status" in
+                0) ;;
+                2)
+                    printf '%s\n' 'git-diff-summary: base-remote-ambiguous: multiple remotes are configured without origin. Pass an explicit base.' >&2
+                    exit 1
+                    ;;
+                *)
+                    printf '%s\n' 'git-diff-summary: base-unavailable: pass an explicit base or make the selected default branch available locally' >&2
+                    exit 1
+                    ;;
+            esac
         fi
         diff_ref="${base}...HEAD"
     fi

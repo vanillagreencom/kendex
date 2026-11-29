@@ -271,6 +271,9 @@ case "$command" in
     pr-data|pr-view|pr-threads|pr-timeline|pr-list-ready|pr-list-failing|pr-create|pr-edit-body|pr-merge|merge-queue-mutation|ci-classify-refusal|check-review-replies|pr-cross-check|pr-issue|label-add|label-remove|ci-logs|ci-rerun|bot-token|dismiss-review|resolve-thread|unresolve-thread|post-reply|post-comment|find-comment|edit-comment|sticky-comment)
         script="$SCRIPT_DIR/commands/${command}.sh"
         if [ -f "$script" ]; then
+            if [ "$command" = pr-cross-check ] && [ "${WORKTREE_DEFAULT_BRANCH+x}" ]; then
+                export WORKTREE_DEFAULT_BRANCH
+            fi
             if [ -n "$WORK_DIR" ]; then
                 # Run in subshell to preserve caller's cwd
                 (cd "$WORK_DIR" && exec bash "$script" "$@")
