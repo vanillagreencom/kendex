@@ -80,7 +80,7 @@ Read the linked workflow or reference for the task before acting.
 | Add a standing rule, event duty, temporary instruction or tool | [Home contract: Personal additions](references/home-contract.md#personal-additions) |
 | Save or revise a durable fact, preference, ruling or lesson | [references/memory.md](references/memory.md) |
 | Control a desktop or terminal, recover work or manage scratch files | [references/computer-use.md](references/computer-use.md) |
-| Use an automation browser, fill a form or handle a bot check | [references/browser.md](references/browser.md) |
+| Choose a browser route, fill a form or handle a bot check | [Browser guide](references/browser.md#browser-guide) |
 | Handle credentials, account limits, sign-in or official records | [references/accounts-and-secrets.md](references/accounts-and-secrets.md) |
 | Prepare a filing obligation, close a month against the bank, triage mail with a deadline or request a finance decision | [references/finance.md](references/finance.md) |
 | Connect Slack, Linear, GitHub or a fleet machine | [Slack](workflows/setup-slack.md), [Linear](workflows/setup-linear.md), [GitHub](workflows/setup-github.md), [Fleet machine](workflows/setup-fleet-machine.md) |
