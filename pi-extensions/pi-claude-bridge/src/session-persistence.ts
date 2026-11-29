@@ -1,5 +1,5 @@
 import { type AssistantMessage, type Context } from "@earendil-works/pi-ai";
-import { createSession, deleteSession, openSession, repairToolPairing } from "cc-session-io";
+import { confinedTranscriptGrant, createSession, deleteSession, openSession, repairToolPairing, TRANSCRIPT_GRANT_MESSAGE } from "./transcript-path.js";
 import { createHash } from "crypto";
 import { realpathSync, statSync } from "fs";
 import { resolve as pathResolve } from "path";
@@ -220,7 +220,13 @@ export function restoreSharedSessionFromPi(ctx: { sessionManager?: unknown; cwd?
 	const claudeConfigDir = accountProfileId
 		? claudeDirForProfile(resolveClaudeAccountRouter()?.resolveProfile?.(accountProfileId) ?? {})
 		: undefined;
-	if (!claudeSessionExists(persisted.sessionId, persisted.cwd, claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR)) {
+	const claudeDir = claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR;
+	const grant = confinedTranscriptGrant(currentCwd ?? ctx.cwd ?? process.cwd(), claudeDir);
+	if (grant === null || (grant && canonicalize(persisted.cwd) !== grant.checkout)) {
+		debug(`restoreSharedSession: ${TRANSCRIPT_GRANT_MESSAGE}`);
+		return;
+	}
+	if (!claudeSessionExists(persisted.sessionId, grant?.checkout ?? persisted.cwd, grant?.seat ?? claudeDir)) {
 		debug(`restoreSharedSession: Claude session missing for ${persisted.sessionId.slice(0, 8)}`);
 		return;
 	}
@@ -556,6 +562,7 @@ export function syncSharedSession(
 	customToolNameToSdk?: Map<string, string>,
 	modelId?: string,
 	account?: AccountSessionScope,
+	grantedSeat?: string,
 ): SyncResult {
 	const sharedSession = getSharedSession();
 	// Everything before the pending user run, which a rebuild imports.
@@ -565,7 +572,7 @@ export function syncSharedSession(
 	// What cc-session-io reads/writes. Managed requests always carry a resolved
 	// dir (accountSessionScope) so this never falls back to the process env the
 	// child does not see; legacy keeps the env rule unchanged.
-	const claudeDir = scopeConfigDir ?? process.env.CLAUDE_CONFIG_DIR;
+	const claudeDir = grantedSeat ?? scopeConfigDir ?? process.env.CLAUDE_CONFIG_DIR;
 	const sameAccount = Boolean(
 		sharedSession &&
 		sharedSession.accountProfileId === accountProfileId &&

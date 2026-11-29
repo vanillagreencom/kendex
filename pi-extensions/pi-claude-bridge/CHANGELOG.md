@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.0.8
+
+- A confined Pi Claude session writes transcripts only for the checkout and Claude account granted at launch. An account retry or model switch that needs a different grant asks you to relaunch Pi with the intended account.
+
 ### 5.0.7
 
 - Update the bridge's HTTP dependencies to proxy-addr 2.0.8, hono 4.13.19 and ip-address 10.7.6, which fix GHSA-jqcg-44mw-7w3h (critical), five hono advisories and an ip-address advisory.

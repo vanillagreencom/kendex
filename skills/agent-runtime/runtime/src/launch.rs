@@ -348,7 +348,7 @@ pub const CLAUDE_OUTRANKING: [&str; 13] = [
 /// honour: compaction off where it has no word, a model-free lane launch is
 /// the caller's to refuse.
 pub fn build(intent: &LaunchIntent) -> Result<LaunchCommand> {
-    build_command(intent, false)
+    build_command(intent, false, &[])
 }
 
 /// The command a local launch of `intent` runs: its context tier decided
@@ -367,10 +367,40 @@ pub fn build_local(intent: &mut LaunchIntent) -> Result<LaunchCommand> {
 /// The caller established that the hosted provider confines file access.
 /// A full Claude bypass supplies consent for this launch alone.
 pub fn build_with_hosted_claude_consent(intent: &LaunchIntent) -> Result<LaunchCommand> {
-    build_command(intent, true)
+    build_command(intent, true, &[])
 }
 
-fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<LaunchCommand> {
+/// Spell the lane command and its configuration-only probe with the same
+/// explicit Codex overrides. The CLI reads `-c` ahead of user configuration
+/// and CODEX_SQLITE_HOME. Managed requirements are checked by the caller.
+pub(crate) fn build_codex_state(
+    intent: &LaunchIntent,
+    state: &Path,
+) -> Result<(LaunchCommand, [String; 4])> {
+    let path = state
+        .to_str()
+        .filter(|_| state.is_absolute())
+        .ok_or_else(|| {
+            Error::refused(
+                "codex-state-path",
+                &[("path", &state.display().to_string())],
+            )
+        })?;
+    let value = serde_json::to_string(path).expect("a path string serializes");
+    let words = [
+        "-c".to_owned(),
+        format!("sqlite_home={value}"),
+        "-c".to_owned(),
+        format!("log_dir={value}"),
+    ];
+    Ok((build_command(intent, false, &words)?, words))
+}
+
+fn build_command(
+    intent: &LaunchIntent,
+    hosted_claude_consent: bool,
+    startup_words: &[String],
+) -> Result<LaunchCommand> {
     let h = intent.harness;
     let mut args: Vec<String> = Vec::new();
     let mut env = intent.env.clone();
@@ -573,6 +603,7 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
             }
         },
     }
+    args.extend_from_slice(startup_words);
     if let Some(resume) = &intent.resume {
         match h {
             Harness::Claude => args.extend(["--resume".to_owned(), resume.session_id.clone()]),
@@ -930,6 +961,32 @@ mod tests {
         i.home = Some(PathBuf::from(format!("/home/x/.1{h}")));
         i.brief = Brief::None;
         i
+    }
+
+    #[test]
+    fn confined_codex_state_overrides_are_global_on_resume() {
+        let mut intent = bare(Harness::Codex);
+        intent.home = Some(PathBuf::from("/operator/account"));
+        intent.resume = Some(Resume {
+            session_id: "thread".to_owned(),
+            session_file: None,
+        });
+        let (command, startup_words) =
+            build_codex_state(&intent, Path::new("/work tree/private state")).unwrap();
+        assert_eq!(
+            startup_words,
+            [
+                "-c",
+                "sqlite_home=\"/work tree/private state\"",
+                "-c",
+                "log_dir=\"/work tree/private state\""
+            ]
+        );
+        let resume = &command.args[command.args.len() - 6..];
+        assert_eq!(resume[..4], startup_words);
+        assert_eq!(resume[4..], ["resume", "thread"]);
+        assert_eq!(command.env["CODEX_HOME"], "/operator/account");
+        assert!(!build(&intent).unwrap().args.contains(&startup_words[1]));
     }
 
     #[test]
