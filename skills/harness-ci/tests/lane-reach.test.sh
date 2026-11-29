@@ -859,14 +859,37 @@ printf '#[test]\nfn linked() {}\n' >"$repo/cargo/primary/suite/linked.rs"
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'a package holds a suite outside its target directories'
 cargo_suite_base="$(git -C "$repo" rev-parse HEAD)"
-git -C "$repo" checkout -qb fixture-vitest-root-config "$static_base"
-# Vitest run from web/ loads this ancestor config, which widens discovery to
-# the repository.
-printf '%s\n' "export default { test: { dir: '..', include: ['**/*.test.mjs'] } }" \
-  >"$repo/vitest.config.mjs"
+git -C "$repo" checkout -qb fixture-cargo-link "$opted_base"
+mv "$repo/cargo/primary/src" "$repo/cargo/primary/impl_a"
+mkdir -p "$repo/cargo/primary/impl_b" "$repo/cargo/primary/suite"
+printf '#[test]\nfn linked() {}\n' >"$repo/cargo/primary/impl_b/lib.rs"
+printf 'Integration tests live here.\n' >"$repo/cargo/primary/suite/README.md"
+ln -s impl_a "$repo/cargo/primary/src"
+ln -s suite "$repo/cargo/primary/tests"
+[ -L "$repo/cargo/primary/src" ]
+[ -L "$repo/cargo/primary/tests" ]
 git -C "$repo" add -A
-git -C "$repo" commit -qm 'an ancestor Vitest config widens discovery past the root'
-vitest_root_config_base="$(git -C "$repo" rev-parse HEAD)"
+git -C "$repo" commit -qm 'Cargo follows links to its implicit library and integration suite'
+cargo_link_base="$(git -C "$repo" rev-parse HEAD)"
+# Either lookup location can widen discovery beyond the claimed web fixtures.
+for config_fixture in vitest-root-config vitest-local-config; do
+  git -C "$repo" checkout -qb "fixture-$config_fixture" "$refused_scope_base"
+  config_path=vitest.config.mjs
+  [ "$config_fixture" != vitest-local-config ] || config_path="web/$config_path"
+  printf '%s\n' "export default { test: { dir: '..', include: ['**/*.test.mjs'] } }" >"$repo/$config_path"
+  git -C "$repo" add -A
+  git -C "$repo" commit -qm 'a Vitest config widens discovery past the root'
+done
+git -C "$repo" checkout -qb fixture-vitest-import-link "$static_base"
+mkdir -p "$repo/lib"
+printf 'export const shared = 42\n' >"$repo/lib/impl_a.mjs"
+printf 'export const shared = 43\n' >"$repo/lib/impl_b.mjs"
+ln -s impl_a.mjs "$repo/lib/linked.mjs"
+[ -L "$repo/lib/linked.mjs" ]
+edit_file "$repo/web/check.test.mjs" "'../shared.mjs'" "'../lib/linked.mjs'"
+printf '%s\n' 'web web/fixtures/* # reason: the suite reads its fixtures at runtime' >>"$repo/.github/ci-lanes.conf"
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'a claimed Vitest lane imports a link outside its root'
 git -C "$repo" checkout -qb fixture-vitest-refused-import "$static_base"
 # The Vitest reader refuses an import it has resolved, and no shell lane reads it.
 printf '%s\n' 'cat ./tools/outer.sh' 'source ./tools/outer.sh' >"$repo/tools/check.sh"
@@ -1067,6 +1090,13 @@ edit_file "$repo/web/app/nested/check.test.ts" "import { value } from '@/aliased
 printf '%s\n' 'web web/fixtures/* # reason: fixtures are read at runtime' >"$repo/.github/ci-lanes.conf"
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'Vitest claims fixtures separately from its alias imports'
+git -C "$repo" checkout -qb fixture-vitest-alias-link fixture-vitest-scratch-path
+git -C "$repo" mv lib/aliased.ts lib/impl_a.ts
+printf 'export const value = 43\n' >"$repo/lib/impl_b.ts"
+ln -s impl_a.ts "$repo/lib/aliased.ts"
+[ -L "$repo/lib/aliased.ts" ]
+git -C "$repo" add -A
+git -C "$repo" commit -qm 'Vite finds a link when appending the TypeScript extension to an alias'
 git -C "$repo" checkout -qb fixture-vitest-setup-suffix fixture-vitest-ts-paths
 printf 'export const value = 42\n' >"$repo/lib/aliased.js.ts"
 edit_file "$repo/web/src/test-setup.ts" "'./setup-helper.ts'" "'@/aliased.js'"
@@ -1627,6 +1657,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     vitest-copilot-sibling) base="$vitest_copilot_base" ;;
     vitest-disabled-sibling) base="$vitest_disabled_base" ;;
     vitest-unowned-disabled) base="$vitest_unowned_base" ;;
+    vitest-alias-link) base="$(git -C "$repo" rev-parse fixture-vitest-alias-link)" ;;
     vitest-alias-*|vitest-setup-import) base="$vitest_literal_base" ;;
     vitest-ts-paths-shadow) base="$(git -C "$repo" rev-parse fixture-vitest-ts-paths)" ;;
     vitest-ts-paths|vitest-computed-config|vitest-process|vitest-fetch|vitest-import-meta|vitest-node-builtin|vitest-file-url|\
@@ -1651,7 +1682,8 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     refused-runner) base="$refused_runner_base" ;;
     cargo-registry-dependency) base="$cargo_registry_base" ;;
     cargo-tests-link) base="$cargo_suite_base" ;;
-    vitest-root-config) base="$vitest_root_config_base" ;;
+    cargo-src-link|cargo-first-test-through-link) base="$cargo_link_base" ;;
+    vitest-root-config|vitest-local-config|vitest-import-link) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     refused-executable) base="$refused_executable_base" ;;
     linked-workdir-*) base="$linked_workdir_base" ;;
     vitest-refused-import) base="$vitest_refused_import_base" ;;
@@ -1730,7 +1762,11 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     refused-added-target|cargo-added-target) mkdir -p "$repo/${path%/*}"; printf '\n' >"$repo/$path" ;;
     symlink-workdir) ln -s cargo "$repo/$path" ;;
     cargo-tests-link) ln -s suite "$repo/$path" ;;
-    vitest-root-config) mkdir -p "$repo/${path%/*}"; printf '\n' >"$repo/$path" ;;
+    cargo-src-link) ln -sfn impl_b "$repo/$path"; [ -L "$repo/$path" ] ;;
+    vitest-import-link) ln -sfn impl_b.mjs "$repo/$path"; [ -L "$repo/$path" ] ;;
+    vitest-alias-link) ln -sfn impl_b.ts "$repo/$path"; [ -L "$repo/$path" ] ;;
+    cargo-first-test-through-link) printf '#[test]\nfn linked() {}\n' >"$repo/$path" ;;
+    vitest-root-config|vitest-local-config) mkdir -p "$repo/${path%/*}"; printf '\n' >"$repo/$path" ;;
     linked-workdir-swap)
       git -C "$repo" rm -q -- "$path"; mkdir "$repo/$path"; printf 'restored\n' >"$repo/$path/restored.txt" ;;
     shared-root-config) printf '{"private":true}\n' >"$repo/$path" ;;
@@ -1745,7 +1781,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   git -C "$repo" commit -qm "$label"
   case "$label" in
   vitest-inherited|shared-runtime|runtime-only|computed-import|vitest-alias-read|vitest-setup-import|vitest-ts-paths*|\
-  vitest-setup-suffix|vitest-pruned-alias|vitest-scratch-path)
+  vitest-setup-suffix|vitest-pruned-alias|vitest-scratch-path|vitest-import-link|vitest-alias-link)
     [ -x "$trusted/web/node_modules/.bin/vitest" ] && [ -x "$repo/web/node_modules/.bin/vitest" ]
     base_status=0 head_status=0
     (cd "$trusted/web" && ./node_modules/.bin/vitest run) >"$SANDBOX/base-vitest-log" 2>&1 || base_status=$?
@@ -1754,7 +1790,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     [ "$head_status" = 1 ] || cat "$SANDBOX/head-vitest-log" >&2
     assert_eq "$label passes actual Vitest at base" 0 "$base_status"
     assert_eq "$label fails actual Vitest after the change" 1 "$head_status" ;;
-  vitest-root-config)
+  vitest-root-config|vitest-local-config)
     assert_eq "$label actual Vitest lists the test outside its root" ../lib/new.test.mjs \
       "$(cd "$repo/web" && ./node_modules/.bin/vitest list --filesOnly --json |
         python3 -c 'import json, os, sys; print(*sorted(os.path.relpath(row["file"]) for row in json.load(sys.stdin)
@@ -1792,6 +1828,14 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   dispatch-fleet-newline)
     assert_eq "$label lane other runs the split name's second line" \
       "$(cat "$repo/bin/other.txt")"$'\n'split "$(cd "$repo" && bin/check --lane check-other)" ;;
+  cargo-src-link|cargo-first-test-through-link)
+    for checkout in "$trusted" "$repo"; do
+      expected=''
+      [ "$checkout" != "$repo" ] || expected='linked: test'
+      listed="$(cd "$checkout/cargo" && CARGO_TARGET_DIR="$SANDBOX/${checkout##*/}-link-cargo-target" \
+        cargo test --offline --locked -p primary -- --list | sed -n '/^linked: test$/p')"
+      assert_eq "$label actual Cargo lists the linked test at head" "$expected" "$listed"
+    done ;;
   cargo-external-child|cargo-linked-child|cargo-parent-hop)
     base_status=0 head_status=0
     (cd "$trusted/cargo" && CARGO_TARGET_DIR="$SANDBOX/base-cargo-target" cargo test --offline --locked -p primary) \
@@ -1954,7 +1998,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     vitest-setup-suffix) refused_jobs='job=web cause=vitest-module-unresolved' ;;
     vitest-pruned-alias) refused_jobs='job=web cause=vitest-import-outside-changed-graph' ;;
     computed-import) refused_jobs='job=web cause=vitest-runtime-import' ;;
-    vitest-root-config) refused_jobs='job=web cause=vitest-loaded-config' ;;
+    vitest-root-config|vitest-local-config) refused_jobs='job=cargo cause=opaque-action,job=web cause=vitest-loaded-config' ;;
     cargo-tool-failure) refused_jobs='job=cargo cause=cargo-exit-1' ;;
     vitest-owner-unresolved) refused_jobs='job=web cause=vitest-import-owner-unresolved' ;;
     vitest-changed-unread) refused_jobs='job=web cause=vitest-changed-paths-unread' ;;
@@ -2110,6 +2154,8 @@ cargo-unread|cargo/spare/src/lib.rs|false|false|false|false
 cargo-registry-dependency|tools/input.sh|true|true|true|true
 cargo-added-target|cargo/primary/tests/added.rs|false|true|false|false
 cargo-tests-link|cargo/primary/tests|false|true|false|false
+cargo-src-link|cargo/primary/src|false|true|false|false
+cargo-first-test-through-link|cargo/primary/suite/first.rs|false|true|false|false
 refused-claim-hit|cargo/spare/src/lib.rs|false|true|false|false
 refused-claim-miss|tools/input.sh|true|false|false|false
 refused-claim-shared|ops/toolchain.env|false|true|true|false
@@ -2145,6 +2191,7 @@ vitest-disabled-sibling|.github/skills/math/sibling.mjs|||true|
 vitest-unowned-disabled|.github/skills/math/sibling.mjs|||true|
 vitest-alias-read|web/src/aliased.ts|||true|
 vitest-alias-unread|web/spare-é.mjs|||false|
+vitest-alias-link|lib/aliased.ts|||true|
 vitest-ts-paths|lib/aliased.ts|||true|
 vitest-ts-paths-shadow|lib/aliased.js|||true|
 vitest-scratch-path|lib/aliased.ts|||true|
@@ -2160,7 +2207,9 @@ vitest-node-builtin|web/spare-é.mjs|||false|
 vitest-file-url|web/spare-é.mjs|||true|
 vitest-unread|web/spare-é.mjs|false||false|false
 vitest-ancestor-config|vite.config.mjs|false||true|false
-vitest-root-config|lib/new.test.mjs|false||true|false
+vitest-root-config|lib/new.test.mjs|false|false|true|false
+vitest-local-config|lib/new.test.mjs|false|false|true|false
+vitest-import-link|lib/linked.mjs|false||true|false
 cargo-unresolved-vitest-unread|web/spare-é.mjs|false|true|false|false
 claim-beside-unread|cargo/spare/notes.txt web/spare-é.mjs|true|true|false|false
 vitest-external|shared.mjs|true||true|false

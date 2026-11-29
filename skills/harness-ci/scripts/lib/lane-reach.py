@@ -644,9 +644,8 @@ class Evidence:
         return result
 
     def link_reads(self, path, reads):
-        """Record each base link a kernel walk of path follows, and the changed
-        paths under where the walk ends. A link the change replaces is itself
-        a changed path, so no head link is followed."""
+        """Record links along the base walk, including where the head adds one.
+        The head link itself is evidence, so only base targets are followed."""
         parts = list(Path(path).parts)
         current = []
         followed = 0
@@ -660,6 +659,8 @@ class Evidence:
                 continue
             current.append(part)
             name = "/".join(current)
+            if name in self.changed and self.head_files.get(name) == "120000":
+                reads.add(name)
             if self.files.get(name) not in LINK_MODES:
                 continue
             reads.add(name)
@@ -672,7 +673,8 @@ class Evidence:
                 return
             current.pop()
             parts = [*Path(target).parts, *parts]
-        reads.update(name for name in self.changed if under(name, "/".join(current) or "."))
+        if followed:
+            reads.update(name for name in self.changed if under(name, "/".join(current) or "."))
 
     def cargo_reads(self, args, directory, reads):
         """Record each input in reads as the reader proves it, and the paths
@@ -755,6 +757,14 @@ class Evidence:
             entry = manifests[manifest]
             scanned.add(manifest)
             scope = Path(manifest).parent.as_posix()
+            # Canonical target paths can hide the link that selected them.
+            reads.update(path for path in self.changed if under(path, scope) and
+                         "120000" in (self.files.get(path), self.head_files.get(path)))
+            target_dirs = {(Path(scope) / name).as_posix()
+                           for name in ("tests", "examples", "benches", "src/bin")}
+            # A linked directory can gain its first auto-discovered target.
+            for folder in target_dirs:
+                self.link_reads(folder, reads)
             for dependency in entry["dependencies"]:
                 # Cargo metadata gives a registry or Git dependency no path.
                 local = dependency.get("path")
@@ -805,8 +815,6 @@ class Evidence:
             # https://doc.rust-lang.org/cargo/reference/manifest.html#the-build-field
             # Cargo follows a link at a target directory and finds targets
             # below it, so a path there is an input whatever its type.
-            target_dirs = {(Path(scope) / name).as_posix()
-                           for name in ("tests", "examples", "benches", "src/bin")}
             discovered.update(path for path in self.changed | self.files.keys() if (
                 path == (Path(scope) / "build.rs").as_posix()
                 or (Path(path).name == "Cargo.toml" and under(path, scope))
@@ -866,6 +874,11 @@ class Evidence:
                 ts_config, ts_alias = path, (folder, target)
                 break
 
+        def import_path(folder, path):
+            # The resolver can refuse a base link before returning its path.
+            self.link_reads(folder / path, reads)
+            return self.checkout_path(folder, path)[0]
+
         def import_alias(target, parent):
             if alias:
                 folder, replacement = root, alias[1:]
@@ -877,7 +890,7 @@ class Evidence:
             require_shape(literal(suffix) and not {".", ".."} & set(suffix.split("/")),
                           "vitest-opaque-import")
             path = replacement + "/" + suffix
-            imported, _ = self.checkout_path(folder, path)
+            imported = import_path(folder, path)
             # Vite tries the bare file, then its default extensions before
             # using package metadata or an index for a directory import.
             # New earlier candidates can redirect the import outside the
@@ -889,7 +902,7 @@ class Evidence:
                 # when the specifier's final component has no suffix.
                 require_shape("." not in Path(suffix).name, "vitest-module-unresolved")
                 for extension in VITEST_EXTENSIONS:
-                    candidate, _ = self.checkout_path(folder, path + extension)
+                    candidate = import_path(folder, path + extension)
                     if candidate in self.files:
                         return candidate
                     reads.update({candidate} & self.changed)
@@ -954,7 +967,7 @@ class Evidence:
                                   "vitest-opaque-import")
                     # Vite and Node resolve a specifier by name. A directory
                     # it passes through need not exist.
-                    imported, _ = self.checkout_path(parent.as_posix(), target)
+                    imported = import_path(parent, target)
                 # A shape refusal keeps every module the walk resolved, and
                 # the package files its resolution reads.
                 reads.add(imported)
