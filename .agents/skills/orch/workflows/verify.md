@@ -18,7 +18,7 @@ Read the JSON reply.
 Then:
 
 1. Keep the box lines the invoking watch event or heartbeat supplied, including boxes the reconciliation leaves out. The watch has already ticked each box it read met, and commented on each it read failed or inconclusive.
-2. For each `due` or `overdue` box from either source, read the item and its comments live. Read each box once in this pass.
+2. From either source, take each `due` or `overdue` box and each `waiting` box that can be exercised under § 2 through the evidence steps. Read its item and comments live. Read each box once in this pass.
 3. Complete items with no open box under **Completion** below.
 4. Report invalid boxes with their diagnostics.
 
@@ -33,8 +33,8 @@ A `verifying-merge-unread` item is one the reconciliation's search found no merg
 
 The verb reads each named pull request's merge from GitHub and judges the item's boxes from the latest one.
 
-- Take their due or overdue boxes through the same evidence and completion steps.
-- Keep waiting and blocked boxes open.
+- Take their due, overdue and eligible waiting boxes through the same evidence and completion steps.
+- Keep blocked boxes open.
 - Where the item has no linked merged pull request, or the reply refuses a named read, report the item, its open boxes and the failed read.
 - Do not repeat the watch's repository search.
 
@@ -42,13 +42,13 @@ For every item:
 
 - For acceptance and failed checks, apply [SKILL.md § The Cycle](../SKILL.md#the-cycle), The overseer reads results. It governs a scheduled session's reading too.
 - A merged item never returns to In Progress, also after a failed check: never select that state with `linear.sh issues update`.
-- Read the evidence `Where:` names or follow **Reading lanes** when it names that reader. Never run `Where:` text as a command line.
+- Read the evidence `Where:` names or follow **Reading lanes** when it names that reader. If evidence is missing, apply § 2. Never run `Where:` text as a command line.
 
 ### Reading lanes
 
-When an open post-merge box is `due` or `overdue` and its live `Where:` starts with `reading lane at `, use this route before the missing-evidence steps. A container outcome or an outside-authored GitHub item reported as `verifying-unjudged` stays on its existing route.
+When an open post-merge box is `due`, `overdue` or a `waiting` box eligible under § 2 and its live `Where:` starts with `reading lane at `, use this route. A container outcome or an outside-authored GitHub item reported as `verifying-unjudged` stays on its existing route.
 
-On `idle-after-return` or a recovery event for an existing reading lane, take steps 2 and 5 even if the box has closed or its `Where:` has changed. Only the due or overdue reading-lane route can start a worker.
+On `idle-after-return` or a recovery event for an existing reading lane, take steps 2 and 5 even if the box has closed or its `Where:` has changed. Start a worker only for an open box that meets the conditions above.
 
 1. Use `verify-[ITEM]-box-[N]` as the lane key for a Linear item. For GitHub use `verify-gh-[REPO_HASH]-[ISSUE_NUMBER]-box-[N]`, where `REPO_HASH` is `git hash-object --stdin` over the lowercase `OWNER/REPO` with no trailing newline. Use the live checklist's box number and keep its slot through rewrites. The original item's development lane has its own key and record.
 2. The overseer owns the start where one is running. Otherwise, the scheduled pass owns it. The launch owner handles one pass at a time. Before sending a launch or handling an event for a reading lane, read the original item's live comments and `orch-runtime state inspect --fleet` for the same key, including `result.open_intents` and `result.state.lanes` at every status. Initialize an absent fleet record through [oversee.md § Controller start and adoption](oversee.md#controller-start-and-adoption) step 1. An unread source leaves the launch blocked.
@@ -57,6 +57,7 @@ On `idle-after-return` or a recovery event for an existing reading lane, take st
    - Where the live comments show no result, keep the worker pending until you confirm it started and then ended or became unusable. An idle screen alone leaves it pending. The watch can continue the same reachable worker once after a provider error or output limit, using its original box and brief. After a confirmed end or loss of use, post an unread result in step 4's form with the cause and take it through step 5.
 3. Choose a local terminal or provider-backed terminal placement and its account under [lane-launch.md § Lane directive](../references/lane-launch.md#lane-directive). Exclude `claude-cloud`. A standalone hosted pass uses the terminal launch in [handoff.md § 2](handoff.md#2-launch). Before launching, confirm the chosen worker can reach the authorized evidence at the named revision and post to the original item from that placement, including under any confinement. Report a blocked launch with the cause if no compatible placement or evidence route is confirmed. Leave the box open without recording a reading result.
 4. Send one `launch-lane` request with the reading lane key as `item` and as the local worktree key where required. For a GitHub item set `repo` to the original item's `OWNER/REPO`. Omit `tracker`. Set `read_only: true` where [the read-only launch contract](../references/lane-directive.md#a-read-only-launch) admits it. Put the original tracker item, box number, `Post-merge:`, `Where:` and `Why after merge:` text, merge revision and deadline in `brief_file`. Copy the check fields as plain text, preserving their values and dropping Markdown code delimiters so evidence paths make no write claims. The brief tells the lane to perform that reading only, use scratch for its output, and leave code, commits, pull requests, and the item's state and checklist to their owners. Tell the lane to post the artifact or its durable link on the original item in the [verification comment](../references/oversee-events.md#verification-comment) form, with `Reading lane: [LANE_KEY]` under `### Box [N]`. If the reading cannot be made, post an unread result with the cause in that form. Use the existing verification comment route for a GitHub item. Report a launch as started only when its effect confirms the worker started.
+   - If the lane can make the event under § 2, include the authorized action and target in its brief. Before launch, confirm the worker can perform that action as well as read and report the result. Instruct it to make the event only if the evidence is missing.
 5. Read the result and its artifact on the original item. Close any still-open reading lane through `close-owned-resources` using its reading key and `ended.source` set to the result comment URL, even if the box has since closed. For open boxes, apply **Completion** to a proved box. A failed check follows this section's acceptance rules. An inconclusive result follows § 2 at the deadline. Keep a pending reading open even after its deadline passes.
 
 **Completion.**
@@ -69,6 +70,13 @@ On `idle-after-return` or a recovery event for an existing reading lane, take st
 ## 2. Resolve missing evidence
 
 A GitHub item's writes below take the form [oversee-events.md § Verification](../references/oversee-events.md#verification) gives them.
+
+When an open post-merge box lacks evidence and the authorized reader can produce a sample by hand, make the event in this pass. A launch, a delivery or a made-up input can supply the sample if it exercises the stated pass condition at the required revision and conditions.
+
+- Confirm the merge and any required release, deployment or period of live use. Leave a blocked box open. Take a `waiting` box early only when its trigger marks when the sample was expected and the sample can be made now.
+- Before making the event, confirm the box is still open and check its comments and the reader's route for an existing pass, failure or pending reading. Apply the recorded verdict or follow the pending reading on its existing route.
+- Use the reader named by `Where:`. When the overseer or scheduled pass can perform the authorized action, make the event and read its result at once. Use § 1's reading lane route for a lane. For Jarvis, use § 3's existing delegate notice and ask Jarvis to make the event and read its result in the same reading. Owner-only actions keep § 3's route.
+- Record the action, revision, conditions and result in the existing verification comment. Apply § 1's completion or failed-check route to the result. Keep an unread or pending reading open and use the deadline steps below when they apply.
 
 When a box's deadline arrives with no evidence and no proved defect:
 
