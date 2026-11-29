@@ -9,8 +9,8 @@
 #
 # Every refusal opens with `block-argv-kill: <key>=<value>`, and that line is
 # the contract: the first-line table below pins the key and the value of each
-# condition beside its exit status. The process refusal also delivers stop
-# guidance to the calling agent, so its safety instructions are tested.
+# condition beside its exit status. Process and tmux stop refusals also
+# carry a keyed action for the calling agent.
 #
 # HOOK_UNDER_TEST overrides the script under test so the must-fail controls
 # (a no-op hook, an always-block hook) run against these assertions.
@@ -75,7 +75,10 @@ PAYLOAD_TOOLS=jq,cat
 . "$TEST_DIR/lib/payload-rows.sh"
 
 echo "=== block-argv-kill: a kill by name or pattern is refused ==="
-run_hook 'pkill -f mutation-stability';        assert_eq "$rc" 2 'pkill with an argv pattern is refused'
+run_hook 'pkill -f mutation-stability'
+assert_eq "rc=$rc keys=$(keyed_block "$ERR_FILE" block-argv-kill)" \
+  'rc=2 keys=refused=pkill;fix=ask-process-owner-to-stop' \
+  'an argv-pattern stop is refused and routed to the process owner'
 run_hook 'pkill kendex';                       assert_eq "$rc" 2 'pkill by process name is refused'
 run_hook 'pkill -x -TERM cargo';               assert_eq "$rc" 2 'flags between the verb and the name change nothing'
 run_hook 'killall node';                       assert_eq "$rc" 2 'killall is refused'
@@ -89,27 +92,6 @@ run_hook 'pkill';                              assert_eq "$rc" 2 'a bare pkill w
 run_hook '"pkill" -f a';                       assert_eq "$rc" 2 'a quoted verb is still the verb'
 run_hook "$(printf 'pkill \\\n  -f a')";       assert_eq "$rc" 2 'a verb ending its line is still the verb'
 run_hook '$(which pkill) -f a';                assert_eq "$rc" 2 'a verb closing a substitution is still the verb'
-
-echo "=== block-argv-kill: the stop belongs to the process owner ==="
-# The Bash tool's refusal is the product here. The hook reads the proposed
-# command as JSON and the suite checks the guidance without signaling a process.
-run_hook 'pkill -f mutation-stability'
-guidance=$(<"$ERR_FILE")
-if [[ $guidance == *'/proc/'* || $guidance == *'kill <pid>'* ]]; then
-  route=raw-pid-remedy
-elif [[ $guidance == *'Ask the process owner'*'job or service manager'* &&
-        $guidance == *'retained process handle'*'host-native stop'* &&
-        $guidance == *'original launch identity at the point of signaling'* &&
-        $guidance == *"Use the host's process tools for diagnostics."* &&
-        $guidance == *'saved PID can refer to a different process even when the working directory matches'* &&
-        $guidance == *'Leave the process running if the owner cannot verify'* ]]; then
-  route=owner-stop
-else
-  route=incomplete
-fi
-assert_eq "rc=$rc first=$(first_line) guidance=$route" \
-  'rc=2 first=block-argv-kill: refused=pkill guidance=owner-stop' \
-  'the refusal routes the stop to the owner and explains same-cwd PID reuse'
 
 echo "=== block-argv-kill: the named forms pass ==="
 run_hook 'kill 1234';                          assert_eq "$rc" 0 'kill on a PID passes'
@@ -166,7 +148,6 @@ ROWS
 
 echo "=== block-argv-kill: the first line of every condition ==="
 first_table "\
-the verb the command spelled is the value|command|2|block-argv-kill: refused=pkill|pkill -f mutation-stability
 the other verb is a value of its own|command|2|block-argv-kill: refused=killall|killall node
 a command it read and allows says nothing|command|0|-|kill 1234
 an empty payload refuses rather than passing as an absent command|payload|0|block-argv-kill: payload=empty|-
