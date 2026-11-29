@@ -2,8 +2,8 @@
 //! controller's lane with no predecessor to retire (first launch, and the
 //! launch after an explicit `off`); `adopt-controller` binds a controller a
 //! person opened by hand, from an identity the effects read in its pane;
-//! `request-transfer` asks for a succession under one of four causes (live,
-//! dead, walled, refused-recovery), compared against the record the
+//! `request-transfer` asks for a succession under a cause (live, dead,
+//! walled, provider-move, refused-recovery), compared against the record the
 //! requester saw; `stop-controller` is the explicit off. The `claim-intent`
 //! transition hands an open intent's owner lease to the detached job that
 //! runs a transfer or a stop. The outcome arms publish the successor,
@@ -15,12 +15,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::successor::provider;
 use super::{
     MEMBER, OVERSEER_COMPARE_KEYS, Overseer, PREDECESSOR_SESSION_KEYS, Pending,
     SUCCESSOR_BINDING_KEYS, SUCCESSOR_IDENTITY_KEYS, TransferCause,
 };
 use crate::accounts::wall::canon;
 use crate::error::{Error, Result};
+use crate::harness::Harness;
 use crate::intent::{EffectOp, Intent, Phase, Reconciled};
 use crate::journal::{
     self, ClaimIntent, Effect, Env, IntentClaimed, ProgressRecorded, RecordOutcome, RecordProgress,
@@ -474,6 +476,27 @@ fn check_cause(r: &RequestTransfer, current: &Overseer) -> Result<()> {
                 return Err(Error::SuccessorAccountSpent {
                     account: account.to_owned(),
                 });
+            }
+            Ok(())
+        }
+        TransferCause::ProviderMove => {
+            let recorded = |key| {
+                current
+                    .extra
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            };
+            let stopped = provider(Harness::named(recorded("harness"))?, recorded("model"));
+            let successor = provider(
+                Harness::named(r.successor.harness.as_deref().unwrap_or_default())?,
+                r.successor.model.as_deref().unwrap_or_default(),
+            );
+            if successor == stopped {
+                return Err(Error::refused(
+                    "successor-provider-stopped",
+                    &[("provider", stopped)],
+                ));
             }
             Ok(())
         }
@@ -1365,6 +1388,7 @@ mod tests {
             TransferCause::Live,
             TransferCause::Dead,
             TransferCause::Walled,
+            TransferCause::ProviderMove,
             TransferCause::RefusedRecovery,
         ] {
             let err = run(
@@ -1381,6 +1405,42 @@ mod tests {
                 cause.word()
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), off, "{}", cause.word());
+        }
+    }
+
+    #[test]
+    fn provider_move_on_the_same_pi_root_must_leave_the_stopped_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let mut doc = object(&path);
+        let root = dir.path().display().to_string();
+        doc[MEMBER]["harness"] = json!("pi");
+        doc[MEMBER]["account"] = json!(root);
+        doc[MEMBER]["model"] = json!("anthropic/claude-sonnet-4-6");
+        let before = serde_json::to_string(&doc).unwrap();
+        for (model, refusal) in [
+            (
+                "pi-claude/claude-sonnet-4-6",
+                Some("successor-provider-stopped"),
+            ),
+            ("github-copilot/claude-sonnet-4.6", None),
+        ] {
+            fs::write(&path, &before).unwrap();
+            let Request::RequestTransfer(mut request) = transfer(expected()) else {
+                panic!()
+            };
+            request.cause = TransferCause::ProviderMove;
+            request.successor.harness = Some("pi".into());
+            request.successor.account = Some(root.clone());
+            request.successor.model = Some(model.into());
+            let result = run(&path, &Request::RequestTransfer(request));
+            if let Some(key) = refusal {
+                assert_eq!(result.unwrap_err().key(), key, "{model}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), before);
+            } else {
+                result.unwrap();
+                assert_eq!(object(&path)["intents"][0]["cause"], "provider-move");
+            }
         }
     }
 

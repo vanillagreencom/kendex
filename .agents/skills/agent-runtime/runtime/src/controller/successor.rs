@@ -179,7 +179,7 @@ pub fn stop_walk(caller: &Caller, harness: Harness, leaving: Leaving) -> Option<
 /// Claude seat, an `openai-codex/` one on the ChatGPT Codex service Codex
 /// itself spends, and a `github-copilot/` one on the Copilot pool
 /// (`Harness::billed`, `Harness::pool`).
-fn provider(harness: Harness, model: &str) -> &str {
+pub(super) fn provider(harness: Harness, model: &str) -> &str {
     match (harness, model.split_once('/')) {
         (Harness::Claude, _) | (Harness::Pi, Some(("pi-claude" | "anthropic", _))) => "anthropic",
         (Harness::Codex, _) | (Harness::Pi, Some(("openai" | "openai-codex", _))) => "openai",

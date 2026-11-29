@@ -2775,13 +2775,49 @@ fn a_provider_stopped_controller_is_resumed_each_pass_then_moved_to_another_prov
     ) {
         return;
     }
+    for harness in [Harness::Claude, Harness::Pi] {
+        provider_stop_moves_overseer(harness);
+    }
+}
+
+fn provider_stop_moves_overseer(harness: Harness) {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().canonicalize().unwrap();
     let server = Server::start(&dir, "fleet");
     let fleet = Fleet::new(&server);
-    let (pane, identity) = redrawing(&server, &dir, "overseer", "claude", "❯\u{a0}\n");
-    await_drawn(&server, &pane, "❯");
+    let pi = harness == Harness::Pi;
+    let (prompt, cause, stop) = if pi {
+        (
+            "Pi 60%\nπ",
+            "error",
+            r#"{"harness":"pi","event":"StopFailure","message":"Provider connection failed"}"#,
+        )
+    } else {
+        (
+            "❯\u{a0}",
+            "server_error",
+            r#"{"harness":"claude","event":"StopFailure","error":"server_error"}"#,
+        )
+    };
+    let (pane, identity) = redrawing(
+        &server,
+        &dir,
+        "overseer",
+        harness.name(),
+        &format!("{prompt}\n"),
+    );
+    await_drawn(&server, &pane, prompt.lines().last().unwrap().trim_end());
     let mut record = overseer_at(&server, &pane, &window_of(&server, &pane), &dir);
+    let pi_root = dir.join("pi");
+    let pi_account = pi_root.display().to_string();
+    let pi_model = "github-copilot/claude-sonnet-4.6";
+    if pi {
+        std::fs::create_dir(&pi_root).unwrap();
+        record["harness"] = json!("pi");
+        record["model"] = json!("anthropic/claude-sonnet-4-6");
+        record["account"] = json!(pi_account);
+        record["home"] = json!(pi_account);
+    }
     let file = dir.join("session-rows.jsonl");
     record["session_rows"] = json!(file);
     record["harness_pid"] = json!(identity.pid.to_string());
@@ -2791,15 +2827,25 @@ fn a_provider_stopped_controller_is_resumed_each_pass_then_moved_to_another_prov
     let walks: RefCell<Vec<WalkRequest>> = RefCell::new(Vec::new());
     let walk = |request: &WalkRequest| {
         walks.borrow_mut().push(request.clone());
-        walk_codex(request)
+        if pi {
+            Ok(walked_with(WalkAnswer::Lane(Box::new(chosen(
+                Harness::Pi,
+                pi_model,
+                "high",
+                &format!("{pi_account}/"),
+            )))))
+        } else {
+            walk_codex(request)
+        }
     };
     overseer_driver!(server, fleet, below, walk, readers, transfers, driver);
+    if pi {
+        driver.settings.controller.preference_set = true;
+        driver.settings.controller.preference =
+            format!("pi:anthropic/claude-sonnet-4-6:high,pi:{pi_model}:high");
+    }
     let key = format!("{} {pane}", server.pid);
-    std::fs::write(
-        &file,
-        "{\"harness\":\"claude\",\"event\":\"StopFailure\",\"error\":\"server_error\"}\n",
-    )
-    .unwrap();
+    std::fs::write(&file, format!("{stop}\n")).unwrap();
     // Eight passes 240 seconds apart: the last at 1680 seconds, inside 30
     // minutes.
     let mut resumes = Vec::new();
@@ -2813,7 +2859,7 @@ fn a_provider_stopped_controller_is_resumed_each_pass_then_moved_to_another_prov
                 .to_owned(),
         );
     }
-    let prefix = format!("server_error|{key}|");
+    let prefix = format!("{cause}|{key}|");
     assert!(
         resumes.iter().all(|r| r.starts_with(&prefix)),
         "{resumes:?}"
@@ -2839,23 +2885,32 @@ fn a_provider_stopped_controller_is_resumed_each_pass_then_moved_to_another_prov
         );
         let moved = transfers.borrow();
         assert_eq!(moved.len(), 1);
-        assert_eq!(moved[0].cause, TransferCause::Walled);
-        assert_eq!(
-            moved[0].exclude_account.as_deref(),
-            Some("/home/me/.eclaude")
-        );
-        assert_eq!(moved[0].successor.harness.as_deref(), Some("codex"));
-        assert_eq!(
-            moved[0].successor.account.as_deref(),
-            Some("/home/me/.codex")
-        );
+        if pi {
+            assert_eq!(preference, format!("pi:{pi_model}:high"));
+            assert_eq!(moved[0].cause.word(), "provider-move");
+            assert_eq!(moved[0].exclude_account, None);
+            assert_eq!(moved[0].successor.harness.as_deref(), Some("pi"));
+            assert_eq!(moved[0].successor.model.as_deref(), Some(pi_model));
+        } else {
+            assert_eq!(moved[0].cause, TransferCause::Walled);
+            assert_eq!(
+                moved[0].exclude_account.as_deref(),
+                Some("/home/me/.eclaude")
+            );
+            assert_eq!(moved[0].successor.harness.as_deref(), Some("codex"));
+            assert_eq!(
+                moved[0].successor.account.as_deref(),
+                Some("/home/me/.codex")
+            );
+        }
     }
     assert_eq!(
         driver.baseline.get("resume", "overseer"),
         Some(resumes[7].as_str()),
         "no resume beside the move"
     );
-    std::fs::write(&file, "{\"harness\":\"claude\",\"event\":\"Stop\"}\n").unwrap();
+    let returned = json!({"harness": harness.name(), "event": "Stop", "stop_reason": "stop"});
+    std::fs::write(&file, format!("{returned}\n")).unwrap();
     driver.pass(&state);
     assert_eq!(driver.baseline.get("resume", "overseer"), None);
     assert_eq!(driver.baseline.get("overseer-provider-stop", &key), None);

@@ -208,6 +208,8 @@ pub enum TransferCause {
     /// The controller's account is walled: the successor must not run on
     /// the spent account.
     Walled,
+    /// The watch moves to another provider on the same Pi root.
+    ProviderMove,
     /// A refused succession left a standing handoff; a fresh session takes
     /// over from it, retiring the still-live predecessor first.
     RefusedRecovery,
@@ -220,6 +222,7 @@ impl TransferCause {
             TransferCause::Live => "live",
             TransferCause::Dead => "dead",
             TransferCause::Walled => "walled",
+            TransferCause::ProviderMove => "provider-move",
             TransferCause::RefusedRecovery => "refused-recovery",
         }
     }

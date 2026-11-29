@@ -64,6 +64,7 @@ use super::{Body, Produced, Runner, Tick};
 use crate::ops::accounts;
 use agent_runtime::accounts::PickRequest;
 use agent_runtime::accounts::walk::{self, WalkRequest};
+use agent_runtime::accounts::wall::canon;
 use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
 use agent_runtime::controller::views::{AccountState, Caller, MarkKind, Record, text};
 use agent_runtime::effects::overseer_socket;
@@ -1047,15 +1048,25 @@ fn continue_overseer(
             let (Some(successor), Some(spent)) = (successor, record.account.clone()) else {
                 unreachable!("a provider move is asked only on a successor the walk chose")
             };
+            let (transfer_cause, exclude_account) = if harness == Harness::Pi
+                && successor.harness.as_deref() == Some(Harness::Pi.name())
+                && successor
+                    .account
+                    .as_deref()
+                    .or(successor.home.as_deref())
+                    .is_some_and(|account| canon(account) == canon(&spent))
+            {
+                (TransferCause::ProviderMove, None)
+            } else {
+                (TransferCause::Walled, Some(spent))
+            };
             let asked = RequestTransfer {
                 expected: record.expected(),
                 successor,
                 brief_file: None,
                 session: None,
-                // A provider-stopped session is retired as a walled one
-                // is: its harness runs and takes no turn.
-                cause: TransferCause::Walled,
-                exclude_account: Some(spent),
+                cause: transfer_cause,
+                exclude_account,
                 handoff_session_id: None,
                 recovery: None,
                 death: None,
