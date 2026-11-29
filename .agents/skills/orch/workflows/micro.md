@@ -132,7 +132,9 @@ Create the record unless it stands, by [start-worktree.md § 1](start-worktree.m
 
    A refused policy read, or a non-zero exit from the check, escapes (§ Escape condition 2).
 
-2. **Make the edit** that the item's Done-when, or the directive, states. Put nothing else in the diff.
+2. Read the repository's selected contribution guide at its existing path, if it has one. Follow the repository's rules for who supplies version bumps, changelog fragments and tracked renders.
+
+   **Make the edit** that the item's Done-when, or the directive, states. Put nothing else in the diff.
 
 3. **Check each claim the diff states about code**, once. **Skip if** no changed sentence states what a file, script, setting or test does, holds, counts or refuses.
    - Read each such sentence against the code that defines or implements what it states. That code is the file the sentence names, or the file a search for the setting, script or symbol it names finds. Search only where [skill-rules.md § File searches](../references/skill-rules.md#file-searches) permits.
@@ -149,14 +151,14 @@ Create the record unless it stands, by [start-worktree.md § 1](start-worktree.m
    - Before step 5, commit elsewhere, or remove, any path the edit did not make.
    - If a path is in condition 3's class, record escape condition 3 and continue through step 5. The commit then escapes, and the wider tier continues from that local commit.
 
-5. **Commit the paths by name**, never with `-A`, so that the committed set is the one step 4 read. `[PREFIX]` is the change's Conventional Commits type. The repository's changelog rule applies as it does to any commit, and a refusal from the chain is its answer.
+5. **Commit the paths by name**, never with `-A`, so that the committed set is the one step 4 read. Use the repository's selected commit guide at its existing path to write `[COMMIT_MESSAGE]`. If it has no guide, follow its existing commit convention. Keep the item reference in the form the repository uses.
 
    ```bash
    git -C [WT_PATH] add [PATH]...
    ```
 
    ```bash
-   git -C [WT_PATH] commit -m "[PREFIX]([ISSUE_ID]): [DESCRIPTION]"
+   git -C [WT_PATH] commit -m "[COMMIT_MESSAGE]"
    ```
 
    - A successful commit with escape condition 3 recorded escapes now.
