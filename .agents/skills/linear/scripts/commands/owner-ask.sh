@@ -32,7 +32,7 @@ ask_uuid() {
         { refuse missing-ask-identity; return 1; }
     origin=$(jq -r '.origin' <<<"$identity") || return 1
     id=$(jq -r '.id' <<<"$identity") || return 1
-    linear_owner_ask_effect_uuid kendex-owner-ask-issue "$origin" "$id"
+    linear_effect_uuid kendex-owner-ask-issue "$origin" "$id"
 }
 
 check_key() {
@@ -234,7 +234,7 @@ project() {
     ' <<<"$issue" >/dev/null || { refuse unexpected-blocked-issue; return 1; }
     while IFS= read -r target; do
         [[ -n "$target" ]] || continue
-        relation_id=$(linear_owner_ask_effect_uuid kendex-owner-ask-block "$key" "$target") || return 1
+        relation_id=$(linear_effect_uuid kendex-owner-ask-block "$key" "$target") || return 1
         relation=$(relation_match "$waiting" "$target") || return 1
         if [[ "$relation" == false ]]; then
             variables=$(jq -cn --arg id "$relation_id" --arg ask "$key" --arg target "$target" \
@@ -323,7 +323,7 @@ events() {
                 <<<"$out"$'\n'"$entry") || return 1
             continue
         fi
-        outcome=$(linear_owner_ask_effect_uuid kendex-owner-ask-outcome "$key") || return 1
+        outcome=$(linear_effect_uuid kendex-owner-ask-outcome "$key") || return 1
         out=$(jq -ces --arg outcome "$outcome" "$ISSUE_RELATION_JQ$STATE_TYPE_CLOSED_JQ"'
           def event($entry; $issue; $owner; $kind; $text):
               if (.id | type == "string") and (.createdAt | type == "string") and ($text | type == "string")
@@ -453,7 +453,7 @@ close() {
         jq -es '.[0].origin_issue_id == .[1].id and .[1].trashed != true and .[0].workspace_id == .[1].team.organization.id' \
             <<<"$binding"$'\n'"$source_row" >/dev/null || { refuse unreadable-origin-issue "$source"; return 1; }
         binding=$(jq -ces '.[0] + {origin_identifier:.[1].identifier}' <<<"$binding"$'\n'"$source_row") || return 1
-        outcome_id=$(linear_owner_ask_effect_uuid kendex-owner-ask-outcome "$key") || return 1
+        outcome_id=$(linear_effect_uuid kendex-owner-ask-outcome "$key") || return 1
         input=$(jq -ce --arg id "$outcome_id" --arg source "$source" --arg marker "$OWNER_ASK_OUTCOME_MARKER$key -->" '
           def nonempty: strings | select(test("\\S"));
           (.outcome | nonempty) as $outcome | (.actor | nonempty) as $actor

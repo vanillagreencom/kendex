@@ -15,7 +15,7 @@ readonly STATE_TYPE_CLOSED_JQ='def state_type_closed: IN("completed", "canceled"
 # Linear asks for a UUID in v4 format on issue, relation and comment creates.
 # Use distinct hash domains, retaining the v4 version and RFC 9562 variant
 # bits. JSON framing makes the ordered components unambiguous.
-linear_owner_ask_effect_uuid() {
+linear_effect_uuid() {
     local value digest nibble sha=(shasum -a 256)
     if command -v sha256sum >/dev/null; then sha=(sha256sum); fi
     value=$(jq -cn --args '$ARGS.positional' -- "$@") || return 1
@@ -55,7 +55,7 @@ linear_owner_ask_outcome_ids() {
         ' <<<"$1") || return 1
     while IFS=$'\t' read -r id key; do
         [[ -n "$key" ]] || continue
-        expected=$(linear_owner_ask_effect_uuid kendex-owner-ask-outcome "$key") || return 1
+        expected=$(linear_effect_uuid kendex-owner-ask-outcome "$key") || return 1
         if [[ "$id" == "$expected" ]]; then
             verified=$(jq -c --arg id "$id" '. + [$id]' <<<"$verified") || return 1
         fi

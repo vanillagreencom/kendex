@@ -25,8 +25,8 @@ git -C "$TMP_ROOT" config maintenance.auto false
 # answers with the description it was sent, or that one when it was sent none,
 # and fails when UPDATE_FAILS is set. Any other id the issue read names
 # resolves to the source, as Linear resolves a moved issue's historical
-# identifier; a superseded item reads canceled, or not at all under
-# SUPERSEDED_READ_FAILS. Each request is one jq run, printing the payload as
+# identifier; SUPERSEDED_TYPE can leave the superseded item open and
+# SUPERSEDED_READ_FAILS can refuse its read. Each request is one jq run, printing the payload as
 # sent and then the answer: every process start counts against the suite's
 # 60 s control cap.
 cat >"$TMP_ROOT/bin/curl" <<'SH'
@@ -36,10 +36,11 @@ data="${config#*$'\n'data = }"
 answer="$(jq -j --rawfile d "${DESCRIPTION_FILE:?}" --rawfile replacement "${REPLACEMENT_FILE:-/dev/null}" '
   def setting($name; $default): ($ENV[$name] // "") | if . == "" then $default else . end;
   def connection($nodes): {pageInfo: {hasNextPage: false, endCursor: null}, nodes: $nodes};
-  def state_named: {Verifying: "state-verifying", Done: "state-done", Todo: "state-todo",
+  def state_named: {Verifying: "state-verifying", Done: "state-done", Todo: "state-todo", Canceled: "state-canceled",
     "In Progress": "state-in-progress", "In Review": "state-in-review", "In QA": "state-in-qa"}[.];
   def state_of_id: {"state-verifying": {name: "Verifying", type: "started"}, "state-done": {name: "Done", type: "completed"},
-    "state-todo": {name: "Todo", type: "unstarted"}, "state-in-review": {name: "In Review", type: "started"},
+    "state-todo": {name: "Todo", type: "unstarted"}, "state-canceled": {name: "Canceled", type: "canceled"},
+    "state-in-review": {name: "In Review", type: "started"},
     "state-in-progress": {name: "In Progress", type: "started"}, "state-in-qa": {name: "In QA", type: "started"}}[.];
   def issue_read($v):
     {uuid: "issue-uuid", identifier: "CC-720", state: setting("CURRENT_STATE"; "In Review"),
@@ -50,7 +51,9 @@ answer="$(jq -j --rawfile d "${DESCRIPTION_FILE:?}" --rawfile replacement "${REP
           archived: (setting("REPLACEMENT_ARCHIVED_AT"; "null") | fromjson), trashed: (setting("REPLACEMENT_TRASHED"; "null") | fromjson)}
       elif $v.id == $ENV.SUPERSEDED_ID then
         if setting("SUPERSEDED_READ_FAILS"; "") != "" then null
-        else $source + {uuid: "superseded-uuid", identifier: $v.id, state: "Canceled", type: "canceled"} end
+        else setting("SUPERSEDED_TYPE"; "canceled") as $type
+        | $source + {uuid: "superseded-uuid", identifier: $v.id,
+            state: (if $type == "canceled" then "Canceled" else "In Review" end), type: $type} end
       else $source end
     | if . == null then {data: {issue: null}} else
         setting("CONTAINER_TITLE"; "t") as $title | (setting("CONTAINER_CHILDREN"; "[]") | fromjson) as $children
@@ -77,6 +80,7 @@ answer="$(jq -j --rawfile d "${DESCRIPTION_FILE:?}" --rawfile replacement "${REP
     (if ($query | contains("commentCreate(input:")) then
       {data: {commentCreate: {success: true, comment: {id: "comment-1", body: "ok", createdAt: "2026-07-14T00:00:00Z",
         updatedAt: "2026-07-14T00:00:00Z", user: {name: "Test"}, issue: {identifier: "CC-720", updatedAt: "2026-07-14T00:00:00Z"}}}}}
+    elif ($query | contains("comment(id:")) then {data: {comment: null}}
     elif ($query | contains("workflowStates(filter:")) then
       (($v.name | state_named) // error("unsupported workflow state: \($v.name)")) as $id
       | {data: {workflowStates: connection([{id: $id, type: ($id | state_of_id | .type)}])}}
@@ -583,9 +587,8 @@ for repair_type in canceled completed; do
 done
 
 # A Done update that wrote its retirements and then failed a supersession
-# returns a retry. Against the written description that retry finishes: each
-# retired box keeps its number, so the box after it is still box 4, and the
-# retirements it names again change nothing.
+# returns a retry that reads the written checklist after the evidence file
+# is gone. Retired boxes keep their numbers.
 printf '%s\n' "$(cat "$retire")" \
   "- [ ] Post-merge: The owner opens the changelog; Where: Jarvis, the owner's delegate; Why after merge: a person's screen; Deadline: +24h" \
   '' '**Supersedes**:' '' '- CC-740 (at-completion): Replaced scope' >"$TMP_ROOT/retry.md"
@@ -598,19 +601,56 @@ REPLACEMENT_ID=CC-730 REPLACEMENT_FILE="$replacement" REPLACEMENT_TYPE=unstarted
 assert_ne "retry source reports its failed supersession" "$rc" 0
 assert_jq "retry source wrote Done" "$(updates "$log")" '.variables.input.stateId == "state-done"'
 diagnostic="$(jq -Rsc '[split("\n")[] | fromjson? | select(.error == "supersession-incomplete")] | last' "$TMP_ROOT/retry.err")"
+assert_jq 'the retry needs only the completed issue' "$diagnostic" '.retry.options == ["--retry-supersession"]'
 updates "$log" | jq -j '.variables.input.description' >"$TMP_ROOT/retry-written.md"
+rm -- "$TMP_ROOT/retry-evidence.txt"
 retry_options=()
 while IFS= read -r option; do retry_options+=("$option"); done < <(jq -r '.retry.options[]' <<<"$diagnostic")
 log="$TMP_ROOT/retry-second.jsonl"
 rc=0
-REPLACEMENT_ID=CC-730 REPLACEMENT_FILE="$replacement" REPLACEMENT_TYPE=unstarted SUPERSEDED_ID=CC-740 CURRENT_STATE=Done CURRENT_TYPE=completed \
+REPLACEMENT_ID=CC-730 REPLACEMENT_FILE="$replacement" REPLACEMENT_TYPE=unstarted SUPERSEDED_ID=CC-740 SUPERSEDED_TYPE=started CURRENT_STATE=Done CURRENT_TYPE=completed \
   run_complete "$TMP_ROOT/retry-written.md" "$log" "$(jq -r '.retry.issue' <<<"$diagnostic")" "${retry_options[@]}" \
   >"$TMP_ROOT/retry.out" 2>"$TMP_ROOT/retry.err" || rc=$?
 assert_eq "the returned retry finishes" "$rc" 0
-assert "the retry reads the superseded item" jq -se 'any(.[]; (.query | contains("issue(id:")) and .variables.id == "CC-740")' "$log"
-assert "the retry keeps the written checklist" jq -se --rawfile written "$TMP_ROOT/retry-written.md" \
-  '[.[] | select(.query | contains("issueUpdate"))] | length == 1 and .[0].variables.input.stateId == "state-done"
-   and .[0].variables.input.description == $written' "$log"
+assert "the returned retry cancels the superseded item" jq -se \
+  'any(.[]; (.query | contains("issueUpdate")) and .variables.id == "CC-740" and .variables.input.stateId == "state-canceled")' "$log"
+assert_not 'the retry repeats a replacement mutation' jq -se \
+  'any(.[]; (.query | contains("issueUpdate")) and .variables.id == "CC-720")' "$log"
+
+for state in started completed; do
+  log="$TMP_ROOT/retry-effect-$state.jsonl"
+  rc=0
+  SUPERSEDED_ID=CC-740 SUPERSEDED_TYPE=started CURRENT_STATE=Done CURRENT_TYPE="$state" \
+    run_complete "$TMP_ROOT/retry-written.md" "$log" CC-720 --retry-supersession \
+    >"$TMP_ROOT/retry.out" 2>"$TMP_ROOT/retry.err" || rc=$?
+  if [[ "$state" == completed ]]; then
+    assert_eq 'the close retry settles a Done replacement' "$rc" 0
+    assert 'the close retry only updates the superseded item' jq -se \
+      '[.[] | select(.query | contains("issueUpdate")) | .variables] | length == 1
+       and .[0].id == "CC-740" and .[0].input.stateId == "state-canceled"' "$log"
+  else
+    assert_ne 'the close retry refuses a started replacement' "$rc" 0
+    assert_not 'the close retry leaves an open replacement and its supersession alone' jq -se \
+      'any(.[]; .query | contains("mutation"))' "$log"
+  fi
+done
+
+for check in branch outside; do
+  if [ "$check" = branch ]; then
+    printf '%s\n' '## Done when' '- [ ] Missing proof' >"$TMP_ROOT/retry-ineligible.md"
+  else
+    printf '%s\n' '- [ ] Legacy open box' '## Done when' '- [x] Outcome' '  Evidence: checked' >"$TMP_ROOT/retry-ineligible.md"
+  fi
+  printf '%s\n' '' '**Supersedes**:' '' '- CC-740 (at-completion): Replaced scope' >>"$TMP_ROOT/retry-ineligible.md"
+  log="$TMP_ROOT/retry-ineligible-$check.jsonl"
+  rc=0
+  SUPERSEDED_ID=CC-740 SUPERSEDED_TYPE=started CURRENT_STATE=Done CURRENT_TYPE=completed \
+    run_complete "$TMP_ROOT/retry-ineligible.md" "$log" CC-720 --retry-supersession \
+    >"$TMP_ROOT/retry.out" 2>"$TMP_ROOT/retry.err" || rc=$?
+  assert_ne "Done with open $check checklist refuses supersession" "$rc" 0
+  assert_jq "Done with open $check checklist names the refusal" "$(cat "$TMP_ROOT/retry.err")" '.error == "supersession-checklist-unsettled"'
+  assert_not "Done with open $check checklist writes nothing" jq -se 'any(.[]; .query | contains("mutation"))' "$log"
+done
 
 # A retired box is a slot no other selection reaches. Columns: name | met | retire | evidence.
 while IFS='|' read -r name met retired evidence; do

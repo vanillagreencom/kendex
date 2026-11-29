@@ -321,6 +321,8 @@ Complete Options:
   Pending children require disposition before cancellation. Failed required
   effects exit nonzero even after Done, preserving the transition result and
   structured supersession-incomplete retry options without summary flags.
+  --retry-supersession  Retry the supersession effects of an already-Done
+                        issue. Use this option alone.
   --format <fmt>        Output format: ids (identifier only); default is JSON.
   --summary <text>       Post a summary comment, then apply the checklist state
   --summary-file <path>  Read the summary from a file (preferred for markdown)
@@ -3389,11 +3391,67 @@ unblock_issue() {
 
 # Required effects after Done stay retryable through the same completion verb.
 # The filing cannot decide the disposition of children added before completion.
+supersession_comment_exists() {
+    local id="$1" target="$2" result variables status=0
+    variables=$(jq -cn --arg id "$id" '{id:$id}') || return 2
+    result=$(graphql_query 'query SupersessionComment($id: String!) { comment(id: $id) { id issue { id } } }' "$variables") || status=$?
+    case "$status" in
+        0) ;;
+        2) return 1 ;;
+        *) return 2 ;;
+    esac
+    jq -e --arg id "$id" --arg target "$target" '
+        if has("comment") and .comment == null then false
+        elif .comment.id == $id and .comment.issue.id == $target then true
+        else error("unreadable comment identity") end' <<<"$result" >/dev/null || {
+        status=$?
+        [[ "$status" -eq 1 ]] && return 1
+        return 2
+    }
+}
+
+confirm_supersession_comment() {
+    local replacement="$1" replacement_id="$2" target="$3" target_id="$4" id status=0 result
+    id=$(linear_effect_uuid kendex-supersession "$replacement_id" "$target_id") || return 1
+    supersession_comment_exists "$id" "$target_id" || status=$?
+    case "$status" in
+        0) return 0 ;;
+        1) ;;
+        *) return 1 ;;
+    esac
+    if result=$("$BASH" "$SCRIPT_DIR/comments.sh" create "$target" --id "$id" --body "Superseded by $replacement.") &&
+        jq -e '.success == true' <<<"$result" >/dev/null; then
+        return 0
+    fi
+    supersession_comment_exists "$id" "$target_id"
+}
+
 complete_superseded_issues() {
-    local replacement="$1"
-    shift
-    local superseded_id superseded_result superseded_terminal superseded_closed disposition_result pending_children
-    for superseded_id in "$@"; do
+    local replacement="$1" description="$2" replacement_id="$3"
+    local superseded_ids=()
+    local supersedes_block=0 supersedes_line
+    local supersedes_entry='^- ([A-Z][A-Z0-9]*-[1-9][0-9]*) \(at-completion\):[[:blank:]]+[^[:blank:]].*$'
+    while IFS= read -r supersedes_line || [ -n "$supersedes_line" ]; do
+        supersedes_line=${supersedes_line%$'\r'}
+        if [ "$supersedes_line" = '**Supersedes**:' ]; then
+            supersedes_block=1
+        elif [ "$supersedes_block" -gt 0 ]; then
+            if [ -z "$supersedes_line" ]; then
+                [ "$supersedes_block" -ne 2 ] || supersedes_block=0
+            elif [[ "$supersedes_line" =~ ^# || "$supersedes_line" =~ ^\*\* ]]; then
+                supersedes_block=0
+            elif [[ "$supersedes_line" =~ $supersedes_entry ]]; then
+                superseded_ids+=("${BASH_REMATCH[1]}")
+                supersedes_block=2
+            else
+                jq -cn --arg issue "$replacement" --arg line "$supersedes_line" \
+                    '{warning: "supersedes-malformed", issue: $issue, line: $line}' >&2
+                supersedes_block=2
+            fi
+        fi
+    done <<<"$description"
+    local superseded_id superseded_result superseded_terminal superseded_closed disposition_result disposition_status pending_children target_id
+    for superseded_id in ${superseded_ids[@]+"${superseded_ids[@]}"}; do
         if ! superseded_result=$(get_issue "$superseded_id" --format=raw); then
             jq -cn --arg issue "$superseded_id" '{error: "supersession-read", issue: $issue}' >&2
             return 1
@@ -3410,17 +3468,39 @@ complete_superseded_issues() {
                 '{error: "supersession-children", issue: $issue, children: ($children | split("\n")), remedy: "Disposition the open children before retrying completion."}' >&2
             return 1
         fi
-        disposition_result=$("$BASH" "$SCRIPT_DIR/comments.sh" create "$superseded_id" --body "Superseded by $replacement.") || return 1
-        if ! jq -e '.success == true' <<<"$disposition_result" >/dev/null; then
+        target_id=$(jq -er '.issue.id | strings | select(length > 0)' <<<"$superseded_result") || return 1
+        if ! confirm_supersession_comment "$replacement" "$replacement_id" "$superseded_id" "$target_id"; then
             jq -cn --arg issue "$superseded_id" '{error: "supersession-comment", issue: $issue}' >&2
             return 1
         fi
-        disposition_result=$(update_issue "$superseded_id" --state Canceled) || return 1
-        if ! jq -e '.success == true' <<<"$disposition_result" >/dev/null; then
-            jq -cn --arg issue "$superseded_id" '{error: "supersession-cancel", issue: $issue}' >&2
+        disposition_status=0
+        disposition_result=$(update_issue "$superseded_id" --state Canceled) || disposition_status=$?
+        if [ "$disposition_status" -ne 0 ] || ! jq -e '.success == true' <<<"$disposition_result" >/dev/null; then
+            jq -cn --arg issue "$superseded_id" --argjson status "$disposition_status" \
+                '{error: "supersession-cancel", operation: "issueUpdate", issue: $issue, exit: $status}' >&2
             return 1
         fi
     done
+}
+
+retry_issue_supersession() {
+    local issue="$1" result replacement description parsed identity
+    linear_guard_issue_team complete "$issue" || return 1
+    result=$(get_issue "$issue" --format=raw) || return 1
+    if ! jq -e '.issue.state.type == "completed"' <<<"$result" >/dev/null; then
+        jq -cn --arg issue "$issue" '{error: "supersession-retry-not-done", issue: $issue}' >&2
+        return 1
+    fi
+    replacement=$(jq -er '.issue.identifier' <<<"$result") || return 1
+    identity=$(jq -er '.issue.id | strings | select(length > 0)' <<<"$result") || return 1
+    description=$(jq -r '(.issue.description // "") + "."' <<<"$result") || return 1
+    parsed=$(done_when_parse "${description%.}" '[]') || return 1
+    if ! jq -e '.completion_state == "Done"' <<<"$parsed" >/dev/null; then
+        jq -cn --arg issue "$issue" '{error: "supersession-checklist-unsettled", issue: $issue}' >&2
+        return 1
+    fi
+    complete_superseded_issues "$replacement" "${description%.}" "$identity" || return 1
+    jq -cn --arg issue "$replacement" '{success: true, identifier: $issue, state: "Done"}'
 }
 
 # Complete an issue from its checklist and recorded evidence.
@@ -3435,6 +3515,10 @@ complete_superseded_issues() {
 complete_issue() {
     local issue_id="$1"
     shift
+    if [[ $# -eq 1 && $1 == --retry-supersession ]]; then
+        retry_issue_supersession "$issue_id"
+        return $?
+    fi
 
     local usage="issues.sh complete <issue-id> [--summary <text> | --summary-file <path>] [--done-when-met <all|N[,N...]>] [--done-when-waived <N[,N...]>] [--done-when-superseded <N[,N...]>] [--done-when-failed <N[,N...]>] [--evidence-file <path>] [--post-merge-at <UTC>] [--synced-description]"
     local synced_description="false"
@@ -3692,28 +3776,6 @@ complete_issue() {
             return 1
         fi
     done <<<"$targets"
-    local superseded_ids=()
-    local supersedes_block=0 supersedes_line
-    local supersedes_entry='^- ([A-Z][A-Z0-9]*-[1-9][0-9]*) \(at-completion\):[[:blank:]]+[^[:blank:]].*$'
-    while IFS= read -r supersedes_line || [ -n "$supersedes_line" ]; do
-        supersedes_line=${supersedes_line%$'\r'}
-        if [ "$supersedes_line" = '**Supersedes**:' ]; then
-            supersedes_block=1
-        elif [ "$supersedes_block" -gt 0 ]; then
-            if [ -z "$supersedes_line" ]; then
-                [ "$supersedes_block" -ne 2 ] || supersedes_block=0
-            elif [[ "$supersedes_line" =~ ^# || "$supersedes_line" =~ ^\*\* ]]; then
-                supersedes_block=0
-            elif [[ "$supersedes_line" =~ $supersedes_entry ]]; then
-                superseded_ids+=("${BASH_REMATCH[1]}")
-                supersedes_block=2
-            else
-                jq -cn --arg issue "$issue_id" --arg line "$supersedes_line" \
-                    '{warning: "supersedes-malformed", issue: $issue, line: $line}' >&2
-                supersedes_block=2
-            fi
-        fi
-    done <<<"${description%.}"
     if [ -n "$met_json" ]; then
         done_when_checked=$(jq '.ticked' <<<"$tick") || return 1
     fi
@@ -3802,31 +3864,11 @@ complete_issue() {
     if [ "$completion_state" = Done ]; then
         local replacement
         replacement=$(jq -er '.issue.identifier' <<<"$issue_result") || return 1
-        if ! complete_superseded_issues "$replacement" ${superseded_ids[@]+"${superseded_ids[@]}"}; then
-            local retry_options='[]'
-            [ "$synced_description" != true ] || retry_options='["--synced-description"]'
-            if [ -n "$done_when_met" ]; then
-                retry_options=$(jq -c --arg value "$done_when_met" '. + ["--done-when-met", $value]' <<<"$retry_options") || return 1
-            fi
-            if [ -n "$done_when_waived" ]; then
-                retry_options=$(jq -c --arg value "$done_when_waived" '. + ["--done-when-waived", $value]' <<<"$retry_options") || return 1
-            fi
-            if [ -n "$done_when_superseded" ]; then
-                retry_options=$(jq -c --arg value "$done_when_superseded" '. + ["--done-when-superseded", $value]' <<<"$retry_options") || return 1
-            fi
-            if [ -n "$done_when_failed" ]; then
-                retry_options=$(jq -c --arg value "$done_when_failed" '. + ["--done-when-failed", $value]' <<<"$retry_options") || return 1
-            fi
-            if [ -n "$evidence_file" ]; then
-                retry_options=$(jq -c --arg value "$evidence_file" '. + ["--evidence-file", $value]' <<<"$retry_options") || return 1
-            fi
-            if [ -n "$post_merge_at" ]; then
-                retry_options=$(jq -c --arg value "$post_merge_at" '. + ["--post-merge-at", $value]' <<<"$retry_options") || return 1
-            fi
+        if ! complete_superseded_issues "$replacement" "${description%.}" "$source_uuid"; then
             printf '%s\n' "$update_result"
-            jq -cn --arg issue "$replacement" --argjson options "$retry_options" \
+            jq -cn --arg issue "$replacement" \
                 '{error: "supersession-incomplete", issue: $issue, state: "Done", already_done: true,
-                  retry: {resource: "issues", action: "complete", issue: $issue, options: $options}}' >&2
+                  retry: {resource: "issues", action: "complete", issue: $issue, options: ["--retry-supersession"]}}' >&2
             return 1
         fi
     fi

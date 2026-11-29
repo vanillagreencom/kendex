@@ -26,7 +26,17 @@ case "$query" in
     if [ "$SCENARIO" = comment-fail ]; then
       printf '%s' '{"data":{"commentCreate":{"success":false}}}'
     else
-      jq -cn --argjson input "$(jq '.variables.input' <<<"$payload")" '{data:{commentCreate:{success:true,comment:{id:"comment",body:$input.body,issue:{identifier:"CC-721"}}}}}'
+      input=$(jq '.variables.input' <<<"$payload")
+      if jq -e 'has("id")' <<<"$input" >/dev/null; then
+        jq -c '{id, issue: {id: .issueId}}' <<<"$input" >"$TRACKER_STATE.comment"
+      fi
+      jq -cn --argjson input "$input" '{data:{commentCreate:{success:true,comment:{id:($input.id // "comment"),body:$input.body,issue:{identifier:"CC-721"}}}}}'
+    fi ;;
+  *'comment(id:'*)
+    if [ -f "$TRACKER_STATE.comment" ]; then
+      jq -c --arg id "$(jq -r '.variables.id' <<<"$payload")" '{data: {comment: (if .id == $id then . else null end)}}' "$TRACKER_STATE.comment"
+    else
+      printf '%s' '{"data":{"comment":null}}'
     fi ;;
   *'workflowStates(filter:'*)
     jq -cn --arg name "$(jq -r '.variables.name' <<<"$payload")" '{data:{workflowStates:{pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:$name,type:(if $name == "Done" then "completed" elif $name == "Canceled" then "canceled" else "started" end)}]}}}' ;;
@@ -34,7 +44,7 @@ case "$query" in
     printf '%s' '{"data":{"teams":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"team","key":"CC","name":"Test"}]}}}' ;;
   *'issueUpdate(id:'*)
     id=$(jq -r '.variables.id' <<<"$payload")
-    if [[ "$SCENARIO" = retry && "$id" = CC-720 ]]; then touch "$TRACKER_STATE.done"; fi
+    if [[ ( "$SCENARIO" = retry || "$SCENARIO" = cancel-fail ) && "$id" = CC-720 ]]; then touch "$TRACKER_STATE.done"; fi
     if [[ ( "$SCENARIO" = cancel-fail && "$id" = CC-721 ) || "$SCENARIO" = complete-fail ]]; then
       printf '%s' '{"data":{"issueUpdate":{"success":false}}}'
     else
@@ -52,7 +62,7 @@ case "$query" in
       exit 0
     fi
     type=started
-    [[ "$SCENARIO" != retry || "$id" != CC-720 || ! -e "$TRACKER_STATE.done" ]] || type=completed
+    [[ "$id" != CC-720 || ! -e "$TRACKER_STATE.done" ]] || type=completed
     [[ "$SCENARIO" != terminal || "$id" != CC-721 ]] || type=completed
     [[ "$SCENARIO" != terminal-duplicate || "$id" != CC-721 ]] || type=duplicate
     children='[]'
@@ -126,7 +136,7 @@ for scenario in done closed-children deep-closed-children related-only malformed
     comment-fail|cancel-fail|unreadable-fail|children-fail|deep-children-fail|deep-read-fail|retry)
       assert_jq "$scenario preserves the successful transition" "$(cat "$TMP_ROOT/out")" '.success == true and .identifier == "CC-720"'
       diagnostic=$(jq -Rsc '[split("\n")[] | fromjson? | select(.error == "supersession-incomplete")] | last' "$TMP_ROOT/err")
-      assert_jq "$scenario reports Done and a summary-free retry" "$diagnostic" '.already_done == true and .state == "Done" and .retry == {resource:"issues",action:"complete",issue:"CC-720",options:[]}'
+      assert_jq "$scenario reports Done and a file-free retry" "$diagnostic" '.already_done == true and .state == "Done" and .retry == {resource:"issues",action:"complete",issue:"CC-720",options:["--retry-supersession"]}'
       ;;
   esac
   case "$scenario" in
@@ -148,9 +158,31 @@ for scenario in done closed-children deep-closed-children related-only malformed
     # Retry is the public structured action and options, never summary flags.
     (cd "$TMP_ROOT" && PATH="$TMP_ROOT/bin:$PATH" LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=CC \
       PAYLOAD_LOG="$log" DESCRIPTION_FILE="$description" SCENARIO="$scenario" TRACKER_STATE="$TMP_ROOT/$scenario" \
-      "$BASH" .agents/skills/linear/scripts/linear.sh "$(jq -r '.retry.resource' <<<"$diagnostic")" "$(jq -r '.retry.action' <<<"$diagnostic")" "$(jq -r '.retry.issue' <<<"$diagnostic")") >"$TMP_ROOT/retry.out" 2>"$TMP_ROOT/retry.err" || rc=$?
+      "$BASH" .agents/skills/linear/scripts/linear.sh "$(jq -r '.retry.resource' <<<"$diagnostic")" "$(jq -r '.retry.action' <<<"$diagnostic")" "$(jq -r '.retry.issue' <<<"$diagnostic")" "$(jq -r '.retry.options[0]' <<<"$diagnostic")") >"$TMP_ROOT/retry.out" 2>"$TMP_ROOT/retry.err" || rc=$?
     assert_eq "already-Done retry completes required effects" "$rc" 0
     assert "retry posts one source summary and cancels the old item" jq -se '[.[] | select(.query | contains("commentCreate")) | .variables.input.issueId] == ["CC-720", "CC-721"] and any(.[]; .variables.id == "CC-721" and .variables.input.stateId == "Canceled")' "$log"
     assert "already-Done retry does not repeat the transition" jq -se '[.[] | select((.query | contains("issueUpdate")) and .variables.id == "CC-720")] | length == 1' "$log"
+  fi
+  if [ "$scenario" = cancel-fail ]; then
+    assert 'initial cancellation retains the target operation and nested tracker rejection' jq -se '
+      any(.[]; .error == "supersession-cancel" and .operation == "issueUpdate" and .issue == "CC-721" and .exit == 1)
+      and any(.[]; .data.success == false and (.error | contains("CC-721")))' "$TMP_ROOT/err"
+    for attempt in cancel-fail done; do
+      rc=0
+      (cd "$TMP_ROOT" && PATH="$TMP_ROOT/bin:$PATH" LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=CC \
+        PAYLOAD_LOG="$log" DESCRIPTION_FILE="$description" SCENARIO="$attempt" TRACKER_STATE="$TMP_ROOT/$scenario" \
+        "$BASH" .agents/skills/linear/scripts/linear.sh issues complete CC-720 --retry-supersession) \
+        >"$TMP_ROOT/retry.out" 2>"$TMP_ROOT/retry.err" || rc=$?
+      if [ "$attempt" = done ]; then
+        assert_eq 'cancellation succeeds after the refusal clears' "$rc" 0
+      else
+        assert_ne 'cancellation refusal survives a retry' "$rc" 0
+        assert 'replayed cancellation retains the target operation and nested tracker rejection' jq -se '
+          any(.[]; .error == "supersession-cancel" and .operation == "issueUpdate" and .issue == "CC-721" and .exit == 1)
+          and any(.[]; .data.success == false and (.error | contains("CC-721")))' "$TMP_ROOT/retry.err"
+      fi
+    done
+    assert 'replaying cancellation uses the single disposition comment' jq -se \
+      '[.[] | select(.query | contains("commentCreate"))] | length == 1 and (.[0].variables.input.id | type == "string")' "$log"
   fi
 done

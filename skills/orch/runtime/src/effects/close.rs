@@ -176,6 +176,31 @@ impl Identity {
     fn source(&self) -> &'static str {
         if self.derived { "derived" } else { "given" }
     }
+
+    fn may_have_linear_primary(&self, item: &str) -> bool {
+        // Local lane keys can acquire the legacy Linear default. Linear's
+        // bulk-get accepts numeric issue keys and 36-character UUIDs.
+        // A derived local alias otherwise carries no primary obligation.
+        self.tracker == "linear"
+            && (!self.derived
+                || item.len() == 36
+                || item.rsplit_once('-').is_some_and(|(_, number)| {
+                    !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())
+                }))
+    }
+}
+
+/// The configured command can be a name on PATH or a file path. Only an
+/// absent program lets a full close skip the settlement read.
+fn linear_cli_absent(path: &Path) -> bool {
+    if path
+        .parent()
+        .is_some_and(|parent| parent.as_os_str().is_empty())
+        && let Some(name) = path.to_str()
+    {
+        return std::env::var_os("PATH").is_some() && crate::ready::on_path(name).is_none();
+    }
+    std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// The verdict the tracker answered, or its refusal naming the read.
@@ -285,6 +310,7 @@ pub fn close_lane(
             &[("item", &r.item), ("field", "mail_root")],
         ));
     }
+    let mut prechecked = None;
     let asked = match &r.mode {
         CloseMode::TerminalState => {
             let state = verdict(settings, &lane, &who, true)?;
@@ -293,9 +319,11 @@ pub fn close_lane(
             return Ok(closed);
         }
         CloseMode::IfTerminal => {
-            if verdict(settings, &lane, &who, true)? == TerminalState::Open {
+            let state = verdict(settings, &lane, &who, true)?;
+            if state == TerminalState::Open {
                 return Err(refused("item-open", &[("item", &r.item)]));
             }
+            prechecked = Some(state);
             CloseKind::Full
         }
         CloseMode::Close => CloseKind::Full,
@@ -360,6 +388,7 @@ pub fn close_lane(
         host: &host,
         caps,
         who,
+        prechecked,
         lane,
         socket,
     };
@@ -392,6 +421,7 @@ struct Close<'a> {
     /// The host kind's capability line, read before the close.
     caps: Capabilities,
     who: Identity,
+    prechecked: Option<TerminalState>,
     lane: Lane,
     /// The controller record's tmux socket, where the lane's server is
     /// looked for first.
@@ -539,7 +569,7 @@ impl Close<'_> {
     /// The ground on a terminal verdict, else the one `open` gives, with
     /// the cause the item's files stay for.
     fn by_verdict(&self, open: Ground, notes: &mut Vec<String>) -> Result<Ground> {
-        match verdict(self.settings, &self.lane, &self.who, false) {
+        match self.close_verdict() {
             Ok(state) => match terminal(state) {
                 Some(t) => Ok(Ground::Terminal(t)),
                 None => {
@@ -552,6 +582,11 @@ impl Close<'_> {
                 Ok(open)
             }
         }
+    }
+
+    fn close_verdict(&self) -> Result<TerminalState> {
+        self.prechecked
+            .map_or_else(|| verdict(self.settings, &self.lane, &self.who, false), Ok)
     }
 
     /// A Claude cloud session, which nothing here stops: the item's files
@@ -824,6 +859,12 @@ impl Close<'_> {
         {
             match completion {
                 boxes::Completion::Settled(note) => landing.notes.extend(note),
+                boxes::Completion::Supersession(retry) => {
+                    return Err(refused(
+                        "supersession-unsettled",
+                        &[("item", self.item()), ("cause", &retry.cause)],
+                    ));
+                }
                 boxes::Completion::Unsettled { note, comment }
                     if disposal.is_some_and(|d| d.of.boxes()) =>
                 {
@@ -843,6 +884,18 @@ impl Close<'_> {
                     ));
                 }
             }
+        }
+        if !matches!(ground, Ground::Keep(_))
+            && !linear_cli_absent(&self.settings.reads.tracker_cli)
+        {
+            // Close ground can keep the item files after an unread tracker
+            // verdict. A full close still removes the lane's retry route.
+            // Read after box repair because even an unanswered write can set Done.
+            tracker::settle_lane_supersessions(
+                self.settings,
+                &self.lane,
+                self.who.may_have_linear_primary(self.item()),
+            )?;
         }
         landing.disposed = disposal
             .filter(|_| record || open)
@@ -911,7 +964,7 @@ impl Close<'_> {
     /// and the work's end prove the lane over, as they do whatever its
     /// screen reads: the item's files then stay with the tracker's cause.
     fn finished(&self, notes: &mut Vec<String>) -> Result<Option<Ground>> {
-        let open = match verdict(self.settings, &self.lane, &self.who, false) {
+        let open = match self.close_verdict() {
             Ok(state) => match terminal(state) {
                 Some(t) => return Ok(Some(Ground::Terminal(t))),
                 None => Ok(()),

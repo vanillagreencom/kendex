@@ -1382,22 +1382,24 @@ fn a_terminal_item_with_no_recorded_close_gets_one_close_request() {
     let mut world = World::new();
     world.write_fleet(
         &json!({"issue_id": "oversee", "triaged": [], "launch_queue": [], "fleet_log": [],
-        "lanes": [lane("KEN-1"), lane("KEN-2"), lane("KEN-3"), lane("KEN-4"),
+        "lanes": [lane("KEN-1"), lane("KEN-2"), lane("KEN-3"), lane("KEN-4"), lane("KEN-5"),
             reading_lane("verify-KEN-1-box-1"),
             reading_lane("verify-gh-e4f602fb1d01f06eb268feb7e179579ccbdac5ec-1-box-1")]}),
     );
     world.linear("statuses list", statuses());
     world.linear("issues list", json!({"body": []}));
     let open_box = "Intro\n\n## Done when\n- [x] Branch\n  Evidence: yes\n- [ ] Post-merge: Read release; Where: feed; Why after merge: publish; Trigger: release owner/repo v*; Deadline: +24h\n";
+    let legacy = "- [ ] Legacy outside box\n\n## Done when\n- [x] Branch\n  Evidence: yes\n\n**Supersedes**:\n- KEN-6 (at-completion): Replaced scope";
     world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
-        {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}},
+        {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n", "children": {"nodes": []}},
         {"identifier": "KEN-2", "state": {"type": "completed"}, "description": open_box, "children": {"nodes": []}},
         {"identifier": "KEN-3", "state": {"type": "canceled"}, "description": null, "children": {"nodes": []}},
-        {"identifier": "KEN-4", "state": {"type": "started"}, "description": "", "children": {"nodes": []}}
+        {"identifier": "KEN-4", "state": {"type": "started"}, "description": "", "children": {"nodes": []}},
+        {"identifier": "KEN-5", "state": {"type": "completed"}, "description": legacy, "children": {"nodes": []}}
     ]}}}));
     quiet_github(&mut world);
     // The head lists and searches of the four items answer nothing.
-    for item in ["KEN-1", "KEN-2", "KEN-3", "KEN-4"] {
+    for item in ["KEN-1", "KEN-2", "KEN-3", "KEN-4", "KEN-5"] {
         let branch = item.to_ascii_lowercase();
         world.gh(
             &format!(
@@ -1437,6 +1439,13 @@ fn a_terminal_item_with_no_recorded_close_gets_one_close_request() {
     assert_eq!(status(&fleet, "KEN-3"), "done");
     assert_eq!(status(&fleet, "KEN-2"), "stopped");
     assert_eq!(status(&fleet, "KEN-4"), "stopped");
+    assert_eq!(status(&fleet, "KEN-5"), "stopped");
+    assert!(
+        world
+            .linear_calls()
+            .iter()
+            .all(|call| !call.contains("--retry-supersession"))
+    );
     let closes = fleet["intents"].as_array().map_or(0, |i| {
         i.iter().filter(|x| x["op"] == "close-resources").count()
     });
@@ -1450,7 +1459,7 @@ fn a_terminal_item_with_no_recorded_close_gets_one_close_request() {
             .filter(|c| c.starts_with("done-when parse"))
             .count()
     };
-    assert_eq!(done_when_calls(&world), 2, "one parse per completed item");
+    assert_eq!(done_when_calls(&world), 3, "one parse per completed item");
     let second = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
     assert_eq!(rendered(&second), Vec::<String>::new());
     let fleet = world.fleet();
@@ -1464,7 +1473,7 @@ fn a_terminal_item_with_no_recorded_close_gets_one_close_request() {
             .iter()
             .rfind(|c| c.starts_with("issues bulk-get"))
             .map(String::as_str),
-        Some("issues bulk-get KEN-2 KEN-4 --format=raw"),
+        Some("issues bulk-get KEN-2 KEN-4 KEN-5 --format=raw"),
         "the second pass reads only the lanes still open"
     );
     // A refused close: the mailbox the close asks for unanswered asks
@@ -1473,7 +1482,8 @@ fn a_terminal_item_with_no_recorded_close_gets_one_close_request() {
     let settings = world.settings(&[]);
     world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
         {"identifier": "KEN-2", "state": {"type": "canceled"}, "description": open_box, "children": {"nodes": []}},
-        {"identifier": "KEN-4", "state": {"type": "started"}, "description": "", "children": {"nodes": []}}
+        {"identifier": "KEN-4", "state": {"type": "started"}, "description": "", "children": {"nodes": []}},
+        {"identifier": "KEN-5", "state": {"type": "completed"}, "description": legacy, "children": {"nodes": []}}
     ]}}}));
     let mut body = tracker::body(world.context(settings, None));
     // The store cannot land the close's write: the state directory admits
@@ -2131,6 +2141,451 @@ fn an_open_terminal_close_the_watch_asked_is_settled_by_its_own_next_pass() {
     let second = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
     assert_eq!(rendered(&second), vec!["EVENT lane-closed KEN-3"]);
     assert_eq!(close(&world)["outcome"], "confirmed", "{}", close(&world));
+}
+
+#[test]
+fn terminal_close_retries_supersession_after_completion_writes_done() {
+    if !isolated_row("terminal_close_retries_supersession_after_completion_writes_done") {
+        return;
+    }
+    let clock = FakeClock::new();
+    for (item, mode, target) in [
+        ("KEN-1", "watch", "KEN-2"),
+        ("KEN-2", "watch", "KEN-1"),
+        ("KEN-2", "close", "KEN-1"),
+        ("KEN-1", "close", "KEN-3"),
+        ("KEN-1", "if-terminal", "KEN-3"),
+    ] {
+        let mut world = World::new();
+        let mut lane = cycle_lane(&world, false);
+        lane["repo"] = Value::Null;
+        if item != "KEN-1" || mode != "close" {
+            lane["carried"] =
+                json!([{"item": "KEN-2", "tracker": "linear", "at": "2026-09-20T08:51:00Z"}]);
+        }
+        world.write_fleet(&json!({"issue_id": "oversee", "lanes": [lane], "fleet_log": []}));
+        let boxes = "## Done when\n- [x] Done\n  Evidence: merged\n";
+        let mut nodes: Vec<_> = ["KEN-1", "KEN-2"]
+            .into_iter()
+            .map(|id| {
+                let description = if id == item {
+                    format!(
+                        "{boxes}\n**Supersedes**:\n\n- {target} (at-completion): Replaced scope\n"
+                    )
+                } else {
+                    boxes.to_owned()
+                };
+                let state = if id == target { "started" } else { "completed" };
+                json!({"identifier": id, "state": {"type": state}, "description": description})
+            })
+            .collect();
+        world.linear("statuses list", statuses());
+        world.linear("issues list", json!({"body": []}));
+        world.linear(
+            "issues bulk-get",
+            json!({"body": {"issues": {"nodes": nodes}}}),
+        );
+        let tracker = world.dir.path().join("completion-tracker");
+        write_executable(
+            &tracker,
+            format!(
+                r#"#!/bin/bash
+set -eu
+root=${{0%/*}}
+if [[ "$1 $2" == 'issues bulk-get' && -e "$root/tracker-unread" ]]; then
+    echo tracker-refused >&2
+    exit 1
+fi
+if [[ '{mode}' == if-terminal && "$*" == 'issues bulk-get KEN-1 --format=raw' ]]; then
+    if [[ -e "$root/precheck-read" ]]; then
+        touch "$root/duplicate-precheck"
+        echo tracker-refused >&2
+        exit 1
+    fi
+    touch "$root/precheck-read"
+fi
+if [[ "$1 $2 ${{3-}}" != 'issues complete {item}' ]]; then
+    exec "$root/linear" "$@"
+fi
+case "${{4-}}" in
+    '')
+        echo started > "$root/superseded-state"
+        echo '{{"success":true,"identifier":"{item}"}}'
+        echo '{{"error":"supersession-incomplete","issue":"{item}","state":"Done","already_done":true,"retry":{{"resource":"issues","action":"complete","issue":"{item}","options":["--retry-supersession"]}}}}' >&2
+        exit 1
+        ;;
+    --retry-supersession)
+        if [[ -e "$root/blocked" ]]; then
+            echo '{{"warning":"supersedes-malformed"}}' >&2
+            echo '{{"error":"supersession-children","issue":"{target}","children":["KEN-4"]}}' >&2
+            exit 1
+        fi
+        echo canceled > "$root/superseded-state"
+        echo '{{"success":true,"identifier":"{item}","state":"Done"}}'
+        ;;
+    *) exit 2 ;;
+esac
+"#
+            ),
+        );
+        let original = std::process::Command::new(&tracker)
+            .args(["issues", "complete", item])
+            .output()
+            .unwrap();
+        let receipt: Value = serde_json::from_slice(&original.stderr).unwrap();
+        assert!(!original.status.success());
+        assert_eq!(receipt["error"], "supersession-incomplete");
+        assert_eq!(receipt["already_done"], true);
+        let blocked = world.dir.path().join("blocked");
+        let resource_requested = || {
+            world.fleet()["intents"].as_array().is_some_and(|intents| {
+                intents
+                    .iter()
+                    .any(|intent| intent["op"] == "close-resources")
+            })
+        };
+        let superseded_state = || {
+            std::fs::read_to_string(world.dir.path().join("superseded-state"))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        std::fs::write(&blocked, "").unwrap();
+        let settings = world.settings(&[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())]);
+        if mode == "watch" {
+            let context = world.context(settings, None);
+            let report = watch::report::Context {
+                fleet: context.fleet.clone(),
+                settings: context.settings.clone(),
+                github: world.dir.path().join("github"),
+                gh: context.gh.clone(),
+                repos: context.repos.clone(),
+                shared: context.shared.clone(),
+            };
+            let mut body = tracker::body(context);
+            let mut baseline = Baseline::default();
+            let first = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
+            assert!(rendered(&first).is_empty(), "{:?}", rendered(&first));
+            assert_eq!(world.fleet()["lanes"][0]["status"], "stopped");
+            assert_eq!(superseded_state(), "started");
+            let held = baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1").unwrap();
+            assert!(held.starts_with("retry|supersession|"));
+            assert!(
+                held.contains("supersession-children") && !held.contains("supersedes-malformed")
+            );
+            baseline
+                .store(&Paths::of(&report.fleet).unwrap().baseline)
+                .unwrap();
+            let report = watch::report::render(&report, SINCE_EPOCH + 1000).unwrap();
+            assert!(
+                report
+                    .lines()
+                    .any(|line| line.contains("held: close refused (")
+                        && line.contains("supersession-children")),
+                "{report}"
+            );
+            std::fs::remove_file(&blocked).unwrap();
+            let second = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
+            assert!(rendered(&second).is_empty());
+            assert_eq!(world.fleet()["lanes"][0]["status"], "stopped");
+            assert!(!resource_requested());
+            let observed = superseded_state();
+            assert_eq!(observed, "canceled");
+            assert_eq!(baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1"), None);
+            nodes
+                .iter_mut()
+                .find(|node| node["identifier"] == target)
+                .unwrap()["state"]["type"] = json!(observed);
+            world.linear(
+                "issues bulk-get",
+                json!({"body": {"issues": {"nodes": nodes}}}),
+            );
+            let third = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1480).unwrap();
+            assert_eq!(rendered(&third), ["EVENT lane-closed KEN-1"]);
+        } else {
+            let request = serde_json::from_value(json!({"item": "KEN-1", "mode": mode})).unwrap();
+            let env = agent_runtime::journal::Env {
+                now_secs: SINCE_EPOCH + 1240,
+                now_nanos: 0,
+                nonce: 7,
+                owner: world.context(settings.clone(), None).owner,
+            };
+            let close = || {
+                orch_runtime::effects::close_lane(
+                    &world.fleet_path(),
+                    &request,
+                    &settings,
+                    &env,
+                    Locking::FLOCK,
+                    &clock,
+                )
+            };
+            if item == "KEN-1" && mode == "close" {
+                let unread = world.dir.path().join("tracker-unread");
+                std::fs::write(&unread, "").unwrap();
+                let error = close().unwrap_err().to_string();
+                assert!(
+                    error.contains("terminal-supersessions") && error.contains("tracker-refused"),
+                    "{error}"
+                );
+                assert!(!resource_requested());
+                std::fs::remove_file(&unread).unwrap();
+            }
+            let error = close().unwrap_err().to_string();
+            assert!(
+                error.contains("supersession-unsettled") && error.contains("supersession-children"),
+                "{error}"
+            );
+            assert!(!resource_requested());
+            assert_eq!(world.fleet()["lanes"][0]["status"], "stopped");
+            std::fs::remove_file(&blocked).unwrap();
+            if mode == "if-terminal" {
+                assert!(!world.dir.path().join("duplicate-precheck").exists());
+                std::fs::remove_file(world.dir.path().join("precheck-read")).unwrap();
+            }
+            assert_eq!(
+                close().unwrap().word,
+                orch_runtime::effects::CloseWord::Closed
+            );
+        }
+        assert_eq!(world.fleet()["lanes"][0]["status"], "done");
+        assert_eq!(
+            std::fs::read_to_string(world.dir.path().join("superseded-state"))
+                .unwrap()
+                .trim(),
+            "canceled"
+        );
+    }
+}
+
+#[test]
+fn close_box_disposal_cannot_discard_supersession_after_the_done_write() {
+    const PROOF: &str = "## Done-when evidence\n1: merged fixture proof\n";
+    const CLAIM: &str = "\n**Supersedes**:\n- KEN-2 (at-completion): Replaced scope\n";
+    for answer in ["receipt", "unanswered"] {
+        let mut world = World::new();
+        let mut lane = cycle_lane(&world, true);
+        lane["status"] = json!("running");
+        lane.as_object_mut().unwrap().remove("parked");
+        lane["cycle"] = json!({"pr": 7});
+        world.write_fleet(&json!({"issue_id": "oversee", "lanes": [lane], "fleet_log": []}));
+        let mut pull = merged_pull(7, "ken-1");
+        pull["body"] = json!(PROOF);
+        world.gh("repos/owner/repo/pulls/7", json!({"body": pull}));
+        let root = world.dir.path();
+        let initialized = program("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(initialized.status.success(), "{}", stderr(&initialized));
+        std::fs::write(
+            root.join("open.md"),
+            format!("## Done when\n- [ ] Proof\n{CLAIM}"),
+        )
+        .unwrap();
+        let tracker = root.join("completion-tracker");
+        write_executable(
+            &tracker,
+            format!(
+                r#"#!/bin/bash
+set -eu
+root=${{0%/*}}
+state=started
+name=Verifying
+description="$root/open.md"
+if [[ -f "$root/done.md" ]]; then
+    state=completed
+    name=Done
+    description="$root/done.md"
+fi
+refuse_cancel() {{
+    printf '%s\n' '{{"error":"issueUpdate was rejected by tracker","data":{{"success":false}}}}' >&2
+    printf '%s\n' '{{"error":"supersession-cancel","operation":"issueUpdate","issue":"KEN-2","exit":1}}' >&2
+}}
+case "$1 ${{2-}}" in
+    'issues bulk-get')
+        jq -cn --arg type "$state" --rawfile description "$description" \
+            '{{issues:{{nodes:[{{identifier:"KEN-1",state:{{type:$type}},description:$description}}]}}}}'
+        ;;
+    'graphql --query')
+        jq -cn --arg type "$state" --arg name "$name" --rawfile description "$description" \
+            '{{issue:{{state:{{type:$type,name:$name}},description:$description}}}}'
+        ;;
+    'issues complete')
+        if [[ "$4" == --retry-supersession ]]; then
+            touch "$root/replayed"
+            refuse_cancel
+            exit 1
+        fi
+        [[ "$4 $6 $7 $8" == '--post-merge-at --done-when-met 1 --evidence-file' ]]
+        proof=$(sed -n 's/^1: //p' "$9")
+        [[ -n "$proof" ]]
+        printf '## Done when\n- [x] Proof\n  Evidence: %s\n\n**Supersedes**:\n- KEN-2 (at-completion): Replaced scope\n' "$proof" > "$root/done.md"
+        if [[ '{answer}' == unanswered ]]; then
+            printf 'linear-http: write=unconfirmed status=502\n' >&2
+        else
+            refuse_cancel
+            printf '%s\n' '{{"success":true,"identifier":"KEN-1"}}'
+            printf '%s\n' '{{"error":"supersession-incomplete","issue":"KEN-1","state":"Done","already_done":true,"retry":{{"resource":"issues","action":"complete","issue":"KEN-1","options":["--retry-supersession"]}}}}' >&2
+        fi
+        exit 1
+        ;;
+    *) exec "$root/linear" "$@" ;;
+esac
+"#
+            ),
+        );
+        let request = root.join("close-request.json");
+        std::fs::write(
+            &request,
+            json!({"op":"close-lane","item":"KEN-1","landing":{"disposed":{
+                "by":"overseer","id":"1769700000-9-31","reason":"fixture disposal","of":"boxes"
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let out = isolated()
+            .arg("--state-dir")
+            .arg(root)
+            .args(["op", "--fleet", "--request"])
+            .arg(&request)
+            .env("OVERSEE_WATCH_TRACKER", &tracker)
+            .env("LANE_MAIL_CLI", lane_mail())
+            .env("PATH", tool_path(&[root]))
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let response = reply(&out);
+        assert_eq!(
+            response["refusal"]["key"], "supersession-unsettled",
+            "{answer}: {response}"
+        );
+        let cause = response.to_string();
+        assert!(
+            cause.contains("supersession-cancel")
+                && cause.contains("KEN-2")
+                && cause.contains("issueUpdate was rejected by tracker"),
+            "{answer}: {response}"
+        );
+        let checklist = std::fs::read_to_string(root.join("done.md")).unwrap();
+        assert!(
+            checklist.contains("- [x] Proof\n  Evidence: merged fixture proof"),
+            "{checklist}"
+        );
+        assert_eq!(root.join("replayed").exists(), answer == "unanswered");
+        let fleet = world.fleet();
+        assert_eq!(fleet["lanes"][0]["status"], "running");
+        assert!(
+            !fleet["intents"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["op"] == "close-resources"))
+        );
+        let provider_calls = lines(&root.join("provider.log"));
+        assert!(
+            !provider_calls
+                .iter()
+                .any(|line| line.starts_with("stop ") || line.starts_with("close ")),
+            "{provider_calls:?}"
+        );
+    }
+}
+
+#[test]
+fn verification_retries_supersession_after_done_removes_the_item_from_inventory() {
+    const NOW: u64 = 1_790_899_201;
+    const ROW: &str = "verifying-supersession";
+    const JOB: &str = "https://github.com/owner/repo/actions/runs/5/job/77";
+    for lose_receipt in [false, true] {
+        let mut world = World::new();
+        world.gh("repos/owner/repo/actions/jobs/77", json!({"body": {
+            "id":77,"run_id":5,"name":"perf","head_sha":"0000000000000000000000000000000000000000",
+            "status":"completed","conclusion":"success","started_at":"2026-10-01T10:00:00Z",
+            "completed_at":"2026-10-01T10:06:52Z","check_run_url":"https://api.github.com/repos/owner/repo/check-runs/77"
+        }}));
+        let receipt = json!({"error":"supersession-incomplete","issue":"KEN-1","state":"Done","already_done":true,
+            "retry":{"resource":"issues","action":"complete","issue":"KEN-1","options":["--retry-supersession"]}});
+        let children =
+            json!({"error":"supersession-children","issue":"KEN-2","children":["KEN-3"]});
+        world.linear(
+            "issues complete",
+            json!({"exit":1,"stderr":format!("{children}\n{receipt}\n")}),
+        );
+        let settings = world.settings(&[]);
+        let shared = world.context(settings.clone(), None).shared;
+        shared.lock().unwrap().tracker = Some(tracker::TrackerInventory {
+            verifying: vec![tracker::VerifyingItem {
+                id: "KEN-1".to_owned(),
+                created_at: "2026-09-20T00:00:00Z".to_owned(),
+                description: format!(
+                    "## Done when\n- [ ] Post-merge: job time <= 600 s; Where: {JOB}; Why after merge: runs on main; Deadline: 2026-10-03T00:00:00Z\n\n**Supersedes**:\n- KEN-2 (at-completion): Replaced scope"
+                ),
+                priority: "-".to_owned(),
+                container: false,
+                blocked_by_open: Vec::new(),
+            }],
+            ..tracker::TrackerInventory::default()
+        });
+        let gh = world.dir.path().join("gh");
+        let body = || {
+            verifying::body(verifying::Context {
+                settings: settings.clone(),
+                gh: gh.clone(),
+                shared: shared.clone(),
+                lines: verifying::Lines::default(),
+            })
+        };
+        let clock = FakeClock::new();
+        let mut baseline = Baseline::default();
+        pass_as(Duty::Verification, &mut body(), &mut baseline, &clock, NOW).unwrap();
+        assert_eq!(baseline.get(ROW, "KEN-1"), Some("armed"));
+        assert!(
+            !world
+                .linear_calls()
+                .iter()
+                .any(|call| call.starts_with("issues complete"))
+        );
+        let saved = baseline.clone();
+        pass_as(Duty::Verification, &mut body(), &mut baseline, &clock, NOW).unwrap();
+        assert!(
+            baseline
+                .get(ROW, "KEN-1")
+                .unwrap()
+                .contains("supersession-children")
+        );
+        assert!(world.linear_calls().iter().any(|call| {
+            call.starts_with("issues complete KEN-1 --done-when-met 1 --evidence-file ")
+        }));
+        if lose_receipt {
+            baseline = saved;
+        }
+        let baseline_path = world.dir.path().join("baseline-restart.json");
+        baseline.store(&baseline_path).unwrap();
+        let mut baseline = Baseline::load(&baseline_path).unwrap();
+        shared.lock().unwrap().tracker = Some(tracker::TrackerInventory::default());
+        world.linear(
+            "issues complete",
+            json!({"exit":1,"stderr":format!("{children}\n")}),
+        );
+        pass_as(Duty::Verification, &mut body(), &mut baseline, &clock, NOW).unwrap();
+        assert!(
+            baseline
+                .get(ROW, "KEN-1")
+                .unwrap()
+                .contains("supersession-children")
+        );
+        world.linear("issues complete", json!({"body":{"success":true}}));
+        pass_as(Duty::Verification, &mut body(), &mut baseline, &clock, NOW).unwrap();
+        assert_eq!(baseline.get(ROW, "KEN-1"), None);
+        assert_eq!(
+            world
+                .linear_calls()
+                .iter()
+                .filter(|call| *call == "issues complete KEN-1 --retry-supersession")
+                .count(),
+            2
+        );
+    }
 }
 
 /// The slot the heartbeat body reads names the open items with no open

@@ -130,6 +130,7 @@ fn box_list(boxes: &[u64]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Completion {
     Settled(Option<String>),
+    Supersession(SupersessionRetry),
     Unsettled {
         note: String,
         comment: Option<String>,
@@ -151,6 +152,7 @@ pub fn complete(
     match settle(settings, gh, item, merged, cause) {
         None => Completion::Settled(None),
         Some(Outcome::Ticked(note)) => Completion::Settled(Some(note)),
+        Some(Outcome::Supersession(retry)) => Completion::Supersession(retry),
         Some(Outcome::Unevidenced { note, comment }) => Completion::Unsettled {
             note,
             comment: Some(comment),
@@ -183,14 +185,20 @@ pub fn complete_reading(
     merged_at: Option<&str>,
     number: u64,
     evidence: &str,
-) -> String {
+) -> ReadingCompletion {
     let run = match RunDir::create(&settings.state_dir) {
         Ok(run) => run,
-        Err(e) => return format!("boxes-unticked cause=run-dir-failed error={e}"),
+        Err(e) => {
+            return ReadingCompletion::Known(format!(
+                "boxes-unticked cause=run-dir-failed error={e}"
+            ));
+        }
     };
     let file = run.dir.join("evidence");
     if let Err(e) = run.write(&file, &format!("{number}: {evidence}\n")) {
-        return format!("boxes-unticked cause=evidence-unwritten error={e}");
+        return ReadingCompletion::Known(format!(
+            "boxes-unticked cause=evidence-unwritten error={e}"
+        ));
     }
     let number = number.to_string();
     let file = file.display().to_string();
@@ -200,13 +208,32 @@ pub fn complete_reading(
     }
     args.extend(["--done-when-met", &number, "--evidence-file", &file]);
     match run_linear(settings, "complete", &args) {
-        Ok(out) if out.status.success() => format!("boxes-ticked by=watch boxes={number}"),
-        Ok(out) => completion_note(&host::stderr_text(&out), out.status.code()),
-        Err(agent_runtime::Error::NotStarted { .. }) => {
-            "boxes-unticked cause=tracker-unstarted".to_owned()
+        Ok(out) if out.status.success() => {
+            ReadingCompletion::Known(format!("boxes-ticked by=watch boxes={number}"))
         }
-        Err(_) => "boxes-unknown cause=unanswered".to_owned(),
+        Ok(out) => {
+            let stderr = host::stderr_text(&out);
+            match SupersessionRetry::of(&stderr, out.status.code()) {
+                Some(retry) => ReadingCompletion::Pending(retry.cause),
+                None if stderr
+                    .lines()
+                    .any(|line| line.starts_with(WRITE_UNCONFIRMED)) =>
+                {
+                    ReadingCompletion::Pending("boxes-unknown cause=unconfirmed".to_owned())
+                }
+                None => ReadingCompletion::Known(completion_note(&stderr, out.status.code())),
+            }
+        }
+        Err(agent_runtime::Error::NotStarted { .. }) => {
+            ReadingCompletion::Known("boxes-unticked cause=tracker-unstarted".to_owned())
+        }
+        Err(_) => ReadingCompletion::Pending("boxes-unknown cause=unanswered".to_owned()),
     }
+}
+
+pub enum ReadingCompletion {
+    Known(String),
+    Pending(String),
 }
 
 /// The item's one comment, `text`: `posted`, `failed` or `unknown`.
@@ -221,9 +248,13 @@ pub fn post(settings: &Settings, item: &str, text: &str) -> &'static str {
 enum Outcome {
     /// The boxes ticked.
     Ticked(String),
+    Supersession(SupersessionRetry),
     /// Open boxes the merged pull request gives no evidence for, ticked
     /// none, with the comment that names them.
-    Unevidenced { note: String, comment: String },
+    Unevidenced {
+        note: String,
+        comment: String,
+    },
     /// Boxes left unticked, held or unknown.
     Unsettled(String),
 }
@@ -349,13 +380,75 @@ fn settle(
         ))),
         Ok(out) => {
             let stderr = host::stderr_text(&out);
-            unsettled(&completion_note(&stderr, out.status.code()))
+            match SupersessionRetry::of(&stderr, out.status.code()) {
+                Some(retry) => Some(Outcome::Supersession(retry)),
+                None => unsettled(&completion_note(&stderr, out.status.code())),
+            }
         }
         Err(agent_runtime::Error::NotStarted { .. }) => {
             unsettled("boxes-unticked cause=tracker-unstarted")
         }
         // Started with no answer: the item may have moved.
         Err(_) => unsettled("boxes-unknown cause=unanswered"),
+    }
+}
+
+/// The Done transition has landed. Its remaining effect carries no input file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupersessionRetry {
+    pub cause: String,
+}
+
+fn diagnostic(stderr: &str, matches: impl Fn(&str) -> bool) -> Option<String> {
+    stderr.lines().find_map(|line| {
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        value["error"].as_str().filter(|key| matches(key))?;
+        Some(line.to_owned())
+    })
+}
+
+impl SupersessionRetry {
+    fn of(stderr: &str, code: Option<i32>) -> Option<Self> {
+        diagnostic(stderr, |key| key == "supersession-incomplete")?;
+        Some(Self {
+            cause: supersession_cause(stderr, code),
+        })
+    }
+}
+
+fn supersession_cause(stderr: &str, code: Option<i32>) -> String {
+    let outer = diagnostic(stderr, |key| {
+        key.starts_with("supersession-") && key != "supersession-incomplete"
+    });
+    let inner = diagnostic(stderr, |key| !key.starts_with("supersession-"));
+    match (outer, inner) {
+        (Some(outer), Some(inner)) => format!("{outer} cause={inner}"),
+        (Some(cause), None) | (None, Some(cause)) => cause,
+        (None, None) => completion_note(stderr, code),
+    }
+}
+
+pub(crate) enum Supersession {
+    Settled,
+    NotDone,
+    Unsettled(String),
+}
+
+pub(crate) fn retry_supersession(settings: &Settings, item: &str) -> Supersession {
+    match run_linear(
+        settings,
+        "retry-supersession",
+        &["issues", "complete", item, "--retry-supersession"],
+    ) {
+        Ok(out) if out.status.success() => Supersession::Settled,
+        Ok(out) => {
+            let stderr = host::stderr_text(&out);
+            if diagnostic(&stderr, |key| key == "supersession-retry-not-done").is_some() {
+                return Supersession::NotDone;
+            }
+            Supersession::Unsettled(supersession_cause(&stderr, out.status.code()))
+        }
+        Err(e) => Supersession::Unsettled(e.to_string()),
     }
 }
 
