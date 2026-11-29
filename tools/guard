@@ -249,6 +249,8 @@ finding_text() { # KEY VALUE [CAUSE] — the English for one key, and the whole 
       echo "run-all.sh --checkout-kendex could not say which of that package's suites a Linux CI leg gives a kendex. The parts of a --part run split one list, so this part ran none of that package's suites; its cause is above." ;;
     mapped-suites)
       echo "mapped_suites returned status 3, a role reach_join does not know, or a status its header defines no meaning for: tools/guard is broken, and its tree's whole suite set ran." ;;
+    rust-module-scan)
+      echo "the library's Rust modules could not be read, so the selection keeps its library target." ;;
     suites)
       case "$2" in
         merge-group*) echo "the ci round runs checks only; the merge group owns these suites." ;;
@@ -1729,8 +1731,9 @@ skill_files() { # DIR
 # each skills/<name>/runtime/Cargo.toml, one per line between newlines:
 # `<tree> bin <name>` for each [[bin]], `<tree> test <name> <file>` for each
 # [[test]] with its file inside the tree, and `<tree> dep <tree>` for each
-# skill runtime it names as a path dependency. Every runtime has the lib
-# target too. Status 2 is a manifest it could not read.
+# skill runtime it names as a path dependency. `<tree> lib <file>` names
+# the library root relative to runtime/ when [lib] gives a path. Status 2
+# is a manifest it could not read.
 RUNTIME_FACTS=$'\n'
 runtime_facts() {
   local manifest facts
@@ -1740,6 +1743,9 @@ runtime_facts() {
     facts=$(awk -v tree="${manifest%/runtime/Cargo.toml}" '
       function value(text) { sub(/^[^"]*"/, "", text); sub(/".*/, "", text); return text }
       /^\[/ { section = $0; name = ""; next }
+      section ~ /^\[[[:space:]]*lib[[:space:]]*\][[:space:]]*(#.*)?$/ && /^[[:space:]]*path[[:space:]]*=/ {
+        print tree " lib " value($0); next
+      }
       section == "[[bin]]" && /^name *=/ { print tree " bin " value($0); next }
       section == "[[test]]" && /^name *=/ { name = value($0); next }
       section == "[[test]]" && /^path *=/ && name != "" { path = value($0); sub(/^\.\.\//, "", path); print tree " test " name " " path; next }
@@ -1747,6 +1753,34 @@ runtime_facts() {
     ' "$manifest") || return 2
     [ -z "$facts" ] || RUNTIME_FACTS+="$facts"$'\n'
   done
+}
+# Top-level Rust test files may be integration inputs or library modules.
+# Read the library's module tree on demand, once per runtime. If the walk
+# cannot complete, retain its library target.
+runtime_lib_uses() { # TREE REL
+  local tree kind root inputs i
+  for ((i = 0; i < runtime_lib_count; i++)); do
+    [ "${runtime_lib_trees[i]}" != "$1" ] || break
+  done
+  if [ "$i" -eq "$runtime_lib_count" ]; then
+    while read -r tree kind root; do
+      [ "$tree:$kind" != "$1:lib" ] || break
+    done <<<"$RUNTIME_FACTS"
+    # Cargo discovers an implicit library only when src/lib.rs exists.
+    if [ "$tree:$kind" != "$1:lib" ]; then
+      root=""
+      [ ! -f "$1/runtime/src/lib.rs" ] || root=src/lib.rs
+    fi
+    inputs=""
+    if [ -n "$root" ] && ! inputs=$("$TOOLS_DIR/rust-reads" --modules "$1/runtime/$root"); then
+      note rust-module-scan "unread tree=$1"
+      inputs='*'
+    fi
+    runtime_lib_trees+=("$1")
+    runtime_lib_inputs+=("$inputs")
+    runtime_lib_count=$((runtime_lib_count + 1))
+  fi
+  [ "${runtime_lib_inputs[i]}" = '*' ] || [[ $'\n'${runtime_lib_inputs[i]}$'\n' == *$'\n'"$1/$2"$'\n'* ]]
 }
 # A changed or reached runtime file of TREE: every Rust target of TREE and of
 # each runtime that path-depends on it joins REACH_TARGETS, and each of their
@@ -2290,13 +2324,17 @@ reach_join() { # ROLE PATH [changed]
       if [ -n "$line" ]; then
         REACH_TARGETS+="${tree#skills/}/$line"$'\n'
       else
-        # A module or fixture of the targets: every target of its runtime.
-        # The lib compiles no tests/rust/*.rs module and reads its fixtures.
-        [[ $rel =~ ^tests/rust/[^/]+\.rs$ ]] || REACH_TARGETS+="${tree#skills/}/lib"$'\n'
+        # A shared module or fixture can reach every integration target.
         while read -r line; do
           case "$line" in "$tree test "*) line=${line#"$tree test "}; REACH_TARGETS+="${tree#skills/}/${line%% *}"$'\n' ;; esac
         done <<<"$RUNTIME_FACTS"
       fi
+      if [[ $rel =~ ^tests/rust/[^/]+\.rs$ ]]; then
+        runtime_lib_uses "$tree" "$rel" || return 0
+      elif [ -n "$line" ]; then
+        return 0
+      fi
+      REACH_TARGETS+="${tree#skills/}/lib"$'\n'
       ;;
     *) return 3 ;;
   esac
@@ -2334,11 +2372,11 @@ reach_join() { # ROLE PATH [changed]
 #     its runtime and of each runtime that path-depends on it, and their
 #     [[bin]] names as needles any file may name (reach_runtime). A Rust
 #     target that joins adds itself, and a Rust input, changed or joined,
-#     every [[test]] target of its runtime, and the lib target too unless
-#     it is a tests/rust/*.rs module: the lib's unit rows read fixtures
-#     under tests/rust/ and compile no module there. A runtime file, a Rust
-#     target and a Rust input join on any needle their code names, a
-#     quoted name included, as a suite does.
+#     every [[test]] target of its runtime. The lib target also joins for
+#     a Rust input outside the top-level .rs files, for its fixture reads.
+#     For a top-level .rs file, the lib's module declarations select it.
+#     A runtime file, a Rust target and a Rust input join on any needle
+#     their code names, a quoted name included, as a suite does.
 #   - A changed runtime file of another tree, a ../ input here, also offers
 #     its programs' names (home_seed); a name no file here spells maps to
 #     nothing.
@@ -2759,6 +2797,9 @@ suite_scripts=()
 # --suite-reach prints; every other run leaves them to CI.
 REACH_TARGETS=""
 runtime_reached=""
+runtime_lib_count=0
+runtime_lib_trees=()
+runtime_lib_inputs=()
 if [ "$MODE" != default ] && lane_on shell_shards; then
   if [ "$MODE" = suite-reach ]; then
     for d in skills hooks tools refresh pi-extensions skills/* skills/*/runtime pi-extensions/*; do
