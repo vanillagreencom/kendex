@@ -8552,6 +8552,8 @@ fi
             "watch",
             "run",
             "--fleet",
+            "--repo",
+            "o/r",
             "--mail-program",
             &lane_mail().display().to_string(),
             "--mail-root",
