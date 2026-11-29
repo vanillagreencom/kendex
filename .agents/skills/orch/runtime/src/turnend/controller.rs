@@ -19,7 +19,7 @@ use super::marks::{self, Judge, OVERSEER_ITEM, Reading, Seat};
 use super::payload::Payload;
 use super::role::{Binding, Controller, Jarvis, Key, Kind};
 use super::{Flow, Turn, Vars, mail, rows};
-use crate::marker::CONTEXT_RECORD;
+use crate::marker::{CONTEXT_RECORD, pane_key};
 use crate::ops::store::handoff_standing;
 use crate::settings::Settings;
 use crate::watch::context::ContextRecord;
@@ -455,7 +455,7 @@ fn lost(
 
 /// The key every controller record carries: `<server pid> <pane>`.
 pub(super) fn caller_key(key: &Key) -> String {
-    format!("{} {}", key.server, key.pane)
+    pane_key(key.server, &key.pane)
 }
 
 /// Whether a standing handoff on the fleet item is this session's own: the

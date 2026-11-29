@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use agent_runtime::clock;
 use agent_runtime::harness::Harness;
 use agent_runtime::reading::Reading;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::hosted::{self, Answer, Files};
 use crate::marker::CONTEXT_RECORD;
@@ -38,6 +38,8 @@ pub const STALE_SECS: u64 = 3600;
 /// The baseline row kind one standing gap's turn is kept under, keyed by
 /// the pane key: `<gap>|told` then `<gap>|alerted`.
 pub const GAP_ROW: &str = "overseer-context-gap";
+
+const PANE_KEY_FIELD: &str = "pane_key";
 
 /// The record's fields as the turn end writes them (`turnend/marks.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +98,7 @@ impl ContextRecord {
             model: text("model"),
             capacity_source: text("capacity_source"),
             session_id: text("session_id"),
-            pane_key: text("pane_key"),
+            pane_key: text(PANE_KEY_FIELD),
             transcript: text("transcript"),
             gap,
             at: text("at"),
@@ -108,15 +110,11 @@ impl ContextRecord {
         self.write_at(&mailbox.join(CONTEXT_RECORD))
     }
 
-    /// The one writer of a session's record: the file at `path`, a
+    /// Write a session's record to `path`, a
     /// mailbox's `context.json` or the lead record an unbound Copilot
     /// Jarvis session keeps its reading in, through a file renamed over it
     /// so no reader meets half a record, with the whole percent of the
     /// window used beside the reading.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the session's context record is a mailbox or lead-record file no state store holds; this is its one writer, through the record module's atomic replace"
-    )]
     pub fn write_at(&self, path: &Path) -> Result<(), String> {
         let used_pct = match (self.tokens, self.window) {
             (Some(tokens), Some(window)) if window > 0 => Some(tokens.saturating_mul(100) / window),
@@ -130,12 +128,31 @@ impl ContextRecord {
             "used_pct": used_pct,
             "capacity_source": self.capacity_source,
             "session_id": self.session_id,
-            "pane_key": self.pane_key,
+            (PANE_KEY_FIELD): self.pane_key,
             "transcript": self.transcript,
             "gap": self.gap,
             "at": self.at,
         });
-        agent_runtime::record::replace_atomically(path, &value).map_err(|e| e.to_string())
+        Self::replace(path, &value).map_err(|e| e.to_string())
+    }
+
+    /// Rebind the launch's retained record to the new pane without
+    /// reserializing it through this version's set of known fields.
+    pub(crate) fn rebind_pane(
+        path: &Path,
+        mut fields: Map<String, Value>,
+        pane_key: String,
+    ) -> agent_runtime::Result<()> {
+        fields.insert(PANE_KEY_FIELD.to_owned(), Value::String(pane_key));
+        Self::replace(path, &Value::Object(fields))
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the session's context record is a mailbox or lead-record file no state store holds; this is its one writer, through the record module's atomic replace"
+    )]
+    fn replace(path: &Path, value: &Value) -> agent_runtime::Result<()> {
+        agent_runtime::record::replace_atomically(path, value)
     }
 
     /// The `TOKENS:WINDOW` word the marks judge (`overseer::judge_marks`)

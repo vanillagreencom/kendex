@@ -4,6 +4,7 @@
 //! before the action or wait that follows it, and every discharge comes from
 //! this handle's own read.
 
+use std::convert::Infallible;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,13 +25,14 @@ use crate::intent::{Obligation, Opening, Phase, Role};
 /// Why a window did not open with its line typed. `Refused` is a host refusal before the
 /// launcher was asked, nothing of the effect's standing; `Unanswered` is a
 /// `new-window` the host did not answer for after it was asked, a window
-/// possibly opened that the record names as such;
-/// `LineUnsent` is a window that opened, recorded at `opening`, whose line
-/// could not be typed, its one pane closed again by exact id and that close
-/// discharged by its own answer, so the caller judges what stands.
-pub enum OpenRefusal {
+/// possibly opened that the record names as such. `BeforeLine` names a
+/// failed callback, and `LineUnsent` names a refused open or send that left
+/// a recorded pane. Both close that pane by exact id and read the receipt,
+/// so the caller judges what stands.
+pub enum OpenRefusal<CallbackError = Infallible> {
     Refused(crate::Error),
     Unanswered { refusal: crate::Error },
+    BeforeLine { refusal: CallbackError },
     LineUnsent { refusal: crate::Error },
 }
 
@@ -298,6 +300,23 @@ impl Operation<'_> {
         command: &LaunchCommand,
         opening: &Opening,
     ) -> Result<std::result::Result<Pane, OpenRefusal>> {
+        self.open_window_with(server, session, name, command, opening, |_| Ok(()))
+    }
+
+    /// Open a window as in [`Self::open_window`], running `before_line` after
+    /// the pane is recorded and before typing the line that registers the
+    /// receipt and starts the harness. A callback refusal uses the unsent
+    /// line's cleanup. Recovery of a registered harness therefore follows
+    /// a completed callback.
+    pub fn open_window_with<E>(
+        &mut self,
+        server: &Server,
+        session: &str,
+        name: &str,
+        command: &LaunchCommand,
+        opening: &Opening,
+        before_line: impl FnOnce(&Pane) -> std::result::Result<(), E>,
+    ) -> Result<std::result::Result<Pane, OpenRefusal<E>>> {
         let receipt_path = self.receipt_path();
         self.write()?;
         let line = match receipt::arm(&receipt_path)
@@ -337,10 +356,13 @@ impl Operation<'_> {
             Err(refusal) => return Ok(Err(OpenRefusal::Unanswered { refusal })),
         };
         let refusal = match failed {
-            Some(error) => error,
-            None => match host::send_line(&pane, &line) {
-                Ok(()) => return Ok(Ok(pane)),
-                Err(refusal) => refusal,
+            Some(refusal) => OpenRefusal::LineUnsent { refusal },
+            None => match before_line(&pane) {
+                Err(refusal) => OpenRefusal::BeforeLine { refusal },
+                Ok(()) => match host::send_line(&pane, &line) {
+                    Ok(()) => return Ok(Ok(pane)),
+                    Err(refusal) => OpenRefusal::LineUnsent { refusal },
+                },
             },
         };
         // The pane, standing since it was recorded, is closed by its token;
@@ -354,7 +376,7 @@ impl Operation<'_> {
             let _ = self.close_pane(token)?;
         }
         self.read_receipt()?;
-        Ok(Err(OpenRefusal::LineUnsent { refusal }))
+        Ok(Err(refusal))
     }
 
     /// The window acquisition both openers share, under the principal role:

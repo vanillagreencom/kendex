@@ -40,8 +40,8 @@ use agent_runtime::effects::prepare::{
     check_program, gate, launch_home, pending_observation, read_brief, up,
 };
 use agent_runtime::effects::{
-    Binding, EffectOutcome, Foreground, Observed, OpenRefusal, Operation, Polled, ProcessRead,
-    Published, Recovered, Server, SessionFloor, Wire, Word, opening_observation,
+    Binding, EffectOutcome, Foreground, Observed, OpenRefusal, Operation, Pane, Polled,
+    ProcessRead, Published, Recovered, Server, SessionFloor, Wire, Word, opening_observation,
 };
 use agent_runtime::intent::Intent;
 use agent_runtime::intent::{OpenedPane, Phase};
@@ -996,6 +996,7 @@ fn open_and_confirm(
     harness: Harness,
     owns: &dyn Fn(&str) -> bool,
     sessions: Sessions,
+    before_line: impl FnOnce(&Pane) -> agent_runtime::Result<()>,
 ) -> Result<EffectOutcome> {
     // The server, the floor and the home the sessions are read under are
     // recorded before the window opens, so a crash in the open leaves a
@@ -1041,7 +1042,14 @@ fn open_and_confirm(
     operation.record_phase(Phase::Opening {
         opening: opening.clone(),
     })?;
-    let pane = match operation.open_window(server, session, &r.item, command, &opening)? {
+    let pane = match operation.open_window_with(
+        server,
+        session,
+        &r.item,
+        command,
+        &opening,
+        before_line,
+    )? {
         Ok(pane) => pane,
         // Refused before the launcher was asked: `arm` failed before the
         // receipt or window was recorded, so nothing stands and the launch
@@ -1058,6 +1066,23 @@ fn open_and_confirm(
                 "note": "window-unread",
                 "cause": refusal.key(),
             })));
+        }
+        Err(OpenRefusal::BeforeLine { refusal }) => {
+            let cause = refusal.key();
+            let detail = refusal.to_string();
+            let mut outcome = operation.settle(
+                Word::Failed,
+                json!({
+                    "phase": "opening",
+                    "note": "before-launch-line-failed",
+                    "callback": refusal_observation(&Error::from(refusal)),
+                    "detail": detail,
+                }),
+            );
+            if !outcome.notes("cause") {
+                outcome.annotate("cause", json!(cause));
+            }
+            return Ok(outcome);
         }
         // The window opened and its line did not type. Its one pane was
         // closed by exact id: closed or gone, the launch fails with nothing
@@ -1153,9 +1178,10 @@ fn local_launch(
         }),
         Route::Fresh { .. } | Route::Refuse { .. } => None,
     };
-    if let Err(e) = marker::write(&cwd, &r.item, r.refresh, resumed) {
-        return Ok(operation.settle(Word::Failed, refusal_observation(&e)));
-    }
+    let context = match marker::write(&cwd, &r.item, r.refresh, resumed) {
+        Ok(context) => context,
+        Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&e))),
+    };
     let view = prep.granted.view_path();
     if let Some(path) = &view {
         operation.record_seat_view(path.clone())?;
@@ -1192,6 +1218,10 @@ fn local_launch(
             home: prep.home.as_deref(),
             home_implicit: prep.home_implicit,
             cwd: &cwd,
+        },
+        |pane| match context {
+            Some(context) => context.bind_pane(pane),
+            None => Ok(()),
         },
     )?;
     if let Some(route) = prep.trust {
@@ -1515,6 +1545,7 @@ fn hosted_launch(
                     mail_root: Some(created.path.clone()),
                     session_rows_at_launch,
                 },
+                |_| Ok(()),
             )?
         }
         Client::Detached => detached_launch(
