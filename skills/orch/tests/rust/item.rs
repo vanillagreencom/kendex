@@ -218,6 +218,7 @@ mod dev_artifacts {
         _dir: tempfile::TempDir,
         root: PathBuf,
         wt: PathBuf,
+        policy: PathBuf,
         state: PathBuf,
     }
 
@@ -244,6 +245,7 @@ mod dev_artifacts {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let wt = root.join("wt");
+            let policy = root.join("policy");
             let state = root.join("state");
             fs::create_dir_all(wt.join("tmp")).unwrap();
             fs::create_dir(&state).unwrap();
@@ -254,12 +256,24 @@ mod dev_artifacts {
             fs::write(wt.join("app.txt"), "base\n").unwrap();
             git(&wt, &["add", ".gitignore", "app.txt"]);
             git(&wt, &["commit", "-qm", "base"]);
+            git(
+                &wt,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    policy.to_str().unwrap(),
+                ],
+            );
             git(&wt, &["switch", "-qc", "work"]);
             support::install_orch_scripts(&wt);
+            support::install_orch_scripts(&policy);
             let w = Self {
                 _dir: dir,
                 root,
                 wt,
+                policy,
                 state,
             };
             fs::write(w.item(), json!({"worktree":w.wt,"branch":"work","dev_round_id":"r1","stages":[{"kind":"dev","round_id":"r1","start":1,"end":null}]}).to_string()).unwrap();
@@ -309,12 +323,12 @@ mod dev_artifacts {
             ]
         }
         fn call(&self, verb: &[&str], round: &str, args: &[&str]) -> Output {
-            self.command()
-                .args(verb)
-                .args(self.identity(round))
-                .args(args)
-                .output()
-                .unwrap()
+            let mut command = self.command();
+            command.args(verb).args(self.identity(round)).args(args);
+            if verb.last() == Some(&"check") && args.contains(&"--expect-items-from-round") {
+                command.arg("--policy-checkout").arg(&self.policy);
+            }
+            command.output().unwrap()
         }
         fn stamp(&self, round: &str) -> Value {
             result(&self.call(
@@ -1967,6 +1981,8 @@ mod dev_artifacts {
             .command()
             .env("HARNESS_CI_STANDARD_PATHS", "src/free.rs")
             .args(["dev-return", "check", "--expect-items-from-round"])
+            .arg("--policy-checkout")
+            .arg(&w.policy)
             .args(w.identity("r1"))
             .output()
             .unwrap();
@@ -2012,6 +2028,8 @@ mod dev_artifacts {
                 .command()
                 .env("WORKTREE_DEFAULT_BRANCH", base)
                 .args(["dev-return", "--text", "check", "--expect-items-from-round"])
+                .arg("--policy-checkout")
+                .arg(&w.policy)
                 .args(w.identity("r1"))
                 .output()
                 .unwrap();
@@ -2033,6 +2051,148 @@ mod dev_artifacts {
         let answer = w.check("r1");
         assert_eq!(answer["reason"], "unapproved_additions", "{answer}");
         assert_eq!(answer["files"], json!(["src/product.rs"]));
+    }
+
+    #[test]
+    fn standalone_receipts_require_an_independent_binding_on_check_and_resume() {
+        let w = World::new();
+        let path = "tools/check";
+        result(&w.call(
+            &["round", "stamp"],
+            "r1",
+            &["--item", "1", "repair", "app CLI", "--adds", path],
+        ));
+        w.commit(path);
+        let mut receipt = w.failing_receipt("r1", "fix");
+        receipt["validate"] = json!("pass");
+        receipt["validate_mode"] = json!("ci");
+        receipt["validate_time"] = json!({"started_at":"2026-01-01T00:00:00Z","ended_at":"2026-01-01T00:00:01Z","seconds":1});
+        w.plant_receipt("r1", &receipt);
+        let mut state = w.doc();
+        state["tier"] = json!("standard");
+        state["stages"][0] =
+            json!({"kind":"fix","round_id":"r1","tier":"small","start":1,"end":2,"outcome":"pass"});
+        fs::write(w.item(), state.to_string()).unwrap();
+
+        let check = |binding: Option<&Path>| {
+            let mut command = w.command();
+            command
+                .args(["dev-return", "check", "--expect-items-from-round"])
+                .args(w.identity("r1"));
+            if let Some(binding) = binding {
+                command.arg("--policy-checkout").arg(binding);
+            }
+            result(&command.output().unwrap())
+        };
+        let resume = |binding: Option<&Path>| {
+            let mut command = w.command();
+            command
+                .args(["dev-return", "resume", "--worktree"])
+                .arg(&w.wt)
+                .args(["--issue", "issue-8"]);
+            if let Some(binding) = binding {
+                command.arg("--policy-checkout").arg(binding);
+            }
+            command.output().unwrap()
+        };
+
+        let alias = w.root.join("policy-alias");
+        std::os::unix::fs::symlink(&w.wt, &alias).unwrap();
+        for binding in [None, Some(alias.as_path())] {
+            let answer = check(binding);
+            assert_eq!(answer["reason"], "protected_paths_unreadable", "{answer}");
+            assert_eq!(answer["verdict"], "retry");
+            let outcome = resume(binding);
+            refused(&outcome, "protected_paths_unreadable");
+            let reply: Value = serde_json::from_slice(&outcome.stdout).unwrap();
+            assert_eq!(
+                reply["refusal"]["fields"],
+                json!([["cause", answer["hint"]]])
+            );
+        }
+        assert_eq!(check(Some(&w.policy))["verdict"], "accept");
+        let answer = result(&resume(Some(&w.policy)));
+        assert_eq!(answer["action"], "continue", "{answer}");
+        assert_eq!(answer["round_id"], "r1");
+    }
+
+    #[test]
+    fn linked_receipts_use_the_trusted_worktree_base_setting() {
+        let w = World::new();
+        w.with_origin();
+        git(
+            &w.wt,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        git(&w.wt, &["switch", "-qc", "release", "main"]);
+        fs::write(
+            w.wt.join("kendex.settings.toml"),
+            "[env]\nHARNESS_CI_STANDARD_PATHS = 'src/*'\n",
+        )
+        .unwrap();
+        git(&w.wt, &["add", "kendex.settings.toml"]);
+        git(&w.wt, &["commit", "-qm", "set release policy"]);
+        git(&w.wt, &["push", "-q", "origin", "release"]);
+        git(&w.wt, &["switch", "-q", "work"]);
+        fs::write(
+            w.wt.join("kendex.settings.toml"),
+            "[env]\nWORKTREE_DEFAULT_BRANCH = 'release'\n",
+        )
+        .unwrap();
+
+        let linked = w.root.join("linked");
+        git(
+            &w.wt,
+            &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()],
+        );
+        let identity = [
+            "--worktree",
+            linked.to_str().unwrap(),
+            "--issue",
+            "issue-8",
+            "--round-id",
+            "linked",
+        ];
+        let command = || {
+            let mut command = w.command();
+            command.env_remove("WORKTREE_DEFAULT_BRANCH");
+            command
+        };
+        result(
+            &command()
+                .args(["round", "stamp"])
+                .args(identity)
+                .args(["--item", "1", "repair", "app CLI"])
+                .output()
+                .unwrap(),
+        );
+        let path = "src/product.rs";
+        fs::create_dir(linked.join("src")).unwrap();
+        fs::write(linked.join(path), "change\n").unwrap();
+        git(&linked, &["add", path]);
+        git(&linked, &["commit", "-qm", "add consumer path"]);
+        let mut receipt = w.failing_receipt("linked", "fix");
+        receipt["branch"] = json!("linked");
+        receipt["commit"] = json!(git(&linked, &["rev-parse", "HEAD"]));
+        fs::write(
+            linked.join("tmp/dev-return-issue-8-linked.json"),
+            receipt.to_string(),
+        )
+        .unwrap();
+
+        let answer = result(
+            &command()
+                .args(["dev-return", "check", "--expect-items-from-round"])
+                .args(identity)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(answer["reason"], "unapproved_additions", "{answer}");
+        assert_eq!(answer["files"], json!([path]));
     }
 
     #[test]
@@ -4243,6 +4403,7 @@ mod dev_artifacts {
             round_id: Some("r1".into()),
             expect_items: None,
             expect_items_from_round: false,
+            policy_checkout: None,
             wait: 3,
             interval: 2,
         };
@@ -4265,6 +4426,7 @@ mod dev_artifacts {
             round_id: Some("r1".into()),
             expect_items: None,
             expect_items_from_round: false,
+            policy_checkout: None,
             wait: 3,
             interval: 2,
         };

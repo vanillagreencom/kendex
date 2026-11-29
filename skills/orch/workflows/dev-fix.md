@@ -215,6 +215,7 @@ Before stamping any group's round, apply [Finding occurrences § Query and admis
    ```
 
    - `--expect-items-from-round` holds the receipt's `items[]` to the step 4 record ([dev-return.md § Kind rules](../schemas/dev-return.md#kind-rules)).
+   - For a standalone checkout, bind the trusted consumer base checkout per [Gate-mode routing](../references/gates.md#gate-mode-routing). Use that checkout's `orch-runtime` entry point and pass its path as `--policy-checkout`. Keep this binding for rechecks and `dev-return resume`.
    - Exit 2 means the expected set cannot be established: mint and delegate a fresh round.
    - Never recreate the record after delegation, and never fall back to `--expect-items`.
    - The verdict words, and what the check records, are [dev-start.md § Check A](dev-start.md#check-a)'s; a fix round never answers `no-change`.
@@ -234,6 +235,8 @@ Before stamping any group's round, apply [Finding occurrences § Query and admis
    - On `hand-over`, B also needs the receipt's `.commit` to equal HEAD.
 
    A `ci` receipt accepts the local edits on the current commit. Required CI stays pending until the published head's run proves it. Acceptance starts no wait on the unpublished head.
+
+   Route `protected_paths_unreadable` through the retry table before stalled-round or validation handling.
 
    A round that meets the [Stalled round](../references/skill-rules.md#stalled-round) conditions goes to recovery as [dev-start.md § Stalled round](dev-start.md#stalled-round) runs it, whatever B reads. Never nudge or re-message its agent.
 
@@ -272,6 +275,7 @@ Each row's steps:
   3. Accept only when a valid receipt for THIS round appears.
 - **`wait`, fail.** Wait to the deadline, then escalate per [Round Closure](../references/skill-rules.md#round-closure).
 - **`retry`, any.** A receipt for THIS round exists but fails a gate. The reply's `reason` names the gate; the reasons below take their own action.
+  - Apply the `protected_paths_unreadable` row before interpreting `validate`.
   - A structurally valid receipt with a failing `validate` is final under [validation.md § Recovery](../../dev/references/validation.md#recovery), after any permitted in-round correction and rerun:
     1. Close The Round's Stages with `fail`, then Store Proposed Rules and Store Near-Ceiling Lines.
     2. Then end the workflow and report, without another validation round.
@@ -284,6 +288,7 @@ Each row's steps:
 
 | `reason` | Action |
 |---|---|
+| `protected_paths_unreadable` | Report `hint` and leave the existing round open. Repeat Check A for that round after the policy is readable. |
 | `unapproved_additions` | Start a fresh round that names each deliberate path the reply's `files` lists in `Adds:`, or order the files cut |
 | `comparison_failed` | Mint a fresh round; the dev agent has nothing to repair |
 | `additions_unattributable` | Settle the paths as [dev-round.md § Protected additions](../schemas/dev-round.md#protected-additions) states; the blocked round closes through the fresh round |
