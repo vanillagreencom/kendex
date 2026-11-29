@@ -4248,6 +4248,9 @@ fn applied_effect(
     // A mark the store refused is in the reply and fails nothing.
     let notices_unmarked =
         effects::send_owed_notices(path, request, settings, env, locking, &SystemClock)?;
+    if let Request::CloseOwnedResources(close) = request {
+        effects::prepare_owned_close(path, close, settings)?;
+    }
     let applied = persist(path, request, env, locking, settings)?;
     let persisted = effects::persisted_intent(&applied.report).map(str::to_owned);
     let effected = || -> Result<OpAnswer> {

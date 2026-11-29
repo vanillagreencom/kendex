@@ -32,7 +32,7 @@ const BOUND: Duration = Duration::from_secs(120);
 pub enum Cause {
     /// The lane's worktree or sandbox is gone.
     SandboxGone,
-    /// The lane ended with its item Done and its sandbox standing.
+    /// The lane ended and its sandbox still stood.
     LaneEnded,
 }
 
@@ -45,10 +45,11 @@ impl Cause {
     }
 }
 
-/// The merged pull request the item landed by.
-pub struct Merged<'a> {
+/// The pull request the close reads for evidence.
+pub struct PullRef<'a> {
     pub repo: &'a str,
     pub pr: u64,
+    pub expect_merged: bool,
 }
 
 /// The item read the completion judges: its description and state.
@@ -142,13 +143,12 @@ pub enum Completion {
 /// again, so any other completion it leaves open is named there too.
 pub fn complete(
     settings: &Settings,
-    gh: &Path,
     item: &str,
-    merged: &Merged<'_>,
+    merged: &PullRef<'_>,
     cause: Cause,
     done: bool,
 ) -> Completion {
-    match settle(settings, gh, item, merged, cause) {
+    match settle(settings, Path::new("gh"), item, merged, cause) {
         None => Completion::Settled(None),
         Some(Outcome::Ticked(note)) => Completion::Settled(Some(note)),
         Some(Outcome::Unevidenced { note, comment }) => Completion::Unsettled {
@@ -232,7 +232,7 @@ fn settle(
     settings: &Settings,
     gh: &Path,
     item: &str,
-    merged: &Merged<'_>,
+    merged: &PullRef<'_>,
     cause: Cause,
 ) -> Option<Outcome> {
     let unsettled = |note: &str| Some(Outcome::Unsettled(note.to_owned()));
@@ -251,13 +251,20 @@ fn settle(
     let Some(Got { issue }) = got else {
         return unsettled("boxes-unticked cause=item-unread");
     };
+    if crate::watch::tracker::dropped(&issue.state.kind) {
+        return None;
+    }
     let description = issue.description.unwrap_or_default();
     let open = match crate::watch::verifying::open_branch_boxes(settings, &description) {
         Ok(open) => open,
         Err(cause) => return unsettled(&format!("boxes-unticked cause={cause}")),
     };
-    let completed = issue.state.name == "Verifying" || issue.state.kind == "completed";
-    if open.is_empty() && completed {
+    // Linear can commit Done and report supersession-incomplete. A filed
+    // Done item must go through complete again to settle that obligation.
+    if open.is_empty()
+        && (issue.state.name == "Verifying"
+            || (issue.state.kind == "completed" && description.is_empty()))
+    {
         return None;
     }
     let path = format!("repos/{}/pulls/{}", merged.repo, merged.pr);
@@ -266,8 +273,10 @@ fn settle(
         Ok(None) => return unsettled("boxes-unticked cause=pr-missing"),
         Err(_) => return unsettled("boxes-unticked cause=pr-unread"),
     };
-    let Nullable::Present(merged_at) = &pull.merged_at else {
-        return unsettled("boxes-unticked cause=pr-unmerged");
+    let merged_at = match &pull.merged_at {
+        Nullable::Present(at) => at,
+        Nullable::Null if !merged.expect_merged => return None,
+        Nullable::Absent | Nullable::Null => return unsettled("boxes-unticked cause=pr-unmerged"),
     };
     let body = match &pull.body {
         Nullable::Present(body) => body.as_str(),

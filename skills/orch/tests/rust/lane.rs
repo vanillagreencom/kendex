@@ -7933,6 +7933,176 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
     }
 }
 
+#[test]
+fn an_exited_merged_lane_settles_the_items_branch_boxes_on_each_close_route() {
+    let proved = "## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n";
+    let post_merge =
+        "- [ ] Post-merge: health; Where: logs; Why after merge: deployment; Deadline: +24h\n";
+    for (request, before, after, open_post_merge, lane_status) in [
+        (
+            json!({"op": "close-lane", "item": "KEN-1"}),
+            "Verifying",
+            "Done",
+            false,
+            "done",
+        ),
+        (
+            json!({"op": "close-lane", "item": "KEN-1", "mode": "keep-sandbox"}),
+            "In Progress",
+            "Verifying",
+            true,
+            "stopped",
+        ),
+        (
+            json!({"op": "close-owned-resources", "item": "KEN-1"}),
+            "Verifying",
+            "Done",
+            false,
+            "done",
+        ),
+        (
+            json!({"op": "close-owned-resources", "item": "KEN-1",
+                "cycle": {"cycle": {"repo": "o/r", "pr": 7}, "lines": []}}),
+            "In Review",
+            "Verifying",
+            true,
+            "done",
+        ),
+    ] {
+        let mut description = done_when(false);
+        if open_post_merge {
+            description.push_str(post_merge);
+        }
+        let mut fleet = Fleet::boxes_world(before, &description, proved);
+        fleet.answer("HARNESS_STATE", "exited");
+        if lane_status == "stopped" {
+            fleet.answer("STOP_STATUS", "0");
+        }
+        let mut lane = fleet.lane("KEN-1");
+        lane["viewer"] = json!(true);
+        if request.get("cycle").is_some() {
+            lane.as_object_mut().unwrap().remove("cycle");
+        }
+        fleet.write_lanes(vec![lane]);
+
+        let answer = fleet.close(request.clone());
+        assert_eq!(answer["ok"], true, "{request}: {answer}");
+        assert_eq!(
+            fleet.lane("KEN-1")["status"],
+            lane_status,
+            "{request}: {answer}"
+        );
+        let issue = fleet.issue();
+        assert_eq!(issue["state"]["name"], after, "{request}: {issue}");
+        let description = issue["description"].as_str().unwrap();
+        for (box_text, row) in [("first", "first_row"), ("second", "second_row")] {
+            assert!(
+                description.contains(&format!(
+                    "- [x] {box_text}\n  Evidence: tests/a.rs {row} (merged as {MERGE_SHA} in o/r#7;"
+                )),
+                "{request}: {description}"
+            );
+        }
+        assert_eq!(
+            description.contains("- [ ] Post-merge: health;"),
+            open_post_merge,
+            "{request}: {description}"
+        );
+        assert_eq!(fleet.sent("issueUpdate").len(), 1, "{request}: {issue}");
+    }
+}
+
+#[test]
+fn a_bare_close_uses_the_waits_own_pr_when_it_has_merged() {
+    let proved = "## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n";
+    let open = done_when(false);
+    for (route, wait, status, merged) in [
+        ("close-lane", "parked", "parked", true),
+        ("close-lane", "pending_pr", "stopped", true),
+        ("close-owned-resources", "parked", "parked", true),
+        ("close-lane", "parked", "parked", false),
+    ] {
+        let mut fleet = Fleet::boxes_world("Verifying", &open, proved);
+        fleet.answer("HARNESS_STATE", "exited");
+        let mut lane = fleet.lane("KEN-1");
+        lane.as_object_mut().unwrap().remove("cycle");
+        lane["status"] = json!(status);
+        lane["viewer"] = json!(true);
+        lane[wait] =
+            json!({"repo": "o/r", "pr": 7, "head": MERGE_SHA, "at": "2026-01-29T15:30:00Z"});
+        fleet.write_lanes(vec![lane]);
+        if !merged {
+            let path = fleet.state_dir().join("bin/gh.json");
+            let mut gh: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            gh["repos/o/r/pulls/7"]["body"]["state"] = json!("open");
+            gh["repos/o/r/pulls/7"]["body"]["merged_at"] = Value::Null;
+            std::fs::write(&path, gh.to_string()).unwrap();
+        }
+
+        let answer = fleet.close(json!({"op": route, "item": "KEN-1"}));
+        assert_eq!(answer["ok"], true, "{route} {wait}: {answer}");
+        assert_eq!(
+            fleet.lane("KEN-1")["status"],
+            "done",
+            "{route} {wait}: {answer}"
+        );
+        let issue = fleet.issue();
+        let description = issue["description"].as_str().unwrap();
+        if merged {
+            assert_eq!(issue["state"]["name"], "Done", "{route} {wait}: {issue}");
+            for (text, row) in [("first", "first_row"), ("second", "second_row")] {
+                assert!(
+                    description.contains(&format!(
+                        "- [x] {text}\n  Evidence: tests/a.rs {row} (merged as {MERGE_SHA} in o/r#7;"
+                    )),
+                    "{route} {wait}: {description}"
+                );
+            }
+        } else {
+            assert_eq!(issue["state"]["name"], "Verifying", "{issue}");
+            assert_eq!(description, open);
+        }
+        assert_eq!(fleet.sent("issueUpdate").len(), usize::from(merged));
+    }
+}
+
+#[test]
+fn a_close_retries_linear_supersession_after_the_boxes_and_done_state_land() {
+    let proved = "## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n";
+    let description = format!(
+        "{}\n**Supersedes**:\n\n- KEN-2 (at-completion): Replaced scope\n",
+        done_when(false)
+    );
+    let mut fleet = Fleet::boxes_world("Verifying", &description, proved);
+    fleet.answer("HARNESS_STATE", "exited");
+    let request = json!({"op": "close-owned-resources", "item": "KEN-1"});
+
+    // The fixture has no KEN-2. Linear has already completed KEN-1 when
+    // it discovers the superseded issue is unreadable.
+    for attempts in 1..=2 {
+        let answer = fleet.close(request.clone());
+        assert_eq!(answer["refusal"]["key"], "boxes-unsettled", "{answer}");
+        assert_eq!(fleet.lane("KEN-1")["status"], "running", "{answer}");
+        let issue = fleet.issue();
+        assert_eq!(issue["state"]["name"], "Done", "{issue}");
+        assert!(
+            issue["description"]
+                .as_str()
+                .unwrap()
+                .contains("- [x] second")
+        );
+        assert_eq!(fleet.sent("issueUpdate").len(), 1);
+        assert_eq!(
+            fleet
+                .sent("GetIssue")
+                .iter()
+                .filter(|q| q["variables"]["id"] == "KEN-2")
+                .count(),
+            attempts
+        );
+    }
+}
+
 // --- a landing the close cannot record ------------------------------------------
 
 /// A delivery whose merge cycle the recorder cannot write refuses the close

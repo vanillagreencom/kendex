@@ -66,7 +66,7 @@ mod launch;
 pub mod relaunch;
 mod stop;
 
-pub use close::{Closed, Word as CloseWord, close_lane};
+pub use close::{Closed, Word as CloseWord, close_lane, prepare_owned_close};
 pub(crate) use close::{account_room, room_measured};
 pub(crate) use grants::{linked_seats, writable_beside_checkout};
 pub use lane_operation::follow_base;

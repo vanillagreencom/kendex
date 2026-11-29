@@ -482,24 +482,93 @@ struct Landing {
     comment: Option<String>,
 }
 
-/// Why the close completes a merged item's boxes on `ground`, and whether
-/// its tracker read the item Done, or `None` where it completes none: its
-/// worktree or sandbox gone (`gone`, or the merged ground, which the close
-/// takes once the lane's work is over, [`Close::merged_and_done`]), or its
-/// item Done with the lane ended.
-fn boxes_cause(ground: &Ground, gone: bool) -> Option<(boxes::Cause, bool)> {
-    match ground {
-        Ground::Ended("merged") => Some((boxes::Cause::SandboxGone, false)),
-        Ground::Terminal(Terminal {
-            verdict: state::TerminalVerdict::Completed,
-            ..
-        }) if gone => Some((boxes::Cause::SandboxGone, true)),
-        Ground::Terminal(Terminal {
-            verdict: state::TerminalVerdict::Completed,
-            ..
-        }) => Some((boxes::Cause::LaneEnded, true)),
-        Ground::Terminal(_) | Ground::Exited | Ground::Ended(_) | Ground::Keep(_) => None,
+fn unsettled_boxes(item: &str, note: &str) -> Error {
+    let mut words = note.split_whitespace();
+    let state = words.next().unwrap_or("").trim_start_matches("boxes-");
+    let cause = words
+        .find_map(|w| w.strip_prefix("cause="))
+        .unwrap_or("unread");
+    refused(
+        "boxes-unsettled",
+        &[("item", item), ("state", state), ("cause", cause)],
+    )
+}
+
+fn cycle_pull(cycle: Option<&Value>) -> Option<(u64, Option<&str>)> {
+    let cycle = cycle?;
+    Some((
+        cycle.get("pr")?.as_u64()?,
+        cycle.get("repo").and_then(Value::as_str),
+    ))
+}
+
+/// The evidence belongs to the delivery's merged pull request. Teardown
+/// ground supplies the evidence's attribution, never the merge proof.
+fn landing(
+    settings: &Settings,
+    item: &str,
+    who: &Identity,
+    pull: Option<(u64, Option<&str>)>,
+    cause: boxes::Cause,
+    done: bool,
+    wait: Option<(String, u64)>,
+) -> Option<boxes::Completion> {
+    if who.tracker != "linear" {
+        return None;
     }
+    let (pr, repo) = pull.or_else(|| wait.as_ref().map(|(repo, pr)| (*pr, Some(repo.as_str()))))?;
+    let Some(repo) = repo.or(who.repo.as_deref()) else {
+        return Some(boxes::Completion::Unsettled {
+            note: "boxes-unticked cause=repo-missing".to_owned(),
+            comment: None,
+        });
+    };
+    let input = boxes::PullRef {
+        repo,
+        pr,
+        expect_merged: pull.is_some(),
+    };
+    Some(boxes::complete(settings, item, &input, cause, done))
+}
+
+pub fn prepare_owned_close(
+    path: &Path,
+    r: &CloseOwnedResources,
+    settings: &Settings,
+) -> Result<()> {
+    let (lane, _, intents, _) = read_lane(path, &r.item)?;
+    let terminal = r.terminal.as_ref().map(|t| t.verdict);
+    if lane.status == LaneStatus::Done
+        || r.no_landing.is_some()
+        || terminal == Some(state::TerminalVerdict::Canceled)
+        || (terminal.is_some() && r.ended.is_some())
+    {
+        return Ok(());
+    }
+    ops::lane::refuse_other_close(path, &intents, &r.item, CloseKind::Full)?;
+    let who = Identity::of(
+        &lane,
+        r.identity.as_ref().unwrap_or(&CloseIdentity::default()),
+    )?;
+    let cycle = r.cycle.as_ref().map(|c| &c.cycle);
+    let pull = cycle_pull(cycle.or_else(|| lane.extra.get("cycle")));
+    let wait = crate::watch::github::recorded(&lane).filter(|_| pull.is_none() && cycle.is_none());
+    if (pull.is_some() || wait.is_some()) && terminal.is_none() && r.ended.is_none() {
+        ops::lane::ended(&lane, &ops::Host::kernel())?;
+    }
+    if let Some(boxes::Completion::Unsettled { note, .. }) = landing(
+        settings,
+        &r.item,
+        &who,
+        pull,
+        boxes::Cause::LaneEnded,
+        false,
+        wait,
+    ) && !r.disposed.as_ref().is_some_and(|d| d.of.boxes())
+    {
+        return Err(unsettled_boxes(&r.item, &note));
+    }
+    Ok(())
 }
 
 impl Close<'_> {
@@ -749,7 +818,7 @@ impl Close<'_> {
         };
         let acts = !matches!(judged, LaneState::Exited) && self.hosted();
         let host_absent = acts && self.refuse_ask_unless_gone(&mut notes)?;
-        let landing = self.landing(&ground, boxes_cause(&ground, host_absent))?;
+        let landing = self.prepare_landing(&ground, host_absent)?;
         // A sandbox gone asks no provider stop. An ended item's asks the
         // provider nothing more; an open item's keeps its ground, the
         // provider's close answering its sandbox absent and the item's files
@@ -771,21 +840,24 @@ impl Close<'_> {
 
     /// The close on `ground` with the landing its delivery names recorded.
     fn close_on(&self, ground: Ground) -> Result<Closed> {
-        let landing = self.landing(&ground, None)?;
+        let landing = self.prepare_landing(&ground, false)?;
         self.persist(ground, landing)
     }
 
     /// The landing the close records, read before it acts: the merge cycle
-    /// the request's delivery names, and on a ground that completes a
-    /// merged item's boxes (`boxes`), their completion. Both are read here
+    /// the request's delivery names and completion of its merged item's
+    /// boxes. Both are read here
     /// because the close is the last reader of their inputs: the record's
     /// confirm deletes the pull request it parked and the item's files leave
     /// with it, and a done record answers a later close at once. So a cycle
     /// the recorder refuses, or boxes left open, refuse the close with
     /// nothing moved, unless the request's disposal gives that part up.
-    fn landing(&self, ground: &Ground, boxes: Option<(boxes::Cause, bool)>) -> Result<Landing> {
+    fn prepare_landing(&self, ground: &Ground, host_absent: bool) -> Result<Landing> {
         let disposal = self.r.landing.as_ref().map(|l| &l.disposed);
         let mut landing = Landing::default();
+        if matches!(ground, Ground::Keep(Some(_))) {
+            return Ok(landing);
+        }
         let (mut record, mut open) = (false, false);
         if let Some(delivery) = &self.r.delivery
             && !matches!(ground, Ground::Keep(_))
@@ -816,9 +888,36 @@ impl Close<'_> {
                 }
             }
         }
-        if let Some((cause, done)) = boxes
-            && let Some(completion) = self.boxes(cause, done, &mut landing.notes)
-        {
+        let done =
+            matches!(ground, Ground::Terminal(t) if t.verdict == state::TerminalVerdict::Completed);
+        let cause = if host_absent || matches!(ground, Ground::Ended("merged")) {
+            boxes::Cause::SandboxGone
+        } else {
+            boxes::Cause::LaneEnded
+        };
+        let pull = match &self.r.delivery {
+            Some(ops::Delivery::Pr { pr, repo }) => Some((*pr, repo.as_deref())),
+            Some(ops::Delivery::Commit { .. }) => {
+                if self.who.tracker == "linear" {
+                    landing
+                        .notes
+                        .push("boxes-unread cause=direct-delivery".to_owned());
+                }
+                None
+            }
+            None => cycle_pull(self.lane.extra.get("cycle")),
+        };
+        let wait = crate::watch::github::recorded(&self.lane)
+            .filter(|_| pull.is_none() && self.r.delivery.is_none());
+        if let Some(completion) = self::landing(
+            self.settings,
+            self.item(),
+            &self.who,
+            pull,
+            cause,
+            done,
+            wait,
+        ) {
             match completion {
                 boxes::Completion::Settled(note) => landing.notes.extend(note),
                 boxes::Completion::Unsettled { note, comment }
@@ -829,15 +928,7 @@ impl Close<'_> {
                     open = true;
                 }
                 boxes::Completion::Unsettled { note, .. } => {
-                    let mut words = note.split_whitespace();
-                    let state = words.next().unwrap_or("").trim_start_matches("boxes-");
-                    let cause = words
-                        .find_map(|w| w.strip_prefix("cause="))
-                        .unwrap_or("unread");
-                    return Err(refused(
-                        "boxes-unsettled",
-                        &[("item", self.item()), ("state", state), ("cause", cause)],
-                    ));
+                    return Err(unsettled_boxes(self.item(), &note));
                 }
             }
         }
@@ -852,53 +943,6 @@ impl Close<'_> {
                 ..d.clone()
             });
         Ok(landing)
-    }
-
-    /// A merged item's branch-provable boxes completed from its merged pull
-    /// request's evidence where the close ends a lane that did not complete
-    /// them; `None` where the close completes none: an item no Linear
-    /// tracker holds (the completion is the linear package's), or a
-    /// delivery no pull request names. A direct delivery has no evidence
-    /// section to read, which its note says.
-    fn boxes(
-        &self,
-        cause: boxes::Cause,
-        done: bool,
-        notes: &mut Vec<String>,
-    ) -> Option<boxes::Completion> {
-        if self.who.tracker != "linear" {
-            return None;
-        }
-        let (pr, repo) = match &self.r.delivery {
-            Some(ops::Delivery::Pr { pr, repo }) => (*pr, repo.clone()),
-            Some(ops::Delivery::Commit { .. }) => {
-                notes.push("boxes-unread cause=direct-delivery".to_owned());
-                return None;
-            }
-            None => (
-                self.lane
-                    .extra
-                    .get("cycle")
-                    .and_then(|c| c.get("pr"))
-                    .and_then(Value::as_u64)?,
-                None,
-            ),
-        };
-        let Some(repo) = repo.or_else(|| self.who.repo.clone()) else {
-            return Some(boxes::Completion::Unsettled {
-                note: "boxes-unticked cause=repo-missing".to_owned(),
-                comment: None,
-            });
-        };
-        let merged = boxes::Merged { repo: &repo, pr };
-        Some(boxes::complete(
-            self.settings,
-            Path::new("gh"),
-            self.item(),
-            &merged,
-            cause,
-            done,
-        ))
     }
 
     /// The ground a lane whose work may be over closes on: its item ended
