@@ -1418,6 +1418,46 @@ fn host_wait(run_dir: &Path, poll: Duration, clock: &dyn Clock) {
 /// its holder reads.
 const HOST_RELEASED: &str = "host-released";
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "each host release publisher owns its scratch file until the receipt lands whole"
+)]
+fn publish_host_release(run_dir: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
+    // The executor can finish a provider call while the caller's stop is
+    // publishing. Each stages separately, even if a previous process with
+    // this PID left its scratch behind.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    // The counter only assigns distinct names. It synchronizes no data.
+    let sequence = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
+    let scratch = run_dir.join(format!(
+        ".{HOST_RELEASED}.{}.{now}.{sequence}.part",
+        std::process::id()
+    ));
+    let fail = |error| Error::ValidateUnreadable {
+        read: "run-file",
+        cause: format!("{HOST_RELEASED}: {error}"),
+    };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&scratch)
+        .map_err(fail)?;
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    let published = written.and_then(|()| fs::rename(&scratch, run_dir.join(HOST_RELEASED)));
+    if published.is_err() {
+        let _ = fs::remove_file(&scratch);
+    }
+    published.map_err(fail)
+}
+
 fn host_released(run_dir: &Path) -> bool {
     fs::symlink_metadata(run_dir.join(HOST_RELEASED)).is_ok()
 }
@@ -1479,7 +1519,7 @@ fn host_stop(run_dir: &Path) -> std::result::Result<(), String> {
             && words.contains(&id_word.as_str())
     });
     if out.status.success() && stopped {
-        return atomic(run_dir, HOST_RELEASED, "released=stopped\n")
+        return publish_host_release(run_dir, "released=stopped\n")
             .map_err(|e| failed(&e.to_string()));
     }
     Err(failed(&format!(
@@ -1511,11 +1551,7 @@ pub fn release_ended_hosts(worktree: &Path) -> Result<usize> {
                 &run.dir,
                 &format!("validate-host: host-released released=operator {cause}"),
             )?;
-            atomic(
-                &run.dir,
-                HOST_RELEASED,
-                &format!("released=operator cause={cause}\n"),
-            )?;
+            publish_host_release(&run.dir, &format!("released=operator cause={cause}\n"))?;
             released += 1;
         }
     }
@@ -1685,7 +1721,7 @@ pub fn execute_on_host(run_dir: &Path, host: &str, item: &str, clock: &dyn Clock
     // could not remove, and a hand-back may name a unit it kept: either is
     // a host stop still owed.
     let released = if fetched && kept.is_none() {
-        atomic(run_dir, HOST_RELEASED, "released=handed-back\n")?;
+        publish_host_release(run_dir, "released=handed-back\n")?;
         Ok(())
     } else {
         host_stop(run_dir)

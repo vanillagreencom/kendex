@@ -126,15 +126,7 @@ impl World {
     /// `run` with each key of `unset` left out of the child's environment,
     /// unless `extra` names it.
     fn run_without(&self, args: &[&str], extra: &[(&str, &str)], unset: &[&str]) -> Output {
-        let mut command = support::isolated();
-        command
-            .arg("--state-dir")
-            .arg(&self.state)
-            .args(args)
-            .current_dir(&self.worktree);
-        for (k, v) in self.env() {
-            command.env(k, v);
-        }
+        let mut command = self.command(args);
         for k in unset {
             command.env_remove(k);
         }
@@ -142,6 +134,17 @@ impl World {
             command.env(k, v);
         }
         command.output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> std::process::Command {
+        let mut command = support::isolated();
+        command
+            .arg("--state-dir")
+            .arg(&self.state)
+            .args(args)
+            .current_dir(&self.worktree)
+            .envs(self.env());
+        command
     }
 
     fn start(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
@@ -7629,6 +7632,154 @@ fn a_stop_of_a_live_host_run_ends_it_on_its_host() {
         !lane.unit().exists(),
         "the host's run is stopped and its unit removed"
     );
+}
+
+fn build_receipt_rename_gate(root: &Path, library: &Path) {
+    let source = root.join("receipt-rename-gate.c");
+    // GNU's loader interposes rename, and RTLD_NEXT delegates to libc.
+    // https://man7.org/linux/man-pages/man3/dlsym.3.html
+    fs::write(
+        &source,
+        r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+// The loader has already loaded this library. Keep it out of child commands.
+__attribute__((constructor))
+static void local_process_only(void) {
+    unsetenv("LD_PRELOAD");
+}
+
+int rename(const char *from, const char *to) {
+    int (*publish)(const char *, const char *) = dlsym(RTLD_NEXT, "rename");
+    if (publish == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    const char *receipt = getenv("ORCH_TEST_RECEIPT");
+    if (receipt == NULL || strcmp(to, receipt) != 0)
+        return publish(from, to);
+
+    const char *ready = getenv("ORCH_TEST_RENAME_READY");
+    const char *peer = getenv("ORCH_TEST_RENAME_PEER");
+    if (ready == NULL || peer == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (access(from, F_OK) != 0 || mkdir(ready, 0700) != 0)
+        return -1;
+
+    const struct timespec tick = { .tv_nsec = 10000000 };
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        if (access(peer, F_OK) == 0)
+            return publish(from, to);
+        if (errno != ENOENT)
+            return -1;
+        nanosleep(&tick, NULL);
+    }
+    errno = ETIMEDOUT;
+    return -1;
+}
+"#,
+    )
+    .unwrap();
+    let compiled = program("cc")
+        .args(["-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-o"])
+        .arg(library)
+        .arg(source)
+        .arg("-ldl")
+        .output()
+        .unwrap();
+    assert!(compiled.status.success(), "cc: {}", stderr(&compiled));
+}
+
+/// Both callers receive successful host stop answers. On GNU Linux each
+/// holds its staged receipt until its peer also reaches publication.
+#[test]
+fn overlapping_host_stops_both_publish_the_release_receipt() {
+    let lane = HostLane::new(LONG_COMMAND);
+    let provider = lane.host.provider();
+    let gate = lane.w.root.join("release-gate");
+    fs::create_dir(&gate).unwrap();
+    let shim = lane.w.root.join("gated-provider");
+    support::write_executable(
+        &shim,
+        r#"#!/bin/bash
+if [[ $1 != validate || ${!#} != --stop ]]; then
+    exec "$RELEASE_PROVIDER" "$@"
+fi
+answer=$("$RELEASE_PROVIDER" "$@") || exit $?
+: > "$RELEASE_GATE/ready-$$"
+deadline=$((SECONDS + 30))
+while (( SECONDS < deadline )); do
+    set -- "$RELEASE_GATE"/ready-*
+    if (( $# == 2 )); then
+        printf '%s\n' "$answer"
+        exit 0
+    fi
+    sleep 0.02
+done
+exit 1
+"#,
+    );
+    let shim = shim.to_str().unwrap();
+    let extra = [
+        ("RELEASE_PROVIDER", provider.as_str()),
+        ("RELEASE_GATE", gate.to_str().unwrap()),
+    ];
+    let mut stop_command = lane
+        .w
+        .command(&["validate", "stop", "--run-dir", &lane.dir]);
+    stop_command
+        .envs(extra)
+        .env("ORCH_VALIDATE_HOST", shim)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut executor_env = extra.to_vec();
+    let receipt = Path::new(&lane.dir).join("host-released");
+    let library = lane.w.root.join("receipt-rename-gate.so");
+    let executor_at_rename = lane.w.root.join("executor-at-rename");
+    let stop_at_rename = lane.w.root.join("stop-at-rename");
+    let gate_publication = cfg!(all(target_os = "linux", target_env = "gnu"));
+    if gate_publication {
+        build_receipt_rename_gate(&lane.w.root, &library);
+        let rename_env = |ready, peer| {
+            [
+                ("LD_PRELOAD", library.to_str().unwrap()),
+                ("ORCH_TEST_RECEIPT", receipt.to_str().unwrap()),
+                ("ORCH_TEST_RENAME_READY", ready),
+                ("ORCH_TEST_RENAME_PEER", peer),
+            ]
+        };
+        let executor_ready = executor_at_rename.to_str().unwrap();
+        let stop_ready = stop_at_rename.to_str().unwrap();
+        executor_env.extend(rename_env(executor_ready, stop_ready));
+        stop_command.envs(rename_env(stop_ready, executor_ready));
+    }
+    let mut holder = Owned(lane.spawn(shim, "40", &executor_env));
+    until(|| lane.host_run().join("runner").exists());
+    let mut stop = Owned(stop_command.spawn().unwrap());
+    until(|| stop.0.try_wait().unwrap().is_some() && holder.0.try_wait().unwrap().is_some());
+    let status = stop.0.wait().unwrap();
+    let error = std::io::read_to_string(stop.0.stderr.take().unwrap()).unwrap();
+    assert_eq!(holder.0.wait().unwrap().code(), Some(1));
+    assert_eq!(fs::read_dir(&gate).unwrap().count(), 2);
+    if gate_publication {
+        assert!(executor_at_rename.is_dir(), "the executor reached rename");
+        assert!(stop_at_rename.is_dir(), "the explicit stop reached rename");
+    }
+    let log = run_file(&lane.dir, "log");
+    assert_eq!(status.code(), Some(0), "{error}\n{log}");
+    assert!(!log.contains("host-stop-failed"), "{log}");
+    assert_eq!(run_file(&lane.dir, "host-released"), "released=stopped\n");
+    assert!(!lane.unit().exists());
 }
 
 /// Two stops of one unit that overlap, as the executor's own end and the
