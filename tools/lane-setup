@@ -118,14 +118,25 @@ fi
 # gitleaks, which the commit-guards secrets lane runs at every commit and
 # its suite needs. One on PATH that answers `gitleaks dir --help`, the probe
 # the lane makes for the dir scan gitleaks 8.19 added, is kept; a lane with
-# none, or with an older one, gets the pinned release in ~/.local/bin.
+# none, or with an older one, gets the pinned release through ~/.local/bin.
+install_lane_gitleaks() {
+  local dir="$HOME/.local/share/kendex/gitleaks" bin="$HOME/.local/bin" link="$HOME/.local/bin/gitleaks"
+  if [ -d "$link" ] && [ ! -L "$link" ]; then
+    printf 'lane-setup: gitleaks=link-is-directory path=%s\n' "$link" >&2
+    return 1
+  fi
+  skills/commit-guards/scripts/install-gitleaks "$dir"
+  mkdir -p -- "$bin"
+  ln -sfn -- "$dir/gitleaks" "$link"
+}
+
 gitleaks_path=""
 if ! gitleaks_path="$(command -v gitleaks)"; then
   printf 'lane-setup: gitleaks=install reason=missing\n'
-  skills/commit-guards/scripts/install-gitleaks "$HOME/.local/bin"
+  install_lane_gitleaks
 elif ! gitleaks dir --help >/dev/null 2>&1; then
   printf 'lane-setup: gitleaks=install reason=unusable path=%s\n' "$gitleaks_path"
-  skills/commit-guards/scripts/install-gitleaks "$HOME/.local/bin"
+  install_lane_gitleaks
 else
   printf 'lane-setup: gitleaks=skip path=%s\n' "$gitleaks_path"
 fi

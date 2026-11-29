@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Pins scripts/install-gitleaks: it installs the archive its platform maps to
-# only when the archive matches the pinned SHA-256, leaves a current install
-# alone, rides out a release outage of minutes but not one past its window,
+# only when the archive and binary match their pinned SHA-256s, reuses only
+# verified cached bytes, clears other entries from DIR, and rides out a release
+# outage of minutes but not one past its window. It refuses
 # and refuses an unpinned platform, a failed download or a dash-led DIR;
 # -h/--help and a dash-led DIR create and download nothing. The release
 # server is a fake curl serving a fixture archive on a virtual clock, so the
 # retry window passes without sleeping; the rows that install run a
-# disposable copy of the script whose pins name that archive's digest.
+# disposable copy of the script with fixture archive and executable pins.
 set -euo pipefail
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -36,12 +37,17 @@ mkdir -p "$TMP_ROOT/archive"
 printf '#!/bin/sh\n[ "$1" = version ] && echo 8.30.1\n' >"$TMP_ROOT/archive/gitleaks"
 chmod +x "$TMP_ROOT/archive/gitleaks"
 tar -czf "$TMP_ROOT/fixture.tar.gz" -C "$TMP_ROOT/archive" gitleaks
-if command -v sha256sum >/dev/null 2>&1; then
-  FIXTURE_SHA="$(sha256sum "$TMP_ROOT/fixture.tar.gz")"
-else
-  FIXTURE_SHA="$(shasum -a 256 "$TMP_ROOT/fixture.tar.gz")"
-fi
-FIXTURE_SHA="${FIXTURE_SHA%% *}"
+fixture_sha() {
+  local line
+  if command -v sha256sum >/dev/null 2>&1; then
+    line="$(sha256sum <"$1")" || return 1
+  else
+    line="$(shasum -a 256 <"$1")" || return 1
+  fi
+  printf '%s\n' "${line%% *}"
+}
+FIXTURE_SHA="$(fixture_sha "$TMP_ROOT/fixture.tar.gz")"
+FIXTURE_BINARY_SHA="$(fixture_sha "$TMP_ROOT/archive/gitleaks")"
 
 # The fakes: curl logs the URL, then answers each attempt by the virtual
 # second it starts: a stalled endpoint before STALL_SECS, OUTAGE_STATUS (504
@@ -154,7 +160,15 @@ copy() {
   chmod +x "$SCRIPT"
 }
 LINUX_PIN=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+LINUX_BINARY_PIN=88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509
 DARWIN_ARM_PIN=b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5
+DARWIN_ARM_BINARY_PIN=ba52fb1bfabbcde42f032afad3d6e0b19dff8ed105229a16e7caa338bbc0e84f
+
+copy_linux_pins() { # NAME [FROM TO]...
+  local name=$1
+  shift
+  copy "$name" "$LINUX_PIN" "$FIXTURE_SHA" "$LINUX_BINARY_PIN" "$FIXTURE_BINARY_SHA" "$@"
+}
 
 CLOCK="$TMP_ROOT/clock"
 CURL_LOG="$TMP_ROOT/curl.log"
@@ -179,22 +193,51 @@ BUDGET_SECS=240
 in_budget() { awk -v b="$BUDGET_SECS" 'END { if (NR == 0) print "no-attempt"; else print ($3 <= b ? "yes" : "no") }' "$TRY_LOG"; }
 
 echo "=== a pinned archive installs once ==="
-copy pinned "$LINUX_PIN" "$FIXTURE_SHA" "$DARWIN_ARM_PIN" "$FIXTURE_SHA"
+copy_linux_pins pinned "$DARWIN_ARM_PIN" "$FIXTURE_SHA" "$DARWIN_ARM_BINARY_PIN" "$FIXTURE_BINARY_SHA"
 D="$TMP_ROOT/fresh"
 assert_eq "an empty directory receives the binary" \
   "rc=0 install-gitleaks: installed=8.30.1:$D/gitleaks" "$(run "$D")"
 assert_eq "the archive is the Linux x64 release" \
   "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" "$(cat "$CURL_LOG")"
 assert_eq "the installed binary answers its version" "8.30.1" "$("$D/gitleaks" version)"
-assert_eq "a current install is left alone" \
+assert_eq "matching cached bytes are reused" \
   "rc=0 install-gitleaks: skip=$D/gitleaks" "$(run "$D")"
 assert_eq "and downloads nothing" "" "$(cat "$CURL_LOG")"
-D="$TMP_ROOT/stale"
-mkdir -p "$D"
-printf '#!/bin/sh\necho 8.0.0\n' >"$D/gitleaks"
-chmod +x "$D/gitleaks"
-assert_eq "another version is replaced" \
-  "rc=0 install-gitleaks: installed=8.30.1:$D/gitleaks" "$(run "$D")"
+OUTSIDE="$TMP_ROOT/outside"
+mkdir -p "$OUTSIDE" "$D/nested"
+printf '%s\n' untouched >"$OUTSIDE/marker"
+printf '%s\n' extra >"$D/extra"
+printf '%s\n' nested >"$D/nested/other"
+ln -s "$OUTSIDE/marker" "$D/.gitleaks.install"
+ln -s "$OUTSIDE" "$D/linked-dir"
+[ -L "$D/.gitleaks.install" ]
+[ -L "$D/linked-dir" ]
+assert_eq "cache cleanup runs even with a valid binary" \
+  "rc=0 install-gitleaks: skip=$D/gitleaks" "$(run "$D")"
+assert_eq "only gitleaks remains after cache reuse" "gitleaks" "$(ls -A -- "$D")"
+assert_eq "cache cleanup preserves the linked-to file and directory" "marker:untouched" \
+  "$(ls -A -- "$OUTSIDE"):$(cat -- "$OUTSIDE/marker")"
+
+EXEC_LOG="$TMP_ROOT/cached-exec"
+for kind in tampered symlink directory; do
+  D="$TMP_ROOT/$kind"
+  mkdir -p "$D"
+  case "$kind" in
+    tampered)
+      printf '#!/bin/sh\nprintf "ran\\n" >"$CACHED_EXEC_LOG"\necho 8.30.1\n' >"$D/gitleaks"
+      chmod +x "$D/gitleaks" ;;
+    symlink)
+      ln -s "$TMP_ROOT/archive/gitleaks" "$D/gitleaks"
+      [ -L "$D/gitleaks" ] ;;
+    directory) mkdir -p "$D/gitleaks/nested" ;;
+  esac
+  assert_eq "a $kind target is replaced from the pinned archive" \
+    "rc=0 install-gitleaks: installed=8.30.1:$D/gitleaks" "$(run "$D" CACHED_EXEC_LOG="$EXEC_LOG")"
+  assert_eq "the $kind target becomes an executable file with the pinned bytes" "yes" \
+    "$([ ! -L "$D/gitleaks" ] && [ -f "$D/gitleaks" ] && [ -x "$D/gitleaks" ] && cmp -s "$D/gitleaks" "$TMP_ROOT/archive/gitleaks" && echo yes || echo no)"
+done
+assert_eq "the tampered binary that reports the pinned version never runs" "absent" \
+  "$([ -e "$EXEC_LOG" ] && echo present || echo absent)"
 D="$TMP_ROOT/darwin"
 assert_eq "an arm64 Mac receives the binary" \
   "rc=0 install-gitleaks: installed=8.30.1:$D/gitleaks" "$(run "$D" UNAME_S=Darwin UNAME_M=arm64)"
@@ -208,7 +251,24 @@ D="$TMP_ROOT/mismatch"
 assert_eq "an archive off its pinned digest is refused" \
   "rc=1 install-gitleaks: checksum=gitleaks_8.30.1_linux_x64.tar.gz" "$(run "$D")"
 assert_eq "and leaves no binary" "absent" "$([ -e "$D/gitleaks" ] && echo present || echo absent)"
+copy archive-only "$LINUX_PIN" "$FIXTURE_SHA"
+D="$TMP_ROOT/binary-mismatch"
+assert_eq "an archive on its pin with the wrong executable is refused" \
+  "rc=1 install-gitleaks: binary-checksum=gitleaks_8.30.1_linux_x64.tar.gz" "$(run "$D")"
+assert_eq "and leaves no binary" "absent" "$([ -e "$D/gitleaks" ] && echo present || echo absent)"
 SCRIPT="$PINNED"
+D="$TMP_ROOT/restored-link"
+ln -s "$OUTSIDE" "$D"
+[ -L "$D" ]
+assert_eq "a symlink destination with trailing slash is refused" \
+  "rc=1 install-gitleaks: install-dir=$D" "$(run "$D/")"
+assert_eq "and leaves its target alone" "marker:untouched" "$(ls -A -- "$OUTSIDE"):$(cat -- "$OUTSIDE/marker")"
+D="$TMP_ROOT/bin"
+mkdir -p "$D"
+printf '%s\n' shared >"$D/tool"
+assert_eq "a shared bin directory is refused" \
+  "rc=1 install-gitleaks: install-dir=$D" "$(run "$D")"
+assert_eq "and leaves its tools alone" "tool:shared" "$(ls -A -- "$D"):$(cat -- "$D/tool")"
 D="$TMP_ROOT/bsd"
 assert_eq "an operating system with no pin is refused" \
   "rc=1 install-gitleaks: platform=FreeBSD" "$(run "$D" UNAME_S=FreeBSD)"
@@ -281,12 +341,9 @@ for row in "-h|rc=0 install-gitleaks: usage=help" "--help|rc=0 install-gitleaks:
 done
 
 echo "=== must-fail controls ==="
-copy no-check '[ "$got" = "$want" ] ||' 'true ||'
+copy no-check "$LINUX_BINARY_PIN" "$FIXTURE_BINARY_SHA" '[ "$got" = "$want" ] ||' 'true ||'
 assert_eq "control: without the digest comparison an archive off its pin installs" \
   "rc=0 install-gitleaks: installed=8.30.1:$TMP_ROOT/no-check-dir/gitleaks" "$(run "$TMP_ROOT/no-check-dir")"
-copy no-skip "$LINUX_PIN" "$FIXTURE_SHA" 'if [ "$current" = "$VERSION" ]; then' 'if false; then'
-assert_eq "control: without the version check a current install downloads again" \
-  "rc=0 install-gitleaks: installed=8.30.1:$TMP_ROOT/fresh/gitleaks" "$(run "$TMP_ROOT/fresh")"
 copy arch-map 'aarch64 | arm64) arch=arm64 ;;' 'aarch64 | arm64) arch=x64 ;;'
 run "$TMP_ROOT/arch-map-dir" UNAME_S=Darwin UNAME_M=arm64 >/dev/null
 assert_eq "control: a wrong architecture map fetches the wrong release" \
@@ -295,30 +352,30 @@ assert_eq "control: a wrong architecture map fetches the wrong release" \
 copy no-help '-h | --help) say usage help;' '--never) say usage help;'
 assert_eq "control: without the help case --help is refused as a dash-led DIR" \
   "rc=2 install-gitleaks: usage=--help cwd=[] fetched=[]" "$(in_cwd "$TMP_ROOT/no-help-cwd" --help)"
-copy no-dash "$LINUX_PIN" "$FIXTURE_SHA" '-*) say usage "$1"' '--never) say usage "$1"'
+copy_linux_pins no-dash '-*) say usage "$1"' '--never) say usage "$1"'
 in_cwd "$TMP_ROOT/no-dash-cwd" -gitleaks >/dev/null
 assert_eq "control: without the dash-led refusal the DIR is created and the release fetched" \
   "-gitleaks https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" \
   "$(ls -A -- "$TMP_ROOT/no-dash-cwd") $(cat -- "$CURL_LOG")"
-copy curl-only "$LINUX_PIN" "$FIXTURE_SHA" \
+copy_linux_pins curl-only \
   'curl -fsSL' 'curl -fsSL --retry "$RETRY_SECS" --retry-delay "$RETRY_DELAY_SECS" --retry-max-time "$RETRY_SECS"' \
   'case "$code:$rc" in' 'case curl-only in'
 assert_eq "control: the pre-fix curl-only retry refuses the recovering HTTP 500/exit 56" \
   "rc=1 install-gitleaks: download=gitleaks_8.30.1_linux_x64.tar.gz" \
   "$(run "$TMP_ROOT/curl-only-dir" OUTAGE_SECS=120 OUTAGE_STATUS=500 OUTAGE_EXIT=56)"
-copy no-max "$LINUX_PIN" "$FIXTURE_SHA" '[ "$elapsed" -lt "$RETRY_SECS" ] || break' 'true || break'
+copy_linux_pins no-max '[ "$elapsed" -lt "$RETRY_SECS" ] || break' 'true || break'
 run "$TMP_ROOT/no-max-dir" OUTAGE_SECS=300 >/dev/null
 assert_eq "control: without the window a long outage retries past the budget" "no" "$(in_budget)"
-copy long-delay "$LINUX_PIN" "$FIXTURE_SHA" 'sleep "$RETRY_DELAY_SECS"' 'sleep 600'
+copy_linux_pins long-delay 'sleep "$RETRY_DELAY_SECS"' 'sleep 600'
 run "$TMP_ROOT/long-delay-dir" OUTAGE_SECS=100000 >/dev/null
 assert_eq "control: an unbounded retry delay overshoots the budget" "no" "$(in_budget)"
-copy no-attempt-max "$LINUX_PIN" "$FIXTURE_SHA" ' --max-time "$ATTEMPT_SECS"' ''
+copy_linux_pins no-attempt-max ' --max-time "$ATTEMPT_SECS"' ''
 run "$TMP_ROOT/no-attempt-max-dir" STALL_SECS=100000 >/dev/null
 assert_eq "control: without a per-attempt max time a stalled endpoint hangs past the budget" "no" "$(in_budget)"
-copy long-window "$LINUX_PIN" "$FIXTURE_SHA" 'RETRY_SECS=150' 'RETRY_SECS=3000'
+copy_linux_pins long-window 'RETRY_SECS=150' 'RETRY_SECS=3000'
 run "$TMP_ROOT/long-window-dir" OUTAGE_SECS=100000 >/dev/null
 assert_eq "control: a window of 3000 s retries past the budget" "no" "$(in_budget)"
-copy no-status "$LINUX_PIN" "$FIXTURE_SHA" 'last HTTP status ${code:-000}' 'last HTTP status unread'
+copy_linux_pins no-status 'last HTTP status ${code:-000}' 'last HTTP status unread'
 run "$TMP_ROOT/no-status-dir" OUTAGE_SECS=100000 >/dev/null
 assert_eq "control: an explanation without the status does not name 504" "" "$(last_status)"
 
