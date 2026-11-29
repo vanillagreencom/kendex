@@ -1157,6 +1157,9 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                 cell(&row)
             ));
         }
+    } else {
+        lane_blockers
+            .push("- Unread open pull requests; source: heartbeat; no completed reading.\n".into());
     }
     let blocked = !lane_blockers.is_empty();
     for line in lane_blockers {

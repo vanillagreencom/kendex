@@ -87,7 +87,11 @@ pub struct Context {
 }
 
 pub fn body<'a>(ctx: Context) -> Body<'a> {
-    Box::new(move |tick: &Tick| Ok(run(&ctx, tick)))
+    with_recovery(None, ctx)
+}
+
+fn with_recovery<'a>(mut recovery: Option<String>, ctx: Context) -> Body<'a> {
+    Box::new(move |tick: &Tick| Ok(run(&ctx, tick, recovery.take())))
 }
 
 /// Register the body on `runner`, replacing the runner's
@@ -111,7 +115,9 @@ pub fn register(
     verifying: Lines,
     env: &Env,
     locking: Locking,
+    recovery: Option<String>,
 ) {
+    let body = |ctx| with_recovery(recovery, ctx);
     runner.register(
         crate::schedule::Duty::Heartbeat,
         body(Context {
@@ -141,6 +147,7 @@ fn note(what: &str, cause: &str) {
 
 pub(super) const OPEN_ROW: &str = "open-pr-idle";
 const IDLE_BOUND: u64 = 12 * 60 * 60;
+type Lanes<'a> = BTreeMap<&'a str, (&'a Lane, bool)>;
 
 #[derive(Deserialize)]
 struct OpenPull {
@@ -159,14 +166,18 @@ fn owns_pull(lane: &Lane, pull: &Pull, repo: &str, primary_repo: Option<&str>) -
         .filter(|(known, _)| known.eq_ignore_ascii_case(repo))
         .map(|(_, n)| *n);
     let owner = repo.split('/').next().unwrap_or(repo);
-    lane_repo.is_some_and(|known| known.eq_ignore_ascii_case(repo))
-        && github::lane_own(pull, &lane.item, owner, number)
+    let here = |known: &str| known.eq_ignore_ascii_case(repo);
+    (lane_repo.is_some_and(here) && github::lane_own(pull, &lane.item, owner, number))
+        || lane.carried.iter().any(|item| {
+            item.repo.as_deref().or(lane_repo).is_some_and(here)
+                && github::lane_own(pull, &item.item, owner, None)
+        })
 }
 
 fn open_lines(
     ctx: &Context,
     repo: &str,
-    lanes: Option<&BTreeMap<&str, &Lane>>,
+    lanes: Option<&Lanes<'_>>,
     bot_fix: &BTreeMap<String, String>,
     now: u64,
     idle: &mut Vec<String>,
@@ -195,25 +206,33 @@ fn open_lines(
         let mut owners = lanes
             .into_iter()
             .flat_map(BTreeMap::values)
-            .filter(|lane| owns_pull(lane, &pull, repo, primary));
-        let (status, item, without_worker) = match (owners.next(), owners.next()) {
-            (None, _) if lanes.is_none() => ("unread", "-", false),
-            (None, _) => ("none", "-", true),
-            (Some(lane), None) => (
-                lane.status.word(),
-                lane.item.as_str(),
-                !lane.status.in_flight(),
+            .filter(|(lane, _)| owns_pull(lane, &pull, repo, primary));
+        let (status, item, active, cause) = match (owners.next(), owners.next()) {
+            (None, _) if lanes.is_none() => ("unread", "-", false, ""),
+            (None, _) => ("none", "-", false, ""),
+            (Some((lane, active)), None) => {
+                let cause = if !active && lane.status.in_flight() {
+                    " cause=lane-ended"
+                } else {
+                    ""
+                };
+                (lane.status.word(), lane.item.as_str(), *active, cause)
+            }
+            (Some((_, first)), Some((_, second))) => (
+                "ambiguous",
+                "-",
+                *first || *second || owners.any(|(_, active)| *active),
+                "",
             ),
-            (Some(_), Some(_)) => ("ambiguous", "-", false),
         };
         let age_word = age.map_or_else(|| "unread".to_owned(), |age| format!("{age}s"));
-        let facts = format!("idle={age_word} lane={status} item={item}");
+        let facts = format!("idle={age_word} lane={status} item={item}{cause}");
         let row = match bot_fix.get(&key) {
             Some(alerts) => format!("{repo}\tbot-fix pr={number} alert={alerts}"),
             None => format!("{repo}\t{number}\t{}\t{}", pull.head.branch, pull.title),
         };
         lines.push(format!("{row}\t{facts}"));
-        if without_worker && age.is_some_and(|age| age >= IDLE_BOUND) {
+        if lanes.is_some() && !active && age.is_some_and(|age| age >= IDLE_BOUND) {
             let row = format!("{key} {facts}");
             lines.push(format!("open-pr-idle {row}"));
             idle.push(row);
@@ -429,7 +448,7 @@ fn owed_line(
     clippy::disallowed_methods,
     reason = "the heartbeat's one construction of the kernel host for the owed verdicts' occupancy read; the judge acts on nothing"
 )]
-fn run(ctx: &Context, tick: &Tick) -> Produced {
+fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
     // The occupancy reader the owed verdicts' judge charges live lanes
     // through, as the overseer duty's walk and the `lane pick` verb
     // build it.
@@ -496,23 +515,33 @@ fn run(ctx: &Context, tick: &Tick) -> Produced {
             fail(format!("ended-lanes-unread cause={e}"));
         }
     }
+    let mut lanes: Option<Lanes<'_>> = fleet.as_ref().ok().map(|fleet| {
+        fleet
+            .lanes
+            .iter()
+            .map(|lane| (lane.item.as_str(), (lane, lane.status.in_flight())))
+            .collect()
+    });
+    for event in &events {
+        if let Event::LaneEnded { item, .. } = event
+            && let Some((_, active)) = lanes
+                .as_mut()
+                .and_then(|lanes| lanes.get_mut(item.as_str()))
+        {
+            *active = false;
+        }
+    }
     events.push(Event::Heartbeat {
         loops: ctx.max_loops,
         interval: ctx.interval,
         since: ctx.since.clone(),
     });
     let mut body = |line: String| events.push(Event::Body { line });
+    recovery.into_iter().for_each(&mut body);
     let bot_fix = github
         .as_ref()
         .map(|g| g.bot_fix.clone())
         .unwrap_or_default();
-    let lanes = fleet.as_ref().ok().map(|fleet| {
-        fleet
-            .lanes
-            .iter()
-            .map(|lane| (lane.item.as_str(), lane))
-            .collect()
-    });
     let mut idle = Vec::new();
     if lanes.is_none() {
         idle.push("Fleet lane status unread".to_owned());

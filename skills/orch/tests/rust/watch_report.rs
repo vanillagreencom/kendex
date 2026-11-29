@@ -1655,14 +1655,18 @@ fn heartbeat_and_report_name_idle_pull_requests_with_their_last_lane() {
     let mut fleet = world.fleet();
     fleet["lanes"] = json!([
         {"item":"KEN-1","status":"done"},
-        {"item":"KEN-1","status":"running","pending_pr":{"repo":"owner/repo","pr":1}},
+        {"item":"KEN-1","status":"running","pending_pr":{"repo":"owner/repo","pr":1},"carried":[
+            {"item":"KEN-12","repo":"owner/repo","at":"2026-10-01T12:00:00Z"},
+            {"item":"KEN-13","repo":"other/repo","at":"2026-10-01T12:00:00Z"}
+        ]},
         {"item":"KEN-2","status":"parked","parked":{"repo":"owner/repo","pr":2}},
         {"item":"KEN-3","status":"stopped"},
         {"item":"KEN-4","status":"stopped"},
         {"item":"KEN-6","status":"stopped"},
         {"item":"KEN-7","status":"running","pending_pr":{"repo":"owner/repo","pr":70}},
         {"item":"KEN-8","status":"running","repo":"other/repo","pending_pr":{"repo":"other/repo","pr":7}},
-        {"item":"KEN-9","status":"preparing","pending_pr":{"repo":"owner/repo","pr":9}}
+        {"item":"KEN-9","status":"preparing","pending_pr":{"repo":"owner/repo","pr":9}},
+        {"item":"KEN-10","status":"running","pending_pr":{"repo":"owner/repo","pr":10}}
     ]);
     for lane in fleet["lanes"].as_array_mut().unwrap() {
         lane["mail_root"] = json!(world.path());
@@ -1744,6 +1748,39 @@ fn heartbeat_and_report_name_idle_pull_requests_with_their_last_lane() {
             "KEN-9",
             false,
         ),
+        (
+            10, "ken-10", "ended", old, "43200s", "running", "KEN-10", true,
+        ),
+        (
+            11,
+            "ken-6",
+            "fix(ken-4): stopped owners",
+            old,
+            "43200s",
+            "ambiguous",
+            "-",
+            true,
+        ),
+        (
+            12,
+            "feature",
+            "fix(ken-12): carried",
+            old,
+            "43200s",
+            "running",
+            "KEN-1",
+            false,
+        ),
+        (
+            13,
+            "ken-13",
+            "carried elsewhere",
+            old,
+            "43200s",
+            "none",
+            "-",
+            true,
+        ),
     ];
     let pulls: Vec<Value> = cases.iter().map(|(number, branch, title, updated_at, ..)| {
         json!({"number":number,"state":"open","title":title,"updated_at":updated_at,
@@ -1774,14 +1811,30 @@ fn heartbeat_and_report_name_idle_pull_requests_with_their_last_lane() {
     });
     let mut baseline = Baseline::default();
     let clock = FakeClock::new();
+    let report = world.report_context();
+    let initial = report::render(&report, now).unwrap();
+    assert!(
+        section(&initial, "Blocked")
+            .contains("- Unread open pull requests; source: heartbeat; no completed reading."),
+        "{initial}"
+    );
+    baseline.apply(watch::Change::Set {
+        kind: "lane-exited".into(),
+        identity: "KEN-10".into(),
+        value: "%1|reported".into(),
+    });
     let run = pass(Duty::Heartbeat, &mut heartbeat, &mut baseline, &clock, now).unwrap();
     let log = rendered(&run);
     baseline.store(&world.paths().baseline).unwrap();
-    let report = world.report_context();
     let body = report::render(&report, now + 60).unwrap();
     let blocked = section(&body, "Blocked");
     for (number, branch, title, _, age, status, item, idle) in cases {
-        let facts = format!("idle={age} lane={status} item={item}");
+        let cause = if number == 10 {
+            " cause=lane-ended"
+        } else {
+            ""
+        };
+        let facts = format!("idle={age} lane={status} item={item}{cause}");
         let row = if number == 5 {
             "owner/repo\tbot-fix pr=5 alert=alert-42".to_owned()
         } else {
@@ -1823,11 +1876,10 @@ fn heartbeat_and_report_name_idle_pull_requests_with_their_last_lane() {
     .unwrap();
     assert!(rendered(&run).contains(&"owner/repo\topen-prs empty".to_owned()));
     baseline.store(&world.paths().baseline).unwrap();
+    fleet["lanes"] = json!([]);
+    world.write_fleet(&fleet);
     let body = report::render(&report, now + 241).unwrap();
-    assert!(
-        !section(&body, "Blocked").contains("source: heartbeat"),
-        "{body}"
-    );
+    assert!(section(&body, "Blocked").starts_with("- None;"), "{body}");
 }
 
 /// One listing record as the recorded accounts world wrote it: `-` for
@@ -4630,7 +4682,7 @@ esac
     );
     for line in [
         r#"Post-merge checks waiting: unread (refused tracker-list-failed: [("read", "statuses"), ("exit", "exit status: 1"), ("cause", "")]); source: the tracker duty's verifying read; as of "#,
-        "Blocked\n```\n\n- None; source: lane status of every active lane, each lane's post-PR stop and the standing launch holds; as of ",
+        "Blocked\n```\n\n- Unread open pull requests; source: heartbeat; no completed reading.",
         "Linked issues created\n```\n\n- None; source: Linear, all teams; window: 2026-09-29T06:00:00Z to ",
     ] {
         assert!(body.contains(line), "{line}\n{body}");
@@ -4937,6 +4989,7 @@ fn report_render_lists_the_verifying_items_its_own_tracker_read_finds() {
 fn report_blocked_reads_none_only_when_every_active_lane_was_read() {
     let world = World::new();
     let _ = world.report_context();
+    completed_empty_heartbeat(&world);
     world.plant("gh.json", &json!({}));
     let server = Server::start(world.path(), "fleet");
     let pane = server.open_window("gh-2", world.path(), "bash --norc --noprofile");
@@ -5016,6 +5069,16 @@ fn report_blocked_reads_none_only_when_every_active_lane_was_read() {
     }
 }
 
+fn completed_empty_heartbeat(world: &World) {
+    let mut baseline = Baseline::default();
+    baseline.apply(watch::Change::Set {
+        kind: "open-pr-idle".into(),
+        identity: "fleet".into(),
+        value: json!([epoch("2026-10-01T12:00:00Z"), []]).to_string(),
+    });
+    baseline.store(&world.paths().baseline).unwrap();
+}
+
 #[test]
 fn report_blocked_names_a_post_pr_stop_whose_item_cannot_be_read() {
     let world = World::new();
@@ -5041,7 +5104,7 @@ fn report_blocked_names_a_post_pr_stop_whose_item_cannot_be_read() {
     );
     let blocked = section(&body, "Blocked").trim();
     assert!(
-        blocked.starts_with("- Unread for KEN-2: post_pr_stop unread; source: lane status; as of "),
+        blocked.contains("- Unread for KEN-2: post_pr_stop unread; source: lane status; as of "),
         "{blocked}"
     );
 }
@@ -5340,6 +5403,7 @@ fn report_in_progress_names_open_and_merged_pull_requests() {
 #[test]
 fn report_blocked_names_each_standing_launch_hold_in_force() {
     let world = World::new();
+    completed_empty_heartbeat(&world);
     let row = |id: &str, end: &str, holds: Value| {
         let mut row = json!({"at":"2026-10-01T06:00:00Z","id":id,"scope":"fleet","end":end,
             "text":format!("hold launches for {id}")});

@@ -2668,16 +2668,25 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
             interval,
             max_loops,
             since,
-            repos,
+            mut repos,
             credential_selected,
             fresh,
             reach: _,
         } => {
-            let repos = watch_repos(repos, &settings)?;
+            let origin = repos
+                .is_empty()
+                .then(|| watch_origin(&settings))
+                .transpose()?;
             if !credential_selected {
                 ready::admit(ready::Duty::Watch, &settings)?;
                 return Err(reexec_with_github_auth(&settings));
             }
+            let recovery = origin.map(|repo| {
+                let line = format!("watch-repo-recovered repo={repo} source=origin");
+                let _ = writeln!(std::io::stderr(), "{line}");
+                repos.push(repo);
+                line
+            });
             watch::github::install_sign_in(&settings.roots.project);
             let path = target_path(&target, &settings);
             let paths = watch::Paths::of(&path)?;
@@ -2751,6 +2760,7 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 verifying,
                 &env,
                 locking,
+                recovery,
             );
             watch::report::register(&mut runner, &path, &settings, repos.clone(), shared.clone());
             watch::retention::register(&mut runner, &path, &settings, locking)?;
@@ -2794,11 +2804,14 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
             let path = target_path(&target, &settings);
             let program = watch_program(flags)?;
             if foreground {
-                let words = recorded_run_words(&path, &settings)?;
+                let words = recorded_run_words(&path)?;
                 let argv = effects::watch_argv(&path, &settings, &program, &words)?;
                 return Err(become_watch(&argv));
             }
-            let words = run_words(interval, max_loops, since, watch_repos(repos, &settings)?);
+            if repos.is_empty() {
+                watch_origin(&settings)?;
+            }
+            let words = run_words(interval, max_loops, since, repos);
             let name = format!("watch-{}", Env::system()?.iso().replace(['-', ':'], ""));
             let (launch, record) = effects::start_watch(&path, &settings, &program, &words, &name)?;
             launched(&launch, &record)
@@ -2837,7 +2850,7 @@ fn watch_program(flags: &Flags) -> Result<Vec<String>> {
 /// `watch run`'s flag words as the last claimed runner beside the fleet
 /// state at `path` recorded them: what a restart's watch runs with.
 /// Refuses `watch-flags-unrecorded` where no runner has recorded any.
-fn recorded_run_words(path: &Path, settings: &Settings) -> Result<Vec<String>> {
+fn recorded_run_words(path: &Path) -> Result<Vec<String>> {
     let paths = watch::Paths::of(path)?;
     let Some(recorded) = watch::claim::read_flags(&paths)? else {
         return Err(orch_runtime::error::WatchError::FlagsUnrecorded { path: paths.flags }.into());
@@ -2846,17 +2859,14 @@ fn recorded_run_words(path: &Path, settings: &Settings) -> Result<Vec<String>> {
         Some(recorded.interval),
         Some(recorded.max_loops),
         recorded.since,
-        watch_repos(recorded.repos, settings)?,
+        recorded.repos,
     ))
 }
 
-fn watch_repos(repos: Vec<String>, settings: &Settings) -> Result<Vec<String>> {
-    if !repos.is_empty() {
-        return Ok(repos);
-    }
+fn watch_origin(settings: &Settings) -> Result<String> {
     let project = &settings.roots.project;
     match orch_runtime::repo::origin(&orch_runtime::repo::resolver(project), project) {
-        Ok(repo) => Ok(vec![repo]),
+        Ok(repo) => Ok(repo),
         Err(cause) => Err(agent_runtime::Error::refused(
             "watch-repo-unresolved",
             &[
@@ -3840,8 +3850,7 @@ fn resume_controller(
     let settings = on_recorded_server(settings, &path)?;
     let choice = agent_runtime::controller::successor::resumed(&settings.launch, &path)?;
     // The start's companion reach adds the mailbox and server words.
-    let recorded = recorded_run_words(&path, &settings)?;
-    let words = effects::watch_words(&path, &watch_program(flags)?, &recorded);
+    let words = effects::watch_words(&path, &watch_program(flags)?, &recorded_run_words(&path)?);
     let mut start: StartController = serde_json::from_value(serde_json::json!({
         "controller": choice["successor"],
         "watch": words,

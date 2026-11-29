@@ -2624,14 +2624,16 @@ fn await_github_pass(
     }
 }
 
-fn stop_watch(state_dir: &Path, mut child: Owned) {
+fn stop_watch(state_dir: &Path, child: Owned) -> std::process::Output {
     let stop = watch_cmd(state_dir, &["watch", "stop", "--fleet"]);
     assert!(
         reply(&stop)["ok"].as_bool().unwrap_or(false),
         "{}",
         stderr(&stop)
     );
-    assert!(child.0.wait().unwrap().success());
+    let out = output(child);
+    assert!(out.status.success(), "{}", stderr(&out));
+    out
 }
 
 fn lines_of(path: &Path) -> Vec<String> {
@@ -3259,7 +3261,7 @@ fn a_foreground_watch_with_empty_recorded_repos_recovers_from_checkout_origin() 
     let init = watch_cmd(&state_dir, &["state", "init", "--fleet"]);
     assert!(init.status.success(), "init: {}", stderr(&init));
     let paths = paths_in(&state_dir);
-    let recorded = r#"{"interval":600,"max_loops":3,"since":null,"repos":[]}"#;
+    let recorded = r#"{"interval":1,"max_loops":1,"since":null,"repos":[]}"#;
     std::fs::write(&paths.flags, recorded).unwrap();
     let out = bounded_output(
         Owned(foreground_start(&state_dir).spawn().unwrap()),
@@ -3295,7 +3297,7 @@ fn a_foreground_watch_with_empty_recorded_repos_recovers_from_checkout_origin() 
             .unwrap(),
     );
     await_claim(&mut child, &paths);
-    let expected = json!({"interval":600,"max_loops":3,"since":null,"repos":["owner/checkout"]});
+    let expected = json!({"interval":1,"max_loops":1,"since":null,"repos":["owner/checkout"]});
     await_lines(
         &mut child,
         &paths.flags,
@@ -3304,7 +3306,35 @@ fn a_foreground_watch_with_empty_recorded_repos_recovers_from_checkout_origin() 
             serde_json::from_str::<Value>(&lines.join("\n")).is_ok_and(|flags| flags == expected)
         },
     );
-    stop_watch(&state_dir, child);
+    let log = await_lines(&mut child, &paths.log, "two heartbeats", |lines| {
+        lines
+            .iter()
+            .filter(|line| line.starts_with("EVENT heartbeat "))
+            .count()
+            >= 2
+    });
+    let recovered = "watch-repo-recovered repo=owner/checkout source=origin";
+    let first = log
+        .iter()
+        .position(|line| line.starts_with("EVENT heartbeat "))
+        .unwrap();
+    assert_eq!(
+        log.get(first + 1).map(String::as_str),
+        Some(recovered),
+        "{log:?}"
+    );
+    assert_eq!(
+        log.iter().filter(|line| *line == recovered).count(),
+        1,
+        "{log:?}"
+    );
+    let out = stop_watch(&state_dir, child);
+    let err = stderr(&out);
+    assert_eq!(
+        err.lines().filter(|line| *line == recovered).count(),
+        1,
+        "{err}"
+    );
 }
 
 /// The key agent-runtime's `lib/key.sh` reads for the crate at `crate_dir`:
