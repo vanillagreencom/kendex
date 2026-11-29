@@ -4,12 +4,13 @@
 # One regex decides: a `pkill` or `killall` word at a word edge, wherever in
 # the command it stands. The verb, its edge and the rest of the command are
 # each varied below, so a change that dropped one of them reds here rather
-# than scoring on the others. `kill`, `pgrep` and `ps` are the control side:
-# the commands the refusal sends the caller to must pass.
+# than scoring on the others. `kill`, `pgrep` and `ps` are controls for
+# the limits of the scan.
 #
 # Every refusal opens with `block-argv-kill: <key>=<value>`, and that line is
 # the contract: the first-line table below pins the key and the value of each
-# condition beside its exit status, and the English under it is not asserted.
+# condition beside its exit status. Process and tmux stop refusals also
+# carry a keyed action for the calling agent.
 #
 # HOOK_UNDER_TEST overrides the script under test so the must-fail controls
 # (a no-op hook, an always-block hook) run against these assertions.
@@ -74,7 +75,10 @@ PAYLOAD_TOOLS=jq,cat
 . "$TEST_DIR/lib/payload-rows.sh"
 
 echo "=== block-argv-kill: a kill by name or pattern is refused ==="
-run_hook 'pkill -f mutation-stability';        assert_eq "$rc" 2 'pkill with an argv pattern is refused'
+run_hook 'pkill -f mutation-stability'
+assert_eq "rc=$rc keys=$(keyed_block "$ERR_FILE" block-argv-kill)" \
+  'rc=2 keys=refused=pkill;fix=ask-process-owner-to-stop' \
+  'an argv-pattern stop is refused and routed to the process owner'
 run_hook 'pkill kendex';                       assert_eq "$rc" 2 'pkill by process name is refused'
 run_hook 'pkill -x -TERM cargo';               assert_eq "$rc" 2 'flags between the verb and the name change nothing'
 run_hook 'killall node';                       assert_eq "$rc" 2 'killall is refused'
@@ -144,7 +148,6 @@ ROWS
 
 echo "=== block-argv-kill: the first line of every condition ==="
 first_table "\
-the verb the command spelled is the value|command|2|block-argv-kill: refused=pkill|pkill -f mutation-stability
 the other verb is a value of its own|command|2|block-argv-kill: refused=killall|killall node
 a command it read and allows says nothing|command|0|-|kill 1234
 an empty payload refuses rather than passing as an absent command|payload|0|block-argv-kill: payload=empty|-
