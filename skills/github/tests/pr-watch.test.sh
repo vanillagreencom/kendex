@@ -166,6 +166,32 @@ REFRESH_ROW="$(pr_row 7 open armed false "$NOW" | jq -c '.head.ref="kendex/refre
 REFRESH_PRS="[$REFRESH_ROW]"
 CI_GREEN="$(jq -cn --arg head "$HEAD_A" '{check_runs:[{name:"CI",head_sha:$head,status:"completed",conclusion:"success"}]}')"
 REFRESH_ENV="STUB_OPEN_PRS=$REFRESH_PRS;STUB_DECISION=REVIEW_REQUIRED;STUB_HEAD_DATE=$NOW;STUB_CI_RAW=$CI_GREEN"
+CONSUMER_ROW="$(jq -c '.head.ref="maintenance/catalog" | .user.login="widgets-refresh[bot]"' <<<"$REFRESH_ROW")"
+CONSUMER_ENV="$REFRESH_ENV;STUB_OPEN_PRS=[$CONSUMER_ROW]"
+git -C "$PROJECT" remote add origin https://github.com/acme/widgets.git
+printf '[env]\nREVIEW_GATE_REFRESH_BRANCH = "maintenance/catalog"\nREVIEW_GATE_REFRESH_AUTHOR = "widgets-refresh[bot]"\n' >"$PROJECT/kendex.settings.toml"
+WATCH_CWD="$PROJECT/sub"
+table \
+  "the consumer's declared app and branch report green readiness|--awaiting-after 3600|$CONSUMER_ENV|rc=1 kinds=refresh-ready subjects=7~aaaaaaaa" \
+  "the publisher app and branch are ordinary for this consumer|--awaiting-after 3600|$REFRESH_ENV|rc=0 kinds=none" \
+  "another watched repository cannot use this consumer's policy|--awaiting-after 3600|$CONSUMER_ENV;GH_REPO=acme/another|rc=0 kinds=none" \
+  "caller variables cannot override the consumer's policy|--awaiting-after 3600|$CONSUMER_ENV;REVIEW_GATE_REFRESH_BRANCH=wrong;REVIEW_GATE_REFRESH_AUTHOR=wrong[bot]|rc=1 kinds=refresh-ready subjects=7~aaaaaaaa"
+mkdir -p "$PROJECT/.kendex"
+printf '[env]\nREVIEW_GATE_REFRESH_AUTHOR = "another[bot]"\n' >"$PROJECT/.kendex/settings.toml"
+table "the higher-priority settings file can change the consumer app|--awaiting-after 3600|$CONSUMER_ENV|rc=0 kinds=none"
+printf '[env]\nREVIEW_GATE_REFRESH_AUTHOR = "widgets-refresh[bot]"\n' >"$PROJECT/.kendex/settings.toml"
+LINKED="$TMP_ROOT/linked"
+git -C "$PROJECT" -c user.name=fixture -c user.email=fixture@example.test \
+  -c commit.gpgSign=false -c core.hooksPath="$TMP_ROOT/no-hooks" commit --allow-empty -q -m base
+git -C "$PROJECT" worktree add --detach -q "$LINKED"
+printf '[env]\nREVIEW_GATE_REFRESH_BRANCH = "kendex/refresh"\nREVIEW_GATE_REFRESH_AUTHOR = "vanillagreen-fleet-lanes[bot]"\n' >"$LINKED/kendex.settings.toml"
+WATCH_CWD="$LINKED"
+table "a linked checkout uses the consumer base policy|--awaiting-after 3600|$CONSUMER_ENV|rc=1 kinds=refresh-ready subjects=7~aaaaaaaa"
+WATCH_CWD="$TMP_ROOT/cwd"
+table "caller variables cannot declare refresh identity without trusted policy|--awaiting-after 3600|$CONSUMER_ENV;REVIEW_GATE_REFRESH_BRANCH=maintenance/catalog;REVIEW_GATE_REFRESH_AUTHOR=widgets-refresh[bot]|rc=0 kinds=none"
+printf '[env]\n' >"$PROJECT/.kendex/settings.toml"
+printf '[env]\nREVIEW_GATE_REFRESH_BRANCH = "kendex/refresh"\nREVIEW_GATE_REFRESH_AUTHOR = "vanillagreen-fleet-lanes[bot]"\n' >"$PROJECT/kendex.settings.toml"
+WATCH_CWD="$PROJECT/sub"
 # Fleet#1298: an armed force-pushed head, empty app suites and successful CI.
 # Its suite-name-filtered GraphQL read returned no suites; the same head read
 # without that filter returned CI. These responses came from the live API.

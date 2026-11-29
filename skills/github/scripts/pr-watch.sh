@@ -2,7 +2,7 @@
 # pr-watch — reduce every open PR to normalized needs-attention lines, each
 # read from GitHub's own review state: unresolved review threads, the pull
 # request's reviewDecision, its auto-merge arm, its merge-queue entry and a
-# current-head CI aggregate for armed, queued and lanes-app refresh PRs. A PR
+# current-head CI aggregate for armed, queued and consumer refresh PRs. A PR
 # sitting steadily over an open thread TRANSITIONS NOTHING, so a watcher keyed
 # on state transitions idles for hours over a thread posted minutes after its
 # last pass; this reducer reports the standing state on every call.
@@ -37,6 +37,11 @@ if [ ! -r "$script_dir/lib/kendex-env.sh" ] || ! . "$script_dir/lib/kendex-env.s
   watch_message kendex-env-load "$script_dir/lib/kendex-env.sh" 'Could not load the project settings loader.' >&2
   exit 2
 fi
+# shellcheck source=lib/gh-repo.sh
+if [ ! -r "$script_dir/lib/gh-repo.sh" ] || ! . "$script_dir/lib/gh-repo.sh"; then
+  watch_message gh-repo-load "$script_dir/lib/gh-repo.sh" 'Could not load the GitHub repository resolver.' >&2
+  exit 2
+fi
 
 print_usage() {
   cat <<'USAGE'
@@ -45,7 +50,7 @@ Usage: pr-watch.sh [PR# ...] [--awaiting-after SECS]
 Reduce every open PR to normalized needs-attention lines, read from GitHub's
 review state: unresolved review threads, the PR's reviewDecision, its
 auto-merge arm, its merge-queue entry and the current-head CI aggregate for
-armed, queued and lanes-app refresh PRs. One invocation answers: does any
+armed, queued and consumer refresh PRs. One invocation answers: does any
 open PR need attention RIGHT NOW?
 
   PR# ...            watch only these PRs (default: every open PR)
@@ -79,14 +84,14 @@ Attention kinds:
                      Drafts are never reported. Time for a re-review trigger
                      or the fallback approval
   refresh-ready      reviewDecision REVIEW_REQUIRED on a non-draft head
-                     whose exact branch is kendex/refresh and whose author
-                     is vanillagreen-fleet-lanes[bot] with type Bot. Its
-                     current-head CI aggregate completed successfully.
+                     whose exact branch and Bot author match the identity
+                     declared by the consumer. Its current-head CI
+                     aggregate completed successfully.
                      Reported immediately, without a quiet period or lane.
                      The overseer still proves the render before approval
   ci-failed          a completed CI check on the current non-draft head
                      concluded FAILURE, TIMED_OUT or STARTUP_FAILURE on an
-                     armed, queued or exact lanes-app refresh PR, under any
+                     armed, queued or matching consumer refresh PR, under any
                      reviewDecision. Reported beside threads-open and
                      changes-requested. Only the check named CI is covered;
                      a required check with another name is not covered
@@ -132,6 +137,12 @@ Settings: PR_REVIEW_WAIT_SECS from the environment, else the project
 settings at the git root of the working directory, read as the github.sh
 router reads them. Without --awaiting-after, unreadable project settings
 are a global failure.
+
+Refresh identity: REVIEW_GATE_REFRESH_BRANCH and REVIEW_GATE_REFRESH_AUTHOR
+from kendex.settings.toml and .kendex/settings.toml in the main checkout
+of the working directory's Git repository, whose origin must match GH_REPO.
+Both keys are required for refresh attention. An unreadable policy is a
+global failure.
 
 Consumers: orch's workflows treat this as the single state reducer for
 multi-PR watching (the orch runtime's verify-review operation remains the
@@ -215,6 +226,11 @@ if [ -z "$AWAITING_AFTER" ]; then
     exit 2
   fi
 fi
+
+refresh_policy="$(watch_refresh_policy "$GH_REPO")" || {
+  watch_message watch-refresh-settings-unreadable "$GH_REPO" 'Could not read the consumer refresh identity.' >&2
+  exit 2
+}
 
 # --- one read ------------------------------------------------------------
 # Every pull request comes from a batched GraphQL read per repository, so its
@@ -526,6 +542,7 @@ while :; do
   reduced="$(reduction_input | jq -nr --arg mode "$mode" --arg numbers "$PR_ARGS" --arg read "$main_read" \
       --arg state_fields "$PR_STATE_FIELDS" \
       --arg queue_fields "$QUEUE_FIELDS" \
+      --arg refresh_branch "${refresh_policy%%$'\n'*}" --arg refresh_author "${refresh_policy#*$'\n'}" \
       --arg owner "$owner" --arg name "$name" --argjson now "$now" --argjson wait "$AWAITING_AFTER" \
       "def refresh_identity: $REFRESH_IDENTITY_JQ; $REDUCE_JQ")" || {
     watch_message watch-reduce-failed "$GH_REPO" "::error::pr-watch: the reduction failed" >&2

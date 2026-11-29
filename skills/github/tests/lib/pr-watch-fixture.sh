@@ -30,7 +30,7 @@ assert_eq() {
 # here for want of the file.
 mkdir -p "$TMP_ROOT/scripts/lib" "$TMP_ROOT/bin" "$TMP_ROOT/cwd"
 cp "$SKILL_ROOT/scripts/pr-watch.sh" "$TMP_ROOT/scripts/"
-cp "$SKILL_ROOT/scripts/lib/kendex-env.sh" "$SKILL_ROOT/scripts/lib/refresh-identity.sh" "$TMP_ROOT/scripts/lib/"
+cp "$SKILL_ROOT/scripts/lib/"{kendex-env,refresh-identity,gh-repo}.sh "$TMP_ROOT/scripts/lib/"
 chmod +x "$TMP_ROOT/scripts/pr-watch.sh"
 
 # Parametrized gh stub. It answers the watcher's three GraphQL reads (the
