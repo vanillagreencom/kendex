@@ -74,7 +74,8 @@ export async function runDriftCheck(cwd: string, options: DriftCheckOptions): Pr
 	if (git.exitCode !== 0) {
 		if (!git.stderr.includes("not a git repository")) return { kind: "lane-unknown", report: git.stderr };
 	} else {
-		const [root, gitDir, common, ...extra] = git.stdout.trimEnd().split("\n");
+		const paths = git.stdout.endsWith("\n") ? git.stdout.slice(0, -1) : git.stdout;
+		const [root, gitDir, common, ...extra] = paths.split("\n");
 		if (!root || !gitDir || !common || extra.length) return { kind: "lane-unknown", report: "git returned incomplete directory metadata." };
 		// As in the shell hook, lane-marker binds the checkout's root under
 		// the common git directory even if the session has no LANE_MAIL_ITEM.

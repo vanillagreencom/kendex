@@ -76,17 +76,24 @@ const laneReports = [
 ] as const;
 
 const checkoutCases = [
-	{ mode: "linked", linked: true, marked: true, reports: laneReports },
-	{ mode: "marker", linked: false, marked: true, reports: laneReports },
-	{ mode: "main", linked: false, marked: false, reports: laneReports },
-	{ mode: "ordinary linked", linked: true, marked: false, reports: [laneReports[1]] },
+	{ mode: "linked", linked: true, marker: "matching", reports: laneReports },
+	{ mode: "marker", linked: false, marker: "matching", reports: laneReports },
+	{ mode: "main", linked: false, marker: "foreign", reports: laneReports },
+	{ mode: "ordinary linked", linked: true, marker: "foreign", reports: [laneReports[1]] },
+	{ mode: "ordinary linked without marker directory", linked: true, marker: "absent", reports: [laneReports[1]] },
+	{ mode: "linked with trailing-space Git directory", linked: true, marker: "matching", separateGitDir: "common git ", reports: [laneReports[1]] },
 ] as const;
 
-for (const { mode, linked, marked, reports } of checkoutCases) {
+for (const checkout of checkoutCases) {
+	const { mode, linked, marker, reports } = checkout;
+	const separateGitDir = "separateGitDir" in checkout ? checkout.separateGitDir : undefined;
 	for (const row of reports) {
-		test(`${mode} drift: ${row.name}`, async () => {
+		// Windows path handling does not reliably retain a trailing space.
+		test.skipIf(process.platform === "win32" && separateGitDir !== undefined)(`${mode} drift: ${row.name}`, async () => {
 			await withFake(String(row.code), row.report, async ({ binary, root, argsLog }) => {
-				runGit(["init", "-q", root], root);
+				const commonGitDir = join(root, separateGitDir ?? ".git");
+				const initArgs = separateGitDir === undefined ? [] : ["--separate-git-dir", commonGitDir];
+				runGit(["init", "-q", ...initArgs, root], root);
 				runGit(["config", "gc.auto", "0"], root);
 				runGit(["config", "maintenance.auto", "false"], root);
 				runGit(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"], root);
@@ -97,12 +104,14 @@ for (const { mode, linked, marked, reports } of checkoutCases) {
 				}
 				// lane-marker writes this root binding. A marker for another
 				// root must not apply the lane rule to this checkout.
-				mkdirSync(join(root, ".git", "lane-mail"));
-				writeFileSync(join(root, ".git", "lane-mail", "item"), `${marked ? cwd : join(root, "other")}\n`);
+				if (marker !== "absent") {
+					mkdirSync(join(commonGitDir, "lane-mail"));
+					writeFileSync(join(commonGitDir, "lane-mail", "item"), `${marker === "matching" ? cwd : join(root, "other")}\n`);
+				}
 				const result = await runDriftCheck(cwd, { timeoutMs: 5000, binary });
 				const message = driftMessage(result);
 				expect(readFileSync(argsLog, "utf8")).toBe("check --quiet --report-only\n");
-				if (!marked) {
+				if (marker !== "matching") {
 					expect(message).toBe(row.code === 0 ? undefined : row.code === 1 ? row.report : `kendex-drift-incomplete: exit=2\nSome drift status is unknown.\n${row.report}`);
 				} else {
 					expect(message?.split("\n")[0]).toBe("session-drift-check: lane=1");
