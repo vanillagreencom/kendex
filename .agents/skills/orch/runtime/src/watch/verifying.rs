@@ -1447,7 +1447,7 @@ fn close_out_owns_boxes(
         .as_deref()
         .or(lane.launched_at.as_deref())
         .and_then(clock::epoch_secs);
-    if !began.is_some_and(|at| at <= merged) {
+    if began.is_none_or(|at| at > merged) {
         return Ok(false);
     }
     match if hosted::host_of(lane) == "local" {
