@@ -2340,33 +2340,67 @@ impl World {
 fn a_claude_turn_end_records_and_uses_the_sessions_declared_window() {
     let world = World::launched();
     let model = "claude-haiku-4-5";
-    let transcript = world.transcript("t.jsonl", &[claude_usage(model, 210_000)]);
-    let payload = json!({"session_id": "s1", "transcript_path": transcript}).to_string();
-    for (flag, window, source, code) in [
+    let declaration = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
+    let unlisted = "lane-mail-check: account=unlisted";
+    for (flag, limit, tokens, window, source, code, first) in [
         (
-            "DISABLE_COMPACT",
+            ("DISABLE_COMPACT", "1"),
+            "400,000",
+            210_000,
             400_000,
-            json!("CLAUDE_CODE_MAX_CONTEXT_TOKENS"),
+            Some(declaration),
             0,
+            unlisted,
         ),
-        ("DISABLE_AUTO_COMPACT", 200_000, Value::Null, 2),
+        (
+            ("DISABLE_COMPACT", " TrUe "),
+            "400000",
+            210_000,
+            400_000,
+            Some(declaration),
+            0,
+            unlisted,
+        ),
+        (
+            ("DISABLE_COMPACT", "1"),
+            "400000",
+            320_001,
+            400_000,
+            Some(declaration),
+            2,
+            "lane-mail-check: context=320001",
+        ),
+        (
+            ("DISABLE_AUTO_COMPACT", "1"),
+            "400000",
+            210_000,
+            200_000,
+            None,
+            2,
+            "lane-mail-check: context=210000",
+        ),
     ] {
+        let row = format!("{flag:?} {limit:?} {tokens}");
+        world.untold();
+        let transcript = world.transcript("t.jsonl", &[claude_usage(model, tokens)]);
+        let payload = json!({"session_id": "s1", "transcript_path": transcript}).to_string();
         let out = world.turn_in(
             &world.lane,
             &world.hooks("claude"),
             &[],
             &payload,
             &[
-                (flag, "1"),
-                ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "400000"),
+                flag,
+                (declaration, limit),
                 ("ORCH_HANDOFF_CONTEXT_PCT", "80"),
             ],
         );
         let record = world.record();
-        assert_eq!(record["window"], window, "{flag}");
-        assert_eq!(record["model"], model, "{flag}");
-        assert_eq!(record["capacity_source"], source, "{flag}");
-        assert_eq!(out.code, code, "{flag}: {}", out.stderr);
+        assert_eq!(record["window"], window, "{row}");
+        assert_eq!(record["model"], model, "{row}");
+        assert_eq!(record["capacity_source"], json!(source), "{row}");
+        assert_eq!(out.code, code, "{row}: {}", out.stderr);
+        assert_eq!(out.first(), first, "{row}");
     }
 }
 

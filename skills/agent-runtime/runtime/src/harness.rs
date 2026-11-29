@@ -498,9 +498,31 @@ pub(crate) fn claude_declared_context_capacity(
     if model.is_empty() || !disable_compact {
         return None;
     }
-    // Claude Code documents digit separators and scientific notation for
-    // numeric environment variables. Keep the count in its safe integer range.
-    let tokens: f64 = max_tokens.trim().replace('_', "").parse().ok()?;
+    // Claude Code 2.1.332 bounds its grouped and scientific forms to 32 characters.
+    const MAX_FORMATTED_LEN: usize = 32;
+    let max_tokens = claude_env_trim(max_tokens);
+    let separators = [',', '_', ' ', '\u{00a0}', '\u{202f}'];
+    let tokens: f64 = if let Some(separator) = max_tokens.chars().find(|ch| separators.contains(ch))
+    {
+        // Grouped values use one separator consistently between three-digit groups.
+        let (first, rest) = max_tokens.split_once(separator)?;
+        let first = first.strip_prefix(['+', '-']).unwrap_or(first);
+        if max_tokens.chars().count() > MAX_FORMATTED_LEN
+            || !(1..=3).contains(&first.len())
+            || !first.bytes().all(|byte| byte.is_ascii_digit())
+            || !rest
+                .split(separator)
+                .all(|group| group.len() == 3 && group.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return None;
+        }
+        max_tokens.replace(separator, "").parse().ok()?
+    } else {
+        if max_tokens.len() > MAX_FORMATTED_LEN && max_tokens.contains(['e', 'E']) {
+            return None;
+        }
+        max_tokens.parse().ok()?
+    };
     const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
     if tokens.fract() != 0.0 || !(1.0..=MAX_SAFE_INTEGER).contains(&tokens) {
         return None;
@@ -509,6 +531,11 @@ pub(crate) fn claude_declared_context_capacity(
         return None;
     }
     Some(tokens as u64)
+}
+
+/// Trim a Claude Code environment value as JavaScript's String.trim does.
+pub(crate) fn claude_env_trim(value: &str) -> &str {
+    value.trim_matches(|ch: char| ch == '\u{feff}' || (ch.is_whitespace() && ch != '\u{0085}'))
 }
 
 pub(crate) fn claude_settings(compaction_off: bool, bypass_consent: bool) -> String {
@@ -910,6 +937,24 @@ mod tests {
                 Some(1_200_000),
             ),
             ("my-gateway-opus", "4e5", true, false, Some(400_000)),
+            ("claude-haiku-4-5", "400,000", true, false, Some(400_000)),
+            ("claude-haiku-4-5", "400 000", true, false, Some(400_000)),
+            (
+                "claude-haiku-4-5",
+                "400\u{00a0}000",
+                true,
+                false,
+                Some(400_000),
+            ),
+            (
+                "claude-haiku-4-5",
+                "400\u{202f}000",
+                true,
+                false,
+                Some(400_000),
+            ),
+            ("claude-haiku-4-5", "1,200_000", true, false, None),
+            ("claude-haiku-4-5", "40 00", true, false, None),
             ("my-gateway-opus", "0", true, false, None),
             ("my-gateway-opus", "invalid", true, false, None),
         ];
