@@ -1532,7 +1532,7 @@ pub(super) fn launch_lane(
         env,
         host,
     )?;
-    if admission.occupancy >= cap && r.over_cap.is_none() {
+    if admission.occupancy >= cap && r.over_cap.is_none() && !replaces_wall_slot(record, r) {
         let lanes = admission
             .charges
             .iter()
@@ -1658,6 +1658,7 @@ pub(super) fn launch_lane(
             record::delete(lane, "session_rows_at_launch");
             record::delete(lane, "prepare");
             record::delete(lane, "reservation");
+            record::delete(lane, WALL_SLOT);
             close_capacity_wait(path, lane, &at)?;
             unpark(path, lane, index, &at)?;
             if let Some(judged) = &judged {
@@ -1715,6 +1716,28 @@ pub(super) fn launch_lane(
         effect: Effect::Persisted { intent },
         admission,
     })))
+}
+
+/// The slot transfers only to the stopped lane's replacement on another
+/// account in the same pool. Admission consumes it under the launch lock.
+const WALL_SLOT: &str = "wall_slot";
+
+fn replaces_wall_slot(lane: Option<&Lane>, request: &LaunchLane) -> bool {
+    let (Some(lane), Some(spent), Some(_)) = (lane, &request.exclude_account, &request.account)
+    else {
+        return false;
+    };
+    lane.status == LaneStatus::Stopped
+        && lane.extra.get(WALL_SLOT).and_then(Value::as_bool) == Some(true)
+        && (lane.kind.as_deref() == Some(CLOUD_KIND)) == (request.kind() == CLOUD_KIND)
+        && [lane.account.as_deref(), lane.home.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|account| !account.is_empty())
+            .is_some_and(|account| {
+                agent_runtime::accounts::wall::canon(account)
+                    == agent_runtime::accounts::wall::canon(spent)
+            })
 }
 
 /// The ground a close request stands on, judged on the
@@ -2639,6 +2662,7 @@ pub(super) fn record_close_outcome(
             let standing = lanes(path, doc)?.swap_remove(index);
             let hosted = standing.provider_hosted();
             let lane = lane_doc_mut(path, doc, index)?;
+            record::delete(lane, WALL_SLOT);
             match &members.close {
                 Some(CloseGround::NoLanding {
                     reason,
@@ -2647,6 +2671,16 @@ pub(super) fn record_close_outcome(
                     ..
                 }) => {
                     record::set(lane, "status", LaneStatus::Stopped.word());
+                    if standing.status.in_flight()
+                        && park.is_none()
+                        && source == "wall-route"
+                        && matches!(
+                            RecoveryReason::read(reason),
+                            Some(RecoveryReason::UsageLimit | RecoveryReason::AuthWall)
+                        )
+                    {
+                        record::set(lane, WALL_SLOT, true);
+                    }
                     if RecoveryReason::read(reason) == Some(RecoveryReason::RestartRecovery) {
                         record::set(lane, state::RESTART_CLOSED, intent.id.as_str());
                     } else {

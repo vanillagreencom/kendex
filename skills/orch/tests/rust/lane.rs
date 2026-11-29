@@ -821,6 +821,72 @@ fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
     );
 }
 
+/// A wall close gives its own replacement one slot past the cap. Fresh
+/// starts and ordinary resumes still see the cap, even for the closed item.
+#[test]
+fn a_confirmed_wall_close_allows_its_replacement_at_and_over_the_cap() {
+    for cap in ["2", "1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let runner = Runner::new(&server, "stub-confirm");
+        runner.init_fleet();
+        let work = runner.state_dir();
+        let old = dir.path().join("old-account");
+        let new = dir.path().join("new-account");
+        plant_credential(&old);
+        plant_credential(&new);
+
+        let mut original = launch_request("KEN-W", work);
+        original["account"] = json!(old);
+        let started = effect_report(&runner.op_fleet(&original));
+        assert_eq!(started["intent"]["outcome"], "confirmed", "{started}");
+
+        let a = Owned::sleep();
+        let b = Owned::sleep();
+        let mut fleet = runner.fleet();
+        fleet["lanes"].as_array_mut().unwrap().extend([
+            record("KEN-A", "running", Some(&a), work),
+            record("KEN-B", "running", Some(&b), work),
+        ]);
+        std::fs::write(
+            work.join("workflow-state-oversee.json"),
+            serde_json::to_vec(&fleet).unwrap(),
+        )
+        .unwrap();
+
+        let op = |request: &Value| runner.op_fleet_env(request, &[("ORCH_OVERSEER_LANES", cap)]);
+        let closed = effect_report(&op(&json!({
+            "op": "close-owned-resources",
+            "item": "KEN-W",
+            "no_landing": {"reason": "usage-limit", "source": "wall-route"},
+        })));
+        assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+        assert_eq!(closed["lane"]["status"], "stopped", "{closed}");
+
+        let mut replacement = launch_request("KEN-W", work);
+        replacement["account"] = json!(new);
+        for unrelated in [launch_request("KEN-FRESH", work), replacement.clone()] {
+            let denied = reply(&op(&unrelated));
+            assert_eq!(denied["refusal"]["key"], "cap-reached", "{denied}");
+            assert_eq!(refusal_fields(&denied)["occupancy"], "2", "{denied}");
+            assert_eq!(refusal_fields(&denied)["cap"], cap, "{denied}");
+        }
+
+        replacement["exclude_account"] = json!(old);
+        let out = op(&replacement);
+        let answer = reply(&out);
+        assert_eq!(answer["ok"], true, "cap={cap}: {answer}");
+        assert_eq!(
+            answer["result"]["persisted"]["report"]["admission"]["occupancy"],
+            2
+        );
+        let replaced = effect_report(&out);
+        assert_eq!(replaced["intent"]["outcome"], "confirmed", "{replaced}");
+        assert_eq!(replaced["lane"]["status"], "running", "{replaced}");
+        assert_eq!(replaced["lane"]["account"], json!(new), "{replaced}");
+    }
+}
+
 /// Through the executable: a stopped lane's relaunch the cap refuses is a
 /// wait from its first refusal to its admission. The first refusal stamps
 /// `capacity_wait` at its own time and a later one leaves that stamp; each
