@@ -216,6 +216,60 @@ fn pi_alias_render_does_not_release_the_edited_callers_dependency_hold() {
     assert_pi_delegate(&agents, &manifest, "generalist");
 }
 
+#[test]
+#[allow(clippy::unwrap_used)]
+fn pi_alias_retention_absorbs_an_edit_to_a_forked_caller() {
+    let f = legacy_dependency_fixture(
+        "[agents.runtime]\nsource = 'local'\n[agents.generalist]\nsource = 'local'\n\
+         [agent-skills]\nruntime = ['old-guide']\n[skills.lead]\nsource = 'local'\n\
+         [agent-frontmatter.pi.runtime]\nallowed-subagents = ['generalist']\n\
+         [forks.agent.runtime]\nsource = 'cat'\nforked-at = '2026-01-01'",
+    );
+    let manifest = f.project.join("kendex.toml");
+    let agents = native_dir(&f.env, &f.scope, HarnessId::Pi, ItemKind::Agent).unwrap();
+    assert_pi_delegate(&agents, &manifest, "generalist");
+
+    let mut requested = manifest::load_for_mutation(&manifest).unwrap().unwrap();
+    requested.skills.remove("lead");
+    requested.agents.remove("generalist");
+    fs::write(&manifest, toml::to_string(&requested).unwrap()).unwrap();
+    let runtime = agents.join("runtime.md");
+    let source = local_source_root(&f.env, &f.scope).join("agents/runtime.md");
+    let before = fs::read_to_string(&source).unwrap();
+    let key = |kind, name| kendex_core::lock::entry_key(kind, name, HarnessId::Pi);
+    let caller = key(ItemKind::Agent, "runtime");
+    let previous =
+        kendex_core::lock::load(&kendex_core::lock::lock_path(&f.env, &f.scope)).unwrap();
+    let installed = fs::read_to_string(&runtime).unwrap();
+    let edited = installed.replace("Body.", "My fork edit.");
+    assert_ne!(edited, installed);
+    fs::write(&runtime, &edited).unwrap();
+
+    let report = plan_apply(&f.env, &f.scope, &refresh_options()).unwrap();
+    assert!(report.fork_edits.iter().any(|edit| {
+        edit.kind == ItemKind::Agent && edit.name == "runtime" && edit.harness == HarnessId::Pi
+    }));
+    assert!(
+        report
+            .record
+            .entries
+            .contains_key(&key(ItemKind::Skill, "old-guide"))
+    );
+    assert_ne!(
+        report.record.entries[&caller].rendered_hash,
+        previous.entries[&caller].rendered_hash,
+    );
+    assert_eq!(fs::read_to_string(&source).unwrap(), before);
+    apply::execute(&f.env, &report.plan).unwrap();
+    assert!(
+        fs::read_to_string(&source)
+            .unwrap()
+            .contains("My fork edit.")
+    );
+    assert_eq!(fs::read_to_string(&runtime).unwrap(), edited);
+    assert_pi_delegate(&agents, &manifest, "generalist");
+}
+
 #[allow(clippy::unwrap_used)]
 fn dropped_dependency_fixture() -> Fixture {
     let f = legacy_dependency_fixture(

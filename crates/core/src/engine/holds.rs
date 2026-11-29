@@ -240,11 +240,18 @@ pub(super) fn hold_local_edit(
     if wrote_here(env, scope, lock, &here, &disk) {
         return false;
     }
-    if !unsettled_pi_alias
-        && absorb_fork_edit(
-            env, item, scope, lock, manifest, compared, &read_at, &disk, sink,
-        )
-    {
+    if absorb_fork_edit(
+        env,
+        item,
+        scope,
+        lock,
+        manifest,
+        compared,
+        &read_at,
+        &disk,
+        unsettled_pi_alias,
+        sink,
+    ) {
         return true;
     }
     let recorded = lock
@@ -328,6 +335,7 @@ fn absorb_fork_edit(
     compared: &std::path::Path,
     read_at: &std::path::Path,
     disk: &crate::hash::RenderedIdentity,
+    unsettled_pi_alias: bool,
     sink: &mut PlanSink,
 ) -> bool {
     if !item.recorded_fork {
@@ -383,12 +391,17 @@ fn absorb_fork_edit(
         name: item.name.clone(),
         harness: item.harness,
     });
-    sink.new_lock.entries.insert(
-        item.key.clone(),
-        LockEntry {
-            rendered_hash: Some(disk.persisted().to_owned()),
-            ..entry.clone()
-        },
-    );
+    let captured = LockEntry {
+        rendered_hash: Some(disk.persisted().to_owned()),
+        ..entry.clone()
+    };
+    if unsettled_pi_alias {
+        // Capture updates the bytes the record vouches for and carries
+        // the old dependency edges. A capture on one alias render and an
+        // edit hold on the other must both keep those edges.
+        sink.kept.keep(sink.new_lock, &item.key, &captured);
+    } else {
+        sink.new_lock.entries.insert(item.key.clone(), captured);
+    }
     true
 }
