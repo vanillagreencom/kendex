@@ -594,11 +594,23 @@ while IFS='|' read -r variant commands; do
       edit_workflow '          version: 11.28.5\n' '          version: 11.28.5\n          run_install: true\n'
       printf 'module.exports = { hooks: {} }\n' >"$repo/.pnpmfile.cjs"
       ;;
-    runner|mixed-runner)
+    runner|mixed-runner*)
       edit_workflow '    runs-on: ubuntu-latest\n' '    runs-on: self-hosted\n'
-      if [ "$variant" = mixed-runner ]; then
+      if [ "$variant" != runner ]; then
         edit_workflow '      - uses: pnpm/action-setup@v6.1.1\n' \
           '      - run: npm pkg get name\n      - uses: pnpm/action-setup@v6.1.1\n'
+      fi
+      case "$variant" in
+        mixed-runner-opaque-prefix)
+          edit_workflow '      - run: npm pkg get name\n' \
+            '      - run: true\n        continue-on-error: true\n      - run: npm pkg get name\n' ;;
+        mixed-runner-continued)
+          edit_workflow '      - run: pnpm install --frozen-lockfile --ignore-scripts\n' \
+            '      - run: |\n          pnpm install \\n            --frozen-lockfile --ignore-scripts\n' ;;
+      esac
+      if [ "$variant" != runner ]; then
+        printf "module.exports = require('./tools/pnpm-hook.cjs')\n" >"$repo/.pnpmfile.cjs"
+        printf 'module.exports = { hooks: {} }\n' >"$repo/tools/pnpm-hook.cjs"
       fi
       ;;
     manager-conflict)
@@ -696,7 +708,7 @@ YAML
       ;;
   esac
   case "$variant" in
-    action-install|runner|mixed-runner|manager-conflict|boot-config)
+    action-install|runner|mixed-runner*|manager-conflict|boot-config)
       printf '%s\n' 'web src/other.ts # reason: the project check reads this source' >"$repo/.github/ci-lanes.conf" ;;
   esac
   git -C "$repo" add -A
@@ -713,6 +725,8 @@ invalid-pin|pnpm install --frozen-lockfile
 action-install|pnpm install --frozen-lockfile --ignore-scripts
 runner|pnpm install --frozen-lockfile --ignore-scripts
 mixed-runner|pnpm install --frozen-lockfile --ignore-scripts
+mixed-runner-opaque-prefix|pnpm install --frozen-lockfile --ignore-scripts
+mixed-runner-continued|pnpm install --frozen-lockfile --ignore-scripts
 manager-conflict|pnpm install --frozen-lockfile
 dev-manager-conflict|pnpm install --frozen-lockfile
 manager-old|pnpm install --frozen-lockfile
@@ -2580,7 +2594,8 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     pnpm-talk-*|pnpm-ancestor-*|pnpm-variant-pnpm) refused_jobs='job=web cause=pnpm-config-unread' ;;
     pnpm-variant-input|pnpm-variant-volta|pnpm-variant-newline) refused_jobs='job=web cause=opaque-action' ;;
     pnpm-proof-invalid-pin|pnpm-proof-action-install) refused_jobs='job=web cause=opaque-action' ;;
-    pnpm-proof-mixed-runner) refused_jobs='job=web cause=opaque-shell-command' ;;
+    pnpm-proof-mixed-runner|pnpm-proof-mixed-runner-continued) refused_jobs='job=web cause=opaque-shell-command' ;;
+    pnpm-proof-mixed-runner-opaque-prefix) refused_jobs='job=web cause=opaque-step' ;;
     pnpm-proof-needs-build|pnpm-proof-implicit-reinstall|pnpm-proof-hook|pnpm-proof-local|pnpm-proof-lifecycle|\
     pnpm-proof-workspace-link|pnpm-proof-workspace-glob|pnpm-proof-runner|pnpm-proof-*-conflict|\
     pnpm-proof-manager-old|pnpm-proof-manager-missing|pnpm-proof-*-allowlist|pnpm-proof-boot-config|\
@@ -2657,8 +2672,8 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   fi
   web_evidence=''
   case "$label" in
-    pnpm-proof-exec) web_evidence=hit ;;
-    pnpm-proof-action-install|pnpm-proof-runner|pnpm-proof-mixed-runner|pnpm-proof-manager-conflict|pnpm-proof-boot-config)
+    pnpm-proof-exec|pnpm-talk-node-version|pnpm-talk-workspace) web_evidence=hit ;;
+    pnpm-proof-action-install|pnpm-proof-runner|pnpm-proof-mixed-runner*|pnpm-proof-manager-conflict|pnpm-proof-boot-config)
       web_evidence=unread ;;
     vitest-disabled-sibling|vitest-ts-paths|vitest-ts-paths-shadow|vitest-scratch-path|\
     npm-run-input|npm-run-pre-input|npm-run-post-input|npm-install-script-input|npm-computed-directory)
@@ -2890,7 +2905,9 @@ pnpm-proof-importer-meta|.gitignore|||false|
 pnpm-proof-invalid-pin|.gitignore|||true|
 pnpm-proof-action-install|.pnpmfile.cjs|||true|
 pnpm-proof-runner|.gitignore|||true|
-pnpm-proof-mixed-runner|.gitignore|||true|
+pnpm-proof-mixed-runner|tools/pnpm-hook.cjs|||true|
+pnpm-proof-mixed-runner-opaque-prefix|tools/pnpm-hook.cjs|||true|
+pnpm-proof-mixed-runner-continued|tools/pnpm-hook.cjs|||true|
 pnpm-proof-manager-conflict|.gitignore|||true|
 pnpm-proof-dev-manager-conflict|.gitignore|||true|
 pnpm-proof-manager-old|.gitignore|||true|

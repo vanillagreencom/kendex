@@ -65,6 +65,11 @@ def literal(value):
     return re.fullmatch(r"[A-Za-z0-9_./+-]+", value) and not value.startswith("/")
 
 
+def node_command_name(line):
+    match = NODE_SHELL_LINE.match(line)
+    return match["name"] if match else None
+
+
 def shell_tokens(line):
     if line.lstrip(" \t").startswith("#"):
         return []
@@ -130,8 +135,7 @@ NPM_CI_SCRIPTS = {"preinstall", "install", "postinstall", "prepublish",
 NPM_RUN = {"run", "run-script", "rum", "urn"}
 NPM_SCRIPT = {"start", "stop", "restart", "test", "t", "tst", "install-scripts", "rebuild", "rb"}
 NPM_CI = {"ci", "clean-install", "ic", "install-clean", "isntall-clean"}
-NODE_SHELL_LINE = re.compile(r"\s*(npm|vercel)(?:\s|$)")
-NPM_COMMAND = re.compile(r"\s*(?P<quote>['\"]?)npm(?P=quote)(?:\s|$)")
+NODE_SHELL_LINE = re.compile(r"[ \t]*(?P<quote>['\"]?)(?P<name>npm|pnpm|vercel)(?P=quote)(?=[ \t]|$|\\$)")
 NPM_EVENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:+-]*")
 PNPM_INSTALL_HOOKS = NPM_CI_SCRIPTS | {"pnpm:devPreinstall", "prepublishOnly"}
 PNPM_MANIFESTS = {"package.json", "package.json5", "package.yaml"}
@@ -1511,10 +1515,10 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
     step_keys = {"id", "name", "uses", "run", "working-directory",
                  "shell", "with", "timeout-minutes", "if", "env"}
     step_inputs = []
-    npm_job = any(NPM_COMMAND.match(line) for step in job["steps"]
+    npm_job = any(node_command_name(line) == "npm" for step in job["steps"]
                   for line in step.get("run", "").splitlines())
     npm_scripts = {}
-    last_pnpm_command = None
+    pending_pnpm = set()
     npm_checkout = False
     npm_context_error = None
     if set(job) - job_keys or set(default) - {"shell", "working-directory"}:
@@ -1597,11 +1601,16 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
             continue
         # A claim-backed refusal can end the regular scan before a script runs.
         for line_number, line in enumerate(step.get("run", "").splitlines(), 1):
+            node_name = node_command_name(line)
+            position = (step_number, line_number)
+            # In particular, a backslash-newline can leave a literal pnpm
+            # command with arguments this physical-line reader cannot split.
+            if node_name == "pnpm":
+                pending_pnpm.add(position)
             try:
                 args = shell_tokens(line)
             except ComputedCommand as error:
-                node_line = NODE_SHELL_LINE.match(line)
-                if node_line and node_line[1] == "npm":
+                if node_name == "npm":
                     raise Unreadable(str(error)) from error
                 npm_context_error = npm_context_error or f"step={step_number} reason={error}"
                 npm_prefix_error = npm_prefix_error or npm_context_error
@@ -1609,7 +1618,7 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
             if args[:1] == ["vercel"] and all(literal(word) or word == ":" for word in args):
                 reject_vercel(args)
             if args[:1] == ["pnpm"]:
-                last_pnpm_command = (step_number, line_number)
+                pending_pnpm.add(position)
             if len(args) > 1 and args[0] == "npm":
                 options = any(word.startswith("-") for word in args[1:])
                 require(not options or args[1:] == ["ci", "--no-audit"], "opaque-npm-options")
@@ -1653,9 +1662,13 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
         require_shape(set(job) <= job_keys, "opaque-job")
         require_shape(set(default) <= {"shell", "working-directory"}, "unsupported-job-default")
         return read_job_steps(evidence, job["steps"], step_inputs, step_keys, default,
-                              inherited, npm_scripts, last_pnpm_command, ordinary, readers, scanner,
+                              inherited, npm_scripts, pending_pnpm, ordinary, readers, scanner,
                               bool(PNPM_RUNNER.fullmatch(str(job.get("runs-on", "")))))
     except Unreadable as error:
+        # Claims can describe a refused shape only after every pnpm
+        # invocation has reached its own checks.
+        if pending_pnpm and is_shape(error):
+            raise Unreadable(str(error)) from error
         # Main retains jobs that invoke npm scripts. Narrow that result only
         # when the ordinary readers finish the whole job.
         if npm_scripts and is_shape(error):
@@ -1665,12 +1678,13 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
         raise
 
 
-def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, npm_scripts, last_pnpm_command,
+def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, npm_scripts, pending_pnpm,
                    ordinary, readers, scanner, hosted_ubuntu):
     covered = []
     visited = set()
     opaque_action = None
     npm_shape = None
+    pnpm_shape = None
     proved_checkout = False
     pnpm_setup = None
     for step_number, (step, inputs) in enumerate(zip(steps, step_inputs), 1):
@@ -1709,7 +1723,7 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
             verified_scanner_reads(evidence, ordinary)
             continue
         for line_number, line in enumerate(step["run"].splitlines(), 1):
-            node_line = NODE_SHELL_LINE.match(line)
+            node_line = node_command_name(line) in {"npm", "vercel"}
             if npm_shape and not node_line:
                 continue
             try:
@@ -1740,9 +1754,17 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                         raise Unreadable(f"vitest-changed-links-unread reason={error}") from error
                     raise
             elif args[0] == "pnpm":
+                pending_pnpm.remove((step_number, line_number))
                 env_keys = {key.upper() for _, key, _, _ in inherited + step_words}
-                pnpm_reads(evidence, args, directory, ordinary, env_keys,
-                           hosted_ubuntu and proved_checkout and opaque_action is None, pnpm_setup)
+                try:
+                    pnpm_reads(evidence, args, directory, ordinary, env_keys,
+                               hosted_ubuntu and proved_checkout and opaque_action is None, pnpm_setup)
+                except ShapeUnreadable as error:
+                    pnpm_shape = pnpm_shape or error
+                # Preserve the first shape and its known reads, after later
+                # pnpm commands have had the opportunity to refuse outright.
+                if pnpm_shape and not pending_pnpm:
+                    raise pnpm_shape
             elif args[0] == "npm":
                 env_keys = {key.upper() for _, key, _, _ in inherited + step_words}
                 try:
@@ -1753,16 +1775,14 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                 except Unreadable as error:
                     if not is_shape(error):
                         raise
-                    # The npm fallback skips later commands. It cannot
-                    # discharge pnpm's execution-context and install checks.
-                    if last_pnpm_command is not None and (step_number, line_number) < last_pnpm_command:
-                        raise Unreadable(str(error)) from error
                     # A later install can expose unproved lock inputs.
                     npm_shape = npm_shape or error
             else:
                 evidence.shell_command(args, directory, ordinary, visited)
     if npm_shape:
         raise npm_shape
+    if pnpm_shape:
+        raise pnpm_shape
     require_shape(opaque_action is None, f"opaque-action action={opaque_action}")
     return covered
 
