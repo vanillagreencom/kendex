@@ -942,10 +942,10 @@ jobs:
           cache-directories: ${{ runner.temp }}/agent-runtime/bin
           shared-key: package-runtimes-${{ runner.os }}-${{ hashFiles('skills/agent-runtime/runtime/Cargo.toml', 'skills/agent-runtime/runtime/Cargo.lock', 'skills/agent-runtime/runtime/src/**', 'skills/orch/runtime/Cargo.toml', 'skills/orch/runtime/Cargo.lock', 'skills/orch/runtime/src/**', 'skills/agent-runtime/scripts/setup', 'skills/agent-runtime/scripts/lib/key.sh', 'skills/orch/scripts/setup') }}
           save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
-      # setup builds on a bin-cache miss. Try the wrapper's verified published
-      # build first here, with the Actions token scoped to the fetch step.
-      - name: Restore published package runtimes for orch-rest
-        if: matrix.shard == 'orch-rest' && runner.os == 'Linux'
+      # Try verified published builds before setup to avoid compiling on a
+      # bin-cache miss. Scope the Actions token to the fetch step.
+      - name: Restore published package runtimes
+        if: (matrix.shard == 'orch-rest' || matrix.shard == 'linear-controls') && runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
