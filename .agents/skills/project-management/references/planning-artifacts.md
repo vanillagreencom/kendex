@@ -14,7 +14,7 @@ Planning, research, roadmap and audit files are not repository content.
   - A roadmap lives at `tmp/roadmaps/roadmap-<feature>.md`.
   - None of them lives under a tracked `docs/` path.
 
-The full rule is `agents/planner.md` § Plan Artifacts.
+For technical plans, see `agents/planner.md` § Plan Artifacts. Research workflows that supply a report path take the caller-supplied path route above.
 
 `[RESEARCH_DOCS_PATH]`, the directory the research workflows name, is `tmp/plans/research`. A research issue's assets and findings live under `tmp/plans/research/<ISSUE_ID>/`.
 

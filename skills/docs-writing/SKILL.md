@@ -58,7 +58,7 @@ Keep product content, including help, legal and adapter docs, in the locations t
 
 Keep a passage when any intended reader needs it for their task. For an agent, keep a rule that prevents a real, costly mistake its tools, loaded instructions, workflow and ordinary competence leave possible. Move a passage to the file where its reader needs it. Keep license and notice text its license requires.
 
-Find the file's type in the first matching row. `*` matches across `/`. Read that section and example.
+Follow the repository's declared file-type route where it has one. Supporting evidence follows its declared type even when it sits beside a decision record. Configure the selected validator to use the same classification. For files without a declared route, use the first matching row in the default table. `*` matches across `/`. Read the rules and example for the chosen type.
 
 | Path | Section | Example |
 |---|---|---|

@@ -233,7 +233,7 @@ Durable data lives in workflow state, `<state-dir>/items/[ID]/workflow-state-[ID
 - In the main checkout, the watch's retention duty removes an entry there once nothing uses it ([workflow-state.md § Scratch](schemas/workflow-state.md#scratch)).
 - kendex's managed ignore block covers `tmp/` in every consumer.
 - `docs/` holds tracked repository content and never takes a kendex ignore rule.
-- A plan or research report is not session state: its durable home is its tracker issue, `agents/planner.md` § Plan Artifacts places its working copy, and it is never committed.
+- Keep plans and research reports outside session state. In a tracked orch workflow, their durable home is the tracker issue. Keep working copies out of commits. For the technical plan path, see `agents/planner.md` § Plan Artifacts. For a research report path, follow the selected research workflow.
 
 After compaction:
 
