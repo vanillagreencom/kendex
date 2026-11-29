@@ -108,6 +108,8 @@ for dir in "$TMP"/consumer-*; do
   printf '%s\n' "$ENABLED" "$WORKFLOW" >>"$dir/kendex.settings.toml"
 done
 settings_consumer alternate "$ENABLED" 'GITHUB_STANDARD_REVIEW_WORKFLOW_REPOSITORY_ID = "7"' "$CONTEXTS"
+settings_consumer alternate-path "$ENABLED" 'GITHUB_STANDARD_REVIEW_WORKFLOW_REPOSITORY_ID = "7"' \
+  'GITHUB_STANDARD_REVIEW_WORKFLOW_PATH = ".github/workflows/request-review.yml"' "$CONTEXTS"
 # `full`'s workflow, contexts and bypass actors, read from the private file
 # KENDEX_ENV_FILE selects; the default private file holds conflicting ones.
 settings_consumer selected-private "$ENABLED" 'KENDEX_ENV_FILE = "private.env"'
@@ -416,6 +418,7 @@ the native Copilot rule without the workflow~.[3] = {"type": "copilot_code_revie
 the native Copilot rule beside the workflow~. += [{"type": "copilot_code_review", "parameters": {"review_on_push": true}, "ruleset_source_type": "Organization", "ruleset_id": 2}]~
 a workflow in a different repository~.[3].parameters.workflows[0].repository_id = 7~$SOURCE_FAILURE
 the configured non-kendex workflow repository~.[3].parameters.workflows[0].repository_id = 7~~alternate
+the configured workflow path in a non-kendex repository~.[3].parameters.workflows[0] |= (.repository_id = 7 | .path = ".github/workflows/request-review.yml")~~alternate-path
 the old workflow repository cannot satisfy a new setting~.~$SOURCE_FAILURE~alternate
 a repository id with the wrong type~.[3].parameters.workflows[0].repository_id = "1190866154"~$SOURCE_FAILURE
 a different workflow path~.[3].parameters.workflows[0].path = ".github/workflows/refresh-consumer.yml"~$SOURCE_FAILURE
@@ -847,7 +850,7 @@ the old native-rule assertion~"pull_request", "deletion", "non_fast_forward"\] -
 workflow rule type~^      \.type == "workflows"$~s/\.type == "workflows"/.type == "workflows" or true/~.[3].type = "required_deployments"~$SOURCE_FAILURE
 workflow source~^      and \.ruleset_source_type == "Organization"$~s/and \.ruleset_source_type == "Organization"/and (.ruleset_source_type == "Organization" or true)/~.[3].ruleset_source_type = "Repository"~advisory:standard-ruleset-source=Repository:2:workflows\,missing:workflows^standard-copilot-review=absent^standard-bypass-actors=2=RepositoryRole:9:always
 workflow repository~\.repository_id \| type == "number" and tostring ==~s/(.repository_id | type == "number" and tostring == .workflow_repository)/(& or true)/~.[3].parameters.workflows[0].repository_id = 7~$SOURCE_FAILURE
-workflow path~^        and \.path ==~s/and \.path == "[^"]*"/and (.path == ".github\/workflows\/request-copilot-review.yml" or true)/~.[3].parameters.workflows[0].path = ".github/workflows/refresh-consumer.yml"~$SOURCE_FAILURE
+workflow path~^        and \.path ==~s/^        and \(\.path == .*\);$/        and (\1 or true);/~.[3].parameters.workflows[0].path = ".github/workflows/refresh-consumer.yml"~$SOURCE_FAILURE
 workflow ref~^        and \.ref ==~s/and \.ref == "[^"]*"/and (.ref == "refs\/heads\/main" or true)/~.[3].parameters.workflows[0].ref = "refs/heads/release"~$PIN_FAILURE
 workflow pin~then test\(~s/{40}/{1,40}/~.[3].parameters.workflows[0].sha = "0123456"~$PIN_FAILURE
 workflow pin type~if type == "string" then test~s/else false end/else true end/~.[3].parameters.workflows[0].sha = 7~$PIN_FAILURE

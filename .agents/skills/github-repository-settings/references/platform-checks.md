@@ -20,7 +20,8 @@ The shared settings reader checks process values, the private env file (`.env.lo
 | Setting | Value |
 | --- | --- |
 | `GITHUB_STANDARD_PLATFORM_CHECKS` | `"true"` enables the report |
-| `GITHUB_STANDARD_REVIEW_WORKFLOW_REPOSITORY_ID` | The positive numeric GitHub repository ID, as a string, of the repository that publishes `.github/workflows/request-copilot-review.yml` |
+| `GITHUB_STANDARD_REVIEW_WORKFLOW_REPOSITORY_ID` | The positive numeric GitHub repository ID, as a string, of the repository that publishes the required review workflow |
+| `GITHUB_STANDARD_REVIEW_WORKFLOW_PATH` | The workflow file's path in its publishing repository. Defaults to `.github/workflows/request-copilot-review.yml` |
 | `GITHUB_STANDARD_CONTEXTS` | Required contexts, separated by semicolons |
 | `GITHUB_STANDARD_QUEUE_BYPASS` | Actors the report admits on a queue-only ruleset, as semicolon-separated `TYPE:ID:MODE` entries |
 | `GITHUB_STANDARD_CHECKS_BYPASS` | Actors the report admits on a checks-only ruleset, in the same format |
