@@ -822,7 +822,24 @@ jobs:
       # The keychain store links dbus, as every cargo job below installs.
       - name: System dependencies for the keychain store
         if: (matrix.shard == 'rest' || matrix.shard == 'refresh' || matrix.shard == 'orch-rest' || matrix.shard == 'jarvis') && runner.os == 'Linux'
-        run: tools/apt-install libdbus-1-dev
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          if [ "$SHARD" = orch-rest ]; then
+            if pkg-config --exists dbus-1; then exit 0; fi
+            # Run 46241433530 took eight minutes on the archive mirror. The
+            # runner's own Ubuntu sources installed libdbus in 11 seconds.
+            read -r -a acquire <<<"$APT_ACQUIRE_OPTIONS"
+            options=("${acquire[@]}" -o Acquire::Retries=0
+              -o "Dir::Etc::sourcelist=${APT_IMAGE_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}"
+              -o Dir::Etc::sourceparts=/dev/null)
+            # Bound acquisition so a timeout cannot interrupt dpkg.
+            if timeout 45s sudo apt-get "${options[@]}" update --error-on=any &&
+              timeout 45s sudo apt-get "${options[@]}" install --download-only -y libdbus-1-dev; then
+              exec sudo apt-get "${options[@]}" install --no-download -y libdbus-1-dev
+            fi
+          fi
+          tools/apt-install libdbus-1-dev
       - name: kendex from this checkout
         if: (matrix.shard == 'rest' || matrix.shard == 'refresh' || matrix.shard == 'orch-rest' || matrix.shard == 'jarvis') && runner.os == 'Linux'
         run: |
