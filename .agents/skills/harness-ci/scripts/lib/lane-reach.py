@@ -472,26 +472,41 @@ class Evidence:
         return Path(path).resolve().relative_to(self.checkout).as_posix()
 
     @cached_property
-    def ownership(self):
+    def base_ownership_read(self):
         return self.owners_at(None)
 
     @cached_property
+    def ownership(self):
+        read = self.base_ownership_read
+        return {} if isinstance(read, Unreadable) else read
+
+    @cached_property
     def proved_head_ownership(self):
-        return self.owners_at(self.head)
+        read = self.owners_at(self.head)
+        return {} if isinstance(read, Unreadable) else read
 
     def owners_at(self, rev):
+        path = ".kendex-generated.json"
+        operation = "read-blob"
         try:
-            inventory = json.loads(self.blob(".kendex-generated.json", rev))
-            entries = json.loads(self.blob(".kendex-lock.json", rev))["entries"]
+            source = self.blob(path, rev)
+            operation = "parse-inventory"
+            inventory = json.loads(source)
             require(isinstance(inventory, list), "invalid-inventory")
-            require(isinstance(entries, dict), "invalid-install-record")
             inventory = {
                 row if isinstance(row, str) else row["path"] for row in inventory
             }
+            path = ".kendex-lock.json"
+            operation = "read-blob"
+            source = self.blob(path, rev)
+            operation = "parse-install-record"
+            entries = json.loads(source)["entries"]
+            require(isinstance(entries, dict), "invalid-install-record")
             owners = defaultdict(set)
             # A switched-off installation keeps its files on disk, so its
             # record still owns them.
             for key, entry in entries.items():
+                require(isinstance(entry, dict), "invalid-install-entry")
                 emitted = entry.get("emitted")
                 if emitted is None:
                     continue
@@ -502,13 +517,14 @@ class Evidence:
                 name, _, harness = rest.rpartition(":")
                 require(kind and name and harness, "invalid-install-key")
                 package = (entry["sourceRepo"], kind, name)
-                for path in inventory:
-                    if any(under(path, position) for position in emitted["paths"]):
-                        owners[path].add(package)
+                for installed_path in inventory:
+                    if any(under(installed_path, position) for position in emitted["paths"]):
+                        owners[installed_path].add(package)
             return {path: next(iter(packages)) for path, packages in owners.items()
                     if len(packages) == 1}
-        except UNAVAILABLE:
-            return {}
+        except UNAVAILABLE as error:
+            cause = "git-timeout" if isinstance(error, subprocess.TimeoutExpired) else str(error)
+            return NamedUnreadable(f"opaque-ownership-read operation={operation} path={path} reason={cause}", False)
 
     def owner(self, path):
         if path in self.files:
@@ -1633,8 +1649,8 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                 )
             elif not setup_reads(evidence, step, ordinary):
                 opaque_action = step["uses"]
-            elif scanner is not None and step_number < scanner and setup_can_restore(step):
-                raise Unreadable("opaque-gitleaks-path reason=unproved-prefix")
+            elif scanner is not None and setup_can_restore(step):
+                raise Unreadable("opaque-gitleaks-path reason=cache-capable-setup")
             continue
         require_shape(step.get("shell", default.get("shell", "bash")) == "bash",
                       "unsupported-shell")
@@ -1714,8 +1730,11 @@ def setup_can_restore(step):
 def verified_scanner_reads(evidence, reads):
     path = GITLEAKS_INSTALLER
     reads.add(path)
-    require(evidence.files.get(path) == "100755"
-            and evidence.ownership.get(path) == ("vanillagreencom/kendex", "skill", "commit-guards"),
+    require(evidence.files.get(path) == "100755", "opaque-gitleaks-path reason=installer-ownership")
+    ownership = evidence.base_ownership_read
+    if isinstance(ownership, Unreadable):
+        raise ownership
+    require(ownership.get(path) == ("vanillagreencom/kendex", "skill", "commit-guards"),
             "opaque-gitleaks-path reason=installer-ownership")
     require(evidence.blob(path).splitlines()[:2] == ["#!/usr/bin/env bash", GITLEAKS_CONTRACT],
             "opaque-gitleaks-path reason=installer-contract")

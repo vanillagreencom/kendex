@@ -786,6 +786,7 @@ scanner_installer=.agents/skills/commit-guards/scripts/install-gitleaks
 git -C "$repo" checkout -qb fixture-scanner-direct "$vg_gates_base"
 mkdir -p "$repo/${scanner_installer%/*}"
 install -m 755 "$root/skills/commit-guards/scripts/install-gitleaks" "$repo/$scanner_installer"
+printf '%s\n' true >"$repo/tools/check-fixed.sh"
 python3 - "$repo" "$scanner_installer" <<'PY'
 import json
 from pathlib import Path
@@ -819,7 +820,8 @@ edit_workflow '    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/che
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'a verified scanner before the test lane'
 scanner_base="$(git -C "$repo" rev-parse HEAD)"
-for variant in cached no-contract wrong-owner indirect attributes wrong-path implicit-shell opaque-prefix setup-cache; do
+scanner_node_setup='      - uses: actions/setup-node@v7\n        with:\n          node-version: 24\n'
+for variant in cached no-contract wrong-owner indirect attributes wrong-path implicit-shell opaque-prefix setup-cache setup-cache-after; do
   git -C "$repo" checkout -qb "fixture-scanner-$variant" "$scanner_base"
   case "$variant" in
     cached)
@@ -851,7 +853,12 @@ YAML
     opaque-prefix)
       edit_workflow '      - run: cat ./tools/check-fixed.sh\n' '      - uses: example/opaque@v1\n' ;;
     setup-cache)
-      edit_workflow '      - run: cat ./tools/check-fixed.sh\n' '      - uses: actions/setup-node@v7\n        with:\n          cache: npm\n' ;;
+      edit_workflow '      - run: cat ./tools/check-fixed.sh\n' "$scanner_node_setup"
+      printf '%s\n' '{"packageManager":"npm@11.19.1"}' >"$repo/package.json" ;;
+    setup-cache-after)
+      edit_workflow '      - run: cat ./tools/check.sh\n' "$scanner_node_setup"'      - run: cat ./tools/check.sh\n'
+      printf '%s\n' '{"packageManager":"npm@11.19.1"}' >"$repo/package.json"
+      printf 'cache=/tmp/fixture-cache\n' >"$repo/.npmrc" ;;
   esac
   git -C "$repo" add -A
   git -C "$repo" commit -qm "scanner $variant"
@@ -1703,6 +1710,19 @@ git -C "$repo" add -A
 git -C "$repo" commit -qm 'the host lane takes the merge queue'
 dispatch_fleet_queue_base="$(git -C "$repo" rev-parse HEAD)"
 git clone --quiet "$repo" "$trusted"
+real_git="$(type -P git)"
+for ownership_file in .kendex-generated.json .kendex-lock.json; do
+  mkdir -p "$SANDBOX/ownership-read/$ownership_file"
+  cat >"$SANDBOX/ownership-read/$ownership_file/git" <<'SH'
+#!/usr/bin/env bash
+directory=${0%/*}
+if [ "${1:-}" = cat-file ] && [ "${2:-}" = blob ]; then
+  case "${3:-}" in *:"${directory##*/}") exit 42 ;; esac
+fi
+exec "$SCANNER_TEST_GIT" "$@"
+SH
+  chmod +x "$SANDBOX/ownership-read/$ownership_file/git"
+done
 if [ -x "$root/ui/node_modules/.bin/vitest" ]; then
   modules="$root/ui/node_modules"
 else
@@ -1828,7 +1848,8 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     workflow-env-step-claimed) base="$(git -C "$repo" rev-parse fixture-workflow-env-step)" ;;
     workflow-env-*|workflow-defaults|event-gate*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     vg-gates) base="$vg_gates_base" ;;
-    scanner-direct|scanner-prefix|scanner-installer-input) base="$scanner_base" ;;
+    scanner-direct|scanner-prefix|scanner-tail|scanner-installer-input|scanner-inventory-unread|scanner-lock-unread)
+      base="$scanner_base" ;;
     scanner-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     shared-runtime) base="$shared_runtime_base" ;;
     shell-symlink) base="$symlink_base" ;;
@@ -1933,6 +1954,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     linked-workdir-swap)
       git -C "$repo" rm -q -- "$path"; mkdir "$repo/$path"; printf 'restored\n' >"$repo/$path/restored.txt" ;;
     shared-root-config) printf '{"private":true}\n' >"$repo/$path" ;;
+    scanner-setup-cache-after) printf 'cache=/tmp/fixture-cache-changed\n' >"$repo/$path" ;;
     vitest-inherited|push-unresolved)
       printf '{"compilerOptions":{"experimentalDecorators":false}}\n' >"$repo/$path" ;;
     # A row's PATH field can name several paths, split at blanks.
@@ -2025,6 +2047,10 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   tools="$SANDBOX/bin"
   # Cargo fails on this run, which says nothing of the job's shape.
   [ "$label" != cargo-tool-failure ] || tools="$SANDBOX/failing-cargo:$tools"
+  case "$label" in
+    scanner-inventory-unread) tools="$SANDBOX/ownership-read/.kendex-generated.json:$tools" ;;
+    scanner-lock-unread) tools="$SANDBOX/ownership-read/.kendex-lock.json:$tools" ;;
+  esac
   head="$(git -C "$repo" rev-parse HEAD)"
   cli="$CHANGE_CLASS"
   case "$label" in
@@ -2032,7 +2058,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   esac
   printf '{"ref":"%s","before":"%s","after":"%s","forced":false,"repository":{"default_branch":"main"}}\n' \
     "$push_ref" "$base" "$head" >"$SANDBOX/event"
-  PATH="$tools:$PATH" CLASSIFIER="$classifier" EVENT="$event" BASE="$base" HEAD="$head" GITHUB_SHA="$head" \
+  PATH="$tools:$PATH" SCANNER_TEST_GIT="$real_git" CLASSIFIER="$classifier" EVENT="$event" BASE="$base" HEAD="$head" GITHUB_SHA="$head" \
     GITHUB_REPOSITORY=example/lane-reach GITHUB_JOB=changes GITHUB_REF="$push_ref" \
     GITHUB_WORKFLOW_REF="example/lane-reach/.github/workflows/ci.yml@$push_ref" GITHUB_EVENT_PATH="$SANDBOX/event" \
     QUEUE_ONLY_DEFAULT=true \
@@ -2040,7 +2066,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     >"$SANDBOX/stdout" 2>"$SANDBOX/action-log" || { cat "$SANDBOX/action-log"; exit 1; }
   (
     unset GITHUB_REPOSITORY GITHUB_JOB GITHUB_WORKFLOW_REF
-    PATH="$tools:$PATH" GITHUB_REF="$push_ref" GITHUB_SHA="$head" GITHUB_EVENT_PATH="$SANDBOX/event" \
+    PATH="$tools:$PATH" SCANNER_TEST_GIT="$real_git" GITHUB_REF="$push_ref" GITHUB_SHA="$head" GITHUB_EVENT_PATH="$SANDBOX/event" \
       "$cli" --event "$event" --base "$base" --head "$head" --queue-only-default true \
       --repo "$repo" --lanes-from "$trusted" --output "$SANDBOX/local"
   ) \
@@ -2128,7 +2154,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     scanner-*)
       case "$label" in
         scanner-direct) scanner_verdict=false; scanner_cause='' ;;
-        scanner-prefix) scanner_verdict=true; scanner_cause='' ;;
+        scanner-prefix|scanner-tail) scanner_verdict=true; scanner_cause='' ;;
         scanner-installer-input) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=changed-installer-input' ;;
         scanner-cached) scanner_verdict=true; scanner_cause='opaque-gitleaks-cache-restore' ;;
         scanner-no-contract) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=installer-contract' ;;
@@ -2136,15 +2162,21 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         scanner-attributes) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=installer-attributes' ;;
         scanner-wrong-path) scanner_verdict=true; scanner_cause='opaque-runner' ;;
         scanner-implicit-shell) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=step-context' ;;
-        scanner-opaque-prefix|scanner-setup-cache) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=unproved-prefix' ;;
+        scanner-opaque-prefix) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=unproved-prefix' ;;
+        scanner-setup-cache|scanner-setup-cache-after)
+          scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=cache-capable-setup' ;;
+        scanner-inventory-unread)
+          scanner_verdict=true; scanner_cause='opaque-ownership-read operation=read-blob path=.kendex-generated.json reason=git-exit-42' ;;
+        scanner-lock-unread)
+          scanner_verdict=true; scanner_cause='opaque-ownership-read operation=read-blob path=.kendex-lock.json reason=git-exit-42' ;;
       esac
       for implementation in action local; do
         assert_eq "$label $implementation scanner verdict" "$scanner_verdict" \
           "$(verdict test "$SANDBOX/$implementation")"
         assert_eq "$label $implementation scanner refusal" "$scanner_cause" \
           "$(sed -n 's/^lane-reach: job=test cause=//p' "$SANDBOX/$implementation-log")"
-        if [ "$label" = scanner-prefix ]; then
-          assert_eq "$label $implementation literal prefix read" hit \
+        if [ "$label" = scanner-prefix ] || [ "$label" = scanner-tail ]; then
+          assert_eq "$label $implementation literal input read" hit \
             "$(sed -n 's/^lane: name=test verdict=true .* evidence=\([a-z]*\)$/\1/p' "$SANDBOX/$implementation-log")"
         fi
       done ;;
@@ -2342,6 +2374,7 @@ event-gate-unguarded|tools/input.sh||||
 vg-gates|tools/other/context.sh||||
 scanner-direct|tools/other/context.sh||||
 scanner-prefix|tools/check-fixed.sh||||
+scanner-tail|tools/check.sh||||
 scanner-installer-input|.agents/skills/commit-guards/scripts/install-gitleaks||||
 scanner-cached|tools/other/context.sh||||
 scanner-no-contract|tools/other/context.sh||||
@@ -2352,6 +2385,9 @@ scanner-wrong-path|tools/other/context.sh||||
 scanner-implicit-shell|tools/other/context.sh||||
 scanner-opaque-prefix|tools/other/context.sh||||
 scanner-setup-cache|tools/other/context.sh||||
+scanner-setup-cache-after|.npmrc||||
+scanner-inventory-unread|tools/other/context.sh||||
+scanner-lock-unread|tools/other/context.sh||||
 agent-pair|.codex/agents/auditor.toml|true||false|false
 command-pair|.claude/commands/audit.md.disabled|true||false|false
 shell-unresolved|shared.mjs|true|true|true|true
