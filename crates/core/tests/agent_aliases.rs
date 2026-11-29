@@ -4,11 +4,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::test_util::{rooted, source_path};
+use crate::test_util::{git, rooted, source_path};
 use kendex_core::apply;
-use kendex_core::engine::{DeclarationStatus, EngineReport, adopt, audit, desired::native_dir};
+use kendex_core::engine::{
+    DeclarationStatus, EngineReport, PlanOptions, adopt, audit, desired::native_dir, plan_apply,
+};
 use kendex_core::env::{Env, FakeOs};
-use kendex_core::manifest::HookAgents;
+use kendex_core::manifest::{self, DEFAULT_SOURCE_REPO, HookAgents};
 use kendex_core::model::{HarnessId, ItemKind, Scope};
 use kendex_core::source::{find_item, local_source_root, source_config, source_config_for};
 use kendex_core::source_read::SealedSource;
@@ -23,11 +25,16 @@ struct Fixture {
 
 #[allow(clippy::unwrap_used)]
 fn fixture(consumer: &str) -> Fixture {
+    catalog_fixture(consumer, None)
+}
+
+#[allow(clippy::unwrap_used)]
+fn catalog_fixture(consumer: &str, repo: Option<&str>) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let home = rooted(&tmp);
-    let env = Env::fake(&home, FakeOs::Linux);
+    let mut env = Env::fake(&home, FakeOs::Linux);
     let project = home.join("project");
-    let source = home.join("catalog");
+    let source = repo.map_or_else(|| home.join("catalog"), |repo| home.join("git").join(repo));
     fs::create_dir_all(project.join(".claude")).unwrap();
     fs::create_dir_all(source.join("agents")).unwrap();
     fs::create_dir_all(source.join("skills/review/templates")).unwrap();
@@ -58,9 +65,29 @@ fn fixture(consumer: &str) -> Fixture {
     .unwrap();
     fs::write(
         project.join("kendex.toml"),
-        format!("{consumer}\n[sources.cat]\n{}\n", source_path(&source)),
+        format!(
+            "{consumer}\n[sources.cat]\n{}\n",
+            repo.map_or_else(|| source_path(&source), |repo| format!("repo = '{repo}'"))
+        ),
     )
     .unwrap();
+    if repo.is_some() {
+        git(&source, &["init", "--quiet", "-b", "main"]);
+        git(&source, &["add", "-A"]);
+        git(
+            &source,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "fixture"],
+        );
+        env = env.with_var(
+            "KENDEX_GIT_BASE",
+            &format!("file://{}", home.join("git").display()),
+        );
+        let manifest = manifest::load_for_mutation(&project.join("kendex.toml"))
+            .unwrap()
+            .unwrap();
+        let synced = kendex_core::remote::sync_sources(&env, &manifest).unwrap();
+        assert!(synced.failures.is_empty(), "{:?}", synced.failures);
+    }
     Fixture {
         _tmp: tmp,
         env,
@@ -70,6 +97,123 @@ fn fixture(consumer: &str) -> Fixture {
         project,
         source,
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn pi_allowlist_switches_when_refresh_removes_the_unedited_legacy_agent() {
+    let f = dropped_dependency_fixture();
+    let agents = native_dir(&f.env, &f.scope, HarnessId::Pi, ItemKind::Agent).unwrap();
+    let manifest = f.project.join("kendex.toml");
+
+    // An ordinary apply leaves the orphan in place. A later refresh sweeps
+    // it and must resolve the same persisted allowlist to the current name.
+    execute_pi_plan(&f, PlanOptions::current());
+    assert_pi_delegate(&agents, &manifest, "generalist");
+    execute_pi_plan(
+        &f,
+        PlanOptions {
+            sweep_unneeded: true,
+            ..PlanOptions::current()
+        },
+    );
+    assert!(!agents.join("generalist.md").exists());
+    assert_pi_delegate(&agents, &manifest, "maintainer");
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn pi_allowlist_keeps_the_edited_legacy_agent_until_refresh_discards_edits() {
+    let f = dropped_dependency_fixture();
+    let agents = native_dir(&f.env, &f.scope, HarnessId::Pi, ItemKind::Agent).unwrap();
+    let manifest = f.project.join("kendex.toml");
+    let legacy = agents.join("generalist.md");
+    let mut edited = fs::read_to_string(&legacy).unwrap();
+    edited.push_str("\nThe user's edit.\n");
+    fs::write(&legacy, &edited).unwrap();
+
+    execute_pi_plan(
+        &f,
+        PlanOptions {
+            sweep_unneeded: true,
+            ..PlanOptions::current()
+        },
+    );
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), edited);
+    assert_pi_delegate(&agents, &manifest, "generalist");
+    execute_pi_plan(
+        &f,
+        PlanOptions {
+            sweep_unneeded: true,
+            overwrite_edited: true,
+            ..PlanOptions::current()
+        },
+    );
+    assert!(!legacy.exists());
+    assert_pi_delegate(&agents, &manifest, "maintainer");
+}
+
+#[allow(clippy::unwrap_used)]
+fn dropped_dependency_fixture() -> Fixture {
+    const SKILL: &str = "---\nname: old-guide\ndescription: Guide the project\n";
+    let consumer = "schema = 8\n[install]\nharnesses = ['pi']\nmethod = 'copy'\n\
+        [agents.runtime]\nsource = 'cat'\n[agents.maintainer]\nsource = 'cat'\n\
+        [skills.old-guide]\nsource = 'local'";
+    let f = catalog_fixture(consumer, Some(DEFAULT_SOURCE_REPO));
+    let local = local_source_root(&f.env, &f.scope);
+    let guide = local.join("skills/old-guide/SKILL.md");
+    fs::create_dir_all(guide.parent().unwrap()).unwrap();
+    fs::create_dir_all(local.join("agents")).unwrap();
+    fs::write(
+        local.join("agents/generalist.md"),
+        "---\nname: generalist\ndescription: Legacy agent\n---\nLegacy body.\n",
+    )
+    .unwrap();
+    fs::write(
+        &guide,
+        format!("{SKILL}dependencies:\n  agents: [generalist]\n---\nBody.\n"),
+    )
+    .unwrap();
+    execute_pi_plan(&f, PlanOptions::current());
+    let agents = native_dir(&f.env, &f.scope, HarnessId::Pi, ItemKind::Agent).unwrap();
+    assert!(agents.join("generalist.md").is_file());
+
+    let path = f.project.join("kendex.toml");
+    let installed = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!(
+            "{installed}\n[agent-frontmatter.pi.runtime]\nallowed-subagents = ['generalist']\n"
+        ),
+    )
+    .unwrap();
+    fs::write(&guide, format!("{SKILL}---\nBody.\n")).unwrap();
+    f
+}
+
+#[allow(clippy::unwrap_used)]
+fn execute_pi_plan(f: &Fixture, options: PlanOptions) {
+    let report = plan_apply(&f.env, &f.scope, &options).unwrap();
+    assert_eq!(report.declaration_status, DeclarationStatus::Complete);
+    assert!(report.refused.is_empty());
+    apply::execute(&f.env, &report.plan).unwrap();
+}
+
+#[allow(clippy::unwrap_used)]
+fn assert_pi_delegate(agents: &Path, manifest: &Path, target: &str) {
+    let runtime = fs::read_to_string(agents.join("runtime.md")).unwrap();
+    let allowlist = runtime
+        .lines()
+        .find_map(|line| line.strip_prefix("allowed-subagents: "));
+    assert_eq!(allowlist, Some(target));
+    assert!(agents.join(format!("{target}.md")).is_file());
+    let saved = manifest::load_for_mutation(manifest).unwrap().unwrap();
+    assert_eq!(
+        saved.agent_frontmatter["pi"]["runtime"]
+            .allowed_subagents
+            .as_deref(),
+        Some([target.to_owned()].as_slice())
+    );
 }
 
 #[test]

@@ -1175,20 +1175,27 @@ fn inline(env: &Env, scope: &Scope, manifest: &Manifest, state: &mut DesiredStat
 fn recorded_available(env: &Env, scope: &Scope, lock: &Lock) -> BTreeSet<String> {
     lock.entries
         .iter()
-        .filter(|(_, entry)| {
-            entry.enabled
-                && super::owned::installed(env, scope, entry)
-                    .files
-                    .into_iter()
-                    .chain(in_place_source(
-                        env,
-                        scope,
-                        (entry.kind, &entry.source, &entry.name),
-                    ))
-                    .all(|path| path.exists())
-        })
+        .filter(|(_, entry)| recorded_entry_available(env, scope, entry))
         .map(|(key, _)| key.clone())
         .collect()
+}
+
+/// An enabled recorded installation whose files are still present.
+pub(super) fn recorded_entry_available(
+    env: &Env,
+    scope: &Scope,
+    entry: &crate::lock::LockEntry,
+) -> bool {
+    entry.enabled
+        && super::owned::installed(env, scope, entry)
+            .files
+            .into_iter()
+            .chain(in_place_source(
+                env,
+                scope,
+                (entry.kind, &entry.source, &entry.name),
+            ))
+            .all(|path| path.exists())
 }
 
 /// [`DesiredState::recorded_requires`] from `lock`: each companion's

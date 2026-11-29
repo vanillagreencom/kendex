@@ -187,6 +187,7 @@ pub fn plan_scope(
     )
 }
 
+#[derive(Clone, Copy)]
 enum CommandAssessment {
     Report,
     /// Copy comparison consumes rendered bytes, never host-tool findings.
@@ -206,6 +207,7 @@ impl CommandAssessment {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assessed_desired_pass<'a>(
     env: &Env,
     scope: &Scope,
@@ -214,6 +216,7 @@ fn assessed_desired_pass<'a>(
     lock_base: &Lock,
     options: &PlanOptions,
     commands: CommandAssessment,
+    retained_pi_aliases: &BTreeSet<String>,
 ) -> Result<(
     std::borrow::Cow<'a, Manifest>,
     desired::DesiredState,
@@ -223,7 +226,8 @@ fn assessed_desired_pass<'a>(
     // manifest any write this plan carries is built from. A single-package
     // update reads from a copy with every other follower pinned at its
     // installed commit — the pins steer this pass and never reach the file.
-    let (manifest, mut state, held) = desired_pass(env, scope, declared, lock, options)?;
+    let (manifest, mut state, held) =
+        desired_pass_with_pi_aliases(env, scope, declared, lock, options, retained_pi_aliases)?;
     commands.apply(&mut state);
     if lock_base.version == 11 {
         state.notes.push(
@@ -259,8 +263,71 @@ fn plan_scope_with_lock_base(
     // Identity first: derived paths and the scope lock key off canonical.
     let scope = &scope.canonical();
     manifest::refuse_output_styles(env, scope, declared.output_styles.len())?;
-    let (manifest, mut state, held) =
-        assessed_desired_pass(env, scope, declared, lock, lock_base, options, commands)?;
+    let plan = |retained_pi_aliases: &BTreeSet<String>| {
+        let assessed = assessed_desired_pass(
+            env,
+            scope,
+            declared,
+            lock,
+            lock_base,
+            options,
+            commands,
+            retained_pi_aliases,
+        )?;
+        plan_assessed_scope(env, scope, declared, lock, lock_base, options, assessed)
+    };
+    let draft = plan(&BTreeSet::new())?;
+    let retained = retained_pi_aliases(env, scope, declared, lock, &draft);
+    if retained.is_empty() {
+        return Ok(draft);
+    }
+    // Rebuild from the original declaration so the rendered bytes,
+    // manifest and record all use the removal pass's retained names.
+    plan(&retained)
+}
+
+fn retained_pi_aliases(
+    env: &Env,
+    scope: &Scope,
+    declared: &Manifest,
+    incoming: &Lock,
+    report: &EngineReport,
+) -> BTreeSet<String> {
+    use crate::lock::{Reason, entry_key};
+
+    crate::source::agent_names::pi_allowlist_aliases(declared)
+        .filter(|name| {
+            let key = entry_key(ItemKind::Agent, name, HarnessId::Pi);
+            report.record.entries.contains_key(&key)
+                && report.drift.iter().any(|row| {
+                    row.kind == ItemKind::Agent
+                        && row.harness == HarnessId::Pi
+                        && row.name == *name
+                        && row.state == DriftState::Orphaned
+                })
+                && incoming.entries.get(&key).is_some_and(|entry| {
+                    entry.reasons.iter().any(|reason| {
+                        matches!(reason, Reason::RequiredBy { by } if by.kind == ItemKind::Skill)
+                    }) && desired::recorded_entry_available(env, scope, entry)
+                })
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn plan_assessed_scope(
+    env: &Env,
+    scope: &Scope,
+    declared: &Manifest,
+    lock: &Lock,
+    lock_base: &Lock,
+    options: &PlanOptions,
+    (manifest, mut state, held): (
+        std::borrow::Cow<'_, Manifest>,
+        desired::DesiredState,
+        Vec<HeldPin>,
+    ),
+) -> Result<EngineReport> {
     // Advisory scoring over what this plan would write, before the ops are
     // planned: the rows ride out on the report beside the plan.
     let safety = scoring::run(scope, &state);
@@ -863,9 +930,24 @@ fn desired_pass<'a>(
     desired::DesiredState,
     Vec<HeldPin>,
 )> {
+    desired_pass_with_pi_aliases(env, scope, declared, lock, options, &BTreeSet::new())
+}
+
+fn desired_pass_with_pi_aliases<'a>(
+    env: &Env,
+    scope: &Scope,
+    declared: &'a Manifest,
+    lock: &Lock,
+    options: &PlanOptions,
+    retained_pi_aliases: &BTreeSet<String>,
+) -> Result<(
+    std::borrow::Cow<'a, Manifest>,
+    desired::DesiredState,
+    Vec<HeldPin>,
+)> {
     let mut normalized = declared.clone();
     let mut agent_names = crate::source::agent_names::Uses::new(declared);
-    agent_names.manifest(&mut normalized)?;
+    agent_names.manifest(&mut normalized, retained_pi_aliases)?;
     let renamed = normalized != *declared;
     let (planning, held_pins) =
         desired::hold::held_planning(env, scope, &normalized, lock, options)?;

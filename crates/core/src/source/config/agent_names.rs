@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{CoreError, Result};
 use crate::manifest::{HookAgents, LOCAL_SOURCE_NAME, Manifest};
-use crate::model::ItemKind;
+use crate::model::{HarnessId, ItemKind};
 use crate::render::agent::{Selects, selects};
 
 const ALIASES: [(&str, &str); 2] = [("generalist", "maintainer"), ("engineer", "runtime")];
@@ -78,7 +78,11 @@ impl Uses {
         Ok(())
     }
 
-    pub(crate) fn manifest(&mut self, manifest: &mut Manifest) -> Result<()> {
+    pub(crate) fn manifest(
+        &mut self,
+        manifest: &mut Manifest,
+        retained_pi_aliases: &BTreeSet<String>,
+    ) -> Result<()> {
         self.keys(&mut manifest.agents, "kendex.toml: agents")?;
         self.keys(&mut manifest.agent_skills, "kendex.toml: agent-skills")?;
         self.keys(
@@ -103,6 +107,9 @@ impl Uses {
             for (agent, overrides) in agents {
                 if let Some(names) = &mut overrides.allowed_subagents {
                     for name in names {
+                        if harness == HarnessId::Pi.name() && retained_pi_aliases.contains(name) {
+                            continue;
+                        }
                         *name = self.name(
                             name,
                             &format!(
@@ -240,6 +247,25 @@ impl Uses {
             detail: None,
         }).collect()
     }
+}
+
+/// Legacy names the normal manifest pass would rewrite in a Pi allowlist.
+pub(crate) fn pi_allowlist_aliases(manifest: &Manifest) -> impl Iterator<Item = &str> {
+    manifest
+        .agent_frontmatter
+        .get(HarnessId::Pi.name())
+        .into_iter()
+        .flat_map(BTreeMap::values)
+        .filter_map(|overrides| overrides.allowed_subagents.as_deref())
+        .flatten()
+        .map(String::as_str)
+        .filter(|name| {
+            let source = manifest
+                .agents
+                .get(*name)
+                .map_or("", |decl| decl.source.as_str());
+            resolve(name, source) != *name
+        })
 }
 
 fn label_char(c: char) -> bool {

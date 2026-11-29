@@ -1,0 +1,1 @@
+- Pi delegation keeps targeting an edited legacy agent that refresh preserves and switches to the current agent name when refresh removes the legacy copy.
