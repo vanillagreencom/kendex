@@ -19,7 +19,7 @@ class RenderModel:
         self.doctrine = doctrine
         self.exclusions = exclusions      # ordered [{glob, reason, derived}]
         self.inputs = inputs
-        # The repo's `[[bot-instructions.surface]]` set, then the spec copy's
+        # The repo's `[[bot-instructions.surface]]` set, then the remaining
         # defaults. Every route that renders surfaces reads this list.
         self.surfaces = surfaces
         self._blocks, self._repo_authored = _assemble(config, doctrine)
@@ -130,25 +130,18 @@ def build(tree, config, doctrine, spec_paths, resolved):
 
 
 def _default_surfaces(config, doctrine):
-    """The spec copy's surfaces, judged as the manifest's own are.
+    """Return validated defaults whose names the manifest leaves open.
 
-    A refusal is the spec copy's defect, not the repo's, so it leaves as a
-    `SpecError`. A repo surface taking a default's `name` is the repo's: the
-    two would render to one file, and only the later write would survive.
+    A same-name manifest entry supplies the entire surface on every route.
+    Validate the full default list first so an override cannot hide a defect
+    in the spec copy.
     """
     try:
         defaults = config_mod.surfaces(doctrine.surfaces, "SKILL.md § Default surfaces")
     except InputError as exc:
         raise SpecError(str(exc)) from exc
-    taken = {s["name"] for s in config.surfaces}
-    for surface in defaults:
-        if surface["name"] in taken:
-            raise InputError(
-                f"{config.where} [[bot-instructions.surface]] name: {surface['name']!r} is a "
-                "surface this package renders in every repo (SKILL.md § Default surfaces). "
-                "Drop the repo's entry"
-            )
-    return defaults
+    repo_names = {surface["name"] for surface in config.surfaces}
+    return [surface for surface in defaults if surface["name"] not in repo_names]
 
 
 def _check_duplicates(exclusions, where):

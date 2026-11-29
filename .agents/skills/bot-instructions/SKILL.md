@@ -168,7 +168,7 @@ When adding a repository, follow [workflows/add-repository.md](workflows/add-rep
 
 ## Default surfaces
 
-Every render adds the surfaces in the block below to the repo's own `[[bot-instructions.surface]]` set, on each route that set reaches, so no manifest declares them. Keys and refusals are that table's: [schemas/repo-toml.md](schemas/repo-toml.md) § `[[bot-instructions.surface]]`. A repo surface with the same `name` is a `toml-schema` finding. Keep exactly one `toml` block in this section.
+The renderer adds the defaults below on every surface route. A repo's `[[bot-instructions.surface]]` entry with the same `name` replaces that default in full. Both lists follow the [surface schema](schemas/repo-toml.md#bot-instructionssurface). Keep exactly one `toml` block in this section.
 
 ```toml
 [[surface]]
