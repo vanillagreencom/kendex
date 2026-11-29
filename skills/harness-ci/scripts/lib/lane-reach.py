@@ -131,7 +131,14 @@ NPM_RUN = {"run", "run-script", "rum", "urn"}
 NPM_SCRIPT = {"start", "stop", "restart", "test", "t", "tst", "install-scripts", "rebuild", "rb"}
 NPM_CI = {"ci", "clean-install", "ic", "install-clean", "isntall-clean"}
 NODE_SHELL_LINE = re.compile(r"\s*(npm|vercel)(?:\s|$)")
+NPM_COMMAND = re.compile(r"\s*(?P<quote>['\"]?)npm(?P=quote)(?:\s|$)")
 NPM_EVENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:+-]*")
+PNPM_INSTALL_HOOKS = NPM_CI_SCRIPTS | {"pnpm:devPreinstall", "prepublishOnly"}
+PNPM_MANIFESTS = {"package.json", "package.json5", "package.yaml"}
+PNPM_REGISTRY_PACKAGE = re.compile(r"(?:@[\w.-]+/)?[\w.-]+@\d+\.\d+\.\d+(?:[-+][\w.+-]+)?")
+PNPM_REGISTRY_SPEC = re.compile(r"[\w.*+~^<>=| -]+")
+PNPM_VERSION = re.compile(r"(10|11|12)\.\d+\.\d+(?:\+sha(?:224|256|384|512)\.[0-9a-f]+)?")
+DEPENDENCY_GROUPS = {"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"}
 # NODE_OPTIONS accepts the CLI's preload flags, including the -r short form.
 # https://nodejs.org/api/cli.html#node_optionsoptions
 NODE_PRELOAD = re.compile(
@@ -168,13 +175,14 @@ LITERAL_CONDITION = re.compile(
 # v6.1.1, whose package_json_file and cache_dependency_path default to
 # package.json and pnpm-lock.yaml.
 ONE_PATH, PATH_LIST = "path", "paths"
+PNPM_SETUP = r"pnpm/action-setup@(?:v?\d+(?:\.\d+){0,2}(?:-[A-Za-z0-9.-]+)?|[0-9a-fA-F]{40})"
 SETUP_ACTIONS = {
     r"actions/setup-node@[^\s]+": ({"node-version": None, "node-version-file": ONE_PATH, "cache": None,
                                     "cache-dependency-path": PATH_LIST, "check-latest": None,
                                     "architecture": None}, ["package.json"]),
-    r"pnpm/action-setup@[^\s]+": ({"version": None, "package_json_file": ONE_PATH, "cache": None,
-                                   "cache_dependency_path": PATH_LIST, "standalone": None},
-                                  ["package.json", "pnpm-lock.yaml"]),
+    PNPM_SETUP: ({"version": None, "package_json_file": ONE_PATH, "cache": None,
+                  "cache_dependency_path": PATH_LIST, "standalone": None},
+                 ["package.json", "pnpm-lock.yaml"]),
 }
 # A symlink or a submodule: git tracks no entry below either.
 LINK_MODES = {"120000", "160000"}
@@ -1086,24 +1094,31 @@ class Evidence:
         return self.changed
 
 
-def workflow_document(source):
+def yaml_document(source, kind):
     # BaseLoader preserves GitHub job IDs such as "on", "no" and "yes".
     import yaml
 
-    class WorkflowLoader(yaml.BaseLoader):
+    class DocumentLoader(yaml.BaseLoader if kind == "workflow" else yaml.SafeLoader):
         pass
 
     def mapping(loader, node):
         entries = loader.construct_pairs(node, deep=True)
         result = dict(entries)
-        require(len(result) == len(entries) and "<<" not in result, "ambiguous-workflow")
+        require(len(result) == len(entries) and "<<" not in result, f"ambiguous-{kind}")
         return result
 
-    WorkflowLoader.add_constructor("tag:yaml.org,2002:map", mapping)
+    DocumentLoader.add_constructor("tag:yaml.org,2002:map", mapping)
+    if kind != "workflow":
+        # pnpm's YAML 1.2 booleans exclude YAML 1.1 spellings such as off.
+        def boolean(loader, node):
+            value = loader.construct_scalar(node)
+            return {"true": True, "false": False}.get(value.lower(), value)
+
+        DocumentLoader.add_constructor("tag:yaml.org,2002:bool", boolean)
     try:
-        return yaml.load(source, Loader=WorkflowLoader)
+        return yaml.load(source, Loader=DocumentLoader)
     except yaml.YAMLError as error:
-        raise Unreadable("invalid-workflow") from error
+        raise Unreadable(f"invalid-{kind}") from error
 
 
 def classifier_steps(jobs):
@@ -1122,7 +1137,7 @@ def workflow(evidence):
                 "workflow-identity-unreadable")
         if path not in evidence.files and path not in evidence.changed:
             raise SystemExit(3)
-        document = workflow_document(evidence.blob(path))
+        document = yaml_document(evidence.blob(path), "workflow")
         return path, document, classifier_steps(document["jobs"])
     found = []
     for path in sorted(evidence.files):
@@ -1130,7 +1145,7 @@ def workflow(evidence):
             source = evidence.blob(path)
             if ".github/actions/change-class@" not in source:
                 continue
-            document = workflow_document(source)
+            document = yaml_document(source, "workflow")
             steps = classifier_steps(document["jobs"])
             if steps:
                 found.append((path, document, steps))
@@ -1490,7 +1505,8 @@ def job_reads(evidence, job, workflow_words, ordinary, readers, fallback_variabl
     step_keys = {"id", "name", "uses", "run", "working-directory",
                  "shell", "with", "timeout-minutes", "if", "env"}
     step_inputs = []
-    npm_job = any("npm" in step.get("run", "") for step in job["steps"])
+    npm_job = any(NPM_COMMAND.match(line) for step in job["steps"]
+                  for line in step.get("run", "").splitlines())
     npm_scripts = {}
     npm_checkout = False
     npm_context_error = None
@@ -1635,7 +1651,8 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
     visited = set()
     opaque_action = None
     npm_shape = None
-    scanner_checkout = False
+    proved_checkout = False
+    pnpm_version = ""
     for step_number, (step, inputs) in enumerate(zip(steps, step_inputs), 1):
         step_words, directory, step_reads, step_visited, directory_error = inputs
         require_shape(set(step) <= step_keys, "opaque-step")
@@ -1644,13 +1661,18 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
             ordinary.update(step_reads)
             visited.update(step_visited)
             if checkout_reads_head(evidence, step):
-                scanner_checkout = not step_words and (
-                    scanner_checkout or expression(step.get("if", "true").strip()) == "true"
+                proved_checkout = not step_words and (
+                    proved_checkout or expression(step.get("if", "true").strip()) == "true"
                 )
             elif not setup_reads(evidence, step, ordinary):
+                require_shape(not step["uses"].startswith("pnpm/action-setup@"),
+                              f"opaque-action action={step['uses']}")
                 opaque_action = step["uses"]
             elif scanner is not None and setup_can_restore(step):
                 raise Unreadable("opaque-gitleaks-path reason=cache-capable-setup")
+            elif re.fullmatch(PNPM_SETUP, step["uses"]):
+                pnpm_version = (step.get("with", {}).get("version", "").strip()
+                                if expression(step.get("if", "true").strip()) == "true" else "")
             continue
         require_shape(step.get("shell", default.get("shell", "bash")) == "bash",
                       "unsupported-shell")
@@ -1659,7 +1681,7 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
             raise directory_error
         visited.update(step_visited)
         if step_number == scanner:
-            require(scanner_checkout and opaque_action is None and npm_shape is None,
+            require(proved_checkout and opaque_action is None and npm_shape is None,
                     "opaque-gitleaks-path reason=unproved-prefix")
             require(directory == "." and "with" not in step
                     and step.get("shell", default.get("shell")) == "bash"
@@ -1698,7 +1720,11 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                     if evidence.changed_links - readers[-1]:
                         raise Unreadable(f"vitest-changed-links-unread reason={error}") from error
                     raise
-            elif args[0] in {"npm", "pnpm"}:
+            elif args[0] == "pnpm":
+                env_keys = {key.upper() for _, key, _, _ in inherited + step_words}
+                pnpm_reads(evidence, args, directory, ordinary, env_keys,
+                           proved_checkout and opaque_action is None, pnpm_version)
+            elif args[0] == "npm":
                 env_keys = {key.upper() for _, key, _, _ in inherited + step_words}
                 try:
                     node_reads(evidence, args, directory, ordinary, env_keys)
@@ -1706,7 +1732,7 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                         scripts, events = script
                         npm_script_reads(evidence, directory, ordinary, scripts, events)
                 except Unreadable as error:
-                    if args[0] == "pnpm" or not is_shape(error):
+                    if not is_shape(error):
                         raise
                     # A later install can expose unproved lock inputs.
                     npm_shape = npm_shape or error
@@ -1927,16 +1953,135 @@ def node_inputs(evidence, folder, reads):
     return manifest_path
 
 
-def node_reads(evidence, args, directory, reads, env_keys):
+def pnpm_reads(evidence, args, directory, reads, env_keys, checkout, version):
     folder = Path(directory)
     manifest_path = node_inputs(evidence, folder, reads)
-    if args[0] == "pnpm":
-        # pnpm install installs dependencies. With pnpm 11's default
-        # verifyDepsBeforeRun=install, run, test and exec can install first
-        # when node_modules is stale. The reader treats every pnpm invocation
-        # as opaque because it cannot distinguish these forms from the rest.
-        # https://pnpm.io/settings/build#verifydepsbeforerun
-        raise ShapeUnreadable(f"pnpm-config-unread path={manifest_path} reason=dependency-builds-unproved")
+    cause = f"pnpm-config-unread path={manifest_path} reason=dependency-builds-unproved"
+    command = args[1:]
+    installing = command[:1] in (["install"], ["i"])
+    if installing:
+        options = command[1:]
+        require_shape(set(options) <= {"--frozen-lockfile", "--ignore-scripts"}, cause)
+    else:
+        options = []
+        require_shape(command == ["test"]
+                      or (len(command) == 2 and command[0] == "run" and NPM_EVENT.fullmatch(command[1]))
+                      or (len(command) >= 2 and command[0] == "exec"), cause)
+
+    lock_path = (folder / "pnpm-lock.yaml").as_posix()
+    workspace_path = (folder / "pnpm-workspace.yaml").as_posix()
+    paths = evidence.files.keys() | evidence.changed
+    configs = {path for path in paths if Path(path).parent in {folder, *folder.parents}
+               and (Path(path).name.startswith((".pnpmfile.", "pnpm-lock."))
+                    or Path(path).name in {*PNPM_MANIFESTS, ".npmrc", "pnpm-workspace.yaml", "binding.gyp"})}
+    reads.update(configs & evidence.changed)
+    require_shape(checkout and not (env_keys & {"CI", "ENV", "PATH", "BASH_ENV", "HOME", "XDG_CONFIG_HOME"})
+                  and not any(key.startswith(("PNPM_", "NPM_CONFIG_")) for key in env_keys), cause)
+    binding = (folder / "binding.gyp").as_posix()
+    require_shape(not (configs & (evidence.files.keys() - {manifest_path, lock_path, workspace_path, binding})), cause)
+    try:
+        manifest = npm_json(evidence, manifest_path)
+        workspace = pnpm_document(evidence, workspace_path) if workspace_path in evidence.files else {}
+        lock = pnpm_document(evidence, lock_path)
+    except ShapeUnreadable as error:
+        raise ShapeUnreadable(cause) from error
+
+    # The default workspace glob follows directory links when finding manifests.
+    # https://github.com/pnpm/pnpm/blob/v12.15.0/pnpm11/workspace/projects-reader/src/findPackages.ts
+    require_shape(set(workspace) <= {"packages", "allowBuilds", "onlyBuiltDependencies", "verifyDepsBeforeRun"}
+                  and "pnpm" not in manifest, cause)
+    workspace_packages = workspace.get("packages")
+    require_shape(workspace_packages in (None, [], ["."]), cause)
+    if workspace_path in evidence.files and workspace_packages is None:
+        manifest_inputs = {path for path in paths if path != manifest_path and under(path, directory)
+                           and (Path(path).name in PNPM_MANIFESTS or evidence.files.get(path) in LINK_MODES
+                                or evidence.head_files.get(path) in LINK_MODES)}
+        reads.update(manifest_inputs & evidence.changed)
+        require_shape(not (manifest_inputs & evidence.files.keys()), cause)
+
+    packages = pnpm_registry_lock(lock, manifest, cause)
+    # An earlier install's options do not apply to a later implicit install.
+    # https://pnpm.io/settings/build#verifydepsbeforerun
+    if "--ignore-scripts" not in options and (installing or workspace.get("verifyDepsBeforeRun") is not False):
+        allowed = workspace.get("allowBuilds", {})
+        # Before pnpm 10 the absence of an allowlist allowed dependency builds.
+        # https://pnpm.io/blog/releases/10.0.0#dependency-lifecycle-scripts-are-not-executed-by-default
+        require_shape((not packages or PNPM_VERSION.fullmatch(version))
+                      and isinstance(allowed, dict) and all(value is False for value in allowed.values())
+                      and workspace.get("onlyBuiltDependencies", []) == []
+                      and not any(entry.get("requiresBuild") for entry in packages)
+                      and not PNPM_INSTALL_HOOKS & manifest.get("scripts", {}).keys()
+                      and binding not in evidence.files, cause)
+    if not installing:
+        pnpm_script_reads(evidence, command, directory, reads, manifest.get("scripts", {}), packages)
+
+
+def pnpm_document(evidence, path):
+    source = evidence.blob(path)
+    try:
+        document = yaml_document(source, "pnpm-config")
+    except (Unreadable, TypeError) as error:
+        raise ShapeUnreadable("invalid-pnpm-config") from error
+    require_shape(isinstance(document, dict), "invalid-pnpm-config")
+    return document
+
+
+def pnpm_registry_lock(lock, manifest, cause):
+    # v9 lockfile dependencies name the packages in packages and snapshots.
+    # A directory or Git resolution can read sources or prepare a package.
+    importers = lock.get("importers", {})
+    packages = lock.get("packages", {})
+    snapshots = lock.get("snapshots", {})
+    require_shape(lock.get("lockfileVersion") in ("9.0", 9.0)
+                  and isinstance(importers, dict) and set(importers) <= {"."}
+                  and isinstance(packages, dict) and isinstance(snapshots, dict)
+                  and not lock.get("patchedDependencies"), cause)
+    for name, entry in packages.items():
+        require_shape(isinstance(name, str) and PNPM_REGISTRY_PACKAGE.fullmatch(name)
+                      and isinstance(entry, dict) and isinstance(entry.get("resolution"), dict)
+                      and set(entry["resolution"]) == {"integrity"}, cause)
+    for entry in [manifest, *importers.values(), *snapshots.values()]:
+        require_shape(isinstance(entry, dict), cause)
+        for field in DEPENDENCY_GROUPS & entry.keys():
+            dependencies = entry[field]
+            require_shape(isinstance(dependencies, dict), cause)
+            for value in dependencies.values():
+                values = value.values() if isinstance(value, dict) else (value,)
+                require_shape(all(isinstance(spec, str) and PNPM_REGISTRY_SPEC.fullmatch(spec)
+                                  for spec in values), cause)
+    require_shape(isinstance(manifest.get("scripts", {}), dict), cause)
+    return [*packages.values(), *snapshots.values()]
+
+
+def pnpm_script_reads(evidence, command, directory, reads, scripts, packages):
+    # Installed .bin entries can shadow shell commands in package scripts.
+    # Keep a reasoned claim for named tools whose command the reader cannot prove.
+    bins = [(folder / "node_modules").as_posix()
+            for folder in (Path(directory), *Path(directory).parents)]
+    reads.update(path for path in evidence.changed if any(under(path, modules) for modules in bins))
+    require_shape(not packages and not any(under(path, modules) for modules in bins for path in evidence.files),
+                  "opaque-pnpm-script")
+    if command[0] == "exec":
+        commands = [command[1:]]
+    else:
+        name = command[-1]
+        require_shape(name in scripts, "opaque-pnpm-script")
+        events = (f"pre{name}", name, f"post{name}")
+        commands = []
+        for event in events:
+            script = scripts.get(event, "")
+            require_shape(isinstance(script, str) and "\r" not in script and "\n" not in script,
+                          "opaque-pnpm-script")
+            commands.append(words(script))
+    visited = set()
+    for args in commands:
+        if args:
+            evidence.shell_command(args, directory, reads, visited)
+
+
+def node_reads(evidence, args, directory, reads, env_keys):
+    folder = Path(directory)
+    node_inputs(evidence, folder, reads)
 
     if npm_named_run(args):
         return
