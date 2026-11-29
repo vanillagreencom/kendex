@@ -5057,6 +5057,61 @@ fn close_lane_reads_a_duplicate_item_as_a_canceled_one() {
     assert_eq!(closes[0], closes[1], "the same close for both");
 }
 
+#[test]
+fn a_full_close_replays_supersession_on_the_moved_issue() {
+    let fleet = Fleet::hosted(4);
+    let mut lane = hosted_lane("OLD-7");
+    lane["status"] = json!("parked");
+    fleet.write_lanes(vec![lane]);
+    std::fs::write(
+        fleet.state_dir().join("linear.json"),
+        json!({
+            "issues bulk-get": {"body": {
+                "refs": {"OLD-7": "KEN-4"},
+                "issues": {"nodes": [{
+                    "identifier": "KEN-4",
+                    "state": {"type": "completed"},
+                    "description": "**Supersedes**:\n- KEN-2 (at-completion): Replaced scope"
+                }]}
+            }},
+            "issues complete": {"body": {"success": true, "identifier": "KEN-4", "state": "Done"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let answer = fleet.close(json!({"op": "close-lane", "item": "OLD-7"}));
+    assert_eq!(answer["result"]["word"], "closed", "{answer}");
+    assert_eq!(fleet.lane("OLD-7")["status"], "done");
+    let calls = fleet.lines("linear.log");
+    let item_calls: Vec<_> = calls
+        .iter()
+        .filter(|line| line.starts_with("issues "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        item_calls,
+        [
+            "issues bulk-get OLD-7 --format=raw",
+            "issues complete KEN-4 --retry-supersession"
+        ]
+    );
+}
+
+#[test]
+fn a_full_close_of_a_reading_lane_skips_linear() {
+    const ITEM: &str = "verify-KEN-4-box-1";
+    let fleet = Fleet::hosted(4);
+    let mut lane = hosted_lane(ITEM);
+    lane["status"] = json!("parked");
+    fleet.write_lanes(vec![lane]);
+
+    let answer = fleet.close(json!({"op": "close-lane", "item": ITEM}));
+    assert_eq!(answer["result"]["word"], "closed", "{answer}");
+    assert_eq!(fleet.lane(ITEM)["status"], "done");
+    assert_eq!(fleet.lines("linear.log"), Vec::<String>::new());
+}
+
 /// The lane's one open ask, as the mailbox's `pending` lists it.
 const ASK_A1: &str = r#"{"kind":"ask","id":"a1"}"#;
 
