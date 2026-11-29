@@ -334,7 +334,7 @@ This step names no `lanes-from` and passes no `queue-only-default`, so it declar
 - **Its outputs**:
   - `change_class`
   - `queue_only`, the value of `change-class`'s `queue-only:` line, which `github.sh pr-merge` asks again before the admin route
-  - `quick`, `true` only where change-scope's `quick-proof:` line reads `proved=true` and `false` otherwise, the record review-gate's Copilot request skips on
+  - `quick`, `true` only where change-scope's `quick-proof:` line reads `proved=true` and `false` otherwise. Review-gate's `references/adoption.md` § Central Copilot request workflow defines when this proof skips a Copilot request.
   - `docs_only`, the `--mode docs` verdict for the same diff
   - `lanes` and `lanes_cause`, below
   - `lane_verdicts`, one verdict per derived or legacy lane, [§ Per-lane verdicts](#per-lane-verdicts)
