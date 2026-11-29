@@ -7,6 +7,7 @@
 
 # Small systemd memory caps can starve a build's cgroup and leave the host's
 # root volume read-only. Keep this policy on Kendex's own checkout.
+# Run systemd-run without a memory cap or use a cap in gigabytes.
 COMMAND_SAFETY_DENY_PATTERN = "(^|[^[:alnum:]_-])systemd-run[[:space:]][^&;|]*Memory(Max|High)=[[:punct:]]?[0-9]+[KkMm]([^[:alnum:]]|$)"
 
 # A lane publishes a draft and runs internal review while CI is pending, the

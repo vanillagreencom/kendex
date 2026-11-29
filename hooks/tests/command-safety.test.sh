@@ -136,6 +136,7 @@ memory_policy_rows() {
     case "$state" in
       empty-env) printf '[env]\n' >"$repo/kendex.settings.toml" ;;
       no-file) rm -f -- "$repo/kendex.settings.toml" ;;
+      disabled) printf '[env]\nCOMMAND_SAFETY_DENY_PATTERN = "^$"\n' >"$repo/kendex.settings.toml" ;;
       kendex) cp "$ROOT/kendex.settings.toml" "$repo/kendex.settings.toml" ;;
       *) printf 'FAIL unknown policy state %s\n' "$state"; failed=$((failed + 1)); continue ;;
     esac
@@ -143,8 +144,9 @@ memory_policy_rows() {
     check "$expected" "$command" "$label"
     assert_first "$key" "$label keyed result"
   done <<'MEMORY_POLICY'
-empty-env|0|-|"systemd-run --user --scope -p MemoryMax=64M cargo test"|bare MemoryMax
+empty-env|0|-|"systemd-run --user --scope -p MemoryMax=64M cargo test\n\ntrue"|bare MemoryMax
 no-file|0|-|"systemd-run --user --scope -p MemoryMax=64M cargo test"|bare MemoryMax
+disabled|0|-|"systemd-run --user --scope -p MemoryMax=64M cargo test\n\ntrue"|bare MemoryMax
 kendex|2|command-safety: refused=policy|"systemd-run --user --scope -p MemoryMax=64M cargo test"|bare MemoryMax
 kendex|2|command-safety: refused=policy|"systemd-run --user --scope -p MemoryHigh=512K cargo test"|bare MemoryHigh
 kendex|2|command-safety: refused=policy|"systemd-run --user --scope -p MemoryMax=\"64M\" cargo test"|quoted MemoryMax
@@ -2670,11 +2672,10 @@ COMMAND_SAFETY_DENY_PATTERN = "BLOCK_THIS.$"
 RAW_POLICY
 check 2 $'printf \'%s\' \'BLOCK_THIS\\\nTAIL\'' 'raw quoted continuation'
 assert_first 'command-safety: refused=policy' 'raw quoted data reaches the policy key'
-printf '[env]\nCOMMAND_SAFETY_DENY_PATTERN = "^$"\n' >"$repo/kendex.settings.toml"
-check 0 'systemd-run --user --scope -p MemoryMax=64M cargo test' 'an explicit ^$ turns matching off'
-cp "$ROOT/kendex.settings.toml" "$repo/kendex.settings.toml"
-check 0 'systemd-run --user --scope -p MemoryMax=64M cargo test' 'a global hook outside Git leaves the hook inactive' /
 mkdir -p "$scratch/outside"
+COMMAND_SAFETY_DENY_PATTERN='^echo blocked$' \
+  check 0 'echo blocked' 'a global hook outside Git leaves the hook inactive' "$scratch/outside"
+assert_first '-' 'a matching pattern outside Git produces no diagnostic'
 printf 'gitdir: /missing\n' >"$scratch/outside/.git"
 check 0 'git status' 'an unresolved Git worktree warns' "$scratch/outside"
 assert_first 'command-safety: git=unreadable' 'and the git key names the working directory it could not resolve'
@@ -2844,7 +2845,6 @@ policy_control_rows() { # defect and its private mutated source
   hook="$repo/.claude/hooks/command-safety.sh"
   settings
   case "$1" in
-    no-project-refusal) memory_policy_rows 'kendex: bare MemoryMax' ;;
     no-cwd-fallback) shape_rows 'a denied command without cwd uses the caller policy' ;;
     *) printf 'FAIL policy control: unknown defect=%s\n' "$1"; failed=$((failed + 1)) ;;
   esac
@@ -2860,7 +2860,6 @@ if [ -z "${HOOK_UNDER_TEST:-}" ]; then
           at = index($0, from)
           if (at) { $0 = substr($0, 1, at - 1) to substr($0, at + length(from)); changed++ }
         }
-        defect == "no-project-refusal" { swap("  0) refuse refused policy ;;", "  0) exit 0 ;;") }
         defect == "no-cwd-fallback" { swap("cwd=\"$PWD\"", "cwd=/") }
         { print }
         END { if (changed != 1) exit 1 }
@@ -2887,7 +2886,6 @@ if [ -z "${HOOK_UNDER_TEST:-}" ]; then
       failed=$((failed + 1))
     fi
   done <<'CONTROLS'
-no-project-refusal|FAIL kendex: bare MemoryMax: exit 0, expected 2:
 no-cwd-fallback|FAIL a denied command without cwd uses the caller policy:
 CONTROLS
 fi

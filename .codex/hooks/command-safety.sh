@@ -2788,9 +2788,11 @@ refuse() { # KEY VALUE [CAUSE]
       support=unreadable) echo "the installed commit-guards support could not be loaded; repair that installation; its diagnostic follows" ;;
       settings=unreadable) echo "the project settings could not be read, so the project command policies are unknown; the loader's line below names what to fix" ;;
       settings=invalid-history-policy) echo "COMMAND_SAFETY_HISTORY_POLICY must be off or no-lazy-fetch; the history check is unavailable" ;;
-      settings=empty) echo "COMMAND_SAFETY_DENY_PATTERN is empty. Remove it to skip pattern matching or set a nonempty POSIX ERE." ;;
+      settings=empty) echo "COMMAND_SAFETY_DENY_PATTERN is empty. Set it to '^\$' to skip pattern matching or provide a nonempty POSIX ERE." ;;
       settings=invalid-pattern) echo "COMMAND_SAFETY_DENY_PATTERN is not a readable POSIX ERE" ;;
-      refused=policy) echo "the command text matches this project's COMMAND_SAFETY_DENY_PATTERN" ;;
+      refused=policy)
+        echo "the command text matches this project's COMMAND_SAFETY_DENY_PATTERN"
+        echo "check the configured pattern and submit a command that does not match it" ;;
       refused=relative-target)
         echo "a failed directory change can reach a relative recursive delete, git init or .git write in this literal command list"
         echo "make the target depend on a successful directory change with &&, stop on failure, or use a verified literal absolute target"
