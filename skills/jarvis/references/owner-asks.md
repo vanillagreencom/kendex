@@ -4,6 +4,7 @@ Read when a console lists owner asks or sends Reply, Done or Later through `jarv
 
 ```bash
 .agents/skills/jarvis/scripts/jarvis-session owner-asks list --home HOME --view active|snoozed [--cursor CURSOR]
+.agents/skills/jarvis/scripts/jarvis-session owner-asks render --home HOME
 .agents/skills/jarvis/scripts/jarvis-session owner-asks reply|done|later --home HOME --id ID
 .agents/skills/jarvis/scripts/jarvis-session owner-asks present --home HOME --destination KEY --root ROOT --id ASK
 .agents/skills/jarvis/scripts/jarvis-session owner-asks deliver --home HOME
@@ -51,6 +52,10 @@ Rows sort by original asked-at time, then identity. A cursor binds the home, vie
 
 Next replaces the visible page; final pages alone have `complete=true` and a null next cursor. Both views share the same metadata when their source and action evidence match.
 
+## Slack rendering
+
+`render` walks the active and set-aside pages at one revision. It prints the reading time, canonical counts and whole rows with the first sentence, age, asker, conversation link and the status of the requested reply. The result begins with `kendex-owner-asks-v1` on its own line, followed by one JSON object for the Slack relay. When the page walk cannot complete, the object carries only `cause`. The command exits zero so the relay can display the cause. A capture limit can omit whole rows while preserving their canonical counts.
+
 ## Reply and Done
 
 An answer goes to the conversation the row was read from, so no credential crosses machines:
@@ -81,6 +86,6 @@ Later changes only main-owned visibility until the main clock reaches `until`. T
 
 A complete read owns page membership. The mailbox view removes a row once it reads an owner answer, including a Done claim. The Done receipt still reports `checking` for the console. A later complete read that omits a row removes its checking or snooze state. Failed or incomplete reads preserve action state and report unavailable.
 
-Failures return `{v:1,kind:"unavailable",cause:string}` and a nonzero exit. A transport timeout or missing receipt proves neither acceptance nor refusal.
+List and action failures return `{v:1,kind:"unavailable",cause:string}` and a nonzero exit. A transport timeout or missing receipt proves neither acceptance nor refusal.
 
 - Retain the request identity until an identical retry returns its receipt.

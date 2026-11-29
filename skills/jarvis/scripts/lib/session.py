@@ -1608,13 +1608,14 @@ def main():
             command.add_argument("--last", type=int)
     command = verbs.add_parser("owner-asks")
     operations = command.add_subparsers(dest="action", required=True, parser_class=Arguments)
-    for action in ("list", "reply", "done", "later", "present", "deliver"):
-        operation = operations.add_parser(action)
+    for action in ("list", "reply", "done", "later", "present", "deliver", "render"):
+        help_text = {"help": "Render the active and set-aside owner asks for Slack."} if action == "render" else {}
+        operation = operations.add_parser(action, **help_text)
         operation.add_argument("--home", required=True)
         if action == "list":
             operation.add_argument("--view", choices=("active", "snoozed"), required=True)
             operation.add_argument("--cursor")
-        elif action != "deliver":
+        elif action not in ("deliver", "render"):
             operation.add_argument("--id", required=True)
             if action == "present":
                 operation.add_argument("--destination", required=True)

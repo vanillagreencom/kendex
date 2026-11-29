@@ -4,6 +4,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import hashlib
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,9 @@ import watch
 # VGS replaces one page per view. Its 15-second child bound leaves one
 # second here for a structured failure to reach that caller.
 CALL_SECONDS = 14
+# Slack gives its configured command ten seconds including launch and capture.
+# Leave time to report which source reached its deadline.
+RENDER_SECONDS = 8
 # A satellite keeps this share of its own deadline for the SSH connect, the
 # main's start and the answer's return, and gives the main the rest, so the
 # main answers with its own cause first. The trip, run on 2026-11-23
@@ -33,6 +37,12 @@ CALL_SECONDS = 14
 TRANSPORT_SECONDS = 2
 PAGE_ROWS = 32
 PAGE_BYTES = 16 * 1024
+# This result is the stdout of the command configured for Slack /asks and
+# Home. Leave room under the relay's configured-command capture bound.
+RENDER_BYTES = 48 * 1024
+RENDER_HEADER = "kendex-owner-asks-v1\n"
+VIEWS = ("active", "snoozed")
+PAGE_READING = ("revision", "observedAt", "activeCount", "snoozedCount")
 # A first page reuses the last complete collection younger than this, so
 # consoles polling an unchanged list cost at most one collection a window,
 # about four Linear requests, however many poll.
@@ -220,6 +230,23 @@ def diagnostic(error, operation):
 
 def encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def rendered_row(row, observed):
+    question = " ".join(row["what"].split())
+    sentence = re.split(r"(?<=[.!?])\s+", question, maxsplit=1)[0]
+    minutes = max(0, int((observed - instant(row["askedAt"])) / 60))
+    if minutes < 1:
+        age = "just now"
+    elif minutes < 60:
+        age = f"{minutes}m ago"
+    elif minutes < 24 * 60:
+        age = f"{minutes // 60}h ago"
+    else:
+        age = f"{minutes // (24 * 60)}d ago"
+    return {"question": sentence, "age": age, "asker": row["askedBy"]["name"],
+            "link": row["link"], "status": row.get("statusText", ""),
+            "state": row["state"]}
 
 
 def digest(value):
@@ -789,6 +816,34 @@ class OwnerAsks:
                 self.session.write(state)
         return page
 
+    def render(self, state):
+        """Walk the two public views at one reading and bound only whole rows."""
+        pages = {view: self.page(state, view, None) for view in VIEWS}
+        reading = {key: pages["active"][key] for key in PAGE_READING}
+        observed = instant(reading["observedAt"])
+        rows = []
+        document = {**reading, "rows": rows}
+        remaining = RENDER_BYTES - len((RENDER_HEADER + encoded(document) + "\n").encode())
+        def walk(view, page):
+            while True:
+                if any(page[key] != value for key, value in reading.items()):
+                    raise Unavailable("The owner-ask reading changed during the page walk. Open it again.")
+                yield from ((view, row) for row in page["rows"])
+                if page["complete"]:
+                    break
+                page = self.page(state, view, page["nextCursor"])
+
+        # Share the command's byte budget between the two views. All pages
+        # still have to agree, even after no further rows fit.
+        for pair in zip_longest(*(walk(view, page) for view, page in pages.items())):
+            for view, row in filter(None, pair):
+                rendered = {"view": view, **rendered_row(row, observed)}
+                size = len(encoded(rendered).encode()) + bool(rows)
+                if size <= remaining:
+                    rows.append(rendered)
+                    remaining -= size
+        return document
+
     def receipt(self, request, kind, state, cause=""):
         return {"v": 1, "requestId": request["requestId"], "kind": kind, "state": state, "cause": cause}
 
@@ -866,11 +921,12 @@ def main(args, session_type, refusal_type):
         session = session_type(args.home)
         session.path = session.path.with_name("owner-asks.json")
         # A main called by a satellite stops at the satellite's budget for it.
-        budget = float(os.environ.get("JARVIS_OWNER_ASK_BUDGET", CALL_SECONDS))
-        session.deadline = time.monotonic() + min(CALL_SECONDS, budget)
+        limit = RENDER_SECONDS if args.action == "render" else CALL_SECONDS
+        budget = float(os.environ.get("JARVIS_OWNER_ASK_BUDGET", limit))
+        session.deadline = time.monotonic() + min(limit, budget)
         settings = watch.config(session.env["JARVIS_BASH"], session.home)
         role = watch.role(settings)
-        data = sys.stdin.read() if args.action not in ("list", "deliver", "present") else None
+        data = sys.stdin.read() if args.action not in ("list", "render", "deliver", "present") else None
         if role.kind == "invalid":
             raise Unavailable("The main-home setting is invalid.")
         if role.kind == "satellite":
@@ -885,7 +941,7 @@ def main(args, session_type, refusal_type):
                 argv += ["--id", args.id, "--destination", args.destination, "--root", args.root]
                 if args.reserved:
                     argv += ["--reserved"]
-            elif args.action != "deliver":
+            elif args.action not in ("render", "deliver"):
                 argv += ["--id", args.id]
             cause, result = forward.host_call(role, session.deadline, MAIN, argv, data, reached=REACHED)
             if cause != "ok":
@@ -913,16 +969,25 @@ def main(args, session_type, refusal_type):
             elif args.action == "list":
                 state = owner.read()
                 result = owner.page(state, args.view, args.cursor)
+            elif args.action == "render":
+                result = owner.render(owner.read())
             else:
                 state = owner.read()
                 request = json.loads(data)
                 if not isinstance(request, dict) or not printable(request.get("requestId")) or not printable(request.get("expectedRevision")):
                     raise Unavailable("The action needs a printable request identity and revision.")
                 result = owner.act(state, args.action, args.id, request)
-        print(encoded(result))
+        if args.action == "render":
+            print(RENDER_HEADER + encoded(result))
+        else:
+            print(encoded(result))
         return int(bool(result.get("undelivered")))
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, OverflowError, watch.DestinationRefusal, refusal_type) as error:
         diagnostic(error, "owner-asks-" + args.action)
         cause = str(error) if isinstance(error, Unavailable) else "The owner-ask operation could not read its required evidence."
+        if args.action == "render":
+            # The adapter still needs to display the configured read's cause.
+            print(RENDER_HEADER + encoded({"cause": cause}))
+            return 0
         print(encoded({"v": 1, "kind": "unavailable", "cause": cause}))
         return 1

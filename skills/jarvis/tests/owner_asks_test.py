@@ -254,6 +254,9 @@ class OwnerAsksContract(unittest.TestCase):
                               "links": {ask["id"]: {"url": first["url"]}}}]
         rows, _ = owner_asks.source_rows(data)
         self.assertEqual(len(rows), 2)
+        mailbox_row, = (row for row in rows.values() if row["kind"] == "jarvis-ask")
+        self.assertEqual(mailbox_row["link"], {"label": "Original ask", "url": first["url"]})
+        self.assertNotIn("statusText", mailbox_row)
         self.assertEqual({row["askedBy"]["id"] for row in rows.values()}, {"overseer:repo", "requester"})
         self.assertEqual({row["askedAt"] for row in rows.values()}, {"2026-10-30T01:00:00Z", first["created_at"]})
         for linked in (False, True):
@@ -384,6 +387,25 @@ class OwnerAsksContract(unittest.TestCase):
         self.source.data["tracker"]["requests"][0]["comment"]["body"] = "x" * (16 * 1024)
         with self.assertRaises(owner_asks.Unavailable):
             self.page()
+
+    def test_render_refuses_mixed_views_when_later_expires_between_pages(self):
+        expires = self.now + 60
+        row, = self.page()["rows"]
+        self.assertEqual(self.later(row, "expires-during-render", until=owner_asks.iso(expires))["state"], "snoozed")
+        page = self.owner.page
+
+        def read_page(state, view, cursor):
+            reading = page(state, view, cursor)
+            if view == "active":
+                self.assertEqual((reading["activeCount"], reading["snoozedCount"]), (0, 1))
+                self.now = expires
+            else:
+                self.assertEqual((reading["activeCount"], reading["snoozedCount"]), (1, 0))
+            return reading
+
+        with self.owner.session.locked(), patch.object(self.owner, "page", side_effect=read_page):
+            with self.assertRaises(owner_asks.Unavailable):
+                self.owner.render(self.owner.read())
 
     def test_a_source_change_no_row_shows_keeps_the_revision_and_its_walks(self):
         self.source.data = projection(str(self.home), 40)
@@ -878,12 +900,21 @@ class PublicOwnerAsks(MailWorld):
             self.elapse_window()
         result = subprocess.run(list(map(str, command)), env=self.env, text=True, input=payload,
                                 capture_output=True, cwd=self.home, timeout=20)
-        return result, json.loads(result.stdout)
+        output = result.stdout
+        if action == "render":
+            self.assertTrue(output.startswith(owner_asks.RENDER_HEADER), result.stderr + output)
+            output = output.removeprefix(owner_asks.RENDER_HEADER)
+        return result, json.loads(output)
 
     def test_canonical_empty_absence_and_unreadable_source(self):
         result, page = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual((page["activeCount"], page["snoozedCount"], page["rows"], page["complete"]), (0, 0, [], True))
+        result, document = self.run_cli("render")
+        self.assertEqual((result.returncode, document["revision"], document["rows"]), (0, page["revision"], []))
+        help_result = self.command([BASH, LIB.parent / "jarvis-session", "owner-asks", "render", "--help"], self.home)
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertIn("--home HOME", help_result.stdout)
         self.executable("kendex", "#!/bin/sh\nprintf 'kendex: registry=unreadable\\n' >&2\nexit 1\n")
         result, error = self.run_cli()
         self.assertNotEqual(result.returncode, 0)
@@ -894,6 +925,58 @@ class PublicOwnerAsks(MailWorld):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["key"], ["project-list", "refusal", "registry"])
         self.assertEqual(records[0]["destination"], "local")
+        result, unavailable = self.run_cli("render")
+        self.assertEqual((result.returncode, unavailable), (0, {"cause": error["cause"]}), result.stderr)
+
+    def test_public_page_and_render_keep_choice_and_approval_reply_routes(self):
+        draft = self.root / "draft.json"
+        draft.write_text(json.dumps({"medium": "email", "recipient": "owner@example.test", "text": "Approved wording."}))
+        cases = (
+            ("Which archive should we use?", ("--options", "A,B", "--reserved"), "jarvis-ask",
+             "Reply in the Slack thread with one of the offered options.", "A"),
+            ("Send the approved draft?", ("--draft", draft), "fleet-approval",
+             "Type yes in the Slack thread after the asker reads back the exact action.", "yes"),
+        )
+        relay = self.home / "tmp/slack"
+        relay.mkdir(parents=True)
+        channel, presenter = "C123", "slack:C123"
+        (relay / "binding.json").write_text(json.dumps({
+            "channel": channel, "channel_name": "owner", "bound_at": "1793498400.000000",
+            "owners": ["owner@example.test"], "owner_ids": {"owner@example.test": "U001"},
+        }))
+        mail = LIB.parents[2] / "mailbox/scripts/lane-mail"
+        posts, expected = [], {}
+        for index, (question, flags, kind, status, answer) in enumerate(cases, start=1):
+            ask = self.mail(self.home, "ask", question, "--to", "owner", *map(str, flags))
+            self.direct_presentation(self.home, ask)
+            stamp = f"1793498400.{index:06d}"
+            url = f"https://workspace.slack.com/archives/{channel}/p{stamp.replace('.', '')}"
+            self.command([mail, "present", "--item", "overseer", "--id", ask, "--presenter", presenter,
+                          "--thread-url", url, "--thread-ts", stamp], self.home).check_returncode()
+            posts.append({"t": "out", "id": ask, "kind": "ask", "state": "open", "at": "2026-11-01T02:00:00Z",
+                          "thread": stamp, "presenter": presenter, "channel": channel, "permalink": url})
+            expected[question] = (ask, kind, {"label": "Slack thread", "url": url}, status, answer)
+        (relay / "journal.jsonl").write_text("".join(json.dumps(post) + "\n" for post in posts))
+
+        result, page = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({row["what"]: (row["kind"], row["link"], row["statusText"]) for row in page["rows"]},
+                         {question: (kind, link, status) for question, (_, kind, link, status, _) in expected.items()})
+        self.assertEqual(len({row["threadRef"] for row in page["rows"]}), 2)
+        result, rendered = self.run_cli("render")
+        self.assertEqual((result.returncode, rendered["revision"]), (0, page["revision"]), result.stderr)
+        self.assertEqual({row["question"]: (row["link"], row["status"]) for row in rendered["rows"]},
+                         {question: (link, status) for question, (_, _, link, status, _) in expected.items()})
+
+        for index, (question, (ask, _, _, _, answer)) in enumerate(expected.items()):
+            row = next(row for row in page["rows"] if row["what"] == question)
+            result, receipt = self.act_cli("reply", row, f"mixed-page-{index}", text=answer)
+            self.assertEqual((result.returncode, receipt["kind"]), (0, "accepted"), result.stderr)
+            result, page = self.run_cli()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(any(row["what"] == question for row in page["rows"]))
+        self.assertEqual({row["re"]: row["text"] for row in self.box(self.home, "to-lane") if row["kind"] == "answer"},
+                         {ask: answer for ask, _, _, _, answer in expected.values()})
 
     def test_complete_discovery_preserves_registration_outcomes(self):
         for state in ("folder-not-found", "not-a-folder", "unreadable"):
@@ -1882,5 +1965,61 @@ sys.exit(result.returncode)
         self.assertEqual(len(list((self.root / "runtime").rglob("owner-asks.json"))), 1)
 
 
+def render_fixture(home, mode_file):
+    """A fixed source revision for the Slack suite's actual command adapter."""
+    mode_file = Path(mode_file)
+    mode = mode_file.read_text().strip() if mode_file.exists() else ""
+    if mode:
+        os.environ["XDG_STATE_HOME"] += "-" + mode
+    args = argparse.Namespace(action="render", home=home)
+    if mode == "blocked":
+        class BlockedDestination(owner_asks.Sources):
+            def collect(self, requests=()):
+                self.registered(owner_asks.watch.Destination("ssh:fixture", "fixture", None))
+                raise AssertionError("the blocking registry returned")
+
+        with patch.object(owner_asks, "Sources", BlockedDestination):
+            return owner_asks.main(args, Session, Refusal)
+
+    now = owner_asks.instant("2026-11-02T03:00:00Z")
+    source = CanonicalFixture(home, 1 if mode == "near-limit" else 64)
+    if mode == "near-limit":
+        source.data["tracker"]["requests"][0]["comment"]["body"] = "Near-limit " + "x" * 3695 + " end."
+    else:
+        for number, request in enumerate(source.data["tracker"]["requests"]):
+            length = 4200 if number == 63 else 800
+            request["comment"]["body"] = f"Row {number:02} " + "x" * length + " end. Second sentence."
+        mailbox, = mailbox_projection(home)["mailboxes"]
+        ask, = mailbox["asks"]
+        thread = "https://workspace.slack.com/archives/C123/p1793498400000001"
+        ask.update(kind="ask", reserved=True, options=["yes", "no"], presentation={
+            "presenter": "slack:C123", "thread_ts": "1793498400.000001", "thread": thread,
+        })
+        mailbox["relay_threads"] = {ask["id"]: {
+            "url": thread, "ts": "1793498400.000001", "presenter": "slack:C123",
+        }}
+        source.data["mailboxes"] = [mailbox]
+
+    class FixtureOwner(owner_asks.OwnerAsks):
+        def __init__(self, session, sources):
+            super().__init__(session, sources, lambda: now)
+
+    if not mode:
+        session = Session(home)
+        session.path = session.path.with_name("owner-asks.json")
+        owner = FixtureOwner(session, source)
+        with session.locked():
+            state = owner.read()
+            row = owner.page(state, "active", None)["rows"][0]
+            if row["kind"] == "jarvis-ask":
+                owner.act(state, "later", row["id"], {"requestId": "snooze-fixture",
+                          "expectedRevision": row["revision"], "until": owner_asks.iso(now + 3600)})
+
+    with patch.object(owner_asks, "Sources", return_value=source), patch.object(owner_asks, "OwnerAsks", FixtureOwner):
+        return owner_asks.main(args, Session, Refusal)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--render-fixture":
+        sys.exit(render_fixture(*sys.argv[2:]))
     unittest.main()

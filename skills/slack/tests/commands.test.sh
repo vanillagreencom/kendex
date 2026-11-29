@@ -27,6 +27,11 @@
 # worker, and Slack's not_enabled raised out of the worker. One worker answers
 # envelopes in order, so a row that expects nothing waits for a later reply
 # instead of a fixed time.
+# Inputs: skills/slack/scripts/, skills/slack/tests/lib/,
+# skills/jarvis/scripts/, skills/jarvis/tests/owner_asks_test.py,
+# skills/jarvis/tests/mail_world.py, skills/jarvis/tests/fixtures/runtime_cache.py,
+# skills/mailbox/scripts/, skills/orch/scripts/, skills/orch/runtime/,
+# skills/agent-runtime/scripts/, skills/agent-runtime/runtime/.
 set -uo pipefail
 . "$(dirname "$0")/lib/harness.sh"
 
@@ -473,7 +478,8 @@ ROWS
 }
 output_rows
 assert_has "$(cat "$SK_TMP/relay.err")" local-only 'retained command stderr keeps its local destination'
-sk_mutant home-cut relay.py 'text \+= withheld\("SLACK_HOME_COMMAND", cause\)' 'text = withheld("SLACK_HOME_COMMAND", cause)'
+sk_mutant home-cut relay.py 'annotation \+ \(withheld\("SLACK_HOME_COMMAND", cause\) if cause else text\)' \
+  '(withheld("SLACK_HOME_COMMAND", cause) if cause else text)'
 CONTROL_FAIL="$SK_FAIL"
 CONTROL_RC=0
 CONTROL_OUT="$(output_rows nonzero; [ "$SK_FAIL" = "$CONTROL_FAIL" ])" || CONTROL_RC=$?
@@ -607,5 +613,91 @@ home_refused
 sk_assert_red "$RESULT" "1|0|After Home off" "control: not_enabled raised out of the worker stops the relay"
 sk_relay_stop
 sk_bin_reset
+
+owner_asks_rendering() {
+  local configured slash_text home_text surface rendered slash_rows home_rows reading
+  configured="$CMD/owner-render"
+  mkdir -p "$CMD/owner-bin"
+  cat > "$CMD/owner-bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+[ "$*" = "fixture kendex project list --json" ] || exit 97
+exec sleep 60
+EOF
+  chmod +x "$CMD/owner-bin/ssh"
+  cat > "$configured" <<EOF
+#!/usr/bin/env bash
+export JARVIS_TEST_BASH="$BASH" XDG_STATE_HOME="$CMD/owner-state" PATH="$CMD/owner-bin:\$PATH"
+exec python3 -B "$SK_ROOT/skills/jarvis/tests/owner_asks_test.py" --render-fixture "$ALPHA" "$CMD/owner-mode"
+EOF
+  chmod +x "$configured"
+  relay "$ALPHA" "SLACK_ASKS_COMMAND=$configured" "SLACK_HOME_COMMAND=$configured"
+  slash_text="$(reply "$(slash /asks U001)")"
+  slash_text="${slash_text#ephemeral|}"
+  home_open U001
+  reply "$(slash /deploy U001)" >/dev/null
+  home_text="$(sk_state '.views[-1].view.blocks | map(.text.text) | join("\n")')"
+  reading="$(printf '%s\n' "$slash_text" | sed -n '1,3p')"
+  assert_eq "$(printf '%s\n' "$home_text" | sed -n '1,3p')" "$reading" 'Slash and Home use the same reading and counts'
+  assert_has "$reading" 'Read 2026-11-02T03:00:00+00:00' 'The configured reading carries its observation time'
+  assert_has "$reading" '*Active* 64 · *Set aside* 1' 'Both views carry the canonical counts'
+  home_rows="$(printf '%s\n' "$home_text" | awk '/^• Row / { count++ } END { print count + 0 }')"
+  assert_eq "$([ "$home_rows" -gt 32 ] && [ "$home_rows" -lt 63 ] && printf yes)" yes 'Home walks multiple pages and omits more than one row'
+  assert_lacks "$home_text" 'Row 63 ' 'Home omits a row longer than one section'
+  assert_has "$home_text" "Omitted rows · $((64 - home_rows)) active · 0 set aside." 'Home counts omissions at both the command and section bounds'
+  assert_eq "$(sk_state '.views[-1].view.blocks | length <= 100 and all(.[]; (.text.text | length) <= 3000)')" true 'Home publishes sections within Slack limits'
+  assert_eq "$([ "${#slash_text}" -le 4000 ] && printf yes)" yes 'Slash response fits the reply limit'
+  slash_rows="$(printf '%s\n' "$slash_text" | awk '/^• Row / { count++ } END { print count + 0 }')"
+  assert_has "$slash_text" "Omitted rows · $((64 - slash_rows)) active · 0 set aside. Open App Home for more." 'Slash counts every omitted row and points to Home'
+  for surface in slash home; do
+    if [ "$surface" = slash ]; then rendered="$slash_text"; else rendered="$home_text"; fi
+    assert_has "$rendered" 'Set aside · 1d ago · overseer:repo' "$surface shows age and original asker for the set-aside row"
+    assert_has "$rendered" '<https://workspace.slack.com/archives/C123/p1793498400000001|Slack thread>' "$surface keeps the confirmed thread link"
+    assert_has "$rendered" 'Type yes in the Slack thread' "$surface keeps approval status"
+    assert_eq "$(printf '%s\n' "$rendered" | awk '
+      /^• Row [0-9][0-9] / {
+        id = $3 + 0
+        getline
+        if (index($0, "Active · 1d ago · Original asker · <https://linear.app/example/issue/KEN-1#comment-request-" id "|KEN-1>")) found = 1
+      }
+      END { print found + 0 }')" 1 "$surface shows the age, asker and link on their own active row"
+    assert_lacks "$rendered" 'Second sentence' "$surface renders the first sentence"
+    assert_eq "$(printf '%s\n' "$rendered" | awk '/^• Row / && !/ end\.$/ { broken++ } END { print broken + 0 }')" 0 "$surface omits rows whole"
+  done
+  printf 'near-limit\n' > "$CMD/owner-mode"
+  slash_text="$(reply "$(slash /asks U001)")"
+  assert_has "$slash_text" 'Near-limit ' 'Slash admits its last row when there will be no omission notice'
+  assert_lacks "$slash_text" 'Omitted rows' 'Slash reserves no omission space when every row fits'
+  printf 'blocked\n' > "$CMD/owner-mode"
+  slash_text="$(reply "$(slash /asks U001)")"
+  home_open U001
+  reply "$(slash /deploy U001)" >/dev/null
+  home_text="$(last_view)"
+  for rendered in "$slash_text" "$home_text"; do
+    assert_has "$rendered" 'project-list evidence at ssh:fixture could not be read' 'A failed destination appears in the owner reply'
+    assert_lacks "$rendered" '*Active*' 'A failed read publishes no stale counts'
+  done
+  assert_has "$(cat "$SK_TMP/relay.err")" '["project-list","timeout"' 'The bounded registry child timed out before the relay ended the command'
+  sk_relay_stop
+
+  # This recognises generated display text, using a harmless fixture pattern.
+  # The configured command's captured JSON has no line beginning with Revision.
+  printf 'near-limit\n' > "$CMD/owner-mode"
+  printf '^Revision \n' > "$CMD/owner-pattern"
+  sk_mutant owner-display-screen secret.py 'return Path\(orch\) / "references" / "secret-value.ere"' \
+    "return Path(\"$CMD/owner-pattern\")"
+  relay "$ALPHA" "SLACK_ASKS_COMMAND=$configured" "SLACK_HOME_COMMAND=$configured"
+  slash_text="$(reply "$(slash /asks U001)")"
+  home_open U001
+  reply "$(slash /deploy U001)" >/dev/null
+  home_text="$(last_view)"
+  for rendered in "$slash_text" "$home_text"; do
+    assert_has "$rendered" 'secret-value' 'The display text is screened after decoding'
+    assert_lacks "$rendered" 'Revision ' 'No heading from a refused reading reaches Slack'
+    assert_lacks "$rendered" 'Near-limit ' 'No row from a refused reading reaches Slack'
+  done
+  sk_relay_stop
+  sk_bin_reset
+}
+owner_asks_rendering
 
 sk_summary
