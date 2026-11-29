@@ -52,7 +52,7 @@ const CLOUD_SESSION_TEXT: &str = include_str!("cloud-session.txt");
 /// The cloud session words' git-hooks sentence where the repository's
 /// committed policy runs the `git-hooks` stage. Reporting in the session
 /// lets a lane explain a setup failure without bypassing required hooks.
-const CLOUD_HOOKS_RUN: &str = "This repository's policy requires git hooks. Ensure they are armed before any commit. Follow the repository's hook setup instructions, or use .agents/skills/commit-guards/scripts/install-git-hooks if available and the repository gives no setup instructions. If you cannot arm the required hooks, report the blocker in this cloud session and end your turn without making any commit, including an empty commit or a reporting commit.";
+const CLOUD_HOOKS_RUN: &str = "This repository's policy requires git hooks. Follow the repository's hook setup instructions, or use .agents/skills/commit-guards/scripts/install-git-hooks if available and the repository gives no setup instructions. The initial empty commit and every other commit instruction below, including reporting a pre-PR blocker in a commit, apply only after the required hooks are armed. If you cannot arm the required hooks, report the blocker in this cloud session, skip every commit instruction, and end your turn.";
 /// The same sentence where the policy leaves the stage out.
 const CLOUD_HOOKS_SKIP: &str =
     "This repository's policy runs no git hooks: arm none and run no hook installer.";
@@ -2996,7 +2996,10 @@ mod tests {
         for (stages_word, expected_instruction) in [
             (
                 "git-hooks",
-                "If you cannot arm the required hooks, report the blocker in this cloud session and end your turn without making any commit, including an empty commit or a reporting commit.",
+                concat!(
+                    "The initial empty commit and every other commit instruction below, including reporting a pre-PR blocker in a commit, apply only after the required hooks are armed. ",
+                    "If you cannot arm the required hooks, report the blocker in this cloud session, skip every commit instruction, and end your turn."
+                ),
             ),
             ("", "arm none and run no hook installer."),
         ] {
@@ -3005,10 +3008,16 @@ mod tests {
             )
             .unwrap();
             let prompt = cloud_prompt("Review KEN-1.", "ken-1", &stages, LaneOutput::Quiet);
-            let (before_first_commit, _) = prompt.split_once("git commit --allow-empty").unwrap();
+            let (before_first_commit, after_first_commit) =
+                prompt.split_once("git commit --allow-empty").unwrap();
             assert!(
                 before_first_commit.contains(expected_instruction),
                 "expected hook instruction before first commit for ORCH_STAGES={stages_word:?}: {expected_instruction}"
+            );
+            assert!(
+                after_first_commit.contains(
+                    "record the refusal or blocker in a commit message or committed report"
+                )
             );
             assert!(!prompt.contains("commit anyway"));
         }
