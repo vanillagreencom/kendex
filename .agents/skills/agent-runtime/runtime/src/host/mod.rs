@@ -8,6 +8,479 @@
 
 mod tmux;
 
+// The engine speaks JSON-RPC over the standard streams of `hc connect`.
+// Keep that wire format inside the host boundary.
+mod herdr {
+    use std::collections::BTreeMap;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    use serde::{Deserialize, Serialize, de::DeserializeOwned};
+    use serde_json::{Value, json};
+
+    use super::start_hc_connect;
+    use crate::error::{Error, Result};
+    use crate::reading::Reading;
+
+    const GENERATION: u32 = 1;
+    const MINIMUM_VERSION: &str = "0.1.21";
+    const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Herdr documents the core id as permanent until its state is wiped.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Core {
+        id: String,
+    }
+
+    /// One terminal on its original core. Herdr resolves names and remote
+    /// addresses too, so a record accepts only its canonical local id shape.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct TerminalRef {
+        pub core: Core,
+        pub address: Address,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(try_from = "String")]
+    pub struct Address(String);
+
+    impl Address {
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl TryFrom<String> for Address {
+        type Error = Error;
+
+        fn try_from(value: String) -> Result<Self> {
+            // herdr-core v0.1.22, terminals.rs: a nonzero digit then
+            // members of SYMBOLS. The CLI also accepts ordinary names.
+            let [b't', b'1'..=b'9', tail @ ..] = value.as_bytes() else {
+                return Err(Error::refused("hc-address-invalid", &[]));
+            };
+            if !tail
+                .iter()
+                .all(|b| b"0123456789bcdfghjkmnpqrstvwxyz".contains(b))
+            {
+                return Err(Error::refused("hc-address-invalid", &[]));
+            }
+            Ok(Self(value))
+        }
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub struct Detail {
+        pub address: Address,
+        pub pid: Option<u32>,
+        pub foreground: Option<Foreground>,
+        pub labels: BTreeMap<String, String>,
+        state: State,
+        reason: Option<String>,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    pub struct Foreground {
+        pub pid: i32,
+        pub name: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum State {
+        Live,
+        Finished,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Program {
+        Live,
+        Exited { code: i32 },
+        Stopped,
+        Lost,
+        Unreadable,
+    }
+
+    impl Detail {
+        /// A kept terminal can report `live` with a replacement PID. A
+        /// terminal address can outlive the original program only as Lost.
+        pub fn program(&self, original_pid: u32) -> Program {
+            match (
+                &self.state,
+                self.pid,
+                self.reason.as_deref(),
+                self.signal,
+                self.exit_code,
+            ) {
+                (State::Live, Some(pid), None, None, None) if pid > 0 => {
+                    if pid == original_pid {
+                        Program::Live
+                    } else {
+                        Program::Lost
+                    }
+                }
+                (_, _, Some("killed"), _, _) => Program::Stopped,
+                (
+                    _,
+                    _,
+                    Some(
+                        "holder_lost" | "server_stop" | "stopped_by_restart" | "host_shutdown"
+                        | "signaled",
+                    ),
+                    _,
+                    _,
+                ) => Program::Lost,
+                (State::Finished, _, Some("exited"), Some(_), _) => Program::Lost,
+                (State::Finished, _, Some("exited"), None, Some(code)) => Program::Exited { code },
+                _ => Program::Unreadable,
+            }
+        }
+    }
+
+    impl Core {
+        /// Discover the local core before acquiring an address. All later
+        /// calls use the recorded id, even if the local selector changed.
+        pub fn local() -> Result<Self> {
+            with_connection(None, |_, core| Ok(core))
+        }
+
+        pub fn id(&self) -> &str {
+            &self.id
+        }
+    }
+
+    impl TerminalRef {
+        pub fn detail(&self) -> Reading<Detail> {
+            match with_connection(Some(&self.core), |rpc, _| {
+                let detail: Detail = rpc.call("terminal.get", json!({"terminal": self.address}))?;
+                if detail.address != self.address {
+                    return Err(Error::refused("hc-address-mismatch", &[]));
+                }
+                Ok(detail)
+            }) {
+                Ok(detail) => Reading::Live(detail),
+                Err(error) if error.key() == "hc-terminal-not-found" => Reading::Gone,
+                Err(error) => Reading::Unreadable { cause: error.key() },
+            }
+        }
+
+        pub fn capture(&self) -> Result<String> {
+            #[derive(Deserialize)]
+            struct Screen {
+                text: String,
+            }
+            // terminal.read with no history reads the visible screen without
+            // scrolling a full-screen app to reconstruct its history.
+            with_connection(Some(&self.core), |rpc, _| {
+                let screen: Screen =
+                    rpc.call("terminal.read", json!({"terminal": self.address}))?;
+                Ok(screen.text)
+            })
+        }
+    }
+
+    fn with_connection<T>(
+        expected: Option<&Core>,
+        operation: impl FnOnce(&mut Rpc, Core) -> Result<T>,
+    ) -> Result<T> {
+        let (_child, socket) = start_hc_connect()?;
+        checked(socket, expected, operation)
+    }
+
+    fn checked<T>(
+        socket: UnixStream,
+        expected: Option<&Core>,
+        operation: impl FnOnce(&mut Rpc, Core) -> Result<T>,
+    ) -> Result<T> {
+        #[derive(Deserialize)]
+        struct Hello {
+            core: Core,
+            version: String,
+            generation: u32,
+            framed: bool,
+        }
+
+        let mut rpc = Rpc {
+            stream: BufReader::new(socket),
+            id: 0,
+            started: Instant::now(),
+        };
+        let hello: Hello = rpc.call("hello", json!({"generation": GENERATION}))?;
+        if hello.generation != GENERATION || hello.framed || hello.core.id.is_empty() {
+            return Err(Error::refused("hc-hello-invalid", &[]));
+        }
+        if !supported_version(&hello.version) {
+            return Err(Error::refused(
+                "hc-version-unsupported",
+                &[("minimum", MINIMUM_VERSION)],
+            ));
+        }
+        if expected.is_some_and(|core| *core != hello.core) {
+            return Err(Error::refused("hc-core-mismatch", &[]));
+        }
+        operation(&mut rpc, hello.core)
+    }
+
+    fn supported_version(version: &str) -> bool {
+        let mut components = version.split('.');
+        let next = |parts: &mut std::str::Split<'_, char>| parts.next()?.parse::<u32>().ok();
+        match (
+            next(&mut components),
+            next(&mut components),
+            next(&mut components),
+            components.next(),
+        ) {
+            (Some(major), Some(minor), Some(patch), None) => (major, minor, patch) >= (0, 1, 21),
+            _ => false,
+        }
+    }
+
+    struct Rpc {
+        stream: BufReader<UnixStream>,
+        id: u64,
+        started: Instant,
+    }
+
+    impl Rpc {
+        fn call<T: DeserializeOwned>(&mut self, method: &'static str, params: Value) -> Result<T> {
+            self.id += 1;
+            let mut request = serde_json::to_vec(
+                &json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params}),
+            )
+            .expect("a JSON value encodes");
+            request.push(b'\n');
+            let reply = self.exchange(&request).map_err(|e| Error::External {
+                program: "hc",
+                operation: method,
+                cause: e.to_string(),
+            })?;
+            let invalid = || Error::refused("hc-reply-invalid", &[("method", method)]);
+            let reply: Value = serde_json::from_slice(&reply).map_err(|_| invalid())?;
+            if reply["jsonrpc"] != "2.0" || reply["id"] != self.id {
+                return Err(invalid());
+            }
+            match (reply.get("result"), reply.get("error")) {
+                (Some(result), None) => T::deserialize(result).map_err(|_| invalid()),
+                (None, Some(error)) => {
+                    let key = match (method, error["data"]["kind"].as_str()) {
+                        ("terminal.get", Some("not_found")) => "hc-terminal-not-found",
+                        ("hello", Some("unsupported_generation")) => "hc-generation-unsupported",
+                        _ => "hc-request-refused",
+                    };
+                    Err(Error::refused(key, &[("method", method)]))
+                }
+                _ => Err(invalid()),
+            }
+        }
+
+        fn exchange(&mut self, mut request: &[u8]) -> io::Result<Vec<u8>> {
+            let remaining = || {
+                READ_TIMEOUT
+                    .checked_sub(self.started.elapsed())
+                    .filter(|time| !time.is_zero())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::TimedOut, "Herdr request timed out")
+                    })
+            };
+            while !request.is_empty() {
+                let stream = self.stream.get_mut();
+                stream.set_write_timeout(Some(remaining()?))?;
+                let written = stream.write(request)?;
+                if written == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                request = &request[written..];
+            }
+            let mut reply = Vec::new();
+            loop {
+                self.stream.get_ref().set_read_timeout(Some(remaining()?))?;
+                let buffer = self.stream.fill_buf()?;
+                if buffer.is_empty() {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                let newline = buffer.iter().position(|byte| *byte == b'\n');
+                let end = newline.map_or(buffer.len(), |at| at + 1);
+                reply.extend_from_slice(&buffer[..end]);
+                self.stream.consume(end);
+                if newline.is_some() {
+                    return Ok(reply);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn checked_herdr_connection_refuses_without_issuing_the_request() {
+            for (version, actual, expected, refusal) in [
+                ("0.1.21", "recorded", "recorded", None),
+                (
+                    "0.1.19",
+                    "recorded",
+                    "recorded",
+                    Some("hc-version-unsupported"),
+                ),
+                ("0.1.22", "another", "recorded", Some("hc-core-mismatch")),
+                ("0.1.22", "", "recorded", Some("hc-hello-invalid")),
+            ] {
+                let (client, relay) = UnixStream::pair().unwrap();
+                let mut mock = BufReader::new(relay);
+                mock.get_ref().set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+                let peer = std::thread::spawn(move || {
+                    let mut line = String::new();
+                    mock.read_line(&mut line).unwrap();
+                    let hello: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(hello["method"], "hello");
+                    assert_eq!(hello["params"]["generation"], 1);
+                    writeln!(
+                        mock.get_mut(),
+                        "{}",
+                        json!({
+                            "jsonrpc": "2.0", "id": hello["id"], "result": {
+                                "core": {"id": actual}, "version": version,
+                                "generation": 1, "framed": false,
+                            },
+                        })
+                    )
+                    .unwrap();
+                    line.clear();
+                    if mock.read_line(&mut line).unwrap() == 0 {
+                        return false;
+                    }
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["method"], "terminal.get");
+                    assert_eq!(request["params"]["terminal"], "t7");
+                    writeln!(
+                        mock.get_mut(),
+                        "{}",
+                        json!({
+                            "jsonrpc": "2.0", "id": request["id"], "result": {"address": "t7"},
+                        })
+                    )
+                    .unwrap();
+                    true
+                });
+                let core = Core {
+                    id: expected.into(),
+                };
+                let result = checked(client, Some(&core), |rpc, _| {
+                    rpc.call::<Value>("terminal.get", json!({"terminal": "t7"}))
+                });
+                let sent = peer.join().unwrap();
+                assert_eq!(sent, refusal.is_none(), "{version} {actual}");
+                match refusal {
+                    Some(key) => assert_eq!(result.unwrap_err().key(), key),
+                    None => assert_eq!(result.unwrap()["address"], "t7"),
+                }
+            }
+        }
+
+        #[test]
+        fn herdr_records_reject_names_and_remote_addresses() {
+            for (address, local) in [
+                ("t7", true),
+                ("t1b", true),
+                ("t0", false),
+                ("t1l", false),
+                ("me/t7", false),
+                ("t7/t7", false),
+                ("worker", false),
+            ] {
+                let value = json!({"core": {"id": "expected"}, "address": address});
+                assert_eq!(
+                    serde_json::from_value::<TerminalRef>(value).is_ok(),
+                    local,
+                    "{address}"
+                );
+            }
+        }
+
+        #[test]
+        fn herdr_detail_preserves_the_original_program_outcome() {
+            for (state, pid, reason, signal, exit_code, expected) in [
+                ("live", Some(51), None, None, None, Program::Live),
+                ("live", Some(72), None, None, None, Program::Lost),
+                ("live", None, Some("holder_lost"), None, None, Program::Lost),
+                (
+                    "live",
+                    None,
+                    Some("stopped_by_restart"),
+                    None,
+                    None,
+                    Program::Lost,
+                ),
+                (
+                    "live",
+                    None,
+                    Some("spawn_pending"),
+                    None,
+                    None,
+                    Program::Unreadable,
+                ),
+                (
+                    "finished",
+                    None,
+                    Some("server_stop"),
+                    None,
+                    None,
+                    Program::Lost,
+                ),
+                (
+                    "finished",
+                    None,
+                    Some("signaled"),
+                    Some(9),
+                    None,
+                    Program::Lost,
+                ),
+                (
+                    "finished",
+                    None,
+                    Some("exited"),
+                    Some(9),
+                    None,
+                    Program::Lost,
+                ),
+                (
+                    "finished",
+                    None,
+                    Some("exited"),
+                    None,
+                    Some(3),
+                    Program::Exited { code: 3 },
+                ),
+                (
+                    "finished",
+                    None,
+                    Some("killed"),
+                    Some(15),
+                    None,
+                    Program::Stopped,
+                ),
+                ("finished", None, None, None, None, Program::Unreadable),
+            ] {
+                let detail: Detail = serde_json::from_value(json!({
+                    "address": "t7", "state": state, "reason": reason, "pid": pid,
+                    "exit_code": exit_code, "signal": signal, "labels": {},
+                }))
+                .unwrap();
+                assert_eq!(detail.program(51), expected, "{detail:?}");
+            }
+        }
+    }
+}
+
+pub use herdr::{
+    Address as HerdrAddress, Core as HerdrCore, Detail as HerdrDetail,
+    Foreground as HerdrForeground, Program as HerdrProgram, TerminalRef as HerdrTerminal,
+};
+
 #[cfg(test)]
 pub(crate) use tmux::Private;
 pub use tmux::{
@@ -830,6 +1303,41 @@ pub fn exec(executable: &OsStr, args: &[std::ffi::OsString], new_group: bool) ->
         lead_group(&mut command);
     }
     std::os::unix::process::CommandExt::exec(&mut command)
+}
+
+/// The transport owns this child for the entire request. An early refusal
+/// or timeout also closes the relay before the caller can try again.
+struct HcConnect(std::process::Child);
+
+impl Drop for HcConnect {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start_hc_connect() -> Result<(HcConnect, std::os::unix::net::UnixStream)> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    const CALLER: Caller = Caller {
+        program: "hc",
+        operation: "connect",
+        tag: None,
+    };
+    let start_failed = |error| Failed::Spawn(error).into_error(CALLER);
+    let (local, relay) = UnixStream::pair().map_err(start_failed)?;
+    let input = OwnedFd::from(relay.try_clone().map_err(start_failed)?);
+    let output = OwnedFd::from(relay);
+    let child = Command::new(CALLER.program)
+        .arg(CALLER.operation)
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(start_failed)?;
+    count_start(OsStr::new(CALLER.program), CALLER.tag);
+    Ok((HcConnect(child), local))
 }
 
 /// The one spawn site. `alone`: the child's environment is `place.env`
