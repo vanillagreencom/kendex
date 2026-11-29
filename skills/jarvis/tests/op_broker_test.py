@@ -14,6 +14,7 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -903,19 +904,89 @@ if sys.argv[1]=='read': sys.stdout.write('fixture-value')
                     self.assertEqual(module.chain_caller(pid, recorded, read), expected)
 
     def test_record_read_past_its_bound_names_its_stderr(self):
-        # A runtime wrapper that builds its program before it answers opens its stderr with setup-building; a
-        # read the bound ends journals that line, never an empty cause.
+        # A runtime that stalls during a record read leaves its stderr in the journal alongside the timeout.
         module = load("lib/op_fifo.py")
-        building = self.executable("building", "import sys,time\n"
-            "sys.stderr.write('agent-runtime: setup-building key=k run=/s\\n'); sys.stderr.flush(); time.sleep(30)\n")
+        stalled = self.executable("stalled", "import signal,sys\n"
+            "print('agent-runtime: fixture-stalled', file=sys.stderr, flush=True); signal.pause()\n")
         journal = io.StringIO()
         with patch.object(module, "RECORD_SECONDS", 1), redirect_stderr(journal):
             with self.assertRaises(module.Refusal) as refused:
-                module.runtime_result("agent-runtime-controller-status", [str(building)], self.root)
+                module.runtime_call("agent-runtime-controller-status", [stalled], self.root, self.env,
+                                    time.monotonic() + 5)
         self.assertEqual(str(refused.exception), "record=unreadable")
         self.assertEqual(journal.getvalue().splitlines(), [
             "op-broker: record=unreadable operation=agent-runtime-controller-status cause=TimeoutExpired",
-            "op-broker: stderr=agent-runtime: setup-building key=k run=/s"])
+            "op-broker: stderr=agent-runtime: fixture-stalled"])
+
+    @unittest.skipUnless(sys.platform == "linux", "only Linux verifies the broker's caller")
+    def test_caller_verification_during_runtime_setup(self):
+        module = load("lib/op_fifo.py")
+        key_lib = module.AGENT_RUNTIME.parent / "lib/key.sh"
+        self.record_controller(self.own_controller())
+        wrappers = {"ORCH_RUNTIME": module.ORCH_RUNTIME, "AGENT_RUNTIME": module.AGENT_RUNTIME}
+        binaries = {}
+        for wrapper in wrappers.values():
+            key = subprocess.check_output(["bash", "-ec", '. "$1"; agent_runtime_key "$2"', "fixture",
+                                           str(key_lib), str(wrapper.parents[1] / "runtime")],
+                                          cwd=self.home, env=self.env, text=True, timeout=5).strip()
+            binaries[wrapper] = Path(AGENT_RUNTIME_CACHE) / "bin" / (wrapper.name + "-" + key)
+
+        rows = (("ORCH_RUNTIME", "ready"), ("AGENT_RUNTIME", "ready"),
+                ("ORCH_RUNTIME", "waiting"), ("ORCH_RUNTIME", "unbuilt"))
+        for missing, outcome in rows:
+            with self.subTest(missing=missing, outcome=outcome):
+                row = self.root / (missing + outcome)
+                scripts = row / "scripts"
+                scripts.mkdir(parents=True)
+                cache = row / "cache"
+                (cache / "bin").mkdir(parents=True)
+                wrapper = wrappers[missing]
+                (row / "runtime").symlink_to(wrapper.parents[1] / "runtime")
+                binary = cache / "bin" / binaries[wrapper].name
+                for warm, target in binaries.items():
+                    if warm != wrapper:
+                        (cache / "bin" / target.name).symlink_to(target)
+                launch = row / "launch"
+                cold_wrapper = self.executable(wrapper.name, "import signal,sys\n"
+                    "print(sys.argv[0].rsplit('/', 1)[-1] + ': setup-building', file=sys.stderr, flush=True)\n"
+                    "signal.pause()\n").rename(scripts / wrapper.name)
+                setup_outcome = "unbuilt cause=cargo-missing" if outcome == "unbuilt" else "building"
+                setup_line = wrapper.name + "-setup: runtime-" + setup_outcome
+                self.executable("setup", "import os,sys\nfrom pathlib import Path\n"
+                    "assert sys.argv[1:] == ['--detach']\n"
+                    "assert not any(key.startswith('OP_') for key in os.environ)\n"
+                    "assert Path.cwd() == Path(" + repr(str(self.home)) + ")\n"
+                    "Path(" + repr(str(launch)) + ").touch()\n"
+                    "print(" + repr(setup_line + " key=" + binary.name.rpartition("-")[2]) + ")\n"
+                ).rename(scripts / "setup")
+                now = 0
+
+                def wait(delay):
+                    # The builder publishes only after setup has answered and the broker starts waiting.
+                    nonlocal now
+                    now += delay
+                    self.assertTrue(launch.exists())
+                    if outcome == "ready":
+                        binary.symlink_to(binaries[wrapper])
+
+                env = dict(self.env, AGENT_RUNTIME_CACHE=str(cache), OP_SESSION="fixture-only")
+                journal = io.StringIO()
+                connection, peer = socket.socketpair()
+                with connection, peer, patch.dict(os.environ, env, clear=True), patch.object(module, missing, cold_wrapper), \
+                        patch.object(module, "time", SimpleNamespace(monotonic=lambda: now, sleep=wait)), \
+                        patch.object(module, "RECORD_SECONDS", 0.5), redirect_stderr(journal):
+                    caller = module.peer_caller(connection, self.home)
+                expected = ("jarvis-session", None) if outcome == "ready" else (None, "record=unreadable")
+                self.assertEqual(caller, expected, journal.getvalue())
+                self.assertTrue(launch.exists(), journal.getvalue())
+                if outcome == "waiting":
+                    self.assertEqual(now, module.RECORD_WAIT_SECONDS)
+                    self.assertIn("cause=runtime-wait-expired", journal.getvalue())
+                elif outcome == "unbuilt":
+                    self.assertEqual(now, 0)
+                    self.assertIn("cause=runtime-unbuilt", journal.getvalue())
+                else:
+                    self.assertGreater(now, 0)
 
     def test_session_call_past_its_deadline_names_its_stderr(self):
         # jarvis-session's one deadline ends a wrapper still building its program; the call journals the stderr it
