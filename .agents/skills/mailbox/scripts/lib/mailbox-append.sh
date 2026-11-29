@@ -357,6 +357,12 @@ owner_tracker_owner() { # TRACKER WORK
       else empty end'
 }
 
+owner_tracker_questions() { # TRACKER COMMENTS_REF
+  "$1" comments owner-questions "$2" --email "$OWNER_TRACKER_EMAIL" |
+    jq -ce 'if type == "array" and all(.[]; (.id | type) == "string" and (.reserved | type) == "boolean")
+      then . else error("owner-questions-invalid") end'
+}
+
 # The owner label and the owner assignee on an item, set from the item's
 # open owner asks: present while one stands there, absent once none stands.
 # The ask post, its rollback and the asking watch's close (`lane-mail
@@ -377,30 +383,26 @@ owner_tracker_owner() { # TRACKER WORK
 # named ask names it (a question posted before reserved ids, closed with no
 # ruling). The labels the gate takes off are the configured one and those
 # the item's own asks recorded.
-# `remove` reads them always and sets OWNER_TRACKER_HELD to whether such a
-# question stands; `post` reads them only where no open ask decides the
-# pair. OWNER and ITEM, the owner account and the item as the caller read
-# them, spare the reads. Each write lands only where the item differs: the
-# assignee first, then the labels, the label write `--labels` with each
-# label the item keeps. Returns 1 with OWNER_TRACKER_GATE_CAUSE naming the
+# `remove` reads questions before each clear, including the caller's action line.
+# The gate writes the assignee first, then the label set. Returns 1 with OWNER_TRACKER_GATE_CAUSE naming the
 # failed step and its tracker stderr in WORK/tracker.err.
 owner_tracker_gate() { # MODE TRACKER WORK ISSUE COMMENTS_REF ASKS [OWNER] [ITEM]
   local mode="$1" tracker="$2" work="$3" issue="$4" ref="$5" asks="$6" owner="${7:-}" item="${8:-}"
-  local questions='[]' plan assignee labels
+  local questions='[]' plan field value held=false
   OWNER_TRACKER_HELD=false
   if [[ -z "$owner" ]]; then
     owner="$(owner_tracker_owner "$tracker" "$work")" || { OWNER_TRACKER_GATE_CAUSE=owner-read; return 1; }
   fi
-  if [[ "$mode" == remove ]] || ! jq -e 'any(.[]; .state == "open")' <<<"$asks" >/dev/null; then
-    questions="$("$tracker" comments owner-questions "$ref" --email "$OWNER_TRACKER_EMAIL" 2>"$work/tracker.err" |
-      jq -ce 'if type == "array" and all(.[]; (.id | type) == "string" and (.reserved | type) == "boolean")
-        then . else error("owner-questions-invalid") end' 2>>"$work/tracker.err")" ||
-      { OWNER_TRACKER_GATE_CAUSE=questions-read; return 1; }
-  fi
-  if [[ -z "$item" ]]; then
-    item="$(owner_tracker_item "$tracker" "$issue" 2>"$work/tracker.err")" || { OWNER_TRACKER_GATE_CAUSE=labels-read; return 1; }
-  fi
-  plan="$(jq -cn --argjson asks "$asks" --argjson questions "$questions" --argjson item "$item" \
+  for field in assignee labels held; do
+    [[ "$mode" == remove || "$field" != held ]] || break
+    if [[ "$mode" == remove && "$field" != held ]] || [[ -z "$item" ]]; then
+      item="$(owner_tracker_item "$tracker" "$issue" 2>"$work/tracker.err")" ||
+        { OWNER_TRACKER_GATE_CAUSE=labels-read; return 1; }
+    fi
+    if [[ "$mode" == remove ]] && ! questions="$(owner_tracker_questions "$tracker" "$ref" 2>"$work/tracker.err")"; then
+      OWNER_TRACKER_GATE_CAUSE=questions-read; return 1
+    fi
+    plan="$(jq -cn --argjson asks "$asks" --argjson questions "$questions" --argjson item "$item" \
     --argjson owner "$owner" --arg label "$OWNER_TRACKER_LABEL" --arg mode "$mode" '
     def names($q): . as $ask
       | if ($ask.tracker_comment | type) == "string" then $ask.tracker_comment == $q.id
@@ -419,22 +421,18 @@ owner_tracker_gate() { # MODE TRACKER WORK ISSUE COMMENTS_REF ASKS [OWNER] [ITEM
                   elif $item.assignee_id == $owner.id then "" else null end),
        labels: (if $labels == ($item.labels | unique) then null else $labels end)}')" ||
     { OWNER_TRACKER_GATE_CAUSE=prepare; return 1; }
-  OWNER_TRACKER_HELD="$(jq -r '.held' <<<"$plan")" || { OWNER_TRACKER_GATE_CAUSE=prepare; return 1; }
-  assignee="$(jq -r '.assignee | if . == null then "keep" elif . == "" then "clear" else "set " + . end' <<<"$plan")" ||
-    { OWNER_TRACKER_GATE_CAUSE=prepare; return 1; }
-  labels="$(jq -r '.labels | if . == null then "keep" elif . == [] then "clear" else "set " + join(",") end' <<<"$plan")" ||
-    { OWNER_TRACKER_GATE_CAUSE=prepare; return 1; }
-  OWNER_TRACKER_GATE_CAUSE=assign
-  case "$assignee" in
-    clear) "$tracker" issues update "$issue" --clear-assignee >"$work/tracker.out" 2>"$work/tracker.err" || return 1 ;;
-    set\ *) "$tracker" issues update "$issue" --assignee "${assignee#set }" >"$work/tracker.out" 2>"$work/tracker.err" || return 1 ;;
-  esac
-  OWNER_TRACKER_GATE_CAUSE=label
-  case "$labels" in
-    clear) "$tracker" issues update "$issue" --clear-labels >"$work/tracker.out" 2>"$work/tracker.err" || return 1 ;;
-    set\ *) "$tracker" issues update "$issue" --labels "${labels#set }" >"$work/tracker.out" 2>"$work/tracker.err" || return 1 ;;
-  esac
-  return 0
+    if jq -e '.held' <<<"$plan" >/dev/null; then held=true; fi
+    [[ "$field" != held ]] || break
+    if [[ "$field" == assignee ]]; then OWNER_TRACKER_GATE_CAUSE=assign; else OWNER_TRACKER_GATE_CAUSE=label; fi
+    value="$(jq -r --arg field "$field" '.[$field] | if . == null then "keep"
+      else (if type == "array" then join(",") else . end) | if . == "" then "clear" else "set " + . end end' <<<"$plan")" ||
+      { OWNER_TRACKER_GATE_CAUSE=prepare; return 1; }
+    case "$value" in
+      clear) "$tracker" issues update "$issue" "--clear-$field" >"$work/tracker.out" 2>"$work/tracker.err" || return 1 ;;
+      set\ *) "$tracker" issues update "$issue" "--$field" "${value#set }" >"$work/tracker.out" 2>"$work/tracker.err" || return 1 ;;
+    esac
+  done
+  OWNER_TRACKER_HELD="$held"
 }
 
 # Whether the saved comment mentions the owner: 0 yes, 1 no, 2 unread. Linear

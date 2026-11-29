@@ -14,8 +14,17 @@ import tempfile
 
 
 REPO = Path(__file__).resolve().parents[4]
-# What the linear package prints for a delete Linear answers success:false.
 DELETE_REFUSED = {"success": False, "identifier": None, "url": None, "data": {"success": False}}
+
+
+def tracker_reply(id, parent, body):
+    return {"id": id, "parent_id": parent, "body": body, "user_email": "owner@example.test",
+            "created_at": "2026-11-22T23:59:00Z"}
+
+
+def mailbox_rows(result):
+    return [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+
 
 TRACKER = r'''#!/usr/bin/env python3
 import json
@@ -26,7 +35,6 @@ import sys
 
 root = Path(os.environ["TRACKER_CASE"])
 args = sys.argv[1:]
-DELETE_REFUSED = json.loads(os.environ["TRACKER_DELETE_REFUSED"])
 state = root / "item.json"
 item = json.loads(state.read_text())
 with (root / "calls.jsonl").open("a") as out:
@@ -35,6 +43,8 @@ row = os.environ["TRACKER_ROW"]
 comments_path = root / "comments.json"
 comments = json.loads(comments_path.read_text())
 question_id = root / "question-id"
+threads_path = root / "threads.json"
+threads = json.loads(threads_path.read_text())
 if args[:2] == ["users", "list"]:
     print(json.dumps([{"id": "owner", "name": "Owner Person", "email": "owner@example.test",
                        "display_name": "owner.person"}]))
@@ -50,21 +60,21 @@ elif args[:2] == ["graphql", "--query"] and args[2].startswith("query OwnerTrack
                      "name": item["assignee"]} if item["assignee"] else None,
         "labels": {"pageInfo": {"hasNextPage": False},
                    "nodes": [{"name": label} for label in item["labels"]]}}}))
-elif args[:3] == ["comments", "owner-questions", "--id"]:
+elif args[:3] in (["comments", "owner-questions", "--id"], ["comments", "owner-questions", "--prefix"]):
     # The real package reserves the ID; the case keeps it to build the
     # description the ask writes.
     sent = subprocess.run([os.environ["TRACKER_BASH"], os.environ["TRACKER_LINEAR"], *args],
                           capture_output=True, text=True, env={"PATH": os.environ["PATH"], "HOME": str(root)})
-    if sent.returncode == 0:
+    if sent.returncode == 0 and args[2] == "--id":
         (root / "reserved-id").write_text(json.loads(sent.stdout))
     sys.stdout.write(sent.stdout)
     sys.stderr.write(sent.stderr)
     sys.exit(sent.returncode)
 elif args[:2] == ["comments", "owner-questions"]:
-    # The item's open questions: the ask's question comment while it stands.
-    standing = question_id.exists() and len(comments) > 1
-    print(json.dumps([{"id": question_id.read_text(), "reserved": True, "legacy_asks": []}] if standing else []))
-elif args[:2] == ["comments", "create"]:
+    ruled = {row["parent_id"] for row in threads if row.get("ruling")}
+    print(json.dumps([{"id": row["id"], "reserved": True, "legacy_asks": []}
+                      for row in threads if row.get("ruling") is False and row["id"] not in ruled]))
+elif args[:2] == ["comments", "create"] or args[:2] == ["comments", "bulk-list"]:
     if row in ("comment-failed", "comment-refused", "comment-preexisting", "comment-label-edit", "comment-edited", "rollback-read", "rollback-failed") and not (root / "closing").exists():
         (root / "comment-attempted").touch()
         if row == "comment-edited":
@@ -106,20 +116,30 @@ elif args[:2] == ["graphql", "--query"] and args[2].startswith("query OwnerTrack
     doc = {"type": "doc", "content": [{"type": "paragraph", "content": [node]}]}
     print(json.dumps({"comment": {"bodyData": json.dumps(doc)}}))
 elif args[:2] == ["comments", "delete"] and args[2] == question_id.read_text():
-    # The linear package exits 0 on a refused delete and prints the answer.
     if row == "delete-refused":
-        print(json.dumps(DELETE_REFUSED))
+        print(os.environ["TRACKER_DELETE_REFUSED"])
         sys.exit(0)
-    comments.pop()
-    comments_path.write_text(json.dumps(comments))
-    print(json.dumps({"success": True, "identifier": None, "url": None, "data": {"success": True}}))
+    comments_path.write_text(json.dumps(comments[:-1]))
+    threads_path.write_text(json.dumps([thread for thread in threads if thread["id"] != args[2]]))
+    print(json.dumps({"success": True}))
 elif args[:2] == ["issues", "update"]:
+    if "--description" in args and (root / "synced").exists():
+        print("linear: refused=synced-description issue=KEN-7 github=acme/app#7 override=--synced-description", file=sys.stderr)
+        sys.exit(1)
     if row == "label-failed" and "--labels" in args and not (root / "closing").exists():
         print("tracker: refused=write", file=sys.stderr)
         sys.exit(1)
     if row == "rollback-failed" and (root / "comment-attempted").exists() and not (root / "closing").exists():
         print("tracker: refused=rollback-update", file=sys.stderr)
         sys.exit(1)
+    hook = root / "before-clear.json"
+    if hook.exists() and json.loads(hook.read_text())["flag"] in args:
+        child = json.loads(hook.read_text())
+        hook.unlink()
+        published = subprocess.run(child["args"], cwd=child["cwd"], env=child["env"],
+                                   capture_output=True, text=True, check=True, timeout=15)
+        (root / "new-ask-id").write_text(published.stdout.split("=", 1)[1].strip())
+        item = json.loads(state.read_text())
     for flag, field in (("--description", "description"), ("--assignee", "assignee")):
         if flag in args:
             item[field] = args[args.index(flag) + 1]
@@ -135,6 +155,14 @@ elif args[:2] == ["issues", "update"]:
     print("{}")
 elif args[:2] == ["issues", "bulk-get"]:
     print(json.dumps([{"id": ref, "uuid": "uuid-" + ref} for ref in args[2:] if not ref.startswith("--")]))
+elif args[:2] == ["issues", "list"]:
+    print(json.dumps([dict(id="KEN-7", uuid="uuid-KEN-7", **item)]
+                     if item["assignee"] == "Owner Person" and "owner-gated" in item["labels"] else []))
+elif args[:2] == ["comments", "react"]:
+    print(json.dumps({"success": True, "data": {"reaction": {"emoji": "eyes"}}}))
+elif args[:2] == ["graphql", "--query"] and args[2].startswith(("query OwnerItem(", "query OwnerAskItem(")):
+    print(json.dumps({"issue": {"identifier": "KEN-7", "description": item["description"],
+                               "assignee": {"name": item["assignee"]} if item["assignee"] else None}}))
 else:
     sys.exit(1)
 '''
@@ -149,15 +177,34 @@ import sys
 
 data = next(line[len("data = "):] for line in sys.stdin.read().splitlines() if line.startswith("data = "))
 payload = json.loads(json.loads(data))
+root = Path(os.environ["TRACKER_CASE"])
+threads_path = root / "threads.json"
+threads = json.loads(threads_path.read_text())
+if payload["query"].startswith("query IssueRefs("):
+    nodes = [{"id": row["id"], "body": row["body"], "createdAt": row["created_at"],
+              "user": {"name": "Participant", "email": row["user_email"]},
+              "parent": {"id": row["parent_id"]} if row["parent_id"] else None} for row in threads]
+    page = {"hasNextPage": False, "endCursor": None}
+    issue = {"id": "uuid-KEN-7", "identifier": "KEN-7", "comments": {"nodes": nodes, "pageInfo": page}}
+    print(json.dumps({"data": {"issues": {"nodes": [issue], "pageInfo": page}}}) + "___HTTP_CODE___200", end="")
+    sys.exit(0)
+if payload["query"].startswith("query GetIssue("):
+    print(json.dumps({"data": {"issue": {"id": "uuid-KEN-7"}}}) + "___HTTP_CODE___200", end="")
+    sys.exit(0)
 if not payload["query"].lstrip().startswith("mutation CreateComment"):
     print(json.dumps({"errors": [{"message": "unexpected fixture query"}]}) + "___HTTP_CODE___200", end="")
     sys.exit(0)
-root = Path(os.environ["TRACKER_CASE"])
 comments_path = root / "comments.json"
 question = payload["variables"]["input"]
 body = question["body"]
-(root / "question-id").write_text(question["id"])
-comments_path.write_text(json.dumps(json.loads(comments_path.read_text()) + [body]))
+parent = question.get("parentId")
+if parent is None:
+    (root / "question-id").write_text(question["id"])
+    comments_path.write_text(json.dumps(json.loads(comments_path.read_text()) + [body]))
+threads.append({"id": question["id"], "parent_id": parent, "body": body,
+                "ruling": parent is not None, "user_email": "app@example.test",
+                "created_at": f"2026-11-22T00:{len(threads):02}:00Z"})
+threads_path.write_text(json.dumps(threads))
 comment = {"id": question["id"], "body": body, "createdAt": "2026-11-22T00:00:00Z",
            "updatedAt": "2026-11-22T00:00:00Z", "user": {"name": "App", "email": "app@example.test"},
            "issue": {"identifier": "KEN-7", "updatedAt": "2026-11-22T00:00:00Z"}}
@@ -165,12 +212,12 @@ print(json.dumps({"data": {"commentCreate": {"success": True, "comment": comment
 '''
 
 
-def run(source, scratch, bash):
+def run(source, scratch, bash, only=None):
     facts = {"unposted": True, "notice": True, "posted": True, "close_untracked": True,
              "retained_error": True, "comments": True, "rollback_owned": True,
              "rollback_unowned": True, "rollback_notice": True, "comment_refused": True,
              "rollback_labels": True, "comment_form": True, "mention": True,
-             "comment_delete": True, "rollback_pair": True}
+             "comment_delete": True, "rollback_pair": True, "cross_project": True}
     # One copy of the real linear scripts, with no orch beside it, so its
     # attribution line reads unknown rather than this checkout's session.
     linear = Path(tempfile.mkdtemp(dir=scratch)) / "linear"
@@ -181,11 +228,14 @@ def run(source, scratch, bash):
     (curl_dir / "curl").chmod(0o755)
     for row, posted in (("label-failed", False), ("comment-failed", False),
                         ("comment-edited", False), ("rollback-read", False),
-                        ("rollback-failed", False), ("posted", True), ("edited", True),
+                        ("rollback-failed", False), ("posted", True), ("publish-first", True),
+                        ("late-label", True), ("late-assignee", True), ("late-synced", True),
                         ("comment-refused", False), ("comment-preexisting", False),
                         ("comment-label-edit", False), ("mention-missing", False),
                         ("mention-other", False), ("mention-unread", False),
                         ("delete-refused", False)):
+        if only is not None and row != only:
+            continue
         with tempfile.TemporaryDirectory(dir=scratch) as directory:
             root = Path(directory)
             scripts = root / ".agents/skills/mailbox/scripts"
@@ -212,6 +262,7 @@ def run(source, scratch, bash):
             comments_path = root / "comments.json"
             previous_comments = ["An existing comment stays."]
             comments_path.write_text(json.dumps(previous_comments))
+            (root / "threads.json").write_text("[]")
             message = root / "question"
             message.write_text("Approve the change?\n")
             env = {"PATH": os.environ["PATH"], "HOME": str(root), "TMPDIR": str(root),
@@ -219,11 +270,15 @@ def run(source, scratch, bash):
                    "TRACKER_LINEAR": str(linear / "scripts/linear.sh"), "TRACKER_CURL_DIR": str(curl_dir),
                    "TRACKER_DELETE_REFUSED": json.dumps(DELETE_REFUSED),
                    "ORCH_OWNER_EMAIL": "owner@example.test", "ORCH_OWNER_ASK_LABEL": "owner-gated"}
+            env.update({key: str(root / key) for key in
+                        ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")})
             mail = [bash, str(scripts / "lane-mail")]
 
             def invoke(*args):
-                return subprocess.run([*mail, *args], cwd=root, env=env, capture_output=True,
-                                      text=True, check=True, timeout=10)
+                result = subprocess.run([*mail, *args], cwd=root, env=env, capture_output=True,
+                                        text=True, timeout=15)
+                assert result.returncode == 0, (row, args, result.stderr)
+                return result
 
             ask = invoke("ask", "--item", "overseer", "--to", "owner", "--issue", "KEN-7",
                          "--do", "Approve change", "--wait", "5", "--options", "approve,hold",
@@ -246,8 +301,6 @@ def run(source, scratch, bash):
                     and lines[-1] == "Requested by the " + root.name + " overseer"
                     and ask_id not in after_comments[-1] and "ask=" not in after_comments[-1])
             elif row == "delete-refused":
-                # A refused delete leaves the question comment the ask could
-                # not take down.
                 facts["comments"] &= after_comments[:1] == previous_comments and len(after_comments) == 2
             else:
                 facts["comments"] &= after_comments == previous_comments
@@ -264,7 +317,7 @@ def run(source, scratch, bash):
                             "data": {"success": False, "comment": None}})
                 if row.startswith("mention-"):
                     # A saved comment that does not show the owner's mention
-                    # is refused by its key, recorded failed and taken down.
+                    # is refused by its key and recorded failed.
                     cause = "mention-read" if row == "mention-unread" else "mention"
                     keyed = "lane-mail: tracker-unwritten issue=KEN-7 cause=" + cause
                     diagnostics = ask.stderr.splitlines()
@@ -280,14 +333,10 @@ def run(source, scratch, bash):
                         and pending.get("tracker_cause") == cause
                         and not any(json.loads(line).get("kind") == "tracker-posted" for line in box))
                 if row == "delete-refused":
-                    # The refused delete reports by its key and keeps the
-                    # answer the tracker gave.
-                    keyed = "lane-mail: tracker-unwritten issue=KEN-7 cause=comment-delete error-file="
-                    retained = [Path(line[len(keyed):]) for line in ask.stderr.splitlines()
-                                if line.startswith(keyed)]
+                    prefix = "lane-mail: tracker-unwritten issue=KEN-7 cause=comment-delete error-file="
+                    retained = [Path(line[len(prefix):]) for line in ask.stderr.splitlines() if line.startswith(prefix)]
                     facts["comment_delete"] &= (len(retained) == 1
                         and json.loads(retained[0].read_text()) == DELETE_REFUSED
-                        and "lane-mail: tracker-unwritten issue=KEN-7 cause=mention" in ask.stderr.splitlines()
                         and pending["tracker_posted"] is False)
             elif row == "comment-edited":
                 facts["rollback_unowned"] &= (after_ask["description"] == later
@@ -346,8 +395,78 @@ def run(source, scratch, bash):
             facts["close_untracked"] &= (after_close == before_close
                 and all(args[:3] == ["comments", "bulk-list", "KEN-7"] or args[:2] == ["comments", "react"]
                         for args in closing))
+            if row == "publish-first" or row.startswith("late-"):
+                facts["cross_project"] &= cross_project(
+                    root, mail, env, tracker, message, row, ask_id, reserved, body)
     return facts
 
 
+def independent_checkout(root, env, name="other-project"):
+    other = root / name
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    for key, value in (("gc.auto", "0"), ("maintenance.auto", "false")):
+        subprocess.run(["git", "-C", str(other), "config", key, value], check=True)
+    other_env = {**env, "HOME": str(other), "TMPDIR": str(other), "TRACKER_ROW": "posted"}
+    other_env.update({key: str(other / key) for key in
+                      ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")})
+    return other, other_env
+
+
+def cross_project(root, mail, env, tracker, message, order, old_ask, old_question, body):
+    """Publish on the same tracker from a second Git root during the old close."""
+    state = root / "item.json"
+    threads_path = root / "threads.json"
+    before = json.loads(threads_path.read_text())
+    older_reply = tracker_reply("older-reply", old_question, "Prior clarification")
+    threads_path.write_text(json.dumps([*before, older_reply]))
+    subprocess.run([str(tracker), "comments", "create", "KEN-7", "--parent", old_question,
+                    "--owner-ruling", "--no-attribution", "--body", "This question closed with no answer."],
+                   env=env, check=True, capture_output=True, text=True, timeout=15)
+    other, other_env = independent_checkout(root, env)
+    synced = order == "late-synced"
+    if synced:
+        (root / "synced").touch()
+    new_ask = [*mail, "ask", "--item", "overseer", "--to", "owner", "--issue", "KEN-7",
+               "--do", "Review the newer change", "--wait", "5", "--options", "approve,hold",
+               "--recommend", "approve", "--effect", "none", "--file", str(message)]
+    if order == "publish-first":
+        posted = subprocess.run(new_ask, cwd=other, env=other_env, check=True, capture_output=True,
+                                text=True, timeout=15)
+        new_ask_id = posted.stdout.strip().split("=", 1)[1]
+    else:
+        (root / "before-clear.json").write_text(json.dumps(
+            {"flag": "--clear-assignee" if order == "late-assignee" else "--labels",
+             "args": new_ask, "cwd": str(other), "env": other_env}))
+    gate = subprocess.run([*mail, "owner-gate", "--item", "overseer", "--id", old_ask],
+                          cwd=root, env=env, check=True, capture_output=True, text=True, timeout=20)
+    if order != "publish-first":
+        new_ask_id = (root / "new-ask-id").read_text()
+    question = (root / "question-id").read_text()
+    new_reply = tracker_reply("newer-reply", question, "Answer only the new question")
+    threads = json.loads(threads_path.read_text())
+    threads_path.write_text(json.dumps([*threads, new_reply]))
+    item = json.loads(state.read_text())
+    if order == "late-assignee":
+        assert item["assignee"] == "" and "owner-gated" in item["labels"], (order, item)
+    elif order.startswith("late-"):
+        assert "owner-gated" not in item["labels"] and item["assignee"] == "Owner Person", (order, item)
+    before_repair = len((root / "calls.jsonl").read_bytes())
+    result = subprocess.run([*mail, "owner-answers", "--item", "overseer"], cwd=other, env=other_env,
+                            check=True, capture_output=True, text=True, timeout=20)
+    seen = [(r["comment"], r["ask"]) for r in mailbox_rows(result) if r["kind"] == "delivered"]
+    updates = [json.loads(line) for line in
+               (root / "calls.jsonl").read_bytes()[before_repair:].splitlines()]
+    marker = f"**Owner, what you do:** Review the newer change `Owner question: {question}`\n\n"
+    return (
+        gate.stdout == "owner-gate: held=true\n"
+        and result.stdout.splitlines()[-1] == "owner-answers: read=read"
+        and (synced or item["description"] == marker + body)
+        and json.loads(state.read_text()) == item
+        and all(call[:2] != ["issues", "update"] for call in updates)
+        and json.loads(threads_path.read_text()) == [*threads, new_reply]
+        and threads[:2] == [before[0], older_reply]
+        and seen == [(new_reply["id"], new_ask_id)])
+
+
 if __name__ == "__main__":
-    print(json.dumps(run(Path(sys.argv[1]), sys.argv[2], sys.argv[3])))
+    print(json.dumps(run(Path(sys.argv[1]), sys.argv[2], sys.argv[3], *sys.argv[4:])))

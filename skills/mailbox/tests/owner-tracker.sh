@@ -47,13 +47,13 @@ PY
 close_rows() {
   local CLOSE_FACTS
   CLOSE_FACTS="$(python3 "$ROOT/skills/mailbox/tests/lib/owner-tracker-close.py" \
-    "$MAILBOX_SOURCE" "$TMP_ROOT" "$BASH")"
+    "$MAILBOX_SOURCE" "$TMP_ROOT" "$BASH" "$@")"
   assert_eq "$(jq '.unposted' <<<"$CLOSE_FACTS")" true 'failed tracker writes preserve description and labels'
   assert_eq "$(jq '.notice' <<<"$CLOSE_FACTS")" true 'failed tracker writes retain their failure notice'
   assert_eq "$(jq '.posted' <<<"$CLOSE_FACTS")" true 'a confirmed tracker post projects as posted'
   assert_eq "$(jq '.close_untracked' <<<"$CLOSE_FACTS")" true 'a close writes nothing to the tracker and reads only its comments'
   assert_eq "$(jq '.retained_error' <<<"$CLOSE_FACTS")" true 'a refused label retains tracker error bytes after close'
-  assert_eq "$(jq '.comments' <<<"$CLOSE_FACTS")" true 'only successful tracker posts leave a question comment'
+  assert_eq "$(jq '.comments' <<<"$CLOSE_FACTS")" true 'failed posts remove their question comment when deletion succeeds'
   assert_eq "$(jq '.rollback_owned' <<<"$CLOSE_FACTS")" true 'failed comments restore the exact description the ask replaced'
   assert_eq "$(jq '.rollback_unowned' <<<"$CLOSE_FACTS")" true 'rollback preserves a later description and reports lost ownership'
   assert_eq "$(jq '.rollback_notice' <<<"$CLOSE_FACTS")" true 'failed rollback reports its cause and retains the comment error'
@@ -63,6 +63,7 @@ close_rows() {
   assert_eq "$(jq '.comment_form' <<<"$CLOSE_FACTS")" true 'the question comment mentions the owner and carries no ask id'
   assert_eq "$(jq '.mention' <<<"$CLOSE_FACTS")" true 'a saved comment without the owner mention refuses by its key and records no post'
   assert_eq "$(jq '.comment_delete' <<<"$CLOSE_FACTS")" true 'a refused comment delete reports its key and retains the answer'
+  assert_eq "$(jq '.cross_project' <<<"$CLOSE_FACTS")" true 'close rechecks standing questions and both arrival orders preserve reply binding'
 }
 
 # A new ask that replaces an open one, each row judged on its own tracker.
@@ -146,13 +147,14 @@ case "${1:-all}" in
     settings_rows
     ;;
   tracker) tracker_rows ;;
-  close) close_rows ;;
+  close) close_rows "${@:2}" ;;
   settings) settings_rows ;;
   *) printf 'owner-tracker: unknown phase %s\n' "$1" >&2; exit 2 ;;
 esac
 
 if [[ $# -eq 0 && -z "${MAILBOX_UNDER_TEST:-}" ]]; then
   for rule in pending failed bound private-failed cause comment-id mention attribution mention-check close-untracked retained-error rollback-owner comment-refused settings; do
+    scenario=""
     mkdir -p "$TMP_ROOT/control-$rule"
     cp -R "$ROOT/skills/mailbox/scripts" "$TMP_ROOT/control-$rule/scripts"
     if [[ "$rule" == pending ]]; then
@@ -188,37 +190,44 @@ if [[ $# -eq 0 && -z "${MAILBOX_UNDER_TEST:-}" ]]; then
       assertion='the folded ask names its failure cause or posted comment'
     elif [[ "$rule" == mention ]]; then
       phase=close
+      scenario=posted
       mutate_file "$TMP_ROOT/control-$rule/scripts/lib/mailbox-append.sh" \
         '"https://linear.app/" + ($workspace | @uri) + "/profiles/" + ($owner.display_name | @uri), "",' ''
       assertion='the question comment mentions the owner and carries no ask id'
     elif [[ "$rule" == attribution ]]; then
       phase=close
+      scenario=posted
       mutate_file "$TMP_ROOT/control-$rule/scripts/lib/mailbox-append.sh" ' --no-attribution --body-file' ' --body-file'
       assertion='the question comment mentions the owner and carries no ask id'
     elif [[ "$rule" == mention-check ]]; then
       phase=close
+      scenario=mention-missing
       mutate_file "$TMP_ROOT/control-$rule/scripts/lib/mailbox-append.sh" \
         'owner_tracker_mentioned "$tracker" "$comment_id"' 'true "$tracker" "$comment_id"'
       assertion='a saved comment without the owner mention refuses by its key and records no post'
     elif [[ "$rule" == close-untracked ]]; then
       phase=close
+      scenario=posted
       mutate_file "$TMP_ROOT/control-$rule/scripts/lane-mail" \
         'lm_resolved "$MSGID" "$BY" "$CLOSE_ID"' \
         'lm_resolved "$MSGID" "$BY" "$CLOSE_ID"; "$SCRIPT_DIR/../../linear/scripts/linear.sh" issues update KEN-7 --clear-labels >/dev/null 2>&1 || :'
       assertion='a close writes nothing to the tracker and reads only its comments'
     elif [[ "$rule" == retained-error ]]; then
       phase=close
+      scenario=label-failed
       mutate_file "$TMP_ROOT/control-$rule/scripts/lib/mailbox-append.sh" \
         'owner_tracker_unwritten "$issue" "$OWNER_TRACKER_CAUSE" "$work/tracker.err"' \
         'owner_tracker_unwritten "$issue" "$OWNER_TRACKER_CAUSE"'
       assertion='a refused label retains tracker error bytes after close'
     elif [[ "$rule" == rollback-owner ]]; then
       phase=close
+      scenario=comment-edited
       mutate_file "$TMP_ROOT/control-$rule/scripts/lib/mailbox-append.sh" \
         'elif [[ "$owns_description" != true ]]; then' 'elif false; then'
       assertion='rollback preserves a later description and reports lost ownership'
     elif [[ "$rule" == comment-refused ]]; then
       phase=close
+      scenario=comment-refused
       mutate_file "$TMP_ROOT/control-$rule/scripts/lib/mailbox-append.sh" \
         "select(.success == true) | .data.comment.id" "select(true) | .data.comment.id"
       assertion='refused comment acknowledgements stay unposted and retain the response'
@@ -229,7 +238,7 @@ if [[ $# -eq 0 && -z "${MAILBOX_UNDER_TEST:-}" ]]; then
       assertion='an item ask with label unset refuses by the key it lacks'
     fi
     control_rc=0
-    MAILBOX_UNDER_TEST="$TMP_ROOT/control-$rule" "$BASH" "$ROOT/skills/mailbox/tests/owner-tracker.sh" "$phase" \
+    MAILBOX_UNDER_TEST="$TMP_ROOT/control-$rule" "$BASH" "$ROOT/skills/mailbox/tests/owner-tracker.sh" "$phase" ${scenario:+"$scenario"} \
       >"$TMP_ROOT/control-$rule.log" 2>&1 || control_rc=$?
     assert_eq "$control_rc" 1 "control: removing $rule makes the writer suite fail"
     assert_file_contains "$TMP_ROOT/control-$rule.log" "FAIL  $assertion" "control: $rule reaches its contract assertion"

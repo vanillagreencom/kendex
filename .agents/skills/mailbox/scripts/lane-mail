@@ -1544,7 +1544,7 @@ owner_answer_rows() { # COMMENTS ASKS
       | $items | to_entries[] | .key as $issue | (.value | sort_by(.created_at)) as $rows
       | ([$open[] | select(.issue == $issue)] | INDEX(.id)) as $on_item
       | ($rows | INDEX(.id)) as $by_id
-      | $rows[] | select(owned) | . as $row | select(all($open[]; .id != $row.id))
+      | $rows[] | select(owned and .ruling != true) | . as $row | select(all($open[]; .id != $row.id))
       | (if (.parent_id // "") == "" then [$open[] | select(.issue == $issue and .at < $row.created_at)] | max_by(.at)
          else owner_question_parent($by_id; $on_item; true) as $id
          | if $id == null then null else $on_item[$id] end end) as $q | select($q != null)
