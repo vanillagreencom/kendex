@@ -294,9 +294,10 @@ fn read_account(
 ) -> AccountRead {
     let record = judged.record();
     let headroom = whole_pct(&record, "wall").map(|wall| 100 - wall);
-    // A room answer with no wall, and an unmeasured one whose usage read
-    // failed, lack a figure nobody read: neither says nothing measures it.
+    // A provider rejection decides the mark even when usage has no wall.
+    // Other room or trigger answers without a wall lack their figure.
     let state = match (answer, headroom) {
+        (AccountState::AtTrigger, None) if judged.row.rejected => AccountState::AtTrigger,
         (AccountState::HasRoom | AccountState::AtTrigger, None) => AccountState::Unreadable,
         (AccountState::Unmeasured, _) if judged.row.usage_read_failed() => AccountState::Unreadable,
         (state, _) => state,

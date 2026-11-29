@@ -66,6 +66,8 @@ pub struct Fall {
 pub struct Record {
     pub harness: String,
     pub config_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential: Option<[u8; 32]>,
     pub fetched_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Value>,
@@ -95,10 +97,11 @@ fn one() -> u64 {
 }
 
 impl Record {
-    fn empty(harness: &str, config_dir: &str, now: u64) -> Self {
+    fn empty(key: Key<'_>, now: u64) -> Self {
         Self {
-            harness: harness.to_owned(),
-            config_dir: config_dir.to_owned(),
+            harness: key.harness.to_owned(),
+            config_dir: key.dir.to_owned(),
+            credential: key.declared,
             fetched_at: now,
             usage: None,
             usage_fetched_at: None,
@@ -176,19 +179,53 @@ pub fn record_path(usage_dir: &Path, harness: &str, config_dir: &str) -> PathBuf
     ))
 }
 
-/// One grant response and its independent refusal window, under the usage
-/// cache's account key and refresh lock. It contributes no rate samples.
-pub(super) fn grant_path(usage_dir: &Path, harness: &str, config_dir: &str) -> PathBuf {
-    record_path(&usage_dir.join("grants"), harness, config_dir)
+/// The account and the credential that produced its observations. Stored
+/// logins keep their existing paths. A declared file has its own slot,
+/// shared by successive tokens so rotations do not accumulate cache files.
+#[derive(Clone, Copy)]
+pub(super) struct Key<'a> {
+    pub(super) harness: &'a str,
+    pub(super) dir: &'a str,
+    pub(super) declared: Option<[u8; 32]>,
+}
+
+impl<'a> Key<'a> {
+    fn stored(harness: &'a str, dir: &'a str) -> Self {
+        Self {
+            harness,
+            dir,
+            declared: None,
+        }
+    }
+
+    pub(super) fn path(self, usage_dir: &Path) -> PathBuf {
+        if self.declared.is_some() {
+            record_path(&usage_dir.join("declared"), self.harness, self.dir)
+        } else {
+            record_path(usage_dir, self.harness, self.dir)
+        }
+    }
+
+    /// Grants carry an independent refusal window and no rate samples.
+    pub(super) fn grant_path(self, usage_dir: &Path) -> PathBuf {
+        self.path(&usage_dir.join("grants"))
+    }
+
+    pub(super) fn read(self, path: &Path) -> Option<Record> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let record: Record = serde_json::from_str(&text).ok()?;
+        (record.harness == self.harness
+            && record.config_dir == self.dir
+            && record.credential == self.declared)
+            .then_some(record)
+    }
 }
 
 /// The record at `path` naming `harness` and `config_dir`, or `None`: no
 /// file, a file that does not parse, or one naming another account (a
 /// checksum collision) is a miss.
 pub fn read(path: &Path, harness: &str, config_dir: &str) -> Option<Record> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let record: Record = serde_json::from_str(&text).ok()?;
-    (record.harness == harness && record.config_dir == config_dir).then_some(record)
+    Key::stored(harness, config_dir).read(path)
 }
 
 /// The figure a record serves at `now` under `max_age`: its usage with the
@@ -301,7 +338,11 @@ pub fn write_figure(
     usage: Value,
     now: u64,
 ) -> Record {
-    let existing = read(path, harness, config_dir);
+    write_figure_as(path, Key::stored(harness, config_dir), usage, now)
+}
+
+pub(super) fn write_figure_as(path: &Path, key: Key<'_>, usage: Value, now: u64) -> Record {
+    let existing = key.read(path);
     let held = existing.as_ref().and_then(Record::held_fall);
     let (displaced, anchor, rated_from) = existing.map_or((None, None, None), |r| {
         let at = r.figure_at();
@@ -312,10 +353,11 @@ pub fn write_figure(
     });
     let fall = displaced
         .as_ref()
-        .and_then(|p| fall(harness, (p.fetched_at, &p.usage), (now, &usage)))
+        .and_then(|p| fall(key.harness, (p.fetched_at, &p.usage), (now, &usage)))
         .or(held);
     let (prior, rated_from) = match (anchor, displaced) {
-        (Some(anchor), Some(displaced)) => match step(harness, &anchor.usage, &displaced.usage) {
+        (Some(anchor), Some(displaced)) => match step(key.harness, &anchor.usage, &displaced.usage)
+        {
             Step::Within => (Some(anchor), rated_from),
             Step::Past => (Some(displaced), Some(anchor)),
             Step::Broken => (Some(displaced), None),
@@ -327,7 +369,7 @@ pub fn write_figure(
         prior,
         rated_from,
         fall,
-        ..Record::empty(harness, config_dir, now)
+        ..Record::empty(key, now)
     };
     let _ = replace(path, &record);
     record
@@ -335,8 +377,7 @@ pub fn write_figure(
 
 pub(super) fn write_grants(
     path: &Path,
-    harness: &str,
-    config_dir: &str,
+    key: Key<'_>,
     usage: Value,
     now: u64,
 ) -> Result<(), String> {
@@ -344,7 +385,7 @@ pub(super) fn write_grants(
         path,
         &Record {
             usage: Some(usage),
-            ..Record::empty(harness, config_dir, now)
+            ..Record::empty(key, now)
         },
     )
 }
@@ -439,19 +480,18 @@ pub fn write_refusal(
     refusal: Refusal,
     now: u64,
 ) -> Result<(), String> {
-    write_refusal_keeping(path, harness, config_dir, refusal, now, true)
+    write_refusal_keeping(path, Key::stored(harness, config_dir), refusal, now, true)
 }
 
 pub(super) fn write_refusal_keeping(
     path: &Path,
-    harness: &str,
-    config_dir: &str,
+    key: Key<'_>,
     refusal: Refusal,
     now: u64,
     keep: bool,
 ) -> Result<(), String> {
     let kept = (keep && refusal.status != "plan_ended")
-        .then(|| read(path, harness, config_dir))
+        .then(|| key.read(path))
         .flatten()
         .and_then(|r| {
             Some((
@@ -475,7 +515,7 @@ pub(super) fn write_refusal_keeping(
         rated_from,
         refusal: Some(refusal),
         fall,
-        ..Record::empty(harness, config_dir, now)
+        ..Record::empty(key, now)
     };
     replace(path, &record)
 }

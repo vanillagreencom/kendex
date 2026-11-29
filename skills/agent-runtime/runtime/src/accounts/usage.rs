@@ -735,7 +735,10 @@ pub fn sign_in(billed: Harness, dir: &str, files: &TokenFiles, now: u64) -> Sign
     if billed == Harness::Claude
         && let Some(file) = files.declared(dir)
     {
-        return declared_token(file);
+        return match declared_token(file) {
+            Ok(_) => SignIn::TokenFile(file.to_path_buf()),
+            Err(cause) => SignIn::Missing { cause },
+        };
     }
     match stored_login(billed, dir, now) {
         StoredLogin::Held => SignIn::StoredLogin,
@@ -772,21 +775,18 @@ impl SignIn {
     }
 }
 
-/// The sign-in a declared token file gives: held where its text less
-/// trailing newlines, as the launch's `$(cat FILE)` takes it, is
-/// non-empty.
-fn declared_token(file: &Path) -> SignIn {
-    let absent = SignIn::Missing {
-        cause: "declared-token-absent",
-    };
-    match std::fs::read(file) {
-        Ok(text) if text.iter().any(|b| *b != b'\n') => SignIn::TokenFile(file.to_path_buf()),
-        Ok(_) => absent,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => absent,
-        Err(_) => SignIn::Missing {
-            cause: "declared-token-unreadable",
-        },
-    }
+/// Read the token as the launch's `$(cat FILE)` takes it.
+pub(super) fn declared_token(file: &Path) -> Result<Vec<u8>, &'static str> {
+    let mut token = std::fs::read(file).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "declared-token-absent",
+        _ => "declared-token-unreadable",
+    })?;
+    let last = token
+        .iter()
+        .rposition(|b| *b != b'\n')
+        .ok_or("declared-token-absent")?;
+    token.truncate(last + 1);
+    Ok(token)
 }
 
 /// The `exp` claim of a JWT access token in milliseconds, 0 where the
@@ -1026,7 +1026,13 @@ mod tests {
             ),
         ];
         for (name, expected) in rows {
-            assert_eq!(declared_token(&path(name)), expected, "{name}");
+            let home = dir.path().to_str().unwrap();
+            let files = TokenFiles(vec![(canon(home), path(name))]);
+            assert_eq!(
+                sign_in(Harness::Claude, home, &files, 0),
+                expected,
+                "{name}"
+            );
         }
     }
 

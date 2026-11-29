@@ -149,9 +149,7 @@ fn judge(settings: &Env, ground: &Beside, req: &PickRequest, now: u64) -> PickAn
             };
         }
     };
-    let model = req.model.as_deref().unwrap_or("");
-    let named = req.harness.billed(model).zip(req.lane.as_deref());
-    match super::roster_naming(settings, None, named, now) {
+    match super::roster_for_pick(settings, None, req, now) {
         Ok(roster) => super::pick(
             &roster.rows,
             req,

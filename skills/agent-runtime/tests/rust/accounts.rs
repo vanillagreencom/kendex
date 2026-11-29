@@ -34,6 +34,7 @@ use account_planters::*;
 use agent_runtime::accounts::{
     self, AccountRow, EndSource, FleetFacts, PickAnswer, PickRequest, Roster, Word,
 };
+use agent_runtime::controller::views::{AccountState, Caller, MarkKind};
 use agent_runtime::harness::Harness;
 use agent_runtime::reading::Reading;
 use agent_runtime::settings::{self, AccountSettings, Judged, Keys};
@@ -481,14 +482,15 @@ fn named(dir: &str, req: PickRequest) -> PickRequest {
 /// One sign-in reader decides for a session opening here: the overseer
 /// walk's choice, its 429 fallback, the caller's keep (its named pick)
 /// and the roster's reading of which row stands all read it, so a home
-/// signed in only by its declared token file is chosen on the provider's
-/// measured room, taken as a 429 fallback and found by name, and a home
-/// holding nothing it signs in with is none of these, whatever the provider
-/// measured. A declared file that holds no token is no sign-in even beside
-/// a stored login; a login nothing reads leaves the home on its own row.
+/// signed in only by its declared token file is chosen on that token's
+/// measured room and found by name. A declared token's 429 fallback also
+/// needs a held stored login. A home holding nothing it signs in with is none of these,
+/// whatever the provider measured. A declared file that holds no token is
+/// no sign-in even beside a stored login; a login nothing reads leaves the
+/// home on its own row.
 /// Each row: the case, the home's credential file, its declared token file,
-/// then whether the chooser picks the home on a provider row of room,
-/// whether the fallback takes it on a provider row refused with a 429, and
+/// then whether the chooser picks the home on a reading of room,
+/// whether the fallback takes it on a reading refused with a 429, and
 /// whether its named pick finds a record.
 #[test]
 fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
@@ -505,8 +507,15 @@ fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
         (bool, bool, bool),
     );
     let credential = r#"{"claudeAiOauth":{"accessToken":"planted","subscriptionType":"max"}}"#;
+    let stored_login_held = cfg!(target_os = "linux");
     let rows: Vec<Row> = vec![
-        ("a token file only", None, Token::Held, (true, true, true)),
+        ("a token file only", None, Token::Held, (true, false, true)),
+        (
+            "a token file beside a stored login",
+            Some(credential),
+            Token::Held,
+            (true, stored_login_held, true),
+        ),
         (
             "a declared file holding no token beside a stored login",
             Some(credential),
@@ -517,9 +526,14 @@ fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
             "a stored login only",
             Some(credential),
             Token::None,
-            (true, true, true),
+            (stored_login_held, stored_login_held, true),
         ),
-        ("neither", None, Token::None, (false, false, false)),
+        (
+            "neither",
+            None,
+            Token::None,
+            (false, false, !stored_login_held),
+        ),
         (
             "a login nothing reads",
             Some("not json\n"),
@@ -536,24 +550,29 @@ fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
         lane: lane.map(str::to_owned),
         ..claude(None)
     };
-    let listing = |provider: &str| {
-        let mut local = measured("tclaude", 0, 0);
+    let listing = |rate_limited: bool, declared: bool| {
+        let unmeasured = |row: &mut Value, status: &str| {
+            for key in ["headroom_pct", "wall", "session_5h_pct", "weekly_pct"] {
+                row[key] = Value::Null;
+            }
+            row["status"] = json!(status);
+            row["verdict"] = json!("unmeasured");
+            if status == "rate_limited" {
+                row["refused_endpoint"] = json!("usage");
+            }
+        };
+        let mut local = measured("tclaude", 30, 0);
         local["config_dir"] = json!(dir);
-        for key in ["headroom_pct", "wall", "session_5h_pct", "weekly_pct"] {
-            local[key] = Value::Null;
+        if !declared {
+            unmeasured(&mut local, "no_credentials");
+        } else if rate_limited {
+            unmeasured(&mut local, "rate_limited");
         }
-        local["status"] = json!("no_credentials");
-        local["verdict"] = json!("unmeasured");
         let mut remote = measured("tclaude", 20, 0);
         remote["config_dir"] = json!(dir);
         remote["measured_through"] = json!("host");
-        if provider == "429" {
-            for key in ["headroom_pct", "wall", "session_5h_pct", "weekly_pct"] {
-                remote[key] = Value::Null;
-            }
-            remote["status"] = json!("rate_limited");
-            remote["refused_endpoint"] = json!("usage");
-            remote["verdict"] = json!("unmeasured");
+        if rate_limited {
+            unmeasured(&mut remote, "rate_limited");
         }
         self::rows(&[local, remote], &world.settings)
     };
@@ -590,9 +609,11 @@ fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
                 now(),
             )
         };
-        let room = pick(&listing("room"), None);
-        let refused = pick(&listing("429"), None);
-        let named = pick(&listing("room"), Some(&dir));
+        let declared = matches!(declared, Token::Held);
+        let room_rows = listing(false, declared);
+        let room = pick(&room_rows, None);
+        let refused = pick(&listing(true, declared), None);
+        let named = pick(&room_rows, Some(&dir));
         assert_eq!(
             picked(&room),
             chosen.then(|| dir.clone()),
@@ -605,6 +626,371 @@ fn a_session_opening_here_is_judged_by_one_sign_in_reader_in_every_pick() {
         );
         assert_eq!(named != PickAnswer::NoRecord, found, "{case}: {named:?}");
     }
+}
+
+/// The SSH provider's account line describes its own credential. The
+/// same home opens here on the local declared token. The chooser and the
+/// running controller's own reading use that token's usage and refusal.
+#[test]
+fn a_declared_claude_token_keeps_its_reading_in_an_ssh_fleet() {
+    let world = World::new(&[]);
+    let dir = world.dir("aclaude");
+    std::fs::create_dir_all(&dir).unwrap();
+    let token_path = world.path().join("local.token");
+    std::fs::write(&token_path, "local-declared-token\n").unwrap();
+    let tokens = Judged::of(
+        settings::ACCOUNT_TOKEN_FILES_KEY,
+        Ok(vec![(dir.clone(), token_path)]),
+    );
+    let settings = world.settings.accounts.get().unwrap();
+    let env = accounts::Env {
+        accounts: &world.settings.accounts,
+        account_state: &world.settings.account_state,
+        home: None,
+        copilot_home: None,
+        controller_preference: "",
+        account_tokens: &tokens,
+    };
+    let mut ctx = accounts::listing::Ctx::new(&env, &settings, now()).unwrap();
+    let session_reset = stamp(now() + 3600);
+    let weekly_reset = stamp(now() + 60 * 3600);
+    let local_room = || {
+        let mut local = measured("aclaude", 20, 10);
+        local["model_buckets"] = json!([{"label": "Opus", "pct": 20, "resets_at": weekly_reset}]);
+        local
+    };
+    let mut refused = measured("aclaude", 0, 0);
+    refused["status"] = json!("unreachable");
+    refused["detail"] = json!("usage query retry could not be run");
+    refused["refused_endpoint"] = json!("usage");
+    refused["verdict"] = json!("unmeasured");
+    for key in [
+        "headroom_pct",
+        "wall",
+        "session_5h_pct",
+        "weekly_pct",
+        "binding_bucket",
+        "binding_resets_at",
+        "usage_age_s",
+        "resets",
+    ] {
+        refused[key] = Value::Null;
+    }
+    let provider_room = format!("model-pct=20\tmodel-label=Opus\tmodel-resets={weekly_reset}");
+    let provider_rejection = format!("{provider_room}\tunified-status=rejected");
+    let provider_spent = format!(
+        "session-5h-pct=100\tsession-resets={session_reset}\tunified-status=allowed_warning\tplan-ends=2099-01-01"
+    );
+    let cases = [
+        (
+            measured("aclaude", 100, 10),
+            provider_room.as_str(),
+            "walled",
+            "walled",
+        ),
+        (local_room(), provider_spent.as_str(), "lane", "lane"),
+        (
+            refused.clone(),
+            provider_room.as_str(),
+            "unmeasured",
+            "unmeasured",
+        ),
+        (refused, provider_rejection.as_str(), "walled", "walled"),
+        (local_room(), "reserved=1", "reserved", "lane"),
+        (local_room(), "unified-status=rejected", "walled", "walled"),
+        (local_room(), "plan-ends=2020-01-01", "retired", "lane"),
+    ];
+    let pick = |rows: &[AccountRow], request: PickRequest| {
+        accounts::pick(
+            rows,
+            &request,
+            &FleetFacts::default(),
+            &settings,
+            &tokens,
+            now(),
+        )
+    };
+    for (mut local, fields, search, own) in cases {
+        local["config_dir"] = json!(dir);
+        let line = format!(
+            "account={dir}\tharness=claude\tweekly-pct=20\tweekly-resets={weekly_reset}\t{fields}"
+        );
+        let provider = accounts::batch::host_rows(&mut ctx, &line, "plan");
+        assert!(ctx.notes.is_empty(), "{:?}", ctx.notes);
+        let [provider] = provider.try_into().expect("one SSH account row");
+        let rows = rows(&[local, provider], &world.settings);
+        let launch = pick(
+            &rows,
+            PickRequest {
+                for_overseer: true,
+                opens_here: true,
+                ..claude(Some("opus"))
+            },
+        )
+        .reply();
+        if search == "lane" {
+            assert_eq!(launch["answer"], "lane", "{fields}: {launch}");
+            assert_eq!(launch["record"]["session_5h_pct"], 10, "{launch}");
+            assert_eq!(
+                launch["record"]["unified_status"], "allowed_warning",
+                "{launch}"
+            );
+        } else {
+            assert_eq!(
+                launch["record"]["exclusions"],
+                json!([{"config_dir": dir, "reason": search}]),
+                "{fields}: {launch}",
+            );
+        }
+        let current = pick(
+            &rows,
+            PickRequest {
+                for_overseer: true,
+                lane: Some(dir.clone()),
+                ..claude(Some("opus"))
+            },
+        )
+        .reply();
+        assert_eq!(current["answer"], own, "{fields}: {current}");
+        assert_eq!(current["record"]["measured_through"], "local", "{current}");
+        if own == "unmeasured" {
+            assert_eq!(
+                current["record"]["detail"], "usage query retry could not be run",
+                "{current}"
+            );
+        }
+        if fields == provider_rejection {
+            let record = &current["record"];
+            assert_eq!(record["unified_status"], "rejected", "{current}");
+            assert_eq!(
+                record["detail"], "usage query retry could not be run",
+                "{current}"
+            );
+            assert_eq!(record["refused_endpoint"], "usage", "{current}");
+            for key in [
+                "wall",
+                "headroom_pct",
+                "weekly_pct",
+                "session_5h_pct",
+                "binding_resets_at",
+            ] {
+                assert!(record[key].is_null(), "{key}: {current}");
+            }
+            let caller = Caller {
+                harness: Some(Harness::Claude),
+                account: Some(dir.clone()),
+                model: Some("opus".to_owned()),
+                ..Caller::default()
+            };
+            let read = caller.own_account(
+                Harness::Claude,
+                &mut |req| pick(&rows, req.clone()),
+                20,
+                now(),
+            );
+            assert_eq!(
+                read.state,
+                AccountState::AtTrigger,
+                "explicit provider rejection"
+            );
+            assert_eq!(read.reached(0), Some(MarkKind::Headroom));
+            assert_eq!(read.headroom, None);
+            assert_eq!(read.headroom_field(), "unreadable");
+            assert!(read.resets.is_empty());
+            assert_eq!(read.status, "unreachable");
+        }
+        if search == "retired" {
+            assert_eq!(current["record"]["retire_date"], "2020-01-01", "{current}");
+        }
+    }
+}
+
+#[test]
+fn a_codex_successor_reads_declared_claude_tokens_and_reports_unavailable_accounts() {
+    let mut world = World::new(&[]);
+    std::os::unix::fs::symlink(
+        account_fixtures().join("kendex-launch/kendex"),
+        world.path().join("bin/kendex"),
+    )
+    .unwrap();
+    let (signed, missing, unsigned) = (
+        world.dir("signed"),
+        world.dir("missing"),
+        world.dir("unsigned"),
+    );
+    for dir in [&signed, &missing, &unsigned] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let token = world.path().join("held.token");
+    let absent = world.path().join("absent.token");
+    world.env.extend([
+        (
+            settings::CONTROLLER_PREFERENCE_KEY.to_owned(),
+            "claude:opus:high".to_owned(),
+        ),
+        (
+            settings::ACCOUNT_DIRS_KEY.to_owned(),
+            format!("{signed}:{missing}:{unsigned}"),
+        ),
+        (
+            settings::ACCOUNT_TOKEN_FILES_KEY.to_owned(),
+            format!(
+                "{signed}={}, {missing}={}",
+                token.display(),
+                absent.display()
+            ),
+        ),
+    ]);
+    for dir in [&signed, &missing] {
+        std::fs::write(
+            Path::new(dir).join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"stored"}}"#,
+        )
+        .unwrap();
+    }
+    let mut fleet: Value =
+        serde_json::from_str(include_str!("fixtures/workflow-state-oversee.json")).unwrap();
+    fleet["controller"]["harness"] = json!("codex");
+    fleet["controller"]["permission"] = json!("bypass");
+    std::fs::write(world.fleet_path(), fleet.to_string()).unwrap();
+    let successor = |args: &[&str]| {
+        let mut command = world.command();
+        command
+            .args(["controller", "successor", "--record"])
+            .arg(world.fleet_path())
+            .arg("--cwd")
+            .arg(world.path())
+            .args(["--predecessor", "%7"])
+            .args(args);
+        World::reply(command)
+    };
+
+    let write_token = |text: &str| {
+        std::fs::write(&token, text).unwrap();
+        std::fs::File::open(&token)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(60)),
+            )
+            .unwrap();
+    };
+    write_token("initial\n\n");
+    world.plant_answer(
+        "stored",
+        "usage",
+        &claude_body(json!(10), json!(20), &[]),
+        None,
+    );
+    world.plant_answer("stored", "usage-grants", &json!({}), Some("503"));
+    assert_eq!(listed_row(&world, "signed")["weekly_pct"], 20);
+    world.plant_answer(
+        "initial",
+        "usage",
+        &claude_body(json!(100), json!(100), &[]),
+        None,
+    );
+    world.plant_answer("initial", "usage-grants", &json!({}), None);
+    let first = successor(&[]);
+    assert_eq!(first["walk"]["answer"], "none", "{first}");
+    assert!(
+        first["walk"]["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["lane"] == signed && row["reason"] == "walled" }),
+        "{first}"
+    );
+    assert_eq!(listed_row(&world, "signed")["weekly_pct"], 20);
+    let plain_pick = world.pick(&PickRequest {
+        lane: Some(signed.clone()),
+        ..claude(Some("opus"))
+    });
+    assert_eq!(plain_pick["answer"], "lane", "{plain_pick}");
+    assert_eq!(plain_pick["record"]["weekly_pct"], 20, "{plain_pick}");
+
+    let mut own_fleet = fleet.clone();
+    let controller = &mut own_fleet["controller"];
+    controller["harness"] = json!("claude");
+    controller["account"] = json!(signed);
+    controller["home"] = json!(signed);
+    controller["cwd"] = json!(world.path());
+    std::fs::write(world.fleet_path(), own_fleet.to_string()).unwrap();
+    let context = successor(&["--mark", "context"]);
+    assert_eq!(context["walk"]["answer"], "none", "{context}");
+    assert!(context["walk"]["chosen"].is_null(), "{context}");
+    std::fs::write(world.fleet_path(), fleet.to_string()).unwrap();
+
+    write_token("replacement\n");
+    world.plant_answer("replacement", "usage", &json!({}), Some("503"));
+    let second = successor(&[]);
+    assert_eq!(second["walk"]["answer"], "none", "{second}");
+    let skipped = second["walk"]["skipped"].as_array().unwrap();
+    let row = |dir: &str| skipped.iter().find(|r| r["lane"] == dir).unwrap();
+    assert_eq!(row(&signed)["reason"], "unmeasured");
+    assert_eq!(row(&missing)["reason"], "not-signed-in");
+    assert_eq!(
+        row(&unsigned)["reason"],
+        if cfg!(target_os = "linux") {
+            "not-signed-in"
+        } else {
+            "unmeasured"
+        }
+    );
+    // The successor reply delivers the account-specific cause and path.
+    assert!(row(&signed)["detail"].as_str().unwrap().contains("503"));
+    assert!(
+        row(&missing)["detail"]
+            .as_str()
+            .unwrap()
+            .contains(absent.to_str().unwrap())
+    );
+    assert!(
+        row(&unsigned)["detail"]
+            .as_str()
+            .unwrap()
+            .contains(".credentials.json")
+    );
+    write_token("sonnet-only\n");
+    world.plant_answer(
+        "sonnet-only",
+        "usage",
+        &json!({"seven_day_sonnet": {"utilization": 10, "resets_at": stamp(now() + 7 * 86_400)}}),
+        None,
+    );
+    world.plant_answer("sonnet-only", "usage-grants", &json!({}), Some("503"));
+    let no_window = successor(&[]);
+    let skipped = no_window["walk"]["skipped"].as_array().unwrap();
+    let diagnostic = skipped.iter().find(|r| r["lane"] == signed).unwrap();
+    assert_eq!(diagnostic["reason"], "unmeasured");
+    assert_eq!(
+        diagnostic["detail"],
+        "no-eligible-usage-window; grant query refused with HTTP 503"
+    );
+
+    std::fs::remove_file(Path::new(&signed).join(".credentials.json")).unwrap();
+    write_token("room\n");
+    world.plant_answer(
+        "room",
+        "usage",
+        &claude_body(json!(10), json!(20), &[]),
+        None,
+    );
+    world.plant_answer("room", "usage-grants", &json!({}), None);
+    let with_room = successor(&[]);
+    assert_eq!(
+        with_room["walk"]["chosen"]["account"], signed,
+        "{with_room}"
+    );
+    assert_eq!(
+        with_room["walk"]["chosen"]["record"]["usage_rate_state"],
+        "one-sample"
+    );
+    let log = world.curl_log();
+    for token in ["initial", "sonnet-only", "room"] {
+        assert!(log.contains(&format!("usage-grants {token}")), "{log:?}");
+    }
+    assert!(log.contains(&"usage replacement".to_owned()), "{log:?}");
 }
 
 /// A setting declaring one home twice in two spellings judges no account
@@ -5091,6 +5477,57 @@ fn a_cold_429_is_asked_once_more_by_the_first_cold_account_of_a_listing_alone() 
     };
     assert_eq!(record("aclaude")["refusal"], Value::Null);
     assert_eq!(record("bclaude")["refusal"]["code"], json!("429"));
+}
+
+#[test]
+fn a_cold_429_publishes_the_retry_outcome() {
+    for (body, response, status, cause, refusal_code) in [
+        (
+            "{}",
+            "exit",
+            "unreachable",
+            "retry could not be run",
+            Value::Null,
+        ),
+        (
+            "",
+            "200",
+            "unreachable",
+            "HTTP 200 with no body",
+            Value::Null,
+        ),
+        ("[", "200", "error", "not a JSON object", Value::Null),
+        ("{}", "429 300", "rate_limited", "HTTP 429", json!("429")),
+    ] {
+        let mut world = World::new(&[]);
+        world.plant_listing(&[measured("aclaude", 20, 10)]);
+        let record = world.record_path("claude", "aclaude");
+        std::fs::remove_file(&record).unwrap();
+        plant_fixture(&world, "token-aclaude.usage.json", body);
+        plant_fixture(
+            &world,
+            "token-aclaude.usage.status",
+            &format!("{response}\n"),
+        );
+        plant_fixture(&world, "token-aclaude.usage.first", "429 1\n");
+        let row = listed_row(&world, "aclaude");
+        assert_eq!(row["status"], status, "{row}");
+        assert!(row["detail"].as_str().unwrap().contains(cause), "{row}");
+        let cached: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert_eq!(cached["refusal"]["status"], status, "{cached}");
+        assert_eq!(cached["refusal"]["code"], refusal_code, "{cached}");
+        assert!(
+            cached["refusal"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains(cause),
+            "{cached}"
+        );
+        assert_eq!(
+            world.curl_log(),
+            ["usage token-aclaude", "usage token-aclaude"]
+        );
+    }
 }
 
 #[test]

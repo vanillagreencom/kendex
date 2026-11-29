@@ -707,7 +707,9 @@ impl Roster {
         tokens: &settings::Judged<Vec<(String, PathBuf)>>,
         now: u64,
     ) -> std::result::Result<Vec<ResetHolder>, String> {
-        let Some((billed, rows)) = resolved(&self.rows, req, tokens, now)? else {
+        let Some(Resolved { billed, rows, .. }) =
+            resolved(&self.rows, req, tokens, now, &mut BTreeMap::new())?
+        else {
             return Ok(Vec::new());
         };
         let today = today(now);
@@ -755,13 +757,44 @@ pub fn roster_naming(
     named: Option<(Harness, &str)>,
     now: u64,
 ) -> std::result::Result<Roster, String> {
+    roster_with(settings, provider, named, false, now)
+}
+
+/// Measure the local accounts with the sign-in the pick's launch uses.
+pub fn roster_for_pick(
+    settings: &Env,
+    provider: Option<Provider>,
+    req: &PickRequest,
+    now: u64,
+) -> std::result::Result<Roster, String> {
+    let model = req.model.as_deref().unwrap_or("");
+    let billed = req.harness.billed(model);
+    let named = billed.zip(req.lane.as_deref());
+    let use_declared_tokens = billed.is_some_and(|billed| measures_declared_token(req, billed));
+    roster_with(settings, provider, named, use_declared_tokens, now)
+}
+
+fn roster_with(
+    settings: &Env,
+    provider: Option<Provider>,
+    named: Option<(Harness, &str)>,
+    use_declared_tokens: bool,
+    now: u64,
+) -> std::result::Result<Roster, String> {
     let accounts = settings.accounts.get().map_err(|e| e.to_string())?;
     let host_word = provider
         .as_ref()
         .map_or(LOCAL, |p| p.host.as_str())
         .to_owned();
-    let listing = listing::list(settings, &accounts, provider, named, now)
-        .map_err(|cause| format!("host={host_word} {cause}"))?;
+    let listing = listing::list_with(
+        settings,
+        &accounts,
+        provider,
+        named,
+        use_declared_tokens,
+        now,
+    )
+    .map_err(|cause| format!("host={host_word} {cause}"))?;
     Roster::from_listing(listing, &accounts, &today(now))
         .ok_or_else(|| format!("host={host_word} parse=failed"))
 }
@@ -780,27 +813,26 @@ fn provider_reading(row: &AccountRow) -> bool {
 /// or a holding with no figure and no refusal) leaves this machine's
 /// measured reading in place; a Pi root's provider row stands only where it
 /// read the pool, else this machine's reading stands where it holds a
-/// figure, measured or stated; a
-/// Claude row the provider measured with no window scoped to `model` is
-/// judged on this machine's reading where it read the account `ok` and holds
-/// any model window, whatever its label, unmarked; and otherwise on the
-/// provider's shared windows, its buckets as read,
-/// marked `scope: unread`, for every pick, a worker's and a controller's
-/// alike: the provider's line states no model window, so a pick that held
-/// out for one would find no Claude account it measures. The provider's words
-/// (`reserved`, `plan-ends`, `unified-status`), its Codex reset count, and
-/// its 5-hour window with its own reading age, where that window is the
-/// fuller and its reset ahead, stand whichever reading does, a row with no
-/// reading included. A Claude account keeps its local limit resets. An
-/// account with one reading keeps it. The roster reports both readings.
+/// figure, measured or stated. When a Claude pick specifies a model and
+/// compares paired usage rows, a provider reading without that model's
+/// window yields to an `ok` local figure with any model window. If the
+/// measured provider's shared windows stand instead, the record carries
+/// `scope: unread`. An account with one row keeps that reading.
+/// For each paired account using a declared local token, the local usage
+/// and refusals stand. For each remaining pair the provider's fuller
+/// 5-hour window and its age apply while its reset is ahead.
+/// The provider's words (`reserved`, `plan-ends`, `unified-status`) and
+/// Codex reset count still apply. A Claude account keeps its local limit
+/// resets. The roster reports both readings.
 ///
 /// A session that opens on this machine (`opens_here`) signs in as this
 /// machine reads the home's sign-in ([`usage::sign_in`] over `files`),
 /// never with the token a provider measured it through, read once per
-/// account: a held login or declared token lets the provider's reading
-/// stand, a sign-in nothing here reads leaves the account on this
+/// account: a held stored login lets the provider's reading stand,
+/// a sign-in nothing here reads leaves the account on this
 /// machine's own row, and an account holding none is no candidate, its rows
-/// dropped, as is a provider's row with no home listed here.
+/// dropped, as is a provider's row with no home listed here. A Claude
+/// successor reports why each dropped local candidate could not sign in.
 fn resolve(
     rows: &[AccountRow],
     billed: Harness,
@@ -808,6 +840,7 @@ fn resolve(
     req: &PickRequest,
     files: &usage::TokenFiles,
     now: u64,
+    missing_sign_ins: &mut BTreeMap<String, String>,
 ) -> Vec<AccountRow> {
     let signs: Vec<(&str, usage::SignIn)> = if req.opens_here {
         rows.iter()
@@ -845,6 +878,8 @@ fn resolve(
                         sign(&own),
                         Some(usage::SignIn::StoredLogin | usage::SignIn::TokenFile(_))
                     );
+                let measures_declared =
+                    own.harness == billed && files.declared(&own.config_dir).is_some();
                 let (reserved, plan_ends, limit_resets, rejected) = (
                     provider.reserved,
                     provider.plan_ends.clone(),
@@ -856,10 +891,12 @@ fn resolve(
                     provider.rejected,
                 );
                 let admission = provider.raw.get("unified_status").cloned();
-                let session = session_window(&provider)
+                let session = (!measures_declared)
+                    .then(|| session_window(&provider))
+                    .flatten()
                     .filter(|w| reset_epoch(w.resets_at.as_deref()).is_some_and(|at| at > now));
                 let session_age_s = provider.session_age_s;
-                let mut stands = if signed_in {
+                let mut stands = if signed_in && !measures_declared {
                     prefer(own, provider, billed, model)
                 } else {
                     own
@@ -875,9 +912,8 @@ fn resolve(
                 if row.harness == Harness::Claude || stands.limit_resets.is_empty() {
                     stands.limit_resets = limit_resets;
                 }
-                // The provider's 5-hour window walls the account until its
-                // reset whichever reading stands, and this machine's reading
-                // of a model window can stand over it (`prefer`).
+                // Carry the provider's fuller 5-hour window for this pair.
+                // The session lookup above skips a declared-token account.
                 if let Some(window) = session
                     .filter(|w| number(&stands.raw, SESSION.field).is_none_or(|pct| w.pct > pct))
                     && let Value::Object(raw) = &mut stands.raw
@@ -897,7 +933,23 @@ fn resolve(
     }
     if req.opens_here {
         out.retain(|r| match sign(r) {
-            Some(usage::SignIn::Missing { .. }) => false,
+            Some(usage::SignIn::Missing { cause }) => {
+                if req.for_overseer
+                    && billed == Harness::Claude
+                    && r.configured
+                    && candidate(r, billed, req)
+                {
+                    if left_out(r, req) {
+                        return true;
+                    }
+                    let path = files.declared(&r.config_dir).map_or_else(
+                        || usage::credential_path(billed, &r.config_dir),
+                        |file| file.display().to_string(),
+                    );
+                    missing_sign_ins.insert(r.config_dir.clone(), format!("{cause} at {path}"));
+                }
+                false
+            }
             Some(
                 usage::SignIn::StoredLogin
                 | usage::SignIn::TokenFile(_)
@@ -1096,9 +1148,8 @@ pub struct PickRequest {
     /// unmeasured pool is never a lane's room.
     pub provider_key: Option<ProviderKey>,
     /// The session the pick places opens on this machine (an overseer, a
-    /// lane in a local window), so it signs in with this machine's stored
-    /// login of the account and never with the token a provider measured
-    /// the account through.
+    /// lane in a local window), so it signs in with the local account's
+    /// declared token file or stored login.
     pub opens_here: bool,
 }
 
@@ -1827,6 +1878,8 @@ pub enum PickAnswer {
         /// refusal: the read a caller repairs before a retry.
         refusals: Vec<(String, Value)>,
         exclusions: Vec<(String, String)>,
+        /// Details behind a Claude successor's rejected or unread accounts.
+        diagnostics: BTreeMap<String, String>,
         /// In an overseer's choice, the account a successor may still take
         /// where nothing measured has room ([`fallback`]); the overseer walk
         /// alone reads it.
@@ -1904,6 +1957,7 @@ impl PickAnswer {
                 walled_resets_at,
                 refusals,
                 exclusions,
+                diagnostics,
                 fallback: _,
             } => (
                 "none",
@@ -1914,6 +1968,7 @@ impl PickAnswer {
                     "walled_resets_at": walled_resets_at,
                     "refusals": refusals.iter().map(|(d, r)| json!({"config_dir": d, "refusal": r})).collect::<Vec<Value>>(),
                     "exclusions": exclusions.iter().map(|(d, r)| json!({"config_dir": d, "reason": r})).collect::<Vec<Value>>(),
+                    "diagnostics": diagnostics,
                 }),
             ),
             PickAnswer::Walled(j) => ("walled", j.record()),
@@ -2195,6 +2250,7 @@ fn judge(
 
 /// The verdict of an account a request's exclusion covers.
 const EXCLUDED: &str = "excluded";
+const NOT_SIGNED_IN: &str = "not-signed-in";
 
 /// Whether `req` is a controller's question about one account by name: the
 /// read of its own account at its trigger (`Caller::own_account`) and the
@@ -2205,6 +2261,12 @@ fn own_question(req: &PickRequest) -> bool {
     req.for_overseer && req.lane.is_some()
 }
 
+/// Whether the pick measures the declared token of a configured Claude
+/// home. Only a session opening here also checks launch sign-in.
+fn measures_declared_token(req: &PickRequest, billed: Harness) -> bool {
+    billed == Harness::Claude && (req.opens_here || own_question(req))
+}
+
 /// Whether `req` leaves the account out by name: `--exclude-lane`'s
 /// directories, and the owner's exclusion, which keeps an account from
 /// every pick but a controller's question about its own account.
@@ -2212,33 +2274,39 @@ fn left_out(row: &AccountRow, req: &PickRequest) -> bool {
     req.exclude.iter().any(|d| wall::canon(d) == row.canon) || (row.excluded && !own_question(req))
 }
 
+struct Resolved {
+    billed: Harness,
+    rows: Vec<AccountRow>,
+    files: usage::TokenFiles,
+}
+
 /// What a pick for `req` reads of `rows` before it judges any account: the
 /// harness the request's model bills, and the rows resolved to the one
 /// reading per account a pick judges ([`resolve`]). `None` where the model
-/// bills no harness; the cause where the token files a session opening
-/// here on a Claude account signs in by do not read, since they are read
-/// whole before any account and a setting that does not read judges none,
-/// as the transfer refuses it.
+/// bills no harness. Where the request measures declared token files, an
+/// unreadable declaration refuses the whole pick, as the roster does.
 fn resolved(
     rows: &[AccountRow],
     req: &PickRequest,
     tokens: &settings::Judged<Vec<(String, PathBuf)>>,
     now: u64,
-) -> std::result::Result<Option<(Harness, Vec<AccountRow>)>, String> {
+    missing_sign_ins: &mut BTreeMap<String, String>,
+) -> std::result::Result<Option<Resolved>, String> {
     let model = req.model.as_deref().unwrap_or("");
     let Some(billed) = req.harness.billed(model) else {
         return Ok(None);
     };
-    let files = match (req.opens_here, billed) {
-        (true, Harness::Claude) => usage::token_files(tokens).map_err(|e| e.to_string())?,
-        (true, Harness::Codex | Harness::Copilot | Harness::Pi) | (false, _) => {
-            usage::TokenFiles::none()
-        }
+    let files = if measures_declared_token(req, billed) {
+        usage::token_files(tokens).map_err(|e| e.to_string())?
+    } else {
+        usage::TokenFiles::none()
     };
-    Ok(Some((
+    let rows = resolve(rows, billed, model, req, &files, now, missing_sign_ins);
+    Ok(Some(Resolved {
         billed,
-        resolve(rows, billed, model, req, &files, now),
-    )))
+        rows,
+        files,
+    }))
 }
 
 /// Whether a resolved row is billed under the launch's harness `billed`
@@ -2313,7 +2381,12 @@ pub fn pick(
 ) -> PickAnswer {
     let today = today(now);
     let model = req.model.as_deref().unwrap_or("");
-    let (billed, rows) = match resolved(rows, req, tokens, now) {
+    let mut diagnostics = BTreeMap::new();
+    let Resolved {
+        billed,
+        rows,
+        files,
+    } = match resolved(rows, req, tokens, now, &mut diagnostics) {
         Ok(Some(resolved)) => resolved,
         Ok(None) => {
             return match (&req.lane, &req.provider_key) {
@@ -2399,6 +2472,32 @@ pub fn pick(
             model: model.to_owned(),
         };
     }
+    let mut exclusions: Vec<_> = judged
+        .iter()
+        .filter(|j| j.verdict != "room")
+        .map(|j| (j.row.config_dir.clone(), j.verdict.clone()))
+        .collect();
+    if req.for_overseer && billed == Harness::Claude {
+        exclusions.extend(
+            diagnostics
+                .keys()
+                .map(|dir| (dir.clone(), NOT_SIGNED_IN.to_owned())),
+        );
+        exclusions.extend(
+            rows.iter()
+                .filter(|r| candidate(r, billed, req) && r.configured && left_out(r, req))
+                .map(|r| (r.config_dir.clone(), EXCLUDED.to_owned())),
+        );
+        for j in judged.iter().filter(|j| j.verdict == "unmeasured") {
+            let detail = match (j.row.status.as_str(), j.binding.as_ref(), &j.row.detail) {
+                ("ok", None, Some(detail)) => format!("no-eligible-usage-window; {detail}"),
+                ("ok", None, None) => "no-eligible-usage-window".to_owned(),
+                (_, _, Some(detail)) => detail.clone(),
+                (status, _, None) => status.to_owned(),
+            };
+            diagnostics.insert(j.row.config_dir.clone(), detail);
+        }
+    }
     PickAnswer::None {
         walled: walled.len() as u32,
         unmeasured,
@@ -2410,20 +2509,16 @@ pub fn pick(
                 Some((j.row.config_dir.clone(), refusal))
             })
             .collect(),
-        exclusions: judged
-            .iter()
-            .filter(|j| j.verdict != "room")
-            .map(|j| (j.row.config_dir.clone(), j.verdict.clone()))
-            .collect(),
-        fallback: fallback(&judged, req, now).map(Box::new),
+        exclusions,
+        diagnostics,
+        fallback: fallback(&judged, req, &files, now).map(Box::new),
     }
 }
 
 /// An overseer's choice with no account of room: the account whose usage
 /// query was refused with a 429 and kept no figure, or one the judge read
-/// too old to vouch for room ([`Judged::usage_stale`]), a sign-in standing
-/// for it ([`resolve`] drops one holding none from an overseer's walk,
-/// which opens here), and whose 5-hour window neither a session-limit
+/// too old to vouch for room ([`Judged::usage_stale`]), with a held stored
+/// login beside a declared token file, and whose 5-hour window neither a session-limit
 /// report nor its kept figure holds spent
 /// ([`AccountRow::session_spent_until`]), the fewest claims first,
 /// then listing order. A 429 from the usage endpoint shows the token was
@@ -2433,7 +2528,12 @@ pub fn pick(
 /// admits no start until its reset, and with no plan window read the judge
 /// reads it unmeasured rather than walled, so it is refused here. Nothing measured
 /// the account taken, so the walk names it unmeasured.
-fn fallback(judged: &[Judged], req: &PickRequest, now: u64) -> Option<Judged> {
+fn fallback(
+    judged: &[Judged],
+    req: &PickRequest,
+    files: &usage::TokenFiles,
+    now: u64,
+) -> Option<Judged> {
     if !req.for_overseer || req.lane.is_some() {
         return None;
     }
@@ -2444,6 +2544,9 @@ fn fallback(judged: &[Judged], req: &PickRequest, now: u64) -> Option<Judged> {
                 && j.row.usage_refused_429()
                 && (j.row.headroom_pct.is_none() || j.usage_stale)
                 && j.row.session_spent_until(now).is_none()
+                && (files.declared(&j.row.config_dir).is_none()
+                    || usage::stored_login(j.row.harness, &j.row.config_dir, now)
+                        == usage::StoredLogin::Held)
         })
         .min_by_key(|j| j.claims)
         .cloned()

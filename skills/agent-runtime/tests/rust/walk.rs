@@ -1133,13 +1133,27 @@ fn the_controller_walk_chooses_no_account_the_owner_excluded() {
         ("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "aclaude"),
     ]);
     world.plant_listing(&[measured("aclaude", 10, 5), codex("codex", 20)]);
-    let result = world.answered(&["--controller", "--source-harness", "claude"]);
-    assert_eq!(
-        result["chosen"]["entry"],
-        json!("codex:gpt-6.1-sol:high"),
-        "{result}"
-    );
-    assert_eq!(skipped(&result), ["claude:standard:high no-candidate none"]);
+    let excluded = world.dir("aclaude");
+    let credentials = Path::new(&excluded).join(".credentials.json");
+    for has_credentials in [true, false] {
+        if !has_credentials {
+            std::fs::remove_file(&credentials).unwrap();
+        }
+        let result = world.answered(&["--controller", "--source-harness", "claude"]);
+        assert_eq!(
+            result["chosen"]["entry"],
+            json!("codex:gpt-6.1-sol:high"),
+            "{result}"
+        );
+        assert_eq!(
+            skipped(&result),
+            [
+                "claude:standard:high no-candidate none".to_owned(),
+                format!("claude:standard:high excluded {excluded}"),
+            ]
+        );
+        assert!(result["skipped"][1]["detail"].is_null());
+    }
 }
 
 #[test]
