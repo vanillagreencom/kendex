@@ -578,7 +578,8 @@ fn launch_child(
     memory: &super::MemoryBound,
     host_checkout: Option<&Path>,
 ) -> Result<()> {
-    let command = super::launcher_command(host_checkout).map_err(|e| files::unreadable("exe", e))?;
+    let command =
+        super::launcher_command(host_checkout).map_err(|e| files::unreadable("exe", e))?;
     let mut argv: Vec<&str> = command.iter().map(String::as_str).collect();
     let rd = run_dir.display().to_string();
     argv.extend(["validate", "entry", "--child", "--run-dir", &rd]);
