@@ -878,24 +878,47 @@ fn tree_of(
     Ok(members)
 }
 
-/// Every live process's argument words, by pid, from one read: on Linux the
-/// table's pids, each `/proc/<pid>/cmdline` split at its NUL bytes; elsewhere
-/// `ps`'s `args` column, which joins the words with spaces, split again at
-/// them. A process that exits while it is read, a zombie and a kernel thread
-/// carry no words and are left out; a table that cannot be read is the cause.
+/// The command-line result for one row in a readable process snapshot.
+pub enum CommandLine {
+    Arguments(Vec<String>),
+    Empty,
+    Unreadable(std::io::Error),
+}
+
+impl CommandLine {
+    fn from_words(words: Vec<String>) -> Self {
+        if words.is_empty() {
+            Self::Empty
+        } else {
+            Self::Arguments(words)
+        }
+    }
+}
+
+/// Successful argument rows for process consumers that only need the words.
+/// Empty and unreadable rows are left out. A whole-snapshot error is returned.
 pub fn command_lines() -> std::result::Result<Vec<(u32, Vec<String>)>, Unreadable> {
+    Ok(command_line_readings()?
+        .into_iter()
+        .filter_map(|(pid, line)| match line {
+            CommandLine::Arguments(words) => Some((pid, words)),
+            CommandLine::Empty | CommandLine::Unreadable(_) => None,
+        })
+        .collect())
+}
+
+/// One command-line snapshot with the per-PID outcomes used by the watch
+/// retention inventory. Linux reads cmdline once per PID from the live
+/// process table. Elsewhere, `ps` reports a whole-call error or PID/args rows
+/// split on whitespace. A PID omitted from the snapshot has no reading.
+pub fn command_line_readings() -> std::result::Result<Vec<(u32, CommandLine)>, Unreadable> {
     #[cfg(target_os = "linux")]
     {
         Ok(table()?
             .into_iter()
-            .filter_map(|row| {
-                let bytes = fs::read(format!("/proc/{}/cmdline", row.pid)).ok()?;
-                let words: Vec<String> = bytes
-                    .split(|byte| *byte == 0)
-                    .filter(|word| !word.is_empty())
-                    .map(|word| String::from_utf8_lossy(word).into_owned())
-                    .collect();
-                (!words.is_empty()).then_some((row.pid, words))
+            .map(|row| {
+                let path = format!("/proc/{}/cmdline", row.pid);
+                (row.pid, read_proc_command_line(Path::new(&path)))
             })
             .collect())
     }
@@ -912,16 +935,36 @@ pub fn command_lines() -> std::result::Result<Vec<(u32, Vec<String>)>, Unreadabl
                 cause: status_cause(output.status),
             });
         }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut words = line.split_whitespace();
-                let pid = words.next()?.parse().ok()?;
-                let words: Vec<String> = words.map(str::to_owned).collect();
-                (!words.is_empty()).then_some((pid, words))
-            })
-            .collect())
+        Ok(ps_command_lines(&String::from_utf8_lossy(&output.stdout)))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_command_line(path: &Path) -> CommandLine {
+    match fs::read(path) {
+        Ok(bytes) => CommandLine::from_words(
+            bytes
+                .split(|byte| *byte == 0)
+                .filter(|word| !word.is_empty())
+                .map(|word| String::from_utf8_lossy(word).into_owned())
+                .collect(),
+        ),
+        Err(error) => CommandLine::Unreadable(error),
+    }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn ps_command_lines(text: &str) -> Vec<(u32, CommandLine)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            Some((
+                pid,
+                CommandLine::from_words(words.map(str::to_owned).collect()),
+            ))
+        })
+        .collect()
 }
 
 /// The pids at or below `root` whose name `matches`, nearest first, from one
@@ -1919,6 +1962,41 @@ mod tests {
         assert_eq!(row.name, "sleep");
         assert_eq!(row.ppid, std::process::id());
         assert_eq!(row.pgrp, child.pid(), "a new group led by the child");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_command_readings_keep_words_empty_and_io_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmdline = dir.path().join("cmdline");
+        fs::write(&cmdline, b"orch-runtime\0watch\0run\0").unwrap();
+        assert!(matches!(
+            read_proc_command_line(&cmdline),
+            CommandLine::Arguments(words) if words == ["orch-runtime", "watch", "run"]
+        ));
+        for bytes in [b"".as_slice(), b"\0"] {
+            fs::write(&cmdline, bytes).unwrap();
+            assert!(matches!(
+                read_proc_command_line(&cmdline),
+                CommandLine::Empty
+            ));
+        }
+        let expected = fs::read(dir.path()).unwrap_err();
+        assert!(matches!(
+            read_proc_command_line(dir.path()),
+            CommandLine::Unreadable(error) if error.raw_os_error() == expected.raw_os_error()
+        ));
+    }
+
+    #[test]
+    fn ps_command_readings_keep_pid_only_rows() {
+        let mut rows = ps_command_lines("  41 orch-runtime watch run\n  42\n").into_iter();
+        assert!(matches!(
+            rows.next(),
+            Some((41, CommandLine::Arguments(words))) if words == ["orch-runtime", "watch", "run"]
+        ));
+        assert!(matches!(rows.next(), Some((42, CommandLine::Empty))));
+        assert!(rows.next().is_none());
     }
 
     /// The parent resumes from a spawn once the child's new image replaces
