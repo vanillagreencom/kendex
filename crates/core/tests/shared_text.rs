@@ -5,10 +5,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::test_util::{rooted, source_path};
+use crate::test_util::rooted;
 use kendex_core::apply;
 use kendex_core::engine::{DeclarationStatus, audit};
-use kendex_core::env::{Env, FakeOs};
+use kendex_core::env::Env;
 use kendex_core::model::Scope;
 
 const PARAGRAPH: &str = "Push the item branch.";
@@ -24,9 +24,9 @@ struct Fixture {
 fn fixture(instructions: &str) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let home = rooted(&tmp);
-    let env = Env::fake(&home, FakeOs::Linux);
     let project = home.join("project");
-    let source = home.join("catalog");
+    let repo = kendex_core::manifest::DEFAULT_SOURCE_REPO;
+    let source = home.join("git").join(repo);
     fs::create_dir_all(project.join(".claude")).unwrap();
     fs::create_dir_all(source.join("agents")).unwrap();
     fs::write(
@@ -55,14 +55,13 @@ fn fixture(instructions: &str) -> Fixture {
             "schema = 8\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n\
              [agents.generalist]\nsource = \"cat\"\n\
              [skills.dev]\nsource = \"cat\"\n[skills.orch]\nsource = \"cat\"\n[skills.github]\nsource = \"cat\"\n\
-             {instructions}\n[sources.cat]\n{}\n",
-            source_path(&source)
+             {instructions}\n[sources.cat]\nrepo = '{repo}'\n"
         ),
     )
     .unwrap();
     Fixture {
         _tmp: tmp,
-        env,
+        env: super::agent_aliases::publish_fixture(&home, &source, &project),
         scope: Scope::Project {
             root: project.clone(),
         },

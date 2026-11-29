@@ -315,7 +315,8 @@ impl<'a> PiAliasCandidates<'a> {
     ) -> Self {
         use crate::lock::{Reason, entry_key};
 
-        let refs = || crate::source::agent_names::pi_allowlist_aliases(declared);
+        let agent_names = crate::source::agent_names::Uses::new(declared);
+        let refs = || agent_names.pi_allowlist_aliases(declared);
         let names: BTreeSet<_> = refs().map(|(_, target)| target).collect();
         let targets: BTreeMap<_, _> = names
             .into_iter()
@@ -1034,7 +1035,10 @@ fn desired_pass_with_pi_aliases<'a>(
         options.prune_retired,
         options.removal_filter.as_deref(),
     )?;
-    state.agent_names.extend(agent_names);
+    // Keep the original declarations' label ownership for the settings
+    // write. The render contributes notices for its own catalog rewrites.
+    agent_names.extend(state.agent_names);
+    state.agent_names = agent_names;
     if renamed && state.manifest_update.is_none() {
         state.manifest_update = Some(normalized.clone());
     }

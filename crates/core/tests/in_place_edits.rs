@@ -384,8 +384,8 @@ fn apply_writes_the_instructions_block_and_nothing_else() {
     }
 }
 
-/// Adopt declares these authored files as an in-place source. Alias
-/// normalization may update managed instructions, but not the source text.
+/// An in-place source with no official agent keeps its own label tokens,
+/// including in the block kendex writes from the consumer's instructions.
 #[test]
 #[allow(clippy::unwrap_used)]
 fn legacy_agent_labels_survive_outside_the_managed_block() {
@@ -398,7 +398,7 @@ fn legacy_agent_labels_survive_outside_the_managed_block() {
         (
             Some("Delegate to agent:generalist and agent:engineer."),
             Some(
-                "<!-- kendex:shared-instructions:start -->\nDelegate to agent:maintainer and agent:runtime.\n<!-- kendex:shared-instructions:end -->",
+                "<!-- kendex:shared-instructions:start -->\nDelegate to agent:generalist and agent:engineer.\n<!-- kendex:shared-instructions:end -->",
             ),
         ),
         (None, None),

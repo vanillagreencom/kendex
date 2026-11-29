@@ -23,6 +23,7 @@ struct World {
     _tmp: tempfile::TempDir,
     env: Env,
     upstream: PathBuf,
+    repo: &'static str,
     scope: Scope,
 }
 
@@ -72,11 +73,16 @@ fn write_skill_with(dir: &Path, name: &str, body: &str, extra_frontmatter: &str)
 
 #[allow(clippy::unwrap_used)]
 fn world() -> World {
+    world_with_repo(REPO)
+}
+
+#[allow(clippy::unwrap_used)]
+fn world_with_repo(repo: &'static str) -> World {
     let tmp = tempfile::tempdir().unwrap();
     // Canonical up front: macOS reaches its temp dirs through a symlink,
     // and the engine hands back canonical paths.
     let home = tmp.path().canonicalize().unwrap();
-    let upstream = home.join("git").join(REPO);
+    let upstream = home.join("git").join(repo);
     fs::create_dir_all(&upstream).unwrap();
     git(&upstream, &["init", "--quiet", "-b", "main"]);
     fs::create_dir_all(home.join(".claude")).unwrap();
@@ -88,6 +94,7 @@ fn world() -> World {
             root: home.join("app"),
         },
         upstream,
+        repo,
         _tmp: tmp,
     }
 }
@@ -104,7 +111,8 @@ fn declare_delivery(w: &World, source_extra: &str, body: &str, harnesses: &str, 
     fs::write(
         &path,
         format!(
-            "schema = 8\n\n[sources.cat]\nrepo = \"{REPO}\"\n{source_extra}\n[install]\nharnesses = [{harnesses}]\nmethod = \"{method}\"\n\n{body}"
+            "schema = 8\n\n[sources.cat]\nrepo = \"{}\"\n{source_extra}\n[install]\nharnesses = [{harnesses}]\nmethod = \"{method}\"\n\n{body}",
+            w.repo,
         ),
     )
     .unwrap();
@@ -694,7 +702,7 @@ fn saved_setting_notices(w: &World) -> Vec<String> {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_retained_git_skill_uses_its_rendered_agent_label_default() {
-    let w = world();
+    let w = world_with_repo(manifest::DEFAULT_SOURCE_REPO);
     write_skill(&w.upstream, "gh", "Fixture.");
     fs::write(
         w.upstream.join("skills/gh/kendex.settings.toml.example"),

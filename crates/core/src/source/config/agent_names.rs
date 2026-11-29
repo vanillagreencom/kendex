@@ -7,18 +7,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{CoreError, Result};
 use crate::manifest::{HookAgents, LOCAL_SOURCE_NAME, Manifest};
 use crate::model::{HarnessId, ItemKind};
+use crate::quality::Publisher;
 use crate::render::agent::{Selects, selects};
 
 const ALIASES: [(&str, &str); 2] = [("generalist", "maintainer"), ("engineer", "runtime")];
 
-/// Catalog aliases never change identities captured by adopt or fork.
-pub(crate) fn resolve<'a>(name: &'a str, source: &str) -> &'a str {
-    if source == LOCAL_SOURCE_NAME {
-        return name;
-    }
+fn replacement(name: &str) -> Option<&'static str> {
     ALIASES
         .iter()
         .find_map(|(old, new)| (*old == name).then_some(*new))
+}
+
+pub(crate) fn resolve<'a>(name: &'a str, provenance: &str) -> &'a str {
+    replacement(name)
+        .filter(|_| Publisher::of(provenance) == Publisher::Kendex)
         .unwrap_or(name)
 }
 
@@ -26,43 +28,78 @@ pub(crate) fn resolve<'a>(name: &'a str, source: &str) -> &'a str {
 /// per old name. Repeated harness renders contribute no duplicate notice.
 #[derive(Debug, Default)]
 pub(crate) struct Uses {
-    sources: BTreeMap<String, String>,
+    consumer: BTreeMap<&'static str, &'static str>,
+    pi_delegates: BTreeMap<&'static str, &'static str>,
     settings: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Uses {
     pub(crate) fn new(manifest: &Manifest) -> Self {
-        Self {
-            sources: manifest
+        let official: BTreeSet<_> = manifest
+            .sources
+            .keys()
+            .filter(|source| {
+                crate::source::declared_provenance(manifest, source)
+                    .is_some_and(|provenance| Publisher::of(&provenance) == Publisher::Kendex)
+            })
+            .collect();
+        // An undeclared agent can come from a bundle or dependency, including
+        // from a reserved source outside the subscription table.
+        let only_official = !official.is_empty()
+            && official.len() == manifest.sources.len()
+            && [
+                &manifest.agents,
+                &manifest.bundles,
+                &manifest.skills,
+                &manifest.hooks,
+            ]
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .all(|decl| official.contains(&decl.source));
+        let mut uses = Self::default();
+        for (old, new) in ALIASES {
+            if manifest
                 .agents
-                .iter()
-                .map(|(name, decl)| (name.clone(), decl.source.clone()))
-                .collect(),
-            settings: BTreeMap::new(),
+                .get(old)
+                .map_or(only_official, |decl| official.contains(&decl.source))
+            {
+                uses.consumer.insert(old, new);
+                uses.pi_delegates.insert(old, new);
+            } else if !manifest.agents.contains_key(old)
+                && manifest
+                    .agents
+                    .get(new)
+                    .is_some_and(|decl| official.contains(&decl.source))
+            {
+                // Pi can fall back to an explicitly selected official agent
+                // after refresh removes a legacy dependency. The retention
+                // pass can keep the legacy spelling while that copy remains.
+                uses.pi_delegates.insert(old, new);
+            }
         }
+        uses
     }
 
-    fn source(&self, name: &str) -> &str {
-        self.sources.get(name).map_or("", String::as_str)
+    fn record(&mut self, name: &str, setting: &str) {
+        self.settings
+            .entry(name.to_owned())
+            .or_default()
+            .insert(setting.to_owned());
     }
 
     fn name(&mut self, name: &str, setting: &str) -> String {
-        let resolved = resolve(name, self.source(name));
-        if resolved != name {
-            self.settings
-                .entry(name.to_owned())
-                .or_default()
-                .insert(setting.to_owned());
+        if let Some(&new) = self.consumer.get(name) {
+            self.record(name, setting);
+            return new.to_owned();
         }
-        resolved.to_owned()
+        name.to_owned()
     }
 
     fn keys<T>(&mut self, values: &mut BTreeMap<String, T>, section: &str) -> Result<()> {
         for (old, _) in ALIASES {
-            let new = resolve(old, self.source(old));
-            if old == new {
+            let Some(&new) = self.consumer.get(old) else {
                 continue;
-            }
+            };
             if values.contains_key(old) && values.contains_key(new) {
                 return Err(CoreError::AgentAliasCollision {
                     old: old.to_owned(),
@@ -71,8 +108,8 @@ impl Uses {
                 });
             }
             if let Some(value) = values.remove(old) {
-                let key = self.name(old, &format!("{section}.{old}"));
-                values.insert(key, value);
+                self.record(old, &format!("{section}.{old}"));
+                values.insert(new.to_owned(), value);
             }
         }
         Ok(())
@@ -83,6 +120,7 @@ impl Uses {
         manifest: &mut Manifest,
         retained_pi_aliases: &BTreeSet<String>,
     ) -> Result<()> {
+        self.suppressions(manifest);
         self.keys(&mut manifest.agents, "kendex.toml: agents")?;
         self.keys(&mut manifest.agent_skills, "kendex.toml: agent-skills")?;
         self.keys(
@@ -93,11 +131,6 @@ impl Uses {
             &mut manifest.agent_additional_instructions,
             "kendex.toml: agent-additional-instructions",
         )?;
-        if let Some(names) = manifest.suppressed.get_mut(&ItemKind::Agent) {
-            for name in names {
-                *name = self.name(name, "kendex.toml: suppressed.agent");
-            }
-        }
         if let Some(forks) = manifest.forks.get_mut(&ItemKind::Agent) {
             self.keys(forks, "kendex.toml: forks.agent")?;
         }
@@ -107,15 +140,21 @@ impl Uses {
             for (agent, overrides) in agents {
                 if let Some(names) = &mut overrides.allowed_subagents {
                     for name in names {
-                        if harness == HarnessId::Pi.name() && retained_pi_aliases.contains(name) {
-                            continue;
+                        let aliases = if harness == HarnessId::Pi.name() {
+                            if retained_pi_aliases.contains(name) {
+                                continue;
+                            }
+                            &self.pi_delegates
+                        } else {
+                            &self.consumer
+                        };
+                        if let Some(&new) = aliases.get(name.as_str()) {
+                            self.record(
+                                name,
+                                &format!("kendex.toml: agent-frontmatter.{harness}.{agent}.allowed-subagents"),
+                            );
+                            *name = new.to_owned();
                         }
-                        *name = self.name(
-                            name,
-                            &format!(
-                                "kendex.toml: agent-frontmatter.{harness}.{agent}.allowed-subagents"
-                            ),
-                        );
                     }
                 }
             }
@@ -164,9 +203,42 @@ impl Uses {
         Ok(())
     }
 
+    // Saved removals carry a bare name. Keep their existing migration and
+    // its exception for explicitly captured local agents.
+    fn suppressions(&mut self, manifest: &mut Manifest) {
+        if let Some(names) = manifest.suppressed.get_mut(&ItemKind::Agent) {
+            for name in names {
+                let local = manifest
+                    .agents
+                    .get(name.as_str())
+                    .is_some_and(|decl| decl.source == LOCAL_SOURCE_NAME);
+                if !local && let Some(new) = replacement(name) {
+                    self.record(name, "kendex.toml: suppressed.agent");
+                    *name = new.to_owned();
+                }
+            }
+        }
+    }
+
+    fn labels(&mut self, text: &str, setting: &str) -> String {
+        self.rewrite_labels(text, setting, false)
+    }
+
+    pub(crate) fn catalog_labels(
+        &mut self,
+        text: &str,
+        setting: &str,
+        publisher: Publisher,
+    ) -> String {
+        match publisher {
+            Publisher::Kendex => self.rewrite_labels(text, setting, true),
+            Publisher::Other => text.to_owned(),
+        }
+    }
+
     /// Only complete agent-label tokens change. A longer custom label such
     /// as agent:engineer-extra is not an alias.
-    pub(crate) fn labels(&mut self, text: &str, setting: &str) -> String {
+    fn rewrite_labels(&mut self, text: &str, setting: &str, official_catalog: bool) -> String {
         let mut output = String::with_capacity(text.len());
         let mut end = 0;
         for (start, _) in text.match_indices("agent:") {
@@ -179,11 +251,17 @@ impl Uses {
                 .map_or(text.len(), |offset| name_start + offset);
             let name = text[name_start..name_end].trim_end_matches('.');
             let name_end = name_start + name.len();
-            if resolve(name, self.source(name)) == name {
+            let new = if official_catalog {
+                replacement(name)
+            } else {
+                self.consumer.get(name).copied()
+            };
+            let Some(new) = new else {
                 continue;
-            }
+            };
             output.push_str(&text[end..name_start]);
-            output.push_str(&self.name(name, setting));
+            output.push_str(new);
+            self.record(name, setting);
             end = name_end;
         }
         output.push_str(&text[end..]);
@@ -193,9 +271,10 @@ impl Uses {
     /// The consumer taxonomy is an existing setting, not a template default.
     /// Edit its value in place so comments and unrelated settings survive.
     pub(crate) fn settings(&mut self, text: &str, path: &std::path::Path) -> Result<String> {
-        if !ALIASES
-            .iter()
-            .any(|(old, _)| text.contains(&format!("agent:{old}")))
+        if !self
+            .consumer
+            .keys()
+            .any(|old| text.contains(&format!("agent:{old}")))
         {
             return Ok(text.to_owned());
         }
@@ -237,41 +316,47 @@ impl Uses {
     }
 
     pub(crate) fn warnings(&self) -> Vec<crate::engine::ItemWarning> {
-        self.settings.iter().map(|(old, settings)| crate::engine::ItemWarning {
+        self.settings.iter().filter_map(|(old, settings)| {
+            let new = replacement(old)?;
+            Some(crate::engine::ItemWarning {
             kind: ItemKind::Agent,
             name: old.clone(),
             harness: None,
-            message: format!("agent name '{old}' is deprecated; use '{}'; legacy settings: {}", resolve(old, self.source(old)), settings.iter().cloned().collect::<Vec<_>>().join(", ")),
+            message: format!("agent name '{old}' is deprecated; use '{new}'; legacy settings: {}", settings.iter().cloned().collect::<Vec<_>>().join(", ")),
             remedy: None,
-            remediation: Some(format!("Rename '{old}' to '{}' in the listed settings. Compatibility remains until the next major release.", resolve(old, self.source(old)))),
+            remediation: Some(format!("Rename '{old}' to '{new}' in the listed settings. Compatibility remains until the next major release.")),
             detail: None,
+            })
         }).collect()
     }
-}
 
-/// Legacy names the normal manifest pass would rewrite in a Pi allowlist.
-pub(crate) fn pi_allowlist_aliases(manifest: &Manifest) -> impl Iterator<Item = (&str, &str)> {
-    manifest
-        .agent_frontmatter
-        .get(HarnessId::Pi.name())
-        .into_iter()
-        .flatten()
-        .flat_map(move |(caller, overrides)| {
-            overrides
-                .allowed_subagents
-                .iter()
-                .flatten()
-                .filter_map(move |name| {
-                    let source = |agent: &str| {
-                        manifest
-                            .agents
-                            .get(agent)
-                            .map_or("", |decl| decl.source.as_str())
-                    };
-                    (resolve(name, source(name)) != name)
-                        .then(|| (resolve(caller, source(caller)), name.as_str()))
-                })
-        })
+    /// Legacy names the normal manifest pass would rewrite in a Pi allowlist.
+    pub(crate) fn pi_allowlist_aliases<'a>(
+        &self,
+        manifest: &'a Manifest,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> {
+        manifest
+            .agent_frontmatter
+            .get(HarnessId::Pi.name())
+            .into_iter()
+            .flatten()
+            .flat_map(move |(caller, overrides)| {
+                let caller = self
+                    .consumer
+                    .get(caller.as_str())
+                    .copied()
+                    .unwrap_or(caller);
+                overrides
+                    .allowed_subagents
+                    .iter()
+                    .flatten()
+                    .filter_map(move |name| {
+                        self.pi_delegates
+                            .contains_key(name.as_str())
+                            .then_some((caller, name.as_str()))
+                    })
+            })
+    }
 }
 
 fn label_char(c: char) -> bool {
