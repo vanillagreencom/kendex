@@ -11462,6 +11462,7 @@ fn a_launch_binds_the_session_its_harness_writes_after_its_composer_is_up() {
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     let late = fixtures().join("stub-session-late");
+    let codex_stub = local_harness_fixture(runner.state_dir(), &late, "codex");
     runner
         .env
         .push(("HOME".to_owned(), home.display().to_string()));
@@ -11469,7 +11470,7 @@ fn a_launch_binds_the_session_its_harness_writes_after_its_composer_is_up() {
         "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
         format!(
             "codex={},copilot={}",
-            late.join("codex").display(),
+            codex_stub.display(),
             late.join("copilot").display()
         ),
     ));
@@ -12077,6 +12078,7 @@ fn a_pi_lane_on_a_claude_seat_keeps_pis_own_root_beside_the_seat() {
         "export const fields = { context_window: 0 };\n",
     )
     .unwrap();
+    install_pi_claude_fixture(&pi_root);
     request["item"] = json!("KEN-PI");
     let elsewhere = dir.path().join("server-pi-root");
     let set = tmux(
@@ -12182,7 +12184,9 @@ fn a_lane_on_a_named_claude_account_signs_in_as_that_account_alone() {
         assert!(out.status.success(), "{}", stderr(&out));
     }
     let home = dir.path().join("home");
-    pi_root_ready(&home.join(".pi/agent"));
+    let pi_root = home.join(".pi/agent");
+    pi_root_ready(&pi_root);
+    install_pi_claude_fixture(&pi_root);
     let home = home.display().to_string();
     let binaries = format!(
         "claude={},pi={}",
@@ -12278,6 +12282,46 @@ fn pi_root_ready(root: &Path) {
     .unwrap();
 }
 
+const PI_FIXTURE_PROJECT: &str = "projects/bridge-fixture";
+
+/// These launch rows exercise the host's package discovery and grant planning.
+/// The resolver returns a fixed project child so no bridge mapping is duplicated.
+fn install_pi_claude_fixture(root: &Path) {
+    let bundle = root.join("packages/@vanillagreen/pi-claude-bridge/bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(
+        bundle.join("transcript-path.js"),
+        format!(
+            "const path = require('node:path');\nprocess.stdout.write(JSON.stringify(path.join(process.argv[3], {PI_FIXTURE_PROJECT:?})));\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Codex's configuration-only command reports no managed placement requirements.
+/// Keep it out of the interactive stub so the probe cannot record a launch.
+fn write_codex_fixture(path: &Path, interactive: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let startup = r#"#!/bin/bash
+if [ "${*: -2}" = 'app-server --print-startup-config' ]; then
+  printf '%s\n' '{"configRequirements":{"requirements":null}}'
+  exit 0
+fi
+"#;
+    write_executable(path, format!("{startup}{interactive}"));
+}
+
+fn local_harness_fixture(checkout: &Path, fixtures: &Path, harness: &str) -> PathBuf {
+    let original = fixtures.join(harness);
+    if harness != "codex" {
+        return original;
+    }
+    let path = checkout.join("tmp/test-harness/codex");
+    let interactive = std::fs::read_to_string(original).unwrap();
+    write_codex_fixture(&path, &interactive);
+    path
+}
+
 #[test]
 fn a_pi_root_the_private_env_file_names_is_the_root_a_seat_lane_is_judged_and_run_on() {
     let dir = tempfile::tempdir().unwrap();
@@ -12339,6 +12383,7 @@ fn a_pi_root_the_private_env_file_names_is_the_root_a_seat_lane_is_judged_and_ru
     );
     assert_eq!(server.panes().len(), panes, "no window opened");
     pi_root_ready(&relocated);
+    install_pi_claude_fixture(&relocated);
     let opened = launch("KEN-PR2");
     assert_ne!(opened["intent"]["outcome"], "failed", "{opened}");
     assert_eq!(
@@ -12368,9 +12413,11 @@ fn a_codex_lane_with_no_account_runs_on_the_codex_home_the_fleet_server_hands_it
     runner
         .env
         .push(("HOME".to_owned(), home.display().to_string()));
+    let codex_stub =
+        local_harness_fixture(runner.state_dir(), &fixtures().join("stub-record"), "codex");
     runner.env.push((
         "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-        format!("codex={}", fixtures().join("stub-record/codex").display()),
+        format!("codex={}", codex_stub.display()),
     ));
     let work = runner.state_dir().to_path_buf();
     let set = |args: &[&str]| {
@@ -12622,14 +12669,12 @@ fn a_lane_with_no_account_runs_under_the_one_home_its_session_is_proved_and_reco
         runner
             .env
             .push(("HOME".to_owned(), home.display().to_string()));
+        let work = runner.state_dir().to_path_buf();
+        let stub = local_harness_fixture(&work, &fixtures().join("stub-record"), harness);
         runner.env.push((
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-            format!(
-                "{harness}={}",
-                fixtures().join("stub-record").join(harness).display()
-            ),
+            format!("{harness}={}", stub.display()),
         ));
-        let work = runner.state_dir().to_path_buf();
         let id = match harness {
             "claude" => "11111111-1111-4111-8111-111111111111".to_owned(),
             _ => format!("{harness}-session-1"),
@@ -13246,14 +13291,12 @@ fn every_lane_brief_states_its_resolved_lane_output_once() {
         runner
             .env
             .push(("HOME".to_owned(), home.display().to_string()));
+        let work = runner.state_dir().to_path_buf();
+        let stub = local_harness_fixture(&work, &fixtures().join("stub-record"), harness);
         runner.env.push((
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-            format!(
-                "{harness}={}",
-                fixtures().join("stub-record").join(harness).display()
-            ),
+            format!("{harness}={}", stub.display()),
         ));
-        let work = runner.state_dir().to_path_buf();
         let mut request = launch_request("KEN-U", &work);
         request["harness"] = json!(harness);
         match harness {
@@ -13480,14 +13523,12 @@ fn a_launch_with_no_brief_file_starts_its_lane_on_the_armed_start_brief() {
         runner
             .env
             .push(("HOME".to_owned(), home.display().to_string()));
+        let work = runner.state_dir().to_path_buf();
+        let stub = local_harness_fixture(&work, &fixtures().join("stub-record"), harness);
         runner.env.push((
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-            format!(
-                "{harness}={}",
-                fixtures().join("stub-record").join(harness).display()
-            ),
+            format!("{harness}={}", stub.display()),
         ));
-        let work = runner.state_dir().to_path_buf();
         let mut request = launch_request("KEN-U", &work);
         request["harness"] = json!(harness);
         if harness == "copilot" {
@@ -13632,14 +13673,12 @@ fn a_lane_declares_its_pinned_model_to_the_review_and_never_its_openers() {
         runner
             .env
             .push(("HOME".to_owned(), home.display().to_string()));
+        let work = runner.state_dir().to_path_buf();
+        let stub = local_harness_fixture(&work, &fixtures().join("stub-record"), harness);
         runner.env.push((
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-            format!(
-                "{harness}={}",
-                fixtures().join("stub-record").join(harness).display()
-            ),
+            format!("{harness}={}", stub.display()),
         ));
-        let work = runner.state_dir().to_path_buf();
         let mut request = launch_request("KEN-R", &work);
         request["harness"] = json!(harness);
         match harness {
@@ -13843,6 +13882,24 @@ impl Confined {
     fn probe_env(&self, name: &str, value: &str) {
         let out = tmux(&self.server.socket, &["set-environment", "-g", name, value]);
         assert!(out.status.success(), "{}", stderr(&out));
+    }
+
+    fn seated_pi_root(&mut self, home: &Path) -> PathBuf {
+        let root = home.join("pi-root");
+        pi_root_ready(&root);
+        install_pi_claude_fixture(&root);
+        self.runner.env.extend(
+            [
+                ("HOME", home.to_path_buf()),
+                ("XDG_CONFIG_HOME", home.join(".config")),
+                ("XDG_DATA_HOME", home.join(".local/share")),
+                ("XDG_STATE_HOME", home.join(".local/state")),
+                ("XDG_CACHE_HOME", home.join(".cache")),
+                ("PI_CODING_AGENT_DIR", root.clone()),
+            ]
+            .map(|(name, path)| (name.to_owned(), path.display().to_string())),
+        );
+        root
     }
 
     /// A linked worktree of the state directory's checkout, as a fleet
@@ -14577,14 +14634,15 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
     assert!(probe.contains("folder=session-state written"), "{probe}");
     assert!(copilot.join("session-state/probe").is_file());
 
-    let root = outside.join("pi-root");
-    pi_root_ready(&root);
+    let root = world.seated_pi_root(&outside);
     std::fs::create_dir_all(root.join("extensions")).unwrap();
     let seat = outside.join("claude-seat");
     std::fs::create_dir_all(&seat).unwrap();
     plant_credential(&seat);
     let review = outside.join("claude-review");
     plant_credential(&review);
+    std::fs::create_dir_all(seat.join("projects/sibling")).unwrap();
+    std::fs::create_dir_all(review.join("projects/review-sibling")).unwrap();
     let bin = outside.join("pi-bin");
     std::fs::create_dir_all(&bin).unwrap();
     write_executable(
@@ -14602,7 +14660,6 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
             format!("pi={}", probe_pi.display()),
         ),
-        ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
         (
             "AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(),
             format!("{}:{}", copilot.display(), review.display()),
@@ -14618,8 +14675,8 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
         &format!(
             "{}\n{}\n{}\n(printf '%s\\n' pi-review > '{}') 2>/dev/null",
             folder_writes(&root, &["extensions", "packages", "sessions"]),
-            folder_writes(&seat, &["projects"]),
-            folder_writes(&review, &["projects"]),
+            folder_writes(&seat, &["projects", PI_FIXTURE_PROJECT, "projects/sibling"]),
+            folder_writes(&review, &["projects/review-sibling"]),
             copilot_review.display()
         ),
     );
@@ -14646,8 +14703,14 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
     assert!(probe.contains("folder=sessions written"), "{probe}");
     assert!(!root.join("extensions/probe").exists());
     assert!(report["intent"]["seat_view"].is_null(), "{report}");
-    assert!(seat.join("projects/probe").is_file());
-    assert!(review.join("projects/probe").is_file());
+    assert!(
+        probe.contains(&format!("folder={PI_FIXTURE_PROJECT} written")),
+        "{probe}"
+    );
+    assert!(seat.join(PI_FIXTURE_PROJECT).join("probe").is_file());
+    for name in ["projects", "projects/sibling", "projects/review-sibling"] {
+        assert!(probe.contains(&format!("folder={name} refused")), "{probe}");
+    }
     assert_eq!(
         std::fs::read_to_string(copilot_review).unwrap(),
         "pi-review\n"
@@ -14662,8 +14725,7 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
 fn a_pi_lane_leaves_the_pi_root_s_absent_code_folders_absent_and_starts() {
     let mut world = Confined::new();
     let (_outside, outside) = outside_tmp();
-    let root = outside.join("pi-root");
-    pi_root_ready(&root);
+    let root = world.seated_pi_root(&outside);
     let seat = outside.join("claude-seat");
     std::fs::create_dir_all(&seat).unwrap();
     plant_credential(&seat);
@@ -14673,13 +14735,10 @@ fn a_pi_lane_leaves_the_pi_root_s_absent_code_folders_absent_and_starts() {
         &pi,
         "#!/bin/bash\nif [ -e \"$PI_CODING_AGENT_DIR/hooks\" ]; then\n  echo 'Warning: Global hooks/ directory found. Press any key to continue...'\n  while :; do read -r _line || sleep 1; done\nfi\nprintf '%s\\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'\nwhile IFS= read -r _line; do :; done\n",
     );
-    world.runner.env.extend([
-        (
-            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-            format!("pi={}", pi.display()),
-        ),
-        ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
-    ]);
+    world.runner.env.push((
+        "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+        format!("pi={}", pi.display()),
+    ));
     let mut request = launch_request("KEN-PA", world.runner.state_dir());
     request["harness"] = json!("pi");
     request["model"] = json!("pi-claude/fable");
@@ -14703,8 +14762,7 @@ fn a_pi_lane_leaves_the_pi_root_s_absent_code_folders_absent_and_starts() {
 fn a_pi_lane_is_refused_the_kendex_hooks_of_its_root_and_writes_its_session_state_beside_them() {
     let mut world = Confined::new();
     let (_outside, outside) = outside_tmp();
-    let root = outside.join("pi-root");
-    pi_root_ready(&root);
+    let root = world.seated_pi_root(&outside);
     let kendex = root.join("kendex");
     std::fs::create_dir_all(kendex.join("hooks")).unwrap();
     let operators_script = "#!/bin/sh\nexit 0\n";
@@ -14721,13 +14779,10 @@ fn a_pi_lane_is_refused_the_kendex_hooks_of_its_root_and_writes_its_session_stat
     let probe_pi = world.runner.state_dir().join("probe-pi").join("pi");
     std::fs::create_dir_all(probe_pi.parent().unwrap()).unwrap();
     write_executable(&probe_pi, probe_script(&bin.join("pi")));
-    world.runner.env.extend([
-        (
-            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-            format!("pi={}", probe_pi.display()),
-        ),
-        ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
-    ]);
+    world.runner.env.push((
+        "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+        format!("pi={}", probe_pi.display()),
+    ));
     world.probe_env(
         "PROBE_RUN",
         &format!(
@@ -14852,8 +14907,7 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
 fn a_pi_lane_starts_past_pi_s_project_trust_question() {
     let mut world = Confined::new();
     let (_outside, outside) = outside_tmp();
-    let root = outside.join("pi-root");
-    pi_root_ready(&root);
+    world.seated_pi_root(&outside);
     let seat = outside.join("claude-seat");
     std::fs::create_dir_all(&seat).unwrap();
     plant_credential(&seat);
@@ -14863,13 +14917,10 @@ fn a_pi_lane_starts_past_pi_s_project_trust_question() {
         &pi,
         "#!/bin/bash\napproved=\nfor a; do [ \"$a\" = --approve ] && approved=1; done\nif [ -z \"$approved\" ] && ! grep -qF \"\\\"$PWD\\\": true\" \"$PI_CODING_AGENT_DIR/trust.json\" 2>/dev/null; then\n  printf 'Trust project folder?\\n%s\\n' \"$PWD\"\n  while :; do read -r _line || sleep 1; done\nfi\nprintf '%s\\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'\nwhile IFS= read -r _line; do :; done\n",
     );
-    world.runner.env.extend([
-        (
-            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-            format!("pi={}", pi.display()),
-        ),
-        ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
-    ]);
+    world.runner.env.push((
+        "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+        format!("pi={}", pi.display()),
+    ));
     let mut request = launch_request("KEN-PT", world.runner.state_dir());
     request["harness"] = json!("pi");
     request["model"] = json!("pi-claude/fable");
@@ -15014,13 +15065,10 @@ fn a_lane_on_a_seat_whose_projects_is_a_link_writes_its_transcript_where_it_lead
     assert!(std::fs::symlink_metadata(outside.join("shared/absent")).is_err());
 }
 
-/// A Codex seat whose state store and session folder are links into a
-/// folder no grant names, as every operator Codex seat's are, cannot hold a
-/// confined lane: Codex writes through the links into the read-only tree.
-/// The lane on it launches unconfined under the cause `linked-seat`, which
-/// its record names even after reconciliation, and writes through the links.
-/// A seat whose one link is its settings file, read-only by design, keeps its
-/// lane confined.
+/// An ungranted rollout link still puts a Codex lane on the unconfined
+/// `linked-seat` route, which the record keeps after reconciliation. With
+/// only the read-only settings linked, the confined lane keeps its rollout
+/// writes and opens its database under the private state directory.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
@@ -15029,8 +15077,7 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
     world.runner.verify = Some(1);
     let (_outside, outside) = outside_tmp();
     let codex = world.runner.state_dir().join("probe-codex").join("codex");
-    std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
-    write_executable(&codex, probe_script(&fixtures().join("stub-record/codex")));
+    write_codex_fixture(&codex, &probe_script(&fixtures().join("stub-record/codex")));
     world.runner.env.push((
         "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
         format!("codex={}", codex.display()),
@@ -15050,6 +15097,21 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
     for name in ["state_5.sqlite", "sessions"] {
         symlink(shared.join(name), linked.join(name)).unwrap();
     }
+    let plain_store = plain.join("state_5.sqlite");
+    std::fs::write(&plain_store, "host state\n").unwrap();
+    let write_state = r#"
+state=
+for arg do
+    case "$arg" in
+        sqlite_home=\"*\") state=${arg#sqlite_home=\"}; state=${state%\"} ;;
+    esac
+done
+if [ -n "$state" ] && (printf 'worker state\n' > "$state/state_5.sqlite") 2>/dev/null; then
+    echo private-state=written
+else
+    echo private-state=refused
+fi
+"#;
     let claude = outside.join("claude-review");
     plant_credential(&claude);
     let project = claude
@@ -15069,7 +15131,8 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
         ("KEN-CU", &plain, json!({"state": "confined"})),
     ] {
         world.file_env(&seat.join("state_5.sqlite").display().to_string());
-        world.probe_env("PROBE_RUN", &folder_writes(seat, &["sessions"]));
+        let rollouts = folder_writes(seat, &["sessions"]);
+        world.probe_env("PROBE_RUN", &format!("{rollouts}\n{write_state}"));
         let mut request = launch_request(item, world.runner.state_dir());
         request["harness"] = json!("codex");
         request["account"] = json!(seat.display().to_string());
@@ -15096,13 +15159,27 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
             );
         }
         let probe = world.probe(item, 1);
+        let (shared_write, private_write) = if seat == &linked {
+            ("written", "refused")
+        } else {
+            ("refused", "written")
+        };
         assert!(
-            probe.contains("file=state_5.sqlite written"),
+            probe.contains(&format!("file=state_5.sqlite {shared_write}")),
+            "{item}: {probe}"
+        );
+        assert!(
+            probe.contains(&format!("private-state={private_write}")),
             "{item}: {probe}"
         );
         assert!(probe.contains("folder=sessions written"), "{item}: {probe}");
     }
     assert!(shared.join("sessions/probe").is_file());
+    assert!(plain.join("sessions/probe").is_file());
+    assert_eq!(
+        std::fs::read_to_string(plain_store).unwrap(),
+        "host state\n"
+    );
     // A read-only lane holds no path only while its grants hold it.
     let mut request = launch_request("KEN-CR", world.runner.state_dir());
     request["harness"] = json!("codex");
