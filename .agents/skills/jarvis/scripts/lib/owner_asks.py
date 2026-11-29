@@ -455,20 +455,29 @@ class Sources:
 
     def require_retention(self, target, root):
         runtime = "" if target.host else str(watch.LIB.parents[2] / "orch/scripts/orch-runtime")
+        operation = "owner-asks-retention"
+        context = {"destination": target.key, "root": root}
         try:
             result = self.call(target, root, "mailbox", "lane-mail", [root, runtime],
                                shell_args=["-c", ORIGIN_RETENTION, "owner-asks"], check=False)
         except Unavailable as error:
             raise Unavailable(PRESENTATION_HELD, error.diagnostic) from error
+        if result.returncode:
+            record = watch.child_failure(operation, result).record
+            raise Unavailable(PRESENTATION_HELD, dict(record, **context))
         try:
-            proof = json.loads(result.stdout)
-            if (result.returncode == 0 and proof["ok"] is True
-                    and proof["result"]["inventory"] == "complete" and proof["result"]["retention"] == "proved"):
-                return
-        except (ValueError, TypeError, KeyError):
-            pass
-        raise Unavailable(PRESENTATION_HELD, {"key": ["owner-asks-retention", "unproved"], "destination": target.key,
-                                             "root": root})
+            reply = json.loads(result.stdout)
+            proof = reply["result"]
+            inventory, retention, causes = proof["inventory"], proof["retention"], proof["causes"]
+            if (reply["ok"] is not True or inventory not in ("complete", "incomplete")
+                    or retention not in ("proved", "unproved") or not isinstance(causes, list)
+                    or not all(isinstance(cause, str) for cause in causes)):
+                raise ValueError("invalid retention proof")
+        except (ValueError, TypeError, KeyError) as error:
+            raise Unavailable(PRESENTATION_HELD, dict(context, key=[operation, "invalid-reply"])) from error
+        if inventory != "complete" or retention != "proved":
+            raise Unavailable(PRESENTATION_HELD, dict(context, key=[operation, "unproved"],
+                                                      inventory=inventory, causes=causes))
 
     def present(self, destination, root, ask_id, reserved=False):
         """Claim the original ask and send one notice from the home relay."""

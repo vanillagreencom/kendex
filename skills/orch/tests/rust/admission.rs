@@ -981,7 +981,19 @@ fn a_bare_done_owner_ask_keeps_its_origin_blocked_until_the_mailbox_closes_it() 
     fleet.init_fleet();
     let uuid = "de3cda2b-893c-474b-99fc-7dd70d130b62";
     // A temporarily completed blocker is absent from blocked_by_launch.
-    fleet.plant("CC-1", json!({"id": uuid}));
+    fleet.plant(
+        "CC-1",
+        json!({
+            "id": uuid,
+            "inverseRelations": {"nodes": [{
+                "id": "relation-uuid", "type": "blocks",
+                "issue": {"id": "ask-uuid", "identifier": "OWNER-1", "title": "May we proceed?",
+                          "state": {"name": "Done", "type": "completed"}}
+            }]},
+        }),
+    );
+    fleet.item_under("CC-2", "CC-1", &[]);
+    fleet.item_under("CC-3", "CC-2", &[]);
     let state = fleet.state_dir();
     let owner_box = state.join("tmp/lane-mail/overseer");
     std::fs::create_dir_all(&owner_box).unwrap();
@@ -1003,20 +1015,26 @@ fn a_bare_done_owner_ask_keeps_its_origin_blocked_until_the_mailbox_closes_it() 
         format!("{ask}\n{binding}\n"),
     )
     .unwrap();
-    let command = launch("CC-1", &state);
     let selected = [
         ("LINEAR_OWNER_ASK_TEAM", "OWNER"),
         ("LINEAR_OWNER_ASK_PROJECT", "Owner asks"),
     ];
     let before = fleet.fleet();
-    let (key, fields) = refusal(&fleet.op_with(&command, &selected));
-    assert_eq!(key, "launch-blocked");
-    assert_eq!(fields, pairs(&[("item", "CC-1"), ("blockers", "OWNER-1")]));
-    assert_eq!(fleet.fleet(), before);
+    for item in ["CC-1", "CC-3"] {
+        let (key, fields) = refusal(&fleet.op_with(&launch(item, &state), &selected));
+        assert_eq!(key, "launch-blocked");
+        assert_eq!(fields, pairs(&[("item", item), ("blockers", "OWNER-1")]));
+        assert_eq!(fleet.fleet(), before);
+    }
     let resolution =
         json!({"id":"answer-1","kind":"resolution","re":"ask-1","by":"explicit","closes":true});
     std::fs::write(owner_box.join("to-lane.jsonl"), format!("{resolution}\n")).unwrap();
-    assert_eq!(reply(&fleet.op_with(&command, &selected))["ok"], true);
+    for item in ["CC-1", "CC-3"] {
+        assert_eq!(
+            reply(&fleet.op_with(&launch(item, &state), &selected))["ok"],
+            true
+        );
+    }
 }
 
 /// At the holder: a holder whose touched set cannot be read, its record

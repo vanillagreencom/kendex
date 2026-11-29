@@ -290,10 +290,17 @@ def answers(fixture):
                    "at": "2026-01-01T00:00:00Z", "tracker_posted": True, "tracker_comment": "gone", "text": "Missing."})
     comments = [
         {"id": "unconfirmed-question", "user_email": "bot@example.test", "body": "The original question."},
-        {"id": "hand-read", "user_email": "owner@example.test", "body": "Already read.", "parent_id": "unconfirmed-question"},
-        {"id": "other", "user_email": "stranger@example.test", "body": "Ignore.", "parent_id": "unconfirmed-question"},
-        {"id": "adapter", "user_email": "owner@example.test", "body": "Owner ask outcome.", "owner_ask_outcome": True},
-        {"id": "similar", "user_email": "owner@example.test", "body": "Owner ask outcome."},
+        {"id": "hand-read", "user_email": "owner@example.test", "body": "Already read.",
+         "parent_id": "unconfirmed-question", "bot_actor_id": None},
+        {"id": "other", "user_email": "stranger@example.test", "body": "Ignore.",
+         "parent_id": "unconfirmed-question", "bot_actor_id": None},
+        {"id": "adapter", "user_email": "owner@example.test", "body": "Owner ask outcome.",
+         "owner_ask_outcome": True, "bot_actor_id": None},
+        {"id": "similar", "user_email": "owner@example.test", "body": "Owner ask outcome.", "bot_actor_id": None},
+        {"id": "bot-comment", "user_email": "owner@example.test", "body": "Automated reply.",
+         "parent_id": "unconfirmed-question", "bot_actor_id": "fixture-bot"},
+        {"id": "unread-actor", "user_email": "owner@example.test", "body": "Unconfirmed reply.",
+         "parent_id": "unconfirmed-question"},
     ]
     for position, comment in enumerate(comments):
         comment["created_at"] = f"2026-01-0{position + 1}T00:00:00Z"
@@ -316,14 +323,15 @@ def answers(fixture):
         "comment_id": "unconfirmed-question", "outcome_id": "outcome-unconfirmed-question"}
     settled = (fixture.scratch / "settled-unconfirmed-question").read_text()
     assert "closed with no answer" not in settled
-    assert any(row.get("delivery_id") == "linear:similar" for row in fixture.read())
-    assert all(row.get("delivery_id") != "linear:adapter" for row in fixture.read())
+    deliveries = {row.get("delivery_id") for row in fixture.read()}
+    assert "linear:similar" in deliveries
+    assert deliveries.isdisjoint({"linear:adapter", "linear:other", "linear:bot-comment", "linear:unread-actor"})
     passes = (fixture.scratch / "calls").read_text().splitlines()
     assert [line for line in passes if line.startswith("comments bulk-list")] == [
         "comments bulk-list ENG-1 MISSING-9 --format=safe", "comments bulk-list ENG-1 --format=safe"] * 2
     assert passes.count("owner-ask settle-legacy") == 2
     comments.append({"id": "late", "user_email": "owner@example.test", "body": "Later words.",
-                     "parent_id": "unconfirmed-question", "created_at": "2026-01-04T00:00:00Z"})
+                     "parent_id": "unconfirmed-question", "created_at": "2026-01-08T00:00:00Z", "bot_actor_id": None})
     comments_file.write_text(json.dumps({"ENG-1": comments}))
     fixture.pass_()
     fixture.pass_()

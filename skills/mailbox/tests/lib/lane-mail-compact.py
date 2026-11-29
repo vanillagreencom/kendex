@@ -314,7 +314,7 @@ esac
         comments.write_text(json.dumps({ask["issue"]: [
             {"id": f"question-{ask['id']}", "body": ask["text"], "user_email": "bot@example.test", "created_at": OLD},
             {"id": f"reply-{ask['id']}", "body": "A late reply.", "user_email": "owner@example.test",
-             "created_at": FRESH, "parent_id": f"question-{ask['id']}"}
+             "created_at": FRESH, "parent_id": f"question-{ask['id']}", "bot_actor_id": None}
         ] for ask in asks}))
         self.assertIn("read=read", self.run_cli(repo, "owner-answers").stdout)
         self.assertIn("read=read", self.run_cli(repo, "owner-answers").stdout)

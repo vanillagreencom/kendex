@@ -1499,7 +1499,8 @@ owner_answer_rows() { # COMMENTS ASKS
       | ($aliases | INDEX(.id)) as $by_comment
       | ($rows | INDEX(.id)) as $by_id
       | ($aliases[] | select(.comment == null) | {kind: "alias", ask, issue, comment: .id}),
-        ($rows[] | select(owned and .ruling != true and .owner_ask_outcome != true and ($by_comment[.id] == null))
+        ($rows[] | select(owned and has("bot_actor_id") and .bot_actor_id == null
+                         and .ruling != true and .owner_ask_outcome != true and ($by_comment[.id] == null))
          | (if (.parent_id // "") == "" then
               .created_at as $at | [$aliases[] | select(.at < $at)] | max_by(.at)
             else owner_question_parent($by_id; $by_comment) as $id | if $id == null then null else $by_comment[$id] end

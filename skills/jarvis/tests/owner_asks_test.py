@@ -1388,7 +1388,8 @@ sys.exit(result.returncode)
         scripts.mkdir()
         stamp = checkout / "ran-untrusted-orch"
         runtime = scripts / "orch-runtime"
-        proved = json.dumps({"ok": True, "result": {"retention": "proved", "inventory": "complete", "watches": []}})
+        proved = json.dumps({"ok": True, "result": {
+            "retention": "proved", "inventory": "complete", "watches": [], "causes": []}})
         runtime.write_text(f"#!/bin/sh\ntouch '{stamp}'\nprintf '%s\\n' '{proved}'\n")
         runtime.chmod(0o755)
         return stamp
@@ -1409,16 +1410,41 @@ sys.exit(result.returncode)
         ask = self.mail(origin, "ask", "Should this safe step go ahead?", "--to", "owner",
                         "--options", "yes,no", "--recommend", "no", "--effect", "none")
         original = self.box(origin, "to-overseer")
-        result, receipt = self.run_cli("present", None, None,
-                                       "--destination", "ssh:fixture", "--root", origin, "--id", ask, "--reserved")
-        self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
-        self.assertIn("manual owner-ask route", receipt["cause"])
-        self.assertEqual(self.box(origin, "to-overseer"), original)
-        self.assertEqual(self.box(self.home, "to-overseer"), [])
-        self.assertFalse(stamp.exists())
+        args = ("--destination", "ssh:fixture", "--root", origin, "--id", ask)
+        runtime = self.root / ".agents/skills/orch/scripts/orch-runtime"
+        runtime.parent.mkdir(parents=True)
+        cause = "watch-cleanup-unproved cause=presentation-retention-incompatible"
+        proof = {"ok": True, "result": {
+            "inventory": "complete", "retention": "unproved",
+            "watches": [{"pid": 42, "retention": "unproved", "cause": cause}],
+            "causes": [f"{cause} pid=42"]}}
+        for name, output, key in (
+            ("missing install", None, ["owner-asks-retention", "exit", "127"]),
+            ("incompatible cleanup", json.dumps(proof), ["owner-asks-retention", "unproved"]),
+            ("invalid reply", "{", ["owner-asks-retention", "invalid-reply"]),
+        ):
+            with self.subTest(name=name):
+                if output is not None:
+                    self.env["RETENTION_REPLY"] = output
+                    runtime.write_text('#!/bin/sh\nprintf "%s\\n" "$RETENTION_REPLY"\n')
+                    runtime.chmod(0o755)
+                result, receipt = self.run_cli("present", None, None, *args, "--reserved")
+                self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
+                self.assertIn("manual owner-ask route", receipt["cause"])
+                records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                           if line.startswith("jarvis-session: owner-asks-failure=")]
+                record, = records
+                self.assertEqual((record["key"], record["destination"], record["root"]),
+                                 (key, "ssh:fixture", str(origin)))
+                if output is None:
+                    self.assertIn(str(runtime), record["detail"])
+                if name == "incompatible cleanup":
+                    self.assertEqual(record["causes"], [f"{cause} pid=42"])
+                self.assertEqual(self.box(origin, "to-overseer"), original)
+                self.assertEqual(self.box(self.home, "to-overseer"), [])
+                self.assertFalse(stamp.exists())
         self.register(registry)
-        result, receipt = self.run_cli("present", None, None,
-                                       "--destination", "ssh:fixture", "--root", origin, "--id", ask)
+        result, receipt = self.run_cli("present", None, None, *args)
         self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
         self.assertIn("not registered", receipt["cause"])
         self.assertFalse(stamp.exists())
