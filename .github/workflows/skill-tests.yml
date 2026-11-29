@@ -533,6 +533,9 @@ jobs:
   skill-suites-shard:
     name: Skill suites shard (${{ matrix.shard }}, ${{ matrix.os }})
     needs: changes
+    permissions:
+      contents: read
+      actions: read
     # GitHub rejects an empty matrix; !cancelled() permits the failure fallback.
     if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'skill-suites-shard') }}
     strategy:
@@ -820,26 +823,66 @@ jobs:
           toolchain: stable
         if: ((matrix.shard == 'rest' || matrix.shard == 'refresh' || matrix.shard == 'orch-rest' || matrix.shard == 'mailbox') && runner.os == 'Linux') || matrix.shard == 'orch-state' || matrix.shard == 'orch-rest' || matrix.shard == 'guards-hooks' || matrix.shard == 'guards-hooks-tail' || matrix.shard == 'guards-tools' || matrix.shard == 'rest' || matrix.shard == 'jarvis' || matrix.shard == 'slack' || matrix.shard == 'worktree' || matrix.shard == 'worktree-restack' || matrix.shard == 'node' || (matrix.shard == 'linear' && runner.os == 'Linux') || matrix.shard == 'linear-controls'
       # The keychain store links dbus, as every cargo job below installs.
+      # Cache the whole apt download set for the runner image, including
+      # libsystemd-dev where the image's libdbus development package needs it.
+      - name: Identify the runner's libdbus package cache
+        id: dbus
+        if: matrix.shard == 'orch-rest' && runner.os == 'Linux'
+        run: |
+          if ! pkg-config --exists dbus-1; then
+            printf 'key=dbus-dev-v1-%s-%s-%s\n' "$ImageOS" "$ImageVersion" "$RUNNER_ARCH" >>"$GITHUB_OUTPUT"
+          fi
+      - name: Restore libdbus development packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.dbus.outputs.key != ''
+        with:
+          path: &dbus-packages ${{ runner.temp }}/dbus-archives/*.deb
+          key: ${{ steps.dbus.outputs.key }}
       - name: System dependencies for the keychain store
+        id: dbus-install
         if: (matrix.shard == 'rest' || matrix.shard == 'refresh' || matrix.shard == 'orch-rest' || matrix.shard == 'jarvis') && runner.os == 'Linux'
         env:
           SHARD: ${{ matrix.shard }}
+          DBUS_ARCHIVES: ${{ runner.temp }}/dbus-archives
         run: |
+          set -euo pipefail
           if [ "$SHARD" = orch-rest ]; then
             if pkg-config --exists dbus-1; then exit 0; fi
+            shopt -s nullglob
+            packages=("$DBUS_ARCHIVES"/*.deb)
+            if [ "${#packages[@]}" -gt 0 ]; then
+              # APT stages local paths itself. With no repositories it can
+              # resolve only the installed packages and these archives.
+              sudo apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null \
+                install -y "${packages[@]}"
+              pkg-config --exists --print-errors dbus-1
+              echo 'dbus-dev: source=cache'
+              exit 0
+            fi
             # Run 46241433530 took eight minutes on the archive mirror. The
             # runner's own Ubuntu sources installed libdbus in 11 seconds.
             read -r -a acquire <<<"$APT_ACQUIRE_OPTIONS"
             options=("${acquire[@]}" -o Acquire::Retries=0
               -o "Dir::Etc::sourcelist=${APT_IMAGE_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}"
-              -o Dir::Etc::sourceparts=/dev/null)
+              -o Dir::Etc::sourceparts=/dev/null -o "Dir::Cache::archives=$DBUS_ARCHIVES")
+            mkdir -p "$DBUS_ARCHIVES"
             # Bound acquisition so a timeout cannot interrupt dpkg.
             if timeout 45s sudo apt-get "${options[@]}" update --error-on=any &&
               timeout 45s sudo apt-get "${options[@]}" install --download-only -y libdbus-1-dev; then
-              exec sudo apt-get "${options[@]}" install --no-download -y libdbus-1-dev
+              sudo apt-get "${options[@]}" install --no-download -y libdbus-1-dev
+              pkg-config --exists --print-errors dbus-1
+              echo 'dbus-dev: source=image-mirror'
+              echo 'cache-ready=true' >>"$GITHUB_OUTPUT"
+              exit 0
             fi
           fi
           tools/apt-install libdbus-1-dev
+      - name: Cache libdbus development packages
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.dbus-install.outputs.cache-ready == 'true'
+        with:
+          path: *dbus-packages
+          key: ${{ steps.dbus.outputs.key }}
       - name: kendex from this checkout
         if: (matrix.shard == 'rest' || matrix.shard == 'refresh' || matrix.shard == 'orch-rest' || matrix.shard == 'jarvis') && runner.os == 'Linux'
         run: |
@@ -899,16 +942,21 @@ jobs:
           cache-directories: ${{ runner.temp }}/agent-runtime/bin
           shared-key: package-runtimes-${{ runner.os }}-${{ hashFiles('skills/agent-runtime/runtime/Cargo.toml', 'skills/agent-runtime/runtime/Cargo.lock', 'skills/agent-runtime/runtime/src/**', 'skills/orch/runtime/Cargo.toml', 'skills/orch/runtime/Cargo.lock', 'skills/orch/runtime/src/**', 'skills/agent-runtime/scripts/setup', 'skills/agent-runtime/scripts/lib/key.sh', 'skills/orch/scripts/setup') }}
           save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
-      # The runtimes' Rust targets below build into each runtime's own target
-      # folder, on this one leg.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # setup builds on a bin-cache miss. Try the wrapper's verified published
+      # build first here, with the Actions token scoped to the fetch step.
+      - name: Restore published package runtimes for orch-rest
         if: matrix.shard == 'orch-rest' && runner.os == 'Linux'
-        with:
-          workspaces: |
-            skills/agent-runtime/runtime -> target
-            skills/orch/runtime -> target
-          key: package-runtimes
-          save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . skills/agent-runtime/scripts/lib/key.sh
+          for package in agent-runtime orch; do
+            key="$(agent_runtime_key "skills/$package/runtime")"
+            name="${package%-runtime}-runtime"
+            binary="$RUNNER_TEMP/agent-runtime/bin/$name-$key"
+            [ -x "$binary" ] || agent_runtime_fetch "$binary" || :
+          done
       - name: the package runtimes, built
         if: matrix.shard == 'orch-state' || matrix.shard == 'orch-rest' || matrix.shard == 'guards-hooks' || matrix.shard == 'guards-hooks-tail' || matrix.shard == 'guards-tools' || matrix.shard == 'rest' || matrix.shard == 'jarvis' || (matrix.shard == 'mailbox' && runner.os == 'Linux') || matrix.shard == 'slack' || matrix.shard == 'worktree' || matrix.shard == 'worktree-restack' || matrix.shard == 'node' || (matrix.shard == 'linear' && runner.os == 'Linux') || matrix.shard == 'linear-controls'
         run: |
@@ -1173,6 +1221,48 @@ jobs:
           done
           [ -z "$failed" ] || { echo "lockfile-policy: failed packages=${failed# }" >&2; exit 1; }
 
+      # The pinned rust-cache action's src/workspace.ts only inventories
+      # library targets for its cleanup. Cache the Cargo build directories
+      # directly so named integration tests and their fingerprints survive.
+      - name: Identify the package runtimes' test build
+        id: runtime-build
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.runtime-selection.outputs.targets != '' }}
+        env:
+          TARGETS: ${{ steps.runtime-selection.outputs.targets }}
+        run: |
+          set -euo pipefail
+          # The Rust tests also embed the watch fixture and refresh identity script.
+          inputs=(.cargo clippy.toml rust-toolchain.toml skills/{agent-runtime,orch}/{runtime,tests/rust}
+            skills/orch/tests/fixtures/oversee-watch skills/github/scripts/lib/refresh-identity.sh)
+          changed="$(git status --porcelain --untracked-files=normal -- "${inputs[@]}")"
+          if [ -n "$changed" ]; then
+            echo 'runtime-build: cache=disabled reason=changed-build-inputs'
+            exit 0
+          fi
+          tree="$(git ls-tree HEAD -- .github/workflows/skill-tests.yml "${inputs[@]}")"
+          checkout="$(pwd -P)"
+          toolchain="$(rustc -vV)"
+          libc="$(ldd --version | sed -n '1p')"
+          source_key="$(printf '%s\n' "$tree" "$checkout" "$toolchain" "$libc" | sha256sum | cut -d' ' -f1)"
+          selection_key="$(printf '%s\n' "$TARGETS" | sha256sum | cut -d' ' -f1)"
+          prefix="runtime-test-v1-$ImageOS-$RUNNER_ARCH-$source_key-"
+          # Cargo compares source mtimes to cached dep-info mtimes. Each
+          # checkout of the same input tree must look older than the build.
+          git ls-files -z -- "${inputs[@]}" | xargs -0r touch -h -m -d @1 --
+          printf 'prefix=%s\nkey=%s%s\n' "$prefix" "$prefix" "$selection_key" >>"$GITHUB_OUTPUT"
+      - name: Restore the package runtimes' test build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: runtime-restore
+        if: ${{ !cancelled() && steps.runtime-build.outputs.key != '' }}
+        with:
+          path: &runtime-build-paths |
+            skills/agent-runtime/runtime/target/debug
+            skills/orch/runtime/target/debug
+          key: ${{ steps.runtime-build.outputs.key }}
+          # A different selection of the same sources may supply part of the
+          # build; Cargo still checks and builds every target we ask for.
+          restore-keys: ${{ steps.runtime-build.outputs.prefix }}
+
       # The runtimes' Rust targets the selection above holds, on the orch-rest
       # Linux leg (on a push, those its same-head group left unproved). It
       # runs after the orch-rest suites whatever they answered, so neither red
@@ -1188,10 +1278,15 @@ jobs:
       # deadline. This load delays a spawned process's write past any fixed
       # time, so a test that reads such a write waits for the write itself.
       - name: the package runtimes' Rust targets
+        id: runtime-tests
         if: ${{ !cancelled() && matrix.shard == 'orch-rest' && runner.os == 'Linux' && needs.changes.outputs.rust_targets != '[]' }}
         env:
           TARGETS: ${{ steps.runtime-selection.outputs.targets }}
           PACKAGES: ${{ steps.runtime-selection.outputs.packages }}
+          # Debug sections and incremental state dominate these archives.
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
         run: |
           set -euo pipefail
           jq --version
@@ -1268,6 +1363,16 @@ jobs:
             sed 's/^/  /' "$out/failed" >&2
             exit 1
           fi
+
+      # A push with selected targets or a full run on main can populate the
+      # cache. Merge groups read main's entries, and each miss runs the same
+      # Cargo commands. The selector owns which targets run on each event.
+      - name: Cache the package runtimes' test build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.runtime-tests.outcome == 'success' && steps.runtime-build.outputs.key != '' && steps.runtime-restore.outputs.cache-hit != 'true'
+        with:
+          path: *runtime-build-paths
+          key: ${{ steps.runtime-build.outputs.key }}
 
       # A failure is announced twice: inline where it happened, and in a
       # FAILED SUITES block at the end — the tail of a red job must name the
