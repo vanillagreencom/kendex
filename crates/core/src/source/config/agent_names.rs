@@ -5,62 +5,89 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{CoreError, Result};
-use crate::manifest::{HookAgents, LOCAL_SOURCE_NAME, Manifest};
+use crate::manifest::{HookAgents, Manifest};
 use crate::model::ItemKind;
+use crate::quality::Publisher;
 use crate::render::agent::{Selects, selects};
 
 const ALIASES: [(&str, &str); 2] = [("generalist", "maintainer"), ("engineer", "runtime")];
 
-/// Catalog aliases never change identities captured by adopt or fork.
-pub(crate) fn resolve<'a>(name: &'a str, source: &str) -> &'a str {
-    if source == LOCAL_SOURCE_NAME {
-        return name;
-    }
+fn replacement(name: &str) -> Option<&'static str> {
     ALIASES
         .iter()
         .find_map(|(old, new)| (*old == name).then_some(*new))
+}
+
+pub(crate) fn resolve<'a>(name: &'a str, provenance: &str) -> &'a str {
+    replacement(name)
+        .filter(|_| Publisher::of(provenance) == Publisher::Kendex)
         .unwrap_or(name)
+}
+
+fn publisher(manifest: &Manifest, source: &str) -> Publisher {
+    crate::source::declared_provenance(manifest, source)
+        .as_deref()
+        .map_or(Publisher::Other, Publisher::of)
 }
 
 /// A planning pass collects all affected settings before emitting one notice
 /// per old name. Repeated harness renders contribute no duplicate notice.
 #[derive(Debug, Default)]
 pub(crate) struct Uses {
-    sources: BTreeMap<String, String>,
+    official: BTreeSet<&'static str>,
     settings: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Uses {
     pub(crate) fn new(manifest: &Manifest) -> Self {
+        let mut enabled = manifest
+            .sources
+            .iter()
+            .filter(|(_, decl)| decl.enabled)
+            .map(|(name, _)| publisher(manifest, name));
+        let only_official = enabled.next() == Some(Publisher::Kendex)
+            && enabled.all(|source| source == Publisher::Kendex);
         Self {
-            sources: manifest
-                .agents
-                .iter()
-                .map(|(name, decl)| (name.clone(), decl.source.clone()))
+            official: ALIASES
+                .into_iter()
+                .filter(|(old, new)| {
+                    // The old name may belong to a different agent in this
+                    // scope. The new declaration also covers later passes
+                    // after the old key has already been migrated.
+                    manifest
+                        .agents
+                        .get(*old)
+                        .or_else(|| manifest.agents.get(*new))
+                        .map_or(only_official, |decl| {
+                            publisher(manifest, &decl.source) == Publisher::Kendex
+                        })
+                })
+                .map(|(old, _)| old)
                 .collect(),
             settings: BTreeMap::new(),
         }
     }
 
-    fn source(&self, name: &str) -> &str {
-        self.sources.get(name).map_or("", String::as_str)
+    fn record(&mut self, name: &str, setting: &str) {
+        self.settings
+            .entry(name.to_owned())
+            .or_default()
+            .insert(setting.to_owned());
     }
 
     fn name(&mut self, name: &str, setting: &str) -> String {
-        let resolved = resolve(name, self.source(name));
-        if resolved != name {
-            self.settings
-                .entry(name.to_owned())
-                .or_default()
-                .insert(setting.to_owned());
+        if self.official.contains(name)
+            && let Some(new) = replacement(name)
+        {
+            self.record(name, setting);
+            return new.to_owned();
         }
-        resolved.to_owned()
+        name.to_owned()
     }
 
     fn keys<T>(&mut self, values: &mut BTreeMap<String, T>, section: &str) -> Result<()> {
-        for (old, _) in ALIASES {
-            let new = resolve(old, self.source(old));
-            if old == new {
+        for (old, new) in ALIASES {
+            if !self.official.contains(old) {
                 continue;
             }
             if values.contains_key(old) && values.contains_key(new) {
@@ -71,8 +98,8 @@ impl Uses {
                 });
             }
             if let Some(value) = values.remove(old) {
-                let key = self.name(old, &format!("{section}.{old}"));
-                values.insert(key, value);
+                self.record(old, &format!("{section}.{old}"));
+                values.insert(new.to_owned(), value);
             }
         }
         Ok(())
@@ -159,7 +186,18 @@ impl Uses {
 
     /// Only complete agent-label tokens change. A longer custom label such
     /// as agent:engineer-extra is not an alias.
-    pub(crate) fn labels(&mut self, text: &str, setting: &str) -> String {
+    fn labels(&mut self, text: &str, setting: &str) -> String {
+        self.rewrite_labels(text, setting, false)
+    }
+
+    pub(crate) fn catalog_labels(&mut self, text: &str, setting: &str, provenance: &str) -> String {
+        if Publisher::of(provenance) != Publisher::Kendex {
+            return text.to_owned();
+        }
+        self.rewrite_labels(text, setting, true)
+    }
+
+    fn rewrite_labels(&mut self, text: &str, setting: &str, official_catalog: bool) -> String {
         let mut output = String::with_capacity(text.len());
         let mut end = 0;
         for (start, _) in text.match_indices("agent:") {
@@ -172,11 +210,14 @@ impl Uses {
                 .map_or(text.len(), |offset| name_start + offset);
             let name = text[name_start..name_end].trim_end_matches('.');
             let name_end = name_start + name.len();
-            if resolve(name, self.source(name)) == name {
+            let Some(new) =
+                replacement(name).filter(|_| official_catalog || self.official.contains(name))
+            else {
                 continue;
-            }
+            };
             output.push_str(&text[end..name_start]);
-            output.push_str(&self.name(name, setting));
+            output.push_str(new);
+            self.record(name, setting);
             end = name_end;
         }
         output.push_str(&text[end..]);
@@ -186,9 +227,10 @@ impl Uses {
     /// The consumer taxonomy is an existing setting, not a template default.
     /// Edit its value in place so comments and unrelated settings survive.
     pub(crate) fn settings(&mut self, text: &str, path: &std::path::Path) -> Result<String> {
-        if !ALIASES
+        if !self
+            .official
             .iter()
-            .any(|(old, _)| text.contains(&format!("agent:{old}")))
+            .any(|old| text.contains(&format!("agent:{old}")))
         {
             return Ok(text.to_owned());
         }
@@ -230,14 +272,17 @@ impl Uses {
     }
 
     pub(crate) fn warnings(&self) -> Vec<crate::engine::ItemWarning> {
-        self.settings.iter().map(|(old, settings)| crate::engine::ItemWarning {
+        ALIASES.into_iter().filter_map(|(old, new)| {
+            let settings = self.settings.get(old)?;
+            Some(crate::engine::ItemWarning {
             kind: ItemKind::Agent,
-            name: old.clone(),
+            name: old.to_owned(),
             harness: None,
-            message: format!("agent name '{old}' is deprecated; use '{}'; legacy settings: {}", resolve(old, self.source(old)), settings.iter().cloned().collect::<Vec<_>>().join(", ")),
+            message: format!("agent name '{old}' is deprecated; use '{new}'; legacy settings: {}", settings.iter().cloned().collect::<Vec<_>>().join(", ")),
             remedy: None,
-            remediation: Some(format!("Rename '{old}' to '{}' in the listed settings. Compatibility remains until the next major release.", resolve(old, self.source(old)))),
+            remediation: Some(format!("Rename '{old}' to '{new}' in the listed settings. Compatibility remains until the next major release.")),
             detail: None,
+            })
         }).collect()
     }
 }

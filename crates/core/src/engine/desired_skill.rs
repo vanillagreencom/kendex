@@ -433,9 +433,10 @@ fn seed_settings_env(ctx: &ItemCtx, state: &mut DesiredState) -> Result<()> {
         .read_if_exists(&ctx.item_path.join(crate::settings_seed::SETTINGS_TEMPLATE))?;
     let source = match current {
         Some(text) => {
-            let text = state.agent_names.labels(
+            let text = state.agent_names.catalog_labels(
                 &text,
                 &format!("{}: {}", ctx.name, crate::settings_seed::SETTINGS_TEMPLATE),
+                ctx.provenance,
             );
             state
                 .settings_env
@@ -599,27 +600,31 @@ fn rebase_for_surface(
         }
     };
     let instructions = crate::render::skill::skill_instructions(ctx.manifest, ctx.name);
-    crate::render::skill::with_skill_text(files, |text| {
-        crate::render::skill::inject_instructions(text, instructions.as_deref())
-    })
-    .into_iter()
-    .map(|(path, bytes)| {
-        let bytes = match std::str::from_utf8(&bytes) {
-            Ok(text) => {
-                let text = state
-                    .agent_names
-                    .labels(text, &format!("{}: {}", ctx.name, path.display()));
-                if path == std::path::Path::new(SKILL_FILE) {
-                    bounded_description(&text).into_bytes()
-                } else {
-                    text.into_bytes()
+    files
+        .into_iter()
+        .map(|(path, bytes)| {
+            let bytes = match std::str::from_utf8(&bytes) {
+                Ok(text) => {
+                    let text = state.agent_names.catalog_labels(
+                        text,
+                        &format!("{}: {}", ctx.name, path.display()),
+                        ctx.provenance,
+                    );
+                    if path == std::path::Path::new(SKILL_FILE) {
+                        let text = crate::render::skill::inject_instructions(
+                            &text,
+                            instructions.as_deref(),
+                        );
+                        bounded_description(&text).into_bytes()
+                    } else {
+                        text.into_bytes()
+                    }
                 }
-            }
-            Err(_) => bytes,
-        };
-        (path, bytes)
-    })
-    .collect()
+                Err(_) => bytes,
+            };
+            (path, bytes)
+        })
+        .collect()
 }
 
 /// Nothing installs for this group, and every member is told why.
