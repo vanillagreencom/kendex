@@ -135,7 +135,8 @@ Run `watch-loop --home HOME --initial-pass PASS_FILE` once to start fresh contin
    - Adoption imports no pending send or reminder ledger; finish those obligations, or keep their explicit consumer handoff.
 3. Capture a successful, complete public pass for each destination to adopt.
    - Locally, run `.agents/skills/jarvis/scripts/vm-watch.sh --home HOME --side local > PASS_FILE`.
-   - For a declared remote destination, run the same current package's public pass on that machine through the authorized machine access route, with `--side ssh:ALIAS` and its actual absolute home.
+   - Before capturing each remote pass, run `.agents/skills/jarvis/scripts/vm-watch.sh --home HOME --print-peer-asks > PEER_ASKS_FILE` on Jarvis main. Continue only if it succeeds. The file contains only a JSON array of peer ask IDs.
+   - Run the same current package's public pass on the declared remote machine through the authorized machine access route. Use `--side ssh:ALIAS --home REMOTE_HOME --peer-asks-stdin` and supply `PEER_ASKS_FILE` to the command's standard input. Use the destination's actual absolute home for `REMOTE_HOME`. The remote pass refuses missing or invalid ask IDs before it writes a cursor.
    - On the control host, run it as `JARVIS_CONTROL_USER` when that is set.
    - A remote loop's transported reader does not show that the matching package is installed there.
    - Without the matching public pass, stop adoption or keep ordinary from-beginning acquisition. This procedure installs nothing.

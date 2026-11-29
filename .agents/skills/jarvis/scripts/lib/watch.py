@@ -577,6 +577,16 @@ def mailbox_peer_asks(bash, home):
     return {row["id"] for row in rows if row.get("kind") == "ask" and row.get("to") == "peer"}
 
 
+def peer_asks_input():
+    try:
+        asks = json.load(sys.stdin)
+        if not isinstance(asks, list) or not all(isinstance(ask, str) and ask for ask in asks):
+            raise ValueError("expected a JSON array of ask IDs")
+    except ValueError as error:
+        raise Failure("mail-pass", "refusal", "peer-asks-invalid", error) from error
+    return set(asks)
+
+
 def mailbox_mark(bash, root, count):
     """Save count, lines of root's to-overseer.jsonl the Jarvis session took in a drained batch, for the Slack relay's hold resume."""
     checked([bash, lane_mail(), "events", "--item", "overseer", "--box", "to-overseer", "--after", str(count),
@@ -677,6 +687,8 @@ def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=N
     home's record names as `drained` the latest of batches, the loop's
     directive ids in send order, that its drain cursor passed.
     """
+    if side.startswith("ssh:") and peer_asks is None:
+        raise Failure("mail-pass", "refusal", "peer-asks-missing", side + " requires --peer-asks-stdin")
     state = json.loads(json.dumps(cursor))
     events = []
     now = epoch()
@@ -2335,8 +2347,10 @@ def main():
     parser.add_argument("--side", default="local")
     parser.add_argument("--cursor", default="{}")
     parser.add_argument("--marks", default="{}", help="the to-overseer count each root saves, as the loop owes it")
-    parser.add_argument("--peer-asks-stdin", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--presence", action="store_true")
+    pass_options = parser.add_mutually_exclusive_group()
+    pass_options.add_argument("--print-peer-asks", action="store_true", help="print this home's peer ask IDs as JSON")
+    pass_options.add_argument("--peer-asks-stdin", action="store_true", help="read Jarvis main's peer ask IDs as JSON")
+    pass_options.add_argument("--presence", action="store_true")
     parser.add_argument("--satellite", action="store_true", help="require satellite settings at service start")
     parser.add_argument("--print", action="store_true", help="render the unit without installing it")
     parser.add_argument("--initial-pass", action="append", type=Path,
@@ -2349,14 +2363,16 @@ def main():
     initial_passes = [path.absolute() for path in args.initial_pass] if args.initial_pass else None
     home = home_root(args.home)
     if args.mode == "pass":
-        if args.presence:
+        if args.print_peer_asks:
+            print(json.dumps(sorted(mailbox_peer_asks(args.bash, home))))
+        elif args.presence:
             def permitted():
                 print(json.dumps({"kind":"permission"}), flush=True)
                 return sys.stdin.readline() == "renew\n"
             print(json.dumps({"kind":"results", "results":presence_roots(permitted)}), flush=True)
         else:
             print(mail_pass(args.bash, home, args.side, json.loads(args.cursor), marks=json.loads(args.marks),
-                            peer_asks=set(json.load(sys.stdin)) if args.peer_asks_stdin else None), end="")
+                            peer_asks=peer_asks_input() if args.peer_asks_stdin else None), end="")
     else:
         settings = config(args.bash, home)
         if (args.mode == "install" or args.satellite) and role(settings).kind != "satellite":

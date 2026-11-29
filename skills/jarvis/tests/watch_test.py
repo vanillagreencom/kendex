@@ -116,14 +116,31 @@ class Producer(unittest.TestCase):
         path = self.home / "tmp/lane-mail/overseer/to-lane.jsonl"
         return [json.loads(row) for row in path.read_text().splitlines()] if path.exists() else []
 
-    def initial_pass(self, side="local"):
-        args = [BASH, self.scripts / "vm-watch.sh", "--home", self.home, "--side", side]
+    def peer_mail(self, sender, receiver, verb, words, *options):
+        payload = self.root / "peer-message"
+        payload.write_text(words)
+        result = self.command([REPO / "skills/mailbox/scripts/lane-mail", "peer", verb,
+                               "--repo", receiver, "--file", payload, *options], sender)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.split("id=", 1)[1].split()[0]
+
+    def initial_pass_result(self, side, home, peer_asks=None):
+        args = [BASH, self.scripts / "vm-watch.sh", "--home", home, "--side", side]
         if side.startswith("ssh:"):
-            result = subprocess.run(["ssh", side.split(":", 1)[1], "bash -s"],
-                                    input=shlex.join(map(str, args)) + "\n", cwd=self.home, env=self.env,
-                                    capture_output=True, text=True, timeout=30)
-        else:
-            result = self.command(args)
+            if peer_asks is not None:
+                args.append("--peer-asks-stdin")
+            return subprocess.run(["ssh", side.split(":", 1)[1], "bash -s"],
+                                  input="exec " + shlex.join(map(str, args)) + "\n" + (peer_asks or ""),
+                                  cwd=self.home, env=self.env, capture_output=True, text=True, timeout=30)
+        return self.command(args)
+
+    def initial_pass(self, side="local", home=None):
+        peer_asks = None
+        if side.startswith("ssh:"):
+            projection = self.command([BASH, self.scripts / "vm-watch.sh", "--home", self.home, "--print-peer-asks"])
+            self.assertEqual(projection.returncode, 0, projection.stderr)
+            peer_asks = projection.stdout
+        result = self.initial_pass_result(side, home or self.home, peer_asks)
         self.assertEqual(result.returncode, 0, result.stderr)
         path = self.root / (side.replace(":", "-") + ".pass")
         path.write_text(result.stdout)
@@ -142,16 +159,8 @@ class Producer(unittest.TestCase):
         self.settings["JARVIS_REMOTE_HOSTS"] = "fixture"
         self.executable("ssh", '#!/bin/sh\ncd '+shlex.quote(str(remote))+' || exit\nexec '+shlex.quote(BASH)+' -s\n')
 
-        def peer_mail(sender, receiver, verb, words, *options):
-            payload = self.root / "peer-message"
-            payload.write_text(words)
-            result = self.command([REPO / "skills/mailbox/scripts/lane-mail", "peer", verb,
-                                   "--repo", receiver, "--file", payload, *options], sender)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return result.stdout.split("id=", 1)[1].split()[0]
-
-        foreign = peer_mail(self.peer, other, "ask", "Question from another overseer")
-        own = peer_mail(self.home, other, "ask", "Question from Jarvis")
+        foreign = self.peer_mail(self.peer, other, "ask", "Question from another overseer")
+        own = self.peer_mail(self.home, other, "ask", "Question from Jarvis")
         owner = self.mail(self.peer, "ask", "Question for the owner", "--to", "owner",
                           "--recommend", "yes", "--effect", "none", "--options", "yes,no")
 
@@ -168,14 +177,14 @@ class Producer(unittest.TestCase):
                 return received
 
             acquire()
-            skipped = peer_mail(other, self.peer, "send", "Unrelated answer", "--re", foreign)
+            skipped = self.peer_mail(other, self.peer, "send", "Unrelated answer", "--re", foreign)
             self.assertEqual(acquire(), {"local": [], "ssh:fixture": []})
             for side in ("local", "ssh:fixture"):
                 self.assertEqual(watch.cursors[side][str(self.peer)]["to-lane"]["last_id"], skipped)
 
             # Route the reply through the watched peer's mailbox while its
             # referenced ask remains recorded under Jarvis's own checkout.
-            reply = peer_mail(other, self.peer, "send", "Answer for Jarvis", "--re", own)
+            reply = self.peer_mail(other, self.peer, "send", "Answer for Jarvis", "--re", own)
             owner_ask = owner.stdout.split("id=", 1)[1].split()[0]
             answer = self.mail(self.peer, "send", "Answer from the owner", "--re", owner_ask)
             expected = [(reply, own), (answer.stdout.split("id=", 1)[1].split()[0], owner_ask)]
@@ -231,23 +240,36 @@ class Producer(unittest.TestCase):
 
     def test_initial_pass_destination_and_root_identity(self):
         equal = self.project("another/peer")
+        remote_home = self.project("remote-home")
         roots = (self.peer, equal)
         self.registry.write_text(listing(*roots))
         self.settings.update(JARVIS_CONTROL_HOST="alpha", JARVIS_REMOTE_HOSTS="beta gamma",
                              JARVIS_WAKE_SETTLE_SECS="0")
-        self.executable("ssh", '#!/bin/sh\nexec '+shlex.quote(BASH)+' -s\n')
+        self.executable("ssh", '#!/bin/sh\ncd '+shlex.quote(str(remote_home))+' || exit\nexec '+shlex.quote(BASH)+' -s\n')
         for root in roots:
             self.mail(root, "notice", "before " + str(root), "--to", "owner")
-        # The shim gives each destination the same full paths, as separate machine views.
-        captured = [self.initial_pass(side) for side in ("local", "ssh:alpha")]
+        ask = self.peer_mail(self.home, equal, "ask", "Question recorded only on Jarvis main")
+        answer = self.peer_mail(equal, self.peer, "send", "Answer for the adoption handoff", "--re", ask)
+        for peer_asks, code in ((None, "peer-asks-missing"), ("", "peer-asks-invalid"), ("{}", "peer-asks-invalid")):
+            with self.subTest(peer_asks=peer_asks):
+                refused = self.initial_pass_result("ssh:alpha", remote_home, peer_asks)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, "")
+                record = json.loads(refused.stderr.split("jarvis: failure=", 1)[1])
+                self.assertEqual(record["key"], ["mail-pass", "refusal", code])
+        # The shim gives each destination the same full registry paths, as separate machine views.
+        remote_pass = self.initial_pass("ssh:alpha", remote_home)
+        self.assertIn(f"{answer} answer re {ask}\n", remote_pass.read_text())
+        captured = [self.initial_pass(), remote_pass]
         for root in roots:
             self.mail(root, "notice", "between alias captures " + str(root), "--to", "owner")
-        captured.append(self.initial_pass("ssh:beta"))
+        captured.append(self.initial_pass("ssh:beta", remote_home))
         expected_seeds = {json.loads(path.read_text().splitlines()[-1][8:])["side"]:
                           json.loads(path.read_text().splitlines()[-1][8:])["roots"] for path in captured}
         for root in roots:
             self.assertLess(expected_seeds["ssh:alpha"][str(root)]["to-overseer"]["count"],
                             expected_seeds["ssh:beta"][str(root)]["to-overseer"]["count"])
+        self.assertEqual(expected_seeds["ssh:alpha"][str(self.peer)]["to-lane"]["last_id"], answer)
         snapshots = []
         original_atomic = self.module.atomic_json
         def observe_save(path, state):
@@ -285,6 +307,7 @@ class Producer(unittest.TestCase):
         expected.extend(("ssh:gamma", str(root), "before " + str(root)) for root in roots)
         expected.extend((side, str(new_root), "new root retained history")
                         for side in ("local", "ssh:alpha", "ssh:beta", "ssh:gamma"))
+        expected.append(("ssh:gamma", str(self.peer), "Answer for the adoption handoff"))
         self.assertCountEqual(observed, expected)
 
     def test_control_user_passes(self):
