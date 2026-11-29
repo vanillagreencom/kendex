@@ -136,7 +136,11 @@ The channel per harness:
 
 The validation gate and role ownership are complete in [references/validation.md § The gate](references/validation.md#the-gate). [dev-implement.md § 5. Validate](workflows/dev-implement.md#5-validate) runs it.
 
-A test or sandbox run outside that gate, such as a nested-session smoke run or one test file run alone while investigating, is an investigation run.
+Before publication, prove each Done-when box that a tool on the lane's machine can reach. When the box checks behavior, run that behavior on the actual program or service at the branch revision, using a made-up input when it can exercise the pass condition. Use a target and actions the lane is authorized to use.
+
+Record the revision, input or conditions, observed result and supporting artifact in the round's Done-when proof. Carry that proof into the PR body's [`## Done-when evidence`](../orch/references/publication.md#pr-body) before merge. State what remains unproved when a prerequisite prevents the run.
+
+A test or sandbox run outside that gate, such as a nested-session smoke run or one test file run alone, is an investigation run and follows the notes below. The configured validation verdict comes from the gate.
 
 - It names its question first.
 - Before it starts, append `Run N: question: <what this run decides>; expect: <the result that answers yes or no>` to the round notes, `[WORKTREE_PATH]/tmp/run-notes-[ARTIFACT_KEY]-[DEV_ROUND_ID].md`.

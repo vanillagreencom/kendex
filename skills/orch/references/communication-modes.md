@@ -154,7 +154,7 @@ The owner's selected format, which overrides communication's shared summary sect
 
 No item waits for the owner's own use. A check only a person can take is sent only when no test can cover it and the item needs it. It is written as exact steps: what to press, what to say and what to see.
 
-Route each due or overdue post-merge box by who can read its evidence:
+Use this table to route each due or overdue post-merge box and each waiting box admitted by [verify.md § Resolve missing evidence](../workflows/verify.md#2-resolve-missing-evidence). Choose the reader who can access the evidence.
 
 | Reader | Action |
 |---|---|

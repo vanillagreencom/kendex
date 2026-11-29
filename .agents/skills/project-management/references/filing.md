@@ -83,20 +83,20 @@ The numeric estimate is a size class within the team: 1 for its smallest work, t
 
 ## Done when
 
-Prove every box the branch can prove before the change is published, by a merge or by a push to the base branch.
+Prove every box the branch can prove before the change is published, by a merge or by a push to the base branch. Write a branch box whenever a check by hand before merge can prove the pass condition, including by running the actual program or service with a made-up input.
 
 Add a post-merge box on the same item only when all three conditions hold:
 
-1. The box needs something the branch cannot give: a deployment or installation (a release, a consumer refresh or a host), live use over time, or a person's screen or hands. `Why after merge:` names that class.
+1. The box needs a deployment or installation (a release, a consumer refresh or a host), live use over time, or a person's screen or hands that a pre-merge check cannot reach. `Why after merge:` names the prerequisite and explains why a check by hand cannot prove the condition before merge.
 2. `Where:` names the evidence location and its reader, under [orch communication-modes.md § Owner-only verification](../../orch/references/communication-modes.md#owner-only-verification).
    - If a worker needs to run the reading, write `Where: reading lane at <evidence source and where the result belongs>`. For example, `Where: reading lane at the deployed service logs, with the sample report attached to this item`. The [verification pass](../../orch/workflows/verify.md#reading-lanes) launches the lane and reads its result on the same item.
    - For owner-side account, browser and home steps, write "Jarvis, the owner's delegate" in `Where:`, only where the jarvis skill is installed.
-3. The repository's normal traffic produces the sample inside the window.
+3. The repository's normal traffic produces the sample inside the window, or the reader can make the sample by hand inside that window.
    - A release trigger names a release the repository publishes within 72 hours of merge.
    - A count names its sample size.
 
 - Admit a count or a rare-event check only when an existing query or counter answers it inside the window.
-- If a box fails a condition, make it a pre-merge test or drop it.
+- If a box fails a condition, make it a pre-merge check or drop it.
 
 Write each post-merge box on one line:
 

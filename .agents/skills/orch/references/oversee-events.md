@@ -881,7 +881,9 @@ A refused `write`:
 2. Take each hosted `running` lane whose pull request the list shows open and whose reducer lines name nothing. Run the park verb on it as [oversee-lanes.md § Parking a merge wait](oversee-lanes.md#parking-a-merge-wait) says.
    - This applies only on a fleet whose provider implements the `stop-sandbox` and `start` pair; the shipped `lane-host-ssh` does not.
    - The verb's own read judges queued, armed and clean. Where the lane is not ready, its refusal is the answer.
-3. The `account-roster` lines are the fleet's capacity as the account judge reads it. Route them per § `account`. `account-roster unread` means the watch read no account, never that none has room.
+3. Read the account and verification lines.
+   - The `account-roster` lines are the fleet's capacity as the account judge reads it. Route them per § `account`. `account-roster unread` means the watch read no account, never that none has room.
+   - If the heartbeat carries `verifying [ITEM] box=[N] ... status=waiting ...` lines, run [verify.md](../workflows/verify.md) once with those box lines. Its evidence steps decide which boxes can be exercised early.
 4. Each `owed [ITEM] state=[STATE] priority=[N] lane=[LANE] verdict=[VERDICT]` line is an item the tracker holds as owed work. It has no running, preparing or parked record, and `launch_queue` lacks it. `priority=-` ranks after every number. A parked item with work left over its merged pull request takes its `parked-merged` line instead.
    - A `backlog` or `todo` line names only an item the holds of [oversee.md § 2](../workflows/oversee.md#2-select-work) step 1 leave startable.
    - An `in-progress` or `in-review` item held by the `blocked` label has no owed line. For other started items, the `verdict=queue` gate below judges what holds launch.
@@ -1117,7 +1119,7 @@ A GitHub item's line names it `[OWNER/REPO]#[N]`: an open issue the fleet wrote,
 - Every body write, that tick and each of [verify.md § 2](../workflows/verify.md#2-resolve-missing-evidence), is `gh issue edit [N] --repo [OWNER/REPO] --body-file [FILE]` over the live body. A waiver replaces the box with `- Waived: [BOX TEXT]` and an indented `Reason: [AUTHORITY]: [REASON]` line under it.
 - The watch reads no blocker for a GitHub item, so waiting for an event takes a dated `Trigger:` instead.
 
-- For each due or overdue box the watch leaves open, run [verify.md](../workflows/verify.md).
+- Start [verify.md](../workflows/verify.md) through [`verifying-deadline`](#verifying-deadline) for `due` and `overdue` boxes and through [`heartbeat`](#heartbeat) for `waiting` boxes.
 - Acceptance follows [SKILL.md § The Cycle](../SKILL.md#the-cycle), and a failed check takes that section's route.
 - Evidence still unreadable at its deadline takes [verify.md § 2](../workflows/verify.md#2-resolve-missing-evidence).
 - [communication-modes.md § Owner-only verification](communication-modes.md#owner-only-verification) names the reader and the message for a person's reading.
