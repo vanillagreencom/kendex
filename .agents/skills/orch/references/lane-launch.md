@@ -65,14 +65,20 @@ A directed change's run comes back as the item [directed-change.md](directed-cha
 - A joined launch's reply's `.result.report` reads `op` `joined` with the `holder`. Send nothing after it.
 - Under `ORCH_DELIVERY=push-base`, a first launch passes a holder in its review.
 - A `github` item's own pull request is no holder against it.
-- The lane record keeps the set as `touched` and the scope as `in_scope`.
-- A local or hosted lane's opening brief carries the record's set as one `Admitted paths:` line, a JSON array, ahead of the closing lines [lane-directive.md § Brief file](lane-directive.md#brief-file) lists. That section's item 1 says which records render the line. A `joined` directive carries the holder's widened set the same way, under the same rule ([lane-directive.md § A joined launch](lane-directive.md#a-joined-launch)). Each dev round the lane delegates carries the set ([dev-start.md § 2](../workflows/dev-start.md#2-delegate)).
+- The lane record keeps its included entries as `touched`, its scope as `in_scope` and its excluded entries after narrowing as `touched_excluded`.
+- A local or hosted lane's opening brief carries the record's set as one `Admitted paths:` line, ahead of the closing lines [lane-directive.md § Brief file](lane-directive.md#brief-file) lists. That section's item 1 says which records render the line. A `joined` directive carries the holder's widened set the same way, under the same rule ([lane-directive.md § A joined launch](lane-directive.md#a-joined-launch)). Each dev round the lane delegates carries the set ([dev-start.md § 2](../workflows/dev-start.md#2-delegate)).
 
 A running lane that asks for a path outside its admitted set meets the same judge. One ask lists every path a round needs.
 
 1. Write an `admit-paths` request, `{"item": "[ITEM_KEY]", "paths": ["[PATH]"]}`, with every asked path, with the harness file tool, and run it.
-2. The reply's `result.touched` is the widened set, or its `refusal.key` names the refusal.
-3. Answer the lane's ask with that result: the whole widened set as a JSON array, or the refusal.
+2. Read the widened set in `result.admitted_paths` when present, else `result.touched`. A refusal names its key in `refusal.key`.
+3. Answer the lane's ask with the entire set as an `Admitted paths:` line, or with the refusal.
+
+The overseer can give confirmed paths back while a bounded lane runs. The overseer and lane use the narrowing-capable runtime and dev instructions. The lane confirms the names it will leave alone and that no active dev round can still edit them. It waits for the overseer's answer before delegating another round.
+
+1. Write `{"item": "[ITEM_KEY]", "remove_paths": ["[PATH]"]}` with the harness file tool. Use repository-relative paths without trailing slashes. The release covers each name and any paths beneath it, even when the name does not exist yet. Submit additions in a separate request.
+2. Run the same `admit` command. It writes the narrowed set under the launch lock. The reply's `result.admitted_paths` is the complete set, or its `refusal.key` names the refusal.
+3. Send the running lane `Admitted paths: [SET]` with the entire JSON object from the reply so its next brief and dev rounds carry the new bound. On refusal, send the refusal and keep the current set. A lane that needs a released path again takes the widening route and its overlap check.
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime admit --fleet --request [REQUEST_FILE]
