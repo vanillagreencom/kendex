@@ -26,6 +26,9 @@ done
 unset inherited
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 . "$TEST_DIR/lib/refresh-fixture.sh"
+mkdir -p "$PRISTINE/.agents/skills/github/scripts/lib"
+cp "$SKILL_DIR/../github/scripts/lib/"{gh-repo,repo-settings}.sh "$PRISTINE/.agents/skills/github/scripts/lib/"
+commit "$PRISTINE"
 if python3 - "$REFRESH_DIR/refresh-consumer.sh" "$TMP" <<'SOURCE_CASES'
 import copy, json, os, pathlib, re, subprocess, sys
 source = pathlib.Path(sys.argv[1]).read_text()
@@ -233,6 +236,13 @@ shown_head() {
 }
 case "$*" in
   'api repos/acme/test --jq .default_branch') printf 'main\n' ;;
+  'api repos/acme/test --jq [.allow_squash_merge, .allow_merge_commit, .allow_rebase_merge] | tojson')
+    if [ -f "$TEST_STATE/merge-methods" ]; then cat "$TEST_STATE/merge-methods"
+    else printf '[true,false,false]\n'; fi ;;
+  'api repos/acme/test/rules/branches/main --paginate --jq '*)
+    if [ -f "$TEST_STATE/branch-rules" ] && [ "$(cat "$TEST_STATE/branch-rules")" != fail ]; then
+      jq -c '.[] | select(.type == "merge_queue" or .type == "pull_request")' "$TEST_STATE/branch-rules"
+    fi ;;
   'api repos/acme/test/rules/branches/main')
     if [ -f "$TEST_STATE/branch-rules" ]; then
       [ "$(cat "$TEST_STATE/branch-rules")" != fail ] || exit 87
@@ -1127,6 +1137,29 @@ rm -f -- "$TMP/state/branch-rules" "$TMP/state/branch-protected"
 reset_default
 cp "$TMP/arm-runner" "$runner"
 cp "$TMP/arm-helper" "$arm_helper"
+printf '[{"type":"required_status_checks"}]\n' >"$TMP/state/branch-rules"
+printf '[false,false,true]\n' >"$TMP/state/merge-methods"
+commit "$repo"
+git -C "$repo" push -q origin main
+: >"$TMP/state/calls"
+run_refresh rebase-only pass render
+head="$(git --git-dir="$TMP/remote" rev-parse refs/heads/kendex/refresh)"
+if [ "$RC" -eq 0 ] && [ -f "$TMP/state/armed" ] &&
+    grep -qxF "pr merge 1 --repo acme/test --auto --rebase --match-head-commit $head" "$TMP/state/calls" &&
+    [ "$(grep -c '^pr merge ' "$TMP/state/calls")" -eq 1 ]; then
+  ok 'rebase-only consumer arms the published head for required checks'
+else bad 'rebase-only consumer arms the published head for required checks' "$OUT"; fi
+reset_default
+printf '[null,null,null]\n' >"$TMP/state/merge-methods"
+: >"$TMP/state/calls"
+run_refresh unread-method pass render
+if [ "$RC" -eq 1 ] && grep -qxF 'refresh-error=merge-method base=main value=settings' <<<"$OUT" &&
+    [ "$(git --git-dir="$TMP/remote" rev-parse refs/heads/kendex/refresh)" = "$head" ] &&
+    ! grep -qE '^pr merge |^api --method (POST|PATCH)' "$TMP/state/calls"; then
+  ok 'unread merge settings stop before publication'
+else bad 'unread merge settings stop before publication' "$OUT"; fi
+reset_default
+rm -f -- "$TMP/state/branch-rules" "$TMP/state/merge-methods"
 # A render this run committed goes to the default branch from the run
 # itself, with no pull request and with the landing token alone, where its
 # merge queue holds no entry, and lands where GitHub takes the push. No
@@ -2138,7 +2171,7 @@ p = Path(sys.argv[1]).resolve()
 s = p.read_text()
 mutations = {
  'measured': ('[[ "$class_line" != "class: class=$class measured=true "* ]]', '[[ " $class_line " != *\' measured=true \'* ]]'),
- 'disable': ('rg_arm_published_head "$GH_REPO" "$pr" "$head" squash "$merge_route" || arm_status=$?', 'if [ "$class" = render ]; then\n  rg_arm_published_head "$GH_REPO" "$pr" "$head" squash "$merge_route" || arm_status=$?\nelse\n  RG_ARM_RESULT=matched; RG_ARM_SEEN="$head"\n  gh pr merge "$pr" --repo "$GH_REPO" --disable-auto\nfi'),
+ 'disable': ('rg_arm_published_head "$GH_REPO" "$pr" "$head" "$merge_method" "$merge_route" || arm_status=$?', 'if [ "$class" = render ]; then\n  rg_arm_published_head "$GH_REPO" "$pr" "$head" "$merge_method" "$merge_route" || arm_status=$?\nelse\n  RG_ARM_RESULT=matched; RG_ARM_SEEN="$head"\n  gh pr merge "$pr" --repo "$GH_REPO" --disable-auto\nfi'),
 }
 old, new = mutations[sys.argv[2]]
 assert s.count(old) == 1
@@ -2242,6 +2275,7 @@ done
 # retired inline workflow's preserved default-branch scripts.
 reset_default
 mkdir -p "$TMP/judging-release/skills"
+cp -R "$PRISTINE/.agents/skills/github" "$TMP/judging-release/skills/github"
 cp -R "$REFRESH_DIR" "$TMP/judging-release/refresh"
 cp -R "$SKILL_DIR" "$TMP/judging-release/skills/review-gate"
 cp -R "$SKILL_DIR/../harness-ci" "$TMP/judging-release/skills/harness-ci"
