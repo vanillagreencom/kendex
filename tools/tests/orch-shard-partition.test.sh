@@ -1490,14 +1490,69 @@ targets_runs() { # SELECTION_OUTCOME PACKAGES
 check "a planned runtime leg runs only where a successful selection holds a package" \
   "true false false" \
   "$(targets_runs success orch) $(targets_runs success '') $(targets_runs failure orch)"
+TIMING_STEP='Report runtime job timing'
+timing_context() { # PART PLAN OUTCOME SECONDS
+  jq -cn --arg part "$1" --arg plan "$2" --arg outcome "$3" --arg seconds "$4" '
+    {matrix: {part: $part}, steps: {
+      "runtime-selection": {outputs: {plan: $plan}},
+      "runtime-tests": {outcome: $outcome, outputs: {seconds: $seconds}}
+    }}'
+}
+run_timing_step() { # WORKFLOW CONTEXT DIR
+  local block bindings name expression value
+  local step_env=()
+  mkdir -p "$3"
+  : >"$3/timing.out"
+  [ "$(gh_eval value "$2" "$(step_if "$1" "$TIMING_STEP")")" = true ] || return 2
+  block="$(step_block "$1" "$TIMING_STEP" "$3")" || return 1
+  bindings="$(awk -v name="      - name: $TIMING_STEP" '
+    $0 == name { found = 1; next }
+    found && /^      - / { exit }
+    found && /^        run:/ { exit }
+    found && /^          [A-Z_]+: / {
+      key = $1; sub(/:$/, "", key)
+      sub(/^          [A-Z_]+: \$\{\{ /, ""); sub(/ \}\}$/, "")
+      print key "|" $0
+    }
+  ' "$1")" || return 1
+  while IFS='|' read -r name expression; do
+    value="$(gh_eval value "$2" "$expression" | jq -r '. // ""')" || return 1
+    step_env+=("$name=$value")
+  done <<<"$bindings"
+  env "${step_env[@]}" RUN_ALL_JOB_STARTED_EPOCH="$(date +%s)" GITHUB_OUTPUT="$3/timing.out" \
+    "$BASH" "$block" >"$3/timing.log" 2>&1
+}
+timing_trace() { # WORKFLOW PART RUN_DIR OUTCOME
+  local wf="$1" part="$2" run="$3" outcome="$4" seconds context expr output job_outputs workers
+  seconds="$(sed -n 's/^seconds=//p' "$run/test.out")" || return 1
+  context="$(timing_context "$part" "$(selection_output "$run" plan)" "$outcome" "$seconds")" || return 1
+  run_timing_step "$wf" "$context" "$run/report" || { printf 'timing=incomplete\n'; return 0; }
+  [[ "$seconds" =~ ^[0-9]+$ ]] || return 1
+  grep -Eq "^runtime-step: part=$part seconds=[0-9]+$" "$run/log" || return 1
+  grep -Eq "^runtime-job: part=$part seconds=[0-9]+ plan=work tests=success step_seconds=$seconds$" "$run/report/timing.log" || return 1
+  job_outputs="$(jq -Rn '[inputs | split("=") | {key: .[0], value: .[1]}] | from_entries' <"$run/report/timing.out")" || return 1
+  context="$(jq -cn --argjson outputs "$job_outputs" '{steps: {"runtime-timing": {outputs: $outputs}}}')" || return 1
+  for output in priority_complete remaining_complete; do
+    expr="$(awk -v key="$output:" '
+      /^  [A-Za-z0-9_-]+:/ { active = ($1 == "runtime-tests:") }
+      active && $1 == key { sub(/^      [a-z_]+: \$\{\{ /, ""); sub(/ \}\}$/, ""); print }
+    ' "$wf")" || return 1
+    case "$output" in
+      "${part}_complete") [ "$(gh_eval value "$context" "$expr")" = '"true"' ] || return 1 ;;
+      *) [ "$(gh_eval value "$context" "$expr")" = null ] || return 1 ;;
+    esac
+  done
+  workers="$(cat "$run/workers")" || return 1
+  printf 'timing=complete workers=%s\n' "$workers"
+}
 # The targets step's own body, over a stub cargo and privacy harness and the
 # real run-all.sh: which units it hands that pool, and whether the step ends
 # red, for each failure it must not hide. The stub answers the build with
 # cargo's JSON artifact lines, as the real build does in the step's log, and
 # each listing as libtest does. The orch fixture has a bin test and a
 # doctest to check both whole-manifest execution paths.
-targets_step() { # WORKFLOW RUST_TARGETS FAILING [PART] ; `green|red: unit,...` with the units run, sorted
-  local run block package
+targets_step() { # WORKFLOW RUST_TARGETS FAILING [PART] [TRACE] ; `green|red: unit,...` with the units run, sorted
+  local run block package outcome=success
   run="$(mktemp -d "$TMP/targets-step.XXXXXX")" || exit 1
   block="$(step_block "$1" "$TARGETS_STEP" "$run/blocks")" || { printf '%s\n' "$block"; return 0; }
   runtime_selection "$1" "$2" "$run" "${4:-remaining}" || return 0
@@ -1575,18 +1630,35 @@ STUB
     printf 'printf "%%s\\n" "%s privacy" >> "$STUB_RAN"\ncase ",$STUB_FAILING," in *",%s privacy,"*) echo "pass: 0  fail: 1"; exit 1 ;; esac\necho "pass: 1  fail: 0"\n' \
       "$package" "$package" > "$run/work/skills/$package/tests/privacy/privacy-cases.sh"
   done
+  if [ "${5-}" = trace ]; then
+    # Model a runner with twelve available slots. run-all.sh must ask its
+    # actual discovery command under the workflow's capped environment.
+    cat > "$run/bin/nproc" <<'STUB'
+#!/usr/bin/env bash
+workers="${OMP_NUM_THREADS:-12}"
+if [ "${OMP_THREAD_LIMIT:-12}" -lt "$workers" ]; then workers="$OMP_THREAD_LIMIT"; fi
+printf '%s\n' "$workers" >"$STUB_WORKERS"
+printf '%s\n' "$workers"
+STUB
+    chmod +x "$run/bin/nproc"
+  fi
   : > "$run/ran"
-  if (cd "$run/work" && env -u RUN_ALL_NATIVE_CONTRACTS -u RUN_ALL_SUITE_SECS -u RUN_ALL_DEADLINE_EPOCH \
+  if (cd "$run/work" && env -u OMP_THREAD_LIMIT -u RUN_ALL_NATIVE_CONTRACTS -u RUN_ALL_SUITE_SECS -u RUN_ALL_DEADLINE_EPOCH \
     -u RUN_ALL_REVIEW_SECS -u RUN_ALL_PENDING_SUITES PATH="$run/bin:$PATH" TMPDIR="$run/tmp" \
+    OMP_NUM_THREADS=12 STUB_WORKERS="$run/workers" \
     RUNNER_TEMP="$run/runner" TARGETS="$(selection_output "$run" targets)" \
     PACKAGES="$(selection_output "$run" packages)" EXCLUDED="$(selection_output "$run" excluded)" \
     PART="${4:-remaining}" GITHUB_OUTPUT="$run/test.out" STUB_FAILING="$3" STUB_RAN="$run/ran" STUB_BIN="$run/bin" \
     "$BASH" "$block") >"$run/log" 2>&1; then
     printf 'green: '
   else
+    outcome=failure
     printf 'red: '
   fi
   LC_ALL=C sort "$run/ran" | paste -sd, -
+  if [ "${5-}" = trace ]; then
+    timing_trace "$1" "${4:-remaining}" "$run" "$outcome" || printf 'timing=invalid\n'
+  fi
 }
 LISTED='agent-runtime --test controller,agent-runtime privacy,orch --doc,orch --lib,orch privacy'
 BOTH_WHOLE='agent-runtime --lib,agent-runtime --test one,agent-runtime --test two,agent-runtime privacy,orch --bin orch,orch --doc,orch --lib,orch --test one,orch --test two,orch privacy'
@@ -1602,28 +1674,40 @@ a failed fmt or clippy reds the step and stops no unit|["agent-runtime/controlle
 a failed build reds the step and runs that package's privacy harness|["agent-runtime/controller","orch/lib"]|orch build|red: agent-runtime --test controller,agent-runtime privacy,orch privacy
 a failed doctest listing reds the step|["orch/lib"]|orch list --doc|red: orch --lib,orch privacy
 TARGETS
-check "the priority leg runs the named family, including a new watch test from the manifest" \
-  "green: orch --test effects,orch --test watch_future" \
-  "$(targets_step "$WORKFLOW" '["orch/*"]' '' priority)"
+PRIORITY_UNITS='green: orch --test effects,orch --test watch_future'
+check "the priority leg runs its family, reports both timings and caps workers at four" \
+  "$PRIORITY_UNITS"$'\ntiming=complete workers=4' \
+  "$(targets_step "$WORKFLOW" '["orch/*"]' '' priority trace)"
+plant "$WORKFLOW" '        if: ${{ !cancelled() }}' '        if: ${{ false }}' \
+  "$TMP/runtime-no-timing.yml" "runtime-tests/$TIMING_STEP" line
+check "must-fail: disabling the report loses the completion evidence" \
+  "$PRIORITY_UNITS"$'\ntiming=incomplete' \
+  "$(targets_step "$TMP/runtime-no-timing.yml" '["orch/*"]' '' priority trace)"
+plant "$WORKFLOW" 'env -u OMP_NUM_THREADS OMP_THREAD_LIMIT=4 bash' 'bash' \
+  "$TMP/runtime-no-worker-cap.yml" "runtime-tests/$TARGETS_STEP"
+check "must-fail: dropping the cap lets the battery request twelve slots" \
+  "$PRIORITY_UNITS"$'\ntiming=complete workers=12' \
+  "$(targets_step "$TMP/runtime-no-worker-cap.yml" '["orch/*"]' '' priority trace)"
 check "the priority leg has no work when only a remaining target is selected" \
   skipped "$(targets_step "$WORKFLOW" '["agent-runtime/controller"]' '' priority)"
 check "the remaining leg holds privacy when the selected executable runs on priority" \
-  "green: orch privacy" "$(targets_step "$WORKFLOW" '["orch/effects"]' '')"
+  $'green: orch privacy\ntiming=complete workers=4' "$(targets_step "$WORKFLOW" '["orch/effects"]' '' remaining trace)"
 check "a priority executable failure reds its leg" \
   "red: orch --test effects" "$(targets_step "$WORKFLOW" '["orch/effects"]' 'orch --test effects' priority)"
 check "a malformed selection refuses before it can stand a leg down" \
   selection-refused "$(targets_step "$WORKFLOW" '["orch/effects",true]' '' priority)"
 
 timing_verdict() { # PLAN TEST_OUTCOME [STEP_SECONDS]
-  local block status=0
-  block="$(step_block "$WORKFLOW" 'Report runtime job timing' "$TMP/runtime-timing")" || return 1
-  RUN_ALL_JOB_STARTED_EPOCH="$(date +%s)" PART=priority PLAN="$1" TEST_OUTCOME="$2" STEP_SECONDS="${3-}" \
-    "$BASH" "$block" >"$TMP/runtime-timing/log" 2>&1 || status=$?
+  local status=0 context
+  context="$(timing_context priority "$1" "$2" "${3-}")" || return 1
+  run_timing_step "$WORKFLOW" "$context" "$TMP/runtime-timing" || status=$?
   printf '%s %s\n' "$status" "$(awk '/^runtime-job: part=/ { print $4, $5 } /^runtime-step: / { print $4 }' \
-    "$TMP/runtime-timing/log" | paste -sd ' ' -)"
+    "$TMP/runtime-timing/timing.log" | paste -sd ' ' -)"
 }
 check "an empty priority leg records zero step time and succeeds" \
   '0 plan=empty tests=skipped state=empty' "$(timing_verdict empty skipped)"
+check "an empty priority leg emits its own completion after zero step time" \
+  'priority_complete=true' "$(cat "$TMP/runtime-timing/timing.out")"
 check "a missing plan and skipped runtime step fail required CI" \
   '1 plan=missing tests=skipped' "$(timing_verdict '' skipped)"
 check "a skipped selected runtime step fails required CI" \

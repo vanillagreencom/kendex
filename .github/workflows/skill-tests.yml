@@ -1967,6 +1967,11 @@ jobs:
     permissions:
       contents: read
       actions: read
+    # GitHub merges distinct matrix outputs and ignores empty values.
+    # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#using-job-outputs-in-a-matrix-job
+    outputs:
+      priority_complete: ${{ steps.runtime-timing.outputs.priority_complete }}
+      remaining_complete: ${{ steps.runtime-timing.outputs.remaining_complete }}
     strategy:
       fail-fast: false
       matrix:
@@ -2250,6 +2255,7 @@ jobs:
           key: ${{ steps.runtime-build.outputs.key }}
 
       - name: Report runtime job timing
+        id: runtime-timing
         if: ${{ !cancelled() }}
         env:
           PART: ${{ matrix.part }}
@@ -2261,15 +2267,16 @@ jobs:
           now="$(date +%s)"
           printf 'runtime-job: part=%s seconds=%s plan=%s tests=%s step_seconds=%s\n' \
             "$PART" "$((now - RUN_ALL_JOB_STARTED_EPOCH))" "${PLAN:-missing}" "$TEST_OUTCOME" "${STEP_SECONDS:-unrecorded}"
-          case "$PLAN:$TEST_OUTCOME" in
-            work:success)
+          case "$PART:$PLAN:$TEST_OUTCOME" in
+            priority:work:success|remaining:work:success)
               case "$STEP_SECONDS" in
                 ''|*[!0-9]*) echo "runtime-job: step-timing=unread part=$PART" >&2; exit 1 ;;
               esac
               bash skills/orch/tests/run-all.sh --report-job ;;
-            empty:skipped) printf 'runtime-step: part=%s seconds=0 state=empty\n' "$PART" ;;
+            priority:empty:skipped) printf 'runtime-step: part=%s seconds=0 state=empty\n' "$PART" ;;
             *) exit 1 ;;
           esac
+          printf '%s_complete=true\n' "$PART" >>"$GITHUB_OUTPUT"
 
   skill-suites-macos:
     name: Skill suites shard (${{ matrix.shard }}, ${{ matrix.os }})
@@ -3011,6 +3018,19 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
           JOBS: ${{ needs.changes.outputs.jobs }}
+          RUNTIME_PRIORITY_COMPLETE: ${{ needs.runtime-tests.outputs.priority_complete }}
+          RUNTIME_REMAINING_COMPLETE: ${{ needs.runtime-tests.outputs.remaining_complete }}
         run: |
+          set -euo pipefail
           echo "$RESULTS"
           tools/ci-aggregate --results "$RESULTS" --classifier changes --jobs "$JOBS"
+          # A matrix's combined result can be green after a leg was cancelled
+          # before acquiring a runner. Require proof from both timing steps.
+          runtime_selected="$(jq -r 'index("runtime-tests") != null' <<<"${JOBS:-[]}")"
+          if [ "$runtime_selected" = true ]; then
+            if [ "$RUNTIME_PRIORITY_COMPLETE" != true ] || [ "$RUNTIME_REMAINING_COMPLETE" != true ]; then
+              printf 'ci-aggregate: runtime-completion=missing priority=%s remaining=%s\n' \
+                "${RUNTIME_PRIORITY_COMPLETE:-missing}" "${RUNTIME_REMAINING_COMPLETE:-missing}" >&2
+              exit 1
+            fi
+          fi

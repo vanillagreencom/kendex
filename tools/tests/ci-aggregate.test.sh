@@ -976,6 +976,32 @@ runtime-source|$lane_source|runtime-tests|missing|1
 runtime-source|$lane_source|runtime-tests|success|0
 readme|$readme|runtime-tests|skipped|0
 ROWS
+
+runtime_gate() { # SELECTION RESULT PRIORITY_COMPLETION REMAINING_COMPLETION
+  local step='every needed job succeeded' jobs context results priority remaining status=0
+  jobs="$(published_jobs merge_group success "$1")"
+  results="$(results_of "runtime-tests=$2" | jq -c --arg priority "$3" --arg remaining "$4" '
+    .["runtime-tests"].outputs = ({priority_complete: $priority, remaining_complete: $remaining}
+      | with_entries(select(.value != "")))')"
+  context="$(jq -cn --argjson needs "$results" '{needs: $needs}')"
+  priority="$(gh_eval value "$context" "$(step_field "$WORKFLOW" ci "$step" RUNTIME_PRIORITY_COMPLETE)" | jq -r '. // ""')"
+  remaining="$(gh_eval value "$context" "$(step_field "$WORKFLOW" ci "$step" RUNTIME_REMAINING_COMPLETE)" | jq -r '. // ""')"
+  (cd "$ROOT" && JOBS="$jobs" RESULTS="$results" RUNTIME_PRIORITY_COMPLETE="$priority" \
+    RUNTIME_REMAINING_COMPLETE="$remaining" "$BASH" -c "$(step_field "$WORKFLOW" ci "$step" run)") \
+    >"$TMP/runtime-gate-out" 2>"$TMP/runtime-gate-err" || status=$?
+  printf '%s' "$status"
+}
+while IFS='|' read -r description selection result priority remaining expected; do
+  check "required CI $description" "$expected" "$(runtime_gate "$selection" "$result" "$priority" "$remaining")"
+done <<ROWS
+accepts both runtime completions|$lane_source|success|true|true|0
+refuses green runtime matrix without priority completion|$lane_source|success||true|1
+refuses green runtime matrix without remaining completion|$lane_source|success|true||1
+refuses green runtime matrix without either completion|$lane_source|success|||1
+refuses a cancelled runtime matrix with two completions|$lane_source|cancelled|true|true|1
+accepts an unselected runtime matrix skip|$readme|skipped|||0
+ROWS
+
 RESULTS="$(results_of skill-suites-macos-queue=missing)"
 aggregate "$AGGREGATE" "$(published_jobs merge_group success "$readme")" >/dev/null
 check "a held job missing from the needs is named" 1 \
