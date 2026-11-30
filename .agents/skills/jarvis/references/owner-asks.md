@@ -39,7 +39,7 @@ On a request without a cursor, the main reads each destination in full unless it
 A change outside the owner's console can appear on the next complete read.
 
 - A request that waits on the home's lock while a collection runs takes that collection.
-- An action's own complete read becomes the last collection, so a list the action refused as changed shows the revision the action judged.
+- An action's read becomes the last collection. A read of the ask's own mailbox keeps that collection's time; a read of every source takes the action's time. A list inside the window of that time, after a refusal, shows the revision the action judged; after the window, the list reads the sources again.
 - A Reply or Done ends the window once its send settles, so the next request reads the sources.
 
 Rows sort by original asked-at time, then identity. A cursor binds the home, view, public revision and next position. The revision covers every row, so a walk reads on through any refresh that finds the same revision. A refresh that finds a different revision invalidates the earlier cursors in either view. An accepted Done or Later invalidates cursors in both views.
@@ -68,7 +68,7 @@ The presentation receipt carries a thread that the relay confirms or reports `de
 
 ## Receipts and Later
 
-An action receipt contains `v`, `requestId`, `kind` (`accepted` or `refused`), `state` and a plain `cause`. A new action checks membership and revision against two matching complete collections. A stale revision refuses with the current request state. Reusing an identity with another payload refuses. An identical retry returns the saved receipt before testing its old revision.
+An action receipt contains `v`, `requestId`, `kind` (`accepted` or `refused`), `state` and a plain `cause`. A new action reads its ask's own mailbox twice, and the two reads must match. It reads a registered root alone. For an unregistered root, it reads every registered root to find that mailbox. The read replaces the mailbox's entry in the last complete collection, and the action checks membership and revision against the result. Where no registered root resolves to that mailbox, as after a registered move, or no saved collection holds the row, it reads every source twice. A stale revision refuses with the current request state. Reusing an identity with another payload refuses. An identical retry returns the saved receipt before testing its old revision.
 
 Later changes only main-owned visibility until the main clock reaches `until`. The row then returns with its original request time and link.
 

@@ -376,19 +376,44 @@ class Sources:
             raise Unavailable("The original mailbox read is incomplete.")
         return {"header": lines[0], "rows": [json.loads(line) for line in lines[1:] if line]}
 
-    def destination(self, target):
-        """Every overseer mailbox the destination's registered roots hold, read."""
+    def read_roots(self, target):
         roots = self.registered(target)
         if not target.host and self.session.home not in roots:
             roots.append(self.session.home)
-        mailboxes = [{"destination": target.key, "root": record["root"],
-                      "asks": [json.loads(line) for line in record["pending"].split("\n") if line],
-                      "own": record["own"], "answered": record["answered"],
-                      "outward": self.events(record["outward"])} for record in self.mailboxes(target, roots)]
-        for mailbox in mailboxes:
-            if mailbox["own"]:
-                mailbox["relay_threads"] = self.home_threads(mailbox["outward"])
-        return mailboxes
+        return roots
+
+    def destination(self, target):
+        """Every overseer mailbox the destination's registered roots hold, read."""
+        return [self.shaped(target, record, record["own"])
+                for record in self.mailboxes(target, self.read_roots(target))]
+
+    def shaped(self, target, record, own):
+        mailbox = {"destination": target.key, "root": record["root"],
+                   "asks": [json.loads(line) for line in record["pending"].split("\n") if line],
+                   "own": own, "answered": record["answered"], "outward": self.events(record["outward"])}
+        if own:
+            mailbox["relay_threads"] = self.home_threads(mailbox["outward"])
+        return mailbox
+
+    def located(self, target, root):
+        """The mailbox record ROOT names on TARGET, or None where no registration
+        holds it. A registered ROOT is read alone; any other is looked for
+        among the mailboxes every registered root resolves to."""
+        roots = self.read_roots(target)
+        candidates = [root] if root in roots else roots
+        return next((record for record in self.mailboxes(target, candidates)
+                     if root == record["root"] or root in record["aliases"]), None)
+
+    def reread(self, mailbox):
+        """MAILBOX, an entry of a complete collection, read again alone; None
+        where no declared destination's registration resolves to its root.
+        None decides no membership: a checkout moved to a new registered
+        path keeps its asks under their origin. A read of the root alone
+        cannot tell whether the home resolves to the same mailbox, so the
+        collection's own flag stands."""
+        target = self.declared(mailbox["destination"])
+        record = None if target is None else self.located(target, mailbox["root"])
+        return None if record is None else self.shaped(target, record, mailbox["own"])
 
     def home_threads(self, outward):
         if any((row.get("presentation") or {}).get("thread_ts") for row in outward["rows"]):
@@ -404,12 +429,6 @@ class Sources:
             reads = [pool.submit(self.destination, target) for target in targets]
             mailboxes = [mailbox for read in reads for mailbox in read.result()]
         return {"mailboxes": mailboxes}
-
-    def stable(self, requests):
-        first, second = self.collect(requests), self.collect(requests)
-        if digest(first) != digest(second):
-            raise Unavailable("The request sources changed during the read; refresh from the first page.")
-        return second
 
     def deliver(self, route, body, key, retry):
         """Add BODY to the conversation ROUTE names once per KEY: True once it
@@ -442,8 +461,11 @@ class Sources:
             return False
         raise source_failure("mailbox/lane-mail", target.key + ":" + route["root"], watch.child_failure("mailbox/lane-mail", result))
 
+    def declared(self, key):
+        return next((target for target in watch.destinations(self.settings) if target.key == key), None)
+
     def target(self, key):
-        target = next((target for target in watch.destinations(self.settings) if target.key == key), None)
+        target = self.declared(key)
         if target is None:
             raise Unavailable("The ask's destination is no longer declared.")
         return target
@@ -482,12 +504,7 @@ class Sources:
     def present(self, destination, root, ask_id, reserved=False):
         """Claim the original ask and send one notice from the home relay."""
         target = self.target(destination)
-        roots = self.registered(target)
-        if not target.host and self.session.home not in roots:
-            roots.append(self.session.home)
-        candidates = [root] if root in roots else roots
-        records = self.mailboxes(target, candidates)
-        record = next((record for record in records if root == record["root"] or root in record["aliases"]), None)
+        record = self.located(target, root)
         if record is None:
             raise Unavailable("The original owner mailbox is not registered on this destination.")
         root, pending = record["root"], record["pending"]
@@ -685,6 +702,14 @@ class Sources:
         return True
 
 
+def matching(read):
+    """READ's result where two runs of it match."""
+    first, second = read(), read()
+    if digest(first) != digest(second):
+        raise Unavailable("The request sources changed during the read; refresh from the first page.")
+    return second
+
+
 def presentation_outcomes(ask, close, presentation):
     if close:
         yield "resolution", close, "This ask is complete."
@@ -859,14 +884,20 @@ class OwnerAsks:
     def remember(state, source, at):
         state["collection"] = {"at": at, "source": source}
 
+    @staticmethod
+    def saved(state):
+        saved = state.get("collection")
+        if saved is not None and all("own" in mailbox for mailbox in saved["source"]["mailboxes"]):
+            return saved
+        return None
+
     def collection(self, state):
         """The last complete collection while it is younger than COLLECTION_SECONDS, else a new one.
 
         Every caller holds the home's lock, so a first page that waits on a
         running collection takes its result here."""
-        saved = state.get("collection")
-        if (saved is not None and 0 <= self.clock() - saved["at"] < COLLECTION_SECONDS
-                and all("own" in mailbox for mailbox in saved["source"]["mailboxes"])):
+        saved = self.saved(state)
+        if saved is not None and 0 <= self.clock() - saved["at"] < COLLECTION_SECONDS:
             return saved
         source = self.sources.collect(state["requests"].values())
         self.remember(state, source, self.clock())
@@ -955,6 +986,29 @@ class OwnerAsks:
                     remaining -= size
         return document
 
+    def observed(self, state, key):
+        """The time and complete source an action on row KEY is judged at.
+
+        Each mailbox read costs its own time, so two reads of every registered
+        root can outlast the action's deadline. The revision covers every row,
+        so the row's own mailbox, read again twice alike, replaces its entry
+        in the last collection, which keeps its time: no other mailbox was
+        read again. Without a saved collection holding the row, or where no
+        registration resolves to the row's root any more, every source is
+        read: only a complete read decides membership, and current() drops
+        the action records of every row it lacks."""
+        saved = self.saved(state)
+        if saved is not None:
+            mailboxes = saved["source"]["mailboxes"]
+            route = source_rows(saved["source"])[1].get(key)
+            index = next((index for index, mailbox in enumerate(mailboxes) if route is not None
+                          and (mailbox["destination"], mailbox["root"]) == (route["destination"], route["root"])), None)
+            if index is not None:
+                mailbox = matching(lambda: self.sources.reread(mailboxes[index]))
+                if mailbox is not None:
+                    return saved["at"], dict(saved["source"], mailboxes=mailboxes[:index] + [mailbox] + mailboxes[index + 1:])
+        return self.clock(), matching(lambda: self.sources.collect(state["requests"].values()))
+
     def receipt(self, request, kind, state, cause=""):
         return {"v": 1, "requestId": request["requestId"], "kind": kind, "state": state, "cause": cause}
 
@@ -969,10 +1023,10 @@ class OwnerAsks:
             # A saved delivery whose outcome is unknown. Its own delivery
             # identity settles it; the revision it was sent at has moved on.
             return self.deliver(state, previous, retry=True)
-        source = self.sources.stable(state["requests"].values())
+        at, source = self.observed(state, key)
         # The next first page lists this read, so a refusal for a changed
         # list leads to the revision it was judged at.
-        self.remember(state, source, self.clock())
+        self.remember(state, source, at)
         rows, routes, revision, now = self.current(state, source)
         row = rows.get(key)
 

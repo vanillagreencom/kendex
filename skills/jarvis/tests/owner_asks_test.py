@@ -2,7 +2,7 @@
 import argparse
 import base64
 import copy
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import itertools
 import json
@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 from urllib.request import Request, urlopen
 
-from mail_world import BASH, MailWorld, REPO, control_account, entry, listing, make_project
+from mail_world import BASH, LANE_MAIL, MailWorld, REPO, control_account, entry, listing, make_project
 
 LIB = Path(os.environ.get("JARVIS_TEST_SKILLS", str(REPO / "skills"))) / "jarvis/scripts/lib"
 os.environ["JARVIS_BASH"] = BASH
@@ -93,14 +93,18 @@ class CanonicalFixture:
     OUTCOMES entry, True, False or an exception, answers one delivery."""
     def __init__(self, home, count=1):
         self.data = projection(home, count)
-        self.collections = 0
+        self.collections = self.rereads = 0
         self.deliveries, self.outcomes = [], []
-
-    stable = owner_asks.Sources.stable
 
     def collect(self, requests=()):
         self.collections += 1
         return copy.deepcopy(self.data)
+
+    def reread(self, mailbox):
+        self.rereads += 1
+        place = mailbox["destination"], mailbox["root"]
+        return copy.deepcopy(next((entry for entry in self.data["mailboxes"]
+                                   if (entry["destination"], entry["root"]) == place), None))
 
     def deliver(self, route, body, key, retry):
         self.deliveries.append({"route": route, "body": body, "key": key, "retry": retry})
@@ -267,10 +271,10 @@ class OwnerAsksContract(unittest.TestCase):
         self.assertEqual(updated["revision"], other_view["revision"])
         snooze = self.later(updated["rows"][0], "hide-row", until=owner_asks.iso(self.now + 3600))
         self.assertEqual(snooze["kind"], "accepted")
-        self.assertEqual(self.source.collections, 5)
+        self.assertEqual((self.source.collections, self.source.rereads), (3, 2))
         with self.assertRaises(owner_asks.Unavailable):
             self.page(cursor=updated["nextCursor"])
-        self.assertEqual(self.source.collections, 5)
+        self.assertEqual(self.source.collections, 3)
 
         self.now += owner_asks.COLLECTION_SECONDS
         self.source.data = projection(str(self.home))
@@ -338,15 +342,19 @@ class OwnerAsksContract(unittest.TestCase):
         retained, = [row for row in listed["rows"] if row["what"] != removed["text"]]
         stale = self.act("reply", retained, "stale-reply", text="Yes")
         self.assertEqual((stale["kind"], stale["state"]), ("refused", "open"))
-        self.assertEqual(self.source.collections, 5)
+        self.assertEqual((self.source.collections, self.source.rereads), (3, 2))
         current = self.page()
-        self.assertEqual(self.source.collections, 5)
+        self.assertEqual(self.source.collections, 3)
         self.assertEqual(current["activeCount"], 1)
-        # A delivery settles only in a new read.
+        # A delivery settles only in a new read, so the next action reads
+        # every source twice, and the list after it takes that read.
         self.assertEqual(self.act("reply", current["rows"][0], "reply", text="Yes")["kind"], "accepted")
-        self.assertEqual(self.source.collections, 7)
+        self.assertEqual((self.source.collections, self.source.rereads), (3, 4))
+        snooze = self.later(current["rows"][0], "after-reply", until=owner_asks.iso(self.now + 3600))
+        self.assertEqual((snooze["kind"], snooze["state"]), ("accepted", "snoozed"))
+        self.assertEqual((self.source.collections, self.source.rereads), (5, 4))
         self.page()
-        self.assertEqual(self.source.collections, 8)
+        self.assertEqual(self.source.collections, 5)
 
     def test_overlapping_first_pages_share_one_collection(self):
         collecting, waiting = threading.Event(), threading.Event()
@@ -1292,6 +1300,90 @@ sys.exit(result.returncode)
         self.assertEqual({line.split("\t", 1)[0] for line in sudo_log.read_text().splitlines()}, {"overseer"})
         self.assertFalse(writes.exists())
         self.assertNotIn(b"main-linear-key", stream.read_bytes())
+
+    def test_an_action_reads_only_its_asks_own_mailbox(self):
+        # Each registered root's mailbox read takes its own time, and the reads
+        # of many roots together outlast an action's deadline. Here a source
+        # the action must not read fails after the list, as reads past that
+        # deadline do: the other roots' mailboxes, or a second destination.
+        others = [make_project(self.root / "registered" / str(index)) for index in range(4)]
+        origin = make_project(self.root / "registered/origin")
+        self.command(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                      "commit", "--allow-empty", "-m", "fixture"], origin).check_returncode()
+        linked, moved = self.root / "linked", self.root / "registered/moved"
+        self.command(["git", "worktree", "add", "-q", "-b", "linked", linked], origin).check_returncode()
+        # ssh HOST COMMAND, as watch.host_args spells it: a host that registers
+        # no folder, and answers nothing while HOST_DOWN exists.
+        host_down = self.root / "host-down"
+        self.env.update(HOST_DOWN=str(host_down))
+        self.executable("ssh", '#!' + BASH + '\n[ "$#" = 2 ] && [ "$1" = fixture ] && [ ! -e "$HOST_DOWN" ] || exit 255\n'
+                        '[ "$2" = "kendex project list --json" ] || exit 96\nprintf "[]\\n"\n')
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
+
+        @contextmanager
+        def failing(read):
+            """READ's sources fail while the action runs; a complete list fails with them."""
+            if read == "roots":
+                for folder in others:
+                    (folder / ".git").rename(folder / "git-held")
+                    (folder / ".git").write_text("gitdir: " + str(self.root / "gone") + "\n")
+            else:
+                host_down.touch()
+            try:
+                result, page = self.run_cli()
+                self.assertEqual((result.returncode, page["kind"]), (1, "unavailable"))
+                yield
+            finally:
+                if read == "roots":
+                    for folder in others:
+                        (folder / ".git").unlink()
+                        (folder / "git-held").rename(folder / ".git")
+                else:
+                    host_down.unlink()
+
+        def listed(question, view="active"):
+            result, page = self.run_cli(view=view)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            row, = [row for row in page["rows"] if row["what"] == question]
+            return row
+
+        asks = {name: self.mail(origin, "ask", name + " question", "--to", "owner", "--options", "a,b", "--reserved")
+                for name in ("reply", "done", "closed", "linked", "unregistered", "moved")}
+        # A row's own mailbox read alone answers, except where no registered
+        # root resolves to it any more: there only a complete read decides.
+        cases = [("reply", "reply", "Second option", "roots", ("accepted", "open")),
+                 ("done", "done", "Merged", "roots", ("accepted", "checking")),
+                 ("closed", "reply", "Too late", "roots", ("refused", None)),
+                 # Only a linked worktree of the origin is registered, so its
+                 # mailbox is found through the registered roots' aliases.
+                 ("linked", "reply", "Through the worktree", "host", ("accepted", "open")),
+                 ("unregistered", "reply", "Nowhere", None, ("refused", None)),
+                 # The checkout moved to a new registered path after the list,
+                 # with the row snoozed: it keeps its identity and its snooze.
+                 ("moved", "reply", "After the move", None, ("accepted", "snoozed"))]
+        for name, action, text, read, outcome in cases:
+            with self.subTest(ask=name):
+                self.registry.write_text(listing(self.home, *others, entry(linked, main=origin) if name == "linked" else origin))
+                view = "active"
+                if name == "moved":
+                    result, later = self.act_cli("later", listed(name + " question"), "moved-later",
+                                                 until=owner_asks.iso(time.time() + 3600))
+                    self.assertEqual((result.returncode, later.get("kind"), later.get("state")), (0, "accepted", "snoozed"))
+                    view = "snoozed"
+                row = listed(name + " question", view)
+                if name == "closed":
+                    self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", asks[name]], origin).check_returncode()
+                if name == "unregistered":
+                    self.register(self.registry, self.home, *others)
+                if name == "moved":
+                    origin.rename(moved)
+                    self.register(self.registry, self.home, *others, moved)
+                with failing(read) if read else nullcontext():
+                    result, receipt = self.act_cli(action, row, name, text=text)
+                self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")), (0, *outcome), result.stderr)
+        answers = [(envelope["re"], envelope["text"]) for envelope in self.box(moved, "to-lane") if envelope["kind"] == "answer"]
+        self.assertEqual(answers, [(asks["reply"], "Second option"), (asks["done"], owner_asks.DONE_CLAIM + "\n\nMerged"),
+                                   (asks["linked"], "Through the worktree"), (asks["moved"], "After the move")])
 
     def test_failed_answer_runs_none_of_its_text(self):
         # A host whose answer send fails before it reads the owner's text,
