@@ -4820,7 +4820,7 @@ fn a_retired_transfer_preserves_the_only_recovery_pane_when_its_runner_never_ans
         assert_eq!(report["intent"]["observation"]["note"], note, "{report}");
         assert_eq!(report["intent"]["observation"]["cause"], cause, "{report}");
         assert_eq!(report["intent"]["observation"]["retired"], true, "{report}");
-        assert_eq!(server.panes(), [prior.clone()], "{report}");
+        assert_eq!(server.panes(), std::slice::from_ref(&prior), "{report}");
         // Closing the sole pane would respawn its original command in place.
         assert!(server.pane_dead(&prior), "{report}");
         assert!(!live(identity.pid), "{report}");
