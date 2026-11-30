@@ -199,7 +199,7 @@ if [[ "${1:-}" != path && "${1:-}" != exists && -f "$GITHUB_REPO_LIB" && -f "$GI
   # shellcheck source=../../github/scripts/lib/repo-settings.sh
   source "$GITHUB_SETTINGS_LIB"
 fi
-if [[ "${1:-}" != path && "${1:-}" != exists ]] && ! declare -F kendex_github_origin_candidate >/dev/null; then
+if [[ "${1:-}" != path && "${1:-}" != exists ]] && ! declare -F kendex_github_lane_origin >/dev/null; then
   # shellcheck source=lib/gh-origin.sh
   source "$SCRIPT_DIR/lib/gh-origin.sh"
 fi
@@ -571,11 +571,16 @@ github_enterprise_selected() ( # HOST
 # of an unreadable origin according to the operation's own proof contract.
 github_ownership_repo() {
   if [[ -z "$GITHUB_ORIGIN_STATUS" ]]; then
-    local candidate="" host="" rc=0
-    candidate="$(kendex_github_origin_candidate "$PROJECT_ROOT" configured 2>&1)" || rc=$?
+    local candidate="" host="" rc=0 lane=0
+    if declare -F kendex_github_lane_auth >/dev/null 2>&1 && kendex_github_lane_auth; then
+      lane=1
+      candidate="$(kendex_github_lane_origin "$PROJECT_ROOT" 2>&1)" || rc=$?
+    else
+      candidate="$(kendex_github_origin_candidate "$PROJECT_ROOT" configured 2>&1)" || rc=$?
+    fi
     if [[ "$rc" == 0 ]]; then
       host="${candidate%%/*}"
-      if ! kendex_github_cloud_host "$host"; then
+      if [[ "$lane" == 0 ]] && ! kendex_github_cloud_host "$host"; then
         GITHUB_ORIGIN_ERROR="$(github_enterprise_selected "$host" 2>&1)" || rc=$?
       fi
     elif [[ "$rc" == 2 ]]; then

@@ -16082,7 +16082,14 @@ fn a_confined_launch_requires_the_runtime_directory_and_app_token_file() {
         report["intent"]["observation"]["cause"], "grant-runtime-overlap",
         "{report}"
     );
+    assert_eq!(world.server.panes().len(), 1);
+}
 
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_launch_refuses_an_overlapping_git_exec_directory() {
+    let world = Confined::new();
+    let cwd = world.runner.state_dir();
     let competing_git = world.runner.tools.as_ref().unwrap().join("git");
     for (item, original) in [
         ("KEN-GIR", world.dir.path().join("rt")),
@@ -16090,14 +16097,17 @@ fn a_confined_launch_requires_the_runtime_directory_and_app_token_file() {
     ] {
         let exec_alias = world.dir.path().join(item);
         std::os::unix::fs::symlink(original, &exec_alias).unwrap();
+        let probe = cwd.join(format!("probed-{item}"));
         write_executable(
             &competing_git,
             format!(
-                "#!/bin/sh\nif [ \"${{1:-}}\" = --exec-path ]; then printf '%s\\n' '{}'; exit 0; fi\nPATH=\"${{PATH#*:}}\" exec git \"$@\"\n",
+                "#!/bin/sh\nif [ \"${{1:-}}\" = --exec-path ]; then touch '{}'; printf '%s\\n' '{}'; exit 0; fi\nPATH=\"${{PATH#*:}}\" exec git \"$@\"\n",
+                probe.display(),
                 exec_alias.display()
             ),
         );
         let report = effect_report(&world.runner.op_fleet(&launch_request(item, cwd)));
+        assert!(probe.is_file(), "pinned Git was never asked: {report}");
         assert_eq!(report["intent"]["outcome"], "failed", "{report}");
         assert_eq!(
             report["intent"]["observation"]["cause"], "grant-runtime-overlap",

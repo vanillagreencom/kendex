@@ -58,6 +58,8 @@ set -euo pipefail
 printf '%s\n' "$*" >>"$GH_LOG"
 case "${1:-}:${2:-}" in
   api:installation/repositories) echo 1 ;;
+  pr:list)
+    [[ -z "${GH_REPO_LOG:-}" ]] || printf '%s|%s\n' "${GH_HOST:-}" "${GH_REPO:-}" >>"$GH_REPO_LOG" ;;
   api:repos/*)
     if [[ "${GH_HOST:-}" != github.com || "$2" != "repos/$GH_SLUG" ]]; then
       printf 'foreign\n'
@@ -155,6 +157,45 @@ refusal_rc=0
 assert_eq "$refusal_rc|$(cat "$TMP_ROOT/out")" "2|" "confined default branch refuses instead of using origin/HEAD"
 assert_eq "$(grep -cF 'Not Found (HTTP 404)' "$TMP_ROOT/err")" 1 "default branch retains the native App API refusal"
 assert_eq "$(grep -c '^pr list ' "$GH_LOG" || true)" 0 "a refused default branch performs no merge lookup"
+
+echo "=== confined default and merge reads share the resolved repository ==="
+git -C "$MAIN" config url.https://github.com/.insteadOf lane-https:
+while IFS='|' read -r origin_case remote extra push rc_want repo error; do
+  git -C "$MAIN" config --replace-all remote.origin.url "${remote//NATIVE/$TMP_ROOT/origin.git}"
+  [[ "$extra" == - ]] || git -C "$MAIN" config --add remote.origin.url "$extra"
+  git -C "$MAIN" config --unset-all remote.origin.pushurl || true
+  [[ "$push" == - ]] || git -C "$MAIN" config remote.origin.pushurl "$push"
+  : >"$GH_LOG"
+  : >"$TMP_ROOT/repo-log"
+  rc=0
+  (
+    cd "$MAIN"
+    unset WORKTREE_DEFAULT_BRANCH
+    gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$origin_case" "$(command -v git)" "$TMP_ROOT/bin/gh" "$TMP_ROOT/projected" || exit 1
+    GIT_ALLOW_PROTOCOL=file GH_HOST=foreign.example GH_REPO=other/place GITHUB_REPOSITORY=other/place \
+      GH_LOG="$GH_LOG" GH_REPO_LOG="$TMP_ROOT/repo-log" GH_SLUG=acme/widgets GH_DEFAULT=develop \
+      "$WORKTREE_SCRIPT" merged lonely
+  ) >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+  assert_eq "$rc" "$rc_want" "$origin_case: merged result"
+  if [[ "$repo" == yes ]]; then
+    assert_eq "$(grep -c '^api repos/acme/widgets ' "$GH_LOG" || true)" 1 "$origin_case: explicit repository default branch"
+    assert_eq "$(cat "$TMP_ROOT/repo-log")" 'github.com|github.com/acme/widgets' "$origin_case: merge lookup is scoped to the same repository"
+    assert_eq "$(grep -c '^pr list .*--base develop ' "$GH_LOG" || true)" 1 "$origin_case: merge lookup uses the resolved default branch"
+  else
+    assert_eq "$(cat "$GH_LOG")" "" "$origin_case: no App or GitHub repository call"
+  fi
+  if [[ "$error" != - ]]; then
+    assert_eq "$(grep -cF "$error" "$TMP_ROOT/err" || true)" 1 "$origin_case: origin ambiguity survives the reader"
+  fi
+done <<'ROWS'
+mirror|https://github.com/acme/widgets.git|-|-|1|yes|-
+fetch-alias|lane-https:acme/widgets.git|-|-|1|yes|-
+push-alias|NATIVE|-|lane-https:acme/widgets.git|1|yes|-
+extra-configured|NATIVE|https://github.com/acme/widgets.git|-|1|yes|-
+case-alias|https://github.com/acme/widgets.git|https://github.com/ACME/WIDGETS.git|-|1|yes|-
+ambiguous|NATIVE|https://github.com/acme/widgets.git|https://github.com/other/place.git|2|no|github-origin: ambiguous
+native|NATIVE|-|-|1|no|-
+ROWS
 
 # --- the rows -------------------------------------------------------------------
 # Every row runs one verb in the main checkout with the row's environment and

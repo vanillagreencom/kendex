@@ -43,6 +43,90 @@ kendex_github_origin_candidate() { # ROOT configured|effective
   kendex_github_url_candidate "${url%%$'\n'*}"
 }
 
+# The config's NUL records distinguish one malformed URL from two URLs.
+_kendex_github_configured_origin_urls() { # ROOT
+  local record url seen=0
+  while IFS= read -r -d '' record; do
+    case "$record" in
+      0) return 0 ;;
+      1) [[ "$seen" == 0 ]]; return ;;
+      *$'\n'*)
+        url="${record#*$'\n'}"
+        [[ -n "$url" && "$url" != *$'\n'* ]] || return 2
+        printf '%s\n' "$url"
+        seen=1 ;;
+      *) return 2 ;;
+    esac
+  done < <(
+    local status=0
+    git -C "$1" config --null --get-regexp '^remote\.origin\.(url|pushurl)$' 2>/dev/null || status=$?
+    printf '%s\0' "$status"
+  )
+  return 2
+}
+
+# Identity for confined worktree API reads. Preserve the forge through a
+# native mirror and recognize GitHub through an effective alias. Fetch and
+# push each supply their own effective URLs; the dispatchers still judge
+# the transport for the operation they actually execute.
+# 0 prints github.com/OWNER/NAME, 1 is native or absent, 2 refuses the read.
+kendex_github_lane_origin() { # ROOT
+  local root="$1" source urls configured status=0 missing=0 identity="" key="" candidate normalized url
+  local -a args
+  if ! configured="$(_kendex_github_configured_origin_urls "$root")"; then
+    echo 'github-origin: unreadable source=configured' >&2
+    return 2
+  fi
+  for source in configured fetch push; do
+    if [[ "$source" == configured ]]; then
+      [[ -n "$configured" ]] || continue
+      urls="$configured"
+    else
+      args=(remote get-url --all)
+      [[ "$source" != push ]] || args+=(--push)
+      status=0
+      urls="$(LC_ALL=C git -C "$root" "${args[@]}" -- origin 2>&1)" || status=$?
+      if [[ "$status" == 2 && -z "$configured" && "$urls" == "error: No such remote 'origin'" ]]; then
+        missing=$((missing + 1))
+        continue
+      fi
+      if [[ "$status" != 0 || -z "$urls" ]]; then
+        printf 'github-origin: unreadable source=%s\n' "$source" >&2
+        return 2
+      fi
+    fi
+    while IFS= read -r url; do
+      status=0
+      candidate="$(kendex_github_url_candidate "$url" 2>/dev/null)" || status=$?
+      case "$status" in
+        0) ;;
+        1) continue ;;
+        *) printf 'github-origin: unreadable source=%s\n' "$source" >&2; return 2 ;;
+      esac
+      if [[ "${candidate%%/*}" != github.com ]]; then
+        if kendex_github_cloud_host "${candidate%%/*}"; then
+          echo 'github-origin: unsupported-app-host' >&2
+          return 2
+        fi
+        continue
+      fi
+      normalized="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$candidate")" || return 2
+      if [[ -z "$identity" ]]; then
+        identity="$candidate" key="$normalized"
+      elif [[ "$normalized" != "$key" ]]; then
+        echo 'github-origin: ambiguous' >&2
+        return 2
+      fi
+    done <<<"$urls"
+  done
+  if [[ "$missing" == 1 ]]; then
+    echo 'github-origin: unreadable source=effective' >&2
+    return 2
+  fi
+  [[ -n "$identity" ]] || return 1
+  printf '%s\n' "$identity"
+}
+
 # Print the normalized identity of one selected Git URL.
 kendex_github_url_candidate() { # URL
   local url="$1" host="" slug="" ssh_config="" line="" rc=0

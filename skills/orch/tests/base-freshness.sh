@@ -41,6 +41,7 @@ done
 case "${1:-}:${2:-}" in
   api:installation/repositories) echo 1 ;;
   api:repos/*/rules/branches/*)
+    if [[ -n "${STUB_POLICY_LOG:-}" ]]; then printf '%s\n' "$2" >>"$STUB_POLICY_LOG"; fi
     [[ "${STUB_RULES:-}" != refused ]] || { echo 'gh: Resource not accessible by integration (HTTP 403)' >&2; exit 1; }
     [[ "${STUB_RULES:-}" != fail ]] || { echo 'gh: HTTP 502' >&2; exit 1; }
     jq -r "$jq_filter" <<<"${STUB_RULES:-[]}"
@@ -167,32 +168,69 @@ ROWS
 git -C "$WT" checkout -q issue-42
 rm -f -- "$WT/.git/kendex-base-policy"
 
-# The same working transport stays native when the configured origin is
-# local. A GitHub origin instead requires the current policy over its cache.
+# Git identifies the fetch and push endpoints independently. The policy
+# fixture redirects only the actual GitHub fetch to the bare repo.
 git -C "$WT" checkout -q queue-case
 printf 'main queue\n' >"$WT/.git/kendex-base-policy"
 printf 'ghs_synthetic-base-reader\n' >"$TMP_ROOT/projected"
+cat >"$TMP_ROOT/bin/lane-git" <<'STUB'
+#!/usr/bin/env bash
+args=("$@")
+while [[ "${1:-}" == -C || "${1:-}" == -c ]]; do shift 2; done
+case "${1:-}:${2:-}" in
+  remote:get-url)
+    if [[ "${STUB_UNREAD_PUSH:-0}" == 1 ]]; then
+      for arg in "$@"; do [[ "$arg" != --push ]] || exit 73; done
+    fi ;;
+  fetch:*)
+    if [[ "${GIT_TERMINAL_PROMPT:-}" == 0 ]]; then
+      echo app >>"$STUB_FETCH_LOG"
+      exec "$REAL_GIT" -C "$STUB_WT" fetch --no-tags --no-recurse-submodules "$STUB_ORIGIN" "${args[${#args[@]}-1]}"
+    fi
+    echo native >>"$STUB_FETCH_LOG" ;;
+esac
+exec "$REAL_GIT" "${args[@]}"
+STUB
+chmod +x "$TMP_ROOT/bin/lane-git"
 confined_read() (
-  gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$1" "$(command -v git)" "$TMP_ROOT/bin/gh" "$TMP_ROOT/projected" || exit 1
-  STUB_RULES=refused WORKTREE_DEFAULT_BRANCH=main "$BF" "$WT"
+  export REAL_GIT STUB_WT="$WT" STUB_ORIGIN="$ORIGIN" STUB_POLICY_LOG="$TMP_ROOT/policy-log" STUB_FETCH_LOG="$TMP_ROOT/fetch-log"
+  gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$1" "$TMP_ROOT/bin/lane-git" "$TMP_ROOT/bin/gh" "$TMP_ROOT/projected" || exit 1
+  GH_HOST=foreign.example GH_REPO=foreign.example/other/repo GITHUB_REPOSITORY=other/repo \
+    STUB_RULES="$2" WORKTREE_DEFAULT_BRANCH=main "$BF" "$WT"
 )
-code=0
-out="$(confined_read native 2>"$TMP_ROOT/err")" || code=$?
-assert_eq "$code|$(jq -r '[.policy, .reading, .fresh] | join(" ")' <<<"$out")" "4|no-queue behind false" \
-  "a confined native base is stale after a successful fetch"
-assert_eq "$(cat "$TMP_ROOT/err")" "" "a configured local origin never asks the GitHub policy reader"
-
-github_origin=https://github.com/fixture/repo.git
-git -C "$WT" config "url.$ORIGIN.insteadOf" "$github_origin"
-git -C "$WT" remote set-url origin "$github_origin"
-code=0
-out="$(confined_read github 2>"$TMP_ROOT/err")" || code=$?
-err="$(cat "$TMP_ROOT/err")"
-assert_eq "$code|$out" "1|" "confined policy refusal yields no stale or fresh result"
-assert_contains "$err" "Resource not accessible by integration (HTTP 403)" "base freshness preserves the App refusal"
-assert_contains "$err" "base-freshness: policy-unreadable ref=origin/main" "base freshness names the unreadable policy"
+github_url=https://github.com/fixture/repo.git
+git -C "$WT" config url.https://github.com/.insteadOf lane-https:
+git -C "$WT" config "url.$ORIGIN.insteadOf" "$github_url"
+git -C "$WT" config --add "url.$ORIGIN.insteadOf" lane-push:fixture/repo.git
+git -C "$WT" config url.https://github.com/.pushInsteadOf lane-push:
+git -C "$WT" config url.https://github.com/other/repo.git.insteadOf https://github.com/fixture/conflict.git
+while IFS='|' read -r name remote push unreadable rules transport code_want api key; do
+  git -C "$WT" remote set-url origin "${remote//NATIVE/$ORIGIN}"
+  git -C "$WT" config --unset-all remote.origin.pushurl || true
+  [[ "$push" == - ]] || git -C "$WT" config remote.origin.pushurl "$push"
+  : >"$TMP_ROOT/policy-log"
+  : >"$TMP_ROOT/fetch-log"
+  code=0
+  out="$(STUB_UNREAD_PUSH="$unreadable" confined_read "$name" "$rules" 2>"$TMP_ROOT/err")" || code=$?
+  assert_eq "$code|$(cat "$TMP_ROOT/fetch-log")|$(cat "$TMP_ROOT/policy-log")" "$code_want|$transport|$api" \
+    "$name: selected fetch transport and explicit policy endpoint"
+  if [[ "$code_want" == 4 ]]; then
+    assert_eq "$(jq -r '[.policy, .reading, .fresh] | join(" ")' <<<"$out")" "no-queue behind false" "$name: native stale result"
+  else
+    assert_eq "$out" "" "$name: unreadable policy yields no freshness result"
+    assert_contains "$(cat "$TMP_ROOT/err")" "$key" "$name: original refusal is preserved"
+  fi
+done <<'ROWS'
+native|NATIVE|-|0|refused|native|4||-
+mirror|https://github.com/fixture/repo.git|-|0|[]|native|4|repos/fixture/repo/rules/branches/main|-
+fetch-alias|lane-https:fixture/repo.git|-|0|refused|app|1|repos/fixture/repo/rules/branches/main|Resource not accessible by integration (HTTP 403)
+push-url|NATIVE|lane-https:fixture/repo.git|0|refused|native|1|repos/fixture/repo/rules/branches/main|Resource not accessible by integration (HTTP 403)
+push-rewrite|lane-push:fixture/repo.git|-|0|refused|native|1|repos/fixture/repo/rules/branches/main|Resource not accessible by integration (HTTP 403)
+ambiguous|https://github.com/fixture/conflict.git|-|0|refused|app|1||github-origin: ambiguous
+unreadable-push|NATIVE|-|1|refused|native|1||github-origin: unreadable source=push
+ROWS
+assert_eq "$(cat "$WT/.git/kendex-base-policy")" 'main queue' "confined origins leave the non-lane policy cache alone"
 git -C "$WT" remote set-url origin "$ORIGIN"
-git -C "$WT" config --unset-all "url.$ORIGIN.insteadOf"
 git -C "$WT" checkout -q issue-42
 rm -f -- "${WT:?}/.git/kendex-base-policy"
 

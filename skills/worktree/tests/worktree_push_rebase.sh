@@ -1569,7 +1569,10 @@ cat >"$ROOT/bin/lane-gh" <<'STUB'
 #!/usr/bin/env bash
 case "$1 $2" in
   'api installation/repositories') echo 1 ;;
-  'api repos/'*'/rules/branches/'*) echo 'gh: Resource not accessible by integration (HTTP 403)' >&2; exit 1 ;;
+  'api repos/'*'/rules/branches/'*)
+    printf '%s\n' "$2" >>"$POLICY_LOG"
+    echo 'gh: Resource not accessible by integration (HTTP 403)' >&2
+    exit 1 ;;
   *) exit 4 ;;
 esac
 STUB
@@ -1579,26 +1582,36 @@ original_remote="$(remote_oid origin)"
 confined_push() (
   cd "$MAIN"
   gh_stub_lane_bind "$ROOT/kendex-lane-github-$1" "$(command -v git)" "$ROOT/bin/lane-gh" "$ROOT/projected" || exit 1
-  WORKTREE_DEFAULT_BRANCH=main "$WORKTREE_SCRIPT" push "$WT" --set-upstream
+  GIT_ALLOW_PROTOCOL=file POLICY_LOG="$ROOT/policy-log" WORKTREE_DEFAULT_BRANCH=main "$WORKTREE_SCRIPT" push "$WT" --set-upstream
 )
 native_origin="$(git -C "$MAIN" remote get-url origin)"
 github_origin=https://github.com/fixture/repo.git
 git -C "$MAIN" config "url.$native_origin.insteadOf" "$github_origin"
-git -C "$MAIN" remote set-url origin "$github_origin"
-rc=0
-confined_push github >"$ROOT/out" 2>"$ROOT/err" || rc=$?
-assert_eq "$rc" 1 "confined policy refusal stops the actual worktree push"
-assert_eq "$(grep -cF 'Resource not accessible by integration (HTTP 403)' "$ROOT/err")" 1 "worktree push reports the App refusal"
-assert_eq "$(grep -c '^worktree-push-base-policy-unreadable:' "$ROOT/err")" 1 "worktree push names the unreadable policy"
-assert_eq "$(git -C "$WT" rev-parse HEAD)|$(remote_oid origin)" "$original_head|$original_remote" "App refusal leaves both tips as they were"
-
+git -C "$MAIN" config url.https://github.com/.insteadOf lane-https:
+for origin_case in mirror separate-push; do
+  if [[ "$origin_case" == mirror ]]; then
+    git -C "$MAIN" remote set-url origin "$github_origin"
+  else
+    git -C "$MAIN" remote set-url origin "$native_origin"
+    git -C "$MAIN" config remote.origin.pushurl lane-https:fixture/repo.git
+  fi
+  : >"$ROOT/policy-log"
+  rc=0
+  confined_push "$origin_case" >"$ROOT/out" 2>"$ROOT/err" || rc=$?
+  assert_eq "$rc|$(cat "$ROOT/policy-log")" '1|repos/fixture/repo/rules/branches/main' "$origin_case: the required explicit App policy stops publication"
+  assert_eq "$(grep -cF 'Resource not accessible by integration (HTTP 403)' "$ROOT/err")" 1 "$origin_case: worktree push reports the App refusal"
+  assert_eq "$(grep -c '^worktree-push-base-policy-unreadable:' "$ROOT/err")" 1 "$origin_case: worktree push names the unreadable policy"
+  assert_eq "$(git -C "$WT" rev-parse HEAD)|$(remote_oid origin)" "$original_head|$original_remote" "$origin_case: App refusal preserves both tips"
+done
+git -C "$MAIN" config --unset-all remote.origin.pushurl
 git -C "$MAIN" remote set-url origin "$native_origin"
+: >"$ROOT/policy-log"
 rc=0
 confined_push native >"$ROOT/out" 2>"$ROOT/err" || rc=$?
 rebased_head="$(git -C "$WT" rev-parse HEAD)"
 behind="$(git -C "$WT" rev-list --count HEAD..origin/main)"
 assert_eq "$rc|$behind|$(remote_oid origin)" "0|0|$rebased_head" "the same confined branch rebases and publishes through a native origin"
-assert_eq "$(grep -cF 'Resource not accessible by integration' "$ROOT/err")" 0 "native publication never asks for GitHub policy"
+assert_eq "$(cat "$ROOT/policy-log")" "" "native publication never asks for GitHub policy"
 
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
