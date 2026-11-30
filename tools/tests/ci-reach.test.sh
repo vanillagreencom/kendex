@@ -17,13 +17,29 @@ TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REACH="$ROOT/tools/ci-reach"
 # A suite belongs to orch-rest; its change selects that shard and the lanes
 # every measured class runs, without selecting UI or orch-state.
-printf '%s\n' skills/orch/tests/resolve-base-branch.sh >"$TMP/paths"
+suite_change=skills/orch/tests/resolve-base-branch.sh
+# An install record selects no suite shard, the cheapest selection a measured
+# class makes: the rows whose answer turns on ci-reach's CI rule alone use it.
+install_record=.kendex-lock.json
 
-reach() { # CLASS NAMES — the answer lines, then `exit=N`
+reach() { # CLASS PATHS NAMES — the answer lines, then `exit=N`
   local status=0 out
-  out="$(QUEUE_REACH_CLASS="$1" QUEUE_REACH_DOCS_ONLY=false QUEUE_REACH_PATHS="$TMP/paths" \
-    "$REACH" <<<"$2" 2>"$TMP/err")" || status=$?
+  printf '%s\n' "$2" >"$TMP/paths$ROW_TAG"
+  out="$(QUEUE_REACH_CLASS="$1" QUEUE_REACH_DOCS_ONLY=false QUEUE_REACH_PATHS="$TMP/paths$ROW_TAG" \
+    "$REACH" <<<"$3" 2>"$TMP/err$ROW_TAG")" || status=$?
   printf '%s\nexit=%s' "$out" "$status"
+}
+row() { # DESC EXPECTED CLASS PATHS NAMES
+  check "$1" "$2" "$(reach "$3" "$4" "$5")"
+}
+refused_row() {
+  check "a class the selector refuses is refused" "${nl}exit=2" "$(reach bogus "$suite_change" "$orch_rest")"
+  if grep -q '^ci-reach: cause=selection-refused' "$TMP/err$ROW_TAG" &&
+    grep -q '^ci-job-set: cause=unknown-class' "$TMP/err$ROW_TAG"; then
+    ok "the refusal names the selector's cause"
+  else
+    bad "the refusal names the selector's cause ($(cat "$TMP/err$ROW_TAG"))"
+  fi
 }
 
 nl='
@@ -36,36 +52,30 @@ bot="Bot instructions"
 unmapped="Classify the diff"
 mac_rest="Skill suites shard (orch-rest, macos-latest)"
 mac_mail="Skill suites shard (mailbox, macos-latest)"
-
-check "each check answered by its lane or shard, CI by the others" \
-  "within $orch_rest${nl}outside $ui${nl}outside $oversee${nl}within $bot${nl}within $macos${nl}within $mac_rest${nl}outside $mac_mail${nl}within CI${nl}exit=0" \
-  "$(reach micro "$orch_rest$nl$ui$nl$oversee$nl$bot$nl$macos$nl$mac_rest$nl$mac_mail$nl$unmapped${nl}CI")"
-printf '%s\n' .kendex-lock.json >"$TMP/paths"
-check "an install record selects no suite shard" \
-  "outside $orch_rest${nl}outside $oversee${nl}outside CI${nl}exit=0" \
-  "$(reach micro "$orch_rest$nl$oversee${nl}CI")"
 # Every merge group runs Preflight and Markdown, so a failure of either is
 # within whatever the change selects, and so is CI beside it.
 preflight="Preflight (diff-scoped deterministic checks)"
 markdown="Markdown (shape + references)"
-check "Preflight and Markdown are within every change, and CI beside them" \
-  "within $preflight${nl}within $markdown${nl}outside $oversee${nl}within CI${nl}exit=0" \
-  "$(reach micro "$preflight$nl$markdown$nl$oversee${nl}CI")"
-printf '%s\n' skills/orch/SKILL.md .agents/skills/orch/SKILL.md >"$TMP/paths"
-check "Cargo check names follow their crate in the selected Linux matrix" \
+
+# Each row runs the real tools/ci-job-set once, so the rows run beside each
+# other.
+row_spawn row "each check answered by its lane or shard, CI by the others" \
+  "within $orch_rest${nl}outside $ui${nl}outside $oversee${nl}within $bot${nl}within $macos${nl}within $mac_rest${nl}outside $mac_mail${nl}within CI${nl}exit=0" \
+  micro "$suite_change" "$orch_rest$nl$ui$nl$oversee$nl$bot$nl$macos$nl$mac_rest$nl$mac_mail$nl$unmapped${nl}CI"
+row_spawn row "Cargo check names follow their crate in the selected Linux matrix" \
   "within Cargo kendex-core (Linux)${nl}outside Cargo kendex-app (Linux)${nl}exit=0" \
-  "$(reach small "Cargo kendex-core (Linux)${nl}Cargo kendex-app (Linux)")"
-printf '%s\n' skills/orch/tests/resolve-base-branch.sh >"$TMP/paths"
-check "CI outside where every other failed check is" \
-  "outside $ui${nl}outside $oversee${nl}outside CI${nl}exit=0" \
-  "$(reach micro "$ui$nl$oversee${nl}CI")"
-check "no answer for a check no job maps to, nor for CI beside it" \
-  "${nl}exit=0" "$(reach micro "$unmapped${nl}CI")"
-check "no answer for CI alone" "${nl}exit=0" "$(reach micro CI)"
-check "a class the selector refuses is refused" "${nl}exit=2" "$(reach bogus "$orch_rest")"
-grep -q '^ci-reach: cause=selection-refused' "$TMP/err" &&
-  grep -q '^ci-job-set: cause=unknown-class' "$TMP/err" &&
-  ok "the refusal names the selector's cause" || bad "the refusal names the selector's cause ($(cat "$TMP/err"))"
+  small "skills/orch/SKILL.md$nl.agents/skills/orch/SKILL.md" "Cargo kendex-core (Linux)${nl}Cargo kendex-app (Linux)"
+row_spawn row "an install record selects no suite shard, and CI is outside where every other failed check is" \
+  "outside $orch_rest${nl}outside $oversee${nl}outside CI${nl}exit=0" \
+  micro "$install_record" "$orch_rest$nl$oversee${nl}CI"
+row_spawn row "Preflight and Markdown are within every change, and CI beside them" \
+  "within $preflight${nl}within $markdown${nl}outside $oversee${nl}within CI${nl}exit=0" \
+  micro "$install_record" "$preflight$nl$markdown$nl$oversee${nl}CI"
+row_spawn row "no answer for a check no job maps to, nor for CI beside it" \
+  "${nl}exit=0" micro "$install_record" "$unmapped${nl}CI"
+row_spawn row "no answer for CI alone" "${nl}exit=0" micro "$install_record" CI
+row_spawn refused_row
+rows_join
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
