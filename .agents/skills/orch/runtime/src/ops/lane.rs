@@ -2635,7 +2635,7 @@ pub(super) fn record_launch_outcome(
             let unrooted = before.mail_host().is_some()
                 && !before.mail_root_confirmed
                 && selection.as_ref().is_some_and(|s| !s.relaunch)
-                && harness_unstarted(intent.phase.as_ref());
+                && failed_before_harness(intent);
             let lane = lane_doc_mut(path, doc, index)?;
             record::set(lane, "status", LaneStatus::Stopped.word());
             if pane_gone && pane_only {
@@ -2670,12 +2670,18 @@ pub(super) fn record_launch_outcome(
     Ok(())
 }
 
-/// Whether a hosted launch's last recorded phase precedes any harness on
-/// its host: none recorded, or its provider's `start` or `create` asked. A
-/// window opening or the detached harness's start (`host-exec`) may have
-/// run one.
-fn harness_unstarted(phase: Option<&Phase>) -> bool {
-    match phase {
+/// Whether a hosted launch's failure is its own answer at a phase before
+/// any harness on its host: no hold before it (`not-started`), and its last
+/// recorded phase none, or its provider's `start` or `create` asked. A
+/// launch held at such a step with its answer lost (`<step>-unknown`),
+/// which a close settles `failed`, keeps its pending root: that close reads
+/// the box `unread` with `root-pending`, as for any pending root. A window opening
+/// or the detached harness's start (`host-exec`) may have run a harness.
+fn failed_before_harness(intent: &Intent) -> bool {
+    if intent.outcome != Outcome::NotStarted {
+        return false;
+    }
+    match intent.phase.as_ref() {
         None => true,
         Some(Phase::Preparing { step, .. }) => {
             step == state::HOST_START || step == state::HOST_CREATE
