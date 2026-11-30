@@ -4651,6 +4651,38 @@ fn a_local_walk_without_room_reports_why_the_provider_occupancy_was_unread() {
     }
 }
 
+#[test]
+fn a_terminal_local_pi_walk_keeps_the_unread_occupancy_marker() {
+    let mut world = World::new(&[
+        (
+            "ORCH_LANE_PREFERENCE",
+            "pi@local:anthropic/claude-opus-5-5:high",
+        ),
+        ("ORCH_LANE_HOST", "provider-x"),
+    ]);
+    world.write_fleet(Vec::new(), None);
+    world.plant_host_listing("provider-x", &[]);
+    world.refuse_accounts("provider-x", 1);
+    let out = world
+        .command()
+        .args(["lane", "walk", "--fleet", "--source-harness", "pi"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        reply["refusal"]["key"],
+        json!("account-unjudged"),
+        "{reply}"
+    );
+    let fields = reply["refusal"]["fields"].as_array().unwrap();
+    assert!(fields.contains(&json!(["cause", "unmeasured"])), "{reply}");
+    assert!(
+        fields.contains(&json!(["cross_repo_lanes", "unread"])),
+        "{reply}"
+    );
+}
+
 /// The host fixture's `accounts` answer for `host`, its lines as given.
 fn answer_accounts(world: &World, host: &str, lines: &str) {
     let path = world.path().join("lane-host.json");
@@ -4694,82 +4726,33 @@ fn the_next_hosted_placement_reads_the_other_repositories_new_lanes() {
 }
 
 #[test]
-fn a_failed_occupancy_refresh_keeps_only_valid_cached_usage_and_admission() {
-    for (ttl, reset, reuse) in [
-        ("300", now() + 3600, true),
-        ("0", now() + 3600, false),
-        ("300", now() - 60, false),
-    ] {
-        let mut world = World::new(&[
-            ("ORCH_LANE_HOST", "provider-x"),
-            ("ORCH_LANE_PREFERENCE", "claude:fable:high"),
-            ("AGENT_RUNTIME_USAGE_TTL", ttl),
-        ]);
-        std::os::unix::fs::symlink(
-            account_fixtures().join("kendex-launch/kendex"),
-            world.path().join("bin/kendex"),
-        )
-        .unwrap();
-        world.write_fleet(Vec::new(), None);
-        world.plant_host_listing("provider-x", &[]);
-        answer_accounts(
-            &world,
-            "provider-x",
-            &format!(
-                "account=/srv/.aclaude\tharness=claude\tweekly-pct=20\tsession-5h-pct=20\tlanes=3\n\
-                 account=/srv/.held\tharness=claude\tweekly-pct=100\tweekly-resets={}\treserved=1\n",
-                stamp(reset)
-            ),
-        );
-        assert_eq!(listed_row(&world, "aclaude")["lanes"], json!(3));
-        world.refuse_accounts("provider-x", 1);
-        let pick = world.pick(&claude(None));
-        let record = &pick["record"];
-        assert_eq!(record["cross_repo_lanes"], json!("unread"), "{pick}");
-        assert!(
-            record["cause"]
-                .as_str()
-                .is_some_and(|cause| cause.contains("accounts-refused")),
-            "{pick}"
-        );
-        let expected = if reuse { "lane" } else { "unjudged" };
-        assert_eq!(
-            pick["answer"],
-            json!(expected),
-            "ttl={ttl}, reset={reset}: {pick}"
-        );
-        if reuse {
-            assert_eq!(record["claims"], json!(0), "{pick}");
-            assert_eq!(record["lanes"], Value::Null, "{pick}");
-            assert_eq!(record["weekly_pct"], json!(20), "{pick}");
-            let mut walk = world.command();
-            walk.args(["lane", "walk", "--fleet"]);
-            let walk = World::reply(walk);
-            assert_eq!(walk["chosen"]["account"], json!("/srv/.aclaude"), "{walk}");
-            assert_eq!(walk["chosen"]["record"]["claims"], json!(0), "{walk}");
-            assert_eq!(
-                walk["chosen"]["record"]["cross_repo_lanes"],
-                json!("unread"),
-                "{walk}"
-            );
-            let held = world.pick(&named("/srv/.held", claude(None)));
-            assert_eq!(held["answer"], json!("reserved"), "{held}");
-            assert_eq!(
-                held["record"]["cross_repo_lanes"],
-                json!("unread"),
-                "{held}"
-            );
-            assert_eq!(listed_row(&world, "aclaude")["lanes"], json!(3));
-        }
-        let log = world.host_log();
-        assert_eq!(
-            log.iter()
-                .filter(|line| line.ends_with(" accounts"))
-                .count(),
-            if reuse { 4 } else { 2 },
-            "{log:?}"
-        );
-    }
+fn a_named_hosted_placement_refuses_a_failed_refresh_with_a_warm_usage_cache() {
+    let mut world = World::new(&[
+        ("ORCH_LANE_HOST", "provider-x"),
+        ("AGENT_RUNTIME_USAGE_TTL", "300"),
+    ]);
+    world.write_fleet(Vec::new(), None);
+    world.plant_host_listing("provider-x", &[]);
+    answer_accounts(
+        &world,
+        "provider-x",
+        "account=/srv/.aclaude\tharness=claude\tweekly-pct=20\tsession-5h-pct=20\tlanes=3\n",
+    );
+    assert_eq!(listed_row(&world, "aclaude")["weekly_pct"], json!(20));
+    world.refuse_accounts("provider-x", 1);
+    let reply = world.pick(&named("/srv/.aclaude", claude(None)));
+    let host = named_host(world.path(), "provider-x");
+    let cause = format!(
+        "account-unjudged step=host host={host} cause=host-accounts-unreadable host={host} exit=1 lane-host-fixture: accounts-refused"
+    );
+    assert_eq!(reply["answer"], json!("unjudged"), "{reply}");
+    assert_eq!(reply["exit"], json!(1), "{reply}");
+    assert_eq!(reply["record"]["cause"], json!(cause), "{reply}");
+    assert_eq!(
+        reply["record"]["cross_repo_lanes"],
+        json!("unread"),
+        "{reply}"
+    );
 }
 
 #[test]

@@ -97,8 +97,6 @@ struct AccountsAnswer {
     rows: String,
     /// A cached count cannot prove that the incumbent stood in its sample.
     fresh_at: Option<u64>,
-    /// The live read failed and only cached usage and account words remain.
-    refresh_failure: Option<String>,
 }
 
 /// The dispatch runs a provider at its absolute executable path. Share
@@ -178,11 +176,10 @@ fn roster_naming(
     let mut occupancy_failure = None;
     if let Some((host, mode)) = source {
         match provider_reading(env, provider, host, mode, now, reads) {
-            Ok(Some((provider, refresh_failure))) => {
-                occupancy_failure = refresh_failure;
+            Ok(Some(provider)) => {
                 if mode == ProviderRead::Occupancy {
-                    occupancy_failure = occupancy_failure
-                        .or_else(|| provider.failure.map(|cause| format!("host={host} {cause}")));
+                    occupancy_failure =
+                        provider.failure.map(|cause| format!("host={host} {cause}"));
                     occupancy = Some(provider.rows);
                 } else {
                     reading = Some(provider);
@@ -216,7 +213,7 @@ fn provider_reading(
     mode: ProviderRead,
     now: u64,
     reads: &mut Reads,
-) -> std::result::Result<Option<(Provider, Option<String>)>, String> {
+) -> std::result::Result<Option<Provider>, String> {
     let caps = reads.line(host)?;
     if mode == ProviderRead::Occupancy
         && !matches!(
@@ -230,22 +227,14 @@ fn provider_reading(
     let pool = caps.pool.word().to_owned();
     let mut ctx = Ctx::new(env, &read, now)?;
     let answer = reads.answer(&mut ctx, provider, host);
-    let refresh_failure = answer
-        .as_ref()
-        .ok()
-        .and_then(|answer| answer.refresh_failure.as_ref())
-        .map(|cause| format!("host={host} {cause}"));
     let (rows, failure) = provider_rows(&mut ctx, answer, host, &pool, mode);
-    Ok(Some((
-        Provider {
-            host: host.to_owned(),
-            pool,
-            rows,
-            failure,
-            notes: ctx.notes,
-        },
-        refresh_failure,
-    )))
+    Ok(Some(Provider {
+        host: host.to_owned(),
+        pool,
+        rows,
+        failure,
+        notes: ctx.notes,
+    }))
 }
 
 // --- the provider's rows ----------------------------------------------------------------------
@@ -254,8 +243,7 @@ fn provider_reading(
 /// `key=value` line per account it holds a credential for, read through
 /// the dispatch under the host. A placement always calls the provider.
 /// Usage-only reads can reuse a cached answer, including an absent verb
-/// (exit 2). A placement with a failed refresh can reuse valid cached
-/// usage and admission, with no provider count. The read is bounded by
+/// (exit 2). The read is bounded by
 /// `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S`, the slot wait held under it. A call
 /// refused at the bound (`host-busy`) is told apart from a verb that failed
 /// (`host-accounts-unreadable`).
@@ -289,7 +277,6 @@ fn accounts_answer(
             status,
             rows,
             fresh_at: None,
-            refresh_failure: None,
         })
     };
     if !live_occupancy && let Some(answer) = cached(ctx) {
@@ -338,21 +325,12 @@ fn accounts_answer(
             status,
             rows,
             fresh_at: (status == 0).then_some(ctx.now),
-            refresh_failure: None,
         })
     });
     if let Some(notice) = notice {
         ctx.notes.push(notice);
     }
-    answer.or_else(|cause| {
-        if live_occupancy && let Some(mut answer) = cached(ctx).filter(|answer| answer.status == 0)
-        {
-            answer.refresh_failure = Some(cause);
-            Ok(answer)
-        } else {
-            Err(cause)
-        }
-    })
+    answer
 }
 
 /// The provider's rows with only the facts the route reads, or none with
@@ -372,17 +350,12 @@ fn provider_rows(
             (Vec::new(), None)
         }
         Ok(answer) => {
-            let mut rows = match mode {
+            let rows = match mode {
                 ProviderRead::Usage => batch::host_rows(ctx, &answer.rows, host_pool),
                 ProviderRead::Admission | ProviderRead::Occupancy => {
                     batch::host_words(ctx, &answer.rows, host_pool)
                 }
             };
-            if answer.refresh_failure.is_some() {
-                for row in rows.iter_mut().filter_map(Value::as_object_mut) {
-                    row.remove("lanes");
-                }
-            }
             (rows, None)
         }
         Err(cause) => {
