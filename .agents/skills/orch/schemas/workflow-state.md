@@ -290,9 +290,6 @@ The members' rules, in the table's order:
 - `text` is at most `ORCH_FLEET_LOG_ROW_BYTES`.
 - `text` is one line and never a token value.
 - A `use1` row also carries `outcome`.
-- A confirmed delivery close saves the completed phase's joined item IDs as `carried_items` on the matching `cycle` summary. An empty array records a phase with no joins. Fresh admission can fill the field on a matching legacy direct-push or repository-qualified PR summary.
-- PR cycle summaries carry the timeline's resolved `repo`. Cadence reads these snapshots only for GitHub merges that match the item, PR number and repository. For a merge without a matched snapshot, cadence can use active joins when the merge is within their phase.
-- A manual terminal close of a completed item with joins records a PR cycle when GitHub identifies a single owned merge in its checkout's repository during the joined phase.
 - [oversee-events.md](../references/oversee-events.md) says when to write each kind.
 
 A cloud lane's close writes one more `close` row: `cloud lane closed; session=ID account=ACCOUNT`, with `none` for a member the record lacks. Where the lane recorded a directive send, the row continues with ` send=RESULT credit=DOLLARS locked=REASON cli=TEXT`, the CLI's words cut to 300 characters. The archive list in [§ Recording policy](#recording-policy) parses that form.
@@ -357,8 +354,7 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `touched_excluded` | The optional array of releases after narrowing. |
 | `in_scope` | Append-only paths left out of the overlap judgement. |
 | `unbounded` | `true` where a widening kept the lane's original lack of a path bound. |
-| `carried` | `{item, tracker, repo, at}` per item joined to the lane's current phase. |
-| `join_phase` | The optional admission stamp that distinguishes this phase's join deliveries in a reused mailbox. |
+| `carried` | `{item, tracker, repo, at}` per item the admission joined to this lane. |
 | `obligation` | `{repo, item, parent_repo, parent_item}`, the item's original lineage. |
 | `tier`, `tier_inputs` | The tier the first launch's brief states, and `{estimate, delta, paths}`. |
 | `refresh`, `desktop`, `read_only` | `refresh` is `true` on a refresh lane. `desktop` is `true` where the overseer granted the owner's live display. `read_only` is `true` on a lane that changes no repository file. |
@@ -393,7 +389,6 @@ The members' rules, in the table's order:
 - `restart_closed`: on a `stopped` lane, `lane relaunch` sends the launch alone, and `jarvis-session resume` selects the lane beside the `running` ones ([lane-directive.md § Recovery relaunch](../references/lane-directive.md#recovery-relaunch)).
 - `reservation`: `reserve-lane` or `park-lane` writes it; a relaunch, `release-lane` and a confirmed close drop it.
 - `touched`, `in_scope`, `carried`: [lane-directive.md § Launch gate](../references/lane-directive.md#launch-gate) and [§ Caps](../references/lane-directive.md#caps) state the judgement.
-- Fresh admission stamps `join_phase_started_at` and clears `carried`. When admission reuses a lane, it also gives join deliveries a new `join_phase`. A same-phase relaunch keeps those fields.
 - `touched_excluded`: narrowing writes an array to mark the narrowed set. The array can be empty with or without paths left in `touched`. A relaunch keeps it. A fresh launch over a `done` record clears it. [lane-launch.md § Shared files](../references/lane-launch.md#shared-files) owns the command and its brief.
 - `unbounded`: a join or `admit-paths` writes it over a record that renders no `Admitted paths:` line, and while it stands the record renders none. A relaunch keeps it; a launch over a `done` record, judged afresh, removes it.
 - `obligation`: the parent pair is named together or null together.

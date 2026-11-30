@@ -435,19 +435,19 @@ pub(super) struct Judged {
     pub in_scope: Vec<String>,
     /// The running lane a first launch joins in place of opening its own.
     pub join: Option<Join>,
-    /// The fresh admission stamp, used if the lane row replaces a phase.
-    phase: Option<String>,
     /// The launch checkout's canonical common git folder, as the binding
     /// read it; `None` where no checkout was read.
     pub checkout_common: Option<PathBuf>,
 }
 
-/// A live holder a first launch ships with, or the live carrier of a
-/// launch that already joined. Replaying the reply admits no paths.
+/// A live holder before its review that a first launch ships with, at its
+/// index among the judged lanes, and what tied them: a shared path, or the
+/// candidate's launch blockers the holder carries. The tie is the refusal
+/// the launch answers where the holder turns out to own a pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Join {
     pub holder: usize,
-    replayed: bool,
+    tie: Tie,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -488,9 +488,9 @@ fn join_unreachable(
     Error::from(agent_runtime::Error::refused("join-unreachable", &fields))
 }
 
-impl Tie {
+impl Join {
     fn refusal(&self, item: &str, holder: &str) -> Error {
-        match self {
+        match &self.tie {
             Tie::File(file) => Error::LaunchOverlap {
                 item: item.to_owned(),
                 file: file.clone(),
@@ -943,6 +943,10 @@ impl<'a> From<&'a Lane> for PathSet<'a> {
     }
 }
 
+fn shared_name<'a>(a: &'a str, b: &'a str) -> Option<&'a str> {
+    meets(a, b).then_some(if b.len() > a.len() { b } else { a })
+}
+
 /// The paths `a` and `b` share that the scope leaves in, each the longer
 /// of its pair, sorted and unique. A released name uses the same coverage
 /// rule as an included name, so both lanes cannot claim any descendants
@@ -951,16 +955,13 @@ fn shared(a: PathSet, b: PathSet, scope: &[String]) -> Vec<String> {
     let mut files = BTreeSet::new();
     for x in a.include {
         for y in b.include {
-            if covers(UNCOUNTED_PREFIX, y) || !meets(x, y) {
-                continue;
-            }
-            let depth = |entry: &str| (entry.trim_end_matches('/').len(), entry.len());
-            let file = if depth(y) > depth(x) { y } else { x };
-            if !a.excludes(x, file)
+            if !covers(UNCOUNTED_PREFIX, y)
+                && let Some(file) = shared_name(x, y)
+                && !a.excludes(x, file)
                 && !b.excludes(y, file)
                 && !scope.iter().any(|s| covers(s, file))
             {
-                files.insert(file.clone());
+                files.insert(file.to_owned());
             }
         }
     }
@@ -970,60 +971,11 @@ fn shared(a: PathSet, b: PathSet, scope: &[String]) -> Vec<String> {
 /// Whether a holder record belongs to the request's repository: both name
 /// the same one, case apart, or neither names one, the fleet's own.
 fn same_repo(lane: &Lane, repo: Option<&str>) -> bool {
-    repos_match(lane.repo.as_deref(), repo)
-}
-
-fn repos_match(left: Option<&str>, right: Option<&str>) -> bool {
-    match (left, right) {
+    match (lane.repo.as_deref(), repo) {
         (None, None) => true,
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
         (None, Some(_)) | (Some(_), None) => false,
     }
-}
-
-/// A replay can still be a join even after every original tie was released.
-fn joined_carrier(
-    lanes: &[Lane],
-    intents: &[Intent],
-    a: &Admission,
-    env: &Env,
-    host: &Host,
-) -> Result<Option<usize>> {
-    let carriers = lanes.iter().enumerate().filter(|(_, lane)| {
-        holds(lane, a.repo)
-            && lane.carried.iter().any(|entry| {
-                entry.item == a.item
-                    && entry.tracker.as_deref() == a.tracker
-                    && repos_match(entry.repo.as_deref(), a.repo)
-            })
-    });
-    let mut first: Option<(usize, &Lane)> = None;
-    for (index, carrier) in carriers {
-        match holding(carrier, intents, env, host) {
-            Holding::Yields => continue,
-            Holding::Unknown(cause) => {
-                return Err(Error::HolderUnreadable {
-                    item: a.item.to_owned(),
-                    holder: carrier.item.clone(),
-                    read: "identity",
-                    cause,
-                });
-            }
-            Holding::Live => {}
-        }
-        if let Some((_, first)) = first {
-            return Err(Error::from(agent_runtime::Error::refused(
-                "join-carrier-ambiguous",
-                &[
-                    ("item", a.item),
-                    ("holder", &first.item),
-                    ("other_holder", &carrier.item),
-                ],
-            )));
-        }
-        first = Some((index, carrier));
-    }
-    Ok(first.map(|(index, _)| index))
 }
 
 /// How a holder stands: live blocks, unknown blocks as unreadable,
@@ -1461,22 +1413,6 @@ pub(super) fn judge(
         Some(checkout) => bound(path, a.item, a.tracker, a.repo, checkout, host)?,
         None => None,
     };
-    if a.checkout().is_some()
-        && !a.read_only
-        && let Some(holder) = joined_carrier(lanes, intents, a, env, host)?
-    {
-        return Ok(Judged {
-            touched: Vec::new(),
-            classified: Vec::new(),
-            in_scope: Vec::new(),
-            join: Some(Join {
-                holder,
-                replayed: true,
-            }),
-            phase: None,
-            checkout_common,
-        });
-    }
     let mut body = None;
     let mut blocked = None;
     if let Some(tracker) = a.tracker {
@@ -1561,13 +1497,16 @@ pub(super) fn judge(
     let mut join = None;
     if let Some((index, blockers)) = blocked {
         let holder = &lanes[index];
-        let tie = Tie::Blockers(blockers);
+        let tied = Join {
+            holder: index,
+            tie: Tie::Blockers(blockers),
+        };
         let joins = matches!(holding(holder, intents, env, host), Holding::Live)
-            && before_review(path, holder, a.item, &tie)?;
+            && before_review(path, holder, a.item, &tied.tie)?;
         if !joins {
-            return Err(tie.refusal(a.item, &holder.item));
+            return Err(tied.refusal(a.item, &holder.item));
         }
-        join = Some((index, tie));
+        join = Some(tied);
     }
     let holder_unreadable =
         |holder: &str, read: &'static str, cause: String| Error::HolderUnreadable {
@@ -1625,7 +1564,7 @@ pub(super) fn judge(
         if first && let Some(route) = unreachable(lane) {
             branch_judged(lane, route, &tie, candidate, &in_scope, a.item, host)?;
         }
-        let joinable = first && join.as_ref().is_none_or(|(holder, _)| *holder == index);
+        let joinable = first && join.as_ref().is_none_or(|j: &Join| j.holder == index);
         let direct = match a.launch {
             Launch::First(_) => direct(host)?,
             Launch::Relaunch(_) => unreachable(lane).is_none() && direct(host)?,
@@ -1638,7 +1577,7 @@ pub(super) fn judge(
         };
         match before {
             Some(true) if joinable => {
-                join.get_or_insert((index, tie));
+                join.get_or_insert(Join { holder: index, tie });
             }
             Some(false) if direct => {}
             _ => {
@@ -1675,14 +1614,14 @@ pub(super) fn judge(
         })?;
         if let Some(OpenPulls { repo, pulls }) = read {
             // A holder that owns an open pull request is in its review.
-            if let Some((index, tie)) = &join {
-                let holder = &lanes[*index];
+            if let Some(join) = &join {
+                let holder = &lanes[join.holder];
                 let branch = holder_branch(path, &holder.item)?;
                 if pulls
                     .iter()
                     .any(|pull| names_pull(holder, branch.as_deref(), pull, &repo))
                 {
-                    return Err(tie.refusal(a.item, &holder.item));
+                    return Err(join.refusal(a.item, &holder.item));
                 }
             }
             if check_unowned && !pulls.is_empty() {
@@ -1731,18 +1670,14 @@ pub(super) fn judge(
             }
         }
     }
-    if let (Some((holder, _)), Some(checkout)) = (&join, a.checkout()) {
-        join_checkout(path, a.item, checkout, &lanes[*holder], intents)?;
+    if let (Some(join), Some(checkout)) = (&join, a.checkout()) {
+        join_checkout(path, a.item, checkout, &lanes[join.holder], intents)?;
     }
     Ok(Judged {
         touched,
         classified,
         in_scope,
-        join: join.map(|(holder, _)| Join {
-            holder,
-            replayed: false,
-        }),
-        phase: a.checkout().map(|_| env.round_id()),
+        join,
         checkout_common,
     })
 }
@@ -1833,92 +1768,14 @@ fn union(a: &[String], b: &[String]) -> Vec<String> {
         .collect()
 }
 
-const JOIN_PHASE: &str = "join_phase";
-
-/// Backfill a close written before the close outcome recorded membership.
-/// Only a direct commit or a PR with recorded scope identifies a delivery.
-fn snapshot_carried(path: &Path, doc: &mut Document, index: usize) -> Result<()> {
+/// Write a launch's judgement onto the lane record at `index`: the set it
+/// opens with replaces whatever an earlier opening left,
+/// [`state::UNBOUNDED`] included.
+pub(super) fn record(path: &Path, doc: &mut Document, index: usize, judged: &Judged) -> Result<()> {
     let lane = lane_doc_mut(path, doc, index)?;
-    if lane.contains_key(state::JOIN_PHASE_STARTED_AT) {
-        return Ok(());
-    }
-    let (Some(item), Some(cycle)) = (lane.get("item").and_then(Value::as_str), lane.get("cycle"))
-    else {
-        return Ok(());
-    };
-    let (delivery, repo) = if let Some(commit) = cycle.get("commit").and_then(Value::as_str) {
-        (format!("commit={commit}"), None)
-    } else if let (Some(pr), Some(repo)) = (
-        cycle.get("pr").and_then(Value::as_u64),
-        cycle.get("repo").and_then(Value::as_str),
-    ) {
-        (format!("pr={pr}"), Some(repo.to_owned()))
-    } else {
-        return Ok(());
-    };
-    let item = item.to_owned();
-    let carried = record::field::<Vec<Carried>>(path, lane, "carried")?
-        .unwrap_or_default()
-        .into_iter()
-        .map(|entry| Value::String(entry.item))
-        .collect();
-    let Some(row) = doc
-        .get_mut("fleet_log")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .rev()
-        .find(|row| {
-            state::cycle_summary(row) == Some((item.as_str(), delivery.as_str()))
-                && (delivery.starts_with("commit=")
-                    || row.get("repo").is_none_or(|recorded| {
-                        recorded
-                            .as_str()
-                            .zip(repo.as_deref())
-                            .is_some_and(|(recorded, repo)| recorded.eq_ignore_ascii_case(repo))
-                    }))
-        })
-        .and_then(Value::as_object_mut)
-    else {
-        return Ok(());
-    };
-    if !row.contains_key("carried_items") {
-        record::set(row, "carried_items", Value::Array(carried));
-        if !row.contains_key("repo")
-            && let Some(repo) = repo
-        {
-            record::set(row, "repo", repo);
-        }
-    }
-    Ok(())
-}
-
-/// Record a fresh phase's admission. A same-phase relaunch keeps its
-/// carried work and delivery namespace by leaving this writer alone.
-pub(super) fn record(
-    path: &Path,
-    doc: &mut Document,
-    index: usize,
-    judged: &Judged,
-    at: &str,
-) -> Result<()> {
-    snapshot_carried(path, doc, index)?;
-    let lane = lane_doc_mut(path, doc, index)?;
-    // A previous admission or join has already written one of these
-    // fields. Its directives may still stand in this mailbox, even if a
-    // send landed before the transition that carried it could commit.
-    if lane.contains_key("touched") || lane.contains_key("carried") {
-        let phase = judged
-            .phase
-            .as_deref()
-            .expect("fresh admission has a phase stamp");
-        record::set(lane, JOIN_PHASE, phase);
-    }
-    record::set(lane, state::JOIN_PHASE_STARTED_AT, at);
     set_paths(lane, &judged.touched, None)?;
     record::set(lane, "in_scope", serde_json::to_value(&judged.in_scope)?);
     record::delete(lane, state::UNBOUNDED);
-    record::delete(lane, "carried");
     Ok(())
 }
 
@@ -1987,9 +1844,6 @@ pub(super) fn join(
     host: &Host,
 ) -> Result<Lane> {
     let holder = lane_at(path, doc, index)?;
-    if judged.join.as_ref().is_some_and(|join| join.replayed) {
-        return Ok(holder);
-    }
     let (touched, excluded) = widened(&holder, &judged.touched);
     if let Some(tier) = holder.extra.get("tier").and_then(Value::as_str) {
         let dir = a.checkout().unwrap_or(Path::new(""));
@@ -2006,12 +1860,14 @@ pub(super) fn join(
         }
     }
     let mut carried = holder.carried.clone();
-    carried.push(Carried {
-        item: a.item.to_owned(),
-        tracker: a.tracker.map(str::to_owned),
-        repo: a.repo.map(str::to_owned),
-        at: env.iso(),
-    });
+    if !carried.iter().any(|c| c.item == a.item) {
+        carried.push(Carried {
+            item: a.item.to_owned(),
+            tracker: a.tracker.map(str::to_owned),
+            repo: a.repo.map(str::to_owned),
+            at: env.iso(),
+        });
+    }
     let in_scope = union(
         holder.in_scope.as_deref().unwrap_or_default(),
         &judged.in_scope,
@@ -2034,9 +1890,8 @@ pub(super) fn join(
 
 /// The candidate's brief written to the holder's own inbox through the
 /// mailbox program its turn end reads, `lane-mail send --directive` on the
-/// holder's recorded root, under a delivery key scoped to its phase. A
-/// repeated join lands once within a phase. The directive opens with
-/// `joined item=<item> holder=<holder>`,
+/// holder's recorded root, under the delivery `join-<item>`: a repeated join
+/// lands once. The directive opens with `joined item=<item> holder=<holder>`,
 /// then the holder's widened `Admitted paths:` line where it renders one,
 /// which replaces the set its next dev round is delegated, so that round
 /// asks for none of the paths the join already admitted.
@@ -2086,17 +1941,13 @@ fn tell(path: &Path, a: &Admission, holder: &Lane, env: &Env, host: &Host) -> Re
             writeln!(f, "\n{brief}")
         })
         .map_err(|e| unsent(format!("write:{:?}", e.kind())))?;
-    let delivery = match holder.extra.get(JOIN_PHASE).and_then(Value::as_str) {
-        Some(phase) => format!("join-{phase}-{}", a.item),
-        None => format!("join-{}", a.item),
-    };
     let sent = crate::mailbox::Mailbox::new(crate::effects::fleet_mailbox(settings).mail_program)
         .bounded(crate::mailbox::BOUND)
         .send_directive(
             &holder.item,
             crate::mailbox::Route::Local { root: Some(root) },
             &file,
-            Some(&delivery),
+            Some(&format!("join-{}", a.item)),
             Some(root),
         );
     let _ = std::fs::remove_file(&file);
@@ -2167,6 +2018,20 @@ fn narrow(
         .admitted_paths()
         .ok_or_else(|| refused("lane-unbounded"))?;
     let set = PathSet::from(lane);
+    // A carried item names its identity but owns no individual path
+    // records. An effective release could take a path it still needs.
+    if !lane.carried.is_empty()
+        && include.iter().any(|entry| {
+            removed
+                .iter()
+                .any(|name| shared_name(entry, name).is_some_and(|name| !set.excludes(entry, name)))
+        })
+    {
+        return Err(Error::from(agent_runtime::Error::refused(
+            "admit-narrow-joined-paths",
+            &[("item", &request.item)],
+        )));
+    }
     let include = include
         .iter()
         .filter(|entry| !removed.iter().any(|name| covers(name, entry)))
@@ -3226,6 +3091,40 @@ mod tests {
     }
 
     #[test]
+    fn effective_release_refuses_when_joined_paths_are_unattributed() {
+        let path = fleet_path();
+        let mut holder = delegating_holder("running", vec!["src/"]);
+        let carried = Carried {
+            item: "KEN-L".into(),
+            tracker: Some("linear".into()),
+            repo: None,
+            at: env().iso(),
+        };
+        holder.carried.push(carried);
+        let mut holder = serde_json::to_value(holder).unwrap();
+        holder["touched_excluded"] = json!(["src/released"]);
+        let record = json!({"lanes": [holder]}).as_object().unwrap().clone();
+        for (remove, effective) in [
+            ("src/kept.rs", true),
+            ("src", true),
+            ("src/released/child.rs", false),
+            ("other.rs", false),
+        ] {
+            let mut doc = record.clone();
+            let request =
+                serde_json::from_value(json!({"item": "KEN-H", "remove_paths": [remove]})).unwrap();
+            let result = admit_paths(&path, &mut doc, &request, &env(), &host());
+            if effective {
+                assert_eq!(result.unwrap_err().key(), "admit-narrow-joined-paths");
+                assert_eq!(doc, record);
+            } else {
+                assert!(result.is_ok(), "{remove}: {result:?}");
+                assert_eq!(doc["lanes"][0]["carried"], record["lanes"][0]["carried"]);
+            }
+        }
+    }
+
+    #[test]
     fn malformed_exclusions_refuse_the_lane_record() {
         for malformed in [json!("src/a.rs"), json!(["src/a.rs", 17])] {
             let lane = json!({
@@ -3375,47 +3274,6 @@ mod tests {
             &planted.host(&planted.still_runs()),
         );
         assert!(judged.is_ok(), "a done lane holds nothing: {judged:?}");
-
-        // Once all ties have been released, the recorded join still
-        // makes an unreadable carrier relevant to this first launch.
-        for (status, pid, repo, expected) in [
-            ("running", 13, None, Some("holder-unreadable")),
-            ("stopped", 12, None, None),
-            ("running", 13, Some("other/repo"), None),
-        ] {
-            let mut carrier = holder("KEN-H", status, pid, Some(vec![]));
-            carrier.repo = repo.map(str::to_owned);
-            carrier.carried.push(Carried {
-                item: "KEN-L".into(),
-                tracker: Some("linear".into()),
-                repo: carrier.repo.clone(),
-                at: env().iso(),
-            });
-            let result = judge(
-                &fleet_path(),
-                &[carrier],
-                &[],
-                &Admission {
-                    launch: Launch::First(Path::new("/nowhere")),
-                    ..admission("KEN-L", &[])
-                },
-                &env(),
-                &planted.host(&planted.still_runs()),
-            );
-            match expected {
-                Some(key) => {
-                    let refusal = result.unwrap_err();
-                    assert_eq!(refusal.key(), key);
-                    assert!(
-                        refusal
-                            .fields()
-                            .iter()
-                            .any(|(field, value)| { field == "read" && value == "identity" })
-                    );
-                }
-                None => assert_eq!(result.unwrap().join, None),
-            }
-        }
     }
 
     /// A live holder with no recorded set is read from its item, once, and
@@ -3627,7 +3485,7 @@ mod tests {
                 judged.join,
                 Some(Join {
                     holder: 0,
-                    replayed: false,
+                    tie: Tie::File("scripts/sandbox-shots.sh".into()),
                 }),
                 "{brief}"
             );

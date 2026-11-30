@@ -15,7 +15,6 @@ use crate::error::{Error, Result};
 use crate::mailbox::{Mailbox, Refusal};
 use crate::settings::{LINEAR_TEAM_KEY, Settings};
 use crate::state::{self, Lane, LaneStatus};
-use crate::watch::github::Completion;
 use crate::watch::tracker::{Answered, TrackerInventory};
 use crate::watch::{Body, Change, Event, Produced, Runner, Tick};
 
@@ -382,34 +381,22 @@ fn window(ctx: &Context, doc: &Document, session_start: Option<u64>) -> Result<W
     })
 }
 
-struct Landing<'a> {
-    completion: Completion,
-    direct_row: Option<&'a Value>,
-}
-
-fn fleet_log(doc: &Document) -> &[Value] {
-    doc.get("fleet_log")
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
-}
-
-fn completions<'a>(
+fn completions(
     ctx: &Context,
-    doc: &'a Document,
+    doc: &Document,
     since: u64,
     now: u64,
-) -> Result<Vec<Landing<'a>>> {
+) -> Result<Vec<super::github::Completion>> {
     let gh = super::github::handle(&ctx.gh);
     let lanes = lanes(doc)?;
     let repos = super::github::repositories(&ctx.repos, &lanes, &ctx.settings);
-    let mut rows: Vec<_> = super::github::report_merges(&gh, &repos, &lanes, since, now)?
+    let mut rows = super::github::report_merges(&gh, &repos, &lanes, since, now)?;
+    for row in doc
+        .get("fleet_log")
+        .and_then(Value::as_array)
         .into_iter()
-        .map(|completion| Landing {
-            completion,
-            direct_row: None,
-        })
-        .collect();
-    for row in fleet_log(doc) {
+        .flatten()
+    {
         if field(row, "kind") != Some("cycle") {
             continue;
         }
@@ -420,19 +407,16 @@ fn completions<'a>(
             continue;
         };
         if at >= since && at < now && text.starts_with("cycle item=") && text.contains(" commit=") {
-            rows.push(Landing {
-                completion: Completion {
-                    item: field(row, "item").unwrap_or("-").to_owned(),
-                    repo: String::new(),
-                    number: 0,
-                    at,
-                    title: "direct push".to_owned(),
-                },
-                direct_row: Some(row),
+            rows.push(super::github::Completion {
+                item: field(row, "item").unwrap_or("-").to_owned(),
+                repo: String::new(),
+                number: 0,
+                at,
+                title: "direct push".to_owned(),
             });
         }
     }
-    rows.sort_by_key(|r| r.completion.at);
+    rows.sort_by_key(|r| r.at);
     Ok(rows)
 }
 
@@ -642,9 +626,9 @@ pub fn cadence(ctx: &Context, now: u64, session: Option<&Session>) -> Result<Cad
     }))
 }
 
-/// The landed-item count: distinct items landed in the window, including
-/// those joined to a completed phase. One recent item is enough where the
-/// lookback cut an older window.
+/// The landed-item count: distinct items landed in the window, each
+/// landing's item and the items joined to its lane, one recent item enough
+/// where the lookback cut an older window.
 pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
     let Count {
         policy,
@@ -654,44 +638,17 @@ pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
     } = owed;
     let rows = completions(ctx, &doc, floor, now)?;
     let lanes = lanes(&doc)?;
-    let mut items = BTreeSet::new();
-    for landing in &rows {
-        let completion = &landing.completion;
-        items.insert(completion.item.as_str());
-        let row = landing.direct_row.or_else(|| {
-            let delivery = format!("pr={}", completion.number);
-            fleet_log(&doc).iter().rev().find(|row| {
-                if row.get("carried_items").is_none()
-                    || state::cycle_summary(row)
-                        != Some((completion.item.as_str(), delivery.as_str()))
-                {
-                    return false;
-                }
-                field(row, "repo").is_some_and(|repo| repo.eq_ignore_ascii_case(&completion.repo))
-            })
-        });
-        if let Some(snapshot) = row.and_then(|row| row.get("carried_items")) {
-            let bad_snapshot =
-                || unjudged(&[("cause", "cycle-carried-items"), ("item", &completion.item)]);
-            for item in snapshot.as_array().ok_or_else(bad_snapshot)? {
-                items.insert(item.as_str().ok_or_else(bad_snapshot)?);
-            }
-        } else {
-            items.extend(
-                lanes
-                    .iter()
-                    .filter(|lane| {
-                        lane.item == completion.item
-                            && (completion.number == 0
-                                || lane
-                                    .join_phase_start()
-                                    .is_none_or(|start| completion.at >= start))
-                    })
-                    .flat_map(|lane| lane.carried.iter().map(|carried| carried.item.as_str())),
-            );
-        }
-    }
-    let count = items.len() as u64;
+    let count = rows
+        .iter()
+        .flat_map(|r| {
+            let joined = lanes
+                .iter()
+                .filter(|l| l.item == r.item)
+                .flat_map(|l| l.carried.iter().map(|c| c.item.as_str()));
+            std::iter::once(r.item.as_str()).chain(joined)
+        })
+        .collect::<BTreeSet<_>>()
+        .len() as u64;
     Ok(
         (count >= policy.issues || (floor > marker && count > 0)).then(|| {
             format!(
@@ -1135,14 +1092,14 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             if rows.is_empty() {
                 out.push_str("- None recorded in the window.\n");
             }
-            for landing in rows {
-                let Completion {
-                    item,
-                    repo,
-                    number,
-                    title,
-                    ..
-                } = landing.completion;
+            for super::github::Completion {
+                item,
+                repo,
+                number,
+                title,
+                ..
+            } in rows
+            {
                 let state = if verifying.contains(&item) {
                     "; Verifying"
                 } else {
