@@ -212,6 +212,56 @@ struct CommitId {
     sha: String,
 }
 
+/// Why a quick range went unproved: the failed read's key, that read's own
+/// words, and, where the classifier's size measurement failed, what the
+/// clone holds of the range's blobs. It prints as its key alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuickUnread {
+    pub reason: String,
+    pub detail: Option<String>,
+    /// `None` where the failure was not the size measurement's, so no blob
+    /// was probed.
+    pub blobs: Option<Blobs>,
+}
+
+impl From<&str> for QuickUnread {
+    fn from(reason: &str) -> QuickUnread {
+        QuickUnread::from(reason.to_owned())
+    }
+}
+
+impl From<String> for QuickUnread {
+    fn from(reason: String) -> QuickUnread {
+        QuickUnread {
+            reason,
+            detail: None,
+            blobs: None,
+        }
+    }
+}
+
+impl std::fmt::Display for QuickUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+/// The range's changed blobs as the clone holds them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Blobs {
+    Held,
+    /// Each absent id once, in the order the range lists it.
+    Absent(Vec<String>),
+    /// The probe's step that failed: no blob is claimed held or absent.
+    Unread(&'static str),
+}
+
+/// The classifier's cause when its size reader could not count the range.
+const SIZE_MEASUREMENT_FAILED: &str = "size-measurement-failed";
+
+/// The tree mode of a submodule entry, whose id names a commit, not a blob.
+const GITLINK_MODE: &str = "160000";
+
 /// The notice's base is usable only with the pull request and full head the
 /// gate wrote. An older notice ended at `cause=quick` and carries no proof.
 pub(crate) fn quick_notice_base<'a>(notice: &'a str, pr: u64, head: &str) -> Option<&'a str> {
@@ -232,7 +282,7 @@ pub(crate) fn quick(
     checkout: &Path,
     repository: &str,
     pull: &Pull,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, QuickUnread> {
     let Nullable::Present(merge) = &pull.merge_commit_sha else {
         return Err("test-merge-missing".into());
     };
@@ -346,18 +396,23 @@ pub(crate) fn quick(
     )
     .map_err(|e| format!("classifier-{}", e.key()))?;
     let log = String::from_utf8_lossy(&answer.stderr);
+    // The class line's cause token, and the rest of that line as the
+    // classifier's own account of it.
     let class_cause = |prefix: &str| {
         log.split('\n').find_map(|line| {
             line.split_once(prefix)
                 .filter(|(kind, _)| kind.starts_with("class: class="))
-                .and_then(|(_, cause)| cause.split_whitespace().next())
+                .map(|(_, rest)| {
+                    let rest = rest.trim();
+                    let (cause, detail) =
+                        rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                    (cause, detail.trim())
+                })
+                .filter(|(cause, _)| !cause.is_empty())
         })
     };
     if !answer.status.success() {
-        return Err(format!(
-            "classifier-exit-{}",
-            answer.status.code().unwrap_or(1)
-        ));
+        return Err(format!("classifier-exit-{}", answer.status.code().unwrap_or(1)).into());
     }
     let mut proofs = log
         .split('\n')
@@ -365,11 +420,128 @@ pub(crate) fn quick(
     match (proofs.next(), proofs.next()) {
         (Some("true"), None) => Ok(Some(base.sha.clone())),
         (Some("false"), None) => match class_cause(" measured=false cause=") {
-            Some(cause) => Err(cause.to_owned()),
+            Some((cause, detail)) => Err(QuickUnread {
+                reason: cause.to_owned(),
+                detail: (!detail.is_empty()).then(|| detail.to_owned()),
+                blobs: (cause == SIZE_MEASUREMENT_FAILED)
+                    .then(|| absent_blobs(place, &base.sha, &head.sha, bound)),
+            }),
             None => Ok(None),
         },
         _ => Err("quick-proof-unreadable".into()),
     }
+}
+
+/// The range's changed blobs the clone does not hold, read with lazy
+/// fetching off, so a blobless clone stays as it stood. The size reader
+/// counts lines over git's three-dot range, the merge base to the head,
+/// and reads both sides' blob of every changed path, its rename pairing
+/// included, so those are the ids probed.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the review gate reads the range's tree entries and object presence from the classifier's checkout"
+)]
+fn absent_blobs(place: host::Place, base: &str, head: &str, bound: Duration) -> Blobs {
+    let Ok(listed) = host::run_tagged_alone(
+        "verify-review",
+        "git",
+        Path::new("git"),
+        "diff-tree",
+        &[
+            "--no-lazy-fetch",
+            "diff-tree",
+            "-r",
+            "--no-renames",
+            "--no-abbrev",
+            "--merge-base",
+            base,
+            head,
+            "--",
+        ],
+        place,
+        bound,
+    ) else {
+        return Blobs::Unread("diff-tree-launch");
+    };
+    if !listed.status.success() {
+        return Blobs::Unread("diff-tree-failed");
+    }
+    let Some(ids) = changed_blobs(&String::from_utf8_lossy(&listed.stdout)) else {
+        return Blobs::Unread("diff-tree-unparsed");
+    };
+    if ids.is_empty() {
+        return Blobs::Held;
+    }
+    let asked: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    let Ok(checked) = host::run_tagged_fed(
+        "verify-review",
+        "git",
+        Path::new("env"),
+        "cat-file",
+        &[
+            "-u",
+            "GIT_DIR",
+            "-u",
+            "GIT_COMMON_DIR",
+            "-u",
+            "GIT_WORK_TREE",
+            "-u",
+            "GIT_INDEX_FILE",
+            "git",
+            "--no-lazy-fetch",
+            "cat-file",
+            "--batch-check",
+        ],
+        place,
+        asked.as_bytes(),
+        bound,
+    ) else {
+        return Blobs::Unread("cat-file-launch");
+    };
+    if !checked.status.success() {
+        return Blobs::Unread("cat-file-failed");
+    }
+    let answered = String::from_utf8_lossy(&checked.stdout);
+    let lines: Vec<&str> = answered.lines().collect();
+    if lines.len() != ids.len() {
+        return Blobs::Unread("cat-file-unparsed");
+    }
+    let mut absent = Vec::new();
+    for (id, line) in ids.iter().zip(lines) {
+        // `<id> missing`, or `<id> <type> <size>` for an object it holds.
+        let words: Vec<&str> = line.split(' ').collect();
+        match words.as_slice() {
+            [answer, "missing"] if answer == id => absent.push(id.clone()),
+            [answer, _, _] if answer == id => {}
+            _ => return Blobs::Unread("cat-file-unparsed"),
+        }
+    }
+    if absent.is_empty() {
+        Blobs::Held
+    } else {
+        Blobs::Absent(absent)
+    }
+}
+
+/// Each blob id `diff-tree -r` raw output names, once, in its order. A
+/// line outside the raw form refuses the whole list.
+fn changed_blobs(raw: &str) -> Option<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Vec::new();
+    for line in raw.lines() {
+        let (entry, _path) = line.split_once('\t')?;
+        let fields: Vec<&str> = entry.strip_prefix(':')?.split(' ').collect();
+        let [old_mode, new_mode, old, new, _status] = fields.as_slice() else {
+            return None;
+        };
+        for (mode, id) in [(old_mode, old), (new_mode, new)] {
+            let named = *mode != GITLINK_MODE && id.bytes().any(|b| b != b'0');
+            if named && seen.insert(*id) {
+                ids.push((*id).to_owned());
+            }
+        }
+    }
+    Some(ids)
 }
 
 /// Copilot's reviews bound to the head: the arrival time the timeline
@@ -811,5 +983,198 @@ mod tests {
         );
         assert!(!judged.approved);
         assert_eq!(judged.changes_requested, 1);
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the blobless-clone fixture builds its repositories with git"
+    )]
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the blobless-clone fixture writes its files, its gh and its classifier"
+    )]
+    fn write(path: &Path, text: &str, executable: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        if executable {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// A control clone made with `--filter=blob:none` holds the range's
+    /// commits and trees but only the blobs something read. The size
+    /// failure the classifier reports there names each blob of the
+    /// three-dot range the clone lacks, never a blob of the base's own
+    /// later commits nor a submodule's commit, and the probe fetches none
+    /// though the promisor remote answers.
+    #[test]
+    fn a_size_failure_names_the_classifier_detail_and_each_absent_range_blob() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let origin = root.join("origin");
+        git(&root, &["init", "-q", "-b", "main", "origin"]);
+        for (key, value) in [
+            ("gc.auto", "0"),
+            ("maintenance.auto", "false"),
+            ("uploadpack.allowFilter", "true"),
+        ] {
+            git(&origin, &["config", key, value]);
+        }
+        for (path, text) in [("kept", "k0\n"), ("changed", "c0\n"), ("gone", "g0\n")] {
+            write(&origin.join(path), text, false);
+        }
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-q", "-m", "fork"]);
+        let fork = git(&origin, &["rev-parse", "HEAD"]);
+
+        git(&origin, &["switch", "-q", "-c", "pr"]);
+        write(&origin.join("changed"), "c1\n", false);
+        write(&origin.join("added"), "a1\n", false);
+        git(&origin, &["rm", "-q", "gone"]);
+        git(&origin, &["add", "."]);
+        // A submodule's commit lives in its own repository, never here.
+        let gitlink = format!("160000,{},sub", "5".repeat(40));
+        git(&origin, &["update-index", "--add", "--cacheinfo", &gitlink]);
+        git(&origin, &["commit", "-q", "-m", "head"]);
+        let head = git(&origin, &["rev-parse", "HEAD"]);
+
+        git(&origin, &["switch", "-q", "main"]);
+        write(&origin.join("kept"), "k1\n", false);
+        git(&origin, &["commit", "-q", "-am", "base"]);
+        let base = git(&origin, &["rev-parse", "HEAD"]);
+
+        let blob = |rev: &str, path: &str| git(&origin, &["rev-parse", &format!("{rev}:{path}")]);
+        let expected = vec![
+            blob(&head, "added"),
+            blob(&head, "changed"),
+            blob(&fork, "gone"),
+        ];
+        let held = blob(&fork, "changed");
+
+        let clone = root.join("clone");
+        let url = format!("file://{}", origin.display());
+        git(
+            &root,
+            &[
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+                "clone",
+                "-q",
+                "--filter=blob:none",
+                "--no-checkout",
+                "--no-single-branch",
+                &url,
+                "clone",
+            ],
+        );
+        // The one base-side blob something read: a lazy fetch while origin
+        // answers.
+        git(&clone, &["cat-file", "-e", &held]);
+
+        let detail = format!(
+            "git could not compare '{base}' with '{head}' in '{}'",
+            clone.display()
+        );
+        write(
+            &clone.join(".agents/skills/change-scope/scripts/change-scope"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' 'quick-proof: proved=false' \"class: class=standard measured=false cause=size-measurement-failed detail={detail}\" >&2\nprintf 'change_class=standard\\n'\n"
+            ),
+            true,
+        );
+        let merge = "7".repeat(40);
+        let gh = root.join("gh");
+        write(
+            &gh,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"sha\":\"{merge}\",\"parents\":[{{\"sha\":\"{base}\"}},{{\"sha\":\"{head}\"}}]}}'\n"
+            ),
+            true,
+        );
+        let pull: Pull = serde_json::from_value(serde_json::json!({
+            "number": 7,
+            "state": "open",
+            "title": "t",
+            "body": null,
+            "merged_at": null,
+            "merge_commit_sha": merge,
+            "author_association": "MEMBER",
+            "head": {"sha": head, "ref": "pr", "repo": null},
+            "base": {"ref": "main", "sha": base},
+            "user": null,
+        }))
+        .unwrap();
+
+        let unread = quick(&Gh::new(&gh), &clone, "o/r", &pull).unwrap_err();
+        assert_eq!(
+            unread,
+            QuickUnread {
+                reason: SIZE_MEASUREMENT_FAILED.into(),
+                detail: Some(format!("detail={detail}")),
+                blobs: Some(Blobs::Absent(expected.clone())),
+            }
+        );
+        let still_absent: String = expected
+            .iter()
+            .map(|id| format!("{id} missing\n"))
+            .collect();
+        assert_eq!(
+            held_here(&clone, &expected),
+            still_absent,
+            "the probe fetched a blob"
+        );
+    }
+
+    /// What the clone holds of `ids` with lazy fetching off, one
+    /// `--batch-check` line each.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the blobless-clone fixture reads object presence with git"
+    )]
+    fn held_here(clone: &Path, ids: &[String]) -> String {
+        use std::io::Write;
+        let mut child = std::process::Command::new("git")
+            .arg("-C")
+            .arg(clone)
+            .args(["--no-lazy-fetch", "cat-file", "--batch-check"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for id in ids {
+            writeln!(stdin, "{id}").unwrap();
+        }
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
     }
 }
