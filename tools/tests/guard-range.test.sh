@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/guard --range BASE, a fix round's validation: the default rules read
-# over the changes since BASE, cargo clippy for the crates those
+# over the changes since BASE, cargo clippy for the crates and skill runtimes those
 # changes touch, the UI checks and suite for a non-Markdown UI change, the
 # skill, hook and tools suites their changed inputs map to and the suites of
 # the other trees they touch, and none of what --full adds beyond that: the
@@ -96,6 +96,48 @@ TOML
   reset_world
 }
 native_lint_policy
+
+native_skill_runtime_checks() {
+  local runtime=skills/demo/runtime test_path=skills/demo/tests/rust/integration.rs
+  local manifest="$runtime/Cargo.toml" row fault expected
+  mkdir -p "$R/$runtime/src" "$R/skills/demo/tests/rust"
+  cat >"$R/$manifest" <<'TOML'
+[package]
+name = "demo-runtime"
+version = "0.1.0"
+edition = "2024"
+[[test]]
+name = "integration"
+path = "../tests/rust/integration.rs"
+TOML
+  printf '%s\n' 'pub fn neutral() {}' >"$R/$runtime/src/lib.rs"
+  printf '%s\n' '#[test]' 'fn neutral() {}' >"$R/$test_path"
+  cp "$REPO/rust-toolchain.toml" "$R/rust-toolchain.toml"
+  (cd "$R" && cargo generate-lockfile --offline --manifest-path "$manifest")
+  git -C "$R" add -- "$runtime" "$test_path" rust-toolchain.toml
+  git -C "$R" commit -qm 'native skill runtime fixture'
+
+  for row in 'Clippy warning|#bool_assert_comparison' 'type mismatch|E0308'; do
+    IFS='|' read -r fault expected <<<"$row"
+    {
+      printf '%s\n' '#[test]' 'fn integration() {'
+      case "$fault" in
+        'Clippy warning')
+          printf '%s\n' '    let value = std::hint::black_box(true);' '    assert_eq!(value, true);'
+          ;;
+        'type mismatch') printf '%s\n' '    let _: u32 = "wrong type";' ;;
+      esac
+      printf '%s\n' '}'
+    } >"$R/$test_path"
+    git -C "$R" add -- "$test_path"
+    FULL_GUARD=0 run_guard CARGO_TARGET_DIR="$TMP/tmp/native-skill-runtime"
+    [ "$RC" -eq 1 ] && grep -Fxq "guard: clippy=$manifest" <<<"$OUT" && [[ "$OUT" == *"$expected"* ]] \
+      && ok "commit guard refuses a skill runtime test's $fault" \
+      || bad "commit guard refuses a skill runtime test's $fault" "rc=$RC out=$OUT"
+  done
+  reset_world
+}
+native_skill_runtime_checks
 
 CALLS="$TMP/calls"
 SCAN_BIN="$TMP/scan-bin"
