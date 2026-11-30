@@ -3321,6 +3321,93 @@ mod tests {
         assert!(judged.is_ok(), "a done lane holds nothing: {judged:?}");
     }
 
+    /// A relaunch meets a running local holder of one of its record's exact
+    /// files as a running lane's added path does, with one pass: under
+    /// `ORCH_DELIVERY=push-base` it passes a holder whose current session
+    /// holds a `review` stage (`lane-directive.md` § Recovery relaunch).
+    #[test]
+    fn a_relaunch_passes_a_holder_of_its_file_only_in_review_under_push_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let planted = Planted {
+            items: BTreeMap::new(),
+            readings: [(
+                11,
+                Reading::Live(Identity {
+                    pid: 11,
+                    start: "ticks:1".into(),
+                }),
+            )]
+            .into(),
+            ranges: Vec::new(),
+            reads: RefCell::new(Vec::new()),
+        };
+        let still_runs = planted.still_runs();
+        let settings = |delivery: &[(&str, &str)]| {
+            let environment: Vec<(std::ffi::OsString, std::ffi::OsString)> = delivery
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect();
+            crate::settings::load(
+                &agent_runtime::settings::Roots {
+                    project: dir.path().to_path_buf(),
+                    common: dir.path().to_path_buf(),
+                },
+                &environment,
+                &crate::settings::Flags {
+                    state_dir: Some(dir.path().to_path_buf()),
+                    private_env: true,
+                },
+            )
+            .unwrap()
+        };
+        let push_base = settings(&[("ORCH_DELIVERY", "push-base")]);
+        let pr = settings(&[]);
+        let mut held = holder("KEN-H", "running", 11, Some(vec!["src/validate"]));
+        held.session_since = Some("2026-01-29T15:00:00Z".into());
+        let mut record = holder(
+            "KEN-R",
+            "stopped",
+            12,
+            Some(vec!["src/validate", "docs/v.md"]),
+        );
+        record.session_since = Some("2026-01-26T00:38:44Z".into());
+        let lanes = [held, record.clone()];
+        let state = state::item_path(dir.path(), "KEN-H");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        // Delivery, whether the holder's session holds a review stage, and
+        // the judgement: `None` admits, else the refusal's held file.
+        let rows: [(&Settings, bool, Option<&str>); 4] = [
+            (&push_base, true, None),
+            (&push_base, false, Some("src/validate")),
+            (&pr, true, Some("src/validate")),
+            (&pr, false, Some("src/validate")),
+        ];
+        for (settings, reviewed, expected) in rows {
+            let stages = if reviewed {
+                json!([{"kind": "review", "start": 1_769_699_000_u64, "end": 1_769_699_500_u64}])
+            } else {
+                json!([{"kind": "implement", "start": 1_769_699_000_u64}])
+            };
+            std::fs::write(&state, json!({"stages": stages}).to_string()).unwrap();
+            let host = Host {
+                accounts: Some(settings),
+                ..planted.host(&still_runs)
+            };
+            let judged = relaunch_held(&path, &lanes, &[], &record, None, None, &env(), &host);
+            match (judged, expected) {
+                (Ok(()), None) => {}
+                (Err(Error::LaunchOverlap { file, holder, .. }), Some(expected)) => {
+                    assert_eq!((file.as_str(), holder.as_str()), (expected, "KEN-H"));
+                }
+                (other, _) => panic!(
+                    "{:?} reviewed={reviewed}: {other:?}",
+                    settings.validate.delivery()
+                ),
+            }
+        }
+    }
+
     /// A holder whose Location names a pattern holds the files it matches,
     /// so a running lane's added file meets that holder first, not only a
     /// later one whose folder holds it.
