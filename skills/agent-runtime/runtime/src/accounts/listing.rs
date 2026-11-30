@@ -463,9 +463,55 @@ impl AccountRow {
     }
 }
 
-/// One local account's row: its credential read, its usage answered from
-/// its record or fetched under the host-wide lock.
+/// One account's row. An accepted declared credential with no usage
+/// figure can use the folder login's figure or confirmed plan end.
 fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
+    let (mut chosen, refusal) = measure_login(ctx, account, declared);
+    if declared.is_none() {
+        return chosen.row;
+    }
+    chosen.row["usage_source"] = json!("declared-token");
+    if !refusal.allows_folder() || chosen.has_figure || chosen.row["status"] == PLAN_ENDED {
+        return chosen.row;
+    }
+
+    let (mut folder, _) = measure_login(ctx, account, None);
+    let cause = |row: &Value| match row["detail"].as_str() {
+        Some(detail) => detail.to_owned(),
+        None => row["status"]
+            .as_str()
+            .unwrap_or("no usage figure")
+            .to_owned(),
+    };
+    let causes = format!(
+        "declared-token: {}; folder-login: {}",
+        cause(&chosen.row),
+        cause(&folder.row)
+    );
+    if folder.has_figure || folder.row["status"] == PLAN_ENDED {
+        // Succession can use only the credential the launch signs in with.
+        // The chosen figure still reports its own reading status and endpoint.
+        folder.row[super::DECLARED_USAGE_429] = json!(refusal == UsageRefusal::RateLimited);
+        folder.row["usage_source"] = json!("folder-login");
+        chosen = folder;
+    }
+    chosen.row["detail"] = json!(causes);
+    chosen.row
+}
+
+/// The emitted row and the presence of a provider figure before overlays.
+struct RenderedRead {
+    row: Value,
+    has_figure: bool,
+}
+
+/// The credential's reading with its usage refusal evidence kept separately
+/// from the row's verdict and figures.
+fn measure_login(
+    ctx: &mut Ctx,
+    account: &Found,
+    declared: Option<&Path>,
+) -> (RenderedRead, UsageRefusal) {
     let dir = account.dir.as_str();
     let harness = account.harness;
     let alias = alias(ctx.accounts, dir);
@@ -477,7 +523,7 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
             Err(_) if reading.status == PLAN_ENDED => reading,
             Err(cause) => Reading::refused("error", format!("plan evidence unreadable: {cause}")),
         };
-        emit(
+        render(
             ctx,
             &Emit {
                 alias: &alias,
@@ -495,9 +541,12 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
         ctx.notes.push(format!(
             "plan-evidence-unrecorded account={dir} cause={cause}"
         ));
-        return row(
-            ctx,
-            Reading::refused("error", format!("plan evidence unreadable: {cause}")),
+        return (
+            row(
+                ctx,
+                Reading::refused("error", format!("plan evidence unreadable: {cause}")),
+            ),
+            UsageRefusal::None,
         );
     }
     // A Copilot account whose own login yields no reading: the owner's
@@ -519,7 +568,7 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
             ),
         };
         let through = if stated.is_some() { "stated" } else { "local" };
-        emit(
+        render(
             ctx,
             &Emit {
                 alias: &alias,
@@ -541,37 +590,48 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
                 } else {
                     "error"
                 };
-                return row(
-                    ctx,
-                    Reading::refused(status, format!("{cause} at {}", file.display())),
+                return (
+                    row(
+                        ctx,
+                        Reading::refused(status, format!("{cause} at {}", file.display())),
+                    ),
+                    UsageRefusal::None,
                 );
             }
         },
         (Harness::Copilot | Harness::Pi, None) => match copilot_token(harness, dir) {
             Ok(token) => (token, String::new(), String::new()),
-            Err(LoginUnread { status, why }) => return unread(ctx, status, &why),
+            Err(LoginUnread { status, why }) => {
+                return (unread(ctx, status, &why), UsageRefusal::None);
+            }
         },
         (Harness::Claude | Harness::Codex, None) => match usage::credential(harness, dir) {
             Credential::Missing(path) => {
-                return row(
-                    ctx,
-                    Reading::refused("no_credentials", format!("no credential file at {path}")),
+                return (
+                    row(
+                        ctx,
+                        Reading::refused("no_credentials", format!("no credential file at {path}")),
+                    ),
+                    UsageRefusal::None,
                 );
             }
             Credential::Invalid(path) => {
-                return row(
-                    ctx,
-                    Reading::refused(
-                        "error",
-                        format!("credential file unreadable or invalid at {path}"),
+                return (
+                    row(
+                        ctx,
+                        Reading::refused(
+                            "error",
+                            format!("credential file unreadable or invalid at {path}"),
+                        ),
                     ),
+                    UsageRefusal::None,
                 );
             }
             Credential::NoToken { path, plan } => {
                 let mut reading =
                     Reading::refused("no_credentials", format!("no access token in {path}"));
                 reading.plan = plan;
-                return row(ctx, reading);
+                return (row(ctx, reading), UsageRefusal::None);
             }
             Credential::Token {
                 token,
@@ -586,7 +646,7 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
                         "refresh token expired; sign in again".to_owned(),
                     );
                     reading.plan = plan;
-                    return row(ctx, reading);
+                    return (row(ctx, reading), UsageRefusal::None);
                 }
                 if usage::expired(expires_ms, ctx.now) {
                     match renewed_token(ctx, harness, dir) {
@@ -597,7 +657,7 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
                         Err(reading) => {
                             let mut reading = *reading;
                             reading.plan = plan;
-                            return row(ctx, reading);
+                            return (row(ctx, reading), UsageRefusal::None);
                         }
                     }
                 } else {
@@ -614,7 +674,11 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
         renewed,
         plan: local_plan.as_ref(),
     };
-    let (mut reading, grants) = usage_reading(ctx, &query);
+    let UsageRead {
+        mut reading,
+        grants,
+        refusal,
+    } = usage_reading(ctx, &query);
     reading.plan = match (harness, &reading.usage) {
         (Harness::Copilot | Harness::Pi, Some(Usage::Body(body))) => body
             .get("copilot_plan")
@@ -627,9 +691,10 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
     // A confirmed ended plan or a refusal without a current usage figure
     // cannot make an older grant a reset candidate.
     let has_usage = reading.usage.is_some();
-    let mut row = row(ctx, reading);
+    let mut rendered = row(ctx, reading);
+    let row = &mut rendered.row;
     if has_usage && row["status"] != PLAN_ENDED {
-        attach_grants(&mut row, grants);
+        attach_grants(row, grants);
     }
     // A Pi root's statement is the reading its owner relies on until its own
     // login measures the pool: a refused, unanswered or empty answer keeps
@@ -640,12 +705,12 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
             Some(detail) => format!("{status}: {detail}"),
             None => status.clone(),
         };
-        return unread(ctx, &status, &why);
+        return (unread(ctx, &status, &why), UsageRefusal::None);
     }
     if renewed {
         row["refreshable"] = json!(true);
     }
-    row
+    (rendered, refusal)
 }
 
 /// A Copilot account's token from its stored login: a Pi root's
@@ -877,21 +942,59 @@ impl UsageQuery<'_> {
     }
 }
 
+/// Evidence a usage refusal gives about the credential it answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsageRefusal {
+    None,
+    Accepted,
+    RateLimited,
+}
+
+impl UsageRefusal {
+    fn allows_folder(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Accepted | Self::RateLimited => true,
+        }
+    }
+}
+
+/// A credential's usage reading and the grant read beside it.
+struct UsageRead {
+    reading: Reading,
+    grants: GrantRead,
+    refusal: UsageRefusal,
+}
+
+impl UsageRead {
+    /// A reading this listing fetched no fresh figure for, with the grants
+    /// its record holds.
+    fn of(ctx: &mut Ctx, query: &UsageQuery<'_>, reading: Reading, refusal: UsageRefusal) -> Self {
+        Self {
+            reading,
+            grants: claude_grants(ctx, query, None),
+            refusal,
+        }
+    }
+}
+
 /// The account's usage: its fresh figure or live refusal, else a request
 /// under the host-wide lock. A waiter can use the holder's result if it
 /// belongs to the same credential. A stored credential newer than its
 /// record invalidates the read, except when this listing renewed it.
-fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> (Reading, GrantRead) {
+fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> UsageRead {
     let path = query.key.path(&ctx.usage_dir);
     let harness = query.harness;
     let dir = query.key.dir;
-    let record = |ctx: &mut Ctx| -> Option<Reading> {
+    let record = |ctx: &mut Ctx| -> Option<(Reading, UsageRefusal)> {
         if !query.renewed && query.credential_newer(&path) {
             return None;
         }
         let record = query.key.read(&path)?;
         match cache::figure(&record, harness, Some(ctx.serve_max_age), ctx.now) {
-            FigureRead::Served(figure) => return Some(served(figure, "ok", String::new())),
+            FigureRead::Served(figure) => {
+                return Some((served(figure, "ok", String::new()), UsageRefusal::None));
+            }
             FigureRead::Reset(reset) => ctx
                 .notes
                 .push(format!("usage-cache-reset account={dir} resets-at={reset}")),
@@ -901,10 +1004,14 @@ fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> (Reading, GrantRead) 
         // the lock since ctx.now. Use the clock at the refusal read.
         let now = ctx.usage_now();
         let (refusal, age) = cache::refusal(&record, "usage", now)?;
-        Some(refused_reading(&record, harness, &refusal, age, now))
+        let evidence = refusal_evidence(&refusal);
+        Some((
+            refused_reading(&record, harness, &refusal, age, now),
+            evidence,
+        ))
     };
-    if let Some(reading) = record(ctx) {
-        return (reading, claude_grants(ctx, query, None));
+    if let Some((reading, refusal)) = record(ctx) {
+        return UsageRead::of(ctx, query, reading, refusal);
     }
     let url = match harness {
         Harness::Claude => ctx.accounts.claude_usage_url.clone(),
@@ -912,16 +1019,16 @@ fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> (Reading, GrantRead) 
         Harness::Codex => ctx.accounts.codex_usage_url.clone(),
     };
     let usage_dir = ctx.usage_dir.clone();
-    let (reading, notice) = cache::under_refresh_lock(&usage_dir, || {
-        if let Some(reading) = record(ctx) {
-            return (reading, claude_grants(ctx, query, None));
+    let (read, notice) = cache::under_refresh_lock(&usage_dir, || {
+        if let Some((reading, refusal)) = record(ctx) {
+            return UsageRead::of(ctx, query, reading, refusal);
         }
         fetch(ctx, query, &url)
     });
     if let Some(notice) = notice {
         ctx.notes.push(notice);
     }
-    reading
+    read
 }
 
 /// Whether the credential file is newer than the record: a renewed login
@@ -1012,6 +1119,16 @@ fn refused_reading(
     reading
 }
 
+/// A usage 429 can authorize succession. A 403 without a confirmed plan
+/// end or a failed retry after a cold 429 only allows a folder lookup.
+fn refusal_evidence(refusal: &Refusal) -> UsageRefusal {
+    match (refusal.code.as_deref(), refusal.status.as_str()) {
+        (Some("429"), "rate_limited") => UsageRefusal::RateLimited,
+        (Some("403"), "refused") | (None, "unreachable" | "error") => UsageRefusal::Accepted,
+        _ => UsageRefusal::None,
+    }
+}
+
 /// Refresh the usage endpoint. The first 429 with no usable figure gets
 /// one retry after at most five seconds. Publish only the terminal result:
 /// a concurrent reader can serve the cache without taking the refresh lock.
@@ -1019,8 +1136,7 @@ fn refused_reading(
     clippy::disallowed_methods,
     reason = "the listing's one bounded wait before its one retry of a refused cold account, on the refusal's own window"
 )]
-fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRead) {
-    let failed = |ctx: &mut Ctx, reading| (reading, claude_grants(ctx, query, None));
+fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> UsageRead {
     let request = || request(query.harness, url, query.token, query.account_id, false);
     let mut answer = request();
     let mut kept = None;
@@ -1037,23 +1153,20 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRea
     }
     let unread = |ctx: &mut Ctx, status: &str, detail: String| {
         let mut reading = Reading::refused(status, detail);
+        let mut evidence = UsageRefusal::None;
         if let Some(expires_at) = retry_until {
-            remember_usage_refusal(
-                ctx,
-                query,
-                Refusal {
-                    endpoint: "usage".to_owned(),
-                    status: reading.status.clone(),
-                    code: None,
-                    detail: reading.detail.clone(),
-                    expires_at,
-                },
-                true,
-                None,
-            );
+            let refusal = Refusal {
+                endpoint: "usage".to_owned(),
+                status: reading.status.clone(),
+                code: None,
+                detail: reading.detail.clone(),
+                expires_at,
+            };
+            evidence = refusal_evidence(&refusal);
+            remember_usage_refusal(ctx, query, refusal, true, None);
             reading.refused_endpoint = Some("usage");
         }
-        failed(ctx, reading)
+        UsageRead::of(ctx, query, reading, evidence)
     };
     let Some(answer) = answer else {
         let detail = if retry_until.is_some() {
@@ -1064,8 +1177,9 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRea
         return unread(ctx, "unreachable", detail.to_owned());
     };
     if answer.code.is_some_and(|c| !(200..300).contains(&c)) {
-        let reading = refused_answer(ctx, query, url, &answer, kept);
-        return failed(ctx, reading);
+        let (reading, evidence) =
+            refused_answer(ctx, query, url, &answer, kept, retry_until.is_some());
+        return UsageRead::of(ctx, query, reading, evidence);
     }
     if answer.body.is_empty() {
         return unread(
@@ -1101,7 +1215,11 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRea
         fall: written.fall,
         refused_endpoint: None,
     };
-    (reading, grants)
+    UsageRead {
+        reading,
+        grants,
+        refusal: UsageRefusal::None,
+    }
 }
 
 fn remember_usage(
@@ -1318,14 +1436,16 @@ fn request(
 /// An endpoint's refusal as the account's reading, recorded for its
 /// window: a 401 or 403 the profile confirms as an ended plan reads
 /// `plan_ended`, and a 429 is answered from the figure kept beside the
-/// record while that figure is younger than five hours.
+/// record while that figure is younger than five hours; with it, the
+/// refusal evidence carried to credential selection.
 fn refused_answer(
     ctx: &mut Ctx,
     query: &UsageQuery<'_>,
     url: &str,
     answer: &usage::Answer,
     kept: Option<Box<cache::Figure>>,
-) -> Reading {
+    retried: bool,
+) -> (Reading, UsageRefusal) {
     let harness = query.harness;
     let code = answer.code.unwrap_or(0);
     let mut status = usage::refusal_status(code, "refused");
@@ -1342,6 +1462,9 @@ fn refused_answer(
             end_stamp = Some(at);
         }
     }
+    // For a declared token, a retry's server error leaves the initial 429
+    // as evidence of acceptance, just as an unread retry does.
+    let accepted_before_error = retried && query.key.declared.is_some() && status == "unreachable";
     let refusal = Refusal {
         endpoint: "usage".to_owned(),
         status: if status == PLAN_ENDED && end_stamp.is_none() {
@@ -1349,11 +1472,16 @@ fn refused_answer(
         } else {
             status.clone()
         },
-        code: Some(code.to_string()),
+        code: (!accepted_before_error).then(|| code.to_string()),
         detail: detail.clone(),
         expires_at: ctx
             .usage_now()
             .saturating_add(refusal_window(answer.retry_after.as_deref())),
+    };
+    let evidence = if status == PLAN_ENDED {
+        UsageRefusal::None
+    } else {
+        refusal_evidence(&refusal)
     };
     remember_usage_refusal(ctx, query, refusal, status != PLAN_ENDED, end_stamp);
     let mut reading = match kept {
@@ -1365,7 +1493,7 @@ fn refused_answer(
         None => Reading::refused(&status, detail),
     };
     reading.refused_endpoint = Some("usage");
-    reading
+    (reading, evidence)
 }
 
 fn keep_usage(ctx: &Ctx, query: &UsageQuery<'_>) -> bool {
@@ -1494,6 +1622,10 @@ fn buckets_of(harness: Harness, usage: &Usage) -> Value {
 /// stated held at 100 until its reset or a fall after it, and the owner's
 /// words as flags.
 pub fn emit(ctx: &Ctx, e: &Emit) -> Value {
+    render(ctx, e).row
+}
+
+fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
     let Reading {
         status,
         detail,
@@ -1511,6 +1643,10 @@ pub fn emit(ctx: &Ctx, e: &Emit) -> Value {
         .as_ref()
         .map(|u| buckets_of(e.harness, u))
         .unwrap_or_else(|| json!({}));
+    let mut has_figure = WINDOWS
+        .iter()
+        .chain([&super::SESSION])
+        .any(|window| buckets[window.field].is_number());
     usage::utc_resets(&mut buckets);
     if status != PLAN_ENDED
         && wall_overlay(ctx, e.dir, fall.as_ref(), &mut buckets)
@@ -1518,6 +1654,7 @@ pub fn emit(ctx: &Ctx, e: &Emit) -> Value {
             .is_err()
     {
         buckets = json!({});
+        has_figure = false;
         status = "error".to_owned();
         detail = "wall record unreadable".to_owned();
     }
@@ -1609,7 +1746,7 @@ pub fn emit(ctx: &Ctx, e: &Emit) -> Value {
         row["session_spent_until"] = json!(until);
     }
     integral(&mut row);
-    row
+    RenderedRead { row, has_figure }
 }
 
 /// The 5-hour window the harness's own session-limit report spent
@@ -2110,6 +2247,7 @@ mod tests {
                             body: String::new(),
                         },
                         None,
+                        false,
                     );
                 }
                 _ => plant(after),
@@ -2132,6 +2270,427 @@ mod tests {
                 now * 1_000_000_000 + 1,
             );
             check(&mut ctx, restored, false);
+        }
+    }
+
+    #[test]
+    fn controller_walk_uses_folder_login_when_declared_usage_is_refused() {
+        use super::super::{self as accounts, PickRequest, walk};
+
+        /// The folder login's usage record.
+        #[derive(Clone, Copy, Debug)]
+        enum Folder {
+            Fresh,
+            Stale,
+            Kept {
+                age: u64,
+            },
+            Wall {
+                fell: bool,
+            },
+            /// A live 429 and no figure.
+            Refused,
+            /// A 403 the profile confirmed as an ended plan.
+            Ended,
+        }
+        /// The walk's answer for the account; `causes`: its skipped
+        /// detail names each reading's own refusal.
+        #[derive(Clone, Copy)]
+        enum Expect {
+            Room,
+            KeptUnmeasured,
+            None { reason: &'static str, causes: bool },
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Declared {
+            Cached(Option<u16>, &'static str),
+            Http503 { retried: bool },
+        }
+        let declared_403 = Declared::Cached(Some(403), "refused");
+        let declared_429 = Declared::Cached(Some(429), "rate_limited");
+        let declared_401 = Declared::Cached(Some(401), "refused");
+        let retry_failed = Declared::Cached(None, "unreachable");
+        let stale_age = 4 * 3600;
+        let stale_successor = if cfg!(target_os = "linux") {
+            Expect::KeptUnmeasured
+        } else {
+            Expect::None {
+                reason: "unmeasured",
+                causes: false,
+            }
+        };
+        let cases = [
+            (declared_403, Folder::Fresh, Expect::Room),
+            (declared_429, Folder::Fresh, Expect::Room),
+            (retry_failed, Folder::Fresh, Expect::Room),
+            (
+                Declared::Http503 { retried: true },
+                Folder::Fresh,
+                Expect::Room,
+            ),
+            (
+                Declared::Http503 { retried: false },
+                Folder::Fresh,
+                Expect::None {
+                    reason: "unmeasured",
+                    causes: false,
+                },
+            ),
+            (
+                declared_401,
+                Folder::Fresh,
+                Expect::None {
+                    reason: "unmeasured",
+                    causes: false,
+                },
+            ),
+            (
+                declared_403,
+                Folder::Refused,
+                Expect::None {
+                    reason: "unmeasured",
+                    causes: true,
+                },
+            ),
+            (
+                retry_failed,
+                Folder::Refused,
+                Expect::None {
+                    reason: "unmeasured",
+                    causes: true,
+                },
+            ),
+            (
+                declared_403,
+                Folder::Kept { age: stale_age },
+                Expect::None {
+                    reason: "unmeasured",
+                    causes: true,
+                },
+            ),
+            (declared_429, Folder::Stale, stale_successor),
+            (declared_429, Folder::Kept { age: 360 }, Expect::Room),
+            (
+                Declared::Http503 { retried: true },
+                Folder::Stale,
+                Expect::None {
+                    reason: "unmeasured",
+                    causes: false,
+                },
+            ),
+            (declared_429, Folder::Wall { fell: true }, Expect::Room),
+            (
+                declared_429,
+                Folder::Wall { fell: false },
+                Expect::None {
+                    reason: "walled",
+                    causes: false,
+                },
+            ),
+            (
+                declared_429,
+                Folder::Ended,
+                Expect::None {
+                    reason: "walled",
+                    causes: false,
+                },
+            ),
+        ];
+        let now = clock::epoch_secs("2026-11-29T23:00:00Z").unwrap();
+        for (declared, folder_state, expect) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let project = root.path().canonicalize().unwrap();
+            let home = project.join(".claude");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(
+                home.join(".credentials.json"),
+                r#"{"claudeAiOauth":{"accessToken":"folder","subscriptionType":"max"}}"#,
+            )
+            .unwrap();
+            let file = project.join("declared.token");
+            std::fs::write(&file, "declared\n").unwrap();
+            let dir = home.to_str().unwrap();
+            let state_dir = project.join("state");
+            let state = Judged::of("state", Ok(state_dir.clone()));
+            let tokens = Judged::of("tokens", Ok(vec![(dir.to_owned(), file.clone())]));
+            let mut settings = accounts::tests::settings();
+            settings.account_dirs.push(dir.to_owned());
+            if matches!(folder_state, Folder::Stale) {
+                settings.usage_max_age = FIVE_HOURS_S;
+            }
+            let settings = Judged::of("accounts", Ok(settings));
+            let env = Env {
+                accounts: &settings,
+                account_state: &state,
+                home: None,
+                copilot_home: None,
+                controller_preference: "",
+                account_tokens: &tokens,
+            };
+            // These are the records left by the two usage requests. The
+            // declared credential has a live refusal and no kept figure.
+            let usage_dir = state_dir.join("usage");
+            let folder_key = usage_key(Harness::Claude, dir, None, "folder");
+            let declared_key = usage_key(Harness::Claude, dir, Some(&file), "declared");
+            let refuse = |key: cache::Key, code: Option<u16>, status: &str, detail: &str| {
+                let refusal = Refusal {
+                    endpoint: "usage".to_owned(),
+                    status: status.to_owned(),
+                    code: code.map(|code| code.to_string()),
+                    detail: detail.to_owned(),
+                    expires_at: now + REFUSAL_WINDOW_S,
+                };
+                cache::write_refusal_keeping(&key.path(&usage_dir), key, refusal, now, true, None)
+                    .unwrap();
+            };
+            let figure = |at: u64, weekly: u64| {
+                cache::write_figure_as(
+                    &folder_key.path(&usage_dir),
+                    folder_key,
+                    json!({
+                        "seven_day": {"utilization": weekly, "resets_at": "2026-12-02T00:00:00Z"},
+                        "five_hour": {"utilization": 80, "resets_at": "2026-11-30T00:00:00Z"},
+                    }),
+                    at,
+                    None,
+                );
+            };
+            match declared {
+                Declared::Cached(code, status) => {
+                    refuse(declared_key, code, status, "declared-refusal");
+                }
+                Declared::Http503 { retried } => {
+                    let accounts = settings.get().unwrap();
+                    let mut ctx = Ctx::new(&env, &accounts, now).unwrap();
+                    let local_plan = cache::LocalPlan::new(&usage_dir, dir);
+                    let query = UsageQuery {
+                        harness: Harness::Claude,
+                        key: declared_key,
+                        token: "declared",
+                        account_id: "",
+                        renewed: false,
+                        plan: Some(&local_plan),
+                    };
+                    let answer = usage::answer("HTTP/1.1 503 Service Unavailable\r\n\r\n{}\n503");
+                    let (reading, evidence) = refused_answer(
+                        &mut ctx,
+                        &query,
+                        &accounts.claude_usage_url,
+                        &answer,
+                        None,
+                        retried,
+                    );
+                    assert_eq!(reading.status, "unreachable", "{declared:?}");
+                    assert_eq!(
+                        evidence,
+                        if retried {
+                            UsageRefusal::Accepted
+                        } else {
+                            UsageRefusal::None
+                        },
+                        "{declared:?}"
+                    );
+                }
+            }
+            match folder_state {
+                Folder::Fresh => figure(now, 20),
+                Folder::Stale => figure(now - stale_age, 20),
+                Folder::Kept { age } => {
+                    figure(now - age, 20);
+                    refuse(folder_key, Some(429), "rate_limited", "folder-refusal");
+                }
+                Folder::Wall { fell } => {
+                    wall::record_account_wall(
+                        &state_dir,
+                        &wall::AccountWallWrite {
+                            config_dir: dir.to_owned(),
+                            reset: clock::epoch_secs("2026-12-02T00:00:00Z"),
+                            now,
+                            first_seen: now - 60,
+                            banner: "429 You've hit your weekly limit · resets Dec 2, 12am (UTC)"
+                                .to_owned(),
+                            channel: wall::WallChannel::Row,
+                        },
+                    )
+                    .unwrap()
+                    .expect("the weekly wall was recorded");
+                    if fell {
+                        figure(now - 30, 100);
+                    }
+                    figure(now, 20);
+                }
+                Folder::Refused => refuse(folder_key, Some(429), "rate_limited", "folder-refusal"),
+                Folder::Ended => refuse(folder_key, Some(403), "plan_ended", "folder-ended"),
+            }
+            let walked = walk::walk(
+                &env,
+                walk::Ground {
+                    host: &mut |_, _, _| {
+                        Ok(walk::Hosted::Judge {
+                            host: None,
+                            launch: None,
+                        })
+                    },
+                    pick: &mut |req: &PickRequest, _| {
+                        accounts::here::pick(&env, &project, None, req, None, now).unwrap()
+                    },
+                    controller_launch: None,
+                },
+                &walk::WalkRequest {
+                    scope: walk::Scope::Overseer,
+                    preference: None,
+                    lane: None,
+                    exclude: Vec::new(),
+                    max_pct: None,
+                    min_headroom_pct: None,
+                    source: None,
+                    caller: Some(walk::Caller {
+                        harness: Harness::Claude,
+                        lane: None,
+                        model: None,
+                        effort: None,
+                        pick_model: None,
+                        keep: false,
+                    }),
+                    keep_unmeasured: true,
+                },
+                now,
+            )
+            .unwrap()
+            .reply();
+            let case = format!("declared {declared:?}, folder {folder_state:?}: {walked}");
+            let request = PickRequest {
+                opens_here: true,
+                ..PickRequest::new(Harness::Claude)
+            };
+            let row = &accounts::roster_for_pick(&env, None, &request, now)
+                .unwrap()
+                .rows[0]
+                .raw;
+            if matches!(
+                folder_state,
+                Folder::Stale | Folder::Kept { .. } | Folder::Wall { .. }
+            ) {
+                let (status, endpoint, age, weekly) = match folder_state {
+                    Folder::Stale => ("ok", Value::Null, stale_age, 20),
+                    Folder::Kept { age } => ("rate_limited", json!("usage"), age, 20),
+                    Folder::Wall { fell } => ("ok", Value::Null, 0, if fell { 20 } else { 100 }),
+                    Folder::Fresh | Folder::Refused | Folder::Ended => unreachable!(),
+                };
+                assert_eq!(row["usage_source"], "folder-login", "{case}");
+                assert_eq!(row["status"], status, "{case}");
+                assert_eq!(row["refused_endpoint"], endpoint, "{case}");
+                assert_eq!(row["usage_age_s"], age, "{case}");
+                assert_eq!(row["weekly_pct"], weekly, "{case}");
+                assert_eq!(row["session_5h_pct"], 80, "{case}");
+            }
+            match expect {
+                Expect::Room => {
+                    assert_eq!(walked["answer"], "lane", "{case}");
+                    assert_eq!(walked["chosen"]["account"], dir, "{case}");
+                    assert_eq!(walked["chosen"]["kept_unmeasured"], false, "{case}");
+                    let record = &walked["chosen"]["record"];
+                    assert_eq!(record["headroom_pct"], 80, "{case}");
+                    assert_eq!(record["usage_source"], "folder-login", "{case}");
+                }
+                Expect::KeptUnmeasured => {
+                    assert_eq!(walked["answer"], "lane", "{case}");
+                    assert_eq!(walked["chosen"]["kept_unmeasured"], true, "{case}");
+                    let record = &walked["chosen"]["record"];
+                    assert_eq!(record["scope"], "unmeasured", "{case}");
+                    assert_eq!(record["usage_source"], "folder-login", "{case}");
+                    assert_eq!(record["usage_age_s"], stale_age, "{case}");
+                    assert_eq!(record["status"], "ok", "{case}");
+                }
+                Expect::None { reason, causes } => {
+                    assert_eq!(walked["answer"], "none", "{case}");
+                    let skipped = &walked["skipped"][0];
+                    assert_eq!(skipped["reason"], reason, "{case}");
+                    let detail = skipped["detail"].as_str().unwrap_or_default();
+                    assert_eq!(
+                        detail.contains(
+                            "declared-token: declared-refusal; folder-login: folder-refusal"
+                        ),
+                        causes,
+                        "{case}"
+                    );
+                }
+            }
+
+            // A local lane replacement opens here with the fleet's relaunch
+            // flag. It must still reject a figure kept after its own 429.
+            let settings = settings.get().unwrap();
+            let relaunched = walk::walk(
+                &env,
+                walk::Ground {
+                    host: &mut |_, _, _| {
+                        Ok(walk::Hosted::Judge {
+                            host: None,
+                            launch: Some("window"),
+                        })
+                    },
+                    pick: &mut |req, _| {
+                        assert!(req.opens_here);
+                        let roster = accounts::roster_for_pick(&env, None, req, now).unwrap();
+                        pick(
+                            &roster.rows,
+                            req,
+                            &FleetFacts {
+                                relaunch: true,
+                                ..FleetFacts::default()
+                            },
+                            &settings,
+                            &tokens,
+                            now,
+                        )
+                    },
+                    controller_launch: None,
+                },
+                &walk::WalkRequest {
+                    scope: walk::Scope::Lane,
+                    preference: Some("claude:standard:high".to_owned()),
+                    lane: None,
+                    exclude: Vec::new(),
+                    max_pct: None,
+                    min_headroom_pct: None,
+                    source: None,
+                    caller: None,
+                    keep_unmeasured: false,
+                },
+                now,
+            )
+            .unwrap()
+            .reply();
+            match (expect, folder_state) {
+                (Expect::Room, Folder::Fresh | Folder::Wall { .. }) => {
+                    assert_eq!(relaunched["answer"], "lane", "{case}: {relaunched}");
+                    let record = &relaunched["chosen"]["record"];
+                    assert_eq!(
+                        record["usage_source"], "folder-login",
+                        "{case}: {relaunched}"
+                    );
+                    assert_eq!(record["status"], "ok", "{case}: {relaunched}");
+                }
+                (
+                    Expect::None {
+                        reason: "walled", ..
+                    },
+                    _,
+                ) => {
+                    assert_eq!(relaunched["answer"], "none", "{case}: {relaunched}");
+                    assert_eq!(
+                        relaunched["skipped"][0]["reason"], "walled",
+                        "{case}: {relaunched}"
+                    );
+                }
+                _ => {
+                    assert_eq!(relaunched["answer"], "none", "{case}: {relaunched}");
+                    assert_eq!(
+                        relaunched["skipped"][0]["reason"], "unmeasured",
+                        "{case}: {relaunched}"
+                    );
+                }
+            }
         }
     }
 
