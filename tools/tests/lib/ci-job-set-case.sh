@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# Selection assertions shared by the CI selection and queue cases.
-mkdir -p "$TMP/rule/tools"
-cp -R "$ROOT/tools/lib" "$TMP/rule/tools/lib"
-cp "$ROOT/tools/macos-test-contracts" "$ROOT/tools/macos-test-contracts.json" "$TMP/rule/tools/"
-cp "$ROOT/tools/rust-reads" "$TMP/rule/tools/rust-reads"
+# Selection assertions shared by the CI selection and queue cases. Sourced
+# after ci-job-set-reads.sh; $TMP/rule holds the planted-rule copies.
+reads_tools "$TMP/rule"
 VERIFY_LANES="${VERIFY_ROW% shards=*}"
 # The fixture checkouts' rows, where no script or suite reads a path: a
 # build input runs the checkout-kendex shards for real kendex rows, the

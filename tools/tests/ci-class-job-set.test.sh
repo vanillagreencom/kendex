@@ -10,6 +10,8 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/ci-job-set-world.sh
 . "$TEST_DIR/lib/ci-job-set-world.sh"
+# shellcheck source=lib/ci-job-set-reads.sh
+. "$TEST_DIR/lib/ci-job-set-reads.sh"
 
 source "$TEST_DIR/lib/ci-job-set-case.sh"
 
@@ -282,8 +284,7 @@ account_row() {
 row_spawn account_row
 rows_join
 
-# The copy stands beside the real reach, so only the planted rule differs.
-cp "$ROOT/tools/guard" "$TMP/rule/tools/guard"
+# The copy stands beside the suite's reads, so only the planted rule differs.
 awk '
   $0 == "      .bun-version) whole=\"$whole node\" ;;" { sub(/whole="\$whole node"/, ":"); n++ }
   { print }
