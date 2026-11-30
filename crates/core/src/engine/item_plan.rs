@@ -56,6 +56,9 @@ pub(super) struct PlanSink<'a> {
     /// The conflict rows the person's own edit to a shared file accounts
     /// for, which their cause does not say (`EngineReport::own_edit_rows`).
     pub(super) own_edit_rows: &'a mut std::collections::BTreeSet<(ItemKind, String, HarnessId)>,
+    /// The entries whose record alone trails the render
+    /// (`EngineReport::record_trails`).
+    pub(super) record_trails: &'a mut std::collections::BTreeSet<String>,
 }
 
 /// `owned` holds every position this scope's installs recorded writing —
@@ -185,6 +188,7 @@ pub(super) fn plan_item(
             DriftState::Stale,
             "source or customization changed since install".into(),
         ));
+        sink.record_trails.insert(item.key.clone());
     }
     // Kept where this machine made the install and nothing moved since;
     // a clone holds no record of when its install was made, and its first

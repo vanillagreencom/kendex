@@ -458,6 +458,14 @@ pub struct EngineReport {
     /// say so, and every other surface reads them as conflicts of no known
     /// cause; only [`EngineReport::skipped_asked`] reads this.
     pub own_edit_rows: BTreeSet<(ItemKind, String, HarnessId)>,
+    /// The lock entries, by key, whose source moved since the record while
+    /// the render on disk is already the bytes it renders now: the
+    /// installation is in sync, and the record alone trails it. Each also
+    /// has its `Stale` drift row, which every other reader keeps; verify
+    /// reads this to pass the installation row and to hold the trailing
+    /// entry to the base revision's record ([`crate::attest::record`]).
+    /// A render whose bytes differ is never in it.
+    pub record_trails: BTreeSet<String>,
     /// The paths this pass renders into the scope, split into the files
     /// kendex owns whole and the shared configuration files it writes one
     /// key in. The inventory is written from it, and the commit offer
@@ -698,6 +706,7 @@ impl EngineReport {
             resolved_sources: BTreeMap::new(),
             recorded_gone: Vec::new(),
             own_edit_rows: BTreeSet::new(),
+            record_trails: BTreeSet::new(),
             generated: super::GeneratedPaths::default(),
             scope_positions: Vec::new(),
             scope_errors: Vec::new(),

@@ -586,3 +586,126 @@ fn at_record_weighs_an_unapplied_revision_edit_at_the_declared_revision() {
         }
     }
 }
+
+/// The skill `path_world` installs, as its source first reads.
+const DEV_SKILL: &str = "---\nname: dev\ndescription: develop\n---\n# Dev\n";
+
+/// A project that installs one skill from a path source, as a source
+/// catalog's checkout installs its own: the source has no commit to hold
+/// it at, so `--at-record` reads it as it stands.
+fn path_world() -> World {
+    let world = catalog_world();
+    let own = world.home.join("own");
+    write(&own.join("kendex.toml"), "is_source_catalog = true\n");
+    write(&own.join("skills/dev/SKILL.md"), DEV_SKILL);
+    write(
+        &world.project.join("kendex.toml"),
+        &format!(
+            "schema = 8\n[sources.own]\n{}\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n[skills.dev]\nsource = \"own\"\n",
+            crate::test_util::source_path(&own),
+        ),
+    );
+    let output = kendex(&world.home, &world.project, &["apply", "-y", "--leave"]);
+    assert!(output.status.success(), "{}", said(&output));
+    commit(&world.project, "installed");
+    git(&world.project, &["tag", INSTALLED]);
+    world
+}
+
+/// A branch that moves a skill's source and its committed render
+/// together keeps the install record as the base revision holds it, for
+/// the record is written after the merge. Under `--base` and
+/// `--at-record` the installation is in sync and passes, and the record
+/// row says it trails its source, which still fails the run. Any byte of
+/// the render that is not what the source renders now keeps the
+/// installation failing, and a source hash the branch planted in its own
+/// record, under a render in sync, fails the record as before.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_record_that_trails_a_render_in_sync_is_said_apart_from_a_failure() {
+    /// What a case does to the branch after the install.
+    enum Branch {
+        /// The source moved and the render with it; the record is the base's.
+        RenderMoved,
+        /// The source moved and the render did not.
+        RenderLeftBehind,
+        /// As `RenderMoved`, then one byte added to the render.
+        RenderEdited,
+        /// Nothing moved; the record carries a planted source hash.
+        HashPlanted,
+    }
+    let world = path_world();
+    let source = world.home.join("own/skills/dev/SKILL.md");
+    let render = world.project.join(".claude/skills/dev/SKILL.md");
+    for (label, branch, installation, record) in [
+        (
+            "the render moved with its source",
+            Branch::RenderMoved,
+            State::Ok,
+            State::RecordTrails,
+        ),
+        (
+            "the render left behind its source",
+            Branch::RenderLeftBehind,
+            State::Failed,
+            State::Failed,
+        ),
+        (
+            "a byte of the moved render edited",
+            Branch::RenderEdited,
+            State::Failed,
+            State::Ok,
+        ),
+        (
+            "a source hash planted in the record",
+            Branch::HashPlanted,
+            State::Ok,
+            State::Failed,
+        ),
+    ] {
+        git(&world.project, &["reset", "-q", "--hard", INSTALLED]);
+        write(&source, DEV_SKILL);
+        match branch {
+            Branch::RenderMoved | Branch::RenderEdited => {
+                write(&source, &format!("{DEV_SKILL}\nA paragraph added later.\n"));
+                let output = kendex(&world.home, &world.project, &["apply", "-y", "--leave"]);
+                assert!(output.status.success(), "{label}: {}", said(&output));
+                git(&world.project, &["checkout", "-q", INSTALLED, "--", RECORD]);
+                if matches!(branch, Branch::RenderEdited) {
+                    let moved = fs::read_to_string(&render).unwrap();
+                    write(&render, &format!("{moved}!"));
+                }
+            }
+            Branch::RenderLeftBehind => {
+                write(&source, &format!("{DEV_SKILL}\nA paragraph added later.\n"));
+            }
+            Branch::HashPlanted => {
+                // In place, so the record stays laid out as kendex writes
+                // it and only the planted value can fail it.
+                let path = world.project.join(RECORD);
+                let text = fs::read_to_string(&path).unwrap();
+                let lock: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let recorded = lock["entries"]["skill:dev:claude"]["sourceHash"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert_eq!(text.matches(&recorded).count(), 1, "{label}");
+                write(&path, &text.replace(&recorded, &"0".repeat(recorded.len())));
+            }
+        }
+        let (output, document) = at_record(&world, Some(INSTALLED));
+        assert!(!output.status.success(), "{label}: {}", said(&output));
+        assert!(!document.clean, "{label}: {document:?}");
+        let skill = row(&document, "skill", "dev", Some(HarnessId::Claude)).unwrap();
+        assert_eq!(skill.state, installation, "{label}: {skill:?}");
+        let found = row(&document, "record", RECORD, None).unwrap();
+        assert_eq!(found.state, record, "{label}: {found:?}");
+        if record == State::RecordTrails {
+            assert_eq!(
+                found.remedy,
+                Some(Remedy::Refresh { global: false }),
+                "{label}"
+            );
+        }
+    }
+}
