@@ -4640,8 +4640,10 @@ fn an_explicit_local_walk_holds_a_provider_plan_end_until_measured_recovery() {
     for (stage, cause, reads) in [
         ("confirmed end", None, 1),
         ("429 with old usage", None, 1),
+        ("ok with no usage", None, 1),
         ("accounts failure", Some("accounts-refused"), 1),
         ("capabilities failure", Some("host-capabilities-unread"), 0),
+        ("unsupported placement", None, 0),
         ("omitted row", None, 1),
     ] {
         match stage {
@@ -4651,8 +4653,17 @@ fn an_explicit_local_walk_holds_a_provider_plan_end_until_measured_recovery() {
                 host,
                 &row("status=rate_limited\tweekly-pct=10\tlanes=7"),
             ),
+            "ok with no usage" => {
+                answer_accounts(&world, host, &row("status=ok\tobserved-age=0\tlanes=7"))
+            }
             "accounts failure" => world.refuse_accounts(host, 1),
             "capabilities failure" => world.plant_capabilities(host, "unknown\n"),
+            "unsupported placement" => world.plant_capabilities(
+                host,
+                &CLOUD_LINE
+                    .replace("launch=cloud-session", "launch=cloud-task")
+                    .replace("status=none", "status=task"),
+            ),
             "omitted row" => {
                 world.plant_capabilities(host, SSH_LINE);
                 answer_accounts(&world, host, "");
