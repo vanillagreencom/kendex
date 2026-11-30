@@ -865,8 +865,10 @@ fn reserved(token: &str) -> String {
     }
 }
 
+/// `[` is no wildcard here: frameworks put it in real file names
+/// (`app/[slug]/page.tsx`), which stay exact names.
 fn is_wild(part: &str) -> bool {
-    part.contains(['*', '?', '['])
+    part.contains(['*', '?'])
 }
 
 /// The touched set: the body's Location paths, the brief's edit paths, the
@@ -2826,12 +2828,17 @@ mod tests {
 
     #[test]
     fn text_names_the_tokens_that_read_as_paths() {
-        let rows: [(&str, &[&str]); 10] = [
+        let rows: [(&str, &[&str]); 11] = [
             ("", &[]),
             // A pattern reserves the folder above its first wildcard part.
             (
-                "`scripts/smoke/rows/*.sh`, `src/**/t.rs`, `ui/a?/b`, `ui/[ab]/c`, `**/x.rs`, `*/y`",
-                &["scripts/smoke/rows/", "src/", "ui/", "ui/"],
+                "`scripts/smoke/rows/*.sh`, `src/**/t.rs`, `ui/a?/b`, `**/x.rs`, `*/y`",
+                &["scripts/smoke/rows/", "src/", "ui/"],
+            ),
+            // A bracket part is a real name, not a pattern.
+            (
+                "`app/[slug]/page.tsx`, `[id]/x.vue`",
+                &["app/[slug]/page.tsx", "[id]/x.vue"],
             ),
             (
                 "Edit `src/a.sh` and `docs/`. Run `cargo test`, pass `--json`, see \
