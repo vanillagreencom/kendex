@@ -7,6 +7,11 @@ Read when [oversee.md § 4](../workflows/oversee.md#4-watch-and-advance) handles
 Once per pass, the watch judges the recorded controller's session, account and context, then requests any recovery:
 
 - Dead controller: the watch requests `request-transfer` with `cause: dead`, from the pending successor or the recorded launch fields and handoff. A record that supplies neither, the line's `record=`, gets no request.
+  - First the account judge reads the account that successor would start on.
+  - Where that account is leaving, it takes the walk's successor in its place, as for a walled controller: the owner excludes it with `AGENT_RUNTIME_ACCOUNT_EXCLUDE`, or its stated end has come. It also takes the walk's successor where the account reads no room at the controller trigger.
+  - Where the walk answers none, the watch requests nothing and sends the owner the `no-successor` notice, which names the account.
+  - Where the judge cannot read the account, an end that reads as no day included, the watch requests nothing and reads it again on the next pass.
+  - So an operator moves a fleet's overseer off an account by excluding it, then ending the old session.
 - Walled controller, or live controller on its credit reserve: the watch requests `request-transfer` with `cause: walled`, and the overseer walk excludes the spent account.
 - Under `AGENT_RUNTIME_CONTROLLER_SUCCESSION=off`, the watch requests no recovery for a dead, walled or reserve controller, and a provider stop is only resumed.
 
@@ -50,7 +55,7 @@ The watch keeps the reset it last read for the own account. If a later read of t
 The line announces a recovery; the duty's next run submits its request. An admitted transfer is not confirmed: its open intent owns completion. The outcomes land on the watch's stderr, `oversee-watch.err` beside the fleet state:
 
 - `transfer-refused cause=[KEY]` under a `watch-step-failed` line: the request was refused. The recovery stays announced, and the next pass asks again.
-- `successor-unread cause=[LINE]` under a `watch-step-failed` line: the walk could not answer. The recovery stays announced, and the next pass walks again. `[LINE]` names each unread host with its cause, or each unread entry with its judge's answer.
+- `successor-unread cause=[LINE]` under a `watch-step-failed` line: the walk could not answer. The recovery stays announced, and the next pass walks again. `[LINE]` names each unread host with its cause, or each unread entry with its judge's answer. For a dead controller, `account-unread account=[ACCOUNT] reason=[CAUSE]` says the account judge could not read the account its successor would start on.
 - `overseer-relaunch-failed pane=[PANE] attempt=[N] retry=[pending|exhausted] step=[STEP]`, or `overseer-capacity-failed` for a reserve recovery: the transfer failed. `retry=pending` asks again on the duty's next run: a dead recovery once more, a walked recovery while each failure leaves its successor's account unproved, which the next walk holds out. Read the failed intent with `.agents/skills/orch/scripts/orch-runtime state inspect --fleet`.
 - `overseer-provider-move pane=[PANE] cause=[CAUSE] since=[EPOCH] intent=[INTENT]`: a provider stop past 30 minutes asked the move to another provider.
 - `overseer-notice-sent pane=[PANE] notice=[auth|walled|account-unread|no-successor]`: the owner got that kind's notice for the episode. The sign-in notice is `overseer-auth-wall.txt` in the fleet state directory, and every other notice is `overseer-no-successor.txt` there. `overseer-notice-failed` says a send the next pass repeats.
@@ -59,7 +64,7 @@ The line announces a recovery; the duty's next run submits its request. An admit
 Replace the overseer by hand ([oversee.md § Controller start and adoption](../workflows/oversee.md#controller-start-and-adoption)):
 
 - after `retry=exhausted`, which the `overseer-no-successor` notice reports;
-- wherever the watch requests no recovery: under `AGENT_RUNTIME_CONTROLLER_SUCCESSION=off`, or for a dead record that supplies no successor.
+- wherever the watch requests no recovery: under `AGENT_RUNTIME_CONTROLLER_SUCCESSION=off`, for a dead record that supplies no successor, or for a dead controller whose account is leaving or has no room where the walk answers none.
 
 While a pass reads the controller exited or walled, or a controller intent stands open, the native-observation duty judges no lane. The other duties keep their schedule, so the watch still reads lane mail and owner asks.
 

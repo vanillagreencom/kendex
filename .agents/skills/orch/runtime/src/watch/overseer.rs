@@ -65,9 +65,9 @@ use super::owner_alert::{self, Word};
 use super::wake;
 use super::{Body, Produced, Runner, Tick};
 use crate::ops::accounts;
-use agent_runtime::accounts::PickRequest;
 use agent_runtime::accounts::walk::{self, WalkRequest};
 use agent_runtime::accounts::wall::canon;
+use agent_runtime::accounts::{AccountRow, PickAnswer, PickRequest, Standing};
 use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
 use agent_runtime::controller::views::{AccountState, Caller, MarkKind, Record, text};
 use agent_runtime::effects::overseer_socket;
@@ -221,6 +221,11 @@ pub struct Marks {
     /// The caller's own account as this answer read it; `None` for an
     /// answer given before the account is read, a due context reading.
     pub own: Option<AccountState>,
+    /// The word the caller's own account is leaving by, which the own
+    /// account question does not read (`Caller::own_account`): `excluded`
+    /// or `retired`. A provider's reservation keeps an account from
+    /// workers, never from a controller on it, so it is none.
+    pub leaving: Option<&'static str>,
 }
 
 impl Marks {
@@ -239,6 +244,7 @@ impl Marks {
             context: ContextRead::Unjudged,
             decision: None,
             own: None,
+            leaving: None,
         }
     }
 
@@ -514,8 +520,10 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     let Some(harness) = ask.caller.harness else {
         return Err(agent_runtime::Error::refused("harness-unnamed", &[]).into());
     };
+    let today = agent_runtime::accounts::today(ask.now);
+    let mut leaving = None;
     let mut pick = |request: &PickRequest| {
-        accounts::pick_fleet(
+        let answer = accounts::pick_fleet(
             settings,
             ask.fleet_path,
             ask.host,
@@ -523,7 +531,9 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
             None,
             request,
             ask.now,
-        )
+        );
+        leaving = judged_row(&answer).and_then(|row| leaving_word(row, &today));
+        answer
     };
     let account = ask.caller.own_account(harness, &mut pick, trigger, ask.now);
     let memory = match (memory_pct, &ask.caller.identity) {
@@ -548,6 +558,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     let reached = |kind: MarkKind, value: String, mark: String| {
         let mut m = Marks::new(MarkKey::Reached(kind), succession);
         m.own = Some(account.state);
+        m.leaving = leaving;
         m.value = value;
         m.mark = mark;
         m.account = if account.account.is_empty() {
@@ -596,6 +607,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     let unmeasured = |kind: MarkKind, reason: String| {
         let mut m = Marks::new(MarkKey::Unmeasured(kind), succession);
         m.own = Some(account.state);
+        m.leaving = leaving;
         m.reason = reason;
         m.context = context_read.clone();
         m.decision = decision.clone();
@@ -630,11 +642,43 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     }
     let mut m = Marks::new(MarkKey::Below, succession);
     m.own = Some(account.state);
+    m.leaving = leaving;
     m.headroom = headroom_field;
     m.mark = context_pct.min(CONTEXT_PCT_CEILING).to_string();
     m.context = context_read;
     m.decision = decision;
     Ok(m)
+}
+
+/// The account row a pick's answer judged, where it judged one.
+fn judged_row(answer: &PickAnswer) -> Option<&AccountRow> {
+    match answer {
+        PickAnswer::Lane(j)
+        | PickAnswer::Walled(j)
+        | PickAnswer::Reserved(j)
+        | PickAnswer::Retired { judged: j, .. }
+        | PickAnswer::Excluded(j)
+        | PickAnswer::Unmeasured(j)
+        | PickAnswer::CloudRepoUnset(j) => Some(&j.row),
+        PickAnswer::None { .. }
+        | PickAnswer::ProviderUnmeasured { .. }
+        | PickAnswer::Unbilled { .. }
+        | PickAnswer::NoRecord
+        | PickAnswer::Unjudged { .. } => None,
+    }
+}
+
+/// The word `row` is leaving by on `today`: the owner's exclusion, or a
+/// stated end that has come. An end nobody can read reaches no row here:
+/// the named pick answers it unjudged, which reads the account unreadable.
+fn leaving_word(row: &AccountRow, today: &str) -> Option<&'static str> {
+    if row.excluded {
+        return Some("excluded");
+    }
+    match row.standing(today) {
+        Standing::Retired { .. } => Some("retired"),
+        Standing::Open | Standing::Reserved | Standing::EndUnread { .. } => None,
+    }
 }
 
 enum MemoryRead {
@@ -2023,11 +2067,11 @@ fn pass_next_due() -> std::time::Instant {
 /// intent's note as its step. A walked recovery's failure that left its
 /// successor's account unproved is asked again on the next run, whose walk
 /// holds that account out (agent-runtime's retry over successors); any
-/// other failure would ask for the same successor. A dead recovery's
-/// successor is the recorded launch, which no walk chooses, so it is asked
-/// [`DEAD_ATTEMPTS`] times. A recovery asked no more is `reported` and, for
-/// a dead or walled controller, the owner told once with the step as its
-/// cause.
+/// other failure would ask for the same successor. A dead recovery's held
+/// successor is the recorded launch, which no walk chooses, so a dead
+/// recovery is asked [`DEAD_ATTEMPTS`] times ([`dead_successor`]). A
+/// recovery asked no more is `reported` and, for a dead or walled
+/// controller, the owner told once with the step as its cause.
 fn transfer_settled(
     record: &Record,
     row: &str,
@@ -2180,7 +2224,7 @@ fn transfer(
             None,
             record.held_successor().map_or_else(
                 || Found::None("successor-unrecorded".to_owned()),
-                |pending| Found::Successor(Box::new(pending)),
+                |pending| dead_successor(pending, pass, out),
             ),
         ),
         OverseerCase::Walled | OverseerCase::Reserve => {
@@ -2260,6 +2304,10 @@ fn transfer(
     }
     let Some(successor) = successor else {
         out.changes.push(set(row, key, format!("{prefix}reported")));
+        if case == OverseerCase::Dead {
+            let cause = none.unwrap_or_else(|| "walk-none".to_owned());
+            no_successor(record, key, &cause, pass, out);
+        }
         return;
     };
     let death = match case {
@@ -2280,6 +2328,63 @@ fn transfer(
         death,
     };
     request(row, key, prefix, asked, pass, out);
+}
+
+/// A dead controller's successor: the held one, unless the account it
+/// would start on is leaving or reads no room, when the walk that leaves
+/// that account chooses. An account the judge could not read decides
+/// nothing, so a start never lands on an account nobody read.
+fn dead_successor(held: Pending, pass: &Pass, out: &mut Produced) -> Found {
+    let caller = pending_caller(&held);
+    let account = caller.account.as_deref().unwrap_or("unrecorded");
+    let unread =
+        |reason: &str| Found::Unread(format!("account-unread account={account} reason={reason}"));
+    let ineligible = match (pass.judges.marks)(&caller, None) {
+        Ok(marks) => match (marks.leaving, marks.own) {
+            (Some(word), _) => word,
+            (None, Some(AccountState::AtTrigger)) => "no-room",
+            (None, Some(AccountState::HasRoom | AccountState::Unmeasured)) => {
+                return Found::Successor(Box::new(held));
+            }
+            (None, Some(AccountState::Unreadable) | None) => {
+                return unread(marks.account_unread().unwrap_or("account-not-read"));
+            }
+        },
+        Err(cause) => return unread(&cause),
+    };
+    let found = match caller
+        .harness
+        .and_then(|harness| choice::stop_walk(&caller, harness, Leaving::Account))
+    {
+        Some(mut request) => {
+            choice::hold_unproved(&mut request, unproved(pass), pass.now);
+            walk_successor(&caller, &request, pass, out)
+        }
+        None => Found::None("account-unrecorded".to_owned()),
+    };
+    match found {
+        Found::None(none) => Found::None(format!(
+            "account {account} is not eligible ({ineligible}) and the walk answered none: {none}"
+        )),
+        found @ (Found::Successor(_) | Found::Unread(_)) => found,
+    }
+}
+
+/// The session a held successor would start, as the account judge and
+/// the walk read a caller.
+fn pending_caller(pending: &Pending) -> Caller {
+    Caller {
+        harness: pending.harness.as_deref().and_then(Harness::parse),
+        account: pending.account.clone(),
+        home: pending.home.clone(),
+        model: pending.model.clone(),
+        effort: pending.effort.clone(),
+        cwd: pending.cwd.clone(),
+        permission: pending.permission,
+        extra_args: pending.extra_args.clone(),
+        handoff: pending.handoff.clone(),
+        identity: None,
+    }
 }
 
 /// The one request a recovery makes: admitted, the case `row` is

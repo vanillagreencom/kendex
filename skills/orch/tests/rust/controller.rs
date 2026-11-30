@@ -10294,6 +10294,61 @@ fn a_home_kept_from_workers_is_measured_for_its_overseers_marks_and_refused_to_a
     }
 }
 
+/// The judge names the word its caller's own account is leaving by, which
+/// the account's own figures do not show: the owner's exclusion or a stated
+/// end that has come. A provider's reservation, an end still ahead and a
+/// plain account leave by none.
+#[test]
+fn the_marks_name_the_word_the_controllers_own_account_is_leaving_by() {
+    let ahead = agent_runtime::accounts::today(now_secs() + 30 * 86_400);
+    let passed = agent_runtime::accounts::today(now_secs() - 86_400);
+    let (ahead_setting, passed_setting) = (format!("eclaude={ahead}"), format!("eclaude={passed}"));
+    // case, whether the provider reserves the account, the owner's setting,
+    // the word
+    let cases = [
+        ("plain", false, None, None),
+        (
+            "excluded",
+            false,
+            Some(("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "eclaude")),
+            Some("excluded"),
+        ),
+        (
+            "end passed",
+            false,
+            Some(("AGENT_RUNTIME_ACCOUNT_RETIRE", passed_setting.as_str())),
+            Some("retired"),
+        ),
+        (
+            "end ahead",
+            false,
+            Some(("AGENT_RUNTIME_ACCOUNT_RETIRE", ahead_setting.as_str())),
+            None,
+        ),
+        ("reserved", true, None, None),
+    ];
+    for (case, reserved, setting, word) in cases {
+        let mut world = MarksWorld::new();
+        let home = world.dir("eclaude");
+        let mut measured = measured_account("eclaude", 20);
+        measured["model_buckets"] =
+            json!([{"label": null, "pct": 20, "resets_at": measured["binding_resets_at"]}]);
+        let mut rows = vec![measured];
+        if reserved {
+            rows.push(json!({
+                "harness": "claude", "config_dir": home, "measured_through": "host", "reserved": 1
+            }));
+        }
+        world.plant(reserved.then_some("vm"), &rows);
+        world.write_fleet(&home);
+        let extra: Vec<(&str, &str)> = setting.into_iter().collect();
+        let marks = judged(&world, &extra, None, &|_, _| {
+            agent_runtime::reading::Reading::Live(None)
+        });
+        assert_eq!(marks.leaving, word, "{case}: {marks:?}");
+    }
+}
+
 #[test]
 fn a_memory_mark_set_to_zero_is_no_mark_rather_than_one_every_pass_crosses() {
     let dir = tempfile::tempdir().unwrap();

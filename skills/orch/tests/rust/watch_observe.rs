@@ -2547,6 +2547,7 @@ fn marks(key: MarkKey, value: &str, mark: &str, succession: Succession, account:
         context: ContextRead::Unjudged,
         decision: None,
         own,
+        leaving: None,
     }
 }
 
@@ -3767,6 +3768,152 @@ fn a_dead_overseer_is_said_and_transferred_once_with_cause_dead() {
         transfers3.borrow().is_empty(),
         "succession off asks no transfer"
     );
+}
+
+/// What a dead controller's recovery did with an account it may not start on.
+#[derive(Debug)]
+enum DeadOutcome {
+    /// The transfer was asked, with `cause: dead`, for this account.
+    Moved(&'static str),
+    /// No transfer was asked: the recovery is reported and the owner told
+    /// once that no successor was found.
+    Held,
+    /// The account judge decided nothing: the recovery stays announced and
+    /// the next pass asks again.
+    Unread,
+}
+
+/// A dead controller whose recorded account is leaving, by the owner's
+/// exclusion or a stated end that has come, or reads no room, is never
+/// started again there: its successor comes from the walk that leaves that
+/// account, or, where the walk answers none, nothing is asked and the owner
+/// is told once. An account the judge could not read asks nothing and is
+/// read again on the next pass.
+#[test]
+fn a_dead_controller_on_an_account_it_may_not_start_on_is_walked_off_it_or_held() {
+    const SPENT: &str = "/home/me/.eclaude";
+    let leaving = |word: &'static str| {
+        move |_: &Caller, _: Option<&str>| {
+            let mut m = marks(MarkKey::Below, "", "", Succession::On, SPENT);
+            m.leaving = Some(word);
+            Ok(m)
+        }
+    };
+    let (excluded, retired) = (leaving("excluded"), leaving("retired"));
+    let unreadable = |_: &Caller, _: Option<&str>| {
+        Ok(marks(
+            MarkKey::Unmeasured(MarkKind::Headroom),
+            "",
+            "",
+            Succession::On,
+            SPENT,
+        ))
+    };
+    let refused = |_: &Caller, _: Option<&str>| Err("accounts-unread".to_owned());
+    type Judge<'a> = &'a dyn Fn(&Caller, Option<&str>) -> Result<Marks, String>;
+    type Walk<'a> = &'a dyn Fn(&WalkRequest) -> orch_runtime::error::Result<Walked>;
+    // case, the account judgement, the walk's answer, the outcome
+    let cases: [(&str, Judge, Walk, DeadOutcome); 5] = [
+        (
+            "excluded",
+            &excluded,
+            &walk_b,
+            DeadOutcome::Moved("/home/me/.bclaude"),
+        ),
+        (
+            "no room",
+            &reached,
+            &walk_b,
+            DeadOutcome::Moved("/home/me/.bclaude"),
+        ),
+        (
+            "retired, none eligible",
+            &retired,
+            &walk_none,
+            DeadOutcome::Held,
+        ),
+        ("unreadable", &unreadable, &no_walk, DeadOutcome::Unread),
+        ("judge refused", &refused, &no_walk, DeadOutcome::Unread),
+    ];
+    for (case, judge, walk, outcome) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let fleet = Fleet::new(&server);
+        let pane = server.open_window("overseer", dir.path(), "bash --norc --noprofile");
+        let window = window_of(&server, &pane);
+        fleet.set_overseer(overseer_at(&server, &pane, &window, dir.path()));
+        let state = fleet.read();
+        let told: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let noting = |file: &str, text: &str| {
+            if file == "overseer-no-successor.txt" {
+                told.borrow_mut().push(text.to_owned());
+            }
+            Ok(())
+        };
+        let leaves_spent = |request: &WalkRequest| {
+            assert_eq!(
+                request.exclude,
+                [SPENT],
+                "{case}: the walk leaves the account"
+            );
+            walk(request)
+        };
+        overseer_driver!(
+            server,
+            fleet,
+            judge,
+            leaves_spent,
+            readers,
+            transfers,
+            driver
+        );
+        driver.alert = &noting;
+        let key = format!("{} {pane}", server.pid);
+        driver.pass(&state);
+        assert_eq!(
+            driver.baseline.get("overseer-dead", &key),
+            Some("announced"),
+            "{case}"
+        );
+        let asked = driver.pass(&state);
+        let row = driver.baseline.get("overseer-dead", &key);
+        match outcome {
+            DeadOutcome::Moved(account) => {
+                assert_eq!(row, Some("requested"), "{case}");
+                let transfers = transfers.borrow();
+                assert_eq!(transfers.len(), 1, "{case}");
+                assert_eq!(transfers[0].cause, TransferCause::Dead, "{case}");
+                assert_eq!(
+                    transfers[0].successor.account.as_deref(),
+                    Some(account),
+                    "{case}"
+                );
+                assert!(told.borrow().is_empty(), "{case}");
+            }
+            DeadOutcome::Held => {
+                assert_eq!(row, Some("reported"), "{case}");
+                assert!(transfers.borrow().is_empty(), "{case}");
+                driver.pass(&state);
+                let told = told.borrow();
+                assert_eq!(told.len(), 1, "{case}: the owner is told once");
+                assert!(told[0].contains(SPENT), "{case}: {}", told[0]);
+            }
+            DeadOutcome::Unread => {
+                assert_eq!(row, Some("announced"), "{case}");
+                assert!(
+                    asked
+                        .failed
+                        .as_deref()
+                        .is_some_and(|f| f.starts_with("successor-unread ")),
+                    "{case}: {:?}",
+                    asked.failed
+                );
+                driver.pass(&state);
+                assert!(transfers.borrow().is_empty(), "{case}");
+                assert!(told.borrow().is_empty(), "{case}");
+            }
+        }
+    }
 }
 
 /// The lane and the controller on the controller's own server, which the
