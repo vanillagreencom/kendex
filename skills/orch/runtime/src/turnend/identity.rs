@@ -179,11 +179,19 @@ impl Lane {
             if !name.eq_ignore_ascii_case(item) || name.starts_with('.') {
                 continue;
             }
-            match std::fs::metadata(entry.path()) {
+            let path = entry.path();
+            match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_dir() => {}
+                Ok(_) if marked.is_some() => {
+                    return Err(mailbox_unreadable(
+                        turn,
+                        path,
+                        io::ErrorKind::NotADirectory.into(),
+                    ));
+                }
                 Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(mailbox_unreadable(turn, entry.path(), e)),
+                Err(e) => return Err(mailbox_unreadable(turn, path, e)),
             }
             if matched.replace(name).is_some() {
                 return Err(identity_gap(
