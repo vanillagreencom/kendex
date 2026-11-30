@@ -1826,6 +1826,8 @@ fn timeline_seven() -> Value {
 /// - a held refused close whose record carries the cycle already: the pass
 ///   records nothing again and reads no timeline;
 /// - a local stopped lane, its merge found in its repository;
+/// - a stopped lane that keeps the closed, unmerged pull request from its
+///   dependency wait, with a replacement merge heard by both duties;
 /// - a released Linear lane, whose record names no `repo` (`main`'s launch
 ///   recorded none for it), read ended first: its merge is found in the
 ///   watch's `--repo` names, the repositories the GitHub duty reads;
@@ -1867,6 +1869,14 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
         ),
         ("a local stopped lane", false, None, seven, false, false),
         (
+            "a stopped lane's replacement",
+            true,
+            None,
+            seven,
+            false,
+            false,
+        ),
+        (
             "a lane with no repo, read ended first",
             true,
             None,
@@ -1885,6 +1895,15 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
     ] {
         let mut world = World::new();
         let mut lane = cycle_lane(&world, hosted);
+        let replacement = case == "a stopped lane's replacement";
+        let pending = json!({"pr": 5, "repo": "owner/repo", "head": "old-head",
+            "until_pr": 6, "until_repo": "owner/repo"});
+        if replacement {
+            // keep-sandbox stops the attempt with its pending row intact.
+            lane["status"] = json!("stopped");
+            lane.as_object_mut().unwrap().remove("parked");
+            lane["pending_pr"] = pending.clone();
+        }
         let notice = case == "a hosted stopped lane's last notice";
         if notice {
             lane["status"] = json!("stopped");
@@ -1929,6 +1948,44 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
             json!({"body": {"total_count": 0, "incomplete_results": false, "items": []}}),
         );
         world.gh("graphql number=7 cursor=", timeline_seven());
+        if replacement {
+            let mut closed = merged_pull(5, "ken-1");
+            closed["merged_at"] = Value::Null;
+            let dependency = merged_pull(6, "ken-1");
+            world.gh("repos/owner/repo/pulls/5", json!({"body": closed}));
+            world.gh("repos/owner/repo/pulls/6", json!({"body": dependency}));
+            world.gh(
+                "repos/owner/repo/pulls?state=all&head=owner%3Aken-1&per_page=100&page=1",
+                json!({"body": [closed, dependency, merged_pull(7, "ken-1")]}),
+            );
+            let mut github = github::body(world.github_context(
+                world.settings(&[]),
+                None,
+                &["owner/repo"],
+                Shared::default(),
+            ));
+            let mut merged_index = Baseline::default();
+            let first = pass_as(
+                Duty::GitHub,
+                &mut github,
+                &mut merged_index,
+                &FakeClock::new(),
+                SINCE_EPOCH + 1000,
+            )
+            .unwrap();
+            assert_eq!(
+                rendered(&first),
+                ["EVENT merged 7 ken-1 owner/repo"],
+                "{case}"
+            );
+            let at = agent_runtime::clock::epoch_secs("2026-09-20T11:20:00Z").unwrap();
+            assert_eq!(
+                merged_index.get(github::MERGED_ROW, "KEN-1"),
+                Some(format!("owner/repo#7@{at}").as_str()),
+                "{case}"
+            );
+            assert_eq!(world.fleet()["lanes"][0]["pending_pr"], pending, "{case}");
+        }
         installed_cycle_recorder(&world);
         let clock = FakeClock::new();
         let settings = world.settings(&[]);

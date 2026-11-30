@@ -673,6 +673,7 @@ fn merged_at(pull: &Pull, since: Option<u64>) -> Option<u64> {
 /// A lane's part in the merged index: its own recorded pull request where
 /// one stands, and the dependency it is parked until.
 struct MergeItem<'a> {
+    lane: &'a Lane,
     item: String,
     parked: bool,
     /// `<repo>#<n>` of the item's own parked pull request.
@@ -682,7 +683,6 @@ struct MergeItem<'a> {
     /// A record carrying a dependency: its own repository and any
     /// recorded pull request number.
     own: Option<(String, Option<u64>)>,
-    pending: Option<&'a Lane>,
     /// A relaunch starts a new attempt on the same branch. Earlier merges
     /// on that branch cannot deliver it.
     resumed_at: Option<u64>,
@@ -721,12 +721,12 @@ fn merge_items(lanes: &[Lane]) -> Vec<MergeItem<'_>> {
             Some((repo_of(record)?, record.get("pr").and_then(Value::as_u64)))
         });
         out.push(MergeItem {
+            lane,
             item: lane.item.clone(),
             parked: parked.is_some(),
             parked_key,
             until,
             own,
-            pending: (lane.status == LaneStatus::Running && record.is_some()).then_some(lane),
             resumed_at: lane
                 .session_since
                 .as_deref()
@@ -1214,6 +1214,7 @@ pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> Finishe
 struct OwnMerges {
     hits: Vec<(u64, String, u64)>,
     pending: Option<Pull>,
+    replacement: bool,
 }
 
 /// A dependency keeps the lookup in the lane's repository. Once its own
@@ -1231,7 +1232,7 @@ fn dependency_merges(
         let pull = gh
             .object::<Pull>("merged", &path)?
             .ok_or_else(|| refused("github-read-failed", &[("read", "merged"), ("path", &path)]))?;
-        let replaceable = entry.pending.is_some()
+        let replaceable = matches!(entry.lane.status, LaneStatus::Running | LaneStatus::Stopped)
             && pull.state == "closed"
             && matches!(pull.merged_at, Nullable::Null);
         if !replaceable {
@@ -1242,7 +1243,7 @@ fn dependency_merges(
                 .collect();
             return Ok(OwnMerges {
                 hits,
-                pending: None,
+                ..OwnMerges::default()
             });
         }
     }
@@ -1250,11 +1251,11 @@ fn dependency_merges(
     let Some(resumed_at) = entry.resumed_at else {
         return Ok(OwnMerges::default());
     };
-    let state = if entry.pending.is_some() {
-        "all"
-    } else {
-        "closed"
-    };
+    let running = entry.lane.status == LaneStatus::Running;
+    // Reaching the branch with a recorded number means its unmerged close
+    // released the binding. Judge its replacement even after keep-sandbox.
+    let choose_replacement = running || pr.is_some();
+    let state = if choose_replacement { "all" } else { "closed" };
     let floor = since.max(Some(resumed_at));
     let mut hits = Vec::new();
     let mut open = Vec::new();
@@ -1273,11 +1274,11 @@ fn dependency_merges(
         {
             continue;
         }
-        if pull.state == "open" && entry.pending.is_some() {
+        if pull.state == "open" && choose_replacement {
             open.push(pull);
         } else if let Some(at) = merged_at(&pull, floor) {
             hits.push((pull.number, repo.to_owned(), at));
-            if entry.pending.is_some() {
+            if choose_replacement {
                 landed.push(pull);
             }
         }
@@ -1296,7 +1297,11 @@ fn dependency_merges(
             None
         }
     };
-    Ok(OwnMerges { hits, pending })
+    Ok(OwnMerges {
+        hits,
+        pending: pending.filter(|_| running),
+        replacement: pr.is_some(),
+    })
 }
 
 /// One lane item's own merged pull requests at or after the floor, per
@@ -1305,11 +1310,12 @@ fn own_merges(
     gh: &Gh,
     entry: &MergeItem<'_>,
     repos: &[String],
-    inputs: &Inputs,
+    since: Option<u64>,
+    since_iso: Option<&str>,
 ) -> Result<OwnMerges> {
     if let Some((repo, pr)) = &entry.own {
         return if repos.contains(repo) {
-            dependency_merges(gh, entry, repo, *pr, inputs.since)
+            dependency_merges(gh, entry, repo, *pr, since)
         } else {
             Ok(OwnMerges::default())
         };
@@ -1322,11 +1328,11 @@ fn own_merges(
             .as_deref()
             .and_then(|k| k.strip_prefix(&format!("{repo}#")))
             .and_then(|n| n.parse::<u64>().ok());
-        for pull in own_pulls(gh, repo, &entry.item, inputs.since_iso)? {
+        for pull in own_pulls(gh, repo, &entry.item, since_iso)? {
             if !lane_own(&pull, &entry.item, owner, recorded_pr) {
                 continue;
             }
-            let Some(at) = merged_at(&pull, inputs.since) else {
+            let Some(at) = merged_at(&pull, since) else {
                 continue;
             };
             if !hits.iter().any(|(n, r, _)| *n == pull.number && r == repo) {
@@ -1336,43 +1342,45 @@ fn own_merges(
     }
     Ok(OwnMerges {
         hits,
-        pending: None,
+        ..OwnMerges::default()
     })
 }
 
-/// One lane's merged keys (`<repo>#<n>`) as the merged index reads them
-/// ([`own_merges`]) over the repositories this duty reads (`repos` the
-/// watch's `--repo` names), for the tracker's terminal close, which reads
-/// the lane's current merges before it closes the lane whatever `merged`
-/// row a pass of this duty last wrote.
-pub(super) fn merged_keys(
+/// The current delivery for a terminal close. A recorded number still
+/// identifies that delivery until the dependency lookup releases it.
+pub(super) fn merge_for_cycle(
     gh: &Gh,
     lane: &Lane,
     repos: &[String],
     settings: &Settings,
     since: Option<u64>,
     since_iso: Option<&str>,
-    now: u64,
-) -> Result<Vec<String>> {
-    let terminal = BTreeMap::new();
-    let inputs = Inputs {
-        repos,
-        settings,
-        lanes: std::slice::from_ref(lane),
-        terminal: &terminal,
-        verifying: &[],
-        since,
-        since_iso,
-        now,
+) -> Result<Option<(String, u64)>> {
+    let lanes = std::slice::from_ref(lane);
+    let Some(entry) = merge_items(lanes).pop() else {
+        return Ok(None);
     };
-    let repos = repositories(inputs.repos, inputs.lanes, inputs.settings);
-    let mut keys = Vec::new();
-    for entry in merge_items(inputs.lanes) {
-        for (number, repo, _) in own_merges(gh, &entry, &repos, &inputs)?.hits {
-            keys.push(format!("{repo}#{number}"));
-        }
-    }
-    Ok(keys)
+    let repos = repositories(repos, lanes, settings);
+    let found = own_merges(gh, &entry, &repos, since, since_iso)?;
+    let mut hits = found.hits.into_iter();
+    let hit = if found.replacement {
+        hits.next()
+    } else {
+        let recorded = lane
+            .extra
+            .get("parked")
+            .or_else(|| lane.extra.get("pending_pr"))
+            .and_then(|row| Some((row.get("repo")?.as_str()?, row.get("pr")?.as_u64()?)));
+        let repo = lane.repo.as_deref().filter(|repo| !repo.is_empty());
+        hits.find(|(number, key_repo, _)| match (recorded, repo) {
+            (Some((recorded_repo, pr)), _) => {
+                pr == *number && recorded_repo.eq_ignore_ascii_case(key_repo)
+            }
+            (None, Some(repo)) => repo.eq_ignore_ascii_case(key_repo),
+            (None, None) => true,
+        })
+    };
+    Ok(hit.map(|(number, repo, _)| (repo, number)))
 }
 
 /// The merged index: for every
@@ -1473,15 +1481,16 @@ fn merged(
                 });
             }
         }
-        let OwnMerges { hits, pending } = own_merges(gh, entry, repos, inputs)?;
-        if let (Some(lane), Some(pull)) = (entry.pending, pending) {
+        let OwnMerges { hits, pending, .. } =
+            own_merges(gh, entry, repos, inputs.since, inputs.since_iso)?;
+        if let Some(pull) = pending {
             let saved = store::run_write(
                 &ctx.fleet,
                 ctx.locking,
                 &ctx.settings.store,
                 &ctx.env,
                 &StoreWrite::LanePendingPr(Box::new(LanePendingPr {
-                    observed: lane.clone(),
+                    observed: entry.lane.clone(),
                     pr: pull.number,
                     head: pull.head.sha,
                 })),
