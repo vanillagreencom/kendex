@@ -2,14 +2,17 @@
 
 ## Browser guide
 
-- Before a browser step, run `agent-browser skills get core`.
+Follow these routes in order. For a human check on any route, follow [Bot checks](#bot-checks). Decline any CAPTCHA action offered by the harness.
+
+### 1. Assistant automation profile
+
+Start in the assistant's separate automation profile. The user keeps control of their mouse and keyboard and can see the automation window when their home is configured to show it. Move to route 2 if automation is unavailable, the site refuses automation, or the task needs the user's signed-in browser.
+
+- Before using automation, run `agent-browser skills get core`.
 - Read the guide that the installed CLI returns.
 
-## Profile and tabs
+#### Profile and tabs
 
-- Use a separate automation browser profile owned by the assistant.
-  - Never use the user's browser profile.
-  - Never attach to the user's browsing session.
 - Use the packaged [jarvis-browser](../scripts/jarvis-browser) to open the task's URL. Platform: Linux and macOS.
 - Read its `--help` for configuration and command syntax.
 - Configure the driver:
@@ -26,7 +29,7 @@
 - Connect to the browser:
   1. Launch the browser.
   2. Follow the installed browser guide for the connection command.
-  3. Connect `agent-browser` to the port `jarvis-browser --port` prints. With port `0`, readback waits for the requested profile's live browser endpoint and refuses if it is unavailable.
+  3. Connect `agent-browser` only to the assistant's profile, using the port `jarvis-browser --port` prints. With port `0`, readback waits for the requested profile's live browser endpoint and refuses if it is unavailable.
   4. Check the site and account after connection.
 - Keep the same profile and port setting for launch and readback.
 - For a vendor CLI's browser sign-in, put the directory `jarvis-browser --shim` prints first on that CLI's `PATH`. Platform: Linux.
@@ -35,7 +38,38 @@
 - Close them when the work ends.
 - After a vendor CLI's browser sign-in, remove query strings from every URL in a tab list, including URLs used as titles, before logging or reporting it.
   - Sanitize the list before any raw tool output reaches a log.
-- Apply [computer-use.md:Desktop and terminal](computer-use.md#desktop-and-terminal) if browser work needs the user's input devices.
+
+### 2. Harness browser extension
+
+Use the harness's extension in the user's regular browser after they agree to use of their profile. Open tabs for the task and limit site permissions to its domains. Run one extension session per account with one connected browser. The user can see the tabs and keeps control of their mouse and keyboard.
+
+Move to route 3 if the user declines profile use, the harness has no extension route, the extension is unavailable, the same error repeats three times after a reconnect, or the site refuses extension access.
+
+### 3. Desktop input in a regular browser
+
+Use a regular browser window with the user's mouse and keyboard under [Desktop and terminal](computer-use.md#desktop-and-terminal). The user sees the window and the input as it happens. Move to route 4 if desktop input is unavailable, the user declines it, or this route cannot finish the task.
+
+#### Desktop input
+
+- For an approved mouse, keyboard or capture action, use the packaged [human-input](../scripts/human-input). Platform: Linux Wayland.
+- Read its `--help` for command syntax and the tools each action requires.
+- Supply text through standard input to the `type` action, which prints nothing.
+  - To type a secret, run `human-input type < FILE` on a mode-600 file from [accounts-and-secrets.md:Secret transfer](accounts-and-secrets.md#secret-transfer).
+- Give `shot` an absolute path under the home's scratch folder. It creates a protected capture file and refuses to overwrite an existing file.
+- Apply [Forms and captures](#forms-and-captures) to input and screenshots. The input driver does not change the [bot-check handoff](#bot-checks).
+
+### 4. User handoff
+
+When the assistant cannot finish, put the page in front of the user or send a link they can open. Give them any text they need and identify the step to take. The user sees the page and controls the browser and input. For a human check, follow [Bot checks](#bot-checks), including its condition for resuming.
+
+### Harness extension support
+
+| Harness | Regular browser extension route | Vendor sources checked 2026-11-29 |
+| --- | --- | --- |
+| Claude Code | Claude in Chrome connects the CLI to Chrome, Edge or another supported Chromium browser. | [Anthropic](https://code.claude.com/docs/en/chrome) |
+| Codex (ChatGPT) | The ChatGPT browser extension is documented for Codex chats in the ChatGPT desktop app. Codex CLI support is unverified. | [Browser extension](https://learn.chatgpt.com/docs/chrome-extension.md), [Codex CLI](https://learn.chatgpt.com/docs/codex/cli.md) |
+| Copilot CLI | Browser use is in public preview in Chrome and Edge. Edge also requires Chrome to be installed. | [GitHub](https://docs.github.com/en/copilot/concepts/agent-capabilities/agent-powered-workflows-and-operations/browser-use) |
+| Pi | Pi ships without a built-in browser extension. | [Pi built-in tools](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/settings.md#tools), [Pi 0.83.0 README](https://unpkg.com/@earendil-works/pi-coding-agent@0.83.0/README.md) |
 
 ## Forms and captures
 
@@ -55,16 +89,6 @@
   - Take no screenshot of such text unmasked: crop or skip it.
   - Amounts, dates, quantities and postal codes are not identifiers; provide them when the brief asks for them.
 - Check the form's result at the service. An entered field alone does not prove that submission succeeded.
-
-## Desktop input
-
-- For an approved mouse, keyboard or capture action, use the packaged [human-input](../scripts/human-input). Platform: Linux Wayland.
-- Read its `--help` for command syntax and the tools each action requires.
-- Apply [computer-use.md:Desktop and terminal](computer-use.md#desktop-and-terminal) before using the user's input devices.
-- Supply text through standard input to the `type` action, which prints nothing.
-  - To type a secret, run `human-input type < FILE` on a mode-600 file from [accounts-and-secrets.md:Secret transfer](accounts-and-secrets.md#secret-transfer).
-- Give `shot` an absolute path under the home's scratch folder. It creates a protected capture file and refuses to overwrite an existing file.
-- Apply [Forms and captures](#forms-and-captures) to input and screenshots. The input driver does not change the [bot-check handoff](#bot-checks).
 
 ## Bot checks
 
