@@ -2026,14 +2026,14 @@ fn publish(
                 ..Wire::default()
             }))
         }
-        Err(operation) => {
+        Err(mut operation) => {
             let note = operation.publication_note();
             Ok(unconfirmed_after_retirement(
                 *operation,
                 opened,
                 Some(identity.identity()),
                 session_id,
-                note,
+                &note,
                 by,
                 json!({"predecessor_window": window_word}),
             ))

@@ -147,6 +147,7 @@ pub(super) enum ReceiptEnd {
     Absent,
     Read,
     Invalid { cause: &'static str },
+    Unproven { cause: &'static str },
 }
 
 /// An obligation of the set as it stands, by its key `K`: the one argument an
@@ -231,7 +232,7 @@ impl Discharge {
 pub(super) struct Obligations {
     record: ObligationRecord,
     held: Vec<String>,
-    publication_note: Option<&'static str>,
+    publication_note: Option<String>,
 }
 
 /// Every obligation discharged. Made only by [`Obligations::settled`] and
@@ -766,6 +767,7 @@ impl Obligations {
                 ReceiptEnd::Absent => Ok("receipt-absent".to_owned()),
                 ReceiptEnd::Read => Ok("receipt-read".to_owned()),
                 ReceiptEnd::Invalid { cause } => Err(format!("receipt-invalid:{cause}")),
+                ReceiptEnd::Unproven { cause } => Err(format!("receipt-launcher-unread:{cause}")),
             },
             Discharge::Job { end, .. } => match end {
                 JobEnd::UnitGone => Ok("unit-gone".to_owned()),
@@ -810,27 +812,17 @@ impl Obligations {
         handles: impl IntoIterator<Item = Obligation>,
     ) -> std::result::Result<Settled, Obligations> {
         let handles: Vec<Obligation> = handles.into_iter().collect();
-        if let Some(held) = self
-            .record
-            .standing
+        let standing = &self.record.standing;
+        if let Some(held) = standing
             .iter()
             .find(|held| !handles.contains(&held.obligation))
         {
-            self.publication_note = Some(match &held.obligation {
-                Obligation::Receipt => "receipt-unread",
-                Obligation::Process(_) => "process-standing",
-                Obligation::Pid { .. } => "pid-standing",
-                Obligation::Pane { .. } | Obligation::PaneUnaddressed { .. }
-                    if held.role == Some(Role::Predecessor) =>
-                {
-                    "predecessor-window-unread"
-                }
-                Obligation::Pane { .. } | Obligation::PaneUnaddressed { .. } => "pane-standing",
-                Obligation::Window { .. } => "window-standing",
-                Obligation::JobSidecar { .. }
-                | Obligation::JobUnit { .. }
-                | Obligation::JobGroup(_)
-                | Obligation::JobPgid { .. } => "job-standing",
+            let observation = observation_value(&held.obligation);
+            let kind = observation["kind"].as_str().unwrap();
+            self.publication_note = Some(match (kind, held.role) {
+                ("receipt", _) => "receipt-unread".to_owned(),
+                ("pane", Some(Role::Predecessor)) => "predecessor-window-unread".to_owned(),
+                _ => format!("{kind}-standing"),
             });
             return Err(self);
         }
@@ -881,10 +873,8 @@ impl Obligations {
 
 impl Operation<'_> {
     /// The note from this publication attempt's first blocking obligation.
-    pub(crate) fn publication_note(&self) -> &'static str {
-        self.obligations
-            .publication_note
-            .expect("publication refuses only for a standing obligation")
+    pub(crate) fn publication_note(&mut self) -> String {
+        self.obligations.publication_note.take().unwrap()
     }
 }
 
@@ -1751,7 +1741,7 @@ mod tests {
             .clone()
             .publish([runner_pane.clone(), runner.clone()])
             .expect_err("the predecessor's window and the receipt stand");
-        assert_eq!(held.publication_note, Some("receipt-unread"));
+        assert_eq!(held.publication_note.as_deref(), Some("receipt-unread"));
         // A failed publication discharges nothing: the runner's own handles
         // stand too, consumed only by one that settles.
         assert_eq!(

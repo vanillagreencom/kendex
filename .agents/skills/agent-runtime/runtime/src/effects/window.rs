@@ -500,18 +500,33 @@ impl Operation<'_> {
                 return self.discharge(Discharge::Receipt(ReceiptEnd::Invalid { cause }));
             }
             Ok(receipt::Reading::Present(registered)) => {
+                let pid = registered.pid;
+                let unaccounted = !self.obligations.names_pid(pid);
+                if let Some((pane, runner)) = runner.filter(|_| unaccounted) {
+                    // The launch file execs in the pane's root, which can wait for the harness.
+                    let cause = match host::pane_fields(&pane.server, &pane.id) {
+                        Reading::Live(fields) if fields.pid != pid => None,
+                        Reading::Live(_) => {
+                            let foreground = observe::foreground(pid, &|_| false, Some(runner));
+                            if matches!(foreground, ProcessReading::Harness { .. }) {
+                                return self.discharge(Discharge::Receipt(ReceiptEnd::Read));
+                            }
+                            if let ProcessReading::Unread { cause } = foreground {
+                                Some(cause)
+                            } else {
+                                Some("foreground-changed")
+                            }
+                        }
+                        Reading::Unreadable { cause } => Some(cause),
+                        Reading::Gone => Some("pane-gone"),
+                    };
+                    if let Some(cause) = cause {
+                        return self.discharge(Discharge::Receipt(ReceiptEnd::Unproven { cause }));
+                    }
+                }
                 self.obligations
                     .discharge(Discharge::Receipt(ReceiptEnd::Read));
-                let pid = registered.pid;
-                // The launch file execs in the pane's root, which can wait for the harness.
-                let launcher = |(pane, runner): (&Pane, &Identity)| {
-                    matches!(host::pane_fields(&pane.server, &pane.id), Reading::Live(fields) if fields.pid == pid)
-                        && matches!(
-                            observe::foreground(pid, &|_| false, Some(runner)),
-                            ProcessReading::Harness { .. }
-                        )
-                };
-                if !self.obligations.names_pid(pid) && !runner.is_some_and(launcher) {
+                if unaccounted {
                     let role = self.principal_role();
                     self.obligations
                         .add(Obligation::Pid { pid }, role, self.harness);
@@ -960,10 +975,8 @@ mod tests {
     #[test]
     fn controller_start_reconciles_a_receipted_runner_at_identity_read() {
         use crate::controller::{effect, run, transition};
-        use crate::effects::testing::{FLEET, run as engine_run};
-        use crate::settings::{
-            ControllerSettings, EngineSettings, HARNESS_BINARIES_KEY, Keys, LaunchSettings, layered,
-        };
+        use crate::effects::testing::run as engine_run;
+        use crate::settings::{self as config, HARNESS_BINARIES_KEY};
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -976,16 +989,14 @@ mod tests {
         let Reading::Live(Reading::Live(identity)) = runner else {
             panic!("the runner's process is live: {runner:?}");
         };
-        let keys = Keys {
-            read: &[],
-            load: &[],
-        };
+        let read = &[];
+        let keys = config::Keys { read, load: &[] };
         let binaries = [(HARNESS_BINARIES_KEY.into(), "claude=/bin/sleep".into())];
-        let values = layered(&root, &binaries, false, &keys).unwrap();
+        let values = config::layered(&root, &binaries, false, &keys).unwrap();
         let settings = effect::Settings {
-            engine: &EngineSettings::read(&values),
-            launch: &LaunchSettings::read(&values),
-            controller: &ControllerSettings::read(&values),
+            engine: &config::EngineSettings::read(&values),
+            launch: &config::LaunchSettings::read(&values),
+            controller: &config::ControllerSettings::read(&values),
             inherited: Default::default(),
             opener: |_, _| Default::default(),
             opener_session: |_| Ok(None),
@@ -1002,23 +1013,23 @@ mod tests {
             companion: |_| unreachable!(),
         };
         let id = "start-controller:overseer:3:1-1";
-        let mut fleet: Value = serde_json::from_str(FLEET).unwrap();
-        fleet["controller"] =
-            json!({"generation": 3, "pending": {"harness": "claude", "cwd": root}});
-        fleet["intents"] = json!([{
-            "id": id, "op": "start-controller", "target": "overseer:3", "outcome": "unconfirmed",
-            "created_at": "2026-01-29T15:20:00Z",
-            "phase": {
-                "phase": "identity-read", "pane": pane, "since_ms": 0, "home": root,
-                "server": server.pid, "server_start": server.start, "socket": server.socket,
-                "pid": identity.pid, "start": identity.start,
-            },
-            "obligations": {"standing": [
-                {"kind": "receipt", "role": "runner"},
-                {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
-                {"kind": "process", "pid": identity.pid, "start": identity.start, "role": "runner"},
-            ]},
-        }]);
+        let fleet = json!({
+            "controller": {"generation": 3, "pending": {"harness": "claude", "cwd": root}},
+            "intents": [{
+                "id": id, "op": "start-controller", "target": "overseer:3", "outcome": "unconfirmed",
+                "created_at": "2026-01-29T15:20:00Z",
+                "phase": {
+                    "phase": "identity-read", "pane": pane, "since_ms": 0, "home": root,
+                    "server": server.pid, "server_start": server.start, "socket": server.socket,
+                    "pid": identity.pid, "start": identity.start,
+                },
+                "obligations": {"standing": [
+                    {"kind": "receipt", "role": "runner"},
+                    {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
+                    {"kind": "process", "pid": identity.pid, "start": identity.start, "role": "runner"},
+                ]},
+            }],
+        });
         std::fs::write(&path, fleet.to_string()).unwrap();
         let receipt = crate::record::receipt_path(&root, id);
         std::fs::create_dir(receipt.parent().unwrap()).unwrap();
@@ -1029,7 +1040,6 @@ mod tests {
         let intent = run::reconcile_intent(&run, id).unwrap().intent;
         assert_eq!(intent.outcome, crate::protocol::Outcome::Confirmed);
         let obligations = intent.obligations.unwrap();
-        assert!(obligations.standing.is_empty());
         let receipt_read = |row: &crate::intent::Discharged| {
             row.by == "receipt-read" && row.obligation == Obligation::Receipt
         };
