@@ -241,6 +241,10 @@ Every provider call except `capabilities` first takes a slot in one of two pools
 
 [settings.md § Fleet lanes](../references/settings.md#fleet-lanes) holds the settings.
 
+- A call waits up to its pool's wait for a free slot, then refuses `host-busy` and runs nothing.
+- A launch's `create`, `wait` and `start` wait up to the call's own bound instead, then run the provider under that whole bound, so a slot freed late never shortens the provider's run.
+- Through `orch-runtime host`, which gives no bound, every verb waits its pool's wait.
+
 `validate` waits on no run inside its call, so its slot is held for one step: the call reads the run's state and returns, and its caller waits between calls with no slot taken.
 
 ## Launch on a provider

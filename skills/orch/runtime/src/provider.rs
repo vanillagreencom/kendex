@@ -16,7 +16,9 @@
 //! take. `create`, `wait`, `start`, `close`, `stop`, `stop-sandbox` and
 //! `validate` take the long pool and every other verb but `capabilities` the
 //! short one, so long calls cannot starve the mail reads; `capabilities`
-//! reads no host state and takes none.
+//! reads no host state and takes none. A take waits the pool's wait, except
+//! the launch's own `create`, `wait` and `start`, which wait up to the call's
+//! bound and then run the provider under the whole of it ([`Wait`]).
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -53,15 +55,17 @@ pub const SHORT_BUSY_WAIT_KEY: &str = "ORCH_LANE_HOST_SHORT_BUSY_WAIT_SECS";
 /// off. A host run's stop resolves its provider here, in the settings of the
 /// process that stops it, never from the lane-writable run folder.
 pub const VALIDATE_HOST_KEY: &str = "ORCH_VALIDATE_HOST";
-const DEFAULT_CAP: u32 = 4;
+const DEFAULT_LONG_CAP: u32 = 4;
+const DEFAULT_SHORT_CAP: u32 = 8;
 const DEFAULT_WAIT_SECS: u64 = 30;
 /// The slot directories, one per pool, under the home.
 const SLOT_DIR: &str = ".cache/orch/host-slots";
 /// The file whose lock every take of a pool holds while it counts.
 const SLOT_LOCK: &str = "slots";
 const POLL: Duration = Duration::from_millis(200);
-/// What a call keeps of its own bound after the slot wait: a slot taken at
-/// the end of the bound would start a provider with no time to answer.
+/// What a call waiting its pool's wait keeps of its own bound after the
+/// wait: a slot taken at the end of the bound would start a provider with
+/// no time to answer.
 const RUN_FLOOR: Duration = Duration::from_secs(1);
 
 /// The two pools of the bound.
@@ -71,29 +75,45 @@ enum Pool {
     Short,
 }
 
-/// Every verb the provider contract names (`schemas/lane-host.md`), with
-/// the pool it takes; `capabilities` takes none.
-const VERBS: [(&str, Option<Pool>); 20] = [
+/// How long a call the runtime makes waits for a slot of its pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// The pool's wait, within the call's bound: a person or the watch waits
+    /// on the call, and `host-busy` answers them sooner than a free slot.
+    Pool,
+    /// The call's own bound, the provider then run under the whole bound:
+    /// the launch's own calls, where a refusal at the pool's wait closes the
+    /// launch failed with nothing to send it again, and a provider cut short
+    /// by a late slot may leave a part-made sandbox the launch is held on.
+    Bound,
+}
+
+/// A verb's name with the pool it takes and how long it waits for a slot.
+type Verb = (&'static str, Option<(Pool, Wait)>);
+
+/// Every verb the provider contract names (`schemas/lane-host.md`);
+/// `capabilities` takes no pool.
+const VERBS: [Verb; 20] = [
     ("capabilities", None),
-    ("create", Some(Pool::Long)),
-    ("wait", Some(Pool::Long)),
-    ("start", Some(Pool::Long)),
-    ("close", Some(Pool::Long)),
-    ("stop", Some(Pool::Long)),
-    ("stop-sandbox", Some(Pool::Long)),
-    ("validate", Some(Pool::Long)),
-    ("read-many", Some(Pool::Short)),
-    ("cat", Some(Pool::Short)),
-    ("put", Some(Pool::Short)),
-    ("append", Some(Pool::Short)),
-    ("peer-append", Some(Pool::Short)),
-    ("touch", Some(Pool::Short)),
-    ("status", Some(Pool::Short)),
-    ("list", Some(Pool::Short)),
-    ("accounts", Some(Pool::Short)),
-    ("capture", Some(Pool::Short)),
-    ("send", Some(Pool::Short)),
-    ("viewer-prefix", Some(Pool::Short)),
+    ("create", Some((Pool::Long, Wait::Bound))),
+    ("wait", Some((Pool::Long, Wait::Bound))),
+    ("start", Some((Pool::Long, Wait::Bound))),
+    ("close", Some((Pool::Long, Wait::Pool))),
+    ("stop", Some((Pool::Long, Wait::Pool))),
+    ("stop-sandbox", Some((Pool::Long, Wait::Pool))),
+    ("validate", Some((Pool::Long, Wait::Pool))),
+    ("read-many", Some((Pool::Short, Wait::Pool))),
+    ("cat", Some((Pool::Short, Wait::Pool))),
+    ("put", Some((Pool::Short, Wait::Pool))),
+    ("append", Some((Pool::Short, Wait::Pool))),
+    ("peer-append", Some((Pool::Short, Wait::Pool))),
+    ("touch", Some((Pool::Short, Wait::Pool))),
+    ("status", Some((Pool::Short, Wait::Pool))),
+    ("list", Some((Pool::Short, Wait::Pool))),
+    ("accounts", Some((Pool::Short, Wait::Pool))),
+    ("capture", Some((Pool::Short, Wait::Pool))),
+    ("send", Some((Pool::Short, Wait::Pool))),
+    ("viewer-prefix", Some((Pool::Short, Wait::Pool))),
 ];
 
 /// Why a provider call gave no answer of the provider's.
@@ -273,7 +293,10 @@ impl Dispatch {
         };
         let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
         let cap = match cap.as_deref() {
-            None => DEFAULT_CAP,
+            None => match pool {
+                Pool::Long => DEFAULT_LONG_CAP,
+                Pool::Short => DEFAULT_SHORT_CAP,
+            },
             Some(text) if digits(text) && !text.starts_with('0') => {
                 text.parse().map_err(|_| invalid(cap_key, text))?
             }
@@ -310,8 +333,8 @@ pub fn installed_validate_host() -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The verb's static name and pool, or `verb-invalid`.
-fn verb_of(verb: &str) -> Result<(&'static str, Option<Pool>), Failure> {
+/// The verb's static name, pool and wait, or `verb-invalid`.
+fn verb_of(verb: &str) -> Result<Verb, Failure> {
     VERBS
         .iter()
         .find(|(name, _)| *name == verb)
@@ -452,11 +475,23 @@ fn become_provider(dispatch: Option<&Dispatch>, host: &str, verb: &str, args: &[
         Ok(program) => program,
         Err(failure) => return failure,
     };
+    // The program outside the runtime gives the call no bound, so every
+    // verb waits its pool's wait here, the launch's verbs included.
     let slot = match (dispatch, pool) {
-        (Some(dispatch), Some(pool)) => match take(dispatch, pool, verb, args, Duration::MAX) {
-            Ok(slot) => Some(slot),
-            Err(failure) => return failure,
-        },
+        (Some(dispatch), Some((pool, _))) => {
+            match take(
+                dispatch,
+                pool,
+                Wait::Pool,
+                verb,
+                args,
+                Duration::MAX,
+                &SystemClock,
+            ) {
+                Ok(slot) => Some(slot),
+                Err(failure) => return failure,
+            }
+        }
         (Some(_) | None, None) | (None, Some(_)) => None,
     };
     let error = std::process::Command::new(&program)
@@ -471,9 +506,11 @@ fn become_provider(dispatch: Option<&Dispatch>, host: &str, verb: &str, args: &[
 }
 
 /// One provider call on `host`, `args` its verb first, `stdin` fed where
-/// given: the slot of the verb's pool taken first, waiting no longer than
-/// the call's own `bound` leaves room for, then the provider run under
-/// what is left of it and the slot given back. The provider sees
+/// given: the slot of the verb's pool taken first, waiting as the verb's
+/// [`Wait`] says, then the provider run and the slot given back. A
+/// [`Wait::Pool`] call waits no longer than `bound` leaves room for and runs
+/// under what is left of it; a [`Wait::Bound`] call waits up to `bound` and
+/// runs under all of it, so it may take twice its bound. The provider sees
 /// `ORCH_LANE_HOST` naming itself.
 pub fn call(
     host: &str,
@@ -482,7 +519,7 @@ pub fn call(
     bound: Duration,
     tag: &'static str,
 ) -> Result<Output, Failure> {
-    call_in(INSTALLED.get(), host, args, stdin, bound, tag)
+    call_in(INSTALLED.get(), host, args, stdin, bound, tag, &SystemClock)
 }
 
 #[allow(
@@ -496,23 +533,24 @@ fn call_in(
     stdin: Option<&[u8]>,
     bound: Duration,
     tag: &'static str,
+    clock: &dyn Clock,
 ) -> Result<Output, Failure> {
     let (verb, pool) = verb_of(args.first().copied().unwrap_or(""))?;
     let program = program(host, verb)?;
-    let clock = SystemClock;
     let started = clock.now();
     let _slot = match (dispatch, pool) {
-        (Some(dispatch), Some(pool)) => Some(take(
-            dispatch,
-            pool,
-            verb,
-            args,
-            bound.saturating_sub(RUN_FLOOR),
-        )?),
+        (Some(dispatch), Some((pool, wait))) => {
+            Some(take(dispatch, pool, wait, verb, args, bound, clock)?)
+        }
         (Some(_) | None, None) | (None, Some(_)) => None,
     };
-    let left = bound.saturating_sub(clock.now().saturating_duration_since(started));
-    run(&program, host, verb, args, stdin, left.max(RUN_FLOOR), tag)
+    let run_bound = match pool {
+        Some((_, Wait::Bound)) => bound,
+        Some((_, Wait::Pool)) | None => bound
+            .saturating_sub(clock.now().saturating_duration_since(started))
+            .max(RUN_FLOOR),
+    };
+    run(&program, host, verb, args, stdin, run_bound, tag)
 }
 
 #[allow(
@@ -580,10 +618,12 @@ fn item_of(args: &[&str]) -> String {
         .map_or_else(|| "-".to_owned(), |w| w[1].to_owned())
 }
 
-/// A slot of `pool` for this process, waiting up to the pool's wait, held
-/// under `limit`, for one to free: `host-busy` once the wait passes with
-/// every slot taken, `slot-failed` where the directory, its lock or a slot
-/// cannot be written, since an unbounded call is never the fallback.
+/// A slot of `pool` for this process, waiting for one to free up to the
+/// pool's wait held under the call's `bound` less [`RUN_FLOOR`], or up to
+/// `bound` itself for [`Wait::Bound`]: `host-busy` once the wait passes
+/// with every slot taken,
+/// `slot-failed` where the directory, its lock or a slot cannot be written,
+/// since an unbounded call is never the fallback.
 #[allow(
     clippy::disallowed_methods,
     reason = "the dispatch's own slot directory and its lock, this process's identity for the slot it writes, and the wait's clock and poll"
@@ -591,11 +631,17 @@ fn item_of(args: &[&str]) -> String {
 fn take(
     dispatch: &Dispatch,
     pool: Pool,
+    wait: Wait,
     verb: &'static str,
     args: &[&str],
-    limit: Duration,
+    bound: Duration,
+    clock: &dyn Clock,
 ) -> Result<Slot, Failure> {
-    let (cap, wait) = dispatch.pool(pool)?;
+    let (cap, pool_wait) = dispatch.pool(pool)?;
+    let wait = match wait {
+        Wait::Pool => pool_wait.min(bound.saturating_sub(RUN_FLOOR)),
+        Wait::Bound => bound,
+    };
     let home = dispatch
         .home
         .as_deref()
@@ -611,8 +657,7 @@ fn take(
     };
     let mut lock =
         agent_runtime::record::lock(&dir.join(SLOT_LOCK)).map_err(|_| slot_failed(&dir))?;
-    let clock = SystemClock;
-    let deadline = clock.now() + wait.min(limit);
+    let deadline = clock.now() + wait;
     loop {
         let counted = lock
             .with(|| Ok(count(&dir, cap, &own)))
@@ -871,6 +916,127 @@ mod tests {
                     assert_eq!(fields[0], ("name", name.to_owned()), "{cap} {wait}");
                 }
                 (other, _) => panic!("{cap} {wait}: {other:?}"),
+            }
+        }
+    }
+
+    /// Each pool's cap and wait with neither set: the long pool keeps the 4
+    /// calls Fleet sizes its start budget from, and the short pool's reads
+    /// take 8.
+    #[test]
+    fn the_pools_take_their_defaults_unset() {
+        let unset = Dispatch::read(|_| None);
+        for (pool, cap, wait) in [(Pool::Long, 4, 30), (Pool::Short, 8, 30)] {
+            assert_eq!(
+                unset.pool(pool),
+                Ok((cap, Duration::from_secs(wait))),
+                "{pool:?}"
+            );
+        }
+    }
+
+    /// A clock whose sleeps pass its time; the first sleep that carries it
+    /// past `frees` removes the slot the test holds, so the pool frees at a
+    /// moment of this clock's, with no real time passing.
+    struct Freeing {
+        base: std::time::Instant,
+        passed: std::sync::Mutex<Duration>,
+        frees: Duration,
+        held: PathBuf,
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test clock: its base instant, read once, and the held slot it frees"
+    )]
+    impl Clock for Freeing {
+        fn now(&self) -> std::time::Instant {
+            self.base + *self.passed.lock().unwrap()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            std::time::SystemTime::UNIX_EPOCH + *self.passed.lock().unwrap()
+        }
+        fn sleep(&self, d: Duration) {
+            let mut passed = self.passed.lock().unwrap();
+            *passed += d;
+            if *passed > self.frees && self.held.exists() {
+                std::fs::remove_file(&self.held).unwrap();
+            }
+        }
+    }
+
+    /// The long pool, cap 1, held until `frees` on the test clock, against
+    /// the call's `bound`. Past the pool's 30-second wait the launch's
+    /// `create`, `wait` and `start` wait on within their own bound and run
+    /// the provider once the slot frees, while each call a person or the
+    /// watch waits on refuses `host-busy` and runs nothing. A slot freed at
+    /// the end of the bound still runs the provider under the whole bound:
+    /// that row's provider takes 2 real seconds, past the one second a
+    /// remainder of the bound would leave it, so it times the run bound's
+    /// wiring and nothing else. A slot freed only past the bound refuses
+    /// `host-busy`.
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the slot the test process holds, written under its own identity, and the test clock's base instant"
+    )]
+    fn a_launch_call_waits_its_own_bound_for_a_long_slot() {
+        for (verb, bound, frees, work, starts) in [
+            ("create", 1800, 31_000, "", true),
+            ("wait", 1800, 31_000, "", true),
+            ("start", 1800, 31_000, "", true),
+            ("close", 1800, 31_000, "", false),
+            ("stop", 1800, 31_000, "", false),
+            ("stop-sandbox", 1800, 31_000, "", false),
+            ("validate", 1800, 31_000, "", false),
+            ("create", 40, 38_900, "sleep 2\n", true),
+            ("create", 40, 41_000, "", false),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let provider = home.path().join("provider");
+            crate::write_executable(&provider, format!("#!/bin/sh\n{work}echo started\n"));
+            let slots = home.path().join(SLOT_DIR).join("long");
+            std::fs::create_dir_all(&slots).unwrap();
+            let held = slots.join(format!("slot.{}.held", std::process::id()));
+            let Reading::Live(own) = process::identity(std::process::id()) else {
+                panic!("own identity unread");
+            };
+            std::fs::write(&held, own.start).unwrap();
+            let dispatch = Dispatch {
+                host: None,
+                validate_host: None,
+                home: Some(home.path().to_path_buf()),
+                long: (Some("1".to_owned()), None),
+                short: (None, None),
+            };
+            let clock = Freeing {
+                base: std::time::Instant::now(),
+                passed: std::sync::Mutex::new(Duration::ZERO),
+                frees: Duration::from_millis(frees),
+                held,
+            };
+            let answer = call_in(
+                Some(&dispatch),
+                provider.to_str().unwrap(),
+                &[verb, "--item", "K-1"],
+                None,
+                Duration::from_secs(bound),
+                "test",
+                &clock,
+            );
+            let row = format!("{verb} bound={bound}s frees={frees}ms");
+            match (answer, starts) {
+                (Ok(out), true) => assert_eq!(out.stdout, b"started\n", "{row}"),
+                (
+                    Err(Failure::Busy {
+                        count: 1,
+                        cap: 1,
+                        verb: refused,
+                        item,
+                    }),
+                    false,
+                ) => assert_eq!((refused, item.as_str()), (verb, "K-1"), "{row}"),
+                (other, _) => panic!("{row}: {other:?}"),
             }
         }
     }

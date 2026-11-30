@@ -2046,8 +2046,10 @@ pub fn named_host(dir: &Path, name: &str) -> String {
 
 /// Every slot of both provider-call pools under `home` taken by this test
 /// process, which outlives the binary a row starts, so each call that
-/// binary makes on a host is refused `host-busy`; the settings
-/// [`host_slot_bound`] gives.
+/// binary makes on a host is refused `host-busy`, except a launch's
+/// `create`, `wait` and `start`, which wait out their own bound instead
+/// (`schemas/lane-host.md` § Call bound); the settings [`host_slot_bound`]
+/// gives.
 pub fn hold_host_slots(home: &Path) -> Vec<(String, String)> {
     let own = match agent_runtime::process::identity(std::process::id()) {
         agent_runtime::reading::Reading::Live(own) => own,
@@ -2062,8 +2064,9 @@ pub fn hold_host_slots(home: &Path) -> Vec<(String, String)> {
 }
 
 /// The settings that put the provider-call slots under `home` and bound
-/// both pools to one call with no wait. `home` is the row's own: the
-/// isolated home is every row's.
+/// both pools to one call with no wait, which a launch's `create`, `wait`
+/// and `start` ignore for their own bound (`schemas/lane-host.md` § Call
+/// bound). `home` is the row's own: the isolated home is every row's.
 pub fn host_slot_bound(home: &Path) -> Vec<(String, String)> {
     [
         ("HOME", home.display().to_string()),
