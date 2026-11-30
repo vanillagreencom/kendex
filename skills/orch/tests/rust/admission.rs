@@ -685,7 +685,8 @@ fn a_launch_over_a_done_record_is_judged_as_a_first_launch() {
     let mut harness = Owned::sleep();
     let mut live = holder("KEN-H", "running", Some(&harness), Some(&["src/a.sh"]));
     live["repo"] = json!("o/r");
-    let mut done = holder("KEN-L", "done", None, Some(&["old/path.rs"]));
+    let mut done = holder("KEN-L", "done", None, Some(&["src/"]));
+    done["touched_excluded"] = json!(["src/a.sh"]);
     done["repo"] = json!("o/r");
     fleet.write_lanes(vec![live, done]);
     fleet.gh_api(&gh_map(&[fake_pull(7, "ken-h", &["src/a.sh"])]));
@@ -714,6 +715,11 @@ fn a_launch_over_a_done_record_is_judged_as_a_first_launch() {
         lane["touched"],
         json!(["docs/x.md", "src/a.sh"]),
         "the item's set, never the done record's"
+    );
+    assert_eq!(
+        lane.get("touched_excluded"),
+        None,
+        "a fresh launch clears the release"
     );
     assert_eq!(fleet.lane_count(), 2, "the record's slot is taken");
     assert_eq!(fleet.lane("KEN-H"), before["lanes"][0]);

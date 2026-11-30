@@ -84,7 +84,7 @@ use super::occupancy::{self, ChargeReason, Host};
 use super::{lane_at, lane_doc_mut, lanes};
 use crate::error::{Error, Result};
 use crate::settings::{Delivery, Settings};
-use crate::state::{self, Carried, Lane, LaneMembers, LaneStatus, StageKind};
+use crate::state::{self, Carried, Lane, LaneMembers, LaneStatus, NarrowedPaths, StageKind};
 use crate::verify::wire::{Nullable, Pull, PullFile};
 use crate::verify::{Answer, Gh};
 use agent_runtime::journal::{Env, intents};
@@ -341,11 +341,9 @@ fn wider_cycle(
     Ok((judged.cycle.word() != requested).then_some(judged))
 }
 
-/// Judge the paths a lane adds within its item's outcome, or a launch
-/// before any record stands. The
-/// touched set judged is the union of the sources the request names and
-/// `paths`; where a lane record stands, it is widened by that set, and a
-/// lane record reading `done` refuses.
+/// Judge the paths a lane adds, or release paths from a running lane.
+/// Without `remove_paths`, the request judges the union of its sources
+/// and `paths`, and adds that set to the existing lane record, if any.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdmitPaths {
     pub item: String,
@@ -356,6 +354,10 @@ pub struct AdmitPaths {
     /// The paths added, judged as touched.
     #[serde(default)]
     pub paths: Vec<String>,
+    /// Release these repository-relative names from a running lane.
+    /// This request takes no paths or sources to add.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_paths: Option<Vec<String>>,
     #[serde(default)]
     pub brief_file: Option<PathBuf>,
     /// The checkout the change-scope paths are read in.
@@ -367,16 +369,18 @@ pub struct AdmitPaths {
     pub in_scope: Vec<String>,
 }
 
-/// The judgement, and the lane record as widened where one stands.
+/// The judgement, and the lane record as written where one stands.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PathsAdmitted {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<Box<Lane>>,
-    /// The touched set judged: the record's and the request's together
-    /// where a record stands.
+    /// The resulting touched set.
     pub touched: Vec<String>,
+    /// The narrowed set to forward to the lane when this field is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted_paths: Option<NarrowedPaths>,
     pub in_scope: Vec<String>,
-    /// Whether a lane record was widened.
+    /// Whether the resulting set was recorded on the lane.
     pub recorded: bool,
 }
 
@@ -406,7 +410,7 @@ pub(super) enum Launch<'r> {
     First(&'r Path),
     /// A recorded lane's relaunch, bound on its own ([`bound`]): it carries
     /// its own record's work, so it never joins another lane.
-    Relaunch,
+    Relaunch(&'r [String]),
     /// Paths a running lane adds, bound when it was admitted.
     Added,
 }
@@ -416,7 +420,7 @@ impl<'r> Admission<'r> {
     fn checkout(&self) -> Option<&'r Path> {
         match self.launch {
             Launch::First(checkout) => Some(checkout),
-            Launch::Relaunch | Launch::Added => None,
+            Launch::Relaunch(_) | Launch::Added => None,
         }
     }
 }
@@ -905,18 +909,59 @@ fn folders(root: Option<&Path>, entries: &[String]) -> Vec<String> {
     set.into_iter().collect()
 }
 
+#[derive(Clone, Copy)]
+struct PathSet<'a> {
+    include: &'a [String],
+    exclude: &'a [String],
+}
+
+impl<'a> PathSet<'a> {
+    fn included(include: &'a [String]) -> Self {
+        Self {
+            include,
+            exclude: &[],
+        }
+    }
+
+    fn exclusions(self) -> impl Iterator<Item = &'a str> {
+        self.exclude.iter().map(String::as_str)
+    }
+
+    // A separately admitted descendant can restore part of a release.
+    fn excludes(self, entry: &str, file: &str) -> bool {
+        self.exclusions()
+            .any(|e| covers(e, file) && (!covers(e, entry) || covers(entry, e)))
+    }
+}
+
+impl<'a> From<&'a Lane> for PathSet<'a> {
+    fn from(lane: &'a Lane) -> Self {
+        Self {
+            include: lane.touched_paths().unwrap_or_default(),
+            exclude: lane.touched_excluded().unwrap_or_default(),
+        }
+    }
+}
+
+fn shared_name<'a>(a: &'a str, b: &'a str) -> Option<&'a str> {
+    meets(a, b).then_some(if b.len() > a.len() { b } else { a })
+}
+
 /// The paths `a` and `b` share that the scope leaves in, each the longer
-/// of its pair, sorted and unique.
-fn shared(a: &[String], b: &[String], scope: &[String]) -> Vec<String> {
+/// of its pair, sorted and unique. A released name uses the same coverage
+/// rule as an included name, so both lanes cannot claim any descendants
+/// should the name later become a directory.
+fn shared(a: PathSet, b: PathSet, scope: &[String]) -> Vec<String> {
     let mut files = BTreeSet::new();
-    for x in a {
-        for y in b {
-            if covers(UNCOUNTED_PREFIX, y) || !meets(x, y) {
-                continue;
-            }
-            let file = if y.len() > x.len() { y } else { x };
-            if !scope.iter().any(|s| covers(s, file)) {
-                files.insert(file.clone());
+    for x in a.include {
+        for y in b.include {
+            if !covers(UNCOUNTED_PREFIX, y)
+                && let Some(file) = shared_name(x, y)
+                && !a.excludes(x, file)
+                && !b.excludes(y, file)
+                && !scope.iter().any(|s| covers(s, file))
+            {
+                files.insert(file.to_owned());
             }
         }
     }
@@ -1068,7 +1113,7 @@ fn branch_judged(
     lane: &Lane,
     route: &str,
     tie: &Tie,
-    touched: &[String],
+    touched: PathSet,
     in_scope: &[String],
     item: &str,
     host: &Host,
@@ -1097,7 +1142,7 @@ fn branch_judged(
         .as_ref()
         .ok_or_else(|| refused(unread("admission-reads-unavailable")))?;
     let change = (reads.branch)(&reads.clis, lane).map_err(refused)?;
-    if shared(touched, &change.files, in_scope).is_empty() {
+    if shared(touched, PathSet::included(&change.files), in_scope).is_empty() {
         return Err(refused(BranchUnread {
             cause: format!("worktree-unproved head={}", change.head),
             branch: Some(change.branch),
@@ -1299,7 +1344,9 @@ pub(super) fn relaunch_held(
         cause,
     };
     let item = match tracker {
-        Some(tracker) if tracker == "linear" || (record.touched.is_none() && !record.read_only) => {
+        Some(tracker)
+            if tracker == "linear" || (record.touched_paths().is_none() && !record.read_only) =>
+        {
             let reads = host
                 .admission
                 .as_ref()
@@ -1316,16 +1363,16 @@ pub(super) fn relaunch_held(
         _ => None,
     };
     let read;
-    let paths = match (&record.touched, item.as_ref()) {
-        (Some(paths), _) => paths.as_slice(),
+    let paths = match (record.touched_paths(), item.as_ref()) {
+        (Some(_), _) => PathSet::from(record),
         (None, Some(item)) if !record.read_only => {
             read = location_paths(&item.body).map_err(|c| unreadable("location", c.into()))?;
             if read.is_empty() {
                 return Err(unreadable("location", "location-unnamed".to_owned()));
             }
-            read.as_slice()
+            PathSet::included(&read)
         }
-        (None, _) => &[],
+        (None, _) => PathSet::included(&[]),
     };
     let a = Admission {
         item: &record.item,
@@ -1335,8 +1382,8 @@ pub(super) fn relaunch_held(
         repo_dir: None,
         scope_range: None,
         in_scope: record.in_scope.as_deref().unwrap_or_default(),
-        paths,
-        launch: Launch::Relaunch,
+        paths: paths.include,
+        launch: Launch::Relaunch(paths.exclude),
         read_only: record.read_only,
     };
     judge(path, lanes, intents, &a, env, host).map(drop)
@@ -1433,6 +1480,13 @@ pub(super) fn judge(
     } else {
         classified.clone()
     };
+    let candidate = match a.launch {
+        Launch::Relaunch(exclude) => PathSet {
+            include: &touched,
+            exclude,
+        },
+        Launch::First(_) | Launch::Added => PathSet::included(&touched),
+    };
     let in_scope: Vec<String> = a
         .in_scope
         .iter()
@@ -1473,8 +1527,8 @@ pub(super) fn judge(
             Holding::Unknown(cause) => Err(cause),
         };
         let read;
-        let held = match &lane.touched {
-            Some(paths) => paths,
+        let held = match lane.touched_paths() {
+            Some(_) => PathSet::from(lane),
             None => {
                 let tracker = lane.tracker.as_deref().ok_or_else(|| {
                     holder_unreadable(&lane.item, "touched", "tracker-unnamed".to_owned())
@@ -1490,10 +1544,10 @@ pub(super) fn judge(
                     .map_err(|c| holder_unreadable(&lane.item, "touched", c))?;
                 read = location_paths(&item.body)
                     .map_err(|c| holder_unreadable(&lane.item, "touched", c.to_owned()))?;
-                &read
+                PathSet::included(&read)
             }
         };
-        let paths = shared(&touched, held, &in_scope);
+        let paths = shared(candidate, held, &in_scope);
         let Some(file) = paths.first() else {
             continue;
         };
@@ -1508,12 +1562,12 @@ pub(super) fn judge(
         let first = a.checkout().is_some();
         let tie = Tie::File(file.clone());
         if first && let Some(route) = unreachable(lane) {
-            branch_judged(lane, route, &tie, &touched, &in_scope, a.item, host)?;
+            branch_judged(lane, route, &tie, candidate, &in_scope, a.item, host)?;
         }
         let joinable = first && join.as_ref().is_none_or(|j: &Join| j.holder == index);
         let direct = match a.launch {
             Launch::First(_) => direct(host)?,
-            Launch::Relaunch => unreachable(lane).is_none() && direct(host)?,
+            Launch::Relaunch(_) => unreachable(lane).is_none() && direct(host)?,
             Launch::Added => false,
         };
         let before = if joinable || direct {
@@ -1602,7 +1656,10 @@ pub(super) fn judge(
                             cause,
                         }
                     })?;
-                    if let Some(file) = shared(&touched, &files, &in_scope).into_iter().next() {
+                    if let Some(file) = shared(candidate, PathSet::included(&files), &in_scope)
+                        .into_iter()
+                        .next()
+                    {
                         return Err(Error::LaunchOverlap {
                             item: a.item.to_owned(),
                             file,
@@ -1716,32 +1773,58 @@ fn union(a: &[String], b: &[String]) -> Vec<String> {
 /// [`state::UNBOUNDED`] included.
 pub(super) fn record(path: &Path, doc: &mut Document, index: usize, judged: &Judged) -> Result<()> {
     let lane = lane_doc_mut(path, doc, index)?;
-    record::set(lane, "touched", serde_json::to_value(&judged.touched)?);
+    set_paths(lane, &judged.touched, None)?;
     record::set(lane, "in_scope", serde_json::to_value(&judged.in_scope)?);
     record::delete(lane, state::UNBOUNDED);
     Ok(())
 }
 
-/// Widen the standing lane record at `index` to `touched` and `in_scope`,
-/// each already holding the record's own. A lane whose record renders no
-/// admitted line runs unbounded, and the widening records that it stays so:
-/// a set made of the added paths alone would bound its own item's work by
-/// paths no judge read for it.
-fn widen(
+/// A lane whose record renders no admitted line runs unbounded. An
+/// addition preserves that fact since the added paths alone would bound
+/// its own item's work by paths no judge read for it.
+fn update_paths(
     path: &Path,
     doc: &mut Document,
     index: usize,
     standing: &Lane,
     touched: &[String],
+    excluded: Option<&[String]>,
     in_scope: &[String],
 ) -> Result<()> {
     let lane = lane_doc_mut(path, doc, index)?;
-    record::set(lane, "touched", serde_json::to_value(touched)?);
+    set_paths(lane, touched, excluded)?;
     record::set(lane, "in_scope", serde_json::to_value(in_scope)?);
-    if standing.admitted_line().is_none() {
+    if standing.admitted_paths().is_none() {
         record::set(lane, state::UNBOUNDED, true);
     }
     Ok(())
+}
+
+fn set_paths(lane: &mut Document, touched: &[String], excluded: Option<&[String]>) -> Result<()> {
+    record::set(lane, "touched", serde_json::to_value(touched)?);
+    if let Some(excluded) = excluded {
+        record::set(
+            lane,
+            state::TOUCHED_EXCLUDED,
+            serde_json::to_value(excluded)?,
+        );
+    } else {
+        record::delete(lane, state::TOUCHED_EXCLUDED);
+    }
+    Ok(())
+}
+
+/// Restore released paths only after the added paths have met the holders.
+fn widened(standing: &Lane, added: &[String]) -> (Vec<String>, Option<Vec<String>>) {
+    let set = PathSet::from(standing);
+    let include = union(set.include, added);
+    let exclude = standing.touched_excluded().map(|_| {
+        set.exclusions()
+            .filter(|file| !added.iter().any(|entry| covers(entry, file)))
+            .map(str::to_owned)
+            .collect()
+    });
+    (include, exclude)
 }
 
 /// The join's one writer, under the launch lock: the widened touched set is
@@ -1761,10 +1844,7 @@ pub(super) fn join(
     host: &Host,
 ) -> Result<Lane> {
     let holder = lane_at(path, doc, index)?;
-    let touched = union(
-        holder.touched.as_deref().unwrap_or_default(),
-        &judged.touched,
-    );
+    let (touched, excluded) = widened(&holder, &judged.touched);
     if let Some(tier) = holder.extra.get("tier").and_then(Value::as_str) {
         let dir = a.checkout().unwrap_or(Path::new(""));
         if let Some(needs) = wider_cycle(a.item, tier, &touched, dir, host)? {
@@ -1792,7 +1872,15 @@ pub(super) fn join(
         holder.in_scope.as_deref().unwrap_or_default(),
         &judged.in_scope,
     );
-    widen(path, doc, index, &holder, &touched, &in_scope)?;
+    update_paths(
+        path,
+        doc,
+        index,
+        &holder,
+        &touched,
+        excluded.as_deref(),
+        &in_scope,
+    )?;
     let lane = lane_doc_mut(path, doc, index)?;
     record::set(lane, "carried", serde_json::to_value(&carried)?);
     let widened = lane_at(path, doc, index)?;
@@ -1867,10 +1955,115 @@ fn tell(path: &Path, a: &Admission, holder: &Lane, env: &Env, host: &Host) -> Re
         .map_err(|refusal| unsent(refusal.to_string()))
 }
 
-/// The `admit-paths` transition: the judgement of the request's sources
-/// and paths, widened onto the lane record where one stands. The record's
-/// own touched set is not judged again: the paths it holds were admitted
-/// when they were recorded.
+/// Release names directly from the stored set. Its remaining positives
+/// retain their coverage, including files that do not exist yet.
+fn narrow(
+    path: &Path,
+    doc: &mut Document,
+    standing: Option<(usize, &Lane)>,
+    request: &AdmitPaths,
+    removed: &[String],
+) -> Result<PathsAdmitted> {
+    let refused = |cause: &str| {
+        Error::from(agent_runtime::Error::refused(
+            "admit-narrow",
+            &[("item", &request.item), ("cause", cause)],
+        ))
+    };
+    if !request.paths.is_empty()
+        || request.tracker.is_some()
+        || request.brief_file.is_some()
+        || request.repo_dir.is_some()
+        || request.scope_range.is_some()
+        || !request.in_scope.is_empty()
+    {
+        return Err(refused("mixed-request"));
+    }
+    if removed.is_empty() {
+        return Err(refused("paths-empty"));
+    }
+    for name in removed {
+        if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err(Error::from(agent_runtime::Error::refused(
+                "admit-narrow",
+                &[
+                    ("item", &request.item),
+                    ("cause", "path-not-normalized"),
+                    ("file", name),
+                ],
+            )));
+        }
+    }
+    let (index, lane) = standing.ok_or_else(|| refused("lane-missing"))?;
+    if lane.status != LaneStatus::Running {
+        return Err(refused("lane-not-running"));
+    }
+    // Micro work and cloud sessions edit directly, and surface records
+    // outside tmux do not launch with the delegated path bound.
+    let cycle = lane
+        .extra
+        .get("tier")
+        .and_then(Value::as_str)
+        .and_then(super::tier::Cycle::parse);
+    if lane.session_channel()
+        || lane.surface.as_deref() != Some("tmux")
+        || !matches!(
+            cycle,
+            Some(super::tier::Cycle::Small | super::tier::Cycle::Standard)
+        )
+    {
+        return Err(refused("lane-workflow-unsupported"));
+    }
+    let include = lane
+        .admitted_paths()
+        .ok_or_else(|| refused("lane-unbounded"))?;
+    let set = PathSet::from(lane);
+    // A carried item names its identity but owns no individual path
+    // records. An effective release could take a path it still needs.
+    if !lane.carried.is_empty()
+        && include.iter().any(|entry| {
+            removed
+                .iter()
+                .any(|name| shared_name(entry, name).is_some_and(|name| !set.excludes(entry, name)))
+        })
+    {
+        return Err(Error::from(agent_runtime::Error::refused(
+            "admit-narrow-joined-paths",
+            &[("item", &request.item)],
+        )));
+    }
+    let include = include
+        .iter()
+        .filter(|entry| !removed.iter().any(|name| covers(name, entry)))
+        .cloned()
+        .collect::<Vec<_>>();
+    let exclude = set
+        .exclusions()
+        .chain(removed.iter().map(String::as_str))
+        .filter(|file| include.iter().any(|entry| covers(entry, file)))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let lane_doc = lane_doc_mut(path, doc, index)?;
+    set_paths(lane_doc, &include, Some(&exclude))?;
+    recorded_paths(path, doc, index)
+}
+
+fn recorded_paths(path: &Path, doc: &Document, index: usize) -> Result<PathsAdmitted> {
+    let lane = lane_at(path, doc, index)?;
+    Ok(PathsAdmitted {
+        touched: lane.touched_paths().unwrap_or_default().to_vec(),
+        admitted_paths: lane.narrowed_paths(),
+        in_scope: lane.in_scope.clone().unwrap_or_default(),
+        lane: Some(Box::new(lane)),
+        recorded: true,
+    })
+}
+
+/// The `admit-paths` transition runs under the launch lock. A narrowing
+/// releases paths. An addition judges the request's sources and paths
+/// against the current holders before widening the record.
 pub(super) fn admit_paths(
     path: &Path,
     doc: &mut Document,
@@ -1879,7 +2072,6 @@ pub(super) fn admit_paths(
     host: &Host,
 ) -> Result<PathsAdmitted> {
     let lanes = lanes(path, doc)?;
-    let intents = intents(path, doc)?;
     let position = lanes.iter().position(|l| l.item == r.item);
     if let Some(index) = position
         && lanes[index].status == LaneStatus::Done
@@ -1910,6 +2102,10 @@ pub(super) fn admit_paths(
             }
         },
     };
+    if let Some(removed) = &r.remove_paths {
+        return narrow(path, doc, position.map(|i| (i, &lanes[i])), r, removed);
+    }
+    let intents = intents(path, doc)?;
     let standing_scope = position
         .and_then(|i| lanes[i].in_scope.clone())
         .unwrap_or_default();
@@ -1937,25 +2133,27 @@ pub(super) fn admit_paths(
         return Ok(PathsAdmitted {
             lane: None,
             touched: judged.touched,
+            admitted_paths: None,
             in_scope: judged.in_scope,
             recorded: false,
         });
     };
     let standing = &lanes[index];
-    // The paths added are recorded for the lane's checkout, as a first
-    // launch's are for the one it runs in ([`folders`]).
     let added = folders(
         standing.mail_root.as_deref().map(Path::new),
         &judged.touched,
     );
-    let touched = union(standing.touched.as_deref().unwrap_or_default(), &added);
-    widen(path, doc, index, standing, &touched, &judged.in_scope)?;
-    Ok(PathsAdmitted {
-        lane: Some(Box::new(lane_at(path, doc, index)?)),
-        touched,
-        in_scope: judged.in_scope,
-        recorded: true,
-    })
+    let (touched, excluded) = widened(standing, &added);
+    update_paths(
+        path,
+        doc,
+        index,
+        standing,
+        &touched,
+        excluded.as_deref(),
+        &judged.in_scope,
+    )?;
+    recorded_paths(path, doc, index)
 }
 
 /// How long one read may take: a tracker call, or `harness-only` over a
@@ -2496,6 +2694,13 @@ mod tests {
         serde_json::from_value(doc).unwrap()
     }
 
+    fn delegating_holder(status: &str, touched: Vec<&str>) -> Lane {
+        let mut lane = holder("KEN-H", status, 11, Some(touched));
+        lane.surface = Some("tmux".into());
+        lane.extra.insert("tier".into(), json!("standard"));
+        lane
+    }
+
     fn admission<'r>(item: &'r str, paths: &'r [String]) -> Admission<'r> {
         Admission {
             item,
@@ -2687,10 +2892,248 @@ mod tests {
         ];
         for (touched, held, scope, expected) in rows {
             assert_eq!(
-                shared(&touched, &held, &scope),
+                shared(
+                    PathSet::included(&touched),
+                    PathSet::included(&held),
+                    &scope
+                ),
                 expected,
                 "{touched:?} {held:?}"
             );
+        }
+    }
+
+    #[test]
+    fn narrowing_releases_paths_for_launch_and_relaunch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let mut doc = object(&path);
+        let live = |pid| {
+            Reading::Live(Identity {
+                pid,
+                start: "ticks:1".into(),
+            })
+        };
+        let planted = Planted {
+            items: BTreeMap::new(),
+            readings: [(11, live(11)), (12, live(12))].into(),
+            ranges: Vec::new(),
+            reads: RefCell::new(Vec::new()),
+        };
+        let still_runs = planted.still_runs();
+        let host = planted.host(&still_runs);
+        let mut original = delegating_holder("running", vec!["src/"]);
+        original.extra.insert("pending_pr".into(), json!(7));
+        doc["lanes"] = json!([original]);
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        // Neither path exists in this checkout, so enumerating the
+        // directory would also release its still-held future paths.
+        let released = "src/future.rs";
+        let held = "src/future.rs.more";
+        let first = |file: &str, lanes: &[Lane]| {
+            let paths = [file.to_owned()];
+            judge(
+                &path,
+                lanes,
+                &[],
+                &Admission {
+                    tracker: None,
+                    launch: Launch::First(dir.path()),
+                    ..admission("KEN-L", &paths)
+                },
+                &env(),
+                &host,
+            )
+        };
+        let before = first(released, &fleet(&path).lanes).unwrap_err();
+        assert!(matches!(before, Error::LaunchOverlap { file, holder, .. }
+            if file == released && holder == "KEN-H"));
+
+        let request = serde_json::from_value(json!({
+            "item": "KEN-H", "remove_paths": [released, "src/other.rs"]
+        }))
+        .unwrap();
+        let request = super::super::Request::AdmitPaths(Box::new(request));
+
+        for (status, tier, surface, kind, cause) in [
+            ("preparing", "standard", "tmux", "local", "lane-not-running"),
+            (
+                "running",
+                "micro",
+                "tmux",
+                "local",
+                "lane-workflow-unsupported",
+            ),
+            (
+                "running",
+                "standard",
+                "tmux",
+                super::super::CLOUD_KIND,
+                "lane-workflow-unsupported",
+            ),
+            (
+                "running",
+                "standard",
+                "gui",
+                "local",
+                "lane-workflow-unsupported",
+            ),
+        ] {
+            let mut refused = object(&path);
+            refused["lanes"][0]["status"] = json!(status);
+            refused["lanes"][0]["tier"] = json!(tier);
+            refused["lanes"][0]["surface"] = json!(surface);
+            refused["lanes"][0]["kind"] = json!(kind);
+            std::fs::write(&path, serde_json::to_vec(&refused).unwrap()).unwrap();
+            let error = super::super::apply_on(&path, &request, &env(), LOCK, &host).unwrap_err();
+            assert_eq!(error.key(), "admit-narrow");
+            assert!(
+                error
+                    .fields()
+                    .iter()
+                    .any(|(key, value)| key == "cause" && value == cause)
+            );
+            assert_eq!(object(&path), refused, "{status} {tier} {surface} {kind}");
+        }
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let applied = super::super::apply_on(&path, &request, &env(), LOCK, &host).unwrap();
+        let mut narrowed = lane(&path, "KEN-H");
+        let set = json!({"include": ["src/"], "exclude": [released, "src/other.rs"]});
+        let super::super::Report::AdmitPaths(answer) = applied.report else {
+            panic!("unexpected report: {:?}", applied.report);
+        };
+        assert!(answer.recorded);
+        assert_eq!(answer.touched, ["src/"], "the legacy reply stays an array");
+        assert_eq!(serde_json::to_value(answer.admitted_paths).unwrap(), set);
+        assert_eq!(narrowed.touched_paths().unwrap(), ["src/"]);
+        assert_eq!(
+            narrowed.touched_excluded().unwrap(),
+            [released, "src/other.rs"]
+        );
+        assert_eq!(
+            narrowed.admitted_line(),
+            Some(format!("Admitted paths: {set}"))
+        );
+
+        let lanes = std::slice::from_ref(&narrowed);
+        let child = "src/future.rs/child.rs";
+        for name in [released, "src/future.rs/", child] {
+            assert_eq!(first(name, lanes).unwrap().join, None);
+        }
+        for name in [held, "src/"] {
+            let refusal = first(name, lanes).unwrap_err();
+            assert!(matches!(refusal, Error::LaunchOverlap { file, holder, .. }
+                if file == name && holder == "KEN-H"));
+        }
+
+        let claimant = holder("KEN-L", "running", 12, Some(vec![released]));
+        doc = object(&path);
+        doc["lanes"] = json!([narrowed, claimant]);
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let widen = |paths: &[&str]| {
+            serde_json::from_value(json!({"item": "KEN-H", "paths": paths})).unwrap()
+        };
+        for (name, expected) in [(released, released), ("src/", released), (child, child)] {
+            let refusal = admit_paths(&path, &mut doc, &widen(&[name]), &env(), &host).unwrap_err();
+            assert!(matches!(refusal, Error::LaunchOverlap { file, holder, .. }
+                if file == expected && holder == "KEN-L"));
+            assert_eq!(doc["lanes"][0]["touched_excluded"], set["exclude"]);
+        }
+        let lanes = fleet(&path).lanes;
+        narrowed = lanes[0].clone();
+        relaunch_held(&path, &lanes, &[], &narrowed, None, None, &env(), &host).unwrap();
+
+        doc["lanes"] = json!([narrowed]);
+        let widened_child = admit_paths(&path, &mut doc, &widen(&[child]), &env(), &host).unwrap();
+        let widened_child = widened_child.lane.unwrap();
+        let lanes = std::slice::from_ref(widened_child.as_ref());
+        assert_eq!(first("src/future.rs/sibling.rs", lanes).unwrap().join, None);
+        for name in [released, child] {
+            let refusal = first(name, lanes).unwrap_err();
+            assert!(matches!(refusal, Error::LaunchOverlap { file, holder, .. }
+                if file == child && holder == "KEN-H"));
+        }
+
+        let widened = admit_paths(&path, &mut doc, &widen(&[released]), &env(), &host).unwrap();
+        let expected = json!({"include": ["src/", released, child], "exclude": ["src/other.rs"]});
+        assert_eq!(
+            serde_json::to_value(widened.admitted_paths).unwrap(),
+            expected
+        );
+        assert_eq!(
+            widened.lane.unwrap().admitted_line(),
+            Some(format!("Admitted paths: {expected}"))
+        );
+    }
+
+    #[test]
+    fn removing_the_last_path_keeps_a_bounded_empty_set() {
+        let path = fleet_path();
+        let mut doc = json!({
+            "lanes": [delegating_holder("running", vec!["src/a.rs"])]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let request =
+            serde_json::from_value(json!({"item": "KEN-H", "remove_paths": ["src/a.rs"]})).unwrap();
+        let answer = admit_paths(&path, &mut doc, &request, &env(), &host()).unwrap();
+        assert_eq!(
+            answer.lane.unwrap().admitted_line().as_deref(),
+            Some(r#"Admitted paths: {"include":[],"exclude":[]}"#)
+        );
+        let add = serde_json::from_value(json!({"item": "KEN-H", "paths": ["src/b.rs"]})).unwrap();
+        let answer = admit_paths(&path, &mut doc, &add, &env(), &host()).unwrap();
+        assert_eq!(
+            answer.lane.unwrap().admitted_line().as_deref(),
+            Some(r#"Admitted paths: {"include":["src/b.rs"],"exclude":[]}"#)
+        );
+    }
+
+    #[test]
+    fn effective_release_refuses_when_joined_paths_are_unattributed() {
+        let path = fleet_path();
+        let mut holder = delegating_holder("running", vec!["src/"]);
+        let carried = Carried {
+            item: "KEN-L".into(),
+            tracker: Some("linear".into()),
+            repo: None,
+            at: env().iso(),
+        };
+        holder.carried.push(carried);
+        let mut holder = serde_json::to_value(holder).unwrap();
+        holder["touched_excluded"] = json!(["src/released"]);
+        let record = json!({"lanes": [holder]}).as_object().unwrap().clone();
+        for (remove, effective) in [
+            ("src/kept.rs", true),
+            ("src", true),
+            ("src/released/child.rs", false),
+            ("other.rs", false),
+        ] {
+            let mut doc = record.clone();
+            let request =
+                serde_json::from_value(json!({"item": "KEN-H", "remove_paths": [remove]})).unwrap();
+            let result = admit_paths(&path, &mut doc, &request, &env(), &host());
+            if effective {
+                assert_eq!(result.unwrap_err().key(), "admit-narrow-joined-paths");
+                assert_eq!(doc, record);
+            } else {
+                assert!(result.is_ok(), "{remove}: {result:?}");
+                assert_eq!(doc["lanes"][0]["carried"], record["lanes"][0]["carried"]);
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_exclusions_refuse_the_lane_record() {
+        for malformed in [json!("src/a.rs"), json!(["src/a.rs", 17])] {
+            let lane = json!({
+                "item": "KEN-H",
+                "status": "running",
+                "touched": ["src/"],
+                "touched_excluded": malformed,
+            });
+            assert!(serde_json::from_value::<Lane>(lane).is_err());
         }
     }
 

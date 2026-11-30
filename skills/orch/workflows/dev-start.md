@@ -140,10 +140,10 @@ Run the steps below for every delegation: once for a single issue, once per grou
 
    The brief renders one `Near-ceiling:` line per entry.
 
-9. **Admitted paths.** In a lane, the brief's `Admitted paths:` line names the lane's admitted set, the paths its launch judge let it hold. The runtime writes it into the lane's opening brief from the lane record's `touched`.
-   - An overseer answer that widens the set replaces it: the answer names the whole widened set.
+9. **Admitted paths.** In a lane, the brief's `Admitted paths:` line names the lane's admitted set. The runtime writes it into the lane's opening brief from the lane record.
+   - A successful answer to the lane's widening or narrowing ask replaces it with the entire set ([lane-launch.md § Shared files](../references/lane-launch.md#shared-files)).
    - A `joined` directive's `Admitted paths:` line replaces it too: the line names the set the join widened. The runtime sends that line only where the lane's record renders one ([lane-directive.md § Brief file](../references/lane-directive.md#brief-file) item 1), so a lane that opened with no line stays unbounded through every join.
-   - Render the current set as the brief's `Admitted paths:` line, the JSON array unchanged.
+   - Render the current set as the brief's `Admitted paths:` line. Copy the JSON array or object unchanged, including an object with an empty `include`.
    - A lane whose opening brief carried no such line, and a session that is not a lane, render none.
 
 10. **Spawn.** Delegate with the [single issue](#single-issue) or [bundled issue](#bundled-issue) brief, and arm the watchdog per [Round Closure](../references/skill-rules.md#round-closure). On Codex, resolve the spawn parameters first:
@@ -223,14 +223,15 @@ Accept from **A**, the receipt on disk, and **B**, git and the tracker. The agen
 
 ### Paths ask
 
-Before A, check for `[WORKTREE_PATH]/tmp/paths-ask-[ISSUE_ID]-[DEV_ROUND_ID].md`. The file means the round stopped before an edit to a path outside its `Admitted paths:` set and wrote no receipt ([dev SKILL.md § Round Contract](../../dev/SKILL.md#round-contract)). It lists every such path.
+Before A, check for `[WORKTREE_PATH]/tmp/paths-ask-[ISSUE_ID]-[DEV_ROUND_ID].md`. This is the list [dev § Round Contract](../../dev/SKILL.md#round-contract) writes when it stops an edit outside the current set. A CI fix uses the file [ci-fix.md § Edit bounds](ci-fix.md#edit-bounds) names.
 
 1. Send the file as one ask: `lane-mail ask --item [ISSUE_ID] --file [FILE]` ([skill-rules.md § Lane mail](../references/skill-rules.md#lane-mail)). Wait for the answer.
-2. An answer that admits the paths names the widened set. Delegate a fresh round, whose `Admitted paths:` line renders that set, through the delegating workflow's own step:
+2. A successful answer replaces the entire current `Admitted paths:` set. A direct CI fix takes its edit check again under [ci-fix.md § 3.1](ci-fix.md#31-direct-fixes). For a delegated fix or implementation, start a fresh round with the new set:
    - an implement round through § 2;
    - a fix round through [dev-fix.md § 2](dev-fix.md#2-delegate) step 4;
    - a PR-comment fix round through [review-pr-comments.md § 6.1](review-pr-comments.md#61-delegate-fixes).
-3. An answer that refuses a path changes the scope. Follow the overseer's direction, and delegate no edit to a refused path.
+   - a CI fix through [ci-fix.md § 3.2](ci-fix.md#32-delegated-fixes), with a fresh CI token.
+3. An answer that refuses a path changes the scope. Follow the overseer's direction before resuming, and leave refused paths out of all edits.
 
 A session that is not a lane delegates no `Admitted paths:` line, so its rounds write no such file.
 

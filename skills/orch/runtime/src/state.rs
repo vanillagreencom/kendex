@@ -650,6 +650,37 @@ pub struct Carried {
     pub at: String,
 }
 
+/// The bounded path set a narrowed lane forwards to its dev rounds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NarrowedPaths {
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+/// The two persisted arrays of a lane's path set. An empty exclusion
+/// array marks a narrowed set, even if the included paths are also empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanePaths {
+    #[serde(rename = "touched", default, skip_serializing_if = "Option::is_none")]
+    include: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "touched_excluded"
+    )]
+    exclude: Option<Vec<String>>,
+}
+
+fn lane_paths<'de, D>(deserializer: D) -> std::result::Result<Option<LanePaths>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Deserialize the group before deciding whether it is absent. An
+    // optional flattened group can otherwise turn a bad field into None.
+    let paths = LanePaths::deserialize(deserializer)?;
+    Ok((paths.include.is_some() || paths.exclude.is_some()).then_some(paths))
+}
+
 /// One `lanes[]` record as read. The named fields are the ones the lane
 /// operations read or write; `extra` carries the rest for a report. Only
 /// `item` and `status` are required, the two every reader selects on; a
@@ -735,13 +766,18 @@ pub struct Lane {
     /// The touched set the admission judged: the union
     /// of the item's Location paths, the brief's paths, the change-scope
     /// paths over the named range and the paths a running lane added,
-    /// sorted and unique, and empty where a `read_only` launch is judged,
+    /// with releases in `touched_excluded`. Entries are sorted and unique.
+    /// The set is empty where a `read_only` launch is judged,
     /// which writes none of them. A relaunch keeps the record's set, scope,
     /// `read_only`, Ancestor gate and tier, and the set meets the holders
     /// standing now as a running lane's added path does. `None` on a record
     /// written with no judgement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub touched: Option<Vec<String>>,
+    #[serde(
+        flatten,
+        deserialize_with = "lane_paths",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub touched: Option<LanePaths>,
     /// The paths the launch named in scope: a file the brief names as an
     /// append-only addition, left out of the overlap judgement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -757,20 +793,46 @@ pub struct Lane {
 // The one reading of a lane's channel the runtime makes.
 impl Lane {
     /// The line naming the paths the admission judged the lane to touch,
-    /// its `touched`, which every message that opens or widens the lane's
+    /// its `touched`, which every message that opens or changes the lane's
     /// work carries: the lane renders the set into each dev delegation, so
     /// a round asks for a path outside it before any edit, and the record
     /// stays the one place the set is kept. A read-only lane writes no
     /// path, and a record with no set, or one whose sources named none,
-    /// gives a round no judged path to bound it by: neither has a line, and
-    /// nor has a lane that opened as one of them ([`UNBOUNDED`]).
+    /// gives a round no judged path to bound it by ([`UNBOUNDED`]).
     pub fn admitted_line(&self) -> Option<String> {
+        let paths = self.admitted_paths()?;
+        let set = match self.narrowed_paths() {
+            Some(narrowed) => serde_json::json!(narrowed),
+            None => serde_json::json!(paths),
+        };
+        Some(format!("Admitted paths: {set}"))
+    }
+
+    pub(crate) fn narrowed_paths(&self) -> Option<NarrowedPaths> {
+        Some(NarrowedPaths {
+            exclude: self.touched_excluded()?.to_vec(),
+            include: self.admitted_paths()?.to_vec(),
+        })
+    }
+
+    /// The decoded exclusions. An empty array still marks a narrowed set.
+    pub(crate) fn touched_excluded(&self) -> Option<&[String]> {
+        self.touched.as_ref()?.exclude.as_deref()
+    }
+
+    pub(crate) fn touched_paths(&self) -> Option<&[String]> {
+        self.touched.as_ref()?.include.as_deref()
+    }
+
+    pub(crate) fn admitted_paths(&self) -> Option<&[String]> {
         if self.extra.get(UNBOUNDED).and_then(Value::as_bool) == Some(true) {
             return None;
         }
-        let paths = self.touched.as_ref().filter(|p| !p.is_empty())?;
-        let list = Value::from(paths.clone());
-        (!self.read_only).then(|| format!("Admitted paths: {list}"))
+        let paths = self.touched_paths()?;
+        if self.read_only || (paths.is_empty() && self.touched_excluded().is_none()) {
+            return None;
+        }
+        Some(paths)
     }
 
     /// The [`RESTART_CLOSED`] close that left this lane stopped with no
@@ -948,6 +1010,9 @@ pub const RESTART_CLOSED: &str = "restart_closed";
 /// never its own item's, so it bounds no round. A relaunch keeps it; a
 /// launch over a `done` record, judged afresh, drops it.
 pub const UNBOUNDED: &str = "unbounded";
+
+/// The lane field carrying the excluded paths and the narrowed-set mark.
+pub const TOUCHED_EXCLUDED: &str = "touched_excluded";
 
 /// What a close does with its lane's sandbox: ends it (`full`), keeps it
 /// standing (`keep`), or keeps it for the park's stop (`park`). A repeated
