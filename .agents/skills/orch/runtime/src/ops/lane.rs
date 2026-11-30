@@ -1346,20 +1346,14 @@ fn launch_cap(path: &Path, host: &Host, cloud: bool) -> Result<(u32, &'static st
 /// The overseer's heartbeat rechecks the queue in order against the
 /// current holders when the ordinary cap has room. Each row uses the
 /// admission inputs known before a complete launch request is prepared.
-pub(crate) enum QueueChecks<'a> {
-    Rows(Vec<(&'a str, Result<()>)>),
-    QuotaHeld,
-}
-
 pub(crate) fn queued_launch_checks<'a>(
     path: &Path,
     fleet: &'a FleetState,
     env: &Env,
     repo: Option<&str>,
-    quota_held: bool,
     host: &Host,
     reads: &admission::HeartbeatReads,
-) -> Result<QueueChecks<'a>> {
+) -> Result<Vec<(&'a str, Result<()>)>> {
     let mut candidates = fleet
         .launch_queue
         .iter()
@@ -1372,25 +1366,20 @@ pub(crate) fn queued_launch_checks<'a>(
         })
         .peekable();
     if candidates.peek().is_none() {
-        return Ok(QueueChecks::Rows(Vec::new()));
+        return Ok(Vec::new());
     }
     let (cap, _) = launch_cap(path, host, false)?;
     let occupied =
         occupancy::occupancy(&fleet.lanes, &fleet.intents, None, env.now_secs, host, cap);
     if occupied.occupancy >= cap {
-        return Ok(QueueChecks::Rows(Vec::new()));
+        return Ok(Vec::new());
     }
-    if quota_held {
-        return Ok(QueueChecks::QuotaHeld);
-    }
-    Ok(QueueChecks::Rows(
-        candidates
-            .map(|item| {
-                let verdict = queued_launch_check(path, fleet, item, repo, env, host, reads);
-                (item.as_str(), verdict)
-            })
-            .collect(),
-    ))
+    Ok(candidates
+        .map(|item| {
+            let verdict = queued_launch_check(path, fleet, item, repo, env, host, reads);
+            (item.as_str(), verdict)
+        })
+        .collect())
 }
 
 fn queued_launch_check(

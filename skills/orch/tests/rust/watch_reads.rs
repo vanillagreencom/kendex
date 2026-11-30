@@ -3972,7 +3972,7 @@ fn queued_world() -> World {
     world.linear("teams get", json!({"body": {"key": "KEN"}}));
     world.linear(
         "issues get",
-        json!({"body": {"id": "KEN-Q", "uuid": "uuid-KEN-Q", "title": "KEN-Q",
+        json!({"body": {"id": "KEN-Q", "uuid": "uuid-KEN-Q", "title": "KEN-Q", "state": "Todo", "state_type": "unstarted",
             "description": "Some text.\n**Location**: `src/a.sh`\n", "labels": [], "children": [],
             "in_pr_bundle": false, "owner_ask": false, "parent_id": "", "blocked_by_launch": []}}),
     );
@@ -4062,7 +4062,11 @@ fn queue_lines(
     clock: &FakeClock,
     wall: u64,
 ) -> Vec<String> {
-    rendered(&queue_pass(world, body, baseline, clock, wall))
+    rendered_queue(&queue_pass(world, body, baseline, clock, wall))
+}
+
+fn rendered_queue(produced: &Produced) -> Vec<String> {
+    rendered(produced)
         .into_iter()
         .filter(|line| line.starts_with("launch-queue "))
         .collect()
@@ -4151,21 +4155,33 @@ fn a_queued_item_refused_by_its_holder_reads_ready_once_the_holder_closes() {
     let tracker = root.join("queue-linear");
     let second = root.join("second-issue.json");
     std::fs::write(
+        root.join("workflow-roles.env"),
+        "LINEAR_TEAM=kendex\nLINEAR_LABEL_BLOCKED=waiting-outside\n",
+    )
+    .unwrap();
+    std::fs::write(
         &tracker,
         r#"#!/usr/bin/env bash
 here="$(dirname "$0")"
-if [ "${1:-} ${2:-} ${3:-}" = "issues get KEN-A" ]; then
-  cat "$here/second-issue.json"
-  exit
-fi
+case "${1:-} ${2:-} ${3:-}" in
+  'issues get KEN-A') exec cat "$here/second-issue.json" ;;
+  'issues get KEN-PARENT')
+    printf '%s\n' "$*" >> "$here/linear.log"
+    exec cat "$here/parent-issue.json" ;;
+esac
 exec "$here/linear" "$@"
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&tracker, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let second_issue = json!({"id": "KEN-A", "uuid": "uuid-KEN-A", "title": "KEN-A",
+    std::fs::write(
+        root.join("parent-issue.json"),
+        json!({"id": "KEN-PARENT", "uuid": "uuid-parent", "blocked_by_launch": []}).to_string(),
+    )
+    .unwrap();
+    let second_issue = json!({"id": "KEN-A", "uuid": "uuid-KEN-A", "title": "KEN-A", "state": "Todo", "state_type": "unstarted",
         "description": "**Location**: `src/b.sh`\n", "labels": [], "children": [],
-        "in_pr_bundle": false, "owner_ask": false, "parent_id": "", "blocked_by_launch": []});
+        "in_pr_bundle": false, "owner_ask": false, "parent_id": "KEN-PARENT", "blocked_by_launch": []});
     std::fs::write(&second, second_issue.to_string()).unwrap();
     let mut pull = merged_pull(8, "unowned");
     pull["state"] = json!("open");
@@ -4192,15 +4208,27 @@ exec "$here/linear" "$@"
     world.write_fleet(&fleet);
     let clock = FakeClock::new();
     let mut baseline = Baseline::default();
-    let mut body = queue_heartbeat(
+    let context = queue_context(
         &world,
         &[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())],
     );
+    context.shared.lock().unwrap().tracker = Some(tracker::TrackerInventory {
+        open: [("KEN-A".to_owned(), OpenHold::Label)].into(),
+        ..Default::default()
+    });
+    let mut body = heartbeat::body(context);
 
     let overlap = "launch-queue KEN-Q verdict=launch-overlap file=src/a.sh holder=KEN-H";
+    let first = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000);
     assert_eq!(
-        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000),
+        rendered_queue(&first),
         [overlap, "launch-queue KEN-A verdict=ready"]
+    );
+    assert!(
+        !first
+            .failed
+            .as_deref()
+            .is_some_and(|cause| cause.contains("launch-queue-unread"))
     );
     let (key, fields) = real_launch_refusal(&world, "KEN-Q", "4");
     assert_eq!(key, "launch-overlap", "the launch meets the same holder");
@@ -4208,17 +4236,32 @@ exec "$here/linear" "$@"
         fields.contains(&("holder".to_owned(), "KEN-H".to_owned())),
         "{fields:?}"
     );
+    let mut queued = world.linear_replies["issues get"].clone();
+    queued["body"]["parent_id"] = json!("KEN-PARENT");
+    world.linear("issues get", queued.clone());
     let mut now_held = second_issue.clone();
-    now_held["owner_ask"] = json!(true);
+    now_held["state"] = json!("Canceled");
+    now_held["state_type"] = json!("canceled");
     let before = held_bytes(&world);
     std::fs::write(&second, now_held.to_string()).unwrap();
     assert_eq!(
         queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1240),
         [
             overlap,
-            "launch-queue KEN-A verdict=item-ineligible cause=owner-ask"
+            "launch-queue KEN-A verdict=item-ineligible cause=selection-terminal"
         ],
         "each pass reads the check again"
+    );
+    assert_eq!(held_bytes(&world), before);
+    let mut labeled = second_issue.clone();
+    labeled["labels"] = json!(["waiting-outside"]);
+    std::fs::write(&second, labeled.to_string()).unwrap();
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1360),
+        [
+            overlap,
+            "launch-queue KEN-A verdict=item-ineligible cause=selection-blocked",
+        ]
     );
     assert_eq!(held_bytes(&world), before);
     std::fs::write(&second, second_issue.to_string()).unwrap();
@@ -4259,7 +4302,33 @@ exec "$here/linear" "$@"
             .count(),
         1
     );
+    assert_eq!(
+        world
+            .linear_calls()
+            .iter()
+            .skip(linear_calls)
+            .filter(|call| call.starts_with("issues get KEN-PARENT "))
+            .count(),
+        1
+    );
 
+    queued["body"]["description"] = json!("No Location yet.");
+    world.linear("issues get", queued);
+    world.linear("comments list", json!({"body": []}));
+    let missing = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1600);
+    assert_eq!(
+        rendered_queue(&missing),
+        [
+            "launch-queue KEN-Q verdict=touched-unreadable read=location",
+            "launch-queue KEN-A verdict=ready",
+        ]
+    );
+    assert!(
+        !missing
+            .failed
+            .as_deref()
+            .is_some_and(|cause| cause.contains("launch-queue-unread"))
+    );
     world.linear(
         "issues get",
         json!({"stderr": "fixture tracker unavailable", "exit": 1}),
@@ -4276,6 +4345,15 @@ exec "$here/linear" "$@"
         "{failed}"
     );
     assert!(failed.contains("fixture tracker unavailable"), "{failed}");
+
+    world.linear(
+        "teams get",
+        json!({"stderr": "fixture team unavailable", "exit": 1}),
+    );
+    let binding = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1960);
+    let cause = binding.failed.unwrap_or_default();
+    assert!(cause.contains("item-repo-unresolved"), "{cause}");
+    assert!(cause.contains("fixture team unavailable"), "{cause}");
 }
 
 #[test]
@@ -4284,8 +4362,36 @@ fn a_queued_item_waits_for_the_tracker_quota_reset() {
         return;
     }
     let world = queued_world();
-    world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": []}));
-    let context = queue_context(&world, &[]);
+    let root = world.dir.path();
+    let resolver = root.join(".agents/skills/github/scripts/lib/gh-repo.sh");
+    std::fs::create_dir_all(resolver.parent().unwrap()).unwrap();
+    std::fs::write(
+        resolver,
+        "kendex_github_resolve_gh_repo() { printf '%s\n' owner/repo; }\n",
+    )
+    .unwrap();
+    let issue = root.join("github-issue.json");
+    std::fs::write(
+        &issue,
+        r#"{"state":"OPEN","body":"**Location**: `src/b.sh`","labels":[]}"#,
+    )
+    .unwrap();
+    let gh = root.join("queue-gh");
+    write_executable(
+        &gh,
+        r#"#!/usr/bin/env bash
+here="$(dirname "$0")"
+if [ "$*" = 'issue view 7 --repo owner/repo --json body,labels,state' ]; then
+  exec cat "$here/github-issue.json"
+fi
+exec "$here/gh" "$@"
+"#,
+    );
+    let mut fleet =
+        json!({"issue_id": "oversee", "launch_queue": ["KEN-Q", "issue-7"], "lanes": []});
+    world.write_fleet(&fleet);
+    let mut context = queue_context(&world, &[]);
+    context.gh = gh;
     let reset = SINCE_EPOCH + 1240;
     context.shared.lock().unwrap().quota = Some(tracker::Quota {
         limit: tracker::QuotaLimit::Requests,
@@ -4298,12 +4404,38 @@ fn a_queued_item_waits_for_the_tracker_quota_reset() {
     let mut body = heartbeat::body(context);
     assert_eq!(
         queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000),
-        ["launch-queue unread cause=tracker-quota"]
+        [
+            "launch-queue KEN-Q verdict=tracker-quota-held read=team",
+            "launch-queue issue-7 verdict=ready"
+        ]
     );
     assert!(world.linear_calls().is_empty());
+    let active = Owned::sleep();
+    let mut holder = queue_lane(&world, "KEN-H", "running", Some(&active), &[]);
+    holder.as_object_mut().unwrap().remove("touched");
+    fleet["lanes"] = json!([holder]);
+    world.write_fleet(&fleet);
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1120),
+        [
+            "launch-queue KEN-Q verdict=tracker-quota-held read=team",
+            "launch-queue issue-7 verdict=tracker-quota-held read=holder"
+        ]
+    );
+    assert!(world.linear_calls().is_empty());
+    fleet["lanes"] = json!([]);
+    world.write_fleet(&fleet);
+    std::fs::write(
+        &issue,
+        r#"{"state":"CLOSED","body":"**Location**: `src/b.sh`","labels":[]}"#,
+    )
+    .unwrap();
     assert_eq!(
         queue_lines(&world, &mut body, &mut baseline, &clock, reset),
-        ["launch-queue KEN-Q verdict=ready"]
+        [
+            "launch-queue KEN-Q verdict=ready",
+            "launch-queue issue-7 verdict=item-ineligible cause=selection-terminal"
+        ]
     );
     assert!(
         world
@@ -4447,7 +4579,7 @@ fn a_queued_join_checks_the_holders_tier_without_writing() {
     world.linear(
         "issues get",
         json!({"body": {"id": "KEN-Q", "uuid": "uuid-KEN-Q", "title": "KEN-Q",
-            "description": "Some text.",
+            "state": "Todo", "state_type": "unstarted", "description": "Some text.",
             "labels": [], "children": [], "in_pr_bundle": false, "owner_ask": false,
             "parent_id": "", "blocked_by_launch": []}}),
     );

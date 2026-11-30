@@ -55,7 +55,7 @@ use crate::ops::Host;
 use crate::ops::admission::{HeartbeatReads, ListedPull};
 use crate::ops::{Clis, accounts, lane};
 use crate::settings::Settings;
-use crate::watch::tracker::{OpenHold, OwedItem, Shared, TerminalState};
+use crate::watch::tracker::{OwedItem, Shared};
 use crate::watch::verifying::Lines;
 use crate::watch::{Body, Change, Event, Produced, Runner, Tick, ended, github};
 use agent_runtime::accounts::{PickAnswer, PickRequest, Roster, text_or_dash};
@@ -450,16 +450,16 @@ fn queued_line(item: &str, verdict: crate::error::Result<()>) -> String {
 }
 
 fn queued_unread(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::TouchedUnreadable { .. }
-            | Error::LaunchBlockedUnread { .. }
-            | Error::HolderUnreadable { .. }
-            | Error::HoldersUnreadable { .. }
-    ) || matches!(
-        error.key(),
-        "overseer-unjudged" | "item-repo-unresolved" | "harness-unreadable" | "tier-unjudged"
-    )
+    match error {
+        Error::TouchedUnreadable { read, .. } => *read != "location",
+        Error::LaunchBlockedUnread { .. }
+        | Error::HolderUnreadable { .. }
+        | Error::HoldersUnreadable { .. } => true,
+        other => matches!(
+            other.key(),
+            "overseer-unjudged" | "item-repo-unresolved" | "harness-unreadable" | "tier-unjudged"
+        ),
+    }
 }
 
 // --- the body ----------------------------------------------------------------------------------
@@ -483,7 +483,6 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
             scripts: crate::watch::overseer::scripts_dir(project),
         })
         .judging(&ctx.settings);
-    let reads = HeartbeatReads::default();
     let (owed, quota, open, github, (open_items, terminal)) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         (
@@ -497,6 +496,11 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
             ),
         )
     };
+    let reads = HeartbeatReads::new(
+        quota
+            .as_ref()
+            .is_some_and(|receipt| receipt.holds(tick.wall)),
+    );
     // The roster, the listing under the fleet's own host (the provider
     // `ORCH_LANE_HOST` names, else this machine), read once through the
     // accounts judge: the account events ahead of the heartbeat line, then
@@ -651,30 +655,11 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
                 [repo] => Some(repo.as_str()),
                 _ => None,
             },
-            quota
-                .as_ref()
-                .is_some_and(|receipt| receipt.holds(tick.wall)),
             &host,
             &reads,
         ) {
-            Ok(lane::QueueChecks::Rows(checks)) => {
+            Ok(checks) => {
                 for (item, verdict) in checks {
-                    let verdict = verdict.and_then(|()| {
-                        let cause = match (
-                            open_items.as_ref().and_then(|open| open.get(item)),
-                            terminal.get(item),
-                        ) {
-                            (_, Some(TerminalState::Completed | TerminalState::Canceled)) => {
-                                "selection-terminal"
-                            }
-                            (Some(OpenHold::Label), _) => "selection-blocked",
-                            _ => return Ok(()),
-                        };
-                        Err(Error::ItemIneligible {
-                            item: item.to_owned(),
-                            cause,
-                        })
-                    });
                     if let Err(error) = &verdict
                         && queued_unread(error)
                     {
@@ -686,9 +671,6 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
                     }
                     body(queued_line(item, verdict));
                 }
-            }
-            Ok(lane::QueueChecks::QuotaHeld) => {
-                body("launch-queue unread cause=tracker-quota".to_owned())
             }
             Err(error) => {
                 fail(format!("launch-queue-unread cause={} {error}", error.key()));
