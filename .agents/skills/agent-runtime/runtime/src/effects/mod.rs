@@ -61,6 +61,7 @@ pub mod job;
 mod obligations;
 pub mod prepare;
 mod receipt;
+pub use receipt::HerdrReceipt;
 #[cfg(test)]
 mod testing;
 mod window;
