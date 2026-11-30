@@ -23,14 +23,11 @@ OBJECTS_JQ = r'''
 def mailbox_directive_receipt:
   .kind == "directive" and ((.id | type) == "string") and (.id | test("^[A-Za-z0-9._-]+$"));
 def objects($box):
-  [$box.raw[] | (fromjson? // empty) | objects] as $all
-  | [$all[] | select(owner_private)] as $private
-  | [range(0; $box.raw | length) as $i
-      | ($box.raw[$i] | (fromjson? // empty) | objects)
-      | owner_tracker_public
-      | owner_tracker_record($private)
-      | owner_ask_reserved($private)
-      | {line: $box.numbers[$i], envelope: .}];
+  [range(0; $box.raw | length) as $i
+    | ($box.raw[$i] | (fromjson? // empty) | objects)
+    | {line: $box.numbers[$i], envelope: .}] as $rows
+  | ([$rows[].envelope] | owner_private_by_re) as $by_re
+  | [$rows[] | .line as $line | .envelope | owner_tracker_fold($by_re) | {line: $line, envelope: .}];
 def damaged_lines($box):
   [range(0; $box.raw | length) as $i | select($box.raw[$i] | mailbox_line_invalid) | $box.numbers[$i]];
 '''

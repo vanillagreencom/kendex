@@ -853,6 +853,34 @@ ROWS
 lm reserve --item KEN-1 --id "$ASK"
 assert_eq "$RC=$ERR" "2=lane-mail: overseer-only=KEN-1" "reserve acts on the overseer mailbox alone"
 
+# --- one fold per read -------------------------------------------------------
+# Each row's fold reads only the private records naming it, so a read costs
+# its rows plus its records, not their product, which the watch pays on every
+# turn. The library copy stamps each folded row with the number of records
+# its fold was handed. Every reader, the snapshot, the cursor and the pending
+# read, must hand an ask its own records alone.
+FOLD_DIR="$(mutant_scripts fixtures/fold-count lib/mailbox-append.sh)" || exit 1
+mutate_file "$FOLD_DIR/lib/mailbox-append.sh" 'def owner_tracker_record($outcomes):' \
+  'def owner_tracker_record($outcomes): .folded = ($outcomes | length) |'
+new_repo fold
+mkdir -p "$BOX"
+jq -cn '(("fold-a", "fold-b", "fold-c")
+    | {id: ., kind: "ask", from: "overseer", to: "owner", issue: "KEN-1", at: "2000-01-01T00:00:00Z", text: "x"}),
+  (({re: "fold-a", kind: "tracker-posted", issue: "KEN-1"}, {re: "fold-a", kind: "reservation"},
+    {re: "fold-b", kind: "reservation"})
+    | .id = .re + "-" + .kind | .at = "2000-01-01T00:00:00Z" | .text = "")' > "$BOX/to-overseer.jsonl"
+jq -cn '{id: "fold-d", kind: "directive", from: "owner", at: "2000-01-01T00:00:00Z", text: "x"}' > "$BOX/to-lane.jsonl"
+while IFS= read -r read_args; do
+  read -r -a argv <<<"$read_args"
+  LANE_MAIL_BIN="$FOLD_DIR/lane-mail" lm "${argv[@]}"
+  assert_eq "$RC=$(jq -rR 'fromjson? | select(.kind == "ask") | "\(.id)=\(.folded)"' <<<"$OUT" | paste -sd ' ' -)" \
+    "0=fold-a=2 fold-b=1 fold-c=0" "$read_args folds each ask with its own private records alone"
+done <<'READS'
+events --item overseer
+events --item overseer --box to-overseer --after 0
+pending --item overseer --to owner
+READS
+
 # resolve pauses inside the close's lock while reserve runs to its end or to
 # its own wait on that lock: the two interleave where a deadline meets a
 # reservation. RESOLVE_BIN pauses; RESERVE_BIN reserves. Sets RACE_RESOLVE and
