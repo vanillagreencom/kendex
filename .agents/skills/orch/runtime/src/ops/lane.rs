@@ -37,8 +37,8 @@ use super::{
 use crate::error::{Error, Result, RetiredEnd, WalledWindow};
 use crate::settings::{CLOUD_LANE_CAP_KEY, LANE_CAP_KEY};
 use crate::state::{
-    self, CloseGround, CloseKind, Lane, LaneMembers, LaneStatus, ModelClass, Reservation,
-    Selection, TerminalVerdict,
+    self, CloseGround, CloseKind, FleetState, Lane, LaneMembers, LaneStatus, ModelClass,
+    Reservation, Selection, TerminalVerdict,
 };
 use agent_runtime::accounts::{PickAnswer, PickRequest};
 use agent_runtime::intent::Intent;
@@ -1314,6 +1314,161 @@ fn permission_meaning_on(
     }
 }
 
+fn launch_repo(repo: Option<&str>) -> Result<()> {
+    if let Some(repo) = repo
+        && crate::verify::validate_repo(repo).is_err()
+    {
+        return Err(Error::from(agent_runtime::Error::refused(
+            "repo-invalid",
+            &[("repo", repo)],
+        )));
+    }
+    Ok(())
+}
+
+fn launch_cap(path: &Path, host: &Host, cloud: bool) -> Result<(u32, &'static str)> {
+    let (cap, setting, read) = if cloud {
+        (&host.cloud_lane_cap, CLOUD_LANE_CAP_KEY, "cloud-cap")
+    } else {
+        (&host.lane_cap, LANE_CAP_KEY, "lane-cap")
+    };
+    let cap = cap
+        .as_ref()
+        .ok_or_else(|| Error::CapUnreadable {
+            read,
+            path: path.to_path_buf(),
+            cause: "no cap on this host".to_owned(),
+        })?
+        .get()?;
+    Ok((cap, setting))
+}
+
+/// The overseer's heartbeat rechecks the queue in order against the
+/// current holders when the ordinary cap has room. Each row uses the
+/// admission inputs known before a complete launch request is prepared.
+pub(crate) fn queued_launch_checks<'a>(
+    path: &Path,
+    fleet: &'a FleetState,
+    env: &Env,
+    repo: Option<&str>,
+    host: &Host,
+    reads: &admission::HeartbeatReads,
+) -> Result<Vec<(&'a str, Result<()>)>> {
+    let mut candidates = fleet
+        .launch_queue
+        .iter()
+        .filter(|item| {
+            fleet
+                .lanes
+                .iter()
+                .rfind(|lane| lane.carries(item))
+                .is_none_or(|lane| !lane.status.in_flight() && lane.status != LaneStatus::Parked)
+        })
+        .peekable();
+    if candidates.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let (cap, _) = launch_cap(path, host, false)?;
+    let occupied =
+        occupancy::occupancy(&fleet.lanes, &fleet.intents, None, env.now_secs, host, cap);
+    if occupied.occupancy >= cap {
+        return Ok(Vec::new());
+    }
+    Ok(candidates
+        .map(|item| {
+            let verdict = queued_launch_check(path, fleet, item, repo, env, host, reads);
+            (item.as_str(), verdict)
+        })
+        .collect())
+}
+
+fn queued_launch_check(
+    path: &Path,
+    fleet: &FleetState,
+    item: &str,
+    repo: Option<&str>,
+    env: &Env,
+    host: &Host,
+    reads: &admission::HeartbeatReads,
+) -> Result<()> {
+    let project = host
+        .accounts
+        .expect("the heartbeat supplies fleet settings")
+        .roots
+        .project
+        .as_path();
+    let record = fleet.lanes.iter().rfind(|lane| lane.item == item);
+    let relaunch = record.filter(|lane| lane.status == LaneStatus::Stopped);
+    let (tracker, repo, checkout, read_only) = match relaunch {
+        Some(lane) => (
+            lane.tracker.as_deref(),
+            lane.repo.as_deref(),
+            lane.extra
+                .get("checkout")
+                .and_then(Value::as_str)
+                .or(lane.mail_root.as_deref())
+                .filter(|root| !root.is_empty())
+                .map_or(project, Path::new),
+            lane.read_only,
+        ),
+        None => {
+            let tracker = if super::accept::issue_number(item).is_some() {
+                "github"
+            } else {
+                "linear"
+            };
+            (Some(tracker), repo, project, false)
+        }
+    };
+    let repo = repo.ok_or_else(|| {
+        Error::from(agent_runtime::Error::refused(
+            "queue-repo-unresolved",
+            &[("item", item)],
+        ))
+    })?;
+    launch_repo(Some(repo))?;
+    // An existing launch belongs to reconciliation, and a close must
+    // settle before the queued item can start.
+    journal::no_open_intent(&fleet.intents, item)?;
+    if let Some(lane) = record {
+        launch_idle(lane, &occupancy::read_identities(lane, host))?;
+    }
+    let candidate = Admission {
+        item,
+        tracker,
+        repo: Some(repo),
+        brief_file: None,
+        repo_dir: None,
+        scope_range: None,
+        in_scope: &[],
+        paths: &[],
+        launch: admission::Launch::First(checkout),
+        read_only,
+        heartbeat: Some(reads),
+    };
+    admission::judge_launch(
+        path,
+        &fleet.lanes,
+        &fleet.intents,
+        &candidate,
+        relaunch,
+        env,
+        host,
+    )
+    .map(drop)
+}
+
+fn launch_idle(lane: &Lane, ids: &Identities) -> Result<()> {
+    if lane.status.in_flight() {
+        return Err(Error::LaneLive {
+            item: lane.item.clone(),
+            status: lane.status,
+        });
+    }
+    // A returned turn alone does not end a live harness or its wake.
+    no_live_harness(lane, ids)
+}
+
 pub(super) fn launch_lane(
     path: &Path,
     doc: &mut Document,
@@ -1354,31 +1509,12 @@ pub(super) fn launch_lane(
     choice_named(r, harness)?;
     // The repository a lane records reaches `repos/<repo>/` paths and a
     // provider's clone: one GitHub never issues is refused before any intent.
-    if let Some(repo) = r.repo.as_deref()
-        && crate::verify::validate_repo(repo).is_err()
-    {
-        return Err(Error::from(agent_runtime::Error::refused(
-            "repo-invalid",
-            &[("repo", repo)],
-        )));
-    }
+    launch_repo(r.repo.as_deref())?;
     let cloud = kind == CLOUD_KIND;
     // The cap the request's kind is bounded by: a cloud session the cloud
     // cap, every other lane the lane cap, judged here before the transition
     // writes.
-    let (cap, setting, read) = if cloud {
-        (&host.cloud_lane_cap, CLOUD_LANE_CAP_KEY, "cloud-cap")
-    } else {
-        (&host.lane_cap, LANE_CAP_KEY, "lane-cap")
-    };
-    let cap = cap
-        .as_ref()
-        .ok_or_else(|| Error::CapUnreadable {
-            read,
-            path: path.to_path_buf(),
-            cause: "no cap on this host".to_owned(),
-        })?
-        .get()?;
+    let (cap, setting) = launch_cap(path, host, cloud)?;
     let lanes = lanes(path, doc)?;
     let intents = intents(path, doc)?;
     let position = lanes.iter().position(|l| l.item == r.item);
@@ -1467,16 +1603,7 @@ pub(super) fn launch_lane(
         )));
     }
     if let (Some(index), Some(ids)) = (position, &own) {
-        let previous = &lanes[index];
-        if previous.status.in_flight() {
-            return Err(Error::LaneLive {
-                item: r.item.clone(),
-                status: previous.status,
-            });
-        }
-        // A returned turn alone does not end a live harness or its wake
-        // a relaunch over one would make a second.
-        no_live_harness(previous, ids)?;
+        launch_idle(&lanes[index], ids)?;
     }
     // A read-only lane holds no path, which stands only where something
     // holds it to shipping no change, on an ssh host `record-push` alone: a
@@ -1515,40 +1642,32 @@ pub(super) fn launch_lane(
         paths: &[],
         launch: admission::Launch::First(Path::new(&r.mail_root)),
         read_only,
+        heartbeat: None,
     };
-    // A relaunch is bound before anything is read, as a first launch is:
-    // its sets were judged when first admitted, bar where it runs and whose
-    // item it is, so the binding is judged on its effective tracker and
-    // repository before the patch writes them. Either binding answers the
-    // checkout's common git folder it read.
-    let (judged, checkout_common) = match relaunch {
-        Some(index) => {
-            let record = &lanes[index];
-            let tracker = r.tracker.as_deref().or(record.tracker.as_deref());
-            let repo = r.repo.as_deref().or(record.repo.as_deref());
-            let common =
-                admission::bound(path, &r.item, tracker, repo, Path::new(&r.mail_root), host)?;
-            admission::relaunch_held(path, &lanes, &intents, record, tracker, repo, env, host)?;
-            (None, common)
-        }
-        None => {
-            let judged = admission::judge(path, &lanes, &intents, &candidate, env, host)?;
-            let common = judged.checkout_common.clone();
+    let (judged, checkout_common) = match admission::judge_launch(
+        path,
+        &lanes,
+        &intents,
+        &candidate,
+        relaunch.map(|index| &lanes[index]),
+        env,
+        host,
+    )? {
+        admission::LaunchJudgement::First(mut judged) => {
+            let common = judged.checkout_common.take();
             (Some(judged), common)
         }
+        admission::LaunchJudgement::Relaunch(common) => (None, common),
+        // A join opens no lane record, launch intent, slot or account.
+        admission::LaunchJudgement::Join(join) => {
+            let lane = admission::join(path, doc, &candidate, join, env, host)?;
+            return Ok(Report::Joined(Box::new(LaneJoined {
+                item: r.item.clone(),
+                holder: lane.item.clone(),
+                lane,
+            })));
+        }
     };
-    // A launch joined to a running lane opens none: no record, no intent,
-    // no slot and no account.
-    if let Some(judged) = &judged
-        && let Some(join) = &judged.join
-    {
-        let lane = admission::join(path, doc, &candidate, judged, join.holder, env, host)?;
-        return Ok(Report::Joined(Box::new(LaneJoined {
-            item: r.item.clone(),
-            holder: lane.item.clone(),
-            lane,
-        })));
-    }
     // The account's room, judged before the cap; a relaunch is judged with
     // its own record's charge left out, and a `done` record's next phase as
     // the first launch it is (a `done` record charges nothing to leave out).
@@ -2062,6 +2181,7 @@ pub(super) fn close_owned_resources(
             &lane,
             lane.tracker.as_deref(),
             lane.repo.as_deref(),
+            None,
             env,
             host,
         )?;

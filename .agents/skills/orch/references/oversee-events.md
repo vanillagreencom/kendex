@@ -899,6 +899,12 @@ A refused `write`:
    - `verdict=merged [DELIVERY]`: the record carries the cycle of that merge while the tracker still holds the item open. Where the merge finished the item, complete it in the tracker. Where the item went back to work after it, queue it as for `queue`.
    - `verdict=dated harness=[H] until=[UTC]`: every account for the record's harness and model is walled. Launch and queue nothing. When first judged so, name the item with its `until=` in the chat and in that summary. Each heartbeat judges it again.
    - `verdict=unjudged harness=[H]`: the host's account listing or the judge failed, as the watch's stderr names. The next heartbeat judges it again.
+   - When the lane cap has room, each `launch-queue [ITEM] verdict=[VERDICT]` line gives this pass's launch check for a queued item with no running, preparing or parked record. The check is read-only. The lines follow queue order.
+   - Run [oversee.md § 2](../workflows/oversee.md#2-select-work) against the live tracker before acting on ready rows. Launch each still-selected item with `verdict=ready` under [§ 3](../workflows/oversee.md#3-launch) as the cap permits. The launch judges its full request under the launch lock.
+   - A refusal gives its current key and fields, including the holder for `launch-overlap`. Use the refusal for this pass only and drop it from the [handoff](communication-modes.md#handoff).
+   - For `queue-repo-unresolved`, resolve the item's repository during live selection under [§ 2](../workflows/oversee.md#2-select-work). Launch a still-selected item under [§ 3](../workflows/oversee.md#3-launch) with that repository as the cap permits. The locked launch judges the resolved request.
+   - `tracker-quota-held` marks an item whose check needs a Linear read. The tracker quota line gives the reset. Checks that need no Linear read continue in queue order.
+   - `launch-queue unread` reports a failed queue or capacity read.
 5. Run each of these:
    - Run § Lane proposals over every fleet issue in its tracker and repository group.
    - Apply [heartbeat-audit.md](heartbeat-audit.md), apart from the proposal sweep and the `triage` verifier.
