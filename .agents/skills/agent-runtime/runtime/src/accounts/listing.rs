@@ -463,9 +463,35 @@ impl AccountRow {
     }
 }
 
-/// One local account's row: its credential read, its usage answered from
-/// its record or fetched under the host-wide lock.
 fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
+    let mut row = measure_login(ctx, account, declared);
+    if declared.is_none() {
+        return row;
+    }
+    row["usage_source"] = json!("declared-token");
+    if row["refused_endpoint"] == "usage"
+        && matches!(row["status"].as_str(), Some("refused" | "rate_limited"))
+        && row["headroom_pct"].is_null()
+    {
+        // The roster reads the same account through its folder login.
+        // Its usage can fill this gap while the declared token still owns sign-in.
+        let mut folder = measure_login(ctx, account, None);
+        if !folder["headroom_pct"].is_null() {
+            folder["usage_source"] = json!("folder-login");
+            return folder;
+        }
+        let declared_cause = row["detail"].as_str().unwrap_or("no usage figure");
+        let folder_cause = folder["detail"].as_str().unwrap_or("no usage figure");
+        row["detail"] = json!(format!(
+            "declared-token: {declared_cause}; folder-login: {folder_cause}"
+        ));
+    }
+    row
+}
+
+/// One credential's row: its usage answered from its record or fetched
+/// under the host-wide lock.
+fn measure_login(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
     let dir = account.dir.as_str();
     let harness = account.harness;
     let alias = alias(ctx.accounts, dir);
@@ -2132,6 +2158,130 @@ mod tests {
                 now * 1_000_000_000 + 1,
             );
             check(&mut ctx, restored, false);
+        }
+    }
+
+    #[test]
+    fn controller_walk_uses_folder_login_when_declared_usage_is_refused() {
+        use super::super::{self as accounts, PickRequest, walk};
+
+        let now = clock::epoch_secs("2026-11-29T23:00:00Z").unwrap();
+        for (declared_code, folder_has_figure) in [(403, true), (429, true), (403, false)] {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join(".claude");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(
+                home.join(".credentials.json"),
+                r#"{"claudeAiOauth":{"accessToken":"folder","subscriptionType":"max"}}"#,
+            )
+            .unwrap();
+            let file = root.path().join("declared.token");
+            std::fs::write(&file, "declared\n").unwrap();
+            let dir = home.to_str().unwrap();
+            let state = Judged::of("state", Ok(root.path().join("state")));
+            let tokens = Judged::of("tokens", Ok(vec![(dir.to_owned(), file.clone())]));
+            let mut settings = accounts::tests::settings();
+            settings.account_dirs.push(dir.to_owned());
+            let settings = Judged::of("accounts", Ok(settings));
+            let env = Env {
+                accounts: &settings,
+                account_state: &state,
+                home: None,
+                copilot_home: None,
+                controller_preference: "",
+                account_tokens: &tokens,
+            };
+            // These are the records left by the two usage requests. The
+            // declared credential has a live refusal and no kept figure.
+            let usage_dir = state.get().unwrap().join("usage");
+            let folder_key = usage_key(Harness::Claude, dir, None, "folder");
+            let declared_key = usage_key(Harness::Claude, dir, Some(&file), "declared");
+            let refuse = |key: cache::Key, code| {
+                let refusal = Refusal {
+                    endpoint: "usage".to_owned(),
+                    status: usage::refusal_status(code, "refused"),
+                    code: Some(code.to_string()),
+                    detail: format!("usage query refused with HTTP {code}"),
+                    expires_at: now + REFUSAL_WINDOW_S,
+                };
+                cache::write_refusal_keeping(&key.path(&usage_dir), key, refusal, now, false, None)
+                    .unwrap();
+            };
+            refuse(declared_key, declared_code);
+            if folder_has_figure {
+                cache::write_figure_as(
+                    &folder_key.path(&usage_dir),
+                    folder_key,
+                    json!({"seven_day":{"utilization":20,"resets_at":"2026-12-02T00:00:00Z"}}),
+                    now,
+                    None,
+                );
+            } else {
+                refuse(folder_key, 429);
+            }
+            let roster = accounts::roster(&env, None, now).unwrap();
+            assert_eq!(
+                roster.rows[0].headroom_pct,
+                folder_has_figure.then_some(80.0)
+            );
+            let walked = walk::walk(
+                &env,
+                walk::Ground {
+                    host: &mut |_, _, _| {
+                        Ok(walk::Hosted::Judge {
+                            host: None,
+                            launch: None,
+                        })
+                    },
+                    pick: &mut |req: &PickRequest, _| {
+                        accounts::here::pick(&env, root.path(), None, req, None, now).unwrap()
+                    },
+                    controller_launch: None,
+                },
+                &walk::WalkRequest {
+                    scope: walk::Scope::Overseer,
+                    preference: None,
+                    lane: None,
+                    exclude: Vec::new(),
+                    max_pct: None,
+                    min_headroom_pct: None,
+                    source: None,
+                    caller: Some(walk::Caller {
+                        harness: Harness::Claude,
+                        lane: None,
+                        model: None,
+                        effort: None,
+                        pick_model: None,
+                        keep: false,
+                    }),
+                    keep_unmeasured: true,
+                },
+                now,
+            )
+            .unwrap()
+            .reply();
+            if folder_has_figure {
+                assert_eq!(
+                    walked["answer"], "lane",
+                    "declared HTTP {declared_code}: {walked}"
+                );
+                assert_eq!(walked["chosen"]["account"], dir);
+                assert_eq!(walked["chosen"]["kept_unmeasured"], false);
+                assert_eq!(walked["chosen"]["record"]["headroom_pct"], 80);
+                assert_eq!(walked["chosen"]["record"]["usage_source"], "folder-login");
+            } else {
+                assert_eq!(walked["answer"], "none", "{walked}");
+                assert_eq!(walked["skipped"][0]["reason"], "unmeasured", "{walked}");
+                let detail = walked["skipped"][0]["detail"].as_str().unwrap();
+                assert!(
+                    detail.contains("declared-token:") && detail.contains("403"),
+                    "{walked}"
+                );
+                assert!(
+                    detail.contains("folder-login:") && detail.contains("429"),
+                    "{walked}"
+                );
+            }
         }
     }
 
