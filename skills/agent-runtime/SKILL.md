@@ -12,6 +12,10 @@ dependencies:
     - command: tmux
       purpose: Host a session in a pane on a private server
       optional: true
+    - command: hc
+      purpose: Host a standalone session in a guarded Herdr terminal
+      floor: "0.1.21"
+      optional: true
 metadata:
   author: vanillagreen
   source: kendex
@@ -33,6 +37,7 @@ This package owns launch, account selection under the caller's policy, session i
 ## Rules
 
 - Start, read, hand work to and stop a session through `launch`, `inspect`, `deliver` and `stop`.
+- For a standalone launch with `AGENT_RUNTIME_HOST=hc`, read [Herdr host setup](README.md#herdr-host-setup) for the required guarded entry.
 - Write no harness flag, process classifier or stop sequence of your own.
 - Use `agent-runtime unattended-words --harness <claude|codex|copilot|pi>` for the common launch settings and the arguments that disable the question tool.
   - The query starts no session. The JSON reply's `result.words` is an ordered array with one string per argument.

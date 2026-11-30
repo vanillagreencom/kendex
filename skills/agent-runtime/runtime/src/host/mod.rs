@@ -12,8 +12,12 @@ mod tmux;
 // Keep that wire format inside the host boundary.
 mod herdr {
     use std::collections::BTreeMap;
+    use std::ffi::OsStr;
     use std::io::{self, BufRead, BufReader, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -21,11 +25,14 @@ mod herdr {
 
     use super::start_hc_connect;
     use crate::error::{Error, Result};
+    use crate::process::{self, Identity};
     use crate::reading::Reading;
 
     const GENERATION: u32 = 1;
     const MINIMUM_VERSION: &str = "0.1.21";
     const READ_TIMEOUT: Duration = Duration::from_secs(10);
+    pub const MANAGED_VAR: &str = "AGENT_RUNTIME_MANAGED";
+    pub const TERMINAL_VAR: &str = "AGENT_RUNTIME_TERMINAL";
 
     /// Herdr documents the core id as permanent until its state is wiped.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +102,8 @@ mod herdr {
         Finished,
     }
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq, Serialize)]
+    #[serde(tag = "program", rename_all = "kebab-case")]
     pub enum Program {
         Live,
         Exited { code: i32 },
@@ -150,21 +158,138 @@ mod herdr {
         pub fn id(&self) -> &str {
             &self.id
         }
+
+        /// Start the configured guarded program explicitly. The guard sees
+        /// the mark on every recovery and the first-start word only here.
+        pub fn run_guarded(&self, cwd: &Path, argv: &[String]) -> Result<(TerminalRef, Identity)> {
+            with_connection(Some(self), |rpc, core| {
+                let mut entry = guarded_entry(rpc, &core)?;
+                entry.extend(["--first-start".to_owned(), "--".to_owned()]);
+                entry.extend_from_slice(argv);
+                let detail: Detail = rpc.call(
+                    "terminal.run",
+                    json!({
+                        "argv": entry, "cwd": cwd, "keep": true, "no_parent": true,
+                        "no_notify": true, "env": {MANAGED_VAR: "1"},
+                    }),
+                )?;
+                let terminal = TerminalRef {
+                    core,
+                    address: detail.address.clone(),
+                };
+                let pid = detail
+                    .pid
+                    .filter(|pid| detail.program(*pid) == Program::Live);
+                match pid.map(process::identity) {
+                    Some(Reading::Live(original)) => Ok((terminal, original)),
+                    Some(Reading::Gone | Reading::Unreadable { .. }) | None => Err(Error::refused(
+                        "hc-launch-identity-unreadable",
+                        &[("terminal", terminal.address.as_str())],
+                    )),
+                }
+            })
+        }
     }
 
     impl TerminalRef {
         pub fn detail(&self) -> Reading<Detail> {
-            match with_connection(Some(&self.core), |rpc, _| {
-                let detail: Detail = rpc.call("terminal.get", json!({"terminal": self.address}))?;
-                if detail.address != self.address {
-                    return Err(Error::refused("hc-address-mismatch", &[]));
-                }
-                Ok(detail)
-            }) {
+            match with_connection(Some(&self.core), |rpc, _| self.detail_on(rpc)) {
                 Ok(detail) => Reading::Live(detail),
                 Err(error) if error.key() == "hc-terminal-not-found" => Reading::Gone,
                 Err(error) => Reading::Unreadable { cause: error.key() },
             }
+        }
+
+        fn detail_on(&self, rpc: &mut Rpc) -> Result<Detail> {
+            let detail: Detail = rpc.call("terminal.get", json!({"terminal": self.address}))?;
+            if detail.address == self.address {
+                Ok(detail)
+            } else {
+                Err(Error::refused("hc-address-mismatch", &[]))
+            }
+        }
+
+        /// Recheck the guard and both recorded identities beside the write.
+        /// The engine may queue an accepted send, so only its guarded entry
+        /// can prevent a subsequent replacement from reading that input.
+        pub fn send(&self, original: &Identity, foreground: &Identity, text: &str) -> Result<()> {
+            self.input(
+                original,
+                foreground,
+                "terminal.send",
+                |address| json!({"terminal": address, "text": text, "force": false}),
+            )
+        }
+
+        pub fn press(&self, original: &Identity, foreground: &Identity, key: &str) -> Result<()> {
+            let key = match key {
+                "Enter" => "enter",
+                "Up" => "up",
+                "Down" => "down",
+                "C-c" => "ctrl+c",
+                key if super::KEYS.contains(&key) => key,
+                _ => return Err(Error::refused("key-invalid", &[])),
+            };
+            self.input(
+                original,
+                foreground,
+                "terminal.keys",
+                |address| json!({"terminal": address, "keys": [key]}),
+            )
+        }
+
+        fn input(
+            &self,
+            original: &Identity,
+            foreground: &Identity,
+            method: &'static str,
+            params: impl FnOnce(&Address) -> Value,
+        ) -> Result<()> {
+            #[derive(Deserialize)]
+            struct Sent {
+                #[serde(rename = "turn")]
+                _turn: u64,
+            }
+            with_connection(Some(&self.core), |rpc, core| {
+                guarded_entry(rpc, &core)?;
+                self.require_live(rpc, original)?;
+                let reading =
+                    crate::observe::foreground(original.pid, &|_| false, Some(foreground));
+                if !matches!(reading, crate::observe::ProcessReading::Harness { identity } if identity == *foreground)
+                {
+                    return Err(Error::refused("hc-foreground-mismatch", &[]));
+                }
+                let _: Sent = rpc.call(method, params(&self.address))?;
+                Ok(())
+            })
+        }
+
+        fn require_live(&self, rpc: &mut Rpc, original: &Identity) -> Result<()> {
+            let detail = self.detail_on(rpc)?;
+            if detail.program(original.pid) == Program::Live
+                && matches!(process::still_runs(original), Reading::Live(_))
+            {
+                Ok(())
+            } else {
+                Err(Error::refused("hc-program-mismatch", &[]))
+            }
+        }
+
+        /// A stop ends the original terminal only while its recorded process
+        /// still holds it. Recovered terminals have a different process.
+        pub fn stop(&self, original: &Identity) -> Result<()> {
+            with_connection(Some(&self.core), |rpc, _| {
+                self.require_live(rpc, original)?;
+                let stopped: Detail =
+                    rpc.call("terminal.kill", json!({"terminal": self.address}))?;
+                if stopped.address == self.address
+                    && stopped.program(original.pid) == Program::Stopped
+                {
+                    Ok(())
+                } else {
+                    Err(Error::refused("hc-stop-unconfirmed", &[]))
+                }
+            })
         }
 
         pub fn capture(&self) -> Result<String> {
@@ -180,6 +305,150 @@ mod herdr {
                 Ok(screen.text)
             })
         }
+    }
+
+    fn entry_refusal(key: &'static str) -> Error {
+        Error::refused(key, &[("provisioning", "FLT-1889/BRAD-362")])
+    }
+
+    fn guarded_entry(rpc: &mut Rpc, core: &Core) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Status {
+            core: Core,
+            pid: u32,
+        }
+        let status: Status = rpc.call("server.status", json!({}))?;
+        if status.core != *core {
+            return Err(Error::refused("hc-core-mismatch", &[]));
+        }
+        let Reading::Live(id) = process::identity(status.pid) else {
+            return Err(entry_refusal("hc-config-origin-unreadable"));
+        };
+        let environment = process_environment(status.pid)
+            .filter(|_| matches!(process::still_runs(&id), Reading::Live(_)))
+            .ok_or_else(|| entry_refusal("hc-config-origin-unreadable"))?;
+        approved_entry(&environment)
+    }
+
+    fn approved_entry(environment: &[u8]) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Config {
+            shell: Option<Vec<String>>,
+        }
+        let var = |name: &[u8]| {
+            environment.split(|b| *b == 0).find_map(|field| {
+                field
+                    .strip_prefix(name)
+                    .filter(|value| !value.is_empty())
+                    .map(OsStr::from_bytes)
+            })
+        };
+        let home = var(b"HOME=")
+            .map(Path::new)
+            .ok_or_else(|| entry_refusal("hc-config-origin-unreadable"))?;
+        let config = var(b"XDG_CONFIG_HOME=").map_or_else(|| home.join(".config"), PathBuf::from);
+        if !config.is_absolute() || !home.is_absolute() {
+            return Err(entry_refusal("hc-config-origin-unreadable"));
+        }
+        let file = config.join("herdr-core/config.toml");
+        let text = std::fs::read_to_string(file).map_err(|error| {
+            entry_refusal(match error.kind() {
+                io::ErrorKind::NotFound => "hc-entry-missing",
+                _ => "hc-entry-unreadable",
+            })
+        })?;
+        let Config { shell } =
+            toml::from_str(&text).map_err(|_| entry_refusal("hc-entry-unreadable"))?;
+        let Some(mut entry) =
+            shell.filter(|words| words.first().is_some_and(|word| !word.is_empty()))
+        else {
+            return Err(entry_refusal("hc-entry-missing"));
+        };
+        let owner_entry = home.join(".local/bin/agent-terminal-shell");
+        // The deployed Fleet and owner entries implement the recovery
+        // contract. A generic shell cannot establish it.
+        let executable = match entry.as_slice() {
+            [exe, pane, engine]
+                if exe == "/opt/fleet/lib/fleet-confine"
+                    && pane == "pane"
+                    && engine == "--engine" =>
+            {
+                PathBuf::from(exe)
+            }
+            [exe] if Path::new(exe) == owner_entry => owner_entry,
+            [exe] if exe == "agent-terminal-shell" => {
+                let first = var(b"PATH=").and_then(|path| {
+                    std::env::split_paths(path)
+                        .map(|dir| dir.join(exe))
+                        .find(|file| executable(file))
+                });
+                if first.as_ref() != Some(&owner_entry) {
+                    return Err(entry_refusal("hc-entry-ineligible"));
+                }
+                owner_entry
+            }
+            _ => return Err(entry_refusal("hc-entry-ineligible")),
+        };
+        if !self::executable(&executable) {
+            return Err(entry_refusal("hc-entry-unreadable"));
+        }
+        entry[0] = executable
+            .into_os_string()
+            .into_string()
+            .map_err(|_| entry_refusal("hc-entry-ineligible"))?;
+        Ok(entry)
+    }
+
+    fn executable(file: &Path) -> bool {
+        std::fs::metadata(file)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_environment(pid: u32) -> Option<Vec<u8>> {
+        std::fs::read(format!("/proc/{pid}/environ")).ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(
+        unsafe_code,
+        reason = "Darwin exposes a process's NUL-separated environment through sysctl"
+    )]
+    fn process_environment(pid: u32) -> Option<Vec<u8>> {
+        let mut mib = [
+            libc::CTL_KERN,
+            libc::KERN_PROCARGS2,
+            i32::try_from(pid).ok()?,
+        ];
+        let read = |buffer: *mut libc::c_void, length: &mut usize| {
+            // SAFETY: the MIB and length are initialized, aligned stack
+            // values limited to this call. `buffer` is null for a size query
+            // or uniquely borrowed initialized storage for `*length` bytes.
+            // sysctl copies bytes without taking ownership or retaining any
+            // pointer. The buffers are local and shared with no other thread.
+            unsafe {
+                libc::sysctl(mib.as_mut_ptr(), 3, buffer, length, std::ptr::null_mut(), 0) == 0
+            }
+        };
+        let mut read = read;
+        let mut length = 0;
+        if !read(std::ptr::null_mut(), &mut length) {
+            return None;
+        }
+        let mut bytes = vec![0u8; length];
+        if !read(bytes.as_mut_ptr().cast(), &mut length) || length > bytes.len() {
+            return None;
+        }
+        bytes.truncate(length);
+        let argc = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+        let words = bytes.get(4..)?;
+        let path_end = words.iter().position(|b| *b == 0)?;
+        let argv_begin = words.get(path_end..)?.iter().position(|b| *b != 0)? + path_end;
+        let mut rest = words.get(argv_begin..)?;
+        for _ in 0..usize::try_from(argc).ok()? {
+            rest = rest.get(rest.iter().position(|b| *b == 0)? + 1..)?;
+        }
+        Some(rest.to_vec())
     }
 
     fn with_connection<T>(
@@ -267,6 +536,10 @@ mod herdr {
                 (None, Some(error)) => {
                     let key = match (method, error["data"]["kind"].as_str()) {
                         ("terminal.get", Some("not_found")) => "hc-terminal-not-found",
+                        ("terminal.send", Some("blocked")) => "hc-input-blocked",
+                        ("terminal.send", Some("finished" | "unavailable" | "not_found")) => {
+                            "hc-input-unsent"
+                        }
                         ("hello", Some("unsupported_generation")) => "hc-generation-unsupported",
                         _ => "hc-request-refused",
                     };
@@ -478,7 +751,8 @@ mod herdr {
 
 pub use herdr::{
     Address as HerdrAddress, Core as HerdrCore, Detail as HerdrDetail,
-    Foreground as HerdrForeground, Program as HerdrProgram, TerminalRef as HerdrTerminal,
+    Foreground as HerdrForeground, MANAGED_VAR as HERDR_MANAGED_VAR, Program as HerdrProgram,
+    TERMINAL_VAR as HERDR_TERMINAL_VAR, TerminalRef as HerdrTerminal,
 };
 
 #[cfg(test)]

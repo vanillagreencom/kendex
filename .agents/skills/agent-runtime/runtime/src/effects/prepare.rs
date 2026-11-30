@@ -202,6 +202,14 @@ pub fn read_brief(brief: &Path) -> Result<String> {
     })
 }
 
+/// The Herdr opener uses the same executable and environment preparation
+/// as tmux. The host prepends the effective guarded entry to these words.
+pub fn herdr_launch(command: &LaunchCommand) -> Result<(host::HerdrCore, [String; 3])> {
+    let core = host::HerdrCore::local()?;
+    let argv = command.herdr_argv(core.id());
+    Ok((core, argv))
+}
+
 pub fn up(state: &State) -> bool {
     matches!(state, State::Idle | State::Working)
 }

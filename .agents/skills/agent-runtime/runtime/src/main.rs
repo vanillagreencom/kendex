@@ -41,7 +41,7 @@ use agent_runtime::stop;
 use agent_runtime::subagent;
 use agent_runtime::trust;
 
-const RECORD_VERSION: u64 = 1;
+const RECORD_VERSION: u64 = 2;
 // scripts/lib/key.sh also reads this declaration. Change it when the
 // controller status command, record shape or identity proof is incompatible.
 const READ_COMPATIBILITY: &str = "1";
@@ -100,8 +100,7 @@ enum Verb {
         #[arg(long, requires = "hand_start", value_name = "PI_ROOT")]
         home: Option<PathBuf>,
     },
-    /// Open a tmux window on the named socket and session, start the
-    /// harness the intent file describes in it, and write the launch record.
+    /// Open a terminal, start the harness the intent describes and write a launch record.
     /// An intent naming its account and no home runs under the home that
     /// account names, its trust record for the directory written first. A
     /// launch billing a named Claude home (a Claude intent's home or
@@ -119,7 +118,7 @@ enum Verb {
         #[arg(long)]
         socket: Option<PathBuf>,
         #[arg(long)]
-        session: String,
+        session: Option<String>,
         #[arg(long)]
         window_name: String,
     },
@@ -1490,10 +1489,48 @@ impl GroupRecord {
 /// What a launch records: the pane, the command, and the identities read
 /// so far. Written at launch and healed by `inspect` as the harness comes up.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct LaunchRecord<P = host::Pane, F = LaunchFields> {
+struct LaunchRecord<P = RecordedTarget, F = LaunchFields> {
     pane: P,
     #[serde(flatten)]
     fields: F,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "host", rename_all = "lowercase")]
+enum RecordedTarget {
+    Tmux(host::Pane),
+    Herdr {
+        terminal: host::HerdrTerminal,
+        original: Identity,
+    },
+}
+
+impl RecordedTarget {
+    fn id(&self) -> &str {
+        match self {
+            Self::Tmux(pane) => &pane.id,
+            Self::Herdr { terminal, .. } => terminal.address.as_str(),
+        }
+    }
+
+    fn present(&self) -> Reading<()> {
+        match self {
+            Self::Tmux(pane) => host::pane_fields(&pane.server, &pane.id).map(|_| ()),
+            Self::Herdr { terminal, original } => match terminal.detail() {
+                Reading::Live(detail) => match detail.program(original.pid) {
+                    host::HerdrProgram::Live => process::still_runs(original).map(|_| ()),
+                    host::HerdrProgram::Exited { .. }
+                    | host::HerdrProgram::Stopped
+                    | host::HerdrProgram::Lost => Reading::Gone,
+                    host::HerdrProgram::Unreadable => Reading::Unreadable {
+                        cause: "hc-program-unreadable",
+                    },
+                },
+                Reading::Gone => Reading::Gone,
+                Reading::Unreadable { cause } => Reading::Unreadable { cause },
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1548,7 +1585,9 @@ struct StopRecord {
 /// printed as such, never as absent.
 #[derive(Debug, Serialize)]
 struct Inspection {
-    pane: Reading<PaneFields>,
+    pane: Reading<ObservedPane>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    herdr_program: Option<host::HerdrProgram>,
     #[serde(skip)]
     reading: Option<ProcessReading>,
     harness_process: Option<Identity>,
@@ -1564,16 +1603,25 @@ struct Inspection {
 }
 
 fn read_record(path: &Path) -> Result<(LaunchRecord, u64, Map<String, Value>)> {
-    let loaded = record::read::<LaunchRecord<host::RecordedPane>>(path, &[RECORD_VERSION])?
-        .ok_or_else(|| {
-            Error::refused("record-missing", &[("path", &path.display().to_string())])
-        })?;
-    let LaunchRecord { pane, fields } = loaded.body;
-    let body = LaunchRecord {
-        pane: pane.into_pane(),
-        fields,
+    let missing = || Error::refused("record-missing", &[("path", &path.display().to_string())]);
+    let loaded = match record::read::<LaunchRecord>(path, &[RECORD_VERSION]) {
+        Ok(Some(loaded)) => loaded,
+        Ok(None) => return Err(missing()),
+        Err(Error::RecordVersion { found: 1, .. }) => {
+            let legacy = record::read::<LaunchRecord<host::RecordedPane>>(path, &[1])?
+                .ok_or_else(missing)?;
+            return Ok((
+                LaunchRecord {
+                    pane: RecordedTarget::Tmux(legacy.body.pane.into_pane()),
+                    fields: legacy.body.fields,
+                },
+                legacy.revision,
+                legacy.extra,
+            ));
+        }
+        Err(error) => return Err(error),
     };
-    Ok((body, loaded.revision, loaded.extra))
+    Ok((loaded.body, loaded.revision, loaded.extra))
 }
 
 fn write_record(
@@ -1582,11 +1630,7 @@ fn write_record(
     extra: &Map<String, Value>,
     expect: Expect,
 ) -> Result<()> {
-    let body = LaunchRecord {
-        pane: host::RecordedPane::tmux(&rec.pane),
-        fields: &rec.fields,
-    };
-    record::write(path, RECORD_VERSION, &body, extra, expect)?;
+    record::write(path, RECORD_VERSION, rec, extra, expect)?;
     Ok(())
 }
 
@@ -1603,8 +1647,8 @@ fn owns(rec: &LaunchRecord) -> impl Fn(&str) -> bool + '_ {
 /// The harness holding the pane with no identity recorded: the nearest
 /// harness-named process under the pane's own, by one table read. `Gone`
 /// when no harness process runs under the pane.
-fn harness_identity(rec: &LaunchRecord) -> Reading<Identity> {
-    let fields = match host::pane_fields(&rec.pane.server, &rec.pane.id) {
+fn harness_identity(rec: &LaunchRecord, pane: &host::Pane) -> Reading<Identity> {
+    let fields = match host::pane_fields(&pane.server, &pane.id) {
         Reading::Live(fields) => fields,
         Reading::Gone => return Reading::Gone,
         Reading::Unreadable { cause } => return Reading::Unreadable { cause },
@@ -1621,9 +1665,15 @@ fn harness_identity(rec: &LaunchRecord) -> Reading<Identity> {
 }
 
 /// The inspection of a pane that was not read live: nothing of it judged.
-fn unjudged(rec: &LaunchRecord, pane: Reading<PaneFields>, cause: &str) -> Inspection {
+fn unjudged(
+    rec: &LaunchRecord,
+    pane: Reading<ObservedPane>,
+    cause: &str,
+    herdr_program: Option<host::HerdrProgram>,
+) -> Inspection {
     Inspection {
         pane,
+        herdr_program,
         reading: None,
         harness_process: rec.fields.harness_process.clone(),
         harness_live: None,
@@ -1699,8 +1749,20 @@ fn bound_session(rec: &LaunchRecord, home: &Path) -> Binding {
 
 /// A pane read and its screen judged once: the pane by its exact id, who
 /// holds its terminal against the recorded identity, and the state.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum ObservedPane {
+    Tmux(PaneFields),
+    Herdr {
+        terminal: host::HerdrTerminal,
+        pid: u32,
+        command: String,
+    },
+}
+
 struct Judged {
-    pane: Reading<PaneFields>,
+    pane: Reading<ObservedPane>,
+    herdr_program: Option<host::HerdrProgram>,
     /// Who holds the terminal; none when the pane was not read live.
     reading: Option<ProcessReading>,
     state: State,
@@ -1728,6 +1790,7 @@ fn judge_pane(
         Reading::Gone => {
             return Ok(Judged {
                 pane: Reading::Gone,
+                herdr_program: None,
                 reading: None,
                 state: State::Unjudged {
                     cause: "pane-gone".to_owned(),
@@ -1738,6 +1801,7 @@ fn judge_pane(
         Reading::Unreadable { cause } => {
             return Ok(Judged {
                 pane: Reading::Unreadable { cause },
+                herdr_program: None,
                 reading: None,
                 state: State::Unjudged {
                     cause: "pane-unreadable".to_owned(),
@@ -1755,30 +1819,119 @@ fn judge_pane(
     let state = observe::judge(&screen, harness, &reading, account_room);
     let screen_tail = observe::screen_tail(&screen);
     Ok(Judged {
-        pane: Reading::Live(fields),
+        pane: Reading::Live(ObservedPane::Tmux(fields)),
+        herdr_program: None,
         reading: Some(reading),
         state,
         screen_tail,
     })
 }
 
+fn judge_herdr(
+    harness: Harness,
+    owns: &dyn Fn(&str) -> bool,
+    terminal: &host::HerdrTerminal,
+    original: &Identity,
+    recorded: Option<&Identity>,
+) -> Judged {
+    use host::HerdrProgram as Program;
+    let unavailable = |pane, program, cause: &str| Judged {
+        pane,
+        herdr_program: Some(program),
+        reading: None,
+        state: State::Unjudged {
+            cause: cause.to_owned(),
+        },
+        screen_tail: Vec::new(),
+    };
+    let detail = match terminal.detail() {
+        Reading::Live(detail) => detail,
+        Reading::Gone => return unavailable(Reading::Gone, Program::Lost, "pane-gone"),
+        Reading::Unreadable { cause } => {
+            return unavailable(Reading::Unreadable { cause }, Program::Unreadable, cause);
+        }
+    };
+    match detail.program(original.pid) {
+        program @ (Program::Exited { .. } | Program::Stopped | Program::Lost) => {
+            return unavailable(Reading::Gone, program, "hc-program-ended");
+        }
+        Program::Unreadable => {
+            return unavailable(
+                Reading::Unreadable {
+                    cause: "hc-program-unreadable",
+                },
+                Program::Unreadable,
+                "hc-program-unreadable",
+            );
+        }
+        Program::Live => {}
+    }
+    match process::still_runs(original) {
+        Reading::Gone => return unavailable(Reading::Gone, Program::Lost, "hc-program-ended"),
+        Reading::Unreadable { cause } => {
+            return unavailable(Reading::Unreadable { cause }, Program::Unreadable, cause);
+        }
+        Reading::Live(_) => {}
+    }
+    let reading = observe::foreground(original.pid, owns, recorded);
+    let screen = match terminal.capture() {
+        Ok(screen) => screen,
+        Err(error) => {
+            return unavailable(
+                Reading::Unreadable { cause: error.key() },
+                Program::Live,
+                error.key(),
+            );
+        }
+    };
+    let command = detail.foreground.map(|fg| fg.name).unwrap_or_default();
+    Judged {
+        pane: Reading::Live(ObservedPane::Herdr {
+            terminal: terminal.clone(),
+            pid: original.pid,
+            command,
+        }),
+        herdr_program: Some(Program::Live),
+        state: observe::judge(&screen, harness, &reading, None),
+        screen_tail: observe::screen_tail(&screen),
+        reading: Some(reading),
+    }
+}
+
 fn inspect(rec: &mut LaunchRecord) -> Result<Inspection> {
-    let judged = judge_pane(
-        rec.fields.harness,
-        &owns(rec),
-        &rec.pane,
-        rec.fields.harness_process.as_ref(),
-        None,
-        false,
-    )?;
+    let judged = match &rec.pane {
+        RecordedTarget::Tmux(pane) => judge_pane(
+            rec.fields.harness,
+            &owns(rec),
+            pane,
+            rec.fields.harness_process.as_ref(),
+            None,
+            false,
+        )?,
+        RecordedTarget::Herdr { terminal, original } => judge_herdr(
+            rec.fields.harness,
+            &owns(rec),
+            terminal,
+            original,
+            rec.fields.harness_process.as_ref(),
+        ),
+    };
     let fields = match judged.pane {
         Reading::Live(fields) => fields,
-        Reading::Gone => return Ok(unjudged(rec, Reading::Gone, "pane-gone")),
+        Reading::Gone => {
+            return Ok(unjudged(
+                rec,
+                Reading::Gone,
+                "pane-gone",
+                judged.herdr_program,
+            ));
+        }
         Reading::Unreadable { cause } => {
             return Ok(unjudged(
                 rec,
                 Reading::Unreadable { cause },
                 "pane-unreadable",
+                judged.herdr_program,
             ));
         }
     };
@@ -1806,6 +1959,7 @@ fn inspect(rec: &mut LaunchRecord) -> Result<Inspection> {
     }
     Ok(Inspection {
         pane: Reading::Live(fields),
+        herdr_program: judged.herdr_program,
         reading: judged.reading,
         harness_process: rec.fields.harness_process.clone(),
         harness_live,
@@ -1836,7 +1990,7 @@ enum SessionFile {
 struct Session {
     harness: Harness,
     program: Option<PathBuf>,
-    pane: host::Pane,
+    pane: RecordedTarget,
     recorded: Option<Identity>,
     file: SessionFile,
 }
@@ -1849,6 +2003,7 @@ fn recorded_session(path: &Path) -> Result<(Session, Judged)> {
     write_record(path, &rec, &extra, Expect::Revision(revision))?;
     let judged = Judged {
         pane: inspection.pane,
+        herdr_program: inspection.herdr_program,
         reading: inspection.reading,
         state: inspection.state,
         screen_tail: inspection.screen_tail,
@@ -1928,6 +2083,23 @@ enum DeliveryInput<'a> {
 }
 
 fn paste_was_unsent(error: &Error) -> bool {
+    if matches!(
+        error.key(),
+        "paste-unsent"
+            | "hc-input-blocked"
+            | "hc-input-unsent"
+            | "hc-program-mismatch"
+            | "hc-foreground-mismatch"
+            | "hc-core-mismatch"
+            | "hc-address-mismatch"
+            | "hc-terminal-not-found"
+            | "hc-entry-missing"
+            | "hc-entry-unreadable"
+            | "hc-entry-ineligible"
+            | "hc-config-origin-unreadable"
+    ) {
+        return true;
+    }
     // A tmux command can fail in its after-paste hook even after writing
     // the text. Only failure to start or connect proves the paste unsent.
     matches!(
@@ -1989,7 +2161,10 @@ fn deliver(
     turns_before: Option<u64>,
     bound: Duration,
 ) -> Result<Delivery> {
-    let pane_id = session.pane.id.as_str();
+    let pane_id = session.pane.id();
+    if force && matches!(session.pane, RecordedTarget::Herdr { .. }) {
+        return Err(Error::refused("hc-force-unsupported", &[]));
+    }
     match &judged.pane {
         Reading::Live(_) => {}
         Reading::Gone => return Err(Error::refused("pane-gone", &[("pane", pane_id)])),
@@ -2023,9 +2198,16 @@ fn deliver(
     // A line that never reached the pane is refused as unsent, so the
     // caller may type it again; a paste asked and not answered may stand in
     // the pane, and only its turn says whether it went in.
-    let load = |text: &str| {
-        host::load_line(&session.pane, text)
-            .map_err(|e| Error::refused("paste-unsent", &[("cause", e.key())]))
+    let paste = |text: &str| match &session.pane {
+        RecordedTarget::Tmux(pane) => host::load_line(pane, text)
+            .map_err(|e| Error::refused("paste-unsent", &[("cause", e.key())]))?
+            .paste(),
+        RecordedTarget::Herdr { terminal, original } => {
+            let Some(ProcessReading::Harness { identity }) = &judged.reading else {
+                return Err(Error::refused("hc-foreground-mismatch", &[]));
+            };
+            terminal.send(original, identity, text)
+        }
     };
     let mut pending = None;
     let file = match &session.file {
@@ -2034,8 +2216,9 @@ fn deliver(
                 unreachable!("clap refuses --no-paste with --transport")
             };
             let text = text.trim_end_matches('\n');
-            let cause = match load(text)?.paste() {
+            let cause = match paste(text) {
                 Ok(()) => "transport",
+                Err(error) if error.key() == "paste-unsent" => return Err(error),
                 Err(_) => "paste-unanswered",
             };
             return Ok(Delivery::Pasted {
@@ -2100,7 +2283,7 @@ fn deliver(
     let mut transcript = DeliveryTranscript { file, pending };
     let expected = text.map(session::normalize_user_text);
     let pasted = if let DeliveryInput::Paste(_) = input {
-        load(text.expect("a paste has text"))?.paste()
+        paste(text.expect("a paste has text"))
     } else {
         Ok(())
     };
@@ -2114,6 +2297,9 @@ fn deliver(
     };
     if let Err(error) = pasted {
         if paste_was_unsent(&error) {
+            if error.key() == "paste-unsent" {
+                return Err(error);
+            }
             return Err(Error::refused("paste-unsent", &[("cause", error.key())]));
         }
         return Ok(unconfirmed(&transcript.file, "paste-unanswered"));
@@ -2145,7 +2331,7 @@ fn deliver(
                 turns_after: before + rows.len() as u64,
             });
         }
-        match host::pane_fields(&session.pane.server, pane_id) {
+        match session.pane.present() {
             Reading::Live(_) => {}
             Reading::Gone => return Ok(unconfirmed(&transcript.file, "pane-gone")),
             Reading::Unreadable { .. } => {
@@ -2178,7 +2364,7 @@ const TRANSPORT_CLIENT: &str = "ssh";
     reason = "the session command's own delivery: one key into the dialog its judge read on the pane"
 )]
 fn press(session: &Session, judged: &Judged, key: &str) -> Result<Delivery> {
-    let pane_id = session.pane.id.as_str();
+    let pane_id = session.pane.id();
     let fields = match &judged.pane {
         Reading::Live(fields) => fields,
         Reading::Gone => return Err(Error::refused("pane-gone", &[("pane", pane_id)])),
@@ -2189,13 +2375,21 @@ fn press(session: &Session, judged: &Judged, key: &str) -> Result<Delivery> {
             ));
         }
     };
-    if callers_pane(&session.pane) {
+    let own = match &session.pane {
+        RecordedTarget::Tmux(pane) => callers_pane(pane),
+        RecordedTarget::Herdr { terminal, .. } => std::env::var(host::HERDR_TERMINAL_VAR)
+            .is_ok_and(|value| value == format!("{}/{}", terminal.core.id(), pane_id)),
+    };
+    if own {
         return Err(Error::refused("pane-self", &[("pane", pane_id)]));
     }
     let transport = matches!(session.file, SessionFile::Transport);
     // A transport's judge took the caller's word for the far harness; the
     // client in its foreground is read here.
     let reading = if transport {
+        let ObservedPane::Tmux(fields) = fields else {
+            unreachable!("only tmux transports")
+        };
         observe::foreground(fields.pid, &|name| name == TRANSPORT_CLIENT, None)
     } else {
         judged.reading.clone().unwrap_or(ProcessReading::Unread {
@@ -2242,8 +2436,16 @@ fn press(session: &Session, judged: &Judged, key: &str) -> Result<Delivery> {
             ));
         }
     }
-    host::send_key(&session.pane, key)
-        .map_err(|e| Error::refused("key-unsent", &[("pane", pane_id), ("cause", e.key())]))?;
+    match &session.pane {
+        RecordedTarget::Tmux(pane) => host::send_key(pane, key),
+        RecordedTarget::Herdr { terminal, original } => {
+            let ProcessReading::Harness { identity } = reading else {
+                unreachable!("foreground was judged above")
+            };
+            terminal.press(original, &identity, key)
+        }
+    }
+    .map_err(|e| Error::refused("key-unsent", &[("pane", pane_id), ("cause", e.key())]))?;
     Ok(Delivery::Pressed {
         pane: pane_id.to_owned(),
         key: key.to_owned(),
@@ -2336,6 +2538,47 @@ fn pi_hand_start_root(home: Option<PathBuf>) -> Option<PathBuf> {
     Some(normalized)
 }
 
+fn launch_host(cwd: &Path) -> Result<settings::LaunchHost> {
+    let roots = settings::roots(cwd)?;
+    let environment: Vec<_> = std::env::vars_os().collect();
+    let keys = settings::Keys {
+        read: &[],
+        load: &[settings::LAUNCH_HOST_KEY],
+    };
+    let values = settings::layered(&roots.project, &environment, true, &keys)?;
+    settings::LaunchHost::read(&values)
+}
+
+fn stop_herdr(
+    terminal: &host::HerdrTerminal,
+    original: &Identity,
+) -> Result<(process::Stop, Close)> {
+    use host::HerdrProgram as Program;
+    let program = match terminal.detail() {
+        Reading::Live(detail) => detail.program(original.pid),
+        Reading::Gone => return Ok((process::Stop::AlreadyGone, Close::AlreadyGone)),
+        Reading::Unreadable { cause } => {
+            return Err(Error::refused("pane-unreadable", &[("cause", cause)]));
+        }
+    };
+    match program {
+        Program::Live => {
+            terminal.stop(original)?;
+            Ok((process::Stop::Stopped { signaled: 1 }, Close::Closed))
+        }
+        Program::Exited { .. } | Program::Stopped => {
+            Ok((process::Stop::AlreadyGone, Close::AlreadyGone))
+        }
+        Program::Lost => Ok((
+            process::Stop::AlreadyGone,
+            Close::Unreadable {
+                cause: "hc-program-mismatch".to_owned(),
+            },
+        )),
+        Program::Unreadable => Err(Error::refused("hc-program-unreadable", &[])),
+    }
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the session command's own launch and exact stop of the one session its record names"
@@ -2407,20 +2650,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     &[("path", &brief.display().to_string())],
                 ));
             }
-            let socket = match socket {
-                Some(socket) => socket,
-                None => host::ambient_socket()?,
-            };
-            let server = host::server(&socket)?;
-            if !host::session_present(&server, &session)? {
-                return Err(Error::refused(
-                    "tmux-session-missing",
-                    &[
-                        ("session", &session),
-                        ("socket", &socket.display().to_string()),
-                    ],
-                ));
-            }
+            let terminal_host = launch_host(&intent.cwd)?;
             let line = command.shell_line();
             // The leads that stand before the window opens, so the one that
             // appears after it is the launch's own. A store that cannot be
@@ -2446,7 +2676,68 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 Some(_) | None => None,
             };
             let launched_at = clock::now();
-            let pane = match host::new_window(&server, &session, &window_name, &intent.cwd) {
+            let fields = LaunchFields {
+                harness: intent.harness,
+                intent,
+                command_line: line,
+                launched_at,
+                harness_process: None,
+                native_session: None,
+                baseline,
+                confinement: command
+                    .confinement
+                    .as_ref()
+                    .map(agent_runtime::confine::Confinement::answer),
+                copilot_model_list_unavailable: command.copilot_model_list_unavailable.clone(),
+                stopped: None,
+            };
+            if terminal_host == settings::LaunchHost::Herdr {
+                if record::read_value(&record_path)?.is_some() {
+                    return Err(Error::refused(
+                        "record-exists",
+                        &[("path", &record_path.display().to_string())],
+                    ));
+                }
+                let (core, argv) = agent_runtime::effects::prepare::herdr_launch(&command)?;
+                let (terminal, original) = core.run_guarded(&fields.intent.cwd, &argv)?;
+                let rec = LaunchRecord {
+                    pane: RecordedTarget::Herdr { terminal, original },
+                    fields,
+                };
+                if let Err(error) = write_record(&record_path, &rec, &Map::new(), Expect::Absent) {
+                    let RecordedTarget::Herdr { terminal, original } = &rec.pane else {
+                        unreachable!()
+                    };
+                    return Err(match terminal.stop(original) {
+                        Ok(()) => error,
+                        Err(close) => Error::refused(
+                            "launch-window-unclosed",
+                            &[
+                                ("cause", error.key()),
+                                ("close", close.key()),
+                                ("terminal", rec.pane.id()),
+                            ],
+                        ),
+                    });
+                }
+                return Ok(serde_json::to_value(&rec).unwrap_or_default());
+            }
+            let session = session.ok_or_else(|| Error::refused("tmux-session-missing", &[]))?;
+            let socket = match socket {
+                Some(socket) => socket,
+                None => host::ambient_socket()?,
+            };
+            let server = host::server(&socket)?;
+            if !host::session_present(&server, &session)? {
+                return Err(Error::refused(
+                    "tmux-session-missing",
+                    &[
+                        ("session", &session),
+                        ("socket", &socket.display().to_string()),
+                    ],
+                ));
+            }
+            let pane = match host::new_window(&server, &session, &window_name, &fields.intent.cwd) {
                 Ok(pane) => pane,
                 // A `new-window` that failed after its window opened named
                 // the pane, which holds only its shell and no record names:
@@ -2497,22 +2788,8 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 }) => return Err(error),
             };
             let rec = LaunchRecord {
-                pane,
-                fields: LaunchFields {
-                    harness: intent.harness,
-                    intent,
-                    command_line: line,
-                    launched_at,
-                    harness_process: None,
-                    native_session: None,
-                    baseline,
-                    confinement: command
-                        .confinement
-                        .as_ref()
-                        .map(agent_runtime::confine::Confinement::answer),
-                    copilot_model_list_unavailable: command.copilot_model_list_unavailable.clone(),
-                    stopped: None,
-                },
+                pane: RecordedTarget::Tmux(pane.clone()),
+                fields,
             };
             // The record names the window before its line is typed, so an
             // `inspect` or a `stop` reads what the launch opened whatever
@@ -2522,25 +2799,25 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             if let Err(e) = write_record(&record_path, &rec, &Map::new(), Expect::Absent) {
                 // A window whose close cannot be read may stand holding only
                 // its shell, which no record names: the refusal names it.
-                return Err(match host::kill_window(&rec.pane) {
+                return Err(match host::kill_window(&pane) {
                     Close::Closed | Close::AlreadyGone => e,
                     Close::Unreadable { cause } => Error::refused(
                         "launch-window-unclosed",
                         &[
                             ("cause", e.key()),
                             ("close", &cause),
-                            ("session", &rec.pane.session),
-                            ("window", &rec.pane.window),
-                            ("pane", &rec.pane.id),
+                            ("session", &pane.session),
+                            ("window", &pane.window),
+                            ("pane", &pane.id),
                         ],
                     ),
                 });
             }
-            let loaded = match host::load_line(&rec.pane, &rec.fields.command_line) {
+            let loaded = match host::load_line(&pane, &rec.fields.command_line) {
                 Ok(loaded) => loaded,
                 Err(e) => {
                     let record = record_path.display().to_string();
-                    return Err(match host::kill_window(&rec.pane) {
+                    return Err(match host::kill_window(&pane) {
                         Close::Closed | Close::AlreadyGone => {
                             let _ = std::fs::remove_file(&record_path);
                             Error::refused("launch-line-unsent", &[("cause", e.key())])
@@ -2561,7 +2838,11 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     ],
                 ));
             }
-            Ok(serde_json::to_value(&rec).unwrap_or_default())
+            Ok(serde_json::to_value(LaunchRecord {
+                pane: &pane,
+                fields: &rec.fields,
+            })
+            .unwrap_or_default())
         }
         Verb::Inspect {
             record: record_path,
@@ -2666,7 +2947,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     let session = Session {
                         harness,
                         program,
-                        pane,
+                        pane: RecordedTarget::Tmux(pane.clone()),
                         recorded,
                         file,
                     };
@@ -2678,7 +2959,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     let judged = judge_pane(
                         session.harness,
                         &owns,
-                        &session.pane,
+                        &pane,
                         session.recorded.as_ref(),
                         account_room.then_some(true),
                         transport,
@@ -2714,12 +2995,25 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             grace_secs,
         } => {
             let (mut rec, revision, extra) = read_record(&record_path)?;
+            let pane = match &rec.pane {
+                RecordedTarget::Tmux(pane) => pane,
+                RecordedTarget::Herdr { terminal, original } => {
+                    let (outcome, window) = stop_herdr(terminal, original)?;
+                    rec.fields.stopped = Some(StopRecord {
+                        at: clock::now(),
+                        outcome: outcome.clone(),
+                        window: window.clone(),
+                    });
+                    write_record(&record_path, &rec, &extra, Expect::Revision(revision))?;
+                    return Ok(serde_json::json!({"stop": outcome, "window": window}));
+                }
+            };
             let grace = Duration::from_secs(grace_secs);
             // The recorded harness, else the one read in the pane now; a
             // read that fails stops nothing and refuses with its cause.
             let identity = match rec.fields.harness_process.clone() {
                 Some(id) => Reading::Live(id),
-                None => harness_identity(&rec),
+                None => harness_identity(&rec, pane),
             };
             let outcome = match identity {
                 Reading::Live(id) => process::stop_tree(&id, &owns(&rec), grace)?,
@@ -2727,7 +3021,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 Reading::Unreadable { cause } => {
                     return Err(Error::refused(
                         "harness-unreadable",
-                        &[("pane", &rec.pane.id), ("cause", cause)],
+                        &[("pane", &pane.id), ("cause", cause)],
                     ));
                 }
             };
@@ -2735,7 +3029,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             // the stop confirmed every process it names ended.
             let window = match &outcome {
                 process::Stop::Stopped { .. } | process::Stop::AlreadyGone => {
-                    host::kill_window(&rec.pane)
+                    host::kill_window(pane)
                 }
                 process::Stop::IdentityStale
                 | process::Stop::Timeout { .. }
