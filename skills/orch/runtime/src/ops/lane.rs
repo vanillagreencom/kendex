@@ -1664,6 +1664,7 @@ pub(super) fn launch_lane(
             record::set(lane, "session_since", at.as_str());
             record::set(lane, "running_at", Value::Null);
             record::set(lane, "status", LaneStatus::Preparing.word());
+            record::delete(lane, state::UNSTARTED);
             // What this launch states of the lane, over what the record
             // keeps: a grant judged now, and the lineage where the record
             // binds none. A relaunch keeps the
@@ -2623,10 +2624,27 @@ pub(super) fn record_launch_outcome(
                 .launch
                 .as_ref()
                 .is_some_and(|l| occupancy::identity_of(l).is_none());
+            // The checkout a hosted launch's preparation wrote as its root
+            // is a placeholder until the host confirms one. A first launch
+            // whose create the provider acknowledged, failed before it
+            // asked for its harness's start, left no session to write a box
+            // there: the record keeps no root and its close reads none
+            // ([`Lane::launch_unstarted`]). Every other failure keeps the
+            // placeholder the close reads pending.
+            let unstarted = r
+                .observation
+                .as_ref()
+                .and_then(|o| o.get(state::HARNESS_UNSTARTED))
+                .and_then(Value::as_bool)
+                == Some(true);
             let lane = lane_doc_mut(path, doc, index)?;
             record::set(lane, "status", LaneStatus::Stopped.word());
             if pane_gone && pane_only {
                 record::set(lane, "launch", Value::Null);
+            }
+            if unstarted {
+                record::set(lane, "mail_root", Value::Null);
+                record::set(lane, state::UNSTARTED, true);
             }
             if r.observation
                 .as_ref()

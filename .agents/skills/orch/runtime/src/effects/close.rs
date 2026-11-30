@@ -25,7 +25,7 @@ use crate::ops::{
     ParkLane, ParkWait, Report, Request, Terminal, boxes,
 };
 use crate::settings::Settings;
-use crate::state::{self, CloseKind, FleetState, Lane, LaneStatus};
+use crate::state::{self, CloseKind, CloseMail, FleetState, Lane, LaneStatus};
 use crate::verify::Answer;
 use crate::verify::wire::{Nullable, ParkPull, ParkPullAnswer};
 use crate::watch::hosted::{
@@ -644,9 +644,8 @@ impl Close<'_> {
     /// and a sandbox its provider no longer lists has none to read. A park
     /// the record already owes reads its sandbox for nothing: its mailbox
     /// was read when the mark was written, and no session has run since to
-    /// add an ask. Nor does a failed relaunch from a park
-    /// ([`Lane::park_unresumed`]): its sandbox is still stopped, as the
-    /// park that read its mailbox left it.
+    /// add an ask. A full close reads the asks only where the record's box
+    /// is read at all ([`Lane::close_mail`]).
     fn stopped(self) -> Result<Closed> {
         if let Some(wait) = self.park() {
             let owed = self.owed(wait);
@@ -665,7 +664,11 @@ impl Close<'_> {
         } else {
             self.by_verdict(Ground::Exited, &mut notes)?
         };
-        if !matches!(ground, Ground::Terminal(_)) && !self.lane.park_unresumed() {
+        let asks_read = match self.lane.close_mail() {
+            CloseMail::Read | CloseMail::AsksOnly => true,
+            CloseMail::Unread => false,
+        };
+        if !matches!(ground, Ground::Terminal(_)) && asks_read {
             self.refuse_ask_unless_gone(&mut notes)?;
         }
         if self.keep() {

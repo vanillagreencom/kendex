@@ -349,6 +349,7 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `session_id`, `session_since`, `launched_at`, `running_at` | The bound harness session; the UTC time the launch or relaunch started; the first launch's time; the time the lane read `running`. |
 | `status` | `preparing`, `running`, `stopped`, `parked` or `done`. |
 | `restart_closed` | The intent id of the `restart-recovery` close that left the lane `stopped` with no successor launch. |
+| `unstarted` | `true` on a hosted record whose first launch's `create` the provider acknowledged, a launch that then failed before it asked for its harness's start. |
 | `over_cap`, `reservation` | The over-cap reason a launch passed, and `{reason, until}`, a finite hold on the cap slot. |
 | `touched` | The array of included paths. |
 | `touched_excluded` | The optional array of releases after narrowing. |
@@ -376,6 +377,7 @@ The members' rules, in the table's order:
 - `mail_root`: the lane's worktree as its host sees it.
 - A launch over an existing record clears `mail_root_confirmed` and sets `mail_root` to the request's checkout during preparation.
 - A confirmed launch with a provider-backed mailbox sets `mail_root_confirmed` to `true` when its outcome names a root. Without confirmation, a root matching `checkout` is pending.
+- A failed launch sets `mail_root` to `null` only where it writes `unstarted`. Every other failed launch keeps the pending root.
 - `checkout`: the checkout a hosted lane launched from.
 - `checkout_common`: the canonical common git folder admission read from the checkout at `mail_root`.
 - `checkout_common`: a launch writes it on a new record or a changed `mail_root`; a relaunch over the same `mail_root` keeps it.
@@ -386,6 +388,7 @@ The members' rules, in the table's order:
 - `class_missed`, `{class, cause, at}`, stands after a `no_landing` close retired an attempt below `standard`. While it stands, no launch below `standard` runs the item.
 - `launched_at`: the first record's `launched_at` is the fleet start the watch's `--since` takes.
 - `restart_closed`: a confirmed `restart-recovery` close writes it. A confirmed launch and a confirmed close on any other ground remove it.
+- `unstarted`: a failed first hosted launch writes it where its outcome reports `harness_unstarted`. The provider answered its `create`, asked with no `--relaunch`, or accepted its preparation, and the launch failed before it asked for its harness's start. A held launch that a close settles `failed` writes none. A relaunch's preparation removes it.
 - `restart_closed`: on a `stopped` lane, `lane relaunch` sends the launch alone, and `jarvis-session resume` selects the lane beside the `running` ones ([lane-directive.md § Recovery relaunch](../references/lane-directive.md#recovery-relaunch)).
 - `reservation`: `reserve-lane` or `park-lane` writes it; a relaunch, `release-lane` and a confirmed close drop it.
 - `touched`, `in_scope`, `carried`: [lane-directive.md § Launch gate](../references/lane-directive.md#launch-gate) and [§ Caps](../references/lane-directive.md#caps) state the judgement.

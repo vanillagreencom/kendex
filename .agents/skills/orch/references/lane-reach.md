@@ -122,6 +122,8 @@ A kept branch holds no other part of the close. `result.observation.branches_com
 A hosted lane's box is read from its host before the provider's close takes its sandbox:
 
 - A park reads no box, and neither does a close of a parked record, of one that owes a park, or of a relaunch from a park that failed before its sandbox came back.
+- A close reads no box for a `stopped` record whose first launch failed before it asked for its harness's start, after the provider answered its `create` or accepted its preparation ([workflow-state.md](../schemas/workflow-state.md) `unstarted`). The provider's close ends that sandbox.
+- Every other close reads the box, including a relaunch's, whose `create --relaunch` reuses the worktree the host holds, and one whose create was refused or never asked.
 - `result.observation.mail` holds what the watch had not yet announced: `envelopes`, each with its `id`, `kind`, `text` and `options`, and the box's `count` and `first` id, which the watch's cursor moves to.
 - Handle each envelope as its `lane-notice` or `lane-question` line ([oversee-events.md § Event kinds](oversee-events.md#event-kinds)).
 - The watch says the mail of the closes it makes as those lines and moves its cursor past them. A close you ask moves no cursor, so asking it again can show the same envelopes.

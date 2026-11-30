@@ -10100,6 +10100,11 @@ fn a_pane_verb_launch_that_fails_after_its_exec_stops_through_its_provider() {
         );
         assert_eq!(report["lane"]["status"], "stopped", "{case}");
         assert_eq!(report["lane"]["sandbox"], "standing", "{case}");
+        // A harness may have run: the record keeps its pending root and no
+        // mark that no session ran, so its close reads the box.
+        let record = &world.runner.fleet()["lanes"][0];
+        assert!(!record["mail_root"].is_null(), "{case}: {record}");
+        assert!(record.get("unstarted").is_none(), "{case}: {record}");
     }
 }
 
@@ -11064,6 +11069,238 @@ fn a_part_way_hosted_relaunch_keeps_its_slot_until_a_close_confirms_its_sandbox_
             lane_now()
         );
         assert_eq!(charges(), json!({}), "{case}");
+    }
+}
+
+/// A first hosted launch whose create the provider acknowledged (an
+/// accepted create whose preparation then failed) closes with no box read
+/// and the provider's close while the provider still lists the stopped
+/// sandbox. Every other failed launch keeps its pending root: a create
+/// refused outright, `item-owned` or `host-create-busy`, a launch that
+/// failed before it asked any create, and any relaunch, whose
+/// `create --relaunch` reuses the worktree the host holds. Its close reads
+/// the box, so a sandbox still listed refuses it and the provider's close
+/// is never asked.
+#[test]
+fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_ran() {
+    const STOPPED: &str = "o/r/KEN-H\tstopped\t-\tlane.example\n";
+    const RUNNING: &str = "o/r/KEN-H\trunning\t-\tlane.example\n";
+    const OTHER: &str = "provider-b";
+    /// How the close ends: no box read and the provider's close; the box
+    /// read and the provider's close over a sandbox listed gone; or the box
+    /// read refusing over a sandbox still listed, no provider's close asked.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Ends {
+        Unread,
+        ReadGone,
+        Refused,
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Before {
+        Nothing,
+        Confirmed,
+    }
+    let refused = json!({"exit": 1, "stderr": "lane-host-ssh: create-failed item=KEN-H\n"});
+    let owned = json!({"exit": 75});
+    let busy = json!({"exit": 75, "stderr": "lane-host-ssh: ownership-busy item=KEN-H\n"});
+    let mismatch =
+        json!({"exit": 2, "stderr": "lane-host-ssh: repo-mismatch item=KEN-H repo=o/r\n"});
+    // Each launch: the host it names, whether it drops its account, and its
+    // create's answer (an accepted create's preparation fails at `wait`).
+    let accepted = || Value::Null;
+    let launch = |host: &'static str, account: bool, create: Value| (host, account, create);
+    for (case, before, launches, list, ends) in [
+        (
+            "accepted create, its preparation failed, the stopped sandbox listed",
+            Before::Nothing,
+            vec![launch(PROVIDER, true, accepted())],
+            STOPPED,
+            Ends::Unread,
+        ),
+        (
+            "a retry over an accepted create, accepted again",
+            Before::Nothing,
+            vec![
+                launch(PROVIDER, true, accepted()),
+                launch(PROVIDER, true, accepted()),
+            ],
+            STOPPED,
+            Ends::Refused,
+        ),
+        (
+            "create refused, no sandbox listed",
+            Before::Nothing,
+            vec![launch(PROVIDER, true, refused.clone())],
+            "",
+            Ends::ReadGone,
+        ),
+        (
+            "create refused, a stopped sandbox listed",
+            Before::Nothing,
+            vec![launch(PROVIDER, true, refused.clone())],
+            STOPPED,
+            Ends::Refused,
+        ),
+        (
+            "create refused item-owned",
+            Before::Nothing,
+            vec![launch(PROVIDER, true, owned)],
+            RUNNING,
+            Ends::Refused,
+        ),
+        (
+            "create refused host-create-busy",
+            Before::Nothing,
+            vec![launch(PROVIDER, true, busy)],
+            RUNNING,
+            Ends::Refused,
+        ),
+        (
+            "failed before any create",
+            Before::Nothing,
+            vec![launch(PROVIDER, false, Value::Null)],
+            RUNNING,
+            Ends::Refused,
+        ),
+        (
+            "a retry on a replaced provider refused repo-mismatch",
+            Before::Nothing,
+            vec![
+                launch(PROVIDER, true, accepted()),
+                launch(OTHER, true, mismatch),
+            ],
+            RUNNING,
+            Ends::Refused,
+        ),
+        (
+            "relaunch after a confirmed launch",
+            Before::Confirmed,
+            vec![launch(PROVIDER, true, accepted())],
+            STOPPED,
+            Ends::Refused,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
+        let world = HostedLaunch::new(&server, dir.path(), record);
+        std::os::unix::fs::symlink(
+            fixtures().join("lane-host").join("lane-host"),
+            world.scripts.join(OTHER),
+        )
+        .unwrap();
+        let account = world.runner.state_dir().display().to_string();
+        let host = world.host();
+        let fixture = world.scripts.join("lane-host.json");
+        let answer = |set: &dyn Fn(&mut Value)| {
+            let mut answers: Value =
+                serde_json::from_str(&std::fs::read_to_string(&fixture).unwrap()).unwrap();
+            set(&mut answers);
+            std::fs::write(&fixture, serde_json::to_string(&answers).unwrap()).unwrap();
+        };
+        if before == Before::Confirmed {
+            // A first launch's acknowledged create whose preparation failed
+            // marks the record; a confirmed relaunch over it must not keep
+            // the mark. Its harness then ends and the record stands
+            // stopped, as a keep leaves it.
+            let line = format!("ssh-target=lane.example\tpath={host}\tremote-prefix=exec bash -c");
+            let first_create =
+                format!("create --item KEN-H --repo o/r --harness claude --account {account}");
+            answer(&|answers| {
+                answers[first_create.as_str()] =
+                    json!({"exit": 75, "stdout": format!("{line}\tstate=preparing\n")});
+                answers[format!("{first_create} --relaunch")] =
+                    json!({"stdout": format!("{line}\n")});
+                answers["wait --item KEN-H"] = json!({"exit": 1});
+            });
+            let first = effect_report(&world.runner.op_fleet(&world.request()));
+            assert_eq!(first["intent"]["outcome"], "failed", "{case}: {first}");
+            assert_eq!(
+                world.runner.fleet()["lanes"][0]["unstarted"],
+                true,
+                "{case}"
+            );
+            let confirmed = effect_report(&world.runner.op_fleet(&world.request()));
+            assert_eq!(
+                confirmed["intent"]["outcome"], "confirmed",
+                "{case}: {confirmed}"
+            );
+            let mut fleet = world.runner.fleet();
+            reap(u32::try_from(fleet["lanes"][0]["launch"]["pid"].as_u64().unwrap()).unwrap());
+            assert!(
+                fleet["lanes"][0].get("unstarted").is_none(),
+                "{case}: {fleet}"
+            );
+            fleet["lanes"][0]["status"] = json!("stopped");
+            world.runner.write_fleet(&fleet);
+        }
+        answer(&|answers| {
+            answers["wait --item KEN-H"] =
+                json!({"exit": 1, "stderr": "lane-host-ssh: wait-failed item=KEN-H\n"});
+            answers["close --item KEN-H"] = json!({"stdout": "kept=none\n"});
+            answers["list"] = json!({ "stdout": list });
+        });
+        for (n, (on, with_account, create)) in launches.iter().enumerate() {
+            let relaunch = n > 0 || before == Before::Confirmed;
+            let flag = if relaunch { " --relaunch" } else { "" };
+            let key = format!(
+                "{on} create --item KEN-H --repo o/r --harness claude --account {account}{flag}"
+            );
+            let create = if create.is_null() {
+                json!({"exit": 75, "stdout": format!("ssh-target=lane.example\tpath={host}\tremote-prefix=exec bash -c\tstate=preparing\n")})
+            } else {
+                create.clone()
+            };
+            answer(&|answers| answers[key.as_str()] = create.clone());
+            let mut request = world.request();
+            request["host"] = json!(world.scripts.join(on).display().to_string());
+            if !with_account {
+                request.as_object_mut().unwrap().remove("account");
+            }
+            let launched = effect_report(&world.runner.op_fleet(&request));
+            assert_eq!(
+                launched["intent"]["outcome"], "failed",
+                "{case}: {launched}"
+            );
+        }
+        let fleet = world.runner.fleet();
+        let failed = &fleet["lanes"][0];
+        assert_eq!(failed["status"], "stopped", "{case}");
+        // Only a sandbox the launch's own provider acknowledged empties the
+        // pending root; every other failed launch keeps it for the box read.
+        assert_eq!(
+            failed["mail_root"].is_null(),
+            ends == Ends::Unread,
+            "{case}: {failed}"
+        );
+        let calls = world.calls().len();
+        let closed = reply(
+            &world
+                .runner
+                .op_fleet(&json!({"op": "close-lane", "item": "KEN-H"})),
+        );
+        let provider_closed = world.calls()[calls..]
+            .iter()
+            .any(|c| c.ends_with(" close --item KEN-H"));
+        match ends {
+            Ends::Unread | Ends::ReadGone => {
+                assert_eq!(closed["result"]["word"], "closed", "{case}: {closed}");
+                assert_eq!(world.runner.fleet()["lanes"][0]["status"], "done", "{case}");
+                assert!(provider_closed, "{case}: {:?}", world.calls());
+            }
+            Ends::Refused => {
+                assert_eq!(
+                    closed["refusal"]["key"], "mail-read-failed",
+                    "{case}: {closed}"
+                );
+                assert_eq!(
+                    world.runner.fleet()["lanes"][0]["status"],
+                    "stopped",
+                    "{case}"
+                );
+                assert!(!provider_closed, "{case}: {:?}", world.calls());
+            }
+        }
     }
 }
 

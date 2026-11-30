@@ -28,7 +28,7 @@ use super::lane_operation::{BranchKept, KeptBranch, LaneOperation, Unread, Workt
 use super::{Run, Target, fleet, lane_for_intent, launch_intent_of, pane_harness, read_intent};
 use crate::error::Result;
 use crate::settings::Settings;
-use crate::state::{CloseGround, CloseKind, Lane, LaneMembers, TerminalVerdict};
+use crate::state::{CloseGround, CloseKind, CloseMail, Lane, LaneMembers, TerminalVerdict};
 use crate::watch::hosted::{self, Asked, HostClosed};
 use crate::watch::lanes::{self, LaneState};
 use crate::watch::mail::ClosingMail;
@@ -510,16 +510,15 @@ impl Close<'_> {
     }
 
     /// The lane's last mail, read before the provider's close takes its
-    /// box. A box a park stopped answers no read and holds nothing the park
-    /// did not read ([`Lane::mail_parked`]), so none is read.
+    /// box, where the record's box is read in full ([`Lane::close_mail`]).
     fn last_mail(
         &self,
         operation: &LaneOperation,
     ) -> std::result::Result<Option<ClosingMail>, Unread> {
-        if self.lane.mail_parked() {
-            return Ok(None);
+        match self.lane.close_mail() {
+            CloseMail::Read => operation.last_mail(self.lane),
+            CloseMail::AsksOnly | CloseMail::Unread => Ok(None),
         }
-        operation.last_mail(self.lane)
     }
 
     /// The close of what remains once every process the close names has

@@ -33,7 +33,7 @@ use crate::marker;
 use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
 use crate::settings::{LaneOutput, Settings};
-use crate::state::{self, Lane, LaneMembers, SANDBOX, STANDING};
+use crate::state::{self, HARNESS_UNSTARTED, Lane, LaneMembers, SANDBOX, STANDING};
 use crate::watch::hosted::{self, Launch, PaneKind, ParkKind};
 use agent_runtime::effects::prepare::{
     Kept, Spec, Unready, accountless_kept, build_launch, build_runtimes, check_directory,
@@ -956,6 +956,9 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
             if sandbox.stands {
                 outcome.annotate(SANDBOX, json!(STANDING));
             }
+            if sandbox.created && !sandbox.harness_asked && outcome.failed() {
+                outcome.annotate(HARNESS_UNSTARTED, json!(true));
+            }
             if !sandbox.notices.lines.is_empty() {
                 outcome.annotate(CREATE_STDERR, json!(sandbox.notices.lines));
             }
@@ -1280,6 +1283,15 @@ struct HostSandbox {
     /// The lane's start answered the item unknown: no kept disk was there
     /// to resume, and the create made a fresh sandbox.
     absent: bool,
+    /// The provider acknowledged a first launch's `create`, asked for this
+    /// item and repository with no `--relaunch` and after no `start`: it
+    /// answered or accepted a preparation. A relaunch's create reuses the
+    /// worktree the host holds, an earlier lane's box with it.
+    created: bool,
+    /// The harness's start was asked, through the window or the provider:
+    /// a session may have run. A failure before it ran none
+    /// ([`state::HARNESS_UNSTARTED`]).
+    harness_asked: bool,
 }
 
 /// A hosted lane: the provider's `create` (and `wait`), the launch record
@@ -1401,6 +1413,8 @@ fn hosted_launch(
     let mut created = hosted::create(
         &scripts, provider, &r.item, repo, &r.harness, account, relaunch,
     );
+    // Neither a start nor `--relaunch` was asked only on a first launch.
+    sandbox.created = !starts && !relaunch && created.is_ok();
     sandbox.stands |= created.is_ok();
     if let Ok(made) = &mut created {
         sandbox.notices = std::mem::take(&mut made.notices);
@@ -1529,6 +1543,7 @@ fn hosted_launch(
     // A hosted lane's sessions live on its host and bind nothing here, so
     // every hosted launch starts the harness fresh and the context
     // continues through the handoff record.
+    sandbox.harness_asked = true;
     let mut outcome = match client {
         Client::Window => {
             let target = Target::new(&run.settings.engine.harness_binaries, harness)?;
