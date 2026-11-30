@@ -40,7 +40,7 @@ use crate::settings::Settings;
 use crate::state::{self, Attachment, StageOutcome, SummaryComment};
 use crate::verify::wire::{Issue as WireIssue, IssueComment, Nullable};
 use crate::verify::{Answer as GhAnswer, Gh};
-use crate::watch::tracker::{dropped, finished};
+use crate::watch::tracker::{WORKFLOW_ROLES, WorkflowRoles, dropped, finished};
 use agent_runtime::journal::Env;
 
 /// How long one tracker call may take.
@@ -1132,12 +1132,15 @@ fn close_held(tracker_cli: &Path, root: &Path, id: &str) -> Closing<ContainerClo
             return Ok(closed(root, id, notes));
         }
         Decision::CloseCanceled => {
+            let bytes = linear("roles", &WORKFLOW_ROLES, "roles-unreadable")?;
+            let roles: WorkflowRoles =
+                serde_json::from_slice(&bytes).map_err(|_| refuse("roles-response"))?;
             vec![
                 "issues".into(),
                 "update".into(),
                 id.into(),
                 "--state".into(),
-                "Canceled".into(),
+                roles.states.canceled,
             ]
         }
         Decision::CloseDone { .. } => vec!["issues".into(), "complete".into(), id.into()],

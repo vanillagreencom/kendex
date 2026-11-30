@@ -265,6 +265,9 @@ pub fn run(
             return Err(invalid("reconcile-items", "updated_at", &item.updated_at));
         }
     }
+    let roles = linear.roles()?.states;
+    let in_verifying = |item: &Issue| item.state == roles.verifying;
+    let in_review = |item: &Issue| item.state == roles.review;
     let containers = super::completed_containers(
         items
             .iter()
@@ -276,7 +279,7 @@ pub fn run(
     if let Some(item) = named.keys().find(|id| {
         !items
             .iter()
-            .any(|i| &i.id == *id && (containers.contains(&i.id) || i.state == "Verifying"))
+            .any(|i| &i.id == *id && (containers.contains(&i.id) || in_verifying(i)))
     }) {
         return Err(refused("merged-unjudged", &[("item", item)]));
     }
@@ -288,7 +291,7 @@ pub fn run(
     };
     let unnamed: Vec<Landing> = items
         .iter()
-        .filter(|i| containers.contains(&i.id) || i.state == "Verifying")
+        .filter(|i| containers.contains(&i.id) || in_verifying(i))
         .filter(|i| !named.contains_key(&i.id))
         .map(|i| Landing {
             item: &i.id,
@@ -315,7 +318,7 @@ pub fn run(
         if item.state_type == "completed" && item.description.contains("- [ ]") {
             report.note("done-unchecked", item, json!({"title":item.title}));
         }
-        let verifying = container || item.state == "Verifying";
+        let verifying = container || in_verifying(item);
         // Whole hours rounded down, so an update stamped ahead of this
         // host's clock is a negative age and never stale.
         let age = stamp_epoch(&item.updated_at)
@@ -323,8 +326,8 @@ pub fn run(
         // A started container is still a started item: its lifecycle
         // findings stand beside `container-parked`.
         let started = item.state_type == "started"
-            && item.state != "Verifying"
-            && (item.state == "In Review" || age.is_some_and(|h| h >= i128::from(stale_hours)));
+            && !in_verifying(item)
+            && (in_review(item) || age.is_some_and(|h| h >= i128::from(stale_hours)));
         if started {
             let prs = pulls(gh, &settings.roots.project, &item.id);
             let evidence = match &prs {
@@ -335,7 +338,7 @@ pub fn run(
                 }
             };
             if let Some(prs) = evidence
-                && item.state == "In Review"
+                && in_review(item)
                 && prs.merged > 0
                 && prs.open == 0
                 && prs.unmerged == 0

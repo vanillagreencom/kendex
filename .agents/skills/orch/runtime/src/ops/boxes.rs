@@ -18,7 +18,7 @@ use serde::Deserialize;
 
 use crate::settings::Settings;
 use crate::verify::wire::{Nullable, Pull};
-use crate::watch::tracker::Quota;
+use crate::watch::tracker::{Quota, WORKFLOW_ROLES, WorkflowRoles};
 
 /// The heading the lane writes its evidence under, in the pull request
 /// body `submit-pr.md` § 2 step 3 builds.
@@ -318,9 +318,22 @@ fn settle(
         Ok(open) => open,
         Err(cause) => return unsettled(&format!("boxes-unticked cause={cause}")),
     };
-    let completed = issue.state.name == "Verifying" || issue.state.kind == "completed";
-    if open.is_empty() && completed {
-        return None;
+    if open.is_empty() {
+        if issue.state.kind == "completed" {
+            return None;
+        }
+        let roles = match run_linear(settings, "roles", &WORKFLOW_ROLES) {
+            Ok(out) if out.status.success() => {
+                serde_json::from_slice::<WorkflowRoles>(&out.stdout).ok()
+            }
+            Ok(_) | Err(_) => None,
+        };
+        let Some(roles) = roles else {
+            return unsettled("boxes-unticked cause=roles-unread");
+        };
+        if issue.state.name == roles.states.verifying {
+            return None;
+        }
     }
     let path = format!("repos/{}/pulls/{}", merged.repo, merged.pr);
     let pull = match crate::watch::github::handle(gh).object::<Pull>(TAG, &path) {
@@ -560,7 +573,7 @@ fn post_comment(settings: &Settings, run: &RunDir, item: &str, text: &str) -> &'
 
 #[allow(
     clippy::disallowed_methods,
-    reason = "the tracker calls for a merged item's boxes through the one runner: the close's item read, a completion and one comment"
+    reason = "the tracker calls for a merged item's boxes through the one runner: the close's item read, the team's role names, a completion and one comment"
 )]
 fn run_linear(
     settings: &Settings,
