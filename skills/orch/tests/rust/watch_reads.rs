@@ -361,6 +361,11 @@ fn quiet_audits(world: &mut World, repo: &str) {
         );
     }
     world.pulls(repo, Vec::new());
+    world.gh(&closed_page(repo, 1), json!({"body": []}));
+}
+
+fn closed_page(repo: &str, page: usize) -> String {
+    format!("repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}")
 }
 
 /// `quiet_audits` for the one repository most rows name.
@@ -418,7 +423,7 @@ fn set(kind: &str, identity: &str, value: &str) -> Change {
 /// row refuses with its cause key and field, and nothing of the pass moves:
 /// no line, no row, no call past the failed one.
 #[test]
-fn an_auth_failure_a_short_page_and_a_malformed_member_each_refuse_their_inventory() {
+fn an_auth_failure_and_malformed_members_each_refuse_their_inventory() {
     let clock = FakeClock::new();
     // (key, fields the refusal carries, the world's planted defect)
     type Fields = Vec<(&'static str, &'static str)>;
@@ -455,32 +460,6 @@ fn an_auth_failure_a_short_page_and_a_malformed_member_each_refuse_their_invento
             vec![("read", "statuses")],
             Box::new(|w| {
                 w.linear("statuses list", json!({"body": [{"name": "Todo"}]}));
-            }),
-        ),
-        (
-            "github-total-mismatch",
-            vec![("read", "merged-search")],
-            Box::new(|w| {
-                w.linear("statuses list", statuses());
-                w.linear("issues list", json!({"body": []}));
-                w.linear(
-                    "issues bulk-get",
-                    json!({"body": {"issues": {"nodes": [{"identifier": "KEN-1", "state": {"type": "started"}, "description": "", "children": {"nodes": []}}]}}}),
-                );
-                w.write_fleet(&json!({"issue_id": "oversee", "triaged": [], "launch_queue": [], "fleet_log": [],
-                    "lanes": [{"item": "KEN-1", "tracker": "linear", "repo": "owner/repo", "harness": "claude", "window": null, "host": null, "mail_root": "/w/KEN-1", "status": "stopped"}]}));
-                w.gh(
-                    "repos/owner/repo/pulls?state=closed&head=owner%3Aken-1&per_page=100&page=1",
-                    json!({"body": []}),
-                );
-                // The search says two results and hands over one, then an
-                // empty page: a short page.
-                let q = "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20%22KEN-1%22%20in%3Atitle%2Cbody%20merged%3A%3E%3D2026-08-15T09%3A00%3A00Z";
-                w.gh(&format!("{q}&per_page=100&page=1"), json!({"body": {"total_count": 2, "incomplete_results": false, "items": [{"number": 2, "pull_request": {"merged_at": "2026-10-02T00:00:00Z"}}]}}));
-                w.gh(
-                    &format!("{q}&per_page=100&page=2"),
-                    json!({"body": {"total_count": 2, "incomplete_results": false, "items": []}}),
-                );
             }),
         ),
         (
@@ -998,8 +977,10 @@ fn parked_merge_world() -> World {
         "repos/owner/repo/pulls?state=closed&head=owner%3Aken-1&per_page=100&page=1",
         json!({"body": [pull(7, "ken-1")]}),
     );
-    world.gh("search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20%22KEN-1%22%20in%3Atitle%2Cbody&per_page=100&page=1",
-        json!({"body": {"total_count": 0, "incomplete_results": false, "items": []}}));
+    world.gh(
+        &closed_page("owner/repo", 1),
+        json!({"body": [pull(7, "ken-1")]}),
+    );
     world.gh(
         "repos/owner/repo/pulls/8",
         json!({"body": pull(8, "dependency")}),
@@ -1050,7 +1031,7 @@ enum BranchRead {
 
 fn relaunched_branch_merge(recorded: Option<u64>, read: BranchRead) {
     let seen_open = read == BranchRead::Open;
-    let branch = "repos/owner/repo/pulls?state=all&head=owner%3Aken-3&per_page=100&page=1";
+    let closed = closed_page("owner/repo", 1);
     let mut world = World::new();
     quiet_github(&mut world);
     let relaunched_at = "2026-09-20T11:15:00Z";
@@ -1080,7 +1061,7 @@ fn relaunched_branch_merge(recorded: Option<u64>, read: BranchRead) {
             &wrapper,
             format!(
                 r#"#!/bin/sh
-if [ "${{1-}}" = api ] && [ "${{2-}}" = '{branch}' ]; then
+if [ "${{1-}}" = api ] && [ "${{2-}}" = '{closed}' ]; then
   mv '{new_attempt}' '{fleet}' || exit 1
 fi
 exec '{gh}' "$@"
@@ -1108,6 +1089,7 @@ exec '{gh}' "$@"
     if seen_open {
         first_read["state"] = json!("open");
         first_read["merged_at"] = Value::Null;
+        first_read["author_association"] = json!("OWNER");
     }
     let mut candidates = vec![old_merge, dependency];
     if let Some(number) = recorded {
@@ -1119,14 +1101,15 @@ exec '{gh}' "$@"
         );
         candidates.push(closed);
     }
-    candidates.push(first_read);
-    if !seen_open {
+    if seen_open {
         world.gh(
-            "repos/owner/repo/pulls?state=closed&head=owner%3Aken-3&per_page=100&page=1",
-            json!({"body": candidates}),
+            "repos/owner/repo/pulls?state=open&per_page=100&page=1",
+            json!({"body": [first_read]}),
         );
+    } else {
+        candidates.push(first_read);
     }
-    world.gh(branch, json!({"body": candidates}));
+    world.gh(&closed, json!({"body": candidates}));
     // Relaunch moves the park to pending_pr and refreshes session_since.
     let lane = &mut fleet["lanes"][0];
     lane.as_object_mut().unwrap().remove("parked");
@@ -1281,8 +1264,7 @@ fn a_parked_merge_is_still_reported_after_the_blocked_label_clears() {
 /// The recorded watch's answer on the merged fixture
 /// (`recorded/merged.lines`: #1 on the branch and #2 by title scope; #3 a
 /// fork, #4 a mention, #5 before the floor; nothing on the second pass).
-/// The two lines print once, in the recorded order; the search and the head
-/// list are each read once per repository.
+/// The two lines print once in the recorded order, from one closed list.
 #[test]
 fn the_merged_index_matches_the_released_recorded_lines() {
     let mut world = World::new();
@@ -1302,27 +1284,27 @@ fn the_merged_index_matches_the_released_recorded_lines() {
             "author_association": "NONE", "base": {"ref": "main", "sha": "0123456789abcdef0123456789abcdef01234567"}, "user": null,
             "head": {"sha": "0000000000000000000000000000000000000000", "ref": branch, "repo": {"full_name": format!("{owner}/repo"), "owner": {"login": owner, "type": "User"}}}})
     };
-    world.gh(
-        "repos/owner/repo/pulls?state=closed&head=owner%3Aken-1&per_page=100&page=1",
-        json!({"body": [pull(5, "ken-1", "owner", "old", "", "2026-08-01T00:00:00Z"), pull(1, "ken-1", "owner", "repair", "Closes KEN-1", "2026-10-01T00:00:00Z")]}),
+    let mut older_head = pull(
+        1,
+        "ken-1",
+        "owner",
+        "repair",
+        "Closes KEN-1",
+        "2026-10-01T00:00:00Z",
     );
-    let q = "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20%22KEN-1%22%20in%3Atitle%2Cbody%20merged%3A%3E%3D2026-08-15T09%3A00%3A00Z";
+    older_head["created_at"] = json!("2026-09-20T00:00:00Z");
+    let mut newer_head = pull(6, "ken-1", "owner", "follow-up", "", "2026-10-01T00:00:00Z");
+    newer_head["created_at"] = json!("2026-09-21T00:00:00Z");
     world.gh(
-        &format!("{q}&per_page=100&page=1"),
-        json!({"body": {"total_count": 3, "incomplete_results": false, "items": [
-        {"number": 4, "pull_request": {"merged_at": "2026-10-04T00:00:00Z"}},
-        {"number": 3, "pull_request": {"merged_at": "2026-10-03T00:00:00Z"}},
-        {"number": 2, "pull_request": {"merged_at": "2026-10-02T00:00:00Z"}}]}}),
+        &closed_page("owner/repo", 1),
+        json!({"body": [
+            pull(4, "other", "owner", "revert KEN-1", "", "2026-10-04T00:00:00Z"),
+            pull(3, "ken-1", "fork", "fix(KEN-1): fork", "", "2026-10-03T00:00:00Z"),
+            pull(2, "cloud-branch", "owner", "fix(KEN-1): repair", "", "2026-10-02T00:00:00Z"),
+            older_head, newer_head,
+            pull(5, "ken-1", "owner", "old", "", "2026-08-01T00:00:00Z"),
+        ]}),
     );
-    world.gh(
-        "repos/owner/repo/pulls/4",
-        json!({"body": pull(4, "other", "owner", "revert KEN-1", "", "2026-10-04T00:00:00Z")}),
-    );
-    world.gh(
-        "repos/owner/repo/pulls/3",
-        json!({"body": pull(3, "ken-1", "fork", "fix(KEN-1): fork", "", "2026-10-03T00:00:00Z")}),
-    );
-    world.gh("repos/owner/repo/pulls/2", json!({"body": pull(2, "cloud-branch", "owner", "fix(KEN-1): repair", "", "2026-10-02T00:00:00Z")}));
     let clock = FakeClock::new();
     let settings = world.settings(&[]);
     let shared = Shared::default();
@@ -1333,6 +1315,7 @@ fn the_merged_index_matches_the_released_recorded_lines() {
     assert_eq!(
         rendered(&first),
         vec![
+            "EVENT merged 6 ken-1 owner/repo",
             "EVENT merged 1 ken-1 owner/repo",
             "EVENT merged 2 ken-1 owner/repo"
         ],
@@ -1340,12 +1323,12 @@ fn the_merged_index_matches_the_released_recorded_lines() {
     );
     assert_eq!(
         baseline.get("merged", "KEN-1"),
-        Some("owner/repo#1@1790812800 owner/repo#2@1790899200")
+        Some("owner/repo#6@1790812800 owner/repo#1@1790812800 owner/repo#2@1790899200")
     );
     let calls = world.gh_calls();
     assert_eq!(
         calls.iter().filter(|c| c.contains("search/issues")).count(),
-        1,
+        0,
         "{calls:?}"
     );
     assert_eq!(
@@ -1371,8 +1354,540 @@ fn the_merged_index_matches_the_released_recorded_lines() {
             .unwrap()
             .merged
             .get("KEN-1"),
-        Some(&vec!["owner/repo#1".to_owned(), "owner/repo#2".to_owned()])
+        Some(&vec![
+            "owner/repo#6".to_owned(),
+            "owner/repo#1".to_owned(),
+            "owner/repo#2".to_owned()
+        ])
     );
+}
+
+/// The tracker duty's terminal close hits the shared search quota. The
+/// GitHub duty then publishes every merge and the independent audit line.
+#[test]
+fn a_github_pass_keeps_merge_and_audit_lines_with_search_quota_spent() {
+    let count = |item_count| {
+        let mut world = World::new();
+        quiet_github(&mut world);
+        let mut lanes: Vec<_> = (1..=item_count)
+            .map(|n| {
+                json!({
+                    "item": format!("KEN-{n}"), "tracker": "linear", "repo": "owner/repo",
+                    "harness": "claude", "status": "stopped", "mail_root": format!("/w/KEN-{n}"),
+                })
+            })
+            .collect();
+        lanes[0] = cycle_lane(&world, false);
+        world.write_fleet(&json!({"issue_id": "oversee", "lanes": lanes}));
+        world.linear("statuses list", statuses());
+        world.linear("issues list", json!({"body": []}));
+        let nodes: Vec<_> = (1..=item_count).map(|n| json!({
+            "identifier": format!("KEN-{n}"),
+            "state": {"type": if n == 1 { "completed" } else { "started" }},
+            "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []},
+        })).collect();
+        world.linear(
+            "issues bulk-get",
+            json!({"body": {"issues": {"nodes": nodes}}}),
+        );
+        world.gh(
+            "repos/owner/repo/pulls?state=closed&head=owner%3Aken-1&per_page=100&page=1",
+            json!({"body": []}),
+        );
+        world.gh(
+            "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20%22KEN-1%22%20in%3Atitle%2Cbody%20merged%3A%3E%3D2026-08-15T09%3A00%3A00Z&per_page=100&page=1",
+            json!({"exit": 1, "stderr": "gh: API rate limit exceeded for installation ID 123 (HTTP 403)"}),
+        );
+        let mut first: Vec<_> = (1000..1100)
+            .map(|n| {
+                let mut pull = merged_pull(n, "unrelated");
+                pull["updated_at"] = json!("2026-10-01T00:00:00Z");
+                pull
+            })
+            .collect();
+        for (index, cell) in first.iter_mut().take(item_count - 1).enumerate() {
+            let number = index as u64 + 1;
+            let mut pull = merged_pull(number, &format!("ken-{number}"));
+            pull["updated_at"] = json!("2026-10-01T00:00:00Z");
+            *cell = pull;
+        }
+        // Editing an old merge changes its update order, without changing its merge date.
+        first.last_mut().unwrap()["merged_at"] = json!("2026-07-31T00:00:00Z");
+        world.gh(&closed_page("owner/repo", 1), json!({"body": first}));
+        world.gh(
+            &closed_page("owner/repo", 2),
+            json!({"body": [
+                merged_pull(item_count as u64, &format!("ken-{item_count}"))
+            ]}),
+        );
+        world.gh(
+            "repos/owner/repo/issues?state=open&per_page=100&page=1",
+            json!({"body": [
+                {"number": 501, "state": "open", "title": "outside issue", "body": null,
+                "created_at": "2026-09-20T00:00:00Z", "user": null, "author_association": "NONE"}
+            ]}),
+        );
+        let mut baseline = Baseline::default();
+        let clock = FakeClock::new();
+        let ctx = world.context(world.settings(&[]), Some(SINCE));
+        let shared = ctx.shared.clone();
+        let mut tracker = tracker::body(ctx);
+        pass(&mut tracker, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
+        assert!(
+            baseline
+                .get(tracker::TERMINAL_CLOSE_ROW, "KEN-1")
+                .is_some_and(
+                    |row| row.starts_with("held|merged-unread") && row.contains("HTTP 403")
+                )
+        );
+        let before = world.gh_calls();
+        assert_eq!(
+            before
+                .iter()
+                .filter(|c| c.contains("search/issues"))
+                .count(),
+            1,
+            "{before:?}"
+        );
+        let mut body = github::body(world.github_context(
+            world.settings(&[]),
+            Some(SINCE),
+            &["owner/repo"],
+            shared,
+        ));
+        let result = pass_as(
+            Duty::GitHub,
+            &mut body,
+            &mut baseline,
+            &clock,
+            SINCE_EPOCH + 1000,
+        )
+        .unwrap();
+        let mut expected: Vec<_> = (1..=item_count)
+            .map(|n| format!("EVENT merged {n} ken-{n} owner/repo"))
+            .collect();
+        expected
+            .push("EVENT outside-contribution owner/repo#501 kind=issue author=ghost".to_owned());
+        assert_eq!(rendered(&result), expected);
+        let calls = world.gh_calls();
+        let calls = &calls[before.len()..];
+        let closed: Vec<_> = calls
+            .iter()
+            .filter(|c| c.contains("pulls?state=closed"))
+            .collect();
+        assert_eq!(closed.len(), 2, "{calls:?}");
+        assert!(
+            calls.iter().all(|call| !call.contains("search/issues")),
+            "{calls:?}"
+        );
+        calls.len()
+    };
+    assert_eq!(count(1), count(48));
+}
+
+#[test]
+fn unread_closed_history_keeps_confirmed_merges_and_independent_reads() {
+    for (case, malformed, expected_reads) in [("cap", false, 100), ("malformed", true, 2)] {
+        let mut world = World::new();
+        for repo in ["owner/repo", "other/repo"] {
+            quiet_audits(&mut world, repo);
+        }
+        world.write_fleet(&json!({"issue_id": "oversee", "lanes": [
+            {"item": "KEN-1", "repo": "owner/repo", "status": "stopped"},
+            {"item": "KEN-2", "repo": "other/repo", "status": "stopped"},
+            {"item": "KEN-3", "repo": "owner/repo", "status": "stopped"},
+            {"item": "KEN-7", "repo": "owner/repo", "status": "done", "cycle": {"repo": "owner/repo", "pr": 7}},
+            {"item": "KEN-8", "repo": "owner/repo", "status": "done", "cycle": {"repo": "owner/repo", "pr": 8}}
+        ]}));
+        let mut other = merged_pull(2, "ken-2");
+        other["head"]["repo"] =
+            json!({"full_name": "other/repo", "owner": {"login": "other", "type": "User"}});
+        world.gh(&closed_page("other/repo", 1), json!({"body": [other]}));
+        let audit = json!({"number": 501, "state": "open", "title": "outside issue", "body": null,
+            "created_at": "2026-09-20T00:00:00Z", "user": null, "author_association": "NONE"});
+        world.gh(
+            "repos/owner/repo/issues?state=open&per_page=100&page=1",
+            json!({"body": [audit]}),
+        );
+        world.gh(
+            "repos/owner/repo/pulls/8",
+            json!({"body": merged_pull(8, "other-branch")}),
+        );
+        let mut full: Vec<_> = (1000..1100).map(|n| merged_pull(n, "unrelated")).collect();
+        full[0] = merged_pull(1, "ken-1");
+        full[1] = merged_pull(7, "other-branch");
+        world.gh(&closed_page("owner/repo", 1), json!({"body": full}));
+        world.gh(
+            &closed_page("owner/repo", 2),
+            json!({"body": [{"number": 2}]}),
+        );
+
+        let shared = Shared::default();
+        shared.lock().unwrap().tracker = Some(tracker::TrackerInventory {
+            verifying: ["KEN-7", "KEN-8"]
+                .into_iter()
+                .map(|id| tracker::VerifyingItem {
+                    id: id.to_owned(),
+                    created_at: "2026-08-15T00:00:00Z".to_owned(),
+                    description: String::new(),
+                    priority: "-".to_owned(),
+                    container: false,
+                    blocked_by_open: Vec::new(),
+                })
+                .collect(),
+            ..tracker::TrackerInventory::default()
+        });
+        let mut ctx = world.github_context(
+            world.settings(&[]),
+            None,
+            &["owner/repo", "other/repo"],
+            shared.clone(),
+        );
+        let closed_calls = world.dir.path().join("closed-pages.log");
+        if !malformed {
+            let wrapper = world.dir.path().join("gh-history");
+            // Generate full, disjoint later pages without writing a large reply map.
+            let later = world.dir.path().join("history-page.json");
+            let unrelated: Vec<_> = (1000..1100).map(|n| merged_pull(n, "unrelated")).collect();
+            std::fs::write(&later, json!(unrelated).to_string()).unwrap();
+            write_executable(
+                &wrapper,
+                format!(
+                    r#"#!/bin/sh
+case "${{2-}}" in
+  'repos/owner/repo/pulls?state=closed&sort=updated&direction=desc&per_page=100&page='*)
+    page=${{2##*page=}}
+    echo "$page" >> '{closed_calls}'
+    if [ "$page" -gt 1 ]; then
+      exec jq --argjson page "$page" 'to_entries | map(.value | .number += 10000 * $page)' '{later}'
+    fi
+  ;;
+esac
+exec '{gh}' "$@"
+"#,
+                    closed_calls = closed_calls.display(),
+                    later = later.display(),
+                    gh = ctx.gh.display()
+                ),
+            );
+            ctx.gh = wrapper;
+        }
+        let mut baseline = Baseline::default();
+        baseline.apply(set(
+            github::MERGED_ROW,
+            "KEN-3",
+            "owner/repo#30@1790812800 other/repo#31@1790812800",
+        ));
+        let mut body = github::body(ctx);
+        let result = pass_as(
+            Duty::GitHub,
+            &mut body,
+            &mut baseline,
+            &FakeClock::new(),
+            SINCE_EPOCH + 1000,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered(&result),
+            [
+                "EVENT merged 1 ken-1 owner/repo",
+                "EVENT merged 2 ken-2 other/repo",
+                "EVENT outside-contribution owner/repo#501 kind=issue author=ghost",
+            ],
+            "{case}"
+        );
+        let expected = if malformed {
+            "github-response-invalid"
+        } else {
+            "github-capped"
+        };
+        assert!(
+            result
+                .failed
+                .is_some_and(|cause| cause.starts_with(&format!("refused {expected}:"))),
+            "{case}"
+        );
+        assert_eq!(
+            baseline.get(github::MERGED_ROW, "KEN-3"),
+            Some("owner/repo#30@1790812800 history-unread"),
+            "{case}"
+        );
+        assert!(
+            baseline
+                .get(github::MERGED_ROW, "KEN-1")
+                .unwrap()
+                .ends_with(" history-unread"),
+            "{case}"
+        );
+        let latest = shared.lock().unwrap();
+        let merged = &latest.github.as_ref().unwrap().merged;
+        assert_eq!(
+            merged.get("KEN-7"),
+            Some(&vec!["owner/repo#7".to_owned()]),
+            "{case}"
+        );
+        assert_eq!(
+            merged.get("KEN-8"),
+            Some(&vec!["owner/repo#8".to_owned()]),
+            "{case}"
+        );
+        let calls = world.gh_calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call == "api repos/owner/repo/pulls/7"),
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| *call == "api repos/owner/repo/pulls/8")
+                .count(),
+            1,
+            "{calls:?}"
+        );
+        if malformed {
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.contains("owner/repo/pulls?state=closed"))
+                    .count(),
+                expected_reads,
+                "{calls:?}"
+            );
+        } else {
+            let numbers: Vec<_> = (1..=expected_reads).map(|page| page.to_string()).collect();
+            assert_eq!(lines(&closed_calls), numbers);
+        }
+    }
+}
+
+#[test]
+fn dependency_relaunches_share_candidate_pages() {
+    if !isolated_row("dependency_relaunches_share_candidate_pages") {
+        return;
+    }
+    for (count, unread) in [
+        (1, None),
+        (48, None),
+        (1, Some("closed")),
+        (1, Some("open")),
+    ] {
+        let mut world = World::new();
+        quiet_github(&mut world);
+        let lanes: Vec<_> = (1..=count)
+            .map(|n| {
+                json!({
+                    "item": format!("KEN-{n}"), "status": "running", "repo": "owner/repo",
+                    "session_since": "2026-09-20T11:15:00Z",
+                    "pending_pr": {"until_pr": 999, "repo": "owner/repo", "head": "old"},
+                })
+            })
+            .collect();
+        world.write_fleet(&json!({"issue_id": "oversee", "lanes": lanes}));
+        world.gh(
+            "repos/owner/repo/pulls/999",
+            json!({"body": merged_pull(999, "dependency")}),
+        );
+        let mut open = merged_pull(100, "ken-1");
+        open["state"] = json!("open");
+        open["merged_at"] = Value::Null;
+        open["author_association"] = json!("OWNER");
+        const OPEN: &str = "repos/owner/repo/pulls?state=open&per_page=100&page=1";
+        let second = closed_page("owner/repo", 2);
+        match unread {
+            Some("open") => {
+                world.gh(OPEN, json!({"exit": 1, "stderr": "gh: HTTP 502"}));
+                world.gh("repos/owner/repo/issues?state=open&per_page=100&page=1", json!({"body": [
+                    {"number": 501, "state": "open", "title": "outside issue", "body": null,
+                     "created_at": "2026-09-20T00:00:00Z", "user": null, "author_association": "NONE"}
+                ]}));
+            }
+            Some("closed") => {
+                world.gh(&second, json!({"exit": 1, "stderr": "gh: HTTP 502"}));
+            }
+            None => {
+                let mut outsider = merged_pull(200, "outside-change");
+                outsider["state"] = json!("open");
+                outsider["merged_at"] = Value::Null;
+                outsider["user"] = json!({"login": "fixture-visitor", "type": "User"});
+                world.gh(
+                    "repos/owner/repo/collaborators/fixture-visitor/permission",
+                    json!({"exit": 1, "stderr": "gh: HTTP 404"}),
+                );
+                world.gh(OPEN, json!({"body": [open, outsider]}));
+            }
+            Some(other) => panic!("unknown fixture case {other}"),
+        }
+        let mut closed: Vec<_> = (1..=count)
+            .map(|n| merged_pull(n, &format!("ken-{n}")))
+            .collect();
+        if unread == Some("closed") {
+            closed.extend((101..200).map(|n| merged_pull(n, "other")));
+        }
+        world.gh(&closed_page("owner/repo", 1), json!({"body": closed}));
+        let settings = world.settings(&[]);
+        let mut body =
+            github::body(world.github_context(settings, None, &["owner/repo"], Shared::default()));
+        let mut baseline = Baseline::default();
+        baseline.apply(set("outside-contribution", "owner/repo#300", "pr old-head"));
+        let original_pending = world.fleet()["lanes"][0]["pending_pr"].clone();
+        let result = pass_as(
+            Duty::GitHub,
+            &mut body,
+            &mut baseline,
+            &FakeClock::new(),
+            SINCE_EPOCH + 1000,
+        )
+        .unwrap();
+        if let Some(unread) = unread {
+            let cause = result.failed.as_deref().unwrap();
+            let path = if unread == "open" { OPEN } else { &second };
+            assert!(
+                cause.contains(path) && cause.contains("HTTP 502"),
+                "{cause}"
+            );
+            assert_eq!(world.fleet()["lanes"][0]["pending_pr"], original_pending);
+            if unread == "open" {
+                assert_eq!(
+                    rendered(&result),
+                    ["EVENT outside-contribution owner/repo#501 kind=issue author=ghost"]
+                );
+                assert_eq!(
+                    baseline.get("outside-contribution", "owner/repo#300"),
+                    Some("pr old-head")
+                );
+            } else {
+                assert!(result.events.is_empty(), "{:?}", rendered(&result));
+            }
+            assert_eq!(
+                world
+                    .gh_calls()
+                    .iter()
+                    .filter(|call| call.contains(OPEN))
+                    .count(),
+                1
+            );
+            continue;
+        }
+        assert!(result.failed.is_none(), "{:?}", result.failed);
+        let mut expected: Vec<_> = (2..=count)
+            .map(|n| format!("EVENT merged {n} ken-{n} owner/repo"))
+            .collect();
+        let head = "0".repeat(40);
+        expected.push(format!(
+            "EVENT outside-contribution owner/repo#200 kind=pr author=fixture-visitor head={head}"
+        ));
+        assert_eq!(rendered(&result), expected);
+        let saved = world.fleet();
+        assert_eq!(saved["lanes"][0]["pending_pr"]["pr"], 100);
+        for n in 2..=count {
+            assert_eq!(saved["lanes"][n as usize - 1]["pending_pr"]["pr"], n);
+        }
+        let calls = world.gh_calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.contains("/pulls?state=closed"))
+                .count(),
+            1,
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.contains("/pulls?state=open"))
+                .count(),
+            1,
+            "{calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|call| !call.contains("search/issues") && !call.contains("&head=")),
+            "{calls:?}"
+        );
+    }
+}
+
+#[test]
+fn recorded_only_verifying_landings_start_one_shared_list() {
+    for (count, mixed) in [(1, false), (48, false), (3, true)] {
+        let mut world = World::new();
+        quiet_github(&mut world);
+        let lanes: Vec<_> = (1..=count)
+            .map(|n| {
+                json!({
+                    "item": format!("KEN-{n}"), "repo": "owner/repo", "status": "done",
+                    "cycle": {"repo": "owner/repo", "pr": n},
+                })
+            })
+            .collect();
+        world.write_fleet(&json!({"issue_id": "oversee", "lanes": lanes}));
+        let mut page: Vec<_> = (1..=count).map(|n| merged_pull(n, "unrelated")).collect();
+        for row in &page {
+            world.gh(
+                &format!("repos/owner/repo/pulls/{}", row["number"]),
+                json!({"body": row}),
+            );
+        }
+        if mixed {
+            page[0]["merged_at"] = Value::Null;
+            page.pop();
+            world.gh(
+                "repos/owner/repo/pulls/1",
+                json!({"exit": 1, "stderr": "gh: HTTP 502"}),
+            );
+        }
+        page.extend((page.len() as u64..100).map(|n| merged_pull(1000 + n, "other")));
+        world.gh(&closed_page("owner/repo", 1), json!({"body": page}));
+        let shared = Shared::default();
+        shared.lock().unwrap().tracker = Some(tracker::TrackerInventory {
+            verifying: (1..=count)
+                .map(|n| tracker::VerifyingItem {
+                    id: format!("KEN-{n}"),
+                    created_at: "2026-08-15T00:00:00Z".to_owned(),
+                    description: String::new(),
+                    priority: "-".to_owned(),
+                    container: false,
+                    blocked_by_open: Vec::new(),
+                })
+                .collect(),
+            ..tracker::TrackerInventory::default()
+        });
+        let ctx = world.github_context(world.settings(&[]), None, &["owner/repo"], shared.clone());
+        let result = pass_as(
+            Duty::GitHub,
+            &mut github::body(ctx),
+            &mut Baseline::default(),
+            &FakeClock::new(),
+            SINCE_EPOCH + 1000,
+        )
+        .unwrap();
+        assert!(result.failed.is_none(), "{:?}", result.failed);
+        let latest = shared.lock().unwrap();
+        let inventory = latest.github.as_ref().unwrap();
+        assert!(inventory.merge_unread.is_empty());
+        for n in 1..=count {
+            let item = format!("KEN-{n}");
+            if mixed && n == 1 {
+                assert!(!inventory.merged.contains_key(&item));
+            } else {
+                assert_eq!(inventory.merged[&item], [format!("owner/repo#{n}")]);
+            }
+        }
+        let calls = world.gh_calls();
+        let reads: Vec<_> = calls
+            .iter()
+            .filter(|call| call.contains("/pulls?state=closed") || call.contains("/pulls/"))
+            .map(String::as_str)
+            .collect();
+        let mut expected = vec![format!("api {}", closed_page("owner/repo", 1))];
+        if mixed {
+            expected.push("api repos/owner/repo/pulls/3".to_owned());
+        }
+        assert_eq!(reads, expected, "{calls:?}");
+    }
 }
 
 /// The Verifying items no live lane carries, through the real tracker,
@@ -1389,7 +1904,8 @@ fn a_verifying_item_no_live_lane_carries_reads_its_landing() {
     const BOX: &str = "## Done when\n- [ ] Post-merge: Read health; Where: service; Why after merge: live release; Deadline: +72h";
     let mut world = World::new();
     world.write_fleet(&json!({"issue_id": "oversee", "triaged": [], "launch_queue": [], "fleet_log": [],
-        "lanes": [{"item": "KEN-3", "tracker": "linear", "repo": "owner/repo", "harness": "claude", "window": null, "host": null,
+        "lanes": [{"item": "KEN-1", "tracker": "linear", "repo": "owner/repo", "status": "running"},
+        {"item": "KEN-3", "tracker": "linear", "repo": "owner/repo", "harness": "claude", "window": null, "host": null,
             "mail_root": "/w/KEN-3", "launched_at": "2026-09-20T00:00:00Z", "status": "done",
             "cycle": {"pr": 7, "repo": "Owner/Repo"},
             "carried": [{"item": "KEN-4", "tracker": "linear", "at": "2026-09-20T01:00:00Z"}]}]}));
@@ -1408,11 +1924,12 @@ fn a_verifying_item_no_live_lane_carries_reads_its_landing() {
     };
     world.linear(
         "issues list",
-        json!({"body": [verifying("KEN-2"), verifying("KEN-3"), verifying("KEN-4")]}),
+        json!({"body": [verifying("KEN-1"), verifying("KEN-2"), verifying("KEN-3"), verifying("KEN-4")]}),
     );
     world.linear(
         "issues bulk-get",
         json!({"body": {"issues": {"nodes": [
+            {"identifier": "KEN-1", "state": {"type": "started"}, "children": {"nodes": []}},
             {"identifier": "KEN-2", "state": {"type": "started"}, "children": {"nodes": []}},
             {"identifier": "KEN-3", "state": {"type": "started"}, "children": {"nodes": []}},
             {"identifier": "KEN-4", "state": {"type": "started"}, "children": {"nodes": []}}
@@ -1424,46 +1941,53 @@ fn a_verifying_item_no_live_lane_carries_reads_its_landing() {
             "author_association": "NONE", "base": {"ref": "main", "sha": "0123456789abcdef0123456789abcdef01234567"}, "user": null,
             "head": {"sha": "0000000000000000000000000000000000000000", "ref": branch, "repo": {"full_name": "owner/repo", "owner": {"login": "owner", "type": "User"}}}}})
     };
-    let search = "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20merged%3A%3E%3D2026-09-20T00%3A00%3A00Z%20%28%28head%3Aken-2%20OR%20%22KEN-2%22%29%29%20in%3Atitle%2Cbody&per_page=100&page=1";
-    world.gh(
-        search,
-        json!({"body": {"total_count": 2, "incomplete_results": false, "items": [
-            {"number": 9, "pull_request": {}}, {"number": 8, "pull_request": {}}]}}),
+    let parent = pull(
+        9,
+        "ken-1",
+        "feat(KEN-1): bundle",
+        "## Completed Issues\n  - Closes KEN-2 - child\n",
+        "2026-10-01T00:00:00Z",
     );
-    world.gh(
-        "repos/owner/repo/pulls/9",
-        pull(
-            9,
-            "ken-1",
-            "feat(KEN-1): bundle",
-            "## Completed Issues\n  - Closes KEN-2 - child\n",
-            "2026-10-01T00:00:00Z",
-        ),
+    let note = pull(
+        8,
+        "claude/notes",
+        "chore: notes",
+        "Follow-up to KEN-2.",
+        "2026-10-01T06:00:00Z",
     );
+    let recorded = pull(7, "claude/descriptive", "work", "", "2026-09-30T00:00:00Z");
+    let first = pull(10, "ken-1", "work", "", "2026-10-02T00:00:00Z");
+    let mut page: Vec<_> = (1000..1100)
+        .map(|n| {
+            let mut pull = merged_pull(n, "unrelated");
+            pull["updated_at"] = json!("2026-10-01T00:30:00Z");
+            pull
+        })
+        .collect();
+    page[0] = first["body"].clone();
+    page[0]["updated_at"] = json!("2026-10-02T00:00:00Z");
+    page[1] = note["body"].clone();
+    page[1]["updated_at"] = json!("2026-10-01T06:00:00Z");
+    world.gh(&closed_page("owner/repo", 1), json!({"body": page}));
     world.gh(
-        "repos/owner/repo/pulls/8",
-        pull(
-            8,
-            "claude/notes",
-            "chore: notes",
-            "Follow-up to KEN-2.",
-            "2026-10-01T06:00:00Z",
-        ),
+        &closed_page("owner/repo", 2),
+        json!({"body": [parent["body"], recorded["body"]]}),
     );
-    world.gh(
-        "repos/owner/repo/pulls/7",
-        pull(7, "claude/descriptive", "work", "", "2026-09-30T00:00:00Z"),
-    );
+    world.gh("repos/owner/repo/pulls/9", parent.clone());
+    world.gh("repos/owner/repo/pulls/7", recorded);
+    world.gh("repos/owner/repo/pulls/10", first);
     let clock = FakeClock::new();
     let settings = world.settings(&[]);
     let ctx = world.context(settings.clone(), None);
     let shared = ctx.shared.clone();
     let mut tracker = tracker::body(ctx);
-    let mut github =
-        github::body(world.github_context(settings.clone(), None, &["owner/repo"], shared.clone()));
+    let mut github_context =
+        world.github_context(settings.clone(), None, &["owner/repo"], shared.clone());
+    github_context.since = agent_runtime::clock::epoch_secs("2026-10-01T01:00:00Z");
+    let mut github = github::body(github_context);
     let lines_slot = verifying::Lines::default();
     let mut verification = verifying::body(verifying::Context {
-        settings,
+        settings: settings.clone(),
         gh: world.dir.path().join("gh"),
         shared: shared.clone(),
         lines: lines_slot.clone(),
@@ -1471,11 +1995,8 @@ fn a_verifying_item_no_live_lane_carries_reads_its_landing() {
     let mut baseline = Baseline::default();
     pass(&mut tracker, &mut baseline, &clock, NOW).unwrap();
     let read = pass_as(Duty::GitHub, &mut github, &mut baseline, &clock, NOW).unwrap();
-    assert_eq!(rendered(&read), Vec::<String>::new());
-    assert_eq!(
-        baseline.identities(github::MERGED_ROW),
-        Vec::<String>::new()
-    );
+    assert_eq!(rendered(&read), ["EVENT merged 10 ken-1 owner/repo"]);
+    assert_eq!(baseline.identities(github::MERGED_ROW), ["KEN-1"]);
     let merged = shared
         .lock()
         .unwrap()
@@ -1498,9 +2019,19 @@ fn a_verifying_item_no_live_lane_carries_reads_its_landing() {
         "the joined KEN-4 lands with its lane's pull request: {merged:?}"
     );
     let calls = world.gh_calls();
-    assert_eq!(
-        calls.iter().filter(|c| c.contains("search/issues")).count(),
-        1,
+    let pages: Vec<_> = calls
+        .iter()
+        .filter(|call| call.contains("pulls?state=closed"))
+        .collect();
+    assert_eq!(pages.len(), 2, "{calls:?}");
+    for (index, call) in pages.iter().enumerate() {
+        assert!(
+            call.contains(&closed_page("owner/repo", index + 1)),
+            "{call}"
+        );
+    }
+    assert!(
+        calls.iter().all(|call| !call.contains("search/issues")),
         "{calls:?}"
     );
     pass_as(
@@ -1524,6 +2055,60 @@ fn a_verifying_item_no_live_lane_carries_reads_its_landing() {
             "{id}: {said:?}"
         );
     }
+
+    // Start the watch without a floor. The visible carried and uncarried
+    // merges cannot settle their latest-merge boxes when page two fails.
+    page[2] = parent["body"].clone();
+    page[2]["updated_at"] = json!("2026-10-01T00:45:00Z");
+    world.gh(&closed_page("owner/repo", 1), json!({"body": page}));
+    world.gh(
+        &closed_page("owner/repo", 2),
+        json!({"exit": 1, "stderr": "gh: HTTP 502"}),
+    );
+    let mut github =
+        github::body(world.github_context(settings, None, &["owner/repo"], shared.clone()));
+    let read = pass_as(Duty::GitHub, &mut github, &mut baseline, &clock, NOW + 60).unwrap();
+    assert!(read.failed.is_some_and(|cause| cause.contains("HTTP 502")));
+    {
+        let latest = shared.lock().unwrap();
+        let inventory = latest.github.as_ref().unwrap();
+        assert_eq!(
+            inventory.merge_unread,
+            ["KEN-1".to_owned(), "KEN-2".to_owned()].into()
+        );
+        assert_eq!(inventory.merged["KEN-1"], ["owner/repo#10", "owner/repo#9"]);
+        assert_eq!(inventory.merged["KEN-2"], ["owner/repo#9"]);
+        assert_eq!(inventory.merged["KEN-3"], ["owner/repo#7"]);
+    }
+    let prior = "box=1 deadline=2026-10-04T00:00:00Z read=met";
+    baseline.apply(set(verifying::DEADLINE_ROW, "KEN-2", prior));
+    let before = world.gh_calls().len();
+    pass_as(
+        Duty::Verification,
+        &mut verification,
+        &mut baseline,
+        &clock,
+        NOW + 60,
+    )
+    .unwrap();
+    assert_eq!(baseline.get(verifying::DEADLINE_ROW, "KEN-2"), Some(prior));
+    let said = lines_slot.lock().unwrap();
+    assert!(
+        said.iter()
+            .any(|line| line.starts_with("verifying KEN-3 box=1 ")),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .all(|line| !line.starts_with("verifying KEN-1 ")
+                && !line.starts_with("verifying KEN-2 ")),
+        "{said:?}"
+    );
+    assert!(
+        world.gh_calls()[before..]
+            .iter()
+            .all(|call| !call.contains("/pulls/9") && !call.contains("/pulls/10"))
+    );
 }
 
 /// A stopped lane whose item is Done with every box checked gets one
@@ -1948,6 +2533,7 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
             "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20%22KEN-1%22%20in%3Atitle%2Cbody&per_page=100&page=1",
             json!({"body": {"total_count": 0, "incomplete_results": false, "items": []}}),
         );
+        world.gh(&closed_page("owner/repo", 1), json!({"body": listed}));
         world.gh("graphql number=7 cursor=", timeline_seven());
         if replacement {
             let mut closed = merged_pull(5, "ken-1");
@@ -1957,6 +2543,10 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
             world.gh("repos/owner/repo/pulls/6", json!({"body": dependency}));
             world.gh(
                 "repos/owner/repo/pulls?state=all&head=owner%3Aken-1&per_page=100&page=1",
+                json!({"body": [closed, dependency, merged_pull(7, "ken-1")]}),
+            );
+            world.gh(
+                &closed_page("owner/repo", 1),
                 json!({"body": [closed, dependency, merged_pull(7, "ken-1")]}),
             );
             let mut github = github::body(world.github_context(
@@ -2782,7 +3372,14 @@ fn verification_retries_supersession_after_done_removes_the_item_from_inventory(
         let baseline_path = world.dir.path().join("baseline-restart.json");
         baseline.store(&baseline_path).unwrap();
         let mut baseline = Baseline::load(&baseline_path).unwrap();
-        shared.lock().unwrap().tracker = Some(tracker::TrackerInventory::default());
+        {
+            let mut latest = shared.lock().unwrap();
+            latest.tracker = Some(tracker::TrackerInventory::default());
+            latest.github = Some(github::Inventory {
+                merge_unread: ["KEN-1".to_owned()].into(),
+                ..github::Inventory::default()
+            });
+        }
         world.linear(
             "issues complete",
             json!({"exit":1,"stderr":format!("{children}\n")}),
@@ -4189,8 +4786,6 @@ fn a_watch_with_no_repo_flag_reports_its_lanes_repository_alerts_or_names_none()
         "repos/owner/repo/pulls?state=closed&head=owner%3Aken-1&per_page=100&page=1",
         json!({"body": []}),
     );
-    world.gh("search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20%22KEN-1%22%20in%3Atitle%2Cbody&per_page=100&page=1",
-        json!({"body": {"total_count": 0, "incomplete_results": false, "items": []}}));
     let token = plant_token(&world, "ghs_fixture_overseer");
     world.gh(
         "repos/owner/repo/dependabot/alerts?state=open&per_page=100",
@@ -4801,12 +5396,8 @@ fn an_unreadable_job_log_is_one_unread_item_and_the_pass_goes_on() {
         world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [{"identifier": "KEN-1", "state": {"type": "started"}, "description": "", "children": {"nodes": []}}]}}}));
         quiet_github(&mut world);
         world.gh(
-            "repos/owner/repo/pulls?state=closed&head=owner%3Aken-1&per_page=100&page=1",
-            json!({ "body": [merged_pull(1, "ken-1")] }),
-        );
-        world.gh(
-            "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20%22KEN-1%22%20in%3Atitle%2Cbody%20merged%3A%3E%3D2026-08-15T09%3A00%3A00Z&per_page=100&page=1",
-            json!({"body": {"total_count": 0, "incomplete_results": false, "items": []}}),
+            &closed_page("owner/repo", 1),
+            json!({"body": [merged_pull(1, "ken-1")]}),
         );
         let runs = vec![
             refresh_run(701, t2, "failure"),
@@ -5500,6 +6091,10 @@ fn a_due_check_is_read_through_its_job_and_only_a_met_reading_completes_its_box(
         let settings = world.settings(&[]);
         let ctx = world.context(settings.clone(), None);
         let shared = ctx.shared.clone();
+        shared.lock().unwrap().github = Some(github::Inventory {
+            merge_unread: ["KEN-1".to_owned()].into(),
+            ..github::Inventory::default()
+        });
         let mut tracker = tracker::body(ctx);
         let lines_slot = verifying::Lines::default();
         let mut verification = verifying::body(verifying::Context {
@@ -5652,34 +6247,21 @@ fn a_github_items_post_merge_boxes_are_judged_and_its_issue_closes_at_the_last()
         world.gh("repos/owner/repo/issues/7", json!({ "body": got }));
     };
     plant_issue(&mut world, Some(BODY));
-    let found = |numbers: &[u64]| {
-        let items: Vec<Value> = numbers
-            .iter()
-            .map(|n| json!({"number": n, "pull_request": {}}))
-            .collect();
-        json!({"body": {"total_count": items.len(), "incomplete_results": false, "items": items}})
-    };
-    // Both issues' landings are read, and the outside one's alone while the
-    // other is closed: it is said, not judged.
-    world.gh(
-        "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20merged%3A%3E%3D2026-09-20T00%3A00%3A00Z%20%28%28head%3Aissue-8%20OR%20%22issue-8%22%29%29%20in%3Atitle%2Cbody&per_page=100&page=1",
-        found(&[13]),
-    );
-    world.gh(
-        "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20merged%3A%3E%3D2026-09-20T00%3A00%3A00Z%20%28%28head%3Aissue-7%20OR%20%22issue-7%22%29%20OR%20%28head%3Aissue-8%20OR%20%22issue-8%22%29%29%20in%3Atitle%2Cbody&per_page=100&page=1",
-        found(&[12, 13]),
-    );
+    let mut pulls = Vec::new();
     for (number, item) in [(12, 7), (13, 8)] {
+        let mut pull = merged_pull(number, &format!("issue-{item}"));
+        pull["title"] = json!(format!("fix(issue-{item}): the item"));
+        pull["body"] = json!(format!("Refs #{item}"));
+        pull["merged_at"] = json!("2026-10-01T00:00:00Z");
+        pull["merge_commit_sha"] = json!(MERGE);
+        pull["author_association"] = json!("OWNER");
         world.gh(
             &format!("repos/owner/repo/pulls/{number}"),
-            json!({"body": {"number": number, "state": "closed", "title": format!("fix(issue-{item}): the item"),
-                "body": format!("Refs #{item}"), "merged_at": "2026-10-01T00:00:00Z", "merge_commit_sha": MERGE,
-                "author_association": "OWNER",
-                "base": {"ref": "main", "sha": "0123456789abcdef0123456789abcdef01234567"}, "user": null,
-                "head": {"sha": "0000000000000000000000000000000000000000", "ref": format!("issue-{item}"),
-                    "repo": {"full_name": "owner/repo", "owner": {"login": "owner", "type": "User"}}}}}),
+            json!({"body": pull}),
         );
+        pulls.push(pull);
     }
+    world.gh(&closed_page("owner/repo", 1), json!({"body": pulls}));
     let job = |completed: &str| {
         json!({"body": {"id": 77, "run_id": 5, "name": "perf",
             "head_sha": "0000000000000000000000000000000000000000", "status": "completed",
@@ -5850,6 +6432,38 @@ fn a_github_items_post_merge_boxes_are_judged_and_its_issue_closes_at_the_last()
         &format!("repos/owner/repo/compare/{MERGE}...v1.0"),
         json!({"body": {"status": "ahead"}}),
     );
+    // The older merge can prove a release write only if it is the latest.
+    // The unread next page could contain a later, less recently edited PR.
+    let before = baseline
+        .get(verifying::DEADLINE_ROW, "owner/repo#7")
+        .map(str::to_owned);
+    let mut visible: Vec<_> = (100..200).map(|n| merged_pull(n, "other")).collect();
+    visible[0] = pulls[0].clone();
+    world.gh(&closed_page("owner/repo", 1), json!({"body": visible}));
+    world.gh(
+        &closed_page("owner/repo", 2),
+        json!({"exit": 1, "stderr": "gh: HTTP 502"}),
+    );
+    assert_eq!(read_github(&mut baseline, LATER + 30).unwrap(), 0);
+    pass_as(
+        Duty::Verification,
+        &mut verification,
+        &mut baseline,
+        &clock,
+        LATER + 30,
+    )
+    .unwrap();
+    assert_eq!(
+        writes(&world).len(),
+        3,
+        "partial merge history cannot settle the release"
+    );
+    assert_eq!(
+        baseline.get(verifying::DEADLINE_ROW, "owner/repo#7"),
+        before.as_deref()
+    );
+    world.gh(&closed_page("owner/repo", 1), json!({"body": pulls}));
+    assert_eq!(read_github(&mut baseline, LATER + 60).unwrap(), 0);
     pass_as(
         Duty::Verification,
         &mut verification,
@@ -5998,6 +6612,34 @@ fn a_github_items_post_merge_boxes_are_judged_and_its_issue_closes_at_the_last()
         LATER + 300,
     )
     .unwrap();
+    let owed = baseline
+        .get(verifying::DEADLINE_ROW, "owner/repo#7")
+        .unwrap()
+        .to_owned();
+    world.gh(
+        &closed_page("owner/repo", 1),
+        json!({"exit": 1, "stderr": "gh: HTTP 502"}),
+    );
+    assert_eq!(read_github(&mut baseline, LATER + 330).unwrap(), 0);
+    pass_as(
+        Duty::Verification,
+        &mut verification,
+        &mut baseline,
+        &clock,
+        LATER + 330,
+    )
+    .unwrap();
+    assert_eq!(
+        writes(&world).len(),
+        5,
+        "unread landing cannot retry settlement"
+    );
+    assert_eq!(
+        baseline.get(verifying::DEADLINE_ROW, "owner/repo#7"),
+        Some(owed.as_str())
+    );
+    world.gh(&closed_page("owner/repo", 1), json!({"body": pulls}));
+    assert_eq!(read_github(&mut baseline, LATER + 360).unwrap(), 0);
     world.gh("PATCH repos/owner/repo/issues/7", json!({"body": {}}));
     pass_as(
         Duty::Verification,

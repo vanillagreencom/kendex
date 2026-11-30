@@ -7600,13 +7600,13 @@ fn a_merge_before_the_launch_leaves_a_working_hosted_lane_open() {
     let since = "2026-09-20T10:00:00Z";
     world.plant_gh(json!({
         "repos/o/r/actions/workflows?per_page=100&page=1": {"body": {"total_count": 0, "workflows": []}},
-        "repos/o/r/pulls?state=closed&head=o%3Aissue-1&per_page=100&page=1": {"body": [{
+        "repos/o/r/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=1": {"body": [{
             "number": 7, "state": "closed", "title": "work", "merged_at": "2026-09-20T11:20:00Z",
+            "updated_at": "2026-09-20T11:20:00Z",
             "body": "", "author_association": "NONE", "merge_commit_sha": null, "user": null,
             "head": {"sha": "h2", "ref": "issue-1", "repo": {"full_name": "o/r", "owner": {"login": "o", "type": "User"}}},
             "base": {"ref": "main", "sha": "b1"}
         }]},
-        "search/issues?q=repo%3Ao%2Fr%20is%3Apr%20is%3Amerged%20%22issue-1%22%20in%3Atitle%2Cbody%20merged%3A%3E%3D2026-09-20T10%3A00%3A00Z&per_page=100&page=1": {"body": {"total_count": 0, "incomplete_results": false, "items": []}},
         "graphql number=7 cursor=": pull_seven_timeline(),
     }));
     lane_driver!(server, fleet, readers, driver);

@@ -7,19 +7,20 @@
 //! login whose collaborator permission is admin, maintain or write, read
 //! once per pass per repository and login; every other author is outside,
 //! a login the permission read answers 404 among them. A failed list or a
-//! line the pass cannot read is a refusal, never an empty one
-//! (`:102`, `:107`); a failed permission read is no verdict (`:65`).
+//! line the pass cannot read is a refusal. If dependency discovery already
+//! reported a shared open-pull failure, the prior pull rows stand and the
+//! issue list can still be audited. A failed permission read is no verdict.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
 use crate::error::Result;
 use crate::settings::{Audit, Settings};
-use crate::verify::wire::{Issue, Nullable, Pull, User};
+use crate::verify::wire::{Issue, Nullable, User};
 use crate::watch::{Baseline, Change, Event, Produced};
 
-use super::github::refused;
+use super::github::{OpenPulls, refused};
 use crate::verify::Gh;
 
 /// Baseline row kind: `<repo>#<number>` to `pr <head>` or `issue`.
@@ -130,6 +131,7 @@ pub(super) fn pass(
     settings: &Settings,
     repos: &[String],
     baseline: &Baseline,
+    open: &mut OpenPulls,
     produced: &mut Produced,
 ) -> Result<()> {
     if settings.watch.get()?.external_triage == Audit::Off {
@@ -137,12 +139,18 @@ pub(super) fn pass(
     }
     let mut verdicts = BTreeMap::new();
     let mut keys: Vec<String> = Vec::new();
+    let mut unread_pulls = BTreeSet::new();
     for (i, repo) in repos.iter().enumerate() {
         let mut listed: Vec<Listed> = Vec::new();
-        let pulls_path = format!("repos/{repo}/pulls?state=open");
-        let pulls: Vec<Pull> = match gh.list("outside-pulls", &pulls_path) {
-            Ok(Some(pulls)) => pulls,
-            Ok(None) => return Err(list_failed(repo, "pulls", "HTTP 404")),
+        let already_reported = open.previously_failed(repo);
+        let pulls = match open.get(gh, repo)? {
+            Ok(pulls) => pulls.as_slice(),
+            Err(_) if already_reported => {
+                // Replacement already reported this shared failure. Hold
+                // the repository's PR rows and still audit its issues.
+                unread_pulls.insert(repo.as_str());
+                &[]
+            }
             Err(cause) => return Err(list_failed(repo, "pulls", &cause.to_string())),
         };
         for pull in pulls {
@@ -220,7 +228,13 @@ pub(super) fn pass(
         }
     }
     for identity in baseline.identities(ROW) {
-        if !keys.contains(&identity) {
+        let held = identity.rsplit_once('#').is_some_and(|(repo, _)| {
+            unread_pulls.contains(repo)
+                && baseline
+                    .get(ROW, &identity)
+                    .is_some_and(|row| row.starts_with("pr "))
+        });
+        if !held && !keys.contains(&identity) {
             produced.changes.push(Change::Clear {
                 kind: ROW.to_owned(),
                 identity,

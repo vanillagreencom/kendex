@@ -6,14 +6,13 @@
 //! and their budget warnings, the reducer pass (`pr_watch`), the outside
 //! contributions (`outside`), the security alerts (`security`) and the
 //! GitHub items the verification judges (`issue_items`), each
-//! read once per pass through `gh api` via the one runner, decoded at the
+//! read through `gh api` via the one runner, decoded at the
 //! boundary in the verify module's wire forms (`T`, `Optional<T>`,
 //! `Nullable<T>`), and paginated with the page set's
-//! total checked against what arrived. A failed call, a malformed member
-//! or a page set that disagrees with its total refuses the inventory with
-//! its cause and never reads as an empty one; the refusal is
-//! this duty's, printed as `watch-step-failed step=github`, so a GitHub
-//! refusal discards no tracker news and no close. A refused sign-in is
+//! total checked where the response supplies one. If a closed list stops
+//! early, its decoded merges still count and only lookups that need the
+//! unread range remain unresolved. The duty reports the cause as
+//! `watch-step-failed step=github`. A refused sign-in is
 //! renewed for every duty's reads (§ the sign-in); one that cannot be
 //! renewed is also the owner's turn, `github-auth-failed`.
 //!
@@ -24,9 +23,10 @@
 //!
 //! The reads name an object by its own identity, a repository and a
 //! number, a workflow file, a run or job id, or a head by owner and
-//! branch; a search for an item's mention is bounded
-//! by the search endpoint's documented cap, past which it is refused
-//! (`github-capped`).
+//! branch. The GitHub duty shares closed pull pages within one pass. Each
+//! completion report starts its own read through the same list reader. The
+//! tracker duty's separate terminal close can search
+//! for a single item's mention, with a refusal holding only that close.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -75,6 +75,9 @@ const REFRESH_WORKFLOW: &str = "kendex-refresh.yml";
 
 /// Baseline row kinds this module owns.
 pub const MERGED_ROW: &str = "merged";
+// The dated keys still prove observations. An incomplete history cannot
+// decide which one delivers the lane.
+const MERGE_HISTORY_UNREAD: &str = "history-unread";
 pub const PARKED_UNTIL_ROW: &str = "parked-until";
 pub const REFRESH_ROW: &str = "refresh-failing";
 /// The push read's mark of its last pass (`PushMark`), red or clear.
@@ -111,6 +114,9 @@ const SIGN_IN_ALERT_FILE: &str = "github-auth-failed.txt";
 pub struct Inventory {
     /// The merged keys (`<repo>#<n>`) of each item that has any.
     pub merged: BTreeMap<String, Vec<String>>,
+    /// Items whose latest merge is unproved. Confirmed keys can coexist
+    /// with this marker, and verification waits for the whole answer.
+    pub merge_unread: BTreeSet<String>,
     /// The repositories whose refresh workflow stands red, with the cause.
     pub refresh_failing: BTreeMap<String, String>,
     /// The `<repo>:<workflow>` rows standing red on main, with the failing
@@ -138,9 +144,12 @@ pub struct IssueItem {
 }
 
 /// What the reads of one pass produced.
-pub struct Read {
-    pub produced: Produced,
-    pub inventory: Inventory,
+#[derive(Default)]
+struct Read {
+    produced: Produced,
+    inventory: Inventory,
+    closed: ClosedPulls,
+    open: OpenPulls,
 }
 
 /// What the reads run on.
@@ -154,9 +163,8 @@ pub struct Inputs<'a> {
     /// The tracker's Verifying items of its last pass: the merged index
     /// also holds the landing of each one no live lane carries.
     pub verifying: &'a [VerifyingItem],
-    /// The merged search's floor as an epoch second and its ISO form.
+    /// The merged inventory's floor as an epoch second.
     pub since: Option<u64>,
-    pub since_iso: Option<&'a str>,
     pub now: u64,
 }
 
@@ -587,21 +595,24 @@ impl Page for JobsPage {
 /// after `Closes` on a body line.
 pub(super) fn lane_own(pull: &Pull, item: &str, owner: &str, pr: Option<u64>) -> bool {
     let key = item.to_ascii_lowercase();
-    let head_owner = match &pull.head.repo {
-        Nullable::Present(repo) => repo.owner.login.to_ascii_lowercase(),
-        Nullable::Absent | Nullable::Null => return false,
-    };
-    if head_owner != owner.to_ascii_lowercase() {
-        return false;
-    }
-    if pr == Some(pull.number) || pull.head.branch.to_ascii_lowercase() == key {
-        return true;
-    }
-    let title = pull.title.to_ascii_lowercase();
-    if scope_names(&title, &key) {
-        return true;
-    }
-    body_closes(&pull.body, item)
+    lane_own_with_mentions(pull, &key, owner, pr, || {
+        scope_names(&pull.title.to_ascii_lowercase(), &key) || body_closes(&pull.body, &key)
+    })
+}
+
+fn lane_own_with_mentions(
+    pull: &Pull,
+    key: &str,
+    owner: &str,
+    pr: Option<u64>,
+    mentions: impl FnOnce() -> bool,
+) -> bool {
+    owned_head(pull, owner)
+        && (pr == Some(pull.number) || pull.head.branch.eq_ignore_ascii_case(key) || mentions())
+}
+
+fn owned_head(pull: &Pull, owner: &str) -> bool {
+    matches!(&pull.head.repo, Nullable::Present(repo) if repo.owner.login.eq_ignore_ascii_case(owner))
 }
 
 /// Whether a body line says `Closes KEY`, case-insensitively.
@@ -612,31 +623,27 @@ pub(crate) fn body_closes(body: &Nullable<String>, key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     body.to_ascii_lowercase()
         .lines()
-        .any(|line| closes_names(line, &key))
+        .filter_map(closes_target)
+        .any(|target| names_key(target, &key))
 }
 
 /// `^[a-z]+\(([^)]*[ ,])?KEY([ ,][^)]*)?\)!?:` on a lowercased title.
 pub(crate) fn scope_names(title: &str, key: &str) -> bool {
-    let Some(open) = title.find('(') else {
-        return false;
-    };
-    if open == 0 || !title[..open].bytes().all(|b| b.is_ascii_lowercase()) {
-        return false;
-    }
-    let rest = &title[open + 1..];
-    let Some(close) = rest.find(')') else {
-        return false;
-    };
-    let scope = &rest[..close];
-    let after = &rest[close + 1..];
-    if !(after.starts_with(':') || after.starts_with("!:")) {
-        return false;
-    }
-    scope.split([' ', ',']).any(|word| word == key)
+    title_scope(title).any(|word| word == key)
+}
+
+fn title_scope(title: &str) -> impl Iterator<Item = &str> {
+    let scope = title
+        .split_once('(')
+        .filter(|(prefix, _)| !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_lowercase()))
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .filter(|(_, after)| after.starts_with(':') || after.starts_with("!:"))
+        .map(|(scope, _)| scope);
+    scope.into_iter().flat_map(|scope| scope.split([' ', ',']))
 }
 
 /// `^\s*([-*+]\s+)?closes\s+KEY($|[^a-z0-9])` on a lowercased line.
-fn closes_names(line: &str, key: &str) -> bool {
+fn closes_target(line: &str) -> Option<&str> {
     let mut rest = line.trim_start();
     if let Some(stripped) = rest.strip_prefix(['-', '*', '+']) {
         let trimmed = stripped.trim_start();
@@ -644,17 +651,15 @@ fn closes_names(line: &str, key: &str) -> bool {
             rest = trimmed;
         }
     }
-    let Some(after) = rest.strip_prefix("closes") else {
-        return false;
-    };
+    let after = rest.strip_prefix("closes")?;
     let trimmed = after.trim_start();
-    if trimmed.len() == after.len() {
-        return false;
-    }
-    let Some(tail) = trimmed.strip_prefix(key) else {
-        return false;
-    };
-    !tail.starts_with(|c: char| c.is_ascii_alphanumeric())
+    (trimmed.len() < after.len()).then_some(trimmed)
+}
+
+fn names_key(target: &str, key: &str) -> bool {
+    target
+        .strip_prefix(key)
+        .is_some_and(|tail| !tail.starts_with(|c: char| c.is_ascii_alphanumeric()))
 }
 
 /// The merge epoch of a lane's own merged pull request at or after
@@ -756,70 +761,327 @@ pub(crate) struct Landing<'a> {
     pub recorded: Option<(String, u64)>,
 }
 
-/// The items one key search names: GitHub's search rate limit is shared
-/// with every other search of the pass.
-const LANDING_BATCH: usize = 3;
+#[derive(serde::Deserialize)]
+struct ClosedPull {
+    updated_at: Option<String>,
+    created_at: Option<String>,
+    #[serde(flatten)]
+    pull: Pull,
+}
+
+struct MergedPull {
+    pull: Pull,
+    at: u64,
+    created_at: Option<u64>,
+    scopes: Vec<String>,
+    closes: Vec<String>,
+}
+
+impl MergedPull {
+    fn new(row: ClosedPull) -> Option<Self> {
+        let at = merged_at(&row.pull, None)?;
+        let title = row.pull.title.to_ascii_lowercase();
+        let scopes = title_scope(&title).map(str::to_owned).collect();
+        let closes = match &row.pull.body {
+            Nullable::Present(body) => body
+                .to_ascii_lowercase()
+                .lines()
+                .filter_map(closes_target)
+                .map(str::to_owned)
+                .collect(),
+            Nullable::Absent | Nullable::Null => Vec::new(),
+        };
+        Some(Self {
+            pull: row.pull,
+            at,
+            created_at: row
+                .created_at
+                .as_deref()
+                .and_then(super::tracker::stamp_epoch),
+            scopes,
+            closes,
+        })
+    }
+
+    fn owns(&self, key: &str, owner: &str, pr: Option<u64>) -> bool {
+        lane_own_with_mentions(&self.pull, key, owner, pr, || {
+            self.scopes.iter().any(|scope| scope == key)
+                || self.closes.iter().any(|target| names_key(target, key))
+        })
+    }
+}
+
+#[derive(Default)]
+struct ClosedPages {
+    pulls: Vec<MergedPull>,
+    numbers: BTreeMap<u64, Option<usize>>,
+    pages: usize,
+    complete: bool,
+    oldest: Option<u64>,
+    failure: Option<Error>,
+}
+
+enum ListedPull<'a> {
+    Merged(&'a MergedPull),
+    Unmerged,
+    Unread,
+}
+
+impl ClosedPages {
+    fn remember(&mut self, row: ClosedPull) {
+        let number = row.pull.number;
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.numbers.entry(number) {
+            if row.pull.state == "closed" && matches!(row.pull.merged_at, Nullable::Null) {
+                entry.insert(None);
+            } else if let Some(pull) = MergedPull::new(row) {
+                entry.insert(Some(self.pulls.len()));
+                self.pulls.push(pull);
+            }
+        }
+    }
+
+    fn lookup(&self, number: u64) -> ListedPull<'_> {
+        match self.numbers.get(&number) {
+            Some(Some(index)) => ListedPull::Merged(&self.pulls[*index]),
+            Some(None) => ListedPull::Unmerged,
+            None => ListedPull::Unread,
+        }
+    }
+
+    fn covers(&self, floor: Option<u64>) -> bool {
+        self.complete
+            || self
+                .oldest
+                .zip(floor)
+                .is_some_and(|(oldest, floor)| oldest < floor)
+    }
+}
+
+/// One paged closed list per repository per pass. An older floor can
+/// extend a proved prefix. A stopped read retains its pages and cause.
+#[derive(Default)]
+struct ClosedPulls(BTreeMap<String, ClosedPages>);
+
+impl ClosedPulls {
+    fn get(&mut self, gh: &Gh, repo: &str, floor: Option<u64>) -> Result<&mut ClosedPages> {
+        self.read_until(gh, repo, |listed| listed.covers(floor))
+    }
+
+    fn read_until(
+        &mut self,
+        gh: &Gh,
+        repo: &str,
+        enough: impl Fn(&ClosedPages) -> bool,
+    ) -> Result<&mut ClosedPages> {
+        let listed = self.0.entry(repo.to_owned()).or_default();
+        if enough(listed) || listed.failure.is_some() {
+            return Ok(listed);
+        }
+        let path = format!("repos/{repo}/pulls?state=closed&sort=updated&direction=desc");
+        // A merge updates the pull. GitHub's descending update order bounds
+        // the unseen pages when a page ends before the merge floor.
+        // https://docs.github.com/en/rest/pulls/pulls#list-pull-requests
+        while !enough(listed) {
+            if listed.pages == MAX_PAGES {
+                listed.failure = Some(refused(
+                    "github-capped",
+                    &[("read", "merged"), ("path", &path)],
+                ));
+                break;
+            }
+            let page = verify::paged(&path, listed.pages + 1);
+            let pulls = match gh.object::<Vec<ClosedPull>>("merged", &page) {
+                Ok(Some(pulls)) => pulls,
+                Ok(None) => {
+                    listed.failure = Some(refused(
+                        "github-read-failed",
+                        &[("read", "merged"), ("path", &page)],
+                    ));
+                    break;
+                }
+                Err(error) if sign_in_cause(&error).is_some() => return Err(error),
+                Err(error) => {
+                    listed.failure = Some(error);
+                    break;
+                }
+            };
+            listed.pages += 1;
+            listed.complete = pulls.len() < PER_PAGE;
+            listed.oldest = pulls
+                .last()
+                .and_then(|p| p.updated_at.as_deref())
+                .and_then(super::tracker::stamp_epoch);
+            for pull in pulls {
+                listed.remember(pull);
+            }
+        }
+        Ok(listed)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OpenPulls(BTreeMap<String, Result<Vec<Pull>>>);
+
+impl OpenPulls {
+    pub(super) fn previously_failed(&self, repo: &str) -> bool {
+        self.0.get(repo).is_some_and(std::result::Result::is_err)
+    }
+
+    pub(super) fn get(&mut self, gh: &Gh, repo: &str) -> Result<&Result<Vec<Pull>>> {
+        use std::collections::btree_map::Entry;
+        match self.0.entry(repo.to_owned()) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let path = format!("repos/{repo}/pulls?state=open");
+                let pulls = gh.list("open-pulls", &path).and_then(|pulls| {
+                    pulls.ok_or_else(|| {
+                        refused(
+                            "github-read-failed",
+                            &[
+                                ("read", "open-pulls"),
+                                ("path", &path),
+                                ("cause", "HTTP 404"),
+                            ],
+                        )
+                    })
+                });
+                match pulls {
+                    Err(error) if sign_in_cause(&error).is_some() => Err(error),
+                    result => Ok(entry.insert(result)),
+                }
+            }
+        }
+    }
+}
+
+fn note_merge_failure(produced: &mut Produced, cause: &Error) {
+    let cause = cause.to_string();
+    let failed = produced.failed.get_or_insert_default();
+    if !failed.lines().any(|line| line == cause) {
+        if !failed.is_empty() {
+            failed.push('\n');
+        }
+        failed.push_str(&cause);
+    }
+}
+
+fn pull_by_number(gh: &Gh, repo: &str, pr: u64) -> Result<Pull> {
+    let path = format!("repos/{repo}/pulls/{pr}");
+    gh.object("merged", &path)?
+        .ok_or_else(|| refused("github-read-failed", &[("read", "merged"), ("path", &path)]))
+}
 
 /// Each item's merged pull requests at or after its floor as `<repo>#<n>`
-/// keys, an item with none absent. A recorded pull request is read by
-/// number and no search is made for its item; the others are searched per
-/// repository, three items to a query naming each by its head branch or
-/// its key in title or body, floored at the earliest of their floors, each
-/// hit read by number and judged by the lane-own rule.
+/// keys. Reconciliation requires a complete answer before it writes.
 pub(crate) fn landings(
     gh: &Gh,
     repos: &[String],
     items: &[Landing],
 ) -> Result<BTreeMap<String, Vec<String>>> {
-    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut take = |landing: &Landing, repo: &str, pull: &Pull, pr: Option<u64>| {
-        let owner = repo.split('/').next().unwrap_or(repo);
-        if lane_own(pull, landing.item, owner, pr) && merged_at(pull, landing.floor).is_some() {
-            let key = format!("{repo}#{}", pull.number);
-            let keys = out.entry(landing.item.to_owned()).or_default();
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-        }
-    };
-    let read = |repo: &str, number: u64| -> Result<Pull> {
-        let path = format!("repos/{repo}/pulls/{number}");
-        gh.object::<Pull>("merged", &path)?
-            .ok_or_else(|| refused("github-read-failed", &[("read", "merged"), ("path", &path)]))
-    };
-    let mut searched = Vec::new();
-    for landing in items {
-        match &landing.recorded {
-            Some((repo, pr)) => take(landing, repo, &read(repo, *pr)?, Some(*pr)),
-            None => searched.push(landing),
+    Ok(indexed_landings(gh, repos, items, &mut ClosedPulls::default(), None)?.hits)
+}
+
+#[derive(Default)]
+struct LandingRead {
+    hits: BTreeMap<String, Vec<String>>,
+    unread: BTreeSet<String>,
+}
+
+impl LandingRead {
+    fn add(&mut self, item: &str, repo: &str, number: u64) {
+        let key = format!("{repo}#{number}");
+        let hits = self.hits.entry(item.to_owned()).or_default();
+        if !hits.contains(&key) {
+            hits.push(key);
         }
     }
-    for repo in repos {
-        for batch in searched.chunks(LANDING_BATCH) {
-            let floor = batch
-                .iter()
-                .map(|l| l.floor)
-                .collect::<Option<Vec<u64>>>()
-                .and_then(|floors| floors.into_iter().min())
-                .map(|at| format!("merged:>={} ", clock::iso_utc(at)))
-                .unwrap_or_default();
-            let terms: Vec<String> = batch
-                .iter()
-                .map(|l| format!("(head:{} OR \"{}\")", l.item.to_ascii_lowercase(), l.item))
-                .collect();
-            let query = format!(
-                "repo:{repo} is:pr is:merged {floor}({}) in:title,body",
-                terms.join(" OR ")
-            );
-            let path = format!("search/issues?q={}", verify::segment(&query));
-            let names: Vec<&str> = batch.iter().map(|l| l.item).collect();
-            for hit in search(gh, &path, repo, &names.join(","))? {
-                if hit.pull_request.present().is_none() {
+}
+
+fn indexed_landings(
+    gh: &Gh,
+    repos: &[String],
+    items: &[Landing],
+    closed: &mut ClosedPulls,
+    mut partial: Option<&mut Produced>,
+) -> Result<LandingRead> {
+    let mut out = LandingRead::default();
+    let unrecorded: Vec<_> = items
+        .iter()
+        .filter(|l| l.recorded.is_none())
+        .map(|landing| (landing, landing.item.to_ascii_lowercase()))
+        .collect();
+    if let Some(floor) = unrecorded.iter().map(|(l, _)| l.floor).min() {
+        for repo in repos {
+            let owner = repo.split('/').next().unwrap_or(repo);
+            let pages = closed.get(gh, repo, floor)?;
+            if !pages.covers(floor) {
+                if let Some(produced) = partial.as_deref_mut() {
+                    note_merge_failure(
+                        produced,
+                        pages.failure.as_ref().expect("uncovered read has a cause"),
+                    );
+                    for (landing, _) in &unrecorded {
+                        if !pages.covers(landing.floor) {
+                            out.unread.insert(landing.item.to_owned());
+                        }
+                    }
+                } else {
+                    return Err(pages.failure.take().expect("uncovered read has a cause"));
+                }
+            }
+            for (landing, key) in &unrecorded {
+                for pull in &pages.pulls {
+                    if landing.floor.is_none_or(|floor| pull.at >= floor)
+                        && pull.owns(key, owner, None)
+                    {
+                        out.add(landing.item, repo, pull.pull.number);
+                    }
+                }
+            }
+        }
+    }
+    let mut recorded: BTreeMap<&str, Vec<(&Landing<'_>, u64)>> = BTreeMap::new();
+    for landing in items {
+        if let Some((repo, pr)) = &landing.recorded {
+            recorded.entry(repo).or_default().push((landing, *pr));
+        }
+    }
+    for (repo, candidates) in recorded {
+        // Exact numbers do not need the history down to a floor. Use any
+        // shared prefix, or seed one page before falling back by number.
+        let pages = closed.read_until(gh, repo, |pages| pages.pages > 0)?;
+        let owner = repo.split('/').next().unwrap_or(repo);
+        for (landing, pr) in candidates {
+            match pages.lookup(pr) {
+                ListedPull::Merged(found) => {
+                    if landing.floor.is_none_or(|floor| found.at >= floor)
+                        && owned_head(&found.pull, owner)
+                    {
+                        out.add(landing.item, repo, pr);
+                    }
                     continue;
                 }
-                let pull = read(repo, hit.number)?;
-                for &landing in batch {
-                    take(landing, repo, &pull, None);
+                ListedPull::Unmerged => continue,
+                ListedPull::Unread => {}
+            }
+            match pull_by_number(gh, repo, pr) {
+                Ok(pull) => {
+                    if merged_at(&pull, landing.floor).is_some()
+                        && lane_own(&pull, landing.item, owner, Some(pr))
+                    {
+                        out.add(landing.item, repo, pull.number);
+                    }
+                }
+                Err(error) => {
+                    if let Some(produced) = partial
+                        .as_deref_mut()
+                        .filter(|_| sign_in_cause(&error).is_none())
+                    {
+                        note_merge_failure(produced, &error);
+                        out.unread.insert(landing.item.to_owned());
+                    } else {
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -866,8 +1128,8 @@ pub struct Context {
     pub settings: Settings,
     pub locking: Locking,
     pub env: Env,
-    /// The merged search's floor (`--since`) as an epoch second and its
-    /// ISO form.
+    /// The merged inventory's floor (`--since`) as an epoch second and
+    /// its original ISO form.
     pub since: Option<u64>,
     pub since_iso: Option<String>,
     /// The `--repo` names.
@@ -1053,60 +1315,53 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
         terminal: &terminal,
         verifying: &verifying,
         since: ctx.since,
-        since_iso: ctx.since_iso.as_deref(),
         now: tick.wall,
     };
-    let read = read(&gh, &inputs, tick.baseline, ctx)?;
-    let mut produced = read.produced;
-    let mut inventory = read.inventory;
+    let mut read = read(&gh, &inputs, tick.baseline, ctx)?;
     let audits = audit_repositories(&ctx.repos, &ctx.settings);
-    inventory.pr_watch = pr_watch::pass(
+    read.inventory.pr_watch = pr_watch::pass(
         &gh,
         &ctx.pr_watch,
         &reducer_repositories(&ctx.repos, &ctx.settings),
         passes == 1,
         tick.baseline,
-        &mut produced,
+        &mut read.produced,
     )?;
-    outside::pass(&gh, &ctx.settings, &audits, tick.baseline, &mut produced)?;
+    outside::pass(
+        &gh,
+        &ctx.settings,
+        &audits,
+        tick.baseline,
+        &mut read.open,
+        &mut read.produced,
+    )?;
     // The alert pass reads every repository the inventories read, each
     // lane's own included, so a watch started with no `--repo` still reads
     // the alerts of the repositories its lanes work in.
-    inventory.bot_fix = security::pass(
+    read.inventory.bot_fix = security::pass(
         &gh,
         &ctx.settings,
         &repositories(&ctx.repos, &lanes, &ctx.settings),
         &verdicts,
         tick.baseline,
-        &mut produced,
+        &mut read.produced,
     )?;
-    issue_items(&gh, &audits, tick.baseline, &mut produced, &mut inventory)?;
-    ctx.shared.lock().unwrap_or_else(|p| p.into_inner()).github = Some(inventory);
-    Ok(produced)
+    issue_items(&gh, &audits, tick.baseline, &mut read)?;
+    ctx.shared.lock().unwrap_or_else(|p| p.into_inner()).github = Some(read.inventory);
+    Ok(read.produced)
 }
 
 /// The lane inventories: the merged index, the refresh incident, the
 /// main-branch incident and its budget scan.
 fn read(gh: &Gh, inputs: &Inputs, baseline: &Baseline, ctx: &Context) -> Result<Read> {
-    let mut produced = Produced::default();
-    let mut inventory = Inventory::default();
+    let mut read = Read::default();
     let repos = repositories(inputs.repos, inputs.lanes, inputs.settings);
-    merged(
-        gh,
-        inputs,
-        &repos,
-        baseline,
-        &mut produced,
-        &mut inventory,
-        ctx,
-    )?;
-    refresh(gh, inputs, &repos, baseline, &mut produced, &mut inventory)?;
-    let budget_absent = main_push(gh, inputs, &repos, baseline, &mut produced, &mut inventory)?;
-    budget(gh, &repos, &budget_absent, baseline, &mut produced)?;
-    Ok(Read {
-        produced,
-        inventory,
-    })
+    merged(gh, inputs, &repos, baseline, &mut read, ctx)?;
+    let (produced, inventory) = (&mut read.produced, &mut read.inventory);
+    refresh(gh, inputs, &repos, baseline, produced, inventory)?;
+    let budget_absent = main_push(gh, inputs, &repos, baseline, produced, inventory)?;
+    budget(gh, &repos, &budget_absent, baseline, produced)?;
+    Ok(read)
 }
 
 /// The end of every GitHub-tracked parked or stopped lane item, one read
@@ -1151,11 +1406,14 @@ pub(super) fn terminal_of(gh: &Gh, lane: &Lane) -> Result<TerminalState> {
 }
 
 fn merge_row(value: &str) -> impl Iterator<Item = (&str, Option<u64>)> {
-    value.split_whitespace().map(|entry| {
-        entry
-            .split_once('@')
-            .map_or((entry, None), |(key, at)| (key, at.parse().ok()))
-    })
+    value
+        .split_whitespace()
+        .filter(|entry| *entry != MERGE_HISTORY_UNREAD)
+        .map(|entry| {
+            entry
+                .split_once('@')
+                .map_or((entry, None), |(key, at)| (key, at.parse().ok()))
+        })
 }
 
 pub(super) enum FinishedMerge<'a> {
@@ -1165,13 +1423,19 @@ pub(super) enum FinishedMerge<'a> {
 }
 
 /// A hosted lane can see a baseline written before this attempt, while its
-/// first launch time persists across attempts. An undated row can still
-/// qualify once the GitHub duty refreshes it. The latest eligible hosted
+/// first launch time persists across attempts. An undated or incomplete
+/// row can qualify once the GitHub duty refreshes it. The latest eligible hosted
 /// merge is the delivery, even when the GitHub reads return it out of order.
 pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> FinishedMerge<'a> {
     let Some(row) = baseline.get(MERGED_ROW, &lane.item) else {
         return FinishedMerge::None;
     };
+    if row
+        .split_whitespace()
+        .any(|word| word == MERGE_HISTORY_UNREAD)
+    {
+        return FinishedMerge::Undated;
+    }
     let hosted = super::hosted::host_of(lane) != "local";
     let floor = if hosted
         && let Some(stamp) = lane
@@ -1215,6 +1479,7 @@ struct OwnMerges {
     hits: Vec<(u64, String, u64)>,
     pending: Option<Pull>,
     replacement: bool,
+    unread: BTreeSet<String>,
 }
 
 /// A dependency keeps the lookup in the lane's repository. Once its own
@@ -1225,13 +1490,11 @@ fn dependency_merges(
     repo: &str,
     pr: Option<u64>,
     since: Option<u64>,
+    reads: MergeReads<'_>,
 ) -> Result<OwnMerges> {
     let owner = repo.split('/').next().unwrap_or(repo);
     if let Some(pr) = pr {
-        let path = format!("repos/{repo}/pulls/{pr}");
-        let pull = gh
-            .object::<Pull>("merged", &path)?
-            .ok_or_else(|| refused("github-read-failed", &[("read", "merged"), ("path", &path)]))?;
+        let pull = pull_by_number(gh, repo, pr)?;
         let replaceable = matches!(entry.lane.status, LaneStatus::Running | LaneStatus::Stopped)
             && pull.state == "closed"
             && matches!(pull.merged_at, Nullable::Null);
@@ -1255,13 +1518,15 @@ fn dependency_merges(
     // Reaching the branch with a recorded number means its unmerged close
     // released the binding. Judge its replacement even after keep-sandbox.
     let choose_replacement = running || pr.is_some();
-    let state = if choose_replacement { "all" } else { "closed" };
     let floor = since.max(Some(resumed_at));
-    let mut hits = Vec::new();
-    let mut open = Vec::new();
+    let mut result = OwnMerges {
+        replacement: pr.is_some(),
+        ..OwnMerges::default()
+    };
+    let mut open_candidates = Vec::new();
     let mut landed = Vec::new();
     let mut seen = BTreeSet::new();
-    for pull in branch_pulls(gh, repo, &entry.item, state, "merged")? {
+    let mut consider = |pull: &Pull, at: Option<u64>| {
         if Some(pull.number) == pr
             || entry
                 .until
@@ -1269,39 +1534,88 @@ fn dependency_merges(
                 .is_some_and(|(until_repo, until)| until_repo == repo && *until == pull.number)
             || !pull.head.branch.eq_ignore_ascii_case(&entry.item)
             || !matches!(&pull.head.repo, Nullable::Present(head) if head.full_name.eq_ignore_ascii_case(repo))
-            || !lane_own(&pull, &entry.item, owner, None)
+            || !owned_head(pull, owner)
             || !seen.insert(pull.number)
         {
-            continue;
+            return;
         }
         if pull.state == "open" && choose_replacement {
-            open.push(pull);
-        } else if let Some(at) = merged_at(&pull, floor) {
-            hits.push((pull.number, repo.to_owned(), at));
+            open_candidates.push(pull.clone());
+        } else if let Some(at) = at.filter(|at| floor.is_none_or(|floor| *at >= floor)) {
+            result.hits.push((pull.number, repo.to_owned(), at));
             if choose_replacement {
-                landed.push(pull);
+                landed.push(pull.clone());
+            }
+        }
+    };
+    match reads {
+        MergeReads::Inventory {
+            closed,
+            open,
+            produced,
+        } => {
+            if choose_replacement {
+                match open.get(gh, repo)? {
+                    Ok(pulls) => {
+                        for pull in pulls {
+                            consider(pull, None);
+                        }
+                    }
+                    Err(cause) => {
+                        note_merge_failure(produced, cause);
+                        result.unread.insert(repo.to_owned());
+                        return Ok(result);
+                    }
+                }
+            }
+            let pages = closed.get(gh, repo, floor)?;
+            if !pages.covers(floor) {
+                note_merge_failure(
+                    produced,
+                    pages.failure.as_ref().expect("uncovered read has a cause"),
+                );
+                result.unread.insert(repo.to_owned());
+                // A replacement cannot be chosen from an incomplete candidate list.
+                if choose_replacement {
+                    return Ok(result);
+                }
+            }
+            for pull in &pages.pulls {
+                consider(&pull.pull, Some(pull.at));
+            }
+        }
+        MergeReads::TerminalClose(_) => {
+            let state = if choose_replacement { "all" } else { "closed" };
+            for pull in branch_pulls(gh, repo, &entry.item, state, "merged")? {
+                consider(&pull, merged_at(&pull, floor));
             }
         }
     }
     // An open candidate can still deliver the lane. A merge can deliver it
     // when it is the only candidate left on the branch after the relaunch.
-    let pending = match (open.len(), landed.len()) {
+    let pending = match (open_candidates.len(), landed.len()) {
         (0, 0) => None,
         (0, 1) => landed.pop(),
         (1, _) => {
-            hits.clear();
-            open.pop()
+            result.hits.clear();
+            open_candidates.pop()
         }
         _ => {
-            hits.clear();
+            result.hits.clear();
             None
         }
     };
-    Ok(OwnMerges {
-        hits,
-        pending: pending.filter(|_| running),
-        replacement: pr.is_some(),
-    })
+    result.pending = pending.filter(|_| running);
+    Ok(result)
+}
+
+enum MergeReads<'a> {
+    Inventory {
+        closed: &'a mut ClosedPulls,
+        open: &'a mut OpenPulls,
+        produced: &'a mut Produced,
+    },
+    TerminalClose(Option<&'a str>),
 }
 
 /// One lane item's own merged pull requests at or after the floor, per
@@ -1311,16 +1625,17 @@ fn own_merges(
     entry: &MergeItem<'_>,
     repos: &[String],
     since: Option<u64>,
-    since_iso: Option<&str>,
+    mut reads: MergeReads<'_>,
 ) -> Result<OwnMerges> {
     if let Some((repo, pr)) = &entry.own {
         return if repos.contains(repo) {
-            dependency_merges(gh, entry, repo, *pr, since)
+            dependency_merges(gh, entry, repo, *pr, since, reads)
         } else {
             Ok(OwnMerges::default())
         };
     }
-    let mut hits: Vec<(u64, String, u64)> = Vec::new();
+    let mut found = OwnMerges::default();
+    let key = entry.item.to_ascii_lowercase();
     for repo in repos {
         let owner = repo.split('/').next().unwrap_or(repo);
         let recorded_pr = entry
@@ -1328,22 +1643,50 @@ fn own_merges(
             .as_deref()
             .and_then(|k| k.strip_prefix(&format!("{repo}#")))
             .and_then(|n| n.parse::<u64>().ok());
-        for pull in own_pulls(gh, repo, &entry.item, since_iso)? {
-            if !lane_own(&pull, &entry.item, owner, recorded_pr) {
-                continue;
+        match &mut reads {
+            MergeReads::Inventory {
+                closed, produced, ..
+            } => {
+                let pages = closed.get(gh, repo, since)?;
+                if !pages.covers(since) {
+                    note_merge_failure(
+                        produced,
+                        pages.failure.as_ref().expect("uncovered read has a cause"),
+                    );
+                    found.unread.insert(repo.clone());
+                }
+                let (mut heads, mentions): (Vec<_>, Vec<_>) = pages
+                    .pulls
+                    .iter()
+                    .filter(|pull| {
+                        since.is_none_or(|floor| pull.at >= floor)
+                            && pull.owns(&key, owner, recorded_pr)
+                    })
+                    .partition(|pull| pull.pull.head.branch.eq_ignore_ascii_case(&key));
+                // The old head listing used creation-descending order. Local
+                // delivery uses the last match in that order.
+                heads.sort_by_key(|pull| std::cmp::Reverse((pull.created_at, pull.pull.number)));
+                found.hits.extend(
+                    heads
+                        .into_iter()
+                        .chain(mentions)
+                        .map(|pull| (pull.pull.number, repo.clone(), pull.at)),
+                );
             }
-            let Some(at) = merged_at(&pull, since) else {
-                continue;
-            };
-            if !hits.iter().any(|(n, r, _)| *n == pull.number && r == repo) {
-                hits.push((pull.number, repo.clone(), at));
+            MergeReads::TerminalClose(since_iso) => {
+                let mut seen = BTreeSet::new();
+                for pull in own_pulls(gh, repo, &entry.item, *since_iso)? {
+                    if lane_own(&pull, &entry.item, owner, recorded_pr)
+                        && let Some(at) = merged_at(&pull, since)
+                        && seen.insert(pull.number)
+                    {
+                        found.hits.push((pull.number, repo.clone(), at));
+                    }
+                }
             }
         }
     }
-    Ok(OwnMerges {
-        hits,
-        ..OwnMerges::default()
-    })
+    Ok(found)
 }
 
 /// The current delivery for a terminal close. A recorded number still
@@ -1361,7 +1704,8 @@ pub(super) fn merge_for_cycle(
         return Ok(None);
     };
     let repos = repositories(repos, lanes, settings);
-    let found = own_merges(gh, &entry, &repos, since, since_iso)?;
+    let reads = MergeReads::TerminalClose(since_iso);
+    let found = own_merges(gh, &entry, &repos, since, reads)?;
     let mut hits = found.hits.into_iter();
     let hit = if found.replacement {
         hits.next()
@@ -1397,10 +1741,15 @@ fn merged(
     inputs: &Inputs,
     repos: &[String],
     baseline: &Baseline,
-    produced: &mut Produced,
-    inventory: &mut Inventory,
+    read: &mut Read,
     ctx: &Context,
 ) -> Result<()> {
+    let Read {
+        produced,
+        inventory,
+        closed,
+        open,
+    } = read;
     let items = merge_items(inputs.lanes);
     let parked_merged =
         |entry: &MergeItem, key: &str, allow_unread, produced: &mut Produced| -> bool {
@@ -1481,8 +1830,17 @@ fn merged(
                 });
             }
         }
-        let OwnMerges { hits, pending, .. } =
-            own_merges(gh, entry, repos, inputs.since, inputs.since_iso)?;
+        let reads = MergeReads::Inventory {
+            closed,
+            open,
+            produced,
+        };
+        let OwnMerges {
+            hits,
+            pending,
+            unread,
+            ..
+        } = own_merges(gh, entry, repos, inputs.since, reads)?;
         if let Some(pull) = pending {
             let saved = store::run_write(
                 &ctx.fleet,
@@ -1499,22 +1857,12 @@ fn merged(
                 continue;
             }
         }
-        if hits.is_empty() {
-            produced.changes.push(Change::Clear {
-                kind: MERGED_ROW.to_owned(),
-                identity: entry.item.clone(),
-            });
-            continue;
-        }
-        let prior: Vec<&str> = baseline
-            .get(MERGED_ROW, &entry.item)
-            .map(|v| merge_row(v).map(|(key, _)| key).collect())
-            .unwrap_or_default();
+        let prior = baseline.get(MERGED_ROW, &entry.item).unwrap_or_default();
         let mut keys = Vec::new();
         let mut dated = Vec::new();
         for (number, repo, at) in &hits {
             let key = format!("{repo}#{number}");
-            if !prior.contains(&key.as_str()) {
+            if !merge_row(prior).any(|(known, _)| known == key) {
                 produced.events.push(Event::Merged {
                     line: format!("{number} {} {repo}", entry.item.to_ascii_lowercase()),
                 });
@@ -1525,15 +1873,39 @@ fn merged(
         if entry.own.is_none()
             && let Some(parked_key) = entry.parked_key.as_deref()
             && keys.iter().any(|key| key == parked_key)
-            && (repeat_parked || !prior.contains(&parked_key))
+            && (repeat_parked || !merge_row(prior).any(|(known, _)| known == parked_key))
         {
             parked_merged(entry, parked_key, allow_unread, produced);
         }
-        inventory.merged.insert(entry.item.clone(), keys);
-        produced.changes.push(Change::Set {
-            kind: MERGED_ROW.to_owned(),
-            identity: entry.item.clone(),
-            value: dated.join(" "),
+        // A failed prefix cannot clear earlier proof from that repository.
+        for token in prior.split_whitespace() {
+            let key = token.split_once('@').map_or(token, |(key, _)| key);
+            if key
+                .rsplit_once('#')
+                .is_some_and(|(repo, _)| unread.contains(repo))
+                && !keys.iter().any(|known| known == key)
+            {
+                dated.push(token.to_owned());
+            }
+        }
+        if !unread.is_empty() {
+            dated.push(MERGE_HISTORY_UNREAD.to_owned());
+            inventory.merge_unread.insert(entry.item.clone());
+        }
+        if !keys.is_empty() {
+            inventory.merged.insert(entry.item.clone(), keys);
+        }
+        produced.changes.push(if dated.is_empty() {
+            Change::Clear {
+                kind: MERGED_ROW.to_owned(),
+                identity: entry.item.clone(),
+            }
+        } else {
+            Change::Set {
+                kind: MERGED_ROW.to_owned(),
+                identity: entry.item.clone(),
+                value: dated.join(" "),
+            }
         });
     }
     // A Verifying item no live lane carries as its own has its landing in the
@@ -1555,7 +1927,9 @@ fn merged(
                 .and_then(recorded),
         })
         .collect();
-    inventory.merged.extend(landings(gh, repos, &uncarried)?);
+    let landed = indexed_landings(gh, repos, &uncarried, closed, Some(produced))?;
+    inventory.merged.extend(landed.hits);
+    inventory.merge_unread.extend(landed.unread);
     // The rows pruned to the items carried and the refresh row.
     for identity in baseline.identities(MERGED_ROW) {
         if !carried.contains(identity.as_str()) && identity != REFRESH_ITEM {
@@ -1595,13 +1969,13 @@ pub const UNJUDGED_ROW: &str = "verifying-unjudged";
 /// reported once, `verifying-unjudged`, for the overseer to read by hand.
 /// The body text only narrows the issues the box parser reads: it is in
 /// every box, and the parser judges what it opens.
-fn issue_items(
-    gh: &Gh,
-    repos: &[String],
-    baseline: &Baseline,
-    produced: &mut Produced,
-    inventory: &mut Inventory,
-) -> Result<()> {
+fn issue_items(gh: &Gh, repos: &[String], baseline: &Baseline, read: &mut Read) -> Result<()> {
+    let Read {
+        produced,
+        inventory,
+        closed,
+        ..
+    } = read;
     let mut verdicts = BTreeMap::new();
     let mut unjudged = BTreeSet::new();
     for repo in repos {
@@ -1632,7 +2006,7 @@ fn issue_items(
                 )?;
             open.push((format!("issue-{}", issue.number), fleet, issue));
         }
-        let searched: Vec<Landing> = open
+        let candidates: Vec<Landing> = open
             .iter()
             .map(|(key, _, issue)| Landing {
                 item: key,
@@ -1640,13 +2014,28 @@ fn issue_items(
                 recorded: None,
             })
             .collect();
-        let mut landed = landings(gh, std::slice::from_ref(repo), &searched)?;
+        let mut landed = indexed_landings(
+            gh,
+            std::slice::from_ref(repo),
+            &candidates,
+            closed,
+            Some(produced),
+        )?;
         for (key, fleet, issue) in open {
-            let (Some(merged), Nullable::Present(description)) = (landed.remove(&key), issue.body)
+            let id = format!("{repo}#{}", issue.number);
+            let merge_unread = landed.unread.contains(&key);
+            if fleet && merge_unread {
+                inventory.merge_unread.insert(id.clone());
+            }
+            let (Some(merged), Nullable::Present(description)) =
+                (landed.hits.remove(&key), issue.body)
             else {
+                // Keep the standing notice when the history could not settle it.
+                if !fleet && merge_unread {
+                    unjudged.insert(id);
+                }
                 continue;
             };
-            let id = format!("{repo}#{}", issue.number);
             if !fleet {
                 if baseline.get(UNJUDGED_ROW, &id).is_none() {
                     produced
@@ -1787,9 +2176,8 @@ fn report_lane_in_repo(lane: &Lane, recorded_pr: Option<&(String, u64)>, repo: &
 }
 
 /// The lane items' own pull requests merged at or after `since` and before
-/// `until`, oldest first: one search per repository for its merges since
-/// the floor, bounded by the search endpoint's cap, each hit read by number
-/// and judged by the lane-own rule for every item, the lane's recorded pull
+/// `until`, oldest first: the closed inventory supplies merges since the
+/// floor, judged by the lane-own rule for every item, the lane's recorded pull
 /// request ([`recorded`]) counted where its record names this repository.
 pub(super) fn report_merges(
     gh: &Gh,
@@ -1798,43 +2186,44 @@ pub(super) fn report_merges(
     since: u64,
     until: u64,
 ) -> Result<Vec<Completion>> {
-    let floor = agent_runtime::clock::iso_utc(since);
+    let mut closed = ClosedPulls::default();
     let mut rows = Vec::new();
     for repo in repos {
         let owner = repo.split('/').next().unwrap_or(repo);
-        let query = format!("repo:{repo} is:pr is:merged merged:>={floor}");
-        let search_path = format!("search/issues?q={}", verify::segment(&query));
-        for hit in search(gh, &search_path, repo, "report")? {
-            if hit.pull_request.present().is_none() {
-                continue;
-            }
-            let path = format!("repos/{repo}/pulls/{}", hit.number);
-            let Some(pull) = gh.object::<Pull>("report-merges", &path)? else {
-                return Err(refused(
-                    "github-read-failed",
-                    &[("read", "report-merges"), ("path", &path)],
-                ));
-            };
-            let Some(at) = merged_at(&pull, Some(since)).filter(|at| *at < until) else {
-                continue;
-            };
-            for lane in lanes {
+        let pages = closed.get(gh, repo, Some(since))?;
+        if !pages.covers(Some(since)) {
+            return Err(pages.failure.take().expect("uncovered read has a cause"));
+        }
+        let eligible: Vec<_> = lanes
+            .iter()
+            .filter_map(|lane| {
                 let recorded_pr = recorded(lane);
                 if !report_lane_in_repo(lane, recorded_pr.as_ref(), repo) {
-                    continue;
+                    return None;
                 }
                 let pr = recorded_pr
                     .filter(|(r, _)| r.eq_ignore_ascii_case(repo))
                     .map(|(_, number)| number);
-                let row = Completion {
-                    item: lane.item.clone(),
-                    repo: repo.clone(),
-                    number: pull.number,
-                    at,
-                    title: pull.title.clone(),
-                };
-                if lane_own(&pull, &lane.item, owner, pr) && !rows.contains(&row) {
-                    rows.push(row);
+                Some((&lane.item, lane.item.to_ascii_lowercase(), pr))
+            })
+            .collect();
+        for pull in &pages.pulls {
+            let at = pull.at;
+            if at < since || at >= until {
+                continue;
+            }
+            for (item, key, pr) in &eligible {
+                if pull.owns(key, owner, *pr) {
+                    let row = Completion {
+                        item: (*item).clone(),
+                        repo: repo.clone(),
+                        number: pull.pull.number,
+                        at,
+                        title: pull.pull.title.clone(),
+                    };
+                    if !rows.contains(&row) {
+                        rows.push(row);
+                    }
                 }
             }
         }
@@ -3127,6 +3516,36 @@ pub fn row_kinds() -> [&'static str; 13] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_merge_row_defers_local_delivery_until_precedence_is_known() {
+        let lane: Lane = serde_json::from_value(serde_json::json!({
+            "item": "KEN-1", "status": "stopped", "repo": "owner/repo"
+        }))
+        .unwrap();
+        let mut baseline = Baseline::default();
+        for (value, incomplete) in [
+            ("owner/repo#9@1790812800 history-unread", true),
+            ("owner/repo#9@1790812800 owner/repo#7@1790812800", false),
+        ] {
+            baseline.apply(Change::Set {
+                kind: MERGED_ROW.to_owned(),
+                identity: lane.item.clone(),
+                value: value.to_owned(),
+            });
+            assert!(matches!(
+                (finished_merge(&baseline, &lane), incomplete),
+                (FinishedMerge::Undated, true)
+                    | (
+                        FinishedMerge::Eligible {
+                            repo: "owner/repo",
+                            pr: 7
+                        },
+                        false
+                    )
+            ));
+        }
+    }
 
     fn pull(number: u64, branch: &str, owner: Option<&str>, title: &str, body: &str) -> Pull {
         use crate::verify::wire::{HeadRepo, PullBase, PullHead, User};

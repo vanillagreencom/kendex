@@ -643,15 +643,6 @@ fn release_item(id: &str) -> Value {
     )
 }
 
-/// GitHub's search reply listing the pull requests `numbers`.
-fn search(numbers: &[u64]) -> Value {
-    let items: Vec<Value> = numbers
-        .iter()
-        .map(|n| json!({"number":n, "pull_request":{}}))
-        .collect();
-    json!({"total_count":items.len(), "incomplete_results":false, "items":items})
-}
-
 /// GitHub's `GET /repos/owner/repo/pulls/N` reply, the fields of it the
 /// judge reads: a bundle's pull request on a branch no item names, whose
 /// body closes the child `T-<N>` on an indented line.
@@ -667,7 +658,7 @@ fn release(tag: &str, at: &str) -> Value {
 const OID: &str = "1111111111111111111111111111111111111111";
 
 /// One release world, a checkout of `owner/repo`: its items, the files its
-/// `gh` answers from (`search.json`; `pull-<number>.json`;
+/// `gh` answers from (`closed-<page>.json`; `pull-<number>.json`;
 /// `releases-<page>.json`; `compare-<tag>.json`; a missing file is a failed
 /// call), the verb's answer
 /// and the `gh` calls it made.
@@ -704,7 +695,7 @@ fn release_world_logged(
     let gh = dir.join("gh");
     support::write_executable(
         &gh,
-        "#!/bin/sh\nd=\"${0%/*}\"\nprintf '%s\\n' \"$*\" >>\"$d/gh.log\"\ncase \"$1 $2\" in\n'api search/issues?'*) f=\"$d/search.json\" ;;\n'api repos/owner/repo/pulls/'*) f=\"$d/pull-${2##*/}.json\" ;;\n'api repos/owner/repo/releases?'*) f=\"$d/releases-${2##*page=}.json\" ;;\n'api repos/owner/repo/compare/'*) f=\"$d/compare-${2##*...}.json\" ;;\n*) exit 1 ;;\nesac\n[ -f \"$f\" ] || { echo 'gh-stub: HTTP 502' >&2; exit 1; }\ncat \"$f\"\n",
+        "#!/bin/sh\nd=\"${0%/*}\"\nprintf '%s\\n' \"$*\" >>\"$d/gh.log\"\ncase \"$1 $2\" in\n'api repos/owner/repo/pulls?state=closed&sort=updated&direction=desc&per_page=100&page='*) f=\"$d/closed-${2##*page=}.json\" ;;\n'api repos/owner/repo/pulls/'*) f=\"$d/pull-${2##*/}.json\" ;;\n'api repos/owner/repo/releases?'*) f=\"$d/releases-${2##*page=}.json\" ;;\n'api repos/owner/repo/compare/'*) f=\"$d/compare-${2##*...}.json\" ;;\n*) exit 1 ;;\nesac\n[ -f \"$f\" ] || { echo 'gh-stub: HTTP 502' >&2; exit 1; }\ncat \"$f\"\n",
     );
     for (name, value) in files {
         fs::write(dir.join(name), value.to_string()).unwrap();
@@ -767,7 +758,7 @@ fn reconcile_items_reports_a_releases_reading_and_completes_nothing() {
         let (report, _, linear) = release_world_logged(
             vec![item.clone()],
             &[
-                ("search.json", search(&[1])),
+                ("closed-1.json", json!([rest_pull(1, merged_at, OID)])),
                 ("pull-1.json", rest_pull(1, merged_at, OID)),
                 ("releases-1.json", releases),
                 ("compare-v1.json", json!({"status":"ahead"})),
@@ -790,7 +781,7 @@ fn reconcile_items_reports_a_releases_reading_and_completes_nothing() {
     }
 }
 
-/// The released release reads, each item's merge found by the key search
+/// The released release reads, each item's merge found in the closed pull list
 /// in the checkout's repository (a bundle child's, closed on its parent's
 /// indented line) and judged by the shared judge: the publication that
 /// fires the box, the unfired box, a blocker, every page of the list, a
@@ -803,8 +794,8 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
     {
         return;
     }
-    let pulls = search(&[1]);
     let rest = rest_pull(1, "2026-10-01T00:00:00Z", OID);
+    let pulls = json!([rest]);
     let ahead = json!({"status":"ahead"});
     let line = |report: &reconcile::Report, id: &str| {
         report
@@ -815,12 +806,11 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
             .unwrap_or_default()
     };
     // A publication after the merge fires the box: its deadline counts from
-    // it. The merge is found by one key search in the checkout's repository
-    // floored at the item's creation, with no branch probe.
+    // it. The merge is found in the checkout's closed pull list.
     let (report, calls) = release_world(
         vec![release_item("T-1")],
         &[
-            ("search.json", pulls.clone()),
+            ("closed-1.json", pulls.clone()),
             ("pull-1.json", rest.clone()),
             (
                 "releases-1.json",
@@ -839,22 +829,22 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
         "status=due deadline=2026-10-05T00:00:00Z merged=2026-10-01T00:00:00Z blocked_by=-"
     ));
     assert!(report.findings.is_empty(), "{report:?}");
-    let searches: Vec<&String> = calls
+    let closed = calls
         .iter()
-        .filter(|c| c.starts_with("api search/issues?"))
-        .collect();
-    assert_eq!(searches.len(), 1, "{calls:?}");
+        .filter(|c| c.starts_with("api repos/owner/repo/pulls?state=closed"))
+        .count();
+    assert_eq!(closed, 1, "{calls:?}");
     assert!(
-        searches[0].contains("repo%3Aowner%2Frepo%20")
-            && searches[0].contains("merged%3A%3E%3D2026-09-01T00%3A00%3A00Z"),
+        !calls
+            .iter()
+            .any(|c| c.starts_with("api search/") || c.starts_with("pr ")),
         "{calls:?}"
     );
-    assert!(!calls.iter().any(|c| c.starts_with("pr ")), "{calls:?}");
     // No release yet: waiting with no deadline, never overdue, the merge kept.
     let (report, _) = release_world(
         vec![release_item("T-1")],
         &[
-            ("search.json", pulls.clone()),
+            ("closed-1.json", pulls.clone()),
             ("pull-1.json", rest.clone()),
             ("releases-1.json", json!([])),
         ],
@@ -871,7 +861,7 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
     let (report, _) = release_world(
         vec![blocked],
         &[
-            ("search.json", pulls.clone()),
+            ("closed-1.json", pulls.clone()),
             ("pull-1.json", rest.clone()),
             (
                 "releases-1.json",
@@ -892,7 +882,7 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
     let (report, calls) = release_world(
         vec![release_item("T-1")],
         &[
-            ("search.json", pulls.clone()),
+            ("closed-1.json", pulls.clone()),
             ("pull-1.json", rest.clone()),
             ("releases-1.json", json!(full)),
             (
@@ -913,7 +903,7 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
     let (report, _) = release_world(
         vec![release_item("T-1")],
         &[
-            ("search.json", pulls.clone()),
+            ("closed-1.json", pulls.clone()),
             ("pull-1.json", rest.clone()),
             (
                 "releases-1.json",
@@ -935,7 +925,7 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
     let (report, _) = release_world(
         vec![release_item("T-1")],
         &[
-            ("search.json", pulls.clone()),
+            ("closed-1.json", pulls.clone()),
             ("pull-1.json", rest.clone()),
             (
                 "releases-1.json",
@@ -953,7 +943,13 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
     let (report, calls) = release_world(
         vec![release_item("T-1"), release_item("T-2")],
         &[
-            ("search.json", search(&[1, 2])),
+            (
+                "closed-1.json",
+                json!([
+                    rest_pull(1, "2026-10-02T00:00:00Z", OID),
+                    rest_pull(2, "2026-10-01T00:00:00Z", OID),
+                ]),
+            ),
             ("pull-1.json", rest_pull(1, "2026-10-02T00:00:00Z", OID)),
             ("pull-2.json", rest_pull(2, "2026-10-01T00:00:00Z", OID)),
             (
@@ -981,18 +977,22 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
         1,
         "{calls:?}"
     );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.contains("/pulls?state=closed"))
+            .count(),
+        1,
+        "{calls:?}"
+    );
     // Each read that cannot answer refuses the verb, its item named.
     for (case, key, files) in [
-        (
-            "merged pull",
-            "verifying-merge-unread",
-            vec![("search.json", pulls.clone())],
-        ),
+        ("closed pull list", "verifying-merge-unread", vec![]),
         (
             "merge commit",
             "verifying-release-unread",
             vec![
-                ("search.json", search(&[1])),
+                ("closed-1.json", pulls.clone()),
                 ("pull-1.json", rest_pull(1, "2026-10-01T00:00:00Z", "abc")),
                 (
                     "releases-1.json",
@@ -1005,7 +1005,7 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
             "release page",
             "verifying-release-unread",
             vec![
-                ("search.json", pulls.clone()),
+                ("closed-1.json", pulls.clone()),
                 ("pull-1.json", rest.clone()),
             ],
         ),
@@ -1013,7 +1013,7 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
             "release fields",
             "verifying-release-unread",
             vec![
-                ("search.json", pulls.clone()),
+                ("closed-1.json", pulls.clone()),
                 ("pull-1.json", rest.clone()),
                 (
                     "releases-1.json",
@@ -1025,7 +1025,7 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
             "comparison",
             "verifying-release-unread",
             vec![
-                ("search.json", pulls.clone()),
+                ("closed-1.json", pulls.clone()),
                 ("pull-1.json", rest.clone()),
                 (
                     "releases-1.json",
@@ -1037,7 +1037,7 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
             "comparison status",
             "verifying-release-unread",
             vec![
-                ("search.json", pulls.clone()),
+                ("closed-1.json", pulls.clone()),
                 ("pull-1.json", rest.clone()),
                 (
                     "releases-1.json",
@@ -1055,9 +1055,8 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
             "{case}"
         );
     }
-    // A merge the key search cannot find, named by the reader: the boxes
-    // count from the latest named merge, read from GitHub, and no search is
-    // made.
+    // A pull request the reader names directly need not mention the item.
+    // The boxes count from the latest named merge without reading the list.
     let releases = (
         "releases-1.json",
         json!([release("v1", "2026-10-02T00:00:00Z")]),
@@ -1065,7 +1064,6 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
     let (report, calls) = release_world_named(
         vec![release_item("T-1")],
         &[
-            ("search.json", search(&[])),
             ("pull-7.json", rest_pull(7, "2026-09-30T00:00:00Z", OID)),
             ("pull-8.json", rest_pull(8, "2026-10-01T00:00:00Z", OID)),
             releases.clone(),
@@ -1082,13 +1080,13 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
     );
     assert!(report.findings.is_empty(), "{report:?}");
     assert!(
-        !calls.iter().any(|c| c.starts_with("api search/")),
+        !calls.iter().any(|c| c.contains("/pulls?state=closed")),
         "{calls:?}"
     );
     // A named pull request whose read fails refuses, its item named.
     let (report, _) = release_world_named(
         vec![release_item("T-1")],
-        &[("search.json", pulls.clone())],
+        &[("closed-1.json", pulls.clone())],
         &["T-1=owner/repo#9"],
     );
     let err = report.unwrap_err();
@@ -1112,7 +1110,7 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
     ] {
         let (report, calls) = release_world_named(
             vec![release_item("T-1"), started.clone()],
-            &[("search.json", pulls.clone())],
+            &[("closed-1.json", pulls.clone())],
             &[merged],
         );
         let err = report.expect_err(merged);
@@ -1202,10 +1200,7 @@ fn a_missing_merge_stays_a_finding_but_a_failed_verification_read_refuses() {
     )]);
     world.checkout();
     let gh = world.dir.path().join("gh");
-    support::write_executable(
-        &gh,
-        "#!/bin/sh\nprintf '{\"total_count\":0,\"incomplete_results\":false,\"items\":[]}\\n'\n",
-    );
+    support::write_executable(&gh, "#!/bin/sh\nprintf '[]\\n'\n");
     let report = reconcile::run(&world.settings(&[]), None, &[], None, Some(&gh), NOW).unwrap();
     assert!(kinds(&report).contains(&("verifying-merge-unread", "T-1")));
     assert!(report.lines.is_empty());

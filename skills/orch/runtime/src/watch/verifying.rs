@@ -1107,6 +1107,29 @@ pub(super) fn judge_item(
     now: u64,
     read: &mut BTreeMap<String, Value>,
 ) -> Result<Item> {
+    judge_with_merge(
+        ctx,
+        item,
+        issue_repo,
+        MergeEvidence::Read(merged_keys.unwrap_or_default()),
+        now,
+        read,
+    )
+}
+
+enum MergeEvidence<'a> {
+    Read(&'a [String]),
+    Unread,
+}
+
+fn judge_with_merge(
+    ctx: &Context,
+    item: &VerifyingItem,
+    issue_repo: Option<&str>,
+    merge: MergeEvidence<'_>,
+    now: u64,
+    read: &mut BTreeMap<String, Value>,
+) -> Result<Item> {
     let (parsed, evidence) = match parse(&ctx.settings, &item.description, &[])? {
         Ok(parsed) => parsed,
         Err(cause) => return Ok(Item::Unparsed { cause }),
@@ -1121,7 +1144,13 @@ pub(super) fn judge_item(
         github_locator(&b.where_).is_some_and(|(_, rest)| rest.as_slice() == ["releases"])
     };
     let merged = if boxes.iter().any(|b| b.needs_merge() || reads_releases(b)) {
-        match merge_of(&ctx.gh, merged_keys.unwrap_or(&[]), read) {
+        let MergeEvidence::Read(keys) = merge else {
+            return Ok(Item::Unread {
+                key: "verifying-merge-unread",
+                cause: "latest merge history is incomplete".to_owned(),
+            });
+        };
+        match merge_of(&ctx.gh, keys, read) {
             Ok(merged) => merged,
             Err(cause) => {
                 return Ok(Item::Unread {
@@ -1483,7 +1512,7 @@ fn close_out_owns_boxes(
 }
 
 fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
-    let (items, merged_index, tracker_read, github_read) = {
+    let (items, merged_index, merge_unread, tracker_read, github_read) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         let mut items: Vec<(VerifyingItem, Option<IssueItem>)> = latest
             .tracker
@@ -1504,6 +1533,11 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
         (
             items,
             index,
+            latest
+                .github
+                .as_ref()
+                .map(|g| g.merge_unread.clone())
+                .unwrap_or_default(),
             latest.tracker.is_some(),
             latest.github.is_some(),
         )
@@ -1543,11 +1577,20 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
     let mut held: BTreeSet<String> = BTreeSet::new();
     let mut read: BTreeMap<String, Value> = BTreeMap::new();
     for (item, issue) in &items {
-        let judged = judge_item(
+        let merge = if merge_unread.contains(&item.id) {
+            // An unread landing cannot establish that the watch should settle a GitHub issue.
+            if issue.is_some() {
+                continue;
+            }
+            MergeEvidence::Unread
+        } else {
+            MergeEvidence::Read(merged_index.get(&item.id).map_or(&[], Vec::as_slice))
+        };
+        let judged = judge_with_merge(
             ctx,
             item,
             issue.as_ref().map(|i| i.repo.as_str()),
-            merged_index.get(&item.id).map(Vec::as_slice),
+            merge,
             tick.wall,
             &mut read,
         )?;
@@ -1746,7 +1789,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
         } else {
             tracker_read
         };
-        if read && !held.contains(&identity) {
+        if read && !merge_unread.contains(&identity) && !held.contains(&identity) {
             produced.changes.push(Change::Clear {
                 kind: DEADLINE_ROW.to_owned(),
                 identity,

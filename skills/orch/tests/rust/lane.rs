@@ -6017,9 +6017,8 @@ fn a_watch_pass_over_a_hold_park_wakes_nothing() {
     let bin = fleet.state_dir().join("bin");
     let mut replies: Value =
         serde_json::from_str(&std::fs::read_to_string(bin.join("gh.json")).unwrap()).unwrap();
-    replies["repos/o/r/pulls?state=closed&head=o%3Aken-1&per_page=100&page=1"] = json!({"body":[]});
-    replies["search/issues?q=repo%3Ao%2Fr%20is%3Apr%20is%3Amerged%20%22KEN-1%22%20in%3Atitle%2Cbody&per_page=100&page=1"] =
-        json!({"body":{"total_count":0,"incomplete_results":false,"items":[]}});
+    replies["repos/o/r/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=1"] =
+        json!({"body":[]});
     replies["repos/o/r/actions/workflows?per_page=100&page=1"] =
         json!({"body":{"total_count":0,"workflows":[]}});
     replies["repos/o/r/pulls?state=open&per_page=100&page=1"] = json!({"body":[]});
