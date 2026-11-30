@@ -24,6 +24,8 @@ use crate::error::{Error, Result};
 use crate::harness::Harness;
 
 pub(super) const SUPPLIED: &str = "supplied";
+/// Internal listing marker consumed by `AccountRow::parse`.
+pub(super) const FACTS_ONLY: &str = "provider_facts_only";
 
 /// The Pi API grant's facts, in dollars: all four or none.
 const PI_GRANT: [&str; 4] = [
@@ -79,6 +81,7 @@ struct Line {
     account: String,
     harness: Harness,
     buckets: Value,
+    has_usage: bool,
     /// The line carries a Pi API grant.
     grant: bool,
     /// Seconds since the provider read the figures (`observed-age`), where
@@ -269,6 +272,8 @@ fn line(text: &str) -> std::result::Result<Line, Unreadable> {
             Value::from(v)
         }
     };
+    let has_usage =
+        age.is_some() || pcts.iter().any(|(_, value)| value.is_some()) || !credits.is_null();
     let [weekly, model, monthly, session] = pcts.map(|(_, v)| v);
     let legacy = harness == Harness::Claude
         && session.is_none()
@@ -299,6 +304,7 @@ fn line(text: &str) -> std::result::Result<Line, Unreadable> {
         account,
         harness,
         buckets,
+        has_usage,
         grant,
         age,
     })
@@ -346,6 +352,7 @@ fn line_row(ctx: &Ctx, read: Line, host_pool: &str, through: &str) -> Value {
         account,
         harness,
         buckets,
+        has_usage,
         grant,
         age,
     } = read;
@@ -374,7 +381,9 @@ fn line_row(ctx: &Ctx, read: Line, host_pool: &str, through: &str) -> Value {
     {
         words.insert("lanes".to_owned(), Value::from(count));
     }
-    let grant = grant || get("detail").starts_with("api-credit-");
+    let detail = get("detail");
+    let facts_only = !has_usage && status == "ok" && detail.is_empty() && !words.is_empty();
+    let grant = grant || detail.starts_with("api-credit-");
     let pool = match harness {
         Harness::Pi if grant => "api-credit",
         Harness::Pi | Harness::Copilot => "copilot",
@@ -395,7 +404,7 @@ fn line_row(ctx: &Ctx, read: Line, host_pool: &str, through: &str) -> Value {
             through,
             reading: Reading {
                 status,
-                detail: get("detail"),
+                detail,
                 plan: String::new(),
                 usage: Some(Usage::Provider(buckets)),
                 age,
@@ -411,6 +420,9 @@ fn line_row(ctx: &Ctx, read: Line, host_pool: &str, through: &str) -> Value {
         },
     );
     finish(ctx, &mut row, pool);
+    if facts_only {
+        row[FACTS_ONLY] = Value::Bool(true);
+    }
     row
 }
 
@@ -928,6 +940,109 @@ mod tests {
                 record["projected_headroom_pct"],
                 json!(60 - 5 * (claims + 1)),
                 "{field}: {reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_account_facts_keep_local_codex_usage_outcomes() {
+        let settings = super::super::tests::settings();
+        let tokens = Judged::of(crate::settings::ACCOUNT_TOKEN_FILES_KEY, Ok(Vec::new()));
+        let dir = "/h/.codex";
+        let req = PickRequest {
+            for_overseer: true,
+            lane: Some(dir.to_owned()),
+            projected: true,
+            ..PickRequest::new(Harness::Codex)
+        };
+        let cases = [
+            (
+                host_words as Parse,
+                "\tweekly-pct=99",
+                "rate_limited",
+                ("lane", "local", "rate_limited", Some(35)),
+            ),
+            (
+                host_rows as Parse,
+                "",
+                "rate_limited",
+                ("lane", "local", "rate_limited", Some(35)),
+            ),
+            (
+                host_rows as Parse,
+                "\tstatus=ok",
+                "unreachable",
+                ("unmeasured", "local", "unreachable", None),
+            ),
+            (
+                host_words as Parse,
+                "",
+                "unreachable",
+                ("unmeasured", "local", "unreachable", None),
+            ),
+            (
+                host_words as Parse,
+                "\treserved=1",
+                "ok",
+                ("reserved", "local", "ok", Some(35)),
+            ),
+            (
+                host_rows as Parse,
+                "\tweekly-pct=50",
+                "rate_limited",
+                ("lane", "host", "ok", Some(50)),
+            ),
+            (
+                host_rows as Parse,
+                "\tstatus=rate_limited",
+                "ok",
+                ("unmeasured", "host", "rate_limited", None),
+            ),
+        ];
+        for (parse, fields, local_status, (answer, through, status, wall)) in cases {
+            let local_weekly = (local_status != "unreachable").then_some(35);
+            let local = json!({
+                "account": dir,
+                "config_dir": dir,
+                "harness": "codex",
+                "measured_through": "local",
+                "status": local_status,
+                "verdict": if local_weekly.is_some() { "room" } else { "unmeasured" },
+                "refused_endpoint": (local_status == "rate_limited").then_some("usage"),
+                "weekly_pct": local_weekly,
+                "headroom_pct": local_weekly.map(|pct| 100 - pct),
+                "binding_bucket": local_weekly.map(|_| "weekly"),
+                "usage_age_s": 60,
+            });
+            let (provider, notes) = host_through(
+                &format!("account={dir}\tharness=codex\tlanes=2{fields}"),
+                parse,
+            );
+            assert!(notes.is_empty(), "{fields}: {notes:?}");
+            let rows = [
+                AccountRow::parse(&local, &settings).unwrap(),
+                AccountRow::parse(&provider[0], &settings).unwrap(),
+            ];
+            let reply = pick(&rows, &req, &FleetFacts::default(), &settings, &tokens, NOW).reply();
+            let record = &reply["record"];
+            assert_eq!(
+                (
+                    &reply["answer"],
+                    &record["measured_through"],
+                    &record["status"],
+                    &record["wall"],
+                    &record["refused_endpoint"],
+                    &record["claims"],
+                ),
+                (
+                    &json!(answer),
+                    &json!(through),
+                    &json!(status),
+                    &json!(wall),
+                    &json!((status == "rate_limited").then_some("usage")),
+                    &json!(2),
+                ),
+                "{local_status} {fields}: {reply}"
             );
         }
     }

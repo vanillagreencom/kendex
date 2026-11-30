@@ -216,6 +216,8 @@ pub struct AccountRow {
     pub seat: bool,
     /// Live lanes on the account across the provider's repositories.
     provider_lanes: Option<u32>,
+    /// The provider supplied account facts without a usage outcome.
+    provider_facts_only: bool,
     /// The provider states Anthropic refuses the account's requests
     /// (`unified-status=rejected`): walled whatever its figures read
     /// ([`Reads::of`]).
@@ -328,6 +330,7 @@ impl AccountRow {
         let retire = listing::retire_date(settings, &alias, &config_dir);
         let excluded = listing::excluded(settings, &alias, &config_dir);
         let usage_age_s = number(raw, "usage_age_s");
+        let provider_facts_only = raw.get(batch::FACTS_ONLY) == Some(&Value::Bool(true));
         Some(AccountRow {
             canon: wall::canon(&config_dir),
             harness,
@@ -359,6 +362,7 @@ impl AccountRow {
                 .get("lanes")
                 .and_then(Value::as_u64)
                 .and_then(|count| count.try_into().ok()),
+            provider_facts_only,
             rejected: string(raw, "unified_status").as_deref() == Some("rejected"),
             limit_resets: if harness == Harness::Claude {
                 raw.get("limit_resets")
@@ -372,7 +376,11 @@ impl AccountRow {
             configured: raw.get("configured") != Some(&Value::Bool(false)),
             alias,
             config_dir,
-            raw: raw.clone(),
+            raw: {
+                let mut record = raw.as_object()?.clone();
+                record.remove(batch::FACTS_ONLY);
+                Value::Object(record)
+            },
         })
     }
 
@@ -815,7 +823,8 @@ fn provider_reading(row: &AccountRow) -> bool {
 /// One reading per billed account for a pick of `billed` on `model`: the
 /// listing carries this machine's reading of an account and the provider's
 /// beside it, local first, and a pick judges one of them. The provider's
-/// reading stands, except: a provider row that read nothing (`unreachable`,
+/// reading stands, except: an account-facts-only row leaves the local
+/// outcome intact. A provider row that read nothing (`unreachable`,
 /// or a holding with no figure and no refusal) leaves this machine's
 /// measured reading in place; a Pi root's provider row stands only where it
 /// read the pool, else this machine's reading stands where it holds a
@@ -903,7 +912,8 @@ fn resolve(
                     .flatten()
                     .filter(|w| reset_epoch(w.resets_at.as_deref()).is_some_and(|at| at > now));
                 let session_age_s = provider.session_age_s;
-                let mut stands = if signed_in && !measures_declared {
+                let mut stands = if signed_in && !measures_declared && !provider.provider_facts_only
+                {
                     prefer(own, provider, billed, model)
                 } else {
                     own
