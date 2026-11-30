@@ -97,24 +97,95 @@ TOML
 }
 native_lint_policy
 
+native_runtime_cache() { # INTEGRATION_TEST
+  local test_path=$1 range_rc=0 range_out
+  local trace="$TMP/compile-trace" wrapper="$TMP/trace-rustc"
+  local target="$TMP/developer-target" build="$TMP/developer-build"
+  local native_env=("RUSTC_WRAPPER=$wrapper" "GUARD_RUSTC_TRACE=$trace"
+    "CARGO_TARGET_DIR=$target" "CARGO_BUILD_BUILD_DIR=$build")
+  cat >"$wrapper" <<'SH'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  case "$arg" in demo_runtime | demo_support | integration) printf '%s\n' "$arg" >>"$GUARD_RUSTC_TRACE" ;; esac
+done
+exec "$@"
+SH
+  chmod +x "$wrapper"
+  git -C "$R" reset -q --hard HEAD
+  printf '%s\n' '#[test]' 'fn staged() {}' >"$R/$test_path"
+  git -C "$R" add -- "$test_path"
+  printf '%s\n' '#[test]' 'fn unstaged() {' '    let _: u32 = "wrong type";' '}' >"$R/$test_path"
+  # An unstaged edit can predate the staged build after git add -p.
+  touch -t 202001010000 "$R/$test_path"
+
+  : >"$trace"
+  FULL_GUARD=0 run_guard "${native_env[@]}"
+  [ "$RC" -eq 0 ] && grep -Fxq demo_support "$trace" && grep -Fxq integration "$trace" \
+    && [ ! -e "$target" ] && [ ! -e "$build" ] \
+    && ok 'the staged candidate compiles without writing developer artifacts' \
+    || bad 'the staged candidate compiles without writing developer artifacts' "rc=$RC out=$OUT trace=$(cat "$trace")"
+
+  : >"$trace"
+  FULL_GUARD=0 run_guard "${native_env[@]}"
+  [ "$RC" -eq 0 ] && [ ! -s "$trace" ] \
+    && ok 'repeating the staged candidate reuses its runtime and path dependency artifacts' \
+    || bad 'repeating the staged candidate reuses its runtime and path dependency artifacts' "rc=$RC out=$OUT trace=$(cat "$trace")"
+
+  range_out="$(cd "$R" && env "${native_env[@]}" "$GUARD" --range HEAD 2>&1)" || range_rc=$?
+  [ "$range_rc" -eq 1 ] && [[ "$range_out" == *E0308* ]] \
+    && ok 'range compiles the unstaged fault after a successful staged check' \
+    || bad 'range compiles the unstaged fault after a successful staged check' "rc=$range_rc out=$range_out"
+
+  printf '# Changed candidate\n' >"$R/README.md"
+  git -C "$R" add -- README.md
+  : >"$trace"
+  FULL_GUARD=0 run_guard "${native_env[@]}"
+  [ "$RC" -eq 0 ] && grep -Fxq demo_support "$trace" && grep -Fxq integration "$trace" \
+    && ok 'a different proposed tree rebuilds its runtime and path dependency' \
+    || bad 'a different proposed tree rebuilds its runtime and path dependency' "rc=$RC out=$OUT trace=$(cat "$trace")"
+}
+
+native_runtime_sparse_checkout() { # RUNTIME_MANIFEST INTEGRATION_TEST
+  local manifest=$1 test_path=$2 sparse="$TMP/sparse-runtime"
+  # A file:// promisor clone fetches every checked-out path except the
+  # manifest. Disable its remote before asking the guard to read the tree.
+  git -C "$R" config uploadpack.allowFilter true
+  git clone -q --no-checkout --filter=blob:none "file://$R" "$sparse"
+  git -C "$sparse" sparse-checkout set --no-cone '/*' "!/$manifest"
+  git -C "$sparse" reset -q --hard HEAD
+  [ ! -e "$sparse/$manifest" ]
+  git -C "$sparse" remote set-url origin "file://$TMP/unavailable"
+  printf '%s\n' '#[test]' 'fn staged() {' '    let _: u32 = "wrong type";' '}' >"$sparse/$test_path"
+  git -C "$sparse" add -- "$test_path"
+  R="$sparse" FULL_GUARD=0 run_guard
+  [ "$RC" -eq 1 ] && grep -q '^guard: runtime-index=' <<<"$OUT" \
+    && ok 'an unavailable tracked runtime manifest blocks the sparse commit' \
+    || bad 'an unavailable tracked runtime manifest blocks the sparse commit' "rc=$RC out=$OUT"
+}
+
 native_skill_runtime_checks() {
   local runtime=skills/demo/runtime test_path=skills/demo/tests/rust/integration.rs
   local manifest="$runtime/Cargo.toml" row fault expected worktree
-  mkdir -p "$R/$runtime/src" "$R/skills/demo/tests/rust"
+  mkdir -p "$R/$runtime/src" "$R/skills/demo/tests/rust" "$R/skills/support/runtime/src"
   cat >"$R/$manifest" <<'TOML'
 [package]
 name = "demo-runtime"
 version = "0.1.0"
 edition = "2024"
+[workspace]
+[dependencies]
+demo-support = { path = "../../support/runtime" }
 [[test]]
 name = "integration"
 path = "../tests/rust/integration.rs"
 TOML
-  printf '%s\n' 'pub fn neutral() {}' >"$R/$runtime/src/lib.rs"
+  printf '%s\n' '[package]' 'name = "demo-support"' 'version = "0.1.0"' 'edition = "2024"' '[workspace]' >"$R/skills/support/runtime/Cargo.toml"
+  printf '%s\n' 'pub fn value() {}' >"$R/skills/support/runtime/src/lib.rs"
+  printf '%s\n' 'pub fn neutral() {' '    demo_support::value();' '}' >"$R/$runtime/src/lib.rs"
   printf '%s\n' '#[test]' 'fn neutral() {}' >"$R/$test_path"
   cp "$REPO/rust-toolchain.toml" "$R/rust-toolchain.toml"
   (cd "$R" && cargo generate-lockfile --offline --manifest-path "$manifest")
-  git -C "$R" add -- "$runtime" "$test_path" rust-toolchain.toml
+  git -C "$R" add -- "$runtime" "$test_path" skills/support/runtime rust-toolchain.toml
   git -C "$R" commit -qm 'native skill runtime fixture'
 
   for row in 'Clippy warning|#bool_assert_comparison|staged' 'type mismatch|E0308|staged' \
@@ -146,6 +217,8 @@ TOML
       && ok "commit guard refuses a skill runtime test's $fault ($worktree)" \
       || bad "commit guard refuses a skill runtime test's $fault ($worktree)" "rc=$RC out=$OUT"
   done
+  native_runtime_cache "$test_path"
+  native_runtime_sparse_checkout "$manifest" "$test_path"
   reset_world
 }
 native_skill_runtime_checks

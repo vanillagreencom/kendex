@@ -647,15 +647,27 @@ lane_on() { # LANE — tools/ci-job-set's name for it
 # runtime_facts fills RUNTIME_FACTS before the reach.
 RUNTIME_FACTS=$'\n'
 runtime_index_tree=""
+runtime_index_failure() { # STATUS
+  say runtime-index "$1"
+  cat -- "$GUARD_TMP/runtime-index.err" >&2
+  return 1
+}
 runtime_manifest_exists() { # MANIFEST
+  local entry
   if [ "$MODE" = default ]; then
     if [ -z "$runtime_index_tree" ]; then
-      runtime_index_tree=$(git write-tree) || {
-        say runtime-index "$?"
+      runtime_index_tree=$(git write-tree 2>"$GUARD_TMP/runtime-index.err") || {
+        runtime_index_failure "$?"
         runtime_index_tree=unread
       }
     fi
-    [ "$runtime_index_tree" != unread ] && git cat-file -e "$runtime_index_tree:$1" 2>/dev/null
+    [ "$runtime_index_tree" != unread ] || return 1
+    # Reading tree metadata needs no manifest blob in a partial clone.
+    entry=$(git ls-tree --full-tree --name-only "$runtime_index_tree" -- ":(literal)$1" 2>"$GUARD_TMP/runtime-index.err") || {
+      runtime_index_failure "$?"
+      return 1
+    }
+    [ -n "$entry" ]
   else
     [ -f "$1" ]
   fi
@@ -1630,35 +1642,48 @@ if [ "$MODE" = full ] && [ -f Cargo.toml ]; then
   fi
 fi
 
-runtime_snapshot=""
-if [ "$cargo_available" -eq 1 ] && [ "$standalone_rust" -eq 1 ] && [ "$MODE" = default ]; then
-  # A partially staged change must compile the proposed commit. Integration
-  # targets also read sibling skills and shared config, so keep their paths
-  # intact in one checkout. A private index populated from the tree omits
-  # intent-to-add paths, which checkout-index otherwise writes as empty files.
-  runtime_snapshot="$GUARD_TMP/staged-rust"
-  (
-    export GIT_INDEX_FILE="$GUARD_TMP/staged-rust.index"
-    git read-tree "$runtime_index_tree" &&
-      git checkout-index --all --ignore-skip-worktree-bits --prefix="$runtime_snapshot/"
-  ) || {
-    say runtime-index "$?"
-    standalone_rust=0
-  }
-fi
-runtime_cargo() { # DEFAULT_TARGET_DIR CARGO_ARGS...
-  local target="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-$1}}"
+prepare_runtime_snapshot() {
+  local git_dir cache cached_tree
+  # Hold the worktree's one cache slot through Cargo. Repeated candidates
+  # keep both source paths and mtimes. A concurrent check can use a private
+  # run if the cache slot is busy. The lock stays on fd 9 after Python exits.
+  cache="$GUARD_TMP/staged-rust"
+  if git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null) &&
+    mkdir -p -- "$git_dir/kendex-guard-runtime" 2>/dev/null &&
+    [ ! -L "$git_dir/kendex-guard-runtime" ] &&
+    { exec 9>"$git_dir/kendex-guard-runtime/lock"; } 2>/dev/null &&
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; then
+    cache="$git_dir/kendex-guard-runtime"
+  fi
+  runtime_snapshot="$cache/source"
+  runtime_output="$cache/target"
+  if [ -f "$cache/tree" ] && IFS= read -r cached_tree <"$cache/tree" &&
+    [ "$cached_tree" = "$runtime_index_tree" ] && [ -d "$runtime_snapshot" ]; then
+    return 0
+  fi
+  # Export the proposed tree through a private index to omit intent-to-add
+  # files and preserve paths to sibling runtimes. Publish only when complete.
+  {
+    rm -f -- "$cache/tree" &&
+      rm -rf -- "$runtime_snapshot" "$runtime_output" &&
+      (
+        export GIT_INDEX_FILE="$GUARD_TMP/staged-rust.index"
+        git read-tree "$runtime_index_tree" &&
+          git checkout-index --all --ignore-skip-worktree-bits --prefix="$runtime_snapshot/"
+      ) && printf '%s\n' "$runtime_index_tree" >"$cache/tree"
+  } 2>"$GUARD_TMP/runtime-index.err" || runtime_index_failure "$?"
+}
+runtime_cargo() { # RUNTIME_DIRECTORY CARGO_ARGS...
+  local runtime_dir=$1
   shift
   if [ -z "$runtime_snapshot" ]; then
     cargo "$@"
   else
-    # Keep Cargo artifacts across commits and resolve relative overrides
-    # against the caller's root before changing directories.
-    case "$target" in /*) ;; *) target="$PWD/$target" ;; esac
     (
       cd -- "$runtime_snapshot" || exit 1
       unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
-      CARGO_TARGET_DIR="$target" cargo "$@"
+      # Cargo can store fingerprints outside the configured target directory.
+      CARGO_TARGET_DIR="$runtime_output/$runtime_dir" CARGO_BUILD_BUILD_DIR="$runtime_output/$runtime_dir" cargo "$@"
     )
   fi
 }
@@ -1707,23 +1732,31 @@ fi
 # verdict is the one CI gives the same tree: the workspace's Rust job warns on
 # a formatting difference, and Skill Tests refuses one in a skill runtime
 # (.github/workflows/skill-tests.yml).
-if [ "$cargo_available" -eq 1 ] && [ "$standalone_rust" -eq 1 ]; then
+check_skill_runtimes() (
+  fail=0
+  runtime_snapshot=""
+  if [ "$MODE" = default ]; then prepare_runtime_snapshot || exit "$fail"; fi
   runtime_clippy=0
   runtime_fmt=0
-  rust_tool_available clippy runtime_cargo target && runtime_clippy=1
-  rust_tool_available fmt runtime_cargo target && runtime_fmt=1
+  rust_tool_available clippy runtime_cargo . && runtime_clippy=1
+  rust_tool_available fmt runtime_cargo . && runtime_fmt=1
   for selection in ${rust_manifests[@]+"${rust_manifests[@]}"}; do
     case "$selection" in standalone:*) manifest=${selection#*:} ;; *) continue ;; esac
-    runtime_target="${manifest%/*}/target"
+    runtime_dir="${manifest%/*}"
     if [ "$runtime_clippy" -eq 1 ]; then
       step clippy "cargo clippy --manifest-path $manifest"
-      runtime_cargo "$runtime_target" clippy --all-targets --locked --manifest-path "$manifest" -- -D warnings || say clippy "$manifest"
+      runtime_cargo "$runtime_dir" clippy --all-targets --locked --manifest-path "$manifest" -- -D warnings || say clippy "$manifest"
     fi
     if [ "$runtime_fmt" -eq 1 ]; then
-      fmt_out=$(runtime_cargo "$runtime_target" fmt --check --manifest-path "$manifest" 2>&1) || say cargo-fmt "$manifest"
+      fmt_out=$(runtime_cargo "$runtime_dir" fmt --check --manifest-path "$manifest" 2>&1) || say cargo-fmt "$manifest"
       [ -z "$fmt_out" ] || printf '%s\n' "$fmt_out"
     fi
   done
+  exit "$fail"
+)
+if [ "$cargo_available" -eq 1 ] && [ "$standalone_rust" -eq 1 ]; then
+  check_skill_runtimes
+  case "$?" in 0) ;; 3) [ "$fail" -eq 1 ] || fail=3 ;; *) fail=1 ;; esac
 fi
 
 if [ "$checks_only" -eq 0 ] && [ "$cargo_available" -eq 1 ] && [ -f Cargo.toml ]; then
