@@ -61,12 +61,16 @@ PRESENTATION_HELD = "Mailbox retention is unproved. Use the manual owner-ask rou
 # the original snapshot header and the evidence that joins an ask to its
 # tracker comment or records a replacement. Action rechecks compare this
 # projection, including the header's logical count and first id.
+# Each read is three lane-mail starts whatever the mailbox's size, so the
+# mailboxes are read side by side and joined in root order; one failed read
+# fails the whole pass with that read's own status and stderr.
 MAILBOX_READS = r"""set -euo pipefail
 mail=$1
 shift
 . "${mail%/*}/lib/common-root.sh"
 work="$(mktemp -d)"
-trap 'rm -rf -- "${work:?}"' EXIT
+# A failed join exits with reads still running: reap them before their files go.
+trap 'wait; rm -rf -- "${work:?}"' EXIT
 seen=()
 for root in "$@"; do
   # Only a work tree holds an overseer mailbox; lane-mail refuses
@@ -99,26 +103,55 @@ for root in "$@"; do
     [ "$known" != "$common" ] || continue 2
   done
   seen+=("$common")
-  # Only lane-mail runs inside the checkout: a bare name resolved there could
-  # meet a PATH entry relative to that folder.
+done
+# The reads are process starts, CPU work, so the host's online CPUs bound
+# how many run at once. A host that cannot count them reads one at a time.
+limit="$(getconf _NPROCESSORS_ONLN 2>/dev/null)" || limit=1
+case $limit in '' | *[!0-9]* | 0) limit=1 ;; esac
+pids=()
+joined=0
+# The next read in root order, waited for and printed, or its failure.
+join_next() {
+  local status=0
+  wait "${pids[$joined]}" || status=$?
+  cat -- "$work/$joined.err" >&2
+  [ "$status" = 0 ] || exit "$status"
+  cat -- "$work/$joined.out"
+  joined=$((joined + 1))
+}
+started=0
+for common in ${seen[@]+"${seen[@]}"}; do
+  if [ "$((started - joined))" -ge "$limit" ]; then
+    join_next
+  fi
+  job="$work/$started"
   (
-    cd -- "$common"
-    "$BASH" "$mail" pending --item overseer --root "$common" --to owner >"$work/pending"
-    "$BASH" "$mail" events --item overseer --root "$common" --box to-overseer >"$work/outward"
-    "$BASH" "$mail" events --item overseer --root "$common" --box to-lane >"$work/inward"
-  )
-  jq -cn --arg root "$common" --rawfile pending "$work/pending" --rawfile outward "$work/outward" --rawfile inward "$work/inward" \
-    '{root: $root, pending: $pending,
-      answered: [$inward | split("\n") | .[1:][] | select(length > 0) | fromjson
-        | select(.kind == "answer" and .sender == "owner") | .re] | unique,
-      outward: ($outward | split("\n")
-        | [.[0], (.[1:][] | select(length > 0) | fromjson
-            | select(.to == "owner" and (.kind == "ask" or (.kind == "notice" and .presentation.route != null)))
-            | with_entries(select(.key | IN(
-                "id", "kind", "origin", "presentation")))
-            | if .presentation then del(.presentation.question) else . end
-            | tojson), ""]
-        | join("\n"))}'
+    # Only lane-mail runs inside the checkout: a bare name resolved there
+    # could meet a PATH entry relative to that folder.
+    (
+      cd -- "$common"
+      "$BASH" "$mail" pending --item overseer --root "$common" --to owner >"$job.pending"
+      "$BASH" "$mail" events --item overseer --root "$common" --box to-overseer >"$job.outward"
+      "$BASH" "$mail" events --item overseer --root "$common" --box to-lane >"$job.inward"
+    )
+    jq -cn --arg root "$common" --rawfile pending "$job.pending" --rawfile outward "$job.outward" --rawfile inward "$job.inward" \
+      '{root: $root, pending: $pending,
+        answered: [$inward | split("\n") | .[1:][] | select(length > 0) | fromjson
+          | select(.kind == "answer" and .sender == "owner") | .re] | unique,
+        outward: ($outward | split("\n")
+          | [.[0], (.[1:][] | select(length > 0) | fromjson
+              | select(.to == "owner" and (.kind == "ask" or (.kind == "notice" and .presentation.route != null)))
+              | with_entries(select(.key | IN(
+                  "id", "kind", "origin", "presentation")))
+              | if .presentation then del(.presentation.question) else . end
+              | tojson), ""]
+          | join("\n"))}'
+  ) >"$job.out" 2>"$job.err" &
+  pids+=("$!")
+  started=$((started + 1))
+done
+while [ "$joined" -lt "$started" ]; do
+  join_next
 done
 """
 # The owner's answer to one mailbox ask, through the caller's lane-mail as the
