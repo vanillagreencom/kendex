@@ -205,7 +205,10 @@ finding_text() { # KEY VALUE [CAUSE] — the English for one key, and the whole 
     clippy)
       printf 'cargo clippy failed for %s.\n' "$2" ;;
     cargo-fmt)
-      echo "cargo fmt --check refused the workspace." ;;
+      case "$2" in
+        workspace) echo "cargo fmt --check refused the workspace." ;;
+        *) printf 'cargo fmt --check refused %s; cargo fmt --manifest-path %s applies the fix.\n' "$2" "$2" ;;
+      esac ;;
     cargo-space-setting)
       printf 'the %s setting is unset, is not a positive whole number, or could not be read, so the cargo block did not run.\n' "$2" ;;
     cargo-space-free)
@@ -429,8 +432,11 @@ case "${1:-}" in
     ;;
   --help | -h)
     printf '%s\n' 'usage: tools/guard [--selection] [--full | --range BASE]' \
-      'Default: repository rules and compile checks for staged product changes.' \
+      'Default: repository rules and compile checks for staged product changes,' \
+      '        and cargo fmt --check for each skill runtime with a staged' \
+      '        non-Markdown file under its runtime/ or tests/rust/.' \
       '--range BASE: the default rules over the changes since BASE, working tree included,' \
+      '        cargo fmt --check for the skill runtimes they touch as above,' \
       '        cargo clippy for the crates they touch, any non-Markdown file inside' \
       '        one included (the workspace for a shared input or a file compiled code includes),' \
       '        the UI checks and suite when they touch a non-Markdown file under ui/, the' \
@@ -632,6 +638,94 @@ lane_on() { # LANE — tools/ci-job-set's name for it
   ! grep -Fxq -- "$1=true" <<<"$lanes" || return 0
   grep -Fxq -- "$1=false" <<<"$lanes" || refuse lane-unknown "$1"
   return 1
+}
+# path_role and its RUNTIME_FACTS stand outside the block below, which a
+# selection run skips: the reach and the formatter selection both read them.
+# runtime_facts fills RUNTIME_FACTS before the reach.
+RUNTIME_FACTS=$'\n'
+# The role of REL, a path inside the tree DIR (a skill, hooks/ or tools/), in the
+# reach scan; this table, with mapped_suites' header, is the one statement of
+# which files the scan reads and what each is taken to be:
+#   script     a top-level script, scripts/<file>, or a hook, <name>.sh at
+#              the root of hooks/
+#   lib          a shell file (.sh or .bash) below scripts/<dir>/, which a
+#                script sources or dispatches to
+#   helper       a shell file below tests/<dir>/, which suites source or run
+#   module       any other file below scripts/<dir>/
+#   test-module  any other file under tests/lib/
+#   test-program a Python file directly under tests/, which a suite wrapper
+#                runs by path or a sibling imports
+#   test-import  in a DEV_VALIDATE_SCOPED=true run only, a Python file
+#                below tests/<dir>/ outside tests/lib/, which a test
+#                program imports by its dotted module path; in any other
+#                run it is a path of no role
+#   suite        a member of the tree's whole set: tests/*.sh but
+#                run-all.sh, and tests/*.test.mjs
+#   doc          a file under references/ and any other .md file: a
+#                skill's SKILL.md, README.md, workflows/ and schemas/
+#   settings-example in a DEV_VALIDATE_SCOPED=true run only, a skill's
+#                kendex.settings.toml.example, source or render, whose
+#                change names a key (example_areas); any other change of it
+#                is a path of no role
+#   runtime      any file but Markdown under a skill's runtime/, where
+#                runtime/Cargo.toml exists: the source of the programs its
+#                [[bin]] rows name
+#   rust-target  a skill's tests/rust/<file> that runtime/Cargo.toml names
+#                as a [[test]] path
+#   rust-input   any other file under a skill's tests/rust/: a module, a
+#                fixture or a planted program those targets compile or run;
+#                a fixture the lib's unit rows read too
+# A runtime file, a Rust target and a Rust input are scanned as a suite is,
+# their quoted names counted as names (runtime_facts states their targets).
+# A module is scanned as a lib is, and a test module or test program as a
+# helper is, but a changed module seeds its enclosing folder and file name.
+# A changed test module seeds no name: an import can spell no path. A
+# changed test program seeds its file name, and a changed test import its
+# dotted module path, `fixtures.harness` for tests/fixtures/harness.py.
+# Status 1 is a path of no role:
+# run-all.sh, a non-shell file under tests/<dir>/, a Python file under tests/
+# but tests/lib/ outside a scoped run, a file of hooks/ that is no hook, and
+# anything else.
+# mapped_suites' header says what a scoped run reads for a test module or
+# such a path.
+path_role() { # DIR REL — sets ROLE, empty with status 1
+  ROLE=""
+  case "$1:$2" in
+    skills/*:kendex.settings.toml.example)
+      [ "$scoped_only" -eq 1 ] || return 1
+      ROLE=settings-example
+      ;;
+    *:tests/run-all.sh) return 1 ;;
+    skills/*:runtime/*.md) ROLE=doc ;;
+    skills/*:runtime/*)
+      [ -f "$1/runtime/Cargo.toml" ] || return 1
+      ROLE=runtime
+      ;;
+    skills/*:tests/rust/*)
+      if [[ $RUNTIME_FACTS == *$'\n'"$1 test "*" $2"$'\n'* ]]; then ROLE=rust-target; else ROLE=rust-input; fi
+      ;;
+    *:scripts/*/*.sh | *:scripts/*/*.bash) ROLE=lib ;;
+    *:tests/*/*.sh | *:tests/*/*.bash) ROLE=helper ;;
+    *:scripts/*/*) ROLE=module ;;
+    *:tests/lib/*) ROLE=test-module ;;
+    *:tests/*/*.py)
+      [ "$scoped_only" -eq 1 ] || return 1
+      ROLE=test-import
+      ;;
+    *:tests/*/*) return 1 ;;
+    *:tests/*.py) ROLE=test-program ;;
+    *:tests/*.sh) ROLE=suite ;;
+    *:tests/*.test.mjs) ROLE=suite ;;
+    hooks:*.md) ROLE=doc ;;
+    hooks:*/*) return 1 ;;
+    hooks:*.sh) ROLE=script ;;
+    hooks:*) return 1 ;;
+    tools:*.md) ROLE=doc ;;
+    tools:*) ROLE=script ;;
+    *:scripts/*) ROLE=script ;;
+    *:references/* | *.md) ROLE=doc ;;
+    *) return 1 ;;
+  esac
 }
 
 reported_lanes=guard-scans
@@ -1364,12 +1458,33 @@ classify_product() { # PATH — widen the compile set for one changed path
     *.md) return 0 ;;
     crates/*/*) ;;
     crates/*.rs) rust_all=1; return 0 ;;
+    skills/*) add_runtime_fmt "$f" ;;
   esac
   if workspace_rust_input "$f"; then rust_all=1; return 0; fi
   case "$f" in
     crates/*/*.rs | crates/*/Cargo.toml) add_crate "$f" ;;
     ui/*) ui_changed=1 ;;
   esac
+}
+# A skill runtime is a Cargo project outside the workspace, so the workspace
+# formatter never reads it. `cargo fmt --manifest-path` formats the runtime's
+# own files and the [[test]] targets it names under tests/rust/: path_role's
+# runtime roles cover every file it reads.
+runtime_fmt_manifest() { # PATH — sets FMT_MANIFEST to the skill runtime manifest whose formatter reads PATH, empty with status 1
+  local rest=${1#skills/} tree
+  FMT_MANIFEST=""
+  case "$1:$rest" in skills/*/*:*) ;; *) return 1 ;; esac
+  tree="skills/${rest%%/*}"
+  path_role "$tree" "${rest#*/}" || return 1
+  case "$ROLE" in runtime | rust-target | rust-input) ;; *) return 1 ;; esac
+  [ -f "$tree/runtime/Cargo.toml" ] || return 1
+  FMT_MANIFEST="$tree/runtime/Cargo.toml"
+}
+# The manifests to format, one per line, each once.
+runtime_fmt=""
+add_runtime_fmt() { # PATH
+  runtime_fmt_manifest "$1" || return 0
+  grep -Fxq -- "$FMT_MANIFEST" <<<"$runtime_fmt" || runtime_fmt+="$FMT_MANIFEST"$'\n'
 }
 add_crate() { # PATH — under crates/<c>/: that crate's manifest joins the compile set
   local crate manifest existing seen
@@ -1397,8 +1512,12 @@ if [ "$MODE" = default ]; then
     gg_settings_index_mode
     gg_commit_changes
     cat "$GG_TMP/product.z"
+    # Skill runtime paths are no product path, and only their formatter
+    # reads them here.
     while IFS= read -r -d '' f; do
-      if workspace_rust_input "$f"; then printf '%s\0' "$f"; fi
+      if workspace_rust_input "$f" || runtime_fmt_manifest "$f"; then
+        printf '%s\0' "$f"
+      fi
     done <"$GG_TMP/staged.z"
   ) >"$GUARD_TMP/product.z"
   classification_status=$?
@@ -1449,7 +1568,7 @@ fi
 
 cargo_target="${CARGO_TARGET_DIR:-target}"
 cargo_available=1
-if [ -f Cargo.toml ] && { [ "$MODE" = full ] || [ "$rust_all" -eq 1 ] || [ "${#rust_manifests[@]}" -gt 0 ] || [ -n "$runtime_tests" ]; } && ! command -v cargo >/dev/null 2>&1; then
+if { { [ -f Cargo.toml ] && { [ "$MODE" = full ] || [ "$rust_all" -eq 1 ] || [ "${#rust_manifests[@]}" -gt 0 ] || [ -n "$runtime_tests" ]; }; } || [ -n "$runtime_fmt" ]; } && ! command -v cargo >/dev/null 2>&1; then
   unrun missing-tool cargo
   cargo_available=0
 fi
@@ -1489,7 +1608,9 @@ if [ "$MODE" = full ] && [ -f Cargo.toml ]; then
   fi
 fi
 
+fmt_workspace=0
 if [ "$cargo_available" -eq 1 ] && [ -f Cargo.toml ] && { [ "$rust_all" -eq 1 ] || [ "${#rust_manifests[@]}" -gt 0 ]; }; then
+  fmt_workspace=1
   if cargo tree -p kendex-core -e normal 2>/dev/null | grep -qE '\btauri v'; then
     say tauri-dependency crates/core
   fi
@@ -1520,13 +1641,25 @@ if [ "$cargo_available" -eq 1 ] && [ -f Cargo.toml ] && { [ "$rust_all" -eq 1 ] 
       cargo clippy --manifest-path "$manifest" --all-targets --quiet || say clippy "$manifest"
     done
   fi
-  # rustfmt exits 0 when writing its diff fails, so the diff goes through a
-  # pipe this script reads, never straight to a stream that may be full.
+fi
+# rustfmt exits 0 when writing its diff fails, so each diff goes through a
+# pipe this script reads, never straight to a stream that may be full. The
+# verdict is the one CI gives the same tree: the workspace's Rust job warns on
+# a formatting difference, and Skill Tests refuses one in a skill runtime
+# (.github/workflows/skill-tests.yml).
+if [ "$cargo_available" -eq 1 ] && { [ "$fmt_workspace" -eq 1 ] || [ -n "$runtime_fmt" ]; }; then
   if ! cargo fmt --version >/dev/null 2>&1; then
     unrun missing-tool cargo-fmt
   else
-    fmt_out=$(cargo fmt --check 2>&1) || note cargo-fmt workspace
-    [ -z "$fmt_out" ] || printf '%s\n' "$fmt_out"
+    if [ "$fmt_workspace" -eq 1 ]; then
+      fmt_out=$(cargo fmt --check 2>&1) || note cargo-fmt workspace
+      [ -z "$fmt_out" ] || printf '%s\n' "$fmt_out"
+    fi
+    while IFS= read -r manifest; do
+      [ -n "$manifest" ] || continue
+      fmt_out=$(cargo fmt --check --manifest-path "$manifest" 2>&1) || say cargo-fmt "$manifest"
+      [ -z "$fmt_out" ] || printf '%s\n' "$fmt_out"
+    done <<<"$runtime_fmt"
   fi
 fi
 
@@ -1608,90 +1741,6 @@ pi_suite_failed() { # DIR OUTPUT: classify each Bun failure before the suite
     say suite "$1"
   fi
 }
-# The role of REL, a path inside the tree DIR (a skill, hooks/ or tools/), in the
-# reach scan; this table, with mapped_suites' header, is the one statement of
-# which files the scan reads and what each is taken to be:
-#   script     a top-level script, scripts/<file>, or a hook, <name>.sh at
-#              the root of hooks/
-#   lib          a shell file (.sh or .bash) below scripts/<dir>/, which a
-#                script sources or dispatches to
-#   helper       a shell file below tests/<dir>/, which suites source or run
-#   module       any other file below scripts/<dir>/
-#   test-module  any other file under tests/lib/
-#   test-program a Python file directly under tests/, which a suite wrapper
-#                runs by path or a sibling imports
-#   test-import  in a DEV_VALIDATE_SCOPED=true run only, a Python file
-#                below tests/<dir>/ outside tests/lib/, which a test
-#                program imports by its dotted module path; in any other
-#                run it is a path of no role
-#   suite        a member of the tree's whole set: tests/*.sh but
-#                run-all.sh, and tests/*.test.mjs
-#   doc          a file under references/ and any other .md file: a
-#                skill's SKILL.md, README.md, workflows/ and schemas/
-#   settings-example in a DEV_VALIDATE_SCOPED=true run only, a skill's
-#                kendex.settings.toml.example, source or render, whose
-#                change names a key (example_areas); any other change of it
-#                is a path of no role
-#   runtime      any file but Markdown under a skill's runtime/, where
-#                runtime/Cargo.toml exists: the source of the programs its
-#                [[bin]] rows name
-#   rust-target  a skill's tests/rust/<file> that runtime/Cargo.toml names
-#                as a [[test]] path
-#   rust-input   any other file under a skill's tests/rust/: a module, a
-#                fixture or a planted program those targets compile or run;
-#                a fixture the lib's unit rows read too
-# A runtime file, a Rust target and a Rust input are scanned as a suite is,
-# their quoted names counted as names (runtime_facts states their targets).
-# A module is scanned as a lib is, and a test module or test program as a
-# helper is, but a changed module seeds its enclosing folder and file name.
-# A changed test module seeds no name: an import can spell no path. A
-# changed test program seeds its file name, and a changed test import its
-# dotted module path, `fixtures.harness` for tests/fixtures/harness.py.
-# Status 1 is a path of no role:
-# run-all.sh, a non-shell file under tests/<dir>/, a Python file under tests/
-# but tests/lib/ outside a scoped run, a file of hooks/ that is no hook, and
-# anything else.
-# mapped_suites' header says what a scoped run reads for a test module or
-# such a path.
-path_role() { # DIR REL — sets ROLE, empty with status 1
-  ROLE=""
-  case "$1:$2" in
-    skills/*:kendex.settings.toml.example)
-      [ "$scoped_only" -eq 1 ] || return 1
-      ROLE=settings-example
-      ;;
-    *:tests/run-all.sh) return 1 ;;
-    skills/*:runtime/*.md) ROLE=doc ;;
-    skills/*:runtime/*)
-      [ -f "$1/runtime/Cargo.toml" ] || return 1
-      ROLE=runtime
-      ;;
-    skills/*:tests/rust/*)
-      if [[ $RUNTIME_FACTS == *$'\n'"$1 test "*" $2"$'\n'* ]]; then ROLE=rust-target; else ROLE=rust-input; fi
-      ;;
-    *:scripts/*/*.sh | *:scripts/*/*.bash) ROLE=lib ;;
-    *:tests/*/*.sh | *:tests/*/*.bash) ROLE=helper ;;
-    *:scripts/*/*) ROLE=module ;;
-    *:tests/lib/*) ROLE=test-module ;;
-    *:tests/*/*.py)
-      [ "$scoped_only" -eq 1 ] || return 1
-      ROLE=test-import
-      ;;
-    *:tests/*/*) return 1 ;;
-    *:tests/*.py) ROLE=test-program ;;
-    *:tests/*.sh) ROLE=suite ;;
-    *:tests/*.test.mjs) ROLE=suite ;;
-    hooks:*.md) ROLE=doc ;;
-    hooks:*/*) return 1 ;;
-    hooks:*.sh) ROLE=script ;;
-    hooks:*) return 1 ;;
-    tools:*.md) ROLE=doc ;;
-    tools:*) ROLE=script ;;
-    *:scripts/*) ROLE=script ;;
-    *:references/* | *.md) ROLE=doc ;;
-    *) return 1 ;;
-  esac
-}
 # A tree's whole set: each tests/ file path_role reads as a suite. The release
 # shell battery limits entrypoints here, not the implementations they execute.
 skill_suites() { # DIR [shell]
@@ -1734,7 +1783,6 @@ skill_files() { # DIR
 # skill runtime it names as a path dependency. `<tree> lib <file>` names
 # the library root relative to runtime/ when [lib] gives a path. Status 2
 # is a manifest it could not read.
-RUNTIME_FACTS=$'\n'
 runtime_facts() {
   local manifest facts
   RUNTIME_FACTS=$'\n'
