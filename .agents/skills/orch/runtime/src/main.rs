@@ -67,12 +67,13 @@ enum Verb {
     /// `capabilities` the host kind's line, and every other provider verb
     /// runs the provider with its arguments, stdin, output and status
     /// unchanged once a slot of its pool is free: `create`, `wait`,
-    /// `start`, `close`, `stop` and `stop-sandbox` take the long pool
-    /// (`ORCH_LANE_HOST_MAX_CALLS`, `ORCH_LANE_HOST_BUSY_WAIT_SECS`), every
-    /// other verb the short one (`ORCH_LANE_HOST_SHORT_MAX_CALLS`,
-    /// `ORCH_LANE_HOST_SHORT_BUSY_WAIT_SECS`), each 4 calls and 30 seconds
-    /// by default, the count shared by every checkout and overseer of this
-    /// home. A pool still full past its wait refuses `host-busy`, exit 1,
+    /// `start`, `close`, `stop`, `stop-sandbox` and `validate` take the long
+    /// pool (`ORCH_LANE_HOST_MAX_CALLS`, `ORCH_LANE_HOST_BUSY_WAIT_SECS`), 4
+    /// calls by default, every other verb the short one
+    /// (`ORCH_LANE_HOST_SHORT_MAX_CALLS`,
+    /// `ORCH_LANE_HOST_SHORT_BUSY_WAIT_SECS`), 8 calls by default, each
+    /// waiting 30 seconds by default, the count shared by every checkout and
+    /// overseer of this home. A pool still full past its wait refuses `host-busy`, exit 1,
     /// and runs nothing; a local host refuses provider verbs `host-local`
     /// and `claude-cloud` refuses them `host-kind-verb`, exit 2.
     Host {

@@ -371,14 +371,15 @@ ORCH_REPORT_ESCAPE_WEEK = ""
 
 # Short provider calls have their own per-home cap, so a held create cannot
 # stop mailbox reads. Verb placement is in schemas/lane-host.md.
-# ORCH_LANE_HOST_SHORT_MAX_CALLS = "4"
+# ORCH_LANE_HOST_SHORT_MAX_CALLS = "8"
 
 # Seconds a short provider call at the ORCH_LANE_HOST_SHORT_MAX_CALLS cap
 # waits for a slot before it refuses as host-busy.
 # ORCH_LANE_HOST_SHORT_BUSY_WAIT_SECS = "30"
 
 # Seconds a long provider call at the ORCH_LANE_HOST_MAX_CALLS cap waits for
-# a slot before it refuses as host-busy.
+# a slot before it refuses as host-busy. A launch's create, wait and start
+# wait up to their own bound instead.
 # ORCH_LANE_HOST_BUSY_WAIT_SECS = "30"
 
 # The accounts lanes run on, colon-separated config directories, each
