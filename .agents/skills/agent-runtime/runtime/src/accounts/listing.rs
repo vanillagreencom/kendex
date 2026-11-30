@@ -490,8 +490,11 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
         )
     };
     if let Some(plan) = &local_plan
-        && let Err(cause) = plan.end()
+        && let Err(cause) = plan.preserve()
     {
+        ctx.notes.push(format!(
+            "plan-evidence-unrecorded account={dir} cause={cause}"
+        ));
         return row(
             ctx,
             Reading::refused("error", format!("plan evidence unreadable: {cause}")),
@@ -1046,6 +1049,7 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRea
                     expires_at,
                 },
                 true,
+                None,
             );
             reading.refused_endpoint = Some("usage");
         }
@@ -1106,20 +1110,21 @@ fn remember_usage(
     usage: Value,
     observed_at: u64,
 ) -> cache::Record {
-    if query.plan.is_some() {
-        let buckets = usage::parse_body(query.harness, &usage, Rounding::Unrounded);
-        if WINDOWS
-            .iter()
-            .chain([&super::SESSION])
-            .any(|window| buckets[window.field].is_number())
-        {
-            observe_plan(ctx, query, observed_at, None);
-        }
+    let stamp =
+        (query.plan.is_some() && cache::claude_usage_measured(&usage)).then_some(observed_at);
+    if let Some(at) = stamp {
+        observe_plan(ctx, query, at, None);
     }
-    cache::write_figure_as(&query.key.path(&ctx.usage_dir), query.key, usage, ctx.now)
+    cache::write_figure_as(
+        &query.key.path(&ctx.usage_dir),
+        query.key,
+        usage,
+        ctx.now,
+        stamp,
+    )
 }
 
-fn observe_plan(ctx: &mut Ctx, query: &UsageQuery<'_>, at: u64, ended: Option<&str>) {
+fn observe_plan(ctx: &mut Ctx, query: &UsageQuery<'_>, at: u64, ended: Option<&str>) -> bool {
     if let Some(plan) = query.plan
         && let Err(cause) = plan.observe(at, ended)
     {
@@ -1127,7 +1132,9 @@ fn observe_plan(ctx: &mut Ctx, query: &UsageQuery<'_>, at: u64, ended: Option<&s
             "plan-evidence-unrecorded account={} cause={cause}",
             query.key.dir
         ));
+        return false;
     }
+    true
 }
 
 type GrantRead = Result<Vec<super::LimitReset>, String>;
@@ -1173,7 +1180,7 @@ fn claude_grants(ctx: &mut Ctx, query: &UsageQuery<'_>, refresh: Option<&str>) -
         ),
         Err(refusal) => (
             Err(refusal.detail.clone()),
-            cache::write_refusal_keeping(&path, query.key, refusal, ctx.now, false),
+            cache::write_refusal_keeping(&path, query.key, refusal, ctx.now, false, None),
         ),
     };
     if let Err(cause) = written {
@@ -1323,17 +1330,21 @@ fn refused_answer(
     let code = answer.code.unwrap_or(0);
     let mut status = usage::refusal_status(code, "refused");
     let mut detail = format!("usage query refused with HTTP {code}");
+    let mut end_stamp = None;
     if harness == Harness::Claude
         && matches!(code, 401 | 403)
         && let Some(ended) = plan_ended(url, query.token)
     {
         status = PLAN_ENDED.to_owned();
         detail = ended;
-        observe_plan(ctx, query, cache::LocalPlan::observed_at(), Some(&detail));
+        let at = cache::LocalPlan::observed_at();
+        if !observe_plan(ctx, query, at, Some(&detail)) {
+            end_stamp = Some(at);
+        }
     }
     let refusal = Refusal {
         endpoint: "usage".to_owned(),
-        status: if status == PLAN_ENDED {
+        status: if status == PLAN_ENDED && end_stamp.is_none() {
             "refused".to_owned()
         } else {
             status.clone()
@@ -1344,7 +1355,7 @@ fn refused_answer(
             .usage_now()
             .saturating_add(refusal_window(answer.retry_after.as_deref())),
     };
-    remember_usage_refusal(ctx, query, refusal, status != PLAN_ENDED);
+    remember_usage_refusal(ctx, query, refusal, status != PLAN_ENDED, end_stamp);
     let mut reading = match kept {
         Some(figure) => served(
             figure,
@@ -1375,10 +1386,18 @@ fn kept_429_figure(ctx: &Ctx, query: &UsageQuery<'_>) -> Option<Box<cache::Figur
     }
 }
 
-fn remember_usage_refusal(ctx: &mut Ctx, query: &UsageQuery<'_>, refusal: Refusal, keep: bool) {
+fn remember_usage_refusal(
+    ctx: &mut Ctx,
+    query: &UsageQuery<'_>,
+    refusal: Refusal,
+    keep: bool,
+    end_stamp: Option<u64>,
+) {
     let path = query.key.path(&ctx.usage_dir);
     let keep = keep && keep_usage(ctx, query);
-    if let Err(cause) = cache::write_refusal_keeping(&path, query.key, refusal, ctx.now, keep) {
+    if let Err(cause) =
+        cache::write_refusal_keeping(&path, query.key, refusal, ctx.now, keep, end_stamp)
+    {
         ctx.notes.push(format!(
             "refusal-unrecorded dir={} cause={cause}",
             ctx.usage_dir.display()
@@ -2004,6 +2023,7 @@ mod tests {
                 },
                 now - 1,
                 true,
+                None,
             )
             .unwrap();
 

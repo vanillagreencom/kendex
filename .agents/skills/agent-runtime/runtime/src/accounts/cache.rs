@@ -73,6 +73,10 @@ pub struct Record {
     pub usage: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_fetched_at: Option<u64>,
+    /// Exact observation time of the figure or confirmed end this slot
+    /// carries. Retry writes keep the figure's stamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observation_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior: Option<Prior>,
     /// The anchor before `prior`, kept while `prior` rose past one rounding
@@ -107,6 +111,7 @@ impl Record {
             fetched_at: now,
             usage: None,
             usage_fetched_at: None,
+            observation_at: None,
             prior: None,
             rated_from: None,
             sample_claims: 1,
@@ -207,6 +212,20 @@ struct PlanObservation {
     ended: Option<String>,
 }
 
+impl PlanObservation {
+    fn order(&self) -> (u64, bool) {
+        (self.observed_at, self.ended.is_some())
+    }
+}
+
+pub(super) fn claude_usage_measured(usage: &Value) -> bool {
+    let buckets = parse_body(Harness::Claude, usage, Rounding::Unrounded);
+    WINDOWS
+        .iter()
+        .chain([&SESSION])
+        .any(|window| buckets[window.field].is_number())
+}
+
 impl<'a> LocalPlan<'a> {
     pub(super) fn new(usage_dir: &'a Path, dir: &'a str) -> Self {
         let account = super::wall::canon(dir);
@@ -241,19 +260,12 @@ impl<'a> LocalPlan<'a> {
         Ok(Some(observation))
     }
 
-    /// Import the old refusal or end marker before a credential-specific
-    /// write can replace it. A recorded recovery makes the old slots
-    /// irrelevant to plan state.
-    pub(super) fn end(&self) -> Result<Option<String>, String> {
-        if let Some(observation) = self.read()? {
-            return Ok(observation.ended);
-        }
+    fn credential_observation(&self) -> Option<PlanObservation> {
         let mut dirs = vec![self.dir];
         if self.dir != self.account {
             dirs.push(&self.account);
         }
-        let legacy = dirs
-            .into_iter()
+        dirs.into_iter()
             .flat_map(|dir| {
                 [
                     self.usage_dir.to_path_buf(),
@@ -265,17 +277,51 @@ impl<'a> LocalPlan<'a> {
                     if record.harness != "claude" || record.config_dir != dir {
                         return None;
                     }
-                    Some((
-                        record.fetched_at.saturating_mul(1_000_000_000),
-                        record.legacy_plan_end()?.to_owned(),
-                    ))
+                    let ended = record.legacy_plan_end().map(str::to_owned);
+                    let at = if ended.is_some() {
+                        record.fetched_at
+                    } else {
+                        record
+                            .usage
+                            .as_ref()
+                            .filter(|usage| claude_usage_measured(usage))?;
+                        record.figure_at()?
+                    };
+                    Some(PlanObservation {
+                        account: self.account.clone(),
+                        observed_at: record
+                            .observation_at
+                            .unwrap_or_else(|| at.saturating_mul(1_000_000_000)),
+                        ended,
+                    })
                 })
             })
-            .max_by_key(|(at, _)| *at);
-        if let Some((at, detail)) = legacy {
-            self.observe(at, Some(&detail))?;
+            .max_by_key(PlanObservation::order)
+    }
+
+    /// A checkout may still write an older cache format. The producer's
+    /// observation time decides precedence across both credential slots
+    /// and the account record.
+    pub(super) fn end(&self) -> Result<Option<String>, String> {
+        let current = self.read()?;
+        Ok(self
+            .credential_observation()
+            .into_iter()
+            .chain(current)
+            .max_by_key(PlanObservation::order)
+            .and_then(|observation| observation.ended))
+    }
+
+    /// Preserve the winning credential observation before a refresh or
+    /// renewal can overwrite its slot.
+    pub(super) fn preserve(&self) -> Result<(), String> {
+        let current = self.read()?;
+        if let Some(other) = self.credential_observation()
+            && current.is_none_or(|current| current.order() < other.order())
+        {
+            self.observe(other.observed_at, other.ended.as_deref())?;
         }
-        Ok(self.read()?.and_then(|observation| observation.ended))
+        Ok(())
     }
 
     /// Both kinds of observation take the account lock. The refresh lock
@@ -291,12 +337,10 @@ impl<'a> LocalPlan<'a> {
     }
 
     fn update(&self, observed_at: u64, ended: Option<&str>) -> Result<(), String> {
-        if self.read()?.is_some_and(|current| {
-            current.observed_at > observed_at
-                || (current.observed_at == observed_at
-                    && current.ended.is_some()
-                    && ended.is_none())
-        }) {
+        if self
+            .read()?
+            .is_some_and(|current| current.order() > (observed_at, ended.is_some()))
+        {
             return Ok(());
         }
         crate::record::replace_atomically(
@@ -469,10 +513,16 @@ pub fn write_figure(
     usage: Value,
     now: u64,
 ) -> Record {
-    write_figure_as(path, Key::stored(harness, config_dir), usage, now)
+    write_figure_as(path, Key::stored(harness, config_dir), usage, now, None)
 }
 
-pub(super) fn write_figure_as(path: &Path, key: Key<'_>, usage: Value, now: u64) -> Record {
+pub(super) fn write_figure_as(
+    path: &Path,
+    key: Key<'_>,
+    usage: Value,
+    now: u64,
+    observation_at: Option<u64>,
+) -> Record {
     let existing = key.read(path);
     let held = existing.as_ref().and_then(Record::held_fall);
     let (displaced, anchor, rated_from) = existing.map_or((None, None, None), |r| {
@@ -497,6 +547,7 @@ pub(super) fn write_figure_as(path: &Path, key: Key<'_>, usage: Value, now: u64)
     };
     let record = Record {
         usage: Some(usage),
+        observation_at,
         prior,
         rated_from,
         fall,
@@ -610,7 +661,14 @@ pub fn write_refusal(
     refusal: Refusal,
     now: u64,
 ) -> Result<(), String> {
-    write_refusal_keeping(path, Key::stored(harness, config_dir), refusal, now, true)
+    write_refusal_keeping(
+        path,
+        Key::stored(harness, config_dir),
+        refusal,
+        now,
+        true,
+        None,
+    )
 }
 
 pub(super) fn write_refusal_keeping(
@@ -619,6 +677,7 @@ pub(super) fn write_refusal_keeping(
     refusal: Refusal,
     now: u64,
     keep: bool,
+    end_observed_at: Option<u64>,
 ) -> Result<(), String> {
     let kept = (keep && refusal.status != PLAN_ENDED)
         .then(|| key.read(path))
@@ -630,17 +689,24 @@ pub(super) fn write_refusal_keeping(
                 r.usage?,
                 r.prior,
                 r.rated_from,
+                r.observation_at,
             ))
         });
-    let (usage_fetched_at, fall, usage, prior, rated_from) = match kept {
-        Some((at, fall, usage, prior, rated_from)) => {
-            (Some(at), fall, Some(usage), prior, rated_from)
-        }
-        None => (None, None, None, None, None),
+    let (usage_fetched_at, fall, usage, prior, rated_from, observation_at) = match kept {
+        Some((at, fall, usage, prior, rated_from, observation_at)) => (
+            Some(at),
+            fall,
+            Some(usage),
+            prior,
+            rated_from,
+            observation_at,
+        ),
+        None => (None, None, None, None, None, end_observed_at),
     };
     let record = Record {
         usage,
         usage_fetched_at,
+        observation_at,
         prior,
         rated_from,
         refusal: Some(refusal),
@@ -744,6 +810,88 @@ mod tests {
             plan.observe(observed_at, ended).unwrap();
             assert_eq!(plan.end().unwrap().as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn a_plan_end_uses_the_newest_observation_across_mixed_version_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = LocalPlan::new(dir.path(), "/h/.a");
+        let declared = Key {
+            declared: Some([1; 32]),
+            ..Key::stored("claude", "/h/.a")
+        };
+        let stored = Key::stored("claude", "/h/.a");
+        let end = |stamp| {
+            write_refusal_keeping(
+                &declared.path(dir.path()),
+                declared,
+                Refusal {
+                    endpoint: "usage".into(),
+                    status: "plan_ended".into(),
+                    code: Some("403".into()),
+                    detail: "profile confirmed an end".into(),
+                    expires_at: stamp + REFUSAL_WINDOW_S,
+                },
+                stamp,
+                false,
+                None,
+            )
+            .unwrap();
+        };
+        let measured = |stamp, body| {
+            write_figure(
+                &stored.path(dir.path()),
+                stored.harness,
+                stored.dir,
+                body,
+                stamp,
+            );
+        };
+        let usage = || json!({"seven_day": {"utilization": 20}});
+
+        end(20);
+        measured(30, usage());
+        assert_eq!(plan.end().unwrap(), None, "newer legacy figure");
+
+        end(35);
+        write_refusal(
+            &stored.path(dir.path()),
+            stored.harness,
+            stored.dir,
+            Refusal {
+                endpoint: "usage".into(),
+                status: "rate_limited".into(),
+                code: Some("429".into()),
+                detail: "backoff".into(),
+                expires_at: 40 + REFUSAL_WINDOW_S,
+            },
+            40,
+        )
+        .unwrap();
+        assert!(
+            plan.end().unwrap().is_some(),
+            "429 did not refresh its figure"
+        );
+
+        measured(50, json!({}));
+        assert!(
+            plan.end().unwrap().is_some(),
+            "empty usage does not measure"
+        );
+
+        plan.observe(60_000_000_000, None).unwrap();
+        assert_eq!(plan.end().unwrap(), None, "newer account observation");
+
+        end(70);
+        assert!(plan.end().unwrap().is_some(), "later legacy writer");
+        plan.preserve().unwrap();
+        std::fs::remove_file(declared.path(dir.path())).unwrap();
+        assert!(
+            plan.end().unwrap().is_some(),
+            "persisted before slot overwrite"
+        );
+        measured(90, usage());
+        assert_eq!(plan.end().unwrap(), None, "later mixed-version recovery");
     }
 
     #[test]
