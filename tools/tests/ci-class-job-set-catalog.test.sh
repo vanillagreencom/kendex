@@ -298,6 +298,7 @@ ROWS
 
 # Each refusal the shard selection makes, from a planted copy beside the
 # suite's reads.
+reads_tools "$TMP/rule"
 # EDIT#PATH#EXPECTED — a copy of the script with a planted fault. Fields split
 # on `#`, since an edit spells `$@`.
 while IFS='#' read -r edit path expected; do

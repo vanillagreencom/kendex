@@ -285,6 +285,7 @@ row_spawn account_row
 rows_join
 
 # The copy stands beside the suite's reads, so only the planted rule differs.
+reads_tools "$TMP/rule"
 awk '
   $0 == "      .bun-version) whole=\"$whole node\" ;;" { sub(/whole="\$whole node"/, ":"); n++ }
   { print }

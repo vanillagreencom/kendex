@@ -11,15 +11,18 @@
 # stream and status. The key is the tool, its arguments, the standard input
 # a reach reads, the working directory, the GIT_ environment and the
 # checkout's state: HEAD, the index and the working tree's changes to it.
-# Neither tool reads any other environment. A checkout git cannot read, or
-# one with an untracked file the key cannot see, runs the real tool every
-# time. The records live in the suite's TMP and go with it, so the shipped
-# selection keeps nothing between calls.
+# The key leaves out the rest of the environment, PATH and the variables
+# and configuration cargo reads for rust-reads among it, and ignored files:
+# no row of these suites varies them within a run. A row that varies them,
+# or plants a fault in guard or rust-reads, writes its own copy over the
+# recorder. A checkout git cannot read, or one with an untracked file the
+# key cannot see, runs the real tool every time. The records live in the
+# suite's TMP and go with it, so the shipped selection keeps nothing
+# between calls.
 #
 # Sourced after ci-job-set-world.sh, it points JOB_SET at such a copy, so
 # every selection the suite makes, and every planted copy it takes of
-# JOB_SET, reads through the recorders. A row that plants a fault in guard
-# or rust-reads writes its copy over the recorder.
+# JOB_SET, reads through the recorders.
 READS_RECORDS="$TMP/reads-records"
 mkdir -p "$READS_RECORDS"
 reads_recorder() { # TOOL STDIN — the recorder of $ROOT/tools/TOOL; STDIN `stdin` keys its standard input
