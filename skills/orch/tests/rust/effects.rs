@@ -3697,7 +3697,24 @@ fn a_process_surviving_its_panes_close_keeps_the_launch_open_with_its_identity_s
     }
 }
 
-/// Run each cell on its own server and runner: plant, reconcile once, check
+fn await_stub_answer(file: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::fs::read_to_string(file).is_ok_and(|rows| {
+            rows.lines().any(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|row| row["type"] == "assistant")
+            })
+        }) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Run each cell on its own server and runner: plant, reconcile, check
 /// the outcome and the cell's own assertions, and that an `unconfirmed`
 /// intent stays open while any other is closed.
 fn reconcile_cells(cells: Vec<Cell>) {
@@ -3713,7 +3730,18 @@ fn reconcile_cells(cells: Vec<Cell>) {
         runner.init_fleet();
         let planted = (cell.plant)(&runner, &server);
         runner.write_fleet(&planted.fleet);
-        let report = runner.reconcile_one();
+        let mut report = runner.reconcile_one();
+        // Reconcile delivers a held brief, then makes one observation. Wait
+        // for the stub's answer in that session before observing it again.
+        let intent = &report["intent"];
+        if cell.expect == "confirmed"
+            && intent["observation"]["note"] == "brief-unconfirmed"
+            && intent["observation"]["brief_wait"].is_object()
+            && let Some(file) = intent["phase"]["session"]["file"].as_str()
+            && await_stub_answer(Path::new(file))
+        {
+            report = runner.reconcile_one();
+        }
         assert_eq!(report["intent"]["outcome"], cell.expect, "{name}: {report}");
         (cell.check)(&runner, &server, &report);
         // An intent with a final outcome is closed; an unconfirmed one stays
