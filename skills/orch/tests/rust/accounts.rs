@@ -1836,6 +1836,11 @@ fn a_failed_or_busy_accounts_read_refuses_a_single_pick() {
         assert_eq!(reply["answer"], json!("unjudged"), "{busy}: {reply}");
         assert_eq!(reply["exit"], json!(1), "{busy}: {reply}");
         assert_eq!(
+            reply["record"]["cross_repo_lanes"],
+            json!("unread"),
+            "{reply}"
+        );
+        assert_eq!(
             reply["record"]["cause"],
             json!(format!(
                 "account-unjudged step=host host={host} cause={cause}"
@@ -4523,35 +4528,66 @@ fn a_reading_with_room_holds_the_wall_unless_its_figure_fell_after_the_sighting_
 
 #[test]
 fn an_explicit_local_request_under_a_fleet_provider_is_judged_on_the_local_listing() {
-    let mut world = World::new(&[
-        ("ORCH_LANE_PREFERENCE", "claude@local:fable:high"),
-        ("ORCH_LANE_HOST", "provider-x"),
-    ]);
-    std::os::unix::fs::symlink(
-        account_fixtures().join("kendex-launch/kendex"),
-        world.path().join("bin/kendex"),
-    )
-    .unwrap();
-    world.write_fleet(vec![], None);
-    let local = measured("aclaude", 20, 5);
-    let mut provider = through_host(measured("aclaude", 100, 100));
-    provider["config_dir"] = json!(world.dir("aclaude"));
-    world.plant_host_listing("provider-x", &[local, provider]);
-    let mut command = world.command();
-    command.args(["lane", "walk", "--fleet"]);
-    let result = World::reply(command);
-    assert_eq!(result["answer"], json!("lane"), "{result}");
-    assert_eq!(result["chosen"]["host"], json!("local"), "{result}");
-    assert_eq!(
-        result["chosen"]["account"].as_str(),
-        Some(world.dir("aclaude").as_str()),
-        "the local account on its own reading, not the provider's: {result}"
-    );
-    assert!(
-        !world.host_log().iter().any(|l| l.ends_with(" accounts")),
-        "the provider's rows are not read for a local request: {:?}",
-        world.host_log()
-    );
+    for (provider_fails, alias, claims, unread) in [
+        (false, "bclaude", 0, Value::Null),
+        (true, "aclaude", 1, json!("unread")),
+    ] {
+        let mut world = World::new(&[
+            ("ORCH_LANE_PREFERENCE", "claude@local:fable:high"),
+            ("ORCH_LANE_HOST", "provider-x"),
+        ]);
+        std::os::unix::fs::symlink(
+            account_fixtures().join("kendex-launch/kendex"),
+            world.path().join("bin/kendex"),
+        )
+        .unwrap();
+        let a = world.dir("aclaude");
+        let b = world.dir("bclaude");
+        let local = measured("aclaude", 20, 5);
+        let worker = provider_fails.then(Owned::sleep);
+        if let Some(worker) = worker.as_ref() {
+            world.plant_host_listing("provider-x", &[local]);
+            world.refuse_accounts("provider-x", 1);
+            world.write_fleet(vec![lane("KEN-1", &a, worker.pid(), &worker.start())], None);
+        } else {
+            world.plant_host_listing("provider-x", &[local, measured("bclaude", 20, 5)]);
+            world.write_fleet(vec![], None);
+            answer_accounts(
+                &world,
+                "provider-x",
+                &format!(
+                    "account={a}\tharness=claude\tweekly-pct=100\tlanes=3\n\
+                 account={b}\tharness=claude\tweekly-pct=100\treserved=1\tlanes=0\n"
+                ),
+            );
+        }
+        let mut command = world.command();
+        command.args(["lane", "walk", "--fleet"]);
+        let result = World::reply(command);
+        assert_eq!(result["answer"], json!("lane"), "{result}");
+        assert_eq!(result["chosen"]["host"], json!("local"), "{result}");
+        assert_eq!(
+            result["chosen"]["account"],
+            json!(world.dir(alias)),
+            "{result}"
+        );
+        let record = &result["chosen"]["record"];
+        assert_eq!(record["measured_through"], json!("local"), "{result}");
+        assert_eq!(record["wall"], json!(20), "{result}");
+        assert_eq!(record["word"], json!("pick"), "{result}");
+        assert_eq!(record["claims"], json!(claims), "{result}");
+        assert_eq!(record["cross_repo_lanes"], unread, "{result}");
+        assert_eq!(
+            world
+                .host_log()
+                .iter()
+                .filter(|l| l.ends_with(" accounts"))
+                .count(),
+            1,
+            "{:?}",
+            world.host_log()
+        );
+    }
 }
 
 /// The host fixture's `accounts` answer for `host`, its lines as given.
@@ -4560,6 +4596,104 @@ fn answer_accounts(world: &World, host: &str, lines: &str) {
     let mut map: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     map[format!("{host} accounts")] = json!({"stdout": lines});
     std::fs::write(path, map.to_string()).unwrap();
+}
+
+#[test]
+fn a_hosted_replacement_excludes_only_a_confirmed_incumbent_from_the_provider_count() {
+    for (case, cached, same_host, status, lanes, other_local, claims, called) in [
+        ("confirmed", false, true, "running", 1, false, 0, true),
+        ("exited", false, true, "exited", 1, false, 1, true),
+        ("unread", false, true, "unknown", 1, false, 1, true),
+        ("cached", true, true, "running", 1, false, 1, false),
+        (
+            "different host",
+            false,
+            false,
+            "running",
+            1,
+            false,
+            1,
+            false,
+        ),
+        (
+            "provider-only lanes",
+            false,
+            true,
+            "running",
+            3,
+            false,
+            2,
+            true,
+        ),
+        (
+            "another local lane",
+            false,
+            true,
+            "running",
+            1,
+            true,
+            1,
+            true,
+        ),
+    ] {
+        let mut world = World::new(&[
+            ("ORCH_LANE_HOST", "provider-x"),
+            ("AGENT_RUNTIME_USAGE_TTL", "300"),
+        ]);
+        world.plant_host_listing("provider-x", &[]);
+        let account = "/srv/.aclaude";
+        let identity = own_identity();
+        let mut incumbent = lane("KEN-1", account, identity.pid, &identity.start);
+        incumbent["host"] = json!(named_host(
+            world.path(),
+            if same_host {
+                "provider-x"
+            } else {
+                "provider-y"
+            }
+        ));
+        let mut fleet = vec![incumbent];
+        let worker = other_local.then(Owned::sleep);
+        if let Some(worker) = worker.as_ref() {
+            fleet.push(lane("KEN-2", account, worker.pid(), &worker.start()));
+        }
+        world.write_fleet(fleet, None);
+        answer_accounts(
+            &world,
+            "provider-x",
+            &format!(
+                "account={account}\tharness=claude\tweekly-pct=20\tsession-5h-pct=85\tlanes={lanes}\n"
+            ),
+        );
+        let fixture = world.path().join("lane-host.json");
+        let mut answers: Value = serde_json::from_slice(&std::fs::read(&fixture).unwrap()).unwrap();
+        answers["provider-x status --item KEN-1 --harness claude"] =
+            json!({"stdout": format!("{status}\n")});
+        std::fs::write(fixture, answers.to_string()).unwrap();
+        let req = named(account, claude(None));
+        if cached {
+            assert_eq!(world.pick(&req)["answer"], json!("walled"));
+        }
+        let reply = world.pick_replacing(&req, Some("KEN-1"));
+        assert_eq!(reply["record"]["lanes"], json!(lanes), "{case}: {reply}");
+        assert_eq!(reply["record"]["claims"], json!(claims), "{case}: {reply}");
+        let answer = if claims == 0 { "lane" } else { "walled" };
+        assert_eq!(reply["answer"], json!(answer), "{case}: {reply}");
+        let log = world.host_log();
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.ends_with(" accounts"))
+                .count(),
+            1,
+            "{case}: {log:?}"
+        );
+        assert_eq!(
+            log.iter()
+                .any(|line| line.ends_with(" status --item KEN-1 --harness claude")),
+            called,
+            "{case}: {log:?}"
+        );
+    }
 }
 
 #[test]

@@ -299,6 +299,11 @@ pub fn names(alias: &str, config_dir: &str, name: &str) -> bool {
 }
 
 impl AccountRow {
+    /// The number of lanes the provider reports across repositories.
+    pub fn provider_lanes(&self) -> Option<u32> {
+        self.provider_lanes
+    }
+
     /// One listing row as the judge reads it, under `settings`' statement.
     /// `None` for a row with no `status` or `verdict`, or a harness none of
     /// the four: a row that failed to render, never a measured account.
@@ -631,6 +636,24 @@ impl Roster {
             provider_failure: listing.provider_failure,
             notes: listing.notes,
         })
+    }
+
+    /// Apply a configured provider's occupancy to accounts on a local
+    /// roster. The local roster supplies account eligibility and usage.
+    pub fn carry_provider_occupancy(&mut self, provider: &[Value], settings: &AccountSettings) {
+        for occupancy in provider
+            .iter()
+            .filter_map(|raw| AccountRow::parse(raw, settings))
+        {
+            if let Some(row) = self
+                .rows
+                .iter_mut()
+                .find(|row| row.harness == occupancy.harness && row.canon == occupancy.canon)
+            {
+                row.provider_lanes = occupancy.provider_lanes;
+                row.seat |= occupancy.seat;
+            }
+        }
     }
 
     /// The `account <fields>` line of each record, with the word a reader
@@ -1200,7 +1223,7 @@ impl PickRequest {
     /// and a named account under `--projected`). The plain named reading is
     /// the question whether an account is out of room now: a running
     /// lane's own charge is among the live ones, so no candidate is added.
-    fn launch(&self) -> bool {
+    pub fn launch(&self) -> bool {
         self.projected || self.lane.is_none()
     }
 }
@@ -2006,6 +2029,9 @@ pub struct FleetFacts {
     /// The seats that remain for the caller's successor per canonical config dir.
     pub others: BTreeMap<String, u32>,
     pub charges: BTreeMap<String, u32>,
+    /// The billed harness and canonical account of a replacement's
+    /// predecessor proved present in the provider's lane total.
+    pub replaced_provider_lane: Option<(Harness, String)>,
     /// The instant, as epoch seconds, each charged lane began spending on
     /// its account, per canonical config dir, where its record names one:
     /// the lanes live at a usage sample are the charged lanes whose instant
@@ -2063,7 +2089,15 @@ fn judge(
 ) -> Judged {
     let max = f64::from(req.bound().unwrap_or(settings.max_pct));
     let local_claims = facts.charges.get(&row.canon).copied().unwrap_or(0);
-    let claims = local_claims.max(row.provider_lanes.unwrap_or(0));
+    let replaced = facts
+        .replaced_provider_lane
+        .as_ref()
+        .is_some_and(|(harness, account)| *harness == row.harness && account == &row.canon);
+    let provider_claims = row
+        .provider_lanes
+        .unwrap_or(0)
+        .saturating_sub(u32::from(replaced));
+    let claims = local_claims.max(provider_claims);
     // The lanes live at the reading's sample: the charged lanes that began
     // spending on the account at or before it. A reading with no sample
     // age uses one local lane where present. The provider's extra lanes
