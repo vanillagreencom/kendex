@@ -74,9 +74,9 @@ def issue_owner_ask:
 def issue_is_open: (.state.type | IN("completed", "canceled") | not);
 def issue_blocks_launch:
     def verifying_unknown:
-        workflow_scope != "" and (.team.id // "") == ""
+        (env.LINEAR_WORKFLOW_SCOPE_UNREAD == "1" or (workflow_scope != "" and (.team.id // "") == ""))
         and workflow_roles(true).states.verifying != workflow_roles(false).states.verifying;
-    issue_is_open and (verifying_unknown or .state.name != issue_workflow_roles.states.verifying or issue_owner_ask);
+    issue_is_open and (verifying_unknown or (issue_matches_role("verifying") | not) or issue_owner_ask);
 def issue_blocks_relations($relations): [($relations // [])[] | select(.type == "blocks")];
 def issue_blocks_ids($relations): issue_blocks_relations($relations) | map(.relatedIssue.identifier);
 def issue_blocks_open_ids($relations): issue_blocks_relations($relations) | map(select(.relatedIssue | issue_is_open) | .relatedIssue.identifier);

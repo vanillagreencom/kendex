@@ -896,12 +896,14 @@ linear_project_scope() {
 }
 
 # Parse common CLI arguments into GraphQL filter
-# Usage: parse_filter "$@"
+# Usage: parse_filter INVENTORY "$@"
 # Sets global FILTER_JSON variable; --limit sets the list bound
 # (linear_list_option), so the caller resets it before.
 # Every value is carried through jq --arg: a label, project, team, or state name
 # holding a quote or backslash must not be able to reshape the filter object.
 parse_filter() {
+    local inventory="$1"
+    shift
     local filter_parts=()
     local team=""
     local include_archived="false"
@@ -1037,7 +1039,16 @@ parse_filter() {
     # Resolved after the loop, so a malformed option refuses before any API call.
     if [ -n "$team" ]; then
         local team_id
-        team_id=$(resolve_team_id "$team") || return 1
+        # A canonical issue key can be proven by a retained inventory. A
+        # display name still uses the existing team lookup.
+        if [[ -n "$inventory" && ( -e "$inventory" || -L "$inventory" ) && "$team" =~ ^[A-Z0-9]+$ ]]; then
+            team_id=$(linear_inventory_team_id "$inventory" "$team") || {
+                linear_inventory_refuse "$inventory" team-unverified
+                return 1
+            }
+        else
+            team_id=$(resolve_team_id "$team") || return 1
+        fi
         filter_parts+=("$(jq -cn --arg v "$team_id" '{team: {id: {eq: $v}}}')")
     fi
 
@@ -1262,9 +1273,18 @@ linear_own_team() {
 # this checkout's workflow rules to another team.
 linear_scope_workflow_roles() {
     [[ -n "$DEFAULT_TEAM" && -z "$LINEAR_WORKFLOW_TEAM_ID" ]] || return 0
-    local custom
+    local inventory="${1:-}" custom
     custom=$(jq -nr "$LINEAR_WORKFLOW_ROLES_JQ"'workflow_roles(true) != workflow_roles(false)') || return 1
     [[ "$custom" == true ]] || return 0
+    if [[ "$DEFAULT_TEAM" =~ $LINEAR_UUID_PATTERN ]]; then
+        LINEAR_WORKFLOW_TEAM_ID="$DEFAULT_TEAM"
+        return 0
+    fi
+    if [[ -n "$inventory" ]]; then
+        LINEAR_WORKFLOW_TEAM_ID=$(linear_inventory_team_id "$inventory" "$DEFAULT_TEAM") ||
+            LINEAR_WORKFLOW_SCOPE_UNREAD=1
+        return 0
+    fi
     linear_own_team || return 1
     LINEAR_WORKFLOW_TEAM_ID=$(jq -er '.id | strings | select(length > 0)' <<<"$LINEAR_OWN_TEAM")
 }

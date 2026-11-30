@@ -177,7 +177,8 @@ linear_list_read() {
 # queries. A nested read only runs when Linear leaves that connection open.
 linear_connection_fields() {
     case "$1:$2" in
-    initiative:labels|issue:labels|project:labels|project:teams|user:teams|viewer:teams) printf '%s' 'name' ;;
+    initiative:labels|issue:labels|project:teams|user:teams|viewer:teams) printf '%s' 'name' ;;
+    project:labels) printf '%s' "${LINEAR_PROJECT_LABEL_FIELDS:-name}" ;;
     issue:relations) printf '%s' "$ISSUE_BLOCKS_NODE_FIELDS" ;;
     issue:inverseRelations) printf '%s' "$ISSUE_BLOCKED_BY_NODE_FIELDS" ;;
     issue:children) linear_children_fields "${LINEAR_CHILD_DEPTH:-1}" ;;
@@ -347,6 +348,21 @@ linear_inventory_option() {
 linear_inventory_refuse() { # FILE CAUSE
     jq -cn --arg file "$1" --arg cause "$2" \
         '{error: ("inventory-unread file=" + $file + " cause=" + $cause)}' >&2
+}
+
+# A single-team inventory provides its key when every retained issue
+# identifier has that prefix. With no issues it only proves its UUID.
+linear_inventory_team_id() {
+    local file="$1" ref="$2"
+    [[ -f "$file" && -r "$file" ]] || return 1
+    jq -ers --arg ref "$ref" '
+        select(length == 1) | .[0] |
+        select((.nodes | type == "array" and length > 0)
+            and all(.nodes[];
+                (.identifier | type == "string") and
+                (.identifier | test("-[0-9]+$") and sub("-[0-9]+$"; "") == $ref))) |
+        .team | strings | select(length > 0)
+    ' "$file" 2>/dev/null
 }
 
 # The audit inventory: one pass's complete reading of a team's issues, which

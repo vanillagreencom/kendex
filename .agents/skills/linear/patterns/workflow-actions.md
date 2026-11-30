@@ -2,7 +2,7 @@
 
 Multi-step procedures built from the `linear` skill's commands. Command syntax is in `SKILL.md`.
 
-Every state change that reflects a decision (cancel, absorb, rescope, reparent, reprioritize) gets a comment recording why in the same step. Resolve the state roles through `scripts/linear.sh workflow-roles` before passing names to `--state`.
+Every state change that reflects a decision (cancel, absorb, rescope, reparent, reprioritize) gets a comment recording why in the same step. For literal state writes, follow [Workflow roles](../SKILL.md#workflow-roles) for the destination team.
 
 ## State Transitions
 

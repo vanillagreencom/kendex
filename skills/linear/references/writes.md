@@ -25,7 +25,7 @@ For a cross-team relation:
 2. Confirm `credential: "app-token"` with `auth-check`.
 3. Check that the actor can access both teams.
 
-For a blocker tracked in Linear, `issues block --by ITEM` requires the blocking relation and attempts to post a comment. The command can succeed if the comment fails. For an external blocker such as a vendor or license, use the label from `.labels.blocked` in `workflow-roles` and a comment. `issues unblock` removes that label.
+For a blocker tracked in Linear, `issues block --by ITEM` requires the blocking relation and attempts to post a comment. The command can succeed if the comment fails. For an external blocker such as a vendor or license, use the blocked label for the issue’s team and leave a comment. [Workflow roles](../SKILL.md#workflow-roles) explains how to select the name. `issues unblock` removes the issue team’s blocked role.
 
 - Under the default `LINEAR_BLOCKING_POLICY=planning`, blocking relations may connect issues with the same direct parent, two top-level issues, or a blocked leaf to an issue outside its ancestors.
 - Set `LINEAR_BLOCKING_POLICY=ancestry` to allow cross-parent dependencies, including when the blocked issue has children.
@@ -54,7 +54,7 @@ Call `linear.sh owner-ask --help` for the adapter operations. `comments owner-qu
 
 What each option accepts: `issues --help`.
 
-- Resolve literal state names from `statuses list` for the issue's team or use the configured [workflow roles](../SKILL.md#workflow-roles).
+- Resolve literal names using the destination team’s [workflow roles](../SKILL.md#workflow-roles). Use `statuses list --team TEAM` to read its states.
 - `issues activate` and post-merge verification require the Active and Verifying roles to resolve to the Linear state type `started`. Completion requires `completed` for the Done role. Supersession requires `canceled` for the Canceled role on the superseded issue's team.
 
 A **name** selects one project on `issues create` / `update` / `bulk-update --project`, `projects list-dependencies`, `milestones --project`, and `initiatives add-project` / `remove-project`.

@@ -7,37 +7,42 @@ set -euo pipefail
 export LINEAR_STATE_BACKLOG LINEAR_STATE_TODO LINEAR_STATE_ACTIVE LINEAR_STATE_REVIEW
 export LINEAR_STATE_VERIFYING LINEAR_STATE_DONE LINEAR_STATE_CANCELED
 export LINEAR_LABEL_BLOCKED LINEAR_LABEL_RESEARCH LINEAR_LABEL_PERPETUAL
-export LINEAR_WORKFLOW_TEAM_ID=""
+export LINEAR_WORKFLOW_TEAM_ID="" LINEAR_WORKFLOW_SCOPE_UNREAD=""
 
 readonly LINEAR_WORKFLOW_ROLES_JQ='
 def workflow_role_name($configured; $setting; $default):
     if $configured then (env[$setting] | select(. != "")) // $default else $default end;
 def workflow_roles($configured):
     def name($setting; $default): workflow_role_name($configured; $setting; $default);
+    def state($setting; $default; $type): {name: name($setting; $default), type: $type};
     {states: {
-        backlog: name("LINEAR_STATE_BACKLOG"; "Backlog"),
-        todo: name("LINEAR_STATE_TODO"; "Todo"),
-        active: name("LINEAR_STATE_ACTIVE"; "In Progress"),
-        review: name("LINEAR_STATE_REVIEW"; "In Review"),
-        verifying: name("LINEAR_STATE_VERIFYING"; "Verifying"),
-        done: name("LINEAR_STATE_DONE"; "Done"),
-        canceled: name("LINEAR_STATE_CANCELED"; "Canceled")
+        backlog: state("LINEAR_STATE_BACKLOG"; "Backlog"; "backlog"),
+        todo: state("LINEAR_STATE_TODO"; "Todo"; "unstarted"),
+        active: state("LINEAR_STATE_ACTIVE"; "In Progress"; "started"),
+        review: state("LINEAR_STATE_REVIEW"; "In Review"; "started"),
+        verifying: state("LINEAR_STATE_VERIFYING"; "Verifying"; "started"),
+        done: state("LINEAR_STATE_DONE"; "Done"; "completed"),
+        canceled: state("LINEAR_STATE_CANCELED"; "Canceled"; "canceled")
      }, labels: {
         blocked: name("LINEAR_LABEL_BLOCKED"; "blocked"),
         research: name("LINEAR_LABEL_RESEARCH"; "research"),
         perpetual: name("LINEAR_LABEL_PERPETUAL"; "perpetual")
      }};
 def workflow_scope: env.LINEAR_WORKFLOW_TEAM_ID;
-def issue_workflow_roles:
+def record_workflow_roles:
     workflow_roles(workflow_scope != "" and .team.id == workflow_scope);
+def state_matches_role($expected): .name == $expected.name and .type == $expected.type;
+def issue_matches_role($role):
+    record_workflow_roles.states[$role] as $expected | .state | state_matches_role($expected);
 '
 
 # Config-only read, or the effective names for an issue from a live read.
 linear_workflow_roles() {
 	if [[ $# -eq 0 ]]; then
-		jq -cn "$LINEAR_WORKFLOW_ROLES_JQ"'workflow_roles(true)'
+		jq -cn --arg team "${DEFAULT_TEAM:-}" "$LINEAR_WORKFLOW_ROLES_JQ"'
+			workflow_roles($team != "") | .states |= map_values(.name)'
 	else
-		jq -c "$LINEAR_WORKFLOW_ROLES_JQ"'issue_workflow_roles' <<<"$1"
+		jq -c "$LINEAR_WORKFLOW_ROLES_JQ"'record_workflow_roles' <<<"$1"
 	fi
 }
 
@@ -63,36 +68,19 @@ linear_workflow_roles() {
 #                 the container role gates on state_type instead), so this
 #                 helper emits nothing for it.
 #
-# Named completion states. Bundle phase acceptance also uses the state type.
-completion_expected_states() {
-	local role="$1" states="$2"
-
-	case "$role" in
-		bundle-child | container-child) jq -r '.done' <<<"$states" ;;
-		container) ;;
-		*) jq -r '.active, .review' <<<"$states" ;;
-	esac
-}
-
-# True when $state is one of the accepted states for the given role.
+# A bundle child in an ordinary started state can prove its checklist below.
 completion_state_matches() {
-	local state="${1:-}"
-	local role="${2:-session-root}"
-	local state_type="$3" states="$4"
-	local expected verifying
-	verifying=$(jq -r '.verifying' <<<"$states") || return 1
-	if [[ "$role" == "bundle-child" && "$state_type" == started && "$state" != "$verifying" ]]; then
-		return 0
-	fi
-
-	while IFS= read -r expected; do
-		[[ -n "$expected" ]] || continue
-		if [[ "$state" == "$expected" ]]; then
-			return 0
-		fi
-	done < <(completion_expected_states "$role" "$states")
-
-	return 1
+	local state="$1" role="$2" state_type="$3" states="$4"
+	jq -en --arg role "$role" --arg name "$state" --arg type "$state_type" \
+		--argjson states "$states" "$LINEAR_WORKFLOW_ROLES_JQ"'
+		{$name, $type} |
+		if $role == "bundle-child" then
+			state_matches_role($states.done) or
+			(.type == $states.active.type and (state_matches_role($states.verifying) | not))
+		elif $role == "container-child" then state_matches_role($states.done)
+		else state_matches_role($states.active) or state_matches_role($states.review)
+		end
+	' >/dev/null
 }
 
 # Build the completion-validation result JSON for one issue.
@@ -152,8 +140,9 @@ build_completion_validation_result() {
 			checklist=$(done_when_parse "$description" '[]') || return 1
 			# A started child passes on the parser's own completion answer, so
 			# the post-merge `issues complete` cannot refuse a child this passed.
-			state_ok=$(jq -r --arg state "$state" --argjson states "$states" '
-				if $state == $states.done then .completion_state == "Done"
+			state_ok=$(jq -r --arg name "$state" --arg type "$state_type" \
+				--argjson states "$states" "$LINEAR_WORKFLOW_ROLES_JQ"'
+				if ({$name, $type} | state_matches_role($states.done)) then .completion_state == "Done"
 				else (.boxes | length) > 0 and .completion_state != null end
 			' <<<"$checklist") || return 1
 		elif [[ "$role" == "session-root" ]]; then

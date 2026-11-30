@@ -134,8 +134,9 @@ case "$resource" in
             cat << 'EOF'
 Usage: linear.sh workflow-roles
 
-Print the configured state and label role names as JSON maps, states and
-labels. Reads local project settings and needs no Linear credential.
+Print the state and label role names for LINEAR_TEAM as JSON maps, states
+and labels. With no team configured, prints the defaults. Reads local
+project settings and needs no Linear credential.
 EOF
             exit 0
         fi

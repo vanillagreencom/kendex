@@ -38,8 +38,9 @@ Output:
     - backlog: Backlog role, unblocked, excludes research role and sub-issues
     - blocked: has blockers outside completed and canceled state types (excludes sub-issues)
     - Each issue includes state, state_type, blocked_by, blocked_by_open, and children_progress
-  - pr_blockers: open sub-issues outside the Review and Verifying roles
-    whose parent is in its team's Review role
+  - pr_blockers: sub-issues whose parent is in its team's Review role.
+    Excludes completed and canceled state types and sub-issues in their
+    Review or Verifying role.
 
 Issue roles resolve by the issue's team. The configured names apply to
 LINEAR_TEAM, and other teams use the default names.
@@ -141,6 +142,7 @@ get_session_status() {
 
     # Nested pages of 10 keep a 50-project page under Linear's query
     # complexity limit; lib/pages.sh reads any connection left open.
+    local LINEAR_PROJECT_LABEL_FIELDS='name team { id }'
     local projects_query='
     query SessionProjects($after: String) {
         projects(first: 50, after: $after, includeArchived: true) {
@@ -153,7 +155,7 @@ get_session_status() {
                 progress
                 priority
                 sortOrder
-                labels(first: 10) { pageInfo { hasNextPage endCursor } nodes { name } }
+                labels(first: 10) { pageInfo { hasNextPage endCursor } nodes { '"$LINEAR_PROJECT_LABEL_FIELDS"' } }
                 relations(first: 10) {
                     pageInfo { hasNextPage endCursor }
                     nodes { id type anchorType relatedAnchorType relatedProject { id name state progress } }
@@ -194,7 +196,7 @@ get_session_status() {
     all_cycles_page=$(graphql_pages "$cycles_query" "$(jq -c '{filter: .}' <<<"$cycle_filter")" cycles) || return 1
 
     local session_roles_jq='
-        def active_states: .states | [.backlog, .todo, .active, .review];
+        def project_states: .states | [.backlog, .todo, .active, .review];
         # Where a mapping changes this filter, apply it to the owning team.
         # Keep the equivalent unsplit filter when both teams use the same name.
         def team_role_filter(filter):
@@ -212,7 +214,9 @@ get_session_status() {
     project_issues='[]'
     if [[ "$started_ids" != "[]" ]]; then
         filter=$(jq -c "$LINEAR_WORKFLOW_ROLES_JQ$session_roles_jq"'
-            {project: {id: {in: .}}} + team_role_filter({state: {name: {in: active_states}}})
+            {project: {id: {in: .}}} + team_role_filter({state: {
+                name: {in: [project_states[].name]}, type: {in: ([project_states[].type] | unique)}
+            }})
         ' <<<"$started_ids") || return 1
         project_issues=$(session_issues "$filter") || return 1
     fi
@@ -224,7 +228,7 @@ get_session_status() {
     blocked_issues=$(session_issues_by_id "$(jq -c '[.[].relations.nodes[] | select(.type == "blocks") | .relatedIssue.id] | unique' \
         <<<"$research_issues")") || return 1
     filter=$(jq -cn "$LINEAR_WORKFLOW_ROLES_JQ$session_roles_jq"'
-        {parent: team_role_filter({state: {name: {eq: .states.review}}}),
+        {parent: team_role_filter(.states.review | {state: {name: {eq: .name}, type: {eq: .type}}}),
          state: {type: {nin: ["completed", "canceled"]}}}
     ') || return 1
     review_children=$(session_issues "$filter") || return 1
@@ -269,33 +273,15 @@ get_session_status() {
 
     # --- Active projects (was Q3) ---
     # All started projects with dependencies, sorted by priority (urgent first, none last)
-    local projects_json scoped_projects='[]' mapped_perpetual
-    mapped_perpetual=$(jq -nr "$LINEAR_WORKFLOW_ROLES_JQ"'
-        workflow_scope != "" and (workflow_roles(true).labels.perpetual != workflow_roles(false).labels.perpetual)
-    ') || return 1
-    if [[ "$mapped_perpetual" == true && "$started_ids" != "[]" ]]; then
-        local team_projects_query='
-        query SessionTeamProjects($filter: ProjectFilter, $after: String) {
-            projects(filter: $filter, first: 50, after: $after, includeArchived: true) {
-                pageInfo { hasNextPage endCursor }
-                nodes { id }
-            }
-        }'
-        local team_projects_filter
-        team_projects_filter=$(jq -c --arg team "$LINEAR_WORKFLOW_TEAM_ID" '
-            {filter: {id: {in: .}, accessibleTeams: {some: {id: {eq: $team}}}}}
-        ' <<<"$started_ids") || return 1
-        scoped_projects=$(graphql_pages "$team_projects_query" "$team_projects_filter" projects | jq -c '[.projects.nodes[].id]') || return 1
-    fi
-    projects_json=$(jq -s "$LINEAR_WORKFLOW_ROLES_JQ"'
-        .[1] as $scoped | [.[0][] | select(.state == "started") |
-        .id as $id | workflow_roles($scoped | any(. == $id)).labels.perpetual as $perpetual | {
+    local projects_json
+    projects_json=$(jq "$LINEAR_WORKFLOW_ROLES_JQ"'
+        [.[] | select(.state == "started") | {
         id: .id,
         name: .name,
         state: .state,
         priority: (.priority // 0),
         progress: (.progress // 0),
-        perpetual: ([(.labels.nodes // [])[] | .name] | any(. == $perpetual)),
+        perpetual: any((.labels.nodes // [])[]; .name == record_workflow_roles.labels.perpetual),
         blocked_by: [
             (.relations.nodes // [])[] |
             select(.type == "dependency") |
@@ -309,7 +295,7 @@ get_session_status() {
             .project |
             {id, name, state, progress}
         ]
-    }] | sort_by(if .priority == 0 then 5 else .priority end)' <<<"$all_projects"$'\n'"$scoped_projects") || return 1
+    }] | sort_by(if .priority == 0 then 5 else .priority end)' <<<"$all_projects") || return 1
     # Collect project IDs for issue filtering
     local project_ids
     project_ids=$(echo "$projects_json" | jq -r '[.[].id] | join(",")')
@@ -385,8 +371,8 @@ get_session_status() {
             # Filter to issues in any started project, active states
             [.[] |
                 select(.project.id as $pid | $pid_list | any(. == $pid)) |
-                (issue_workflow_roles | active_states) as $active_states |
-                select(.state.name | IN($active_states[]))
+                (record_workflow_roles | project_states) as $states |
+                select(.state as $state | any($states[]; . as $expected | $state | state_matches_role($expected)))
             ] as $project_issues |
 
             # Load all issues for children lookup
@@ -396,7 +382,7 @@ get_session_status() {
             def is_blocked: issue_blocked_by_open_relations(.inverseRelations.nodes) | length > 0;
             # Helper: check if has specific label
             def has_label($name): [(.labels.nodes // [])[] | .name] | any(. == $name);
-            def is_research: has_label(issue_workflow_roles.labels.research);
+            def is_research: has_label(record_workflow_roles.labels.research);
             # Helper: check if issue is a sub-issue (has parent)
             def is_sub_issue: .parent != null;
             # Helper: recursively flatten children from the merged read
@@ -448,7 +434,7 @@ get_session_status() {
                 actionable: [$project_issues[] |
                     select(is_sub_issue | not) |
                     select(is_blocked | not) |
-                    select(.state.name == issue_workflow_roles.states.todo) |
+                    select(issue_matches_role("todo")) |
                     select(is_research | not) |
                     select(has_label("agent:human") | not) |
                     format_issue
@@ -456,7 +442,7 @@ get_session_status() {
 
                 in_progress: [$project_issues[] |
                     select(is_sub_issue | not) |
-                    select(.state.name == issue_workflow_roles.states.active) |
+                    select(issue_matches_role("active")) |
                     select(is_research | not) |
                     select(has_label("agent:human") | not) |
                     format_issue
@@ -464,22 +450,20 @@ get_session_status() {
 
                 research_pending: [$project_issues[] |
                     select(is_research) |
-                    issue_workflow_roles.states as $states |
-                    select(.state.name | IN($states.todo, $states.backlog)) |
+                    select(issue_matches_role("todo") or issue_matches_role("backlog")) |
                     format_research
                 ] | sort_by(.priority),
 
                 research_ready: [$project_issues[] |
                     select(is_research) |
-                    issue_workflow_roles.states as $states |
-                    select(.state.name | IN($states.active, $states.review)) |
+                    select(issue_matches_role("active") or issue_matches_role("review")) |
                     format_research
                 ] | sort_by(.priority),
 
                 backlog: [$project_issues[] |
                     select(is_sub_issue | not) |
                     select(is_blocked | not) |
-                    select(.state.name == issue_workflow_roles.states.backlog) |
+                    select(issue_matches_role("backlog")) |
                     select(is_research | not) |
                     format_issue
                 ] | sort_by(.priority),
@@ -498,14 +482,13 @@ get_session_status() {
     local pr_blockers_json
     pr_blockers_json=$(jq "$LINEAR_WORKFLOW_ROLES_JQ"'
         . as $all |
-        def verification: .state.name == issue_workflow_roles.states.verifying;
 
         # Recursive children from the merged read
         def children_flat(depth):
             if depth >= 3 then [] else
                 .identifier as $pid |
                 [$all[] | select(.parent.identifier == $pid)] |
-                map(. as $c | [(select(.state.type != "completed" and .state.type != "canceled" and (verification | not)) | {
+                map(. as $c | [(select(.state.type != "completed" and .state.type != "canceled" and (issue_matches_role("verifying") | not)) | {
                     id: $c.identifier,
                     title: ($c.title // ""),
                     state: ($c.state.name // ""),
@@ -523,8 +506,8 @@ get_session_status() {
             # Find the parent among the issues read to check its state
             .parent.identifier as $parent_id |
             ($all[] | select(.identifier == $parent_id)) as $parent_issue |
-            select($parent_issue | .state.name == issue_workflow_roles.states.review) |
-            select(.state.name != issue_workflow_roles.states.review and (verification | not)) |
+            select($parent_issue | issue_matches_role("review")) |
+            select((issue_matches_role("review") or issue_matches_role("verifying")) | not) |
             {
                 id: .identifier,
                 title,

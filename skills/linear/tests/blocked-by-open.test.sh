@@ -144,6 +144,57 @@ renamed_launch_blockers() {
 }
 renamed_launch_blockers
 
+typed_launch_blockers() {
+  local main="$main" bundle live type expected
+  while IFS='|' read -r type expected; do
+    main="$(jq -c --arg t "$type" '
+        .inverseRelations.nodes[0].issue |= (.state = {name: "Post-release check", type: (if $t == "" then null else $t end)}
+            | .team = {id: "team-ken"})' <<<"$main")"
+    bundle="$(jq -c --argjson child "$child" '.children.nodes = [$child]' <<<"$main")"
+    live="$(LINEAR_TEAM=KEN LINEAR_STATE_VERIFYING='Post-release check' run_live issues get KEN-1 --format=safe)"
+    assert_jq "launch verification type $type preserves the read gate" "$live" \
+      ".blocked_by_open == [\"KEN-2\"] and .blocked_by_launch == $expected"
+  done <<'ROWS'
+started|[]
+unstarted|["KEN-2"]
+|["KEN-2"]
+ROWS
+}
+typed_launch_blockers
+
+inventory_team=23f33690-7d09-4054-b00a-8d6a2f933845
+inventory="$TMP_ROOT/retained.json"
+jq -c --arg team "$inventory_team" --arg fields "$ISSUE_INVENTORY_FIELDS" '
+    .inverseRelations.nodes[0].issue |= (.team = {id: $team} | .state.name = "Post-release check")
+    | {$team, $fields, nodes: [.]}' <<<"$main" >"$inventory"
+for team_ref in "$inventory_team" KEN; do
+  : >"$TMP_ROOT/query.log"
+  live="$(LINEAR_TEAM="$team_ref" LINEAR_STATE_VERIFYING='Post-release check' run_live \
+    issues list --inventory "$inventory" --max --team "$team_ref" --format=safe)"
+  assert_jq "retained inventory resolves workflow roles from $team_ref" "$live" \
+    '.[0].blocked_by_open == ["KEN-2"] and .[0].blocked_by_launch == []'
+  assert_not "retained inventory with $team_ref sends no requests" test -s "$TMP_ROOT/query.log"
+done
+
+jq '.nodes[0].inverseRelations.nodes[0].issue.state.name = "Verifying"' "$inventory" >"$TMP_ROOT/unscoped-inventory.json"
+: >"$TMP_ROOT/query.log"
+live="$(LINEAR_TEAM='Other team' LINEAR_STATE_VERIFYING='Post-release check' run_live issues list \
+  --inventory "$TMP_ROOT/unscoped-inventory.json" --max --team "$inventory_team" --format=safe)"
+assert_jq "an unread configured scope holds a potentially verifying blocker" "$live" \
+  '.[0].blocked_by_launch == ["KEN-2"]'
+assert_not "an unread configured scope does not trigger an inventory lookup" test -s "$TMP_ROOT/query.log"
+
+jq '.nodes = []' "$inventory" >"$TMP_ROOT/empty-inventory.json"
+: >"$TMP_ROOT/query.log"
+live="$(LINEAR_TEAM=KEN LINEAR_STATE_VERIFYING='Post-release check' run_live issues list \
+  --inventory "$TMP_ROOT/empty-inventory.json" --max --team "$inventory_team" --format=safe)"
+assert_jq "empty retained inventory replays by UUID" "$live" '. == []'
+run_status inventory_rc run_live issues list --inventory "$TMP_ROOT/empty-inventory.json" --max \
+  --team KEN --format=safe >"$TMP_ROOT/inventory.out" 2>"$TMP_ROOT/inventory.err"
+assert_ne "empty retained inventory refuses an unverified key" "$inventory_rc" 0
+assert_file_contains "empty retained inventory names the unverified team" "$TMP_ROOT/inventory.err" "cause=team-unverified"
+assert_not "empty retained inventory never attempts a team lookup" test -s "$TMP_ROOT/query.log"
+
 live_relations="$(run_live issues list-relations KEN-1 --format=safe)"
 assert_jq "live relations keep history and filter open blockers" "$live_relations" \
   '[.blocked_by[].id] == ["KEN-2", "KEN-3", "KEN-4"] and [.blocked_by_open[].id] == ["KEN-2"]'

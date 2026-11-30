@@ -66,6 +66,7 @@ def matches_roles($f):
     else ($f.team.id.eq == null or $f.team.id.eq == .team.id)
         and ($f.team.id.neq == null or $f.team.id.neq != .team.id)
         and matches_name($f.state.name; .state.name)
+        and matches_name($f.state.type; .state.type)
         and ($f.labels.name.eq == null or any(.labels.nodes[]; .name == $f.labels.name.eq))
     end;
 def parent_ref($id): {id: ("uuid-" + $id), identifier: $id, title: $id};
@@ -80,7 +81,14 @@ def local_rows: [
       archivedAt: "2026-10-01T00:00:00.000Z", trashed: true}),
     issue("KEN-9"; names.verifying; "started"; []; {project: null, parent: parent_ref("KEN-5")}),
     issue("KEN-7"; names.review; "started"; []; {project: null})
-];
+] + if $ENV.RENAMED_FIXTURE == "1" then [
+    issue("KEN-10"; names.verifying; "unstarted"; []; {project: null, parent: parent_ref("KEN-7")}),
+    issue("KEN-11"; names.review; "unstarted"; []; {project: null, parent: parent_ref("KEN-7")}),
+    issue("KEN-12"; names.verifying; null; []; {project: null, parent: parent_ref("KEN-5")}),
+    issue("KEN-13"; names.todo; "started"; []; {}),
+    issue("KEN-14"; names.review; "unstarted"; []; {project: null}),
+    issue("KEN-15"; "Backlog"; "backlog"; []; {project: null, parent: parent_ref("KEN-14")})
+] else [] end;
 def foreign_rows: [
     issue("OPS-1"; "Todo"; "unstarted"; []; {}),
     issue("OPS-2"; "Ready, queued"; "unstarted"; []; {}),
@@ -93,14 +101,27 @@ def foreign_rows: [
     issue("OPS-9"; "Peer check"; "started"; []; {project: null}),
     issue("OPS-10"; "Todo"; "unstarted"; []; {project: null, parent: parent_ref("OPS-9")})
 ];
-def project($id; $label): {id: $id, name: ("Project " + $id), description: "", state: "started",
-    progress: 0, priority: 1, sortOrder: 1, labels: page([{name: $label}]), relations: closed, inverseRelations: closed};
+def project_label($name; $team):
+    {name: $name, team: (if $team then {id: $team} else null end)};
+def project($id; $labels): {id: $id, name: ("Project " + $id), description: "", state: "started",
+    progress: 0, priority: 1, sortOrder: 1, labels: $labels, relations: closed, inverseRelations: closed};
 (local_rows + if $ENV.RENAMED_FIXTURE == "1" then foreign_rows else [] end) as $rows |
-.query as $q | .variables.filter as $f | ($q | test("includeArchived: *true")) as $archived | (
-if ($q | test("SessionProjects")) then {data: {projects: page([project("p1"; names.perpetual)]
-    + if $ENV.RENAMED_FIXTURE == "1" then [project("p2"; "perpetual"), project("p3"; names.perpetual)] else [] end)}}
-elif ($q | test("SessionTeamProjects")) and $f.accessibleTeams.some.id.eq == "team-KEN" then
-    {data: {projects: page([{id: "p1"}])}}
+.query as $q | .variables.filter as $f | ($q | test("includeArchived: *true")) as $archived |
+def label_page($labels):
+    page(if $q | contains("name team { id }") then $labels else $labels | map(del(.team)) end);
+(
+if ($q | test("SessionProjects")) then {data: {projects: page([
+    project("p1"; label_page([project_label(names.perpetual; "team-KEN")]))
+    ] + if $ENV.RENAMED_FIXTURE == "1" then [
+        project("p2"; label_page([project_label("perpetual"; "team-OPS")])),
+        project("p3"; label_page([project_label("Standing"; "team-OPS")])),
+        project("p4"; label_page([project_label("perpetual"; null)])),
+        project("p5"; label_page([project_label("Standing"; null)])),
+        project("p6"; (label_page([project_label("Standing"; "team-OPS")]) + {
+            pageInfo: {hasNextPage: true, endCursor: "labels-p6"}}))
+    ] else [] end)}}
+elif ($q | test("ContinueConnection")) and .variables.id == "p6" and .variables.after == "labels-p6" then
+    {data: {project: {id: "p6", labels: label_page([project_label("Standing"; "team-KEN")])}}}
 elif ($q | test("teams\\(filter:")) then
     {data: {teams: page([{id: "team-KEN", key: "KEN", name: "Kendex"}])}}
 elif ($q | test("SessionCycles")) then {data: {cycles: page([])}}
@@ -115,7 +136,8 @@ elif ($q | test("ListIssues|SessionIssues")) then {data: {issues: page([
         else ($q | test("ListIssues")) end
     )])}}
 else {errors: [{message: "unexpected fixture query"}]} end)
-| .data |= map_values(.nodes |= map(select(.archivedAt == null or $archived) | del(.archivedAt, .trashed)))' <<<"$payload"
+| .data |= map_values(if has("nodes") then
+    .nodes |= map(select(.archivedAt == null or $archived) | del(.archivedAt, .trashed)) else . end)' <<<"$payload"
 printf '___HTTP_CODE___200'
 STUB
 chmod +x "$TMP_ROOT/bin/curl"
@@ -157,18 +179,20 @@ out=$(cd -- "$TMP_ROOT" && env -i PATH="$TMP_ROOT/bin:$PATH" HOME="$TMP_ROOT" LI
 assert_eq "session-status with renamed roles succeeds" "$rc" 0
 assert_jq "the live filters apply role names on opposite sides of the team boundary" "$(jq -cs . "$TMP_ROOT/calls")" '
     any(.[]; .filter.project and .filter.or == [
-        {state: {name: {in: ["Backlog", "Ready, queued", "In Progress", "Peer check"]}}, team: {id: {eq: "team-KEN"}}},
-        {state: {name: {in: ["Backlog", "Todo", "In Progress", "In Review"]}}, team: {id: {neq: "team-KEN"}}}]) and
+        {state: {name: {in: ["Backlog", "Ready, queued", "In Progress", "Peer check"]}, type: {in: ["backlog", "started", "unstarted"]}}, team: {id: {eq: "team-KEN"}}},
+        {state: {name: {in: ["Backlog", "Todo", "In Progress", "In Review"]}, type: {in: ["backlog", "started", "unstarted"]}}, team: {id: {neq: "team-KEN"}}}]) and
     any(.[]; .filter.state.type.eq == "completed" and .filter.or == [
         {labels: {name: {eq: "Discovery"}}, team: {id: {eq: "team-KEN"}}},
         {labels: {name: {eq: "research"}}, team: {id: {neq: "team-KEN"}}}]) and
     any(.[]; .filter.parent.or == [
-        {state: {name: {eq: "Peer check"}}, team: {id: {eq: "team-KEN"}}},
-        {state: {name: {eq: "In Review"}}, team: {id: {neq: "team-KEN"}}}])'
-assert_jq "renamed roles classify only the configured team's work and projects" "$out" '
+        {state: {name: {eq: "Peer check"}, type: {eq: "started"}}, team: {id: {eq: "team-KEN"}}},
+        {state: {name: {eq: "In Review"}, type: {eq: "started"}}, team: {id: {neq: "team-KEN"}}}])'
+assert_jq "renamed roles require matching state types in each team" "$out" '
     [.issues.actionable[].id] == ["KEN-1", "OPS-1"] and .research.count == 2 and
-    [.projects[] | select(.perpetual) | .id] == ["p1", "p2"] and
-    [.pr_blockers[].id] == ["KEN-5", "OPS-6"] and [.pr_blockers[].children[].id] == ["OPS-7"]'
+    [.pr_blockers[].id] == ["KEN-10", "KEN-11", "KEN-5", "OPS-6"] and
+    [.pr_blockers[].children[].id] == ["KEN-12", "OPS-7"]'
+assert_jq "project labels use their own team even on another page" "$out" '
+    [.projects[] | select(.perpetual) | .id] == ["p1", "p2", "p4", "p6"]'
 
 roles=$(cd -- "$TMP_ROOT" && env -i PATH="$TMP_ROOT/bin:$PATH" HOME="$TMP_ROOT" \
     "$BASH" .agents/skills/linear/scripts/linear.sh workflow-roles)
@@ -185,10 +209,16 @@ while IFS='|' read -r flag name filter ids; do
     assert_jq "$flag sends the expected GraphQL filter" "$(jq -cs '.[].filter.state.name' "$TMP_ROOT/calls")" ". == $filter"
     assert_eq "$flag returns the matching issues" "$(paste -sd, <<<"$out")" "$ids"
 done <<ROWS
---state-exact|$mapped_todo|{"eq":"Ready, queued"}|KEN-1,KEN-5,OPS-2
+--state-exact|$mapped_todo|{"eq":"Ready, queued"}|KEN-1,KEN-5,KEN-13,OPS-2
 --state|Todo, In Review|{"in":["Todo","In Review"]}|OPS-1,OPS-5,OPS-6,OPS-10
 ROWS
 
 help=$(cd -- "$TMP_ROOT" && env -i PATH="$TMP_ROOT/bin:$PATH" HOME="$TMP_ROOT" \
     "$BASH" .agents/skills/linear/scripts/linear.sh workflow-roles --help)
 assert_ne "workflow-roles help is available without credentials" "$help" ""
+
+roles_without_team=$(cd -- "$TMP_ROOT" && env -i PATH="$TMP_ROOT/bin:$PATH" HOME="$TMP_ROOT" LINEAR_TEAM= \
+    "$BASH" .agents/skills/linear/scripts/linear.sh workflow-roles)
+assert_jq "workflow-roles reports the provider defaults without a configured team" "$roles_without_team" '
+    .states.todo == "Todo" and .states.review == "In Review" and
+    .labels.research == "research" and .labels.perpetual == "perpetual"'

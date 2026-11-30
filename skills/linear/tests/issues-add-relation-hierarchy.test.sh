@@ -17,14 +17,19 @@
 #                   paired with none)
 
 set -euo pipefail
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/assert.sh
 source "$SCRIPT_DIR/lib/assert.sh"
 SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 assert_tmpdir TMP_ROOT
+TMP_ROOT=$(cd -- "$TMP_ROOT" && pwd -P)
 
 mkdir -p "$TMP_ROOT/.agents/skills" "$TMP_ROOT/bin"
+git -C "$TMP_ROOT" init -q -b main
+git -C "$TMP_ROOT" config gc.auto 0
+git -C "$TMP_ROOT" config maintenance.auto false
 cp -R "$SKILL_DIR" "$TMP_ROOT/.agents/skills/linear"
 
 # Project identities for the CC-870..CC-873 fixtures. Exported so the curl
@@ -110,12 +115,12 @@ run_add_relation() {
   shift
   [[ -z "${LINEAR_BLOCKING_POLICY:-}" ]] || policy_env+=("LINEAR_BLOCKING_POLICY=$LINEAR_BLOCKING_POLICY")
   : >"$payload_log"
-  env -i HOME="$TMP_ROOT" PATH="$TMP_ROOT/bin:$PATH" \
+  (cd -- "$TMP_ROOT" && env -i HOME="$TMP_ROOT" PATH="$TMP_ROOT/bin:$PATH" \
     LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=TestTeam \
     FIXTURE_PROJECT_A="$FIXTURE_PROJECT_A" FIXTURE_PROJECT_B="$FIXTURE_PROJECT_B" \
     ${policy_env[@]+"${policy_env[@]}"} \
     CURL_PAYLOAD_LOG="$payload_log" \
-    "$BASH" "$TMP_ROOT/.agents/skills/linear/scripts/linear.sh" issues add-relation "$@"
+    "$BASH" "$TMP_ROOT/.agents/skills/linear/scripts/linear.sh" issues add-relation "$@")
 }
 
 # A rejection must not have created the relation.
