@@ -997,7 +997,7 @@ fn inspect_saved(path: &Path) -> serde_json::Value {
 
 #[test]
 #[cfg(unix)]
-fn inspect_reads_an_untagged_launch_and_rewrites_its_exact_pane_with_a_version_one_host_tag() {
+fn inspect_reads_an_untagged_launch_and_rewrites_its_exact_pane_at_version_two() {
     let dir = tempfile::tempdir().unwrap();
     let pane = PrivatePane::start(dir.path());
     let path = dir.path().join("record.json");
@@ -1009,7 +1009,7 @@ fn inspect_reads_an_untagged_launch_and_rewrites_its_exact_pane_with_a_version_o
     assert_eq!(observed["pane"]["pane"], legacy["pane"], "{observed}");
     let rewritten: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(rewritten["record_version"], 1);
+    assert_eq!(rewritten["record_version"], 2);
     assert_eq!(rewritten["revision"], 2);
     let mut tagged_pane = legacy["pane"].clone();
     tagged_pane["host"] = "tmux".into();
@@ -1044,6 +1044,242 @@ fn inspect_refuses_an_unsupported_explicit_launch_host_tag() {
         assert_eq!(out.status.code(), Some(1), "{reply}");
         assert_eq!(reply["refusal"]["key"], "json-invalid", "{reply}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[cfg(unix)]
+struct PrivateHerdr {
+    root: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl PrivateHerdr {
+    fn start() -> Self {
+        let core = Self {
+            root: tempfile::tempdir().unwrap(),
+        };
+        std::fs::create_dir_all(core.root.path().join("config/herdr-core")).unwrap();
+        std::fs::create_dir_all(core.root.path().join(".local/bin")).unwrap();
+        let output = core
+            .command("hc")
+            .args(["server", "start"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        core
+    }
+
+    fn command(&self, executable: impl AsRef<std::ffi::OsStr>) -> Command {
+        let root = self.root.path();
+        let mut command = Command::new(executable);
+        command
+            .envs([
+                ("HOME", root.to_path_buf()),
+                ("XDG_CONFIG_HOME", root.join("config")),
+                ("XDG_STATE_HOME", root.join("state")),
+                ("XDG_RUNTIME_DIR", root.to_path_buf()),
+                ("HC_SOCKET", root.join("hc.sock")),
+            ])
+            .env_remove("HC_TERMINAL_ID")
+            .env_remove("HC_TERMINAL_SOCKET")
+            .env_remove("HC_SCOPE")
+            .env_remove("HC_SESSION")
+            .env("AGENT_RUNTIME_HOST", "hc")
+            .env("CLAUDE_CODE_CHILD_SESSION", "1");
+        command
+    }
+
+    fn cli(&self, args: &[&str], record: &Path) -> serde_json::Value {
+        let output = self
+            .command(binary())
+            .args(args)
+            .arg("--record")
+            .arg(record)
+            .output()
+            .unwrap();
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)))
+    }
+
+    fn config(&self, text: &str) {
+        std::fs::write(self.root.path().join("config/herdr-core/config.toml"), text).unwrap();
+    }
+
+    fn guard(&self) {
+        let entry = self.root.path().join(".local/bin/agent-terminal-shell");
+        write_executable(
+            &entry,
+            "#!/bin/sh\nif [ \"${AGENT_RUNTIME_MANAGED+x}\" = x ] && [ \"$1\" = --first-start ] && [ \"$2\" = -- ]; then\n  shift 2\n  unset AGENT_RUNTIME_MANAGED\n  exec \"$@\" 2>>\"$HOME/guard-stderr\"\nfi\nprintf 'guard recovered without a shell\\n'\nexec sleep 60\n",
+        );
+        let words = serde_json::json!([entry]);
+        self.config(&format!("shell = {words}\nnotes = false\n"));
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrivateHerdr {
+    fn drop(&mut self) {
+        let _ = self.command("hc").args(["server", "stop"]).output();
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn standalone_herdr_checks_the_guard_core_and_original_process() {
+    if !Command::new("hc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let core = PrivateHerdr::start();
+    let root = core.root.path();
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    plant_login(&home);
+    let program = turns_stub(root, &home, false);
+    let source = std::fs::read_to_string(&program).unwrap().replacen(
+        ": > \"$rows\"",
+        "printf '{\"type\":\"user\",\"message\":{\"content\":\"opening turn\"},\"sessionId\":\"%s\",\"cwd\":\"%s\"}\\n' \"$session\" \"$PWD\" > \"$rows\"",
+        1,
+    );
+    let proof = root.join("launch-env");
+    let socket_probe = root.join("socket-probe");
+    let source = source.replacen("#!/bin/bash\n", &format!(
+        "#!/bin/bash\nprintf '%s %s %s\\n' \"${{AGENT_RUNTIME_TERMINAL-unset}}\" \"${{AGENT_RUNTIME_MANAGED-unset}}\" \"${{CLAUDE_CODE_CHILD_SESSION-unset}}\" > '{}'\nif hc ls >/dev/null 2>&1; then echo open; else echo hidden; fi > '{}'\n", proof.display(), socket_probe.display()
+    ), 1);
+    write_executable(&program, source);
+    let intent = root.join("intent.json");
+    std::fs::write(
+        &intent,
+        serde_json::json!({
+            "harness": "claude", "home": home, "cwd": root, "program": program,
+            "session_id": "herdr-standalone",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let record = root.join("record.json");
+    let launch = [
+        "launch",
+        "--intent",
+        intent.to_str().unwrap(),
+        "--window-name",
+        "fixture",
+    ];
+
+    let missing = core.cli(&launch, &record);
+    assert_eq!(missing["refusal"]["key"], "hc-entry-missing", "{missing}");
+    core.config("shell = ['/bin/sh']\n");
+    let ineligible = core.cli(&launch, &record);
+    assert_eq!(
+        ineligible["refusal"]["key"], "hc-entry-ineligible",
+        "{ineligible}"
+    );
+    assert!(!record.exists());
+    core.guard();
+
+    let opened = core.cli(&launch, &record);
+    assert_eq!(opened["ok"], true, "{opened}");
+    let pane = &opened["result"]["pane"];
+    assert_eq!(pane["host"], "herdr");
+    let address = pane["terminal"]["address"].as_str().unwrap();
+    let core_id = pane["terminal"]["core"]["id"].as_str().unwrap();
+    let original = &pane["original"];
+    let inspect = || core.cli(&["inspect"], &record);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let reply = inspect();
+        if reply["result"]["state"]["state"] == "idle" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{reply}");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&proof).unwrap(),
+        format!("{core_id}/{address} unset unset\n")
+    );
+    assert_eq!(std::fs::read_to_string(&socket_probe).unwrap(), "open\n");
+    let forced = core.cli(&["deliver", "--line", "do not send", "--force"], &record);
+    assert_eq!(forced["refusal"]["key"], "hc-force-unsupported", "{forced}");
+    core.config("shell = ['/bin/sh']\n");
+    let unguarded = core.cli(&["deliver", "--line", "do not send"], &record);
+    assert_eq!(
+        unguarded["refusal"]["fields"],
+        serde_json::json!([["cause", "hc-entry-ineligible"]]),
+        "{unguarded}"
+    );
+    core.guard();
+    let sent = core.cli(&["deliver", "--line", "one guarded turn"], &record);
+    assert_eq!(sent["result"]["delivery"], "confirmed", "{sent}");
+
+    let second = PrivateHerdr::start();
+    let wrong_core = second.cli(&["stop"], &record);
+    assert_eq!(
+        wrong_core["refusal"]["fields"],
+        serde_json::json!([["cause", "hc-core-mismatch"]]),
+        "{wrong_core}"
+    );
+    assert_eq!(inspect()["result"]["herdr_program"]["program"], "live");
+
+    let stopped = core.cli(&["stop"], &record);
+    assert_eq!(stopped["result"]["stop"]["outcome"], "stopped", "{stopped}");
+    let after = inspect();
+    assert_eq!(
+        after["result"]["herdr_program"]["program"], "stopped",
+        "{after}"
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(value["pane"]["original"], *original);
+
+    #[cfg(target_os = "linux")]
+    if Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "--", "/bin/true"])
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        let mut confined: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&intent).unwrap()).unwrap();
+        // This intentionally binds the parent of the core socket into the
+        // sandbox. The Herdr socket mask must come after that grant.
+        confined["grants"] =
+            serde_json::json!({"writable": [root], "file": root.join("grants.json")});
+        std::fs::write(&intent, confined.to_string()).unwrap();
+        std::fs::remove_file(&socket_probe).unwrap();
+        let confined_record = root.join("confined.json");
+        let launched = core.cli(&launch, &confined_record);
+        assert_eq!(launched["ok"], true, "{launched}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let probe = loop {
+            if let Ok(probe) = std::fs::read_to_string(&socket_probe)
+                && !probe.is_empty()
+            {
+                break probe;
+            }
+            if std::time::Instant::now() >= deadline {
+                let address = launched["result"]["pane"]["terminal"]["address"]
+                    .as_str()
+                    .unwrap();
+                let screen = core.command("hc").args(["read", address]).output().unwrap();
+                panic!(
+                    "{launched}: {}{}\nguard stderr: {:?}",
+                    String::from_utf8_lossy(&screen.stdout),
+                    String::from_utf8_lossy(&screen.stderr),
+                    std::fs::read_to_string(root.join("guard-stderr"))
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        };
+        assert_eq!(probe, "hidden\n");
+        let stopped = core.cli(&["stop"], &confined_record);
+        assert_eq!(stopped["result"]["stop"]["outcome"], "stopped", "{stopped}");
     }
 }
 
@@ -3364,7 +3600,7 @@ fn a_launch_under_a_waiting_shell_records_the_harness_itself() {
     assert_eq!(reply["ok"], true, "{reply}");
     let recorded: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
-    assert_eq!(recorded["record_version"], 1);
+    assert_eq!(recorded["record_version"], 2);
     assert_eq!(recorded["revision"], 1);
     assert_eq!(recorded["pane"]["host"], "tmux");
     // Jarvis reads the launch reply's existing untagged pane identity.

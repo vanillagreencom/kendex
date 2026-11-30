@@ -46,6 +46,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 // The engine's keys.
 /// The tmux session every harness window opens in.
 pub const TMUX_SESSION_KEY: &str = "AGENT_RUNTIME_TMUX_SESSION";
+pub const LAUNCH_HOST_KEY: &str = "AGENT_RUNTIME_HOST";
 /// Seconds a launch waits for the harness to come up at its composer.
 pub const VERIFY_SECS_KEY: &str = "AGENT_RUNTIME_TMUX_VERIFY_SECS";
 /// Seconds a transfer's or a stop's caller waits for its detached job to
@@ -298,6 +299,23 @@ impl EngineSettings {
 pub struct LaunchSettings {
     pub permission: Judged<Permission>,
     pub(crate) permission_stated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchHost {
+    Tmux,
+    Herdr,
+}
+
+impl LaunchHost {
+    pub fn read(values: &Layered) -> Result<Self> {
+        Judged::word(
+            LAUNCH_HOST_KEY,
+            values.get(LAUNCH_HOST_KEY),
+            &[("tmux", Self::Tmux), ("hc", Self::Herdr)],
+        )
+        .get()
+    }
 }
 
 impl LaunchSettings {
