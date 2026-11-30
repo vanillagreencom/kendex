@@ -35,6 +35,25 @@ done <<ROWS
 ||exit=2 unsupported-event event=
 ROWS
 [ "$refused_rows" -eq 3 ] || { echo "the refused-event table read $refused_rows rows" >&2; exit 1; }
+
+# Queue recovery needs job-level reach for the fixed runtime matrix. The
+# runtime targets are Cargo names, so neither leg name occurs in that list.
+runtime_reach_row() { # PATH DOCS_ONLY VERDICT
+  local out
+  printf '%s\n' "$1" >"$TMP/runtime-reach-paths$ROW_TAG"
+  out="$(QUEUE_REACH_CLASS=standard QUEUE_REACH_DOCS_ONLY="$2" QUEUE_REACH_PATHS="$TMP/runtime-reach-paths$ROW_TAG" \
+    "$ROOT/tools/ci-reach" <<'CHECKS'
+Runtime Rust (priority)
+Runtime Rust (remaining)
+CI
+CHECKS
+  )" || { bad "runtime check reach refused path=$1"; return; }
+  check "runtime checks and CI are $3 for '$1'" \
+    "$(printf '%s\n' "$3 Runtime Rust (priority)" "$3 Runtime Rust (remaining)" "$3 CI")" "$out"
+}
+row_spawn runtime_reach_row skills/agent-runtime/runtime/src/accounts/mod.rs false within
+row_spawn runtime_reach_row README.md true outside
+
 # The macOS legs run wherever a shard and a platform lane run, on the pull
 # request as in the merge group: the --event-parity call derives both and
 # refuses where they differ, as the parity rows below prove.

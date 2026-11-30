@@ -170,6 +170,8 @@
 #                       be read.
 #                       On a push, the selected targets the group left
 #                       unproved.
+#   runtime_rust       whether that target list selects the runtime job.
+#                       Both of its fixed legs report job-level reach.
 #   queue_macos_shards  the selected shards less LINUX_ONLY_SHARDS, as a JSON
 #                       list in roster order, and empty where the macOS
 #                       shell bit is false. Merge groups run these on macOS,
@@ -372,12 +374,12 @@ die() { # CAUSE MESSAGE
 # diff checks judge a merge group's range a night does not have: it has no
 # night cell. night-faults judges the night's failed checks, under THE
 # NIGHT'S FAULT REPORT below.
-# The class cells that are neither `-`, `on` nor a shard or target list are the
-# boolean lanes select_row writes, in this order.
+# select_row writes the class's boolean cells in order, except for
+# runtime_rust, which emit derives from the final target list.
 LANES='ui-tests|UI (vitest, tsc, biome)|ui|-|nightly|on
 bot-instructions|Bot instructions|bot_instructions|-|-|-
 skill-suites-shard|Skill suites shard (*, ubuntu-latest)|shards|shards|nightly|on
-runtime-tests|Runtime Rust (*)|rust_targets|rust_targets|nightly|on
+runtime-tests|Runtime Rust (*)|runtime_rust|runtime_rust|nightly|on
 skill-suites-macos|-|-|-|nightly|on
 skill-suites-macos-queue|Skill suites shard (*, macos-latest)|queue_macos_shards|queue_macos_shards|-|-
 preflight|Preflight (diff-scoped deterministic checks)|on|-|-|-
@@ -454,7 +456,7 @@ fi
 # select_row prints a class selection as one `name=value` word per lane: the
 # macOS shell bit, `macos`, then one per boolean lane, JOBS, then `shards=`.
 # emit() writes the step output derived from it.
-JOBS="$(printf '%s\n' "$LANES" | awk -F '|' '$3 != "-" && $3 != "on" && $3 != "shards" && $3 != "queue_macos_shards" && $3 != "rust_targets" { print $3 }' | paste -sd ' ' -)" &&
+JOBS="$(printf '%s\n' "$LANES" | awk -F '|' '$3 != "-" && $3 != "on" && $3 != "shards" && $3 != "queue_macos_shards" && $3 != "runtime_rust" { print $3 }' | paste -sd ' ' -)" &&
   [ -n "$JOBS" ] || die lanes-unread "LANES names no boolean lane"
 # The events a selection is made for; each selects the same lanes.
 EVENTS="pull_request merge_group"
@@ -508,14 +510,20 @@ fi
 # SKIPPED. The `jobs=` line LANES derives from these lines at EVENT closes
 # the selection.
 emit() { # SHARDS QUEUE SKIPPED SKIPPED_MACOS RUST [JOB=VALUE ...]
-  local shards="$1" queue="$2" skipped="$3" skipped_macos="$4" rust="$5" legs="" shell=false jobs_line
+  local shards="$1" queue="$2" skipped="$3" skipped_macos="$4" rust="$5" legs="" shell=false runtime_rust jobs_line
   shift 5
   [ "$shards" = "[]" ] || legs='"ubuntu-latest"'
   [ "$queue" = "[]" ] || legs="${legs:+$legs,}\"macos-latest\""
   [ -z "$legs" ] || shell=true
   set -- "shell_shards=$shell" "shell_os=[$legs]" "$@" "shards=$shards" "queue_macos_shards=$queue" "skipped_suites=$skipped"
   [ -z "$skipped_macos" ] || set -- "$@" "skipped_suites_macos=$skipped_macos"
-  set -- "$@" "rust_targets=$rust"
+  case "$rust" in
+    '[]') runtime_rust=false ;;
+    '["'*) runtime_rust=true ;;
+    *) die "lane-key-unread job=runtime-tests key=rust_targets value=$rust" \
+      "the selection has no readable rust_targets line for runtime-tests" ;;
+  esac
+  set -- "$@" "rust_targets=$rust" "runtime_rust=$runtime_rust"
   jobs_line="$(lane_jobs "${EVENT:-}" "$(printf '%s\n' "$@")")" || exit 2
   set -- "$@" "$jobs_line"
   printf '%s\n' "$@" >>"$GITHUB_OUTPUT"
