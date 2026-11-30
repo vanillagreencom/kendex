@@ -351,9 +351,9 @@ Complete Options:
                         latest merge commit. A merge or time trigger also
                         takes a UTC deadline at most 72 hours after it.
                         Every completion reads the checklist, with or without
-                        this option. Open branch boxes, and open boxes outside
-                        "## Done when", refuse. Post-merge boxes
-                        follow the phase above. Ticked boxes require a
+                        this option. Open branch boxes not waived, and open
+                        boxes outside "## Done when", refuse. Post-merge
+                        boxes follow the phase above. Ticked boxes require a
                         nonblank Evidence: line indented directly below them.
                         A reading with a comparator (<=, >=, <, >, =) before
                         a number is numeric and names its figure and unit:
@@ -376,12 +376,12 @@ Complete Options:
                          result's "done_when_checked" counts the boxes this
                          call ticked.
   --done-when-waived <N[,N...]>
-                         Retire open post-merge boxes an authorized person
-                         dropped. Each box's evidence-file line names the
-                         authority and the reason. The box keeps its text as
-                         "- Waived: ..." with a "Reason:" line, is never
-                         ticked, and holds no state: Done follows once every
-                         other box is met or retired.
+                         Retire open boxes, branch or post-merge, an
+                         authorized person dropped. Each box's evidence-file
+                         line names the authority and the reason. The box
+                         keeps its text as "- Waived: ..." with a "Reason:"
+                         line, is never ticked, and holds no state: Done
+                         follows once every other box is met or retired.
   --done-when-superseded <N[,N...]>
                          Retire open post-merge boxes another item now holds.
                          Each box's evidence-file line is "N: ID CRITERION",

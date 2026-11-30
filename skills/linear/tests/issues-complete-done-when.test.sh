@@ -591,6 +591,18 @@ for name in failed-live failed-done; do
   Reason: The card never appeared"
   assert_eq "retire $name preserves the box as a failure with its repair and reason" "${record: -${#record_tail}}" "$record_tail"
 done
+# A branch box a recorded decision dropped retires as waived, so the item
+# closes once the other branch box is met.
+printf '%s\n' '## Done when' '- [ ] kept branch box' '- [ ] dropped branch box' >"$TMP_ROOT/branch-waive.md"
+printf '%s\n' '1: kept read' '2: owner comment c1: dropped' >"$TMP_ROOT/branch-waive-evidence.txt"
+log="$TMP_ROOT/branch-waive.jsonl"
+rc=0
+run_complete "$TMP_ROOT/branch-waive.md" "$log" CC-720 --done-when-met 1 --done-when-waived 2 \
+  --evidence-file "$TMP_ROOT/branch-waive-evidence.txt" >"$TMP_ROOT/branch-waive.out" 2>"$TMP_ROOT/branch-waive.err" || rc=$?
+assert_eq 'a met and a waived branch box complete the item' "$rc" 0
+assert_jq 'a met and a waived branch box set Done' "$(updates "$log")" '.variables.input.stateId == "state-done"'
+assert_eq 'a waived branch box keeps its text and reason' "$(updates "$log" | jq -r '.variables.input.description')" \
+  "$(printf '%s\n' '## Done when' '- [x] kept branch box' '  Evidence: kept read' '- Waived: dropped branch box' '  Reason: owner comment c1: dropped')"
 # A replay can finish another check after the first retirement was written.
 # The selected repair still needs to qualify before the completion writes.
 later_box='Post-merge: The changelog opens; Where: browser; Why after merge: live site; Deadline: +24h'
