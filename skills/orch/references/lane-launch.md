@@ -225,7 +225,7 @@ Before each launch, read `.agents/skills/orch/scripts/orch-runtime host resolve`
 - The lane follows [skill-rules.md § Coordination](skill-rules.md#coordination) for issue proposals and every ask. It plans without a spawned harness child, as the dev skill's per-harness rows state.
 - The brief carries no authorization line. The `stages[].authorization` row of [workflow-state.md § Field Definitions](../schemas/workflow-state.md#field-definitions) states what a round close may name as the overseer's act; [dev-start.md § Close The Round's Stages](../workflows/dev-start.md#close-the-rounds-stages) writes it.
 - The launch closes every brief with the texts [lane-directive.md § Brief file](lane-directive.md#brief-file) lists. Write none of them.
-- A brief sent through surface 2's own launcher carries the output-mode sentence ([skill-rules.md § Lane Output](skill-rules.md#lane-output)) that `orch-env ORCH_LANE_OUTPUT quiet` selects.
+- For a surface-2 launch, commit its [native preparation](#lane-record) before invoking the launcher. Its brief carries the output-mode sentence ([skill-rules.md § Lane Output](skill-rules.md#lane-output)) that `orch-env ORCH_LANE_OUTPUT quiet` selects.
 
 A brief naming design and implementation runs both in one lane.
 
@@ -249,21 +249,20 @@ A record's `item` is `[ITEM_KEY]` throughout oversee.md and this reference, as t
 
 On surfaces 2 and 3 the overseer's first written record creates the state: a surface-2 lane record below, or a `fleet_log` or `triaged` entry ([oversee-events.md](oversee-events.md)). Before that first write, where `state exists --fleet` answers false, run `state init --fleet`.
 
-On surface 2, record the lane after an item's first launch, with `window` null.
+On surface 2, prepare the lane before invoking its launcher. Run `record-surface-lane` with `step: create` and keep `result.intent.id`. A refusal leaves the item waiting. The serial surface uses the overseer's session and needs no separate lane.
 
 - `[OBLIGATION_OR_NULL]` is the accepted object from [Obligation lineage](lane-directive.md#obligation-lineage), or JSON `null` when unknown.
 - `[NOW]` is `date -u +%Y-%m-%dT%H:%M:%SZ`, read before the launch it stamps.
+- `checkout` is the absolute saved repository checkout. `repo` is the repository slug or JSON `null` for the fleet's own. Use the item's writable Location and add explicitly declared writable paths under `touched` where needed.
 
 ```bash
-.agents/skills/orch/scripts/orch-runtime op --fleet --request-json '{"op":"record-surface-lane","step":"create","lane":{"item":"[ITEM_KEY]","tracker":"[TRACKER]","repo":"[OWNER/REPO_OR_NULL]","harness":"[HARNESS]","window":null,"account":null,"host":null,"mail_root":"[LANE_WORKTREE]","surface":"[SURFACE]","model":"[MODEL]","session_id":null,"launched_at":"[NOW]","status":"running","obligation":[OBLIGATION_OR_NULL]}}'
+.agents/skills/orch/scripts/orch-runtime op --fleet --request-json '{"op":"record-surface-lane","step":"create","checkout":"[CHECKOUT]","lane":{"item":"[ITEM_KEY]","tracker":"[TRACKER]","repo":[REPO_OR_NULL],"harness":"[HARNESS]","surface":"[SURFACE]","model":"[MODEL]","launched_at":"[NOW]","status":"preparing","obligation":[OBLIGATION_OR_NULL]}}'
 ```
 
-For a recorded surface-2 item, write the changed fields to `tmp/lane-merge-[ITEM_KEY].json` with the harness file tool, and merge them.
+Once the launcher answers, write its observation to `tmp/lane-merge-[ITEM_KEY].json`. Include `intent_id`, `outcome` and `evidence`, which names the launcher response or the observed state. A `confirmed` launch requires `session_id`. Include the absolute `mail_root` when known. Use `failed` when the launch is proved unable to start a writer. An unknown result takes `unconfirmed` and keeps the claim for another observation.
 
-- Each field the file names replaces the record's.
-- Its `obligation` binds once ([lane-directive.md § Obligation lineage](lane-directive.md#obligation-lineage)): state one only from the accepted directive.
-- Never append a second record for an item, and never replace a record whole.
-- A relaunch and a handoff keep `launched_at`. A fresh launch can renew it, keeping the obligation and the previous cycle.
+- A separate merge without `intent_id` updates metadata only. Its `obligation` binds once ([lane-directive.md § Obligation lineage](lane-directive.md#obligation-lineage)). The checked operations own the claim and the lifecycle.
+- A relaunch uses the same preparation after a [native close](lane-reach.md#native-close). The stage keeps the recorded writable set, lineage and launch time.
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime op --fleet --request-json '{"op":"record-surface-lane","step":"merge","item":"[ITEM_KEY]","file":"tmp/lane-merge-[ITEM_KEY].json"}'

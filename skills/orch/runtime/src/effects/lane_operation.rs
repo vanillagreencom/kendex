@@ -974,6 +974,25 @@ impl<'a> LaneOperation<'a> {
         .unwrap_or(Ok(false)))
     }
 
+    pub(super) fn host_copilot_exit(&mut self, lane: &Lane, harness: &str) -> Result<bool> {
+        let _signalled = self.engine.signal()?;
+        let scripts = crate::watch::overseer::scripts_dir(&self.run.settings.roots.project);
+        let host = crate::watch::hosted::host_of(lane);
+        if crate::watch::hosted::send_key(&scripts, host, &lane.item, "C-c").is_err()
+            || crate::watch::hosted::send_text(
+                &scripts,
+                host,
+                &lane.item,
+                &self.run.settings.state_dir,
+                "/exit",
+            )
+            .is_err()
+        {
+            return Ok(false);
+        }
+        Ok(matches!(self.host_exited(lane, harness)?, Ok(true)))
+    }
+
     /// The close's base follow ([`follow_base`]), as its observation
     /// spells it: `followed branch=B`, or `refused cause=C`.
     pub(super) fn follow_base(&self) -> String {
@@ -1127,20 +1146,24 @@ pub(super) fn apply_outcome(run: &Run, outcome: EffectOutcome) -> Result<Outcome
         since: LaneMembers::of(run.engine.path, &intent)?.lane_since,
         keys: outcome.principal_keys().to_vec(),
     };
-    Ok(agent_runtime::effects::apply_outcome_with(
-        &run.engine,
-        outcome,
-        |wire| {
-            wire.principal_keys = Some(keys);
-            if let Some(observation) = wire.observation.as_mut() {
-                for key in ["remaining", "untouched"] {
-                    if let Some(Value::Array(held)) = observation.get_mut(key) {
-                        held.extend(rows.iter().cloned());
+    // Lane outcomes owe no notification from this journal writer. The
+    // effect has already finished when the claim settles under this lock.
+    ops::with_file_lock(run.engine.path, run.engine.locking, || {
+        Ok(agent_runtime::effects::apply_outcome_with(
+            &run.engine,
+            outcome,
+            |wire| {
+                wire.principal_keys = Some(keys);
+                if let Some(observation) = wire.observation.as_mut() {
+                    for key in ["remaining", "untouched"] {
+                        if let Some(Value::Array(held)) = observation.get_mut(key) {
+                            held.extend(rows.iter().cloned());
+                        }
                     }
                 }
-            }
-        },
-    )?)
+            },
+        )?)
+    })
 }
 
 /// One standing lane obligation as a reconcile's `remaining` carries it.
@@ -1161,6 +1184,7 @@ pub(super) fn persist_close(run: &Run, close: &ops::CloseOwnedResources) -> Resu
         run.engine.env,
         run.engine.locking,
         run.settings,
+        None,
     )
 }
 
@@ -1170,13 +1194,18 @@ pub(super) fn apply_close_request(
     env: &agent_runtime::journal::Env,
     locking: Locking,
     settings: &Settings,
+    observed_exited: Option<&Lane>,
 ) -> Result<Applied> {
+    let host = ops::admission_host(settings);
+    if let Some(observed) = observed_exited {
+        return ops::apply_observed_close(path, close, observed, env, locking, &host);
+    }
     ops::apply_on(
         path,
         &Request::CloseOwnedResources(close.clone()),
         env,
         locking,
-        &ops::admission_host(settings),
+        &host,
     )
 }
 

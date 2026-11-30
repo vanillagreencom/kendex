@@ -237,6 +237,8 @@ Every lane window opens in one session on the fleet's tmux server. The launch us
 
 ## Recovery relaunch
 
+A native lane uses [Native close](lane-reach.md#native-close) to settle the old writer, then [Lane record](lane-launch.md#lane-record) to prepare and confirm its next attempt.
+
 For a local lane whose session has ended, run the relaunch from the checkout with the item alone:
 
 ```bash

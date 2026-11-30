@@ -851,6 +851,7 @@ fn launch_pane_gone(
     opened: &OpenedPane,
     cause: &'static str,
     observation: Value,
+    remote: Option<String>,
 ) -> Result<EffectOutcome> {
     let mut observation = observation;
     observation["cause"] = json!(cause);
@@ -867,9 +868,42 @@ fn launch_pane_gone(
     // pid and any foreground read on the way included: a survivor still live
     // holds the launch, one read gone lets it settle.
     operation.read_standing_processes()?;
+    if let Some(detail) = remote {
+        observation["host_writer"] = json!("unconfirmed");
+        observation["detail"] = json!(detail);
+        return Ok(with_pane(opened, operation.hold(observation)));
+    }
     Ok(with_pane(
         opened,
         operation.settle(Word::Failed, observation),
+    ))
+}
+
+fn remote_writer_unproved(
+    scripts: &Path,
+    provider: &str,
+    item: &str,
+    harness: Harness,
+) -> Option<String> {
+    match hosted::status(scripts, provider, item, harness.name()) {
+        Ok(hosted::HostStatus::Exited) => None,
+        Ok(hosted::HostStatus::Running) => Some("provider-writer-running".into()),
+        Err(detail) => Some(detail),
+    }
+}
+
+fn launch_remote_unproved(run: &Run, lane: &Lane, intent: &Intent) -> Result<Option<String>> {
+    let Surface::Hosted(provider) = surface_of(lane.host.as_deref()) else {
+        return Ok(None);
+    };
+    let Some(harness) = pane_harness(run.engine.path, lane, Some(intent))? else {
+        return Ok(Some("harness-unknown".into()));
+    };
+    Ok(remote_writer_unproved(
+        &scripts_dir(run.settings),
+        provider,
+        &lane.item,
+        harness,
     ))
 }
 
@@ -1023,6 +1057,7 @@ fn open_and_confirm(
     if let Sessions::Hosted {
         mail_root,
         session_rows_at_launch,
+        ..
     } = &sessions
     {
         opening.hosted_mail_root.clone_from(mail_root);
@@ -1092,6 +1127,9 @@ fn open_and_confirm(
         // standing; a close the host did not answer for leaves the recorded
         // pane for the reconcile at `opening`, the intent open.
         Err(OpenRefusal::LineUnsent { refusal }) => {
+            if let Some(detail) = sessions.remote_unproved(&r.item, harness) {
+                return Ok(operation.hold(json!({"phase": "opening", "host_writer": "unconfirmed", "cause": refusal.key(), "detail": detail})));
+            }
             let mut outcome = operation.settle(
                 Word::Failed,
                 json!({
@@ -1559,6 +1597,8 @@ fn hosted_launch(
                 Sessions::Hosted {
                     mail_root: Some(created.path.clone()),
                     session_rows_at_launch,
+                    provider,
+                    scripts: &scripts,
                 },
                 |_| Ok(()),
             )?
@@ -1900,7 +1940,7 @@ fn detached_launch(
 ) -> Result<EffectOutcome> {
     operation.record_phase(Phase::Preparing {
         step: HOST_EXEC.to_owned(),
-        at: provider.to_owned(),
+        at: created.path.clone(),
     })?;
     let confirmed = match hosted::run_prefix(Path::new(&command.program), &command.args) {
         Ok(()) => detached_confirm(run, &operation, scripts, provider, item, harness)?,
@@ -2492,7 +2532,20 @@ enum Sessions<'a> {
     Hosted {
         mail_root: Option<String>,
         session_rows_at_launch: Option<usize>,
+        provider: &'a str,
+        scripts: &'a Path,
     },
+}
+
+impl Sessions<'_> {
+    fn remote_unproved(&self, item: &str, harness: Harness) -> Option<String> {
+        match self {
+            Self::Hosted {
+                provider, scripts, ..
+            } => remote_writer_unproved(scripts, provider, item, harness),
+            Self::Store { .. } => None,
+        }
+    }
 }
 
 fn launch_outcome(
@@ -2603,7 +2656,13 @@ fn launch_outcome(
                 }
             }
         }
-        Polled::Gone => launch_pane_gone(operation, opened, "pane-gone", json!({}))?,
+        Polled::Gone => launch_pane_gone(
+            operation,
+            opened,
+            "pane-gone",
+            json!({}),
+            sessions.remote_unproved(item, harness),
+        )?,
         Polled::Pending { reading, state, .. } => {
             launch_pane_unconfirmed(operation, opened, pending_observation(&reading, &state))
         }
@@ -2714,6 +2773,20 @@ fn reconcile_window(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
         // worktree. The launch is held, and keeps its slot, until a close
         // supersedes it.
         Phase::Preparing { step, at } => {
+            if step == HOST_EXEC && matches!(surface_of(lane.host.as_deref()), Surface::Hosted(_)) {
+                let observation = match launch_remote_unproved(run, &lane, intent)? {
+                    None => {
+                        return Ok(operation.settle(
+                            Word::Failed,
+                            json!({"reconcile": "launch", "cause": "provider-writer-exited"}),
+                        ));
+                    }
+                    Some(detail) => {
+                        json!({"reconcile": "launch", "note": "host-exec-unknown", "at": at, "host_writer": "unconfirmed", "detail": detail})
+                    }
+                };
+                return Ok(operation.hold(observation));
+            }
             return Ok(operation.hold(json!({
                 "reconcile": "launch",
                 "note": format!("{step}-unknown"),
@@ -2741,6 +2814,14 @@ fn reconcile_window(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
                 return Ok(outcome);
             }
             Recovered::Failed { note, cause } => {
+                if opening.asked
+                    && let Some(detail) = launch_remote_unproved(run, &lane, intent)?
+                {
+                    let mut observation = opening_observation("launch", note, cause);
+                    observation["host_writer"] = json!("unconfirmed");
+                    observation["detail"] = json!(detail);
+                    return Ok(operation.hold(observation));
+                }
                 let mut outcome =
                     operation.settle(Word::Failed, opening_observation("launch", note, cause));
                 if local && let Some(marker) = marker_reading(&lane) {
@@ -2790,6 +2871,7 @@ fn judge_opened(
                 opened,
                 cause,
                 json!({"reconcile": "launch", "observed": "gone"}),
+                launch_remote_unproved(run, lane, intent)?,
             );
         }
         Observed::Present(pane) => pane,
@@ -2813,6 +2895,7 @@ fn judge_opened(
                     opened,
                     "pane-gone",
                     json!({"reconcile": "launch", "observed": "gone"}),
+                    launch_remote_unproved(run, lane, intent)?,
                 );
             }
             Reading::Unreadable { cause } => {
@@ -2853,10 +2936,13 @@ fn judge_opened(
             .as_deref()
             .or(lane.account.as_deref())
             .map(PathBuf::from);
-        let sessions = if hosted {
+        let scripts = scripts_dir(run.settings);
+        let sessions = if let Surface::Hosted(provider) = surface_of(lane.host.as_deref()) {
             Sessions::Hosted {
                 mail_root: opened.hosted_mail_root.clone(),
                 session_rows_at_launch: opened.session_rows_at_launch,
+                provider,
+                scripts: &scripts,
             }
         } else {
             Sessions::Store {
@@ -2897,6 +2983,75 @@ mod tests {
 
     use super::*;
     use crate::state::{LaneStatus, ModelClass};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_vanished_hosted_pane_keeps_its_claim_until_the_provider_reads_exited() {
+        use agent_runtime::clock::SystemClock;
+        use agent_runtime::journal::Env;
+        use agent_runtime::protocol::Outcome;
+        use agent_runtime::record::Locking;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let provider = root.join("provider");
+        crate::write_executable(
+            &provider,
+            "#!/bin/sh\n[ \"$*\" = 'status --item KEN-7 --harness claude' ] || exit 2\ncat \"$0.status\"\n",
+        );
+        let settings = crate::settings::load(
+            &agent_runtime::settings::Roots {
+                project: root.into(),
+                common: root.into(),
+            },
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(root.into()),
+                private_env: true,
+            },
+        )
+        .unwrap();
+        let path = root.join(record::FLEET_FILE_NAME);
+        let mut fleet: Value = serde_json::from_str(state::fixtures::FLEET).unwrap();
+        let stamp = "2026-01-29T15:20:00Z";
+        let id = "launch-session:KEN-7:1-1";
+        fleet["lanes"] = json!([{
+            "item":"KEN-7", "status":"preparing", "host":provider, "harness":"claude",
+            "touched":["src/shared.rs"], "file_hold":"admitted", "session_since":stamp
+        }]);
+        fleet["intents"] = json!([{
+            "id":id, "op":"launch-session", "target":"KEN-7", "created_at":stamp,
+            "lane_since":stamp, "outcome":"unconfirmed", "phase": {
+                "phase":"window-opened", "pane":"%1", "server":4194303, "server_start":1,
+                "server_process_start":"ticks:0", "socket":root.join("missing.sock"),
+                "since_ms":1, "hosted_mail_root":"/host/worktree", "baseline":[]
+            }
+        }]);
+        fs::write(&path, fleet.to_string()).unwrap();
+        let env = Env::system().unwrap();
+        let run = Run::new(&path, &settings, &env, Locking::FLOCK, &SystemClock).unwrap();
+        for (reply, expected) in [
+            ("running", Outcome::Unconfirmed),
+            ("unknown", Outcome::Unconfirmed),
+            ("exited", Outcome::Failed),
+        ] {
+            fs::write(provider.with_extension("status"), format!("{reply}\n")).unwrap();
+            let intent = agent_runtime::effects::read_intent(&path, id).unwrap();
+            let outcome = reconcile_launch(&run, &intent).unwrap();
+            run.apply_outcome(outcome).unwrap();
+            let intent = agent_runtime::effects::read_intent(&path, id).unwrap();
+            assert_eq!(
+                intent.outcome, expected,
+                "{reply}: {:?}",
+                intent.observation
+            );
+            let (lane, _) = lane_for_intent(&path, id).unwrap();
+            assert_eq!(
+                lane.file_hold(&path).unwrap().is_some(),
+                expected == Outcome::Unconfirmed
+            );
+        }
+    }
 
     fn bound_lane(account: &str, mail_root: Option<&Path>) -> Lane {
         Lane {

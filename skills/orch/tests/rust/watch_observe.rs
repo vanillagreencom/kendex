@@ -8303,233 +8303,238 @@ fn a_failed_finished_hosted_close_is_retried_without_repeating_the_exit_event() 
     assert_eq!(event_lines(&second), Vec::<String>::new());
 }
 
-/// A walled hosted lane's harness must not run on beside the successor the
-/// relaunch opens: a walled lane whose kind declares a local pane has its
-/// harness stopped through the provider's `stop --item --harness` under the
-/// record's host before the relaunch starts. A stop the provider refuses
-/// leaves the wall to the overseer with `wall-relaunch-refused
-/// reason=stop-failed`, its status and its refusal line under the line, and
-/// nothing starts; one that answers exit 0 with a line other than `stopped
-/// item=ITEM processes=N` does the same with `cause=answer-unparsed` alone
-/// (`hosted::stop` states both). So does a stop that gave no answer, a status
-/// of 128 and above (a signal, the ssh provider's 255), said
-/// `reason=stop-unanswered`, since the harness may still run.
+/// Check the composed recovery's first provider mutation under the committed
+/// close intent. An admission refusal and every unanswered stop keep the
+/// original writer and prevent the replacement.
 #[test]
 fn a_walled_hosted_pane_local_lane_is_stopped_through_the_provider_before_its_relaunch() {
-    for (stop, refused) in [
+    for (stop, code) in [
         (ok("stopped item=KEN-4 processes=1\n"), None),
         (
-            json!({"exit": 1, "stderr": "lane-host-fixture: stopping item=KEN-4\nlane-host-fixture: stop-refused item=KEN-4 fix=retry-stop\n"}),
-            Some("stop-failed exit=1 lane-host-fixture: stop-refused item=KEN-4 fix=retry-stop"),
+            json!({"exit":1,"stderr":"lane-host-fixture: stop-refused item=KEN-4 fix=retry-stop\n"}),
+            Some(1),
         ),
         (
-            json!({"exit": 4, "stderr": "lane-host: stop-worktree-removed item=KEN-4\n"}),
-            Some("stop-failed exit=4 stop-worktree-removed item=KEN-4"),
+            json!({"exit":4,"stderr":"lane-host: stop-worktree-removed item=KEN-4\n"}),
+            Some(4),
         ),
-        (
-            json!({"exit": 0, "stdout": "stopped item=KEN-4\n", "stderr": "lane-host-fixture: stopping item=KEN-4\n"}),
-            Some("stop-failed cause=answer-unparsed"),
-        ),
-        (
-            json!({"exit": 137}),
-            Some("stop-unanswered stop exit=137 stderr=empty"),
-        ),
-        (
-            json!({"exit": 255}),
-            Some("stop-unanswered stop exit=255 stderr=empty"),
-        ),
+        (json!({"exit":0,"stdout":"stopped item=KEN-4\n"}), Some(0)),
+        (json!({"exit":137}), Some(137)),
+        (json!({"exit":255}), Some(255)),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let server = Server::start(dir.path(), "fleet");
-        let fleet = Fleet::new(&server);
-        let (pane, identity) = walled_claude(&server, dir.path(), "gh-4", BANNER);
-        let mut record = relaunchable(lane_record(
-            "KEN-4",
-            "gh-4",
-            "claude",
-            &server,
-            &pane,
-            Some(&identity),
-            dir.path(),
-        ));
-        record["host"] = json!(provider(dir.path()));
-        record["kind"] = json!("ssh");
-        // A hosted record: the lane's root is on its host, and the
-        // checkout the launch ran from, where the relaunch runs again, is
-        // the only local directory it names.
-        let remote_root = dir.path().join("only-on-the-remote-host");
-        record["mail_root"] = json!(remote_root.display().to_string());
-        record["checkout"] = json!(dir.path().display().to_string());
-        fleet.set_lanes(vec![record]);
-        let state = fleet.read();
-        let world = HostedWorld::new(dir.path(), &server, &fleet);
-        let status_file = format!(
-            "cat --item KEN-4 {}/tmp/lane-status-KEN-4.md",
-            remote_root.display()
-        );
-        world.plant_host(&[
-            ("capabilities", ok(SSH_LINE)),
-            ("status --item KEN-4 --harness claude", ok("running\n")),
-            (status_file.as_str(), ok("Step: start\n")),
-            ("stop --item KEN-4 --harness claude", stop),
-        ]);
-        // The fleet's host is the lane's, where the walk judges the lane's
-        // own harness and model.
-        let host = provider(dir.path());
-        lane_driver!(
-            server,
-            fleet,
-            readers,
-            driver,
-            &[("ORCH_LANE_HOST", host.as_str())]
-        );
-        driver.scripts = world.scripts.clone();
-        driver.pick = Pick::Lane("/home/me/.bclaude".to_owned());
-        let produced = driver.pass(&state);
-        let stop_line = format!(
-            "ORCH_LANE_HOST={} stop --item KEN-4 --harness claude",
-            provider(dir.path())
-        );
-        assert!(
-            world.host_log().contains(&stop_line),
-            "{:?}",
-            world.host_log()
-        );
-        let started = driver.relaunches.borrow();
-        if let Some(status) = refused {
-            assert!(
-                lines(&produced)
-                    .contains(&format!("wall-relaunch-refused lane=gh-4 reason={status}")),
-                "{:?}",
-                lines(&produced)
-            );
-            assert!(
-                event_lines(&produced)
-                    .iter()
-                    .any(|l| l.starts_with("EVENT usage-limit gh-4 ")),
-                "{:?}",
-                lines(&produced)
-            );
-            assert!(started.is_empty(), "nothing starts on a failed stop");
-        } else {
-            assert!(event_lines(&produced).is_empty(), "{:?}", lines(&produced));
-            assert_eq!(started.len(), 1);
-            let request: Value = serde_json::from_str(
-                &std::fs::read_to_string(started[0].args.last().unwrap()).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(request["host"], provider(dir.path()), "{request}");
-            assert_eq!(request["kind"], "ssh", "{request}");
-            assert_eq!(
-                request["mail_root"],
-                dir.path().canonicalize().unwrap().display().to_string(),
-                "the relaunch runs from the checkout, not the host's root: {request}"
-            );
-        }
+        checked_hosted_recovery("claude", SSH_LINE, stop, code, true);
     }
+    checked_hosted_recovery(
+        "claude",
+        SSH_LINE,
+        ok("stopped item=KEN-4 processes=1\n"),
+        None,
+        false,
+    );
 }
 
-/// The SSH kind's line of a provider that owns its harness's session
-/// (`pane=verb`).
+/// The SSH kind's line of a provider that owns its harness's session.
 const VERB_LINE: &str = "kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb";
 
-/// A lane on a provider that owns its harness's session (`pane=verb`),
-/// walled by its Pi session rows read through the provider, has its harness
-/// stopped through the provider's `stop --item --harness` before the relaunch
-/// starts, as a `pane=local` lane's is: a relaunch beside the running
-/// harness would run two sessions for one item. A stop the provider refuses
-/// leaves the wall to the overseer with `reason=stop-failed` and nothing
-/// starts.
 #[test]
 fn a_walled_pane_verb_lane_is_stopped_through_its_provider_before_its_relaunch() {
-    for (stop, refused) in [
-        (ok("stopped item=KEN-4 processes=1\n"), None),
-        (
-            json!({"exit": 4, "stderr": "lane-host: stop-worktree-removed item=KEN-4\n"}),
-            Some("stop-failed exit=4 stop-worktree-removed item=KEN-4"),
-        ),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let server = Server::start(dir.path(), "fleet");
-        let fleet = Fleet::new(&server);
-        let mut record = relaunchable(lane_record(
-            "KEN-4",
-            "gh-4",
-            "pi",
-            &server,
-            "%0",
-            None,
-            dir.path(),
+    checked_hosted_recovery(
+        "pi",
+        VERB_LINE,
+        ok("stopped item=KEN-4 processes=1\n"),
+        None,
+        true,
+    );
+    checked_hosted_recovery(
+        "pi",
+        VERB_LINE,
+        json!({"exit":4,"stderr":"lane-host: stop-worktree-removed item=KEN-4\n"}),
+        Some(4),
+        true,
+    );
+}
+
+fn checked_hosted_recovery(
+    harness: &str,
+    capabilities: &str,
+    stop: Value,
+    refusal: Option<u32>,
+    scoped: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut fleet = Fleet::new(&server);
+    fleet.runner.verify = Some(3);
+    let checkout = dir.path().join("checkout");
+    init_checkout(&fleet, &checkout);
+    let checkout = checkout.canonicalize().unwrap();
+    let account = dir.path().join("next-account");
+    std::fs::create_dir_all(&account).unwrap();
+    let account = account.display().to_string();
+    let world = HostedWorld::new(dir.path(), &server, &fleet);
+    std::fs::remove_file(world.scripts.join("orch-runtime")).unwrap();
+    std::os::unix::fs::symlink(binary(), world.scripts.join("orch-runtime")).unwrap();
+    let checkout_package = checkout.join(".agents/skills/orch");
+    std::fs::create_dir_all(&checkout_package).unwrap();
+    std::os::unix::fs::symlink(&world.scripts, checkout_package.join("scripts")).unwrap();
+
+    let local = (harness == "claude").then(|| walled_claude(&server, dir.path(), "gh-4", BANNER));
+    let pane = local.as_ref().map_or("%0", |(pane, _)| pane.as_str());
+    let mut lane = relaunchable(lane_record(
+        "KEN-4",
+        "gh-4",
+        harness,
+        &server,
+        pane,
+        local.as_ref().map(|(_, id)| id),
+        &checkout,
+    ));
+    lane.as_object_mut().unwrap().remove("refresh");
+    let host = provider(dir.path());
+    let remote = dir.path().join("remote-worktree").display().to_string();
+    lane["host"] = json!(host);
+    lane["kind"] = json!("ssh");
+    lane["repo"] = json!("o/fleet");
+    lane["checkout"] = json!(checkout);
+    lane["mail_root"] = json!(remote);
+    lane["effort"] = json!("high");
+    if local.is_none() {
+        lane.as_object_mut().unwrap().remove("launch");
+        lane["model"] = json!("anthropic/claude-sonnet-4-6");
+    }
+    if scoped {
+        lane["file_hold"] = json!("admitted");
+        lane["touched"] = json!(["src/shared.rs"]);
+    } else {
+        let tracker = dir.path().join("tracker");
+        write_executable(&tracker, "#!/bin/sh\nprintf '{}\\n'\n");
+        fleet.runner.env.push((
+            "OVERSEE_WATCH_TRACKER".into(),
+            tracker.display().to_string(),
         ));
-        record.as_object_mut().unwrap().remove("launch");
-        record["host"] = json!(provider(dir.path()));
-        record["kind"] = json!("ssh");
-        let remote_root = dir.path().join("only-on-the-remote-host");
-        record["mail_root"] = json!(remote_root.display().to_string());
-        record["checkout"] = json!(dir.path().display().to_string());
-        fleet.set_lanes(vec![record]);
-        let state = fleet.read();
-        let world = HostedWorld::new(dir.path(), &server, &fleet);
-        let status_file = format!(
-            "cat --item KEN-4 {}/tmp/lane-status-KEN-4.md",
-            remote_root.display()
+        lane["tracker"] = json!("linear");
+    }
+    fleet.set_lanes(vec![lane]);
+
+    let status = format!("status --item KEN-4 --harness {harness}");
+    let stop_argv = format!("stop --item KEN-4 --harness {harness}");
+    let status_file = format!("cat --item KEN-4 {remote}/tmp/lane-status-KEN-4.md");
+    let rows_file = format!("cat --item KEN-4 {remote}/tmp/lane-mail/KEN-4/session-rows.jsonl");
+    let create = format!(
+        "create --item KEN-4 --repo o/fleet --harness {harness} --account {account} --relaunch"
+    );
+    world.plant_host(&[
+        ("capabilities", ok(capabilities)),
+        (&status, ok("running\n")),
+        ("capture --item KEN-4", ok("pi drew this\n")),
+        (&rows_file, ok("{\"harness\":\"pi\",\"event\":\"Stop\",\"stop_reason\":\"error\",\"message\":\"429 Usage limit reached for this model\",\"at\":3}\n")),
+        (&status_file, ok("Step: start\n")),
+        (&stop_argv, stop),
+        (&create, json!({"exit":1,"stderr":"lane-host: create-failed item=KEN-4\n"})),
+    ]);
+    let first_stop = world.scripts.join("first-stop.json");
+    let provider_script = world.scripts.join("provider");
+    let original = std::fs::read_to_string(&provider_script).unwrap();
+    let body = original.strip_prefix("#!/bin/sh\n").unwrap();
+    let proof = format!(
+        "#!/bin/sh\nif [ \"$1\" = stop ]; then cp -- '{fleet_path}' '{first_stop}'; fi\nif [ \"$1\" = status ] && [ -f '{first_stop}' ] && [ '{success}' = true ]; then printf 'exited\\n'; exit 0; fi\n{body}",
+        fleet_path = fleet
+            .runner
+            .state_dir()
+            .join("workflow-state-oversee.json")
+            .display(),
+        first_stop = first_stop.display(),
+        success = refusal.is_none(),
+    );
+    write_executable(&provider_script, proof);
+
+    lane_driver!(
+        server,
+        fleet,
+        readers,
+        driver,
+        &[("ORCH_LANE_HOST", host.as_str())]
+    );
+    driver.scripts = world.scripts.clone();
+    driver.pick = Pick::Lane(account);
+    let produced = driver.pass(&fleet.read());
+    assert!(
+        !first_stop.exists(),
+        "the watch never stops before the close"
+    );
+    assert_eq!(
+        driver.relaunches.borrow().len(),
+        1,
+        "{:?}",
+        lines(&produced)
+    );
+    let relaunch = driver.relaunches.borrow()[0].clone();
+    let output = run_relaunch(&fleet, &relaunch);
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    let state = fleet.runner.fleet();
+    if !scoped {
+        assert_eq!(
+            reply["refusal"]["key"],
+            "touched-unreadable",
+            "{reply}\n{}",
+            stderr(&output)
         );
-        // The running watch's own state directory, where the relaunch's
-        // marker is written.
-        std::fs::create_dir_all(fleet.runner.state_dir().join("tmp/oversee-watch")).unwrap();
-        let rows_file = format!(
-            "cat --item KEN-4 {}/tmp/lane-mail/KEN-4/session-rows.jsonl",
-            remote_root.display()
-        );
-        world.plant_host(&[
-            ("capabilities", ok(VERB_LINE)),
-            ("status --item KEN-4 --harness pi", ok("running\n")),
-            ("capture --item KEN-4", ok("pi drew this\n")),
-            (
-                rows_file.as_str(),
-                ok("{\"harness\":\"pi\",\"event\":\"Stop\",\"stop_reason\":\"error\",\"message\":\"429 Usage limit reached for this model\",\"at\":3}\n"),
+        assert!(!first_stop.exists());
+        assert_eq!(closes(&fleet, "KEN-4"), 0);
+        return;
+    }
+    let before_stop: Value =
+        serde_json::from_slice(&std::fs::read(first_stop).unwrap_or_else(|e| {
+            panic!("{e}: {reply}\n{}\n{:?}", stderr(&output), world.host_log())
+        }))
+        .unwrap();
+    assert_eq!(before_stop["intents"][0]["op"], "close-resources");
+    assert_eq!(before_stop["intents"][0]["outcome"], "not-started");
+    assert_eq!(
+        before_stop["intents"][0]["close_files"]["files"]["include"],
+        json!(["src/shared.rs"])
+    );
+    let close = &state["intents"][0];
+    if let Some(code) = refusal {
+        assert_eq!(close["outcome"], "unconfirmed", "{reply}");
+        let observation = &close["observation"];
+        assert_eq!(observation["host_stop"], "stop-failed", "{observation}");
+        match code {
+            0 => assert_eq!(observation["cause"], "answer-unparsed"),
+            1 | 4 => assert_eq!(observation["status"], code.to_string()),
+            _ => assert!(
+                observation["cause"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("exit={code}"))
             ),
-            (status_file.as_str(), ok("Step: start\n")),
-            ("stop --item KEN-4 --harness pi", stop),
-        ]);
-        // The fleet's host is the lane's, where the walk judges the lane's
-        // own harness and model.
-        let host = provider(dir.path());
-        lane_driver!(
-            server,
-            fleet,
-            readers,
-            driver,
-            &[("ORCH_LANE_HOST", host.as_str())]
+        }
+        assert!(
+            !world
+                .host_log()
+                .iter()
+                .any(|call| call.contains(" create --item KEN-4"))
         );
-        driver.scripts = world.scripts.clone();
-        driver.pick = Pick::Lane("/home/me/.bclaude".to_owned());
-        let produced = driver.pass(&state);
-        let stop_line = format!(
-            "ORCH_LANE_HOST={} stop --item KEN-4 --harness pi",
-            provider(dir.path())
+        if let Some((_, id)) = local {
+            assert!(live(id.pid));
+        }
+    } else {
+        assert_eq!(
+            close["outcome"],
+            "confirmed",
+            "{reply}\n{}",
+            stderr(&output)
         );
         assert!(
-            world.host_log().contains(&stop_line),
-            "{:?} {:?}",
-            world.host_log(),
-            lines(&produced)
+            world
+                .host_log()
+                .iter()
+                .any(|call| call.contains(" create --item KEN-4")),
+            "{reply}\n{}",
+            stderr(&output)
         );
-        let started = driver.relaunches.borrow();
-        match refused {
-            Some(status) => {
-                assert!(
-                    lines(&produced)
-                        .contains(&format!("wall-relaunch-refused lane=gh-4 reason={status}")),
-                    "{:?}",
-                    lines(&produced)
-                );
-                assert!(started.is_empty(), "nothing starts on a failed stop");
-            }
-            None => {
-                assert!(event_lines(&produced).is_empty(), "{:?}", lines(&produced));
-                assert_eq!(started.len(), 1);
-            }
+        if let Some((_, id)) = local {
+            assert!(!live(id.pid));
         }
     }
 }

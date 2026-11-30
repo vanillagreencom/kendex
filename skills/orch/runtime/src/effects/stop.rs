@@ -28,7 +28,9 @@ use super::lane_operation::{BranchKept, KeptBranch, LaneOperation, Unread, Workt
 use super::{Run, Target, fleet, lane_for_intent, launch_intent_of, pane_harness, read_intent};
 use crate::error::Result;
 use crate::settings::Settings;
-use crate::state::{CloseGround, CloseKind, CloseMail, Lane, LaneMembers, TerminalVerdict};
+use crate::state::{
+    CloseGround, CloseKind, CloseMail, HostedClose, Lane, LaneMembers, TerminalVerdict,
+};
 use crate::watch::hosted::{self, Asked, HostClosed};
 use crate::watch::lanes::{self, LaneState};
 use crate::watch::mail::ClosingMail;
@@ -55,10 +57,16 @@ fn remove_local_grant_files(lane: &Lane, seat_view: Option<&Path>) -> Result<()>
 /// `stale` is what the reconcile of the same request already read stale,
 /// counted no second time here.
 pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Result<EffectOutcome> {
-    let (lane, item) = lane_for_intent(run.engine.path, intent_id)?;
+    let (mut lane, item) = lane_for_intent(run.engine.path, intent_id)?;
     let intent = read_intent(run.engine.path, intent_id)?;
     let members = LaneMembers::of(run.engine.path, &intent)?;
-    let overseer = fleet(run.engine.path)?.overseer;
+    let fleet = fleet(run.engine.path)?;
+    let hosted = hosted_plan(run.engine.path, &lane, &fleet.intents, &members)?;
+    if let Some(root) = hosted.as_ref().and_then(|plan| plan.mail_root.as_ref()) {
+        lane.mail_root = Some(root.clone());
+        lane.mail_root_confirmed = true;
+    }
+    let overseer = fleet.overseer;
     let launch = launch_intent_of(run.engine.path, &item)?;
     let harness = pane_harness(run.engine.path, &lane, launch.as_ref())?;
     // The lane's recorded handles as the durable set, read from the intent
@@ -67,7 +75,7 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
     // record; from here identity and pane come from the set.
     let mut operation = LaneOperation::open_close(run, &intent, &lane)?;
     operation.engine().already_read_stale(stale);
-    let close = Close {
+    let mut close = Close {
         settings: run.settings,
         item: &item,
         lane: &lane,
@@ -81,6 +89,8 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
         cycle: members.cycle.as_ref().map(|row| &row.cycle),
         overseer: overseer.as_ref(),
         prior: intent.observation.as_ref(),
+        hosted: hosted.as_ref(),
+        host_observation: Value::Null,
     };
     // A lane whose stamp or launch keys are not the intent's is a moved lane
     // (the one judgement the store applies too): before any signal the close
@@ -88,6 +98,9 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
     // and never acts on the new session.
     if operation.lane_moved(&lane) {
         return moved_lane(run, operation, close.overseer, close.observed(json!({})));
+    }
+    if cloud_writer_owed(&lane) {
+        return Ok(close.hold(operation, json!({"note": "cloud-observation-owed"})));
     }
     // The worktree's validation runs and the worktree itself are owed from
     // the close's start, acquired before the first signal, except under a
@@ -98,6 +111,14 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
         operation.owe_validation()?;
         operation.owe_worktree(&lane)?;
     }
+    if close.hosted.is_some() && !lane.exits_in_window() {
+        let mut observation = json!({});
+        if !close.host_stopped(&mut operation, &mut observation)? {
+            observation["close_out"] = json!("owed");
+            return Ok(close.hold(operation, observation));
+        }
+        close.host_observation = observation;
+    }
     // The harness is the set's, by role, never the lane's launch record.
     let Some(identity) = operation.engine_ref().harness_identity() else {
         // A viewer's window runs no harness, whatever its foreground shows
@@ -107,14 +128,12 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
         // provider's reading of the lane answers; a close with no stated
         // ground goes on only where that reading is the harness gone.
         if lane.viewer() {
-            let provider = provider_stops(close.ground, &lane);
+            let provider = close.hosted.is_some();
             let stop = if provider { "provider" } else { "window-only" };
             let mut observation = json!({"identity": "none", "stop": stop});
-            if provider && let Err((cause, fields)) = close.guard_hosted(run, &operation) {
-                return Ok(close.refuse_or_hold(operation, cause, fields));
-            }
-            if provider_reads_gone(close.ground, &lane)
-                && let Err((cause, fields)) = close.hosted_gone(run)
+            if !provider
+                && provider_reads_gone(close.ground, &lane)
+                && let Err((cause, fields)) = close.hosted_gone()
             {
                 return Ok(close.refuse_or_hold(operation, cause, fields));
             }
@@ -135,7 +154,9 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
     // What the recorded harness reads as before anything is signalled.
     match operation.engine().read_process(&identity)? {
         ProcessRead::Live => {
-            if let Err((cause, fields)) = close.guard_live(&mut operation, &identity)? {
+            if close.host_observation.is_null()
+                && let Err((cause, fields)) = close.guard_live(&mut operation, &identity)?
+            {
                 return Ok(close.refuse_or_hold(operation, cause, fields));
             }
         }
@@ -217,6 +238,8 @@ struct Close<'a> {
     /// What an earlier run of this intent recorded ([`RECEIPTS`]): a repeat
     /// whose own run reads them gone keeps them.
     prior: Option<&'a Value>,
+    hosted: Option<&'a HostedClose>,
+    host_observation: Value,
 }
 
 impl Close<'_> {
@@ -277,6 +300,7 @@ impl Close<'_> {
         let mut observation = observation;
         observation["item"] = json!(self.item);
         keep_receipts(&mut observation, self.prior);
+        keep_receipts(&mut observation, Some(&self.host_observation));
         observation
     }
 
@@ -370,20 +394,21 @@ impl Close<'_> {
     /// fields.
     fn guard_hosted(
         &self,
-        run: &Run,
         operation: &LaneOperation,
     ) -> std::result::Result<(), (&'static str, Value)> {
-        let state = self.hosted_state(run);
+        if matches!(self.ground, None | Some(CloseGround::Exited)) {
+            return Err(("lane-live", json!({"host_writer": "running"})));
+        }
+        if !self.no_landing() || self.interrupts() {
+            return self.no_ask(operation);
+        }
+        let state = self.hosted_state();
         match &state {
-            LaneState::Exited | LaneState::Gone => return Ok(()),
             // A walled harness takes no turn either, as `guard_live` reads it.
             LaneState::Idle { .. } | LaneState::Walled { .. } => {}
-            LaneState::Working
-            | LaneState::Asking
-            | LaneState::RateLimitSwitch
-            | LaneState::Unreadable { .. }
-            | LaneState::Unjudged { .. }
-                if self.interrupts() => {}
+            LaneState::Exited | LaneState::Gone => {
+                return Err(("idle-unproved", json!({"host_writer": "running"})));
+            }
             // The state's own word, as `lane status` prints it.
             LaneState::Working | LaneState::Asking | LaneState::RateLimitSwitch => {
                 return Err((
@@ -403,8 +428,8 @@ impl Close<'_> {
     /// other lane: the provider's status exited, or a host that holds no
     /// lane of the item. A live harness refuses `lane-live` with its state,
     /// a status read that failed `harness-unreadable` with its cause.
-    fn hosted_gone(&self, run: &Run) -> std::result::Result<(), (&'static str, Value)> {
-        let state = self.hosted_state(run);
+    fn hosted_gone(&self) -> std::result::Result<(), (&'static str, Value)> {
+        let state = self.hosted_state();
         match &state {
             LaneState::Exited | LaneState::Gone => Ok(()),
             LaneState::Unjudged { cause } if hosted::status_unowned(cause, self.item) => Ok(()),
@@ -427,11 +452,11 @@ impl Close<'_> {
 
     /// The lane as the close before its transition reads it: its provider
     /// first, then the screen.
-    fn hosted_state(&self, run: &Run) -> LaneState {
+    fn hosted_state(&self) -> LaneState {
         let socket = self
             .overseer
             .and_then(agent_runtime::effects::overseer_socket);
-        lanes::judge(run.settings, self.lane, socket.as_deref(), None)
+        lanes::judge(self.settings, self.lane, socket.as_deref(), None)
     }
 
     /// The live harness's mailbox holds no unanswered ask; the `Err` is the
@@ -461,7 +486,7 @@ impl Close<'_> {
         )
     }
 
-    /// The provider's stop of a lane [`provider_stops`] names, asked after a
+    /// The provider's stop named by the close intent, asked after a
     /// window lane's exit, then its status read exited within the close
     /// bound, as the close before its transition asks it of every other
     /// hosted lane:
@@ -471,9 +496,68 @@ impl Close<'_> {
     /// asks again (the provider's stop of a group already ended signals
     /// nothing).
     fn host_stopped(&self, operation: &mut LaneOperation, observation: &mut Value) -> Result<bool> {
-        let harness = self.lane.harness.as_deref().unwrap_or_default();
+        let Some(plan) = self.hosted else {
+            return Ok(true);
+        };
+        if plan.writer_exited {
+            observation["host_writer"] = json!("absent");
+            return Ok(true);
+        }
+        if writer_absent(self.prior) || writer_absent(Some(&self.host_observation)) {
+            return Ok(true);
+        }
+        let harness = plan.harness.as_str();
+        let scripts = crate::watch::overseer::scripts_dir(&self.settings.roots.project);
+        match hosted::status(&scripts, &plan.provider, self.item, harness) {
+            Ok(hosted::HostStatus::Exited) => {
+                observation["host_writer"] = json!("absent");
+                return Ok(true);
+            }
+            Ok(hosted::HostStatus::Running) => {}
+            Err(cause)
+                if !plan.unsettled
+                    && !self.no_landing()
+                    && hosted::status_unowned(&cause, self.item) =>
+            {
+                return Ok(true);
+            }
+            Err(cause) => {
+                observation["host_stop"] = json!("pane-read-failed");
+                observation["cause"] = json!(cause);
+                return Ok(false);
+            }
+        }
+        if plan.unsettled && !self.lane.mail_root_confirmed {
+            observation["host_stop"] = json!("ask-check-failed");
+            observation["cause"] = json!("remote-root-unproved");
+            return Ok(false);
+        }
+        if let Err((cause, fields)) = self.guard_hosted(operation) {
+            if let (Some(record), Value::Object(fields)) = (observation.as_object_mut(), fields) {
+                record.extend(fields);
+            }
+            observation["host_stop"] = json!(cause);
+            observation["cause"] = json!(cause);
+            return Ok(false);
+        }
+        let caps = match hosted::capabilities(&scripts, &plan.provider) {
+            Ok(caps) => caps,
+            Err(cause) => {
+                observation["host_stop"] = json!("host-capabilities-failed");
+                observation["cause"] = json!(cause);
+                return Ok(false);
+            }
+        };
+        let wait = caps.pane == hosted::PaneKind::Verb || self.lane.exits_in_window();
+        if caps.pane == hosted::PaneKind::Verb
+            && harness == "copilot"
+            && operation.host_copilot_exit(self.lane, harness)?
+        {
+            observation["host_writer"] = json!("absent");
+            return Ok(true);
+        }
         let answer = operation.host_stop(self.lane, harness)?;
-        let processes = match read_stop(answer, self.no_landing()) {
+        let processes = match read_stop(answer, self.no_landing() || plan.unsettled) {
             StopRead::Stopped(processes) => processes,
             StopRead::Skipped(cause) => {
                 observation["host_stop"] = json!(format!(
@@ -490,8 +574,14 @@ impl Close<'_> {
                 return Ok(false);
             }
         };
-        match operation.host_exited(self.lane, harness)? {
+        let exit = if wait {
+            operation.host_exited(self.lane, harness)?
+        } else {
+            Ok(true)
+        };
+        match exit {
             Ok(true) => {
+                observation["host_writer"] = json!("absent");
                 observation["host_stop"] = json!(format!("stopped processes={processes}"));
                 Ok(true)
             }
@@ -568,9 +658,7 @@ impl Close<'_> {
                 }
             }
         }
-        if provider_stops(self.ground, self.lane)
-            && !self.host_stopped(&mut operation, &mut observation)?
-        {
+        if self.hosted.is_some() && !self.host_stopped(&mut operation, &mut observation)? {
             return Ok(self.hold(operation, observation));
         }
         if provider_closes(self.ground, self.lane) {
@@ -833,28 +921,59 @@ impl Close<'_> {
 /// Whether a close on `ground` owes a close-out only its finish discharges:
 /// the item's files on the tracker's terminal verdict, the provider's close
 /// of a hosted sandbox on any ground but `no-landing`, the provider's stop
-/// [`provider_stops`] names. None leaves a handle the reconcile
+/// the hosted close plan names. None leaves a handle the reconcile
 /// can read, and each is safe to ask again (the archive of no files writes
 /// nothing, a provider that no longer holds the item answers
 /// `closed=absent`, a stop of a group already ended signals nothing), so
 /// the reconcile of such a close never confirms it and its repeat runs the
 /// close again.
-fn owes_close_out(ground: Option<&CloseGround>, lane: &Lane) -> bool {
+fn owes_close_out(
+    ground: Option<&CloseGround>,
+    lane: &Lane,
+    hosted: Option<&HostedClose>,
+    prior: Option<&Value>,
+) -> bool {
     ground.is_some_and(CloseGround::ends_item)
         || provider_closes(ground, lane)
-        || provider_stops(ground, lane)
+        || (hosted.is_some_and(|plan| !plan.writer_exited) && !writer_absent(prior))
 }
 
-/// Whether the close's effect asks the provider's stop: a lane that exits
-/// in its window ([`Lane::exits_in_window`]), on any ground but a
-/// host-absent close, which has no host to ask; and a hosted viewer's lane
-/// on the `no-landing` ground, whose kept sandbox the provider's close
-/// never ends and whose window runs no harness.
-fn provider_stops(ground: Option<&CloseGround>, lane: &Lane) -> bool {
-    let kept_viewer = lane.viewer()
-        && lane.provider_hosted()
-        && matches!(ground, Some(CloseGround::NoLanding { .. }));
-    (lane.exits_in_window() || kept_viewer) && !ground.is_some_and(CloseGround::host_absent)
+fn hosted_plan(
+    path: &Path,
+    lane: &Lane,
+    intents: &[Intent],
+    members: &LaneMembers,
+) -> Result<Option<HostedClose>> {
+    if members.close.as_ref().is_some_and(CloseGround::host_absent) {
+        return Ok(None);
+    }
+    match &members.hosted_close {
+        Some(plan) if lane.mail_host() == Some(plan.provider.as_str()) => Ok(Some(plan.clone())),
+        Some(plan) => Err(super::refused(
+            "close-host-moved",
+            &[
+                ("item", &lane.item),
+                ("recorded", &plan.provider),
+                ("current", lane.mail_host().unwrap_or("none")),
+            ],
+        )),
+        None => crate::ops::lane::hosted_close(path, lane, intents),
+    }
+}
+
+fn writer_absent(observation: Option<&Value>) -> bool {
+    observation
+        .and_then(|value| value.get("host_writer"))
+        .and_then(Value::as_str)
+        == Some("absent")
+}
+
+fn cloud_writer_owed(lane: &Lane) -> bool {
+    lane.kind.as_deref() == Some(crate::ops::CLOUD_KIND)
+        && (lane.extra.contains_key(crate::state::FILE_HANDOFF)
+            || (lane.status == crate::state::LaneStatus::Running
+                && lane.session_id.is_some()
+                && lane.extra.contains_key(crate::state::FILE_HOLD)))
 }
 
 /// Whether the close's effect needs a hosted viewer's harness read gone
@@ -941,7 +1060,7 @@ fn moved_lane(
 
 /// What a close's run records that its repeat cannot read again: the
 /// local archive of the item's files, which leave in the first run.
-const RECEIPTS: [&str; 1] = ["archive"];
+const RECEIPTS: [&str; 3] = ["archive", "host_stop", "host_writer"];
 
 /// A reconciled close's observation: the reconcile's word and the item,
 /// with the [`RECEIPTS`] the intent's earlier run recorded (`prior`), which
@@ -980,7 +1099,10 @@ fn keep_receipts(observation: &mut Value, prior: Option<&Value>) {
 /// processes by token and closing its own panes.
 pub(super) fn reconcile_close(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
     let (lane, item) = lane_for_intent(run.engine.path, &intent.id)?;
-    let overseer = fleet(run.engine.path)?.overseer;
+    let fleet = fleet(run.engine.path)?;
+    let members = LaneMembers::of(run.engine.path, intent)?;
+    let hosted = hosted_plan(run.engine.path, &lane, &fleet.intents, &members)?;
+    let overseer = fleet.overseer;
     let overseer = overseer.as_ref();
     let mut operation = LaneOperation::open_close(run, intent, &lane)?;
     // Every standing handle is read by its own key first: a wake the lane's
@@ -1002,6 +1124,9 @@ pub(super) fn reconcile_close(run: &Run, intent: &Intent) -> Result<EffectOutcom
             intent.observation.as_ref(),
         ))
     };
+    if cloud_writer_owed(&lane) {
+        return Ok(hold(operation, json!({"note": "cloud-observation-owed"})));
+    }
     // The set's recorded pane as it stands, written on the observation; a
     // pane gone or none stands is what the close judges beside the recorded
     // process's end, a pane present or unobservable settles nothing here.
@@ -1040,8 +1165,10 @@ pub(super) fn reconcile_close(run: &Run, intent: &Intent) -> Result<EffectOutcom
             }
         }
         if owes_close_out(
-            LaneMembers::of(run.engine.path, intent)?.close.as_ref(),
+            members.close.as_ref(),
             &lane,
+            hosted.as_ref(),
+            intent.observation.as_ref(),
         ) {
             observation["close_out"] = json!("owed");
             return Ok(hold(operation, observation));
@@ -1074,7 +1201,11 @@ pub(super) fn reconcile_close(run: &Run, intent: &Intent) -> Result<EffectOutcom
             // `unconfirmed` cell, closed by hand; a set that recorded any
             // handle is judged by what the reads above found.
             let judged = pane(&mut operation, &mut observation)?;
-            if judged && !(observation["pane"] == "unrecorded" && operation.recorded_nothing()) {
+            if judged
+                && (hosted.is_some()
+                    || observation["pane"] != "unrecorded"
+                    || !operation.recorded_nothing())
+            {
                 settled(operation, observation)
             } else {
                 Ok(hold(operation, observation))

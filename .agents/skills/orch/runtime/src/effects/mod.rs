@@ -725,7 +725,14 @@ fn supersede_launch(
         } else {
             None
         };
-        if !present && cloud.is_none() && preparing.is_none() {
+        let pending_writer = launch
+            .intent
+            .observation
+            .as_ref()
+            .and_then(|o| o.get("host_writer"))
+            .and_then(Value::as_str)
+            == Some("unconfirmed");
+        if !present && cloud.is_none() && preparing.is_none() && !pending_writer {
             return Err(Error::Runtime(agent_runtime::Error::IntentOpen {
                 intent: launch.intent.id.clone(),
                 op: launch.intent.op.word(),
@@ -1081,6 +1088,21 @@ struct Reconciled {
 
 fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
     let mut intent = read_intent(run.engine.path, intent_id)?;
+    if intent.open()
+        && intent
+            .extra
+            .get(ops::lane::NATIVE_SURFACE)
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return deferred(run, intent, json!({"note": "native-observation-owed"})).map(|applied| {
+            Reconciled {
+                applied,
+                stale: Vec::new(),
+                deferred: true,
+            }
+        });
+    }
     if intent.op.on_controller() {
         return with_controller(run, |ctl| {
             agent_runtime::controller::run::reconcile_intent(ctl, intent_id)

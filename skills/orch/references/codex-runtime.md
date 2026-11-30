@@ -224,12 +224,7 @@ Spawn a generated agent without a full-history fork.
 
 ## Codex Desktop app handoff
 
-[handoff.md](../workflows/handoff.md) with `harness=codex-app` is the default for a multi-issue handoff when the runtime exposes `codex_app` thread tools.
-
-1. Create exactly one thread per issue with `codex_app.create_thread`.
-2. Target a worktree environment whose `startingState` is `{type: "branch", branchName: "[BASE_BRANCH]"}`, the branch `.agents/skills/orch/scripts/resolve-base-branch` prints.
-3. Start the thread with `$orch start [ISSUE_ID]` or `$orch start github [OWNER/REPO]#[N]`, and record the returned thread ID.
-4. Where the runtime separates creation from prompting, call `codex_app.send_message_to_thread` once with that prompt.
+[The Codex Desktop handoff](../workflows/handoff.md#codex-desktop-threads) prepares each item before starting its thread. Use `harness=codex-app` for a multi-issue handoff when the runtime exposes `codex_app` thread tools.
 
 Use a `working-tree` starting state only when the user asks for a dirty local snapshot. Generated agents are discoverable only when tracked under `.codex/agents/*.toml` in the saved project branch; setup hooks and worktree links run too late.
 

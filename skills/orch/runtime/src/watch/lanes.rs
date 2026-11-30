@@ -2717,9 +2717,21 @@ fn wall(
         // the same banner, before its reset and after it while the lane
         // still sits at it, so an account that gains room takes the lane
         // with nobody starting it. A refusal is said once while it stands.
-        if pass.route.relaunch == WallRelaunch::Auto
-            && prior.get(3).is_some_and(|r| r != "lane-relaunched")
-        {
+        if pass.route.relaunch == WallRelaunch::Auto {
+            if prior.get(3).is_some_and(|r| r == "lane-relaunched") {
+                let marker = wall::relaunch_marker_path(watch_state_dir(pass.claim_store), lane);
+                match relaunch_pending(&marker, pass.settings.prepare, pass.now) {
+                    RelaunchPending::Pending => return (walled, observed),
+                    RelaunchPending::Unreadable { path, cause } => {
+                        fail(
+                            out,
+                            format!("state-read-failed path={} cause={cause}", path.display()),
+                        );
+                        return (walled, observed);
+                    }
+                    RelaunchPending::None => {}
+                }
+            }
             let mut notes = Vec::new();
             let said = match route(obs, kind, reset_at.is_some(), pass, &mut notes) {
                 Routed::Relaunched { .. } => {
@@ -3472,11 +3484,8 @@ fn relaunch_args(pass: &Pass, close: Option<&Path>, launch: &Path) -> Vec<String
     ]
 }
 
-/// Start a composed relaunch of the observed lane: a hosted lane of any
-/// kind has its harness stopped through the provider first (its `stop
-/// --item --harness`), and a stop not confirmed refuses the relaunch as
-/// `stop-failed` with the status, or `stop-unanswered` where it gave no
-/// answer. The marker binds the detached job to the outcome reader.
+/// Start a composed recovery and bind its job to the outcome reader. The
+/// persisted close owns the provider stop so a refused admission acts on no worker.
 #[allow(
     clippy::disallowed_methods,
     reason = "a job the launcher refused cannot settle its watch marker"
@@ -3490,16 +3499,6 @@ fn start_recovery(
     route: RelaunchRoute,
 ) -> Result<(), String> {
     let lane = &obs.name;
-    let host = hosted::host_of(obs.lane);
-    // A stop refused or unanswered alike may leave the harness running, so
-    // neither relaunches beside it this pass.
-    if host != "local"
-        && let Some(harness) = obs.lane.harness.as_deref()
-        && let Err(hosted::Asked::Failed(cause) | hosted::Asked::Unknown(cause)) =
-            hosted::stop(pass.scripts, host, &obs.lane.item, harness)
-    {
-        return Err(cause);
-    }
     let marker = wall::relaunch_marker_path(watch_state_dir(pass.claim_store), lane);
     let log = pass
         .state_dir

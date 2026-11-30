@@ -2542,16 +2542,13 @@ fn merge_writes_a_lanes_fields_and_binds_its_obligation_once() {
     };
 
     // The pointer verb is the same merge.
-    let file = store.write_file(
-        "wake.json",
-        r#"{"status":"stopped","session_id":"s-1","obligation":null}"#,
-    );
+    let file = store.write_file("wake.json", r#"{"session_id":"s-1","obligation":null}"#);
     let merged = store.ok(&["state", "merge", "--fleet", "--lane", "KEN-1", &file]);
     assert_eq!(merged["pointer"], "/lanes/0");
     let one = lane("KEN-1");
     assert_eq!(
         (&one["status"], &one["session_id"], &one["obligation"]),
-        (&json!("stopped"), &json!("s-1"), &Value::Null)
+        (&json!("running"), &json!("s-1"), &Value::Null)
     );
     assert_eq!(
         one["launched_at"], "2026-10-24T19:00:00Z",
@@ -3929,8 +3926,8 @@ fn pr_progress_holds_its_order_words_and_a_rerun_run_names_its_head() {
     }
 }
 
-/// The surface-2 record `oversee.md` creates after an item's first launch.
-const SURFACE_LANE: &str = r#"{"item":"KEN-4500","tracker":"linear","repo":null,"harness":"codex","window":null,"account":null,"host":null,"mail_root":"/w/ken-4500","surface":"gui","model":"gpt-5.5-codex","session_id":null,"launched_at":"2026-10-24T19:00:00Z","status":"running","obligation":null}"#;
+/// A surface-2 preparation submitted before the native launcher runs.
+const SURFACE_LANE: &str = r#"{"item":"KEN-4500","tracker":null,"repo":null,"harness":"codex","window":null,"account":null,"host":null,"surface":"gui","model":"gpt-5.5-codex","session_id":null,"launched_at":"2026-10-24T19:00:00Z","status":"preparing","obligation":null,"touched":["src/native.rs"]}"#;
 
 /// A surface lane is created whole, once per item, and a tmux lane is the
 /// lane operations' own: neither step creates, merges into or turns a
@@ -3940,11 +3937,14 @@ fn a_surface_lane_is_created_whole_and_a_tmux_lane_is_refused() {
     let store = Store::new();
     store.init_fleet();
     let lane: Value = serde_json::from_str(SURFACE_LANE).unwrap();
-    let create =
-        |lane: &Value| json!({"op": "record-surface-lane", "step": "create", "lane": lane});
+    let create = |lane: &Value| json!({"op": "record-surface-lane", "step": "create", "lane": lane, "checkout": store.dir.path()});
     let created = store.fleet_op_ok(&create(&lane));
     assert_eq!(created["pointer"], "/lanes/0");
-    assert_eq!(store.doc(&store.fleet_path())["lanes"], json!([lane]));
+    assert_eq!(created["value"]["status"], "preparing");
+    assert_eq!(created["value"]["touched"], json!(["src/native.rs"]));
+    let launch_id = created["intent"]["id"].as_str().unwrap();
+    let contender = json!({"op": "admit-paths", "item": "KEN-4501", "paths": ["src/native.rs"]});
+    assert_eq!(store.fleet_op_refused(&contender).0, "launch-overlap");
     let variant = |key: &str, value: Value| {
         let mut other = lane.clone();
         other["item"] = json!("KEN-4501");
@@ -3971,7 +3971,7 @@ fn a_surface_lane_is_created_whole_and_a_tmux_lane_is_refused() {
         assert_eq!(key, want, "{lane}");
     }
 
-    let tmux = json!({"item": "KEN-4502", "surface": "tmux", "status": "running"});
+    let tmux = json!({"item": "KEN-4502", "surface": "tmux", "status": "running", "touched": []});
     store.ok(&["state", "append", "--fleet", "/lanes", &tmux.to_string()]);
     let merge = |item: &str, mapping: &str| {
         let file = store.write_file("merge.json", mapping);
@@ -3982,13 +3982,39 @@ fn a_surface_lane_is_created_whole_and_a_tmux_lane_is_refused() {
         ("KEN-4500", r#"{"surface":"tmux"}"#),
     ] {
         let (key, _) = store.fleet_op_refused(&merge(item, mapping));
-        assert_eq!(key, "surface-lane", "{item} {mapping}");
+        assert_eq!(
+            key,
+            if item == "KEN-4500" {
+                "field-owned"
+            } else {
+                "surface-lane"
+            },
+            "{item} {mapping}"
+        );
     }
-    store.fleet_op_ok(&merge("KEN-4500", r#"{"status":"stopped"}"#));
     assert_eq!(
-        store.doc(&store.fleet_path())["lanes"][0]["status"],
-        "stopped"
+        store
+            .fleet_op_refused(&merge("KEN-4500", r#"{"status":"stopped"}"#))
+            .0,
+        "field-owned"
     );
+    let observe = |id: &str, outcome: &str, session_id: Option<&str>| {
+        merge(
+            "KEN-4500",
+            &json!({"intent_id": id, "outcome": outcome,
+            "session_id": session_id, "evidence": "fixture launcher observation"})
+            .to_string(),
+        )
+    };
+    store.fleet_op_ok(&observe(launch_id, "confirmed", Some("native-thread")));
+    let close =
+        store.fleet_op_ok(&json!({"op":"record-surface-lane", "step":"close", "item":"KEN-4500"}));
+    let close_id = close["intent"]["id"].as_str().unwrap();
+    store.fleet_op_ok(&observe(close_id, "unconfirmed", None));
+    assert_eq!(store.fleet_op_refused(&contender).0, "launch-overlap");
+    store.fleet_op_ok(&observe(close_id, "confirmed", None));
+    assert_eq!(store.doc(&store.fleet_path())["lanes"][0]["status"], "done");
+    store.fleet_op_ok(&contender);
     store.init(ITEM);
     let (key, _) = store.op_refused(&create(&lane));
     assert_eq!(key, "op-kind", "a lane is the fleet record's");

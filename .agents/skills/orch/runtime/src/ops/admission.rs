@@ -89,7 +89,7 @@ use crate::error::{Error, Result};
 use crate::settings::{Delivery, Settings};
 use crate::state::{
     self, Carried, CheckedFiles, CloseFiles, FileHold, Lane, LaneMembers, LaneStatus,
-    NarrowedPaths, StageKind,
+    NarrowedPaths, PreviousFiles, StageKind,
 };
 use crate::verify::wire::{Nullable, Pull, PullFile};
 use crate::verify::{Answer, Gh};
@@ -546,6 +546,8 @@ pub(super) enum Launch<'r> {
     /// A first launch, from the checkout it runs in, bound to the fleet's
     /// repository before anything is read: it may join a live holder.
     First(&'r Path),
+    /// A native launcher needs a checked preparation and opens its own session.
+    Native(&'r Path),
     /// A recorded lane's relaunch, bound on its own ([`bound`]): it carries
     /// its own record's work, so it never joins another lane.
     Relaunch(&'r [String]),
@@ -557,7 +559,7 @@ impl<'r> Admission<'r> {
     /// The checkout a first launch runs in; none for any other judgement.
     fn checkout(&self) -> Option<&'r Path> {
         match self.launch {
-            Launch::First(checkout) => Some(checkout),
+            Launch::First(checkout) | Launch::Native(checkout) => Some(checkout),
             Launch::Relaunch(_) | Launch::Added => None,
         }
     }
@@ -568,6 +570,8 @@ impl<'r> Admission<'r> {
 pub(super) struct Judged {
     /// The paths the lane holds: its sources', none for a read-only lane.
     pub touched: Vec<String>,
+    pub excluded: Option<Vec<String>>,
+    pub repo: Option<String>,
     /// The sources' paths the tier classifies, whatever the lane writes.
     pub classified: Vec<String>,
     pub in_scope: Vec<String>,
@@ -1216,8 +1220,8 @@ fn shared(a: PathSet, b: PathSet, scope: &[String]) -> Vec<String> {
 
 /// Whether a holder record belongs to the request's repository: both name
 /// the same one, case apart, or neither names one, the fleet's own.
-fn same_repo(lane: &Lane, repo: Option<&str>) -> bool {
-    match (lane.repo.as_deref(), repo) {
+pub(super) fn same_repo(left: Option<&str>, right: Option<&str>, own: Option<&str>) -> bool {
+    match (left.or(own), right.or(own)) {
         (None, None) => true,
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
         (None, Some(_)) | (Some(_), None) => false,
@@ -1240,6 +1244,23 @@ fn closing(lane: &Lane, intents: &[Intent]) -> bool {
         || intents.iter().any(|intent| {
             intent.target == lane.item && intent.op == EffectOp::CloseResources && intent.open()
         })
+}
+
+pub(super) fn previous_files(
+    path: &Path,
+    lane: &Lane,
+    intents: &[Intent],
+) -> Result<Option<PreviousFiles>> {
+    let handoff = record::field::<String>(path, &lane.extra, state::FILE_HANDOFF)?;
+    let pending = intents.iter().find(|intent| {
+        intent.op == EffectOp::LaunchSession
+            && intent.target == lane.item
+            && (intent.open() || handoff.as_deref() == Some(intent.id.as_str()))
+    });
+    pending
+        .map(|intent| LaneMembers::of(path, intent).map(|members| members.previous_files))
+        .transpose()
+        .map(Option::flatten)
 }
 
 fn holding(
@@ -1287,11 +1308,7 @@ fn holding(
 }
 
 fn execution(lane: &Lane, intents: &[Intent], env: &Env, host: &Host) -> Holding {
-    if lane
-        .surface
-        .as_deref()
-        .is_some_and(|surface| surface != "tmux")
-    {
+    if super::lane::native_surface(lane.surface.as_deref()) {
         return if lane.status.in_flight() {
             Holding::Live
         } else {
@@ -1379,18 +1396,23 @@ fn holder_branch(fleet: &Path, holder: &str) -> Result<Option<String>> {
 /// Whether a lane can hold a path or take a joined item: one of the
 /// request's repository, not `done`, and not `read_only`, which ships
 /// neither its own change nor a joined one's.
-fn holds(lane: &Lane, repo: Option<&str>) -> bool {
-    lane.status != LaneStatus::Done && !lane.read_only && same_repo(lane, repo)
+fn holds(lane: &Lane, repo: Option<&str>, own: Option<&str>) -> bool {
+    lane.status != LaneStatus::Done && !lane.read_only && same_repo(lane.repo.as_deref(), repo, own)
 }
 
 /// The one lane that [`holds`] and carries every launch blocker, as its
 /// item or a joined one: the lane a blocked candidate ships with. None, or
 /// two, is no such lane.
-fn carrier(lanes: &[Lane], blockers: &[String], repo: Option<&str>) -> Option<usize> {
+fn carrier(
+    lanes: &[Lane],
+    blockers: &[String],
+    repo: Option<&str>,
+    own: Option<&str>,
+) -> Option<usize> {
     let mut found = lanes
         .iter()
         .enumerate()
-        .filter(|(_, lane)| holds(lane, repo) && blockers.iter().all(|b| lane.carries(b)));
+        .filter(|(_, lane)| holds(lane, repo, own) && blockers.iter().all(|b| lane.carries(b)));
     match (found.next(), found.next()) {
         (Some((index, _)), None) => Some(index),
         _ => None,
@@ -1525,6 +1547,28 @@ enum Binding {
     Connected,
 }
 
+struct CheckoutBinding {
+    common: Option<PathBuf>,
+    repo: Option<String>,
+    fleet_repo: Option<String>,
+}
+
+fn fleet_checkout(
+    path: &Path,
+    reads: &AdmissionReads,
+    pass: Option<&HeartbeatReads>,
+) -> Result<Rc<Option<Repository>>> {
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    // A caller can address another fleet's state from a connected checkout.
+    // Its current directory says nothing about that fleet's repository.
+    observe(
+        pass.map(|p| &p.checkouts),
+        || dir.to_owned(),
+        || (reads.checkout)(&reads.clis, dir),
+    )
+    .map_err(|detail| unjudged("overseer-root", dir, pass.map(|_| detail.as_str())))
+}
+
 /// The binding refusal for an unread input, naming the cause and where.
 fn unjudged(cause: &str, at: &Path, detail: Option<&str>) -> Error {
     binding_refused(
@@ -1562,7 +1606,7 @@ fn bind(
     checkout: &Path,
     reads: &AdmissionReads,
     settings: Option<&Settings>,
-) -> Result<Option<PathBuf>> {
+) -> Result<CheckoutBinding> {
     let fleet_dir = path.parent().unwrap_or(Path::new("/"));
     let read_checkout = |dir: &Path| {
         observe(
@@ -1571,14 +1615,12 @@ fn bind(
             || (reads.checkout)(&reads.clis, dir),
         )
     };
-    let fleet = read_checkout(fleet_dir).map_err(|detail| {
-        unjudged(
-            "overseer-root",
-            fleet_dir,
-            a.heartbeat.map(|_| detail.as_str()),
-        )
-    })?;
-    let mut common = None;
+    let fleet = fleet_checkout(path, reads, a.heartbeat)?;
+    let mut result = CheckoutBinding {
+        common: None,
+        repo: a.repo.map(str::to_owned),
+        fleet_repo: fleet.as_ref().as_ref().and_then(|repo| repo.slug.clone()),
+    };
     let binding = match fleet.as_ref() {
         None => Binding::Own,
         Some(fleet) => {
@@ -1600,7 +1642,17 @@ fn bind(
                 (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
                 _ => false,
             };
-            common = Some(launch.root.clone());
+            result.common = Some(launch.root.clone());
+            if a.repo.is_none() && matches!(a.launch, Launch::Native(_)) {
+                result.repo.clone_from(&launch.slug);
+            }
+            if let (Some(asked), Some(actual)) = (a.repo, &launch.slug)
+                && (!same_slug && launch.root != fleet.root
+                    || matches!(a.launch, Launch::Native(_)))
+                && !asked.eq_ignore_ascii_case(actual)
+            {
+                return Err(item_foreign(asked));
+            }
             if launch.root == fleet.root || same_slug {
                 Binding::Own
             } else {
@@ -1610,6 +1662,7 @@ fn bind(
                     .connected_repos;
                 match &launch.slug {
                     Some(slug) if connected.contains(&slug.to_ascii_lowercase()) => {
+                        result.repo = Some(slug.clone());
                         Binding::Connected
                     }
                     None if !connected.is_empty() => {
@@ -1661,7 +1714,7 @@ fn bind(
         }
         (Some("linear"), _) if binding == Binding::Own => {
             let Some(team) = settings.and_then(|s| s.linear_team.as_deref()) else {
-                return Ok(common);
+                return Ok(result);
             };
             require_tracker_read(a.heartbeat, "linear", "team")?;
             let key = observe(
@@ -1683,7 +1736,7 @@ fn bind(
         }
         _ => {}
     }
-    Ok(common)
+    Ok(result)
 }
 
 /// The binding alone (the module's binding paragraph): a first launch's,
@@ -1691,7 +1744,7 @@ fn bind(
 /// gate were judged when it was first admitted but whose checkout, tracker
 /// and repository the request may change. Answers the checkout's common
 /// git folder as [`bind`] read it.
-fn bound(path: &Path, a: &Admission, checkout: &Path, host: &Host) -> Result<Option<PathBuf>> {
+fn bound(path: &Path, a: &Admission, checkout: &Path, host: &Host) -> Result<CheckoutBinding> {
     let reads = host
         .admission
         .as_ref()
@@ -1881,10 +1934,25 @@ pub(super) fn judge(
             .as_ref()
             .ok_or_else(|| unreadable(read, "admission-reads-unavailable".to_owned()))
     };
-    let checkout_common = match a.checkout() {
+    let binding = match a.checkout() {
         Some(checkout) => bound(path, a, checkout, host)?,
-        None => None,
+        None => CheckoutBinding {
+            common: None,
+            repo: a.repo.map(str::to_owned),
+            fleet_repo: match &host.admission {
+                Some(reads) => fleet_checkout(path, reads, a.heartbeat)?
+                    .as_ref()
+                    .as_ref()
+                    .and_then(|repo| repo.slug.clone()),
+                None => None,
+            },
+        },
     };
+    let a = &Admission {
+        repo: binding.repo.as_deref(),
+        ..*a
+    };
+    let own = binding.fleet_repo.as_deref();
     let mut body = None;
     let mut blocked = None;
     if let Some(tracker) = a.tracker {
@@ -1914,8 +1982,10 @@ pub(super) fn judge(
                 ancestors.push((parent.to_owned(), read.item.uuid.clone()));
                 Ok(read)
             }) {
-                Err(Error::LaunchBlocked { item, blockers }) if a.checkout().is_some() => {
-                    match carrier(lanes, &blockers, a.repo) {
+                Err(Error::LaunchBlocked { item, blockers })
+                    if matches!(a.launch, Launch::First(_)) =>
+                {
+                    match carrier(lanes, &blockers, a.repo, own) {
                         Some(index) => blocked = Some((index, blockers)),
                         None => return Err(Error::LaunchBlocked { item, blockers }),
                     }
@@ -1972,7 +2042,7 @@ pub(super) fn judge(
             include: &touched,
             exclude,
         },
-        Launch::First(_) | Launch::Added => PathSet::included(&touched),
+        Launch::First(_) | Launch::Native(_) | Launch::Added => PathSet::included(&touched),
     };
     let in_scope: Vec<String> = a
         .in_scope
@@ -2005,7 +2075,35 @@ pub(super) fn judge(
         };
     let mut passed_review = false;
     for (index, lane) in lanes.iter().enumerate().filter(|_| !touched.is_empty()) {
-        if lane.item == a.item || !holds(lane, a.repo) {
+        if lane.item == a.item || lane.read_only || lane.status == LaneStatus::Done {
+            continue;
+        }
+        if let Some(previous) = previous_files(path, lane, intents)?
+            && same_repo(previous.repo.as_deref(), a.repo, own)
+            && !same_repo(previous.repo.as_deref(), lane.repo.as_deref(), own)
+            && let Some(CloseFiles {
+                files: CheckedFiles::Paths { include, exclude },
+                append_only,
+                ..
+            }) = previous.claim
+            && let Some(file) = shared(
+                candidate,
+                PathSet {
+                    include: &include,
+                    exclude: &exclude,
+                },
+                &in_scope,
+            )
+            .into_iter()
+            .find(|file| !append_only.iter().any(|path| covers(path, file)))
+        {
+            return Err(Error::LaunchOverlap {
+                item: a.item.to_owned(),
+                file,
+                holder: lane.item.clone(),
+            });
+        }
+        if !holds(lane, a.repo, own) {
             continue;
         }
         // A holder that yields holds nothing, so its set is never read: an
@@ -2068,7 +2166,7 @@ pub(super) fn judge(
         // the order; a relaunch, which never joins, passes one in its review
         // there too, where its review reads here; the paths a running lane
         // adds never merge two lanes.
-        let first = a.checkout().is_some();
+        let first = matches!(a.launch, Launch::First(_));
         let tie = Tie::File(file.clone());
         if first && let Some(route) = unreachable(lane) {
             branch_judged(lane, route, &tie, candidate, &in_scope, a, host)?;
@@ -2076,7 +2174,7 @@ pub(super) fn judge(
         let joinable = first && join.as_ref().is_none_or(|j: &Join| j.holder == index);
         let direct = match a.launch {
             Launch::First(_) => direct(host)?,
-            Launch::Relaunch(_) => unreachable(lane).is_none() && direct(host)?,
+            Launch::Relaunch(_) | Launch::Native(_) => unreachable(lane).is_none() && direct(host)?,
             Launch::Added => false,
         };
         let before = if joinable || direct {
@@ -2153,7 +2251,10 @@ pub(super) fn judge(
                 let closes = issue_number.map_or_else(|| a.item.to_owned(), |n| format!("#{n}"));
                 let named = lanes
                     .iter()
-                    .filter(|lane| lane.status != LaneStatus::Done && same_repo(lane, a.repo))
+                    .filter(|lane| {
+                        lane.status != LaneStatus::Done
+                            && same_repo(lane.repo.as_deref(), a.repo, own)
+                    })
                     .map(|lane| Ok((lane, holder_branch(path, &lane.item)?)))
                     .collect::<Result<Vec<_>>>()?;
                 for pull in pulls {
@@ -2230,11 +2331,16 @@ pub(super) fn judge(
         }
     }
     Ok(Judged {
+        excluded: match a.launch {
+            Launch::Relaunch(excluded) if !excluded.is_empty() => Some(excluded.to_vec()),
+            _ => None,
+        },
+        repo: binding.repo,
         touched,
         classified,
         in_scope,
         join,
-        checkout_common,
+        checkout_common: binding.common,
         passed_review,
     })
 }
@@ -2328,9 +2434,20 @@ fn union(a: &[String], b: &[String]) -> Vec<String> {
 /// Write a launch's judgement onto the lane record at `index`: the set it
 /// opens with replaces whatever an earlier opening left,
 /// [`state::UNBOUNDED`] included.
-pub(super) fn record(path: &Path, doc: &mut Document, index: usize, judged: &Judged) -> Result<()> {
+pub(super) fn record(
+    path: &Path,
+    doc: &mut Document,
+    index: usize,
+    judged: &Judged,
+    preserve_unbounded: bool,
+) -> Result<()> {
     let lane = lane_doc_mut(path, doc, index)?;
-    set_paths(lane, &judged.touched, None)?;
+    set_paths(lane, &judged.touched, judged.excluded.as_deref())?;
+    record::set(
+        lane,
+        "repo",
+        judged.repo.as_deref().map_or(Value::Null, Value::from),
+    );
     record::set(lane, "in_scope", serde_json::to_value(&judged.in_scope)?);
     let hold = if judged.passed_review {
         FileHold::PassedReview
@@ -2342,7 +2459,11 @@ pub(super) fn record(path: &Path, doc: &mut Document, index: usize, judged: &Jud
     } else {
         record::set(lane, state::FILE_HOLD, serde_json::to_value(hold)?);
     }
-    record::delete(lane, state::UNBOUNDED);
+    if preserve_unbounded {
+        record::set(lane, state::UNBOUNDED, true);
+    } else {
+        record::delete(lane, state::UNBOUNDED);
+    }
     Ok(())
 }
 
@@ -2434,7 +2555,7 @@ pub(super) struct CheckedJoin<'a> {
 
 pub(super) enum LaunchJudgement<'a> {
     First(Judged),
-    Relaunch(Option<PathBuf>),
+    Relaunch(Judged),
     Join(CheckedJoin<'a>),
 }
 
@@ -2459,19 +2580,29 @@ pub(super) fn judge_launch<'a>(
             repo,
             ..*a
         };
-        let common = bound(path, &a, checkout, host)?;
-        relaunch_held(
+        let binding = bound(path, &a, checkout, host)?;
+        let mut judged = relaunch_held(
             path,
             lanes,
             intents,
             record,
             tracker,
-            repo,
+            binding.repo.as_deref(),
             a.heartbeat,
             env,
             host,
         )?;
-        return Ok(LaunchJudgement::Relaunch(common));
+        if record.file_hold(path)? == Some(FileHold::Retained)
+            && same_repo(
+                record.repo.as_deref(),
+                binding.repo.as_deref(),
+                binding.fleet_repo.as_deref(),
+            )
+        {
+            judged.passed_review = false;
+        }
+        judged.checkout_common = binding.common;
+        return Ok(LaunchJudgement::Relaunch(judged));
     }
     let judged = judge(path, lanes, intents, a, env, host)?;
     match &judged.join {
@@ -2774,18 +2905,26 @@ pub(super) fn admit_paths(
         None => r.repo.as_deref(),
         Some(lane_repo) => match (r.repo.as_deref(), lane_repo) {
             (None, lane_repo) => lane_repo,
-            (Some(asked), Some(lane_repo)) if asked.eq_ignore_ascii_case(lane_repo) => {
-                Some(lane_repo)
-            }
             (Some(asked), lane_repo) => {
-                return Err(Error::from(agent_runtime::Error::refused(
-                    "lane-repo-conflict",
-                    &[
-                        ("item", &r.item),
-                        ("repo", asked),
-                        ("lane_repo", lane_repo.unwrap_or("none")),
-                    ],
-                )));
+                let fleet = match (&host.admission, lane_repo) {
+                    (Some(reads), None) => Some(fleet_checkout(path, reads, None)?),
+                    _ => None,
+                };
+                let own = fleet
+                    .as_deref()
+                    .and_then(Option::as_ref)
+                    .and_then(|repo| repo.slug.as_deref());
+                if !same_repo(Some(asked), lane_repo, own) {
+                    return Err(Error::from(agent_runtime::Error::refused(
+                        "lane-repo-conflict",
+                        &[
+                            ("item", &r.item),
+                            ("repo", asked),
+                            ("lane_repo", lane_repo.unwrap_or("none")),
+                        ],
+                    )));
+                }
+                lane_repo
             }
         },
     };
@@ -3968,111 +4107,467 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn widening_a_legacy_native_lane_keeps_its_location_unbounded() {
+    fn legacy_native_location_survives_widening_and_both_joins() {
+        use super::super::{Report, Request, apply_on, lane::RecordSurfaceLane};
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in ["paths", "file", "blocker"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let path = fleet_file(&root);
+            let mut row = holder("KEN-H", "running", 11, None);
+            row.surface = Some("gui".into());
+            row.harness = Some("claude".into());
+            row.mail_root = Some(root.display().to_string());
+            row.launch = None;
+            let mut doc = object(&path);
+            doc["lanes"] = json!([row]);
+            std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+            let mail = root.join("lane-mail");
+            std::fs::write(
+                &mail,
+                "#!/bin/sh\ntouch mailed\nprintf 'lane-mail: sent item=KEN-H id=joined monitor=none\\n'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&mail, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let settings = crate::settings::load(
+                &agent_runtime::settings::Roots {
+                    project: root.clone(),
+                    common: root.clone(),
+                },
+                &[("LANE_MAIL_CLI".into(), mail.into_os_string())],
+                &crate::settings::Flags {
+                    state_dir: Some(root.clone()),
+                    private_env: true,
+                },
+            )
+            .unwrap();
+            let mut candidate = body("`src/new.rs`").unwrap();
+            if mode == "blocker" {
+                candidate.blocked_by_launch = Some(vec!["KEN-H".into()]);
+            }
+            let planted = Planted {
+                items: [
+                    ("KEN-H".into(), body("`src/original.rs`, `src/legacy/`")),
+                    ("KEN-C".into(), Ok(candidate)),
+                ]
+                .into(),
+                readings: BTreeMap::new(),
+                ranges: Vec::new(),
+                reads: RefCell::new(Vec::new()),
+            };
+            let still_runs = planted.still_runs();
+            let host = planted.host(&still_runs).judging(&settings);
+            let op = |request: &Request| apply_on(&path, request, &env(), LOCK, &host);
+            let extend = |item, file| {
+                serde_json::from_value(json!({"op":"admit-paths","item":item,"paths":[file]}))
+                    .unwrap()
+            };
+            let widen = extend("KEN-H", "src/added.rs");
+            let mut launch = launch_fields("KEN-C");
+            launch.mail_root = root.display().to_string();
+            launch.tracker = Some("linear".into());
+            if mode == "file" {
+                let brief = root.join("brief");
+                std::fs::write(&brief, "Edit `src/legacy/deep.rs`.").unwrap();
+                launch.brief_file = Some(brief);
+            }
+            let launch = Request::LaunchLane(Box::new(launch));
+
+            let close = RecordSurfaceLane::Close {
+                item: "KEN-H".into(),
+                keep: true,
+                park: false,
+            };
+            let reply =
+                super::super::lane::record_surface_lane(&path, &mut doc, &close, &env(), &host)
+                    .unwrap();
+            std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            assert_eq!(op(&widen).unwrap_err().key(), "lane-close-open");
+            match mode {
+                "blocker" => assert_eq!(op(&launch).unwrap_err().key(), "launch-blocked"),
+                "file" => assert_eq!(op(&launch).unwrap_err().key(), "launch-overlap"),
+                _ => {}
+            }
+            assert!(lane(&path, "KEN-H").carried.is_empty());
+            assert!(!root.join("mailed").exists());
+
+            let observation = root.join("observation");
+            std::fs::write(
+                &observation,
+                json!({"intent_id":reply["intent"]["id"], "outcome":"failed",
+                    "evidence":"operator observed the session still running"})
+                .to_string(),
+            )
+            .unwrap();
+            let merge = RecordSurfaceLane::Merge {
+                item: "KEN-H".into(),
+                file: observation,
+            };
+            super::super::lane::record_surface_lane(&path, &mut doc, &merge, &env(), &host)
+                .unwrap();
+            std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            if mode == "paths" {
+                op(&widen).unwrap();
+            } else {
+                assert!(matches!(op(&launch).unwrap().report, Report::Joined(_)));
+                assert!(root.join("mailed").exists());
+            }
+            let row = lane(&path, "KEN-H");
+            assert!(
+                row.touched_paths()
+                    .unwrap()
+                    .contains(&"src/legacy/".to_owned())
+            );
+            assert!(row.admitted_line().is_none());
+            assert!(matches!(op(&extend("KEN-X", "src/original.rs")),
+                Err(Error::LaunchOverlap { holder, file, .. })
+                if holder == "KEN-H" && file == "src/original.rs"));
+        }
+    }
+
+    #[test]
+    fn local_and_hosted_recovery_hold_until_terminal_close_or_park() {
+        use super::super::Request;
+        use agent_runtime::protocol::Outcome;
+
+        for hosted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fleet_file(dir.path());
+            let brief = dir.path().join("brief");
+            std::fs::write(&brief, "Edit `src/keep.rs`.").unwrap();
+            let mut request = launch_fields("KEN-H");
+            request.brief_file = Some(brief);
+            if hosted {
+                request.host = Some("provider".into());
+            }
+            let launch = Request::LaunchLane(Box::new(request));
+            let probe: Request = serde_json::from_value(json!({
+                "op": "admit-paths", "item": "KEN-C", "paths": ["src/keep.rs"]
+            }))
+            .unwrap();
+            let keep: Request = serde_json::from_value(json!({
+                "op": "close-owned-resources", "item": "KEN-H",
+                "no_landing": {"reason":"restart-recovery", "source":"fixture"}
+            }))
+            .unwrap();
+            let widen: Request = serde_json::from_value(json!({
+                "op": "admit-paths", "item": "KEN-H", "paths": ["src/other.rs"]
+            }))
+            .unwrap();
+            let full = close("KEN-H");
+            let settle = |id: &str, answer| run(&path, &outcome(id, answer)).unwrap();
+            let held = || assert_eq!(run(&path, &probe).unwrap_err().key(), "launch-overlap");
+            let free = || assert!(run(&path, &probe).is_ok());
+
+            let first = intend(&path, &launch);
+            held();
+            settle(&first, Outcome::Failed);
+            free();
+            settle(&intend(&path, &launch), Outcome::Confirmed);
+            let closing = intend(&path, &keep);
+            settle(&closing, Outcome::Unconfirmed);
+            held();
+            assert_eq!(run(&path, &widen).unwrap_err().key(), "lane-close-open");
+            settle(&closing, Outcome::Failed);
+            held();
+            settle(&intend(&path, &keep), Outcome::Confirmed);
+            assert_eq!(lane(&path, "KEN-H").status, LaneStatus::Stopped);
+            held();
+            settle(&intend(&path, &launch), Outcome::Failed);
+            held();
+
+            if hosted {
+                let park = |owed| {
+                    serde_json::from_value(json!({
+                        "op":"park-lane", "item":"KEN-H", "repo":"o/r",
+                        "head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "hold":true, "owed":owed
+                    }))
+                    .unwrap()
+                };
+                run(&path, &park(true)).unwrap();
+                held();
+                run(&path, &park(false)).unwrap();
+            } else {
+                let closing = intend(&path, &full);
+                held();
+                settle(&closing, Outcome::Failed);
+                held();
+                settle(&intend(&path, &full), Outcome::Confirmed);
+            }
+            free();
+            settle(&intend(&path, &launch), Outcome::Failed);
+            free();
+        }
+    }
+
+    #[test]
+    fn review_and_append_only_co_writers_leave_the_first_holders_recovery_open() {
+        use super::super::{Request, apply_on};
+        use agent_runtime::protocol::Outcome;
+
+        for append in [false, true] {
+            for stop in [["KEN-A", "KEN-B"], ["KEN-B", "KEN-A"]] {
+                for retry in [["KEN-A", "KEN-B"], ["KEN-B", "KEN-A"]] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = fleet_file(dir.path());
+                    let mut row = holder("KEN-A", "running", 11, Some(vec!["src/shared.rs"]));
+                    row.tracker = None;
+                    row.extra
+                        .insert(state::FILE_HOLD.into(), json!(FileHold::Admitted));
+                    row.extra
+                        .insert("pending_pr".into(), json!({"pr":1,"head":"abc"}));
+                    let mut doc = object(&path);
+                    doc["lanes"] = json!([row]);
+                    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+                    let settings = crate::settings::load(
+                        &agent_runtime::settings::Roots {
+                            project: dir.path().to_path_buf(),
+                            common: dir.path().to_path_buf(),
+                        },
+                        &[("ORCH_DELIVERY".into(), "push-base".into())],
+                        &crate::settings::Flags {
+                            state_dir: None,
+                            private_env: true,
+                        },
+                    )
+                    .unwrap();
+                    let a_live = std::cell::Cell::new(true);
+                    let b_live = std::cell::Cell::new(true);
+                    let live = |identity: &Identity| {
+                        if (identity.pid == 11 && a_live.get())
+                            || (identity.pid == 6000 && b_live.get())
+                        {
+                            Reading::Live(identity.clone())
+                        } else {
+                            Reading::Gone
+                        }
+                    };
+                    let host = Host {
+                        still_runs: &live,
+                        ..host().judging(&settings)
+                    };
+                    let nonce = std::cell::Cell::new(6000);
+                    let op = |request: &Request| {
+                        nonce.set(nonce.get() + 1);
+                        apply_on(
+                            &path,
+                            request,
+                            &Env {
+                                nonce: nonce.get(),
+                                ..env()
+                            },
+                            LOCK,
+                            &host,
+                        )
+                    };
+                    let keep = |item| {
+                        serde_json::from_value(json!({
+                            "op":"close-owned-resources", "item":item,
+                            "no_landing":{"reason":"restart-recovery","source":"fixture"}
+                        }))
+                        .unwrap()
+                    };
+                    let launch = |item| {
+                        let mut request = launch_fields(item);
+                        request.mail_root = dir.path().display().to_string();
+                        request.brief_file = Some(dir.path().join("brief"));
+                        if append && item == "KEN-B" {
+                            request.in_scope = vec!["src/shared.rs".into()];
+                        }
+                        Request::LaunchLane(Box::new(request))
+                    };
+                    std::fs::write(dir.path().join("brief"), "Edit `src/shared.rs`.").unwrap();
+                    let launch_b = intent_id(&op(&launch("KEN-B")).unwrap());
+                    op(&outcome(&launch_b, Outcome::Confirmed)).unwrap();
+                    assert_eq!(
+                        lane(&path, "KEN-B").file_hold(&path).unwrap(),
+                        Some(if append {
+                            FileHold::Admitted
+                        } else {
+                            FileHold::PassedReview
+                        }),
+                    );
+                    for item in stop {
+                        let close = intent_id(&op(&keep(item)).unwrap());
+                        op(&outcome(&close, Outcome::Confirmed)).unwrap();
+                        if item == "KEN-A" {
+                            a_live.set(false);
+                        } else {
+                            b_live.set(false);
+                        }
+                    }
+                    for item in retry {
+                        let answer = op(&launch(item));
+                        if item == "KEN-B" && !append {
+                            assert!(
+                                matches!(answer, Err(Error::LaunchOverlap { ref holder, .. })
+                                if holder == "KEN-A"),
+                                "{answer:?}"
+                            );
+                        } else {
+                            let id = intent_id(&answer.unwrap());
+                            op(&outcome(&id, Outcome::Failed)).unwrap();
+                        }
+                    }
+                    let close_a = intent_id(&op(&close("KEN-A")).unwrap());
+                    op(&outcome(&close_a, Outcome::Confirmed)).unwrap();
+                    assert!(op(&launch("KEN-B")).is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_connected_relaunch_protects_both_repositories_until_its_outcome() {
+        use super::super::{Request, apply_on};
+        use agent_runtime::protocol::Outcome;
+
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
-        let mut row = holder("KEN-H", "running", 11, None);
-        row.surface = Some("gui".into());
-        row.launch = None;
-        let mut doc = object(&path);
-        doc["lanes"] = json!([row]);
-        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let source = dir.path().join("retained-checkout");
+        let destination = dir.path().join("connected-checkout");
+        let settings = crate::settings::load(
+            &agent_runtime::settings::Roots {
+                project: destination.clone(),
+                common: dir.path().to_path_buf(),
+            },
+            &[("ORCH_CONNECTED_REPOS".into(), "o/b".into())],
+            &crate::settings::Flags {
+                state_dir: Some(dir.path().to_path_buf()),
+                private_env: true,
+            },
+        )
+        .unwrap();
         let planted = Planted {
-            items: [("KEN-H".to_owned(), body("`src/original.rs`"))].into(),
+            items: BTreeMap::new(),
             readings: BTreeMap::new(),
             ranges: Vec::new(),
             reads: RefCell::new(Vec::new()),
         };
         let still_runs = planted.still_runs();
-        let host = planted.host(&still_runs);
-        let extend = |item, file| {
-            serde_json::from_value(json!({"op":"admit-paths","item":item,"paths":[file]})).unwrap()
-        };
-        super::super::apply_on(&path, &extend("KEN-H", "src/added.rs"), &env(), LOCK, &host)
-            .unwrap();
-        let row = &fleet(&path).lanes[0];
-        assert_eq!(
-            row.touched_paths().unwrap(),
-            ["src/added.rs", "src/original.rs"]
-        );
-        assert!(row.admitted_line().is_none());
-        let refusal = super::super::apply_on(
-            &path,
-            &extend("KEN-C", "src/original.rs"),
-            &env(),
-            LOCK,
-            &host,
-        )
-        .unwrap_err();
-        assert!(matches!(refusal, Error::LaunchOverlap { holder, file, .. }
-            if holder == "KEN-H" && file == "src/original.rs"));
-    }
-
-    #[test]
-    fn recovery_close_keeps_admitted_files_until_terminal_close() {
-        use super::super::{Report, Request, apply_on};
-        use agent_runtime::protocol::Outcome;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = fleet_file(dir.path());
-        let mut row = holder("KEN-H", "running", 11, Some(vec!["src/keep.rs"]));
-        row.extra
-            .insert(state::FILE_HOLD.into(), json!(FileHold::Admitted));
+        let mut host = planted.host(&still_runs);
+        host.accounts = Some(&settings);
+        host.admission.as_mut().unwrap().checkout = Box::new(|_, checkout| {
+            let (root, repo) = if checkout == destination {
+                (destination.clone(), "o/b")
+            } else {
+                (dir.path().to_path_buf(), "o/a")
+            };
+            Ok(Some(Repository {
+                root,
+                slug: Some(repo.into()),
+            }))
+        });
+        let mut owner = holder("KEN-A", "stopped", 11, Some(vec!["src/shared.rs"]));
+        owner.tracker = None;
+        owner.launch = None;
+        owner.repo = None;
+        owner.mail_root = Some(source.display().to_string());
+        owner
+            .extra
+            .insert(state::FILE_HOLD.into(), json!(FileHold::Retained));
+        let mut contender = owner.clone();
+        contender.item = "KEN-B".into();
+        contender.repo = Some("O/B".into());
         let mut doc = object(&path);
-        doc["lanes"] = json!([row]);
+        doc["lanes"] = json!([owner, contender]);
         std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
-        let host = host();
-        let probe: Request = serde_json::from_value(json!({
-            "op": "admit-paths", "item": "KEN-C", "paths": ["src/keep.rs"]
-        }))
-        .unwrap();
-        let close: Request = serde_json::from_value(json!({
-            "op": "close-owned-resources", "item": "KEN-H",
-            "no_landing": {"reason":"restart-recovery", "source":"fixture"}
-        }))
-        .unwrap();
-        let applied = apply_on(&path, &close, &env(), LOCK, &host).unwrap();
-        let Report::CloseOwnedResources(close) = applied.report else {
-            panic!()
+        let nonce = std::cell::Cell::new(5000);
+        let op = |request: &Request| {
+            nonce.set(nonce.get() + 1);
+            apply_on(
+                &path,
+                request,
+                &Env {
+                    nonce: nonce.get(),
+                    ..env()
+                },
+                LOCK,
+                &host,
+            )
         };
-        let agent_runtime::journal::Effect::Persisted { intent } = close.effect else {
-            panic!()
+        let launch = |checkout: &Path, repo: Option<&str>| {
+            let mut r = launch_fields("KEN-A");
+            r.repo = repo.map(str::to_owned);
+            r.mail_root = checkout.display().to_string();
+            Request::LaunchLane(Box::new(r))
         };
-        assert_eq!(
-            apply_on(&path, &probe, &env(), LOCK, &host)
-                .unwrap_err()
-                .key(),
-            "launch-overlap"
+        let probe = |repo: Option<&str>| {
+            serde_json::from_value(
+                json!({"op":"admit-paths", "item":"KEN-C", "repo":repo, "paths":["src/shared.rs"]}),
+            )
+            .unwrap()
+        };
+        let move_to_b = launch(&destination, Some("o/b"));
+        assert!(
+            matches!(op(&move_to_b), Err(Error::LaunchOverlap { holder, .. }) if holder == "KEN-B")
         );
-        let widen: Request = serde_json::from_value(json!({
-            "op": "admit-paths", "item": "KEN-H", "paths": ["src/other.rs"]
+        assert_eq!(lane(&path, "KEN-A").mail_root.as_deref(), source.to_str());
+        let closed = intent_id(&op(&close("KEN-B")).unwrap());
+        op(&outcome(&closed, Outcome::Confirmed)).unwrap();
+
+        let launched = intent_id(&op(&move_to_b).unwrap());
+        for repo in [None, Some("O/A"), Some("o/b")] {
+            assert!(
+                matches!(op(&probe(repo)), Err(Error::LaunchOverlap { holder, .. }) if holder == "KEN-A")
+            );
+        }
+        assert!(op(&probe(Some("o/c"))).is_ok());
+        op(&outcome(&launched, Outcome::Failed)).unwrap();
+        let original = lane(&path, "KEN-A");
+        assert_eq!(original.repo, None);
+        assert_eq!(original.mail_root.as_deref(), source.to_str());
+        assert!(op(&probe(Some("o/b"))).is_ok());
+        let retry = intent_id(
+            &op(&launch(
+                Path::new(original.mail_root.as_deref().unwrap()),
+                None,
+            ))
+            .unwrap(),
+        );
+        op(&outcome(&retry, Outcome::Failed)).unwrap();
+        assert!(
+            matches!(op(&probe(None)), Err(Error::LaunchOverlap { holder, .. }) if holder == "KEN-A")
+        );
+
+        let launched = intent_id(&op(&move_to_b).unwrap());
+        let Request::RecordOutcome(mut superseded) = outcome(&launched, Outcome::Failed) else {
+            unreachable!();
+        };
+        superseded.observation = Some(json!({"cause": "superseded-by-close"}));
+        op(&Request::RecordOutcome(superseded)).unwrap();
+        for repo in [None, Some("o/b")] {
+            assert!(
+                matches!(op(&probe(repo)), Err(Error::LaunchOverlap { holder, .. })
+                if holder == "KEN-A")
+            );
+        }
+        let keep = serde_json::from_value(json!({
+            "op":"close-owned-resources", "item":"KEN-A",
+            "no_landing":{"reason":"restart-recovery","source":"fixture"}
         }))
         .unwrap();
-        assert_eq!(
-            apply_on(&path, &widen, &env(), LOCK, &host)
-                .unwrap_err()
-                .key(),
-            "lane-close-open"
+        let closing = intent_id(&op(&keep).unwrap());
+        op(&outcome(&closing, Outcome::Failed)).unwrap();
+        assert!(matches!(
+            op(&probe(Some("o/b"))),
+            Err(Error::LaunchOverlap { .. })
+        ));
+        let closing = intent_id(&op(&keep).unwrap());
+        op(&outcome(&closing, Outcome::Confirmed)).unwrap();
+        assert!(op(&probe(Some("o/b"))).is_ok());
+        assert!(matches!(op(&probe(None)), Err(Error::LaunchOverlap { .. })));
+
+        let launched = intent_id(&op(&move_to_b).unwrap());
+        op(&outcome(&launched, Outcome::Confirmed)).unwrap();
+        assert!(op(&probe(None)).is_ok());
+        assert!(
+            matches!(op(&probe(Some("o/b"))), Err(Error::LaunchOverlap { holder, .. }) if holder == "KEN-A")
         );
-        apply_on(
-            &path,
-            &outcome(&intent.id, Outcome::Confirmed),
-            &env(),
-            LOCK,
-            &host,
-        )
-        .unwrap();
-        assert_eq!(fleet(&path).lanes[0].status, LaneStatus::Stopped);
-        assert_eq!(
-            apply_on(&path, &probe, &env(), LOCK, &host)
-                .unwrap_err()
-                .key(),
-            "launch-overlap"
-        );
-        let id = intend(&path, &super::super::testing::close("KEN-H"));
-        run(&path, &outcome(&id, Outcome::Confirmed)).unwrap();
-        assert!(apply_on(&path, &probe, &env(), LOCK, &host).is_ok());
     }
 
     #[test]

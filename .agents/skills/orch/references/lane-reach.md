@@ -70,6 +70,10 @@ Stop a lane for mail that cannot wait only where [lane-directive.md § Recovery 
 
 ## Lane close
 
+For a surface-2 lane use [Native close](#native-close).
+
+A close held with `cloud-observation-owed` keeps its paths while the cloud session may still publish. Verify the source session and any pending create through the cloud service. Once the writer is absent or cannot publish, record the close intent's `confirmed` outcome through `record-outcome`, with the verified observation.
+
 The runtime's close is the `close-lane` request. Write it with the harness file tool, then run it:
 
 ```json
@@ -205,8 +209,14 @@ The watch closes a merged hosted lane, and a parked or stopped record whose trac
 
 On the surfaces of [oversee.md § 1](../workflows/oversee.md#1-resolve-the-launch-surface):
 
-- Surface 2 uses its native close, then sets its lane record `done`. The runtime's close stops only a harness its own launch recorded.
+- Surface 2 uses [Native close](#native-close).
 - Surface 3 continues in the overseer session and has no separate session or lane record to close.
+
+### Native close
+
+Before asking the native launcher to stop or archive a lane, submit `record-surface-lane` with `step: close` and the `item`. Use `keep: true` to hold its checked paths for recovery, or `park: true` to release them after confirmed park. A full close releases them after confirmed absence.
+
+Use the returned `intent.id` to merge the observation through [Lane record](lane-launch.md#lane-record). Include `intent_id`, `outcome` and `evidence`. A live or unreadable session leaves an `unconfirmed` outcome and keeps the claim. A refused stop leaves the prior claim standing.
 
 ## Per harness
 

@@ -633,6 +633,25 @@ pub(crate) struct CloseFiles {
     pub append_only: Vec<String>,
 }
 
+/// The retry binding and optional retained source claim of a pending launch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PreviousFiles {
+    pub binding: Document,
+    pub repo: Option<String>,
+    pub claim: Option<CloseFiles>,
+}
+
+/// The provider evidence a persisted close uses to stop the current writer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HostedClose {
+    pub provider: String,
+    pub harness: String,
+    pub mail_root: Option<String>,
+    pub unsettled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writer_exited: bool,
+}
+
 impl LaneStatus {
     /// The status word as the file holds it.
     pub fn word(self) -> &'static str {
@@ -1273,6 +1292,8 @@ pub struct LaneMembers {
     /// as done.
     pub close: Option<CloseGround>,
     pub(crate) close_files: Option<CloseFiles>,
+    pub(crate) previous_files: Option<PreviousFiles>,
+    pub(crate) hosted_close: Option<HostedClose>,
     /// The merge cycle a close writes on its lane when it confirms.
     pub cycle: Option<CycleRow>,
     /// The landing a close gave up, written as its fleet-log row when it
@@ -1294,6 +1315,8 @@ impl LaneMembers {
             exclude_account: field(path, row, "exclude_account")?,
             close: field(path, row, "close")?,
             close_files: field(path, row, "close_files")?,
+            previous_files: field(path, row, "previous_files")?,
+            hosted_close: field(path, row, "hosted_close")?,
             cycle: field(path, row, "cycle")?,
             disposed: field(path, row, "disposed")?,
             observed_status: field(path, row, "observed_status")?,
@@ -1310,6 +1333,8 @@ impl LaneMembers {
         put(row, "exclude_account", self.exclude_account.as_ref())?;
         put(row, "close", self.close.as_ref())?;
         put(row, "close_files", self.close_files.as_ref())?;
+        put(row, "previous_files", self.previous_files.as_ref())?;
+        put(row, "hosted_close", self.hosted_close.as_ref())?;
         put(row, "cycle", self.cycle.as_ref())?;
         put(row, "disposed", self.disposed.as_ref())?;
         put(row, "observed_status", self.observed_status.as_ref())

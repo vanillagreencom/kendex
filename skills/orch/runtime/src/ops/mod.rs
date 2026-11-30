@@ -324,6 +324,20 @@ pub fn outcome_applied(written: OutcomeWritten) -> Result<Applied> {
     })
 }
 
+/// An outcome from a checked fleet transition inside its store write.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the managed and native dispatchers share this fleet journal transition"
+)]
+fn record_fleet_outcome(
+    path: &Path,
+    doc: &mut Document,
+    request: &RecordOutcome,
+    env: &Env,
+) -> Result<OutcomeWritten> {
+    journal::record_outcome(path, doc, request, env, outcome_arm)
+}
+
 /// The command's reply to an adoption.
 pub fn adoption_applied(adopted: ControllerAdopted) -> Applied {
     Applied {
@@ -550,6 +564,31 @@ pub(crate) fn with_file_lock<T>(
     run: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     record::locked(&occupancy::launch_lock_base(path), locking, run)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the checked close observation commits through the same fleet journal and launch lock"
+)]
+pub(crate) fn apply_observed_close(
+    path: &Path,
+    request: &CloseOwnedResources,
+    observed: &Lane,
+    env: &Env,
+    locking: Locking,
+    host: &Host,
+) -> Result<Applied> {
+    target_kind(path, &Request::CloseOwnedResources(request.clone()))?;
+    with_file_lock(path, locking, || {
+        let report = journal::commit(path, locking, &|| {}, |doc| {
+            state::queue_read(path, doc)?;
+            lane::close_owned_resources(path, doc, request, env, host, Some(observed))
+        })?;
+        Ok(Applied {
+            kind: Kind::Fleet,
+            report: Report::CloseOwnedResources(Box::new(report)),
+        })
+    })
 }
 
 #[allow(
@@ -811,11 +850,26 @@ pub fn fleet_transition(
             path, doc, r, env,
         )?))),
         Request::CloseOwnedResources(r) => Ok(Report::CloseOwnedResources(Box::new(
-            lane::close_owned_resources(path, doc, r, env, host()?)?,
+            lane::close_owned_resources(path, doc, r, env, host()?, None)?,
         ))),
-        Request::RecordOutcome(r) => Ok(Report::RecordOutcome(Box::new(OutcomeRecorded::of(
-            journal::record_outcome(path, doc, r, env, outcome_arm)?,
-        )?))),
+        Request::RecordOutcome(r) => {
+            let (_, intent) = journal::find_intent(path, doc, &r.intent_id)?;
+            if intent
+                .extra
+                .get(lane::NATIVE_SURFACE)
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Err(agent_runtime::Error::refused(
+                    "surface-intent",
+                    &[("item", &intent.target)],
+                )
+                .into());
+            }
+            Ok(Report::RecordOutcome(Box::new(OutcomeRecorded::of(
+                record_fleet_outcome(path, doc, r, env)?,
+            )?)))
+        }
         Request::RecordPhase(r) => Ok(Report::RecordPhase(Box::new(lane::record_phase(
             path, doc, r,
         )?))),

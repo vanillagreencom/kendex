@@ -1519,6 +1519,9 @@ pub(super) fn launch_lane(
     let intents = intents(path, doc)?;
     let position = lanes.iter().position(|l| l.item == r.item);
     let record = position.map(|index| &lanes[index]);
+    if let Some(standing) = record {
+        managed_only(standing)?;
+    }
     if let Some(lane) = record
         && let Some(id) = record::field::<String>(path, &lane.extra, state::FILE_HANDOFF)?
     {
@@ -1654,7 +1657,7 @@ pub(super) fn launch_lane(
         read_only,
         heartbeat: None,
     };
-    let (judged, checkout_common) = match admission::judge_launch(
+    let mut judged = match admission::judge_launch(
         path,
         &lanes,
         &intents,
@@ -1663,11 +1666,8 @@ pub(super) fn launch_lane(
         env,
         host,
     )? {
-        admission::LaunchJudgement::First(mut judged) => {
-            let common = judged.checkout_common.take();
-            (Some(judged), common)
-        }
-        admission::LaunchJudgement::Relaunch(common) => (None, common),
+        admission::LaunchJudgement::First(judged)
+        | admission::LaunchJudgement::Relaunch(judged) => judged,
         // A join opens no lane record, launch intent, slot or account.
         admission::LaunchJudgement::Join(join) => {
             let lane = admission::join(path, doc, &candidate, join, env, host)?;
@@ -1678,6 +1678,7 @@ pub(super) fn launch_lane(
             })));
         }
     };
+    let checkout_common = judged.checkout_common.take();
     // The account's room, judged before the cap; a relaunch is judged with
     // its own record's charge left out, and a `done` record's next phase as
     // the first launch it is (a `done` record charges nothing to leave out).
@@ -1723,7 +1724,9 @@ pub(super) fn launch_lane(
         None => String::new(),
     };
     let tier = Tier::of(&brief, cloud);
-    if let (Some(judged), Some(requested)) = (&judged, tier.tier) {
+    if relaunch.is_none()
+        && let Some(requested) = tier.tier
+    {
         admission::tier_judged(
             &r.item,
             requested,
@@ -1733,6 +1736,9 @@ pub(super) fn launch_lane(
         )?;
     }
     let at = env.iso();
+    let previous_files = relaunch
+        .map(|index| previous_files(path, lane_doc_mut(path, doc, index)?, &lanes[index]))
+        .transpose()?;
     let index = match position {
         Some(index) => {
             // The relaunch patch: what this launch knows, over a record that
@@ -1820,9 +1826,10 @@ pub(super) fn launch_lane(
             record::delete(lane, "wall_slot");
             close_capacity_wait(path, lane, &at)?;
             unpark(path, lane, index, &at)?;
-            if let Some(judged) = &judged {
-                admission::record(path, doc, index, judged)?;
-            }
+            let unbounded = relaunch.is_some()
+                && (lanes[index].extra.contains_key(state::UNBOUNDED)
+                    || (!judged.touched.is_empty() && lanes[index].admitted_paths().is_none()));
+            admission::record(path, doc, index, &judged, unbounded)?;
             index
         }
         None => {
@@ -1852,15 +1859,14 @@ pub(super) fn launch_lane(
                 r,
                 host,
             );
-            if let Some(judged) = &judged {
-                admission::record(path, doc, index, judged)?;
-            }
+            admission::record(path, doc, index, &judged, false)?;
             index
         }
     };
     let mut intent = new_intent(EffectOp::LaunchSession, &r.item, env)?;
     LaneMembers {
         lane_since: Some(at),
+        previous_files,
         selection: Some(r.selection(position.is_some(), class)),
         exclude_account: r
             .exclude_account
@@ -1875,6 +1881,96 @@ pub(super) fn launch_lane(
         effect: Effect::Persisted { intent },
         admission,
     })))
+}
+
+// Restore the route a default retry reads without rolling back session or
+// resource observations from the attempted launch.
+const RETRY_BINDING: &[&str] = &[
+    "repo",
+    "tracker",
+    "host",
+    "kind",
+    "checkout",
+    "mail_root",
+    "mail_root_confirmed",
+    CHECKOUT_COMMON,
+    "surface",
+    "harness",
+    "account",
+    "home",
+    "home_implicit",
+    "model",
+    "effort",
+    "session_id",
+    "window",
+    "over_cap",
+    "refresh",
+    "touched",
+    "in_scope",
+    state::TOUCHED_EXCLUDED,
+    state::UNBOUNDED,
+    state::UNSTARTED,
+];
+
+fn previous_files(path: &Path, row: &Document, lane: &Lane) -> Result<state::PreviousFiles> {
+    let claim = if lane.file_hold(path)? == Some(state::FileHold::Retained) {
+        let include = lane
+            .touched_paths()
+            .ok_or_else(|| Error::TouchedUnreadable {
+                item: lane.item.clone(),
+                read: "touched",
+                cause: "retained-set-unnamed".into(),
+            })?;
+        Some(state::CloseFiles {
+            files: state::CheckedFiles::Paths {
+                include: include.to_vec(),
+                exclude: lane.touched_excluded().unwrap_or_default().to_vec(),
+            },
+            retain: true,
+            append_only: lane.in_scope.clone().unwrap_or_default(),
+        })
+    } else {
+        None
+    };
+    Ok(state::PreviousFiles {
+        binding: RETRY_BINDING
+            .iter()
+            .filter_map(|&key| row.get(key).map(|value| (key.to_owned(), value.clone())))
+            .collect(),
+        repo: lane.repo.clone(),
+        claim,
+    })
+}
+
+fn restore_files(lane: &mut Document, previous: Option<&state::PreviousFiles>) -> Result<()> {
+    record::delete(lane, state::FILE_HANDOFF);
+    record::delete(lane, state::FILE_HOLD);
+    if let Some(previous) = previous {
+        let same = admission::same_repo(
+            previous.repo.as_deref(),
+            lane.get("repo").and_then(Value::as_str),
+            None,
+        );
+        // A failed retry without a source claim keeps the current attempt's
+        // pending-root and unstarted observations on the same repository.
+        if !same || previous.claim.is_some() || native_record(lane) {
+            for &key in RETRY_BINDING {
+                if let Some(value) = previous.binding.get(key) {
+                    record::set(lane, key, value.clone());
+                } else {
+                    record::delete(lane, key);
+                }
+            }
+        }
+        if previous.claim.is_some() {
+            record::set(
+                lane,
+                state::FILE_HOLD,
+                serde_json::to_value(state::FileHold::Retained)?,
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(crate) const WALL_RESERVATION: &str = "wall-relaunch";
@@ -2131,6 +2227,7 @@ pub(super) fn close_owned_resources(
     r: &CloseOwnedResources,
     env: &Env,
     host: &Host,
+    observed_exited: Option<&Lane>,
 ) -> Result<CloseRequested> {
     let lanes = lanes(path, doc)?;
     let lane = lanes
@@ -2140,12 +2237,18 @@ pub(super) fn close_owned_resources(
         .ok_or_else(|| Error::LaneMissing {
             item: r.item.clone(),
         })?;
+    managed_only(&lane)?;
     if lane.status == LaneStatus::Done {
         return Err(Error::LaneDone {
             item: r.item.clone(),
         });
     }
-    let open = journal::intents_matching(path, doc, Intent::open)?;
+    let all_intents = intents(path, doc)?;
+    let open: Vec<_> = all_intents
+        .iter()
+        .filter(|intent| intent.open())
+        .cloned()
+        .collect();
     refuse_other_close(path, &open, &r.item, r.kind())?;
     match open_intent(&open, EffectOp::CloseResources, &r.item)? {
         Standing::Clear => {}
@@ -2178,6 +2281,16 @@ pub(super) fn close_owned_resources(
     };
     let ground = close_ground(&lane, r, host)?;
     let close_files = admission::close_files(path, &lanes, &open, &lane, &ground, env, host)?;
+    let mut hosted_close = hosted_close(path, &lane, &all_intents)?;
+    if let Some(plan) = &mut hosted_close {
+        plan.writer_exited |= !plan.unsettled
+            && observed_exited.is_some_and(|observed| {
+                observed.session_since == lane.session_since
+                    && observed.host == lane.host
+                    && observed.launch == lane.launch
+                    && observed.harness == lane.harness
+            });
+    }
     let mut intent = new_intent(EffectOp::CloseResources, &r.item, env)?;
     reserve_wall_slot(
         path,
@@ -2192,6 +2305,7 @@ pub(super) fn close_owned_resources(
         lane_since: lane.session_since.clone(),
         close: Some(ground),
         close_files,
+        hosted_close,
         cycle: r.cycle.clone(),
         disposed: r.disposed.clone(),
         ..LaneMembers::default()
@@ -2202,6 +2316,65 @@ pub(super) fn close_owned_resources(
         lane,
         effect: Effect::Persisted { intent },
     })
+}
+
+pub(crate) fn hosted_close(
+    path: &Path,
+    lane: &Lane,
+    intents: &[Intent],
+) -> Result<Option<state::HostedClose>> {
+    let Some(provider) = lane.mail_host().filter(|_| lane.provider_hosted()) else {
+        return Ok(None);
+    };
+    let handoff = record::field::<String>(path, &lane.extra, state::FILE_HANDOFF)?;
+    if !lane.status.in_flight() && handoff.is_none() && !lane.exits_in_window() {
+        return Ok(None);
+    }
+    let launch = intents.iter().rev().find(|intent| {
+        intent.target == lane.item
+            && intent.op == EffectOp::LaunchSession
+            && (handoff.as_deref() == Some(intent.id.as_str())
+                || (handoff.is_none()
+                    && lane.session_since.as_deref() == Some(intent.created_at.as_str())))
+    });
+    let selection = launch
+        .map(|intent| LaneMembers::of(path, intent))
+        .transpose()?
+        .and_then(|members| members.selection);
+    let harness = selection
+        .map(|selection| selection.harness)
+        .or_else(|| lane.harness.clone())
+        .unwrap_or_default();
+    let phase = launch.and_then(|intent| intent.phase.as_ref());
+    // These provider steps provision the sandbox. The launch records a
+    // later phase before it can dispatch the harness in it.
+    let writer_not_asked = handoff.is_some()
+        && matches!(phase, Some(Phase::Preparing { step, .. })
+            if matches!(step.as_str(), "host-start" | "host-create" | "host-wait"));
+    let launch_root = match phase {
+        Some(Phase::Preparing { step, at })
+            if step == "host-exec" && at != provider && Path::new(at).is_absolute() =>
+        {
+            Some(at.clone())
+        }
+        Some(Phase::Opening { opening }) => opening.hosted_mail_root.clone(),
+        Some(phase) => phase
+            .opened()
+            .and_then(|value| value.hosted_mail_root.clone()),
+        None => None,
+    };
+    let mail_root = launch_root.or_else(|| {
+        crate::watch::hosted::mail_root(lane)
+            .ok()
+            .map(str::to_owned)
+    });
+    Ok(Some(state::HostedClose {
+        provider: provider.to_owned(),
+        harness,
+        mail_root,
+        unsettled: handoff.is_some(),
+        writer_exited: writer_not_asked,
+    }))
 }
 
 /// A repeated close's landing on the open close it reconciles: a merge
@@ -2693,7 +2866,11 @@ pub(super) fn record_launch_outcome(
     index: usize,
     recorded: &mut TargetMoved,
 ) -> Result<()> {
-    let selection = LaneMembers::of(path, intent)?.selection;
+    let LaneMembers {
+        selection,
+        previous_files,
+        ..
+    } = LaneMembers::of(path, intent)?;
     let members = LaneOutcome::of(path, r)?;
     match r.outcome {
         Outcome::Confirmed => {
@@ -2826,11 +3003,6 @@ pub(super) fn record_launch_outcome(
                 == Some("superseded-by-close");
             if superseded {
                 record::set(lane, state::FILE_HANDOFF, intent.id.as_str());
-            } else if !matches!(
-                record::field(path, lane, state::FILE_HOLD)?,
-                Some(state::FileHold::Retained)
-            ) {
-                record::delete(lane, state::FILE_HOLD);
             }
             if pane_gone && pane_only {
                 record::set(lane, "launch", Value::Null);
@@ -2845,6 +3017,9 @@ pub(super) fn record_launch_outcome(
                 .is_some_and(|s| s == state::STANDING)
             {
                 record::set(lane, state::SANDBOX, state::STANDING);
+            }
+            if !superseded {
+                restore_files(lane, previous_files.as_ref())?;
             }
             recorded.lane = Some(Box::new(lane_at(path, doc, index)?));
         }
@@ -3067,8 +3242,13 @@ pub(super) fn record_close_outcome(
             });
             let standing = lanes(path, doc)?.swap_remove(index);
             let hosted = standing.provider_hosted();
+            let handed_off = standing.extra.contains_key(state::FILE_HANDOFF);
+            let previous = if handed_off {
+                admission::previous_files(path, &standing, &intents(path, doc)?)?
+            } else {
+                None
+            };
             let lane = lane_doc_mut(path, doc, index)?;
-            record::delete(lane, state::FILE_HANDOFF);
             if !matches!(record::field(path, lane, WALL_TRANSFER)?, Some(WallTransfer::Closing(id)) if id == intent.id)
             {
                 end_wall_transfer(lane);
@@ -3081,7 +3261,10 @@ pub(super) fn record_close_outcome(
                     ..
                 }) => {
                     record::set(lane, "status", LaneStatus::Stopped.word());
-                    if let Some(files) = &members.close_files {
+                    let parking = park.is_some() || standing.extra.contains_key(state::PARK_OWED);
+                    if handed_off && !parking {
+                        restore_files(lane, previous.as_ref())?;
+                    } else if let Some(files) = &members.close_files {
                         if files.retain {
                             admission::retain_files(path, lane, &standing, &files.files)?;
                         } else {
@@ -3127,6 +3310,7 @@ pub(super) fn record_close_outcome(
                 )
                 | None => {
                     record::set(lane, "status", LaneStatus::Done.word());
+                    record::delete(lane, state::FILE_HANDOFF);
                     record::delete(lane, state::FILE_HOLD);
                     record::delete(lane, state::PARK_FILES);
                     sandbox_ended(lane);
@@ -3196,16 +3380,26 @@ pub(super) fn record_close_outcome(
     Ok(())
 }
 
-/// The record of a lane a harness's own launcher runs, surface 2 or 3: no
-/// tmux pane, so no lane operation reads or writes it. `create` adds the
-/// whole record after the item's first launch; `merge` replaces the fields
-/// the file names on the standing record. A tmux lane is the lane
-/// operations' own, and either step refuses `surface-lane` on one.
+/// The native launcher records its preparation or close before acting and
+/// submits its observation against that intent. Metadata merges stand alone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum RecordSurfaceLane {
-    Create { lane: Value },
-    Merge { item: String, file: PathBuf },
+    Create {
+        lane: Value,
+        checkout: PathBuf,
+    },
+    Close {
+        item: String,
+        #[serde(default)]
+        keep: bool,
+        #[serde(default)]
+        park: bool,
+    },
+    Merge {
+        item: String,
+        file: PathBuf,
+    },
 }
 
 fn surface_refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
@@ -3219,13 +3413,68 @@ fn tmux_refused(item: &str, record: &Value) -> Result<()> {
         .get("surface")
         .and_then(Value::as_str)
         .unwrap_or("tmux");
-    if surface == "tmux" {
+    if !native_surface(Some(surface)) {
         return Err(surface_refused(
             "surface-lane",
             &[("item", item), ("surface", surface)],
         ));
     }
     Ok(())
+}
+
+fn managed_only(lane: &Lane) -> Result<()> {
+    if let Some(surface) = lane
+        .surface
+        .as_deref()
+        .filter(|surface| native_surface(Some(surface)))
+    {
+        return Err(surface_refused(
+            "surface-lane",
+            &[("item", &lane.item), ("surface", surface)],
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn native_record(row: &Document) -> bool {
+    native_surface(row.get("surface").and_then(Value::as_str))
+}
+
+pub(super) fn native_surface(surface: Option<&str>) -> bool {
+    surface.is_some_and(|surface| !matches!(surface, "" | "tmux" | "cloud"))
+}
+
+pub(super) fn checked_lane_field(row: &Document, key: &str) -> bool {
+    let claim = matches!(
+        key,
+        state::FILE_HOLD | state::FILE_HANDOFF | state::PARK_FILES | NATIVE_SURFACE
+    );
+    let scope = matches!(
+        key,
+        "repo"
+            | "tracker"
+            | "read_only"
+            | "touched"
+            | state::TOUCHED_EXCLUDED
+            | "in_scope"
+            | state::UNBOUNDED
+    );
+    claim
+        || (scope && row.contains_key(state::FILE_HOLD))
+        || (native_record(row)
+            && (scope
+                || (key == "session_id"
+                    && row.get(NATIVE_SURFACE).and_then(Value::as_bool) == Some(true))
+                || matches!(
+                    key,
+                    "status"
+                        | "surface"
+                        | "session_since"
+                        | "launch"
+                        | "host"
+                        | "mail_root"
+                        | "checkout"
+                )))
 }
 
 fn obligation_held(item: &str, stated: &Value) -> Result<()> {
@@ -3252,24 +3501,85 @@ fn lane_index(doc: &Document, item: &str) -> Option<usize> {
         })
 }
 
+pub(crate) const NATIVE_SURFACE: &str = "native_surface";
+const NATIVE_PARK: &str = "native_park";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeObservation {
+    intent_id: String,
+    outcome: Outcome,
+    evidence: String,
+    session_id: Option<String>,
+    mail_root: Option<PathBuf>,
+}
+
 pub(crate) fn record_surface_lane(
     path: &Path,
     doc: &mut Document,
     r: &RecordSurfaceLane,
+    env: &Env,
+    host: &Host,
 ) -> Result<Value> {
     match r {
-        RecordSurfaceLane::Create { lane } => {
+        RecordSurfaceLane::Create { lane, checkout } => {
             let read: Lane = serde_json::from_value(lane.clone())
                 .map_err(|e| surface_refused("lane-invalid", &[("cause", &e.to_string())]))?;
             tmux_refused(&read.item, lane)?;
             obligation_held(&read.item, lane.get("obligation").unwrap_or(&Value::Null))?;
-            if lane_index(doc, &read.item).is_some() {
-                return Err(surface_refused("lane-standing", &[("item", &read.item)]));
+            prepare_native(path, doc, lane, read, checkout, env, host)
+        }
+        RecordSurfaceLane::Close { item, keep, park } => {
+            if *keep && *park {
+                return Err(surface_refused("close-kind-differs", &[("item", item)]));
             }
-            let rows = record::array_mut(path, doc, "lanes")?;
-            rows.push(lane.clone());
-            let pointer = format!("/lanes/{}", rows.len() - 1);
-            Ok(json!({"step": "create", "pointer": pointer, "value": lane}))
+            let index =
+                lane_index(doc, item).ok_or_else(|| Error::LaneMissing { item: item.clone() })?;
+            let lanes = lanes(path, doc)?;
+            let lane = &lanes[index];
+            tmux_refused(item, &serde_json::to_value(lane)?)?;
+            if lane.status == LaneStatus::Done {
+                return Err(Error::LaneDone { item: item.clone() });
+            }
+            let intents = intents(path, doc)?;
+            if let Some(intent) = journal::open_intent(&intents, EffectOp::CloseResources, item)? {
+                let members = LaneMembers::of(path, &intent)?;
+                let keeping = matches!(members.close, Some(CloseGround::NoLanding { .. }));
+                let parked = intent.extra.get(NATIVE_PARK).and_then(Value::as_bool) == Some(true);
+                if parked != *park || keeping != (*keep || *park) {
+                    return Err(surface_refused("close-kind-differs", &[("item", item)]));
+                }
+                return native_result(path, doc, index, "close", &intent);
+            }
+            journal::no_open_intent(&intents, item)?;
+            let ground = if *keep || *park {
+                CloseGround::NoLanding {
+                    reason: "native-close".into(),
+                    source: "native".into(),
+                    interrupt: true,
+                    park: None,
+                }
+            } else {
+                CloseGround::Ended {
+                    source: "native".into(),
+                }
+            };
+            let mut intent = new_intent(EffectOp::CloseResources, item, env)?;
+            LaneMembers {
+                lane_since: lane.session_since.clone(),
+                close_files: admission::close_files(
+                    path, &lanes, &intents, lane, &ground, env, host,
+                )?,
+                close: Some(ground),
+                ..LaneMembers::default()
+            }
+            .write(&mut intent.extra)?;
+            record::set(&mut intent.extra, NATIVE_SURFACE, true);
+            if *park {
+                record::set(&mut intent.extra, NATIVE_PARK, true);
+            }
+            push_intent(path, doc, &intent)?;
+            native_result(path, doc, index, "close", &intent)
         }
         RecordSurfaceLane::Merge { item, file } => {
             let index =
@@ -3278,12 +3588,214 @@ pub(crate) fn record_surface_lane(
                 item,
                 &Value::Object(lane_doc_mut(path, doc, index)?.clone()),
             )?;
-            let mut merged = merge_lane(path, doc, item, super::store::one_value(file)?)?;
-            tmux_refused(item, &merged["value"])?;
+            let value = super::store::one_value(file)?;
+            if value.get("intent_id").is_some() {
+                let observation: NativeObservation = serde_json::from_value(value)?;
+                return settle_native(path, doc, item, index, observation, env);
+            }
+            let mut merged = merge_lane(path, doc, item, value)?;
             merged["step"] = json!("merge");
             Ok(merged)
         }
     }
+}
+
+fn prepare_native(
+    path: &Path,
+    doc: &mut Document,
+    row: &Value,
+    lane: Lane,
+    checkout: &Path,
+    env: &Env,
+    host: &Host,
+) -> Result<Value> {
+    let item = &lane.item;
+    let original = lane_index(doc, item);
+    let lanes = lanes(path, doc)?;
+    let intents = intents(path, doc)?;
+    if let Some(index) = original {
+        let standing = &lanes[index];
+        tmux_refused(item, &serde_json::to_value(standing)?)?;
+        if standing.status.in_flight() || standing.extra.contains_key(state::FILE_HANDOFF) {
+            return Err(surface_refused("lane-standing", &[("item", item)]));
+        }
+        if let Some(obligation) = row.get("obligation").filter(|v| !v.is_null())
+            && !obligation_binds(standing.extra.get("obligation"), obligation)
+        {
+            return Err(surface_refused("obligation-conflict", &[("item", item)]));
+        }
+    }
+    if lane.status != LaneStatus::Preparing
+        || !checkout.is_absolute()
+        || lane.host.is_some()
+        || lane.launch.is_some()
+        || lane.session_id.is_some()
+    {
+        return Err(surface_refused("surface-preparation", &[("item", item)]));
+    }
+    journal::no_open_intent(&intents, item)?;
+    let previous = original
+        .map(|i| &lanes[i])
+        .filter(|l| l.status != LaneStatus::Done);
+    let read_only = previous.map_or(lane.read_only, |standing| standing.read_only);
+    if read_only {
+        return Err(surface_refused(
+            "read-only-unconfined",
+            &[("item", item), ("cause", "native-launcher")],
+        ));
+    }
+    let candidate = Admission {
+        item,
+        tracker: lane.tracker.as_deref(),
+        repo: lane.repo.as_deref(),
+        brief_file: None,
+        repo_dir: None,
+        scope_range: None,
+        in_scope: lane.in_scope.as_deref().unwrap_or_default(),
+        paths: lane.touched_paths().unwrap_or_default(),
+        launch: admission::Launch::Native(checkout),
+        read_only: false,
+        heartbeat: None,
+    };
+    let (admission::LaunchJudgement::First(judged) | admission::LaunchJudgement::Relaunch(judged)) =
+        admission::judge_launch(path, &lanes, &intents, &candidate, previous, env, host)?
+    else {
+        unreachable!("native preparations do not join")
+    };
+    if judged.touched.is_empty() && previous.is_none_or(|l| l.touched_paths().is_none()) {
+        return Err(Error::TouchedUnreadable {
+            item: item.clone(),
+            read: "location",
+            cause: "location-unnamed".into(),
+        });
+    }
+    let prior_files = previous
+        .zip(original)
+        .map(|(standing, index)| previous_files(path, lane_doc_mut(path, doc, index)?, standing))
+        .transpose()?;
+    let at = env.iso();
+    let mut clean = row
+        .as_object()
+        .expect("lane decoded from a mapping")
+        .clone();
+    for key in [
+        state::FILE_HANDOFF,
+        state::FILE_HOLD,
+        state::PARK_FILES,
+        state::PARK_OWED,
+        "launch",
+        "parked",
+    ] {
+        record::delete(&mut clean, key);
+    }
+    record::set(&mut clean, "session_since", at.as_str());
+    record::set(&mut clean, NATIVE_SURFACE, true);
+    record::set(&mut clean, "checkout", checkout.display().to_string());
+    record::delete(&mut clean, "read_only");
+    record::set(
+        &mut clean,
+        "tracker",
+        candidate
+            .tracker
+            .or(previous.and_then(|l| l.tracker.as_deref()))
+            .map_or(Value::Null, Value::from),
+    );
+    if let Some(standing) = previous {
+        record::set(
+            &mut clean,
+            "launched_at",
+            string_or_null(&standing.launched_at),
+        );
+        if let Some(lineage) = standing.extra.get("obligation").filter(|v| !v.is_null()) {
+            record::set(&mut clean, "obligation", lineage.clone());
+        }
+        record::set(
+            &mut clean,
+            "carried",
+            serde_json::to_value(&standing.carried)?,
+        );
+    }
+    let rows = record::array_mut(path, doc, "lanes")?;
+    let index = original.unwrap_or(rows.len());
+    if index == rows.len() {
+        rows.push(Value::Object(clean));
+    } else {
+        rows[index] = Value::Object(clean);
+    }
+    admission::record(path, doc, index, &judged, true)?;
+    let mut intent = new_intent(EffectOp::LaunchSession, item, env)?;
+    LaneMembers {
+        lane_since: Some(at),
+        previous_files: prior_files,
+        ..LaneMembers::default()
+    }
+    .write(&mut intent.extra)?;
+    record::set(&mut intent.extra, NATIVE_SURFACE, true);
+    push_intent(path, doc, &intent)?;
+    native_result(path, doc, index, "create", &intent)
+}
+
+fn settle_native(
+    path: &Path,
+    doc: &mut Document,
+    item: &str,
+    index: usize,
+    observation: NativeObservation,
+    env: &Env,
+) -> Result<Value> {
+    let (_, intent) = journal::find_intent(path, doc, &observation.intent_id)?;
+    if intent.target != item
+        || intent.extra.get(NATIVE_SURFACE).and_then(Value::as_bool) != Some(true)
+    {
+        return Err(surface_refused("surface-intent", &[("item", item)]));
+    }
+    let launch = intent.op == EffectOp::LaunchSession;
+    if observation.outcome == Outcome::NotStarted
+        || observation.evidence.trim().is_empty()
+        || (launch
+            && observation.outcome == Outcome::Confirmed
+            && observation
+                .session_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty()))
+        || observation
+            .mail_root
+            .as_ref()
+            .is_some_and(|root| !root.is_absolute())
+        || (!launch && (observation.session_id.is_some() || observation.mail_root.is_some()))
+    {
+        return Err(surface_refused("surface-observation", &[("item", item)]));
+    }
+    let mut outcome = json!({ "intent_id": intent.id, "outcome": observation.outcome,
+        "session_id": observation.session_id, "observation": {"native": observation.evidence} });
+    if let Some(root) = observation.mail_root {
+        outcome["mail_root"] = json!(root);
+    }
+    let written = super::record_fleet_outcome(path, doc, &serde_json::from_value(outcome)?, env)?;
+    if written.recorded_now
+        && written.reconciled.is_none()
+        && observation.outcome == Outcome::Confirmed
+        && intent.extra.get(NATIVE_PARK).and_then(Value::as_bool) == Some(true)
+    {
+        let row = lane_doc_mut(path, doc, index)?;
+        record::set(row, "status", LaneStatus::Parked.word());
+        record::delete(row, state::FILE_HOLD);
+        record::delete(row, state::PARK_FILES);
+        sandbox_ended(row);
+    }
+    native_result(path, doc, index, "merge", &written.intent)
+}
+
+fn native_result(
+    path: &Path,
+    doc: &mut Document,
+    index: usize,
+    step: &str,
+    intent: &Intent,
+) -> Result<Value> {
+    Ok(
+        json!({"step": step, "pointer": format!("/lanes/{index}"), "value": lane_doc_mut(path, doc, index)?, "intent": intent}),
+    )
 }
 
 /// Whether a stated lineage may be written over the record's `known`: where
@@ -3324,6 +3836,13 @@ pub(crate) fn merge_lane(
     })?;
     let record = lane_doc_mut(path, doc, index)?;
     for (key, stated) in mapping {
+        if record.get(&key) != Some(&stated) && checked_lane_field(record, &key) {
+            return Err(super::records::owned_refusal(
+                &key,
+                "record-surface-lane",
+                "checked-lane-field",
+            ));
+        }
         if key == "obligation" {
             if stated.is_null() {
                 continue;
