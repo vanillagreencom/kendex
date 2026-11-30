@@ -6260,17 +6260,23 @@ fn report_completed_reads_the_window_and_excludes_unowned_and_late_merges() {
     assert!(!body.contains("[other/repo#14]"), "{body}");
     // A full first page makes the second page necessary. A refusal there
     // invalidates the window rather than publishing a partial completion list.
-    let full: Vec<_> = (100..200)
+    let mut full: Vec<_> = (100..200)
         .map(|n| pull(n, "other", "owner", "2026-10-01T07:00:00Z")["body"].clone())
         .collect();
+    full[0] = planted["repos/owner/repo/pulls/5"]["body"].clone();
     planted[&closed] = json!({"body": full});
-    planted[report_closed_page("owner/repo", 2)] = json!({"exit": 1, "stderr": "gh: HTTP 502"});
+    let second = report_closed_page("owner/repo", 2);
+    planted[&second] = json!({"exit": 1, "stderr": "gh: HTTP 502"});
     world.plant("gh.json", &planted);
     let body = report::render(&ctx, now).unwrap();
+    let completed = section(&body, "Completed");
     assert!(
-        body.contains("- Unread; source: GitHub; cause: ") && body.contains("github-read-failed"),
-        "{body}"
+        completed.contains("github-read-failed")
+            && completed.contains(&second)
+            && completed.contains("HTTP 502"),
+        "{completed}"
     );
+    assert!(!completed.contains("[owner/repo#5]"), "{completed}");
     // An overseer box whose owner asks cannot be listed, and a fleet record
     // that cannot be read, refuse the render.
     let real = ctx.settings.lane_mail_cli.clone();
