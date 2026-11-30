@@ -34,8 +34,8 @@
 //! roster line saying `unread`. A provider's `plan-ends` that names no
 //! calendar day is an end nobody can read: the row keeps its figures, is
 //! never picked, and is one `account-plan-end-invalid` line under the
-//! roster. The projection charges each account the lanes its caller counts
-//! live on it ([`FleetFacts`]) and the candidate lane beside them.
+//! roster. A launch projection charges every live lane and seated
+//! controller on the account ([`FleetFacts`]), plus the candidate.
 //!
 //! A provider's rows carry its seats (`seat=1`) and its words (`reserved`,
 //! `plan-ends`). The listing carries this machine's reading of an account
@@ -214,6 +214,8 @@ pub struct AccountRow {
     pub plan_ends: PlanEnd,
     pub reserved: bool,
     pub seat: bool,
+    /// Live lanes on the account across the provider's repositories.
+    provider_lanes: Option<u32>,
     /// The provider states Anthropic refuses the account's requests
     /// (`unified-status=rejected`): walled whatever its figures read
     /// ([`Reads::of`]).
@@ -353,6 +355,10 @@ impl AccountRow {
             },
             reserved: flag(raw, "reserved"),
             seat: flag(raw, "seat"),
+            provider_lanes: raw
+                .get("lanes")
+                .and_then(Value::as_u64)
+                .and_then(|count| count.try_into().ok()),
             rejected: string(raw, "unified_status").as_deref() == Some("rejected"),
             limit_resets: if harness == Harness::Claude {
                 raw.get("limit_resets")
@@ -891,6 +897,7 @@ fn resolve(
                     provider.rejected,
                 );
                 let admission = provider.raw.get("unified_status").cloned();
+                let provider_lanes = provider.provider_lanes;
                 let session = (!measures_declared)
                     .then(|| session_window(&provider))
                     .flatten()
@@ -903,6 +910,7 @@ fn resolve(
                 };
                 stands.reserved |= reserved;
                 stands.rejected |= rejected;
+                stands.provider_lanes = provider_lanes;
                 if let (Some(word), Value::Object(raw)) = (admission, &mut stands.raw) {
                     raw.entry("unified_status").or_insert(word);
                 }
@@ -1414,9 +1422,8 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// The projected room of one account on a window that can stop it: each
 /// plan window it spends and, for a launch, the 5-hour window, charged
 /// `S × burn`, one hour of burn per spender; the least room decides.
-/// `S` is the sessions that will spend it: the fleet's live lanes on the
-/// account and the candidate a launch places beside them, a lane or a
-/// controller. Each is charged one hour, since a reading is retaken within
+/// `S` counts live lanes, seated controllers and the candidate for either
+/// kind of launch. Each is charged one hour, since a reading is retaken within
 /// the hour and a session charged to a weekly reset would wall an account
 /// with days of room; a controller hands over at its own mark, so it never
 /// runs to a far reset on one account. `burn` is the window's burn
@@ -1434,15 +1441,8 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// lane launched or relaunched onto the account after the sample, which
 /// spent none of it, cannot dilute the per-lane burn the sample measured.
 ///
-/// On a seat each controller seated on it is one more spender at the
-/// sample, so the measured rate is shared with it. A seat holds nothing back
-/// from the lanes, so no worker sits idle beside a controller: a seated
-/// controller is never charged in a lane's `headroom`, and a worker on a
-/// seat is held to the bound as on any account. An overseer's choice
-/// charges each other controller seated on the account one hour as it
-/// charges its candidate (`burn × (1 + controllers)`), so an account the
-/// controllers there will spend is no room for one more. A
-/// controller whose own account reaches its mark is moved.
+/// Each seated controller also shares the measured rate. A running
+/// session's mark still uses the account's current reading.
 ///
 /// The selection score (`with_lane_selection_score`, `agent-runtime
 /// accounts pick`) is no charge: it is the least, over the projected
@@ -1488,26 +1488,13 @@ fn same_window(row: &AccountRow, binding: &Binding) -> bool {
         && row.rated_label().map(norm) == binding.label.as_deref().map(norm)
 }
 
-/// Who spends a window [`projection`] charges: the fleet's live lanes on
-/// the account, those of them live at the sample, the candidate about to
-/// join them, on a seat the controllers seated on it, and of those the
-/// controllers an overseer's choice charges beside its candidate.
+/// Sessions charged by the projection and the occupancy at the sample.
 #[derive(Clone, Copy)]
 struct Spenders {
-    claims: u32,
+    spending: u64,
+    lanes: u32,
     sampled: u32,
-    candidate: Candidate,
     seats: u32,
-    controllers: u32,
-}
-
-/// The session the launch question places on the account, charged beside
-/// the live lanes: none for the plain named reading.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Candidate {
-    None,
-    Lane,
-    Controller,
 }
 
 /// [`Projection`] of `row` on `binding`.
@@ -1518,17 +1505,16 @@ fn projection(
     burn_default: f64,
 ) -> Projection {
     let Spenders {
-        claims,
+        spending,
+        lanes,
         sampled,
-        candidate,
         seats,
-        controllers,
     } = *spenders;
     let seat = seats > 0;
     let share = if binding.bucket == "model" {
         1.0
     } else {
-        f64::from((sampled + seats).max(1))
+        (u64::from(sampled) + u64::from(seats)).max(1) as f64
     };
     let window = window_hours(&binding.bucket);
     let default = burn_default * 5.0 / window;
@@ -1537,17 +1523,12 @@ fn projection(
         .filter(|_| same_window(row, binding))
         .map(|rate| rate * 60.0 / share);
     let burn = match measured {
-        Some(share) if (claims > 0 || seat) && sampled > 0 => share,
-        Some(share) if claims > 0 || seat => share.max(default),
+        Some(share) if (lanes > 0 || seat) && sampled > 0 => share,
+        Some(share) if lanes > 0 || seat => share.max(default),
         Some(_) | None => default,
     };
-    let spending = match candidate {
-        Candidate::None => claims,
-        Candidate::Lane => claims + 1,
-        Candidate::Controller => claims + 1 + controllers,
-    };
     Projection {
-        headroom: 100.0 - binding.pct - f64::from(spending) * burn,
+        headroom: 100.0 - binding.pct - spending as f64 * burn,
         window: binding.clone(),
         burn,
     }
@@ -1762,6 +1743,11 @@ impl Judged {
         let number = figure;
         record.insert("word".to_owned(), Value::from(self.row.word().text()));
         record.insert("claims".to_owned(), Value::from(self.claims));
+        if let Some(count) = self.row.provider_lanes {
+            record.insert("lanes".to_owned(), Value::from(count));
+        } else {
+            record.insert("cross_repo_lanes".to_owned(), Value::from("unread"));
+        }
         record.insert("wall".to_owned(), self.wall.map_or(Value::Null, number));
         if let Some(binding) = &self.binding {
             record.insert(
@@ -1985,22 +1971,29 @@ impl PickAnswer {
             }
             PickAnswer::NoRecord => ("no-record", Value::Null),
             PickAnswer::CloudRepoUnset(j) => ("cloud-repo-unset", j.record()),
-            PickAnswer::Unjudged { cause } => ("unjudged", json!({"cause": cause})),
+            PickAnswer::Unjudged { cause } => {
+                let mut record = json!({"cause": cause});
+                // Orch's single-pick host refusal is a failed accounts read.
+                if cause.starts_with("account-unjudged step=host ") {
+                    record["cross_repo_lanes"] = json!("unread");
+                }
+                ("unjudged", record)
+            }
         };
         json!({"answer": answer, "exit": self.exit(), "record": record})
     }
 }
 
-/// What the judge reads beside the rows: the seats per account, from this
-/// machine's seat records and the provider's `seat=1` rows; the fleet's
-/// live charges per account, from this fleet's own records; and the
-/// accounts a `cloud-session` host may launch on.
+/// The seats from this machine's records and the provider's `seat=1`
+/// rows, and local lane charges from the fleet and recorded workers.
+/// Each launch charges those seats, the larger of the local and
+/// provider lane counts, and the candidate. A `cloud-session` host also
+/// supplies the accounts it may launch on.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FleetFacts {
     /// The controllers seated per canonical config dir ([`FleetFacts::seat`]).
     pub seats: BTreeMap<String, u32>,
-    /// The controllers other than the caller seated per canonical config
-    /// dir, which an overseer's choice charges ([`FleetFacts::seat`]).
+    /// The controllers other than the caller seated per canonical config dir.
     pub others: BTreeMap<String, u32>,
     pub charges: BTreeMap<String, u32>,
     /// The instant, as epoch seconds, each charged lane began spending on
@@ -2048,11 +2041,10 @@ impl FleetFacts {
 
 /// Judge one row for `req`: the one limit every pick, handoff mark and
 /// overseer mark is held to. The bound is the request's, or the setting,
-/// on every account: a seat, an account a controller sits on
-/// ([`FleetFacts::seat`]), holds nothing back from a worker. An overseer's
-/// own question reads no seat; its choice among accounts charges each
-/// other controller seated on an account as it charges the candidate, so
-/// overseers that walk together do not all land on one account.
+/// on every account. A lane or overseer launch charges the candidate plus
+/// every live lane and seated controller. The local lane count covers the
+/// fleet and recorded workers. The provider's count covers all its
+/// repositories and can overlap the local count, so use the larger one.
 fn judge(
     row: &AccountRow,
     req: &PickRequest,
@@ -2062,12 +2054,14 @@ fn judge(
     now: u64,
 ) -> Judged {
     let max = f64::from(req.bound().unwrap_or(settings.max_pct));
-    let claims = facts.charges.get(&row.canon).copied().unwrap_or(0);
+    let local_claims = facts.charges.get(&row.canon).copied().unwrap_or(0);
+    let claims = local_claims.max(row.provider_lanes.unwrap_or(0));
     // The lanes live at the reading's sample: the charged lanes that began
     // spending on the account at or before it. A reading with no sample
-    // age (a provider's row with no `observed-age`) is one lane's.
+    // age uses one local lane where present. The provider's extra lanes
+    // have no start time and are projected as arriving after the sample.
     let sampled = match row.usage_age_s {
-        None => 1,
+        None => u32::from(local_claims > 0),
         Some(age) => {
             let sample_at = now as f64 - age;
             facts.started.get(&row.canon).map_or(0, |starts| {
@@ -2089,30 +2083,18 @@ fn judge(
     };
     let wall = binding.as_ref().map(|b| b.pct);
     let pool = matches!(row.harness, Harness::Copilot | Harness::Pi);
-    let overseer_choice = req.for_overseer && req.lane.is_none() && !pool;
-    let controllers = if overseer_choice {
-        facts.others.get(&row.canon).copied().unwrap_or(0)
-    } else {
-        0
-    };
-    let seats = if overseer_choice {
-        controllers
-    } else if req.for_overseer || pool {
-        0
-    } else {
+    let seats = if launch || (!req.for_overseer && !pool) {
         facts.seats.get(&row.canon).copied().unwrap_or(0)
+    } else {
+        0
     };
     let seat = seats > 0;
+    let spending = u64::from(claims) + if launch { u64::from(seats) + 1 } else { 0 };
     let spenders = Spenders {
-        claims,
+        spending,
+        lanes: claims,
         sampled,
-        candidate: match (launch, req.for_overseer) {
-            (false, _) => Candidate::None,
-            (true, false) => Candidate::Lane,
-            (true, true) => Candidate::Controller,
-        },
         seats,
-        controllers,
     };
     let burn = f64::from(settings.burn_pct_per_hour);
     let project = |b: &Binding| projection(row, b, &spenders, burn);
@@ -2220,6 +2202,9 @@ fn judge(
     };
     let mut row = row.clone();
     row.state_end(today);
+    if let Some(raw) = row.raw.as_object_mut() {
+        raw.insert("spending_sessions".to_owned(), Value::from(spending));
+    }
     if let Some((age, bucket)) = stale.as_ref().filter(|_| !refused_relaunch) {
         // The stable key leads for the programs that read it; the reading's
         // own detail, such as a 429's refusal, follows.

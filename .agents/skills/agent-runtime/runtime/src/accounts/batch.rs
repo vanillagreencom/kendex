@@ -117,12 +117,8 @@ fn line_fields(text: &str) -> Map<String, Value> {
     fields
 }
 
-/// The line a provider's unreadable line still says: its account, its
-/// harness and its words (`plan-ends`, `reserved`, `seat`,
-/// `unified-status`), no figure. A reservation or a refusal is a fact of
-/// the account, so a measurement nobody can read never takes it away. None
-/// where the line names no account, no harness this parser reads, or no
-/// word.
+/// The account facts a line carries independently of usage: its words
+/// and its live lane count. Keep them even when usage goes unread.
 fn words_line(text: &str) -> Option<Line> {
     let fields = line_fields(text);
     let get = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or("");
@@ -130,8 +126,10 @@ fn words_line(text: &str) -> Option<Line> {
     Harness::parse(harness)?;
     let words: Vec<String> = PROVIDER_WORDS
         .iter()
-        .filter(|(key, _)| !get(key).is_empty())
-        .map(|(key, _)| format!("{key}={}", get(key)))
+        .map(|(key, _)| *key)
+        .chain(["lanes"])
+        .filter(|key| !get(key).is_empty())
+        .map(|key| format!("{key}={}", get(key)))
         .collect();
     if account.is_empty() || words.is_empty() {
         return None;
@@ -369,6 +367,13 @@ fn line_row(ctx: &Ctx, read: Line, host_pool: &str, through: &str) -> Value {
             words.insert(name.to_owned(), Value::from(value));
         }
     }
+    let lanes = get("lanes");
+    if !lanes.is_empty()
+        && lanes.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(count) = lanes.parse::<u32>()
+    {
+        words.insert("lanes".to_owned(), Value::from(count));
+    }
     let grant = grant || get("detail").starts_with("api-credit-");
     let pool = match harness {
         Harness::Pi if grant => "api-credit",
@@ -438,9 +443,8 @@ pub fn host_rows(ctx: &mut Ctx, text: &str, host_pool: &str) -> Vec<Value> {
     out
 }
 
-/// A provider's `accounts` answer read for its words alone: each line's
-/// words as a row of no reading, never its figures, for a pick the
-/// provider's figures do not judge.
+/// A provider's `accounts` answer read for its account facts alone, for a
+/// pick whose usage the provider does not measure.
 pub fn host_words(ctx: &mut Ctx, text: &str, host_pool: &str) -> Vec<Value> {
     text.lines()
         .filter_map(words_line)
@@ -533,8 +537,8 @@ fn read_batch(path: &Path) -> Result<String> {
 /// `supplied`), and judged on its current usage. The judge includes a
 /// Claude row's 5-hour figure beside its plan windows. The seats are the
 /// batch's own `seat=1` rows and this machine's seat records. The lanes
-/// are charged as every room reading here counts them, with no candidate
-/// charged. One entry per line, in order; a line nobody can read is its
+/// are charged by the same rule as a pick, with no candidate charged.
+/// One entry per line, in order; a line nobody can read is its
 /// entry's `unreadable` verdict with the field, never left out.
 pub fn judge(
     settings: &Env,
@@ -823,6 +827,109 @@ mod tests {
         assert_eq!(reply["record"]["burn_pct_per_lane_hour"], json!(5));
         assert_eq!(reply["record"]["projected_headroom_pct"], json!(6));
         assert_eq!(reply["answer"], json!("unmeasured"), "{reply}");
+    }
+
+    #[test]
+    fn a_pick_spreads_lanes_across_repositories() {
+        let settings = super::super::tests::settings();
+        let tokens = Judged::of(crate::settings::ACCOUNT_TOKEN_FILES_KEY, Ok(Vec::new()));
+        let (read, notes) = host(
+            "account=/h/.a\tharness=claude\tweekly-pct=20\tsession-5h-pct=40\tlanes=3\n\
+             account=/h/.b\tharness=claude\tweekly-pct=20\tsession-5h-pct=40\tlanes=0\n",
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        let rows: Vec<_> = read
+            .iter()
+            .map(|raw| AccountRow::parse(raw, &settings).unwrap())
+            .collect();
+        let req = PickRequest::new(Harness::Claude);
+        let reply = pick(&rows, &req, &FleetFacts::default(), &settings, &tokens, NOW).reply();
+        assert_eq!(reply["record"]["config_dir"], json!("/h/.b"), "{reply}");
+        assert_eq!(reply["record"]["lanes"], json!(0), "{reply}");
+    }
+
+    #[test]
+    fn a_lane_and_an_overseer_charge_the_same_live_sessions() {
+        let settings = super::super::tests::settings();
+        let tokens = Judged::of(crate::settings::ACCOUNT_TOKEN_FILES_KEY, Ok(Vec::new()));
+        let dir = "/h/.a";
+        // A single other controller, marked by either seat source. Where
+        // both sources see it, it is still just one session.
+        for (parse, flag, local_seat) in [
+            (host_rows as Parse, "\tseat=1", false),
+            (host_words as Parse, "", true),
+            (host_words as Parse, "\tseat=1", true),
+        ] {
+            let (read, notes) = host_through(
+                &format!(
+                    "account={dir}\tharness=claude\tweekly-pct=20\tsession-5h-pct=40\tlanes=2{flag}"
+                ),
+                parse,
+            );
+            assert!(notes.is_empty(), "{notes:?}");
+            let rows = [
+                local(dir, 20, json!([]), Some(40)),
+                AccountRow::parse(&read[0], &settings).unwrap(),
+            ];
+            let mut facts = FleetFacts::default();
+            let mut seats = crate::group::Seats::default();
+            if local_seat {
+                seats.others.insert(wall::canon(dir), 1);
+            }
+            facts.seat(&rows, &seats);
+            let ask = |for_overseer| {
+                let req = PickRequest {
+                    for_overseer,
+                    ..PickRequest::new(Harness::Claude)
+                };
+                pick(&rows, &req, &facts, &settings, &tokens, NOW).reply()["record"].clone()
+            };
+            let lane = ask(false);
+            let overseer = ask(true);
+            assert_eq!(
+                lane["projected_headroom_pct"], overseer["projected_headroom_pct"],
+                "lane: {lane}; overseer: {overseer}"
+            );
+            for record in [lane, overseer] {
+                assert_eq!(record["claims"], json!(2), "{record}");
+                assert_eq!(record["spending_sessions"], json!(4), "{record}");
+                assert_eq!(record["projected_headroom_pct"], json!(40), "{record}");
+            }
+        }
+    }
+
+    #[test]
+    fn host_lane_counts_overlap_local_charges_and_missing_counts_keep_them() {
+        let settings = super::super::tests::settings();
+        let tokens = Judged::of(crate::settings::ACCOUNT_TOKEN_FILES_KEY, Ok(Vec::new()));
+        let dir = "/h/.a";
+        let req = PickRequest::new(Harness::Claude);
+        let facts = FleetFacts {
+            charges: [(wall::canon(dir), 2)].into_iter().collect(),
+            ..FleetFacts::default()
+        };
+        for (field, count, claims, unread) in [
+            ("\tlanes=3", json!(3), 3, Value::Null),
+            ("\tlanes=1", json!(1), 2, Value::Null),
+            ("", Value::Null, 2, json!("unread")),
+            ("\tlanes=1.5", Value::Null, 2, json!("unread")),
+        ] {
+            let (read, notes) = host(&format!(
+                "account={dir}\tharness=claude\tweekly-pct=20\tsession-5h-pct=40{field}"
+            ));
+            assert!(notes.is_empty(), "{notes:?}");
+            let rows = [AccountRow::parse(&read[0], &settings).unwrap()];
+            let reply = pick(&rows, &req, &facts, &settings, &tokens, NOW).reply();
+            let record = &reply["record"];
+            assert_eq!(record["lanes"], count, "{field}: {reply}");
+            assert_eq!(record["claims"], json!(claims), "{field}: {reply}");
+            assert_eq!(record["cross_repo_lanes"], unread, "{field}: {reply}");
+            assert_eq!(
+                record["projected_headroom_pct"],
+                json!(60 - 5 * (claims + 1)),
+                "{field}: {reply}"
+            );
+        }
     }
 
     /// The pick over Fleet's lines, each case a pick the KEN-5803 review

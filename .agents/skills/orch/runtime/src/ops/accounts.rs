@@ -1,8 +1,8 @@
 //! orch's part of the account reading, which is agent-runtime's
 //! (`agent_runtime::accounts`): what only a fleet holds, passed to the one
 //! judge as arguments. Under a provider, the provider's rows, its seats
-//! (`seat=1`) and its words (`reserved`, `plan-ends`) are read through its
-//! `accounts` verb beside this machine's listing; the fleet's lanes charge
+//! (`seat=1`), lane counts and words (`reserved`, `plan-ends`) are read
+//! through its `accounts` verb beside this machine's listing; fleet lanes charge
 //! the accounts they run on, through the occupancy reader's identities,
 //! never a claim count, a relaunch naming the lane it replaces, whose
 //! charge is left out; a `cloud-session` host admits an account only where
@@ -110,12 +110,12 @@ impl Reads {
 }
 
 /// The parse of a provider's `accounts` answer a listing reads it through:
-/// its rows whole, or its words alone.
+/// its rows whole, or its account facts without usage.
 type Parse = fn(&mut Ctx, &str, &str) -> Vec<Value>;
 
 /// [`roster`] for a pick: an overseer's pick judged on this
 /// machine's listing (`host` local) still reads the configured
-/// provider's words, since a provider's reservation keeps an account from
+/// provider's account facts, since a provider's reservation keeps an account from
 /// every placement whoever's figures judge it. `accounts` is the account
 /// settings as [`Settings::accounts_now`] read them for this reading.
 fn roster_naming(
@@ -482,10 +482,12 @@ pub fn walk(
     Ok(walk::walk(&env(settings, &accounts), ground, &req, now)?)
 }
 
-/// The seats per account, this machine's seat records with the controller
-/// of the fleet's state file as the caller's own beside the provider's
-/// `seat=1` rows, and the fleet's live charges per account from its state
-/// file: every lane record
+/// The seats per account come from this machine's seat records and the
+/// provider's `seat=1` rows. Local lane charges come from this fleet's
+/// state and recorded workers. The judge charges either launch candidate
+/// alongside the seats and the larger of the local and provider lane
+/// counts. A missing provider count leaves the local charges in place.
+/// Every lane record
 /// charges its account while the occupancy reader proves its identity
 /// live, protects it unknown, or holds it preparing or reserved (a
 /// preparing launch the account its open selection names, none where it
