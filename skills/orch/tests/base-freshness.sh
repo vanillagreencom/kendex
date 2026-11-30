@@ -178,6 +178,7 @@ cat >"$TMP_ROOT/bin/lane-git" <<'STUB'
 args=("$@")
 while [[ "${1:-}" == -C || "${1:-}" == -c ]]; do shift 2; done
 case "${1:-}:${2:-}" in
+  version:*) echo 'git version 2.56.1'; exit 0 ;;
   remote:get-url)
     if [[ "${STUB_UNREAD_PUSH:-0}" == 1 ]]; then
       for arg in "$@"; do [[ "$arg" != --push ]] || exit 73; done
@@ -194,17 +195,20 @@ STUB
 chmod +x "$TMP_ROOT/bin/lane-git"
 confined_read() (
   export REAL_GIT STUB_WT="$WT" STUB_ORIGIN="$ORIGIN" STUB_POLICY_LOG="$TMP_ROOT/policy-log" STUB_FETCH_LOG="$TMP_ROOT/fetch-log"
-  gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$1" "$TMP_ROOT/bin/lane-git" "$TMP_ROOT/bin/gh" "$TMP_ROOT/projected" || exit 1
+  local repo=github.com/fixture/repo
+  [[ "$1" != native ]] || repo=native
+  gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$1" "$TMP_ROOT/bin/lane-git" "$TMP_ROOT/bin/gh" "$TMP_ROOT/projected" "$repo" || exit 1
   GIT_ALLOW_PROTOCOL=file GH_HOST=foreign.example GH_REPO=foreign.example/other/repo GITHUB_REPOSITORY=other/repo \
     STUB_RULES="$2" WORKTREE_DEFAULT_BRANCH=main "$BF" "$WT"
 )
 github_url=https://github.com/fixture/repo.git
 git -C "$WT" config url.https://github.com/.insteadOf lane-https:
-git -C "$WT" config "url.$ORIGIN.insteadOf" "$github_url"
 git -C "$WT" config --add "url.$ORIGIN.insteadOf" lane-push:fixture/repo.git
 git -C "$WT" config url.https://github.com/.pushInsteadOf lane-push:
 git -C "$WT" config url.https://github.com/other/repo.git.insteadOf https://github.com/fixture/conflict.git
 while IFS='|' read -r name remote push unreadable rules transport code_want api key; do
+  git -C "$WT" config --unset-all "url.$ORIGIN.insteadOf" "^$github_url$" || true
+  [[ "$name" != mirror ]] || git -C "$WT" config --add "url.$ORIGIN.insteadOf" "$github_url"
   git -C "$WT" config --replace-all remote.origin.url "${remote//NATIVE/$ORIGIN}"
   git -C "$WT" config --unset-all remote.origin.pushurl || true
   case "$push" in
@@ -240,16 +244,18 @@ while IFS='|' read -r name remote push unreadable rules transport code_want api 
   fi
 done <<'ROWS'
 native|NATIVE|-|0|refused|native|4||-
-mirror|https://github.com/fixture/repo.git|-|0|[]|native|4|repos/fixture/repo/rules/branches/main|-
-fetch-alias|lane-https:fixture/repo.git|-|0|refused|app|1|repos/fixture/repo/rules/branches/main|Resource not accessible by integration (HTTP 403)
-push-url|NATIVE|lane-https:fixture/repo.git|0|refused|native|1|repos/fixture/repo/rules/branches/main|Resource not accessible by integration (HTTP 403)
-push-rewrite|lane-push:fixture/repo.git|-|0|refused|native|1|repos/fixture/repo/rules/branches/main|Resource not accessible by integration (HTTP 403)
-push-reset-native|NATIVE|reset-native|0|refused|native|4||-
-push-reset-github|NATIVE|reset-github|0|refused|native|1|repos/fixture/repo/rules/branches/main|Resource not accessible by integration (HTTP 403)
-fetch-reset-native|NATIVE|reset-fetch|0|refused|native|4||-
-invalid-record|NATIVE|multiline|0|refused|native|1||github-origin: unreadable source=configured
-ambiguous|https://github.com/fixture/conflict.git|-|0|refused|app|1||github-origin: ambiguous
-unreadable-push|NATIVE|-|1|refused|native|1||github-origin: unreadable source=push
+public-https|https://github.com/fixture/repo.git|-|0|refused|app|1|repos/fixture/repo/rules/branches/main|Resource not accessible by integration (HTTP 403)
+public-ssh|git@github.com:fixture/repo.git|-|0|refused|app|1|repos/fixture/repo/rules/branches/main|Resource not accessible by integration (HTTP 403)
+mirror|https://github.com/fixture/repo.git|-|0|refused||1||refused=origin-not-plain cause=rewritten
+fetch-alias|lane-https:fixture/repo.git|-|0|refused||1||refused=origin-not-plain cause=rewritten
+push-url|NATIVE|lane-https:fixture/repo.git|0|refused||1||refused=origin-not-plain cause=pushurl
+push-rewrite|lane-push:fixture/repo.git|-|0|refused||1||refused=origin-not-plain cause=rewritten
+push-reset-native|NATIVE|reset-native|0|refused||1||refused=origin-not-plain cause=pushurl
+push-reset-github|NATIVE|reset-github|0|refused||1||refused=origin-not-plain cause=pushurl
+fetch-reset-native|NATIVE|reset-fetch|0|refused||1||refused=origin-not-plain cause=url-list
+invalid-record|NATIVE|multiline|0|refused||1||refused=origin-not-plain cause=pushurl
+ambiguous|https://github.com/fixture/conflict.git|-|0|refused||1||refused=origin-not-plain cause=rewritten
+unreadable-push|NATIVE|-|1|refused||1||refused=origin-not-plain cause=unreadable
 ROWS
 assert_eq "$(cat "$WT/.git/kendex-base-policy")" 'main queue' "confined origins leave the non-lane policy cache alone"
 git -C "$WT" config --replace-all remote.origin.url "$ORIGIN"

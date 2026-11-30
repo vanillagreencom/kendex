@@ -27,11 +27,9 @@ unset _KENDEX_GITHUB_REFUSED_TOKEN KENDEX_GITHUB_TOKEN_AUTH_FAILURE KENDEX_GITHU
 _GH_AUTH_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bounded.sh
 source "$_GH_AUTH_LIB_DIR/bounded.sh"
+# shellcheck source=gh-origin.sh
+source "$_GH_AUTH_LIB_DIR/gh-origin.sh"
 unset _GH_AUTH_LIB_DIR
-
-kendex_github_lane_auth() {
-  [[ "${AGENT_RUNTIME_CONFINED:-}" == 1 && "${ORCH_LANE_GH_TOKEN_FILE+x}" ]]
-}
 
 # The mount supplies these links even when a local proof clears the
 # command environment. They hold paths only.
@@ -770,40 +768,6 @@ kendex_github_lane_git_program() {
   printf '%s\n' "$git_path"
 }
 
-# Native Git chooses the longest pushInsteadOf match on the original
-# operand. Without a match it uses insteadOf, as for reads.
-_kendex_github_lane_push_url() {
-  local input="$1" record prefix replacement candidate selected="" longest=-1 tied=0 config_status=""
-  shift
-  while IFS= read -r -d '' record; do
-    if [[ "$record" != *$'\n'* ]]; then
-      config_status="$record"
-      break
-    fi
-    prefix="${record#*$'\n'}"
-    [[ "$input" == "$prefix"* && "${#prefix}" -ge "$longest" ]] || continue
-    replacement="${record%%$'\n'*}"
-    replacement="${replacement#url.}"
-    replacement="${replacement%.pushinsteadof}"
-    candidate="$replacement${input#"$prefix"}"
-    if [[ "${#prefix}" -gt "$longest" ]]; then
-      longest="${#prefix}" selected="$candidate" tied=0
-    elif [[ "$candidate" != "$selected" ]]; then
-      tied=1
-    fi
-  done < <(
-    local status=0
-    git "$@" config --null --get-regexp '^url\..+\.pushinsteadof$' 2>/dev/null || status=$?
-    printf '%s\0' "$status"
-  )
-  [[ "$tied" -eq 0 && ( "$config_status" == 0 || "$config_status" == 1 ) ]] || return 1
-  if [[ "$longest" -ge 0 ]]; then
-    printf '%s\n' "$selected"
-  else
-    git "$@" ls-remote --get-url -- "$input"
-  fi
-}
-
 # Git 2.46 can ask the lane's helper before libcurl consults ambient netrc.
 _kendex_github_lane_git_requires_proactive_auth() {
   local version found=unknown
@@ -820,11 +784,13 @@ _kendex_github_lane_git_requires_proactive_auth() {
   return 1
 }
 
-# Preserve Git's working directory and command-scope config for every lookup.
+# GitHub publication accepts only the named origin. Native reads of another
+# destination do not get a helper or an App credential.
 _kendex_github_lane_git() (
-  unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
-  local -a prefix=() operation=() targets=() locations=() rewrites=() auth=()
-  local verb target arg options=1 multiple=0 all="" branch="" remotes="" remote="" status=0
+  unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_REPO GITHUB_REPOSITORY GH_HOST
+  local -a prefix=() operation=() rewrites=() auth=()
+  local verb arg target="" position=-1 repo_option="" all="" multiple=0 options=1
+  local status=0 branch="" remotes="" alias_value="" effective="" selected="" named=0 role url
   while [[ "$#" -gt 0 ]]; do
     case "$1" in
       -C|-c|--git-dir|--work-tree|--namespace|--config-env)
@@ -840,231 +806,138 @@ _kendex_github_lane_git() (
       *) break ;;
     esac
   done
-  case "${1:-}" in
+  verb="${1:-}"
+  case "$verb" in
     push|fetch|pull|ls-remote|clone) ;;
-    *) git ${prefix[@]+"${prefix[@]}"} "$@"; return ;;
+    *)
+      if [[ -n "$verb" ]]; then
+        alias_value="$(git ${prefix[@]+"${prefix[@]}"} config --get "alias.$verb" 2>/dev/null)" || status=$?
+        if [[ "$status" == 0 && "$alias_value" != '!'* ]]; then
+          echo 'github-lane-auth: refused=network-alias' >&2
+          return 1
+        fi
+      fi
+      git ${prefix[@]+"${prefix[@]}"} "$@"; return ;;
   esac
-  verb="$1"; operation=("$@"); shift
-  local repo_option="" repo_location=-1 position
+  operation=("$@"); shift
   while [[ "$#" -gt 0 ]]; do
     arg="$1"; shift
-    position=$((${#operation[@]} - $# - 1))
-    if [[ "$options" -eq 1 ]]; then
+    if [[ "$options" == 1 ]]; then
       case "$arg" in
         --) options=0; continue ;;
         -h|--help|--get-url) git ${prefix[@]+"${prefix[@]}"} "${operation[@]}"; return ;;
-        --all) [[ "$verb" != fetch ]] || all=1; continue ;;
-        --no-all) [[ "$verb" != fetch ]] || all=0; continue ;;
-        --multiple) [[ "$verb" != fetch ]] || multiple=1; continue ;;
-        --repo=*) repo_option="${arg#*=}"; repo_location="$position"; continue ;;
-        --repo) repo_option="${1:-}"; repo_location=$((position + 1)); shift; continue ;;
+        --all) [[ "$verb" != fetch ]] || all=true; continue ;;
+        --no-all) [[ "$verb" != fetch ]] || all=false; continue ;;
+        --multiple) multiple=1; continue ;;
+        --repo=*) repo_option="${arg#*=}"; continue ;;
+        --repo) repo_option="${1:-}"; [[ "$#" -eq 0 ]] || shift; continue ;;
         --receive-pack|--exec|--upload-pack|--server-option|--jobs|-j|-o|-u|--origin|-b|--branch|--depth|--deepen|--shallow-since|--shallow-exclude|--filter|--reference|--reference-if-able|--separate-git-dir|--template|--config)
-          # -u is --set-upstream on push, and --upload-pack on ls-remote.
-          [[ "$arg" == -u && "$verb" == push ]] || { [[ "$#" -gt 0 ]] && shift; }
+          [[ "$arg" == -u && "$verb" == push ]] || { [[ "$#" -eq 0 ]] || shift; }
           continue ;;
         -*) continue ;;
       esac
     fi
-    targets+=("$arg")
-    locations+=("$position")
-    [[ "$multiple" -eq 1 ]] || break
+    if [[ "$position" == -1 ]]; then
+      target="$arg"
+      position=$((${#operation[@]} - $# - 1))
+    fi
   done
-
-  if [[ -z "${targets[0]+x}" && -n "$repo_option" ]]; then
-    targets+=("$repo_option")
-    locations+=("$repo_location")
-  fi
-  if [[ "$verb" == fetch && -z "$all" && -z "${targets[0]+x}" ]]; then
-    all="$(git ${prefix[@]+"${prefix[@]}"} config --type=bool --get fetch.all)" || all=""
-    if [[ "$all" == true ]]; then all=1; else all=0; fi
-  fi
-  if [[ "${all:-0}" -eq 1 || -z "${targets[0]+x}" ]]; then
-    remotes="$(git ${prefix[@]+"${prefix[@]}"} remote)" || return
-    if [[ "${all:-0}" -eq 1 ]]; then
-      while IFS= read -r remote; do
-        [[ -n "$remote" ]] || continue
-        local skip
-        skip="$(git ${prefix[@]+"${prefix[@]}"} config --type=bool --get "remote.$remote.skipFetchAll")" || skip=""
-        [[ "$skip" == true ]] || targets+=("$remote")
-      done <<<"$remotes"
-    else
-      branch="$(git ${prefix[@]+"${prefix[@]}"} symbolic-ref --quiet --short HEAD 2>/dev/null)" || branch=""
-      if [[ "$verb" == push ]]; then
-        if [[ -n "$branch" ]]; then
-          remote="$(git ${prefix[@]+"${prefix[@]}"} config --get "branch.$branch.pushRemote")" || remote=""
-        fi
-        if [[ -z "$remote" ]]; then
-          remote="$(git ${prefix[@]+"${prefix[@]}"} config --get remote.pushDefault)" || remote=""
-        fi
-      fi
-      if [[ -z "$remote" && -n "$branch" ]]; then
-        remote="$(git ${prefix[@]+"${prefix[@]}"} config --get "branch.$branch.remote")" || remote=""
-      fi
-      if [[ -z "$remote" ]]; then
-        remote=origin
-        [[ -z "$remotes" || "$remotes" == *$'\n'* ]] || remote="$remotes"
-      fi
-      targets+=("$remote")
-    fi
-  fi
-
-  if [[ "$verb" == fetch ]]; then
-    local group
-    local -a fetch_targets=() fetch_locations=() members=()
-    local i=0 member
-    for target in ${targets[@]+"${targets[@]}"}; do
-      # A configured remote takes precedence over a group of the same name.
-      if ! git ${prefix[@]+"${prefix[@]}"} remote get-url -- "$target" >/dev/null 2>&1 &&
-        group="$(git ${prefix[@]+"${prefix[@]}"} config --get-all "remotes.$target" 2>/dev/null)"
-      then
-        while IFS=$' \t' read -r -a members; do
-          for member in ${members[@]+"${members[@]}"}; do
-            fetch_targets+=("$member")
-            fetch_locations+=(-1)
-          done
-        done <<<"$group"
-      else
-        fetch_targets+=("$target")
-        fetch_locations+=("${locations[i]:--1}")
-      fi
-      i=$((i + 1))
-    done
-    targets=(${fetch_targets[@]+"${fetch_targets[@]}"})
-    locations=(${fetch_locations[@]+"${fetch_locations[@]}"})
-  fi
-
-  local identity url urls raw raw_url canon before after selected explicit convert slot index=0 github=0 other=0
-  local public_url='(^|[@/])([Ss][Ss][Hh]\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]\.?[:/]'
-  local -a lookup=() named_lookup=() canonical=() retained=()
-  # clone treats its operand as a URL, even when run inside a checkout.
-  for target in ${targets[@]+"${targets[@]}"}; do
-    position="${locations[index]:--1}"
-    index=$((index + 1))
-    explicit=1
-    selected="$target"
-    lookup=(ls-remote --get-url -- "$target")
-    named_lookup=(remote get-url)
-    if [[ "$verb" == push ]]; then
-      named_lookup+=(--push --all)
-    fi
-    named_lookup+=(-- "$target")
-    if [[ "$verb" != clone ]] && git ${prefix[@]+"${prefix[@]}"} "${named_lookup[@]}" >/dev/null 2>&1; then
-      explicit=0
-      lookup=("${named_lookup[@]}")
-      raw=""
-      if [[ "$verb" == push ]]; then
-        raw="$(git ${prefix[@]+"${prefix[@]}"} config --get-all "remote.$target.pushurl")" || raw=""
-      fi
-      if [[ -z "$raw" ]]; then
-        raw="$(git ${prefix[@]+"${prefix[@]}"} config --get-all "remote.$target.url")" || raw=""
-      fi
-    else
-      raw="$target"
-    fi
-    if [[ "$verb" == push && "$explicit" -eq 1 ]]; then
-      urls="$(_kendex_github_lane_push_url "$target" ${prefix[@]+"${prefix[@]}"} 2>/dev/null)" || urls=""
-    else
-      urls="$(git ${prefix[@]+"${prefix[@]}"} "${lookup[@]}" 2>/dev/null)" || urls=""
-    fi
-    if [[ -z "$urls" ]]; then
-      echo 'github-lane-auth: refused=remote-unreadable' >&2
+  if [[ "$verb" == push && -n "$repo_option" ]]; then
+    if [[ "$repo_option" != origin || ( -n "$target" && "$target" != origin ) ]]; then
+      echo 'github-lane-auth: refused=publication-remote-not-origin' >&2
       return 1
     fi
-    canonical=() retained=()
-    convert=0
-    while IFS= read -r url; do
-      [[ -n "$url" ]] || continue
-      status=0
-      identity="$(kendex_github_url_candidate "$url" 2>/dev/null)" || status=$?
-      case "$status:$identity" in
-        0:github.com/*)
-          case "$url" in
-            http://*|git://*|https://*@*)
-              echo 'github-lane-auth: refused=unsafe-remote' >&2
-              return 1 ;;
-          esac
-          if [[ "$github" -eq 0 ]]; then
-            _kendex_github_lane_git_requires_proactive_auth || return
-            github=1
-          fi
-          canon="https://$identity.git"
-          raw_url="${raw%%$'\n'*}"
-          if [[ "$url" != "$canon" ]]; then
-            if [[ "$explicit" -eq 0 && "$verb" == push ]]; then
-              convert=1
-            elif [[ "$explicit" -eq 1 && "$position" -ge 0 ]]; then
-              # A command-scope alias can already own this entire operand.
-              # Replace the URL operand and check its actual rewrite, while
-              # preserving the names of configured remotes for Git tracking.
-              case "${operation[position]}" in
-                --repo=*) operation[position]="--repo=$canon" ;;
-                *) operation[position]="$canon" ;;
-              esac
-              selected="$canon"
-              lookup=(ls-remote --get-url -- "$canon")
-            else
-              [[ -n "$raw_url" ]] || return 1
-              rewrites+=(-c "url.$canon.insteadOf=$raw_url")
-            fi
-            raw_url=""
-          fi
-          canonical+=("$canon")
-          retained+=("$raw_url")
-          ;;
-        0:*) other=1 ;;
-        1:)
-          if [[ "$url" =~ $public_url ]]; then
-            echo 'github-lane-auth: refused=unsafe-remote' >&2
-            return 1
-          fi
-          other=1
-          ;;
-        *) echo 'github-lane-auth: refused=remote-unreadable' >&2; return 1 ;;
-      esac
-      if [[ "$raw" == *$'\n'* ]]; then
-        raw="${raw#*$'\n'}"
-      else
-        raw=""
+    target=origin
+  fi
+  if [[ "$verb" == fetch && -z "$all" && -z "$target" ]]; then
+    all="$(git ${prefix[@]+"${prefix[@]}"} config --type=bool --get fetch.all)" || all=""
+  fi
+  if [[ "$verb" == fetch && ( "$all" == true || "$multiple" == 1 ) ]]; then
+    echo 'github-lane-auth: refused=mixed-remotes' >&2
+    return 1
+  fi
+  if [[ -z "$target" && "$verb" != clone ]]; then
+    remotes="$(git ${prefix[@]+"${prefix[@]}"} remote)" || return
+    branch="$(git ${prefix[@]+"${prefix[@]}"} symbolic-ref --quiet --short HEAD 2>/dev/null)" || branch=""
+    if [[ "$verb" == push ]]; then
+      if [[ -n "$branch" ]]; then
+        target="$(git ${prefix[@]+"${prefix[@]}"} config --get "branch.$branch.pushRemote")" || target=""
       fi
-    done <<<"$urls"
-    if [[ "$github" -eq 1 && "$other" -eq 1 ]]; then
+      if [[ -z "$target" ]]; then
+        target="$(git ${prefix[@]+"${prefix[@]}"} config --get remote.pushDefault)" || target=""
+      fi
+    fi
+    if [[ -z "$target" && -n "$branch" ]]; then
+      target="$(git ${prefix[@]+"${prefix[@]}"} config --get "branch.$branch.remote")" || target=""
+    fi
+    if [[ -z "$target" ]]; then
+      target=origin
+      [[ -z "$remotes" || "$remotes" == *$'\n'* ]] || target="$remotes"
+    fi
+  fi
+  if [[ "$verb" == push && "$target" != origin ]]; then
+    echo 'github-lane-auth: refused=publication-remote-not-origin' >&2
+    return 1
+  fi
+
+  if [[ "$target" == origin && "$verb" != clone ]]; then
+    named=1
+  elif [[ -z "$target" ]]; then
+    git ${prefix[@]+"${prefix[@]}"} "${operation[@]}"; return
+  else
+    # Check a named secondary remote's entire read list. Fetch groups and
+    # GitHub secondary remotes are outside the bound origin.
+    if [[ "$verb" != clone ]] && effective="$(git ${prefix[@]+"${prefix[@]}"} remote get-url --all -- "$target" 2>/dev/null)"; then
+      while IFS= read -r url; do
+        role="$(kendex_github_url_role "$url")" || return 1
+        if [[ "$role" != native ]]; then
+          echo 'github-lane-auth: refused=explicit-target-not-origin' >&2
+          return 1
+        fi
+      done <<<"$effective"
+      git ${prefix[@]+"${prefix[@]}"} "${operation[@]}"; return
+    fi
+    if [[ "$verb" == fetch ]] && git ${prefix[@]+"${prefix[@]}"} config --get-all "remotes.$target" >/dev/null 2>&1; then
       echo 'github-lane-auth: refused=mixed-remotes' >&2
       return 1
     fi
-    if [[ -n "${canonical[0]+x}" ]]; then
-      if [[ "$convert" -eq 1 ]]; then
-        # Override the push URLs only when the effective set needs conversion.
-        # A working alias can keep its spelling when it resolves the same
-        # without pushInsteadOf, which explicit push URLs disable.
-        rewrites+=(-c "remote.$target.pushurl=")
-        for slot in "${!canonical[@]}"; do
-          canon="${canonical[slot]}" raw_url="${retained[slot]}"
-          if [[ -n "$raw_url" ]] &&
-            after="$(git ${prefix[@]+"${prefix[@]}"} ls-remote --get-url -- "$raw_url" 2>/dev/null)" && [[ "$after" == "$canon" ]]
-          then
-            canon="$raw_url"
-          fi
-          rewrites+=(-c "remote.$target.pushurl=$canon")
-        done
-      fi
-      before="$(printf '%s\n' "${canonical[@]}")"
-      if [[ "$verb" == push && "$explicit" -eq 1 ]]; then
-        after="$(_kendex_github_lane_push_url "$selected" ${prefix[@]+"${prefix[@]}"} ${rewrites[@]+"${rewrites[@]}"} 2>/dev/null)" || after=""
-      else
-        after="$(git ${prefix[@]+"${prefix[@]}"} ${rewrites[@]+"${rewrites[@]}"} "${lookup[@]}" 2>/dev/null)" || after=""
-      fi
-      if [[ "$after" != "$before" ]]; then
-        echo 'github-lane-auth: refused=unverified-https-rewrite' >&2
-        return 1
-      fi
+    effective="$(git ${prefix[@]+"${prefix[@]}"} ls-remote --get-url -- "$target" 2>/dev/null)" || return 1
+    role="$(kendex_github_url_role "$effective")" || return 1
+    if [[ "$role" == native ]]; then
+      git ${prefix[@]+"${prefix[@]}"} "${operation[@]}"; return
     fi
-  done
-  if [[ "$github" -eq 0 ]]; then
-    git ${prefix[@]+"${prefix[@]}"} "${operation[@]}"
-    return
   fi
 
-  local http_config value
+  kendex_github_plain_origin ${prefix[@]+"${prefix[@]}"} || return 1
+  if [[ "$KENDEX_PLAIN_REPO" != "$KENDEX_LANE_BOUND_REPO" ]]; then
+    echo 'github-lane-auth: refused=origin-identity-changed' >&2
+    return 1
+  fi
+  if [[ "$KENDEX_PLAIN_REPO" == native && "$named" == 1 ]]; then
+    git ${prefix[@]+"${prefix[@]}"} "${operation[@]}"; return
+  fi
+  if [[ "$named" == 0 && "$effective" != "$KENDEX_PLAIN_RAW" && "$effective" != "$KENDEX_PLAIN_HTTPS" ]]; then
+    echo 'github-lane-auth: refused=explicit-target-not-origin' >&2
+    return 1
+  fi
+  _kendex_github_lane_git_requires_proactive_auth || return
+  local -a lookup=(remote get-url --all)
+  if [[ "$named" == 1 ]]; then
+    if [[ "$verb" == push ]]; then effective="$KENDEX_PLAIN_PUSH"; lookup+=(--push); else effective="$KENDEX_PLAIN_FETCH"; fi
+    lookup+=(-- origin)
+    if [[ "$effective" != "$KENDEX_PLAIN_HTTPS" ]]; then
+      rewrites=(-c "url.$KENDEX_PLAIN_HTTPS.insteadOf=$KENDEX_PLAIN_RAW")
+    fi
+  else
+    operation[position]="$KENDEX_PLAIN_HTTPS"
+    lookup=(ls-remote --get-url -- "$KENDEX_PLAIN_HTTPS")
+  fi
+  selected="$(git ${prefix[@]+"${prefix[@]}"} ${rewrites[@]+"${rewrites[@]}"} "${lookup[@]}" 2>/dev/null)" || selected=""
+  if [[ "$selected" != "$KENDEX_PLAIN_HTTPS" ]]; then
+    echo 'github-lane-auth: refused=unverified-https-rewrite' >&2
+    return 1
+  fi
+  local http_config value key
   local http_scope='^http\..+\.(cookiefile|emptyauth|extraheader|followredirects|proactiveauth)$'
   status=0
   http_config="$(git ${prefix[@]+"${prefix[@]}"} config --name-only --get-regexp "$http_scope")" || status=$?

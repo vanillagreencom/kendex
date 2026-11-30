@@ -25,7 +25,8 @@ kendex_github_origin_slug() { # PROJECT_ROOT
 # API path carries, so one value decides which repository a command reads and
 # which one it mutates.
 #
-# GH_REPO wins. `gh repo view` resolves from the working directory and ignores
+# In a confined lane, only the current plain origin and its launch binding
+# name the repository. Otherwise GH_REPO wins. `gh repo view` ignores
 # GH_REPO (gh 2.100), unlike `gh pr view` and the rest, so a caller acting on
 # another repository's PR from this checkout would otherwise be handed this
 # checkout's repository — and one command would split its read and its write
@@ -39,9 +40,16 @@ kendex_github_origin_slug() { # PROJECT_ROOT
 # kendex_github_valid_slug, 3 unreadable origin with a diagnostic on stderr.
 kendex_github_resolve_gh_repo() {
   local project_root="${1:?kendex_github_resolve_gh_repo: project_root required}"
-  local repo
+  local repo status=0
 
-  if [ -n "${GH_REPO:-}" ]; then
+  if kendex_github_lane_auth; then
+    repo="$(kendex_github_lane_origin "$project_root")" || status=$?
+    case "$status" in
+      0) repo="${repo#*/}" ;;
+      1) return 1 ;;
+      *) return 3 ;;
+    esac
+  elif [ -n "${GH_REPO:-}" ]; then
     repo="$GH_REPO"
   else
     repo=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)

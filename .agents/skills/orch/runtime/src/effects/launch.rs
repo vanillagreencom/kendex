@@ -737,6 +737,9 @@ fn prepare_launch(
                 "GH_BOT_TOKEN",
                 "GH_ENTERPRISE_TOKEN",
                 "GITHUB_ENTERPRISE_TOKEN",
+                "GH_REPO",
+                "GITHUB_REPOSITORY",
+                "GH_HOST",
                 "GIT_EXEC_PATH",
                 crate::settings::LANE_GITHUB_TOKEN_FILE_KEY,
             ]

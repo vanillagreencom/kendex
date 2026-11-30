@@ -200,6 +200,8 @@
 # view of this subdirectory. For renewal, atomically replace the token
 # file from a staging file outside the issuer directory on the same filesystem.
 # Authenticated lane GitHub reads and writes require Git 2.46 or newer.
+# A confined lane and its main checkout share one origin URL. GitHub SSH and
+# same-repository HTTPS rewrites are supported. Pushes must select origin.
 # ORCH_LANES_GITHUB_TOKEN_FILE = "/run/user/1000/lanes-app/token"
 
 # --- Validation ---------------------------------------------------------------

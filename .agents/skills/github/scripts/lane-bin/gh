@@ -16,14 +16,18 @@ kendex_github_lane_bindings "$bin/../../programs" gh
 refuse() { printf 'github-lane-auth: refused=%s\n' "$1" >&2; exit 1; }
 public_host() { [[ "$1" == [Gg][Ii][Tt][Hh][Uu][Bb].[Cc][Oo][Mm] ]]; }
 
-repo_host() {
+repo_matches() {
   local selected="$1"
+  selected="${selected%%\?*}"
   case "$selected" in
-    https://*) selected="${selected#https://}"; public_host "${selected%%/*}" ;;
+    https://*) selected="${selected#https://}"; public_host "${selected%%/*}" || return 1; selected="${selected#*/}" ;;
     *://*) return 1 ;;
-    */*/*) public_host "${selected%%/*}" ;;
-    *) return 0 ;;
+    */*/*) public_host "${selected%%/*}" || return 1; selected="${selected#*/}" ;;
   esac
+  [[ "$selected" == */* ]] || return 1
+  local owner="${selected%%/*}" rest="${selected#*/}"
+  selected="$owner/${rest%%/*}"
+  [[ "$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$selected")" == "$bound_key" ]]
 }
 
 unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_DEBUG
@@ -43,34 +47,53 @@ case "${1:-} ${2:-}" in
   auth\ *|extension\ *|alias\ *) refuse interactive-auth ;;
 esac
 
+bound="$(kendex_github_bound_repo "$bin/../../programs")" || exit $?
+[[ "$bound" != native ]] || refuse native-origin
+bound_slug="${bound#*/}"
+bound_key="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$bound_slug")"
 public_host "${GH_HOST:-github.com}" || refuse credential-host
-repo_host "${GH_REPO:-}" && repo_host "${GITHUB_REPOSITORY:-}" || refuse credential-host
+[[ -z "${GH_REPO:-}" ]] || repo_matches "$GH_REPO" || refuse credential-repository
+[[ -z "${GITHUB_REPOSITORY:-}" ]] || repo_matches "$GITHUB_REPOSITORY" || refuse credential-repository
 selector=""
 for arg in "$@"; do
   case "$selector" in
     host) public_host "$arg" || refuse credential-host; selector=""; continue ;;
-    repo) repo_host "$arg" || refuse credential-host; selector=""; continue ;;
+    repo) repo_matches "$arg" || refuse credential-repository; selector=""; continue ;;
   esac
   case "$arg" in
     --show-token|--with-token) refuse interactive-auth ;;
     --hostname) selector=host ;;
     --hostname=*) public_host "${arg#*=}" || refuse credential-host ;;
     --repo|-R) selector=repo ;;
-    --repo=*) repo_host "${arg#*=}" || refuse credential-host ;;
-    -R?*) repo_host "${arg#-R}" || refuse credential-host ;;
+    --repo=*) repo_matches "${arg#*=}" || refuse credential-repository ;;
+    -R?*) repo_matches "${arg#-R}" || refuse credential-repository ;;
     http://*|https://*)
       case "${1:-}:$arg" in
         api:https://api.github.com/*) ;;
         api:*) refuse credential-host ;;
-        pr:*|issue:*|run:*|repo:*) repo_host "$arg" || refuse credential-host ;;
+        pr:*|issue:*|run:*|repo:*) repo_matches "$arg" || refuse credential-repository ;;
       esac
       ;;
   esac
 done
-if [[ "${1:-} ${2:-}" == 'repo view' && "${3:-}" != -* ]]; then
-  repo_host "${3:-}" || refuse credential-host
+if [[ "${1:-} ${2:-}" == 'repo view' ]]; then
+  if [[ -z "${3:-}" || "${3:-}" == -* ]]; then
+    set -- "$1" "$2" "$bound_slug" ${3+"${@:3}"}
+  else
+    repo_matches "$3" || refuse credential-repository
+  fi
 fi
-export GH_HOST=github.com
+if [[ "${1:-}" == api ]]; then
+  endpoint="${2:-}"
+  endpoint="${endpoint#https://api.github.com/}"
+  endpoint="${endpoint#/}"
+  case "$endpoint" in
+    'repos/{owner}/{repo}'|'repos/{owner}/{repo}/'*) ;;
+    repos/*) repo_matches "https://github.com/${endpoint#repos/}" || refuse credential-repository ;;
+  esac
+fi
+export GH_HOST=github.com GH_REPO="$bound_slug"
+unset GITHUB_REPOSITORY
 if [[ "${1:-} ${2:-}" == 'auth git-credential' ]]; then
   request="" protocol="" host=""
   while IFS= read -r line && [[ -n "$line" ]]; do

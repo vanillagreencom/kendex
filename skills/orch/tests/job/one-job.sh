@@ -80,6 +80,41 @@ unset AGENT_RUNTIME_CONFINED KENDEX_LANE_ORIGIN ORCH_LANE_GH_TOKEN_FILE KENDEX_L
 unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN ORCH_GH_READ_TOKEN_FILE ORCH_GH_PUSH_TOKEN_FILE
 one_job_bin "$TMP_ROOT/bin"
 export PATH="$TMP_ROOT/bin:$SEALED:$PATH"
+# The job uses one plain GitHub origin. Its file-only protocol fixture
+# carries the Git exchange to this case's existing bare origin.
+native_git="$(type -P git)"
+fixture_git_exec="$TMP_ROOT/git-exec"
+mkdir -p "$fixture_git_exec"
+for executable in "$("$native_git" --exec-path)"/*; do
+  [[ -e "$executable" && "${executable##*/}" != git-remote-https ]] || continue
+  ln -s "$executable" "$fixture_git_exec/${executable##*/}"
+done
+{
+  printf '%s\n' '#!/bin/bash'
+  printf 'if [[ "${1:-}" == --exec-path && "$#" == 1 ]]; then echo %q; exit 0; fi\n' "$fixture_git_exec"
+  printf 'if [[ "${1:-}" == version ]]; then echo "git version 2.56.1"; exit 0; fi\n'
+  printf 'export GIT_EXEC_PATH="${GIT_EXEC_PATH:-%s}"\nexec %q "$@"\n' "$fixture_git_exec" "$native_git"
+} >"$TMP_ROOT/bin/git"
+cat >"$fixture_git_exec/git-remote-https" <<'SH'
+#!/bin/bash
+set -eu
+[[ "$2" == https://github.com/owner/repo.git ]]
+common="$(git rev-parse --path-format=absolute --git-common-dir)"
+[[ "$common" == */main/.git ]]
+bare="${common%/main/.git}/origin.git"
+[[ -d "$bare" ]]
+IFS= read -r request && [[ "$request" == capabilities ]]
+printf 'connect\n\n'
+IFS= read -r request
+case "$request" in
+  'connect git-receive-pack') service=receive-pack ;;
+  'connect git-upload-pack') service=upload-pack ;;
+  *) exit 2 ;;
+esac
+printf '\n'
+exec git "$service" "$bare"
+SH
+chmod +x "$TMP_ROOT/bin/git" "$fixture_git_exec/git-remote-https"
 mkdir -p "$TMP_ROOT/home"
 export XDG_RUNTIME_DIR="$TMP_ROOT/runtime"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
@@ -205,6 +240,9 @@ run_job() { # NAME KEY_KIND TIER SCENARIO
   gh_stub_reset
   one_job_consumer "$root" "$STUB"
   main="$ONE_JOB_MAIN"
+  git -C "$main" remote set-url origin https://github.com/owner/repo.git
+  git -C "$main" config http.proxy http://127.0.0.1:9
+  gh_stub_answer api-installation/repositories 1
   orch="$main/.agents/skills/orch/scripts"
 
   # --- the fleet record and the launch-time admission (skills/orch/workflows/oversee.md § 3) ---
@@ -459,6 +497,7 @@ run_job() { # NAME KEY_KIND TIER SCENARIO
   # bound to. An api call with any flag beside its path would be a write.
   assert_eq "$(awk -v k="$key" '
       $0 == "repo view --json nameWithOwner -q .nameWithOwner" { next }
+      $0 == "api installation/repositories --hostname github.com --jq .total_count" { next }
       $1 == "issue" && $2 == "view" && $3 ~ /^[0-9]+$/ && $4 == "--repo" && $5 == "owner/repo" { next }
       $1 == "issue" && $2 == "close" && $3 ~ /^[0-9]+$/ && $4 == "--repo" && $5 == "owner/repo" && $6 == "--reason" && $7 == "completed" && NF == 7 { next }
       index($0, "pr list --state open --head " k " ") == 1 { next }

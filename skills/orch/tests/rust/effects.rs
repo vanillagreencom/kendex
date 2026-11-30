@@ -14216,7 +14216,7 @@ case "$1 $2" in
     [ "${3:-}" = get ] && [ -n "${GH_TOKEN:-}" ] || exit 1
     cat >/dev/null
     printf 'username=x-access-token\npassword=%s\n' "$GH_TOKEN" ;;
-  'repo view') authenticates; echo fixture/lane ;;
+  'repo view') authenticates; echo "${PROBE_BOUND_SLUG:-fixture/lane}" ;;
   'pr view') authenticates; cat "$PROBE_PR_FIXTURES/pr.json" ;;
   'api installation/repositories') authenticates; echo 1 ;;
   'api '*)
@@ -15326,6 +15326,10 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
     let request = launch_request("KEN-CONNECTED", &wt);
     let report = effect_report(&runner.op_fleet_in(&executor, &request, &settings));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["github_origin"], "github.com/o/connected",
+        "{report}"
+    );
     assert_eq!(report["intent"]["selection"]["relaunch"], true);
     assert!(report["lane"]["checkout_common"].is_null());
 }
@@ -15634,6 +15638,15 @@ fn a_lane_whose_pane_names_a_host_temporary_folder_writes_the_wrapper_s_own() {
 fn a_confined_lane_dispatches_git_and_gh_with_only_the_inherited_path() {
     let world = Confined::new();
     let cwd = world.runner.state_dir();
+    git(
+        cwd,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/fixture/lane.git",
+        ],
+    );
     let expected = cwd.join("expected-app");
     std::fs::write(&expected, LANES_APP_FIXTURE).unwrap();
     world.probe_env("GH_TOKEN", "synthetic-ambient-primary");
@@ -15736,13 +15749,24 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
     );
     git(
         &cwd,
-        &[
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/test/lane.git",
-        ],
+        &["remote", "add", "origin", "git@github.com:owner/repo.git"],
     );
+    git(
+        &cwd,
+        &["remote", "add", "cachy", "git@cachy:fixture/repo.git"],
+    );
+    let global_git = cwd.join("tmp/fixture.gitconfig");
+    std::fs::write(
+        &global_git,
+        "[url \"https://github.com/\"]\n\tinsteadOf = git@github.com:\n",
+    )
+    .unwrap();
+    world
+        .runner
+        .env
+        .push(("GIT_CONFIG_GLOBAL".into(), global_git.display().to_string()));
+    world.probe_env("GIT_CONFIG_GLOBAL", global_git.to_str().unwrap());
+    world.probe_env("PROBE_BOUND_SLUG", "owner/repo");
     git(
         &cwd,
         &[
@@ -15755,7 +15779,7 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
         &cwd,
         &[
             "config",
-            "http.https://github.com/test/.extraheader",
+            "http.https://github.com/owner/.extraheader",
             "Authorization: synthetic-personal-header",
         ],
     );
@@ -15773,7 +15797,7 @@ case "$(command -v git):$(command -v gh)" in
 esac
 test "$(readlink "$(command -v git)")" = "$ORCH_LANE_GIT_DISPATCHER"
 git rev-parse --verify HEAD >/dev/null
-test "$(gh repo view)" = fixture/lane
+test "$(gh repo view)" = owner/repo
 printf accepted >tmp/hook-verdict
 "#,
     );
@@ -15887,7 +15911,7 @@ printf accepted >tmp/hook-verdict
                 if publish refused; then result refusal accepted; else result refusal refused; fi
                 wait_for_host tmp/rotation-published || exit 1
                 if env -u GH_REPO -u GITHUB_REPOSITORY gh repo view >tmp/repo-answer &&
-                    grep -qx fixture/lane tmp/repo-answer; then result gh accepted; else result gh refused; fi
+                    grep -qx owner/repo tmp/repo-answer; then result gh accepted; else result gh refused; fi
                 verify_pr >tmp/pr-answer && result gate done
                 if git -c user.email=fixture@example.com -c user.name=fixture commit --allow-empty -qm 'fix(KEN-G): repair fixture' &&
                     GH_TOKEN=synthetic-ambient WORKTREE_CLI='{worktree}' WORKTREE_DEFAULT_BRANCH=main \
@@ -15914,6 +15938,10 @@ printf accepted >tmp/hook-verdict
         ),
     );
     let report = world.launch(&launch_request("KEN-G", &cwd));
+    assert_eq!(
+        report["intent"]["observation"]["github_origin"], "github.com/owner/repo",
+        "{report}"
+    );
     assert_eq!(
         report["intent"]["observation"]["gh_token"], "projected",
         "{report}"

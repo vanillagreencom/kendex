@@ -22,8 +22,9 @@
 # the next call another read. The repository is the one gh resolves from WT:
 # an inherited GH_REPO or GITHUB_REPOSITORY outranks the working directory for
 # gh, so both come off, or another repository's policy would stand for this
-# checkout's base. In a confined lane the shared origin reader supplies the
-# explicit repository identity for the App request. The ordinary read takes
+# checkout's base. In a confined lane the fetch and publication checkouts
+# must share the bound plain origin. The policy uses its explicit identity
+# in the fetch checkout. The ordinary read takes
 # the github skill's user ladder, the pair
 # that skill's gh-auth.sh owns, applied inside the read's own substitution so
 # every caller chooses alike and no caller's environment keeps the choice: a

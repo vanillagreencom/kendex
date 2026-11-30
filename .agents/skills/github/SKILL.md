@@ -29,6 +29,14 @@ writes. Git uses proactive authentication to ask the lane's App credential
 helper before connecting. The dispatcher reports the found and required
 versions if Git is too old. [Git configuration](https://git-scm.com/docs/git-config/2.46.0.html#Documentation/git-config.txt-httpproactiveAuth)
 
+A confined launch binds the main checkout and lane to one `origin` URL.
+Both effective GitHub URLs must equal the configured SSH or HTTPS URL or
+its same-repository HTTPS form. Reset or multiple URL entries, explicit
+`pushurl` and worktree-scoped origin settings refuse. A configured secondary
+remote can stay. Publication must select the named `origin`, including when
+Git or `BOT_REMOTE_NAME` selects the remote. A native origin uses its native
+transport. GitHub CLI repository reads use the bound repository.
+
 ## Commands
 
 | Command | Purpose |

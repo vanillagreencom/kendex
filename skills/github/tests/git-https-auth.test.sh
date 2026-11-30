@@ -384,6 +384,7 @@ lane="$TMP_ROOT/kendex-lane-github"
 mkdir -p "$lane/programs/git-exec"
 cp -R "$REPO_ROOT/skills/github/scripts" "$lane/"
 ln -s "$TMP_ROOT/projected-app" "$lane/programs/token"
+ln -s /github.com/owner/repo "$lane/programs/repo"
 
 cat >"$TMP_ROOT/bin/lane-gh" <<'EOF_GH'
 #!/usr/bin/env bash
@@ -403,9 +404,9 @@ while [[ "$#" -gt 0 ]]; do
   case "$1" in
     -C|-c) prefix+=("$1" "$2"); shift 2 ;;
     version|--version)
-      if [[ -n "${STUB_GIT_VERSION:-}" ]]; then printf 'git version %s\n' "$STUB_GIT_VERSION"; exit; fi
-      break ;;
-    push)
+      printf 'git version %s\n' "${STUB_GIT_VERSION:-2.56.1}"; exit ;;
+    push|fetch|ls-remote)
+      [[ "${2:-}" != --get-url ]] || break
       if [[ -n "${LANE_VERIFY_PUSH_URL:-}" ]]; then
         selection="$("$REAL_GIT" "${prefix[@]}" remote get-url --push --all -- "$2" 2>/dev/null)" ||
           selection="$("$REAL_GIT" "${prefix[@]}" ls-remote --get-url -- "$2")"
@@ -466,71 +467,59 @@ assert_eq "$(grep -c 'refused=token-unreadable' "$TMP_ROOT/lane-api.err")" 3 "AP
 
 lane_git_result() (
   lane_app_env
-  git -C "$selector_repo" "$@"
+  GIT_ALLOW_PROTOCOL=file git -C "$selector_repo" "$@"
 )
-for endpoint in https://github.com/owner/repo.git https://GitHub.COM/owner/repo.git git@github.com:owner/repo.git ssh://git@ssh.github.com:443/owner/repo.git; do
-  assert_eq "$(lane_git_result push "$endpoint" HEAD 2>&1)" "App credential accepted" "explicit $endpoint reaches App HTTPS helper"
-done
-assert_eq "$(lane_git_result -c 'url.git@github.com:owner/repo.git.insteadOf=publication:target' push publication:target HEAD 2>&1)" \
-  "App credential accepted" "an exact command-scope publication alias reaches the same HTTPS helper"
-git -C "$selector_repo" remote add upstream https://github.com/upstream/repo.git
-git -C "$selector_repo" remote set-url origin git@fixture.invalid:owner/repo.git
-assert_eq "$(STUB_GIT_VERSION=2.43.0 LANE_TEST_TARGET=other lane_git_result push origin HEAD 2>&1)" \
-  "native SSH" "selected non-GitHub SSH remains native on older Git beside GitHub upstream"
-git -C "$selector_repo" remote set-url --push origin ssh://git@ssh.github.com:443/owner/repo.git
-assert_eq "$(lane_git_result push origin HEAD 2>&1)" "App credential accepted" "named push uses its own push URL"
-git -C "$selector_repo" config --unset-all remote.origin.pushurl
-git -C "$selector_repo" config remote.pushDefault origin
-branch="$(git -C "$selector_repo" branch --show-current)"
-git -C "$selector_repo" config "branch.$branch.pushRemote" upstream
-implicit_app_result() {
-  local output rc=0
-  output="$(lane_git_result push 2>&1)" || rc=$?
-  printf '%s|%s' "$rc" "$output"
+assert_lane() { # LABEL STATUS OUTPUT ARGS...
+  local label="$1" want="$2|$3" actual rc=0
+  shift 3
+  actual="$(lane_git_result "$@" 2>&1)" || rc=$?
+  assert_eq "$rc|$actual" "$want" "$label"
 }
-assert_eq "$(implicit_app_result)" "0|App credential accepted" "branch pushRemote selects GitHub over the non-GitHub remote.pushDefault"
-git -C "$selector_repo" remote set-url --push origin ssh://git@ssh.github.com:443/owner/repo.git
-git -C "$selector_repo" remote set-url --add --push origin git@fixture.invalid:owner/repo.git
-assert_eq "$(lane_git_result push origin HEAD 2>&1)" "github-lane-auth: refused=mixed-remotes" "mixed push URLs refuse before Git contacts either target"
+plain=https://github.com/owner/repo.git
+ssh_origin=git@github.com:owner/repo.git
+git -C "$selector_repo" remote set-url origin "$plain"
+git -C "$selector_repo" remote add cachy git@cachy:fixture/repo.git
+git -C "$selector_repo" remote add upstream https://github.com/upstream/repo.git
+LANE_VERIFY_PUSH_URL="$plain" assert_lane 'px13 HTTPS origin and unused cachy' 0 'App credential accepted' push origin HEAD
+git -C "$selector_repo" remote set-url origin "$ssh_origin"
+LANE_VERIFY_PUSH_URL="$plain" assert_lane 'home SSH origin uses the scoped HTTPS conversion' 0 'App credential accepted' push origin HEAD
+jarvis_global="$TMP_ROOT/jarvis.gitconfig"
+git config --file "$jarvis_global" 'url.https://github.com/.insteadOf' 'git@github.com:'
+GIT_CONFIG_GLOBAL="$jarvis_global" LANE_VERIFY_PUSH_URL="$plain" assert_lane 'jarvis global SSH-to-HTTPS rewrite' 0 'App credential accepted' push origin HEAD
+GIT_CONFIG_GLOBAL="$jarvis_global" assert_lane 'an explicit prune alias can read the bound origin' 0 'App credential accepted' \
+  -c "url.$plain.insteadOf=kendex-origin-push:" ls-remote kendex-origin-push:
+STUB_GIT_VERSION=2.43.0 LANE_TEST_TARGET=other assert_lane 'native cachy fetch keeps the native route on old Git' 0 'native SSH' fetch cachy
+GIT_CONFIG_GLOBAL="$jarvis_global" STUB_GIT_VERSION=2.43.0 assert_lane 'older Git refuses a valid App route' 1 \
+  'github-lane-auth: refused=git-proactive-auth-unavailable found-git=2.43.0 required-git=2.46' fetch origin
 
-# Native Git chooses the longer push-only prefix over another push alias
-# and the ordinary fetch alias. The destination is an isolated bare repo.
-probe_target=publication:r2/owner/repo.git
-native_target="$TMP_ROOT/repos/origin.git"
-native_probe="$(
-  git -C "$selector_repo" -c "url.$TMP_ROOT/nonexistent/.pushInsteadOf=publication:"     -c "url.$native_target.pushInsteadOf=$probe_target"     -c "url.$TMP_ROOT/also-absent.insteadOf=$probe_target"     push --dry-run --no-verify "$probe_target" HEAD:refs/heads/native-push-rewrite 2>&1
-)"
-assert_eq "$(grep -cFx "To $native_target" <<<"$native_probe")" 1 "native Git applies the longest push-only prefix to an explicit destination"
-
-git -C "$selector_repo" remote add push-alias "$probe_target"
-for destination in push-alias "$probe_target"; do
-  assert_eq "$(LANE_VERIFY_PUSH_URL=https://github.com/owner/repo.git lane_git_result     -c 'url.git@fixture.invalid:.pushInsteadOf=publication:'     -c 'url.ssh://git@ssh.github.com:443/.pushInsteadOf=publication:r2/'     push "$destination" HEAD 2>&1)" "App credential accepted" "$destination uses the longest push-only alias through approved HTTPS"
-done
-
-canonical_alias=lane-https:owner/repo.git
-git -C "$selector_repo" remote add canonical-alias "$canonical_alias"
-for destination in canonical-alias "$canonical_alias"; do
-  actual="$(LANE_VERIFY_PUSH_URL=https://github.com/owner/repo.git lane_git_result \
-    -c 'url.https://github.com/.insteadOf=lane-https:' \
-    -c 'url.git@github.com:.insteadOf=https://github.com/' push "$destination" HEAD 2>&1)" && result=0 || result=$?
-  assert_eq "$result|$actual" "0|App credential accepted" "$destination preserves the original alias when its effective push URL is canonical HTTPS"
-done
-git -C "$selector_repo" config --add remote.canonical-alias.pushurl "$canonical_alias"
-git -C "$selector_repo" config --add remote.canonical-alias.pushurl git@github.com:second/repo.git
-actual="$(LANE_VERIFY_PUSH_URL=$'https://github.com/owner/repo.git\nhttps://github.com/second/repo.git' lane_git_result \
-  -c 'url.https://github.com/.insteadOf=lane-https:' \
-  -c 'url.git@github.com:owner/.insteadOf=https://github.com/owner/' push canonical-alias HEAD 2>&1)" && result=0 || result=$?
-assert_eq "$result|$actual" "0|App credential accepted" "a canonical alias keeps its destination when a second push URL needs conversion"
-
-# Only the local authenticated route checks the native Git version.
-actual="$(STUB_GIT_VERSION=2.43.0 lane_git_result \
-  -c 'url.git@github.com:.insteadOf=https://github.com/' push upstream HEAD 2>&1)" && result=0 || result=$?
-assert_eq "$result|$actual" "1|github-lane-auth: refused=git-proactive-auth-unavailable found-git=2.43.0 required-git=2.46" \
-  "authenticated named push reports the Git floor before attempting a conflicting rewrite"
-for read in fetch ls-remote; do
-  actual="$(STUB_GIT_VERSION=2.43.0 lane_git_result "$read" upstream 2>&1)" && result=0 || result=$?
-  assert_eq "$result|$actual" "1|github-lane-auth: refused=git-proactive-auth-unavailable found-git=2.43.0 required-git=2.46"     "$read refuses an old Git before connecting with the valid projected App"
-done
+origin_refusal='github-lane-auth: refused=origin-not-plain cause='
+assert_lane 'explicit URL publication cannot select a repository' 1 'github-lane-auth: refused=publication-remote-not-origin' push "$plain" HEAD
+assert_lane 'explicit cachy publication is refused' 1 'github-lane-auth: refused=publication-remote-not-origin' push cachy HEAD
+assert_lane 'GitHub upstream does not get the App' 1 'github-lane-auth: refused=explicit-target-not-origin' fetch upstream
+assert_lane 'a native fetch set cannot accidentally include GitHub' 1 'github-lane-auth: refused=mixed-remotes' fetch --all
+assert_lane 'a trailing multiple option still refuses the fetch set' 1 'github-lane-auth: refused=mixed-remotes' fetch origin --multiple cachy
+assert_lane 'a non-shell Git alias cannot bypass dispatch' 1 'github-lane-auth: refused=network-alias' -c alias.pub=push pub origin HEAD
+branch="$(git -C "$selector_repo" branch --show-current)"
+assert_lane 'the implicit branch pushRemote cannot select cachy' 1 'github-lane-auth: refused=publication-remote-not-origin' \
+  -c "branch.$branch.pushRemote=cachy" -c remote.pushDefault=origin push
+assert_lane 'a command-scoped URL reset is outside the contract' 1 "${origin_refusal}url-list" \
+  -c remote.origin.url= -c "remote.origin.url=$ssh_origin" fetch origin
+assert_lane 'QA reset configuration refuses before App transport' 1 "${origin_refusal}url-list" \
+  -c remote.origin.url=/fixture/old -c remote.origin.url= -c "remote.origin.url=$ssh_origin" fetch origin
+assert_lane 'a push URL is outside the contract' 1 "${origin_refusal}pushurl" -c "remote.origin.pushurl=$plain" fetch origin
+assert_lane 'a GitHub mirror is outside the contract' 1 "${origin_refusal}rewritten" \
+  -c "url.$TMP_ROOT/inactive.git.insteadOf=$ssh_origin" fetch origin
+assert_lane 'a rewritten origin cannot select a different GitHub repo' 1 "${origin_refusal}rewritten" \
+  -c "url.https://github.com/other/place.git.insteadOf=$ssh_origin" fetch origin
+include="$TMP_ROOT/origin.inc"
+git config --file "$include" remote.origin.url "$plain"
+assert_lane 'an included second origin URL is outside the contract' 1 "${origin_refusal}url-list" -c "include.path=$include" fetch origin
+git -C "$selector_repo" config extensions.worktreeConfig true
+git -C "$selector_repo" config --worktree remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+assert_lane 'worktree-scoped origin settings are outside the contract' 1 "${origin_refusal}worktree-config" fetch origin
+git -C "$selector_repo" config --worktree --unset-all remote.origin.fetch
+# The native HTTPS test below exercises the actual named origin.
+git -C "$selector_repo" remote set-url origin "$plain"
 
 echo "=== native Git HTTPS authentication ==="
 native_https_row() (
@@ -550,7 +539,7 @@ else
 fi
 GIT
   chmod +x "$native_root/git"
-  gh_stub_lane_bind "$native_root/kendex-lane-github" "$native_root/git" "$TMP_ROOT/bin/lane-gh" "$STUB_EXPECTED_APP" || exit 1
+  gh_stub_lane_bind "$native_root/kendex-lane-github" "$native_root/git" "$TMP_ROOT/bin/lane-gh" "$STUB_EXPECTED_APP" github.com/owner/repo || exit 1
   cat >"$native_root/cert.conf" <<'CERT'
 [req]
 distinguished_name = subject
@@ -624,7 +613,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), HTTPSFixture) as listener:
                 "-c", "http.https://github.com/owner/.emptyAuth=true",
                 "-c", "http.https://github.com/owner/.proactiveAuth=none",
                 "-c", "http.https://github.com/owner/.extraHeader=Authorization: Basic synthetic-copy",
-                "push", "https://github.com/owner/repo.git", "HEAD",
+                "push", "origin", "HEAD",
             ], env=env, capture_output=True, timeout=8, check=False)
 
         first = push(trace=True)

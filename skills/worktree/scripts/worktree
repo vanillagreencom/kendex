@@ -5192,6 +5192,17 @@ case "${1:-}" in
     if ! require_registered_project_worktree "$WT_PATH" "push it"; then
       exit 1
     fi
+    REMOTE="${BOT_REMOTE_NAME:-origin}"
+    [[ "$BASE_DELIVERY" != true ]] || REMOTE=origin
+    if declare -F kendex_github_lane_auth >/dev/null 2>&1 && kendex_github_lane_auth; then
+      if [[ "$REMOTE" != origin ]]; then
+        echo 'github-lane-auth: refused=publication-remote-not-origin' >&2
+        exit 1
+      fi
+      origin_status=0
+      kendex_github_lane_origin "$PROJECT_ROOT" "$WT_PATH" >/dev/null || origin_status=$?
+      [[ "$origin_status" -le 1 ]] || exit 1
+    fi
     PUSH_CHECKOUT_MODE="$(worktree_checkout_mode "$WT_PATH")" || exit 1
     if [[ -n "$PUSH_CANDIDATE_HEAD" && "$PUSH_CHECKOUT_MODE" == claim ]]; then
       worktree_message push-candidate-checkout "$WT_PATH" "Materialize the item checkout before candidate publication." >&2
@@ -5214,8 +5225,6 @@ case "${1:-}" in
       resolve_default_branch || exit 1
     fi
 
-    REMOTE="${BOT_REMOTE_NAME:-origin}"
-    [[ "$BASE_DELIVERY" != true ]] || REMOTE=origin
     if ! git -C "$WT_PATH" remote get-url "$REMOTE" >/dev/null 2>&1; then
       worktree_message push-remote-fallback "$REMOTE" "Warning: Remote '$REMOTE' not found, falling back to origin" >&2
       REMOTE="origin"

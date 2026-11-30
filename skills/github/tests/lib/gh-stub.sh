@@ -75,8 +75,8 @@ gh_stub_isolate_auth() {
 
 # Install the launcher layout for synthetic confined rows. The caller
 # chooses the two native fixture programs and the projected token path.
-gh_stub_lane_bind() { # ALIAS GIT GH TOKEN
-  local lane="$1" native_git="$2" native_gh="$3" token="$4" exec_path script_dir entry name
+gh_stub_lane_bind() { # ALIAS GIT GH TOKEN REPO
+  local lane="$1" native_git="$2" native_gh="$3" token="$4" repo="$5" exec_path script_dir entry name
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../scripts" && pwd)" || return
   exec_path="$(env -u GIT_EXEC_PATH "$native_git" --exec-path)" || return
   mkdir -p "$lane/programs/git-exec" "$lane/programs/gh-config" || return
@@ -84,6 +84,7 @@ gh_stub_lane_bind() { # ALIAS GIT GH TOKEN
   ln -s "$native_git" "$lane/programs/git" || return
   ln -s "$native_gh" "$lane/programs/gh" || return
   ln -s "$token" "$lane/programs/token" || return
+  ln -s "/$repo" "$lane/programs/repo" || return
   for entry in "$exec_path"/*; do
     [[ -e "$entry" ]] || continue
     name="${entry##*/}"

@@ -10,10 +10,9 @@ fi
 bin="$(cd -- "$(dirname -- "$entry")" && pwd)"
 # shellcheck source=../lib/gh-auth.sh
 source "$bin/../lib/gh-auth.sh"
-# shellcheck source=../lib/gh-origin.sh
-source "$bin/../lib/gh-origin.sh"
 kendex_github_lane_bindings "$bin/../../programs" git
 programs="$(cd -- "$bin/../../programs" && pwd)"
+KENDEX_LANE_BOUND_REPO="$(kendex_github_bound_repo "$programs")"
 trusted_exec="$programs/git-exec"
 if [[ ! -d "$trusted_exec" ]]; then
   echo 'github-lane-auth: refused=bindings-unavailable' >&2

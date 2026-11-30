@@ -13,6 +13,10 @@ kendex_github_cloud_host() { # HOST
   return 1
 }
 
+kendex_github_lane_auth() {
+  [[ "${AGENT_RUNTIME_CONFINED:-}" == 1 && "${ORCH_LANE_GH_TOKEN_FILE+x}" ]]
+}
+
 # Read Git's origin and print HOST/OWNER/NAME for a repository-shaped URL.
 # 1 means absent or inapplicable. 2 prints an unreadable operation on stderr.
 # configured keeps the forge identity through transport rewrites. effective
@@ -43,99 +47,139 @@ kendex_github_origin_candidate() { # ROOT configured|effective
   kendex_github_url_candidate "${url%%$'\n'*}"
 }
 
-# Git treats an empty value as a reset of its own list, in config order.
-# https://git-scm.com/docs/git-config/2.46.0.html#Documentation/git-config.txt-remoteltnamegturl
-_kendex_github_configured_origin_urls() { # ROOT fetch|push
-  local record url status="" seen=0
-  local -a fetch_urls=() push_urls=()
-  while IFS= read -r -d '' record; do
-    case "$record" in
-      0|1) status="$record"; break ;;
-      remote.origin.url$'\n') fetch_urls=(); seen=1 ;;
-      remote.origin.pushurl$'\n') push_urls=(); seen=1 ;;
-      remote.origin.url$'\n'*) fetch_urls+=("${record#*$'\n'}"); seen=1 ;;
-      remote.origin.pushurl$'\n'*) push_urls+=("${record#*$'\n'}"); seen=1 ;;
-      *) return 2 ;;
-    esac
-  done < <(
-    local status=0
-    git -C "$1" config --null --get-regexp '^remote\.origin\.(url|pushurl)$' 2>/dev/null || status=$?
-    printf '%s\0' "$status"
-  )
-  [[ "$status" == 0 || ( "$status" == 1 && "$seen" == 0 ) ]] || return 2
-  if [[ "$2" == push && -n "${push_urls[0]+x}" ]]; then
-    fetch_urls=("${push_urls[@]}")
-  fi
-  for url in ${fetch_urls[@]+"${fetch_urls[@]}"}; do
-    # A NUL record can hold a newline, but the effective URL query is line based.
-    [[ "$url" != *$'\n'* ]] || return 2
-    printf '%s\n' "$url"
-  done
+kendex_github_origin_refuse() {
+  printf 'github-lane-auth: refused=origin-not-plain cause=%s\n' "$1" >&2
+  return 2
 }
 
-# Identity for confined worktree API reads. Preserve the forge through a
-# native mirror and recognize GitHub through an effective alias. Fetch and
-# push each supply their own effective URLs; the dispatchers still judge
-# the transport for the operation they actually execute.
-# 0 prints github.com/OWNER/NAME, 1 is native or absent, 2 refuses the read.
-kendex_github_lane_origin() { # FETCH_ROOT [PUSH_ROOT]
-  local fetch_root="$1" push_root="${2:-$1}" root operation source urls configured effective
-  local status=0 missing=0 identity="" key="" candidate normalized url
-  local -a args
-  for operation in fetch push; do
-    root="$fetch_root"
-    args=(remote get-url --all)
-    if [[ "$operation" == push ]]; then
-      root="$push_root"
-      args+=(--push)
+# Return github.com/OWNER/NAME, native, or a typed refusal for a URL.
+# The transport uses the same question for secondary read-only destinations.
+kendex_github_url_role() {
+  local identity status=0
+  local public='(^|[@/])([Ss][Ss][Hh]\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]\.?[:/]'
+  identity="$(kendex_github_url_candidate "$1" 2>/dev/null)" || status=$?
+  case "$status:$identity" in
+    0:github.com/*)
+      case "$1" in
+        http://*|git://*|https://*@*|*$'\t'*|*$'\n'*) kendex_github_origin_refuse unsafe-url; return ;;
+      esac
+      printf '%s\n' "$identity" ;;
+    0:*)
+      if kendex_github_cloud_host "${identity%%/*}"; then
+        kendex_github_origin_refuse unsupported-host
+      else
+        printf 'native\n'
+      fi ;;
+    1:)
+      if [[ "$1" =~ $public ]]; then kendex_github_origin_refuse unsafe-url; else printf 'native\n'; fi ;;
+    *) kendex_github_origin_refuse unreadable ;;
+  esac
+}
+
+# Read with the Git command's own global options. An absent origin is a
+# native/local checkout only when Git confirms that origin does not exist.
+# No URL is included in refusals. The caller consumes the fields in scope.
+kendex_github_plain_origin() { # GIT_GLOBAL_OPTIONS...
+  local record status=0 count=0 config scopes raw="" path effective_fetch effective_push
+  while IFS= read -r -d '' record; do
+    case "$record" in
+      0|1) config="$record"; break ;;
+      remote.origin.pushurl$'\n'*) kendex_github_origin_refuse pushurl; return ;;
+      remote.origin.url$'\n'*) raw="${record#*$'\n'}"; count=$((count + 1)) ;;
+      *) kendex_github_origin_refuse unreadable; return ;;
+    esac
+  done < <(
+    git "$@" config --null --get-regexp '^remote\.origin\.(url|pushurl)$' 2>/dev/null || status=$?
+    printf '%s\0' "$status"
+  )
+  case "${config:-}:$count" in
+    1:0|0:1) ;;
+    0:*) kendex_github_origin_refuse url-list; return ;;
+    *) kendex_github_origin_refuse unreadable; return ;;
+  esac
+  if [[ "$count" == 1 && ( -z "$raw" || "$raw" == *$'\n'* ) ]]; then
+    kendex_github_origin_refuse url-list; return
+  fi
+  scopes="$(git "$@" config --show-scope --name-only --get-regexp '^remote\.origin\.' 2>/dev/null)" || status=$?
+  if [[ "$status" != 0 && "$status" != 1 ]]; then kendex_github_origin_refuse unreadable; return; fi
+  if [[ $'\n'"$scopes" == *$'\nworktree\t'* ]]; then kendex_github_origin_refuse worktree-config; return; fi
+  local fetch_status=0 push_status=0
+  effective_fetch="$(LC_ALL=C git "$@" remote get-url --all -- origin 2>&1)" || fetch_status=$?
+  effective_push="$(LC_ALL=C git "$@" remote get-url --push --all -- origin 2>&1)" || push_status=$?
+  if [[ "$count" == 0 && "$fetch_status:$push_status" == 2:2 &&
+    "$effective_fetch" == "error: No such remote 'origin'" && "$effective_push" == "$effective_fetch" ]]; then
+    KENDEX_PLAIN_RAW="" KENDEX_PLAIN_REPO=native KENDEX_PLAIN_HTTPS="" KENDEX_PLAIN_FETCH="" KENDEX_PLAIN_PUSH=""
+    return 0
+  fi
+  if [[ "$fetch_status:$push_status" != 0:0 ]]; then kendex_github_origin_refuse unreadable; return; fi
+  if [[ "$count" != 1 || -z "$effective_fetch" || -z "$effective_push" ||
+    "$effective_fetch" == *$'\n'* || "$effective_push" == *$'\n'* ]]; then
+    kendex_github_origin_refuse url-list; return
+  fi
+  KENDEX_PLAIN_RAW="$raw" KENDEX_PLAIN_FETCH="$effective_fetch" KENDEX_PLAIN_PUSH="$effective_push" KENDEX_PLAIN_HTTPS=""
+  KENDEX_PLAIN_REPO="$(kendex_github_url_role "$raw")" || return 2
+  if [[ "$KENDEX_PLAIN_REPO" == native ]]; then
+    if [[ "$(kendex_github_url_role "$effective_fetch")" != native || "$(kendex_github_url_role "$effective_push")" != native ]]; then
+      kendex_github_origin_refuse rewritten; return
     fi
-    if ! configured="$(_kendex_github_configured_origin_urls "$root" "$operation")"; then
-      echo 'github-origin: unreadable source=configured' >&2
-      return 2
+    return 0
+  fi
+  case "$raw" in
+    *://*) path="${raw#*://}"; path="${path#*/}" ;;
+    *:*) path="${raw#*:}" ;;
+    *) kendex_github_origin_refuse unsafe-url; return ;;
+  esac
+  KENDEX_PLAIN_HTTPS="https://github.com/$path"
+  # Git's URL resolution can preserve the raw URL or choose precisely the
+  # HTTPS destination the lane would choose itself. Never replay a rewrite.
+  if [[ ( "$effective_fetch" != "$raw" && "$effective_fetch" != "$KENDEX_PLAIN_HTTPS" ) ||
+        ( "$effective_push" != "$raw" && "$effective_push" != "$KENDEX_PLAIN_HTTPS" ) ]]; then
+    kendex_github_origin_refuse rewritten
+  fi
+}
+
+# Both checkouts must agree before one supplies the base and the other
+# publishes. Use the same proof before launch, without a GitHub credential.
+kendex_github_launch_origin() ( # ROOT [PEER]
+  local root="$1" peer="${2:-$1}" raw repo
+  kendex_github_plain_origin -C "$root" || return 2
+  raw="$KENDEX_PLAIN_RAW" repo="$KENDEX_PLAIN_REPO"
+  if [[ "$peer" != "$root" ]]; then
+    kendex_github_plain_origin -C "$peer" || return 2
+    if [[ "$raw" != "$KENDEX_PLAIN_RAW" || "$repo" != "$KENDEX_PLAIN_REPO" ]]; then
+      kendex_github_origin_refuse checkout-mismatch; return
     fi
-    status=0
-    effective="$(LC_ALL=C git -C "$root" "${args[@]}" -- origin 2>&1)" || status=$?
-    if [[ "$status" == 2 && -z "$configured" && "$effective" == "error: No such remote 'origin'" ]]; then
-      missing=$((missing + 1))
-      continue
-    fi
-    if [[ "$status" != 0 || -z "$effective" ]]; then
-      printf 'github-origin: unreadable source=%s\n' "$operation" >&2
-      return 2
-    fi
-    for source in configured "$operation"; do
-      if [[ "$source" == configured ]]; then urls="$configured"; else urls="$effective"; fi
-      while IFS= read -r url; do
-        status=0
-        candidate="$(kendex_github_url_candidate "$url" 2>/dev/null)" || status=$?
-        case "$status" in
-          0) ;;
-          1) continue ;;
-          *) printf 'github-origin: unreadable source=%s\n' "$source" >&2; return 2 ;;
-        esac
-        if [[ "${candidate%%/*}" != github.com ]]; then
-          if kendex_github_cloud_host "${candidate%%/*}"; then
-            echo 'github-origin: unsupported-app-host' >&2
-            return 2
-          fi
-          continue
-        fi
-        normalized="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$candidate")" || return 2
-        if [[ -z "$identity" ]]; then
-          identity="$candidate" key="$normalized"
-        elif [[ "$normalized" != "$key" ]]; then
-          echo 'github-origin: ambiguous' >&2
-          return 2
-        fi
-      done <<<"$urls"
-    done
-  done
-  if [[ "$missing" == 1 ]]; then
-    echo 'github-origin: unreadable source=effective' >&2
+  fi
+  printf '%s\n' "$repo"
+)
+
+# The launcher owns this read-only link alongside the pinned executables.
+kendex_github_bound_repo() {
+  local programs="${1:-}" dispatcher binding
+  if [[ -z "$programs" ]]; then
+    dispatcher="${ORCH_LANE_GIT_DISPATCHER:-}"
+    [[ -n "$dispatcher" ]] || dispatcher="$(type -P git)"
+    programs="${dispatcher%/*}/../../programs"
+  fi
+  binding="$(readlink -- "$programs/repo" 2>/dev/null)" || binding=""
+  if [[ "$binding" == /native ]] || { [[ "$binding" == /github.com/* ]] && kendex_github_valid_slug "${binding#/github.com/}"; }; then
+    printf '%s\n' "${binding#/}"
+  else
+    echo 'github-lane-auth: refused=bindings-unavailable' >&2
     return 2
   fi
-  [[ -n "$identity" ]] || return 1
-  printf '%s\n' "$identity"
+}
+
+kendex_github_lane_origin() { # ROOT [PEER]
+  local repo bound
+  repo="$(kendex_github_launch_origin "$@")" || return 2
+  bound="$(kendex_github_bound_repo)" || return 2
+  if [[ "$repo" != "$bound" ]]; then
+    echo 'github-lane-auth: refused=origin-identity-changed' >&2
+    return 2
+  fi
+  [[ "$repo" != native ]] || return 1
+  printf '%s\n' "$repo"
 }
 
 # Print the normalized identity of one selected Git URL.

@@ -205,10 +205,13 @@ assert_eq "$rc" "0" "offline fallback: dry-run still passes (push warning only)"
 assert_contains "$out" "Commits-ahead: base=main count=3 source=local" \
   "offline fallback: notice key names local base, count, and source"
 
-git -C "$CLONE" remote set-url origin "$ORIGIN"
+git -C "$CLONE" remote set-url origin https://github.com/fixture/safety.git
 cat >"$TMP_ROOT/refusing-git" <<'STUB'
 #!/usr/bin/env bash
+args=("$@")
+while [[ "${1:-}" == -C || "${1:-}" == -c ]]; do shift 2; done
 case "${1:-}" in
+  version) echo 'git version 2.56.1'; exit 0 ;;
   fetch|ls-remote)
     if [[ "${2:-}" != --get-url ]]; then
       printf '%s\n' "$1" >>"$SAFETY_READ_LOG"
@@ -216,9 +219,12 @@ case "${1:-}" in
         echo 'github-lane-auth: refused=token-unreadable' >&2
         exit 1
       fi
+      if [[ "$1" == fetch ]]; then
+        exec "$REAL_GIT" fetch --quiet "$SAFETY_BARE" "${args[${#args[@]}-1]}"
+      fi
     fi ;;
 esac
-exec "$REAL_GIT" "$@"
+exec "$REAL_GIT" "${args[@]}"
 STUB
 cat >"$TMP_ROOT/safety-gh" <<'STUB'
 #!/usr/bin/env bash
@@ -239,9 +245,9 @@ while IFS='|' read -r read expected; do
     cd "$CLONE"
     REAL_GIT="$(command -v git)" || exit 1
     export REAL_GIT REFUSED_GIT_READ="$read"
-    export SAFETY_READ_LOG="$TMP_ROOT/safety-reads" SAFETY_API_LOG="$TMP_ROOT/safety-api"
-    gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$read" "$TMP_ROOT/refusing-git" "$TMP_ROOT/safety-gh" "$TMP_ROOT/pr-app" || exit 1
-    "$PR_CREATE" --base main --dry-run 2>&1
+    export SAFETY_READ_LOG="$TMP_ROOT/safety-reads" SAFETY_API_LOG="$TMP_ROOT/safety-api" SAFETY_BARE="$ORIGIN"
+    gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$read" "$TMP_ROOT/refusing-git" "$TMP_ROOT/safety-gh" "$TMP_ROOT/pr-app" github.com/fixture/safety || exit 1
+    GIT_ALLOW_PROTOCOL=file "$PR_CREATE" --base main --dry-run 2>&1
   )" || status=$?
   assert_eq "$status" "1" "confined PR safety stops when $read refuses"
   assert_contains "$out" "github-lane-auth: refused=token-unreadable" "$read keeps the typed refusal"

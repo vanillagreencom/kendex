@@ -143,6 +143,7 @@ pub(super) struct Granted {
     private: Option<PathBuf>,
     live_token: Option<PathBuf>,
     lane_path: Option<String>,
+    bound_repo: Option<String>,
     pi_bridge: Option<PathBuf>,
 }
 
@@ -772,12 +773,12 @@ pub(super) fn of(
         .as_ref()
         .map(|dir| grant_folder(operation.intent_id()).map(|name| dir.join(name)))
         .transpose()?;
+    let repository = if checkout.common != checkout.git_dir {
+        checkout.common.parent().unwrap_or(&root)
+    } else {
+        &root
+    };
     if let Some(view_root) = grant_dir.as_deref().filter(|_| seat_views) {
-        let repository = if checkout.common != checkout.git_dir {
-            checkout.common.parent().unwrap_or(&root)
-        } else {
-            &root
-        };
         let native_slug = claude_owned_key(mail_root);
         let project = ClaudeProject {
             cwd: mail_root,
@@ -865,7 +866,7 @@ pub(super) fn of(
             .collect::<Result<Vec<_>>>()?,
         Answer::Unconfined { .. } => read_only,
     };
-    let (live_token, lane_path) = if let Some(dir) = &runtime_dir {
+    let (live_token, lane_path, bound_repo) = if let Some(dir) = &runtime_dir {
         // Binds run after the runtime tmpfs. A seat's linked source can
         // also bring a masked directory back at an ordinary seat path.
         let overlaps = |path: &Path| runtime_overlap(dir, path);
@@ -880,6 +881,18 @@ pub(super) fn of(
             .any(|mount| overlaps(&mount.source) && !views.directories.contains(&mount.source));
         if workspace_overlap || seat_overlap {
             return Err(runtime_overlap_refusal());
+        }
+        let repo = crate::repo::lane_origin(&settings.roots.project, repository, &root)
+            .map_err(|cause| refused("grant-github-origin", &[("cause", &cause.to_string())]))?;
+        if let Some(recorded) = lane.repo.as_deref().filter(|value| !value.is_empty())
+            && !repo
+                .strip_prefix("github.com/")
+                .is_some_and(|slug| slug.eq_ignore_ascii_case(recorded))
+        {
+            return Err(refused(
+                "grant-github-origin",
+                &[("cause", "recorded-repository-mismatch")],
+            ));
         }
         let source = installation_token(settings, dir)?;
         let destination = dir.join("kendex-lane-app");
@@ -897,21 +910,28 @@ pub(super) fn of(
         let live_token = destination.join(source.file_name().expect("issuer file has a name"));
         // A directory bind follows the issuer's atomic replacement of the
         // token inode. Its host path stays masked by the runtime tmpfs.
-        views.bind(issuer.to_path_buf(), destination, false);
+        if repo != "native" {
+            views.bind(issuer.to_path_buf(), destination, false);
+        }
+        let private = grant_dir
+            .as_deref()
+            .expect("confined launch has a grant directory");
         let lane_path = github_dispatch(
             operation,
             settings,
-            grant_dir
-                .as_deref()
-                .expect("confined launch has a grant directory"),
+            private,
             &dispatch,
             &live_token,
             dir,
             &mut views,
         )?;
-        (Some(live_token), Some(lane_path))
+        views.links.push((
+            private.join("programs/repo"),
+            PathBuf::from(format!("/{repo}")),
+        ));
+        (Some(live_token), Some(lane_path), Some(repo))
     } else {
-        (None, None)
+        (None, None, None)
     };
     kept.extend(views.shared_dirs);
     let grants = Grants {
@@ -944,6 +964,7 @@ pub(super) fn of(
         private: grant_dir,
         live_token,
         lane_path,
+        bound_repo,
         pi_bridge: (harness == Harness::Pi).then(|| private.join(PI_BRIDGE_FOLDER)),
     })
 }
@@ -1304,8 +1325,11 @@ impl Granted {
             "seats": self.grants.seats,
             "desktop": self.grants.desktop,
         });
-        if self.live_token.is_some() {
-            record["gh_token"] = json!("projected");
+        if let Some(repo) = &self.bound_repo {
+            record["github_origin"] = json!(repo);
+            if repo != "native" {
+                record["gh_token"] = json!("projected");
+            }
         }
         if let Some(dir) = &self.pi_bridge {
             record["pi_bridge_dir"] = json!(dir);
