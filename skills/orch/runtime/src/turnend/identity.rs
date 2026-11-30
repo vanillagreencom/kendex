@@ -5,6 +5,8 @@
 //! spelling and its reader are `marker`'s.
 
 use std::ffi::OsStr;
+use std::fs::ReadDir;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,7 +19,7 @@ use agent_runtime::record::Locking;
 use super::answer::Said;
 use super::marks;
 use super::payload::{Caller, Payload};
-use super::{Arm, Flow, Turn, Vars};
+use super::{Answer, Arm, Flow, Turn, Vars};
 use crate::marker;
 use crate::ops::store::{self, Write};
 use crate::send;
@@ -84,8 +86,13 @@ impl Lane {
             mail_root,
             item: None,
         };
-        lane.refuse_missing_mailbox(turn, vars, payload, marked.as_deref())?;
-        lane.item = lane.item_of(turn, vars, marked.as_deref())?;
+        match std::fs::read_dir(&lane.mail_root) {
+            Ok(entries) => lane.item = lane.item_of(turn, vars, marked.as_deref(), entries)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                lane.refuse_missing_mailbox(turn, payload, marked.as_deref())?;
+            }
+            Err(e) => return Err(mailbox_unreadable(turn, lane.mail_root, e)),
+        }
         Ok(lane)
     }
 
@@ -102,31 +109,14 @@ impl Lane {
     fn refuse_missing_mailbox(
         &self,
         turn: &mut Turn,
-        vars: &Vars,
         payload: &Payload,
         marked: Option<&str>,
     ) -> Flow {
-        if matches!(turn.arm, Some(Arm::Row { .. } | Arm::Lane)) || is_dir(&self.mail_root) {
+        if matches!(turn.arm, Some(Arm::Row { .. } | Arm::Lane)) {
             return Ok(());
         }
-        let Some(common) = &self.common else {
+        let (Some(common), Some(item)) = (&self.common, marked) else {
             return Ok(());
-        };
-        let item = match marked {
-            Some(item) => item.to_owned(),
-            None if is_dir(&marker::marker_dir(common)) => {
-                let hinted = match &vars.item {
-                    Some(item) => item.clone(),
-                    None => self.branch(turn)?,
-                };
-                if marker::item_name(&hinted).is_err()
-                    || !self.bound_here(bound_root(turn, Some(common), &hinted)?)
-                {
-                    return Ok(());
-                }
-                hinted
-            }
-            None => return Ok(()),
         };
         let command = format!("mkdir -p -- {}", shell_quoted(&self.mail_root));
         let subagent = turn.caller == Caller::Subagent;
@@ -138,7 +128,7 @@ impl Lane {
                 return Err(turn.pass());
             }
         }
-        let marker = marker::marker_path(common, &item);
+        let marker = marker::marker_path(common, item);
         let said = Said::MailboxMissing {
             mail_root: self.mail_root.clone(),
             marker,
@@ -149,44 +139,49 @@ impl Lane {
 
     /// The launch marker stores the lowercase item. Use the matching
     /// mailbox's original spelling to read its context and fleet record.
-    /// Without a binding, use the brief's item or the branch as before.
-    fn item_of(&self, turn: &mut Turn, vars: &Vars, marked: Option<&str>) -> Flow<Option<String>> {
-        if !is_dir(&self.mail_root) {
-            return Ok(None);
-        }
-        if let Some(item) = marked {
-            return Ok(Some(
-                self.mailbox_named(turn, item)?
-                    .unwrap_or_else(|| item.to_owned()),
-            ));
-        }
-        if let Some(item) = &vars.item {
+    /// The overseer's first send restores that spelling after recovery.
+    fn item_of(
+        &self,
+        turn: &mut Turn,
+        vars: &Vars,
+        marked: Option<&str>,
+        entries: ReadDir,
+    ) -> Flow<Option<String>> {
+        if marked.is_none()
+            && let Some(item) = &vars.item
+        {
             if marker::item_name(item).is_err() {
                 return Err(turn.stall(Said::ItemInvalid, ""));
             }
             return Ok(Some(item.clone()));
         }
-        let branch = self.branch(turn)?;
-        if branch.is_empty() {
+        let branch;
+        let item = if let Some(item) = marked {
+            item
+        } else {
+            branch = self.branch(turn)?;
+            &branch
+        };
+        if marker::item_name(item).is_err() {
             return Ok(None);
         }
-        self.mailbox_named(turn, &branch)
-    }
-
-    fn mailbox_named(&self, turn: &mut Turn, item: &str) -> Flow<Option<String>> {
         let mut matched = None;
-        let entries = std::fs::read_dir(&self.mail_root).into_iter().flatten();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.')
-                || marker::item_name(&name).is_err()
-                || !name.eq_ignore_ascii_case(item)
-                || !is_dir(&entry.path())
-            {
+        for entry in entries {
+            let entry = entry.map_err(|e| mailbox_unreadable(turn, self.mail_root.clone(), e))?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case(item) || name.starts_with('.') {
                 continue;
             }
+            match std::fs::metadata(entry.path()) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(mailbox_unreadable(turn, entry.path(), e)),
+            }
             if matched.replace(name).is_some() {
-                return Err(turn.stall(Said::ItemAmbiguous, ""));
+                return Err(turn.stall(Said::ItemAmbiguous(marked.map(str::to_owned)), ""));
             }
         }
         Ok(matched)
@@ -308,7 +303,11 @@ fn marked_item(turn: &mut Turn, common: Option<&Path>, root: &Path) -> Flow<Opti
         return Ok(None);
     };
     marker::item_at(common, root)
-        .map_err(|cause| turn.stall(Said::Marker(marker::marker_dir(common)), cause))
+        .map_err(|(path, cause)| turn.stall(Said::Marker(path), &cause.to_string()))
+}
+
+fn mailbox_unreadable(turn: &mut Turn, path: PathBuf, cause: io::Error) -> Answer {
+    turn.stall(Said::MailboxUnreadable(path), &cause.to_string())
 }
 
 /// The root and common git directory of `lane_dir`, which git could not

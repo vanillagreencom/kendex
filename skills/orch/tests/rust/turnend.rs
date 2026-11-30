@@ -434,6 +434,35 @@ fn the_mailbox_restoring_command_alone_passes_a_tool_call() {
 }
 
 #[test]
+fn a_recovered_lane_leaves_the_mailbox_spelling_to_the_first_send() {
+    let world = World::new();
+    world.mark("KEN-1", &world.lane);
+    git(&world.lane, &["checkout", "-q", "-b", "split-branch"]);
+    fs::create_dir_all(world.mail_root()).unwrap();
+    let reader = lane_mail().display().to_string();
+    let env = [("LANE_MAIL_CLI", reader.as_str())];
+    world.tool_call("codex", None, &env);
+
+    let note = world.root.join("directive");
+    fs::write(&note, "Continue the work.\n").unwrap();
+    let sent = program(lane_mail())
+        .current_dir(&world.lane)
+        .args(["send", "--item", "KEN-1", "--root"])
+        .arg(&world.lane)
+        .args(["--directive", "--file"])
+        .arg(note)
+        .env("HOME", &world.home)
+        .output()
+        .unwrap();
+    assert!(sent.status.success(), "{}", stderr(&sent));
+    assert!(!world.mail_root().join(ITEM).exists());
+
+    world.tool_call("codex", None, &env);
+    let context = world.mail_root().join("KEN-1/context.json");
+    assert!(context.is_file(), "{}", context.display());
+}
+
+#[test]
 fn a_subagents_call_that_hands_context_passes_before_any_lane_read() {
     let world = World::boxless();
     let sub = r#"{"agent_id":"a1","agent_type":"general-purpose"}"#;
@@ -837,6 +866,27 @@ fn the_item_is_the_markers_or_the_one_the_brief_or_branch_names() {
         "{}",
         out.stderr
     );
+    git(&world.lane, &["checkout", "-q", "-b", "split-branch"]);
+    let out = world.session(&[("LANE_MAIL_ITEM", ITEM)]);
+    assert_eq!(
+        (out.code, out.first()),
+        (2, "lane-mail-check: item=ambiguous")
+    );
+    assert!(out.stderr.contains("matches the launch marker for ken-1"));
+    assert!(
+        out.stderr
+            .contains("keep the mailbox with the work item's exact spelling")
+    );
+    assert!(!out.stderr.contains("set LANE_MAIL_ITEM"));
+
+    fs::remove_file(world.common().join("lane-mail").join(ITEM)).unwrap();
+    git(&world.lane, &["checkout", "-q", ITEM]);
+    let out = world.session(&[]);
+    assert_eq!(
+        (out.code, out.first()),
+        (2, "lane-mail-check: item=ambiguous")
+    );
+    assert!(out.stderr.contains("set LANE_MAIL_ITEM"));
 
     let world = World::new();
     world.mark(ITEM, &world.lane);
@@ -4039,6 +4089,39 @@ fn a_session_is_named_from_its_launch_marker_on_a_differently_named_branch() {
         "{}",
         out.stderr
     );
+}
+
+#[test]
+fn a_session_reports_unreadable_marker_and_mailbox_paths() {
+    for input in ["marker", "mail-root", "mailbox"] {
+        let world = World::boxless();
+        git(&world.lane, &["checkout", "-q", "-b", "split-branch"]);
+        let (key, path) = match input {
+            "marker" => {
+                world.mailbox("KEN-1");
+                let path = world.common().join("lane-mail").join(ITEM);
+                fs::write(&path, [0xff]).unwrap();
+                ("marker", path)
+            }
+            "mail-root" => {
+                fs::create_dir_all(world.lane.join("tmp")).unwrap();
+                fs::write(world.mail_root(), "").unwrap();
+                ("mailbox-unreadable", world.mail_root())
+            }
+            "mailbox" => {
+                fs::create_dir_all(world.mail_root()).unwrap();
+                let path = world.mail_root().join("KEN-1");
+                std::os::unix::fs::symlink(&path, &path).unwrap();
+                ("mailbox-unreadable", path)
+            }
+            _ => unreachable!(),
+        };
+        let out = world.session(&[]);
+        let line = format!("lane-mail-check: {key}={}", path.display());
+        assert_eq!((out.code, out.first()), (2, line.as_str()), "{input}");
+        assert_eq!(out.stdout, "", "{input}");
+        assert!(out.stderr.lines().count() > 2, "{}", out.stderr);
+    }
 }
 
 #[test]

@@ -9,6 +9,7 @@
 //! them, so a hosted launch composing a path for the provider and a local
 //! launch writing one land the record where its reader reads it.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ use crate::watch::context::ContextRecord;
 const GIT_BOUND: Duration = Duration::from_secs(30);
 /// The mailbox's context reading, kept across a resumed session only.
 pub const CONTEXT_RECORD: &str = "context.json";
+const MARKER_DIR: &str = "lane-mail";
 
 fn refused(key: &'static str, fields: &[(&str, &str)]) -> crate::Error {
     crate::Error::from(agent_runtime::Error::refused(key, fields))
@@ -42,11 +44,7 @@ pub fn item_name(item: &str) -> Result<&str> {
 }
 
 pub fn marker_path(common: &Path, item: &str) -> PathBuf {
-    marker_dir(common).join(item.to_ascii_lowercase())
-}
-
-pub(crate) fn marker_dir(common: &Path) -> PathBuf {
-    common.join("lane-mail")
+    common.join(MARKER_DIR).join(item.to_ascii_lowercase())
 }
 
 pub fn launch_path(common: &Path, item: &str) -> PathBuf {
@@ -284,7 +282,7 @@ pub fn write<'a>(
     let refresh_record = refresh_path(&git_dir);
     let mailbox = mailbox_path(&root, item);
     for dir in [
-        marker_dir(&common),
+        common.join(MARKER_DIR),
         common.join("lane-launch"),
         root.join("tmp").join("lane-mail"),
         mailbox.clone(),
@@ -303,7 +301,7 @@ pub fn write<'a>(
             ],
         )
     };
-    for dir in [marker_dir(&common), mailbox.clone()] {
+    for dir in [common.join(MARKER_DIR), mailbox.clone()] {
         std::fs::create_dir_all(&dir).map_err(|e| write_failed(&dir, &e))?;
     }
     let context = mailbox.join(CONTEXT_RECORD);
@@ -464,43 +462,36 @@ pub fn read_from(cwd: &Path, item: &str) -> Reading<String> {
 /// `common`, read three-valued as [`read`] reads it. A marker is a plain
 /// file the launch writes, never a link: one present in any other form is
 /// unreadable, never read through and never read as absent.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the marker read by its path, three-valued: absent is no launch record"
-)]
 pub fn read_in(common: &Path, item: &str) -> Reading<String> {
     let Ok(item) = item_name(item) else {
         return Reading::Unreadable {
             cause: "marker-item-invalid",
         };
     };
-    let path = marker_path(common, item);
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.is_file() => {
-            return Reading::Unreadable {
-                cause: "marker-unreadable",
-            };
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Reading::Gone,
-        Err(_) => {
-            return Reading::Unreadable {
-                cause: "marker-unreadable",
-            };
-        }
-    }
-    match std::fs::read_to_string(path) {
-        Ok(text) => Reading::Live(text.trim_end_matches('\n').to_owned()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Reading::Gone,
+    match read_marker(&marker_path(common, item)) {
+        Ok(root) => Reading::Live(root),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Reading::Gone,
         Err(_) => Reading::Unreadable {
             cause: "marker-unreadable",
         },
     }
 }
 
-/// The marker's lowercase item for this root. A common git directory holds
-/// every worktree's markers, so an unreadable entry says nothing about which
-/// root it binds. A caller with a named item still checks that marker directly.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read only plain launch marker files"
+)]
+fn read_marker(path: &Path) -> io::Result<String> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("the launch marker is not a plain file"));
+    }
+    Ok(std::fs::read_to_string(path)?
+        .trim_end_matches('\n')
+        .to_owned())
+}
+
+/// The marker's lowercase item for this root. An unreadable candidate
+/// leaves the binding undecided even if another marker names the root.
 #[allow(
     clippy::disallowed_methods,
     reason = "the launch records' directory is the source of worktree-to-item bindings"
@@ -508,15 +499,16 @@ pub fn read_in(common: &Path, item: &str) -> Reading<String> {
 pub(crate) fn item_at(
     common: &Path,
     root: &Path,
-) -> std::result::Result<Option<String>, &'static str> {
-    let entries = match std::fs::read_dir(marker_dir(common)) {
+) -> std::result::Result<Option<String>, (PathBuf, io::Error)> {
+    let dir = common.join(MARKER_DIR);
+    let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("the launch marker directory could not be read"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err((dir, e)),
     };
     let mut item = None;
     for entry in entries {
-        let entry = entry.map_err(|_| "a launch marker directory entry could not be read")?;
+        let entry = entry.map_err(|e| (dir.clone(), e))?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
@@ -527,11 +519,14 @@ pub(crate) fn item_at(
         {
             continue;
         }
-        if let Reading::Live(bound) = read_in(common, &name)
-            && std::ffi::OsStr::new(&bound) == root.as_os_str()
-            && item.replace(name).is_some()
-        {
-            return Err("more than one launch marker binds this checkout");
+        let path = entry.path();
+        let bound = match read_marker(&path) {
+            Ok(bound) => bound,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err((path, e)),
+        };
+        if std::ffi::OsStr::new(&bound) == root.as_os_str() && item.replace(name).is_some() {
+            return Err((dir, io::Error::other("multiple markers bind this checkout")));
         }
     }
     Ok(item)
