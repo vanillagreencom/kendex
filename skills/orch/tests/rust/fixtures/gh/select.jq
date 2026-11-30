@@ -20,9 +20,9 @@
 #   `[VALUE ...]` or an input object `{NAME: VALUE ...}`, commas between
 #   any of them ignored.
 # A comment, a directive, an empty selection set, a fragment defined twice
-# or never spread, a type condition directly inside another, an argument or
-# input field given twice, a variable defined twice, and any other
-# character are refused.
+# or never spread, a type condition directly inside a narrowing condition,
+# an argument or input field given twice, a variable defined twice, and any
+# other character are refused.
 #
 # The validation (GraphQL specification § 5.3.1, § 5.3.3, § 5.4.1, § 5.4.2,
 # § 5.5.2.3, § 5.6.1, § 5.6.2, § 5.6.4, § 5.8), from the operation's root
@@ -118,7 +118,9 @@ def SCHEMA: {
   },
   "Workflow": {"name": ["S", false]},
   "Repository": {
-    "nameWithOwner": ["S", false], "pullRequest": ["PullRequest", false, {"number": "Int!"}],
+    "nameWithOwner": ["S", false], "url": ["S", false],
+    "defaultBranchRef": ["Ref", false], "object": ["GitObject", false, {"expression": "String"}],
+    "pullRequest": ["PullRequest", false, {"number": "Int!"}],
     "pullRequests": [
       "PullRequestConnection", false,
       (PAGE + {"states": "[PullRequestState!]", "orderBy": "IssueOrder"})
@@ -126,6 +128,9 @@ def SCHEMA: {
     "mergeQueue": ["MergeQueue", false],
     "vulnerabilityAlerts": ["RepositoryVulnerabilityAlertConnection", false, PAGE]
   },
+  "Ref": {"name": ["S", false]},
+  "GitObject": {},
+  "Blob": {"text": ["S", false], "isBinary": ["S", false], "isTruncated": ["S", false]},
   "PullRequestConnection": {"pageInfo": ["PageInfo", false], "nodes": ["PullRequest", true]},
   "RepositoryVulnerabilityAlertConnection": {
     "pageInfo": ["PageInfo", false], "nodes": ["RepositoryVulnerabilityAlert", true]
@@ -137,7 +142,7 @@ def SCHEMA: {
   "PageInfo": {"hasNextPage": ["S", false], "endCursor": ["S", false]},
   "PullRequest": {
     "id": ["S", false], "number": ["S", false], "state": ["S", false], "body": ["S", false],
-    "createdAt": ["S", false], "mergedAt": ["S", false], "headRefName": ["S", false],
+    "createdAt": ["S", false], "mergedAt": ["S", false], "headRefName": ["S", false], "baseRefName": ["S", false],
     "headRefOid": ["S", false], "mergeStateStatus": ["S", false], "isInMergeQueue": ["S", false],
     "isDraft": ["S", false], "reviewDecision": ["S", false], "author": ["Actor", false], "headRepository": ["Repository", false],
     "mergeCommit": ["Commit", false], "mergeQueueEntry": ["MergeQueueEntry", false],
@@ -244,10 +249,11 @@ def POSSIBLE: {
   "Node": ([
     "CheckRun", "CheckSuite", "WorkflowRun", "WorkflowRunFile", "Workflow", "Repository",
     "RepositoryVulnerabilityAlert", "PullRequest", "MergeQueueEntry", "MergeQueue",
-    "PullRequestReviewThread", "Commit", "Status", "StatusContext", "PullRequestCommit",
+    "PullRequestReviewThread", "Commit", "Blob", "Ref", "Status", "StatusContext", "PullRequestCommit",
     "PullRequestReview", "PullRequestReviewComment"
   ] + EVENTS + ACTORS),
   "Actor": ACTORS,
+  "GitObject": ["Blob", "Commit", "Tag", "Tree"],
   "PullRequestTimelineItems": (EVENTS + ["PullRequestCommit", "PullRequestReview", "PullRequestReviewThread"])
 };
 def NAME: "^[A-Za-z_][A-Za-z0-9_]*$";
@@ -466,11 +472,16 @@ def resolve($fragments):
 # The resolved selection judged against SCHEMA at $kind, each field given
 # its position: t its type ("S" a scalar or enum), l whether it is a list.
 def validate($kind; $path; $variables):
-  . as $tree
+  # A fragment on the field's own type applies to every object at that
+  # position. Merge it as a direct selection before validating the fields.
+  def flatten_same_type($key):
+    if has($key) then .[$key] as $fields | del(.[$key]) | merge($fields) | flatten_same_type($key)
+    else . end;
+  flatten_same_type("?on " + $kind) as $tree
   | reduce ($tree | keys_unsorted[]) as $key ({};
       if $key | startswith("?on ") then
         $key[4:] as $condition
-        | if $condition != $kind and (possible($kind) - (possible($kind) - possible($condition))) == []
+        | if (possible($kind) - (possible($kind) - possible($condition))) == []
           then refuse("condition \($condition) never applies at \($path) (\($kind))")
           else . + {($key): ($tree[$key] | validate($condition; $path; $variables))} end
       else

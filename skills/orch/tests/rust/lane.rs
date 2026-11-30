@@ -4985,8 +4985,9 @@ impl Fleet {
         let path = self.state_dir().join("bin/gh.json");
         let mut map: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        map["graphql pulls owner=o name=r"] =
-            json!({"body": {"data": {"repository": {"pullRequest": pull, "mergeQueue": null}}}});
+        let mut repository = reducer_repository("o/r", Value::Null);
+        repository["pullRequest"] = pull;
+        map["graphql pulls owner=o name=r"] = json!({"body": {"data": {"repository": repository}}});
         std::fs::write(path, map.to_string()).unwrap();
     }
 }
@@ -5778,7 +5779,7 @@ fn a_watch_pass_over_a_hold_park_wakes_nothing() {
         json!({"body":{"total_count":0,"workflows":[]}});
     replies["repos/o/r/pulls?state=open&per_page=100&page=1"] = json!({"body":[]});
     replies["repos/o/r/issues?state=open&per_page=100&page=1"] = json!({"body":[]});
-    replies["graphql pulls owner=o name=r"] = reducer_listing(Vec::new());
+    replies["graphql pulls owner=o name=r"] = reducer_listing("o/r", Vec::new(), Value::Null);
     std::fs::write(bin.join("gh.json"), replies.to_string()).unwrap();
     let err_path = fleet.state_dir().join("watch.stderr");
     let mut command = isolated();

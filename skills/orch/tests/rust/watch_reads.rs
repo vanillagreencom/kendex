@@ -186,11 +186,12 @@ impl World {
 
     /// `repo`'s open pull requests as GitHub answers the reducer's listing.
     fn pulls(&mut self, repo: &str, pulls: Vec<Value>) -> &mut World {
+        self.gh_listing(repo, reducer_listing(repo, pulls, Value::Null))
+    }
+
+    fn gh_listing(&mut self, repo: &str, listing: Value) -> &mut World {
         let (owner, name) = repo.split_once('/').unwrap();
-        self.gh(
-            &format!("graphql pulls owner={owner} name={name}"),
-            reducer_listing(pulls),
-        )
+        self.gh(&format!("graphql pulls owner={owner} name={name}"), listing)
     }
 
     /// The settings a duty in this world runs under: the fixture as the
@@ -2930,12 +2931,16 @@ fn the_reducer_runs_per_repository_with_gh_repo_and_a_rising_edge_is_news_once()
     let mut fresh = World::new();
     quiet_github(&mut fresh);
     let head = "aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000";
-    let mut listing = reducer_listing(vec![
-        reducer_pull(12, head, "REVIEW_REQUIRED", false, 2),
-        reducer_pull(14, head, "DISMISSED", false, 0),
-    ]);
+    let mut listing = reducer_listing(
+        "owner/repo",
+        vec![
+            reducer_pull(12, head, "REVIEW_REQUIRED", false, 2),
+            reducer_pull(14, head, "DISMISSED", false, 0),
+        ],
+        Value::Null,
+    );
     listing["stderr"] = json!("warning: GraphQL rate limit at 90%");
-    fresh.gh("graphql pulls owner=owner name=repo", listing);
+    fresh.gh_listing("owner/repo", listing);
     let mut body = github::body(fresh.github_context(
         fresh.settings(&[]),
         None,
@@ -2989,25 +2994,25 @@ fn unreadable_refresh_policy_does_not_hold_the_fleet_reducer_pass() {
     let mut world = World::new();
     quiet_github(&mut world);
     quiet_audits(&mut world, "owner/consumer");
+    world.pulls(
+        "owner/repo",
+        vec![reducer_pull(12, HEAD_12, "CHANGES_REQUESTED", false, 0)],
+    );
+    world.gh_listing(
+        "owner/consumer",
+        reducer_listing(
+            "owner/consumer",
+            Vec::new(),
+            json!({"__typename": "Blob", "text": null, "isBinary": true, "isTruncated": false}),
+        ),
+    );
     let clock = FakeClock::new();
     let shared = Shared::default();
-    let mut ctx = world.github_context(
+    let ctx = world.github_context(
         world.settings(&[("ORCH_CONNECTED_REPOS", "owner/repo")]),
         None,
         &["owner/consumer"],
         shared.clone(),
-    );
-    // Use the reducer's process contract so this row exercises the fleet
-    // pass independently of the GraphQL paths the shell reducer reads.
-    ctx.pr_watch = world.dir.path().join("reducer-replies");
-    write_executable(
-        &ctx.pr_watch,
-        "#!/bin/sh\n\
-         case \"$GH_REPO\" in\n\
-         owner/repo) printf '12\\tabcdef01\\tchanges-requested\\tChanges requested.\\n'; exit 1 ;;\n\
-         owner/consumer) printf '%s\\n' 'review-gate-error=watch-refresh-settings-unreadable value=owner/consumer' 'Could not read the consumer refresh identity.' >&2; exit 2 ;;\n\
-         *) exit 127 ;;\n\
-         esac\n",
     );
     let mut body = github::body(ctx);
     let mut baseline = Baseline::default();
@@ -3020,7 +3025,7 @@ fn unreadable_refresh_policy_does_not_hold_the_fleet_reducer_pass() {
 
     let produced = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
     let events = rendered(&produced);
-    let healthy_notice = "owner/repo\t12\tabcdef01\tchanges-requested\tChanges requested.";
+    let healthy_notice = "owner/repo\t12\tabcdef01\tchanges-requested\ta reviewer requested changes (reviewDecision CHANGES_REQUESTED)";
     let diagnostic =
         "owner/consumer\treview-gate-error=watch-refresh-settings-unreadable value=owner/consumer";
     assert_eq!(events[0], "EVENT pr-watch rc=2");
@@ -3059,6 +3064,13 @@ fn a_refresh_identity_is_kept_until_its_pull_request_merges_once() {
     let repo = "vanillagreencom/hyprtrade";
     let mut world = World::new();
     quiet_audits(&mut world, repo);
+    let policy = json!({
+        "__typename": "Blob", "isBinary": false, "isTruncated": false,
+        "text": "[env]\n\
+                 REVIEW_GATE_REFRESH_REVIEW = \"overseer\"\n\
+                 REVIEW_GATE_REFRESH_BRANCH = \"kendex/refresh\"\n\
+                 REVIEW_GATE_REFRESH_AUTHOR = \"vanillagreen-fleet-lanes[bot]\"\n",
+    });
     // The lanes app's refresh head, its CI passed, awaiting review.
     let head = "aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000";
     let mut refresh = reducer_pull(1144, head, "REVIEW_REQUIRED", false, 0);
@@ -3066,7 +3078,10 @@ fn a_refresh_identity_is_kept_until_its_pull_request_merges_once() {
     refresh["author"] = json!({"login": "vanillagreen-fleet-lanes", "__typename": "Bot"});
     refresh["commits"]["nodes"][0]["commit"]["checkSuites"]["nodes"] = json!([{"checkRuns": {"pageInfo": {"hasNextPage": false},
             "nodes": [{"name": "CI", "status": "COMPLETED", "conclusion": "SUCCESS"}]}}]);
-    world.pulls(repo, vec![refresh.clone()]);
+    world.gh_listing(
+        repo,
+        reducer_listing(repo, vec![refresh.clone()], policy.clone()),
+    );
     let clock = FakeClock::new();
     let mut body =
         github::body(world.github_context(world.settings(&[]), None, &[repo], Shared::default()));
@@ -3077,11 +3092,15 @@ fn a_refresh_identity_is_kept_until_its_pull_request_merges_once() {
         "EVENT pr-watch rc=1",
         "the ready head wakes on the opening pass"
     );
+    assert_eq!(
+        baseline.get("pr-watch", repo),
+        Some("1144\trefresh-ready:aaaa0000")
+    );
     // Approved and armed: the reducer's line clears, the pull request is
     // still open.
     refresh["reviewDecision"] = json!("APPROVED");
     refresh["autoMergeRequest"] = json!({"mergeMethod": "SQUASH"});
-    world.pulls(repo, vec![refresh]);
+    world.gh_listing(repo, reducer_listing(repo, vec![refresh], policy));
     let pull = |state: &str, merged_at: Value| {
         json!({"body": {"number": 1144, "state": state, "title": "refresh", "body": "", "merged_at": merged_at, "merge_commit_sha": null,
             "author_association": "NONE", "base": {"ref": "main", "sha": "0123456789abcdef0123456789abcdef01234567"}, "user": null,
