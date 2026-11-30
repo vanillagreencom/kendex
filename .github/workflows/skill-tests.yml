@@ -839,13 +839,16 @@ jobs:
           key: ${{ steps.dbus.outputs.key }}
       - name: System dependencies for the keychain store
         id: dbus-install
-        if: steps.dbus.outputs.key != ''
+        # The CI selector matches this condition to the checkout's Cargo build.
+        if: (matrix.shard == 'rest' || matrix.shard == 'refresh' || matrix.shard == 'orch-rest' || matrix.shard == 'jarvis') && runner.os == 'Linux'
         env:
           APT_ARCHIVES_DIR: ${{ runner.temp }}/dbus-archives
           APT_IMAGE_FIRST: '1'
+          DBUS_CACHE_KEY: ${{ steps.dbus.outputs.key }}
           DBUS_CACHE_HIT: ${{ steps.dbus-restore.outputs.cache-hit }}
         run: |
           set -euo pipefail
+          [ -n "$DBUS_CACHE_KEY" ] || exit 0
           shopt -s nullglob
           packages=("$APT_ARCHIVES_DIR"/*.deb)
           if [ "${#packages[@]}" -gt 0 ]; then
