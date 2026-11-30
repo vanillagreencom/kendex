@@ -114,6 +114,9 @@ const SIGN_IN_ALERT_FILE: &str = "github-auth-failed.txt";
 pub struct Inventory {
     /// The merged keys (`<repo>#<n>`) of each item that has any.
     pub merged: BTreeMap<String, Vec<String>>,
+    /// Items whose latest merge is unproved. Confirmed keys can coexist
+    /// with this marker, and verification waits for the whole answer.
+    pub merge_unread: BTreeSet<String>,
     /// The repositories whose refresh workflow stands red, with the cause.
     pub refresh_failing: BTreeMap<String, String>,
     /// The `<repo>:<workflow>` rows standing red on main, with the failing
@@ -592,17 +595,20 @@ impl Page for JobsPage {
 /// after `Closes` on a body line.
 pub(super) fn lane_own(pull: &Pull, item: &str, owner: &str, pr: Option<u64>) -> bool {
     let key = item.to_ascii_lowercase();
-    if !owned_head(pull, owner) {
-        return false;
-    }
-    if pr == Some(pull.number) || pull.head.branch.to_ascii_lowercase() == key {
-        return true;
-    }
-    let title = pull.title.to_ascii_lowercase();
-    if scope_names(&title, &key) {
-        return true;
-    }
-    body_closes(&pull.body, item)
+    lane_own_with_mentions(pull, &key, owner, pr, || {
+        scope_names(&pull.title.to_ascii_lowercase(), &key) || body_closes(&pull.body, &key)
+    })
+}
+
+fn lane_own_with_mentions(
+    pull: &Pull,
+    key: &str,
+    owner: &str,
+    pr: Option<u64>,
+    mentions: impl FnOnce() -> bool,
+) -> bool {
+    owned_head(pull, owner)
+        && (pr == Some(pull.number) || pull.head.branch.eq_ignore_ascii_case(key) || mentions())
 }
 
 fn owned_head(pull: &Pull, owner: &str) -> bool {
@@ -798,11 +804,10 @@ impl MergedPull {
     }
 
     fn owns(&self, key: &str, owner: &str, pr: Option<u64>) -> bool {
-        owned_head(&self.pull, owner)
-            && (pr == Some(self.pull.number)
-                || self.pull.head.branch.eq_ignore_ascii_case(key)
-                || self.scopes.iter().any(|scope| scope == key)
-                || self.closes.iter().any(|target| names_key(target, key)))
+        lane_own_with_mentions(&self.pull, key, owner, pr, || {
+            self.scopes.iter().any(|scope| scope == key)
+                || self.closes.iter().any(|target| names_key(target, key))
+        })
     }
 }
 
@@ -833,15 +838,24 @@ struct ClosedPulls(BTreeMap<String, ClosedPages>);
 
 impl ClosedPulls {
     fn get(&mut self, gh: &Gh, repo: &str, floor: Option<u64>) -> Result<&mut ClosedPages> {
+        self.read_until(gh, repo, |listed| listed.covers(floor))
+    }
+
+    fn read_until(
+        &mut self,
+        gh: &Gh,
+        repo: &str,
+        enough: impl Fn(&ClosedPages) -> bool,
+    ) -> Result<&mut ClosedPages> {
         let listed = self.0.entry(repo.to_owned()).or_default();
-        if listed.covers(floor) || listed.failure.is_some() {
+        if enough(listed) || listed.failure.is_some() {
             return Ok(listed);
         }
         let path = format!("repos/{repo}/pulls?state=closed&sort=updated&direction=desc");
         // A merge updates the pull. GitHub's descending update order bounds
         // the unseen pages when a page ends before the merge floor.
         // https://docs.github.com/en/rest/pulls/pulls#list-pull-requests
-        while !listed.covers(floor) {
+        while !enough(listed) {
             if listed.pages == MAX_PAGES {
                 listed.failure = Some(refused(
                     "github-capped",
@@ -884,18 +898,29 @@ impl ClosedPulls {
 }
 
 #[derive(Default)]
-struct OpenPulls(BTreeMap<String, Result<Vec<Pull>>>);
+pub(super) struct OpenPulls(BTreeMap<String, Result<Vec<Pull>>>);
 
 impl OpenPulls {
-    fn get(&mut self, gh: &Gh, repo: &str) -> Result<&Result<Vec<Pull>>> {
+    pub(super) fn previously_failed(&self, repo: &str) -> bool {
+        self.0.get(repo).is_some_and(std::result::Result::is_err)
+    }
+
+    pub(super) fn get(&mut self, gh: &Gh, repo: &str) -> Result<&Result<Vec<Pull>>> {
         use std::collections::btree_map::Entry;
         match self.0.entry(repo.to_owned()) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
                 let path = format!("repos/{repo}/pulls?state=open");
-                let pulls = gh.list("merged", &path).and_then(|pulls| {
+                let pulls = gh.list("open-pulls", &path).and_then(|pulls| {
                     pulls.ok_or_else(|| {
-                        refused("github-read-failed", &[("read", "merged"), ("path", &path)])
+                        refused(
+                            "github-read-failed",
+                            &[
+                                ("read", "open-pulls"),
+                                ("path", &path),
+                                ("cause", "HTTP 404"),
+                            ],
+                        )
                     })
                 });
                 match pulls {
@@ -993,40 +1018,54 @@ fn indexed_landings(
             }
         }
     }
+    let mut recorded: BTreeMap<&str, Vec<(&Landing<'_>, u64)>> = BTreeMap::new();
     for landing in items {
-        let Some((repo, pr)) = &landing.recorded else {
-            continue;
-        };
-        let owner = repo.split('/').next().unwrap_or(repo);
-        // A recorded number has an exact answer even when history stops.
-        if let Some(found) = closed
-            .0
-            .get(repo)
-            .and_then(|pages| pages.pulls.iter().find(|pull| pull.pull.number == *pr))
-        {
-            if landing.floor.is_none_or(|floor| found.at >= floor) && owned_head(&found.pull, owner)
-            {
-                out.add(landing.item, repo, *pr);
-            }
-            continue;
+        if let Some((repo, pr)) = &landing.recorded {
+            recorded.entry(repo).or_default().push((landing, *pr));
         }
-        match pull_by_number(gh, repo, *pr) {
-            Ok(pull) => {
-                if merged_at(&pull, landing.floor).is_some()
-                    && lane_own(&pull, landing.item, owner, Some(*pr))
+    }
+    for (repo, candidates) in recorded {
+        let floor = candidates
+            .iter()
+            .map(|(landing, _)| landing.floor)
+            .min()
+            .expect("group has a landing");
+        closed.read_until(gh, repo, |pages| {
+            pages.covers(floor) || candidates.iter().all(|(_, pr)| pages.seen.contains(pr))
+        })?;
+        let owner = repo.split('/').next().unwrap_or(repo);
+        for (landing, pr) in candidates {
+            // A recorded number has an exact answer even when history stops.
+            if let Some(found) = closed
+                .0
+                .get(repo)
+                .and_then(|pages| pages.pulls.iter().find(|pull| pull.pull.number == pr))
+            {
+                if landing.floor.is_none_or(|floor| found.at >= floor)
+                    && owned_head(&found.pull, owner)
                 {
-                    out.add(landing.item, repo, pull.number);
+                    out.add(landing.item, repo, pr);
                 }
+                continue;
             }
-            Err(error) => {
-                if let Some(produced) = partial
-                    .as_deref_mut()
-                    .filter(|_| sign_in_cause(&error).is_none())
-                {
-                    note_merge_failure(produced, &error);
-                    out.unread.insert(landing.item.to_owned());
-                } else {
-                    return Err(error);
+            match pull_by_number(gh, repo, pr) {
+                Ok(pull) => {
+                    if merged_at(&pull, landing.floor).is_some()
+                        && lane_own(&pull, landing.item, owner, Some(pr))
+                    {
+                        out.add(landing.item, repo, pull.number);
+                    }
+                }
+                Err(error) => {
+                    if let Some(produced) = partial
+                        .as_deref_mut()
+                        .filter(|_| sign_in_cause(&error).is_none())
+                    {
+                        note_merge_failure(produced, &error);
+                        out.unread.insert(landing.item.to_owned());
+                    } else {
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1277,6 +1316,7 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
         &ctx.settings,
         &audits,
         tick.baseline,
+        &mut read.open,
         &mut read.produced,
     )?;
     // The alert pass reads every repository the inventories read, each
@@ -1834,6 +1874,7 @@ fn merged(
         }
         if !unread.is_empty() {
             dated.push(MERGE_HISTORY_UNREAD.to_owned());
+            inventory.merge_unread.insert(entry.item.clone());
         }
         if !keys.is_empty() {
             inventory.merged.insert(entry.item.clone(), keys);
@@ -1870,9 +1911,9 @@ fn merged(
                 .and_then(recorded),
         })
         .collect();
-    inventory
-        .merged
-        .extend(indexed_landings(gh, repos, &uncarried, closed, Some(produced))?.hits);
+    let landed = indexed_landings(gh, repos, &uncarried, closed, Some(produced))?;
+    inventory.merged.extend(landed.hits);
+    inventory.merge_unread.extend(landed.unread);
     // The rows pruned to the items carried and the refresh row.
     for identity in baseline.identities(MERGED_ROW) {
         if !carried.contains(identity.as_str()) && identity != REFRESH_ITEM {
@@ -1966,11 +2007,15 @@ fn issue_items(gh: &Gh, repos: &[String], baseline: &Baseline, read: &mut Read) 
         )?;
         for (key, fleet, issue) in open {
             let id = format!("{repo}#{}", issue.number);
+            let merge_unread = landed.unread.contains(&key);
+            if fleet && merge_unread {
+                inventory.merge_unread.insert(id.clone());
+            }
             let (Some(merged), Nullable::Present(description)) =
                 (landed.hits.remove(&key), issue.body)
             else {
                 // Keep the standing notice when the history could not settle it.
-                if landed.unread.contains(&key) {
+                if !fleet && merge_unread {
                     unjudged.insert(id);
                 }
                 continue;

@@ -1667,7 +1667,12 @@ fn dependency_relaunches_share_candidate_pages() {
     if !isolated_row("dependency_relaunches_share_candidate_pages") {
         return;
     }
-    for count in [1, 48] {
+    for (count, unread) in [
+        (1, None),
+        (48, None),
+        (1, Some("closed")),
+        (1, Some("open")),
+    ] {
         let mut world = World::new();
         quiet_github(&mut world);
         let lanes: Vec<_> = (1..=count)
@@ -1687,25 +1692,76 @@ fn dependency_relaunches_share_candidate_pages() {
         let mut open = merged_pull(100, "ken-1");
         open["state"] = json!("open");
         open["merged_at"] = Value::Null;
-        world.gh(
-            "repos/owner/repo/pulls?state=open&per_page=100&page=1",
-            json!({"body": [open]}),
-        );
-        let closed: Vec<_> = (1..=count)
+        open["author_association"] = json!("OWNER");
+        const OPEN: &str = "repos/owner/repo/pulls?state=open&per_page=100&page=1";
+        let second = closed_page("owner/repo", 2);
+        match unread {
+            Some("open") => {
+                world.gh(OPEN, json!({"exit": 1, "stderr": "gh: HTTP 502"}));
+                world.gh("repos/owner/repo/issues?state=open&per_page=100&page=1", json!({"body": [
+                    {"number": 501, "state": "open", "title": "outside issue", "body": null,
+                     "created_at": "2026-09-20T00:00:00Z", "user": null, "author_association": "NONE"}
+                ]}));
+            }
+            Some("closed") => {
+                world.gh(&second, json!({"exit": 1, "stderr": "gh: HTTP 502"}));
+            }
+            None => {
+                world.gh(OPEN, json!({"body": [open]}));
+            }
+            Some(other) => panic!("unknown fixture case {other}"),
+        }
+        let mut closed: Vec<_> = (1..=count)
             .map(|n| merged_pull(n, &format!("ken-{n}")))
             .collect();
+        if unread == Some("closed") {
+            closed.extend((101..200).map(|n| merged_pull(n, "other")));
+        }
         world.gh(&closed_page("owner/repo", 1), json!({"body": closed}));
-        let settings = world.settings(&[("ORCH_EXTERNAL_TRIAGE", "off")]);
+        let settings = world.settings(&[]);
         let mut body =
             github::body(world.github_context(settings, None, &["owner/repo"], Shared::default()));
+        let mut baseline = Baseline::default();
+        baseline.apply(set("outside-contribution", "owner/repo#300", "pr old-head"));
+        let original_pending = world.fleet()["lanes"][0]["pending_pr"].clone();
         let result = pass_as(
             Duty::GitHub,
             &mut body,
-            &mut Baseline::default(),
+            &mut baseline,
             &FakeClock::new(),
             SINCE_EPOCH + 1000,
         )
         .unwrap();
+        if let Some(unread) = unread {
+            let cause = result.failed.as_deref().unwrap();
+            let path = if unread == "open" { OPEN } else { &second };
+            assert!(
+                cause.contains(path) && cause.contains("HTTP 502"),
+                "{cause}"
+            );
+            assert_eq!(world.fleet()["lanes"][0]["pending_pr"], original_pending);
+            if unread == "open" {
+                assert_eq!(
+                    rendered(&result),
+                    ["EVENT outside-contribution owner/repo#501 kind=issue author=ghost"]
+                );
+                assert_eq!(
+                    baseline.get("outside-contribution", "owner/repo#300"),
+                    Some("pr old-head")
+                );
+            } else {
+                assert!(result.events.is_empty(), "{:?}", rendered(&result));
+            }
+            assert_eq!(
+                world
+                    .gh_calls()
+                    .iter()
+                    .filter(|call| call.contains(OPEN))
+                    .count(),
+                1
+            );
+            continue;
+        }
         assert!(result.failed.is_none(), "{:?}", result.failed);
         let expected: Vec<_> = (2..=count)
             .map(|n| format!("EVENT merged {n} ken-{n} owner/repo"))
@@ -1737,6 +1793,76 @@ fn dependency_relaunches_share_candidate_pages() {
             calls
                 .iter()
                 .all(|call| !call.contains("search/issues") && !call.contains("&head=")),
+            "{calls:?}"
+        );
+    }
+}
+
+#[test]
+fn recorded_only_verifying_landings_start_one_shared_list() {
+    for count in [1, 48] {
+        let mut world = World::new();
+        quiet_github(&mut world);
+        let lanes: Vec<_> = (1..=count)
+            .map(|n| {
+                json!({
+                    "item": format!("KEN-{n}"), "repo": "owner/repo", "status": "done",
+                    "cycle": {"repo": "owner/repo", "pr": n},
+                })
+            })
+            .collect();
+        world.write_fleet(&json!({"issue_id": "oversee", "lanes": lanes}));
+        let mut page: Vec<_> = (1..=count).map(|n| merged_pull(n, "unrelated")).collect();
+        for row in &page {
+            world.gh(
+                &format!("repos/owner/repo/pulls/{}", row["number"]),
+                json!({"body": row}),
+            );
+        }
+        page.extend((0..100 - count).map(|n| merged_pull(1000 + n, "other")));
+        world.gh(&closed_page("owner/repo", 1), json!({"body": page}));
+        let shared = Shared::default();
+        shared.lock().unwrap().tracker = Some(tracker::TrackerInventory {
+            verifying: (1..=count)
+                .map(|n| tracker::VerifyingItem {
+                    id: format!("KEN-{n}"),
+                    created_at: "2026-08-15T00:00:00Z".to_owned(),
+                    description: String::new(),
+                    priority: "-".to_owned(),
+                    container: false,
+                    blocked_by_open: Vec::new(),
+                })
+                .collect(),
+            ..tracker::TrackerInventory::default()
+        });
+        let ctx = world.github_context(world.settings(&[]), None, &["owner/repo"], shared.clone());
+        let result = pass_as(
+            Duty::GitHub,
+            &mut github::body(ctx),
+            &mut Baseline::default(),
+            &FakeClock::new(),
+            SINCE_EPOCH + 1000,
+        )
+        .unwrap();
+        assert!(result.failed.is_none(), "{:?}", result.failed);
+        let latest = shared.lock().unwrap();
+        let inventory = latest.github.as_ref().unwrap();
+        assert!(inventory.merge_unread.is_empty());
+        for n in 1..=count {
+            assert_eq!(
+                inventory.merged[&format!("KEN-{n}")],
+                [format!("owner/repo#{n}")]
+            );
+        }
+        let calls = world.gh_calls();
+        let reads: Vec<_> = calls
+            .iter()
+            .filter(|call| call.contains("/pulls?state=closed") || call.contains("/pulls/"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            reads,
+            [format!("api {}", closed_page("owner/repo", 1))],
             "{calls:?}"
         );
     }
@@ -6217,6 +6343,38 @@ fn a_github_items_post_merge_boxes_are_judged_and_its_issue_closes_at_the_last()
         &format!("repos/owner/repo/compare/{MERGE}...v1.0"),
         json!({"body": {"status": "ahead"}}),
     );
+    // The older merge can prove a release write only if it is the latest.
+    // The unread next page could contain a later, less recently edited PR.
+    let before = baseline
+        .get(verifying::DEADLINE_ROW, "owner/repo#7")
+        .map(str::to_owned);
+    let mut visible: Vec<_> = (100..200).map(|n| merged_pull(n, "other")).collect();
+    visible[0] = pulls[0].clone();
+    world.gh(&closed_page("owner/repo", 1), json!({"body": visible}));
+    world.gh(
+        &closed_page("owner/repo", 2),
+        json!({"exit": 1, "stderr": "gh: HTTP 502"}),
+    );
+    assert_eq!(read_github(&mut baseline, LATER + 30).unwrap(), 0);
+    pass_as(
+        Duty::Verification,
+        &mut verification,
+        &mut baseline,
+        &clock,
+        LATER + 30,
+    )
+    .unwrap();
+    assert_eq!(
+        writes(&world).len(),
+        3,
+        "partial merge history cannot settle the release"
+    );
+    assert_eq!(
+        baseline.get(verifying::DEADLINE_ROW, "owner/repo#7"),
+        before.as_deref()
+    );
+    world.gh(&closed_page("owner/repo", 1), json!({"body": pulls}));
+    assert_eq!(read_github(&mut baseline, LATER + 60).unwrap(), 0);
     pass_as(
         Duty::Verification,
         &mut verification,
@@ -6365,6 +6523,34 @@ fn a_github_items_post_merge_boxes_are_judged_and_its_issue_closes_at_the_last()
         LATER + 300,
     )
     .unwrap();
+    let owed = baseline
+        .get(verifying::DEADLINE_ROW, "owner/repo#7")
+        .unwrap()
+        .to_owned();
+    world.gh(
+        &closed_page("owner/repo", 1),
+        json!({"exit": 1, "stderr": "gh: HTTP 502"}),
+    );
+    assert_eq!(read_github(&mut baseline, LATER + 330).unwrap(), 0);
+    pass_as(
+        Duty::Verification,
+        &mut verification,
+        &mut baseline,
+        &clock,
+        LATER + 330,
+    )
+    .unwrap();
+    assert_eq!(
+        writes(&world).len(),
+        5,
+        "unread landing cannot retry settlement"
+    );
+    assert_eq!(
+        baseline.get(verifying::DEADLINE_ROW, "owner/repo#7"),
+        Some(owed.as_str())
+    );
+    world.gh(&closed_page("owner/repo", 1), json!({"body": pulls}));
+    assert_eq!(read_github(&mut baseline, LATER + 360).unwrap(), 0);
     world.gh("PATCH repos/owner/repo/issues/7", json!({"body": {}}));
     pass_as(
         Duty::Verification,

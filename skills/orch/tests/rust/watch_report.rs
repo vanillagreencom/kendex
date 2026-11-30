@@ -6170,7 +6170,16 @@ fn report_completed_reads_the_window_and_excludes_unowned_and_late_merges() {
     let mut owner_pulls: Vec<_> = (1..=14)
         .map(|n| planted[format!("repos/owner/repo/pulls/{n}")]["body"].clone())
         .collect();
-    owner_pulls.sort_by(|a, b| b["merged_at"].as_str().cmp(&a["merged_at"].as_str()));
+    for pr in &mut owner_pulls {
+        pr["updated_at"] = pr["merged_at"].clone();
+    }
+    // The first page is full, but its last update precedes the report floor.
+    owner_pulls.extend((100..186).map(|number| {
+        let mut old = pull(number, "other", "owner", "2026-09-30T00:00:00Z")["body"].clone();
+        old["updated_at"] = old["merged_at"].clone();
+        old
+    }));
+    owner_pulls.sort_by(|a, b| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()));
     planted[&closed] = json!({"body": owner_pulls});
     planted["repos/other/repo/pulls/14"] = json!({"body":{"number":14,"state":"closed","title":"Another repository's 14","body":"","merged_at":"2026-10-01T10:05:00Z","merge_commit_sha":null,"author_association":"NONE","base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,"head":{"sha":"0000000000000000000000000000000000000000","ref":"claude/x","repo":{"full_name":"other/repo","owner":{"login":"other","type":"User"}}}}});
     planted["repos/other/repo/pulls/31"] = json!({"body":{"number":31,"state":"closed","title":"Ship the consumer","body":"","merged_at":"2026-10-01T10:00:00Z","merge_commit_sha":null,"author_association":"NONE","base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,"head":{"sha":"0000000000000000000000000000000000000000","ref":"ken-1","repo":{"full_name":"other/repo","owner":{"login":"other","type":"User"}}}}});
@@ -6242,6 +6251,7 @@ fn report_completed_reads_the_window_and_excludes_unowned_and_late_merges() {
         (1, 1),
         "{log}"
     );
+    assert!(!log.contains(&report_closed_page("owner/repo", 2)), "{log}");
     assert!(!log.contains("search/issues"), "{log}");
     let worker = body.split("- KEN-6: Running; ").nth(1).unwrap_or_default();
     assert!(worker.contains("\n  - Status: "), "{body}");

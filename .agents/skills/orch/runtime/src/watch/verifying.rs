@@ -1483,7 +1483,7 @@ fn close_out_owns_boxes(
 }
 
 fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
-    let (items, merged_index, tracker_read, github_read) = {
+    let (items, merged_index, merge_unread, tracker_read, github_read) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         let mut items: Vec<(VerifyingItem, Option<IssueItem>)> = latest
             .tracker
@@ -1504,6 +1504,11 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
         (
             items,
             index,
+            latest
+                .github
+                .as_ref()
+                .map(|g| g.merge_unread.clone())
+                .unwrap_or_default(),
             latest.tracker.is_some(),
             latest.github.is_some(),
         )
@@ -1515,6 +1520,9 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
     }
     let mut produced = Produced::default();
     for id in pending {
+        if merge_unread.contains(&id) {
+            continue;
+        }
         let prior = tick.baseline.get(SUPERSESSION_ROW, &id);
         if prior == Some(ARMED)
             && items
@@ -1543,6 +1551,9 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
     let mut held: BTreeSet<String> = BTreeSet::new();
     let mut read: BTreeMap<String, Value> = BTreeMap::new();
     for (item, issue) in &items {
+        if merge_unread.contains(&item.id) {
+            continue;
+        }
         let judged = judge_item(
             ctx,
             item,
@@ -1746,7 +1757,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
         } else {
             tracker_read
         };
-        if read && !held.contains(&identity) {
+        if read && !merge_unread.contains(&identity) && !held.contains(&identity) {
             produced.changes.push(Change::Clear {
                 kind: DEADLINE_ROW.to_owned(),
                 identity,
