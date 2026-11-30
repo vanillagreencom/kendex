@@ -1149,6 +1149,50 @@ os.execvp(argv[0], argv)
                     self.assertIn(ask, result.stdout)
                     self.assertEqual(stream.read(), b"stream\n")
 
+    # A lane-mail whose pending read waits until MEET_N reads have arrived, so
+    # reads taken one at a time fail at the first; the read of the root
+    # named FAIL_ROOT refuses as lane-mail does.
+    MEETING_MAIL = r'''set -euo pipefail
+verb=$1 name=${5##*/}
+[ "$verb" = pending ] || { printf 'count=0 first=\n'; exit 0; }
+[ "$name" != "$FAIL_ROOT" ] || { printf 'lane-mail: mailbox-unreadable=%s\n' "$name" >&2; exit 7; }
+: >"$MEET/$name"
+for _ in $(seq 200); do
+  [ "$(ls -- "$MEET" | wc -l)" -lt "$MEET_N" ] || { printf '{"id":"ask-%s"}\n' "$name"; exit 0; }
+  sleep 0.05
+done
+printf 'lane-mail: barrier=%s\n' "$name" >&2
+exit 9
+'''
+
+    def test_mailbox_reads_run_side_by_side_and_join_in_root_order(self):
+        roots = [str(make_project(self.root / name, overseer=False)) for name in ("a", "b", "c")]
+        fake = self.root / "meeting-mail"
+        (fake / "lib").mkdir(parents=True)
+        (fake / "lib/common-root.sh").symlink_to(LIB.parents[2] / "mailbox/scripts/lib/common-root.sh")
+        (fake / "lane-mail").write_text(self.MEETING_MAIL)
+        # Three reads may run at once whatever CPUs the test host has.
+        self.executable("getconf", "#!/bin/sh\necho 3\n")
+        cases = [("side-by-side", 3, "", None), ("one-fails", 1, "b", ["mailbox/lane-mail", "refusal", "mailbox-unreadable"])]
+        for name, meet, failing, key in cases:
+            with self.subTest(case=name):
+                meeting = self.root / ("meet-" + name)
+                meeting.mkdir()
+                env = dict(self.env, MEET=str(meeting), MEET_N=str(meet), FAIL_ROOT=failing)
+                result = self.command([BASH, "-c", owner_asks.MAILBOX_READS, "owner-asks", fake / "lane-mail", *roots],
+                                      self.root, env)
+                if key is not None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(owner_asks.watch.child_failure("mailbox/lane-mail", result).record["key"], key)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                records = [json.loads(line) for line in result.stdout.split("\n") if line]
+                self.assertEqual([record for record in records if "registered" in record],
+                                 [{"registered": root, "mailbox": root} for root in roots])
+                self.assertEqual([record for record in records if "registered" not in record],
+                                 [{"root": root, "pending": '{"id":"ask-%s"}\n' % Path(root).name, "answered": [],
+                                   "outward": "count=0 first=\n"} for root in roots])
+
     def test_carried_presence_preserves_root_settings_and_permission(self):
         remote = make_project(self.root / "remote ' presence;$")
         marker = self.root / "executed-presence-checkout"
