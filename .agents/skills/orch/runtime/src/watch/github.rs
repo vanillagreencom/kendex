@@ -6,7 +6,7 @@
 //! and their budget warnings, the reducer pass (`pr_watch`), the outside
 //! contributions (`outside`), the security alerts (`security`) and the
 //! GitHub items the verification judges (`issue_items`), each
-//! read once per pass through `gh api` via the one runner, decoded at the
+//! read through `gh api` via the one runner, decoded at the
 //! boundary in the verify module's wire forms (`T`, `Optional<T>`,
 //! `Nullable<T>`), and paginated with the page set's
 //! total checked against what arrived. A failed call, a malformed member
@@ -24,9 +24,9 @@
 //!
 //! The reads name an object by its own identity, a repository and a
 //! number, a workflow file, a run or job id, or a head by owner and
-//! branch; a search for an item's mention is bounded
-//! by the search endpoint's documented cap, past which it is refused
-//! (`github-capped`).
+//! branch. The GitHub duty and report merge reads share a closed pull list
+//! within each pass. The tracker duty's separate terminal close can search
+//! for a single item's mention, with a refusal holding only that close.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -138,9 +138,11 @@ pub struct IssueItem {
 }
 
 /// What the reads of one pass produced.
-pub struct Read {
-    pub produced: Produced,
-    pub inventory: Inventory,
+#[derive(Default)]
+struct Read {
+    produced: Produced,
+    inventory: Inventory,
+    closed: ClosedPulls,
 }
 
 /// What the reads run on.
@@ -154,9 +156,8 @@ pub struct Inputs<'a> {
     /// The tracker's Verifying items of its last pass: the merged index
     /// also holds the landing of each one no live lane carries.
     pub verifying: &'a [VerifyingItem],
-    /// The merged search's floor as an epoch second and its ISO form.
+    /// The merged inventory's floor as an epoch second.
     pub since: Option<u64>,
-    pub since_iso: Option<&'a str>,
     pub now: u64,
 }
 
@@ -756,20 +757,79 @@ pub(crate) struct Landing<'a> {
     pub recorded: Option<(String, u64)>,
 }
 
-/// The items one key search names: GitHub's search rate limit is shared
-/// with every other search of the pass.
-const LANDING_BATCH: usize = 3;
+#[derive(serde::Deserialize)]
+struct ClosedPull {
+    updated_at: Option<String>,
+    #[serde(flatten)]
+    pull: Pull,
+}
+
+#[derive(Default)]
+struct ClosedPages {
+    pulls: Vec<Pull>,
+    seen: BTreeSet<u64>,
+    pages: usize,
+    complete: bool,
+    oldest: Option<u64>,
+}
+
+/// One paged closed list per repository per pass. A later reader with an
+/// earlier floor can continue from the last page already read.
+#[derive(Default)]
+struct ClosedPulls(BTreeMap<String, ClosedPages>);
+
+impl ClosedPulls {
+    fn get(&mut self, gh: &Gh, repo: &str, floor: Option<u64>) -> Result<&[Pull]> {
+        let listed = self.0.entry(repo.to_owned()).or_default();
+        let path = format!("repos/{repo}/pulls?state=closed&sort=updated&direction=desc");
+        // GitHub documents the descending update order for this endpoint.
+        // A merge updates the pull, so a page ending before the merge floor
+        // also bounds the unseen pages. An undated page proves no such bound.
+        // https://docs.github.com/en/rest/pulls/pulls#list-pull-requests
+        let before_floor = |at| floor.is_some_and(|floor| at < floor);
+        while !listed.complete && !listed.oldest.is_some_and(before_floor) {
+            if listed.pages == MAX_PAGES {
+                return Err(refused(
+                    "github-capped",
+                    &[("read", "merged"), ("path", &path)],
+                ));
+            }
+            let page = verify::paged(&path, listed.pages + 1);
+            let pulls = gh
+                .object::<Vec<ClosedPull>>("merged", &page)?
+                .ok_or_else(|| {
+                    refused("github-read-failed", &[("read", "merged"), ("path", &page)])
+                })?;
+            listed.pages += 1;
+            listed.complete = pulls.len() < PER_PAGE;
+            listed.oldest = pulls
+                .last()
+                .and_then(|p| p.updated_at.as_deref())
+                .and_then(super::tracker::stamp_epoch);
+            listed.pulls.extend(pulls.into_iter().filter_map(|p| {
+                (listed.seen.insert(p.pull.number) && merged_at(&p.pull, None).is_some())
+                    .then_some(p.pull)
+            }));
+        }
+        Ok(&listed.pulls)
+    }
+}
 
 /// Each item's merged pull requests at or after its floor as `<repo>#<n>`
-/// keys, an item with none absent. A recorded pull request is read by
-/// number and no search is made for its item; the others are searched per
-/// repository, three items to a query naming each by its head branch or
-/// its key in title or body, floored at the earliest of their floors, each
-/// hit read by number and judged by the lane-own rule.
+/// keys, an item with none absent.
 pub(crate) fn landings(
     gh: &Gh,
     repos: &[String],
     items: &[Landing],
+) -> Result<BTreeMap<String, Vec<String>>> {
+    indexed_landings(gh, repos, items, &mut ClosedPulls::default())
+}
+
+fn indexed_landings(
+    gh: &Gh,
+    repos: &[String],
+    items: &[Landing],
+    closed: &mut ClosedPulls,
 ) -> Result<BTreeMap<String, Vec<String>>> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut take = |landing: &Landing, repo: &str, pull: &Pull, pr: Option<u64>| {
@@ -782,44 +842,23 @@ pub(crate) fn landings(
             }
         }
     };
-    let read = |repo: &str, number: u64| -> Result<Pull> {
-        let path = format!("repos/{repo}/pulls/{number}");
-        gh.object::<Pull>("merged", &path)?
-            .ok_or_else(|| refused("github-read-failed", &[("read", "merged"), ("path", &path)]))
-    };
-    let mut searched = Vec::new();
+    let mut unrecorded = Vec::new();
     for landing in items {
         match &landing.recorded {
-            Some((repo, pr)) => take(landing, repo, &read(repo, *pr)?, Some(*pr)),
-            None => searched.push(landing),
+            Some((repo, pr)) => {
+                let pulls = closed.get(gh, repo, landing.floor)?;
+                if let Some(pull) = pulls.iter().find(|p| p.number == *pr) {
+                    take(landing, repo, pull, Some(*pr));
+                }
+            }
+            None => unrecorded.push(landing),
         }
     }
-    for repo in repos {
-        for batch in searched.chunks(LANDING_BATCH) {
-            let floor = batch
-                .iter()
-                .map(|l| l.floor)
-                .collect::<Option<Vec<u64>>>()
-                .and_then(|floors| floors.into_iter().min())
-                .map(|at| format!("merged:>={} ", clock::iso_utc(at)))
-                .unwrap_or_default();
-            let terms: Vec<String> = batch
-                .iter()
-                .map(|l| format!("(head:{} OR \"{}\")", l.item.to_ascii_lowercase(), l.item))
-                .collect();
-            let query = format!(
-                "repo:{repo} is:pr is:merged {floor}({}) in:title,body",
-                terms.join(" OR ")
-            );
-            let path = format!("search/issues?q={}", verify::segment(&query));
-            let names: Vec<&str> = batch.iter().map(|l| l.item).collect();
-            for hit in search(gh, &path, repo, &names.join(","))? {
-                if hit.pull_request.present().is_none() {
-                    continue;
-                }
-                let pull = read(repo, hit.number)?;
-                for &landing in batch {
-                    take(landing, repo, &pull, None);
+    if let Some(floor) = unrecorded.iter().map(|l| l.floor).min() {
+        for repo in repos {
+            for pull in closed.get(gh, repo, floor)? {
+                for landing in &unrecorded {
+                    take(landing, repo, pull, None);
                 }
             }
         }
@@ -866,8 +905,8 @@ pub struct Context {
     pub settings: Settings,
     pub locking: Locking,
     pub env: Env,
-    /// The merged search's floor (`--since`) as an epoch second and its
-    /// ISO form.
+    /// The merged inventory's floor (`--since`) as an epoch second and
+    /// its original ISO form.
     pub since: Option<u64>,
     pub since_iso: Option<String>,
     /// The `--repo` names.
@@ -1053,60 +1092,52 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
         terminal: &terminal,
         verifying: &verifying,
         since: ctx.since,
-        since_iso: ctx.since_iso.as_deref(),
         now: tick.wall,
     };
-    let read = read(&gh, &inputs, tick.baseline, ctx)?;
-    let mut produced = read.produced;
-    let mut inventory = read.inventory;
+    let mut read = read(&gh, &inputs, tick.baseline, ctx)?;
     let audits = audit_repositories(&ctx.repos, &ctx.settings);
-    inventory.pr_watch = pr_watch::pass(
+    read.inventory.pr_watch = pr_watch::pass(
         &gh,
         &ctx.pr_watch,
         &reducer_repositories(&ctx.repos, &ctx.settings),
         passes == 1,
         tick.baseline,
-        &mut produced,
+        &mut read.produced,
     )?;
-    outside::pass(&gh, &ctx.settings, &audits, tick.baseline, &mut produced)?;
+    outside::pass(
+        &gh,
+        &ctx.settings,
+        &audits,
+        tick.baseline,
+        &mut read.produced,
+    )?;
     // The alert pass reads every repository the inventories read, each
     // lane's own included, so a watch started with no `--repo` still reads
     // the alerts of the repositories its lanes work in.
-    inventory.bot_fix = security::pass(
+    read.inventory.bot_fix = security::pass(
         &gh,
         &ctx.settings,
         &repositories(&ctx.repos, &lanes, &ctx.settings),
         &verdicts,
         tick.baseline,
-        &mut produced,
+        &mut read.produced,
     )?;
-    issue_items(&gh, &audits, tick.baseline, &mut produced, &mut inventory)?;
-    ctx.shared.lock().unwrap_or_else(|p| p.into_inner()).github = Some(inventory);
-    Ok(produced)
+    issue_items(&gh, &audits, tick.baseline, &mut read)?;
+    ctx.shared.lock().unwrap_or_else(|p| p.into_inner()).github = Some(read.inventory);
+    Ok(read.produced)
 }
 
 /// The lane inventories: the merged index, the refresh incident, the
 /// main-branch incident and its budget scan.
 fn read(gh: &Gh, inputs: &Inputs, baseline: &Baseline, ctx: &Context) -> Result<Read> {
-    let mut produced = Produced::default();
-    let mut inventory = Inventory::default();
+    let mut read = Read::default();
     let repos = repositories(inputs.repos, inputs.lanes, inputs.settings);
-    merged(
-        gh,
-        inputs,
-        &repos,
-        baseline,
-        &mut produced,
-        &mut inventory,
-        ctx,
-    )?;
-    refresh(gh, inputs, &repos, baseline, &mut produced, &mut inventory)?;
-    let budget_absent = main_push(gh, inputs, &repos, baseline, &mut produced, &mut inventory)?;
-    budget(gh, &repos, &budget_absent, baseline, &mut produced)?;
-    Ok(Read {
-        produced,
-        inventory,
-    })
+    merged(gh, inputs, &repos, baseline, &mut read, ctx)?;
+    let (produced, inventory) = (&mut read.produced, &mut read.inventory);
+    refresh(gh, inputs, &repos, baseline, produced, inventory)?;
+    let budget_absent = main_push(gh, inputs, &repos, baseline, produced, inventory)?;
+    budget(gh, &repos, &budget_absent, baseline, produced)?;
+    Ok(read)
 }
 
 /// The end of every GitHub-tracked parked or stopped lane item, one read
@@ -1304,6 +1335,11 @@ fn dependency_merges(
     })
 }
 
+enum MergeReads<'a> {
+    Inventory(&'a mut ClosedPulls),
+    TerminalClose(Option<&'a str>),
+}
+
 /// One lane item's own merged pull requests at or after the floor, per
 /// repository, as `(number, repository, merge epoch)`.
 fn own_merges(
@@ -1311,7 +1347,7 @@ fn own_merges(
     entry: &MergeItem<'_>,
     repos: &[String],
     since: Option<u64>,
-    since_iso: Option<&str>,
+    mut reads: MergeReads<'_>,
 ) -> Result<OwnMerges> {
     if let Some((repo, pr)) = &entry.own {
         return if repos.contains(repo) {
@@ -1328,11 +1364,25 @@ fn own_merges(
             .as_deref()
             .and_then(|k| k.strip_prefix(&format!("{repo}#")))
             .and_then(|n| n.parse::<u64>().ok());
-        for pull in own_pulls(gh, repo, &entry.item, since_iso)? {
-            if !lane_own(&pull, &entry.item, owner, recorded_pr) {
+        let searched;
+        let pulls = match &mut reads {
+            MergeReads::Inventory(closed) => closed.get(gh, repo, since)?,
+            MergeReads::TerminalClose(since_iso) => {
+                searched = own_pulls(gh, repo, &entry.item, *since_iso)?;
+                &searched
+            }
+        };
+        // Preserve the head listing's precedence over merges found by mention.
+        let with_branch = |on_branch| {
+            pulls
+                .iter()
+                .filter(move |pull| pull.head.branch.eq_ignore_ascii_case(&entry.item) == on_branch)
+        };
+        for pull in with_branch(true).chain(with_branch(false)) {
+            if !lane_own(pull, &entry.item, owner, recorded_pr) {
                 continue;
             }
-            let Some(at) = merged_at(&pull, since) else {
+            let Some(at) = merged_at(pull, since) else {
                 continue;
             };
             if !hits.iter().any(|(n, r, _)| *n == pull.number && r == repo) {
@@ -1361,7 +1411,8 @@ pub(super) fn merge_for_cycle(
         return Ok(None);
     };
     let repos = repositories(repos, lanes, settings);
-    let found = own_merges(gh, &entry, &repos, since, since_iso)?;
+    let reads = MergeReads::TerminalClose(since_iso);
+    let found = own_merges(gh, &entry, &repos, since, reads)?;
     let mut hits = found.hits.into_iter();
     let hit = if found.replacement {
         hits.next()
@@ -1397,10 +1448,14 @@ fn merged(
     inputs: &Inputs,
     repos: &[String],
     baseline: &Baseline,
-    produced: &mut Produced,
-    inventory: &mut Inventory,
+    read: &mut Read,
     ctx: &Context,
 ) -> Result<()> {
+    let Read {
+        produced,
+        inventory,
+        closed,
+    } = read;
     let items = merge_items(inputs.lanes);
     let parked_merged =
         |entry: &MergeItem, key: &str, allow_unread, produced: &mut Produced| -> bool {
@@ -1481,8 +1536,8 @@ fn merged(
                 });
             }
         }
-        let OwnMerges { hits, pending, .. } =
-            own_merges(gh, entry, repos, inputs.since, inputs.since_iso)?;
+        let reads = MergeReads::Inventory(closed);
+        let OwnMerges { hits, pending, .. } = own_merges(gh, entry, repos, inputs.since, reads)?;
         if let Some(pull) = pending {
             let saved = store::run_write(
                 &ctx.fleet,
@@ -1555,7 +1610,9 @@ fn merged(
                 .and_then(recorded),
         })
         .collect();
-    inventory.merged.extend(landings(gh, repos, &uncarried)?);
+    inventory
+        .merged
+        .extend(indexed_landings(gh, repos, &uncarried, closed)?);
     // The rows pruned to the items carried and the refresh row.
     for identity in baseline.identities(MERGED_ROW) {
         if !carried.contains(identity.as_str()) && identity != REFRESH_ITEM {
@@ -1595,13 +1652,12 @@ pub const UNJUDGED_ROW: &str = "verifying-unjudged";
 /// reported once, `verifying-unjudged`, for the overseer to read by hand.
 /// The body text only narrows the issues the box parser reads: it is in
 /// every box, and the parser judges what it opens.
-fn issue_items(
-    gh: &Gh,
-    repos: &[String],
-    baseline: &Baseline,
-    produced: &mut Produced,
-    inventory: &mut Inventory,
-) -> Result<()> {
+fn issue_items(gh: &Gh, repos: &[String], baseline: &Baseline, read: &mut Read) -> Result<()> {
+    let Read {
+        produced,
+        inventory,
+        closed,
+    } = read;
     let mut verdicts = BTreeMap::new();
     let mut unjudged = BTreeSet::new();
     for repo in repos {
@@ -1632,7 +1688,7 @@ fn issue_items(
                 )?;
             open.push((format!("issue-{}", issue.number), fleet, issue));
         }
-        let searched: Vec<Landing> = open
+        let candidates: Vec<Landing> = open
             .iter()
             .map(|(key, _, issue)| Landing {
                 item: key,
@@ -1640,7 +1696,7 @@ fn issue_items(
                 recorded: None,
             })
             .collect();
-        let mut landed = landings(gh, std::slice::from_ref(repo), &searched)?;
+        let mut landed = indexed_landings(gh, std::slice::from_ref(repo), &candidates, closed)?;
         for (key, fleet, issue) in open {
             let (Some(merged), Nullable::Present(description)) = (landed.remove(&key), issue.body)
             else {
@@ -1787,9 +1843,8 @@ fn report_lane_in_repo(lane: &Lane, recorded_pr: Option<&(String, u64)>, repo: &
 }
 
 /// The lane items' own pull requests merged at or after `since` and before
-/// `until`, oldest first: one search per repository for its merges since
-/// the floor, bounded by the search endpoint's cap, each hit read by number
-/// and judged by the lane-own rule for every item, the lane's recorded pull
+/// `until`, oldest first: the closed inventory supplies merges since the
+/// floor, judged by the lane-own rule for every item, the lane's recorded pull
 /// request ([`recorded`]) counted where its record names this repository.
 pub(super) fn report_merges(
     gh: &Gh,
@@ -1798,24 +1853,12 @@ pub(super) fn report_merges(
     since: u64,
     until: u64,
 ) -> Result<Vec<Completion>> {
-    let floor = agent_runtime::clock::iso_utc(since);
+    let mut closed = ClosedPulls::default();
     let mut rows = Vec::new();
     for repo in repos {
         let owner = repo.split('/').next().unwrap_or(repo);
-        let query = format!("repo:{repo} is:pr is:merged merged:>={floor}");
-        let search_path = format!("search/issues?q={}", verify::segment(&query));
-        for hit in search(gh, &search_path, repo, "report")? {
-            if hit.pull_request.present().is_none() {
-                continue;
-            }
-            let path = format!("repos/{repo}/pulls/{}", hit.number);
-            let Some(pull) = gh.object::<Pull>("report-merges", &path)? else {
-                return Err(refused(
-                    "github-read-failed",
-                    &[("read", "report-merges"), ("path", &path)],
-                ));
-            };
-            let Some(at) = merged_at(&pull, Some(since)).filter(|at| *at < until) else {
+        for pull in closed.get(gh, repo, Some(since))? {
+            let Some(at) = merged_at(pull, Some(since)).filter(|at| *at < until) else {
                 continue;
             };
             for lane in lanes {
@@ -1833,7 +1876,7 @@ pub(super) fn report_merges(
                     at,
                     title: pull.title.clone(),
                 };
-                if lane_own(&pull, &lane.item, owner, pr) && !rows.contains(&row) {
+                if lane_own(pull, &lane.item, owner, pr) && !rows.contains(&row) {
                     rows.push(row);
                 }
             }
