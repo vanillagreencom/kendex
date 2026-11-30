@@ -58,7 +58,10 @@ pub enum ProjectCommand {
         json: bool,
     },
     /// Show the saved settings that differ between the projects on Projects
-    Settings,
+    Settings {
+        #[command(subcommand)]
+        action: Option<SettingsCommand>,
+    },
     /// Find projects in a folder
     Discover {
         root: PathBuf,
@@ -67,6 +70,37 @@ pub enum ProjectCommand {
         register: bool,
         #[command(flatten)]
         throwaway: ThrowawayFlag,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SettingsCommand {
+    /// Write one setting a package installed in the project declares, then read it back
+    ///
+    /// The key goes under [env] in the project's kendex.settings.toml, and
+    /// nothing else in the project changes. Where a package declaring the
+    /// key has a `# values:` line, the value has to be one it lists, and a
+    /// value the loaders would refuse stops the set before it writes.
+    /// Prints one JSON object on stdout: `key`, `written` (the value
+    /// written), `file` (the settings file) and `read`, what the project's
+    /// files now hand the package scripts. `read` holds `value`, null where
+    /// it cannot be decided, with `problem` and `lines` then, and `layer`:
+    /// `private-file`, `nested-settings` or `root-settings` with the `file`
+    /// that holds the value, or `template-default` with the `skills`
+    /// shipping it. A file above kendex.settings.toml that assigns the key
+    /// keeps answering for it, so `read` can differ from `written`. The
+    /// environment of this command is left out. A refusal writes nothing,
+    /// and its plain stderr line starts `Error: settings-set: refused=REASON
+    /// key=KEY`, REASON one of not-declared, not-allowed, credential,
+    /// contested, unread or write. A value written but not read back exits
+    /// with `Error: settings-set: unread-after-write key=KEY`, and the file
+    /// holds the value
+    Set {
+        key: String,
+        value: String,
+        /// The project to write, by path, instead of the one the command was typed in
+        #[arg(long, value_name = "PATH")]
+        project_path: Option<PathBuf>,
     },
 }
 
@@ -158,7 +192,7 @@ pub fn run(env: &Env, cmd: ProjectCommand) -> CliResult {
             ui::stdout(&reconnected(&style, &plan));
         }
         ProjectCommand::List { json } => list(env, json)?,
-        ProjectCommand::Settings => compare_settings(env)?,
+        ProjectCommand::Settings { action } => settings(env, action)?,
         ProjectCommand::Discover {
             root,
             register,
@@ -471,6 +505,90 @@ fn compare_settings(env: &Env) -> CliResult {
             (count, _) => style.summary(Status::Notice, &format!("{count} saved settings differ")),
         },
     );
+    Ok(())
+}
+
+fn settings(env: &Env, action: Option<SettingsCommand>) -> CliResult {
+    match action {
+        None => compare_settings(env),
+        Some(SettingsCommand::Set {
+            key,
+            value,
+            project_path,
+        }) => set_setting(env, &key, &value, project_path.as_deref()),
+    }
+}
+
+/// Write one declared setting and answer, as JSON, what the loaders read
+/// for it afterwards. The answer is the verb's whole output: an app reads
+/// it, so nothing else is drawn.
+fn set_setting(
+    env: &Env,
+    key: &str,
+    value: &str,
+    project_path: Option<&std::path::Path>,
+) -> CliResult {
+    use kendex_core::error::CoreError;
+    use kendex_core::settings_compare::Layer;
+    use kendex_core::settings_file::SettingsRefusal;
+    use kendex_core::settings_secret::SecretRefusal;
+    use kendex_core::settings_view::SetRefusal;
+    let root = super::resolve_scopes_at(env, crate::scope::ScopeFilter::Project, project_path)?
+        .into_iter()
+        .find_map(|scope| match scope {
+            Scope::Project { root } => Some(root),
+            Scope::Global => None,
+        })
+        .ok_or("no project to write")?;
+    let set =
+        kendex_core::settings_view::set_setting(env, &root, key, value).map_err(|refusal| {
+            let reason = match &refusal {
+                SetRefusal::Write(CoreError::SettingsRefused(
+                    SettingsRefusal::NotDeclaredHere { .. } | SettingsRefusal::Undeclared { .. },
+                )) => "refused=not-declared",
+                SetRefusal::NotListed { .. }
+                | SetRefusal::Write(CoreError::SettingsRefused(SettingsRefusal::Value {
+                    ..
+                })) => "refused=not-allowed",
+                SetRefusal::Credential { .. } => "refused=credential",
+                SetRefusal::Write(CoreError::SecretRefused(SecretRefusal::Sensitivity {
+                    ..
+                })) => "refused=contested",
+                SetRefusal::Unread { .. } => "refused=unread",
+                SetRefusal::Write(_) => "refused=write",
+                SetRefusal::ReadBack { .. } => "unread-after-write",
+            };
+            format!("settings-set: {reason} key={key}; {refusal}")
+        })?;
+    let (answer, layer) = &set.read;
+    let mut read = match layer {
+        Layer::PrivateFile { file } => serde_json::json!({ "layer": "private-file", "file": file }),
+        Layer::NestedSettings => serde_json::json!({
+            "layer": "nested-settings",
+            "file": kendex_core::settings_secret::NESTED_SETTINGS_FILE,
+        }),
+        Layer::RootSettings => serde_json::json!({
+            "layer": "root-settings",
+            "file": kendex_core::settings_seed::SETTINGS_FILE,
+        }),
+        Layer::TemplateDefault { skills } => {
+            serde_json::json!({ "layer": "template-default", "skills": skills })
+        }
+    };
+    match answer {
+        Answer::Value(value) => read["value"] = value.as_str().into(),
+        Answer::Undecided { problem, lines } => {
+            read["value"] = serde_json::Value::Null;
+            read["problem"] = problem.as_str().into();
+            read["lines"] = lines.as_slice().into();
+        }
+    }
+    super::answer(&serde_json::to_string_pretty(&serde_json::json!({
+        "key": key,
+        "written": value,
+        "file": set.file,
+        "read": read,
+    }))?);
     Ok(())
 }
 

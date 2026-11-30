@@ -203,7 +203,7 @@ pub(crate) fn settings_advisories<'a>(
                 secrets.extend(crate::settings_template::read(template).secret_keys);
                 entries.extend(SeededEnv::declarations(name, template));
             }
-            TemplateSource::Absent => {}
+            TemplateSource::Absent | TemplateSource::Inactive(_) => {}
             TemplateSource::Unreadable(_) => return Vec::new(),
         }
     }

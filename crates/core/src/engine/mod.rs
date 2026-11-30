@@ -1150,8 +1150,11 @@ pub fn plan_apply(env: &Env, scope: &Scope, options: &PlanOptions) -> Result<Eng
             }
             // Nothing is declared here: the scope reads as observation-only
             // rather than failing the whole audit, so a stranger's files
-            // still get a row.
+            // still get a row. A setting asked for here is refused rather
+            // than dropped with the plan. No settings draft reaches this
+            // arm: the app's save plans through `plan_scope`.
             None => {
+                settings_write::refuse_undeclared_edits(&[], &options)?;
                 let mut report = EngineReport::observed(Plan::landed(scope.clone(), Vec::new())?);
                 let empty = Manifest::default();
                 unmanaged_rows(env, scope, &empty, &lock, &[], &mut report.drift)?;

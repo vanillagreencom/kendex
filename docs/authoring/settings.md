@@ -12,11 +12,12 @@ A skill may declare credentials and no settings. A template with a `[secrets]` t
 
 Seeding is a skill's alone: the same file under an agent, hook, command or MCP server installs normally and seeds nothing. It runs at project scope for an enabled skill at least one harness there targets; a global install writes nothing. A rendering the pass refuses does not take the settings write with it.
 
-Three operations add keys to a consumer's `kendex.settings.toml`:
+Four operations add keys to a consumer's `kendex.settings.toml`:
 
 - An arrival writes the keys the template marks `# required`, once. Arrival is the consumer's `kendex.toml` gaining the declaration, read expanded: a bundle arrives its members, a skill arrives the dependencies it pulls in. Only `add` gains a declaration. Seeding on refresh adds no keys and keeps deleted keys absent. A declaration written by hand has spent the arrival; removing and re-adding the skill is the way back.
 - A save from the app writes the key it names, marked or not, inserting the assignment when there is none.
 - `kendex add --setting KEY=VALUE` writes a key a package installed in the project declares, marked or not, in the same write as the arrival's seeds and under the declaration a save would use. It writes only where the file assigns the key nowhere: an assigned key keeps its value, and the plan names it where the two differ. A key no package there declares, and a value the loaders would refuse, stop the add before it writes.
+- `kendex project settings set KEY VALUE` writes one key a package installed in the project declares, marked or not, under the declaration a save would use, over the value the file assigns or inserting the assignment when there is none. Where a declaring package has a `# values:` line, the value has to be one it lists. It writes nothing else in the project, a legacy agent label included, then reads the key back through the layers `kendex project settings` reads and names the one that answers. A key no package there declares, one a package there declares as a credential or that two of them contest, a value a `# values:` line leaves out, and a value the loaders would refuse stop it before it writes. A package switched off there declares nothing for it.
 
 The [agent name migration](../architecture/sources.md) replaces complete legacy `agent:` tokens from the official catalog in an existing `[env].LINEAR_AGENT_LABELS` value, including on refresh without an arriving skill. It preserves comments and unrelated settings and warns once per old name with the affected setting. It leaves deleted keys absent.
 

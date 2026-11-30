@@ -115,6 +115,65 @@ fn a_line_kendex_did_not_write_is_reported_rather_than_rewritten() {
     }
 }
 
+/// What a public key reads as is the shared loader's answer, not the shape
+/// kendex writes. Each row's answer was recorded once from
+/// `kendex_read_env_file` in `kendex-env.sh`, asked for `K`: `=` and the
+/// value it loads, `absent`, or `refused`. A line that is no assignment,
+/// on any key, refuses the file.
+#[test]
+fn a_value_is_read_as_the_shared_loader_reads_it() {
+    let rows: [(&str, &str); 37] = [
+        ("K=main", "=main"),
+        ("K='plain'", "=plain"),
+        ("K=\"plain\"", "=plain"),
+        ("K=plain # note", "=plain"),
+        ("K='a b' # note", "=a b"),
+        ("K='a'#x", "refused"),
+        ("K=\"$HOME\"", "refused"),
+        ("K=\"a`b`\"", "refused"),
+        ("K=$HOME", "refused"),
+        ("K=~/x", "refused"),
+        ("K=a:~/x", "refused"),
+        ("export K={a,b}", "refused"),
+        ("K={a,b}", "={a,b}"),
+        ("export K=main", "=main"),
+        ("  K=main", "=main"),
+        ("K =main", "refused"),
+        ("K=", "="),
+        ("K=''", "="),
+        ("K=a b", "refused"),
+        ("K=\"a'b\"", "=a'b"),
+        ("K='a\"b\\c'", "=a\"b\\c"),
+        ("K=\"a\\b\"", "refused"),
+        ("K=a#b", "=a#b"),
+        ("K=a;b", "refused"),
+        ("K=one\nK=two", "=two"),
+        ("K=one\nK=$x", "refused"),
+        ("OTHER=x", "absent"),
+        ("this is ( not shell\nK=main", "refused"),
+        ("echo env-file-output\nK=main", "refused"),
+        ("OTHER =x\nK=main", "refused"),
+        ("garbage\nK=main", "refused"),
+        ("K-X=1\nK=main", "refused"),
+        ("K=main\ngarbage", "refused"),
+        ("\u{FEFF}K=main", "refused"),
+        ("OTHER=$x\nK=main", "=main"),
+        ("K=main\n  # note\n\n", "=main"),
+        ("K=main\r\nOTHER=1\r\n", "=main"),
+    ];
+    for (text, want) in rows {
+        let read = env_file::loader_lines(text).map(|lines| env_file::loaded(&lines, "K"));
+        match (want, &read) {
+            ("refused", Err(refused)) if refused.line > 0 => {}
+            ("absent", Ok(env_file::Loaded::Absent)) => {}
+            ("refused", Ok(env_file::Loaded::Refused { lines, .. })) if !lines.is_empty() => {}
+            (want, Ok(env_file::Loaded::Value(value)))
+                if want.strip_prefix('=') == Some(value.as_str()) => {}
+            _ => panic!("{text:?} read as {read:?}"),
+        }
+    }
+}
+
 /// A secret is appended as a single-quoted assignment, and every other
 /// byte of the file stays where it was.
 #[test]

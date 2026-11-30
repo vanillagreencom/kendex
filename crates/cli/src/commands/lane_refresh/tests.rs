@@ -112,3 +112,42 @@ fn parsed_guard_reports_each_command_time_over_caller_layouts() {
         max.as_secs_f64()
     )]);
 }
+
+/// A settings set writes the project it resolves, so a linked worktree
+/// that walks up to its main checkout is refused as every writer is; the
+/// bare comparison reads and passes.
+#[test]
+#[allow(clippy::expect_used, reason = "fixture setup must succeed")]
+fn a_settings_set_from_a_linked_worktree_into_its_main_checkout_is_refused() {
+    let fixture = Fixture::new("KEN-6076");
+    let caller = fixture.main.join(".claude/worktrees/caller");
+    fs::create_dir_all(caller.parent().expect("caller parent")).expect("worktree parent");
+    fixture.git(
+        &fixture.main,
+        &[
+            "worktree",
+            "move",
+            fixture.linked.to_str().expect("linked path"),
+            caller.to_str().expect("caller path"),
+        ],
+    );
+    fs::write(fixture.main.join("kendex.toml"), "schema = 8\n").expect("project manifest");
+    let env = Env::host_rooted(&fixture.root).with_cwd(&caller);
+    for (args, refused) in [
+        (
+            &["kendex", "project", "settings", "set", "KEY", "value"][..],
+            true,
+        ),
+        (&["kendex", "project", "settings"][..], false),
+    ] {
+        let cli = crate::Cli::try_parse_from(args).expect("parsed command");
+        let result = check_project_writes_in(&cli, &env).expect("guard resolves");
+        assert_eq!(
+            result
+                .as_deref()
+                .is_some_and(|key| key.starts_with("worktree-project-write: target=")),
+            refused,
+            "{args:?}: {result:?}"
+        );
+    }
+}

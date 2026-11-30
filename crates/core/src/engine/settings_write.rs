@@ -41,12 +41,17 @@ fn cannot_write(scope: &Scope, file: String, detail: String) -> DriftRow {
     }
 }
 
-/// No global template declares a settings key. An edit there gets the
-/// same undeclared-key refusal as a project with no declaration for it.
-fn refuse_global_edits(
+/// No template declares a settings key at global scope, or in a scope
+/// with no kendex.toml. An edit there gets the same undeclared-key refusal
+/// as a project with no declaration for it.
+pub(super) fn refuse_undeclared_edits(
     edits: &[crate::settings_file::SettingsEdit],
-    supplied: &[crate::settings_file::SuppliedSetting],
+    options: &crate::engine::PlanOptions,
 ) -> Result<()> {
+    let mut supplied = options
+        .supplied_settings
+        .iter()
+        .chain(&options.single_setting);
     if let Some(edit) = edits.first() {
         return Err(crate::settings_file::SettingsRefusal::Undeclared {
             skill: edit.skill.clone(),
@@ -54,7 +59,7 @@ fn refuse_global_edits(
         }
         .into());
     }
-    if let Some(supplied) = supplied.first() {
+    if let Some(supplied) = supplied.next() {
         return Err(crate::settings_file::SettingsRefusal::NotDeclaredHere {
             key: supplied.key.clone(),
         }
@@ -66,7 +71,9 @@ fn refuse_global_edits(
 /// What this pass writes into the project's kendex.settings.toml: the
 /// keys [`crate::settings_seed::Seeding`] admits, and the legacy labels
 /// the shared agent resolver replaces. Seeding never overwrites an
-/// assigned key, and neither does a supplied value.
+/// assigned key, and neither does a supplied value. A value set by key
+/// ([`crate::engine::PlanOptions::single_setting`]) does, in a write that
+/// renames no label.
 ///
 /// The keys edited compose here rather than following as a second write:
 /// they are inserted by this same pass, so a second write would bind to
@@ -88,15 +95,17 @@ pub(super) fn plan_settings_seed(
     let draft = options.settings_draft.as_ref();
     let edits = draft.map_or(&[][..], |draft| draft.edits.as_slice());
     let Scope::Project { root } = scope else {
-        refuse_global_edits(edits, &options.supplied_settings)?;
+        refuse_undeclared_edits(edits, options)?;
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
     let Declarations {
         declared,
         edits,
         supplied,
+        single,
         mut notes,
     } = declarations(state, options, edits)?;
+    let asked = !edits.is_empty() || !supplied.is_empty() || single.is_some();
     // A file this pass cannot read is one that answers no key, which is
     // what the notes below are then told. Nothing is written there either
     // way, so the required keys are reported as unanswered, which is the
@@ -123,7 +132,7 @@ pub(super) fn plan_settings_seed(
         // Seeding reports this and carries on with the rest of the scope.
         // An edit or a supplied value cannot: the person asked for exactly
         // this file.
-        if !edits.is_empty() || !supplied.is_empty() {
+        if asked {
             return Err(crate::settings_file::SettingsRefusal::NotRegularFile { path }.into());
         }
         let row = cannot_write(
@@ -138,10 +147,7 @@ pub(super) fn plan_settings_seed(
     }
     *saved_settings = crate::fs::read_if_exists(&path)?;
     let current = &*saved_settings;
-    let compatible = current
-        .as_deref()
-        .map(|text| state.agent_names.settings(text, &path))
-        .transpose()?;
+    let compatible = renamed_labels(state, current, single.is_some(), &path)?;
     if declared.is_empty()
         && edits.is_empty()
         && &compatible == current
@@ -164,7 +170,7 @@ pub(super) fn plan_settings_seed(
         .as_deref()
         .and_then(crate::settings_seed::env_blocked)
     {
-        if !edits.is_empty() || !supplied.is_empty() {
+        if asked {
             return Err(crate::settings_file::SettingsRefusal::EnvNotSeedable { path, env }.into());
         }
         let problem = format!(
@@ -177,8 +183,11 @@ pub(super) fn plan_settings_seed(
         ));
         return Ok((notes, vec![cannot_write(scope, file, problem)], Vec::new()));
     }
-    let (edits, said) = effective_edits(&answered, &options.supplied_settings, edits, supplied);
+    let (mut edits, said) = effective_edits(&answered, &options.supplied_settings, edits, supplied);
     notes.extend(said);
+    // Kept out of `effective_edits`: a value set by key is written over
+    // the one the file assigns, where a supplied value never is.
+    edits.extend(single);
     // What this pass may put in the file: a template's required keys where
     // its skill is arriving, plus the keys a save names or an install
     // supplies — a value has to have an assignment to land on, and most
@@ -213,6 +222,24 @@ pub(super) fn plan_settings_seed(
     let removed = settled.removed.clone();
     plan_settings_write(path, file, draft, settled, &compatible != current, ops)?;
     Ok((notes, Vec::new(), removed))
+}
+
+/// The file this pass writes on: the saved text with the legacy agent
+/// labels renamed. A single set changes the key it names and nothing
+/// else, so the rename waits for a pass that is not one key's.
+fn renamed_labels(
+    state: &mut DesiredState,
+    current: &Option<String>,
+    single: bool,
+    path: &std::path::Path,
+) -> Result<Option<String>> {
+    match single {
+        true => Ok(current.clone()),
+        false => current
+            .as_deref()
+            .map(|text| state.agent_names.settings(text, path))
+            .transpose(),
+    }
 }
 
 pub(super) fn saved_settings_notes(
@@ -271,7 +298,12 @@ fn outgoing_settings(
                 Some(TemplateSource::Text(text)) => Some(
                     crate::settings_seed::SeededEnv::declarations(&entry.name, &text),
                 ),
-                Some(TemplateSource::Absent | TemplateSource::Unreadable(_)) | None => None,
+                Some(
+                    TemplateSource::Absent
+                    | TemplateSource::Unreadable(_)
+                    | TemplateSource::Inactive(_),
+                )
+                | None => None,
             },
         )
         .flatten()
@@ -371,12 +403,14 @@ fn settle(
 }
 
 /// What [`declarations`] hands the pass: the keys it may write, the
-/// edits a save asks for, the values an install supplies as edits of
-/// their owning declaration, and the notes either way.
+/// edits a save asks for, the values an install supplies and the one a
+/// set names as edits of their owning declaration, and the notes either
+/// way.
 struct Declarations {
     declared: Vec<crate::settings_seed::SeededEnv>,
     edits: Vec<crate::settings_file::SettingsEdit>,
     supplied: Vec<crate::settings_file::SettingsEdit>,
+    single: Option<crate::settings_file::SettingsEdit>,
     notes: Vec<String>,
 }
 
@@ -402,6 +436,7 @@ fn declarations(
             || options
                 .supplied_settings
                 .iter()
+                .chain(&options.single_setting)
                 .any(|supplied| supplied.key == against.key)
     }) {
         return Err(crate::settings_secret::SecretRefusal::Sensitivity {
@@ -429,6 +464,11 @@ fn declarations(
         .iter()
         .map(|supplied| supplied_edit(&declared, supplied))
         .collect::<Result<_>>()?;
+    let single = options
+        .single_setting
+        .as_ref()
+        .map(|one| supplied_edit(&declared, one))
+        .transpose()?;
     let notes = contested
         .iter()
         .map(|against| against.problem.clone())
@@ -437,6 +477,7 @@ fn declarations(
         declared,
         edits,
         supplied,
+        single,
         notes,
     })
 }

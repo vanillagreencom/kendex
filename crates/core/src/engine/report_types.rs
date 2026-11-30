@@ -1020,6 +1020,13 @@ pub struct PlanOptions {
     /// the seeds and edits as the same one write, and only for a key the
     /// file assigns nowhere: an assigned value is the consumer's.
     pub supplied_settings: Vec<crate::settings_file::SuppliedSetting>,
+    /// One value a person sets by key, as `kendex project settings set`
+    /// does: bound to its owning declaration and checked as a supplied
+    /// value is, but written over an assigned value, or inserted where the
+    /// file has none. The write renames no legacy agent label beside it,
+    /// so with no arriving skill and no draft it changes this key alone,
+    /// as engine rule 10 holds an in-place edit to.
+    pub single_setting: Option<crate::settings_file::SuppliedSetting>,
     /// Credentials a person typed, the private file they are destined
     /// for, and the base of the copy that file was read as. A separate
     /// draft from the settings one because the two write different files
@@ -1099,6 +1106,7 @@ impl PlanOptions {
             settings_draft: None,
             remove_orphan_settings_comments: false,
             supplied_settings: Vec::new(),
+            single_setting: None,
             secrets_draft: None,
             arriving_skills: BTreeSet::new(),
             judge_pins: false,

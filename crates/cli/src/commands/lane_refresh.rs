@@ -5,6 +5,7 @@ use kendex_core::guard::Repo;
 use kendex_core::model::Scope;
 
 use super::marketplace_cmd::MarketplaceCommand;
+use super::project::{ProjectCommand, SettingsCommand};
 use super::{CliResult, install_destination, resolve_scopes, resolve_scopes_at};
 use crate::flags::ProjectTargetFlag;
 use crate::scope::ScopeFilter;
@@ -206,6 +207,12 @@ fn writing_scopes<'a>(
                 env,
                 ScopeFilter::resolve(scope.as_deref(), *global, ScopeFilter::Project)?,
             )?,
+            None,
+        ),
+        Command::Project(ProjectCommand::Settings {
+            action: Some(SettingsCommand::Set { project_path, .. }),
+        }) => (
+            resolve_scopes_at(env, ScopeFilter::Project, project_path.as_deref())?,
             None,
         ),
         Command::Apply(_)
