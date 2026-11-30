@@ -4,6 +4,7 @@
 //! each; the pointer verbs reach them only through the checks below.
 
 use agent_runtime::record::{self, Document};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -333,8 +334,24 @@ pub(crate) fn record_overseer_ledger(
             if let Some(item) = queue_fault(items) {
                 return Err(refused("launch-queue-entry", &[("item", item)]));
             }
-            record::set(doc, "launch_queue", json!(items));
-            ("/launch_queue", json!(items))
+            let previous: Vec<String> =
+                record::field(path, doc, "launch_queue")?.unwrap_or_default();
+            let age: Vec<String> =
+                record::field(path, doc, "launch_queue_age")?.unwrap_or_default();
+            // Keep surviving enqueue positions. A legacy queue supplies its
+            // dispatch order for entries that have no recorded position yet.
+            let mut pending: BTreeSet<_> = items.iter().collect();
+            let age: Vec<_> = age
+                .iter()
+                .filter(|item| previous.contains(item))
+                .chain(&previous)
+                .chain(items)
+                .filter(|item| pending.remove(item))
+                .collect();
+            let queue = json!(items);
+            record::set(doc, "launch_queue_age", json!(age));
+            record::set(doc, "launch_queue", queue.clone());
+            ("/launch_queue", queue)
         }
         RecordOverseerLedger::Triage { file } => {
             let row = one_value(file)?;

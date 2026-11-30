@@ -4142,37 +4142,120 @@ fn real_launch_refusal(world: &World, item: &str, cap: &str) -> (String, Vec<(St
 }
 
 #[test]
+fn queue_reranking_keeps_enqueue_order_until_an_item_leaves() {
+    if !isolated_row("queue_reranking_keeps_enqueue_order_until_an_item_leaves") {
+        return;
+    }
+    let world = World::new();
+    let mut fleet = world.fleet();
+    fleet["launch_queue"] = json!(["KEN-A", "KEN-B"]);
+    world.write_fleet(&fleet);
+    for (dispatch, age) in [
+        (
+            &["KEN-B", "KEN-A", "KEN-C"][..],
+            &["KEN-A", "KEN-B", "KEN-C"][..],
+        ),
+        (&["KEN-B", "KEN-C"][..], &["KEN-B", "KEN-C"][..]),
+        (
+            &["KEN-A", "KEN-C", "KEN-B"][..],
+            &["KEN-B", "KEN-C", "KEN-A"][..],
+        ),
+    ] {
+        let out = isolated()
+            .arg("--state-dir")
+            .arg(world.dir.path())
+            .args(["op", "--fleet", "--request-json"])
+            .arg(
+                json!({"op": "record-overseer-ledger", "entry": "launch-queue", "items": dispatch})
+                    .to_string(),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+        let fleet = world.fleet();
+        assert_eq!(fleet["launch_queue"], json!(dispatch));
+        assert_eq!(fleet["launch_queue_age"], json!(age));
+    }
+}
+
+#[test]
 fn a_heartbeat_names_new_contention_and_a_twelve_hour_single_file_wait() {
     const CASE: &str = "a_heartbeat_names_new_contention_and_a_twelve_hour_single_file_wait";
     if !isolated_row(CASE) {
         return;
     }
     let world = queued_world();
+    let tracker = world.dir.path().join("queue-linear");
+    write_executable(
+        &tracker,
+        "#!/bin/bash\nhere=\"$(dirname \"$0\")\"\nif [ \"$1 $2\" = 'issues get' ]; then exec cat \"$here/$3.json\"; fi\nexec \"$here/linear\" \"$@\"\n",
+    );
+    for (item, file) in [
+        ("KEN-Q", "src/a.sh"),
+        ("KEN-A", "src/a.sh"),
+        ("KEN-B", "src/b.sh"),
+        ("KEN-C", "src/a.sh"),
+    ] {
+        let mut issue = world.linear_replies["issues get"]["body"].clone();
+        issue["id"] = json!(item);
+        issue["uuid"] = json!(format!("uuid-{item}"));
+        issue["description"] = json!(format!("**Location**: `{file}`\n"));
+        if item == "KEN-C" {
+            issue["blocked_by_launch"] = json!(["KEN-H"]);
+        }
+        std::fs::write(
+            world.dir.path().join(format!("{item}.json")),
+            issue.to_string(),
+        )
+        .unwrap();
+    }
     let process = Owned::sleep();
-    let mut holder = queue_lane(&world, "KEN-H", "running", Some(&process), &["src/a.sh"]);
+    let mut holder = queue_lane(
+        &world,
+        "KEN-H",
+        "running",
+        Some(&process),
+        &["src/a.sh", "src/b.sh"],
+    );
     holder["pending_pr"] = json!({"pr": 7, "repo": "owner/repo", "head": "abc"});
     let mut fleet = json!({"issue_id": "oversee", "triaged": [], "fleet_log": [],
         "launch_queue": ["KEN-Q"], "lanes": [holder]});
     let clock = FakeClock::new();
     let mut baseline = Baseline::default();
-    let mut body = queue_heartbeat(&world, &[]);
+    let mut body = queue_heartbeat(
+        &world,
+        &[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())],
+    );
     for (elapsed, queue, expected) in [
-        (0, &[][..], None),
+        (0, &["KEN-Q"][..], &[][..]),
+        (10, &["KEN-Q", "KEN-B"][..], &[][..]),
         (
-            0,
-            &["KEN-Q", "KEN-A"][..],
-            Some("launch-contention file=src/a.sh holder=KEN-H waiting=KEN-Q,KEN-A oldest=0s"),
+            60,
+            &["KEN-Q", "KEN-B", "KEN-A", "KEN-C"][..],
+            &["launch-contention file=src/a.sh holder=KEN-H waiting=KEN-Q,KEN-A oldest=60s"][..],
         ),
-        (43_199, &["KEN-Q"][..], None),
+        (43_199, &["KEN-Q", "KEN-B"][..], &[][..]),
         (
             43_200,
-            &["KEN-Q"][..],
-            Some("launch-contention file=src/a.sh holder=KEN-H waiting=KEN-Q oldest=43200s"),
+            &["KEN-Q", "KEN-B"][..],
+            &["launch-contention file=src/a.sh holder=KEN-H waiting=KEN-Q oldest=43200s"][..],
         ),
-        (43_201, &[][..], None),
-        (43_202, &["KEN-Q"][..], None),
+        (
+            43_210,
+            &["KEN-Q", "KEN-B"][..],
+            &[
+                "launch-contention file=src/a.sh holder=KEN-H waiting=KEN-Q oldest=43210s",
+                "launch-contention file=src/b.sh holder=KEN-H waiting=KEN-B oldest=43200s",
+            ][..],
+        ),
+        (43_211, &[][..], &[][..]),
+        (43_212, &["KEN-Q"][..], &[][..]),
     ] {
         fleet["launch_queue"] = json!(queue);
+        if elapsed == 60 {
+            fleet["lanes"][0]["kind"] = json!("claude-cloud");
+            fleet["lanes"][0]["host"] = json!("claude-cloud");
+        }
         world.write_fleet(&fleet);
         let pass = queue_pass(
             &world,
@@ -4184,19 +4267,28 @@ fn a_heartbeat_names_new_contention_and_a_twelve_hour_single_file_wait() {
         let verdicts: Vec<_> = queue
             .iter()
             .map(|item| {
-                format!("launch-queue {item} verdict=launch-overlap file=src/a.sh holder=KEN-H")
+                if *item == "KEN-C" {
+                    return "launch-queue KEN-C verdict=join-unreachable blockers=KEN-H holder=KEN-H".to_owned();
+                }
+                let file = if *item == "KEN-B" { "src/b.sh" } else { "src/a.sh" };
+                let refusal = if elapsed < 60 { "launch-overlap" } else { "join-unreachable" };
+                format!("launch-queue {item} verdict={refusal} file={file} holder=KEN-H")
             })
             .collect();
-        assert_eq!(rendered_queue(&pass), verdicts);
+        let seen: Vec<_> = rendered_queue(&pass)
+            .into_iter()
+            .map(|line| {
+                line.split_once(" route=")
+                    .map_or(line.as_str(), |(file, _)| file)
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(seen, verdicts);
         let contention: Vec<_> = rendered(&pass)
             .into_iter()
             .filter(|line| line.starts_with("launch-contention "))
             .collect();
-        assert_eq!(
-            contention,
-            expected.into_iter().collect::<Vec<_>>(),
-            "at {elapsed}s"
-        );
+        assert_eq!(contention, expected, "at {elapsed}s");
     }
 }
 
