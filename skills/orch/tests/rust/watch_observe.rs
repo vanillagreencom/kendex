@@ -11615,8 +11615,18 @@ fn a_pending_wall_whose_pane_runs_a_turn_is_held_with_no_resume_and_no_transfer(
         m.reserve_only = reserve_only;
         m
     };
-    let unreadable = || unread((AccountState::Unreadable, Seat::Unread), "headroom-unreadable");
-    let unmeasured = || unread((AccountState::Unmeasured, Seat::Unmeasured), "headroom-none");
+    let unreadable = || {
+        unread(
+            (AccountState::Unreadable, Seat::Unread),
+            "headroom-unreadable",
+        )
+    };
+    let unmeasured = || {
+        unread(
+            (AccountState::Unmeasured, Seat::Unmeasured),
+            "headroom-none",
+        )
+    };
     let zero = || zero_on(false);
     let reserve_zero = || zero_on(true);
     let pi_working = std::fs::read_to_string(

@@ -10350,7 +10350,11 @@ fn the_marks_seat_the_controllers_own_account_on_the_picks_own_verdict() {
         let marks = judged(&world, &extra, None, &|_, _| {
             agent_runtime::reading::Reading::Live(None)
         });
-        assert_eq!(marks.own.map(|(_, seat)| seat), Some(seat), "{case}: {marks:?}");
+        assert_eq!(
+            marks.own.map(|(_, seat)| seat),
+            Some(seat),
+            "{case}: {marks:?}"
+        );
     }
     // case, the grant's dollars left of 200, the model, the seat
     let grants = [
@@ -10391,7 +10395,11 @@ fn the_marks_seat_the_controllers_own_account_on_the_picks_own_verdict() {
             &|_, _| agent_runtime::reading::Reading::Live(None),
             &caller,
         );
-        assert_eq!(marks.own.map(|(_, seat)| seat), Some(seat), "{case}: {marks:?}");
+        assert_eq!(
+            marks.own.map(|(_, seat)| seat),
+            Some(seat),
+            "{case}: {marks:?}"
+        );
     }
 }
 
