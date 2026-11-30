@@ -15062,11 +15062,6 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
             "SECOND_OPINION_MODELS".to_owned(),
             "claude pi-copilot".to_owned(),
         ),
-        // The store must stay read-only even inside a writable grant.
-        (
-            "ORCH_LANE_WRITABLE".to_owned(),
-            outside.display().to_string(),
-        ),
     ]);
     let copilot_review = copilot.join("session-state/pi-review");
     world.probe_env(
@@ -15121,6 +15116,83 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
         std::fs::read_to_string(history).unwrap(),
         format!("{event}\n")
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn confined_launch_refuses_writable_grants_overlapping_a_copilot_review_store() {
+    let mut world = Confined::new();
+    let (_outside, outside) = outside_tmp();
+    let checkout = world.runner.state_dir().canonicalize().unwrap();
+    let ancestor = outside.join("accounts");
+    let configured = ancestor.join("copilot");
+    let nested = checkout.join("copilot");
+    let linked = outside.join("linked-copilot");
+    let target = checkout.join("linked-session-store");
+    let mounted = outside.join("mounted-copilot");
+    let claude = mounted.join("session-state/claude");
+    let claude_projects = outside.join("claude-projects");
+    for seat in [&configured, &nested, &linked, &mounted] {
+        std::fs::create_dir_all(seat).unwrap();
+        std::fs::write(seat.join("config.json"), "{}").unwrap();
+    }
+    for dir in [
+        configured.join("session-state"),
+        nested.join("session-state"),
+        target.clone(),
+        claude_projects.clone(),
+    ] {
+        std::fs::create_dir(&dir).unwrap();
+    }
+    std::os::unix::fs::symlink(&target, linked.join("session-state")).unwrap();
+    plant_credential(&claude);
+    std::os::unix::fs::symlink(&claude_projects, claude.join("projects")).unwrap();
+
+    for (item, seat, grant, resolved_store, lane_writable, account) in [
+        ("KEN-C1", configured, &ancestor, None, Some(&ancestor), None),
+        ("KEN-C2", nested, &checkout, None, None, None),
+        ("KEN-C3", linked, &checkout, Some(&target), None, None),
+        ("KEN-C4", mounted, &claude, None, None, Some(&claude)),
+    ] {
+        world.runner.env.retain(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "AGENT_RUNTIME_ACCOUNT_DIRS" | "SECOND_OPINION_MODELS" | "ORCH_LANE_WRITABLE"
+            )
+        });
+        world.runner.env.extend([
+            (
+                "AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(),
+                seat.display().to_string(),
+            ),
+            ("SECOND_OPINION_MODELS".to_owned(), "pi-copilot".to_owned()),
+            (
+                "ORCH_LANE_WRITABLE".to_owned(),
+                lane_writable.map_or(String::new(), |path| path.display().to_string()),
+            ),
+        ]);
+        let mut request = launch_request(item, &checkout);
+        if let Some(account) = account {
+            request["account"] = json!(account);
+        }
+        let report = effect_report(&world.runner.op_fleet(&request));
+        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+        let observation = &report["intent"]["observation"];
+        let store = seat.join("session-state");
+        assert_eq!(
+            observation["cause"], "grant-copilot-store-overlap",
+            "{report}"
+        );
+        assert_eq!(observation["path"], store.display().to_string(), "{report}");
+        assert_eq!(
+            observation["target"],
+            resolved_store.unwrap_or(&store).display().to_string(),
+            "{report}"
+        );
+        let reported_grant = Path::new(observation["grant"].as_str().unwrap());
+        assert!(reported_grant.starts_with(grant), "{report}");
+        assert_eq!(world.server.panes().len(), 1, "no window opened");
+    }
 }
 
 /// A confined launch makes no folder in a Pi root on the host: Pi reads an

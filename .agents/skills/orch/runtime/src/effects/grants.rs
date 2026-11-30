@@ -14,7 +14,7 @@ use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
 use agent_runtime::host;
 use agent_runtime::session::{
-    CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, claude_owned_key, claude_slug,
+    CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, COPILOT_SESSION_STATE, claude_owned_key, claude_slug,
 };
 use agent_runtime::trust::CLAUDE_STATE_FILE;
 use serde_json::{Value, json};
@@ -503,6 +503,51 @@ fn seat_read_failed(path: &Path, e: std::io::Error) -> crate::error::Error {
     )
 }
 
+fn check_copilot_stores(
+    seats: &[PathBuf],
+    writable: &[PathBuf],
+    views: &SeatViews,
+    view_root: &Path,
+) -> Result<()> {
+    for seat in seats {
+        let store = seat.join(COPILOT_SESSION_STATE);
+        let target = crate::archive::resolve(&read_only_bind(store.clone())?);
+        let mounts = views.mounts.iter().filter(|mount| mount.writable);
+        let destinations = mounts
+            .clone()
+            .filter(|mount| mount.destination != *seat || !mount.source.starts_with(view_root))
+            .map(|mount| &mount.destination);
+        // The view's private home changes what the lane sees at the seat.
+        // Every other writable mount must be disjoint from the host store
+        // and its entry so the lane can neither write it nor move it aside.
+        for grant in writable
+            .iter()
+            .chain(mounts.map(|mount| &mount.source))
+            .chain(destinations)
+        {
+            let physical = crate::archive::resolve(grant);
+            if [grant.as_path(), physical.as_path()]
+                .into_iter()
+                .any(|path| {
+                    [&store, &target]
+                        .into_iter()
+                        .any(|protected| path.starts_with(protected) || protected.starts_with(path))
+                })
+            {
+                return Err(refused(
+                    "grant-copilot-store-overlap",
+                    &[
+                        ("path", &store.display().to_string()),
+                        ("target", &target.display().to_string()),
+                        ("grant", &grant.display().to_string()),
+                    ],
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Confined launches give the lane its checkout, item records, caches and
 /// seat views. Each view projects standing entries read-only. A Claude view
 /// shares the lane's project transcripts with the host. Pi workers take the
@@ -621,10 +666,14 @@ pub(super) fn of(
     )
     .map_err(|cause| refused("grant-seats-unread", &[("cause", &cause)]))?;
     let review = review_harnesses(settings.review_targets.as_deref(), harness);
+    let mut copilot_seats = Vec::new();
     for (kind, dir) in configured {
         if review.contains(&kind)
             && let Some(dir) = resolved(Path::new(&dir))
         {
+            if kind == Harness::Copilot {
+                copilot_seats.push(dir.clone());
+            }
             seats.push((dir, kind));
         }
     }
@@ -796,6 +845,9 @@ pub(super) fn of(
                 }
             }
         }
+    }
+    if answer == Answer::Confined {
+        check_copilot_stores(&copilot_seats, &writable, &views, &view_root)?;
     }
     // A seat's link may point into a writable checkout. Protect the same
     // contents at their original path as well as at the view's entry name.
