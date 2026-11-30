@@ -1200,10 +1200,7 @@ fn a_missing_merge_stays_a_finding_but_a_failed_verification_read_refuses() {
     )]);
     world.checkout();
     let gh = world.dir.path().join("gh");
-    support::write_executable(
-        &gh,
-        "#!/bin/sh\nprintf '[]\\n'\n",
-    );
+    support::write_executable(&gh, "#!/bin/sh\nprintf '[]\\n'\n");
     let report = reconcile::run(&world.settings(&[]), None, &[], None, Some(&gh), NOW).unwrap();
     assert!(kinds(&report).contains(&("verifying-merge-unread", "T-1")));
     assert!(report.lines.is_empty());
