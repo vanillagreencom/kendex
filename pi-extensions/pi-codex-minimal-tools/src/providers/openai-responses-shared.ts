@@ -59,13 +59,7 @@ interface ConvertResponsesMessagesOptions {
 }
 
 interface PrepareResponsesPromptOptions extends ConvertResponsesMessagesOptions {
-	/**
-	 * Effort of the reply being generated. When set, the thinking level travels as
-	 * configuration_update items, so a level change leaves earlier input, and the
-	 * prompt cache, unchanged. The first effort, from the earliest reply of this model
-	 * with a level recorded on it or else this one, is the request's own effort; an
-	 * item follows each later change of effort.
-	 */
+	/** Effort of the reply being generated. `prepareResponsesPrompt` states where it and earlier efforts go. */
 	configurationUpdateEffort?: string;
 }
 
@@ -379,9 +373,14 @@ export function convertResponsesMessages<TApi extends Api>(
 
 /**
  * A request's input items and, with `configurationUpdateEffort`, the effort the request
- * itself carries. The Codex backend can reason less on medium plus a high update than on
- * a request-level high (earendil-works/pi#12361), so the first effort is pinned as the
- * request's own, as Pi 1.6.1's `effortBaseline: "initial"` does.
+ * itself carries, `requestEffortBaseline`. That baseline is the earliest effort recorded
+ * on a replayed reply of this same model (provider, API and model id), else
+ * `configurationUpdateEffort`. Each later recorded effort, and `configurationUpdateEffort`
+ * at the end, adds a configuration_update item only where it differs from the effort
+ * before it, so a level change leaves earlier input, and the prompt cache, unchanged.
+ * The Codex backend can reason less on medium plus a high update than on a request-level
+ * high (earendil-works/pi#12361), so the first effort is pinned as the request's own, as
+ * Pi 1.6.1's `effortBaseline: "initial"` does.
  */
 export function prepareResponsesPrompt<TApi extends Api>(
 	model: Model<TApi>,
