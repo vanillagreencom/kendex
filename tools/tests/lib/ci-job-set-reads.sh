@@ -46,11 +46,19 @@ if ! top="$(git rev-parse --show-toplevel 2>/dev/null)" ||
   exec "$real" "$@" <"$input"
 fi
 record="$records/$key"
+# Rows run beside each other, so one caller at a time holds the key's lock
+# and the first to find no status records it. A holder that dies drops the
+# lock with its exit, and the next one records the key itself. The real tool
+# runs without the lock's descriptor, so nothing it leaves running holds it.
 if [ ! -f "$record.status" ]; then
-  status=0
-  "$real" "$@" <"$input" >"$record.out.$$" 2>"$record.err.$$" || status=$?
-  mv -f -- "$record.out.$$" "$record.out" && mv -f -- "$record.err.$$" "$record.err" &&
-    printf '%s\n' "$status" >"$record.status.$$" && mv -f -- "$record.status.$$" "$record.status" || exit 70
+  exec 9>"$record.lock" && flock 9 || exit 70
+  if [ ! -f "$record.status" ]; then
+    status=0
+    "$real" "$@" <"$input" >"$record.out.$$" 2>"$record.err.$$" 9>&- || status=$?
+    mv -f -- "$record.out.$$" "$record.out" && mv -f -- "$record.err.$$" "$record.err" &&
+      printf '%s\n' "$status" >"$record.status.$$" && mv -f -- "$record.status.$$" "$record.status" || exit 70
+  fi
+  exec 9>&-
 fi
 cat -- "$record.out" && cat -- "$record.err" >&2 || exit 70
 exit "$(cat -- "$record.status")"
