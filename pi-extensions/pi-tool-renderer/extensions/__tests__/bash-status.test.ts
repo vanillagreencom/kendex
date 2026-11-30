@@ -4,7 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { clearPackageConfigCache } from "../tool-renderer/package-config.js";
 import { CONFIG_ID } from "../tool-renderer/settings.js";
-import { clearStackState, newStackItem, renderStackItemText, setStackItemResultText } from "../tool-renderer/stack.js";
+import { clearStackState, newStackItem, renderStackItemText, setStackItemResultText, STACK_MAX_ITEMS, stackItems } from "../tool-renderer/stack.js";
 import { commandExit } from "../tool-renderer/text.js";
 import { createBashRenderers } from "../tool-renderer/tools.js";
 import { useWorld } from "./helpers/world.js";
@@ -52,12 +52,12 @@ for (const [text, expected] of [
 	test(`exit footer: ${JSON.stringify(text)}`, () => expect(commandExit(text)).toBe(expected));
 }
 
-for (const layout of ["pending", "standalone", "anchor-list", "rows"] as const) {
+for (const layout of ["pending", "standalone", "anchor-list", "rows-child", "rows-anchor", "rows-single", "rows-outside"] as const) {
 	test(`Bash command expansion: ${layout}`, () => {
 		const { cwd } = world();
-		const stacked = layout === "anchor-list" || layout === "rows";
-		if (stacked) {
-			const config = { [CONFIG_ID]: { stackToolCalls: true, stackChildDisplay: layout } };
+		const rows = layout.startsWith("rows-");
+		if (layout === "anchor-list" || rows) {
+			const config = { [CONFIG_ID]: { stackToolCalls: true, stackChildDisplay: rows ? "rows" : "anchor-list" } };
 			writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ kendex: { extensionManager: { config } } }));
 			clearPackageConfigCache();
 		}
@@ -70,24 +70,31 @@ for (const layout of ["pending", "standalone", "anchor-list", "rows"] as const) 
 			args, cwd, state: {}, isError: false, toolCallId: "long-command", executionStarted: true,
 			argsComplete: true, isPartial, showImages: false, lastComponent: undefined, invalidate() {},
 		};
-		if (layout === "rows") {
-			definition.renderResult!(result, { expanded: false, isPartial }, theme, {
-				...context, expanded: false, args: { command: "echo first" }, toolCallId: "anchor",
-			});
+		const renderResult = (expanded: boolean, overrides?: Partial<typeof context>) =>
+			definition.renderResult!(result, { expanded, isPartial }, theme, { ...context, ...overrides, expanded });
+		if (layout === "rows-anchor") renderResult(false);
+		const neighbor = { args: { command: "echo neighbor" }, toolCallId: "neighbor" };
+		if (layout === "rows-anchor" || layout === "rows-child") renderResult(false, neighbor);
+		if (layout === "rows-outside") {
+			for (let index = 0; index < STACK_MAX_ITEMS; index++) {
+				renderResult(false, { ...neighbor, toolCallId: `history-${index}` });
+			}
 		}
 		for (const expanded of [false, true]) {
 			const component = isPartial
 				? definition.renderCall!(args, theme, { ...context, expanded })
-				: definition.renderResult!(result, { expanded, isPartial }, theme, { ...context, expanded });
+				: renderResult(expanded);
 			const output = component.render(240).join("\n");
 			if (expanded) {
 				expect(output).toContain(firstLine);
 				expect(output).toContain(lastLine);
 			} else {
-				expect(output).toContain("…");
+				if (rows && layout !== "rows-child") expect(output).not.toContain("Bash $ ");
+				else expect(output).toContain("…");
 				expect(output).not.toContain(lastLine);
 			}
 			expect(output.includes("command-output")).toBe(expanded && (layout === "standalone" || layout === "anchor-list"));
 		}
+		if (layout === "rows-outside") expect(stackItems.has(context.toolCallId)).toBe(false);
 	});
 }

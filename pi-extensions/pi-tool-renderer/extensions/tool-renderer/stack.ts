@@ -268,10 +268,13 @@ function stackBatchHeadline(items: StackItem[], theme: any, expanded: boolean, c
 
 function renderStackBatch(items: StackItem[], theme: any, expanded: boolean, cwd?: string, childDisplay: StackChildDisplay = "rows"): TruncatedLines {
 	let text = stackBatchHeadline(items, theme, expanded, childDisplay);
+	const anchor = items[0];
 	if (childDisplay === "anchor-list" || (childDisplay === "headline" && expanded)) {
 		items.forEach((item, index) => {
 			text += `\n${renderStackItemText(item, theme, expanded, cwd, index === items.length - 1 ? "└" : "├")}`;
 		});
+	} else if (childDisplay === "rows" && expanded && anchor?.toolName === "bash") {
+		text += `\n${renderStackItemText(anchor, theme, expanded, cwd, items.length === 1 ? "└" : "├", false)}`;
 	} else {
 		// No item row is drawn here, so a warning names its read. In rows mode every item but the anchor draws its own row.
 		const unrowed = (childDisplay === "rows" ? items.slice(0, 1) : items).filter((item) => item.imageUnsupportedModel);
