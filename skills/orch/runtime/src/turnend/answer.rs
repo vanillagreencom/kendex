@@ -82,6 +82,7 @@ pub enum Said {
     ItemInvalid,
     ItemAmbiguous(Option<String>),
     MailboxUnreadable(PathBuf),
+    MailboxPending(String),
     /// A root its launch marker binds holds no mailbox directory.
     MailboxMissing {
         mail_root: PathBuf,
@@ -459,6 +460,7 @@ impl Said {
             Said::ItemInvalid => ("item", "invalid".to_owned()),
             Said::ItemAmbiguous(_) => ("item", "ambiguous".to_owned()),
             Said::MailboxUnreadable(path) => ("mailbox-unreadable", path.display().to_string()),
+            Said::MailboxPending(item) => ("mailbox-pending", item.clone()),
             Said::MailboxMissing { mail_root, .. } => {
                 ("mailbox-missing", mail_root.display().to_string())
             }
@@ -621,6 +623,7 @@ impl Said {
             ),
             Said::ItemAmbiguous(None) => "more than one directory under tmp/lane-mail/ lowercases to this branch, so the lane's own mailbox is not decided; set LANE_MAIL_ITEM, or remove the mailbox that is not this lane's".to_owned(),
             Said::MailboxUnreadable(path) => format!("could not read {} to resolve the lane's mailbox:", path.display()),
+            Said::MailboxPending(_) => "the launch marker binds this checkout. Wait for the overseer's first send to restore the item mailbox with its original spelling.".to_owned(),
             Said::MailboxMissing {
                 mail_root,
                 marker,

@@ -53,10 +53,8 @@ pub enum Seat {
 }
 
 impl Lane {
-    /// Find the launch that binds the root of the harness's project or the
-    /// caller's checkout. A Copilot context reading starts from the payload's
-    /// session directory. With no project or local binding, a brief may
-    /// name the lane from its main clone during post-merge work.
+    /// Resolve the launch at the session's checkout. An unbound caller in
+    /// the main clone may use the brief to name its lane during post-merge work.
     pub(super) fn read(turn: &mut Turn, vars: &Vars, payload: &Payload) -> Flow<Lane> {
         let lane_dir = match (&turn.arm, &vars.project_dir) {
             (Some(Arm::Usage), _) => PathBuf::from(&payload.cwd),
@@ -87,7 +85,16 @@ impl Lane {
             item: None,
         };
         match std::fs::read_dir(&lane.mail_root) {
-            Ok(entries) => lane.item = lane.item_of(turn, vars, marked.as_deref(), entries)?,
+            Ok(entries) => {
+                lane.item = lane.item_of(turn, vars, marked.as_deref(), entries)?;
+                if let (None, Some(item)) = (&lane.item, marked) {
+                    return Err(if turn.arm == Some(Arm::Lane) {
+                        turn.said("lane\n")
+                    } else {
+                        identity_gap(turn, Said::MailboxPending(item), "")
+                    });
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 lane.refuse_missing_mailbox(turn, payload, marked.as_deref())?;
             }
@@ -137,9 +144,7 @@ impl Lane {
         Err(turn.refuse(said, ""))
     }
 
-    /// The launch marker stores the lowercase item. Use the matching
-    /// mailbox's original spelling to read its context and fleet record.
-    /// The overseer's first send restores that spelling after recovery.
+    /// Use the mailbox's spelling, which the overseer's first send restores.
     fn item_of(
         &self,
         turn: &mut Turn,
@@ -181,7 +186,11 @@ impl Lane {
                 Err(e) => return Err(mailbox_unreadable(turn, entry.path(), e)),
             }
             if matched.replace(name).is_some() {
-                return Err(turn.stall(Said::ItemAmbiguous(marked.map(str::to_owned)), ""));
+                return Err(identity_gap(
+                    turn,
+                    Said::ItemAmbiguous(marked.map(str::to_owned)),
+                    "",
+                ));
             }
         }
         Ok(matched)
@@ -303,11 +312,20 @@ fn marked_item(turn: &mut Turn, common: Option<&Path>, root: &Path) -> Flow<Opti
         return Ok(None);
     };
     marker::item_at(common, root)
-        .map_err(|(path, cause)| turn.stall(Said::Marker(path), &cause.to_string()))
+        .map_err(|(path, cause)| identity_gap(turn, Said::Marker(path), &cause.to_string()))
 }
 
 fn mailbox_unreadable(turn: &mut Turn, path: PathBuf, cause: io::Error) -> Answer {
-    turn.stall(Said::MailboxUnreadable(path), &cause.to_string())
+    identity_gap(turn, Said::MailboxUnreadable(path), &cause.to_string())
+}
+
+fn identity_gap(turn: &mut Turn, said: Said, cause: &str) -> Answer {
+    // An unresolved mailbox cannot prove that no halt is pending.
+    if turn.arm == Some(Arm::Halt) {
+        turn.refuse(said, cause)
+    } else {
+        turn.stall(said, cause)
+    }
 }
 
 /// The root and common git directory of `lane_dir`, which git could not
@@ -344,9 +362,11 @@ fn bound_root(turn: &mut Turn, common: Option<&Path>, item: &str) -> Flow<Option
     match marker::read_in(common, item) {
         Reading::Live(root) => Ok(Some(root)),
         Reading::Gone => Ok(None),
-        Reading::Unreadable { .. } => {
-            Err(turn.stall(Said::Marker(marker::marker_path(common, item)), ""))
-        }
+        Reading::Unreadable { cause } => Err(identity_gap(
+            turn,
+            Said::Marker(marker::marker_path(common, item)),
+            cause,
+        )),
     }
 }
 

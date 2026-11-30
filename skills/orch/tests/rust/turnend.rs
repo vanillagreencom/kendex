@@ -441,7 +441,30 @@ fn a_recovered_lane_leaves_the_mailbox_spelling_to_the_first_send() {
     fs::create_dir_all(world.mail_root()).unwrap();
     let reader = lane_mail().display().to_string();
     let env = [("LANE_MAIL_CLI", reader.as_str())];
-    world.tool_call("codex", None, &env);
+    for brief in [&env[..], &[env[0], ("LANE_MAIL_ITEM", "KEN-1")][..]] {
+        let turn = |args: &[&str], payload: &str| {
+            world.turn_in(&world.lane, &world.hooks("codex"), args, payload, brief)
+        };
+        let lane = turn(&["lane"], "{}");
+        assert_eq!(
+            (lane.code, lane.stdout.as_str()),
+            (0, "lane\n"),
+            "{}",
+            lane.stderr
+        );
+        for tool in ["request_user_input", "Bash"] {
+            let call =
+                json!({"session_id": "s1", "tool_name": tool, "tool_input": {"command": "true"}});
+            let out = turn(&["halt"], &call.to_string());
+            assert_eq!(
+                (out.code, out.first()),
+                (2, "lane-mail-check: mailbox-pending=ken-1"),
+                "{}",
+                out.stderr
+            );
+        }
+    }
+    assert!(fs::read_dir(world.mail_root()).unwrap().next().is_none());
 
     let note = world.root.join("directive");
     fs::write(&note, "Continue the work.\n").unwrap();
@@ -4116,12 +4139,57 @@ fn a_session_reports_unreadable_marker_and_mailbox_paths() {
             }
             _ => unreachable!(),
         };
-        let out = world.session(&[]);
         let line = format!("lane-mail-check: {key}={}", path.display());
-        assert_eq!((out.code, out.first()), (2, line.as_str()), "{input}");
-        assert_eq!(out.stdout, "", "{input}");
-        assert!(out.stderr.lines().count() > 2, "{}", out.stderr);
+        for out in [world.session(&[]), world.turn("codex", &["halt"], "{}")] {
+            assert_eq!((out.code, out.first()), (2, line.as_str()), "{input}");
+            assert_eq!(out.stdout, "", "{input}");
+            assert!(out.stderr.lines().count() > 2, "{}", out.stderr);
+        }
     }
+}
+
+#[test]
+fn an_unreadable_sibling_marker_cannot_let_a_tool_past_a_halt() {
+    let world = World::launched();
+    let sibling = world.root.join("sibling");
+    git(
+        &world.lane,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "ken-2",
+            sibling.to_str().unwrap(),
+        ],
+    );
+    world.mark("KEN-2", &sibling);
+    world.direct("h1", "Stop the tool.", true);
+    let halt = || {
+        world.mail(
+            "codex",
+            &["halt"],
+            r#"{"tool_name":"Bash","tool_input":{"command":"true"}}"#,
+        )
+    };
+    let out = halt();
+    assert_eq!(
+        (out.code, out.first()),
+        (2, "lane-mail-check: halt=h1"),
+        "{}",
+        out.stderr
+    );
+    let marker = world.common().join("lane-mail/ken-2");
+    fs::write(&marker, [0xff]).unwrap();
+    let out = halt();
+    let line = format!("lane-mail-check: marker={}", marker.display());
+    assert_eq!(
+        (out.code, out.first()),
+        (2, line.as_str()),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.lines().count() > 2, "{}", out.stderr);
 }
 
 #[test]
