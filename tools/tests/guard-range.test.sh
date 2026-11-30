@@ -99,7 +99,7 @@ native_lint_policy
 
 native_skill_runtime_checks() {
   local runtime=skills/demo/runtime test_path=skills/demo/tests/rust/integration.rs
-  local manifest="$runtime/Cargo.toml" row fault expected
+  local manifest="$runtime/Cargo.toml" row fault expected worktree
   mkdir -p "$R/$runtime/src" "$R/skills/demo/tests/rust"
   cat >"$R/$manifest" <<'TOML'
 [package]
@@ -117,8 +117,9 @@ TOML
   git -C "$R" add -- "$runtime" "$test_path" rust-toolchain.toml
   git -C "$R" commit -qm 'native skill runtime fixture'
 
-  for row in 'Clippy warning|#bool_assert_comparison' 'type mismatch|E0308'; do
-    IFS='|' read -r fault expected <<<"$row"
+  for row in 'Clippy warning|#bool_assert_comparison|staged' 'type mismatch|E0308|staged' \
+    'type mismatch|E0308|clean worktree'; do
+    IFS='|' read -r fault expected worktree <<<"$row"
     {
       printf '%s\n' '#[test]' 'fn integration() {'
       case "$fault" in
@@ -130,10 +131,15 @@ TOML
       printf '%s\n' '}'
     } >"$R/$test_path"
     git -C "$R" add -- "$test_path"
+    # A partial commit can leave the file clean in the worktree while the
+    # fault is still in the proposed commit.
+    if [ "$worktree" = 'clean worktree' ]; then
+      git -C "$R" restore --source=HEAD --worktree -- "$test_path"
+    fi
     FULL_GUARD=0 run_guard CARGO_TARGET_DIR="$TMP/tmp/native-skill-runtime"
     [ "$RC" -eq 1 ] && grep -Fxq "guard: clippy=$manifest" <<<"$OUT" && [[ "$OUT" == *"$expected"* ]] \
-      && ok "commit guard refuses a skill runtime test's $fault" \
-      || bad "commit guard refuses a skill runtime test's $fault" "rc=$RC out=$OUT"
+      && ok "commit guard refuses a skill runtime test's $fault ($worktree)" \
+      || bad "commit guard refuses a skill runtime test's $fault ($worktree)" "rc=$RC out=$OUT"
   done
   reset_world
 }
