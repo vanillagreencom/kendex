@@ -1395,7 +1395,12 @@ pub fn entries(harness: Harness, row: &Value) -> Vec<Entry> {
         }
         Harness::Codex => {
             let payload = row.get("payload");
-            if let Some(turn) = turn(payload.and_then(|p| p.get("turn_id"))) {
+            // Load accounting measures completed items. The native legacy
+            // user event is also read when confirming a takeover brief.
+            if let Some(turn) = payload
+                .filter(|p| text(p.get("type")) == "item_completed")
+                .and_then(|p| turn(p.get("turn_id")))
+            {
                 return vec![turn];
             }
             let Some(payload) = payload.filter(|_| kind == "response_item") else {
@@ -2249,6 +2254,25 @@ mod tests {
                 },
             }
         }
+    }
+
+    #[test]
+    fn codex_load_entries_measure_completed_user_items() {
+        let legacy = serde_json::json!({"type": "event_msg", "payload": {
+            "type": "user_message", "message": "héllo"
+        }});
+        let completed = serde_json::json!({"type": "event_msg", "payload": {
+            "type": "item_completed", "turn_id": "brief-turn",
+            "item": {"type": "UserMessage", "content": [{"type": "text", "text": "héllo"}]}
+        }});
+        assert!(entries(Harness::Codex, &legacy).is_empty());
+        assert_eq!(
+            entries(Harness::Codex, &completed),
+            [Entry::Turn {
+                id: Some("brief-turn".to_owned()),
+                bytes: 6,
+            }],
+        );
     }
 
     #[test]
