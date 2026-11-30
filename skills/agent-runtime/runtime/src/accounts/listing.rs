@@ -1106,7 +1106,7 @@ fn refused_reading(
 /// Whether a usage-endpoint refusal shows the endpoint accepted the
 /// credential: a 429, a cold 429 whose one retry then failed, or a 403 the
 /// profile did not confirm as an ended plan. A 401 is a credential the
-/// endpoint did not accept, and a 5xx shows nothing of it.
+/// endpoint did not accept, and a 5xx alone shows nothing of it.
 fn refusal_accepted(refusal: &Refusal) -> bool {
     match refusal.code.as_deref() {
         Some(code) => code == "429" || (code == "403" && refusal.status == "refused"),
@@ -1164,7 +1164,8 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> UsageRead {
         return unread(ctx, "unreachable", detail.to_owned());
     };
     if answer.code.is_some_and(|c| !(200..300).contains(&c)) {
-        let (reading, accepted) = refused_answer(ctx, query, url, &answer, kept);
+        let (reading, accepted) =
+            refused_answer(ctx, query, url, &answer, kept, retry_until.is_some());
         return UsageRead::of(ctx, query, reading, accepted);
     }
     if answer.body.is_empty() {
@@ -1430,6 +1431,7 @@ fn refused_answer(
     url: &str,
     answer: &usage::Answer,
     kept: Option<Box<cache::Figure>>,
+    retried: bool,
 ) -> (Reading, bool) {
     let harness = query.harness;
     let code = answer.code.unwrap_or(0);
@@ -1447,6 +1449,9 @@ fn refused_answer(
             end_stamp = Some(at);
         }
     }
+    // For a declared token, a retry's server error leaves the initial 429
+    // as evidence of acceptance, just as an unread retry does.
+    let accepted_before_error = retried && query.key.declared.is_some() && status == "unreachable";
     let refusal = Refusal {
         endpoint: "usage".to_owned(),
         status: if status == PLAN_ENDED && end_stamp.is_none() {
@@ -1454,7 +1459,7 @@ fn refused_answer(
         } else {
             status.clone()
         },
-        code: Some(code.to_string()),
+        code: (!accepted_before_error).then(|| code.to_string()),
         detail: detail.clone(),
         expires_at: ctx
             .usage_now()
@@ -2216,6 +2221,7 @@ mod tests {
                             body: String::new(),
                         },
                         None,
+                        false,
                     );
                 }
                 _ => plant(after),
@@ -2266,16 +2272,32 @@ mod tests {
             KeptUnmeasured,
             None { reason: &'static str, causes: bool },
         }
-        // The declared token's refusal: its code and status as `fetch`
-        // records them (no code: a cold 429 whose one retry failed).
-        let declared_403 = (Some(403), "refused");
-        let declared_429 = (Some(429), "rate_limited");
-        let declared_401 = (Some(401), "refused");
-        let retry_failed = (None, "unreachable");
+        #[derive(Clone, Copy, Debug)]
+        enum Declared {
+            Cached(Option<u16>, &'static str),
+            Http503 { retried: bool },
+        }
+        let declared_403 = Declared::Cached(Some(403), "refused");
+        let declared_429 = Declared::Cached(Some(429), "rate_limited");
+        let declared_401 = Declared::Cached(Some(401), "refused");
+        let retry_failed = Declared::Cached(None, "unreachable");
         let cases = [
             (declared_403, Folder::Fresh, Expect::Room),
             (declared_429, Folder::Fresh, Expect::Room),
             (retry_failed, Folder::Fresh, Expect::Room),
+            (
+                Declared::Http503 { retried: true },
+                Folder::Fresh,
+                Expect::Room,
+            ),
+            (
+                Declared::Http503 { retried: false },
+                Folder::Fresh,
+                Expect::None {
+                    reason: "unmeasured",
+                    causes: false,
+                },
+            ),
             (
                 declared_401,
                 Folder::Fresh,
@@ -2319,7 +2341,7 @@ mod tests {
             ),
         ];
         let now = clock::epoch_secs("2026-11-29T23:00:00Z").unwrap();
-        for ((declared_code, declared_status), folder_state, expect) in cases {
+        for (declared, folder_state, expect) in cases {
             let root = tempfile::tempdir().unwrap();
             let home = root.path().join(".claude");
             std::fs::create_dir(&home).unwrap();
@@ -2372,12 +2394,35 @@ mod tests {
                     None,
                 );
             };
-            refuse(
-                declared_key,
-                declared_code,
-                declared_status,
-                "declared-refusal",
-            );
+            match declared {
+                Declared::Cached(code, status) => {
+                    refuse(declared_key, code, status, "declared-refusal");
+                }
+                Declared::Http503 { retried } => {
+                    let accounts = settings.get().unwrap();
+                    let mut ctx = Ctx::new(&env, &accounts, now).unwrap();
+                    let local_plan = cache::LocalPlan::new(&usage_dir, dir);
+                    let query = UsageQuery {
+                        harness: Harness::Claude,
+                        key: declared_key,
+                        token: "declared",
+                        account_id: "",
+                        renewed: false,
+                        plan: Some(&local_plan),
+                    };
+                    let answer = usage::answer("HTTP/1.1 503 Service Unavailable\r\n\r\n{}\n503");
+                    let (reading, accepted) = refused_answer(
+                        &mut ctx,
+                        &query,
+                        &accounts.claude_usage_url,
+                        &answer,
+                        None,
+                        retried,
+                    );
+                    assert_eq!(reading.status, "unreachable", "{declared:?}");
+                    assert_eq!(accepted, retried, "{declared:?}");
+                }
+            }
             match folder_state {
                 Folder::Fresh => figure(now),
                 Folder::KeptStale => {
@@ -2423,7 +2468,7 @@ mod tests {
             )
             .unwrap()
             .reply();
-            let case = format!("declared {declared_code:?} {declared_status}: {walked}");
+            let case = format!("declared {declared:?}: {walked}");
             match expect {
                 Expect::Room => {
                     assert_eq!(walked["answer"], "lane", "{case}");
