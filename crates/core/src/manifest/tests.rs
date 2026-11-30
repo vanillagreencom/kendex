@@ -182,7 +182,8 @@ fn catalog_alias_uses_the_native_catalog_basename() {
 
 #[test]
 fn bot_instructions_survive_manifest_and_app_round_trips() {
-    let text = include_str!("../../../../skills/github-repository-settings/tests/fixtures/canonical.toml");
+    let text =
+        include_str!("../../../../skills/github-repository-settings/tests/fixtures/canonical.toml");
     let tmp = tempfile::tempdir().unwrap();
     let root = crate::test_util::rooted(&tmp);
     let path = root.join("kendex.toml");
