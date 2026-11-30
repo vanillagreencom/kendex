@@ -13379,6 +13379,62 @@ fn a_dead_controller_recovered_by_the_watch_opens_its_successor_on_the_takeover_
     );
 }
 
+#[test]
+fn a_dead_controller_recovery_skips_the_account_that_failed_its_takeover_brief() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let (_, bin, env, work) = walk_world(
+        &runner,
+        &[
+            measured_account("eclaude", 10),
+            measured_account("bclaude", 20),
+        ],
+    );
+    runner.tools = Some(bin);
+    runner.env.extend(env);
+    runner.env.push((
+        "AGENT_RUNTIME_CONTROLLER_PREFERENCE".to_owned(),
+        "claude:fable:high".to_owned(),
+    ));
+    let held = planted(&runner, "eclaude");
+    let replacement = planted(&runner, "bclaude");
+    let pane = server.open_window("overseer", &work, "bash --norc --noprofile");
+    let agent_runtime::reading::Reading::Live(fields) = agent_runtime::host::pane_fields(
+        &agent_runtime::host::server(&server.socket).unwrap(),
+        &pane,
+    ) else {
+        panic!("the overseer's pane reads")
+    };
+    let ended = Owned::sleep();
+    let mut record = overseer_record(ended.pid(), &ended.start(), &server, &work);
+    drop(ended);
+    record["pane"] = json!(pane);
+    record["window"] = json!(fields.pane.window);
+    record["server_start"] = json!(server.start);
+    record.as_object_mut().unwrap().remove("launch_line");
+    // The failed transfer restores the pending choice and stamps the account
+    // that failed to answer its brief (agent-runtime's `mark_unproved`).
+    record["pending"] = json!({"harness": "claude", "account": held,
+        "cwd": work, "model": "fable", "effort": "high", "permission": "bypass"});
+    record["unproved"] = json!([{"account": held, "note": "brief-unconfirmed",
+        "cause": null, "at": agent_runtime::clock::iso_utc(now_secs())}]);
+    let mut fleet = runner.fleet();
+    fleet["controller"] = record;
+    runner.write_fleet(&fleet);
+
+    let intent = watched_transfer(&runner);
+    assert_eq!(intent["cause"], "dead", "{intent}");
+    assert_eq!(intent["outcome"], "confirmed", "{intent}");
+    let overseer = runner.fleet()["controller"].clone();
+    assert_eq!(overseer["account"], replacement, "{overseer}");
+    assert!(
+        !runner.stub_turns(Path::new(&replacement), &work).is_empty(),
+        "the replacement answered the takeover brief"
+    );
+}
+
 /// A Copilot home holding the three lane-mail hooks, and on the runner's
 /// tools a `kendex` that reads none of them switched off: the harness
 /// gate's terms.
