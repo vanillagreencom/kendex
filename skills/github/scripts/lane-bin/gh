@@ -11,9 +11,13 @@ fi
 bin="$(cd -- "$(dirname -- "$entry")" && pwd)"
 # shellcheck source=../lib/gh-auth.sh
 source "$bin/../lib/gh-auth.sh"
-kendex_github_lane_bindings "$bin/../../programs" gh
-
 refuse() { printf 'github-lane-auth: refused=%s\n' "$1" >&2; exit 1; }
+programs="$bin/../../programs"
+kendex_github_lane_bindings "$programs" gh
+pinned_git="$(readlink -- "$programs/git")" || refuse bindings-unavailable
+[[ "$pinned_git" == /* && -x "$pinned_git" ]] || refuse bindings-unavailable
+git() { "$pinned_git" "$@"; }
+
 public_host() { [[ "$1" == [Gg][Ii][Tt][Hh][Uu][Bb].[Cc][Oo][Mm] ]]; }
 
 repo_matches() {
@@ -27,7 +31,193 @@ repo_matches() {
   [[ "$selected" == */* ]] || return 1
   local owner="${selected%%/*}" rest="${selected#*/}"
   selected="$owner/${rest%%/*}"
+  kendex_github_valid_slug "$selected" || return 1
   [[ "$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$selected")" == "$bound_key" ]]
+}
+
+# Check one repository-root query. Tokens retain quoted strings as units so
+# neither a comment nor a quoted brace can change the selection boundary.
+graphql_repository() {
+  jq -es --arg bound "$bound_key" '
+    def tokens:
+      if contains("\"\"\"") then error("unsupported block string") else
+        [scan("\"(?:\\\\.|[^\"\\\\])*\"|#[^\\r\\n]*|[_A-Za-z][_0-9A-Za-z]*|[^\\s,]")
+         | select(startswith("#") | not)]
+      end;
+    def after_block:
+      foreach .[] as $token ({depth: 0, offset: 0};
+        .offset += 1 | .depth += (if $token == "{" then 1 elif $token == "}" then -1 else 0 end);
+        select(.depth == 0) | .offset);
+    def fragments:
+      if length == 0 then true
+      elif .[0] == "fragment" and .[2] == "on" and .[4] == "{" then
+        .[4:] | first(after_block) as $end | .[$end:] | fragments
+      else false end;
+    def has_other_selector:
+      . as $tokens
+      | any(range(0; length - 1); . as $i
+          | $tokens[$i + 1] == "("
+            and ($tokens[$i] | IN("repository", "repositories", "node", "nodes")));
+    def selector($variables):
+      if .[0] == "$" then
+        {value: $variables[.[1]], remaining: .[2:]}
+      else {value: (.[0] | fromjson), remaining: .[1:]} end;
+    def argument($variables):
+      .[0] as $key
+      | if .[1] != ":" then error("selector") else .[2:] | selector($variables) | . + {key: $key} end;
+    select(length == 1) | .[0]
+    | (.variables // {}) as $variables
+    | (.query | tokens) as $tokens
+    | select(($tokens[0] == "query" or $tokens[0] == "{") and ($tokens | index("{")) != null)
+    | $tokens[($tokens | index("{")) + 1:]
+    | if .[1] == ":" then .[2:] else . end
+    | select(.[0:2] == ["repository", "("])
+    | .[2:] | argument($variables) as $first
+    | $first.remaining | argument($variables) as $second
+    | {($first.key): $first.value, ($second.key): $second.value} as $selection
+    | select(($selection.owner | type) == "string" and ($selection.name | type) == "string")
+    | select(($selection.owner + "/" + $selection.name | ascii_downcase) == $bound)
+    | $second.remaining | select(.[0:2] == [")", "{"]) | .[1:]
+    | select(has_other_selector | not)
+    | first(after_block) as $end
+    | select(.[$end] == "}") | .[$end + 1:] | fragments
+  ' >/dev/null 2>&1
+}
+
+# Parse the API command before considering a credential. Keep the original
+# argument order for gh, except that an inspected body is sent from its saved
+# bytes so gh cannot reopen a different version of the file.
+admit_api() {
+  shift
+  local arg flag value endpoint="" input="" input_index=-1 parse_options=1 body="" field path field_count=0
+  local -a fields=()
+  api_args=(api)
+  api_body=""
+  api_stdin=0
+  while [[ "$#" -gt 0 ]]; do
+    arg="$1"; shift
+    if [[ "$parse_options" == 0 || "$arg" != -* ]]; then
+      [[ -z "$endpoint" ]] || refuse credential-api-options
+      endpoint="$arg"; api_args+=("$arg"); continue
+    fi
+    case "$arg" in
+      --) parse_options=0; api_args+=("$arg"); continue ;;
+      -i|--include|--allow-escape-sequences|--paginate|--silent|--slurp|--include=*|--allow-escape-sequences=*|--paginate=*|--silent=*|--slurp=*) api_args+=("$arg"); continue ;;
+      --verbose|--verbose=*) refuse interactive-auth ;;
+    esac
+    case "$arg" in
+      --*=*|-?=*) flag="${arg%%=*}"; value="${arg#*=}" ;;
+      --*|-?) flag="$arg"; [[ "$#" -gt 0 ]] || refuse credential-api-options; value="$1"; shift ;;
+      -[FXHfpqt]?*) flag="${arg:0:2}"; value="${arg:2}" ;;
+      *) refuse credential-api-options ;;
+    esac
+    case "$flag" in
+      --hostname) public_host "$value" || refuse credential-host ;;
+      --input)
+        [[ "$input_index" == -1 && -n "$value" ]] || refuse credential-api-options
+        input="$value"; input_index=$(("${#api_args[@]}" + 1)) ;;
+      -f|--raw-field|-F|--field)
+        [[ "$value" == *=* ]] || refuse credential-api-options
+        field="$value"
+        if [[ "$flag" == -F || "$flag" == --field ]]; then
+          case "${field#*=}" in
+            '{owner}') field="${field%%=*}=${bound_slug%%/*}" ;;
+            '{repo}') field="${field%%=*}=${bound_slug#*/}" ;;
+          esac
+        fi
+        fields+=("$field"); field_count=$((field_count + 1)) ;;
+      -H|--header)
+        field="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"${value%%:*}")"
+        [[ "$value" == *:* && "$field" =~ ^[a-z0-9_-]+$ ]] || refuse credential-api-options
+        case "$field" in authorization|proxy-authorization|host|cookie) refuse credential-host ;; esac ;;
+      --cache|--jq|--method|--preview|--template|-q|-X|-p|-t) ;;
+      *) refuse credential-api-options ;;
+    esac
+    api_args+=("$flag" "$value")
+  done
+  case "$endpoint" in
+    https://api.github.com/*) endpoint="${endpoint#https://api.github.com/}" ;;
+    *://*|//*) refuse credential-host ;;
+    /*) endpoint="${endpoint#/}" ;;
+  esac
+  if [[ "$endpoint" == graphql ]]; then
+    if [[ "$input_index" != -1 ]]; then
+      [[ "$field_count" == 0 ]] || refuse credential-api-options
+      if [[ "$input" == - ]]; then
+        body="$(cat && printf '\001')" || refuse credential-api-options
+      else
+        body="$(cat -- "$input" && printf '\001')" || refuse credential-api-options
+      fi
+      api_body="${body%?}"
+      api_args[input_index]=-
+      api_stdin=1
+    else
+      api_body="$(printf '%s\0' "${fields[@]+"${fields[@]}"}" | jq -cRs '
+        (split("\u0000") | map(select(length > 0) | capture("^(?<key>[^=]+)=(?<value>[\\s\\S]*)$")))
+        | if ([.[].key] | length) != ([.[].key] | unique | length) then error("duplicate field")
+          else from_entries | {query, variables: del(.query)} end
+      ' 2>/dev/null)" || refuse credential-repository-unproved
+    fi
+    graphql_repository <<<"$api_body" || refuse credential-repository-unproved
+    return
+  fi
+  endpoint="${endpoint%%\?*}"
+  path="${endpoint//%2[fF]/\/}"
+  path="${path//%2[eE]/.}"
+  case "/${path%/}/" in */./*|*/../*|*//*|*\\*|*%5[cC]*|*#*) refuse credential-repository-unproved ;; esac
+  case "$endpoint" in
+    'repos/{owner}/{repo}'|'repos/{owner}/{repo}/'*) ;;
+    repos/*) repo_matches "https://github.com/${endpoint#repos/}" || refuse credential-repository ;;
+    *) refuse credential-repository-unproved ;;
+  esac
+}
+
+admit_direct() {
+  local command="$1" subcommand="${2:-}" selector="" arg
+  local positional=0 parse_options=1
+  case "$command $subcommand" in
+    'auth status'|'auth git-credential'|'repo view') ;;
+    pr\ *|issue\ *|run\ *|workflow\ *|release\ *|ruleset\ *|cache\ *) ;;
+    *) refuse credential-repository-unproved ;;
+  esac
+  shift 2 || refuse credential-repository-unproved
+  for arg in "$@"; do
+    if [[ -n "$selector" ]]; then
+      case "$selector" in
+        host) public_host "$arg" || refuse credential-host ;;
+        repo) repo_matches "$arg" || refuse credential-repository ;;
+        search) [[ "$arg" != *[Rr][Ee][Pp][Oo]:* ]] || refuse credential-repository-unproved ;;
+      esac
+      selector=""; continue
+    fi
+    if [[ "$parse_options" == 1 ]]; then
+      case "$arg" in
+        --) parse_options=0; continue ;;
+        --show-token|--with-token) refuse interactive-auth ;;
+        --hostname) selector=host; continue ;;
+        --hostname=*) public_host "${arg#*=}" || refuse credential-host; continue ;;
+        --repo|-R) selector=repo; continue ;;
+        --repo=*) repo_matches "${arg#*=}" || refuse credential-repository; continue ;;
+        -R?*) repo_matches "${arg#-R}" || refuse credential-repository; continue ;;
+        --search) selector=search; continue ;;
+        --search=*)
+          [[ "${arg#*=}" != *[Rr][Ee][Pp][Oo]:* ]] || refuse credential-repository-unproved
+          continue ;;
+        --json|--jq|-q|--template|-t|--branch|-b|--body|--body-file|--title|--limit|-L|--base|-B|--head|-H)
+          selector=value; continue ;;
+        -*) continue ;;
+      esac
+    fi
+    if [[ "$command" == repo ]]; then
+      [[ "$positional" == 0 ]] || refuse credential-repository
+      repo_matches "$arg" || refuse credential-repository
+      positional=1
+    elif [[ "$arg" == *://* ]]; then
+      repo_matches "$arg" || refuse credential-repository
+    fi
+  done
+  [[ -z "$selector" ]] || refuse credential-repository-unproved
+  repo_explicit="$positional"
 }
 
 unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_DEBUG
@@ -47,68 +237,52 @@ case "${1:-} ${2:-}" in
   auth\ *|extension\ *|alias\ *) refuse interactive-auth ;;
 esac
 
-bound="$(kendex_github_bound_repo "$bin/../../programs")" || exit $?
+bound="$(kendex_github_bound_repo "$programs")" || exit $?
+live="$(kendex_github_live_cli_origin "$programs")" || exit $?
+[[ "$live" == "$bound" ]] || refuse origin-identity-changed
 [[ "$bound" != native ]] || refuse native-origin
 bound_slug="${bound#*/}"
 bound_key="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$bound_slug")"
 public_host "${GH_HOST:-github.com}" || refuse credential-host
 [[ -z "${GH_REPO:-}" ]] || repo_matches "$GH_REPO" || refuse credential-repository
 [[ -z "${GITHUB_REPOSITORY:-}" ]] || repo_matches "$GITHUB_REPOSITORY" || refuse credential-repository
-selector=""
-for arg in "$@"; do
-  case "$selector" in
-    host) public_host "$arg" || refuse credential-host; selector=""; continue ;;
-    repo) repo_matches "$arg" || refuse credential-repository; selector=""; continue ;;
-  esac
-  case "$arg" in
-    --show-token|--with-token) refuse interactive-auth ;;
-    --hostname) selector=host ;;
-    --hostname=*) public_host "${arg#*=}" || refuse credential-host ;;
-    --repo|-R) selector=repo ;;
-    --repo=*) repo_matches "${arg#*=}" || refuse credential-repository ;;
-    -R?*) repo_matches "${arg#-R}" || refuse credential-repository ;;
-    http://*|https://*)
-      case "${1:-}:$arg" in
-        api:https://api.github.com/*) ;;
-        api:*) refuse credential-host ;;
-        pr:*|issue:*|run:*|repo:*) repo_matches "$arg" || refuse credential-repository ;;
-      esac
-      ;;
-  esac
-done
+api_stdin=0
+if [[ "${1:-}" == api ]]; then
+  admit_api "$@"
+  set -- "${api_args[@]}"
+else
+  admit_direct "$@"
+fi
 if [[ "${1:-} ${2:-}" == 'repo view' ]]; then
-  if [[ -z "${3:-}" || "${3:-}" == -* ]]; then
+  if [[ "$repo_explicit" == 0 ]]; then
     set -- "$1" "$2" "$bound_slug" ${3+"${@:3}"}
-  else
-    repo_matches "$3" || refuse credential-repository
   fi
 fi
-if [[ "${1:-}" == api ]]; then
-  endpoint="${2:-}"
-  endpoint="${endpoint#https://api.github.com/}"
-  endpoint="${endpoint#/}"
-  case "$endpoint" in
-    'repos/{owner}/{repo}'|'repos/{owner}/{repo}/'*) ;;
-    repos/*) repo_matches "https://github.com/${endpoint#repos/}" || refuse credential-repository ;;
-  esac
+if [[ "${1:-} ${2:-}" == 'auth status' ]]; then
+  set -- api 'repos/{owner}/{repo}' --silent
 fi
 export GH_HOST=github.com GH_REPO="$bound_slug"
 unset GITHUB_REPOSITORY
 if [[ "${1:-} ${2:-}" == 'auth git-credential' ]]; then
-  request="" protocol="" host=""
+  request="" protocol="" host="" path=""
   while IFS= read -r line && [[ -n "$line" ]]; do
     case "$line" in
-      protocol=*) protocol="${line#*=}" ;;
-      host=*) host="${line#*=}" ;;
+      protocol=*) [[ -z "$protocol" && -n "${line#*=}" ]] || refuse credential-target; protocol="${line#*=}" ;;
+      host=*) [[ -z "$host" && -n "${line#*=}" ]] || refuse credential-target; host="${line#*=}" ;;
+      path=*) [[ -z "$path" && -n "${line#*=}" ]] || refuse credential-target; path="${line#*=}" ;;
       url=*) refuse credential-target ;;
     esac
     request+="$line"$'\n'
   done
   [[ "$protocol" == https ]] && public_host "${host%:443}" || refuse credential-target
-  GH_TOKEN="$(kendex_github_lane_token)"
+  kendex_github_valid_slug "${path%.git}" && repo_matches "${path%.git}" || refuse credential-target
+  GH_TOKEN="$(kendex_github_lane_token)" || exit $?
   export GH_TOKEN
   exec "$KENDEX_LANE_REAL_PROGRAM" "$@" <<<"$request"
 fi
-GH_TOKEN="$(kendex_github_lane_token)"
+GH_TOKEN="$(kendex_github_lane_token)" || exit $?
 export GH_TOKEN
+if [[ "$api_stdin" == 1 ]]; then
+  exec "$KENDEX_LANE_REAL_PROGRAM" "$@" < <(printf '%s' "$api_body")
+fi
 exec "$KENDEX_LANE_REAL_PROGRAM" "$@"

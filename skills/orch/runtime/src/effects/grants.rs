@@ -929,6 +929,12 @@ pub(super) fn of(
             private.join("programs/repo"),
             PathBuf::from(format!("/{repo}")),
         ));
+        views
+            .links
+            .push((private.join("programs/main"), repository.to_path_buf()));
+        views
+            .links
+            .push((private.join("programs/worktree"), root.clone()));
         (Some(live_token), Some(lane_path), Some(repo))
     } else {
         (None, None, None)

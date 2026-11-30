@@ -1568,7 +1568,7 @@ printf 'ghs_synthetic-worktree-policy\n' >"$ROOT/projected"
 cat >"$ROOT/bin/lane-gh" <<'STUB'
 #!/usr/bin/env bash
 case "$1 $2" in
-  'api installation/repositories') echo 1 ;;
+  'api repos/{owner}/{repo}') echo 1 ;;
   'api repos/'*'/rules/branches/'*)
     printf '%s\n' "$2" >>"$POLICY_LOG"
     echo 'gh: Resource not accessible by integration (HTTP 403)' >&2
@@ -1601,7 +1601,7 @@ original_remote="$(remote_oid origin)"
 confined_push() (
   cd "$MAIN"
   export REAL_GIT BASE_CHECKOUT="$MAIN" BASE_FIXTURE="$native_origin" FETCH_LOG="$ROOT/fetch-log"
-  gh_stub_lane_bind "$ROOT/kendex-lane-github-$1" "$ROOT/bin/lane-git" "$ROOT/bin/lane-gh" "$ROOT/projected" "$repo_binding" || exit 1
+  gh_stub_lane_bind "$ROOT/kendex-lane-github-$1" "$ROOT/bin/lane-git" "$ROOT/bin/lane-gh" "$ROOT/projected" "$repo_binding" "$MAIN" "$WT" || exit 1
   BOT_REMOTE_NAME="$selected_remote" GIT_ALLOW_PROTOCOL=file POLICY_LOG="$ROOT/policy-log" WORKTREE_DEFAULT_BRANCH=main "$WORKTREE_SCRIPT" push "$WT" --set-upstream
 )
 native_origin="$ROOT/origin.git"

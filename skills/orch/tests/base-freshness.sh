@@ -39,7 +39,7 @@ for a in "$@"; do
   prev="$a"
 done
 case "${1:-}:${2:-}" in
-  api:installation/repositories) echo 1 ;;
+  api:installation/repositories|api:'repos/{owner}/{repo}') echo 1 ;;
   api:repos/*/rules/branches/*)
     if [[ -n "${STUB_POLICY_LOG:-}" ]]; then printf '%s\n' "$2" >>"$STUB_POLICY_LOG"; fi
     [[ "${STUB_RULES:-}" != refused ]] || { echo 'gh: Resource not accessible by integration (HTTP 403)' >&2; exit 1; }
@@ -197,7 +197,7 @@ confined_read() (
   export REAL_GIT STUB_WT="$WT" STUB_ORIGIN="$ORIGIN" STUB_POLICY_LOG="$TMP_ROOT/policy-log" STUB_FETCH_LOG="$TMP_ROOT/fetch-log"
   local repo=github.com/fixture/repo
   [[ "$1" != native ]] || repo=native
-  gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$1" "$TMP_ROOT/bin/lane-git" "$TMP_ROOT/bin/gh" "$TMP_ROOT/projected" "$repo" || exit 1
+  gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$1" "$TMP_ROOT/bin/lane-git" "$TMP_ROOT/bin/gh" "$TMP_ROOT/projected" "$repo" "$WT" || exit 1
   GIT_ALLOW_PROTOCOL=file GH_HOST=foreign.example GH_REPO=foreign.example/other/repo GITHUB_REPOSITORY=other/repo \
     STUB_RULES="$2" WORKTREE_DEFAULT_BRANCH=main "$BF" "$WT"
 )

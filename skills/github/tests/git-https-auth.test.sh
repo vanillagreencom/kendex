@@ -385,13 +385,24 @@ mkdir -p "$lane/programs/git-exec"
 cp -R "$REPO_ROOT/skills/github/scripts" "$lane/"
 ln -s "$TMP_ROOT/projected-app" "$lane/programs/token"
 ln -s /github.com/owner/repo "$lane/programs/repo"
+ln -s "$selector_repo" "$lane/programs/main"
+ln -s "$selector_repo" "$lane/programs/worktree"
 
 cat >"$TMP_ROOT/bin/lane-gh" <<'EOF_GH'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "${GH_TOKEN:-}" == "$(cat "$STUB_EXPECTED_APP")" ]] || { echo 'fixture: credential rejected' >&2; exit 1; }
+[[ -z "${STUB_FORGE_LOG:-}" ]] || printf '%s\n' "${1:-}" >>"$STUB_FORGE_LOG"
 case "$1 $2" in
-  'api installation/repositories') echo 1 ;;
+  api\ *)
+    while [[ "$#" -gt 0 ]]; do
+      if [[ "$1" == --input ]]; then
+        if [[ "$2" == - ]]; then cat; else cat -- "$2"; fi >"${STUB_INPUT_LOG:-/dev/null}"
+        break
+      fi
+      shift
+    done
+    echo 1 ;;
   'auth git-credential') printf 'username=fixture\npassword=%s\n' "$GH_TOKEN" ;;
   *) exit 4 ;;
 esac
@@ -421,6 +432,7 @@ while [[ "$#" -gt 0 ]]; do
         "$REAL_GIT" "${prefix[@]}" credential fill >/dev/null <<'CREDENTIAL'
 protocol=https
 host=github.com
+path=owner/repo.git
 
 CREDENTIAL
         printf 'App credential accepted\n'
@@ -444,6 +456,7 @@ lane_app_env() {
 }
 
 lane_api_result() (
+  cd "$selector_repo"
   source "$REPO_ROOT/skills/github/scripts/lib/github-api.sh"
   lane_app_env
   printf '%s\n' ghs_synthetic-initial >"$ORCH_LANE_GH_TOKEN_FILE"
@@ -498,6 +511,18 @@ assert_lane 'explicit cachy publication is refused' 1 'github-lane-auth: refused
 assert_lane 'GitHub upstream does not get the App' 1 'github-lane-auth: refused=explicit-target-not-origin' fetch upstream
 assert_lane 'a native fetch set cannot accidentally include GitHub' 1 'github-lane-auth: refused=mixed-remotes' fetch --all
 assert_lane 'a trailing multiple option still refuses the fetch set' 1 'github-lane-auth: refused=mixed-remotes' fetch origin --multiple cachy
+assert_lane 'a short multiple option still refuses a mixed group' 1 'github-lane-auth: refused=mixed-remotes' fetch -vm cachy origin
+assert_lane 'the value of refmap cannot hide an unbound remote' 1 'github-lane-auth: refused=explicit-target-not-origin' fetch --refmap '' upstream
+assert_lane 'the value of negotiation-tip cannot hide an unbound remote' 1 'github-lane-auth: refused=explicit-target-not-origin' fetch --negotiation-tip HEAD upstream
+git -C "$selector_repo" remote add archive "$TMP_ROOT/native-archive.git"
+git -C "$selector_repo" config remotes.native 'cachy archive'
+git -C "$selector_repo" config remotes.mixed 'cachy origin'
+LANE_TEST_TARGET=other assert_lane 'native-only fetch group uses the native route' 0 'native SSH' fetch native
+LANE_TEST_TARGET=other assert_lane 'multiple native destinations use the native route' 0 'native SSH' fetch --multiple cachy archive
+assert_lane 'configured mixed group refuses before the App' 1 'github-lane-auth: refused=mixed-remotes' fetch mixed
+assert_lane 'configured fetch.all refuses a mixed set' 1 'github-lane-auth: refused=mixed-remotes' -c fetch.all=true fetch
+LANE_TEST_TARGET=other assert_lane 'fetch all skips excluded GitHub remotes and stays native' 0 'native SSH' \
+  -c remote.origin.skipFetchAll=true -c remote.upstream.skipFetchAll=true fetch --all
 assert_lane 'a non-shell Git alias cannot bypass dispatch' 1 'github-lane-auth: refused=network-alias' -c alias.pub=push pub origin HEAD
 branch="$(git -C "$selector_repo" branch --show-current)"
 assert_lane 'the implicit branch pushRemote cannot select cachy' 1 'github-lane-auth: refused=publication-remote-not-origin' \
@@ -521,6 +546,125 @@ git -C "$selector_repo" config --worktree --unset-all remote.origin.fetch
 # The native HTTPS test below exercises the actual named origin.
 git -C "$selector_repo" remote set-url origin "$plain"
 
+echo "=== confined App use requires the live origin and proved API repository ==="
+mkdir -p "$TMP_ROOT/credential-read-probe"
+real_cat="$(command -v cat)"
+cat >"$TMP_ROOT/credential-read-probe/cat" <<'READ_PROBE'
+#!/usr/bin/env bash
+for arg; do
+  if [[ "$arg" == "$STUB_TOKEN_PATH" ]]; then printf 'read\n' >>"$STUB_READ_LOG"; fi
+done
+exec "$STUB_REAL_CAT" "$@"
+READ_PROBE
+chmod +x "$TMP_ROOT/credential-read-probe/cat"
+
+route_call() ( # MODE ARGS...
+  local mode="$1"; shift
+  cd "$selector_repo"
+  export STUB_EXPECTED_APP="$TMP_ROOT/expected-app"
+  export STUB_TOKEN_PATH="$TMP_ROOT/projected-app" STUB_REAL_CAT="$real_cat"
+  export STUB_FORGE_LOG="$TMP_ROOT/route-forge" STUB_READ_LOG="$TMP_ROOT/route-token"
+  export STUB_INPUT_LOG="$TMP_ROOT/route-input"
+  if [[ "$mode" == confined || "$mode" == outside ]]; then
+    lane_app_env
+    export PATH="$TMP_ROOT/credential-read-probe:$PATH"
+    if [[ "$mode" == outside ]]; then
+      mkdir -p "$TMP_ROOT/outside"
+      cd "$TMP_ROOT/outside"
+      export GIT_CEILING_DIRECTORIES="$TMP_ROOT"
+    fi
+    "$lane/scripts/lane-bin/gh" "$@"
+  else
+    unset AGENT_RUNTIME_CONFINED ORCH_LANE_GH_TOKEN_FILE
+    GH_TOKEN="$(cat "$STUB_EXPECTED_APP")" || exit 1
+    export GH_TOKEN
+    "$TMP_ROOT/bin/lane-gh" "$@"
+  fi
+)
+
+assert_route_refused() { # LABEL KEY ARGS...
+  local label="$1" key="$2" status=0
+  shift 2
+  : >"$TMP_ROOT/route-token"
+  : >"$TMP_ROOT/route-forge"
+  route_call confined "$@" >"$TMP_ROOT/route-out" 2>"$TMP_ROOT/route-err" || status=$?
+  assert_eq "$status|$(cat "$TMP_ROOT/route-token")|$(cat "$TMP_ROOT/route-forge")" "1||" "$label refuses before App use"
+  assert_eq "$(cat "$TMP_ROOT/route-err")" "github-lane-auth: refused=$key" "$label keeps the typed refusal"
+}
+
+paired_route() { # LABEL KEY ARGS...
+  local label="$1" key="$2" status=0
+  shift 2
+  assert_route_refused "$label" "$key" "$@"
+  route_call native "$@" >"$TMP_ROOT/route-out" 2>"$TMP_ROOT/route-err" || status=$?
+  assert_eq "$status|$(cat "$TMP_ROOT/route-forge")" '0|api' "$label reaches the native forge with the same arguments"
+}
+
+bound_query='query Watch($owner:String!,$name:String!,$endCursor:String) {
+  repository(owner:$owner,name:$name) {
+    pullRequests(first:50,after:$endCursor) { nodes {...PR} pageInfo{endCursor hasNextPage} }
+  }
+} fragment PR on PullRequest { number }'
+static_query='query { repository(name:"repo", owner:"owner") { name } }'
+id_query='query($ids:[ID!]!){nodes(ids:$ids){id}}'
+thread_mutation='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}'
+queue_mutation='mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{id}}}'
+jq -nc --arg query "$bound_query" '{query:$query,variables:{owner:"owner",name:"repo"}}' >"$TMP_ROOT/bound-graphql.json"
+jq -nc --arg query "$id_query" '{query:$query,variables:{ids:["fixture-suite"]}}' >"$TMP_ROOT/opaque-graphql.json"
+jq -nc --arg query "$bound_query" '{query:$query,variables:{owner:"other",name:"repo"}}' >"$TMP_ROOT/foreign-graphql.json"
+assert_eq "$(route_call confined api --method GET --hostname github.com 'https://api.github.com/repos/owner/repo')" 1 \
+  "options-first HTTPS REST uses only the bound origin"
+assert_eq "$(route_call confined api --method POST --input "$TMP_ROOT/bound-graphql.json" 'repos/{owner}/{repo}/issues')" 1 \
+  "bound REST keeps the input argument"
+assert_eq "$(route_call confined api -f "query=$bound_query" -F 'owner={owner}' -F 'name={repo}' graphql)" 1 \
+  "GraphQL flags expand the bound repository regardless of order"
+assert_eq "$(route_call confined api graphql -f "query=$static_query")" 1 \
+  "a static repository GraphQL query is admitted"
+assert_eq "$(route_call confined api --input "$TMP_ROOT/bound-graphql.json" graphql)" 1 \
+  "a proved GraphQL JSON file is admitted"
+assert_eq "$(cat "$TMP_ROOT/route-input")" "$(cat "$TMP_ROOT/bound-graphql.json")" \
+  "the authenticated request retains the inspected JSON"
+assert_eq "$(route_call confined api --input - --paginate graphql <"$TMP_ROOT/bound-graphql.json")" 1 \
+  "a proved GraphQL stdin request can use pagination"
+assert_eq "$(route_call outside api 'repos/{owner}/{repo}')" 1 \
+  "a call outside Git uses the live launch pair"
+paired_route 'unbound installation endpoint' credential-repository-unproved api installation/repositories
+paired_route 'unproved account REST' credential-repository-unproved api --method GET user
+paired_route 'other workflow source REST' credential-repository api --hostname=github.com -XGET repos/source/workflows/commits/main
+paired_route 'opaque CheckSuite JSON' credential-repository-unproved api --input "$TMP_ROOT/opaque-graphql.json" graphql
+paired_route 'opaque CheckRun flags' credential-repository-unproved api -f "query=$id_query" -f 'ids[]=fixture-check' graphql
+paired_route 'opaque timeline and review pagination' credential-repository-unproved api graphql \
+  -f 'query=query($id:ID!){node(id:$id){id}}' -f 'id=fixture-review'
+paired_route 'opaque thread mutation' credential-repository-unproved api graphql -f "query=$thread_mutation" -f 'id=fixture-thread'
+paired_route 'opaque queue mutation' credential-repository-unproved api graphql -f "query=$queue_mutation" -f 'id=fixture-pr'
+assert_route_refused 'wrong GraphQL body repository' credential-repository-unproved api --input "$TMP_ROOT/foreign-graphql.json" graphql
+assert_route_refused 'two GraphQL root selections' credential-repository-unproved api graphql \
+  -f 'query={repository(owner:"owner",name:"repo"){id} node(id:"fixture"){id}}'
+assert_route_refused 'a second GraphQL repository in a fragment' credential-repository-unproved api graphql \
+  -f 'query={repository(owner:"owner",name:"repo"){owner{...Other}}} fragment Other on RepositoryOwner{repository(name:"other"){id}}'
+assert_route_refused 'API path crossing the repository' credential-repository-unproved api \
+  https://api.github.com/repos/owner/repo/%2e%2e/%2e%2e/source/workflows
+assert_route_refused 'foreign API host option' credential-host api --hostname other.example repos/owner/repo
+assert_route_refused 'runtime PR from another repository' credential-repository pr view 7 --repo other/repo
+assert_route_refused 'helper path for another repository' credential-target auth git-credential get <<'REQUEST'
+protocol=https
+host=github.com
+path=other/repo.git
+
+REQUEST
+route_prior="$("$REAL_GIT" -C "$selector_repo" remote get-url origin)"
+"$REAL_GIT" -C "$selector_repo" remote set-url origin https://github.com/owner/changed.git
+assert_route_refused 'direct gh after a live origin change' origin-identity-changed api repos/owner/repo
+assert_route_refused 'auth probe after a live origin change' origin-identity-changed api 'repos/{owner}/{repo}'
+assert_route_refused 'helper after a live origin change' origin-identity-changed auth git-credential get <<'REQUEST'
+protocol=https
+host=github.com
+path=owner/repo.git
+
+REQUEST
+assert_lane 'Git refuses the changed origin before helper' 1 'github-lane-auth: refused=origin-identity-changed' fetch --refmap '' origin
+"$REAL_GIT" -C "$selector_repo" remote set-url origin "$route_prior"
+
 echo "=== native Git HTTPS authentication ==="
 native_https_row() (
   umask 077
@@ -539,7 +683,7 @@ else
 fi
 GIT
   chmod +x "$native_root/git"
-  gh_stub_lane_bind "$native_root/kendex-lane-github" "$native_root/git" "$TMP_ROOT/bin/lane-gh" "$STUB_EXPECTED_APP" github.com/owner/repo || exit 1
+  gh_stub_lane_bind "$native_root/kendex-lane-github" "$native_root/git" "$TMP_ROOT/bin/lane-gh" "$STUB_EXPECTED_APP" github.com/owner/repo "$selector_repo" || exit 1
   cat >"$native_root/cert.conf" <<'CERT'
 [req]
 distinguished_name = subject

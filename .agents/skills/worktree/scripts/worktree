@@ -5168,7 +5168,8 @@ case "${1:-}" in
     echo "{\"uncommitted\": $UNCOMMITTED, \"unpushed\": $UNPUSHED, \"unpushed_commits\": ${UNPUSHED_LIST:-[]}}"
     ;;
 
-  push)
+  push|push-preflight)
+    publication_action="$1"
     shift || true
     # ${1+"$@"}: under Bash 3.2 with set -u, "$@" with no positional
     # parameters left is an unbound-variable error, and `push` with no
@@ -5203,6 +5204,8 @@ case "${1:-}" in
       kendex_github_lane_origin "$PROJECT_ROOT" "$WT_PATH" >/dev/null || origin_status=$?
       [[ "$origin_status" -le 1 ]] || exit 1
     fi
+    # A managed retry uses this same selection before its remote settlement.
+    [[ "$publication_action" != push-preflight ]] || exit 0
     PUSH_CHECKOUT_MODE="$(worktree_checkout_mode "$WT_PATH")" || exit 1
     if [[ -n "$PUSH_CANDIDATE_HEAD" && "$PUSH_CHECKOUT_MODE" == claim ]]; then
       worktree_message push-candidate-checkout "$WT_PATH" "Materialize the item checkout before candidate publication." >&2

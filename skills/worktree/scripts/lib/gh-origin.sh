@@ -14,7 +14,17 @@ kendex_github_cloud_host() { # HOST
 }
 
 kendex_github_lane_auth() {
-  [[ "${AGENT_RUNTIME_CONFINED:-}" == 1 && "${ORCH_LANE_GH_TOKEN_FILE+x}" ]]
+  if [[ "${AGENT_RUNTIME_CONFINED:-}" == 1 && "${ORCH_LANE_GH_TOKEN_FILE+x}" ]]; then
+    return 0
+  fi
+  # A cleared child environment can retain the launcher's dispatch PATH.
+  local dispatcher
+  dispatcher="$(type -P git)" || return 1
+  case "$dispatcher" in
+    */kendex-lane-github/scripts/lane-bin/git|*/kendex-lane-github/programs/git-exec/git)
+      [[ -L "${dispatcher%/*}/../../programs/token" ]] ;;
+    *) return 1 ;;
+  esac
 }
 
 # Read Git's origin and print HOST/OWNER/NAME for a repository-shaped URL.
@@ -180,6 +190,25 @@ kendex_github_lane_origin() { # ROOT [PEER]
   fi
   [[ "$repo" != native ]] || return 1
   printf '%s\n' "$repo"
+}
+
+# GitHub CLI calls outside Git use the verified launch pair. A different
+# checkout is an actual selection and cannot silently fall back to the pair.
+kendex_github_live_cli_origin() { # PROGRAMS
+  local programs="$1" main="" topic="" checkout="" status=0
+  main="$(readlink -- "$programs/main" 2>/dev/null)" || main=""
+  topic="$(readlink -- "$programs/worktree" 2>/dev/null)" || topic=""
+  if [[ "$main" != /* || "$topic" != /* || ! -d "$main" || ! -d "$topic" ]]; then
+    echo 'github-lane-auth: refused=bindings-unavailable' >&2
+    return 2
+  fi
+  checkout="$(LC_ALL=C git rev-parse --show-toplevel 2>&1)" || status=$?
+  case "$status:$checkout" in
+    "0:$main"|"0:$topic"|128:"fatal: not a git repository"*) ;;
+    0:*) echo 'github-lane-auth: refused=origin-identity-changed' >&2; return 2 ;;
+    *) kendex_github_origin_refuse unreadable; return ;;
+  esac
+  kendex_github_launch_origin "$main" "$topic"
 }
 
 # Print the normalized identity of one selected Git URL.

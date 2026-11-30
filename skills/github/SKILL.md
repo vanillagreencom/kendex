@@ -33,6 +33,12 @@ remote can stay. Publication must select the named `origin`, including when
 Git or `BOT_REMOTE_NAME` selects the remote. A native origin uses its native
 transport. GitHub CLI repository reads use the bound repository.
 
+The confined dispatcher checks the live origin before reading the App
+credential. It requires a repository-scoped REST endpoint or GraphQL
+query. Opaque GraphQL reads and thread or queue mutations require the
+hosted or control-VM route. Workflow-source reads from another repository
+also use those routes.
+
 ## Commands
 
 | Command | Purpose |

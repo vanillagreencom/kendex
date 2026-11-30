@@ -229,7 +229,7 @@ STUB
 cat >"$TMP_ROOT/safety-gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s %s\n' "$1" "$2" >>"$SAFETY_API_LOG"
-if [[ "$1 $2" == 'api installation/repositories' ]]; then
+if [[ "$1 $2" == 'api repos/{owner}/{repo}' ]]; then
   echo 1
   exit 0
 fi

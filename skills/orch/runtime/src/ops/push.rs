@@ -1085,7 +1085,8 @@ fn mark_attempt(
 fn settle(
     path: &Path,
     worktree: &Path,
-    published: &str,
+    cli: &Path,
+    args: &[String],
     locking: Locking,
 ) -> Result<Option<String>> {
     let Some(snapshot) = state::load(path)? else {
@@ -1097,15 +1098,46 @@ fn settle(
     if attempt["state"] != "attempted" {
         return Ok(None);
     }
+    let unsettled = |cause: &str| refuse("push-attempt-unsettled", &[("cause", cause)]);
+    let attempted = attempt["head"]
+        .as_str()
+        .filter(|head| {
+            (head.len() == 40 || head.len() == 64) && head.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .ok_or_else(|| unsettled("attempted-head-unreadable"))?;
+    {
+        let wt = worktree.display().to_string();
+        let mut argv = vec!["push-preflight", wt.as_str()];
+        argv.extend(args.iter().map(String::as_str));
+        let answer = host::run_tagged_in(
+            TAG,
+            "worktree",
+            cli,
+            "push-preflight",
+            &argv,
+            Place {
+                cwd: Some(worktree),
+                env: settings::worktree_env(),
+            },
+            READ,
+        )
+        .map_err(|cause| unsettled(&cause.to_string()))?;
+        if !answer.status.success() {
+            let stderr = host::stderr_text(&answer);
+            return Err(unsettled(
+                stderr.lines().next().unwrap_or("publication-preflight"),
+            ));
+        }
+    }
     let remote = git(
         worktree,
         "ls-remote",
         &["ls-remote", "origin", "refs/heads/*"],
     )
-    .map_err(|cause| refuse("push-attempt-unsettled", &[("cause", &cause)]))?;
+    .map_err(|cause| unsettled(&cause))?;
     let landed = remote
         .lines()
-        .any(|l| l.split('\t').next() == Some(published));
+        .any(|l| l.split('\t').next() == Some(attempted));
     let word = if landed { "confirmed" } else { "not-landed" };
     let mut settled = attempt.clone();
     settled["state"] = json!(word);
@@ -1577,7 +1609,7 @@ pub fn run(
         }
         _ => unreachable!("the read-only modes answered above"),
     };
-    reply.previous = settle(path, &worktree, &published, locking)?;
+    reply.previous = settle(path, &worktree, cli, &args, locking)?;
     mark_attempt(
         path,
         Some(

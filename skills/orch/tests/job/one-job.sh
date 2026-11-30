@@ -243,6 +243,7 @@ run_job() { # NAME KEY_KIND TIER SCENARIO
   git -C "$main" remote set-url origin https://github.com/owner/repo.git
   git -C "$main" config http.proxy http://127.0.0.1:9
   gh_stub_answer api-installation/repositories 1
+  gh_stub_answer 'api-repos/{owner}/{repo}' 1
   orch="$main/.agents/skills/orch/scripts"
 
   # --- the fleet record and the launch-time admission (skills/orch/workflows/oversee.md § 3) ---
@@ -498,6 +499,7 @@ run_job() { # NAME KEY_KIND TIER SCENARIO
   assert_eq "$(awk -v k="$key" '
       $0 == "repo view --json nameWithOwner -q .nameWithOwner" { next }
       $0 == "api installation/repositories --hostname github.com --jq .total_count" { next }
+      $0 == "api repos/{owner}/{repo} --hostname github.com --jq .id" { next }
       $1 == "issue" && $2 == "view" && $3 ~ /^[0-9]+$/ && $4 == "--repo" && $5 == "owner/repo" { next }
       $1 == "issue" && $2 == "close" && $3 ~ /^[0-9]+$/ && $4 == "--repo" && $5 == "owner/repo" && $6 == "--reason" && $7 == "completed" && NF == 7 { next }
       index($0, "pr list --state open --head " k " ") == 1 { next }

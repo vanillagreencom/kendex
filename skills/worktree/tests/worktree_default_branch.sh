@@ -57,7 +57,7 @@ cat >"$TMP_ROOT/bin/gh" <<'STUB'
 set -euo pipefail
 printf '%s\n' "$*" >>"$GH_LOG"
 case "${1:-}:${2:-}" in
-  api:installation/repositories) echo 1 ;;
+  api:installation/repositories|api:'repos/{owner}/{repo}') echo 1 ;;
   pr:list)
     [[ -z "${GH_REPO_LOG:-}" ]] || printf '%s|%s\n' "${GH_HOST:-}" "${GH_REPO:-}" >>"$GH_REPO_LOG" ;;
   api:repos/*)
