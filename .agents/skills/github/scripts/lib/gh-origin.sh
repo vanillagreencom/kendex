@@ -23,6 +23,7 @@ kendex_github_origin_candidate() { # ROOT configured|effective
   local scp='^([^/@:]+@)?([A-Za-z0-9][A-Za-z0-9.-]*):([^/].*)$'
   local hostname='^[A-Za-z0-9][A-Za-z0-9.-]*$'
   local ipv4='^[0-9]+(\.[0-9]+){3}$'
+  local public_ssh='^([Ss][Ss][Hh]\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]$'
   local operation="" absent="" scheme="" user="" port=""
   local ssh_options=()
   case "$mode" in
@@ -61,10 +62,12 @@ kendex_github_origin_candidate() { # ROOT configured|effective
   slug="${slug%.git}"
   kendex_github_valid_slug "$slug" || return 1
 
-  # OpenSSH evaluates aliases locally using the remote user and port.
+  # The canonical public GitHub endpoints already establish forge identity.
+  # A Git transport wrapper can work there without supporting ssh -G.
+  # OpenSSH evaluates other SSH hosts with the remote user and port.
   # Git can use a transport rewrite when OpenSSH is absent.
   # https://man.openbsd.org/ssh
-  if [[ "$scheme" == ssh ]] && command -v ssh >/dev/null 2>&1; then
+  if [[ "$scheme" == ssh && ! "$host" =~ $public_ssh ]] && command -v ssh >/dev/null 2>&1; then
     # OpenSSH can expand the remote login into a local Match exec command.
     if [[ -n "$user" && ! "${user%@}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
       printf 'origin has an unsupported SSH login for %s\n' "$host" >&2

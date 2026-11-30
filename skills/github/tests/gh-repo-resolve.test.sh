@@ -65,7 +65,7 @@ git -C "$TMP_ROOT/origin-repo" remote add origin git@github.com:remote-owner/rem
 git -C "$TMP_ROOT/https-origin" remote add origin https://github.com/remote-owner/remote-repo.git
 git -C "$TMP_ROOT/https-bare-origin" remote add origin https://github.com/remote-owner/remote-repo
 git -C "$TMP_ROOT/foreign-origin" remote add origin https://gitlab.example/group/github.com/owner/repo
-git -C "$TMP_ROOT/ssh-443" remote add origin ssh://git@ssh.github.com:443/remote-owner/remote-repo.git
+git -C "$TMP_ROOT/ssh-443" remote add origin ssh://git@SSH.GitHub.com:443/remote-owner/remote-repo.git
 git -C "$TMP_ROOT/ssh-scp-alias" remote add origin git@github-key-one:remote-owner/remote-repo.git
 git -C "$TMP_ROOT/ssh-url-alias" remote add origin ssh://git@github-key-port:443/remote-owner/remote-repo.git
 real_ssh="$(command -v ssh)"
@@ -144,11 +144,12 @@ table \
   'an unresolvable checkout falls back to the origin remote, without its .git suffix||origin-repo|rc=0 out=remote-owner/remote-repo' \
   'an https origin loses its .git suffix the same way||https-origin|rc=0 out=remote-owner/remote-repo' \
   'an https origin without .git keeps its last segment||https-bare-origin|rc=0 out=remote-owner/remote-repo' \
-  'an SSH-over-443 URL names the public GitHub repository||ssh-443|rc=0 out=remote-owner/remote-repo' \
+  'a canonical SSH host identifies GitHub with a Git transport wrapper|STUB_SSH_FAIL=1|origin-repo|rc=0 out=remote-owner/remote-repo' \
+  'the canonical SSH-over-443 host identifies GitHub with a Git transport wrapper|STUB_SSH_FAIL=1|ssh-443|rc=0 out=remote-owner/remote-repo' \
   'an SCP alias names the resolved GitHub repository||ssh-scp-alias|rc=0 out=remote-owner/remote-repo' \
   'an ssh URL alias names the resolved GitHub repository||ssh-url-alias|rc=0 out=remote-owner/remote-repo' \
   "the configured SSH host identifies public GitHub without OpenSSH|PATH=$TMP_ROOT/no-ssh|origin-repo|rc=0 out=remote-owner/remote-repo" \
-  'an invoked SSH lookup that fails leaves the checkout unreadable|STUB_SSH_FAIL=1|origin-repo|rc=3 out=empty' \
+  'an invoked SSH alias lookup that fails leaves the checkout unreadable|STUB_SSH_FAIL=1|ssh-scp-alias|rc=3 out=empty' \
   'an origin on another host carrying github.com in its path resolves nothing||foreign-origin|rc=1 out=empty' \
   'no GH_REPO, no gh answer and no origin resolves nothing, never a default||no-remote|rc=1 out=empty'
 

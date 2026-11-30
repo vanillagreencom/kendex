@@ -5460,10 +5460,16 @@ fn a_direct_landing_close_consumes_only_a_base_contained_rebase_map() {
             dir.path(),
             &["init", "-q", "--bare", origin.to_str().unwrap()],
         );
+        let github_origin = "https://github.com/o/repo.git";
         git(
             &repo,
-            &["remote", "set-url", "origin", origin.to_str().unwrap()],
+            &[
+                "config",
+                &format!("url.{}.insteadOf", origin.display()),
+                github_origin,
+            ],
         );
+        git(&repo, &["remote", "set-url", "origin", github_origin]);
         git(&repo, &["config", "gc.auto", "0"]);
         git(&repo, &["config", "maintenance.auto", "false"]);
         git(&repo, &["push", "-q", "origin", "main"]);
