@@ -2,7 +2,13 @@
 set +x
 set -euo pipefail
 
-bin="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Native Git adds the projected exec directory to PATH for its children.
+# Its entries link back here, where the shared libraries and bindings live.
+entry="${BASH_SOURCE[0]}"
+if [[ -L "$entry" ]]; then
+  entry="$(readlink -- "$entry")"
+fi
+bin="$(cd -- "$(dirname -- "$entry")" && pwd)"
 # shellcheck source=../lib/gh-auth.sh
 source "$bin/../lib/gh-auth.sh"
 kendex_github_lane_bindings "$bin/../../programs" gh

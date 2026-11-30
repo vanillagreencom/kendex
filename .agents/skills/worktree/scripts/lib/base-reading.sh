@@ -15,7 +15,7 @@
 #               demands an up-to-date branch
 #   strict      a required_status_checks rule demands an up-to-date branch
 #   no-queue    no merge_queue rule
-#   unverified  the read failed
+#   unverified  the read failed. In a confined lane, propagate the failure
 # A definite answer is kept in the checkout's own git dir as
 # `kendex-base-policy`, keyed by BRANCH, so a checkout reads GitHub once. An
 # unverified read is not kept, and a cache that cannot be written only costs
@@ -28,11 +28,19 @@
 # GH_TOKEN or GITHUB_TOKEN GitHub refuses yields to a working keyring login.
 # With no github skill beside this one, gh reads the caller's environment.
 base_policy_read() { # WT BRANCH
-  local wt="$1" branch="$2" cache="" line="" uri="" rules="" auth_lib=""
+  local wt="$1" branch="$2" cache="" line="" uri="" rules="" auth_lib="" lane=0
+  auth_lib="$(dirname -- "${BASH_SOURCE[0]}")/../../../github/scripts/lib/gh-auth.sh"
+  if ! declare -F kendex_github_lane_auth >/dev/null 2>&1 && [[ -f "$auth_lib" ]]; then
+    # shellcheck source=../../../github/scripts/lib/gh-auth.sh
+    source "$auth_lib"
+  fi
+  if declare -F kendex_github_lane_auth >/dev/null 2>&1 && kendex_github_lane_auth; then
+    lane=1
+  fi
   BASE_POLICY=unverified
   cache="$(git -C "$wt" rev-parse --git-path kendex-base-policy 2>/dev/null)" || cache=""
   [[ -z "$cache" || "$cache" == /* ]] || cache="$wt/$cache"
-  if [[ -n "$cache" && -f "$cache" ]] && IFS= read -r line <"$cache"; then
+  if [[ "$lane" -eq 0 && -n "$cache" && -f "$cache" ]] && IFS= read -r line <"$cache"; then
     case "$line" in
       "$branch queue" | "$branch strict" | "$branch no-queue")
         BASE_POLICY="${line##* }"
@@ -40,22 +48,20 @@ base_policy_read() { # WT BRANCH
         ;;
     esac
   fi
-  command -v gh >/dev/null 2>&1 || return 0
-  uri="$(jq -rn --arg v "$branch" '$v | @uri' 2>/dev/null)" || return 0
-  auth_lib="$(dirname -- "${BASH_SOURCE[0]}")/../../../github/scripts/lib/gh-auth.sh"
   rules="$(
+    if [[ "$lane" -eq 0 ]]; then exec 2>/dev/null; fi
     cd -- "$wt" || exit 1
-    if ! declare -F kendex_github_apply_selected_auth_token >/dev/null 2>&1 && [[ -f "$auth_lib" ]]; then
-      # shellcheck source=../../../github/scripts/lib/gh-auth.sh
-      source "$auth_lib"
-    fi
+    uri="$(jq -rn --arg v "$branch" '$v | @uri')" || exit 1
     if declare -F kendex_github_apply_selected_auth_token >/dev/null 2>&1; then
       kendex_github_apply_selected_auth_token user >/dev/null 2>&1 || true
-      kendex_github_sanitize_gh_env >/dev/null 2>&1 || exit 1
+      kendex_github_sanitize_gh_env >/dev/null || exit 1
     fi
     env -u GH_REPO -u GITHUB_REPOSITORY gh api "repos/{owner}/{repo}/rules/branches/$uri" --paginate \
-      --jq '.[] | select(.type == "merge_queue" or .type == "required_status_checks") | "\(.type) \(.parameters.strict_required_status_checks_policy // false)"' 2>/dev/null
-  )" || return 0
+      --jq '.[] | select(.type == "merge_queue" or .type == "required_status_checks") | "\(.type) \(.parameters.strict_required_status_checks_policy // false)"'
+  )" || {
+    [[ "$lane" -eq 0 ]]
+    return
+  }
   case $'\n'"$rules"$'\n' in
     *$'\nrequired_status_checks true\n'*) BASE_POLICY=strict ;;
     *$'\nmerge_queue '*) BASE_POLICY=queue ;;
@@ -99,7 +105,8 @@ base_reading() { # WT BRANCH BASE_REF
     BASE_READING=contained
     return 0
   fi
-  base_policy_read "$wt" "$branch"
+  BASE_READING=unreadable
+  base_policy_read "$wt" "$branch" || return 1
   if [[ "$BASE_POLICY" != queue ]]; then
     BASE_READING=behind
     return 0

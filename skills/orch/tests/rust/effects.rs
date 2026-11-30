@@ -15678,6 +15678,28 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
     git(&cwd, &["init", "-q", "--bare", remote.to_str().unwrap()]);
     let git_exec = cwd.join("tmp/transport");
     std::fs::create_dir(&git_exec).unwrap();
+    write_executable(
+        &git_exec.join("git"),
+        "#!/bin/sh\nprintf 'bypassed\\n' >tmp/exec-bypass\nexit 76\n",
+    );
+    let native_git = Command::new("bash")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("native Git path");
+    assert!(native_git.status.success());
+    let native_git = String::from_utf8(native_git.stdout).unwrap();
+    write_executable(
+        &world.runner.tools.as_ref().unwrap().join("git"),
+        &format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = --exec-path ]; then echo '{exec_dir}'; exit 0; fi\nexport GIT_EXEC_PATH=\"${{GIT_EXEC_PATH:-{exec_dir}}}\"\nexec '{native}' \"$@\"\n",
+            exec_dir = git_exec.display(),
+            native = native_git.trim()
+        ),
+    );
+    world.runner.env.push((
+        "GIT_EXEC_PATH".into(),
+        "/fixture-ignored-at-discovery".into(),
+    ));
     // Git's remote-helper connect protocol carries the actual receive-pack
     // session only after the fixture authorizes this push.
     write_executable(
@@ -15731,9 +15753,10 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
 set -eu
 test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_BOT_TOKEN:-}"
 case "$(command -v git):$(command -v gh)" in
-    */kendex-lane-github/scripts/lane-bin/git:*/kendex-lane-github/scripts/lane-bin/gh) ;;
+    */kendex-lane-github/programs/git-exec/git:*/kendex-lane-github/programs/git-exec/gh) ;;
     *) exit 1 ;;
 esac
+test "$(readlink "$(command -v git)")" = "$ORCH_LANE_GIT_DISPATCHER"
 git rev-parse --verify HEAD >/dev/null
 test "$(gh repo view)" = fixture/lane
 printf accepted >tmp/hook-verdict
@@ -15806,7 +15829,18 @@ printf accepted >tmp/hook-verdict
             if cat '{issuer}' >/dev/null 2>&1; then echo issuer=readable; else echo issuer=hidden; fi
             if ! touch "$(dirname "$ORCH_LANE_GH_TOKEN_FILE")/write-probe" 2>/dev/null; then echo projection=read-only; fi
             test -s "$CLAUDE_CONFIG_DIR/.credentials.json" && echo native-seat=readable
-            export GIT_EXEC_PATH="$PWD/tmp/transport" PROBE_REPO_AUTH_FILE="$PWD/tmp/expected-app"
+            export PROBE_REPO_AUTH_FILE="$PWD/tmp/expected-app"
+            exec_dir="$XDG_RUNTIME_DIR/kendex-lane-github/programs/git-exec"
+            alias_path=$(git -c 'alias.dispatch-probe=!git rev-parse --verify HEAD >/dev/null && command -v git' dispatch-probe)
+            test "$alias_path" = "$exec_dir/git" &&
+                test "$(readlink "$alias_path")" = "$(command -v git)" &&
+                echo alias=dispatch
+            if GIT_EXEC_PATH="$PWD/tmp/transport" git fetch origin >tmp/exec-refusal.out 2>&1; then
+                echo exec-override=accepted
+            else
+                grep -qx 'github-lane-auth: refused=conflicting-git-exec-path' tmp/exec-refusal.out &&
+                    echo exec-override=refused
+            fi
             export PROBE_PR_FIXTURES="$PWD/tmp/pr-fixtures"
             publish() {{
                 GH_TOKEN=synthetic-ambient KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never                     '{wrapper}' push origin "HEAD:refs/heads/$1"
@@ -15824,7 +15858,7 @@ printf accepted >tmp/hook-verdict
             result() {{
                 printf '%s' "$2" > "tmp/$1.tmp" && mv "tmp/$1.tmp" "tmp/$1"
             }}
-            publish credential-proof && echo push=accepted
+            PATH="$PWD/tmp/transport:$PATH" publish credential-proof && echo push=accepted
             test "$(cat tmp/hook-verdict)" = accepted && echo hook=accepted
             (
                 wait_for_host tmp/want-rotation || exit 1
@@ -15865,6 +15899,8 @@ printf accepted >tmp/hook-verdict
         "native-seat=readable",
         "push=accepted",
         "hook=accepted",
+        "alias=dispatch",
+        "exec-override=refused",
     ] {
         assert!(
             probe.lines().any(|line| line == result),
@@ -15872,6 +15908,7 @@ printf accepted >tmp/hook-verdict
         );
     }
     assert_eq!(git(&remote, &["rev-parse", "credential-proof"]), head);
+    assert!(!cwd.join("tmp/exec-bypass").exists());
     let await_status = |name: &str| {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

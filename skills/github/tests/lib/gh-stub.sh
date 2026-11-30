@@ -57,20 +57,45 @@
 
 # The auth suites set their own fixtures after clearing launcher inputs.
 gh_stub_isolate_auth() {
-  unset AGENT_RUNTIME_CONFINED KENDEX_LANE_ORIGIN ORCH_LANE_GH_TOKEN_FILE
+  unset AGENT_RUNTIME_CONFINED KENDEX_LANE_ORIGIN ORCH_LANE_GH_TOKEN_FILE ORCH_LANE_GIT_DISPATCHER
   unset KENDEX_LANE_REAL_PROGRAM KENDEX_LANE_GH_DISPATCHER KENDEX_LANE_GIT_BASH KENDEX_LANE_GIT_LIB
   unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST GH_REPO GITHUB_REPOSITORY
   unset ORCH_GH_READ_TOKEN_FILE ORCH_GH_PUSH_TOKEN_FILE KENDEX_GITHUB_VALIDATED_TOKEN
-  unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_SYSTEM GIT_ASKPASS GIT_TERMINAL_PROMPT SSH_ASKPASS
+  unset GIT_EXEC_PATH GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_SYSTEM GIT_ASKPASS GIT_TERMINAL_PROMPT SSH_ASKPASS
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   local fixture_dir
   local -a caller_path fixture_path=()
   IFS=: read -r -a caller_path <<<"$PATH"
   for fixture_dir in "${caller_path[@]}"; do
-    case "$fixture_dir" in */kendex-lane-github/scripts/lane-bin) continue ;; esac
+    case "$fixture_dir" in */kendex-lane-github/scripts/lane-bin|*/kendex-lane-github/programs/git-exec) continue ;; esac
     fixture_path+=("$fixture_dir")
   done
   PATH="$(IFS=:; printf '%s' "${fixture_path[*]}")"
+}
+
+# Install the launcher layout for synthetic confined rows. The caller
+# chooses the two native fixture programs and the projected token path.
+gh_stub_lane_bind() { # ALIAS GIT GH TOKEN
+  local lane="$1" native_git="$2" native_gh="$3" token="$4" exec_path script_dir entry name
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../scripts" && pwd)" || return
+  exec_path="$(env -u GIT_EXEC_PATH "$native_git" --exec-path)" || return
+  mkdir -p "$lane/programs/git-exec" "$lane/programs/gh-config" || return
+  cp -R "$script_dir" "$lane/" || return
+  ln -s "$native_git" "$lane/programs/git" || return
+  ln -s "$native_gh" "$lane/programs/gh" || return
+  ln -s "$token" "$lane/programs/token" || return
+  for entry in "$exec_path"/*; do
+    [[ -e "$entry" ]] || continue
+    name="${entry##*/}"
+    [[ "$name" != git && "$name" != gh ]] || continue
+    ln -s "$entry" "$lane/programs/git-exec/$name" || return
+  done
+  for name in git gh; do
+    ln -s "$lane/scripts/lane-bin/$name" "$lane/programs/git-exec/$name" || return
+  done
+  export PATH="$lane/scripts/lane-bin:$PATH"
+  export AGENT_RUNTIME_CONFINED=1 ORCH_LANE_GH_TOKEN_FILE="$token"
+  export ORCH_LANE_GIT_DISPATCHER="$lane/scripts/lane-bin/git"
 }
 
 # _gh_stub_seed — stage the three identity answers. Install and reset both
@@ -90,6 +115,7 @@ _gh_stub_seed() {
 # The three identity answers are seeded because a suite that needs one is not
 # asserting on it; restage any of them to say something else.
 gh_stub_install() {
+  gh_stub_isolate_auth
   local bin="$1"
   mkdir -p "$bin" || return 1
   STUB_DIR="${GH_STUB_DIR:-$bin/../gh-stub}"

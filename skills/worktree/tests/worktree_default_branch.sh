@@ -16,6 +16,9 @@ set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../github/tests/lib/gh-stub.sh
+source "$TEST_DIR/../../github/tests/lib/gh-stub.sh"
+gh_stub_isolate_auth
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
 # shellcheck source=lib/github-origin.sh
@@ -54,6 +57,7 @@ cat >"$TMP_ROOT/bin/gh" <<'STUB'
 set -euo pipefail
 printf '%s\n' "$*" >>"$GH_LOG"
 case "${1:-}:${2:-}" in
+  api:installation/repositories) echo 1 ;;
   api:repos/*)
     if [[ "${GH_HOST:-}" != github.com || "$2" != "repos/$GH_SLUG" ]]; then
       printf 'foreign\n'
@@ -137,6 +141,20 @@ mutant eager-create '    [[ -z "$BRANCH" ]] || resolve_default_branch || exit 1'
 mutant authed '  if [[ -n "${WORKTREE_DEFAULT_BRANCH:-}" ]]; then' \
   '  github_ownership_repo && github_read_auth; if [[ -n "${WORKTREE_DEFAULT_BRANCH:-}" ]]; then' \
   '    DEFAULT_BRANCH="$WORKTREE_DEFAULT_BRANCH"'
+
+echo "=== confined default branch refusal ==="
+printf 'ghs_synthetic-default-branch\n' >"$TMP_ROOT/projected"
+: >"$GH_LOG"
+refusal_rc=0
+(
+  cd "$MAIN"
+  unset WORKTREE_DEFAULT_BRANCH GH_REPO
+  gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github" "$(command -v git)" "$TMP_ROOT/bin/gh" "$TMP_ROOT/projected" || exit 1
+  GH_LOG="$GH_LOG" GH_SLUG=acme/widgets GH_DEFAULT=FAIL "$WORKTREE_SCRIPT" merged lonely
+) >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || refusal_rc=$?
+assert_eq "$refusal_rc|$(cat "$TMP_ROOT/out")" "2|" "confined default branch refuses instead of using origin/HEAD"
+assert_eq "$(grep -cF 'Not Found (HTTP 404)' "$TMP_ROOT/err")" 1 "default branch retains the native App API refusal"
+assert_eq "$(grep -c '^pr list ' "$GH_LOG" || true)" 0 "a refused default branch performs no merge lookup"
 
 # --- the rows -------------------------------------------------------------------
 # Every row runs one verb in the main checkout with the row's environment and

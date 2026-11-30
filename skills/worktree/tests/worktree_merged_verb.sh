@@ -228,7 +228,7 @@ while IFS='|' read -r label credentials want; do
 done <<<"$CREDENTIAL_ROWS"
 
 lane="$TMP_ROOT/kendex-lane-github"
-mkdir -p "$lane/programs"
+mkdir -p "$lane/programs/git-exec"
 cp -R "$PACKAGE_DIR/../github/scripts" "$lane/"
 ln -s "$(command -v git)" "$lane/programs/git"
 ln -s "$TMP_ROOT/bin/gh" "$lane/programs/gh"

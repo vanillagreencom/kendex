@@ -20,6 +20,9 @@ export WORKTREE_DEFAULT_BRANCH=main
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../github/tests/lib/gh-stub.sh
+source "$TEST_DIR/../../github/tests/lib/gh-stub.sh"
+gh_stub_isolate_auth
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
 PACKAGE_DIR="$(cd "$TEST_DIR/.." && pwd)"
@@ -1558,6 +1561,31 @@ for candidate_case in first tracked explicit-upstream head-mismatch stale-base u
     assert_eq "$candidate_rc:$(remote_oid origin)" "0:$candidate_head" "must-fail: stale-base refusal assertion detects the changed comparison"
   fi
 done
+
+echo "=== a confined App refusal holds publication ==="
+build confined-policy-refusal pair rules-fail advance fix
+printf 'ghs_synthetic-worktree-policy\n' >"$ROOT/projected"
+cat >"$ROOT/bin/lane-gh" <<'STUB'
+#!/usr/bin/env bash
+case "$1 $2" in
+  'api installation/repositories') echo 1 ;;
+  'api repos/'*'/rules/branches/'*) echo 'gh: Resource not accessible by integration (HTTP 403)' >&2; exit 1 ;;
+  *) exit 4 ;;
+esac
+STUB
+chmod +x "$ROOT/bin/lane-gh"
+original_head="$(git -C "$WT" rev-parse HEAD)"
+original_remote="$(remote_oid origin)"
+rc=0
+(
+  cd "$MAIN"
+  gh_stub_lane_bind "$ROOT/kendex-lane-github" "$(command -v git)" "$ROOT/bin/lane-gh" "$ROOT/projected" || exit 1
+  WORKTREE_DEFAULT_BRANCH=main "$WORKTREE_SCRIPT" push "$WT" --set-upstream
+) >"$ROOT/out" 2>"$ROOT/err" || rc=$?
+assert_eq "$rc" 1 "confined policy refusal stops the actual worktree push"
+assert_eq "$(grep -cF 'Resource not accessible by integration (HTTP 403)' "$ROOT/err")" 1 "worktree push reports the App refusal"
+assert_eq "$(grep -c '^worktree-push-base-policy-unreadable:' "$ROOT/err")" 1 "worktree push names the unreadable policy"
+assert_eq "$(git -C "$WT" rev-parse HEAD)|$(remote_oid origin)" "$original_head|$original_remote" "App refusal leaves both tips as they were"
 
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

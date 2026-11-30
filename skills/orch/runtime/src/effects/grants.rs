@@ -6,11 +6,13 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
 use agent_runtime::confine::{self, Answer, Cause, Grants, Host, SeatMount};
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
+use agent_runtime::host;
 use agent_runtime::session::{
     CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, COPILOT_SESSION_STATE, claude_owned_key, claude_slug,
 };
@@ -1177,7 +1179,9 @@ fn github_dispatch(
     let installed = settings.roots.project.join(".agents/skills/github/scripts");
     let scripts = resolved(&installed).ok_or_else(|| fail("lane-bin"))?;
     let real = private.join("programs");
-    views.directories.extend([real.clone(), real.join("gh-config")]);
+    views
+        .directories
+        .extend([real.clone(), real.join("gh-config")]);
     for name in ["gh", "git"] {
         if crate::ready::executable(&scripts.join("lane-bin").join(name)).is_some() {
             return Err(fail(name));
@@ -1185,6 +1189,9 @@ fn github_dispatch(
         let bin = crate::ready::on_path(name)
             .and_then(|path| resolved(&path))
             .ok_or_else(|| fail(name))?;
+        if name == "git" {
+            github_git_exec(&bin, &real, alias, views).ok_or_else(|| fail("git-exec-path"))?;
+        }
         views.links.push((real.join(name), bin.clone()));
         views.bind(bin.clone(), bin, false);
     }
@@ -1201,6 +1208,47 @@ fn github_dispatch(
     .ok()
     .and_then(|path| path.into_string().ok())
     .ok_or_else(|| fail("PATH"))
+}
+
+fn github_git_exec(bin: &Path, programs: &Path, alias: &Path, views: &mut SeatViews) -> Option<()> {
+    let path = std::env::var_os("PATH")?;
+    let output = host::run_tagged_alone(
+        "grant-github-dispatch",
+        "git",
+        bin,
+        "exec-path",
+        &["--exec-path"],
+        host::Place {
+            cwd: None,
+            env: &[("PATH", path.as_os_str())],
+        },
+        Duration::from_secs(10),
+    )
+    .ok()?;
+    let output_path = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim_end_matches('\n');
+    if !output.status.success() || !Path::new(output_path).is_absolute() {
+        return None;
+    }
+    let original = resolved(Path::new(output_path))?;
+    let projection = programs.join("git-exec");
+    views.directories.push(projection.clone());
+    for entry in std::fs::read_dir(&original).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        if name != "git" && name != "gh" {
+            views.links.push((projection.join(&name), entry.path()));
+        }
+    }
+    for name in ["git", "gh"] {
+        views.links.push((
+            projection.join(name),
+            alias.join("scripts/lane-bin").join(name),
+        ));
+    }
+    views.bind(original.clone(), original, false);
+    Some(())
 }
 
 impl Granted {
@@ -1229,6 +1277,15 @@ impl Granted {
         }
         if let Some(path) = &self.lane_path {
             env.push(("PATH".to_owned(), path.clone()));
+            if let Some(runtime) = &self.grants.runtime_dir {
+                env.push((
+                    "ORCH_LANE_GIT_DISPATCHER".to_owned(),
+                    runtime
+                        .join("kendex-lane-github/scripts/lane-bin/git")
+                        .display()
+                        .to_string(),
+                ));
+            }
         }
         env
     }

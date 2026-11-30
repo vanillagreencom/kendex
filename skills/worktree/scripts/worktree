@@ -218,6 +218,12 @@ git_with_github_https_auth() (
 
 git_with_bounded_github_https_auth() (
   local git_program=""
+  if declare -F kendex_github_lane_auth >/dev/null 2>&1 && kendex_github_lane_auth; then
+    git_program="$(kendex_github_lane_git_program)" || return
+    KENDEX_GITHUB_AUTH_TIMEOUT=10 KENDEX_GITHUB_OP_TIMEOUT=10 \
+      without_committed_settings kendex_github_run_bounded 10 "$git_program" "$@"
+    return
+  fi
   git_program="$(type -P git)" || return 127
   # Reuse the original shell's credential selection and bound its Git calls.
   git() { kendex_github_run_bounded 10 "$git_program" "$@"; }
@@ -1651,13 +1657,18 @@ resolve_default_branch() { # [optional]
     github_ownership_repo || origin_status=$?
     case "$origin_status" in
       0)
-        github_read_auth
+        github_read_auth || return 1
         answer="$(github_read worktree_github_default_branch 2>&1)" || rc=$?
         [[ "$rc" != 0 ]] || { DEFAULT_BRANCH="$answer"; return 0; }
         ;;
       2) rc=2; answer="$GITHUB_ORIGIN_ERROR" ;;
     esac
     if [[ "$rc" != 0 && "$rc" != 3 ]]; then
+      if kendex_github_lane_auth; then
+        worktree_message default-branch-unreadable "$PROJECT_ROOT" "Error: GitHub did not name the confined lane's default branch." >&2
+        sed 's/^/  /' <<<"$answer" >&2
+        return 1
+      fi
       worktree_message default-branch-unreadable "$PROJECT_ROOT" "Warning: GitHub did not name the repository's default branch; git's record of origin's HEAD answers. Set WORKTREE_DEFAULT_BRANCH to name it." >&2
       sed 's/^/  /' <<<"$answer" >&2
     fi
@@ -5284,7 +5295,10 @@ case "${1:-}" in
             exit 1
           fi
         fi
-        base_reading "$WT_PATH" "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"
+        if ! base_reading "$WT_PATH" "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"; then
+          worktree_message push-base-policy-unreadable "origin/$DEFAULT_BRANCH" "Error: Could not read the base branch policy." >&2
+          exit 1
+        fi
         if [[ -n "$PUSH_CANDIDATE_HEAD" ]]; then
           CANDIDATE_BASE_NOW="$(git -C "$WT_PATH" rev-parse --verify "origin/$DEFAULT_BRANCH")" || exit 1
           if [[ "$CANDIDATE_BASE_NOW" != "$PUSH_CANDIDATE_BASE" || "$BASE_READING" != contained ]]; then

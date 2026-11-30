@@ -93,7 +93,10 @@ fi
 counts="$(git -C "$worktree" rev-list --left-right --count "$base_ref...HEAD")"
 read -r behind ahead <<<"$counts"
 
-base_reading "$worktree" "$base_branch" "$base_ref"
+if ! base_reading "$worktree" "$base_branch" "$base_ref"; then
+    message policy-unreadable "ref=origin/$base_branch" >&2
+    exit 1
+fi
 fresh=false
 case "$BASE_READING" in
     contained | merges-cleanly) fresh=true ;;

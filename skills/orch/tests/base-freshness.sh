@@ -14,6 +14,9 @@ set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/git-env.sh"
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../github/tests/lib/gh-stub.sh
+source "$TEST_DIR/../../github/tests/lib/gh-stub.sh"
+gh_stub_isolate_auth
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
@@ -36,7 +39,9 @@ for a in "$@"; do
   prev="$a"
 done
 case "${1:-}:${2:-}" in
+  api:installation/repositories) echo 1 ;;
   api:repos/*/rules/branches/*)
+    [[ "${STUB_RULES:-}" != refused ]] || { echo 'gh: Resource not accessible by integration (HTTP 403)' >&2; exit 1; }
     [[ "${STUB_RULES:-}" != fail ]] || { echo 'gh: HTTP 502' >&2; exit 1; }
     jq -r "$jq_filter" <<<"${STUB_RULES:-[]}"
     ;;
@@ -161,6 +166,22 @@ a trial merge that cannot run keeps a behind branch stale|trial-fails|$QUEUE_RUL
 ROWS
 git -C "$WT" checkout -q issue-42
 rm -f -- "$WT/.git/kendex-base-policy"
+
+# A cached queue policy cannot satisfy a required read after App refusal.
+git -C "$WT" checkout -q queue-case
+printf 'main queue\n' >"$WT/.git/kendex-base-policy"
+printf 'ghs_synthetic-base-reader\n' >"$TMP_ROOT/projected"
+code=0
+out="$(
+  gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github" "$(command -v git)" "$TMP_ROOT/bin/gh" "$TMP_ROOT/projected" || exit 1
+  STUB_RULES=refused WORKTREE_DEFAULT_BRANCH=main "$BF" "$WT" 2>"$TMP_ROOT/err"
+)" || code=$?
+err="$(cat "$TMP_ROOT/err")"
+assert_eq "$code|$out" "1|" "confined policy refusal yields no stale or fresh result"
+assert_contains "$err" "Resource not accessible by integration (HTTP 403)" "base freshness preserves the App refusal"
+assert_contains "$err" "base-freshness: policy-unreadable ref=origin/main" "base freshness names the unreadable policy"
+git -C "$WT" checkout -q issue-42
+rm -f -- "${WT:?}/.git/kendex-base-policy"
 
 # WORKTREE_DEFAULT_BRANCH overrides the resolved base (resolve-base-branch
 # integration): compare against origin/trunk instead of origin/main.

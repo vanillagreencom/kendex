@@ -83,8 +83,12 @@ run_safety_checks() {
     #    target: the REMOTE base. Counting against local $base inflates the
     #    number when local $base is stale (behind origin/$base), reporting
     #    already-merged commits as "ahead".
-    git fetch --quiet origin "$base" 2>/dev/null || true
-    local base_ref="$base" base_label="local $base (origin unreachable; count may be stale)"
+    local base_ref="$base" base_label="local $base (origin tracking ref unavailable; count may be stale)"
+    if kendex_github_lane_auth; then
+        git fetch --quiet origin "$base" || return 1
+    elif ! git fetch --quiet origin "$base" 2>/dev/null; then
+        base_label="local $base (origin unreachable; count may be stale)"
+    fi
     if git rev-parse --verify --quiet "origin/$base" >/dev/null 2>&1; then
         base_ref="origin/$base"
         base_label="origin/$base"
@@ -105,7 +109,11 @@ run_safety_checks() {
 
     # 3. Check branch is pushed
     local remote_ref
-    remote_ref=$(git ls-remote --heads origin "$head" 2>/dev/null | head -1)
+    if kendex_github_lane_auth; then
+        remote_ref=$(git ls-remote --heads origin "$head") || return 1
+    else
+        remote_ref=$(git ls-remote --heads origin "$head" 2>/dev/null | head -1) || remote_ref=""
+    fi
     if [ -z "$remote_ref" ]; then
         echo "  ⚠ WARNING: Branch not pushed to origin" >&2
         echo "    Run: git push -u origin $head" >&2

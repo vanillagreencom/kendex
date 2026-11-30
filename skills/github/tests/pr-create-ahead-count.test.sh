@@ -205,6 +205,33 @@ assert_eq "$rc" "0" "offline fallback: dry-run still passes (push warning only)"
 assert_contains "$out" "Commits-ahead: base=main count=3 source=local" \
   "offline fallback: notice key names local base, count, and source"
 
+git -C "$CLONE" remote set-url origin "$ORIGIN"
+cat >"$TMP_ROOT/refusing-git" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "$REFUSED_GIT_READ" && "${2:-}" != --get-url ]]; then
+  echo 'github-lane-auth: refused=token-unreadable' >&2
+  exit 1
+fi
+exec "$REAL_GIT" "$@"
+STUB
+chmod +x "$TMP_ROOT/refusing-git"
+printf 'ghs_synthetic-pr-safety\n' >"$TMP_ROOT/pr-app"
+for read in fetch ls-remote; do
+  status=0
+  out="$(
+    cd "$CLONE"
+    REAL_GIT="$(command -v git)" || exit 1
+    export REAL_GIT REFUSED_GIT_READ="$read"
+    gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$read" "$TMP_ROOT/refusing-git" "$TMP_ROOT/bin/gh" "$TMP_ROOT/pr-app" || exit 1
+    "$PR_CREATE" --base main --dry-run 2>&1
+  )" || status=$?
+  assert_eq "$status" "1" "confined PR safety stops when $read refuses"
+  assert_contains "$out" "github-lane-auth: refused=token-unreadable" "$read keeps the typed refusal"
+  held=held
+  if [[ "$out" == *"Branch not pushed"* || "$out" == *"Would create PR"* ]]; then held=continued; fi
+  assert_eq "$held" held "$read does not pass safety on stale or missing refs"
+done
+
 echo
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

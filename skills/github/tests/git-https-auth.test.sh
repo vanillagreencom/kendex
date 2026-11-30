@@ -273,6 +273,9 @@ prefix=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -C|-c) prefix+=("$1" "$2"); shift 2 ;;
+    version|--version)
+      if [[ -n "${STUB_GIT_VERSION:-}" ]]; then printf 'git version %s\n' "$STUB_GIT_VERSION"; exit; fi
+      break ;;
     push|fetch)
       if [[ "$1" == push ]]; then
         printf 'git:%s prompts:%s:%s\n' "${ORCH_GH_READ_TOKEN_FILE:-}" "${GIT_ASKPASS:-}" "${GIT_TERMINAL_PROMPT:-}" >>"$STUB_SELECTOR_LOG"
@@ -346,6 +349,7 @@ credential:$TMP_ROOT/push token
 hook:$TMP_ROOT/read-token
 credential:$TMP_ROOT/read-token"
 assert_eq "$(selection_result "$REPO_ROOT/skills/github/scripts/git-https-auth" valid)" "$expected_selection" "Fleet HTTPS push selects member file; Git, hook, fetch and parent keep read file"
+assert_eq "$(STUB_GIT_VERSION=2.43.0 selection_result "$REPO_ROOT/skills/github/scripts/git-https-auth" valid)" "$expected_selection"   "the Fleet member route accepts its push selector on the old Git version"
 for state in absent empty invalid; do
   assert_eq "$(selection_result "$REPO_ROOT/skills/github/scripts/git-https-auth" "$state")" "push=128 fetch=0 parent=$TMP_ROOT/read-token
 shell=0
@@ -377,7 +381,7 @@ fi
 
 echo "=== confined lane dispatch and selected destination ==="
 lane="$TMP_ROOT/kendex-lane-github"
-mkdir -p "$lane/programs"
+mkdir -p "$lane/programs/git-exec"
 cp -R "$REPO_ROOT/skills/github/scripts" "$lane/"
 ln -s "$TMP_ROOT/projected-app" "$lane/programs/token"
 
@@ -398,7 +402,14 @@ args=("$@") prefix=()
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
     -C|-c) prefix+=("$1" "$2"); shift 2 ;;
+    version|--version)
+      if [[ -n "${STUB_GIT_VERSION:-}" ]]; then printf 'git version %s\n' "$STUB_GIT_VERSION"; exit; fi
+      break ;;
     push)
+      if [[ -n "${LANE_VERIFY_PUSH_URL:-}" ]]; then
+        selection="$("$REAL_GIT" "${prefix[@]}" remote get-url --push --all -- "$2" 2>/dev/null)" || selection="$2"
+        [[ "$selection" == "$LANE_VERIFY_PUSH_URL" ]] || exit 24
+      fi
       [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_BOT_TOKEN:-}" ]]
       if [[ "${LANE_TEST_TARGET:-}" == other ]]; then
         ! "$REAL_GIT" "${prefix[@]}" config --get protocol.ssh.allow >/dev/null
@@ -425,6 +436,7 @@ ln -s "$TMP_ROOT/bin/lane-git" "$lane/programs/git"
 lane_app_env() {
   export PATH="$lane/scripts/lane-bin:$PATH" REAL_GIT
   export AGENT_RUNTIME_CONFINED=1 ORCH_LANE_GH_TOKEN_FILE="$TMP_ROOT/projected-app"
+  export ORCH_LANE_GIT_DISPATCHER="$lane/scripts/lane-bin/git"
   export STUB_EXPECTED_APP="$TMP_ROOT/expected-app"
   export GH_TOKEN=synthetic-personal GITHUB_TOKEN=synthetic-secondary GH_BOT_TOKEN=synthetic-bot
 }
@@ -465,12 +477,155 @@ git -C "$selector_repo" remote set-url origin git@fixture.invalid:owner/repo.git
 assert_eq "$(LANE_TEST_TARGET=other lane_git_result push origin HEAD 2>&1)" "native SSH" "selected non-GitHub SSH remains native beside GitHub upstream"
 git -C "$selector_repo" remote set-url --push origin ssh://git@ssh.github.com:443/owner/repo.git
 assert_eq "$(lane_git_result push origin HEAD 2>&1)" "App credential accepted" "named push uses its own push URL"
+git -C "$selector_repo" config --unset-all remote.origin.pushurl
 git -C "$selector_repo" config remote.pushDefault origin
 branch="$(git -C "$selector_repo" branch --show-current)"
 git -C "$selector_repo" config "branch.$branch.pushRemote" upstream
-assert_eq "$(lane_git_result push 2>&1)" "App credential accepted" "branch pushRemote takes precedence over remote.pushDefault"
+implicit_app_result() {
+  local output rc=0
+  output="$(lane_git_result push 2>&1)" || rc=$?
+  printf '%s|%s' "$rc" "$output"
+}
+assert_eq "$(implicit_app_result)" "0|App credential accepted" "branch pushRemote selects GitHub over the non-GitHub remote.pushDefault"
+git -C "$selector_repo" remote set-url --push origin ssh://git@ssh.github.com:443/owner/repo.git
 git -C "$selector_repo" remote set-url --add --push origin git@fixture.invalid:owner/repo.git
 assert_eq "$(lane_git_result push origin HEAD 2>&1)" "github-lane-auth: refused=mixed-remotes" "mixed push URLs refuse before Git contacts either target"
+
+# Native Git chooses the longer push-only prefix over another push alias
+# and the ordinary fetch alias. The destination is an isolated bare repo.
+probe_target=publication:r2/owner/repo.git
+native_target="$TMP_ROOT/repos/origin.git"
+native_probe="$(
+  git -C "$selector_repo" -c "url.$TMP_ROOT/nonexistent/.pushInsteadOf=publication:"     -c "url.$native_target.pushInsteadOf=$probe_target"     -c "url.$TMP_ROOT/also-absent.insteadOf=$probe_target"     push --dry-run --no-verify "$probe_target" HEAD:refs/heads/native-push-rewrite 2>&1
+)"
+assert_eq "$(grep -cFx "To $native_target" <<<"$native_probe")" 1 "native Git applies the longest push-only prefix to an explicit destination"
+
+git -C "$selector_repo" remote add push-alias "$probe_target"
+for destination in push-alias "$probe_target"; do
+  assert_eq "$(LANE_VERIFY_PUSH_URL=https://github.com/owner/repo.git lane_git_result     -c 'url.git@fixture.invalid:.pushInsteadOf=publication:'     -c 'url.ssh://git@ssh.github.com:443/.pushInsteadOf=publication:r2/'     push "$destination" HEAD 2>&1)" "App credential accepted" "$destination uses the longest push-only alias through approved HTTPS"
+done
+
+# Only the local authenticated route checks the native Git version.
+for read in fetch ls-remote; do
+  actual="$(STUB_GIT_VERSION=2.43.0 lane_git_result "$read" upstream 2>&1)" && result=0 || result=$?
+  assert_eq "$result|$actual" "1|github-lane-auth: refused=git-proactive-auth-unavailable found-git=2.43.0 required-git=2.46"     "$read refuses an old Git before connecting with the valid projected App"
+done
+
+echo "=== native Git HTTPS authentication ==="
+native_https_row() (
+  local native_root="$TMP_ROOT/native-https"
+  mkdir -p "$native_root/home"
+  export REAL_GIT STUB_EXPECTED_APP="$native_root/app" HOME="$native_root/home"
+  printf 'ghs_synthetic-loopback\n' >"$STUB_EXPECTED_APP"
+  printf 'machine github.com login ambient password synthetic-netrc\n' >"$HOME/.netrc"
+  printf 'github.com\tFALSE\t/\tTRUE\t2147483647\tsession\tsynthetic-cookie\n' >"$native_root/cookies"
+  cat >"$native_root/git" <<'GIT'
+#!/usr/bin/env bash
+if [[ "${1:-}" == version && -n "${STUB_GIT_VERSION:-}" ]]; then
+  printf 'git version %s\n' "$STUB_GIT_VERSION"
+else
+  exec "$REAL_GIT" "$@"
+fi
+GIT
+  chmod +x "$native_root/git"
+  gh_stub_lane_bind "$native_root/kendex-lane-github" "$native_root/git" "$TMP_ROOT/bin/lane-gh" "$STUB_EXPECTED_APP" || exit 1
+  cat >"$native_root/cert.conf" <<'CERT'
+[req]
+distinguished_name = subject
+prompt = no
+x509_extensions = extensions
+[subject]
+CN = github.com
+[extensions]
+subjectAltName = DNS:github.com
+CERT
+  openssl req -x509 -newkey rsa:2048 -nodes -config "$native_root/cert.conf" \
+    -days 1 -keyout "$native_root/key" -out "$native_root/cert" >/dev/null 2>&1 || exit 1
+
+  python3 - "$native_root" "$selector_repo" <<'PYTHON'
+import base64
+import os
+from pathlib import Path
+import socketserver
+import ssl
+import subprocess
+import sys
+import threading
+
+root, repo = map(Path, sys.argv[1:])
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(root / "cert", root / "key")
+expected = b"Basic " + base64.b64encode(b"fixture:" + (root / "app").read_bytes().strip())
+requests = []
+
+class HTTPSFixture(socketserver.BaseRequestHandler):
+    def handle(self):
+        requests.append("connect")
+        self.request.settimeout(3)
+        stream = self.request.makefile("rb")
+        line = stream.readline().split()
+        if line[:2] != [b"CONNECT", b"github.com:443"]:
+            return
+        while stream.readline() not in (b"\r\n", b""):
+            pass
+        self.request.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        with context.wrap_socket(self.request, server_side=True) as transport:
+            body = transport.makefile("rb")
+            line = body.readline()
+            if not line.startswith(b"GET /owner/repo.git/info/refs?service=git-receive-pack "):
+                return
+            headers = {}
+            while (header := body.readline()) not in (b"\r\n", b""):
+                name, _, value = header.partition(b":")
+                headers[name.lower()] = value.strip()
+            requests.append("app" if headers.get(b"authorization") == expected else "unexpected-auth")
+            requests.append("cookie" if b"cookie" in headers else "no-cookie")
+            transport.sendall(b"HTTP/1.1 404 Fixture complete\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+with socketserver.TCPServer(("127.0.0.1", 0), HTTPSFixture) as listener:
+    worker = threading.Thread(target=listener.serve_forever)
+    worker.start()
+    try:
+        def push(version=""):
+            port = listener.server_address[1]
+            env = {
+                **os.environ, "GH_TOKEN": "synthetic-ambient",
+                "STUB_GIT_VERSION": version, "NO_PROXY": "", "no_proxy": "",
+            }
+            return subprocess.run([
+                "git", "-C", str(repo),
+                "-c", f"http.proxy=http://127.0.0.1:{port}",
+                "-c", f"http.sslCAInfo={root / 'cert'}",
+                "-c", f"http.https://github.com/owner/.cookieFile={root / 'cookies'}",
+                "-c", "http.https://github.com/owner/.emptyAuth=true",
+                "-c", "http.https://github.com/owner/.proactiveAuth=none",
+                "-c", "http.https://github.com/owner/.extraHeader=Authorization: Basic synthetic-copy",
+                "push", "https://github.com/owner/repo.git", "HEAD",
+            ], env=env, capture_output=True, timeout=8, check=False)
+
+        first = push()
+        assert first.returncode != 0 and b"not found" in first.stderr, "native HTTPS listener was not reached"
+        assert requests == ["connect", "app", "no-cookie"], "first HTTPS request used the wrong authentication"
+        print("first request used App and no cookie")
+
+        old = push("2.43.0")
+        assert old.returncode != 0 and b"found-git=2.43.0 required-git=2.46" in old.stderr
+        assert len(requests) == 3, "old Git connected"
+        print("old Git did not connect with a valid App")
+
+        (root / "app").rename(root / "removed")
+        missing = push()
+        assert missing.returncode != 0 and b"refused=token-unreadable" in missing.stderr
+        assert len(requests) == 3, "missing App still opened a connection"
+        print("missing App did not connect")
+    finally:
+        listener.shutdown()
+        worker.join()
+PYTHON
+)
+native_result="$(native_https_row)" && native_status=0 || native_status=$?
+assert_eq "$native_status|$native_result" $'0|first request used App and no cookie\nold Git did not connect with a valid App\nmissing App did not connect' \
+  "native first HTTPS request reaches only App authentication and both refusals make zero connections"
 
 printf '\npass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

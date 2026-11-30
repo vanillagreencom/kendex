@@ -1,13 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-bin="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Native Git adds the projected exec directory to PATH for its children.
+# Its entries link back here, where the shared libraries and bindings live.
+entry="${BASH_SOURCE[0]}"
+if [[ -L "$entry" ]]; then
+  entry="$(readlink -- "$entry")"
+fi
+bin="$(cd -- "$(dirname -- "$entry")" && pwd)"
 # shellcheck source=../lib/gh-auth.sh
 source "$bin/../lib/gh-auth.sh"
 # shellcheck source=../lib/gh-origin.sh
 source "$bin/../lib/gh-origin.sh"
 kendex_github_lane_bindings "$bin/../../programs" git
-export KENDEX_LANE_GH_DISPATCHER="$bin/gh"
+programs="$(cd -- "$bin/../../programs" && pwd)"
+trusted_exec="$programs/git-exec"
+if [[ ! -d "$trusted_exec" ]]; then
+  echo 'github-lane-auth: refused=bindings-unavailable' >&2
+  exit 1
+fi
+if [[ -n "${GIT_EXEC_PATH:-}" && "$GIT_EXEC_PATH" != "$trusted_exec" ]]; then
+  echo 'github-lane-auth: refused=conflicting-git-exec-path' >&2
+  exit 1
+fi
+export GIT_EXEC_PATH="$trusted_exec" KENDEX_LANE_GH_DISPATCHER="$bin/gh"
+export ORCH_LANE_GIT_DISPATCHER="$bin/git"
 _kendex_github_lane_pinned_git() { "$KENDEX_LANE_REAL_PROGRAM" "$@"; }
 git() { _kendex_github_lane_pinned_git "$@"; }
 kendex_github_git "$@"

@@ -21,6 +21,9 @@ export WORKTREE_DEFAULT_BRANCH=main
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../github/tests/lib/gh-stub.sh
+source "$TEST_DIR/../../github/tests/lib/gh-stub.sh"
+gh_stub_isolate_auth
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
 # shellcheck source=lib/github-origin.sh

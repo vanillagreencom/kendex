@@ -24,6 +24,11 @@ Problems with a kendex-owned skill go through `kendex report`; check ownership i
 .agents/skills/github/scripts/github.sh [-C <path>] <command> [options]
 ```
 
+Confined local lanes need Git 2.46 or later for authenticated GitHub reads and
+writes. Git uses proactive authentication to ask the lane's App credential
+helper before connecting. The dispatcher reports the found and required
+versions if Git is too old. [Git configuration](https://git-scm.com/docs/git-config/2.46.0.html#Documentation/git-config.txt-httpproactiveAuth)
+
 ## Commands
 
 | Command | Purpose |
