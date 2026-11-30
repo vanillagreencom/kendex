@@ -143,7 +143,6 @@ pub(super) struct Granted {
     private: Option<PathBuf>,
     live_token: Option<PathBuf>,
     lane_path: Option<String>,
-    bound_repo: Option<String>,
     pi_bridge: Option<PathBuf>,
 }
 
@@ -866,7 +865,7 @@ pub(super) fn of(
             .collect::<Result<Vec<_>>>()?,
         Answer::Unconfined { .. } => read_only,
     };
-    let (live_token, lane_path, bound_repo) = if let Some(dir) = &runtime_dir {
+    let (live_token, lane_path) = if let Some(dir) = &runtime_dir {
         // Binds run after the runtime tmpfs. A seat's linked source can
         // also bring a masked directory back at an ordinary seat path.
         let overlaps = |path: &Path| runtime_overlap(dir, path);
@@ -881,18 +880,6 @@ pub(super) fn of(
             .any(|mount| overlaps(&mount.source) && !views.directories.contains(&mount.source));
         if workspace_overlap || seat_overlap {
             return Err(runtime_overlap_refusal());
-        }
-        let repo = crate::repo::lane_origin(&settings.roots.project, repository, &root)
-            .map_err(|cause| refused("grant-github-origin", &[("cause", &cause.to_string())]))?;
-        if let Some(recorded) = lane.repo.as_deref().filter(|value| !value.is_empty())
-            && !repo
-                .strip_prefix("github.com/")
-                .is_some_and(|slug| slug.eq_ignore_ascii_case(recorded))
-        {
-            return Err(refused(
-                "grant-github-origin",
-                &[("cause", "recorded-repository-mismatch")],
-            ));
         }
         let source = installation_token(settings, dir)?;
         let destination = dir.join("kendex-lane-app");
@@ -910,9 +897,7 @@ pub(super) fn of(
         let live_token = destination.join(source.file_name().expect("issuer file has a name"));
         // A directory bind follows the issuer's atomic replacement of the
         // token inode. Its host path stays masked by the runtime tmpfs.
-        if repo != "native" {
-            views.bind(issuer.to_path_buf(), destination, false);
-        }
+        views.bind(issuer.to_path_buf(), destination, false);
         let private = grant_dir
             .as_deref()
             .expect("confined launch has a grant directory");
@@ -925,19 +910,9 @@ pub(super) fn of(
             dir,
             &mut views,
         )?;
-        views.links.push((
-            private.join("programs/repo"),
-            PathBuf::from(format!("/{repo}")),
-        ));
-        views
-            .links
-            .push((private.join("programs/main"), repository.to_path_buf()));
-        views
-            .links
-            .push((private.join("programs/worktree"), root.clone()));
-        (Some(live_token), Some(lane_path), Some(repo))
+        (Some(live_token), Some(lane_path))
     } else {
-        (None, None, None)
+        (None, None)
     };
     kept.extend(views.shared_dirs);
     let grants = Grants {
@@ -970,7 +945,6 @@ pub(super) fn of(
         private: grant_dir,
         live_token,
         lane_path,
-        bound_repo,
         pi_bridge: (harness == Harness::Pi).then(|| private.join(PI_BRIDGE_FOLDER)),
     })
 }
@@ -1323,7 +1297,7 @@ impl Granted {
     }
 
     /// What the launch record says of the grants: the answer, the seats it
-    /// runs on, the display, whether a token was handed, and the Pi
+    /// runs on, the display, whether an App token is projected, and the Pi
     /// bridge's folder.
     pub fn record(&self) -> Value {
         let mut record = json!({
@@ -1331,11 +1305,8 @@ impl Granted {
             "seats": self.grants.seats,
             "desktop": self.grants.desktop,
         });
-        if let Some(repo) = &self.bound_repo {
-            record["github_origin"] = json!(repo);
-            if repo != "native" {
-                record["gh_token"] = json!("projected");
-            }
+        if self.live_token.is_some() {
+            record["gh_token"] = json!("projected");
         }
         if let Some(dir) = &self.pi_bridge {
             record["pi_bridge_dir"] = json!(dir);

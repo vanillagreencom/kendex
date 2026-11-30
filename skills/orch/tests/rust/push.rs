@@ -274,7 +274,7 @@ impl Repo {
         write_executable(
             &bin.join("git"),
             format!(
-                "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = push ] && [ -e '{flag}' ]; then {act}; fi\n  if [ \"$a\" = ls-remote ] && [ -n \"${{PUSH_SETTLE_PROBE:-}}\" ]; then echo contacted >>\"$PUSH_SETTLE_PROBE\"; fi\ndone\nexec '{real}' \"$@\"\n",
+                "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = push ] && [ -e '{flag}' ]; then {act}; fi; done\nexec '{real}' \"$@\"\n",
                 flag = self.root.join(format!("{behaviour}.on")).display()
             ),
         );
@@ -2005,29 +2005,6 @@ mod push {
             &repo.head()[..7],
             "the rewrite's map is reconciled"
         );
-        let remote_log = repo.root.join("settlement-transport");
-        let refused = repo.op_env(
-            "KEN-1",
-            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
-            &[
-                ("PATH", &path),
-                ("AGENT_RUNTIME_CONFINED", "1"),
-                ("ORCH_LANE_GH_TOKEN_FILE", "/synthetic-unreadable-issuer"),
-                ("BOT_REMOTE_NAME", "elsewhere"),
-                ("PUSH_SETTLE_PROBE", remote_log.to_str().unwrap()),
-            ],
-        );
-        let reason = refusal(&refused);
-        assert!(reason.contains("push-attempt-unsettled"), "{reason}");
-        assert!(
-            reason.contains("refused=publication-remote-not-origin"),
-            "{reason}"
-        );
-        assert!(
-            !remote_log.exists(),
-            "settlement did not contact the remote"
-        );
-        assert_eq!(repo.read()["push_attempt"], record["push_attempt"]);
         repo.lift("kill");
         let out = repo.op_env(
             "KEN-1",

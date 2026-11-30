@@ -14216,23 +14216,10 @@ case "$1 $2" in
     [ "${3:-}" = get ] && [ -n "${GH_TOKEN:-}" ] || exit 1
     cat >/dev/null
     printf 'username=x-access-token\npassword=%s\n' "$GH_TOKEN" ;;
-  'repo view') authenticates; echo "${PROBE_BOUND_SLUG:-fixture/lane}" ;;
+  'repo view') authenticates; echo "${PROBE_REPO_SLUG:-fixture/lane}" ;;
   'pr view')
     authenticates
-    selected="${PROBE_BOUND_SLUG:-fixture/lane}"
-    [ "$GH_REPO" = "$selected" ] || exit 6
-    shift 2
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --repo|-R) [ "${2:-}" = "$selected" ] || exit 6; shift ;;
-        --repo=*) [ "${1#*=}" = "$selected" ] || exit 6 ;;
-      esac
-      shift
-    done
-    [ -z "${PROBE_PR_CALL_LOG:-}" ] || printf '%s\n' "$selected" >>"$PROBE_PR_CALL_LOG"
     cat "$PROBE_PR_FIXTURES/pr.json" ;;
-  'api repos/{owner}/{repo}') authenticates; echo 1 ;;
-  'api installation/repositories') authenticates; echo 1 ;;
   'api '*)
     authenticates
     case "$2" in
@@ -15334,32 +15321,12 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
     let mut fleet = runner.fleet();
     let mut stopped = lane("KEN-CONNECTED", "stopped", &runner, Value::Null);
     stopped["mail_root"] = json!(wt);
-    let mut wrong = stopped.clone();
-    wrong["repo"] = json!("o/executor");
-    fleet["lanes"] = json!([wrong]);
+    fleet["lanes"] = json!([stopped]);
     runner.write_fleet(&fleet);
 
     let request = launch_request("KEN-CONNECTED", &wt);
-    let refused = effect_report(&runner.op_fleet_in(&executor, &request, &settings));
-    assert_eq!(refused["intent"]["outcome"], "failed", "{refused}");
-    assert_eq!(
-        refused["intent"]["observation"]["cause"], "grant-github-origin",
-        "{refused}"
-    );
-    assert_eq!(
-        refused["intent"]["observation"]["detail"], "recorded-repository-mismatch",
-        "{refused}"
-    );
-    assert!(refused["intent"]["pane"].is_null(), "{refused}");
-    stopped["repo"] = json!("o/connected");
-    fleet["lanes"] = json!([stopped]);
-    runner.write_fleet(&fleet);
     let report = effect_report(&runner.op_fleet_in(&executor, &request, &settings));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
-    assert_eq!(
-        report["intent"]["observation"]["github_origin"], "github.com/o/connected",
-        "{report}"
-    );
     assert_eq!(report["intent"]["selection"]["relaunch"], true);
     assert!(report["lane"]["checkout_common"].is_null());
 }
@@ -15796,7 +15763,7 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
         .env
         .push(("GIT_CONFIG_GLOBAL".into(), global_git.display().to_string()));
     world.probe_env("GIT_CONFIG_GLOBAL", global_git.to_str().unwrap());
-    world.probe_env("PROBE_BOUND_SLUG", "owner/repo");
+    world.probe_env("PROBE_REPO_SLUG", "owner/repo");
     git(
         &cwd,
         &[
@@ -15866,11 +15833,6 @@ printf accepted >tmp/hook-verdict
         json!({"op": "verify-pr", "repo": "owner/repo", "pr": 7}).to_string(),
     )
     .unwrap();
-    std::fs::write(
-        cwd.join("tmp/unbound-pr-request.json"),
-        json!({"op": "verify-pr", "repo": "other/repo", "pr": 7}).to_string(),
-    )
-    .unwrap();
     let wrapper = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../github/scripts/git-https-auth")
         .canonicalize()
@@ -15922,7 +15884,6 @@ printf accepted >tmp/hook-verdict
                     echo exec-override=refused
             fi
             export PROBE_PR_FIXTURES="$PWD/tmp/pr-fixtures"
-            export PROBE_PR_CALL_LOG="$PWD/tmp/pr-forge-calls"
             publish() {{
                 GH_TOKEN=synthetic-ambient KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never                     '{wrapper}' push origin "HEAD:refs/heads/$1"
             }}
@@ -15941,9 +15902,6 @@ printf accepted >tmp/hook-verdict
             }}
             PATH="$PWD/tmp/transport:$PATH" publish '{branch}' && echo push=accepted
             test "$(cat tmp/hook-verdict)" = accepted && echo hook=accepted
-            '{runtime}' --no-private-env --state-dir "$PWD/tmp/pr-state" \
-                op --item KEN-4687 --request "$PWD/tmp/unbound-pr-request.json" >tmp/unbound-pr-answer
-            if test ! -e "$PROBE_PR_CALL_LOG"; then echo wrong-pr=preflight-refused; fi
             verify_pr >tmp/first-pr-answer && echo first-pr=accepted
             (
                 wait_for_host tmp/want-rotation || exit 1
@@ -15978,10 +15936,6 @@ printf accepted >tmp/hook-verdict
     );
     let report = world.launch(&launch_request("KEN-G", &cwd));
     assert_eq!(
-        report["intent"]["observation"]["github_origin"], "github.com/owner/repo",
-        "{report}"
-    );
-    assert_eq!(
         report["intent"]["observation"]["gh_token"], "projected",
         "{report}"
     );
@@ -15996,7 +15950,6 @@ printf accepted >tmp/hook-verdict
         "native-seat=readable",
         "push=accepted",
         "hook=accepted",
-        "wrong-pr=preflight-refused",
         "first-pr=accepted",
         "alias=dispatch",
         "exec-override=refused",
@@ -16048,15 +16001,6 @@ printf accepted >tmp/hook-verdict
         assert_eq!(verified["result"]["head"], head, "{verified}");
         assert_eq!(verified["result"]["verdict"], "pass", "{verified}");
     }
-    let unbound = gate("unbound-pr-answer");
-    assert_eq!(unbound["result"]["status"], "unreadable", "{unbound}");
-    assert!(
-        unbound["result"]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("refused=credential-repository"),
-        "{unbound}"
-    );
     assert_eq!(await_status("repair"), "accepted");
     let repair = gate("repair-answer");
     assert_eq!(repair["result"]["push"]["status"], "confirmed", "{repair}");

@@ -1,7 +1,8 @@
 //! A checkout's GitHub repository, as the github package's resolver
-//! (`scripts/lib/gh-repo.sh`) names it. The library uses the launch-bound
-//! plain origin in confined lanes. Ordinary reads use `gh repo view`, with
-//! the origin as a fallback. This module runs the package's resolver.
+//! (`scripts/lib/gh-repo.sh`) names it. That library owns the rule: `gh repo
+//! view` in the directory, else the `owner/name` its origin remote names on
+//! github.com, judged by the classes GitHub issues. This module runs it
+//! through the one runner and never spells the rule again.
 //!
 //! The read answers the directory's own repository: `GH_REPO` and
 //! `GITHUB_REPOSITORY` are set empty for it, since the resolver lets
@@ -51,30 +52,14 @@ pub fn resolver(project: &Path) -> PathBuf {
 /// The repository of the checkout at `dir`, read by the resolver at
 /// `resolver` (`kendex_github_resolve_gh_repo`).
 pub fn of(resolver: &Path, dir: &Path) -> Result<String, Unread> {
-    resolve(resolver, dir, None, "kendex_github_resolve_gh_repo")
-}
-
-/// Bind a confined launch to the same plain origin as the main checkout.
-/// This read does not select a GitHub credential.
-pub(crate) fn lane_origin(project: &Path, main: &Path, worktree: &Path) -> Result<String, Unread> {
-    resolve(
-        &resolver(project),
-        main,
-        Some(worktree),
-        "kendex_github_launch_origin",
-    )
+    resolve(resolver, dir, "kendex_github_resolve_gh_repo")
 }
 
 /// The remote-tracking ref of the branch a publication from the checkout
 /// at `dir` lands on: `WORKTREE_DEFAULT_BRANCH`, else GitHub's default read
 /// under the credential `worktree push` selects, else `origin/HEAD`.
 pub(crate) fn publication_base(project: &Path, dir: &Path) -> Result<String, Unread> {
-    resolve(
-        &resolver(project),
-        dir,
-        None,
-        "kendex_github_default_branch",
-    )
+    resolve(&resolver(project), dir, "kendex_github_default_branch")
 }
 
 /// The repository a lane works in: the one its record names, else the
@@ -91,25 +76,21 @@ pub fn of_lane(recorded: Option<&str>, project: &Path) -> Result<String, Unread>
 /// github.com (`kendex_github_origin_slug`): read offline, and not judged
 /// by the classes, as the resolver prints it.
 pub fn origin(resolver: &Path, dir: &Path) -> Result<String, Unread> {
-    resolve(resolver, dir, None, "kendex_github_origin_slug")
+    resolve(resolver, dir, "kendex_github_origin_slug")
 }
 
 #[allow(
     clippy::disallowed_methods,
     reason = "the one reader of a checkout's repository, the github package's resolver run through the one runner in that checkout; it acts on nothing"
 )]
-fn resolve(
-    resolver: &Path,
-    dir: &Path,
-    peer: Option<&Path>,
-    function: &'static str,
-) -> Result<String, Unread> {
+fn resolve(resolver: &Path, dir: &Path, function: &'static str) -> Result<String, Unread> {
     let library = resolver.display().to_string();
     let place = dir.display().to_string();
-    // gh reads GitHub under the watch's renewed sign-in where one stands.
     let confined = std::env::var_os("ORCH_LANE_GH_TOKEN_FILE").is_some()
-        && std::env::var_os("AGENT_RUNTIME_CONFINED").as_deref() == Some(OsStr::new("1"));
-    let credential = if peer.is_some() || confined {
+        && std::env::var_os(agent_runtime::confine::CONFINED_VAR).as_deref()
+            == Some(OsStr::new("1"));
+    // A confined lane's gh dispatcher reads the current App credential.
+    let credential = if confined {
         Vec::new()
     } else {
         crate::watch::github::renewed_credential()
@@ -145,13 +126,12 @@ fn resolve(
                     }
                     printf 'refs/remotes/origin/%s\n' "$branch"
                 else
-                    "$2" "$3" "$4"
+                    "$2" "$3"
                 fi"#,
             "repo",
             &library,
             function,
             &place,
-            &peer.map_or_else(String::new, |path| path.display().to_string()),
         ],
         host::Place {
             cwd: Some(dir),
@@ -164,7 +144,7 @@ fn resolve(
     match out.status.code() {
         Some(0) if !printed.is_empty() => Ok(printed),
         Some(1) => Err(Unread::Unresolved),
-        Some(2) if peer.is_none() => Err(Unread::SlugForm(printed)),
+        Some(2) => Err(Unread::SlugForm(printed)),
         _ => Err(Unread::Failed(format!(
             "{} {}",
             out.status,

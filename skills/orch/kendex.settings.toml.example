@@ -195,13 +195,15 @@
 # ORCH_OVERSEER_REVIEW_LOGIN = "example-overseer[bot]"
 
 # Confined local lanes require XDG_RUNTIME_DIR on the launcher. Point this
-# setting at the lanes GitHub App installation token in its own dedicated
-# subdirectory. Only that file belongs there. The lane receives a read-only
-# view of this subdirectory. For renewal, atomically replace the token
-# file from a staging file outside the issuer directory on the same filesystem.
+# setting at the external issuer's lanes GitHub App installation token in its
+# own dedicated subdirectory. Only that file belongs there. The lane receives
+# a read-only view of this subdirectory.
+# The issuer supplies and renews a token for the lane's repository alone.
+# Grant contents, pull_requests, issues, workflows and actions write, checks,
+# statuses and metadata read, and no administration permission.
+# For renewal, the issuer atomically replaces the token file from a staging
+# file outside the issuer directory on the same filesystem.
 # Authenticated lane GitHub reads and writes require Git 2.46 or newer.
-# A confined lane and its main checkout share one origin URL. GitHub SSH and
-# same-repository HTTPS rewrites are supported. Pushes must select origin.
 # ORCH_LANES_GITHUB_TOKEN_FILE = "/run/user/1000/lanes-app/token"
 
 # --- Validation ---------------------------------------------------------------

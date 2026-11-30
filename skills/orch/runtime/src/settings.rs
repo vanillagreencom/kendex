@@ -52,7 +52,10 @@ pub fn worktree_env() -> &'static [(&'static str, &'static OsStr)] {
 pub const AGENT_RUNTIME_KEY: &str = "ORCH_AGENT_RUNTIME";
 /// The agent-runtime package's wrapper under the project's install.
 pub const AGENT_RUNTIME_DEFAULT: &str = ".agents/skills/agent-runtime/scripts/agent-runtime";
-/// The existing issuer's installation token file for confined local lanes.
+/// The external issuer supplies and renews a lanes App installation token for
+/// the lane's repository alone. It grants contents, pull_requests, issues,
+/// workflows and actions write, checks, statuses and metadata read, and no
+/// administration permission.
 pub const LANE_GITHUB_TOKEN_FILE_KEY: &str = "ORCH_LANES_GITHUB_TOKEN_FILE";
 /// The lanes the fleet cap admits at once: every lane kind but
 /// `claude-cloud`, which the cloud cap bounds.
