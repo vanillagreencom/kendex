@@ -454,6 +454,7 @@ mod tests {
         write_executable(
             &gh,
             r#"#!/bin/sh
+printf '%s\n' "${2%%/pulls\?*}" >> "${0%/*}/requests"
 case "$2" in
   repos/owner/repo/pulls\?*) repo=owner/repo ;;
   repos/other/repo/pulls\?*)
@@ -488,6 +489,8 @@ EOF
 
         let found = landed(&lane, &gh, &items).unwrap();
         assert_eq!(found["T-1"], ["owner/repo#7"]);
+        let requests = fs::read_to_string(checkout.path().join("requests")).unwrap();
+        assert_eq!(requests, "repos/owner/repo\n");
         assert!(landed(&overseer, &gh, &items).is_err());
 
         fs::write(checkout.path().join("connected-access"), "").unwrap();
