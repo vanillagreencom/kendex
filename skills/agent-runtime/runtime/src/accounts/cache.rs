@@ -224,12 +224,23 @@ impl<'a> Key<'a> {
     }
 
     pub(super) fn read(self, path: &Path) -> Option<Record> {
+        self.read_account(path)
+            .filter(|record| record.credential == self.declared)
+    }
+
+    pub(super) fn read_plan_end(self, path: &Path) -> Option<String> {
+        self.read_account(path)?.plan_end().map(str::to_owned)
+    }
+
+    // The declared slot survives token rotation. Only the plan end is
+    // account-wide within that slot. Figures and backoff need the digest.
+    fn read_account(self, path: &Path) -> Option<Record> {
         let text = std::fs::read_to_string(path).ok()?;
         let record: Record = serde_json::from_str(&text).ok()?;
         (record.harness == self.harness
             && record.config_dir == self.dir
-            && record.credential == self.declared)
-            .then_some(record)
+            && record.credential.is_some() == self.declared.is_some())
+        .then_some(record)
     }
 }
 
@@ -354,8 +365,8 @@ pub fn write_figure(
 }
 
 pub(super) fn write_figure_as(path: &Path, key: Key<'_>, usage: Value, now: u64) -> Record {
-    let existing = key.read(path);
-    let plan_end = existing
+    let account = key.read_account(path);
+    let plan_end = account
         .as_ref()
         .and_then(Record::plan_end)
         .filter(|_| {
@@ -366,6 +377,7 @@ pub(super) fn write_figure_as(path: &Path, key: Key<'_>, usage: Value, now: u64)
                 .any(|window| buckets[window.field].is_number())
         })
         .map(str::to_owned);
+    let existing = account.filter(|record| record.credential == key.declared);
     let held = existing.as_ref().and_then(Record::held_fall);
     let (displaced, anchor, rated_from) = existing.map_or((None, None, None), |r| {
         let at = r.figure_at();
@@ -513,13 +525,17 @@ pub(super) fn write_refusal_keeping(
     now: u64,
     keep: bool,
 ) -> Result<(), String> {
-    let existing = key.read(path);
+    let existing = key.read_account(path);
     let plan_end = existing
         .as_ref()
         .and_then(Record::plan_end)
         .map(str::to_owned);
     let kept = existing
-        .filter(|_| keep && refusal.status != PLAN_ENDED && plan_end.is_none())
+        .filter(|record| {
+            keep && record.credential == key.declared
+                && refusal.status != PLAN_ENDED
+                && plan_end.is_none()
+        })
         .and_then(|r| {
             Some((
                 r.figure_at()?,

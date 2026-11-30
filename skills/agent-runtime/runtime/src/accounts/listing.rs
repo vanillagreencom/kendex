@@ -594,20 +594,9 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
             }
         },
     };
-    let declared = declared.map(|file| {
-        let mut digest = Sha256::new();
-        digest.update(file.as_os_str().as_encoded_bytes());
-        digest.update([0]);
-        digest.update(token.as_bytes());
-        digest.finalize().into()
-    });
     let query = UsageQuery {
         harness,
-        key: cache::Key {
-            harness: harness.name(),
-            dir,
-            declared,
-        },
+        key: usage_key(harness, dir, declared, &token),
         token: &token,
         account_id: &account_id,
         renewed,
@@ -847,6 +836,26 @@ struct UsageQuery<'a> {
     renewed: bool,
 }
 
+fn usage_key<'a>(
+    harness: Harness,
+    dir: &'a str,
+    declared: Option<&Path>,
+    token: &str,
+) -> cache::Key<'a> {
+    let declared = declared.map(|file| {
+        let mut digest = Sha256::new();
+        digest.update(file.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        digest.update(token.as_bytes());
+        digest.finalize().into()
+    });
+    cache::Key {
+        harness: harness.name(),
+        dir,
+        declared,
+    }
+}
+
 impl UsageQuery<'_> {
     fn credential_newer(&self, record: &Path) -> bool {
         // The declared credential is checked by its fingerprint in Key::read.
@@ -855,8 +864,7 @@ impl UsageQuery<'_> {
 }
 
 fn cached_plan_end(ctx: &Ctx, key: cache::Key<'_>) -> Option<String> {
-    let record = key.read(&key.path(&ctx.usage_dir))?;
-    record.plan_end().map(str::to_owned)
+    key.read_plan_end(&key.path(&ctx.usage_dir))
 }
 
 /// The account's usage: its fresh figure or live refusal, else a request
@@ -1821,16 +1829,13 @@ mod tests {
     use crate::settings::Judged;
 
     #[test]
-    fn an_ended_plan_survives_usage_backoff_until_a_figure_returns() {
+    fn an_ended_plan_survives_declared_token_rotation_and_backoff_until_a_figure_returns() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let account = root.join(".4claude");
         std::fs::create_dir(&account).unwrap();
-        std::fs::write(
-            account.join(".credentials.json"),
-            r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
-        )
-        .unwrap();
+        let token_file = root.join("declared-token");
+        std::fs::write(&token_file, "first-token").unwrap();
         let dir = account.to_str().unwrap();
         let harness = Harness::Claude;
         let settings = super::super::tests::settings();
@@ -1847,28 +1852,32 @@ mod tests {
         };
         let now = 1_800_000_000;
         let mut ctx = Ctx::new(&env, &settings, now).unwrap();
-        let key = cache::Key::stored(harness.name(), dir);
-        let path = key.path(&ctx.usage_dir);
-        cache::write_refusal(
+        let first = usage_key(harness, dir, Some(&token_file), "first-token");
+        let path = first.path(&ctx.usage_dir);
+        cache::write_refusal_keeping(
             &path,
-            harness.name(),
-            dir,
+            first,
             Refusal {
                 endpoint: "usage".to_owned(),
                 status: PLAN_ENDED.to_owned(),
                 code: Some("403".to_owned()),
                 detail: "profile confirmed the subscription was canceled".to_owned(),
-                expires_at: now,
+                expires_at: now + REFUSAL_WINDOW_S,
             },
             now - 1,
+            true,
         )
         .unwrap();
+        std::fs::write(&token_file, "replacement-token").unwrap();
+        let key = usage_key(harness, dir, Some(&token_file), "replacement-token");
+        assert_eq!(key.path(&ctx.usage_dir), path);
+        assert!(key.read(&path).is_none());
         let answer = refused_answer(
             &mut ctx,
             &UsageQuery {
                 harness,
                 key,
-                token: "fixture",
+                token: "replacement-token",
                 account_id: "",
                 renewed: false,
             },
@@ -1900,7 +1909,7 @@ mod tests {
             if let Some(body) = usage {
                 cache::write_figure_as(&path, key, body, now);
             }
-            let mut raw = measure(&mut ctx, &found, None);
+            let mut raw = measure(&mut ctx, &found, Some(&token_file));
             finish(&ctx, &mut raw, "plan");
             let row = AccountRow::parse(&raw, &settings).unwrap();
             let choose = |req: &PickRequest| {

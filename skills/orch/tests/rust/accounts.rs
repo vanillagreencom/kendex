@@ -4609,6 +4609,94 @@ fn an_explicit_local_request_under_a_fleet_provider_is_judged_on_the_local_listi
 }
 
 #[test]
+fn an_explicit_local_walk_holds_a_provider_plan_end_until_measured_recovery() {
+    let host = "provider-x";
+    let mut world = World::new(&[
+        ("ORCH_LANE_PREFERENCE", "claude@local:fable:high"),
+        ("ORCH_LANE_HOST", host),
+        ("AGENT_RUNTIME_USAGE_TTL", "300"),
+    ]);
+    std::os::unix::fs::symlink(
+        account_fixtures().join("kendex-launch/kendex"),
+        world.path().join("bin/kendex"),
+    )
+    .unwrap();
+    world.write_fleet(Vec::new(), None);
+    world.plant_host_listing(host, &[measured("aclaude", 20, 5)]);
+    let account = world.dir("aclaude");
+    let row = |detail: &str| format!("account={account}\tharness=claude\t{detail}\n");
+    let walk = || {
+        let mut command = world.command();
+        command.args(["lane", "walk", "--fleet", "--lane", &account]);
+        World::reply(command)
+    };
+    let calls = || {
+        world
+            .host_log()
+            .iter()
+            .filter(|line| line.ends_with(" accounts"))
+            .count()
+    };
+    for (stage, cause, reads) in [
+        ("confirmed end", None, 1),
+        ("429 with old usage", None, 1),
+        ("accounts failure", Some("accounts-refused"), 1),
+        ("capabilities failure", Some("host-capabilities-unread"), 0),
+        ("omitted row", None, 1),
+    ] {
+        match stage {
+            "confirmed end" => answer_accounts(&world, host, &row("status=plan_ended\tlanes=7")),
+            "429 with old usage" => answer_accounts(
+                &world,
+                host,
+                &row("status=rate_limited\tweekly-pct=10\tlanes=7"),
+            ),
+            "accounts failure" => world.refuse_accounts(host, 1),
+            "capabilities failure" => world.plant_capabilities(host, "unknown\n"),
+            "omitted row" => {
+                world.plant_capabilities(host, SSH_LINE);
+                answer_accounts(&world, host, "");
+            }
+            _ => unreachable!(),
+        }
+        let before = calls();
+        let result = walk();
+        assert_eq!(calls() - before, reads, "{stage}");
+        assert_eq!(result["answer"], json!("none"), "{stage}: {result}");
+        let skipped = &result["skipped"][0];
+        assert_eq!(skipped["reason"], json!("walled"), "{stage}: {result}");
+        if let Some(cause) = cause {
+            assert_eq!(
+                skipped["cross_repo_lanes"],
+                json!("unread"),
+                "{stage}: {result}"
+            );
+            let diagnostic = skipped["cause"].as_str().unwrap_or_default();
+            assert!(
+                diagnostic.contains(cause) && diagnostic.contains(host),
+                "{stage}: {result}"
+            );
+        }
+        if stage == "429 with old usage" {
+            let named = world.pick(&PickRequest {
+                lane: Some(account.clone()),
+                projected: true,
+                ..claude(None)
+            });
+            assert_eq!(named["answer"], json!("walled"), "{named}");
+            assert_eq!(named["record"]["status"], json!("plan_ended"), "{named}");
+        }
+    }
+
+    answer_accounts(&world, host, &row("status=ok\tweekly-pct=99\tlanes=0"));
+    let recovered = walk();
+    assert_eq!(recovered["answer"], json!("lane"), "{recovered}");
+    let record = &recovered["chosen"]["record"];
+    assert_eq!(record["status"], json!("ok"), "{recovered}");
+    assert_eq!(record["measured_through"], json!("local"), "{recovered}");
+}
+
+#[test]
 fn a_local_walk_without_room_reports_why_the_provider_occupancy_was_unread() {
     for (failure, cause) in [
         ("accounts", Some("accounts-refused")),

@@ -812,52 +812,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_provider_ended_plan_walls_a_named_local_lane_until_provider_usage_returns() {
-        use super::super::{PickAnswer, Roster};
-        let settings = super::super::tests::settings();
-        let dir = "/h/.a";
-        let line = |fields| format!("account={dir}\tharness=claude\tlanes=2\t{fields}");
-        let mut prior = line("status=plan_ended");
-        let req = PickRequest {
-            lane: Some(dir.to_owned()),
-            projected: true,
-            ..PickRequest::new(Harness::Claude)
-        };
-        for (fields, ended) in [
-            ("status=rate_limited\tweekly-pct=10", true),
-            ("status=ok\tobserved-age=0", true),
-            ("status=ok\tweekly-pct=10", false),
-        ] {
-            prior = retain_plan_ends(&prior, line(fields));
-            let (provider, _) = host_through(&prior, host_words);
-            let mut roster = Roster {
-                rows: vec![local(dir, 20, json!([]), None)],
-                provider_failure: None,
-                notes: Vec::new(),
-            };
-            roster.carry_provider_occupancy(&provider, &settings);
-            let answer = pick(
-                &roster.rows,
-                &req,
-                &FleetFacts::default(),
-                &settings,
-                &Judged::of("tokens", Ok(Vec::new())),
-                NOW,
-            );
-            let judged = match (ended, answer) {
-                (true, PickAnswer::Walled(judged)) => {
-                    assert!(judged.retry_at().is_none());
-                    judged
-                }
-                (false, PickAnswer::Lane(judged)) => judged,
-                (_, answer) => panic!("{fields}: {answer:?}"),
-            };
-            assert_eq!(judged.row.plan_ended(), ended);
-            assert_eq!(judged.claims, 2);
-        }
-    }
-
     /// The reset `hours` after [`NOW`].
     fn at(hours: f64) -> String {
         clock::iso_utc(NOW + (hours * 3600.0) as u64)
