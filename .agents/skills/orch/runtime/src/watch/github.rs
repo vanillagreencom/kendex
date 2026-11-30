@@ -36,11 +36,14 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use agent_runtime::clock;
+use agent_runtime::journal::Env;
+use agent_runtime::record::Locking;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
+use crate::ops::store::{self, LanePendingPr, Write as StoreWrite};
 use crate::settings::Settings;
 use crate::state::{self, Lane, LaneStatus};
 use crate::verify::wire::{
@@ -669,19 +672,23 @@ fn merged_at(pull: &Pull, since: Option<u64>) -> Option<u64> {
 
 /// A lane's part in the merged index: its own recorded pull request where
 /// one stands, and the dependency it is parked until.
-struct MergeItem {
+struct MergeItem<'a> {
+    lane: &'a Lane,
     item: String,
     parked: bool,
     /// `<repo>#<n>` of the item's own parked pull request.
     parked_key: Option<String>,
     /// The dependency's `(repo, number)` the record is parked until.
     until: Option<(String, u64)>,
-    /// A record carrying a dependency: its own `(repo, number)`, read by
-    /// number rather than searched.
+    /// A record carrying a dependency: its own repository and any
+    /// recorded pull request number.
     own: Option<(String, Option<u64>)>,
+    /// A relaunch starts a new attempt on the same branch. Earlier merges
+    /// on that branch cannot deliver it.
+    resumed_at: Option<u64>,
 }
 
-fn merge_items(lanes: &[Lane]) -> Vec<MergeItem> {
+fn merge_items(lanes: &[Lane]) -> Vec<MergeItem<'_>> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for lane in lanes.iter().filter(|l| l.status != LaneStatus::Done) {
@@ -714,11 +721,17 @@ fn merge_items(lanes: &[Lane]) -> Vec<MergeItem> {
             Some((repo_of(record)?, record.get("pr").and_then(Value::as_u64)))
         });
         out.push(MergeItem {
+            lane,
             item: lane.item.clone(),
             parked: parked.is_some(),
             parked_key,
             until,
             own,
+            resumed_at: lane
+                .session_since
+                .as_deref()
+                .filter(|_| parked.is_none())
+                .and_then(clock::epoch_secs),
         });
     }
     out
@@ -851,6 +864,8 @@ pub struct Context {
     /// The fleet state file.
     pub fleet: PathBuf,
     pub settings: Settings,
+    pub locking: Locking,
+    pub env: Env,
     /// The merged search's floor (`--since`) as an epoch second and its
     /// ISO form.
     pub since: Option<u64>,
@@ -887,6 +902,7 @@ pub fn register(
     since: Option<String>,
     repos: Vec<String>,
     shared: Shared,
+    store: (Locking, &Env),
 ) -> Result<()> {
     let since_epoch = match since.as_deref() {
         None => None,
@@ -900,6 +916,8 @@ pub fn register(
         body(Context {
             fleet: path.to_path_buf(),
             settings: settings.clone(),
+            locking: store.0,
+            env: store.1.clone(),
             since: since_epoch,
             since_iso: since,
             repos,
@@ -914,7 +932,7 @@ pub fn register(
 /// The lanes and alert verdicts from one fleet snapshot.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the GitHub duty's one read of the fleet record per pass: the lanes its inventories are about and the alert verdicts, which it judges and never writes"
+    reason = "one fleet snapshot supplies the GitHub inventories and alert verdicts. A lane's pending pull request is written through the guarded store transition"
 )]
 fn load_fleet(path: &Path) -> Result<(Vec<Lane>, Vec<Value>)> {
     let mut snapshot = state::load(path)?.ok_or_else(|| {
@@ -1038,7 +1056,7 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
         since_iso: ctx.since_iso.as_deref(),
         now: tick.wall,
     };
-    let read = read(&gh, &inputs, tick.baseline)?;
+    let read = read(&gh, &inputs, tick.baseline, ctx)?;
     let mut produced = read.produced;
     let mut inventory = read.inventory;
     let audits = audit_repositories(&ctx.repos, &ctx.settings);
@@ -1069,11 +1087,19 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
 
 /// The lane inventories: the merged index, the refresh incident, the
 /// main-branch incident and its budget scan.
-pub(crate) fn read(gh: &Gh, inputs: &Inputs, baseline: &Baseline) -> Result<Read> {
+fn read(gh: &Gh, inputs: &Inputs, baseline: &Baseline, ctx: &Context) -> Result<Read> {
     let mut produced = Produced::default();
     let mut inventory = Inventory::default();
     let repos = repositories(inputs.repos, inputs.lanes, inputs.settings);
-    merged(gh, inputs, &repos, baseline, &mut produced, &mut inventory)?;
+    merged(
+        gh,
+        inputs,
+        &repos,
+        baseline,
+        &mut produced,
+        &mut inventory,
+        ctx,
+    )?;
     refresh(gh, inputs, &repos, baseline, &mut produced, &mut inventory)?;
     let budget_absent = main_push(gh, inputs, &repos, baseline, &mut produced, &mut inventory)?;
     budget(gh, &repos, &budget_absent, baseline, &mut produced)?;
@@ -1184,16 +1210,116 @@ pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> Finishe
     }
 }
 
+#[derive(Default)]
+struct OwnMerges {
+    hits: Vec<(u64, String, u64)>,
+    pending: Option<Pull>,
+    replacement: bool,
+}
+
+/// A dependency keeps the lookup in the lane's repository. Once its own
+/// pull request is known, only an unmerged close releases that binding.
+fn dependency_merges(
+    gh: &Gh,
+    entry: &MergeItem<'_>,
+    repo: &str,
+    pr: Option<u64>,
+    since: Option<u64>,
+) -> Result<OwnMerges> {
+    let owner = repo.split('/').next().unwrap_or(repo);
+    if let Some(pr) = pr {
+        let path = format!("repos/{repo}/pulls/{pr}");
+        let pull = gh
+            .object::<Pull>("merged", &path)?
+            .ok_or_else(|| refused("github-read-failed", &[("read", "merged"), ("path", &path)]))?;
+        let replaceable = matches!(entry.lane.status, LaneStatus::Running | LaneStatus::Stopped)
+            && pull.state == "closed"
+            && matches!(pull.merged_at, Nullable::Null);
+        if !replaceable {
+            let hits = merged_at(&pull, since)
+                .filter(|_| lane_own(&pull, &entry.item, owner, Some(pr)))
+                .map(|at| (pull.number, repo.to_owned(), at))
+                .into_iter()
+                .collect();
+            return Ok(OwnMerges {
+                hits,
+                ..OwnMerges::default()
+            });
+        }
+    }
+
+    let Some(resumed_at) = entry.resumed_at else {
+        return Ok(OwnMerges::default());
+    };
+    let running = entry.lane.status == LaneStatus::Running;
+    // Reaching the branch with a recorded number means its unmerged close
+    // released the binding. Judge its replacement even after keep-sandbox.
+    let choose_replacement = running || pr.is_some();
+    let state = if choose_replacement { "all" } else { "closed" };
+    let floor = since.max(Some(resumed_at));
+    let mut hits = Vec::new();
+    let mut open = Vec::new();
+    let mut landed = Vec::new();
+    let mut seen = BTreeSet::new();
+    for pull in branch_pulls(gh, repo, &entry.item, state, "merged")? {
+        if Some(pull.number) == pr
+            || entry
+                .until
+                .as_ref()
+                .is_some_and(|(until_repo, until)| until_repo == repo && *until == pull.number)
+            || !pull.head.branch.eq_ignore_ascii_case(&entry.item)
+            || !matches!(&pull.head.repo, Nullable::Present(head) if head.full_name.eq_ignore_ascii_case(repo))
+            || !lane_own(&pull, &entry.item, owner, None)
+            || !seen.insert(pull.number)
+        {
+            continue;
+        }
+        if pull.state == "open" && choose_replacement {
+            open.push(pull);
+        } else if let Some(at) = merged_at(&pull, floor) {
+            hits.push((pull.number, repo.to_owned(), at));
+            if choose_replacement {
+                landed.push(pull);
+            }
+        }
+    }
+    // An open candidate can still deliver the lane. A merge can deliver it
+    // when it is the only candidate left on the branch after the relaunch.
+    let pending = match (open.len(), landed.len()) {
+        (0, 0) => None,
+        (0, 1) => landed.pop(),
+        (1, _) => {
+            hits.clear();
+            open.pop()
+        }
+        _ => {
+            hits.clear();
+            None
+        }
+    };
+    Ok(OwnMerges {
+        hits,
+        pending: pending.filter(|_| running),
+        replacement: pr.is_some(),
+    })
+}
+
 /// One lane item's own merged pull requests at or after the floor, per
-/// repository, as `(number, repository, merge epoch)`: its recorded pull request by
-/// number where its record carries a dependency, else its head branch and
-/// its mentions.
+/// repository, as `(number, repository, merge epoch)`.
 fn own_merges(
     gh: &Gh,
-    entry: &MergeItem,
+    entry: &MergeItem<'_>,
     repos: &[String],
-    inputs: &Inputs,
-) -> Result<Vec<(u64, String, u64)>> {
+    since: Option<u64>,
+    since_iso: Option<&str>,
+) -> Result<OwnMerges> {
+    if let Some((repo, pr)) = &entry.own {
+        return if repos.contains(repo) {
+            dependency_merges(gh, entry, repo, *pr, since)
+        } else {
+            Ok(OwnMerges::default())
+        };
+    }
     let mut hits: Vec<(u64, String, u64)> = Vec::new();
     for repo in repos {
         let owner = repo.split('/').next().unwrap_or(repo);
@@ -1202,29 +1328,11 @@ fn own_merges(
             .as_deref()
             .and_then(|k| k.strip_prefix(&format!("{repo}#")))
             .and_then(|n| n.parse::<u64>().ok());
-        let pulls: Vec<Pull> = if let Some((own_repo, own_pr)) = &entry.own {
-            if own_repo != repo {
-                continue;
-            }
-            let Some(pr) = own_pr else { continue };
-            let path = format!("repos/{repo}/pulls/{pr}");
-            match gh.object::<Pull>("merged", &path)? {
-                Some(pull) => vec![pull],
-                None => {
-                    return Err(refused(
-                        "github-read-failed",
-                        &[("read", "merged"), ("path", &path)],
-                    ));
-                }
-            }
-        } else {
-            own_pulls(gh, repo, &entry.item, inputs.since_iso)?
-        };
-        for pull in pulls {
+        for pull in own_pulls(gh, repo, &entry.item, since_iso)? {
             if !lane_own(&pull, &entry.item, owner, recorded_pr) {
                 continue;
             }
-            let Some(at) = merged_at(&pull, inputs.since) else {
+            let Some(at) = merged_at(&pull, since) else {
                 continue;
             };
             if !hits.iter().any(|(n, r, _)| *n == pull.number && r == repo) {
@@ -1232,42 +1340,47 @@ fn own_merges(
             }
         }
     }
-    Ok(hits)
+    Ok(OwnMerges {
+        hits,
+        ..OwnMerges::default()
+    })
 }
 
-/// One lane's merged keys (`<repo>#<n>`) as the merged index reads them
-/// ([`own_merges`]) over the repositories this duty reads (`repos` the
-/// watch's `--repo` names), for the tracker's terminal close, which reads
-/// the lane's current merges before it closes the lane whatever `merged`
-/// row a pass of this duty last wrote.
-pub(super) fn merged_keys(
+/// The current delivery for a terminal close. A recorded number still
+/// identifies that delivery until the dependency lookup releases it.
+pub(super) fn merge_for_cycle(
     gh: &Gh,
     lane: &Lane,
     repos: &[String],
     settings: &Settings,
     since: Option<u64>,
     since_iso: Option<&str>,
-    now: u64,
-) -> Result<Vec<String>> {
-    let terminal = BTreeMap::new();
-    let inputs = Inputs {
-        repos,
-        settings,
-        lanes: std::slice::from_ref(lane),
-        terminal: &terminal,
-        verifying: &[],
-        since,
-        since_iso,
-        now,
+) -> Result<Option<(String, u64)>> {
+    let lanes = std::slice::from_ref(lane);
+    let Some(entry) = merge_items(lanes).pop() else {
+        return Ok(None);
     };
-    let repos = repositories(inputs.repos, inputs.lanes, inputs.settings);
-    let mut keys = Vec::new();
-    for entry in merge_items(inputs.lanes) {
-        for (number, repo, _) in own_merges(gh, &entry, &repos, &inputs)? {
-            keys.push(format!("{repo}#{number}"));
-        }
-    }
-    Ok(keys)
+    let repos = repositories(repos, lanes, settings);
+    let found = own_merges(gh, &entry, &repos, since, since_iso)?;
+    let mut hits = found.hits.into_iter();
+    let hit = if found.replacement {
+        hits.next()
+    } else {
+        let recorded = lane
+            .extra
+            .get("parked")
+            .or_else(|| lane.extra.get("pending_pr"))
+            .and_then(|row| Some((row.get("repo")?.as_str()?, row.get("pr")?.as_u64()?)));
+        let repo = lane.repo.as_deref().filter(|repo| !repo.is_empty());
+        hits.find(|(number, key_repo, _)| match (recorded, repo) {
+            (Some((recorded_repo, pr)), _) => {
+                pr == *number && recorded_repo.eq_ignore_ascii_case(key_repo)
+            }
+            (None, Some(repo)) => repo.eq_ignore_ascii_case(key_repo),
+            (None, None) => true,
+        })
+    };
+    Ok(hit.map(|(number, repo, _)| (repo, number)))
 }
 
 /// The merged index: for every
@@ -1286,6 +1399,7 @@ fn merged(
     baseline: &Baseline,
     produced: &mut Produced,
     inventory: &mut Inventory,
+    ctx: &Context,
 ) -> Result<()> {
     let items = merge_items(inputs.lanes);
     let parked_merged =
@@ -1367,7 +1481,24 @@ fn merged(
                 });
             }
         }
-        let hits = own_merges(gh, entry, repos, inputs)?;
+        let OwnMerges { hits, pending, .. } =
+            own_merges(gh, entry, repos, inputs.since, inputs.since_iso)?;
+        if let Some(pull) = pending {
+            let saved = store::run_write(
+                &ctx.fleet,
+                ctx.locking,
+                &ctx.settings.store,
+                &ctx.env,
+                &StoreWrite::LanePendingPr(Box::new(LanePendingPr {
+                    observed: entry.lane.clone(),
+                    pr: pull.number,
+                    head: pull.head.sha,
+                })),
+            )?;
+            if saved["recorded"] == false {
+                continue;
+            }
+        }
         if hits.is_empty() {
             produced.changes.push(Change::Clear {
                 kind: MERGED_ROW.to_owned(),

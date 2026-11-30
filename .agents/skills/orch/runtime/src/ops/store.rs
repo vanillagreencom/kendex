@@ -22,7 +22,7 @@ use agent_runtime::journal::Env;
 
 use crate::error::{Error, Result};
 use crate::settings::StoreSettings;
-use crate::state::{self, Kind};
+use crate::state::{self, Kind, Lane, LaneStatus};
 use crate::watch::lanes::{HandoffReading, handoff_places, handoff_read};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -381,6 +381,13 @@ pub enum StopMode {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct LanePendingPr {
+    pub observed: Lane,
+    pub pr: u64,
+    pub head: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Write {
     Set {
         pointer: String,
@@ -405,6 +412,9 @@ pub enum Write {
         lane: String,
         file: PathBuf,
     },
+    /// The GitHub watch's branch match for the running lane and pending row
+    /// it observed before the read.
+    LanePendingPr(Box<LanePendingPr>),
     Increment {
         pointer: String,
     },
@@ -544,6 +554,41 @@ pub fn run_write(
     )
 }
 
+/// A GitHub read can finish after the watched attempt leaves the lane.
+/// Compare inside the store retry before completing the same pending row.
+fn lane_pending_pr(path: &Path, doc: &mut Document, pull: &LanePendingPr) -> Result<Value> {
+    let observed = &pull.observed;
+    let Some(pending) = observed
+        .extra
+        .get("pending_pr")
+        .filter(|row| row.get("until_pr").and_then(Value::as_u64).is_some())
+    else {
+        return Ok(json!({"recorded": false}));
+    };
+    let current = super::lanes(path, doc)?;
+    if !current
+        .iter()
+        .find(|lane| lane.item == observed.item)
+        .is_some_and(|lane| {
+            lane.status == LaneStatus::Running
+                && observed.status == LaneStatus::Running
+                && observed.session_since.is_some()
+                && lane.session_since == observed.session_since
+                && lane.session_id == observed.session_id
+                && lane.launch == observed.launch
+                && lane.repo == observed.repo
+                && lane.extra.get("pending_pr") == Some(pending)
+        })
+    {
+        return Ok(json!({"recorded": false}));
+    }
+    let mut pending = pending.clone();
+    pending["pr"] = json!(pull.pr);
+    pending["head"] = json!(pull.head);
+    super::lane::merge_lane(path, doc, &observed.item, json!({"pending_pr": pending}))?;
+    Ok(json!({"recorded": true}))
+}
+
 fn transition(
     path: &Path,
     doc: &mut Document,
@@ -563,6 +608,7 @@ fn transition(
         Write::LaneMerge { lane, file } => {
             super::lane::merge_lane(path, doc, lane, one_value(file)?)
         }
+        Write::LanePendingPr(pull) => lane_pending_pr(path, doc, pull),
         Write::Increment { pointer } => increment(path, doc, pointer),
         Write::HeadBudget { kind, head } => head_budget_take(path, doc, store, *kind, head),
         Write::HeadBudgetReset { kind } => head_budget_reset(path, doc, *kind),
@@ -1637,4 +1683,45 @@ pub fn findings_record(
         ));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_pr_requires_the_current_attempt_and_original_wait() {
+        let observed = json!({
+            "item": "KEN-5969", "status": "running", "repo": "o/r",
+            "session_since": "2026-11-28T20:47:00Z", "session_id": "session",
+            "launch": super::super::testing::identity("%1", 123),
+            "pending_pr": {"pr": 1655, "repo": "o/r", "head": "unmerged", "until_pr": 1635}
+        });
+        let pull = LanePendingPr {
+            observed: serde_json::from_value(observed.clone()).unwrap(),
+            pr: 1656,
+            head: "discovered".into(),
+        };
+        for (field, newer) in [
+            ("status", json!("stopped")),
+            ("session_since", json!("2026-11-28T22:00:00Z")),
+            ("session_id", json!("replacement")),
+            ("launch", json!(super::super::testing::identity("%2", 456))),
+            (
+                "pending_pr",
+                json!({"pr": 1657, "repo": "o/r", "head": "another", "until_pr": 1635}),
+            ),
+        ] {
+            let mut lane = observed.clone();
+            lane[field] = newer;
+            let mut doc = json!({"lanes": [lane]}).as_object().unwrap().clone();
+            let before = doc.clone();
+            assert_eq!(
+                lane_pending_pr(Path::new("fleet"), &mut doc, &pull).unwrap()["recorded"],
+                false,
+                "{field}"
+            );
+            assert_eq!(doc, before, "{field}");
+        }
+    }
 }

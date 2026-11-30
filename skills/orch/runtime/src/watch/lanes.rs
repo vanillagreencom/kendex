@@ -1801,7 +1801,10 @@ fn observe_one(
                 format!("{pane_key}|{position:?}|{wake_at}|{}", hash_of(&slice)),
                 note.as_deref(),
             );
-            let reported = prior == format!("{key}|reported");
+            let idle_report = format!("{key}|reported");
+            let merge_key = format!("{key}|merge");
+            let merge_report = format!("{merge_key}|reported");
+            let reported = prior == idle_report || prior == merge_report;
             // A hosted lane's screen between a finished tool call and the
             // next reads the same, so only a local lane's is believed at once.
             let codex_after_turn = obs.lane.harness.as_deref() == Some("codex")
@@ -1828,11 +1831,9 @@ fn observe_one(
             // merged lane whose work is live, whose merge is undated or
             // whose read fails is resumed and moved like an unmerged one.
             let owed = get(wake::RESUME_KIND).is_some() || get(PROVIDER_ROW).is_some();
+            let merge = super::github::finished_merge(pass.baseline, obs.lane);
             let left = (continuation.is_some() || owed)
-                && matches!(
-                    super::github::finished_merge(pass.baseline, obs.lane),
-                    super::github::FinishedMerge::Eligible { .. }
-                )
+                && matches!(merge, super::github::FinishedMerge::Eligible { .. })
                 && hosts.of(obs.lane).ok().is_some_and(|caps| {
                     matches!(hosted::work_left(obs.lane, pass, &caps), Some(Answer::Gone))
                 });
@@ -1844,27 +1845,45 @@ fn observe_one(
                 )
             {
                 if !reported {
-                    out.changes
-                        .push(set("lane-idle", lane, format!("{key}|reported")));
+                    out.changes.push(set("lane-idle", lane, idle_report));
                 }
                 continue_lane(obs, cause, &key, &wakes, pass, out);
                 return reading;
             }
             queue_restack(obs.lane, pass, &wakes, out);
             let continued = left && owed;
-            if reported && !continued {
+            let has_merge = !matches!(merge, super::github::FinishedMerge::None);
+            let already_reported = reported && !continued;
+            // GitHub can first see the merge after this idle line. Mark
+            // the close check separately from the report so only pending
+            // closes retry on an unchanged idle observation.
+            if already_reported && (prior == merge_report || !has_merge) {
                 return reading;
             }
-            out.changes
-                .push(set("lane-idle", lane, format!("{key}|reported")));
-            out.changes.push(clear(wake::RESUME_KIND, lane));
-            out.changes.push(clear(PROVIDER_ROW, lane));
-            out.events.push(Event::IdleAfterReturn {
-                lane: lane.clone(),
-                note,
-            });
-            out.events.extend(payload(bounded_tail(&slice, cap)));
-            hosted::close_finished(obs.lane, pass, hosts, "lane-idle", &key, false, out);
+            let (close_key, report) = if has_merge {
+                (&merge_key, merge_report)
+            } else {
+                (&key, idle_report)
+            };
+            out.changes.push(set("lane-idle", lane, report));
+            if !already_reported {
+                out.changes.push(clear(wake::RESUME_KIND, lane));
+                out.changes.push(clear(PROVIDER_ROW, lane));
+                out.events.push(Event::IdleAfterReturn {
+                    lane: lane.clone(),
+                    note,
+                });
+                out.events.extend(payload(bounded_tail(&slice, cap)));
+            }
+            hosted::close_finished(
+                obs.lane,
+                pass,
+                hosts,
+                "lane-idle",
+                close_key,
+                already_reported,
+                out,
+            );
         }
         // A pass that reads no stopped turn ends a first sighting, which two
         // consecutive idle passes confirm, but never a told one: the told

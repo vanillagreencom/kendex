@@ -1896,10 +1896,8 @@ fn close_terminal_lanes(
     Ok(produced)
 }
 
-/// An ended lane's merge cycle (`ops::cycle`), for the first of the item's
-/// merged pull requests that is the lane's own: the parked or pending pull
-/// request its record names, else one in its repository. The merges are the
-/// merged index's current read for the lane ([`github::merged_keys`]), made
+/// An ended lane's merge cycle (`ops::cycle`) for its own pull request.
+/// The merged index resolves that pull request ([`github::merge_for_cycle`])
 /// before every terminal close whatever `merged` row stands: the item often
 /// ends at the merge, this duty runs before the GitHub duty on the shared
 /// cadence, and a row an earlier pass wrote can name an earlier pull request
@@ -1907,8 +1905,8 @@ fn close_terminal_lanes(
 /// The row rides the close's request and is written with the close when it
 /// confirms, its lines said then; the recorder's notes are said on stderr.
 /// `Ok(None)` is a lane with no merge of its own to record; `Err` is the
-/// cause of a merge read that failed, a merge key that does not parse or a
-/// recorder refusal, which holds the close.
+/// cause of a merge read that failed or a recorder refusal, which holds the
+/// close.
 fn cycle_of(
     ctx: &Context,
     tick: &Tick,
@@ -1916,59 +1914,31 @@ fn cycle_of(
 ) -> std::result::Result<Option<CycleRow>, String> {
     let gh = github::handle(&ctx.gh);
     let since_iso = ctx.since.map(clock::iso_utc);
-    let merged = match github::merged_keys(
+    let own = match github::merge_for_cycle(
         &gh,
         lane,
         &ctx.repos,
         &ctx.settings,
         ctx.since,
         since_iso.as_deref(),
-        tick.wall,
     ) {
-        Ok(keys) => keys,
+        Ok(own) => own,
         Err(e) => return Err(format!("merged-unread {e}")),
     };
-    let repo_of = |v: &serde_json::Value| {
-        v.get("repo")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_ascii_lowercase)
+    let Some((repo, pr)) = own else {
+        return Ok(None);
     };
-    let recorded = lane
-        .extra
-        .get("parked")
-        .or_else(|| lane.extra.get("pending_pr"))
-        .and_then(|p| Some(format!("{}#{}", repo_of(p)?, p.get("pr")?.as_u64()?)));
-    let repo = lane
-        .repo
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .filter(|r| !r.is_empty());
     let cycle_pr = lane
         .extra
         .get("cycle")
         .and_then(|c| c.get("pr"))
         .and_then(serde_json::Value::as_u64);
-    let own = merged.iter().find_map(|key| {
-        let (key_repo, number) = key.rsplit_once('#')?;
-        let mine = match (&recorded, &repo) {
-            (Some(recorded), _) => recorded == key,
-            (None, Some(repo)) => repo == key_repo,
-            (None, None) => true,
-        };
-        mine.then_some((key_repo, number))
-    });
-    let Some((key_repo, number)) = own else {
-        return Ok(None);
-    };
-    if cycle_pr.is_some() && cycle_pr == number.parse().ok() {
+    if cycle_pr == Some(pr) {
         return Ok(None);
     }
-    let Ok(pr) = number.parse::<u64>() else {
-        return Err(format!("pr-unparsed key={key_repo}#{number}"));
-    };
     let delivery = Delivery::Pr {
         pr,
-        repo: Some(key_repo.to_owned()),
+        repo: Some(repo),
     };
     match ops::cycle::recorded(
         &ctx.settings,

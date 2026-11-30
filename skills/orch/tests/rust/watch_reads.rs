@@ -234,6 +234,13 @@ impl World {
         github::Context {
             fleet: self.fleet_path(),
             settings,
+            locking: Locking::FLOCK,
+            env: agent_runtime::journal::Env {
+                now_secs: SINCE_EPOCH,
+                now_nanos: u128::from(SINCE_EPOCH) * 1_000_000_000,
+                nonce: 7,
+                owner: None,
+            },
             since: since.map(|_| SINCE_EPOCH),
             since_iso: since.map(str::to_owned),
             repos: repos.iter().map(|r| (*r).to_owned()).collect(),
@@ -1017,6 +1024,161 @@ const BOTH_PARKED: [(&str, &str, &str); 2] =
     [("KEN-1", "7", "owner/repo"), ("KEN-2", "8", "owner/repo")];
 
 #[test]
+fn a_dependency_only_park_finds_its_own_merge_on_the_relaunched_branch() {
+    if !isolated_row("a_dependency_only_park_finds_its_own_merge_on_the_relaunched_branch") {
+        return;
+    }
+    use BranchRead::{Merged, Open, Superseded};
+    for (recorded, read) in [
+        (None, Merged),
+        (None, Open),
+        (Some(6), Open),
+        (Some(6), Merged),
+        (None, Superseded),
+    ] {
+        relaunched_branch_merge(recorded, read);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BranchRead {
+    Merged,
+    Open,
+    Superseded,
+}
+
+fn relaunched_branch_merge(recorded: Option<u64>, read: BranchRead) {
+    let seen_open = read == BranchRead::Open;
+    let branch = "repos/owner/repo/pulls?state=all&head=owner%3Aken-3&per_page=100&page=1";
+    let mut world = World::new();
+    quiet_github(&mut world);
+    let relaunched_at = "2026-09-20T11:15:00Z";
+    let mut dependency = merged_pull(8, "ken-3");
+    dependency["merged_at"] = json!(relaunched_at);
+    world.gh("repos/owner/repo/pulls/8", json!({"body": dependency}));
+    let mut fleet = world.fleet();
+    fleet["lanes"] = json!([{
+        "item": "KEN-3", "status": "parked", "repo": "owner/repo",
+        "host": "cloud", "launched_at": "2026-09-20T11:00:00Z",
+        "session_since": "2026-09-20T11:00:00Z",
+        "parked": {"until_pr": 8, "until_repo": "owner/repo", "repo": "owner/repo", "head": "parked-head"}
+    }]);
+    world.write_fleet(&fleet);
+    let mut context = world.github_context(
+        world.settings(&[("LINEAR_TEAM", "")]),
+        None,
+        &["owner/repo"],
+        Shared::default(),
+    );
+    let new_attempt = world.dir.path().join("new-attempt.json");
+    if read == BranchRead::Superseded {
+        // Finish the relaunch inside the branch read, before gh returns the
+        // old attempt's merged candidate to the watch.
+        let wrapper = world.dir.path().join("gh-with-relaunch");
+        write_executable(
+            &wrapper,
+            format!(
+                r#"#!/bin/sh
+if [ "${{1-}}" = api ] && [ "${{2-}}" = '{branch}' ]; then
+  mv '{new_attempt}' '{fleet}' || exit 1
+fi
+exec '{gh}' "$@"
+"#,
+                new_attempt = new_attempt.display(),
+                fleet = context.fleet.display(),
+                gh = context.gh.display(),
+            ),
+        );
+        context.gh = wrapper;
+    }
+    let mut body = github::body(context);
+    let clock = FakeClock::new();
+    let mut baseline = Baseline::default();
+    let now = agent_runtime::clock::epoch_secs("2026-09-20T11:30:00Z").unwrap();
+    let parked = pass_as(Duty::GitHub, &mut body, &mut baseline, &clock, now).unwrap();
+    assert_eq!(parked_merged(&parked), [("KEN-3", "8", "owner/repo")]);
+    assert_eq!(baseline.get(github::MERGED_ROW, "KEN-3"), None);
+
+    let mut old_merge = merged_pull(7, "ken-3");
+    old_merge["merged_at"] = json!("2026-09-20T11:10:00Z");
+    let mut own = merged_pull(9, "ken-3");
+    own["head"]["sha"] = json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let mut first_read = own.clone();
+    if seen_open {
+        first_read["state"] = json!("open");
+        first_read["merged_at"] = Value::Null;
+    }
+    let mut candidates = vec![old_merge, dependency];
+    if let Some(number) = recorded {
+        let mut closed = merged_pull(number, "ken-3");
+        closed["merged_at"] = Value::Null;
+        world.gh(
+            &format!("repos/owner/repo/pulls/{number}"),
+            json!({"body": closed}),
+        );
+        candidates.push(closed);
+    }
+    candidates.push(first_read);
+    if !seen_open {
+        world.gh(
+            "repos/owner/repo/pulls?state=closed&head=owner%3Aken-3&per_page=100&page=1",
+            json!({"body": candidates}),
+        );
+    }
+    world.gh(branch, json!({"body": candidates}));
+    // Relaunch moves the park to pending_pr and refreshes session_since.
+    let lane = &mut fleet["lanes"][0];
+    lane.as_object_mut().unwrap().remove("parked");
+    lane["status"] = json!("running");
+    lane["session_since"] = json!(relaunched_at);
+    lane["pending_pr"] = json!({"pr": recorded, "until_pr": 8, "until_repo": "owner/repo",
+        "repo": "owner/repo", "head": "parked-head"});
+    world.write_fleet(&fleet);
+    let newer = (read == BranchRead::Superseded).then(|| {
+        let mut newer = fleet.clone();
+        let lane = &mut newer["lanes"][0];
+        lane["session_since"] = json!("2026-09-20T11:31:00Z");
+        lane["pending_pr"]["pr"] = json!(10);
+        lane["pending_pr"]["head"] = json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        std::fs::write(&new_attempt, newer.to_string()).unwrap();
+        newer
+    });
+    let first = pass_as(Duty::GitHub, &mut body, &mut baseline, &clock, now + 240).unwrap();
+    if let Some(newer) = newer {
+        assert_eq!(world.fleet(), newer);
+        assert!(
+            !first
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Merged { .. }))
+        );
+        assert_eq!(baseline.get(github::MERGED_ROW, "KEN-3"), None);
+        return;
+    }
+    assert_eq!(
+        world.fleet()["lanes"][0]["pending_pr"],
+        json!({"pr": 9, "until_pr": 8, "until_repo": "owner/repo", "repo": "owner/repo",
+            "head": own["head"]["sha"]})
+    );
+    world.gh("repos/owner/repo/pulls/9", json!({"body": own}));
+    let merged = if seen_open {
+        assert!(first.events.is_empty());
+        assert_eq!(baseline.get(github::MERGED_ROW, "KEN-3"), None);
+        pass_as(Duty::GitHub, &mut body, &mut baseline, &clock, now + 480).unwrap()
+    } else {
+        first
+    };
+    assert_eq!(rendered(&merged), ["EVENT merged 9 ken-3 owner/repo"]);
+    let merge_at = agent_runtime::clock::epoch_secs("2026-09-20T11:20:00Z").unwrap();
+    assert_eq!(
+        baseline.get(github::MERGED_ROW, "KEN-3"),
+        Some(format!("owner/repo#9@{merge_at}").as_str())
+    );
+    let standing = pass_as(Duty::GitHub, &mut body, &mut baseline, &clock, now + 720).unwrap();
+    assert!(standing.events.is_empty());
+}
+
+#[test]
 fn parked_merges_fall_back_to_github_only_without_a_linear_team() {
     if !isolated_row("parked_merges_fall_back_to_github_only_without_a_linear_team") {
         return;
@@ -1664,6 +1826,8 @@ fn timeline_seven() -> Value {
 /// - a held refused close whose record carries the cycle already: the pass
 ///   records nothing again and reads no timeline;
 /// - a local stopped lane, its merge found in its repository;
+/// - a stopped lane that keeps the closed, unmerged pull request from its
+///   dependency wait, with a replacement merge heard by both duties;
 /// - a released Linear lane, whose record names no `repo` (`main`'s launch
 ///   recorded none for it), read ended first: its merge is found in the
 ///   watch's `--repo` names, the repositories the GitHub duty reads;
@@ -1705,6 +1869,14 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
         ),
         ("a local stopped lane", false, None, seven, false, false),
         (
+            "a stopped lane's replacement",
+            true,
+            None,
+            seven,
+            false,
+            false,
+        ),
+        (
             "a lane with no repo, read ended first",
             true,
             None,
@@ -1723,6 +1895,15 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
     ] {
         let mut world = World::new();
         let mut lane = cycle_lane(&world, hosted);
+        let replacement = case == "a stopped lane's replacement";
+        let pending = json!({"pr": 5, "repo": "owner/repo", "head": "old-head",
+            "until_pr": 6, "until_repo": "owner/repo"});
+        if replacement {
+            // keep-sandbox stops the attempt with its pending row intact.
+            lane["status"] = json!("stopped");
+            lane.as_object_mut().unwrap().remove("parked");
+            lane["pending_pr"] = pending.clone();
+        }
         let notice = case == "a hosted stopped lane's last notice";
         if notice {
             lane["status"] = json!("stopped");
@@ -1767,6 +1948,44 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
             json!({"body": {"total_count": 0, "incomplete_results": false, "items": []}}),
         );
         world.gh("graphql number=7 cursor=", timeline_seven());
+        if replacement {
+            let mut closed = merged_pull(5, "ken-1");
+            closed["merged_at"] = Value::Null;
+            let dependency = merged_pull(6, "ken-1");
+            world.gh("repos/owner/repo/pulls/5", json!({"body": closed}));
+            world.gh("repos/owner/repo/pulls/6", json!({"body": dependency}));
+            world.gh(
+                "repos/owner/repo/pulls?state=all&head=owner%3Aken-1&per_page=100&page=1",
+                json!({"body": [closed, dependency, merged_pull(7, "ken-1")]}),
+            );
+            let mut github = github::body(world.github_context(
+                world.settings(&[]),
+                None,
+                &["owner/repo"],
+                Shared::default(),
+            ));
+            let mut merged_index = Baseline::default();
+            let first = pass_as(
+                Duty::GitHub,
+                &mut github,
+                &mut merged_index,
+                &FakeClock::new(),
+                SINCE_EPOCH + 1000,
+            )
+            .unwrap();
+            assert_eq!(
+                rendered(&first),
+                ["EVENT merged 7 ken-1 owner/repo"],
+                "{case}"
+            );
+            let at = agent_runtime::clock::epoch_secs("2026-09-20T11:20:00Z").unwrap();
+            assert_eq!(
+                merged_index.get(github::MERGED_ROW, "KEN-1"),
+                Some(format!("owner/repo#7@{at}").as_str()),
+                "{case}"
+            );
+            assert_eq!(world.fleet()["lanes"][0]["pending_pr"], pending, "{case}");
+        }
         installed_cycle_recorder(&world);
         let clock = FakeClock::new();
         let settings = world.settings(&[]);
