@@ -371,6 +371,30 @@ pub struct Operation<'a> {
 }
 
 impl<'a> Operation<'a> {
+    /// Find the pinned Git's native helper directory before projecting the
+    /// lane's executables. An inherited GIT_EXEC_PATH must not select it.
+    pub fn git_exec_path(&self, git: &Path, path: &std::ffi::OsStr) -> Option<PathBuf> {
+        let output = crate::host::run_tagged_alone(
+            "grant-github-dispatch",
+            "git",
+            git,
+            "exec-path",
+            &["--exec-path"],
+            crate::host::Place {
+                cwd: None,
+                env: &[("PATH", path)],
+            },
+            Duration::from_secs(10),
+        )
+        .ok()?;
+        let directory = Path::new(
+            std::str::from_utf8(&output.stdout)
+                .ok()?
+                .trim_end_matches('\n'),
+        );
+        (output.status.success() && directory.is_absolute()).then(|| directory.to_path_buf())
+    }
+
     /// Open the handle on `intent`: the recorded set where one stands, else
     /// the set `bootstrap` names, written at once.
     pub fn open(

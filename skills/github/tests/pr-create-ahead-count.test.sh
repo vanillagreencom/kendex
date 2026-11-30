@@ -208,29 +208,49 @@ assert_contains "$out" "Commits-ahead: base=main count=3 source=local" \
 git -C "$CLONE" remote set-url origin "$ORIGIN"
 cat >"$TMP_ROOT/refusing-git" <<'STUB'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "$REFUSED_GIT_READ" && "${2:-}" != --get-url ]]; then
-  echo 'github-lane-auth: refused=token-unreadable' >&2
-  exit 1
-fi
+case "${1:-}" in
+  fetch|ls-remote)
+    if [[ "${2:-}" != --get-url ]]; then
+      printf '%s\n' "$1" >>"$SAFETY_READ_LOG"
+      if [[ "$1" == "$REFUSED_GIT_READ" ]]; then
+        echo 'github-lane-auth: refused=token-unreadable' >&2
+        exit 1
+      fi
+    fi ;;
+esac
 exec "$REAL_GIT" "$@"
 STUB
-chmod +x "$TMP_ROOT/refusing-git"
+cat >"$TMP_ROOT/safety-gh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s %s\n' "$1" "$2" >>"$SAFETY_API_LOG"
+if [[ "$1 $2" == 'api installation/repositories' ]]; then
+  echo 1
+  exit 0
+fi
+exit 4
+STUB
+chmod +x "$TMP_ROOT/refusing-git" "$TMP_ROOT/safety-gh"
 printf 'ghs_synthetic-pr-safety\n' >"$TMP_ROOT/pr-app"
-for read in fetch ls-remote; do
+while IFS='|' read -r read expected; do
+  : >"$TMP_ROOT/safety-reads"
+  : >"$TMP_ROOT/safety-api"
   status=0
   out="$(
     cd "$CLONE"
     REAL_GIT="$(command -v git)" || exit 1
     export REAL_GIT REFUSED_GIT_READ="$read"
-    gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$read" "$TMP_ROOT/refusing-git" "$TMP_ROOT/bin/gh" "$TMP_ROOT/pr-app" || exit 1
+    export SAFETY_READ_LOG="$TMP_ROOT/safety-reads" SAFETY_API_LOG="$TMP_ROOT/safety-api"
+    gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$read" "$TMP_ROOT/refusing-git" "$TMP_ROOT/safety-gh" "$TMP_ROOT/pr-app" || exit 1
     "$PR_CREATE" --base main --dry-run 2>&1
   )" || status=$?
   assert_eq "$status" "1" "confined PR safety stops when $read refuses"
   assert_contains "$out" "github-lane-auth: refused=token-unreadable" "$read keeps the typed refusal"
-  held=held
-  if [[ "$out" == *"Branch not pushed"* || "$out" == *"Would create PR"* ]]; then held=continued; fi
-  assert_eq "$held" held "$read does not pass safety on stale or missing refs"
-done
+  assert_eq "$(paste -sd ',' "$TMP_ROOT/safety-reads")" "$expected" "$read stops further remote Git reads"
+  assert_eq "$(cat "$TMP_ROOT/safety-api")" "" "$read stops before the successful installation probe"
+done <<'ROWS'
+fetch|fetch
+ls-remote|fetch,ls-remote
+ROWS
 
 echo
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"

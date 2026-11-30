@@ -1562,7 +1562,7 @@ for candidate_case in first tracked explicit-upstream head-mismatch stale-base u
   fi
 done
 
-echo "=== a confined App refusal holds publication ==="
+echo "=== confined publication distinguishes native and GitHub bases ==="
 build confined-policy-refusal pair rules-fail advance fix
 printf 'ghs_synthetic-worktree-policy\n' >"$ROOT/projected"
 cat >"$ROOT/bin/lane-gh" <<'STUB'
@@ -1576,16 +1576,29 @@ STUB
 chmod +x "$ROOT/bin/lane-gh"
 original_head="$(git -C "$WT" rev-parse HEAD)"
 original_remote="$(remote_oid origin)"
-rc=0
-(
+confined_push() (
   cd "$MAIN"
-  gh_stub_lane_bind "$ROOT/kendex-lane-github" "$(command -v git)" "$ROOT/bin/lane-gh" "$ROOT/projected" || exit 1
+  gh_stub_lane_bind "$ROOT/kendex-lane-github-$1" "$(command -v git)" "$ROOT/bin/lane-gh" "$ROOT/projected" || exit 1
   WORKTREE_DEFAULT_BRANCH=main "$WORKTREE_SCRIPT" push "$WT" --set-upstream
-) >"$ROOT/out" 2>"$ROOT/err" || rc=$?
+)
+native_origin="$(git -C "$MAIN" remote get-url origin)"
+github_origin=https://github.com/fixture/repo.git
+git -C "$MAIN" config "url.$native_origin.insteadOf" "$github_origin"
+git -C "$MAIN" remote set-url origin "$github_origin"
+rc=0
+confined_push github >"$ROOT/out" 2>"$ROOT/err" || rc=$?
 assert_eq "$rc" 1 "confined policy refusal stops the actual worktree push"
 assert_eq "$(grep -cF 'Resource not accessible by integration (HTTP 403)' "$ROOT/err")" 1 "worktree push reports the App refusal"
 assert_eq "$(grep -c '^worktree-push-base-policy-unreadable:' "$ROOT/err")" 1 "worktree push names the unreadable policy"
 assert_eq "$(git -C "$WT" rev-parse HEAD)|$(remote_oid origin)" "$original_head|$original_remote" "App refusal leaves both tips as they were"
+
+git -C "$MAIN" remote set-url origin "$native_origin"
+rc=0
+confined_push native >"$ROOT/out" 2>"$ROOT/err" || rc=$?
+rebased_head="$(git -C "$WT" rev-parse HEAD)"
+behind="$(git -C "$WT" rev-list --count HEAD..origin/main)"
+assert_eq "$rc|$behind|$(remote_oid origin)" "0|0|$rebased_head" "the same confined branch rebases and publishes through a native origin"
+assert_eq "$(grep -cF 'Resource not accessible by integration' "$ROOT/err")" 0 "native publication never asks for GitHub policy"
 
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

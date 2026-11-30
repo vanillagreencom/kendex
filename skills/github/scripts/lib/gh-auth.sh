@@ -804,6 +804,22 @@ _kendex_github_lane_push_url() {
   fi
 }
 
+# Git 2.46 can ask the lane's helper before libcurl consults ambient netrc.
+_kendex_github_lane_git_requires_proactive_auth() {
+  local version found=unknown
+  version="$(git version)" || return
+  if [[ "$version" =~ ^git\ version\ ([0-9]+)\.([0-9]+) ]] &&
+    (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 46) ))
+  then
+    return 0
+  fi
+  if [[ "$version" =~ ^git\ version\ ([0-9]+\.[0-9]+(\.[0-9]+)?) ]]; then
+    found="${BASH_REMATCH[1]}"
+  fi
+  printf 'github-lane-auth: refused=git-proactive-auth-unavailable found-git=%s required-git=2.46\n' "$found" >&2
+  return 1
+}
+
 # Preserve Git's working directory and command-scope config for every lookup.
 _kendex_github_lane_git() (
   unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
@@ -917,9 +933,9 @@ _kendex_github_lane_git() (
     locations=(${fetch_locations[@]+"${fetch_locations[@]}"})
   fi
 
-  local identity url urls raw raw_url canon before after selected explicit index=0 github=0 other=0
+  local identity url urls raw raw_url canon before after selected explicit convert slot index=0 github=0 other=0
   local public_url='(^|[@/])([Ss][Ss][Hh]\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]\.?[:/]'
-  local -a lookup=() named_lookup=() canonical=()
+  local -a lookup=() named_lookup=() canonical=() retained=()
   # clone treats its operand as a URL, even when run inside a checkout.
   for target in ${targets[@]+"${targets[@]}"}; do
     position="${locations[index]:--1}"
@@ -935,7 +951,13 @@ _kendex_github_lane_git() (
     if [[ "$verb" != clone ]] && git ${prefix[@]+"${prefix[@]}"} "${named_lookup[@]}" >/dev/null 2>&1; then
       explicit=0
       lookup=("${named_lookup[@]}")
-      raw="$(git ${prefix[@]+"${prefix[@]}"} config --get-all "remote.$target.url")" || raw=""
+      raw=""
+      if [[ "$verb" == push ]]; then
+        raw="$(git ${prefix[@]+"${prefix[@]}"} config --get-all "remote.$target.pushurl")" || raw=""
+      fi
+      if [[ -z "$raw" ]]; then
+        raw="$(git ${prefix[@]+"${prefix[@]}"} config --get-all "remote.$target.url")" || raw=""
+      fi
     else
       raw="$target"
     fi
@@ -948,28 +970,29 @@ _kendex_github_lane_git() (
       echo 'github-lane-auth: refused=remote-unreadable' >&2
       return 1
     fi
-    canonical=()
+    canonical=() retained=()
+    convert=0
     while IFS= read -r url; do
       [[ -n "$url" ]] || continue
       status=0
       identity="$(kendex_github_url_candidate "$url" 2>/dev/null)" || status=$?
       case "$status:$identity" in
         0:github.com/*)
-          github=1
           case "$url" in
             http://*|git://*|https://*@*)
               echo 'github-lane-auth: refused=unsafe-remote' >&2
               return 1 ;;
           esac
+          if [[ "$github" -eq 0 ]]; then
+            _kendex_github_lane_git_requires_proactive_auth || return
+            github=1
+          fi
           canon="https://$identity.git"
           raw_url="${raw%%$'\n'*}"
-          if [[ "$explicit" -eq 0 && "$verb" == push ]]; then
-            # The empty entry clears the configured multivar before the
-            # canonical push URLs disable pushInsteadOf for this remote.
-            [[ -n "${canonical[0]+x}" ]] || rewrites+=(-c "remote.$target.pushurl=")
-            rewrites+=(-c "remote.$target.pushurl=$canon")
-          elif [[ "$url" != "$canon" || ( "$explicit" -eq 1 && "$verb" == push && "$target" != "$canon" ) ]]; then
-            if [[ "$explicit" -eq 1 && "$position" -ge 0 ]]; then
+          if [[ "$url" != "$canon" ]]; then
+            if [[ "$explicit" -eq 0 && "$verb" == push ]]; then
+              convert=1
+            elif [[ "$explicit" -eq 1 && "$position" -ge 0 ]]; then
               # A command-scope alias can already own this entire operand.
               # Replace the URL operand and check its actual rewrite, while
               # preserving the names of configured remotes for Git tracking.
@@ -983,8 +1006,10 @@ _kendex_github_lane_git() (
               [[ -n "$raw_url" ]] || return 1
               rewrites+=(-c "url.$canon.insteadOf=$raw_url")
             fi
+            raw_url=""
           fi
           canonical+=("$canon")
+          retained+=("$raw_url")
           ;;
         0:*) other=1 ;;
         1:)
@@ -1007,6 +1032,21 @@ _kendex_github_lane_git() (
       return 1
     fi
     if [[ -n "${canonical[0]+x}" ]]; then
+      if [[ "$convert" -eq 1 ]]; then
+        # Override the push URLs only when the effective set needs conversion.
+        # A working alias can keep its spelling when it resolves the same
+        # without pushInsteadOf, which explicit push URLs disable.
+        rewrites+=(-c "remote.$target.pushurl=")
+        for slot in "${!canonical[@]}"; do
+          canon="${canonical[slot]}" raw_url="${retained[slot]}"
+          if [[ -n "$raw_url" ]] &&
+            after="$(git ${prefix[@]+"${prefix[@]}"} ls-remote --get-url -- "$raw_url" 2>/dev/null)" && [[ "$after" == "$canon" ]]
+          then
+            canon="$raw_url"
+          fi
+          rewrites+=(-c "remote.$target.pushurl=$canon")
+        done
+      fi
       before="$(printf '%s\n' "${canonical[@]}")"
       if [[ "$verb" == push && "$explicit" -eq 1 ]]; then
         after="$(_kendex_github_lane_push_url "$selected" ${prefix[@]+"${prefix[@]}"} ${rewrites[@]+"${rewrites[@]}"} 2>/dev/null)" || after=""
@@ -1024,20 +1064,6 @@ _kendex_github_lane_git() (
     return
   fi
 
-  # Git 2.46 added proactive auth. Older Git can try libcurl's ambient
-  # netrc before asking the only helper this route allows.
-  local version
-  version="$(git version)" || return
-  if ! [[ "$version" =~ ^git\ version\ ([0-9]+)\.([0-9]+) ]] ||
-    (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 46) ))
-  then
-    local found=unknown
-    if [[ "$version" =~ ^git\ version\ ([0-9]+\.[0-9]+(\.[0-9]+)?) ]]; then
-      found="${BASH_REMATCH[1]}"
-    fi
-    printf 'github-lane-auth: refused=git-proactive-auth-unavailable found-git=%s required-git=2.46\n' "$found" >&2
-    return 1
-  fi
   local http_config value
   local http_scope='^http\..+\.(cookiefile|emptyauth|extraheader|followredirects|proactiveauth)$'
   status=0
@@ -1055,7 +1081,7 @@ _kendex_github_lane_git() (
     esac
     auth+=(-c "$key=$value")
   done <<<"$http_config"
-  GIT_ASKPASS=false GIT_TERMINAL_PROMPT=0 git ${prefix[@]+"${prefix[@]}"} ${rewrites[@]+"${rewrites[@]}"} "${auth[@]}" "${operation[@]}"
+  GIT_TRACE_REDACT=1 GIT_ASKPASS=false GIT_TERMINAL_PROMPT=0 git ${prefix[@]+"${prefix[@]}"} ${rewrites[@]+"${rewrites[@]}"} "${auth[@]}" "${operation[@]}"
 )
 
 kendex_github_git() {

@@ -167,19 +167,32 @@ ROWS
 git -C "$WT" checkout -q issue-42
 rm -f -- "$WT/.git/kendex-base-policy"
 
-# A cached queue policy cannot satisfy a required read after App refusal.
+# The same working transport stays native when the configured origin is
+# local. A GitHub origin instead requires the current policy over its cache.
 git -C "$WT" checkout -q queue-case
 printf 'main queue\n' >"$WT/.git/kendex-base-policy"
 printf 'ghs_synthetic-base-reader\n' >"$TMP_ROOT/projected"
+confined_read() (
+  gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$1" "$(command -v git)" "$TMP_ROOT/bin/gh" "$TMP_ROOT/projected" || exit 1
+  STUB_RULES=refused WORKTREE_DEFAULT_BRANCH=main "$BF" "$WT"
+)
 code=0
-out="$(
-  gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github" "$(command -v git)" "$TMP_ROOT/bin/gh" "$TMP_ROOT/projected" || exit 1
-  STUB_RULES=refused WORKTREE_DEFAULT_BRANCH=main "$BF" "$WT" 2>"$TMP_ROOT/err"
-)" || code=$?
+out="$(confined_read native 2>"$TMP_ROOT/err")" || code=$?
+assert_eq "$code|$(jq -r '[.policy, .reading, .fresh] | join(" ")' <<<"$out")" "4|no-queue behind false" \
+  "a confined native base is stale after a successful fetch"
+assert_eq "$(cat "$TMP_ROOT/err")" "" "a configured local origin never asks the GitHub policy reader"
+
+github_origin=https://github.com/fixture/repo.git
+git -C "$WT" config "url.$ORIGIN.insteadOf" "$github_origin"
+git -C "$WT" remote set-url origin "$github_origin"
+code=0
+out="$(confined_read github 2>"$TMP_ROOT/err")" || code=$?
 err="$(cat "$TMP_ROOT/err")"
 assert_eq "$code|$out" "1|" "confined policy refusal yields no stale or fresh result"
 assert_contains "$err" "Resource not accessible by integration (HTTP 403)" "base freshness preserves the App refusal"
 assert_contains "$err" "base-freshness: policy-unreadable ref=origin/main" "base freshness names the unreadable policy"
+git -C "$WT" remote set-url origin "$ORIGIN"
+git -C "$WT" config --unset-all "url.$ORIGIN.insteadOf"
 git -C "$WT" checkout -q issue-42
 rm -f -- "${WT:?}/.git/kendex-base-policy"
 

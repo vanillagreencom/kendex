@@ -15676,6 +15676,15 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
     let cwd = world.linked_worktree("gh-proof");
     let remote = cwd.join("tmp/push-proof.git");
     git(&cwd, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+    git(
+        &cwd,
+        &[
+            "push",
+            "-q",
+            remote.to_str().unwrap(),
+            "HEAD:refs/heads/main",
+        ],
+    );
     let git_exec = cwd.join("tmp/transport");
     std::fs::create_dir(&git_exec).unwrap();
     write_executable(
@@ -15690,7 +15699,7 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
     let native_git = String::from_utf8(native_git.stdout).unwrap();
     write_executable(
         &world.runner.tools.as_ref().unwrap().join("git"),
-        &format!(
+        format!(
             "#!/bin/sh\nif [ \"${{1:-}}\" = --exec-path ]; then echo '{exec_dir}'; exit 0; fi\nexport GIT_EXEC_PATH=\"${{GIT_EXEC_PATH:-{exec_dir}}}\"\nexec '{native}' \"$@\"\n",
             exec_dir = git_exec.display(),
             native = native_git.trim()
@@ -15700,8 +15709,8 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
         "GIT_EXEC_PATH".into(),
         "/fixture-ignored-at-discovery".into(),
     ));
-    // Git's remote-helper connect protocol carries the actual receive-pack
-    // session only after the fixture authorizes this push.
+    // Worktree's lease and base fetch, and the push itself, run pack
+    // sessions only after the fixture accepts the current credential.
     write_executable(
         &git_exec.join("git-remote-https"),
         r#"#!/bin/sh
@@ -15712,19 +15721,25 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
         test -z "$(git config --get-urlmatch http.extraheader "$2")"
         IFS= read -r request && test "$request" = capabilities
         printf 'connect\n\n'
-        IFS= read -r request && test "$request" = 'connect git-receive-pack'
+        IFS= read -r request
+        case "$request" in
+          'connect git-receive-pack') service=receive-pack ;;
+          'connect git-upload-pack') service=upload-pack ;;
+          *) exit 4 ;;
+        esac
         credentials=$(printf 'url=%s\n\n' "$2" | git credential fill)
         password=$(printf '%s\n' "$credentials" | sed -n 's/^password=//p')
-        test "$password" = "$(cat tmp/expected-app)" || exit 3
+        test "$password" = "$(cat "$PROBE_REPO_AUTH_FILE")" || exit 3
         printf '\n'
-        exec git receive-pack tmp/push-proof.git
+        exec git "$service" "$PROBE_BARE_REMOTE"
         "#,
     );
     git(
         &cwd,
         &[
-            "config",
-            "remote.origin.url",
+            "remote",
+            "add",
+            "origin",
             "https://github.com/test/lane.git",
         ],
     );
@@ -15764,16 +15779,6 @@ printf accepted >tmp/hook-verdict
     );
     let head = git(&cwd, &["rev-parse", "HEAD"]);
     let branch = git(&cwd, &["branch", "--show-current"]);
-    git(&cwd, &["config", "remote.pushDefault", "repair"]);
-    git(
-        &cwd,
-        &[
-            "config",
-            "remote.repair.url",
-            "ssh://git@ssh.github.com:443/owner/repo.git",
-        ],
-    );
-    git(&cwd, &["config", "push.default", "current"]);
     let pr_fixtures = cwd.join("tmp/pr-fixtures");
     std::fs::create_dir(&pr_fixtures).unwrap();
     let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/rust/fixtures/gh");
@@ -15811,6 +15816,21 @@ printf accepted >tmp/hook-verdict
         .join("../../github/scripts/git-https-auth")
         .canonicalize()
         .unwrap();
+    let worktree = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../worktree/scripts/worktree")
+        .canonicalize()
+        .unwrap();
+    let repair_record = item_record(&cwd.join("tmp/repair-state"), "KEN-G");
+    std::fs::write(
+        &repair_record,
+        json!({"issue_id": "KEN-G", "worktree": cwd}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        cwd.join("tmp/repair-request.json"),
+        json!({"op": "record-push", "mode": "branch", "worktree": cwd}).to_string(),
+    )
+    .unwrap();
     let issuer = world.dir.path().join("rt/lanes-app/token");
     std::fs::write(cwd.join("tmp/expected-app"), LANES_APP_FIXTURE).unwrap();
     let launcher_auth = world.dir.path().join("launcher-auth");
@@ -15830,6 +15850,7 @@ printf accepted >tmp/hook-verdict
             if ! touch "$(dirname "$ORCH_LANE_GH_TOKEN_FILE")/write-probe" 2>/dev/null; then echo projection=read-only; fi
             test -s "$CLAUDE_CONFIG_DIR/.credentials.json" && echo native-seat=readable
             export PROBE_REPO_AUTH_FILE="$PWD/tmp/expected-app"
+            export PROBE_BARE_REMOTE="$PWD/tmp/push-proof.git"
             exec_dir="$XDG_RUNTIME_DIR/kendex-lane-github/programs/git-exec"
             alias_path=$(git -c 'alias.dispatch-probe=!git rev-parse --verify HEAD >/dev/null && command -v git' dispatch-probe)
             test "$alias_path" = "$exec_dir/git" &&
@@ -15858,8 +15879,9 @@ printf accepted >tmp/hook-verdict
             result() {{
                 printf '%s' "$2" > "tmp/$1.tmp" && mv "tmp/$1.tmp" "tmp/$1"
             }}
-            PATH="$PWD/tmp/transport:$PATH" publish credential-proof && echo push=accepted
+            PATH="$PWD/tmp/transport:$PATH" publish '{branch}' && echo push=accepted
             test "$(cat tmp/hook-verdict)" = accepted && echo hook=accepted
+            verify_pr >tmp/first-pr-answer && echo first-pr=accepted
             (
                 wait_for_host tmp/want-rotation || exit 1
                 if publish refused; then result refusal accepted; else result refusal refused; fi
@@ -15867,7 +15889,14 @@ printf accepted >tmp/hook-verdict
                 if env -u GH_REPO -u GITHUB_REPOSITORY gh repo view >tmp/repo-answer &&
                     grep -qx fixture/lane tmp/repo-answer; then result gh accepted; else result gh refused; fi
                 verify_pr >tmp/pr-answer && result gate done
-                if GH_TOKEN=synthetic-ambient git -C "$PWD" push; then result repair accepted; else result repair refused; fi
+                if git -c user.email=fixture@example.com -c user.name=fixture commit --allow-empty -qm 'fix(KEN-G): repair fixture' &&
+                    GH_TOKEN=synthetic-ambient WORKTREE_CLI='{worktree}' WORKTREE_DEFAULT_BRANCH=main \
+                    '{runtime}' --no-private-env --state-dir "$PWD/tmp/repair-state" \
+                    op --item KEN-G --request "$PWD/tmp/repair-request.json" >tmp/repair-answer; then
+                    result repair accepted
+                else
+                    result repair refused
+                fi
                 wait_for_host tmp/removal-published || exit 1
                 if GH_TOKEN=synthetic-ambient gh repo view >tmp/missing-gh.out 2>tmp/missing-gh.err; then
                     result missing-gh accepted
@@ -15880,6 +15909,7 @@ printf accepted >tmp/hook-verdict
             "#,
             issuer = issuer.display(),
             wrapper = wrapper.display(),
+            worktree = worktree.display(),
             runtime = binary().display(),
         ),
     );
@@ -15899,6 +15929,7 @@ printf accepted >tmp/hook-verdict
         "native-seat=readable",
         "push=accepted",
         "hook=accepted",
+        "first-pr=accepted",
         "alias=dispatch",
         "exec-override=refused",
     ] {
@@ -15907,7 +15938,8 @@ printf accepted >tmp/hook-verdict
             "{result}: {probe}"
         );
     }
-    assert_eq!(git(&remote, &["rev-parse", "credential-proof"]), head);
+    let remote_branch = format!("refs/heads/{branch}");
+    assert_eq!(git(&remote, &["rev-parse", &remote_branch]), head);
     assert!(!cwd.join("tmp/exec-bypass").exists());
     let await_status = |name: &str| {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -15943,14 +15975,20 @@ printf accepted >tmp/hook-verdict
     let gate = |name: &str| -> Value {
         serde_json::from_slice(&std::fs::read(cwd.join("tmp").join(name)).unwrap()).unwrap()
     };
-    let verified = gate("pr-answer");
-    assert_eq!(verified["result"]["head"], head, "{verified}");
-    assert_eq!(verified["result"]["verdict"], "pass", "{verified}");
+    for file in ["first-pr-answer", "pr-answer"] {
+        let verified = gate(file);
+        assert_eq!(verified["result"]["head"], head, "{verified}");
+        assert_eq!(verified["result"]["verdict"], "pass", "{verified}");
+    }
     assert_eq!(await_status("repair"), "accepted");
-    assert_eq!(
-        git(&remote, &["rev-parse", &format!("refs/heads/{branch}")]),
-        head
-    );
+    let repair = gate("repair-answer");
+    assert_eq!(repair["result"]["push"]["status"], "confirmed", "{repair}");
+    let repaired_head = git(&cwd, &["rev-parse", "HEAD"]);
+    assert_ne!(repaired_head, head);
+    assert_eq!(git(&remote, &["rev-parse", &remote_branch]), repaired_head);
+    let record: Value = serde_json::from_slice(&std::fs::read(repair_record).unwrap()).unwrap();
+    assert_eq!(record["push_attempt"]["state"], "confirmed", "{record}");
+    assert_eq!(record["push_attempt"]["head"], repaired_head, "{record}");
     let hidden = world.dir.path().join("rt/issuer-removed");
     std::fs::rename(&issuer, &hidden).unwrap();
     std::fs::write(cwd.join("tmp/removal-published"), "").unwrap();
@@ -16044,6 +16082,29 @@ fn a_confined_launch_requires_the_runtime_directory_and_app_token_file() {
         report["intent"]["observation"]["cause"], "grant-runtime-overlap",
         "{report}"
     );
+
+    let competing_git = world.runner.tools.as_ref().unwrap().join("git");
+    for (item, original) in [
+        ("KEN-GIR", world.dir.path().join("rt")),
+        ("KEN-GAR", world.dir.path().to_path_buf()),
+    ] {
+        let exec_alias = world.dir.path().join(item);
+        std::os::unix::fs::symlink(original, &exec_alias).unwrap();
+        write_executable(
+            &competing_git,
+            format!(
+                "#!/bin/sh\nif [ \"${{1:-}}\" = --exec-path ]; then printf '%s\\n' '{}'; exit 0; fi\nPATH=\"${{PATH#*:}}\" exec git \"$@\"\n",
+                exec_alias.display()
+            ),
+        );
+        let report = effect_report(&world.runner.op_fleet(&launch_request(item, cwd)));
+        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+        assert_eq!(
+            report["intent"]["observation"]["cause"], "grant-runtime-overlap",
+            "{report}"
+        );
+        assert!(report["intent"]["seat_view"].is_null(), "{report}");
+    }
     assert_eq!(world.server.panes().len(), 1);
 }
 

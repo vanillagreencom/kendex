@@ -5296,7 +5296,7 @@ case "${1:-}" in
           fi
         fi
         if ! base_reading "$WT_PATH" "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"; then
-          worktree_message push-base-policy-unreadable "origin/$DEFAULT_BRANCH" "Error: Could not read the base branch policy." >&2
+          worktree_message push-base-policy-unreadable "origin/$DEFAULT_BRANCH" "Error: Could not determine the merge policy for origin/$DEFAULT_BRANCH." >&2
           exit 1
         fi
         if [[ -n "$PUSH_CANDIDATE_HEAD" ]]; then

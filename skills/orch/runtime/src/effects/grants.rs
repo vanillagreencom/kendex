@@ -6,13 +6,11 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
 use agent_runtime::confine::{self, Answer, Cause, Grants, Host, SeatMount};
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
-use agent_runtime::host;
 use agent_runtime::session::{
     CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, COPILOT_SESSION_STATE, claude_owned_key, claude_slug,
 };
@@ -213,6 +211,14 @@ fn review_harnesses(roster: Option<&str>, lane: Harness) -> Vec<Harness> {
 /// leads to; `None` for one that does not stand.
 fn resolved(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
+}
+
+fn runtime_overlap(runtime: &Path, source: &Path) -> bool {
+    source.starts_with(runtime) || runtime.starts_with(source)
+}
+
+fn runtime_overlap_refusal() -> crate::error::Error {
+    refused("grant-runtime-overlap", &[("key", RUNTIME_DIR_VAR)])
 }
 
 /// Where a read-only grant binds. A path that stands as a link binds the
@@ -862,7 +868,7 @@ pub(super) fn of(
     let (live_token, lane_path) = if let Some(dir) = &runtime_dir {
         // Binds run after the runtime tmpfs. A seat's linked source can
         // also bring a masked directory back at an ordinary seat path.
-        let overlaps = |path: &Path| path.starts_with(dir) || dir.starts_with(path);
+        let overlaps = |path: &Path| runtime_overlap(dir, path);
         let workspace_overlap = writable
             .iter()
             .chain(&read_only)
@@ -873,10 +879,7 @@ pub(super) fn of(
             .iter()
             .any(|mount| overlaps(&mount.source) && !views.directories.contains(&mount.source));
         if workspace_overlap || seat_overlap {
-            return Err(refused(
-                "grant-runtime-overlap",
-                &[("key", RUNTIME_DIR_VAR)],
-            ));
+            return Err(runtime_overlap_refusal());
         }
         let source = installation_token(settings, dir)?;
         let destination = dir.join("kendex-lane-app");
@@ -896,12 +899,14 @@ pub(super) fn of(
         // token inode. Its host path stays masked by the runtime tmpfs.
         views.bind(issuer.to_path_buf(), destination, false);
         let lane_path = github_dispatch(
+            operation,
             settings,
             grant_dir
                 .as_deref()
                 .expect("confined launch has a grant directory"),
             &dispatch,
             &live_token,
+            dir,
             &mut views,
         )?;
         (Some(live_token), Some(lane_path))
@@ -1169,15 +1174,26 @@ fn installation_token(settings: &Settings, runtime_dir: &Path) -> Result<PathBuf
 }
 
 fn github_dispatch(
+    operation: &Operation,
     settings: &Settings,
     private: &Path,
     alias: &Path,
     token: &Path,
+    runtime: &Path,
     views: &mut SeatViews,
 ) -> Result<String> {
     let fail = |name: &'static str| refused("grant-github-dispatch", &[("program", name)]);
+    let disjoint = |source: &Path| {
+        if runtime_overlap(runtime, source) {
+            Err(runtime_overlap_refusal())
+        } else {
+            Ok(())
+        }
+    };
     let installed = settings.roots.project.join(".agents/skills/github/scripts");
     let scripts = resolved(&installed).ok_or_else(|| fail("lane-bin"))?;
+    disjoint(&scripts)?;
+    let inherited = std::env::var_os("PATH").ok_or_else(|| fail("PATH"))?;
     let real = private.join("programs");
     views
         .directories
@@ -1189,8 +1205,14 @@ fn github_dispatch(
         let bin = crate::ready::on_path(name)
             .and_then(|path| resolved(&path))
             .ok_or_else(|| fail(name))?;
+        disjoint(&bin)?;
         if name == "git" {
-            github_git_exec(&bin, &real, alias, views).ok_or_else(|| fail("git-exec-path"))?;
+            let original = operation
+                .git_exec_path(&bin, &inherited)
+                .and_then(|path| resolved(&path))
+                .ok_or_else(|| fail("git-exec-path"))?;
+            disjoint(&original)?;
+            github_git_exec(original, &real, alias, views).ok_or_else(|| fail("git-exec-path"))?;
         }
         views.links.push((real.join(name), bin.clone()));
         views.bind(bin.clone(), bin, false);
@@ -1201,7 +1223,6 @@ fn github_dispatch(
     views.bind(scripts.clone(), scripts.clone(), false);
     views.bind(scripts, alias.join("scripts"), false);
     views.bind(real, alias.join("programs"), false);
-    let inherited = std::env::var_os("PATH").ok_or_else(|| fail("PATH"))?;
     std::env::join_paths(
         std::iter::once(alias.join("scripts/lane-bin")).chain(std::env::split_paths(&inherited)),
     )
@@ -1210,28 +1231,12 @@ fn github_dispatch(
     .ok_or_else(|| fail("PATH"))
 }
 
-fn github_git_exec(bin: &Path, programs: &Path, alias: &Path, views: &mut SeatViews) -> Option<()> {
-    let path = std::env::var_os("PATH")?;
-    let output = host::run_tagged_alone(
-        "grant-github-dispatch",
-        "git",
-        bin,
-        "exec-path",
-        &["--exec-path"],
-        host::Place {
-            cwd: None,
-            env: &[("PATH", path.as_os_str())],
-        },
-        Duration::from_secs(10),
-    )
-    .ok()?;
-    let output_path = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim_end_matches('\n');
-    if !output.status.success() || !Path::new(output_path).is_absolute() {
-        return None;
-    }
-    let original = resolved(Path::new(output_path))?;
+fn github_git_exec(
+    original: PathBuf,
+    programs: &Path,
+    alias: &Path,
+    views: &mut SeatViews,
+) -> Option<()> {
     let projection = programs.join("git-exec");
     views.directories.push(projection.clone());
     for entry in std::fs::read_dir(&original).ok()? {

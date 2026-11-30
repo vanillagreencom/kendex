@@ -7,14 +7,14 @@
 # and the review gate cannot read one branch two ways.
 #
 # Sourced by scripts/worktree and by orch/scripts/base-freshness. Needs git,
-# and gh and jq for the rules read; either one missing reads `unverified`.
+# and gh and jq for the GitHub rules read.
 
 # Sets BASE_POLICY to the merge rule GitHub reports for BRANCH, from the
 # effective branch rules (organization and repository rulesets together):
 #   queue       a merge_queue rule, and no required_status_checks rule that
 #               demands an up-to-date branch
 #   strict      a required_status_checks rule demands an up-to-date branch
-#   no-queue    no merge_queue rule
+#   no-queue    no merge_queue rule, or a native origin in a confined lane
 #   unverified  the read failed. In a confined lane, propagate the failure
 # A definite answer is kept in the checkout's own git dir as
 # `kendex-base-policy`, keyed by BRANCH, so a checkout reads GitHub once. An
@@ -28,16 +28,30 @@
 # GH_TOKEN or GITHUB_TOKEN GitHub refuses yields to a working keyring login.
 # With no github skill beside this one, gh reads the caller's environment.
 base_policy_read() { # WT BRANCH
-  local wt="$1" branch="$2" cache="" line="" uri="" rules="" auth_lib="" lane=0
+  local wt="$1" branch="$2" cache="" line="" uri="" rules="" auth_lib="" lane=0 candidate="" origin_status=0
   auth_lib="$(dirname -- "${BASH_SOURCE[0]}")/../../../github/scripts/lib/gh-auth.sh"
   if ! declare -F kendex_github_lane_auth >/dev/null 2>&1 && [[ -f "$auth_lib" ]]; then
     # shellcheck source=../../../github/scripts/lib/gh-auth.sh
     source "$auth_lib"
   fi
+  BASE_POLICY=unverified
   if declare -F kendex_github_lane_auth >/dev/null 2>&1 && kendex_github_lane_auth; then
     lane=1
+    if ! declare -F kendex_github_origin_candidate >/dev/null 2>&1; then
+      # shellcheck source=gh-origin.sh
+      source "$(dirname -- "${BASH_SOURCE[0]}")/gh-origin.sh" || return
+    fi
+    candidate="$(kendex_github_origin_candidate "$wt" configured)" || origin_status=$?
+    case "$origin_status" in
+      0) ;;
+      1) BASE_POLICY=no-queue; return 0 ;;
+      *) return 1 ;;
+    esac
+    if ! kendex_github_cloud_host "${candidate%%/*}"; then
+      BASE_POLICY=no-queue
+      return 0
+    fi
   fi
-  BASE_POLICY=unverified
   cache="$(git -C "$wt" rev-parse --git-path kendex-base-policy 2>/dev/null)" || cache=""
   [[ -z "$cache" || "$cache" == /* ]] || cache="$wt/$cache"
   if [[ "$lane" -eq 0 && -n "$cache" && -f "$cache" ]] && IFS= read -r line <"$cache"; then

@@ -24,7 +24,7 @@
 # Exit codes:
 #   0  check completed, base is current (fresh = true)
 #   4  check completed, base is STALE (fresh = false) — rebase before review
-#   1  freshness could not be established (no origin, fetch failed);
+#   1  freshness could not be established (no origin, fetch or policy read failed);
 #      callers must treat this as stale, never as fresh
 #   2  usage error
 
