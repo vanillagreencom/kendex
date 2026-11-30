@@ -358,11 +358,12 @@ orch_script="$(fetched orch_script)"
 jarvis_change="$(fetched jarvis_change)"
 push_unread="$(fetched push_unread)"
 night_unread="$(fetched night_unread)"
-MAIN_JOBS="cargo-check-windows cargo-linux cargo-macos cargo-tests-windows catalog changes skill-suites-macos-queue skill-suites-shard smoke"
+lane_source="$(fetched lane_source)"
+MAIN_JOBS="cargo-check-windows cargo-linux cargo-macos cargo-tests-windows catalog changes runtime-tests skill-suites-macos-queue skill-suites-shard smoke"
 # A night runs every job a selection can leave out, and its fault report; a
 # manual dispatch runs the same jobs without the report.
-DISPATCH_JOBS="cargo-check-windows cargo-lint cargo-linux cargo-macos cargo-tests-windows catalog changes skill-suites-macos skill-suites-shard smoke ui-tests"
-NIGHT_JOBS="cargo-check-windows cargo-lint cargo-linux cargo-macos cargo-tests-windows catalog changes night-faults skill-suites-macos skill-suites-shard smoke ui-tests"
+DISPATCH_JOBS="cargo-check-windows cargo-lint cargo-linux cargo-macos cargo-tests-windows catalog changes runtime-tests skill-suites-macos skill-suites-shard smoke ui-tests"
+NIGHT_JOBS="cargo-check-windows cargo-lint cargo-linux cargo-macos cargo-tests-windows catalog changes night-faults runtime-tests skill-suites-macos skill-suites-shard smoke ui-tests"
 # EVENT|RESULT|SELECTION|EXPECTED. A pull request runs `CI` alone, whatever
 # its diff; a dead classifier runs its event's whole job set.
 event_rows=0
@@ -396,6 +397,8 @@ legs() { # WORKFLOW SELECTION [RESULT] [EVENT] [KEY] [JOB] — what a matrix key
 }
 # Required skill suites use Linux alone.
 check "the shell matrix uses Linux alone" '["ubuntu-latest"]' "$(legs "$WORKFLOW" "$one_skill")"
+check "the required runtime job expands both independent legs" '["priority","remaining"]' \
+  "$(legs "$WORKFLOW" "$lane_source" success merge_group part runtime-tests)"
 # The shard key expands to the published list, and to the whole roster where
 # nothing was published; that literal is the roster ci-job-set selects from,
 # in its order.
@@ -966,6 +969,12 @@ orch-script|$orch_script|skill-suites-macos-queue|skipped|1
 orch-script|$orch_script|skill-suites-macos-queue|success|0
 readme|$readme|skill-suites-macos-queue|skipped|0
 readme|$readme|preflight|skipped|1
+runtime-source|$lane_source|runtime-tests|skipped|1
+runtime-source|$lane_source|runtime-tests|failure|1
+runtime-source|$lane_source|runtime-tests|cancelled|1
+runtime-source|$lane_source|runtime-tests|missing|1
+runtime-source|$lane_source|runtime-tests|success|0
+readme|$readme|runtime-tests|skipped|0
 ROWS
 RESULTS="$(results_of skill-suites-macos-queue=missing)"
 aggregate "$AGGREGATE" "$(published_jobs merge_group success "$readme")" >/dev/null

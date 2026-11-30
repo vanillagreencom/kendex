@@ -1345,9 +1345,8 @@ check "must-fail: a build step dropping jarvis names the leg whose picker rows w
 # linear's issues-create-launch-read suite and the must-fail controls that run
 # it, whose create reads `orch-runtime tier --filing`, so a leg owning one of
 # those suites on either
-# runner builds both runtimes first, read from that step's real `if:`. The runtimes' own Rust targets run in one step, the
-# orch-rest Linux leg's, wherever the changes job's `rust_targets` list is
-# not empty.
+# runner builds both runtimes first, read from that step's real `if:`. The
+# runtime matrix holds the runtimes' own Rust targets and package policies.
 step_if() { # WORKFLOW STEP ; that step's `if:` text, its `${{ }}` stripped
   awk -v name="      - name: $2" '
     found && /^        if: / {
@@ -1429,15 +1428,20 @@ runtime_suites "$TMP/runtime-jarvis-owners" "$TMP/runtime-jarvis-suites"
 check "must-fail: Jarvis's controls, succession-controls and owner-note suites on legs that build nothing name each leg" \
   "$(printf '%s\n' 'Linux guards-scans' 'Linux pi-claude-bridge' 'Linux review-gate')" \
   "$(unbuilt_runtime_legs "$WORKFLOW" Linux "$TMP/runtime-jarvis-suites")"
-# The run block of one step, split under DIR, found by its `if:` text.
-step_block() { # WORKFLOW STEP DIR ; that block's path, or `no-step` / `two-steps` and status 1
-  local cond block="" f
-  cond="\${{$(step_if "$1" "$2")}}"
-  split_run_blocks "$1" "$3"
-  for f in "$3"/*.cond; do
-    [[ "$(cat "$f")" != "$cond" ]] || { [[ -z "$block" ]] || { printf 'two-steps\n'; return 1; }; block="${f%.cond}.sh"; }
-  done
-  [[ -n "$block" ]] || { printf 'no-step\n'; return 1; }
+# The three runtime steps can have overlapping conditions. Find their
+# bodies by the step names they expose in the workflow.
+step_block() { # WORKFLOW STEP DIR
+  local block="$3/body.sh"
+  mkdir -p "$3"
+  awk -v wanted="      - name: $2" '
+    $0 == wanted { found = 1; next }
+    found && /^      - / { exit }
+    found && /^        run: \|$/ { body = 1; next }
+    body && /^          / { print substr($0, 11); next }
+    body && /^[[:space:]]*$/ { next }
+    body { exit }
+  ' "$1" >"$block"
+  [[ -s "$block" ]] || { printf 'no-step\n'; return 1; }
   printf '%s\n' "$block"
 }
 # The selection step both the lockfile check and the targets step read, run
@@ -1447,13 +1451,23 @@ step_block() { # WORKFLOW STEP DIR ; that block's path, or `no-step` / `two-step
 # fallback that discovers no runtime from the tree leaves out, and a skill
 # with no runtime, which discovery must leave out.
 SELECTION_STEP="the package runtimes the reach selects"
-runtime_selection() { # WORKFLOW RUST_TARGETS DIR ; nothing, or the refusal and status 1
+runtime_selection() { # WORKFLOW RUST_TARGETS DIR [PART] ; nothing, or the refusal and status 1
   local block package
   block="$(step_block "$1" "$SELECTION_STEP" "$3/selection-blocks")" || { printf 'selection-%s\n' "$block"; return 1; }
   for package in agent-runtime orch third; do
     mkdir -p "$3/work/skills/$package/runtime"
     : > "$3/work/skills/$package/runtime/Cargo.toml"
   done
+  cat > "$3/work/skills/orch/runtime/Cargo.toml" <<'MANIFEST'
+[[test]]
+name = "effects"
+[[test]]
+name = "watch_future"
+[[test]]
+name = "one"
+[[test]]
+name = "two"
+MANIFEST
   mkdir -p "$3/work/skills/linear/scripts" "$3/work/tools"
   git -C "$3/work" init -q || return 1
   git -C "$3/work" add -- skills || return 1
@@ -1461,32 +1475,36 @@ runtime_selection() { # WORKFLOW RUST_TARGETS DIR ; nothing, or the refusal and 
     commit -qm 'Declare the runtime manifests' || return 1
   ln -s "$ROOT/tools/ci-job-set" "$3/work/tools/ci-job-set"
   : > "$3/selection.out"
-  (cd "$3/work" && RUST_TARGETS="$2" GITHUB_OUTPUT="$3/selection.out" "$BASH" "$block") >"$3/selection.log" 2>&1 ||
+  (cd "$3/work" && RUST_TARGETS="$2" PART="${4:-remaining}" GITHUB_OUTPUT="$3/selection.out" "$BASH" "$block") >"$3/selection.log" 2>&1 ||
     { printf 'selection-refused\n'; return 1; }
 }
 selection_output() { # DIR NAME ; that output's value
   sed -n "s/^$2=//p" "$1/selection.out"
 }
 TARGETS_STEP="the package runtimes' Rust targets"
-targets_runs() { # WORKFLOW SHARD OS RUST_TARGETS ; whether the targets step runs on that leg
-  gh_eval value "$(jq -cn --arg shard "$2" --arg os "$3" --arg targets "$4" \
-    '{matrix: {shard: $shard}, runner: {os: $os}, needs: {changes: {outputs: {rust_targets: $targets}}}}')" \
-    "$(step_if "$1" "$TARGETS_STEP")"
+targets_runs() { # SELECTION_OUTCOME PACKAGES
+  gh_eval value "$(jq -cn --arg outcome "$1" --arg packages "$2" \
+    '{steps: {"runtime-selection": {outcome: $outcome, outputs: {packages: $packages}}}}')" \
+    "$(step_if "$WORKFLOW" "$TARGETS_STEP")"
 }
-check "the runtimes' targets run on the orch-rest Linux leg where a target is listed, and where no classifier ran" \
-  "true true false false false" \
-  "$(targets_runs "$WORKFLOW" orch-rest Linux '["orch/lib"]') $(targets_runs "$WORKFLOW" orch-rest Linux '') $(targets_runs "$WORKFLOW" orch-rest Linux '[]') $(targets_runs "$WORKFLOW" orch-rest macOS '["orch/lib"]') $(targets_runs "$WORKFLOW" orch-state Linux '["orch/lib"]')"
+check "a planned runtime leg runs only where a successful selection holds a package" \
+  "true false false" \
+  "$(targets_runs success orch) $(targets_runs success '') $(targets_runs failure orch)"
 # The targets step's own body, over a stub cargo and privacy harness and the
 # real run-all.sh: which units it hands that pool, and whether the step ends
 # red, for each failure it must not hide. The stub answers the build with
 # cargo's JSON artifact lines, as the real build does in the step's log, and
-# each listing as libtest does; the bin targets list no test, as both
-# runtimes' do, and only orch holds a doctest.
-targets_step() { # WORKFLOW RUST_TARGETS FAILING ; `green|red: unit,...` with the units run, sorted
+# each listing as libtest does. The orch fixture has a bin test and a
+# doctest to check both whole-manifest execution paths.
+targets_step() { # WORKFLOW RUST_TARGETS FAILING [PART] ; `green|red: unit,...` with the units run, sorted
   local run block package
   run="$(mktemp -d "$TMP/targets-step.XXXXXX")" || exit 1
   block="$(step_block "$1" "$TARGETS_STEP" "$run/blocks")" || { printf '%s\n' "$block"; return 0; }
-  runtime_selection "$1" "$2" "$run" || return 0
+  runtime_selection "$1" "$2" "$run" "${4:-remaining}" || return 0
+  if [ "$(targets_runs success "$(selection_output "$run" packages)")" = false ]; then
+    printf 'skipped\n'
+    return 0
+  fi
   mkdir -p "$run/bin" "$run/runner" "$run/tmp" "$run/work/skills/orch/tests" "$run/work/skills/github/scripts"
   ln -s "$ROOT/skills/orch/tests/run-all.sh" "$run/work/skills/orch/tests/run-all.sh"
   ln -s "$ROOT/skills/orch/tests/lib" "$run/work/skills/orch/tests/lib"
@@ -1530,7 +1548,19 @@ case "$verb $mode" in
   "test build")
     artifact() { printf '{"reason":"compiler-artifact","profile":{"test":true},"executable":"%s/lists-%s","target":{"kind":["%s"],"name":"%s"}}\n' "$STUB_BIN" "$3" "$1" "$2"; }
     printf '{"reason":"build-finished","success":true}\n'
-    [[ ${#args[@]} -gt 0 ]] || { artifact lib "$package" tests; artifact bin "$package" none; artifact test one tests; artifact test two tests; exit 0; }
+    if [ "${#args[@]}" -eq 0 ]; then
+      artifact lib "$package" tests
+      artifact test one tests
+      artifact test two tests
+      if [ "$package" = orch ]; then
+        artifact bin "$package" tests
+        artifact test effects tests
+        artifact test watch_future tests
+      else
+        artifact bin "$package" none
+      fi
+      exit 0
+    fi
     set -- "${args[@]}"
     while [[ $# -gt 0 ]]; do
       case "$1" in --lib) artifact lib "$package" tests ;; --test) artifact test "$2" tests; shift ;; esac
@@ -1549,7 +1579,8 @@ STUB
   if (cd "$run/work" && env -u RUN_ALL_NATIVE_CONTRACTS -u RUN_ALL_SUITE_SECS -u RUN_ALL_DEADLINE_EPOCH \
     -u RUN_ALL_REVIEW_SECS -u RUN_ALL_PENDING_SUITES PATH="$run/bin:$PATH" TMPDIR="$run/tmp" \
     RUNNER_TEMP="$run/runner" TARGETS="$(selection_output "$run" targets)" \
-    PACKAGES="$(selection_output "$run" packages)" STUB_FAILING="$3" STUB_RAN="$run/ran" STUB_BIN="$run/bin" \
+    PACKAGES="$(selection_output "$run" packages)" EXCLUDED="$(selection_output "$run" excluded)" \
+    PART="${4:-remaining}" GITHUB_OUTPUT="$run/test.out" STUB_FAILING="$3" STUB_RAN="$run/ran" STUB_BIN="$run/bin" \
     "$BASH" "$block") >"$run/log" 2>&1; then
     printf 'green: '
   else
@@ -1558,12 +1589,12 @@ STUB
   LC_ALL=C sort "$run/ran" | paste -sd, -
 }
 LISTED='agent-runtime --test controller,agent-runtime privacy,orch --doc,orch --lib,orch privacy'
-BOTH_WHOLE='agent-runtime --lib,agent-runtime --test one,agent-runtime --test two,agent-runtime privacy,orch --doc,orch --lib,orch --test one,orch --test two,orch privacy'
+BOTH_WHOLE='agent-runtime --lib,agent-runtime --test one,agent-runtime --test two,agent-runtime privacy,orch --bin orch,orch --doc,orch --lib,orch --test one,orch --test two,orch privacy'
 while IFS='|' read -r label targets failing expected; do
   check "the targets step: $label" "$expected" "$(targets_step "$WORKFLOW" "$targets" "$failing")"
 done <<TARGETS
 every listed unit passes, the doctests of a listed lib among them|["agent-runtime/controller","orch/lib"]||green: $LISTED
-a whole manifest runs each test executable that lists a test, and its doctests|["orch/*"]||green: orch --doc,orch --lib,orch --test one,orch --test two,orch privacy
+a whole manifest runs each test executable that lists a test, and its doctests|["orch/*"]||green: orch --bin orch,orch --doc,orch --lib,orch --test one,orch --test two,orch privacy
 no classifier ran, so every runtime the tree has runs whole|||green: $BOTH_WHOLE,third --lib,third --test one,third --test two,third privacy
 a failed target reds the step|["agent-runtime/controller","orch/lib"]|agent-runtime --test controller|red: $LISTED
 a failed privacy harness reds the step|["agent-runtime/controller","orch/lib"]|orch privacy|red: $LISTED
@@ -1571,35 +1602,54 @@ a failed fmt or clippy reds the step and stops no unit|["agent-runtime/controlle
 a failed build reds the step and runs that package's privacy harness|["agent-runtime/controller","orch/lib"]|orch build|red: agent-runtime --test controller,agent-runtime privacy,orch privacy
 a failed doctest listing reds the step|["orch/lib"]|orch list --doc|red: orch --lib,orch privacy
 TARGETS
+check "the priority leg runs the named family, including a new watch test from the manifest" \
+  "green: orch --test effects,orch --test watch_future" \
+  "$(targets_step "$WORKFLOW" '["orch/*"]' '' priority)"
+check "the priority leg has no work when only a remaining target is selected" \
+  skipped "$(targets_step "$WORKFLOW" '["agent-runtime/controller"]' '' priority)"
+check "the remaining leg holds privacy when the selected executable runs on priority" \
+  "green: orch privacy" "$(targets_step "$WORKFLOW" '["orch/effects"]' '')"
+check "a priority executable failure reds its leg" \
+  "red: orch --test effects" "$(targets_step "$WORKFLOW" '["orch/effects"]' 'orch --test effects' priority)"
+check "a malformed selection refuses before it can stand a leg down" \
+  selection-refused "$(targets_step "$WORKFLOW" '["orch/effects",true]' '' priority)"
+
+timing_verdict() { # PLAN TEST_OUTCOME [STEP_SECONDS]
+  local block status=0
+  block="$(step_block "$WORKFLOW" 'Report runtime job timing' "$TMP/runtime-timing")" || return 1
+  RUN_ALL_JOB_STARTED_EPOCH="$(date +%s)" PART=priority PLAN="$1" TEST_OUTCOME="$2" STEP_SECONDS="${3-}" \
+    "$BASH" "$block" >"$TMP/runtime-timing/log" 2>&1 || status=$?
+  printf '%s %s\n' "$status" "$(awk '/^runtime-job: part=/ { print $4, $5 } /^runtime-step: / { print $4 }' \
+    "$TMP/runtime-timing/log" | paste -sd ' ' -)"
+}
+check "an empty priority leg records zero step time and succeeds" \
+  '0 plan=empty tests=skipped state=empty' "$(timing_verdict empty skipped)"
+check "a missing plan and skipped runtime step fail required CI" \
+  '1 plan=missing tests=skipped' "$(timing_verdict '' skipped)"
+check "a skipped selected runtime step fails required CI" \
+  '1 plan=work tests=skipped' "$(timing_verdict work skipped)"
+check "a green selected runtime step without timing fails required CI" \
+  '1 plan=work tests=success' "$(timing_verdict work success)"
+check "a green selected runtime step records its timing before CI can pass" \
+  '0 plan=work tests=success' "$(timing_verdict work success 12)"
+
 plant "$WORKFLOW" "            exit 1" "            :" "$TMP/targets-unfailed.yml" \
-  "skill-suites-shard/$TARGETS_STEP" line
+  "runtime-tests/$TARGETS_STEP" line
 check "must-fail: a failed list that ends without exit 1 leaves a failed target's step green" "green: $LISTED" \
   "$(targets_step "$TMP/targets-unfailed.yml" '["agent-runtime/controller","orch/lib"]' 'agent-runtime --test controller')"
 
-# The runtimes' lockfiles against their dependency policy: which legs install
-# cargo-deny, on which events, and that the check runs exactly where it was
-# installed. The orch-rest Linux leg holds it on every event: under CI on a
-# merge group, and on the night's and a manual dispatch's Linux leg.
+# The remaining leg holds every selected package's policy on each
+# proving event, even when only priority executables are selected.
 DENY_INSTALL_STEP="cargo-deny, the pinned release"
 DENY_STEP="the package runtimes' lockfiles, held to their dependency policy"
-deny_installs() { # WORKFLOW SHARD OS EVENT RUST_TARGETS ; whether the install step runs on that leg
-  gh_eval value "$(jq -cn --arg shard "$2" --arg os "$3" --arg event "$4" --arg targets "$5" \
-    '{matrix: {shard: $shard}, runner: {os: $os}, github: {event_name: $event}, needs: {changes: {outputs: {rust_targets: $targets}}}}')" \
-    "$(step_if "$1" "$DENY_INSTALL_STEP")"
+deny_installs() { # PART PACKAGES
+  gh_eval value "$(jq -cn --arg part "$1" --arg packages "$2" \
+    '{matrix: {part: $part}, steps: {"runtime-selection": {outputs: {packages: $packages}}}}')" \
+    "$(step_if "$WORKFLOW" "$DENY_INSTALL_STEP")"
 }
-while IFS='|' read -r label shard os event targets expected; do
-  check "the lockfile policy installs: $label" "$expected" "$(deny_installs "$WORKFLOW" "$shard" "$os" "$event" "$targets")"
-done <<'DENY_LEGS'
-a merge group's orch-rest Linux leg, a target listed|orch-rest|Linux|merge_group|["orch/lib"]|true
-a merge group whose changes job published no list|orch-rest|Linux|merge_group||true
-a main push owing a target|orch-rest|Linux|push|["agent-runtime/lib"]|true
-a merge group whose reach holds no target|orch-rest|Linux|merge_group|[]|false
-a merge group's macOS orch-rest leg, which the Linux leg covers|orch-rest|macOS|merge_group|["orch/lib"]|false
-the night, on its Linux orch-rest leg|orch-rest|Linux|schedule||true
-the night's macOS orch-rest leg, which its Linux leg covers|orch-rest|macOS|schedule||false
-a manual dispatch, on its Linux orch-rest leg|orch-rest|Linux|workflow_dispatch||true
-another shard|orch-state|Linux|merge_group|["orch/lib"]|false
-DENY_LEGS
+check "only the remaining runtime leg with selected packages installs cargo-deny" \
+  "true false false" \
+  "$(deny_installs remaining orch) $(deny_installs remaining '') $(deny_installs priority orch)"
 for outcome in success skipped failure; do
   check "the lockfile check runs where the install's outcome is $outcome: $([[ $outcome == success ]] && echo yes || echo no)" \
     "$([[ $outcome == success ]] && echo true || echo false)" \
@@ -1651,19 +1701,19 @@ BOTH_HELD="agent-runtime $DENY_POLICY,orch $DENY_POLICY"
 while IFS='|' read -r label targets failing expected; do
   check "the lockfile check: $label" "$expected" "$(deny_step "$WORKFLOW" "$targets" "$failing")"
 done <<DENY_BODY
-a listed target holds its own package alone|["orch/lib"]||green: orch $DENY_POLICY
+a priority target holds its own package's policy on remaining|["orch/effects"]||green: orch $DENY_POLICY
 targets of both packages hold each once|["agent-runtime/controller","agent-runtime/lib","orch/*"]||green: $BOTH_HELD
 a failed package reds the step and stops no other|["agent-runtime/lib","orch/lib"]|agent-runtime|red: $BOTH_HELD
 DENY_BODY
 plant "$WORKFLOW" "failed packages=\${failed# }\" >&2; exit 1; }" "failed packages=\${failed# }\" >&2; }" \
-  "$TMP/deny-unfailed.yml" "skill-suites-shard/$DENY_STEP"
+  "$TMP/deny-unfailed.yml" "runtime-tests/$DENY_STEP"
 check "must-fail: a failed package that ends without exit 1 leaves the step green" "green: $BOTH_HELD" \
   "$(deny_step "$TMP/deny-unfailed.yml" '["agent-runtime/lib","orch/lib"]' agent-runtime)"
 # Both steps hold the set the selection step reads, so a fallback written
 # out by hand in place of the tree's discovery leaves the third runtime out
 # of both together where no list was published.
 plant "$WORKFLOW" '"$(tools/ci-job-set --all-rust-targets)"' "'[\"agent-runtime/*\",\"orch/*\"]'" \
-  "$TMP/selection-literal.yml" "skill-suites-shard/$SELECTION_STEP"
+  "$TMP/selection-literal.yml" "runtime-tests/$SELECTION_STEP"
 check "must-fail: a hand-written fallback leaves a runtime out of the lockfile check and the targets step alike" \
   "green: $BOTH_HELD|green: $BOTH_WHOLE" \
   "$(deny_step "$TMP/selection-literal.yml" '' '')|$(targets_step "$TMP/selection-literal.yml" '' '')"

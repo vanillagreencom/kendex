@@ -572,8 +572,7 @@ jobs:
     # seam splits one suite.
     # Slack retains the budget of the rest shard it splits from on both OSes.
     # Jarvis keeps the ceiling and run-all deadline its suites had in `rest`.
-    # `orch-rest` builds kendex and the two package runtimes and runs the
-    # runtimes' Rust targets: it takes the 30-minute ceiling until the first
+    # `orch-rest` builds kendex and the two package runtimes: it takes the 30-minute ceiling until the first
     # merge group that runs the orch legs records each leg's per-suite seconds and
     # step times here, the measurement every orch budget is owed.
     # The longest macOS leg took 948 s in dispatch run 45537351959. The
@@ -876,7 +875,7 @@ jobs:
           key: ${{ steps.dbus.outputs.key }}
       - name: kendex from this checkout
         if: (matrix.shard == 'rest' || matrix.shard == 'refresh' || matrix.shard == 'orch-rest' || matrix.shard == 'jarvis') && runner.os == 'Linux'
-        run: |
+        run: &checkout-kendex |
           set -euo pipefail
           cargo build -p kendex-cli --locked
           mkdir -p "$HOME/.local/bin"
@@ -939,7 +938,7 @@ jobs:
         if: (matrix.shard == 'orch-rest' || matrix.shard == 'linear-controls') && runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
+        run: &runtime-fetch |
           set -euo pipefail
           . skills/agent-runtime/scripts/lib/key.sh
           for package in agent-runtime orch; do
@@ -950,7 +949,7 @@ jobs:
           done
       - name: the package runtimes, built
         if: matrix.shard == 'orch-state' || matrix.shard == 'orch-rest' || matrix.shard == 'guards-hooks' || matrix.shard == 'guards-hooks-tail' || matrix.shard == 'guards-tools' || matrix.shard == 'rest' || matrix.shard == 'jarvis' || (matrix.shard == 'mailbox' && runner.os == 'Linux') || matrix.shard == 'slack' || matrix.shard == 'worktree' || matrix.shard == 'worktree-restack' || matrix.shard == 'node' || (matrix.shard == 'linear' && runner.os == 'Linux') || matrix.shard == 'linear-controls'
-        run: |
+        run: &runtime-setup |
           set -euo pipefail
           cache="$RUNNER_TEMP/agent-runtime"
           echo "AGENT_RUNTIME_CACHE=$cache" >>"$GITHUB_ENV"
@@ -1051,7 +1050,7 @@ jobs:
       # and guards-tools also run a Jarvis suite each.
       - name: tmux for pane delivery tests
         if: &pane-delivery-shards matrix.shard == 'orch-state' || matrix.shard == 'orch-rest' || matrix.shard == 'guards-hooks' || matrix.shard == 'guards-hooks-tail' || matrix.shard == 'node' || matrix.shard == 'rest' || matrix.shard == 'jarvis' || (runner.os == 'macOS' && matrix.shard == 'guards-tools')
-        run: |
+        run: &pane-tmux |
           if [[ "$RUNNER_OS" == macOS ]]; then
             command -v tmux >/dev/null || brew install tmux
           else
@@ -1081,9 +1080,9 @@ jobs:
       # since some systems ship an unrelated `hc`.
       - name: hc, the Herdr engine, for terminal host tests
         if: *pane-delivery-shards
-        env:
+        env: &pane-hc-env
           HC_VERSION: 0.1.21
-        run: |
+        run: &pane-hc |
           set -euo pipefail
           case "$RUNNER_OS-$RUNNER_ARCH" in
             Linux-X64) target=linux-x86_64 want=78424755c10a40dde38a0bdb55c20ac19706e9ae05ed68fc2acf1fcff0d941c1 ;;
@@ -1157,227 +1156,6 @@ jobs:
             case "$kept" in *" $t "*) ;; *) name="${t##*/}"; set -- "$@" "!=${name%.sh}" ;; esac
           done
           bash skills/orch/tests/run-all.sh --battery skills/orch/tests --shard orch-rest "$@"
-
-      # The package runtimes the orch-rest leg holds, read once for the
-      # lockfile check and the Rust targets step below so the two cannot hold
-      # different sets: the targets tools/ci-job-set's `rust_targets` lists,
-      # or, where the changes job published none, as on a night, a manual
-      # dispatch or a failed changes job, every target of every runtime the
-      # tree has, as that script discovers them for a merge group.
-      - name: the package runtimes the reach selects
-        id: runtime-selection
-        if: ${{ !cancelled() && matrix.shard == 'orch-rest' && needs.changes.outputs.rust_targets != '[]' }}
-        env:
-          RUST_TARGETS: ${{ needs.changes.result == 'success' && needs.changes.outputs.rust_targets || '' }}
-        run: |
-          set -euo pipefail
-          targets="$RUST_TARGETS"
-          if [ -z "$targets" ]; then
-            targets="$(tools/ci-job-set --all-rust-targets)" ||
-              { echo "runtime-selection: discovery-failed" >&2; exit 1; }
-          fi
-          targets="$(jq -c . <<<"$targets")"
-          packages="$(jq -r '.[] | split("/")[0]' <<<"$targets" | sort -u | paste -sd' ' -)"
-          [ -n "$packages" ] || { echo "runtime-selection: no-package targets=$targets" >&2; exit 1; }
-          printf 'targets=%s\npackages=%s\n' "$targets" "$packages" >>"$GITHUB_OUTPUT"
-
-      # The package runtimes' lockfiles, held by cargo-deny to the one policy
-      # skills/agent-runtime/runtime/deny.toml names: advisories, licenses,
-      # bans and sources, for each package the selection above holds, on
-      # the orch-rest Linux leg of every event. So an advisory published
-      # against an unchanged lockfile reaches the next night that runs; a
-      # night whose head is the latest successful night's stands down and
-      # runs no check. The action installs the pinned release's prebuilt
-      # binary, checked against the release's own SHA-256, with no fallback
-      # to a source build.
-      - name: cargo-deny, the pinned release
-        id: cargo-deny
-        if: ${{ !cancelled() && matrix.shard == 'orch-rest' && runner.os == 'Linux' && needs.changes.outputs.rust_targets != '[]' }}
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-deny@0.20.2
-          fallback: none
-      - name: the package runtimes' lockfiles, held to their dependency policy
-        if: ${{ !cancelled() && steps.cargo-deny.outcome == 'success' }}
-        env:
-          PACKAGES: ${{ steps.runtime-selection.outputs.packages }}
-        run: |
-          set -euo pipefail
-          [ -n "$PACKAGES" ] || { echo "lockfile-policy: no-selection" >&2; exit 1; }
-          failed=""
-          for package in $PACKAGES; do
-            echo "=== skills/$package/runtime/Cargo.lock"
-            cargo deny --manifest-path "skills/$package/runtime/Cargo.toml" --locked \
-              --config skills/agent-runtime/runtime/deny.toml check || failed="$failed $package"
-          done
-          [ -z "$failed" ] || { echo "lockfile-policy: failed packages=${failed# }" >&2; exit 1; }
-
-      # The pinned rust-cache action's src/workspace.ts only inventories
-      # library targets for its cleanup. Cache the Cargo build directories
-      # directly so named integration tests and their fingerprints survive.
-      - name: Identify the package runtimes' test build
-        id: runtime-build
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.runtime-selection.outputs.targets != '' }}
-        env:
-          TARGETS: ${{ steps.runtime-selection.outputs.targets }}
-        run: |
-          set -euo pipefail
-          # The Rust tests also embed the watch fixture and refresh identity script.
-          inputs=(.cargo clippy.toml rust-toolchain.toml skills/{agent-runtime,orch}/{runtime,tests/rust}
-            skills/orch/tests/fixtures/oversee-watch skills/github/scripts/lib/refresh-identity.sh)
-          changed="$(git status --porcelain --untracked-files=normal -- "${inputs[@]}")"
-          if [ -n "$changed" ]; then
-            echo 'runtime-build: cache=disabled reason=changed-build-inputs'
-            exit 0
-          fi
-          tree="$(git ls-tree HEAD -- .github/workflows/skill-tests.yml "${inputs[@]}")"
-          checkout="$(pwd -P)"
-          toolchain="$(rustc -vV)"
-          libc="$(ldd --version | sed -n '1p')"
-          source_key="$(printf '%s\n' "$tree" "$checkout" "$toolchain" "$libc" | sha256sum | cut -d' ' -f1)"
-          selection_key="$(printf '%s\n' "$TARGETS" | sha256sum | cut -d' ' -f1)"
-          prefix="runtime-test-v1-$ImageOS-$RUNNER_ARCH-$source_key-"
-          # Cargo compares source mtimes to cached dep-info mtimes. Each
-          # checkout of the same input tree must look older than the build.
-          git ls-files -z -- "${inputs[@]}" | xargs -0r touch -h -m -d @1 --
-          printf 'prefix=%s\nkey=%s%s\n' "$prefix" "$prefix" "$selection_key" >>"$GITHUB_OUTPUT"
-      - name: Restore the package runtimes' test build
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: runtime-restore
-        if: ${{ !cancelled() && steps.runtime-build.outputs.key != '' }}
-        with:
-          path: &runtime-build-paths |
-            skills/agent-runtime/runtime/target/debug
-            skills/orch/runtime/target/debug
-          key: ${{ steps.runtime-build.outputs.key }}
-          # A different selection of the same sources may supply part of the
-          # build; Cargo still checks and builds every target we ask for.
-          restore-keys: ${{ steps.runtime-build.outputs.prefix }}
-
-      # The runtimes' Rust targets the selection above holds, on the orch-rest
-      # Linux leg (on a push, those its same-head group left unproved). It
-      # runs after the orch-rest suites whatever they answered, so neither red
-      # hides the other. The fixture gh's projector is held to the jq the
-      # catalog's scripts are held to, so the step names the runner's jq first.
-      # Run one after another, the targets took 843-1055s of a 1284-1541s leg
-      # in runs 44611935189, 44789074453, 44843919810 and 44860396393: each
-      # test binary waits on the processes and real time it holds, with about
-      # one CPU in four busy. So each package's fmt, clippy and test build come
-      # first, and its test executables, its doctests where its lib runs and
-      # its privacy harness become one suite each of a battery run-all.sh runs
-      # `nproc` at a time across the packages, under the leg's suite bound and
-      # deadline. This load delays a spawned process's write past any fixed
-      # time, so a test that reads such a write waits for the write itself.
-      - name: the package runtimes' Rust targets
-        id: runtime-tests
-        if: ${{ !cancelled() && matrix.shard == 'orch-rest' && runner.os == 'Linux' && needs.changes.outputs.rust_targets != '[]' }}
-        env:
-          TARGETS: ${{ steps.runtime-selection.outputs.targets }}
-          PACKAGES: ${{ steps.runtime-selection.outputs.packages }}
-          # Debug sections and incremental state dominate these archives.
-          CARGO_PROFILE_TEST_DEBUG: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_INCREMENTAL: '0'
-        run: |
-          set -euo pipefail
-          jq --version
-          [ -n "$TARGETS" ] && [ -n "$PACKAGES" ] || { echo "rust-targets: no-selection" >&2; exit 1; }
-          targets="$TARGETS"
-          packages="$PACKAGES"
-          out="$RUNNER_TEMP/rust-targets"
-          battery="$out/tests"
-          mkdir -p "$battery"
-          : >"$out/failed"
-          unit() { # NAME COMMAND... ; the battery's suite NAME runs COMMAND
-            local name="$1"
-            shift
-            { printf '#!/usr/bin/env bash\nexec'; printf ' %q' "$@"; printf '\n'; } >"$battery/$name.sh"
-          }
-          # A listing line of libtest's `--list --format terse` is `<name>: test`
-          # (library/test/src/console.rs, list_tests_console). A unit listing
-          # none would run no row, which run-all.sh reds, as both runtimes' bin
-          # targets and doctests would.
-          has_test() { grep -q ': test$' <<<"$1"; }
-          for package in $packages; do
-            manifest="skills/$package/runtime/Cargo.toml"
-            args=()
-            if ! jq -e --arg p "$package/*" 'index($p) != null' <<<"$targets" >/dev/null; then
-              for target in $(jq -r --arg p "$package/" '.[] | select(startswith($p)) | ltrimstr($p)' <<<"$targets"); do
-                if [ "$target" = lib ]; then args+=(--lib); else args+=(--test "$target"); fi
-              done
-            fi
-            echo "=== $manifest ${args[*]-}"
-            cargo fmt --check --manifest-path "$manifest" || echo "$manifest fmt" >>"$out/failed"
-            cargo clippy --all-targets --locked --manifest-path "$manifest" -- -D warnings ||
-              echo "$manifest clippy" >>"$out/failed"
-            # The effect engine's privacy, held by the compiler's own error
-            # code for each planted case: a doctest cannot hold which rule
-            # refused. Its copy of the runtime leaves out the target/ folder
-            # the test units write.
-            unit "$package.privacy" bash "skills/$package/tests/privacy/privacy-cases.sh"
-            # The test-profile executables `cargo test` would run, read from
-            # cargo's JSON artifact messages: lib, bin and test targets.
-            if ! cargo test --no-run --locked --manifest-path "$manifest" ${args[@]+"${args[@]}"} \
-              --message-format=json-render-diagnostics >"$out/$package.plan.json"; then
-              echo "$manifest build" >>"$out/failed"
-              continue
-            fi
-            units=0
-            simulate_warm_build=false
-            while read -r kind name executable; do
-              listing="$("$executable" --list --format terse </dev/null)" || { echo "$manifest list $kind $name" >>"$out/failed"; continue; }
-              has_test "$listing" || continue
-              if [ "$kind" = lib ]; then
-                unit "$package.lib" cargo test --locked --manifest-path "$manifest" --lib
-              elif [ "$package/$kind/$name" = agent-runtime/test/integration ]; then
-                simulate_warm_build=true
-                unit "$package.$kind.$name" bash -c 'cd -- "$1" && exec "$2"' _ "${manifest%/*}" "$executable"
-              else
-                unit "$package.$kind.$name" cargo test --locked --manifest-path "$manifest" "--$kind" "$name"
-              fi
-              units=$((units + 1))
-            done < <(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
-              | "\(.target.kind[0]) \(.target.name) \(.executable)"' "$out/$package.plan.json" | sort -u)
-            # --lib leaves the doctests out, and cargo takes --doc alone; the
-            # whole manifest runs them too.
-            case " ${args[*]-} " in
-              "  " | *" --lib "*)
-                if ! listing="$(cargo test --doc --locked --manifest-path "$manifest" -- --list --format terse)"; then
-                  echo "$manifest list doc" >>"$out/failed"
-                elif has_test "$listing"; then
-                  unit "$package.doc" cargo test --doc --locked --manifest-path "$manifest"
-                  units=$((units + 1))
-                fi
-                ;;
-            esac
-            # Exercise the debug-only restore even on a cache miss. The
-            # compiled integration binary runs without a second Cargo call.
-            target_tmp="${manifest%/*}/target/tmp"
-            if "$simulate_warm_build"; then
-              if [ -e "$target_tmp" ] || [ -L "$target_tmp" ]; then rmdir -- "$target_tmp"; fi
-              printf 'runtime-warm-build: package=%s build=ready target/tmp=absent\n' "$package"
-            fi
-            # A fresh Cargo build creates this directory. A restored build
-            # can reuse the test executables without creating it again.
-            mkdir -p -- "$target_tmp"
-            [ "$units" -gt 0 ] || echo "$manifest no-test ${args[*]-}" >>"$out/failed"
-          done
-          bash skills/orch/tests/run-all.sh --battery "$RUNNER_TEMP/rust-targets/tests" || echo "run-all.sh exit=$?" >>"$out/failed"
-          if [ -s "$out/failed" ]; then
-            echo "rust-targets: failed:" >&2
-            sed 's/^/  /' "$out/failed" >&2
-            exit 1
-          fi
-
-      # A push with selected targets or a full run on main can populate the
-      # cache. Merge groups read main's entries, and each miss runs the same
-      # Cargo commands. The selector owns which targets run on each event.
-      - name: Cache the package runtimes' test build
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.ref == 'refs/heads/main' && steps.runtime-tests.outcome == 'success' && steps.runtime-build.outputs.key != '' && steps.runtime-restore.outputs.cache-hit != 'true'
-        with:
-          path: *runtime-build-paths
-          key: ${{ steps.runtime-build.outputs.key }}
 
       # A failure is announced twice: inline where it happened, and in a
       # FAILED SUITES block at the end — the tail of a red job must name the
@@ -2182,6 +1960,317 @@ jobs:
         run: bash skills/orch/tests/run-all.sh --report-job
 
   # A selected night and a manual dispatch run the full native roster.
+  runtime-tests:
+    name: Runtime Rust (${{ matrix.part }})
+    needs: changes
+    if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'runtime-tests') }}
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [priority, remaining]
+    runs-on: ubuntu-latest
+    # Independent Linux runners avoid competing for the orch-rest suite
+    # pool. Both jobs are required whenever the selector keeps Rust work.
+    timeout-minutes: 30
+    env:
+      RUN_ALL_REVIEW_SECS: '300'
+      RUN_ALL_MARGIN_PERCENT: '125'
+      RUN_ALL_SHARD: runtime-${{ matrix.part }}
+    steps:
+      - name: Establish the runtime leg's deadline
+        run: |
+          started="$(date +%s)"
+          echo "RUN_ALL_JOB_STARTED_EPOCH=$started" >>"$GITHUB_ENV"
+          echo 'RUN_ALL_JOB_SECS=1800' >>"$GITHUB_ENV"
+          echo 'RUN_ALL_SUITE_SECS=1800' >>"$GITHUB_ENV"
+          echo "RUN_ALL_DEADLINE_EPOCH=$((started + 1740))" >>"$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: the package runtimes the reach selects
+        id: runtime-selection
+        if: ${{ !cancelled() }}
+        env:
+          PART: ${{ matrix.part }}
+          RUST_TARGETS: ${{ needs.changes.result == 'success' && needs.changes.outputs.rust_targets || '' }}
+        run: |
+          set -euo pipefail
+          targets="$RUST_TARGETS"
+          if [ -z "$targets" ]; then
+            targets="$(tools/ci-job-set --all-rust-targets)" ||
+              { echo "runtime-selection: discovery-failed" >&2; exit 1; }
+          fi
+          partition="$(tools/ci-job-set --runtime-partitions "$targets")"
+          selected="$(jq -ce --arg part "$PART" '.[$part] | select(type == "array")' <<<"$partition")"
+          excluded='[]'
+          if [ "$PART" = remaining ]; then
+            # Policy and privacy cover every selected package, even where
+            # all its selected test executables run in the priority leg.
+            excluded="$(jq -c '.priority' <<<"$partition")"
+          else
+            targets="$selected"
+          fi
+          packages="$(jq -r '.[] | split("/")[0]' <<<"$targets" | sort -u | paste -sd' ' -)"
+          if [ "$PART" = remaining ] && [ -z "$packages" ]; then
+            echo "runtime-selection: no-package targets=$targets" >&2
+            exit 1
+          fi
+          plan=work
+          [ -n "$packages" ] || plan=empty
+          printf 'runtime-selection: part=%s state=%s packages=%s targets=%s excluded=%s\n' "$PART" "$plan" "$packages" "$selected" "$excluded"
+          printf 'plan=%s\ntargets=%s\npackages=%s\nexcluded=%s\n' "$plan" "$selected" "$packages" "$excluded" >>"$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+        if: steps.runtime-selection.outputs.packages != ''
+        with:
+          toolchain: stable
+      - name: System dependencies for the keychain store
+        if: steps.runtime-selection.outputs.packages != ''
+        run: |
+          if ! pkg-config --exists dbus-1; then
+            APT_IMAGE_FIRST=1 tools/apt-install libdbus-1-dev
+          fi
+      - name: kendex from this checkout
+        if: steps.runtime-selection.outputs.packages != ''
+        run: *checkout-kendex
+      - name: Restore published package runtimes
+        if: steps.runtime-selection.outputs.packages != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: *runtime-fetch
+      - name: the package runtimes, built
+        if: steps.runtime-selection.outputs.packages != ''
+        run: *runtime-setup
+      - name: tmux for pane delivery tests
+        if: steps.runtime-selection.outputs.packages != ''
+        run: *pane-tmux
+      - name: hc, the Herdr engine, for terminal host tests
+        if: steps.runtime-selection.outputs.packages != ''
+        env: *pane-hc-env
+        run: *pane-hc
+
+      # The package runtimes' lockfiles, held by cargo-deny to the one policy
+      # skills/agent-runtime/runtime/deny.toml names: advisories, licenses,
+      # bans and sources, for each package the selection above holds, on
+      # the remaining leg of every event. So an advisory published
+      # against an unchanged lockfile reaches the next night that runs; a
+      # night whose head is the latest successful night's stands down and
+      # runs no check. The action installs the pinned release's prebuilt
+      # binary, checked against the release's own SHA-256, with no fallback
+      # to a source build.
+      - name: cargo-deny, the pinned release
+        id: cargo-deny
+        if: ${{ !cancelled() && matrix.part == 'remaining' && steps.runtime-selection.outputs.packages != '' }}
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny@0.20.2
+          fallback: none
+      - name: the package runtimes' lockfiles, held to their dependency policy
+        if: ${{ !cancelled() && steps.cargo-deny.outcome == 'success' }}
+        env:
+          PACKAGES: ${{ steps.runtime-selection.outputs.packages }}
+        run: |
+          set -euo pipefail
+          [ -n "$PACKAGES" ] || { echo "lockfile-policy: no-selection" >&2; exit 1; }
+          failed=""
+          for package in $PACKAGES; do
+            echo "=== skills/$package/runtime/Cargo.lock"
+            cargo deny --manifest-path "skills/$package/runtime/Cargo.toml" --locked \
+              --config skills/agent-runtime/runtime/deny.toml check || failed="$failed $package"
+          done
+          [ -z "$failed" ] || { echo "lockfile-policy: failed packages=${failed# }" >&2; exit 1; }
+
+      # The pinned rust-cache action's src/workspace.ts only inventories
+      # library targets for its cleanup. Cache the Cargo build directories
+      # directly so named integration tests and their fingerprints survive.
+      - name: Identify the package runtimes' test build
+        id: runtime-build
+        if: ${{ !cancelled() && steps.runtime-selection.outputs.targets != '' && steps.runtime-selection.outputs.targets != '[]' }}
+        env:
+          TARGETS: ${{ steps.runtime-selection.outputs.targets }}
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          # The Rust tests also embed the watch fixture and refresh identity script.
+          inputs=(.cargo clippy.toml rust-toolchain.toml skills/{agent-runtime,orch}/{runtime,tests/rust}
+            skills/orch/tests/fixtures/oversee-watch skills/github/scripts/lib/refresh-identity.sh)
+          changed="$(git status --porcelain --untracked-files=normal -- "${inputs[@]}")"
+          if [ -n "$changed" ]; then
+            echo 'runtime-build: cache=disabled reason=changed-build-inputs'
+            exit 0
+          fi
+          tree="$(git ls-tree HEAD -- .github/workflows/skill-tests.yml "${inputs[@]}")"
+          checkout="$(pwd -P)"
+          toolchain="$(rustc -vV)"
+          libc="$(ldd --version | sed -n '1p')"
+          source_key="$(printf '%s\n' "$tree" "$checkout" "$toolchain" "$libc" | sha256sum | cut -d' ' -f1)"
+          selection_key="$(printf '%s\n' "$TARGETS" | sha256sum | cut -d' ' -f1)"
+          prefix="runtime-test-v2-$ImageOS-$RUNNER_ARCH-$PART-$source_key-"
+          # Cargo compares source mtimes to cached dep-info mtimes. Each
+          # checkout of the same input tree must look older than the build.
+          git ls-files -z -- "${inputs[@]}" | xargs -0r touch -h -m -d @1 --
+          printf 'prefix=%s\nkey=%s%s\n' "$prefix" "$prefix" "$selection_key" >>"$GITHUB_OUTPUT"
+      - name: Restore the package runtimes' test build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: runtime-restore
+        if: ${{ !cancelled() && steps.runtime-build.outputs.key != '' }}
+        with:
+          path: &runtime-build-paths |
+            skills/agent-runtime/runtime/target/debug
+            skills/orch/runtime/target/debug
+          key: ${{ steps.runtime-build.outputs.key }}
+          # A different selection of the same sources may supply part of the
+          # build; Cargo still checks and builds every target we ask for.
+          restore-keys: ${{ steps.runtime-build.outputs.prefix }}
+
+      # Each battery keeps run-all.sh's deadline and logs, with no more
+      # than four suite workers on its Linux runner.
+      - name: the package runtimes' Rust targets
+        id: runtime-tests
+        if: ${{ !cancelled() && steps.runtime-selection.outcome == 'success' && steps.runtime-selection.outputs.packages != '' }}
+        env:
+          TARGETS: ${{ steps.runtime-selection.outputs.targets }}
+          PACKAGES: ${{ steps.runtime-selection.outputs.packages }}
+          EXCLUDED: ${{ steps.runtime-selection.outputs.excluded }}
+          PART: ${{ matrix.part }}
+          # Debug sections and incremental state dominate these archives.
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -euo pipefail
+          started=$SECONDS
+          trap 'printf "runtime-step: part=%s seconds=%s\n" "$PART" "$((SECONDS - started))"' EXIT
+          jq --version
+          [ -n "$TARGETS" ] && [ -n "$PACKAGES" ] || { echo "rust-targets: no-selection" >&2; exit 1; }
+          targets="$TARGETS"
+          packages="$PACKAGES"
+          out="$RUNNER_TEMP/rust-targets"
+          battery="$out/tests"
+          mkdir -p "$battery"
+          : >"$out/failed"
+          unit() { # NAME COMMAND... ; the battery's suite NAME runs COMMAND
+            local name="$1"
+            shift
+            { printf '#!/usr/bin/env bash\nexec'; printf ' %q' "$@"; printf '\n'; } >"$battery/$name.sh"
+          }
+          # A listing line of libtest's `--list --format terse` is `<name>: test`
+          # (library/test/src/console.rs, list_tests_console). A unit listing
+          # none would run no row, which run-all.sh reds, as both runtimes' bin
+          # targets and doctests would.
+          has_test() { grep -q ': test$' <<<"$1"; }
+          for package in $packages; do
+            manifest="skills/$package/runtime/Cargo.toml"
+            if [ "$PART" = remaining ]; then
+              cargo fmt --check --manifest-path "$manifest" || echo "$manifest fmt" >>"$out/failed"
+              cargo clippy --all-targets --locked --manifest-path "$manifest" -- -D warnings ||
+                echo "$manifest clippy" >>"$out/failed"
+              unit "$package.privacy" bash "skills/$package/tests/privacy/privacy-cases.sh"
+            fi
+            picked="$(jq -r --arg p "$package/" '.[] | select(startswith($p)) | ltrimstr($p)' <<<"$targets")"
+            [ -n "$picked" ] || continue
+            args=()
+            if ! jq -e --arg wildcard "$package/*" 'index($wildcard) != null' <<<"$targets" >/dev/null; then
+              while IFS= read -r target; do
+                if [ "$target" = lib ]; then args+=(--lib); else args+=(--test "$target"); fi
+              done <<<"$picked"
+            fi
+            echo "=== $manifest ${args[*]-}"
+            # The test-profile executables `cargo test` would run, read from
+            # cargo's JSON artifact messages: lib, bin and test targets.
+            if ! cargo test --no-run --locked --manifest-path "$manifest" ${args[@]+"${args[@]}"} \
+              --message-format=json-render-diagnostics >"$out/$package.plan.json"; then
+              echo "$manifest build" >>"$out/failed"
+              continue
+            fi
+            units=0
+            simulate_warm_build=false
+            plan="$(jq -r --arg package "$package" --argjson excluded "$EXCLUDED" '
+              select(.reason == "compiler-artifact" and .profile.test and .executable != null)
+              | select(.target.kind[0] != "test" or (($package + "/" + .target.name) as $target | $excluded | index($target) | not))
+              | "\(.target.kind[0]) \(.target.name) \(.executable)"' "$out/$package.plan.json" | sort -u)"
+            while read -r kind name executable; do
+              [ -n "$executable" ] || continue
+              listing="$("$executable" --list --format terse </dev/null)" || { echo "$manifest list $kind $name" >>"$out/failed"; continue; }
+              has_test "$listing" || continue
+              if [ "$kind" = lib ]; then
+                unit "$package.lib" cargo test --locked --manifest-path "$manifest" --lib
+              elif [ "$package/$kind/$name" = agent-runtime/test/integration ]; then
+                simulate_warm_build=true
+                unit "$package.$kind.$name" bash -c 'cd -- "$1" && exec "$2"' _ "${manifest%/*}" "$executable"
+              else
+                unit "$package.$kind.$name" cargo test --locked --manifest-path "$manifest" "--$kind" "$name"
+              fi
+              units=$((units + 1))
+            done <<<"$plan"
+            # --lib leaves the doctests out, and cargo takes --doc alone; the
+            # whole manifest runs them too.
+            case " ${args[*]-} " in
+              "  " | *" --lib "*)
+                if ! listing="$(cargo test --doc --locked --manifest-path "$manifest" -- --list --format terse)"; then
+                  echo "$manifest list doc" >>"$out/failed"
+                elif has_test "$listing"; then
+                  unit "$package.doc" cargo test --doc --locked --manifest-path "$manifest"
+                  units=$((units + 1))
+                fi
+                ;;
+            esac
+            # Exercise the debug-only restore even on a cache miss. The
+            # compiled integration binary runs without a second Cargo call.
+            target_tmp="${manifest%/*}/target/tmp"
+            if "$simulate_warm_build"; then
+              if [ -e "$target_tmp" ] || [ -L "$target_tmp" ]; then rmdir -- "$target_tmp"; fi
+              printf 'runtime-warm-build: package=%s build=ready target/tmp=absent\n' "$package"
+            fi
+            # A fresh Cargo build creates this directory. A restored build
+            # can reuse the test executables without creating it again.
+            mkdir -p -- "$target_tmp"
+            [ "$units" -gt 0 ] || echo "$manifest no-test ${args[*]-}" >>"$out/failed"
+          done
+          env -u OMP_NUM_THREADS OMP_THREAD_LIMIT=4 bash skills/orch/tests/run-all.sh --battery "$RUNNER_TEMP/rust-targets/tests" || echo "run-all.sh exit=$?" >>"$out/failed"
+          if [ -s "$out/failed" ]; then
+            echo "rust-targets: failed:" >&2
+            sed 's/^/  /' "$out/failed" >&2
+            exit 1
+          fi
+          printf 'seconds=%s\n' "$((SECONDS - started))" >>"$GITHUB_OUTPUT"
+
+      # A push with selected targets or a full run on main can populate the
+      # cache. Merge groups read main's entries, and each miss runs the same
+      # Cargo commands. The selector owns which targets run on each event.
+      - name: Cache the package runtimes' test build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.runtime-tests.outcome == 'success' && steps.runtime-build.outputs.key != '' && steps.runtime-restore.outputs.cache-hit != 'true'
+        with:
+          path: *runtime-build-paths
+          key: ${{ steps.runtime-build.outputs.key }}
+
+      - name: Report runtime job timing
+        if: ${{ !cancelled() }}
+        env:
+          PART: ${{ matrix.part }}
+          PLAN: ${{ steps.runtime-selection.outputs.plan }}
+          TEST_OUTCOME: ${{ steps.runtime-tests.outcome }}
+          STEP_SECONDS: ${{ steps.runtime-tests.outputs.seconds }}
+        run: |
+          set -euo pipefail
+          now="$(date +%s)"
+          printf 'runtime-job: part=%s seconds=%s plan=%s tests=%s step_seconds=%s\n' \
+            "$PART" "$((now - RUN_ALL_JOB_STARTED_EPOCH))" "${PLAN:-missing}" "$TEST_OUTCOME" "${STEP_SECONDS:-unrecorded}"
+          case "$PLAN:$TEST_OUTCOME" in
+            work:success)
+              case "$STEP_SECONDS" in
+                ''|*[!0-9]*) echo "runtime-job: step-timing=unread part=$PART" >&2; exit 1 ;;
+              esac
+              bash skills/orch/tests/run-all.sh --report-job ;;
+            empty:skipped) printf 'runtime-step: part=%s seconds=0 state=empty\n' "$PART" ;;
+            *) exit 1 ;;
+          esac
+
   skill-suites-macos:
     name: Skill suites shard (${{ matrix.shard }}, ${{ matrix.os }})
     needs: changes
@@ -2879,7 +2968,7 @@ jobs:
   # judges nothing.
   night-faults:
     name: Selector faults (night)
-    needs: [changes, skill-suites-shard, skill-suites-macos, ui-tests, cargo-linux, cargo-macos, cargo-lint, cargo-check-windows, cargo-tests-windows, catalog, smoke]
+    needs: [changes, skill-suites-shard, skill-suites-macos, runtime-tests, ui-tests, cargo-linux, cargo-macos, cargo-lint, cargo-check-windows, cargo-tests-windows, catalog, smoke]
     if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'night-faults') }}
     runs-on: ubuntu-latest
     permissions:
@@ -2903,7 +2992,7 @@ jobs:
     name: CI
     # GitHub reads needs before any job runs, so no output can supply them;
     # tools/ci-aggregate refuses a run whose needs lack a LANES job.
-    needs: [changes, bot-instructions, skill-suites-shard, skill-suites-macos-queue, ui-tests, preflight, markdown, cargo-linux, cargo-macos, cargo-lint, cargo-check-windows, cargo-tests-windows, catalog, smoke]
+    needs: [changes, bot-instructions, skill-suites-shard, skill-suites-macos-queue, runtime-tests, ui-tests, preflight, markdown, cargo-linux, cargo-macos, cargo-lint, cargo-check-windows, cargo-tests-windows, catalog, smoke]
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     timeout-minutes: 5

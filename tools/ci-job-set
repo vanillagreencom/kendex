@@ -23,6 +23,7 @@
 # Usage: tools/ci-job-set [--event-parity] [--runtime-publish]
 #        tools/ci-job-set --suite-list CANDIDATE...
 #        tools/ci-job-set --all-rust-targets
+#        tools/ci-job-set --runtime-partitions TARGETS
 #        tools/ci-job-set --lanes
 #        tools/ci-job-set --fallback
 #        tools/ci-job-set --night-faults
@@ -96,8 +97,8 @@
 # tools/guard --suite-reach owns the selected suites and Rust targets.
 # Per runner, subtract only suites the same-head merge groups selections
 # kept and whose every owning shard job completed successfully. Each group
-# must select a Rust target and every orch-rest Linux job must succeed to
-# prove that target. A failed, pending, absent or unread proof subtracts
+# must select a Rust target. Its runtime leg and the leg holding package
+# policy must succeed to prove it. A failed, pending, absent or unread proof subtracts
 # nothing. A proved native replacement stays owed on macOS wherever its
 # original does. Lists of suites outside the reach and suites proved by the
 # group become skipped_suites and skipped_suites_macos. cache_compile
@@ -162,8 +163,8 @@
 #                       leave out in place of skipped_suites.
 #   rust_targets        the JSON list of skill runtime Rust targets the
 #                       reach holds, each `<package>/<target>` (`lib` or a
-#                       [[test]] name), which the orch-rest leg's runtime
-#                       selection reads for its lockfile check and its Rust
+#                       [[test]] name), which the runtime matrix's selection
+#                       partitions for its lockfile checks and its Rust
 #                       targets step; every target of every skill runtime
 #                       where a lane source changed or the reach could not
 #                       be read.
@@ -258,13 +259,63 @@ all_targets() {
   awk -F / 'NF { printf "%s\"%s/*\"", (n++ ? "," : "["), $2 } END { print (n ? "]" : "[]") }' <<<"$manifests"
 }
 
-# --all-rust-targets prints that list on one line. The orch-rest leg's
+# --all-rust-targets prints that list on one line. Each runtime leg's
 # runtime selection reads it where the changes job published no
 # rust_targets: a night, a manual dispatch or a failed changes job.
 if [ "${1-}" = --all-rust-targets ]; then
   [ "$#" -eq 1 ] || exit 2
   all_targets || { printf 'ci-job-set: cause=runtime-inventory-unread\n' >&2; exit 2; }
   exit 0
+fi
+
+# Every Rust target of every skill runtime, one `<package>/<target>` per
+# line: `lib` and each [[test]] name of skills/<package>/runtime/Cargo.toml,
+# the names tools/guard's reach gives targets.
+runtime_targets() {
+  local manifests manifest package
+  manifests="$(runtime_manifests)" || return 1
+  while IFS= read -r manifest; do
+    [ -n "$manifest" ] || continue
+    package="${manifest#skills/}"
+    package="${package%%/*}"
+    printf '%s/lib\n' "$package"
+    awk -v package="$package" '
+      /^\[/ { section = $0; next }
+      section == "[[test]]" && /^name *=/ { name = $0; sub(/^[^"]*"/, "", name); sub(/".*/, "", name); print package "/" name }
+    ' "$manifest" || return 1
+  done <<<"$manifests"
+}
+
+# Whether a held Rust target pattern, `.`, covers the runtime target $t: the
+# target itself, or `<package>/*` for every target of that package. The push
+# proof and the night's fault report each prepend it to their jq program, so
+# both read a selection's targets alike.
+TARGET_COVERS='def covers($t): . as $e | $e == $t or (($e | endswith("/*")) and ($t | startswith($e | rtrimstr("*"))));'
+
+# One partition for the workflow, same-head proof and the night's gap check.
+# The effects, validation and watch executables have the longest tail in
+# the 43-suite battery. New targets outside that family go to remaining.
+RUNTIME_PARTITION='def runtime_leg:
+  if test("^orch/(effects$|validate$|watch_)") then "priority" else "remaining" end;'
+
+# Preserve the whole-manifest Cargo invocation on the remaining leg. It
+# discovers auto targets and bin test executables too. The workflow omits
+# the priority executables from that invocation's resulting battery.
+if [ "${1-}" = --runtime-partitions ]; then
+  [ "$#" -eq 2 ] || exit 2
+  targets="$(runtime_targets)" || exit 2
+  jq -Rnec --argjson selected "$2" "$TARGET_COVERS$RUNTIME_PARTITION"'
+    if ($selected | type) != "array" or any($selected[]; type != "string") then
+      error("runtime target list must contain strings")
+    elif any($selected[]; test("^[a-zA-Z0-9_-]+/([a-zA-Z0-9_-]+|[*])$") | not) then
+      error("invalid runtime target")
+    else
+      ([$selected[] | select(runtime_leg == "priority")]
+        + [inputs | select(runtime_leg == "priority" and (. as $t | any($selected[]; covers($t))))]
+        | unique) as $priority
+      | {priority: $priority, remaining: [$selected[] | select(runtime_leg == "remaining")]}
+    end' <<<"$targets"
+  exit $?
 fi
 
 # --suite-kendex OS PATH [ORCH_SHARD] reports checkout or none for one suite.
@@ -321,11 +372,12 @@ die() { # CAUSE MESSAGE
 # diff checks judge a merge group's range a night does not have: it has no
 # night cell. night-faults judges the night's failed checks, under THE
 # NIGHT'S FAULT REPORT below.
-# The class cells that are neither `-`, `on` nor a shard list are the
+# The class cells that are neither `-`, `on` nor a shard or target list are the
 # boolean lanes select_row writes, in this order.
 LANES='ui-tests|UI (vitest, tsc, biome)|ui|-|nightly|on
 bot-instructions|Bot instructions|bot_instructions|-|-|-
 skill-suites-shard|Skill suites shard (*, ubuntu-latest)|shards|shards|nightly|on
+runtime-tests|Runtime Rust (*)|rust_targets|rust_targets|nightly|on
 skill-suites-macos|-|-|-|nightly|on
 skill-suites-macos-queue|Skill suites shard (*, macos-latest)|queue_macos_shards|queue_macos_shards|-|-
 preflight|Preflight (diff-scoped deterministic checks)|on|-|-|-
@@ -402,7 +454,7 @@ fi
 # select_row prints a class selection as one `name=value` word per lane: the
 # macOS shell bit, `macos`, then one per boolean lane, JOBS, then `shards=`.
 # emit() writes the step output derived from it.
-JOBS="$(printf '%s\n' "$LANES" | awk -F '|' '$3 != "-" && $3 != "on" && $3 != "shards" && $3 != "queue_macos_shards" { print $3 }' | paste -sd ' ' -)" &&
+JOBS="$(printf '%s\n' "$LANES" | awk -F '|' '$3 != "-" && $3 != "on" && $3 != "shards" && $3 != "queue_macos_shards" && $3 != "rust_targets" { print $3 }' | paste -sd ' ' -)" &&
   [ -n "$JOBS" ] || die lanes-unread "LANES names no boolean lane"
 # The events a selection is made for; each selects the same lanes.
 EVENTS="pull_request merge_group"
@@ -592,24 +644,6 @@ suite_map() {
   suite_path=""
 }
 
-# Every Rust target of every skill runtime, one `<package>/<target>` per
-# line: `lib` and each [[test]] name of skills/<package>/runtime/Cargo.toml,
-# the names tools/guard's reach gives targets.
-runtime_targets() {
-  local manifests manifest package
-  manifests="$(runtime_manifests)" || return 1
-  while IFS= read -r manifest; do
-    [ -n "$manifest" ] || continue
-    package="${manifest#skills/}"
-    package="${package%%/*}"
-    printf '%s/lib\n' "$package"
-    awk -v package="$package" '
-      /^\[/ { section = $0; next }
-      section == "[[test]]" && /^name *=/ { name = $0; sub(/^[^"]*"/, "", name); sub(/".*/, "", name); print package "/" name }
-    ' "$manifest" || return 1
-  done <<<"$manifests"
-}
-
 # The push range's start, in PREVIOUS_PUSH: the nearest first-parent
 # ancestor of PUSH_AFTER, itself included, that a successful main push run of
 # this workflow other than this one tested. Each commit is one head_sha
@@ -661,12 +695,6 @@ group_proved() { # JOB JOBS_FILE
   done <<<"$rows"
   [ "$seen" = true ]
 }
-
-# Whether a held Rust target pattern, `.`, covers the runtime target $t: the
-# target itself, or `<package>/*` for every target of that package. The push
-# proof and the night's fault report each prepend it to their jq program, so
-# both read a selection's targets alike.
-TARGET_COVERS='def covers($t): . as $e | $e == $t or (($e | endswith("/*")) and ($t | startswith($e | rtrimstr("*"))));'
 
 # The same-head merge groups' record at GITHUB_SHA, read into WORK for the
 # push route's proof and the night's fault report: jobs.json, each group
@@ -751,7 +779,7 @@ main_proof() {
       --argjson selected_linux "$main_linux" --argjson selected_macos "$main_macos" \
       --argjson selected_skip "$main_skipped" --argjson selected_targets "$main_targets" \
       --argjson replacements "$replacements" \
-      --arg listless "$LISTLESS_SHARDS" "$TARGET_COVERS"'
+      --arg listless "$LISTLESS_SHARDS" "$TARGET_COVERS$RUNTIME_PARTITION"'
       $jobs[0] as $jobs | $sels[0] as $sels
       | [$map[0][] | select(.[2] as $s | $selected_skip | index($s) | not)] as $map
       | $targets[0] as $universe_targets
@@ -772,9 +800,11 @@ main_proof() {
               | if any($whole[]; . == $shard) then (green($jobs; $shard; $os) | not)
                 else any($need[]; . == $shard) end)];
         def expand: . as $list | [$targets[] | select(. as $t | any($list[]; covers($t)))];
-      (if $read and green($jobs; "orch-rest"; "ubuntu-latest")
+        def runtime_green($leg):
+          [$jobs[] | select(.name == "Runtime Rust (\($leg))")] | all_green;
+      (if $read and runtime_green("remaining")
         then [$sels[] | .rust_targets | expand] as $sets
-          | [$targets[] | select(. as $t | all($sets[]; any(.[]; . == $t)))]
+          | [$targets[] | select(. as $t | runtime_green(runtime_leg) and all($sets[]; any(.[]; . == $t)))]
         else [] end) as $done
       | ($targets - $done) as $open
       | [$targets | map(split("/")[0]) | unique[] as $package
@@ -790,7 +820,6 @@ main_proof() {
       | ($pm - [$map[] | select(.[0] == "macos-latest" and ($done_macos[.[2]] | not)) | $replacements[.[2]] // empty]) as $pm
       | ($selected_linux | join(" ")) as $linux | ($selected_macos | join(" ")) as $macos
       | owed("ubuntu-latest"; $linux; $pl) as $ol
-      | [$linux | split(" ")[] | select(. as $shard | any($ol[]; . == $shard) or ($shard == "orch-rest" and ($rust | length) > 0))] as $ol
       | owed("macos-latest"; $macos; $pm) as $om
       | "\($ol | tojson) \($om | tojson) \(($pl + $selected_skip | unique) | tojson) \(($pm + $selected_skip | unique) | tojson) \($rust | tojson) \($pl | length) \($pm | length) \($done | length)"')" &&
       read -r linux macos skipped skipped_macos rust linux_n macos_n targets_n <<<"$owed" && [ -n "$targets_n" ]; then
@@ -844,8 +873,8 @@ main_proof() {
 #                   this night also ran, and none under this check's name;
 #   skipped=suites  the check is a shell shard leg, and a suite suite_map
 #                   places on that leg is one every group's selection skipped;
-#   skipped=targets the check is the orch-rest Linux leg, and a skill runtime
-#                   Rust target is one no group's selection held.
+#   skipped=targets the check is a runtime leg, and a Rust target it owns
+#                   is one no group's selection held.
 # A fault means the head's merge group did not run the check, not that the
 # head's own selection was wrong: a check an earlier commit's group skipped
 # and broke, or one that fails with no selector cause, such as an advisory
@@ -944,14 +973,18 @@ night_faults() {
           | map(select(. as $s | $skipped | index($s))) | length')" || count=unread
         if [ "$count" != unread ] && [ "$count" -gt 0 ]; then
           verdict=suites
-        elif [ "$count" != unread ] && [ "$shard/$runner" = orch-rest/ubuntu-latest ]; then
-          # The runtime targets no group's selection held.
-          count="$(jq -rn --slurpfile sels "$work/selections.json" --slurpfile targets "$work/targets.json" "$TARGET_COVERS"'
-            [$sels[0][].rust_targets[]] as $held
-            | [$targets[0][] | select(. as $t | any($held[]; covers($t)) | not)] | length')" || count=unread
-          [ "$count" = unread ] || [ "$count" -eq 0 ] || verdict=targets
         fi
         [ "$count" != unread ] || verdict=unread
+      elif [[ $name =~ ^Runtime\ Rust\ \((priority|remaining)\)$ ]]; then
+        count="$(jq -rn --slurpfile sels "$work/selections.json" --slurpfile targets "$work/targets.json" \
+          --arg leg "${BASH_REMATCH[1]}" "$TARGET_COVERS$RUNTIME_PARTITION"'
+          [$sels[0][].rust_targets[]] as $held
+          | [$targets[0][] | select(runtime_leg == $leg and (. as $t | any($held[]; covers($t)) | not))] | length')" || count=unread
+        case "$count" in
+          0) ;;
+          unread) verdict=unread ;;
+          *) verdict=targets ;;
+        esac
       fi
     fi
     case "$verdict" in
@@ -1781,7 +1814,7 @@ tools/tests/harness-smoke.test.sh" ;;
   [ -z "$replacements" ] || kept="$kept
 $replacements"
   project <<<"$kept" || return 1
-  [ "$REACH_TARGETS" = '[]' ] || want_shard orch-rest
+  if [ "${EVENT:-}" != push ] && [ "$REACH_TARGETS" != '[]' ]; then want_shard orch-rest; fi
   # shellcheck disable=SC2086 # the lists are word lists
   want_shard $whole
   for shard in $SHARDS; do

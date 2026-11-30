@@ -256,7 +256,8 @@ jq -e --argjson linux "$ROSTER" --argjson macos "$QUEUE_ALL" '
   ([.jobs[] | select(.name | startswith("Skill suites shard ("))][0] // error("no recorded shard leg")) as $leg
   | .jobs = [.jobs[] | select(.name | startswith("Skill suites shard (") | not)]
     + [($linux[] | [., "ubuntu-latest"]), ($macos[] | [., "macos-latest"])
-       | $leg + {name: "Skill suites shard (\(.[0]), \(.[1]))"}]' \
+       | $leg + {name: "Skill suites shard (\(.[0]), \(.[1]))"}]
+    + [("priority", "remaining") as $part | $leg + {name: "Runtime Rust (\($part))"}]' \
   "$DATA/main-proof-jobs.json" >"$TMP/push-jobs.json" ||
   { echo "the recorded jobs gave no shard leg to clone" >&2; exit 1; }
 EVERY_TARGET='["agent-runtime/*","orch/*"]'
@@ -315,6 +316,14 @@ push_world() { # NAME [WORLD] — the NAME state, in the world named WORLD, NAME
     # A group whose selection held one package's targets whole.
     one-package) plant_selection "$dir" "$PUSH_RUN" '[]' '["agent-runtime/*"]' ;;
     red-orch-rest) fail_leg 'orch-rest, ubuntu-latest' ;;
+    legacy-runtime) edit_jobs '.jobs |= map(select(.name | startswith("Runtime Rust (") | not))' ;;
+    red-runtime-policy) edit_jobs '.jobs |= map(if .name == "Runtime Rust (remaining)" then .conclusion = "failure" else . end)' ;;
+    red-runtime-priority) edit_jobs '.jobs |= map(if .name == "Runtime Rust (priority)" then .conclusion = "failure" else . end)' ;;
+    pending-runtime-priority)
+      edit_jobs '.jobs |= map(if .name == "Runtime Rust (priority)" then .status = "in_progress" | .conclusion = null else . end)' ;;
+    foreign-runtime-priority)
+      edit_jobs '.jobs |= map(if .name == "Runtime Rust (priority)" then .run_id = 1 else . end)' ;;
+
     red-catalog) edit_jobs '.jobs |= map(if .name == "catalog (2/2) / kendex check" then .conclusion = "failure" else . end)' ;;
     no-selection) rm "$dir/artifacts-$PUSH_RUN.json" ;;
     expired-selection) plant_selection "$dir" "$PUSH_RUN" '[]' "$EVERY_TARGET" true ;;
@@ -500,8 +509,8 @@ check "push route: all-proved publishes no runtime build main has" '[]' "$(field
 # The jobs a push runs come from what it owes: no shard job and no catalog
 # where the group proved them, and, since this range changes a build input,
 # the jobs that save main's compile cache.
-check "push route: all-proved runs no shard job or catalog, and the cache-saving jobs" "false false false true true true" \
-  "$(for job in skill-suites-shard skill-suites-macos-queue catalog smoke cargo-check-windows cargo-linux; do in_list jobs "$job"; done | paste -sd ' ' -)"
+check "push route: all-proved runs no shard job or catalog, and the cache-saving jobs" "false false false false true true true" \
+  "$(for job in skill-suites-shard skill-suites-macos-queue runtime-tests catalog smoke cargo-check-windows cargo-linux; do in_list jobs "$job"; done | paste -sd ' ' -)"
 # A red leg of the group's catalog check proves no catalog.
 red_catalog_row() {
   push_world red-catalog "red-catalog$ROW_TAG"
@@ -511,7 +520,7 @@ red_catalog_row() {
 row_spawn red_catalog_row
 # WORLD|EXPECTED. A suite counts only where no selection left it out and
 # every same-head leg that runs it on its runner succeeded; a target only
-# where every selection listed it and the orch-rest Linux leg succeeded; any
+# where every selection listed it and its leg and the policy leg succeeded. Any
 # read that fails runs the whole roster.
 push_rows=0
 push_row() { # WORLD EXPECTED
@@ -526,12 +535,14 @@ kept-subset|shards=["guards-tools","guards-tools-tail"] queue_macos_shards=["gua
 replacement-split|shards=["rest"] queue_macos_shards=["rest"] rust_targets=[] skips=$((U - 1))/$((M - 2)) main-proof=read warned=no
 red-leg|shards=["orch-state","guards-hooks","guards-tools","guards-tools-tail","rest","jarvis"] queue_macos_shards=[] rust_targets=[] skips=$((U - N_TOOLS - N_JARVIS))/$M main-proof=read warned=no
 linux-only|shards=[] queue_macos_shards=$QUEUE_ALL rust_targets=[] skips=$U/0 main-proof=read warned=no
-no-shard-selected|$WHOLE main-proof=read warned=no
+no-shard-selected|shards=$ROSTER queue_macos_shards=$QUEUE_ALL rust_targets=[] skips=0/0 main-proof=read warned=no
 in-progress|shards=["guards-scans"] queue_macos_shards=[] rust_targets=[] skips=$U/$M main-proof=read warned=no
 failed-second-run|shards=["worktree","worktree-restack"] queue_macos_shards=[] rust_targets=[] skips=$((U - N_WORKTREE))/$M main-proof=read warned=no
 foreign-head-job|shards=[] queue_macos_shards=["mailbox"] rust_targets=[] skips=$U/$((M - N_MAILBOX)) main-proof=read warned=no
 foreign-run-job|shards=["slack"] queue_macos_shards=[] rust_targets=[] skips=$((U - N_SLACK))/$M main-proof=read warned=no
-red-orch-rest|shards=["orch-rest"] queue_macos_shards=[] rust_targets=$EVERY_TARGET skips=$((U - N_ORCH_REST))/$M main-proof=read warned=no
+red-orch-rest|shards=["orch-rest"] queue_macos_shards=[] rust_targets=[] skips=$((U - N_ORCH_REST))/$M main-proof=read warned=no
+legacy-runtime|shards=[] queue_macos_shards=[] rust_targets=$EVERY_TARGET skips=$U/$M main-proof=read warned=no
+red-runtime-policy|shards=[] queue_macos_shards=[] rust_targets=$EVERY_TARGET skips=$U/$M main-proof=read warned=no
 no-selection|$WHOLE $UNREAD
 expired-selection|$WHOLE $UNREAD
 bad-selection|$WHOLE $UNREAD
@@ -593,10 +604,10 @@ restored_row() {
     "$(in_list skipped_suites hooks/tests/critical-path-deny.test.sh)"
 }
 # The one-target world: the group ran orch/lib alone, so every other target
-# of both runtimes runs on the push's orch-rest leg.
+# of both runtimes runs on the push's runtime matrix.
 one_target_row() {
   push_world one-target
-  check "push route: one-target" "shards=[\"orch-rest\"] queue_macos_shards=[] main-proof=read warned=no" \
+  check "push route: one-target" "shards=[] queue_macos_shards=[] main-proof=read warned=no" \
     "$(push_select one-target | sed 's/ rust_targets=[^ ]* skips=[^ ]*//')"
   check "push route: one-target leaves out the proved target" false "$(in_list rust_targets orch/lib)"
   check "push route: one-target owes another orch target" true "$(in_list rust_targets orch/watch_reads)"
@@ -607,6 +618,18 @@ row_spawn kept_subset_row
 row_spawn replacement_row
 row_spawn restored_row
 row_spawn one_target_row
+
+runtime_priority_row() {
+  push_world "$1"
+  push_select "$1" >/dev/null
+  check "push route: $1 keeps the runtime matrix" true "$(in_list jobs runtime-tests)"
+  check "push route: $1 retains the priority target" true "$(in_list rust_targets orch/validate)"
+  check "push route: $1 subtracts a proved remaining target" false "$(in_list rust_targets orch/lib)"
+  check "push route: $1 subtracts the proved agent-runtime package" false "$(in_list rust_targets 'agent-runtime/*')"
+}
+for world in red-runtime-priority pending-runtime-priority foreign-runtime-priority; do
+  row_spawn runtime_priority_row "$world"
+done
 
 # THE RUNTIME PUBLICATION: a push owes each package runtime build whose
 # `<name>-<key>` has no unexpired artifact from a push run of this workflow
@@ -1005,9 +1028,12 @@ a job the group did not run@all-proved@$(group_drop 'UI (vitest, tsc, biome)')@$
 a shard the group did not select@all-proved@$(group_drop "$NIGHT_LEG")@$(night_fail "$NIGHT_LEG")@selector-fault commit=HEAD check=$NIGHT_LEG skipped=leg|read
 a cancelled leg the group did not select@all-proved@$(group_drop "$NIGHT_LEG")@$(night_fail "$NIGHT_LEG" cancelled)@selector-fault commit=HEAD check=$NIGHT_LEG skipped=leg|read
 a suite the group's selection skipped@kept-subset@.@$(night_fail "$NIGHT_LEG")@selector-fault commit=HEAD check=$NIGHT_LEG skipped=suites|read
-a runtime target the group's selection left out@one-target@.@$(night_fail 'Skill suites shard (orch-rest, ubuntu-latest)')@selector-fault commit=HEAD check=Skill suites shard (orch-rest, ubuntu-latest) skipped=targets|read
+a runtime target the group's selection left out@one-target@.@$(night_fail 'Runtime Rust (remaining)')@selector-fault commit=HEAD check=Runtime Rust (remaining) skipped=targets|read
+the priority targets the group left out@one-target@.@$(night_fail 'Runtime Rust (priority)')@selector-fault commit=HEAD check=Runtime Rust (priority) skipped=targets|read
+the priority leg missing from the group@all-proved@$(group_drop 'Runtime Rust (priority)')@$(night_fail 'Runtime Rust (priority)')@selector-fault commit=HEAD check=Runtime Rust (priority) skipped=leg|read
+the priority leg with every target held@all-proved@.@$(night_fail 'Runtime Rust (priority)')@night-red commit=HEAD check=Runtime Rust (priority) selector=ran|read
 the orch-rest leg with every target held@all-proved@.@$(night_fail 'Skill suites shard (orch-rest, ubuntu-latest)')@night-red commit=HEAD check=Skill suites shard (orch-rest, ubuntu-latest) selector=ran|read
-another package's targets held whole@one-package@.@$(night_fail 'Skill suites shard (orch-rest, ubuntu-latest)')@selector-fault commit=HEAD check=Skill suites shard (orch-rest, ubuntu-latest) skipped=targets|read
+another package's targets held whole@one-package@.@$(night_fail 'Runtime Rust (remaining)')@selector-fault commit=HEAD check=Runtime Rust (remaining) skipped=targets|read
 legs named apart from the night's@all-proved@.@$CATALOG_APART@night-red commit=HEAD check=catalog (1/1) / kendex check selector=ran|read
 a failed classifier, no lane@all-proved@.@$(night_fail 'Classify the diff')@|read
 no merge group at the head@no-run@.@$(night_fail "$NIGHT_LEG")@night-red commit=HEAD check=$NIGHT_LEG selector=none|none cause=no-merge-group-run
