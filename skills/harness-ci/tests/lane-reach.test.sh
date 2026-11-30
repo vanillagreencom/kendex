@@ -2641,13 +2641,14 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   # route to it: the workflow named by GITHUB_WORKFLOW_REF or found by
   # discovery, GITHUB_JOB, and the class and docs records each one gathers.
   # The local CLI runs on the rows that vary those inputs: each event, the
-  # render, trivial and queue-only classes, declared text, a roster the
-  # reader refuses, and the installed CLI's dispatch route. Each classifier
-  # run is most of a row's time.
+  # render, trivial and queue-only classes, both queue-only inputs= marks,
+  # declared text, a roster the reader refuses, and the installed CLI's
+  # dispatch route. Each classifier run is most of a row's time.
   implementations=(action)
   case "$label" in
     source|queue-prerequisite|installed|installed-push|queued-render-push|feature-render-push|\
-    web-site-proved-docs|dispatch-helper|dispatch-scan-readme|dispatch-unmapped)
+    web-site-proved-docs|dispatch-helper|dispatch-scan-readme|dispatch-unmapped|\
+    dispatch-fleet-queue-derived|dispatch-fleet-queue-unproved)
       implementations=(action local) ;;
   esac
   printf '{"ref":"%s","before":"%s","after":"%s","forced":false,"repository":{"default_branch":"main"}}\n' \
