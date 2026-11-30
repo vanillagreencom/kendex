@@ -2484,17 +2484,28 @@ enum DeadFound {
 /// measured takes the held one: a successor walled at its first turn is
 /// the walled case's to walk off. An account the judge could not read
 /// decides nothing, so a start never lands on an account whose word nobody
-/// read.
+/// read. An active hold first tries the walk for an eligible replacement.
 fn dead_successor(held: Pending, pass: &Pass, out: &mut Produced) -> DeadFound {
     let caller = pending_caller(&held);
     let account = caller.account.as_deref().unwrap_or("unrecorded");
+    let walk = || choice::stop_walk(&caller, caller.harness?, Leaving::Account);
+    let marked = unproved(pass);
+    let mut request = marked.and_then(|_| walk());
+    let account_held = request.as_mut().is_some_and(|request| {
+        let departing = request.exclude.len();
+        choice::hold_unproved(request, marked, pass.now);
+        request.exclude[departing..]
+            .iter()
+            .any(|held| held == account || canon(held) == canon(account))
+    });
     let unread = |reason: &str| {
         DeadFound::Unread(format!("account-unread account={account} reason={reason}"))
     };
     let ineligible = match (pass.judges.marks)(&caller, None) {
         Ok(marks) => match marks.own.map(|(_, seat)| seat) {
-            Some(Seat::Leaving(word)) => word,
-            Some(Seat::NoRoom) => "no-room",
+            Some(Seat::Leaving(word)) => Some(word),
+            Some(Seat::NoRoom) => Some("no-room"),
+            Some(Seat::Room | Seat::Unmeasured) if account_held => None,
             Some(Seat::Room | Seat::Unmeasured) => return DeadFound::Start(Box::new(held)),
             Some(Seat::Unread) | None => {
                 return unread(marks.account_unread().unwrap_or("account-not-read"));
@@ -2502,17 +2513,14 @@ fn dead_successor(held: Pending, pass: &Pass, out: &mut Produced) -> DeadFound {
         },
         Err(cause) => return unread(&cause),
     };
-    let Some(mut request) = caller
-        .harness
-        .and_then(|harness| choice::stop_walk(&caller, harness, Leaving::Account))
-    else {
+    let Some(request) = request.or_else(walk) else {
         return DeadFound::Ends("account-unrecorded".to_owned());
     };
-    choice::hold_unproved(&mut request, unproved(pass), pass.now);
-    match walk_successor(&caller, &request, pass, out) {
-        Found::Successor(successor) => DeadFound::Start(successor),
-        Found::Unread(line) => DeadFound::Unread(line),
-        Found::None(none) => DeadFound::Waits(format!(
+    match (walk_successor(&caller, &request, pass, out), ineligible) {
+        (Found::Successor(successor), _) => DeadFound::Start(successor),
+        (Found::Unread(line), _) => DeadFound::Unread(line),
+        (Found::None(_), None) => DeadFound::Start(Box::new(held)),
+        (Found::None(none), Some(ineligible)) => DeadFound::Waits(format!(
             "account {account} is not eligible ({ineligible}) and the walk answered none: {none}"
         )),
     }
