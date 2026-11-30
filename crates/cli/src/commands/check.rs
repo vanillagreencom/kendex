@@ -121,8 +121,8 @@ struct Screen {
 }
 
 /// The explicit check from the components: a header naming what was
-/// checked, one section per kind of finding with a row per item, the
-/// evaluation age and the next step, and the verdict.
+/// checked, sections of findings, the evaluation age and next step, and
+/// the verdict. Settling items appear only in the verdict by default.
 fn screen(
     style: &Style,
     checked: &CheckReport,
@@ -132,8 +132,16 @@ fn screen(
     let page = report::page(checked, verbosity);
     let mut report = Vec::new();
     for section in &page.sections {
-        report.extend(style.section(&section.title, section.items.len(), section_status(section)));
-        for item in &section.items {
+        let visible = section
+            .items
+            .iter()
+            .filter(|item| verbosity == Verbosity::Verbose || item.class != Class::Settling);
+        let count = visible.clone().count();
+        if count == 0 {
+            continue;
+        }
+        report.extend(style.section(&section.title, count, section_status(section)));
+        for item in visible {
             let copy = item.fix.as_ref().map(|fix| fix.command_line());
             let value = item
                 .fix
@@ -215,10 +223,14 @@ fn outcome(status: CheckStatus) -> Status {
     }
 }
 
-/// Pending comparisons are counted separately from attention in every view.
+/// Count settling items from the full page, including rows the screen hides.
 fn verdict(checked: &CheckReport, page: &Page, _verbosity: Verbosity) -> Option<(Status, String)> {
     let all = || page.sections.iter().flat_map(|section| &section.items);
-    let settling = checked.settling_summary();
+    let count = all().filter(|item| item.class == Class::Settling).count();
+    let settling = (count > 0).then(|| {
+        let noun = if count == 1 { "item" } else { "items" };
+        format!("{count} {noun} will be evaluated during the next refresh")
+    });
     let notices = all().any(|item| item.class == Class::Notice);
     let notice_text = if page
         .sections

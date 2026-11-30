@@ -1,1 +1,1 @@
-- `kendex check` reports items waiting for the next refresh in one line, with per-item details available under `--verbose`.
+- The `kendex check` terminal report summarizes items waiting for the next refresh in one line. Use `--verbose` to see the individual items.

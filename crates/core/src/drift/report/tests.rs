@@ -361,7 +361,7 @@ fn a_mirror_that_moved_since_evaluation_reads_as_pending_without_attention() {
     );
     assert_eq!(report.status, CheckStatus::Drift);
     assert_eq!(report.status.exit_code(), 1);
-    let page = page(&report, Verbosity::Verbose);
+    let page = page(&report, Verbosity::Default);
     let items: Vec<_> = page
         .sections
         .iter()
@@ -388,7 +388,7 @@ fn a_mirror_that_moved_since_evaluation_reads_as_pending_without_attention() {
     // The session hook relays this bounded outcome to the agent.
     let text = render_plain(&report, Verbosity::Default);
     assert!(
-        text.contains("1 item needs attention; 2 items will be evaluated during the next refresh."),
+        text.contains("1 item needs attention; 2 items pending evaluation."),
         "{text}"
     );
     let json = serde_json::to_value(&report).unwrap();
