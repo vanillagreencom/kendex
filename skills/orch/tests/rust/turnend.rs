@@ -434,6 +434,58 @@ fn the_mailbox_restoring_command_alone_passes_a_tool_call() {
 }
 
 #[test]
+fn a_recovered_lane_leaves_the_mailbox_spelling_to_the_first_send() {
+    let world = World::new();
+    world.mark("KEN-1", &world.lane);
+    git(&world.lane, &["checkout", "-q", "-b", "split-branch"]);
+    fs::create_dir_all(world.mail_root()).unwrap();
+    let reader = lane_mail().display().to_string();
+    let env = [("LANE_MAIL_CLI", reader.as_str())];
+    for brief in [&env[..], &[env[0], ("LANE_MAIL_ITEM", "KEN-1")][..]] {
+        let turn = |args: &[&str], payload: &str| {
+            world.turn_in(&world.lane, &world.hooks("codex"), args, payload, brief)
+        };
+        let lane = turn(&["lane"], "{}");
+        assert_eq!(
+            (lane.code, lane.stdout.as_str()),
+            (0, "lane\n"),
+            "{}",
+            lane.stderr
+        );
+        for tool in ["request_user_input", "Bash"] {
+            let call =
+                json!({"session_id": "s1", "tool_name": tool, "tool_input": {"command": "true"}});
+            let out = turn(&["halt"], &call.to_string());
+            assert_eq!(
+                (out.code, out.first()),
+                (2, "lane-mail-check: mailbox-pending=ken-1"),
+                "{}",
+                out.stderr
+            );
+        }
+    }
+    assert!(fs::read_dir(world.mail_root()).unwrap().next().is_none());
+
+    let note = world.root.join("directive");
+    fs::write(&note, "Continue the work.\n").unwrap();
+    let sent = program(lane_mail())
+        .current_dir(&world.lane)
+        .args(["send", "--item", "KEN-1", "--root"])
+        .arg(&world.lane)
+        .args(["--directive", "--file"])
+        .arg(note)
+        .env("HOME", &world.home)
+        .output()
+        .unwrap();
+    assert!(sent.status.success(), "{}", stderr(&sent));
+    assert!(!world.mail_root().join(ITEM).exists());
+
+    world.tool_call("codex", None, &env);
+    let context = world.mail_root().join("KEN-1/context.json");
+    assert!(context.is_file(), "{}", context.display());
+}
+
+#[test]
 fn a_subagents_call_that_hands_context_passes_before_any_lane_read() {
     let world = World::boxless();
     let sub = r#"{"agent_id":"a1","agent_type":"general-purpose"}"#;
@@ -708,7 +760,8 @@ fn a_gap_the_lane_cannot_clear_is_held_on_a_fresh_turn_end_and_reported_where_ho
 
 #[test]
 fn a_branch_git_cannot_read_is_held_never_read_as_no_lane() {
-    let world = World::launched();
+    let world = World::new();
+    world.mailbox(ITEM);
     fs::write(world.common().join("HEAD"), "ref: refs/heads/a..b\n").unwrap();
     let line = format!(
         "lane-mail-check: git=-C {} symbolic-ref -q --short HEAD",
@@ -784,8 +837,9 @@ fn the_lane_arm_names_a_launched_lane_and_nothing_else() {
 }
 
 #[test]
-fn the_item_is_the_briefs_or_the_one_mailbox_its_branch_names() {
-    let world = World::launched();
+fn the_item_is_the_markers_or_the_one_the_brief_or_branch_names() {
+    let world = World::new();
+    world.mailbox(ITEM);
     let out = world.turn_in(
         &world.lane,
         &world.hooks("claude"),
@@ -835,25 +889,50 @@ fn the_item_is_the_briefs_or_the_one_mailbox_its_branch_names() {
         "{}",
         out.stderr
     );
+    git(&world.lane, &["checkout", "-q", "-b", "split-branch"]);
+    let out = world.session(&[("LANE_MAIL_ITEM", ITEM)]);
+    assert_eq!(
+        (out.code, out.first()),
+        (2, "lane-mail-check: item=ambiguous")
+    );
+    assert_eq!(
+        out.stderr.lines().nth(1),
+        Some(
+            "more than one directory under tmp/lane-mail/ matches the launch marker for ken-1. The directory with the work item's exact spelling is its mailbox. Keep both directories and their mail until you have read all unread envelopes in the other directory."
+        )
+    );
 
-    let world = World::launched();
+    fs::remove_file(world.common().join("lane-mail").join(ITEM)).unwrap();
+    git(&world.lane, &["checkout", "-q", ITEM]);
+    let out = world.session(&[]);
+    assert_eq!(
+        (out.code, out.first()),
+        (2, "lane-mail-check: item=ambiguous")
+    );
+    assert!(out.stderr.contains("set LANE_MAIL_ITEM"));
+
+    let world = World::new();
+    world.mark(ITEM, &world.lane);
+    world.mailbox("KEN-1");
+    world.mailbox("other");
+    world.mark("other", &world.root);
     git(&world.lane, &["checkout", "-q", "-b", "other"]);
     let out = world.turn_in(
         &world.lane,
         &world.hooks("claude"),
         &["lane"],
         "{}",
-        &[("LANE_MAIL_ITEM", ITEM)],
+        &[("LANE_MAIL_ITEM", "other")],
     );
     assert_eq!(
         out.stdout, "lane\n",
-        "the brief's item over the branch: {}",
+        "the binding names this root ahead of the brief: {}",
         out.stderr
     );
     let out = world.turn("claude", &["lane"], "{}");
     assert_eq!(
-        out.stdout, "none\n",
-        "a branch naming no mailbox: {}",
+        out.stdout, "lane\n",
+        "the branch and its mailbox cannot select another root's marker: {}",
         out.stderr
     );
 }
@@ -4002,6 +4081,115 @@ fn a_lane_session_uses_only_its_own_launch_effort() {
             assert_eq!(out.stdout.lines().nth(1), Some(line));
         }
     }
+}
+
+#[test]
+fn a_session_is_named_from_its_launch_marker_on_a_differently_named_branch() {
+    let world = World::launched();
+    let env = [("AGENT_RUNTIME_LAUNCH_AGENT", ITEM)];
+    let transcript = world.transcript(
+        "session.jsonl",
+        &[json!({"type": "turn_context", "payload": {"model": "gpt-5", "effort": "medium"}})],
+    );
+    world.tool_call("codex", Some(&transcript), &env);
+    fs::write(
+        world.fleet(),
+        json!({"lanes": [{"item": ITEM, "harness": "codex", "status": "running",
+            "session_id": "s1", "launch": {"pid": std::process::id(),
+            "start": start_of(std::process::id())}}]})
+        .to_string(),
+    )
+    .unwrap();
+    git(&world.lane, &["checkout", "-q", "-b", "ken-1-session"]);
+
+    let out = world.session(&env);
+    assert_eq!(
+        (out.code, out.stdout.as_str()),
+        (
+            0,
+            "model=gpt-5 source=session\neffort=medium source=session\nagent=ken-1 source=launch\n"
+        ),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn a_session_reports_unreadable_marker_and_mailbox_paths() {
+    for input in ["marker", "mail-root", "mailbox"] {
+        let world = World::boxless();
+        git(&world.lane, &["checkout", "-q", "-b", "split-branch"]);
+        let (key, path) = match input {
+            "marker" => {
+                world.mailbox("KEN-1");
+                let path = world.common().join("lane-mail").join(ITEM);
+                fs::write(&path, [0xff]).unwrap();
+                ("marker", path)
+            }
+            "mail-root" => {
+                fs::create_dir_all(world.lane.join("tmp")).unwrap();
+                fs::write(world.mail_root(), "").unwrap();
+                ("mailbox-unreadable", world.mail_root())
+            }
+            "mailbox" => {
+                fs::create_dir_all(world.mail_root()).unwrap();
+                let path = world.mail_root().join("KEN-1");
+                std::os::unix::fs::symlink(&path, &path).unwrap();
+                ("mailbox-unreadable", path)
+            }
+            _ => unreachable!(),
+        };
+        let line = format!("lane-mail-check: {key}={}", path.display());
+        for out in [world.session(&[]), world.turn("codex", &["halt"], "{}")] {
+            assert_eq!((out.code, out.first()), (2, line.as_str()), "{input}");
+            assert_eq!(out.stdout, "", "{input}");
+            assert!(out.stderr.lines().count() > 2, "{}", out.stderr);
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_sibling_marker_cannot_let_a_tool_past_a_halt() {
+    let world = World::launched();
+    let sibling = world.root.join("sibling");
+    git(
+        &world.lane,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "ken-2",
+            sibling.to_str().unwrap(),
+        ],
+    );
+    world.mark("KEN-2", &sibling);
+    world.direct("h1", "Stop the tool.", true);
+    let halt = || {
+        world.mail(
+            "codex",
+            &["halt"],
+            r#"{"tool_name":"Bash","tool_input":{"command":"true"}}"#,
+        )
+    };
+    let out = halt();
+    assert_eq!(
+        (out.code, out.first()),
+        (2, "lane-mail-check: halt=h1"),
+        "{}",
+        out.stderr
+    );
+    let marker = world.common().join("lane-mail/ken-2");
+    fs::write(&marker, [0xff]).unwrap();
+    let out = halt();
+    let line = format!("lane-mail-check: marker={}", marker.display());
+    assert_eq!(
+        (out.code, out.first()),
+        (2, line.as_str()),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.lines().count() > 2, "{}", out.stderr);
 }
 
 #[test]

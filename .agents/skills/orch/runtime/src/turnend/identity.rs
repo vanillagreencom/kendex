@@ -5,6 +5,8 @@
 //! spelling and its reader are `marker`'s.
 
 use std::ffi::OsStr;
+use std::fs::ReadDir;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,7 +19,7 @@ use agent_runtime::record::Locking;
 use super::answer::Said;
 use super::marks;
 use super::payload::{Caller, Payload};
-use super::{Arm, Flow, Turn, Vars};
+use super::{Answer, Arm, Flow, Turn, Vars};
 use crate::marker;
 use crate::ops::store::{self, Write};
 use crate::send;
@@ -51,16 +53,8 @@ pub enum Seat {
 }
 
 impl Lane {
-    /// The root, its common git directory and its item, in the order the
-    /// lane's root is decided: the directory the harness started the session
-    /// in (`CLAUDE_PROJECT_DIR`); else the root the marker for
-    /// `LANE_MAIL_ITEM` binds, where that root stands, since a lane runs its
-    /// post-merge steps from the main clone; else the directory the call
-    /// runs in. A Copilot context reading starts from the session directory
-    /// its payload names. Git reports one status for a directory that is no
-    /// repository and for metadata it cannot read, and a lane always runs in
-    /// one: with no mailbox under it the session is no lane and passes, with
-    /// one the lane cannot be named, which is never passed off as no lane.
+    /// Resolve the launch at the session's checkout. An unbound caller in
+    /// the main clone may use the brief to name its lane during post-merge work.
     pub(super) fn read(turn: &mut Turn, vars: &Vars, payload: &Payload) -> Flow<Lane> {
         let lane_dir = match (&turn.arm, &vars.project_dir) {
             (Some(Arm::Usage), _) => PathBuf::from(&payload.cwd),
@@ -72,13 +66,16 @@ impl Lane {
             Ok(Err(words)) => unlocated(turn, vars, lane_dir, &words)?,
             Err(e) => unlocated(turn, vars, lane_dir, &e.to_string())?,
         };
-        if vars.project_dir.is_none()
+        let mut marked = marked_item(turn, common.as_deref(), &root)?;
+        if marked.is_none()
+            && vars.project_dir.is_none()
             && let Some(item) = &vars.item
             && marker::item_name(item).is_ok()
             && let Some(bound) = bound_root(turn, common.as_deref(), item)?
             && is_dir(Path::new(&bound))
         {
             root = PathBuf::from(bound);
+            marked = marked_item(turn, common.as_deref(), &root)?;
         }
         let mail_root = root.join("tmp").join("lane-mail");
         let mut lane = Lane {
@@ -87,8 +84,22 @@ impl Lane {
             mail_root,
             item: None,
         };
-        lane.refuse_missing_mailbox(turn, vars, payload)?;
-        lane.item = lane.item_of(turn, vars)?;
+        match std::fs::read_dir(&lane.mail_root) {
+            Ok(entries) => {
+                lane.item = lane.item_of(turn, vars, marked.as_deref(), entries)?;
+                if let (None, Some(item)) = (&lane.item, marked) {
+                    return Err(if turn.arm == Some(Arm::Lane) {
+                        turn.said("lane\n")
+                    } else {
+                        identity_gap(turn, Said::MailboxPending(item), "")
+                    });
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                lane.refuse_missing_mailbox(turn, payload, marked.as_deref())?;
+            }
+            Err(e) => return Err(mailbox_unreadable(turn, lane.mail_root, e)),
+        }
         Ok(lane)
     }
 
@@ -102,26 +113,18 @@ impl Lane {
     /// directory and no more: the item is known here only in lower case, and
     /// a mailbox made in that case would be refused by `lane-mail` as a case
     /// variant of the one the overseer's first send creates.
-    fn refuse_missing_mailbox(&self, turn: &mut Turn, vars: &Vars, payload: &Payload) -> Flow {
-        if matches!(turn.arm, Some(Arm::Row { .. } | Arm::Lane)) || is_dir(&self.mail_root) {
+    fn refuse_missing_mailbox(
+        &self,
+        turn: &mut Turn,
+        payload: &Payload,
+        marked: Option<&str>,
+    ) -> Flow {
+        if matches!(turn.arm, Some(Arm::Row { .. } | Arm::Lane)) {
             return Ok(());
         }
-        let Some(common) = &self.common else {
+        let (Some(common), Some(item)) = (&self.common, marked) else {
             return Ok(());
         };
-        if !is_dir(&common.join("lane-mail")) {
-            return Ok(());
-        }
-        let named = match &vars.item {
-            Some(item) => item.clone(),
-            None => self.branch(turn)?,
-        };
-        if marker::item_name(&named).is_err() {
-            return Ok(());
-        }
-        if !self.bound_here(bound_root(turn, Some(common), &named)?) {
-            return Ok(());
-        }
         let command = format!("mkdir -p -- {}", shell_quoted(&self.mail_root));
         let subagent = turn.caller == Caller::Subagent;
         if !subagent && matches!(turn.arm, Some(Arm::Halt)) {
@@ -132,7 +135,7 @@ impl Lane {
                 return Err(turn.pass());
             }
         }
-        let marker = marker::marker_path(common, &named);
+        let marker = marker::marker_path(common, item);
         let said = Said::MailboxMissing {
             mail_root: self.mail_root.clone(),
             marker,
@@ -141,43 +144,62 @@ impl Lane {
         Err(turn.refuse(said, ""))
     }
 
-    /// The item this lane reads: what the launch brief set
-    /// (`LANE_MAIL_ITEM`), or the mailbox whose name is the branch, matched
-    /// without regard to ASCII case since `worktree create` names a lane's
-    /// branch after its item in lower case. A root with no mailbox directory
-    /// holds no fleet lane: a launch makes the lane's own directory beside
-    /// its marker, and a marked root without one was refused above.
-    fn item_of(&self, turn: &mut Turn, vars: &Vars) -> Flow<Option<String>> {
-        if !is_dir(&self.mail_root) {
-            return Ok(None);
-        }
-        let branch = self.branch(turn)?;
-        if let Some(item) = &vars.item {
+    /// Use the mailbox's spelling, which the overseer's first send restores.
+    fn item_of(
+        &self,
+        turn: &mut Turn,
+        vars: &Vars,
+        marked: Option<&str>,
+        entries: ReadDir,
+    ) -> Flow<Option<String>> {
+        if marked.is_none()
+            && let Some(item) = &vars.item
+        {
             if marker::item_name(item).is_err() {
                 return Err(turn.stall(Said::ItemInvalid, ""));
             }
             return Ok(Some(item.clone()));
         }
-        if branch.is_empty() {
+        let branch;
+        let item = if let Some(item) = marked {
+            item
+        } else {
+            branch = self.branch(turn)?;
+            &branch
+        };
+        if marker::item_name(item).is_err() {
             return Ok(None);
         }
         let mut matched = None;
-        let mut matches = 0;
-        let entries = std::fs::read_dir(&self.mail_root).into_iter().flatten();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.')
-                || marker::item_name(&name).is_err()
-                || !name.eq_ignore_ascii_case(&branch)
-                || !is_dir(&entry.path())
-            {
+        for entry in entries {
+            let entry = entry.map_err(|e| mailbox_unreadable(turn, self.mail_root.clone(), e))?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case(item) || name.starts_with('.') {
                 continue;
             }
-            matched = Some(name);
-            matches += 1;
-        }
-        if matches > 1 {
-            return Err(turn.stall(Said::ItemAmbiguous, ""));
+            let path = entry.path();
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) if marked.is_some() => {
+                    return Err(mailbox_unreadable(
+                        turn,
+                        path,
+                        io::ErrorKind::NotADirectory.into(),
+                    ));
+                }
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(mailbox_unreadable(turn, path, e)),
+            }
+            if matched.replace(name).is_some() {
+                return Err(identity_gap(
+                    turn,
+                    Said::ItemAmbiguous(marked.map(str::to_owned)),
+                    "",
+                ));
+            }
         }
         Ok(matched)
     }
@@ -255,7 +277,7 @@ impl Lane {
 
     /// The branch the root has checked out, empty for a HEAD that names
     /// none. `symbolic-ref -q` exits 1 for a HEAD that names no branch
-    /// (detached, and never a lane) and 128 for a repository it cannot read,
+    /// and 128 for a repository it cannot read,
     /// so the two are told apart without reading git's prose.
     #[allow(
         clippy::disallowed_methods,
@@ -293,6 +315,27 @@ impl Lane {
     }
 }
 
+fn marked_item(turn: &mut Turn, common: Option<&Path>, root: &Path) -> Flow<Option<String>> {
+    let Some(common) = common else {
+        return Ok(None);
+    };
+    marker::item_at(common, root)
+        .map_err(|(path, cause)| identity_gap(turn, Said::Marker(path), &cause.to_string()))
+}
+
+fn mailbox_unreadable(turn: &mut Turn, path: PathBuf, cause: io::Error) -> Answer {
+    identity_gap(turn, Said::MailboxUnreadable(path), &cause.to_string())
+}
+
+fn identity_gap(turn: &mut Turn, said: Said, cause: &str) -> Answer {
+    // An unresolved mailbox cannot prove that no halt is pending.
+    if turn.arm == Some(Arm::Halt) {
+        turn.refuse(said, cause)
+    } else {
+        turn.stall(said, cause)
+    }
+}
+
 /// The root and common git directory of `lane_dir`, which git could not
 /// read and answered with `words`. A managed assistant home need not be a
 /// repository: its controller or visible identity gap is read with no lane
@@ -327,9 +370,11 @@ fn bound_root(turn: &mut Turn, common: Option<&Path>, item: &str) -> Flow<Option
     match marker::read_in(common, item) {
         Reading::Live(root) => Ok(Some(root)),
         Reading::Gone => Ok(None),
-        Reading::Unreadable { .. } => {
-            Err(turn.stall(Said::Marker(marker::marker_path(common, item)), ""))
-        }
+        Reading::Unreadable { cause } => Err(identity_gap(
+            turn,
+            Said::Marker(marker::marker_path(common, item)),
+            cause,
+        )),
     }
 }
 

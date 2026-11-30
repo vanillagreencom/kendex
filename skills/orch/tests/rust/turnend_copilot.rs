@@ -347,9 +347,9 @@ fn an_automatic_compaction_flags_its_box_and_a_manual_one_nothing() {
         "{}",
         out.stderr
     );
-    // A mailbox that is no directory takes no flag.
-    fs::remove_dir_all(lane.mailbox()).unwrap();
-    fs::write(lane.mailbox(), "not a directory\n").unwrap();
+    // A directory at the flag path prevents the atomic file replacement.
+    fs::remove_file(&flag).unwrap();
+    fs::create_dir(&flag).unwrap();
     let out = lane.compact(&world, "auto");
     let keyed = format!("compaction-unrecorded={}", flag.display());
     assert_eq!(
@@ -358,6 +358,24 @@ fn an_automatic_compaction_flags_its_box_and_a_manual_one_nothing() {
         "{}",
         out.stderr
     );
+}
+
+#[test]
+fn an_occupied_item_mailbox_is_unreadable_before_compaction() {
+    let world = TurnWorld::new();
+    let lane = checkout_lane(&world);
+    let mailbox = lane.mailbox();
+    fs::remove_dir(&mailbox).unwrap();
+    fs::write(&mailbox, "occupied\n").unwrap();
+    let out = lane.compact(&world, "auto");
+    let keyed = format!("mailbox-unreadable={}", mailbox.display());
+    assert_eq!(
+        (out.code, out.stdout.as_str(), out.keyed()),
+        (2, "", vec![keyed.as_str()]),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(fs::read_to_string(mailbox).unwrap(), "occupied\n");
 }
 
 const PANE: &str = "%3";
