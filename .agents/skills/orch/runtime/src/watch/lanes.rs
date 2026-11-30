@@ -56,7 +56,7 @@
 
 use agent_runtime::record::Document;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -1341,60 +1341,149 @@ pub fn observe(pass: &Pass) -> Produced {
         })
         .collect();
     let mut walls = Vec::new();
-    for obs in &observed {
-        let reading = observe_one(obs, pass, &hosts, cap, &mut out);
+    let mut observed_lanes = Vec::new();
+    let mut hosted_exits = Vec::new();
+    for obs in observed {
+        // Provider status can suggest an exit even while the remaining
+        // reads of the native observation fail. Finish those reads before
+        // publishing an exit or allowing its initial close or retry.
+        if obs.state == LaneState::Exited && hosted::host_of(obs.lane) != "local" {
+            hosted_exits.push(obs);
+            continue;
+        }
+        let reading = observe_one(&obs, pass, &hosts, cap, &mut out);
         walls.push(WallObservation {
             item: obs.lane.item.clone(),
             window: obs.lane.window.clone().unwrap_or_default(),
             reading,
         });
+        if !obs.hosted_unreadable() {
+            observed_lanes.push(obs.lane);
+        }
     }
-    let observed_lanes: Vec<&Lane> = observed
-        .iter()
-        .filter(|o| !o.hosted_unreadable())
-        .map(|o| o.lane)
-        .collect();
-    hosted::retry_pending_closes(&observed_lanes, pass, &hosts, &mut out);
-    wall_pauses(&walls, pass, &mut out);
+    for lane in observed_lanes {
+        hosted::retry_pending_close(lane, pass, &hosts, None, &mut out);
+    }
     hosted::prepare(pass, &mut out);
     hosted::cloud_stalls(pass, &hosts, &mut out);
-    // The close verb can remove a sandbox and settle its lane in this
-    // duty. The file readers below need that record, even if the verb's
-    // reply was lost.
-    let current;
-    let pass = if in_flight
-        .iter()
-        .any(|lane| hosts.of(lane).is_ok_and(|caps| caps.files == Files::Verb))
+    // Refresh after other closes and after provider status, which can
+    // answer on an attempt while its replacement is opening.
+    let current = if !hosted_exits.is_empty()
+        || in_flight
+            .iter()
+            .any(|lane| hosts.of(lane).is_ok_and(|caps| caps.files == Files::Verb))
     {
-        current = match read_fleet(pass.fleet_path) {
-            Ok(fleet) => fleet,
-            Err(cause) => {
-                fail(&mut out, format!("fleet-read-failed cause={cause}"));
-                return out;
-            }
-        };
-        &Pass {
-            fleet: &current,
-            ..*pass
-        }
+        read_fleet(pass.fleet_path)
+            .map(Cow::Owned)
+            .map_err(|cause| {
+                let cause = format!("fleet-read-failed cause={cause}");
+                fail(&mut out, cause.clone());
+                cause
+            })
     } else {
-        pass
+        Ok(Cow::Borrowed(pass.fleet))
     };
+    let mut unread = BTreeMap::new();
+    if let Ok(fleet) = &current {
+        observe_lane_records(&Pass { fleet, ..*pass }, &hosts, &mut unread, &mut out);
+    }
+    for mut obs in hosted_exits {
+        let cause = match &current {
+            Ok(fleet) => hosted_exit_unread(&obs, fleet, pass, &mut out)
+                .or_else(|| unread.remove(&obs.lane.item)),
+            Err(cause) => Some(cause.clone()),
+        };
+        if let Some(cause) = cause {
+            obs.state = LaneState::Unreadable { cause };
+        }
+        walls.push(WallObservation {
+            item: obs.lane.item.clone(),
+            window: obs.lane.window.clone().unwrap_or_default(),
+            reading: observe_one(&obs, pass, &hosts, cap, &mut out),
+        });
+    }
+    wall_pauses(&walls, pass, &mut out);
+    out
+}
+
+fn observe_lane_records(
+    pass: &Pass,
+    hosts: &Hosts,
+    unread: &mut BTreeMap<String, String>,
+    out: &mut Produced,
+) {
     for lane in pass
         .fleet
         .lanes
         .iter()
         .filter(|lane| lane.status.in_flight())
     {
-        start_stall(lane, pass, &hosts, &mut out);
+        start_stall(lane, pass, hosts, unread, out);
     }
-    lane_long(pass, &hosts, &mut out);
-    handoffs(pass, &hosts, &mut out);
-    model_facts(pass, &hosts, &mut out);
+    lane_long(pass, hosts, unread, out);
+    handoffs(pass, hosts, unread, out);
+    model_facts(pass, hosts, out);
     if let Some(session) = pass.session {
-        strays(session, pass, &mut out);
+        strays(session, pass, out);
     }
-    out
+}
+
+fn hosted_exit_unread(
+    obs: &Observed,
+    fleet: &FleetState,
+    pass: &Pass,
+    out: &mut Produced,
+) -> Option<String> {
+    let lane = obs.lane;
+    let opening = fleet.intents.iter().any(|intent| {
+        intent.target == lane.item && intent.op == EffectOp::LaunchSession && intent.open()
+    });
+    let current = in_flight(fleet, &lane.item).ok();
+    let cause = if opening || current.is_some_and(|now| now.status == LaneStatus::Preparing) {
+        "launch-pending"
+    } else if !current.is_some_and(|now| {
+        now.launch == lane.launch
+            && now.session_since == lane.session_since
+            && now.launched_at == lane.launched_at
+            && now.harness == lane.harness
+            && now.host == lane.host
+            && now.window == lane.window
+    }) {
+        "attempt-changed"
+    } else {
+        let marker = wall::relaunch_marker_path(watch_state_dir(pass.claim_store), &obs.name);
+        match relaunch_pending(&marker, pass.settings.prepare, pass.now) {
+            RelaunchPending::None => return None,
+            RelaunchPending::Pending => "relaunch-pending",
+            RelaunchPending::Unreadable { path, cause } => {
+                let cause = format!("state-read-failed path={} cause={cause}", path.display());
+                fail(out, cause.clone());
+                return Some(cause);
+            }
+        }
+    };
+    clear_exit(&obs.name, pass.baseline, out);
+    Some(cause.to_owned())
+}
+
+fn lane_read_failed(
+    unread: &mut BTreeMap<String, String>,
+    lane: &Lane,
+    cause: String,
+    out: &mut Produced,
+) {
+    fail(out, cause.clone());
+    unread.entry(lane.item.clone()).or_insert(cause);
+}
+
+fn clear_exit(name: &str, baseline: &Baseline, out: &mut Produced) {
+    out.changes.push(clear("lane-exited", name));
+    if baseline
+        .get(hosted::CLOSE_PENDING_ROW, name)
+        .is_some_and(|pending| pending.starts_with("lane-exited|"))
+    {
+        out.changes.push(clear(hosted::CLOSE_PENDING_ROW, name));
+    }
 }
 
 /// The lane record's own wall: the observations handed to the
@@ -1518,7 +1607,7 @@ pub fn handoff_standing(state_dir: &Path, lane: &Lane) -> HandoffReading {
 /// nothing), a record the relaunch stamped clears the row, and a place that
 /// could not be read is the pass's partial failure with the other lanes'
 /// news standing. Rows of items no record names go.
-fn handoffs(pass: &Pass, hosts: &Hosts, out: &mut Produced) {
+fn handoffs(pass: &Pass, hosts: &Hosts, unread: &mut BTreeMap<String, String>, out: &mut Produced) {
     let recorded: BTreeSet<&str> = pass.fleet.lanes.iter().map(|l| l.item.as_str()).collect();
     for kind in ["handoff", hosted::CLONE_ROW] {
         for item in pass.baseline.identities(kind) {
@@ -1542,7 +1631,12 @@ fn handoffs(pass: &Pass, hosts: &Hosts, out: &mut Produced) {
             Ok(Files::Verb) if lane.status.in_flight() => match hosted::handoff(pass, lane, out) {
                 Ok(reading) => reading,
                 Err(fields) => {
-                    fail(out, format!("handoff-read-failed item={item} {fields}"));
+                    lane_read_failed(
+                        unread,
+                        lane,
+                        format!("handoff-read-failed item={item} {fields}"),
+                        out,
+                    );
                     continue;
                 }
             },
@@ -1585,12 +1679,80 @@ fn observe_one(
     let lane = &obs.name;
     let get = |kind: &str| pass.baseline.get(kind, lane).map(str::to_owned);
     let pane_key = obs.pane_key.clone().unwrap_or_default();
-    let reported_here = |row: &str| row.strip_suffix("|reported") == Some(pane_key.as_str());
+    let hosted = hosted::host_of(obs.lane) != "local";
+    let exit_key = if hosted
+        && let Some(since) = obs
+            .lane
+            .session_since
+            .as_ref()
+            .or(obs.lane.launched_at.as_ref())
+    {
+        Cow::Owned(format!("{pane_key}|{since}"))
+    } else {
+        Cow::Borrowed(pane_key.as_str())
+    };
+    let reported_here = |row: &str| row.strip_suffix("|reported") == Some(exit_key.as_ref());
+    let unread_exit = |out: &mut Produced, cause: &str| {
+        if hosted
+            && get("lane-exited")
+                .is_some_and(|prior| obs.provider_running || !reported_here(&prior))
+        {
+            clear_exit(lane, pass.baseline, out);
+        }
+        report_unreadable(out, pass.baseline, "lane-unreadable", lane, cause);
+        WallReading::Unavailable
+    };
     let slice = obs
         .screen
         .as_deref()
         .map(observe::below_last_turn)
         .unwrap_or_default();
+    if obs.state == LaneState::Exited {
+        let prior = get("lane-exited");
+        let confirm = prior.as_deref() == Some(exit_key.as_ref());
+        let reported = prior.as_deref().is_some_and(reported_here);
+        let mut close = Produced::default();
+        let unread = if confirm {
+            hosted::close_finished(
+                obs.lane,
+                pass,
+                hosts,
+                "lane-exited",
+                &exit_key,
+                false,
+                &mut close,
+            )
+        } else if hosted && reported {
+            hosted::retry_pending_close(obs.lane, pass, hosts, Some(&exit_key), &mut close)
+        } else {
+            None
+        };
+        if let Some(cause) = close.failed.take() {
+            fail(out, cause);
+        }
+        if hosted && let Some(cause) = unread {
+            return unread_exit(out, &cause);
+        }
+        out.changes.push(clear("usage-limit", lane));
+        out.changes.push(clear("lane-unreadable", lane));
+        if confirm {
+            out.events.push(Event::LaneExited { lane: lane.clone() });
+            out.events.extend(payload(report_tail(&slice, cap)));
+            out.changes
+                .push(set("lane-exited", lane, format!("{exit_key}|reported")));
+            out.changes.push(clear("lane-asking", lane));
+        } else if !reported {
+            clear_exit(lane, pass.baseline, out);
+            out.changes
+                .push(set("lane-exited", lane, exit_key.into_owned()));
+        }
+        out.events.extend(close.events);
+        out.changes.extend(close.changes);
+        if confirm || reported {
+            restart_exited(obs, pass, out);
+        }
+        return WallReading::Clear;
+    }
     if obs.restack_idle {
         match wake::load_record(&pass.state_dir.join(wake::WAKE_FILE)) {
             Ok(wakes) => queue_restack(obs.lane, pass, &wakes, out),
@@ -1663,23 +1825,7 @@ fn observe_one(
             restart_exited(obs, pass, out);
             return reading;
         }
-        LaneState::Unreadable { cause } => {
-            // A failed hosted read breaks the sequence of exit readings.
-            // Keep a report for this pane unless the provider read it running.
-            if obs.hosted_unreadable()
-                && get("lane-exited")
-                    .is_some_and(|prior| obs.provider_running || !reported_here(&prior))
-            {
-                out.changes.push(clear("lane-exited", lane));
-                if get(hosted::CLOSE_PENDING_ROW)
-                    .is_some_and(|pending| pending.starts_with("lane-exited|"))
-                {
-                    out.changes.push(clear(hosted::CLOSE_PENDING_ROW, lane));
-                }
-            }
-            report_unreadable(out, pass.baseline, "lane-unreadable", lane, cause);
-            return reading;
-        }
+        LaneState::Unreadable { cause } => return unread_exit(out, cause),
         LaneState::Exited
         | LaneState::Walled { .. }
         | LaneState::Asking
@@ -1689,30 +1835,6 @@ fn observe_one(
         | LaneState::Unjudged { .. } => {
             out.changes.push(clear("lane-unreadable", lane));
         }
-    }
-    // Exited: two consecutive passes on one pane key, then reported once.
-    // The row standing is the first pass's record: a lane with no pane of
-    // its own, which the provider's status verb judges, keys on nothing,
-    // and an absent row must not read as that first pass.
-    if let LaneState::Exited = state {
-        let prior = get("lane-exited");
-        if prior.as_deref().is_some_and(reported_here) {
-            // A restart a halt or a refusal held is asked again.
-            restart_exited(obs, pass, out);
-            return reading;
-        }
-        if prior.as_deref() == Some(pane_key.as_str()) {
-            out.events.push(Event::LaneExited { lane: lane.clone() });
-            out.events.extend(payload(report_tail(&slice, cap)));
-            out.changes
-                .push(set("lane-exited", lane, format!("{pane_key}|reported")));
-            out.changes.push(clear("lane-asking", lane));
-            hosted::close_finished(obs.lane, pass, hosts, "lane-exited", &pane_key, false, out);
-            restart_exited(obs, pass, out);
-        } else {
-            out.changes.push(set("lane-exited", lane, pane_key));
-        }
-        return reading;
     }
     out.changes.push(clear("lane-exited", lane));
     // Asking: once per prompt, keyed by the pane, the slice and a Copilot
@@ -3566,7 +3688,13 @@ pub(crate) fn compose_relaunch(
 /// fetch that failed is `start-stall-unread`, the pass's failure and no line;
 /// a lane whose worktree the host no longer has is left), and a `files=none`
 /// kind, a cloud session, by its pull request (`hosted::cloud_start_stall`).
-fn start_stall(lane: &Lane, pass: &Pass, hosts: &Hosts, out: &mut Produced) {
+fn start_stall(
+    lane: &Lane,
+    pass: &Pass,
+    hosts: &Hosts,
+    unread: &mut BTreeMap<String, String>,
+    out: &mut Produced,
+) {
     let name = lane_name(lane);
     let Some(running) = lane.running_at.as_deref().and_then(clock::epoch_secs) else {
         return;
@@ -3621,9 +3749,11 @@ fn start_stall(lane: &Lane, pass: &Pass, hosts: &Hosts, out: &mut Produced) {
         Answer::Gone => {}
         Answer::Unreadable { cause } => {
             if caps.files == Files::Verb {
-                fail(
-                    out,
+                lane_read_failed(
+                    unread,
+                    lane,
                     format!("start-stall-unread item={} cause={cause}", lane.item),
+                    out,
                 );
             }
             return;
@@ -3780,7 +3910,12 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
 /// reported interval. A hosted lane's `Step` line and records are read through
 /// the provider; a `files=none` kind's stage is `none` and its counts
 /// `unread`.
-fn lane_long(pass: &Pass, hosts: &Hosts, out: &mut Produced) {
+fn lane_long(
+    pass: &Pass,
+    hosts: &Hosts,
+    unread: &mut BTreeMap<String, String>,
+    out: &mut Produced,
+) {
     let bound = pass.settings.lane_age.as_secs();
     let recorded: BTreeSet<&str> = pass.fleet.lanes.iter().map(|l| l.item.as_str()).collect();
     for identity in pass.baseline.identities("lane-long") {
@@ -3818,7 +3953,11 @@ fn lane_long(pass: &Pass, hosts: &Hosts, out: &mut Produced) {
             continue;
         }
         let files = hosts.of(lane).ok().map(|caps| caps.files);
-        let (counters, stage) = lane_counts(lane, files, pass.state_dir, pass.scripts, out);
+        let mut counts = Produced::default();
+        let (counters, stage) = lane_counts(lane, files, pass.state_dir, pass.scripts, &mut counts);
+        if let Some(cause) = counts.failed {
+            lane_read_failed(unread, lane, cause, out);
+        }
         out.events.push(Event::LaneLong {
             item: lane.item.clone(),
             age,
