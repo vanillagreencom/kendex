@@ -28,7 +28,7 @@ use super::renewal;
 use super::usage::{
     self, CopilotLogin, Credential, FIVE_HOURS_S, ROUNDING_STEP, Rounding, same_reset,
 };
-use super::{AccountRow, PLAN_ENDED, Reads, TAG, WINDOWS, grant};
+use super::{AccountRow, LocalUsage, PLAN_ENDED, Reads, TAG, WINDOWS, grant};
 use super::{Env, wall};
 use crate::settings::{AccountSettings, CopilotPool};
 
@@ -134,7 +134,15 @@ pub fn list(
     named: Option<(Harness, &str)>,
     now: u64,
 ) -> Result<Listing, String> {
-    list_with(settings, accounts, provider, named, false, now)
+    list_with(
+        settings,
+        accounts,
+        provider,
+        named,
+        LocalUsage::All,
+        false,
+        now,
+    )
 }
 
 pub(super) fn list_with(
@@ -142,6 +150,7 @@ pub(super) fn list_with(
     accounts: &AccountSettings,
     provider: Option<Provider>,
     named: Option<(Harness, &str)>,
+    local_usage: LocalUsage,
     use_declared_tokens: bool,
     now: u64,
 ) -> Result<Listing, String> {
@@ -152,9 +161,19 @@ pub(super) fn list_with(
         usage::TokenFiles::none()
     };
     let host_pool = provider.as_ref().map_or("plan", |p| p.pool.as_str());
+    let target = match local_usage {
+        LocalUsage::All => None,
+        LocalUsage::Named => named.map(|(_, dir)| wall::canon(dir)),
+    };
+    let measures = |dir: &str| match local_usage {
+        LocalUsage::All => true,
+        LocalUsage::Named => target
+            .as_ref()
+            .is_some_and(|target| *target == wall::canon(dir)),
+    };
     let mut rows = Vec::new();
     let found = discover(&mut ctx, named)?;
-    for account in &found {
+    for account in found.iter().filter(|account| measures(&account.dir)) {
         let pool = local_pool(account.harness, host_pool);
         let declared = (account.harness == Harness::Claude)
             .then(|| tokens.declared(&account.dir))
@@ -179,7 +198,11 @@ pub(super) fn list_with(
         .filter(|r| r["harness"] == json!(Harness::Copilot))
         .filter_map(|r| r["config_dir"].as_str().map(wall::canon))
         .collect();
-    for entry in &accounts.copilot_pool {
+    for entry in accounts
+        .copilot_pool
+        .iter()
+        .filter(|entry| measures(&entry.dir))
+    {
         if copilot_homes.contains(&wall::canon(&entry.dir)) {
             continue;
         }

@@ -824,7 +824,13 @@ pub fn roster_naming(
     named: Option<(Harness, &str)>,
     now: u64,
 ) -> std::result::Result<Roster, String> {
-    roster_with(settings, provider, named, false, now)
+    roster_with(settings, provider, named, LocalUsage::All, false, now)
+}
+
+#[derive(Clone, Copy)]
+pub enum LocalUsage {
+    All,
+    Named,
 }
 
 /// Measure the local accounts with the sign-in the pick's launch uses.
@@ -834,17 +840,37 @@ pub fn roster_for_pick(
     req: &PickRequest,
     now: u64,
 ) -> std::result::Result<Roster, String> {
+    roster_for_pick_scoped(settings, provider, req, LocalUsage::All, now)
+}
+
+/// The watch's own-account judgement reads the named local account's
+/// usage while retaining the provider facts used by the fleet pick.
+pub fn roster_for_pick_scoped(
+    settings: &Env,
+    provider: Option<Provider>,
+    req: &PickRequest,
+    local_usage: LocalUsage,
+    now: u64,
+) -> std::result::Result<Roster, String> {
     let model = req.model.as_deref().unwrap_or("");
     let billed = req.harness.billed(model);
     let named = billed.zip(req.lane.as_deref());
     let use_declared_tokens = billed.is_some_and(|billed| measures_declared_token(req, billed));
-    roster_with(settings, provider, named, use_declared_tokens, now)
+    roster_with(
+        settings,
+        provider,
+        named,
+        local_usage,
+        use_declared_tokens,
+        now,
+    )
 }
 
 fn roster_with(
     settings: &Env,
     provider: Option<Provider>,
     named: Option<(Harness, &str)>,
+    local_usage: LocalUsage,
     use_declared_tokens: bool,
     now: u64,
 ) -> std::result::Result<Roster, String> {
@@ -858,6 +884,7 @@ fn roster_with(
         &accounts,
         provider,
         named,
+        local_usage,
         use_declared_tokens,
         now,
     )
