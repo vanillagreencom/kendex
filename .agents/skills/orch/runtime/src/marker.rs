@@ -42,7 +42,11 @@ pub fn item_name(item: &str) -> Result<&str> {
 }
 
 pub fn marker_path(common: &Path, item: &str) -> PathBuf {
-    common.join("lane-mail").join(item.to_ascii_lowercase())
+    marker_dir(common).join(item.to_ascii_lowercase())
+}
+
+pub(crate) fn marker_dir(common: &Path) -> PathBuf {
+    common.join("lane-mail")
 }
 
 pub fn launch_path(common: &Path, item: &str) -> PathBuf {
@@ -280,7 +284,7 @@ pub fn write<'a>(
     let refresh_record = refresh_path(&git_dir);
     let mailbox = mailbox_path(&root, item);
     for dir in [
-        common.join("lane-mail"),
+        marker_dir(&common),
         common.join("lane-launch"),
         root.join("tmp").join("lane-mail"),
         mailbox.clone(),
@@ -299,7 +303,7 @@ pub fn write<'a>(
             ],
         )
     };
-    for dir in [common.join("lane-mail"), mailbox.clone()] {
+    for dir in [marker_dir(&common), mailbox.clone()] {
         std::fs::create_dir_all(&dir).map_err(|e| write_failed(&dir, &e))?;
     }
     let context = mailbox.join(CONTEXT_RECORD);
@@ -472,7 +476,7 @@ pub fn read_in(common: &Path, item: &str) -> Reading<String> {
     };
     let path = marker_path(common, item);
     match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if !meta.is_file() => {
             return Reading::Unreadable {
                 cause: "marker-unreadable",
             };
@@ -492,6 +496,45 @@ pub fn read_in(common: &Path, item: &str) -> Reading<String> {
             cause: "marker-unreadable",
         },
     }
+}
+
+/// The marker's lowercase item for this root. A common git directory holds
+/// every worktree's markers, so an unreadable entry says nothing about which
+/// root it binds. A caller with a named item still checks that marker directly.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the launch records' directory is the source of worktree-to-item bindings"
+)]
+pub(crate) fn item_at(
+    common: &Path,
+    root: &Path,
+) -> std::result::Result<Option<String>, &'static str> {
+    let entries = match std::fs::read_dir(marker_dir(common)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("the launch marker directory could not be read"),
+    };
+    let mut item = None;
+    for entry in entries {
+        let entry = entry.map_err(|_| "a launch marker directory entry could not be read")?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // replace() stages dot-prefixed files beside the markers.
+        if name.starts_with('.')
+            || name.bytes().any(|byte| byte.is_ascii_uppercase())
+            || item_name(&name).is_err()
+        {
+            continue;
+        }
+        if let Reading::Live(bound) = read_in(common, &name)
+            && std::ffi::OsStr::new(&bound) == root.as_os_str()
+            && item.replace(name).is_some()
+        {
+            return Err("more than one launch marker binds this checkout");
+        }
+    }
+    Ok(item)
 }
 
 #[cfg(test)]

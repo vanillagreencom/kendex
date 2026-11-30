@@ -51,16 +51,10 @@ pub enum Seat {
 }
 
 impl Lane {
-    /// The root, its common git directory and its item, in the order the
-    /// lane's root is decided: the directory the harness started the session
-    /// in (`CLAUDE_PROJECT_DIR`); else the root the marker for
-    /// `LANE_MAIL_ITEM` binds, where that root stands, since a lane runs its
-    /// post-merge steps from the main clone; else the directory the call
-    /// runs in. A Copilot context reading starts from the session directory
-    /// its payload names. Git reports one status for a directory that is no
-    /// repository and for metadata it cannot read, and a lane always runs in
-    /// one: with no mailbox under it the session is no lane and passes, with
-    /// one the lane cannot be named, which is never passed off as no lane.
+    /// Find the launch that binds the root of the harness's project or the
+    /// caller's checkout. A Copilot context reading starts from the payload's
+    /// session directory. With no project or local binding, a brief may
+    /// name the lane from its main clone during post-merge work.
     pub(super) fn read(turn: &mut Turn, vars: &Vars, payload: &Payload) -> Flow<Lane> {
         let lane_dir = match (&turn.arm, &vars.project_dir) {
             (Some(Arm::Usage), _) => PathBuf::from(&payload.cwd),
@@ -72,13 +66,16 @@ impl Lane {
             Ok(Err(words)) => unlocated(turn, vars, lane_dir, &words)?,
             Err(e) => unlocated(turn, vars, lane_dir, &e.to_string())?,
         };
-        if vars.project_dir.is_none()
+        let mut marked = marked_item(turn, common.as_deref(), &root)?;
+        if marked.is_none()
+            && vars.project_dir.is_none()
             && let Some(item) = &vars.item
             && marker::item_name(item).is_ok()
             && let Some(bound) = bound_root(turn, common.as_deref(), item)?
             && is_dir(Path::new(&bound))
         {
             root = PathBuf::from(bound);
+            marked = marked_item(turn, common.as_deref(), &root)?;
         }
         let mail_root = root.join("tmp").join("lane-mail");
         let mut lane = Lane {
@@ -87,8 +84,8 @@ impl Lane {
             mail_root,
             item: None,
         };
-        lane.refuse_missing_mailbox(turn, vars, payload)?;
-        lane.item = lane.item_of(turn, vars)?;
+        lane.refuse_missing_mailbox(turn, vars, payload, marked.as_deref())?;
+        lane.item = lane.item_of(turn, vars, marked.as_deref())?;
         Ok(lane)
     }
 
@@ -102,26 +99,35 @@ impl Lane {
     /// directory and no more: the item is known here only in lower case, and
     /// a mailbox made in that case would be refused by `lane-mail` as a case
     /// variant of the one the overseer's first send creates.
-    fn refuse_missing_mailbox(&self, turn: &mut Turn, vars: &Vars, payload: &Payload) -> Flow {
+    fn refuse_missing_mailbox(
+        &self,
+        turn: &mut Turn,
+        vars: &Vars,
+        payload: &Payload,
+        marked: Option<&str>,
+    ) -> Flow {
         if matches!(turn.arm, Some(Arm::Row { .. } | Arm::Lane)) || is_dir(&self.mail_root) {
             return Ok(());
         }
         let Some(common) = &self.common else {
             return Ok(());
         };
-        if !is_dir(&common.join("lane-mail")) {
-            return Ok(());
-        }
-        let named = match &vars.item {
-            Some(item) => item.clone(),
-            None => self.branch(turn)?,
+        let item = match marked {
+            Some(item) => item.to_owned(),
+            None if is_dir(&marker::marker_dir(common)) => {
+                let hinted = match &vars.item {
+                    Some(item) => item.clone(),
+                    None => self.branch(turn)?,
+                };
+                if marker::item_name(&hinted).is_err()
+                    || !self.bound_here(bound_root(turn, Some(common), &hinted)?)
+                {
+                    return Ok(());
+                }
+                hinted
+            }
+            None => return Ok(()),
         };
-        if marker::item_name(&named).is_err() {
-            return Ok(());
-        }
-        if !self.bound_here(bound_root(turn, Some(common), &named)?) {
-            return Ok(());
-        }
         let command = format!("mkdir -p -- {}", shell_quoted(&self.mail_root));
         let subagent = turn.caller == Caller::Subagent;
         if !subagent && matches!(turn.arm, Some(Arm::Halt)) {
@@ -132,7 +138,7 @@ impl Lane {
                 return Err(turn.pass());
             }
         }
-        let marker = marker::marker_path(common, &named);
+        let marker = marker::marker_path(common, &item);
         let said = Said::MailboxMissing {
             mail_root: self.mail_root.clone(),
             marker,
@@ -141,43 +147,47 @@ impl Lane {
         Err(turn.refuse(said, ""))
     }
 
-    /// The item this lane reads: what the launch brief set
-    /// (`LANE_MAIL_ITEM`), or the mailbox whose name is the branch, matched
-    /// without regard to ASCII case since `worktree create` names a lane's
-    /// branch after its item in lower case. A root with no mailbox directory
-    /// holds no fleet lane: a launch makes the lane's own directory beside
-    /// its marker, and a marked root without one was refused above.
-    fn item_of(&self, turn: &mut Turn, vars: &Vars) -> Flow<Option<String>> {
+    /// The launch marker stores the lowercase item. Use the matching
+    /// mailbox's original spelling to read its context and fleet record.
+    /// Without a binding, use the brief's item or the branch as before.
+    fn item_of(&self, turn: &mut Turn, vars: &Vars, marked: Option<&str>) -> Flow<Option<String>> {
         if !is_dir(&self.mail_root) {
             return Ok(None);
         }
-        let branch = self.branch(turn)?;
+        if let Some(item) = marked {
+            return Ok(Some(
+                self.mailbox_named(turn, item)?
+                    .unwrap_or_else(|| item.to_owned()),
+            ));
+        }
         if let Some(item) = &vars.item {
             if marker::item_name(item).is_err() {
                 return Err(turn.stall(Said::ItemInvalid, ""));
             }
             return Ok(Some(item.clone()));
         }
+        let branch = self.branch(turn)?;
         if branch.is_empty() {
             return Ok(None);
         }
+        self.mailbox_named(turn, &branch)
+    }
+
+    fn mailbox_named(&self, turn: &mut Turn, item: &str) -> Flow<Option<String>> {
         let mut matched = None;
-        let mut matches = 0;
         let entries = std::fs::read_dir(&self.mail_root).into_iter().flatten();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.')
                 || marker::item_name(&name).is_err()
-                || !name.eq_ignore_ascii_case(&branch)
+                || !name.eq_ignore_ascii_case(item)
                 || !is_dir(&entry.path())
             {
                 continue;
             }
-            matched = Some(name);
-            matches += 1;
-        }
-        if matches > 1 {
-            return Err(turn.stall(Said::ItemAmbiguous, ""));
+            if matched.replace(name).is_some() {
+                return Err(turn.stall(Said::ItemAmbiguous, ""));
+            }
         }
         Ok(matched)
     }
@@ -255,7 +265,7 @@ impl Lane {
 
     /// The branch the root has checked out, empty for a HEAD that names
     /// none. `symbolic-ref -q` exits 1 for a HEAD that names no branch
-    /// (detached, and never a lane) and 128 for a repository it cannot read,
+    /// and 128 for a repository it cannot read,
     /// so the two are told apart without reading git's prose.
     #[allow(
         clippy::disallowed_methods,
@@ -291,6 +301,14 @@ impl Lane {
             }
         }
     }
+}
+
+fn marked_item(turn: &mut Turn, common: Option<&Path>, root: &Path) -> Flow<Option<String>> {
+    let Some(common) = common else {
+        return Ok(None);
+    };
+    marker::item_at(common, root)
+        .map_err(|cause| turn.stall(Said::Marker(marker::marker_dir(common)), cause))
 }
 
 /// The root and common git directory of `lane_dir`, which git could not

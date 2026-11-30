@@ -708,7 +708,8 @@ fn a_gap_the_lane_cannot_clear_is_held_on_a_fresh_turn_end_and_reported_where_ho
 
 #[test]
 fn a_branch_git_cannot_read_is_held_never_read_as_no_lane() {
-    let world = World::launched();
+    let world = World::new();
+    world.mailbox(ITEM);
     fs::write(world.common().join("HEAD"), "ref: refs/heads/a..b\n").unwrap();
     let line = format!(
         "lane-mail-check: git=-C {} symbolic-ref -q --short HEAD",
@@ -784,8 +785,9 @@ fn the_lane_arm_names_a_launched_lane_and_nothing_else() {
 }
 
 #[test]
-fn the_item_is_the_briefs_or_the_one_mailbox_its_branch_names() {
-    let world = World::launched();
+fn the_item_is_the_markers_or_the_one_the_brief_or_branch_names() {
+    let world = World::new();
+    world.mailbox(ITEM);
     let out = world.turn_in(
         &world.lane,
         &world.hooks("claude"),
@@ -836,24 +838,28 @@ fn the_item_is_the_briefs_or_the_one_mailbox_its_branch_names() {
         out.stderr
     );
 
-    let world = World::launched();
+    let world = World::new();
+    world.mark(ITEM, &world.lane);
+    world.mailbox("KEN-1");
+    world.mailbox("other");
+    world.mark("other", &world.root);
     git(&world.lane, &["checkout", "-q", "-b", "other"]);
     let out = world.turn_in(
         &world.lane,
         &world.hooks("claude"),
         &["lane"],
         "{}",
-        &[("LANE_MAIL_ITEM", ITEM)],
+        &[("LANE_MAIL_ITEM", "other")],
     );
     assert_eq!(
         out.stdout, "lane\n",
-        "the brief's item over the branch: {}",
+        "the binding names this root ahead of the brief: {}",
         out.stderr
     );
     let out = world.turn("claude", &["lane"], "{}");
     assert_eq!(
-        out.stdout, "none\n",
-        "a branch naming no mailbox: {}",
+        out.stdout, "lane\n",
+        "the branch and its mailbox cannot select another root's marker: {}",
         out.stderr
     );
 }
@@ -4002,6 +4008,37 @@ fn a_lane_session_uses_only_its_own_launch_effort() {
             assert_eq!(out.stdout.lines().nth(1), Some(line));
         }
     }
+}
+
+#[test]
+fn a_session_is_named_from_its_launch_marker_on_a_differently_named_branch() {
+    let world = World::launched();
+    let env = [("AGENT_RUNTIME_LAUNCH_AGENT", ITEM)];
+    let transcript = world.transcript(
+        "session.jsonl",
+        &[json!({"type": "turn_context", "payload": {"model": "gpt-5", "effort": "medium"}})],
+    );
+    world.tool_call("codex", Some(&transcript), &env);
+    fs::write(
+        world.fleet(),
+        json!({"lanes": [{"item": ITEM, "harness": "codex", "status": "running",
+            "session_id": "s1", "launch": {"pid": std::process::id(),
+            "start": start_of(std::process::id())}}]})
+        .to_string(),
+    )
+    .unwrap();
+    git(&world.lane, &["checkout", "-q", "-b", "ken-1-session"]);
+
+    let out = world.session(&env);
+    assert_eq!(
+        (out.code, out.stdout.as_str()),
+        (
+            0,
+            "model=gpt-5 source=session\neffort=medium source=session\nagent=ken-1 source=launch\n"
+        ),
+        "{}",
+        out.stderr
+    );
 }
 
 #[test]
