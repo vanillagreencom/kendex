@@ -5962,22 +5962,19 @@ fn report_due_counts_distinct_direct_push_items_and_preserves_a_capped_old_windo
         "{body}"
     );
     assert!(!body.contains("- Queued KEN-9:"), "{body}");
-    // The count's GitHub read refuses the due where it is capped or fails.
+    // The due count is unread if the closed pull list fails or is malformed.
     ctx.repos = vec!["owner/repo".to_owned()];
-    let search = "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20merged%3A%3E%3D2026-10-02T06%3A00%3A00Z&per_page=100&page=1";
+    let closed = report_closed_page("owner/repo", 1);
     world.write_fleet(&fleet("2026-10-02T06:00:00Z", Vec::new()));
     world.plant("gh.json", &json!({}));
     assert_eq!(
         report::due(&ctx, now, None).unwrap_err().key(),
         "github-read-failed"
     );
-    world.plant(
-        "gh.json",
-        &json!({search: {"body":{"total_count":1000,"incomplete_results":false,"items":[]}}}),
-    );
+    world.plant("gh.json", &json!({closed: {"body": [{"number": 1}]}}));
     assert_eq!(
         report::due(&ctx, now, None).unwrap_err().key(),
-        "github-capped"
+        "github-response-invalid"
     );
     // Only a file named as a report is one, a succession report among them.
     ctx.repos.clear();
@@ -6005,6 +6002,10 @@ fn report_due_counts_distinct_direct_push_items_and_preserves_a_capped_old_windo
     assert_eq!(report::due(&ctx, now, None).unwrap(), None);
 }
 
+fn report_closed_page(repo: &str, page: usize) -> String {
+    format!("repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}")
+}
+
 #[test]
 fn report_completed_reads_the_lanes_own_repository() {
     if !isolated_row("report_completed_reads_the_lanes_own_repository") {
@@ -6014,17 +6015,11 @@ fn report_completed_reads_the_lanes_own_repository() {
     let mut ctx = world.report_context();
     ctx.settings.reads.connected_repos = vec!["other/repo".to_owned()];
     let now = epoch("2026-10-01T14:00:00Z");
-    let search = |owner: &str| {
-        format!(
-            "search/issues?q=repo%3A{owner}%2Frepo%20is%3Apr%20is%3Amerged%20merged%3A%3E%3D2026-10-01T06%3A00%3A00Z&per_page=100&page=1"
-        )
-    };
     let mut planted = json!({});
-    for owner in ["owner", "other"] {
-        planted[search(owner)] =
-            json!({"body":{"total_count":0,"incomplete_results":false,"items":[]}});
+    for repo in ["owner/repo", "other/repo"] {
+        planted[report_closed_page(repo, 1)] = json!({"body": []});
     }
-    let lane_search = search("lane");
+    let lane_closed = report_closed_page("lane/repo", 1);
     planted["repos/lane/repo/pulls/51"] = json!({"body":{
         "number":51,"state":"closed","title":"fix(KEN-25): Wire the lane","body":"",
         "merged_at":"2026-10-01T07:00:00Z","merge_commit_sha":null,"author_association":"NONE",
@@ -6032,8 +6027,7 @@ fn report_completed_reads_the_lanes_own_repository() {
         "head":{"sha":"0000000000000000000000000000000000000000","ref":"issue-42",
             "repo":{"full_name":"lane/repo","owner":{"login":"lane","type":"User"}}}
     }});
-    planted[&lane_search] = json!({"body":{"total_count":1,"incomplete_results":false,
-        "items":[{"number":51,"pull_request":{}}]}});
+    planted[&lane_closed] = json!({"body": [planted["repos/lane/repo/pulls/51"]["body"]]});
     world.plant("gh.json", &planted);
     for (linear_repo, github_repo, recorded_repo, matches_issue) in [
         ("Lane/Repo", Some("owner/repo"), Some("Lane/Repo"), false),
@@ -6064,15 +6058,14 @@ fn report_completed_reads_the_lanes_own_repository() {
         );
     }
 
-    planted.as_object_mut().unwrap().remove(&lane_search);
+    planted.as_object_mut().unwrap().remove(&lane_closed);
     world.plant("gh.json", &planted);
     let body = report::render(&ctx, now).unwrap();
     let completed = section(&body, "Completed");
     assert!(
         completed.starts_with("- Unread; source: GitHub; cause: ")
             && completed.contains("github-read-failed")
-            && completed.contains("merged-search")
-            && completed.contains("search/issues?q=repo%3Alane%2Frepo"),
+            && completed.contains("repos/lane/repo/pulls?state=closed"),
         "{completed}"
     );
     assert!(
@@ -6082,7 +6075,7 @@ fn report_completed_reads_the_lanes_own_repository() {
 }
 
 #[test]
-fn report_completed_searches_the_window_and_excludes_unowned_late_and_capped_merges() {
+fn report_completed_reads_the_window_and_excludes_unowned_and_late_merges() {
     let world = World::new();
     let root = world.path().display().to_string();
     world.write_fleet(&json!({"issue_id":"oversee","lanes":[
@@ -6100,13 +6093,7 @@ fn report_completed_searches_the_window_and_excludes_unowned_late_and_capped_mer
         {"kind":"cycle","item":"KEN-1","at":"2026-10-01T06:00:00Z","text":"cycle item=KEN-1 commit=abcdef1"}
     ]}));
     let pull = |number, branch, owner: &str, at| json!({"body":{"number":number,"state":"closed","title":"Report actual completed work","body":"","merged_at":at,"merge_commit_sha":null,"author_association":"NONE","base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,"head":{"sha":"0000000000000000000000000000000000000000","ref":branch,"repo":{"full_name":format!("{owner}/repo"),"owner":{"login":owner,"type":"User"}}}}});
-    let search = "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20merged%3A%3E%3D2026-10-01T06%3A00%3A00Z&per_page=100&page=1";
-    let items: Vec<Value> = (1..=14)
-        .map(|n| json!({"number":n,"pull_request":{}}))
-        .collect();
-    let total = items.len() as u64;
-    let hits =
-        |total: u64| json!({"body":{"total_count":total,"incomplete_results":false,"items":items}});
+    let closed = report_closed_page("owner/repo", 1);
     let mut planted = json!({
         "repos/owner/repo/pulls/1": pull(1,"ken-1","owner","2026-10-01T07:00:00Z"),
         "repos/owner/repo/pulls/2": pull(2,"other","owner","2026-10-01T08:00:00Z"),
@@ -6180,11 +6167,16 @@ fn report_completed_searches_the_window_and_excludes_unowned_late_and_capped_mer
     ] {
         planted[format!("repos/owner/repo/pulls/{n}")] = titled(n, branch, title, body, at);
     }
-    planted[search] = hits(total);
-    let other = "search/issues?q=repo%3Aother%2Frepo%20is%3Apr%20is%3Amerged%20merged%3A%3E%3D2026-10-01T06%3A00%3A00Z&per_page=100&page=1";
-    planted[other] = json!({"body":{"total_count":2,"incomplete_results":false,"items":[{"number":31,"pull_request":{}},{"number":14,"pull_request":{}}]}});
+    let mut owner_pulls: Vec<_> = (1..=14)
+        .map(|n| planted[format!("repos/owner/repo/pulls/{n}")]["body"].clone())
+        .collect();
+    owner_pulls.sort_by(|a, b| b["merged_at"].as_str().cmp(&a["merged_at"].as_str()));
+    planted[&closed] = json!({"body": owner_pulls});
     planted["repos/other/repo/pulls/14"] = json!({"body":{"number":14,"state":"closed","title":"Another repository's 14","body":"","merged_at":"2026-10-01T10:05:00Z","merge_commit_sha":null,"author_association":"NONE","base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,"head":{"sha":"0000000000000000000000000000000000000000","ref":"claude/x","repo":{"full_name":"other/repo","owner":{"login":"other","type":"User"}}}}});
     planted["repos/other/repo/pulls/31"] = json!({"body":{"number":31,"state":"closed","title":"Ship the consumer","body":"","merged_at":"2026-10-01T10:00:00Z","merge_commit_sha":null,"author_association":"NONE","base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,"head":{"sha":"0000000000000000000000000000000000000000","ref":"ken-1","repo":{"full_name":"other/repo","owner":{"login":"other","type":"User"}}}}});
+    planted[report_closed_page("other/repo", 1)] = json!({"body": [
+        planted["repos/other/repo/pulls/14"]["body"], planted["repos/other/repo/pulls/31"]["body"],
+    ]});
     for repo in ["owner/repo", "other/repo"] {
         planted[format!("repos/{repo}/pulls?state=open&per_page=100&page=1")] = json!({"body": []});
         let owner = repo.split('/').next().unwrap();
@@ -6240,16 +6232,17 @@ fn report_completed_searches_the_window_and_excludes_unowned_late_and_capped_mer
         "{body}"
     );
     let log = std::fs::read_to_string(world.path().join("gh.log")).unwrap_or_default();
-    let searched = |repo: &str| {
+    let listed = |repo: &str| {
         log.lines()
-            .filter(|l| l.contains(&format!("search/issues?q=repo%3A{repo}%20")))
+            .filter(|line| line.contains(&report_closed_page(repo, 1)))
             .count()
     };
     assert_eq!(
-        (searched("owner%2Frepo"), searched("other%2Frepo")),
+        (listed("owner/repo"), listed("other/repo")),
         (1, 1),
         "{log}"
     );
+    assert!(!log.contains("search/issues"), "{log}");
     let worker = body.split("- KEN-6: Running; ").nth(1).unwrap_or_default();
     assert!(worker.contains("\n  - Status: "), "{body}");
     assert!(worker.contains("\n  - Rounds: review_rounds="), "{body}");
@@ -6265,11 +6258,17 @@ fn report_completed_searches_the_window_and_excludes_unowned_late_and_capped_mer
         assert!(body.contains(line), "{line}\n{body}");
     }
     assert!(!body.contains("[other/repo#14]"), "{body}");
-    planted[search] = hits(1000);
+    // A full first page makes the second page necessary. A refusal there
+    // invalidates the window rather than publishing a partial completion list.
+    let full: Vec<_> = (100..200)
+        .map(|n| pull(n, "other", "owner", "2026-10-01T07:00:00Z")["body"].clone())
+        .collect();
+    planted[&closed] = json!({"body": full});
+    planted[report_closed_page("owner/repo", 2)] = json!({"exit": 1, "stderr": "gh: HTTP 502"});
     world.plant("gh.json", &planted);
     let body = report::render(&ctx, now).unwrap();
     assert!(
-        body.contains("- Unread; source: GitHub; cause: ") && body.contains("github-capped"),
+        body.contains("- Unread; source: GitHub; cause: ") && body.contains("github-read-failed"),
         "{body}"
     );
     // An overseer box whose owner asks cannot be listed, and a fleet record
@@ -6414,12 +6413,9 @@ fn report_render_reads_github_under_the_credential_ladder() {
         .as_secs();
     let launched = clock::iso_utc(now - 3600);
     world.write_fleet(&json!({"issue_id":"oversee","lanes":[{"item":"KEN-1","status":"done","launched_at":launched}]}));
-    let search = format!(
-        "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20merged%3A%3E%3D{}&per_page=100&page=1",
-        launched.replace(':', "%3A")
-    );
+    let closed = report_closed_page("owner/repo", 1);
     let mut planted = json!({"repos/owner/repo/pulls/1": {"body":{"number":1,"state":"closed","title":"Ship the ladder","body":"","merged_at":clock::iso_utc(now - 60),"merge_commit_sha":null,"author_association":"NONE","base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,"head":{"sha":"0000000000000000000000000000000000000000","ref":"ken-1","repo":{"full_name":"owner/repo","owner":{"login":"owner","type":"User"}}}}}});
-    planted[search.as_str()] = json!({"body":{"total_count":1,"incomplete_results":false,"items":[{"number":1,"pull_request":{}}]}});
+    planted[closed] = json!({"body": [planted["repos/owner/repo/pulls/1"]["body"]]});
     world.plant("gh.json", &planted);
     let render = |bot: Option<&str>| {
         let mut cmd = isolated();
@@ -6568,12 +6564,9 @@ fn report_due_answers_without_a_credential_until_its_count() {
     assert!(!calls().is_empty());
     // The project's bot token counts the landing where the inherited one is
     // revoked.
-    let search = format!(
-        "search/issues?q=repo%3Aowner%2Frepo%20is%3Apr%20is%3Amerged%20merged%3A%3E%3D{}&per_page=100&page=1",
-        launched.replace(':', "%3A")
-    );
+    let closed = report_closed_page("owner/repo", 1);
     let mut planted = json!({"repos/owner/repo/pulls/1": {"body":{"number":1,"state":"closed","title":"Ship","body":"","merged_at":clock::iso_utc(now - 60),"merge_commit_sha":null,"author_association":"NONE","base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,"head":{"sha":"0000000000000000000000000000000000000000","ref":"ken-1","repo":{"full_name":"owner/repo","owner":{"login":"owner","type":"User"}}}}}});
-    planted[search.as_str()] = json!({"body":{"total_count":1,"incomplete_results":false,"items":[{"number":1,"pull_request":{}}]}});
+    planted[closed] = json!({"body": [planted["repos/owner/repo/pulls/1"]["body"]]});
     world.plant("gh.json", &planted);
     let out = isolated()
         .current_dir(world.path())
