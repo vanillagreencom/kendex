@@ -5697,6 +5697,7 @@ fn outcomes(dir: &Path, baseline: &mut Baseline, now: u64) -> Produced {
         now,
         baseline,
         &|_| Ok(()),
+        &|_| Ok(false),
     );
     apply(baseline, &produced);
     produced
@@ -10210,6 +10211,7 @@ fn settled_relaunch(fleet: &Fleet, driver: &LaneDriver<'_>) -> Produced {
         driver.now,
         &driver.baseline,
         &|request| release_relaunch_slot(driver, request),
+        &driver.halted,
     )
 }
 
@@ -10268,8 +10270,14 @@ fn a_wall_relaunch_keeps_its_slot_until_the_watch_reconciles_a_stop_timeout() {
     // isolated fleet environment even after the initial wrapper exits.
     let scripts = dir.path().join("scripts");
     std::fs::create_dir_all(&scripts).unwrap();
+    let launch_hold = dir.path().join("launch-hold");
+    mkfifo(&launch_hold);
     let mut runtime = program(binary());
     fleet.runner.apply_env(&mut runtime);
+    runtime
+        .env("PATH", tool_path(&[&fixtures().join("tmux-hold")]))
+        .env("TMUX_REAL", which_tmux())
+        .env("TMUX_HOLD_FIFO", &launch_hold);
     let quote = agent_runtime::launch::shell_quote;
     let environment: Vec<_> = runtime
         .get_envs()
@@ -10291,6 +10299,7 @@ fn a_wall_relaunch_keeps_its_slot_until_the_watch_reconciles_a_stop_timeout() {
     );
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = scripts;
+    driver.halted = |lane| Mailbox::new(lane_mail().to_path_buf()).lane_halted(lane);
     driver.pick = Pick::Lane(new_account.display().to_string());
     let starting = driver.pass(&fleet.read());
     assert_eq!(
@@ -10365,6 +10374,34 @@ fn a_wall_relaunch_keeps_its_slot_until_the_watch_reconciles_a_stop_timeout() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    let prepare = driver.settings.watch.get().unwrap().prepare;
+    driver.now += prepare.as_secs() + 1;
+    let observed = driver.pass(&fleet.read());
+    assert!(
+        !observed
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::WindowGone { .. })),
+        "{observed:?}"
+    );
+    assert_eq!(driver.relaunches.borrow().len(), 1);
+    assert!(
+        receipt_path.is_file(),
+        "the open close still owns its receipt"
+    );
+
+    let directive = dir.path().join("directive.txt");
+    let send = |kind, words| {
+        std::fs::write(&directive, words).unwrap();
+        let out = program(lane_mail())
+            .current_dir(&checkout)
+            .args(["send", kind, "--item", "KEN-4", "--file"])
+            .arg(&directive)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+    };
+    send("--halt", "Keep the lane stopped while the close settles.");
     let competitor_checkout = dir.path().join("competitor");
     init_checkout(&fleet, &competitor_checkout);
     let competing = launch_request("KEN-5", &competitor_checkout);
@@ -10386,11 +10423,40 @@ fn a_wall_relaunch_keeps_its_slot_until_the_watch_reconciles_a_stop_timeout() {
     );
     expect_cap();
 
+    let read_halt = driver.halted;
+    driver.halted = |_| {
+        Err(Refusal::NotStarted {
+            verb: "events",
+            cause: "fixture-mailbox-unread".to_owned(),
+        })
+    };
+    let unread = settled_relaunch(&fleet, &driver);
+    driver.halted = read_halt;
+    assert!(
+        unread
+            .failed
+            .as_deref()
+            .is_some_and(|cause| cause.contains("fixture-mailbox-unread")),
+        "{unread:?}"
+    );
+    assert!(receipt_path.is_file());
+
+    let held = settled_relaunch(&fleet, &driver);
+    assert!(held.events.is_empty() && held.failed.is_none(), "{held:?}");
+    assert!(receipt_path.is_file());
+    assert_eq!(fleet.read().intents.len(), 1);
+    send("--directive", "Resume the lane.");
+
     let resumed = settled_relaunch(&fleet, &driver);
     assert!(
         lines(&resumed).is_empty() && resumed.failed.is_none(),
         "{resumed:?}"
     );
+    let pending = overseer::relaunch_pending(&relaunch.marker, prepare, driver.now);
+    release_hold(&launch_hold, Duration::from_secs(30), || {
+        std::fs::read_to_string(&relaunch.log).unwrap_or_default()
+    });
+    assert_eq!(pending, overseer::RelaunchPending::Pending);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !receipt_path.exists() {
         assert!(
@@ -10621,6 +10687,7 @@ exit 1
                     }
                     release_relaunch_slot(&driver, request)
                 },
+                &driver.halted,
             )
         };
         let pending = observe(&fleet);
@@ -10814,6 +10881,7 @@ fn a_wall_relaunch_whose_replacement_effect_fails_is_said_failed_not_relaunched(
             driver.now,
             &driver.baseline,
             &|_| Ok(()),
+            &driver.halted,
         );
         assert_eq!(
             lines(&outcomes),
@@ -10889,6 +10957,7 @@ fn an_unconfirmed_wall_replacement_keeps_its_marker_until_its_launch_settles_and
                 driver.now,
                 &driver.baseline,
                 &|_| Ok(()),
+                &driver.halted,
             );
             apply(&mut driver.baseline, &produced);
             lines(&produced)
