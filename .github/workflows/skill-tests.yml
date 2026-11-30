@@ -825,7 +825,7 @@ jobs:
       # libsystemd-dev where the image's libdbus development package needs it.
       - name: Identify the runner's libdbus package cache
         id: dbus
-        if: matrix.shard == 'orch-rest' && runner.os == 'Linux'
+        if: (matrix.shard == 'rest' || matrix.shard == 'refresh' || matrix.shard == 'orch-rest' || matrix.shard == 'jarvis') && runner.os == 'Linux'
         run: |
           if ! pkg-config --exists dbus-1; then
             printf 'key=dbus-dev-v1-%s-%s-%s\n' "$ImageOS" "$ImageVersion" "$RUNNER_ARCH" >>"$GITHUB_OUTPUT"
@@ -838,43 +838,27 @@ jobs:
           key: ${{ steps.dbus.outputs.key }}
       - name: System dependencies for the keychain store
         id: dbus-install
-        if: (matrix.shard == 'rest' || matrix.shard == 'refresh' || matrix.shard == 'orch-rest' || matrix.shard == 'jarvis') && runner.os == 'Linux'
+        if: steps.dbus.outputs.key != ''
         env:
-          SHARD: ${{ matrix.shard }}
-          DBUS_ARCHIVES: ${{ runner.temp }}/dbus-archives
+          APT_ARCHIVES_DIR: ${{ runner.temp }}/dbus-archives
+          APT_IMAGE_FIRST: '1'
         run: |
           set -euo pipefail
-          if [ "$SHARD" = orch-rest ]; then
-            if pkg-config --exists dbus-1; then exit 0; fi
-            shopt -s nullglob
-            packages=("$DBUS_ARCHIVES"/*.deb)
-            if [ "${#packages[@]}" -gt 0 ]; then
-              # APT stages local paths itself. With no repositories it can
-              # resolve only the installed packages and these archives.
-              sudo apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null \
-                install -y "${packages[@]}"
-              pkg-config --exists --print-errors dbus-1
-              echo 'dbus-dev: source=cache'
-              exit 0
-            fi
-            # Run 46241433530 took eight minutes on the archive mirror. The
-            # runner's own Ubuntu sources installed libdbus in 11 seconds.
-            read -r -a acquire <<<"$APT_ACQUIRE_OPTIONS"
-            options=("${acquire[@]}" -o Acquire::Retries=0
-              -o "Dir::Etc::sourcelist=${APT_IMAGE_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}"
-              -o Dir::Etc::sourceparts=/dev/null -o "Dir::Cache::archives=$DBUS_ARCHIVES")
-            mkdir -p "$DBUS_ARCHIVES"
-            # Bound acquisition so a timeout cannot interrupt dpkg.
-            if timeout 45s sudo apt-get "${options[@]}" update --error-on=any &&
-              timeout 45s sudo apt-get "${options[@]}" install --download-only -y libdbus-1-dev; then
-              sudo apt-get "${options[@]}" install --no-download -y libdbus-1-dev
-              pkg-config --exists --print-errors dbus-1
-              echo 'dbus-dev: source=image-mirror'
-              echo 'cache-ready=true' >>"$GITHUB_OUTPUT"
-              exit 0
-            fi
+          shopt -s nullglob
+          packages=("$APT_ARCHIVES_DIR"/*.deb)
+          if [ "${#packages[@]}" -gt 0 ]; then
+            # With no repositories, APT can resolve only installed packages
+            # and the restored archives.
+            sudo apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null \
+              install -y "${packages[@]}"
+            pkg-config --exists --print-errors dbus-1
+            echo 'dbus-dev: source=cache'
+            exit 0
           fi
+          mkdir -p "$APT_ARCHIVES_DIR"
           tools/apt-install libdbus-1-dev
+          pkg-config --exists --print-errors dbus-1
+          echo 'cache-ready=true' >>"$GITHUB_OUTPUT"
       - name: Cache libdbus development packages
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.ref == 'refs/heads/main' && steps.dbus-install.outputs.cache-ready == 'true'

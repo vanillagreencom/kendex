@@ -3,14 +3,13 @@
 # dependencies" steps and the release build's webview dependencies, from one
 # mirror and then, only on failure, another.
 #
-# On an amd64 runner the first try reads archive.ubuntu.com, because the
-# image's Azure mirror is slow. When its update or its install fails, the
-# second try reads the image's own sources, its mirror list included, so an
-# archive.ubuntu.com outage does not fail the job. archive.ubuntu.com serves
-# no arm64 packages, so any other architecture makes only the second try.
-# Each try is one `apt-get update` and one `apt-get install`, bounded by apt's
-# own acquire options from APT_ACQUIRE_OPTIONS; nothing here retries beyond
-# those options or waits on a dead mirror.
+# amd64 runners can use archive.ubuntu.com or the image's own sources.
+# archive.ubuntu.com normally goes first because the image's Azure mirror
+# can be slow. The keychain step prefers the image's sources for libdbus.
+# Other architectures use only the image's sources.
+#
+# Each try gives the index and package downloads one shared deadline, then
+# runs the local install outside that deadline to let dpkg finish.
 #
 # Both tries keep the image's suites and signing key and leave out the
 # runner's third-party sources. The image's sources file is read, never
@@ -18,31 +17,50 @@
 #
 # Usage: tools/apt-install PACKAGE...
 # Environment: APT_ACQUIRE_OPTIONS (apt-get -o options, word-split), RUNNER_TEMP,
-#   APT_IMAGE_SOURCES (the image's sources file; the suite points it at a
-#   fixture).
+#   APT_IMAGE_SOURCES (override the image's sources file), APT_IMAGE_FIRST=1
+#   (prefer the image's sources), APT_ARCHIVES_DIR (dedicated empty directory
+#   for this invocation's cacheable downloads).
 # Exit: 0 installed, 1 no try installed, 2 usage.
 # A refusal opens with `apt-install: <key>=<value>` on stderr. A failed try
-# reads `<try>=<verb>:<status>`: the apt-get verb that failed and its exit
-# status. A fallback prints a `::warning` annotation for the run's summary
-# naming the same verb and status.
+# reads `<try>=<phase>:<status>`. A fallback prints a `::warning` annotation
+# for the run's summary naming the same phase and status.
 set -euo pipefail
 
 [ "$#" -gt 0 ] || { echo 'apt-install: usage=tools/apt-install PACKAGE...' >&2; exit 2; }
 image_sources="${APT_IMAGE_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}"
 read -r -a acquire <<<"$APT_ACQUIRE_OPTIONS"
+archives="${APT_ARCHIVES_DIR:-}"
+if [ -n "$archives" ]; then acquire+=(-o "Dir::Cache::archives=$archives"); fi
 arch="$(dpkg --print-architecture)" || { echo 'apt-install: arch=unreadable' >&2; exit 1; }
 
-failed=() failed_verb='' failed_status=''
+failed=()
 install_from() { # TRY SOURCES PACKAGE...
-  local try="$1"
+  local try="$1" status
   local options=("${acquire[@]}" -o "Dir::Etc::sourcelist=$2" -o Dir::Etc::sourceparts=/dev/null)
   shift 2
-  failed_verb=update
-  sudo apt-get "${options[@]}" update || { failed_status=$?; failed+=("$try=update:$failed_status"); return 1; }
-  failed_verb=install
-  sudo apt-get "${options[@]}" install -y "$@" || { failed_status=$?; failed+=("$try=install:$failed_status"); return 1; }
+  # Keep the keychain step's 45-second acquisition limit. Run timeout as
+  # root so its signals also reach APT's download processes.
+  sudo timeout --kill-after=5s 45s "$BASH" -c '
+    option_count="$1"
+    shift
+    options=("${@:1:option_count}")
+    shift "$option_count"
+    trap "exit 143" TERM
+    apt-get "${options[@]}" update --error-on=any &&
+      exec apt-get "${options[@]}" install --download-only -y "$@"
+  ' apt-acquire "${#options[@]}" "${options[@]}" "$@" || {
+    status=$?
+    failed+=("$try=acquire:$status")
+    return 1
+  }
+  sudo apt-get "${options[@]}" install --no-download -y "$@" || {
+    status=$?
+    failed+=("$try=install:$status")
+    return 1
+  }
 }
 
+tries=(image)
 if [ "$arch" = amd64 ]; then
   official="$(mktemp --suffix=.sources "$RUNNER_TEMP/ubuntu.XXXXXX")" || {
     echo 'apt-install: scratch=mktemp-failed' >&2; exit 1; }
@@ -51,10 +69,24 @@ if [ "$arch" = amd64 ]; then
     -e 's|mirror+file:/etc/apt/apt-mirrors\.txt|https://archive.ubuntu.com/ubuntu/|g' \
     -- "$image_sources" >"$official" || {
     printf 'apt-install: sources=unreadable path=%s\n' "$image_sources" >&2; exit 1; }
-  install_from official "$official" "$@" && exit 0
-  printf "::warning title=apt mirror::apt-get %s from archive.ubuntu.com sources exited %s, retrying with the runner image's sources\n" \
-    "$failed_verb" "$failed_status"
+  tries=(official image)
+  if [ "${APT_IMAGE_FIRST:-}" = 1 ]; then tries=(image official); fi
 fi
-install_from image "$image_sources" "$@" && exit 0
+for try in "${tries[@]}"; do
+  sources="$image_sources"
+  if [ "$try" = official ]; then sources="$official"; fi
+  if [ -n "${failed[0]-}" ]; then
+    printf '::warning title=apt mirror::%s, retrying with %s sources\n' "${failed[0]}" "$try"
+    # The cache consumer installs every archive. Discard downloads from the
+    # failed mirror so it only receives the successful try's package versions.
+    if [ -n "$archives" ]; then
+      sudo apt-get -o "Dir::Cache::archives=$archives" clean || {
+        printf 'apt-install: cache-clean=failed path=%s\n' "$archives" >&2
+        exit 1
+      }
+    fi
+  fi
+  install_from "$try" "$sources" "$@" && exit 0
+done
 printf 'apt-install: install=failed %s\n' "${failed[*]}" >&2
 exit 1
