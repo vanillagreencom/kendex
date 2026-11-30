@@ -67,7 +67,7 @@ use super::{Body, Produced, Runner, Tick};
 use crate::ops::accounts;
 use agent_runtime::accounts::walk::{self, WalkRequest};
 use agent_runtime::accounts::wall::canon;
-use agent_runtime::accounts::{AccountRow, PickAnswer, PickRequest, Standing};
+use agent_runtime::accounts::{AccountRow, PickAnswer, PickRequest};
 use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
 use agent_runtime::controller::views::{AccountState, Caller, MarkKind, Record, text};
 use agent_runtime::effects::overseer_socket;
@@ -221,11 +221,30 @@ pub struct Marks {
     /// The caller's own account as this answer read it; `None` for an
     /// answer given before the account is read, a due context reading.
     pub own: Option<AccountState>,
-    /// The word the caller's own account is leaving by, which the own
-    /// account question does not read (`Caller::own_account`): `excluded`
-    /// or `retired`. A provider's reservation keeps an account from
-    /// workers, never from a controller on it, so it is none.
-    pub leaving: Option<&'static str>,
+    /// What the account judge's named pick answered of a start on the
+    /// caller's own account; `None` where `own` is.
+    pub seat: Option<Seat>,
+}
+
+/// The account judge's named pick on the caller's own account as a dead
+/// controller's recovery reads it before it starts the held successor
+/// there ([`dead_successor`]). It is the pick's own verdict: the own
+/// account question (`Caller::own_account`) reads neither an exclusion nor
+/// a stated end, and reads a verdict with no plan window figure, as an API
+/// credit grant's, unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seat {
+    /// The owner excludes the account (`excluded`), or its stated end has
+    /// come (`retired`), whatever the provider reserves.
+    Leaving(&'static str),
+    /// The pick admits the account at the controller trigger.
+    Room,
+    /// The pick refuses the account at the controller trigger.
+    NoRoom,
+    /// Nothing measured the account's room, or no account is named.
+    Unmeasured,
+    /// The pick could not judge the account.
+    Unread,
 }
 
 impl Marks {
@@ -244,7 +263,7 @@ impl Marks {
             context: ContextRead::Unjudged,
             decision: None,
             own: None,
-            leaving: None,
+            seat: None,
         }
     }
 
@@ -521,7 +540,8 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
         return Err(agent_runtime::Error::refused("harness-unnamed", &[]).into());
     };
     let today = agent_runtime::accounts::today(ask.now);
-    let mut leaving = None;
+    // No account named asks the judge nothing.
+    let mut seat = Seat::Unmeasured;
     let mut pick = |request: &PickRequest| {
         let answer = accounts::pick_fleet(
             settings,
@@ -532,7 +552,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
             request,
             ask.now,
         );
-        leaving = judged_row(&answer).and_then(|row| leaving_word(row, &today));
+        seat = seat_of(&answer, &today);
         answer
     };
     let account = ask.caller.own_account(harness, &mut pick, trigger, ask.now);
@@ -558,7 +578,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     let reached = |kind: MarkKind, value: String, mark: String| {
         let mut m = Marks::new(MarkKey::Reached(kind), succession);
         m.own = Some(account.state);
-        m.leaving = leaving;
+        m.seat = Some(seat);
         m.value = value;
         m.mark = mark;
         m.account = if account.account.is_empty() {
@@ -607,7 +627,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     let unmeasured = |kind: MarkKind, reason: String| {
         let mut m = Marks::new(MarkKey::Unmeasured(kind), succession);
         m.own = Some(account.state);
-        m.leaving = leaving;
+        m.seat = Some(seat);
         m.reason = reason;
         m.context = context_read.clone();
         m.decision = decision.clone();
@@ -642,7 +662,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     }
     let mut m = Marks::new(MarkKey::Below, succession);
     m.own = Some(account.state);
-    m.leaving = leaving;
+    m.seat = Some(seat);
     m.headroom = headroom_field;
     m.mark = context_pct.min(CONTEXT_PCT_CEILING).to_string();
     m.context = context_read;
@@ -650,9 +670,11 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     Ok(m)
 }
 
-/// The account row a pick's answer judged, where it judged one.
-fn judged_row(answer: &PickAnswer) -> Option<&AccountRow> {
-    match answer {
+/// The seat the named pick's `answer` reads on `today`. A judged row's
+/// leaving word comes first, since the own account question judges an
+/// excluded or retired account on its figures.
+fn seat_of(answer: &PickAnswer, today: &str) -> Seat {
+    let row = match answer {
         PickAnswer::Lane(j)
         | PickAnswer::Walled(j)
         | PickAnswer::Reserved(j)
@@ -665,19 +687,37 @@ fn judged_row(answer: &PickAnswer) -> Option<&AccountRow> {
         | PickAnswer::Unbilled { .. }
         | PickAnswer::NoRecord
         | PickAnswer::Unjudged { .. } => None,
+    };
+    if let Some(word) = row.and_then(|row| leaving_word(row, today)) {
+        return Seat::Leaving(word);
+    }
+    match answer {
+        PickAnswer::Lane(_) => Seat::Room,
+        PickAnswer::Walled(_)
+        | PickAnswer::Reserved(_)
+        | PickAnswer::Retired { .. }
+        | PickAnswer::Excluded(_)
+        | PickAnswer::CloudRepoUnset(_) => Seat::NoRoom,
+        PickAnswer::Unmeasured(_)
+        | PickAnswer::NoRecord
+        | PickAnswer::ProviderUnmeasured { .. }
+        | PickAnswer::Unbilled { .. } => Seat::Unmeasured,
+        PickAnswer::None { .. } | PickAnswer::Unjudged { .. } => Seat::Unread,
     }
 }
 
 /// The word `row` is leaving by on `today`: the owner's exclusion, or a
-/// stated end that has come. An end nobody can read reaches no row here:
-/// the named pick answers it unjudged, which reads the account unreadable.
+/// stated end that has come. The end is read apart from the provider's
+/// reservation, which a pick's standing reads first: a reservation keeps
+/// an account from workers, never from a controller on it. An end nobody
+/// can read states no day, and the named pick answers it unjudged.
 fn leaving_word(row: &AccountRow, today: &str) -> Option<&'static str> {
     if row.excluded {
-        return Some("excluded");
-    }
-    match row.standing(today) {
-        Standing::Retired { .. } => Some("retired"),
-        Standing::Open | Standing::Reserved | Standing::EndUnread { .. } => None,
+        Some("excluded")
+    } else if row.end().is_some_and(|(date, _)| date <= today) {
+        Some("retired")
+    } else {
+        None
     }
 }
 
@@ -1646,7 +1686,10 @@ fn pass_verdict(pass: &Pass, out: &mut Produced) -> Judged {
             OverseerCase::Walled | OverseerCase::Reserve => true,
         };
     if case == OverseerCase::Dead
-        && matches!(prior.as_str(), "reported" | "requested" | "announced")
+        && matches!(
+            prior.as_str(),
+            "reported" | "requested" | "announced" | PENDING
+        )
     {
         let text = dead_alert_text(&record, source, passes_needed, plan_relaunch);
         dead_turn(&record, &key, &text, pass, out);
@@ -1768,7 +1811,11 @@ fn pass_verdict(pass: &Pass, out: &mut Produced) -> Judged {
             }
         ),
     ));
-    if plan_relaunch && case == OverseerCase::Walled {
+    let patience = match case {
+        OverseerCase::Dead | OverseerCase::Walled => plan_relaunch,
+        OverseerCase::Reserve => false,
+    };
+    if patience {
         out.changes
             .push(set(WALLED_AT_ROW, &key, pass.now.to_string()));
     }
@@ -2135,16 +2182,18 @@ fn transfer_settled(
     }
 }
 
-/// The epoch seconds a walled case was announced at, keyed by the pane
-/// key: an unread walk's patience runs from it, and it names the wall its
-/// resume at the reset is typed for ([`resume_at_reset`]).
+/// The epoch seconds a walled or dead case was announced at, keyed by the
+/// pane key: an unread walk's or account's patience runs from it, and it
+/// names the wall a walled case's resume at the reset is typed for
+/// ([`resume_at_reset`]).
 const WALLED_AT_ROW: &str = "overseer-walled-at";
 
-/// A walled case's row word once its walk found no successor, or left a
-/// provider unread past its patience. Unlike `reported`, which succession
-/// off and spent attempts also leave, the walk is asked again on each pass,
-/// and a reading of the session live with room resumes it on its own
-/// account.
+/// A walled or dead case's row word once its walk found no successor, or
+/// left a provider unread past its patience. Unlike `reported`, which
+/// succession off and spent attempts also leave, the walk is asked again
+/// on each pass; a reading of a walled session live with room resumes it
+/// on its own account, and a dead case's account read with room starts
+/// its held successor there.
 const PENDING: &str = "pending";
 
 /// Whether a reading of a walled case's own account can lift it, with that
@@ -2198,11 +2247,15 @@ fn case_prefix(case: OverseerCase) -> &'static str {
 ///
 /// A walk refused or leaving an entry unread decides no successor: its
 /// cause is the duty's failure and the next pass walks again, until a
-/// whole [`stop::PROVIDER_PATIENCE`] passed since the walled case was
-/// announced, when the case is pending and the owner is told once, the
-/// unread line as the cause. A refused request is the duty's failure, said
-/// on the log by the runner, and the row stands so the next pass asks
-/// again. An admitted transfer is `requested` ([`request`]).
+/// whole [`stop::PROVIDER_PATIENCE`] passed since the walled or dead case
+/// was announced, when the case is pending and the owner is told once, the
+/// unread line as the cause; so is a dead case's account the judge could
+/// not read ([`dead_successor`]). A dead case the walk found no successor
+/// for is pending while a later reading can give it one, and otherwise
+/// asked no more, the owner told once either way. A refused request is
+/// the duty's failure, said on the log by the runner, and the row stands
+/// so the next pass asks again. An admitted transfer is `requested`
+/// ([`request`]).
 fn transfer(
     record: &Record,
     case: OverseerCase,
@@ -2218,12 +2271,14 @@ fn transfer(
     };
     let prefix = case_prefix(case);
     let caller = Caller::of(record);
-    let (cause, exclude_account, found) = match case {
+    // Whether a dead case with no successor waits pending ([`PENDING`]),
+    // judged and walked again on each pass, rather than asked no more.
+    let (cause, exclude_account, (found, waits)) = match case {
         OverseerCase::Dead => (
             TransferCause::Dead,
             None,
             record.held_successor().map_or_else(
-                || Found::None("successor-unrecorded".to_owned()),
+                || (Found::None("successor-unrecorded".to_owned()), false),
                 |pending| dead_successor(pending, pass, out),
             ),
         ),
@@ -2239,7 +2294,11 @@ fn transfer(
                 None => Found::None("harness-unrecorded".to_owned()),
                 Some(None) => Found::None("account-unrecorded".to_owned()),
             };
-            (TransferCause::Walled, record.account.clone(), found)
+            (
+                TransferCause::Walled,
+                record.account.clone(),
+                (found, false),
+            )
         }
     };
     let (successor, none, unread) = match found {
@@ -2299,14 +2358,35 @@ fn transfer(
                 unreachable!("a wall is moved, waits for its reset or is told")
             }
         }
-    } else if let Some(line) = &unread {
+    } else if let Some(line) = &unread
+        && (case != OverseerCase::Dead || !unread_patience_passed(key, pass, out))
+    {
         return successor_unread(out, line);
     }
     let Some(successor) = successor else {
-        out.changes.push(set(row, key, format!("{prefix}reported")));
-        if case == OverseerCase::Dead {
-            let cause = none.unwrap_or_else(|| "walk-none".to_owned());
-            no_successor(record, key, &cause, pass, out);
+        match case {
+            OverseerCase::Dead => {
+                let (word, cause) = match unread {
+                    Some(line) => (
+                        PENDING,
+                        format!("the watch could not read where to start it: {line}"),
+                    ),
+                    None => (
+                        if waits { PENDING } else { "reported" },
+                        none.unwrap_or_else(|| "walk-none".to_owned()),
+                    ),
+                };
+                out.changes.push(set(row, key, format!("{prefix}{word}")));
+                let cause = if word == PENDING {
+                    format!("{cause}; the watch judges and walks again on each pass")
+                } else {
+                    cause
+                };
+                no_successor(record, key, &cause, pass, out);
+            }
+            OverseerCase::Walled | OverseerCase::Reserve => {
+                out.changes.push(set(row, key, format!("{prefix}reported")));
+            }
         }
         return;
     };
@@ -2332,21 +2412,29 @@ fn transfer(
 
 /// A dead controller's successor: the held one, unless the account it
 /// would start on is leaving or reads no room, when the walk that leaves
-/// that account chooses. An account the judge could not read decides
-/// nothing, so a start never lands on an account nobody read.
-fn dead_successor(held: Pending, pass: &Pass, out: &mut Produced) -> Found {
+/// that account chooses. An account nothing measured takes the held one:
+/// a successor walled at its first turn is the walled case's to walk off.
+/// An account the judge could not read decides nothing, so a start never
+/// lands on an account whose word nobody read. With it, whether a later
+/// reading can change what was found: true but for a leaving account the
+/// walk found none for.
+fn dead_successor(held: Pending, pass: &Pass, out: &mut Produced) -> (Found, bool) {
     let caller = pending_caller(&held);
     let account = caller.account.as_deref().unwrap_or("unrecorded");
-    let unread =
-        |reason: &str| Found::Unread(format!("account-unread account={account} reason={reason}"));
-    let ineligible = match (pass.judges.marks)(&caller, None) {
-        Ok(marks) => match (marks.leaving, marks.own) {
-            (Some(word), _) => word,
-            (None, Some(AccountState::AtTrigger)) => "no-room",
-            (None, Some(AccountState::HasRoom | AccountState::Unmeasured)) => {
-                return Found::Successor(Box::new(held));
+    let unread = |reason: &str| {
+        (
+            Found::Unread(format!("account-unread account={account} reason={reason}")),
+            true,
+        )
+    };
+    let (ineligible, lifts) = match (pass.judges.marks)(&caller, None) {
+        Ok(marks) => match marks.seat {
+            Some(Seat::Leaving(word)) => (word, false),
+            Some(Seat::NoRoom) => ("no-room", true),
+            Some(Seat::Room | Seat::Unmeasured) => {
+                return (Found::Successor(Box::new(held)), true);
             }
-            (None, Some(AccountState::Unreadable) | None) => {
+            Some(Seat::Unread) | None => {
                 return unread(marks.account_unread().unwrap_or("account-not-read"));
             }
         },
@@ -2363,10 +2451,13 @@ fn dead_successor(held: Pending, pass: &Pass, out: &mut Produced) -> Found {
         None => Found::None("account-unrecorded".to_owned()),
     };
     match found {
-        Found::None(none) => Found::None(format!(
-            "account {account} is not eligible ({ineligible}) and the walk answered none: {none}"
-        )),
-        found @ (Found::Successor(_) | Found::Unread(_)) => found,
+        Found::None(none) => (
+            Found::None(format!(
+                "account {account} is not eligible ({ineligible}) and the walk answered none: {none}"
+            )),
+            lifts,
+        ),
+        found @ (Found::Successor(_) | Found::Unread(_)) => (found, true),
     }
 }
 
@@ -2495,8 +2586,8 @@ fn walk_successor(
     }
 }
 
-/// Whether a whole [`stop::PROVIDER_PATIENCE`] passed since the walled
-/// case under `key` was announced ([`WALLED_AT_ROW`]). An announced case
+/// Whether a whole [`stop::PROVIDER_PATIENCE`] passed since the walled or
+/// dead case under `key` was announced ([`WALLED_AT_ROW`]). An announced case
 /// with no instant kept, as a watch of an earlier build leaves one, starts
 /// its patience on this pass.
 fn unread_patience_passed(key: &str, pass: &Pass, out: &mut Produced) -> bool {

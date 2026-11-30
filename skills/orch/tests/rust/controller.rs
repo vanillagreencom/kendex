@@ -10294,40 +10294,44 @@ fn a_home_kept_from_workers_is_measured_for_its_overseers_marks_and_refused_to_a
     }
 }
 
-/// The judge names the word its caller's own account is leaving by, which
-/// the account's own figures do not show: the owner's exclusion or a stated
-/// end that has come. A provider's reservation, an end still ahead and a
-/// plain account leave by none.
+/// The judge's named pick answers of a start on its caller's own account
+/// apart from the account's own figures: the owner's exclusion and a
+/// stated end that has come are leaving words whatever the provider
+/// reserves, and an API credit grant, which no plan window figures, has
+/// room while funded and none once spent.
 #[test]
-fn the_marks_name_the_word_the_controllers_own_account_is_leaving_by() {
+fn the_marks_seat_the_controllers_own_account_on_the_picks_own_verdict() {
+    use orch_runtime::watch::overseer::Seat;
     let ahead = agent_runtime::accounts::today(now_secs() + 30 * 86_400);
     let passed = agent_runtime::accounts::today(now_secs() - 86_400);
     let (ahead_setting, passed_setting) = (format!("eclaude={ahead}"), format!("eclaude={passed}"));
+    let retire = |setting: &str| Some(("AGENT_RUNTIME_ACCOUNT_RETIRE", setting.to_owned()));
     // case, whether the provider reserves the account, the owner's setting,
-    // the word
+    // the seat
     let cases = [
-        ("plain", false, None, None),
+        ("plain", false, None, Seat::Room),
         (
             "excluded",
             false,
-            Some(("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "eclaude")),
-            Some("excluded"),
+            Some(("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "eclaude".to_owned())),
+            Seat::Leaving("excluded"),
         ),
         (
             "end passed",
             false,
-            Some(("AGENT_RUNTIME_ACCOUNT_RETIRE", passed_setting.as_str())),
-            Some("retired"),
+            retire(&passed_setting),
+            Seat::Leaving("retired"),
         ),
+        ("end ahead", false, retire(&ahead_setting), Seat::Room),
+        ("reserved", true, None, Seat::Room),
         (
-            "end ahead",
-            false,
-            Some(("AGENT_RUNTIME_ACCOUNT_RETIRE", ahead_setting.as_str())),
-            None,
+            "reserved, end passed",
+            true,
+            retire(&passed_setting),
+            Seat::Leaving("retired"),
         ),
-        ("reserved", true, None, None),
     ];
-    for (case, reserved, setting, word) in cases {
+    for (case, reserved, setting, seat) in cases {
         let mut world = MarksWorld::new();
         let home = world.dir("eclaude");
         let mut measured = measured_account("eclaude", 20);
@@ -10341,11 +10345,43 @@ fn the_marks_name_the_word_the_controllers_own_account_is_leaving_by() {
         }
         world.plant(reserved.then_some("vm"), &rows);
         world.write_fleet(&home);
-        let extra: Vec<(&str, &str)> = setting.into_iter().collect();
+        let extra: Vec<(&str, &str)> = setting.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let marks = judged(&world, &extra, None, &|_, _| {
             agent_runtime::reading::Reading::Live(None)
         });
-        assert_eq!(marks.leaving, word, "{case}: {marks:?}");
+        assert_eq!(marks.seat, Some(seat), "{case}: {marks:?}");
+    }
+    // case, the grant's dollars left of 200, the seat
+    let grants = [("funded", 150.0, Seat::Room), ("spent", 0.0, Seat::NoRoom)];
+    for (case, remaining, seat) in grants {
+        let mut world = MarksWorld::new();
+        let root = world.dir("pi1");
+        std::fs::create_dir_all(&root).unwrap();
+        let grant = json!({
+            "harness": "pi", "config_dir": root, "measured_through": "host",
+            "credits": {
+                "unit": "usd", "limit_dollars": 200.0, "used_dollars": 200.0 - remaining,
+                "remaining_dollars": remaining,
+                "resets_at": agent_runtime::clock::iso_utc(now_secs() + 86_400),
+            },
+        });
+        world.plant(Some("vm"), &[grant]);
+        world.write_fleet_on(json!("pi"), &root);
+        let caller = agent_runtime::controller::views::Caller {
+            harness: Some(agent_runtime::harness::Harness::Pi),
+            account: Some(root.clone()),
+            home: Some(root.clone()),
+            model: Some("anthropic/claude-opus-5-5".to_owned()),
+            ..marks_caller(&world)
+        };
+        let marks = judged_as(
+            &world,
+            &[],
+            None,
+            &|_, _| agent_runtime::reading::Reading::Live(None),
+            &caller,
+        );
+        assert_eq!(marks.seat, Some(seat), "{case}: {marks:?}");
     }
 }
 
@@ -10988,6 +11024,39 @@ fn judged(
         agent_runtime::process::Level,
     ) -> agent_runtime::reading::Reading<Option<agent_runtime::process::Memory>>,
 ) -> orch_runtime::watch::overseer::Marks {
+    judged_as(world, extra, context, memory, &marks_caller(world))
+}
+
+/// The Claude caller on pid 4242 on the world's `eclaude` account.
+fn marks_caller(world: &MarksWorld) -> agent_runtime::controller::views::Caller {
+    agent_runtime::controller::views::Caller {
+        harness: Some(agent_runtime::harness::Harness::Claude),
+        account: Some(world.dir("eclaude")),
+        home: Some(world.dir("eclaude")),
+        model: Some("opus".to_owned()),
+        effort: None,
+        cwd: Some(world.path().display().to_string()),
+        permission: None,
+        extra_args: Vec::new(),
+        handoff: None,
+        identity: Some(agent_runtime::process::Identity {
+            pid: 4242,
+            start: "ticks:1".to_owned(),
+        }),
+    }
+}
+
+/// [`judged`] for `caller`.
+fn judged_as(
+    world: &MarksWorld,
+    extra: &[(&str, &str)],
+    context: Option<&str>,
+    memory: &dyn Fn(
+        &agent_runtime::process::Identity,
+        agent_runtime::process::Level,
+    ) -> agent_runtime::reading::Reading<Option<agent_runtime::process::Memory>>,
+    caller: &agent_runtime::controller::views::Caller,
+) -> orch_runtime::watch::overseer::Marks {
     let roots = agent_runtime::settings::Roots {
         project: world.path().to_path_buf(),
         common: world.path().to_path_buf(),
@@ -11003,27 +11072,12 @@ fn judged(
         },
     )
     .unwrap();
-    let caller = agent_runtime::controller::views::Caller {
-        harness: Some(agent_runtime::harness::Harness::Claude),
-        account: Some(world.dir("eclaude")),
-        home: Some(world.dir("eclaude")),
-        model: Some("opus".to_owned()),
-        effort: None,
-        cwd: Some(world.path().display().to_string()),
-        permission: None,
-        extra_args: Vec::new(),
-        handoff: None,
-        identity: Some(agent_runtime::process::Identity {
-            pid: 4242,
-            start: "ticks:1".to_owned(),
-        }),
-    };
     let host = orch_runtime::ops::Host::kernel();
     orch_runtime::watch::overseer::judge_marks(&orch_runtime::watch::overseer::MarksAsk {
         settings: &settings,
         fleet_path: &world.path().join(agent_runtime::record::FLEET_FILE_NAME),
         host: &host,
-        caller: &caller,
+        caller,
         context,
         memory,
         now: now_secs(),
