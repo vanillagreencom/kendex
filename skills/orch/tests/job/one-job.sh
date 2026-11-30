@@ -363,7 +363,8 @@ run_job() { # NAME KEY_KIND TIER SCENARIO
       ;;
   esac
   assert_eq "$(tail -n 1 "$lane_status")" lane-done "$name: every lane step ran" "$wt/tmp/lane.log"
-  assert_eq "$(sed -n 's/^lane-env: .* gh=//p' "$wt/tmp/lane.log" | head -n 1)" "$TMP_ROOT/bin/gh" "$name: the lane resolves gh to the fake"
+  assert_eq "$(sed -n 's/^lane-env: .* gh=//p' "$wt/tmp/lane.log" | head -n 1)" \
+    "$XDG_RUNTIME_DIR/kendex-lane-github/scripts/lane-bin/gh" "$name: the lane resolves gh through its dispatcher"
   pushed="$(git --git-dir="$ONE_JOB_ORIGIN" rev-parse refs/heads/main)"
 
   # --- state keys ---------------------------------------------------------
