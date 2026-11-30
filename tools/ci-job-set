@@ -985,17 +985,17 @@ paths="${CHANGED_PATHS-__unset__}"
 [ -n "$suite_path" ] || [ "$proof_route" = true ] || [ "$paths" != __unset__ ] || die missing-paths "CHANGED_PATHS is required"
 
 # A class selection's own inputs are refused here, before the checkout reads
-# below cost a whole selection; select_row reads them as valid.
+# below cost a whole selection. select_row takes DOCS_ONLY and EVENT as
+# valid, and nothing past this check reads CHANGE_CLASS.
 if [ -z "$suite_path" ] && [ "$proof_route" = false ]; then
   case "${DOCS_ONLY:-}" in
     true | false) ;;
     *) die "invalid-docs-only value=${DOCS_ONLY:-}" "DOCS_ONLY is true or false" ;;
   esac
-  known=false
-  for event in $EVENTS; do
-    [ "$event" != "${EVENT:-}" ] || known=true
-  done
-  [ "$known" = true ] || die "unsupported-event event=${EVENT:-}" "EVENT is one of: $EVENTS push schedule"
+  case " $EVENTS " in
+    *" ${EVENT:-} "*) ;;
+    *) die "unsupported-event event=${EVENT:-}" "EVENT is one of: $EVENTS push schedule" ;;
+  esac
   case "$CHANGE_CLASS" in
     render | trivial) ;;
     micro | small | standard)
@@ -1860,10 +1860,12 @@ macos_shard() { # SHARDS
   return 1
 }
 
-# One selection, printed as a word list: the lanes and shards CLASS, DOCS
-# and PATHS select at EVENT. Every rule on those four inputs is here; their
-# refusals ran before the reads. Run it in a subshell: the readers above take the paths
-# from `paths`, which it sets, and the shard projection starts empty each
+# One selection, printed as a word list: the lanes and shards DOCS and PATHS
+# select at EVENT. The class route refused an invalid class, DOCS_ONLY or
+# EVENT before the reads. No rule here reads EVENT, since both events select
+# alike; it is bound here so a rule that did read it would answer each event
+# differently, which the --event-parity call refuses. Run it in a subshell:
+# the readers above take the paths from `paths`, which it sets, and the shard projection starts empty each
 # time. The reach it projects, and SKILL_TEXT, are read once, before any
 # selection.
 #
@@ -1879,11 +1881,11 @@ macos_shard() { # SHARDS
 # tree or for a path no reader names stand down: the UI tree, the guards
 # scans' tree rule, the rest of .github/ and the unplaced-path fallback. A
 # reach or reader that could not be read still runs its whole roster.
-select_row() { # CLASS DOCS PATHS EVENT
-  local docs="$2" platform=false uitree=false build=false
+select_row() { # DOCS PATHS EVENT
+  local docs="$1" event="$3" platform=false uitree=false build=false
   local shards skipped macos=false catalog=false smoke=false linux=false rust matrix=""
   local checkout=false windows=false
-  paths="$3"
+  paths="$2"
 
   if [ -z "$paths" ]; then
     printf '%s' "macos=false ui=false bot_instructions=true cargo_linux=false cargo_macos=false cargo_lint=false cargo_windows=false cargo_windows_check=false catalog=false smoke=false shards=[] skipped_suites=[] rust_targets=[] cargo_linux_matrix=null"
@@ -2048,7 +2050,7 @@ if [ "$reach_steps" -eq 1 ]; then
   read_selection "$DOCS_ONLY"
 fi
 progress select "event=${EVENT:-}"
-now="$(select_row "$CHANGE_CLASS" "$DOCS_ONLY" "$paths" "${EVENT:-}")" || exit 2
+now="$(select_row "$DOCS_ONLY" "$paths" "${EVENT:-}")" || exit 2
 
 # Event parity: pull requests and merge groups receive equal lane, shard and
 # runner selections for the same class, docs verdict and paths. A rule that
@@ -2060,7 +2062,7 @@ if [ "$parity" = true ]; then
   for event in $EVENTS; do
     [ "$event" != "$EVENT" ] || continue
     progress select "event=$event"
-    other="$(select_row "$CHANGE_CLASS" "$DOCS_ONLY" "$paths" "$event")" || exit 2
+    other="$(select_row "$DOCS_ONLY" "$paths" "$event")" || exit 2
     [ "$other" = "$now" ] || die "event-parity event=$event" \
       "$EVENT selects '$now' and $event selects '$other' for the same class, docs verdict and paths"
   done
