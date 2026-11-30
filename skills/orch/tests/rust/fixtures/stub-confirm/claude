@@ -13,8 +13,8 @@ fi
 # as a user turn in a session file of Claude Code's shape named by that id
 # under CLAUDE_CONFIG_DIR (`projects/<cwd slug>/<id>.jsonl`, as agent-runtime's
 # `session` module reads it: a
-# `user` row with a string `content`, `sessionId` and `cwd`), so a delivery
-# to it is confirmed the way the runtime confirms one to the real harness.
+# `user` row with a string `content`, `sessionId` and `cwd`), followed by an
+# answer.
 # It launches no model and reaches no account; it stands in for a harness on
 # a private server until its stdin closes, which a kill-server or a window
 # kill does.
@@ -51,4 +51,9 @@ while IFS= read -r line; do
   escaped="${escaped//\"/\\\"}"
   printf '{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"%s"},"uuid":"%s-%s","timestamp":"%s","sessionId":"%s","cwd":"%s"}\n' \
     "$escaped" "$session" "$RANDOM" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$session" "$cwd" >> "$rows"
+  if [ -f "$cwd/.stub-withhold-answer" ]; then
+    continue
+  fi
+  printf '{"type":"assistant","isSidechain":false,"message":{"model":"stub","role":"assistant","content":[{"type":"text","text":"Ready."}]},"sessionId":"%s","cwd":"%s"}\n' \
+    "$session" "$cwd" >> "$rows"
 done

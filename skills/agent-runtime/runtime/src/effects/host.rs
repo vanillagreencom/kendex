@@ -1312,6 +1312,19 @@ impl Operation<'_> {
         self.obligations.pane_key(&pane, server, None)
     }
 
+    /// The failed runner publishes nothing. Return the predecessor pane to
+    /// the controller record that still names it as the next recovery's
+    /// session anchor.
+    pub(crate) fn return_recovery_pane(&mut self, overseer: &Overseer) -> Result<()> {
+        if let Some(key) = self.overseer_pane_key(overseer) {
+            self.discharge(Discharge::Pane {
+                pane: key,
+                end: PaneEnd::ReturnedForRecovery,
+            })?;
+        }
+        Ok(())
+    }
+
     /// Close the predecessor's window on the server the record names, by its
     /// recorded socket, through the standing token for its pane; a record
     /// with no server start names a pane this runtime cannot prove is the one

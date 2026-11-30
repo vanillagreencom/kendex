@@ -74,4 +74,6 @@ while IFS= read -r line; do
   escaped="${escaped//\"/\\\"}"
   printf '{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"%s"},"uuid":"%s-%s","timestamp":"%s","sessionId":"%s","cwd":"%s"}\n' \
     "$escaped" "$session" "$RANDOM" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$session" "$PWD" >> "$rows"
+  printf '{"type":"assistant","isSidechain":false,"message":{"model":"stub","role":"assistant","content":[{"type":"text","text":"Ready."}]},"sessionId":"%s","cwd":"%s"}\n' \
+    "$session" "$PWD" >> "$rows"
 done

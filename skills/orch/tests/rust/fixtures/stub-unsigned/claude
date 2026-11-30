@@ -8,10 +8,9 @@ fi
 # behaves as stub-confirm (draws Claude Code's composer, takes
 # `--session-id`, records each line it reads as a user turn in a session
 # file of Claude Code's shape under CLAUDE_CONFIG_DIR), and answers every
-# turn with the login wall below the echoed turn, the drawing the runtime's
-# screen judge reads as an auth wall (agent-runtime `observe.rs`
-# `AUTH_FAILURE`), then its composer again. It launches no model and reaches
-# no account.
+# turn with a login wall below the echoed turn and then its composer again.
+# A test may set the text of the banner in `.stub-auth-banner` in the working
+# directory. It launches no model and reaches no account.
 printf '\xe2\x9d\xaf\xc2\xa0\n'
 printf '  ? for shortcuts\n'
 session="stub-$$"
@@ -36,6 +35,10 @@ while IFS= read -r line; do
       "$escaped" "$session" "$RANDOM" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$session" "$PWD" >> "$rows"
   fi
   printf '\xe2\x9d\xaf %s\n' "$line"
-  printf '  \xe2\x8e\xbf  Not logged in \xc2\xb7 Please run /login\n\n'
+  banner='Not logged in · Please run /login'
+  if [ -f .stub-auth-banner ]; then
+    IFS= read -r banner < .stub-auth-banner || exit 1
+  fi
+  printf '  \xe2\x8e\xbf  %s\n\n' "$banner"
   printf '\xe2\x9d\xaf\xc2\xa0\n'
 done

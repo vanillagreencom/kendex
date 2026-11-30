@@ -705,39 +705,60 @@ pub fn composer_drawn(slice: &str, harness: Harness) -> bool {
     }
 }
 
-/// The account's banner in the slice, empty when the harness drew none or
-/// a turn is in flight (limit-shaped text mid-turn is the session's own).
-pub fn limit_banner(slice: &str) -> Option<String> {
+/// A provider error message can carry a usage limit even without a pane.
+pub(crate) fn usage_wall(message: &str) -> bool {
+    USAGE_LIMIT.is_match(message)
+}
+
+/// The same wall proof serves the watch and a transfer. A provider refusal
+/// can appear at the interactive prompt without a StopFailure hook row, as
+/// Claude Code's organization-disabled banner did on 2026-11-30.
+pub(crate) fn pane_wall(screen: &str, harness: Harness) -> Option<(WallKind, String)> {
+    wall_in_slice(&below_last_turn(screen), harness)
+}
+
+fn wall_in_slice(slice: &str, harness: Harness) -> Option<(WallKind, String)> {
     if is_working(slice) {
         return None;
     }
+    let auth = |row: &str| {
+        let text = row
+            .trim_start()
+            .trim_start_matches(['⎿', '■', '✗', '●'])
+            .trim();
+        AUTH_FAILURE.is_match(row) || crate::stop::auth_banner(harness, text)
+    };
     let rows: Vec<&str> = slice.lines().collect();
-    let mut banner = Vec::new();
+    let mut auth_rows = Vec::new();
+    let mut usage_rows = Vec::new();
+    let mut usage_continues = false;
     let mut i = 0;
     while let Some(&row) = rows.get(i) {
-        if USAGE_LIMIT.is_match(row) || AUTH_FAILURE.is_match(row) {
-            banner.push(row);
-            // Codex draws its error as one paragraph under `■`, and a pane
-            // narrower than it wraps the rest, the reset clause among it, onto
-            // the rows below (`fixtures/stops/codex-purchase-offer.txt`).
-            if CODEX_API_ERROR.is_match(row) {
-                while let Some(&next) = rows.get(i + 1)
-                    && !next.trim().is_empty()
-                    && !MARKER.is_match(next)
-                {
-                    banner.push(next);
-                    i += 1;
-                }
-            }
+        if auth(row) {
+            auth_rows.push(row);
         } else if let Some(&next) = rows.get(i + 1)
-            && wrapped_auth_failure(row, next)
+            && wrapped_auth_failure(row, next, &auth)
         {
-            banner.extend([row, next]);
+            auth_rows.extend([row, next]);
             i += 1;
+        } else if usage_wall(row) {
+            usage_rows.push(row);
+            // Codex wraps the rest of its error, including the reset
+            // clause, onto the following rows in a narrow pane.
+            usage_continues = CODEX_API_ERROR.is_match(row);
+        } else if usage_continues {
+            usage_continues = !row.trim().is_empty() && !MARKER.is_match(row);
+            if usage_continues {
+                usage_rows.push(row);
+            }
         }
         i += 1;
     }
-    (!banner.is_empty()).then(|| banner.join("\n"))
+    if !auth_rows.is_empty() {
+        Some((WallKind::Auth, auth_rows.join("\n")))
+    } else {
+        (!usage_rows.is_empty()).then(|| (WallKind::Usage, usage_rows.join("\n")))
+    }
 }
 
 /// Whether `row` and the `next` row under it read as one login wall's line
@@ -747,25 +768,8 @@ pub fn limit_banner(slice: &str) -> Option<String> {
 /// where either row is a wall's line alone is no wrap: the joined text of a
 /// blank row and a wall line under it would match, and carry the blank row
 /// into the banner.
-fn wrapped_auth_failure(row: &str, next: &str) -> bool {
-    !AUTH_FAILURE.is_match(row)
-        && !AUTH_FAILURE.is_match(next)
-        && AUTH_FAILURE.is_match(&format!("{} {}", row.trim_end(), next.trim_start()))
-}
-
-/// Whether a failed Pi turn's `errorMessage` is a refused sign-in. Pi writes
-/// a provider's refusal as its HTTP status, a space and the body
-/// (`pi-auth.jsonl`, an expired OAuth token's 401).
-pub fn pi_auth_failure(message: &str) -> bool {
-    message.starts_with("401 ")
-}
-
-pub fn is_auth_failure(banner: &str) -> bool {
-    banner.lines().any(|l| AUTH_FAILURE.is_match(l))
-        || banner
-            .lines()
-            .zip(banner.lines().skip(1))
-            .any(|(row, next)| wrapped_auth_failure(row, next))
+fn wrapped_auth_failure(row: &str, next: &str, auth: &impl Fn(&str) -> bool) -> bool {
+    !auth(row) && !auth(next) && auth(&format!("{} {}", row.trim_end(), next.trim_start()))
 }
 
 /// Judge one captured pane drawn by `harness`. `process` is who holds the
@@ -800,30 +804,14 @@ fn judge_slice(
         | ProcessReading::Harness { .. }
         | ProcessReading::Unread { .. } => {}
     }
-    if let Some(banner) = limit_banner(slice) {
-        if is_auth_failure(&banner) {
-            return State::Walled {
-                kind: WallKind::Auth,
-                banner,
-            };
-        }
-        match account_room {
-            None | Some(false) => {
-                return State::Walled {
-                    kind: WallKind::Usage,
-                    banner,
-                };
-            }
-            // An asserted room judges past a stale banner, never past a
-            // dialog that stands only on a limited account.
-            Some(true) if slice.lines().any(|row| LIMIT_OFFER.is_match(row)) => {
-                return State::Walled {
-                    kind: WallKind::Usage,
-                    banner,
-                };
-            }
-            Some(true) => {}
-        }
+    // Account room overrides stale usage scrollback. A sign-in refusal
+    // and the limit dialog still block the pane.
+    if let Some((kind, banner)) = wall_in_slice(slice, harness)
+        && (kind == WallKind::Auth
+            || account_room != Some(true)
+            || slice.lines().any(|row| LIMIT_OFFER.is_match(row)))
+    {
+        return State::Walled { kind, banner };
     }
     if is_asking(slice, harness) {
         if slice.lines().any(|l| RATE_LIMIT_SWITCH.is_match(l))

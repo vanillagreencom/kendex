@@ -16,6 +16,7 @@
 //! that consumes them with the runner's.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
@@ -42,6 +43,7 @@ use crate::launch::{
 use crate::observe::WallKind;
 use crate::reading::Reading;
 use crate::settings::{ControllerSettings, EngineSettings, LaunchSettings};
+use crate::stop::Kind;
 
 /// What a controller effect reads beside the engine's run: the engine's,
 /// the launch's and the hand-over's settings as the opener's load read
@@ -129,6 +131,16 @@ impl Mode {
             EffectOp::LaunchSession | EffectOp::CloseResources | EffectOp::StopController => {
                 unreachable!("a succession reconcile is dispatched for a transfer or a start")
             }
+        }
+    }
+
+    fn answer_wait(self, settings: &EngineSettings) -> Result<Option<Duration>> {
+        match self {
+            // The controller job budget includes the launch margin beyond
+            // short pane checks. A model response can take that long even
+            // after the composer records the prompt.
+            Self::Transfer => super::run::job_bound(settings).map(Some),
+            Self::Start => Ok(None),
         }
     }
 }
@@ -287,21 +299,39 @@ fn successor_exited(
     {
         let _ = operation.close_window(token)?;
     }
+    failed_after_retirement(
+        operation,
+        opened,
+        runner,
+        session_id,
+        retired,
+        json!({"cause": cause, "note": "successor-exited"}),
+        false,
+    )
+}
+
+fn failed_after_retirement(
+    mut operation: Operation,
+    opened: &OpenedPane,
+    runner: Option<&Identity>,
+    session_id: Option<String>,
+    retired: &Retired,
+    mut observation: Value,
+    keep_recovery: bool,
+) -> Result<EffectOutcome> {
     operation.read_receipt()?;
     operation.read_standing_processes()?;
     if let Some(prior) = crate::effects::predecessor_identity(retired.overseer) {
         operation.read_process(&prior)?;
     }
-    operation.close_overseer_window(retired.overseer)?;
-    let mut outcome = operation.settle(
-        Word::Failed,
-        json!({
-            "cause": cause,
-            "retired": true,
-            "retired_by": retired.by,
-            "note": "successor-exited",
-        }),
-    );
+    if keep_recovery {
+        operation.return_recovery_pane(retired.overseer)?;
+    } else {
+        operation.close_overseer_window(retired.overseer)?;
+    }
+    observation["retired"] = json!(true);
+    observation["retired_by"] = json!(retired.by);
+    let mut outcome = operation.settle(Word::Failed, observation);
     if !outcome.ended() {
         outcome = outcome.with_wire(Wire {
             launch: Some(runner_wire(opened, runner)),
@@ -337,6 +367,35 @@ fn unconfirmed_after_retirement(
         server_socket: Some(opened.socket.clone()),
         ..Wire::default()
     })
+}
+
+fn successor_turn_refusal(
+    successor: &Successor,
+    kind: Option<Kind>,
+    reason: &'static str,
+) -> (&'static str, Value) {
+    if kind == Some(Kind::Auth) {
+        (
+            "successor-not-signed-in",
+            json!({
+                "cause": "auth-wall",
+                "account": successor.named_account().1.or_else(|| successor.seat.clone()),
+            }),
+        )
+    } else if kind == Some(Kind::Usage) {
+        (
+            "successor-not-up",
+            json!({"cause": "usage-wall", "stop_kind": kind}),
+        )
+    } else {
+        // Jarvis continues its walk after the attempted account is stamped.
+        let note = if kind == Some(Kind::Provider) {
+            "successor-not-up"
+        } else {
+            "successor-turn-failed"
+        };
+        (note, json!({"cause": reason, "stop_kind": kind}))
+    }
 }
 
 /// The home a successor keeps where no account names one, the lane
@@ -1248,10 +1307,9 @@ fn succeed(
 
     // --- Prove the runner ready while the predecessor still runs: the
     // account its launch named read back in its environment, its own
-    // session file bound, the held brief typed and taken as a user turn
-    // there, and its screen up after that turn with no login wall. A
-    // session that cannot sign in shows it only once it takes a turn, so
-    // nothing short of the first turn proves it. No predecessor is retired
+    // session file bound, and the held brief taken there. A transfer also
+    // needs its first model output: a session can accept a prompt and
+    // still show a sign-in refusal instead of answering. No predecessor is retired
     // for a runner that fails here (`Waiting`). ---
     let runner_id = runner.identity();
     let waiting = Waiting {
@@ -1295,8 +1353,13 @@ fn succeed(
         &file,
         turns_before,
         &read_brief(held)?,
+        mode.answer_wait(run.settings.engine)?,
     )? {
         TurnConfirm::Recorded => None,
+        TurnConfirm::TurnFailed { kind, reason } => {
+            let (note, observation) = successor_turn_refusal(&successor, kind, reason);
+            return waiting.refused(operation, note, observation);
+        }
         TurnConfirm::PaneGone => {
             return runner_gone_before_retirement(
                 operation,
@@ -1309,7 +1372,11 @@ fn succeed(
         TurnConfirm::PaneUnobservable { cause } => {
             Some(("pane-unobservable", json!({"cause": cause})))
         }
+        TurnConfirm::Unconfirmed { observation } if mode == Mode::Transfer => {
+            return waiting.refused(operation, "brief-unconfirmed", observation);
+        }
         TurnConfirm::Unconfirmed { observation } => Some(("brief-unconfirmed", observation)),
+        TurnConfirm::Pending { .. } => unreachable!("the detached transfer owns the wait"),
     };
     if let Some((note, observation)) = unconfirmed {
         return waiting.unready(operation, Some(session.session_id), note, observation);
@@ -1341,11 +1408,9 @@ fn succeed(
     let unready =
         match operation.await_state(&pane, successor.harness, &owns, Some(runner_id), &ready)? {
             Polled::Ready { .. } if wall.get() => {
-                return waiting.refused(
-                    operation,
-                    "successor-not-signed-in",
-                    json!({"cause": "auth-wall", "account": successor.named_account().1}),
-                );
+                let (note, observation) =
+                    successor_turn_refusal(&successor, Some(Kind::Auth), "first-turn-failed");
+                return waiting.refused(operation, note, observation);
             }
             Polled::Ready { .. } => None,
             Polled::Gone => {
@@ -1518,8 +1583,8 @@ fn succeed(
 /// Complete a succession a reconcile found with its predecessor retired:
 /// from `window-opened` (a predecessor that ended by itself before the
 /// brief) bring the runner to its composer and deliver the held brief; from
-/// a delivery, confirm the runner wrote that turn into its own session
-/// file; then read its identity and publish it. Each step is recorded before the wait that
+/// a delivery, confirm the brief in the runner's session and, on a transfer,
+/// its model's answer. Then read its identity and publish it. Each step is recorded before the wait that
 /// follows, so a reconcile resumes here from the phase it finds. `runner` is
 /// the identity the caller already read, or `None` for a reconcile that
 /// reads it afresh; `retired` is what retired the predecessor and the record
@@ -1534,6 +1599,8 @@ fn complete_transfer(
     phase: &Phase,
     retired: Retired,
     watch: Option<Companion>,
+    answer_wait: Option<Duration>,
+    previous_wait: Option<&Value>,
 ) -> Result<EffectOutcome> {
     let by = retired.by;
     // Reached only from `retired` on, or a `window-opened`/`identity-read`
@@ -1700,21 +1767,57 @@ fn complete_transfer(
             };
         }
     };
-    // The delivery needs the brief in a user turn after its recorded cursor.
-    // The runner then works that brief, so it is
-    // published idle or working, never held at a dialog.
+    // The same brief proof holds when the predecessor ended on its own.
     let file = Path::new(&session.file);
     let brief = opened
         .brief
         .as_deref()
         .ok_or_else(|| Error::refused("brief-missing", &[]))?;
-    match operation.await_delivered_turn(
-        successor.harness,
-        pane,
-        file,
-        turns_before,
-        &read_brief(Path::new(brief))?,
-    )? {
+    let brief = read_brief(Path::new(brief))?;
+    let confirmed = match answer_wait {
+        Some(answer) => operation.observe_delivered_turn(
+            successor.harness,
+            pane,
+            file,
+            turns_before,
+            &brief,
+            answer,
+            previous_wait,
+            runner.map(|id| (id, &successor.target)),
+        )?,
+        None => operation.await_delivered_turn(
+            successor.harness,
+            pane,
+            file,
+            turns_before,
+            &brief,
+            None,
+        )?,
+    };
+    let rejection = match &confirmed {
+        TurnConfirm::TurnFailed { kind, reason } => {
+            Some(successor_turn_refusal(successor, *kind, reason))
+        }
+        TurnConfirm::Unconfirmed { observation } if answer_wait.is_some() => {
+            Some(("brief-unconfirmed", observation.clone()))
+        }
+        _ => None,
+    };
+    if let Some((note, mut observation)) = rejection {
+        let stop = stop_runner(&mut operation, pane, Some(&successor.target), runner)?;
+        observation["note"] = json!(note);
+        observation["runner"] = json!(stop);
+        return failed_after_retirement(
+            operation,
+            opened,
+            runner,
+            Some(session.session_id),
+            &retired,
+            observation,
+            true,
+        );
+    }
+    match confirmed {
         TurnConfirm::Recorded => publish(
             operation,
             successor,
@@ -1727,6 +1830,7 @@ fn complete_transfer(
             retired,
             watch,
         ),
+        TurnConfirm::TurnFailed { .. } => unreachable!("a terminal first turn was rejected above"),
         TurnConfirm::PaneGone => successor_exited(
             operation,
             opened,
@@ -1744,15 +1848,17 @@ fn complete_transfer(
             by,
             json!({"cause": cause, "turns_before": turns_before, "file": session.file}),
         )),
-        TurnConfirm::Unconfirmed { observation } => Ok(unconfirmed_after_retirement(
-            operation,
-            opened,
-            runner,
-            Some(session.session_id),
-            "brief-unconfirmed",
-            by,
-            observation,
-        )),
+        TurnConfirm::Pending { observation } | TurnConfirm::Unconfirmed { observation } => {
+            Ok(unconfirmed_after_retirement(
+                operation,
+                opened,
+                runner,
+                Some(session.session_id),
+                "brief-unconfirmed",
+                by,
+                observation,
+            ))
+        }
     }
 }
 
@@ -2300,6 +2406,25 @@ pub fn reconcile_stop(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
 /// turn and identity steps give `confirmed` or `unconfirmed` with the
 /// runner kept.
 pub fn reconcile_transfer(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
+    let deadline = intent
+        .observation
+        .as_ref()
+        .and_then(|seen| seen.get("brief_wait"));
+    let mut outcome = reconcile_transfer_with_deadline(run, intent, deadline)?;
+    if let Some(deadline) = deadline
+        && !outcome.ended()
+        && !outcome.notes("brief_wait")
+    {
+        outcome.annotate("brief_wait", deadline.clone());
+    }
+    Ok(outcome)
+}
+
+fn reconcile_transfer_with_deadline(
+    run: &Run,
+    intent: &Intent,
+    previous_wait: Option<&Value>,
+) -> Result<EffectOutcome> {
     let overseer = read_overseer(run.engine.path)?;
     let generation = overseer.generation.unwrap_or(0);
     let mode = Mode::of(intent.op);
@@ -2440,6 +2565,7 @@ pub fn reconcile_transfer(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
             .as_deref()
             .map(|words| watch_companion(run, words))
             .transpose()?,
+        previous_wait,
     )?;
     if let Some(registered) = receipted {
         outcome.annotate("registered", registered);
@@ -2511,6 +2637,7 @@ fn judge_resolved(
     unproven: Option<&'static str>,
     phase: &Phase,
     watch: Option<Companion>,
+    previous_wait: Option<&Value>,
 ) -> Result<EffectOutcome> {
     let generation = overseer.generation.unwrap_or(0);
     let opened = phase
@@ -2718,6 +2845,8 @@ fn judge_resolved(
         phase,
         retired,
         watch,
+        mode.answer_wait(run.settings.engine)?,
+        previous_wait,
     )
 }
 

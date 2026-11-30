@@ -403,8 +403,9 @@ fn refuse_off(path: &Path, current: &Overseer) -> Result<()> {
 /// exactly one `Start here:` line and its `generation=` is that of the
 /// record the requester saw, which the transition's compare-and-swap holds
 /// the record to; else `handoff-stale` naming what was found (`several`,
-/// `none` or the generation), and nothing is written. A dead or walled
-/// recovery's caller cannot write a live snapshot, so only `live` asks. A
+/// `none` or the generation), and nothing is written. The watch's dead and
+/// walled recoveries can replace a controller that never answered its brief
+/// and could not write a snapshot, so only `live` asks. A
 /// relative handoff is read under the successor's directory, else the
 /// record's.
 fn handoff_current(r: &RequestTransfer) -> Result<()> {
@@ -723,7 +724,7 @@ fn record_controller_outcome(
 
 /// The notes of a failed attempt that leave its successor's account
 /// unproved: the successor did not come up, sign in, read back as the
-/// account its launch named, or take its brief. A failure on the
+/// account its launch named, or take and answer its brief. A failure on the
 /// predecessor's side says nothing of the account and marks none.
 pub const UNPROVED_NOTES: &[&str] = &[
     "successor-not-ready",
@@ -751,6 +752,16 @@ fn mark_unproved(record: &mut Document, observation: Option<&Value>, at: &str) {
     else {
         return;
     };
+    // Waiting on model output or on Copilot's managed policy to load
+    // proves no defect in the account.
+    if note == "brief-unconfirmed"
+        && matches!(
+            field("cause").and_then(Value::as_str),
+            Some("answer-unrecorded" | "submit-refused")
+        )
+    {
+        return;
+    }
     // A sign-in refused before any window opened read the account's files
     // and proved nothing of a session on it; the walk already leaves out an
     // account the same reader finds signed out. Only the launched runner's
@@ -923,11 +934,11 @@ fn record_transfer_outcome(
             // as the recovery route's own, and the record names nothing
             // else.
             let generation = overseer(path, doc)?.generation;
+            let record = record::object_mut(path, doc, MEMBER)?;
+            mark_unproved(record, r.observation.as_ref(), at);
             // Read retirement from this outcome's observation, not the
             // intent's stored one, which a reconcile overwrites.
             if !retired(r.observation.as_ref()) {
-                let record = record::object_mut(path, doc, MEMBER)?;
-                mark_unproved(record, r.observation.as_ref(), at);
                 match &intent.original_pending {
                     Some(original) => record::set(record, "pending", original.clone()),
                     None => {
@@ -2612,6 +2623,14 @@ mod tests {
             "a refusal before any window holds nothing"
         );
         assert_eq!(
+            attempt(
+                Outcome::Failed,
+                json!({"retired": false, "note": "brief-unconfirmed", "cause": "answer-unrecorded"})
+            ),
+            None,
+            "a slow model answer proves nothing about the account"
+        );
+        assert_eq!(
             marks(
                 json!({"retired": false, "note": "successor-not-signed-in", "cause": "auth-wall"})
             ),
@@ -2623,6 +2642,14 @@ mod tests {
             "replaced"
         );
         assert_eq!(attempt(Outcome::Confirmed, json!({"retired": true})), None);
+        fs::write(&path, FLEET).unwrap();
+        assert_eq!(
+            marks(
+                json!({"retired": true, "note": "successor-not-signed-in", "cause": "auth-wall"})
+            ),
+            (json!(account), json!("successor-not-signed-in")),
+            "a terminal auth refusal after retirement holds the account"
+        );
     }
 
     /// An outcome that changes nothing of the record

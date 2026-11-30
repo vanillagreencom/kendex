@@ -689,30 +689,182 @@ pub fn text_digest(text: &str) -> u32 {
 }
 
 pub fn user_texts_after(harness: Harness, file: &Path, cursor: u64) -> Result<Vec<String>> {
+    let mut turns = 0;
+    let mut texts = Vec::new();
+    read_session_rows(harness, file, |row| {
+        if let Some(text) = user_text(harness, row) {
+            turns += 1;
+            if turns > cursor {
+                texts.push(normalize_user_text(&text));
+            }
+        }
+        false
+    })?;
+    Ok(texts)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BriefProgress {
+    Missing,
+    Delivered,
+    Answered,
+    Failed(Failure),
+    Ended { reason: &'static str },
+}
+
+/// A reply belongs to the matched brief after the recorded cursor and
+/// before the next user turn. Codex and Copilot name turns on some rows.
+/// Hooks report completed turns and need not run on a provider refusal.
+/// The Codex app-server read and history APIs expose stored state. They
+/// do not subscribe to a turn on another TUI connection, and item
+/// pagination requires a paginated store. The Copilot SDK's live events
+/// are for its own managed session. Read each interactive CLI's bound
+/// transcript in place, without launching or resuming a second session.
+pub(crate) fn brief_progress(
+    harness: Harness,
+    file: &Path,
+    cursor: u64,
+    expected: &str,
+) -> Result<BriefProgress> {
+    let mut turns = 0;
+    let mut matched = false;
+    let turn_key = |row: &Value| match harness {
+        Harness::Codex => row.pointer("/payload/turn_id").cloned(),
+        Harness::Copilot => row.pointer("/data/interactionId").cloned(),
+        Harness::Claude | Harness::Pi => None,
+    };
+    let mut turn = None;
+    let mut progress = BriefProgress::Missing;
+    read_session_rows(harness, file, |row| {
+        if let Some(text) = user_text(harness, row) {
+            turns += 1;
+            if !lead_row(harness, row) {
+                return false;
+            }
+            matched = turns > cursor && normalize_user_text(&text) == expected;
+            if matched {
+                progress = BriefProgress::Delivered;
+                turn = turn_key(row);
+            }
+        } else if matched && lead_row(harness, row) {
+            let event = turn_lifecycle(harness, row);
+            // Raw Codex output has no turn id. A new task starts a new
+            // turn even if its user item is still being written.
+            if matches!(event, Some(TurnLifecycle::Started)) {
+                matched = false;
+                return false;
+            }
+            let row_turn = turn_key(row);
+            if turn
+                .as_ref()
+                .zip(row_turn.as_ref())
+                .is_some_and(|(brief, row)| brief != row)
+            {
+                return false;
+            }
+            match event {
+                Some(TurnLifecycle::Completed(Some(failure))) => {
+                    progress = BriefProgress::Failed(failure);
+                    return true;
+                }
+                Some(TurnLifecycle::Completed(None) | TurnLifecycle::Aborted) => {
+                    let reason = if matches!(event, Some(TurnLifecycle::Aborted)) {
+                        "turn-aborted"
+                    } else {
+                        "turn-ended-without-answer"
+                    };
+                    progress = BriefProgress::Ended { reason };
+                    return true;
+                }
+                Some(TurnLifecycle::Retrying) => return false,
+                Some(TurnLifecycle::Started) | None => {}
+            }
+            if model_answer(harness, row) {
+                progress = BriefProgress::Answered;
+                return true;
+            }
+        }
+        false
+    })?;
+    Ok(progress)
+}
+
+fn read_session_rows(
+    harness: Harness,
+    file: &Path,
+    mut stop_after: impl FnMut(&Value) -> bool,
+) -> Result<()> {
     let rows_file = match harness {
         Harness::Copilot => file.with_file_name("events.jsonl"),
         Harness::Claude | Harness::Codex | Harness::Pi => file.to_path_buf(),
     };
     let f = match fs::File::open(&rows_file) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("open", &rows_file, e)),
     };
-    let mut turns = 0_u64;
-    let mut texts = Vec::new();
     for line in BufReader::new(f).lines() {
         let line = line.map_err(|e| Error::io("read", &rows_file, e))?;
         let Ok(row) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if let Some(text) = user_text(harness, &row) {
-            turns += 1;
-            if turns > cursor {
-                texts.push(normalize_user_text(&text));
-            }
+        if stop_after(&row) {
+            break;
         }
     }
-    Ok(texts)
+    Ok(())
+}
+
+/// Text from Claude and Pi message rows and Copilot's `assistant.message`
+/// is recorded alongside the user rows in the native format probes below.
+/// Codex rust-v0.172.0 `rollout/src/policy.rs` persists `AgentMessage`
+/// items in paginated history and `agent_message` events in legacy history.
+/// `protocol/src/items.rs` gives the stored paginated tag `Text`.
+fn model_answer(harness: Harness, row: &Value) -> bool {
+    let text_is_present = |value, tag| {
+        content_texts(value, tag)
+            .iter()
+            .any(|text| !text.trim().is_empty())
+    };
+    let kind = row.get("type").and_then(Value::as_str);
+    // Claude can write a synthetic API error with the shape of a reply.
+    // Pi, Codex and Copilot failures are read first by the caller.
+    if harness == Harness::Claude
+        && row.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>")
+    {
+        return false;
+    }
+    let text = match harness {
+        Harness::Claude | Harness::Pi => {
+            kind == Some(if harness == Harness::Claude {
+                "assistant"
+            } else {
+                "message"
+            }) && row.pointer("/message/role").and_then(Value::as_str) == Some("assistant")
+                && text_is_present(row.pointer("/message/content"), "text")
+        }
+        Harness::Codex => match (kind, row.pointer("/payload/type").and_then(Value::as_str)) {
+            (Some("event_msg"), Some("item_completed")) => {
+                row.pointer("/payload/item/type").and_then(Value::as_str) == Some("AgentMessage")
+                    && text_is_present(row.pointer("/payload/item/content"), "Text")
+            }
+            (Some("event_msg"), Some("agent_message")) => {
+                text_is_present(row.pointer("/payload/message"), "text")
+            }
+            (Some("response_item"), Some("message")) => {
+                row.pointer("/payload/role").and_then(Value::as_str) == Some("assistant")
+                    && text_is_present(row.pointer("/payload/content"), "output_text")
+            }
+            _ => false,
+        },
+        Harness::Copilot => {
+            kind == Some("assistant.message")
+                && text_is_present(row.pointer("/data/content"), "text")
+        }
+    };
+    text || entries(harness, row)
+        .into_iter()
+        .any(|entry| matches!(entry, Entry::Call { id, .. } if !id.is_empty()))
 }
 
 /// A turn a harness's own session record ends on a failure: its typed
@@ -729,9 +881,9 @@ pub struct Failure {
 /// How the last turn in a Codex rollout or a Copilot `events.jsonl` ended:
 /// `Live(Some)` on a failure, `Live(None)` for a turn that ended otherwise,
 /// is still running or never began. `file` names a Copilot session by any
-/// file in its directory, as [`user_texts_after`] takes it. Claude Code and
-/// Pi write their failure as a hook row instead, so their records are
-/// refused, never read as holding none.
+/// file in its directory, as [`user_texts_after`] takes it. This watch
+/// reader supports Codex and Copilot only. Succession also reads scoped
+/// Claude Code and Pi failure evidence through [`brief_progress`].
 ///
 /// - Codex: an `event_msg` `task_complete` whose `error` carries
 ///   `codex_error_info` and `message`; a `task_started` opens the next turn.
@@ -742,7 +894,7 @@ pub fn last_failure(harness: Harness, file: &Path) -> Reading<Option<Failure>> {
     let (rows_file, marks): (PathBuf, &[&str]) = match harness {
         Harness::Codex => (
             file.to_path_buf(),
-            &["\"task_started\"", "\"task_complete\""],
+            &["\"task_started\"", "\"task_complete\"", "\"turn_aborted\""],
         ),
         Harness::Copilot => (
             file.with_file_name("events.jsonl"),
@@ -784,8 +936,10 @@ pub fn last_failure(harness: Harness, file: &Path) -> Reading<Option<Failure>> {
         if !lead_row(harness, &row) {
             continue;
         }
-        if let Some(end) = turn_end(harness, &row) {
-            last = end;
+        match turn_lifecycle(harness, &row) {
+            Some(TurnLifecycle::Completed(failure)) => last = failure,
+            Some(TurnLifecycle::Started | TurnLifecycle::Aborted) => last = None,
+            Some(TurnLifecycle::Retrying) | None => {}
         }
     }
     Reading::Live(last)
@@ -804,9 +958,14 @@ fn codex_error_word(info: Option<&Value>) -> Option<String> {
     }
 }
 
-/// A row that opens a turn (`Some(None)`) or ends one on a failure
-/// (`Some(Some)`); `None` for a row that does neither.
-fn turn_end(harness: Harness, row: &Value) -> Option<Option<Failure>> {
+enum TurnLifecycle {
+    Started,
+    Completed(Option<Failure>),
+    Aborted,
+    Retrying,
+}
+
+fn turn_lifecycle(harness: Harness, row: &Value) -> Option<TurnLifecycle> {
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
     let at = text(row.get("timestamp"))
         .and_then(|stamp| stamp.parse::<jiff::Timestamp>().ok())
@@ -818,28 +977,29 @@ fn turn_end(harness: Harness, row: &Value) -> Option<Option<Failure>> {
             }
             let payload = row.get("payload")?;
             match payload.get("type")?.as_str()? {
-                "task_started" => Some(None),
-                "task_complete" => {
-                    Some(
-                        payload
-                            .get("error")
-                            .filter(|e| !e.is_null())
-                            .map(|e| Failure {
-                                error: codex_error_word(e.get("codex_error_info")),
-                                status: None,
-                                message: text(e.get("message")).unwrap_or_default(),
-                                at,
-                            }),
-                    )
-                }
+                "task_started" => Some(TurnLifecycle::Started),
+                // Codex 0.172.0 flushes this terminal event after regular
+                // items (core/src/tasks/mod.rs and rollout/src/policy.rs).
+                "turn_aborted" => Some(TurnLifecycle::Aborted),
+                "task_complete" => Some(TurnLifecycle::Completed(
+                    payload
+                        .get("error")
+                        .filter(|e| !e.is_null())
+                        .map(|e| Failure {
+                            error: codex_error_word(e.get("codex_error_info")),
+                            status: None,
+                            message: text(e.get("message")).unwrap_or_default(),
+                            at,
+                        }),
+                )),
                 _ => None,
             }
         }
         Harness::Copilot => match row.get("type")?.as_str()? {
-            "user.message" => Some(None),
+            "user.message" => Some(TurnLifecycle::Started),
             "session.error" => {
                 let data = row.get("data")?;
-                Some(Some(Failure {
+                Some(TurnLifecycle::Completed(Some(Failure {
                     error: text(data.get("errorType")),
                     status: data
                         .get("statusCode")
@@ -847,11 +1007,46 @@ fn turn_end(harness: Harness, row: &Value) -> Option<Option<Failure>> {
                         .and_then(|code| u16::try_from(code).ok()),
                     message: text(data.get("message")).unwrap_or_default(),
                     at,
-                }))
+                })))
             }
             _ => None,
         },
-        Harness::Claude | Harness::Pi => None,
+        Harness::Pi => {
+            if row.get("type")?.as_str()? != "message"
+                || row.pointer("/message/role")?.as_str()? != "assistant"
+            {
+                return None;
+            }
+            let error = row.pointer("/message/stopReason")?.as_str()?;
+            let message = text(row.pointer("/message/errorMessage")).unwrap_or_default();
+            match error {
+                "aborted" => Some(TurnLifecycle::Aborted),
+                // Pi 1.7.0's agent-session.ts can retry a provider error
+                // after writing it to the transcript.
+                // The released auth fixture is terminal; a provider error
+                // can still be followed by the model's answer.
+                "error" if crate::stop::pi_wall(&message).is_some() => {
+                    Some(TurnLifecycle::Completed(Some(Failure {
+                        error: Some(error.to_owned()),
+                        message,
+                        status: None,
+                        at,
+                    })))
+                }
+                "error" => Some(TurnLifecycle::Retrying),
+                _ => None,
+            }
+        }
+        Harness::Claude => (row.get("type").and_then(Value::as_str) == Some("assistant")
+            && row.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true))
+        .then(|| {
+            TurnLifecycle::Completed(Some(Failure {
+                error: text(row.get("error")),
+                message: content_text(row.pointer("/message/content"), "text"),
+                status: None,
+                at,
+            }))
+        }),
     }
 }
 
@@ -872,6 +1067,9 @@ fn user_text(harness: Harness, row: &Value) -> Option<String> {
         }
         Harness::Codex => {
             let payload = row.get("payload")?;
+            if kind == Some("event_msg") && payload.get("type")?.as_str()? == "user_message" {
+                return payload.get("message")?.as_str().map(str::to_owned);
+            }
             let item = payload.get("item")?;
             if kind != Some("event_msg")
                 || payload.get("type")?.as_str()? != "item_completed"
@@ -1197,7 +1395,12 @@ pub fn entries(harness: Harness, row: &Value) -> Vec<Entry> {
         }
         Harness::Codex => {
             let payload = row.get("payload");
-            if let Some(turn) = turn(payload.and_then(|p| p.get("turn_id"))) {
+            // Load accounting measures completed items. The native legacy
+            // user event is also read when confirming a takeover brief.
+            if let Some(turn) = payload
+                .filter(|p| text(p.get("type")) == "item_completed")
+                .and_then(|p| turn(p.get("turn_id")))
+            {
                 return vec![turn];
             }
             let Some(payload) = payload.filter(|_| kind == "response_item") else {
@@ -2049,6 +2252,89 @@ mod tests {
                     }
                     other => panic!("{name}: {other:?}"),
                 },
+            }
+        }
+    }
+
+    #[test]
+    fn codex_load_entries_measure_completed_user_items() {
+        let legacy = serde_json::json!({"type": "event_msg", "payload": {
+            "type": "user_message", "message": "héllo"
+        }});
+        let completed = serde_json::json!({"type": "event_msg", "payload": {
+            "type": "item_completed", "turn_id": "brief-turn",
+            "item": {"type": "UserMessage", "content": [{"type": "text", "text": "héllo"}]}
+        }});
+        assert!(entries(Harness::Codex, &legacy).is_empty());
+        assert_eq!(
+            entries(Harness::Codex, &completed),
+            [Entry::Turn {
+                id: Some("brief-turn".to_owned()),
+                bytes: 6,
+            }],
+        );
+    }
+
+    #[test]
+    fn a_brief_needs_an_answer_from_its_own_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                Harness::Claude,
+                r#"{"type":"user","message":{"role":"user","content":"brief"}}"#,
+                r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Synthetic prefill"}]}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"call","name":"Read"}]}}"#,
+            ),
+            (
+                Harness::Codex,
+                r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"brief-turn","item":{"type":"UserMessage","content":[{"type":"text","text":"brief"}]}}}"#,
+                r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"earlier-turn","item":{"type":"AgentMessage","content":[{"type":"Text","text":"Done."}]}}}"#,
+                r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"brief-turn","item":{"type":"AgentMessage","content":[{"type":"Text","text":"Ready."}]}}}"#,
+            ),
+            (
+                Harness::Codex,
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"brief"}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"Rules"}]}}"#,
+                r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Ready."}}"#,
+            ),
+            (
+                Harness::Codex,
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"brief"}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Injected instructions"}]}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Ready."}]}}"#,
+            ),
+            (
+                Harness::Copilot,
+                r#"{"type":"user.message","data":{"content":"brief"}}"#,
+                r#"{"type":"tool.execution_start","agentId":"child","data":{"toolCallId":"child-call","toolName":"view"}}"#,
+                r#"{"type":"assistant.message","data":{"content":"Ready."}}"#,
+            ),
+            (
+                Harness::Pi,
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"brief"}]}}"#,
+                include_str!("../../tests/rust/fixtures/stops/pi-overload.jsonl").trim(),
+                r#"{"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Ready."}]}}"#,
+            ),
+        ];
+        for (harness, brief, ignored, answer) in cases {
+            let file = dir.path().join("events.jsonl");
+            let unrelated = brief.replace("\"brief\"", "\"other\"");
+            for (rows, cursor, wanted) in [
+                (vec![brief, answer], 1, BriefProgress::Missing),
+                (vec![answer, brief, ignored], 0, BriefProgress::Delivered),
+                (
+                    vec![brief, unrelated.as_str(), answer],
+                    0,
+                    BriefProgress::Delivered,
+                ),
+                (vec![brief, ignored, answer], 0, BriefProgress::Answered),
+            ] {
+                fs::write(&file, rows.join("\n")).unwrap();
+                assert_eq!(
+                    brief_progress(harness, &file, cursor, "brief").unwrap(),
+                    wanted,
+                    "{harness:?}: {rows:?}"
+                );
             }
         }
     }

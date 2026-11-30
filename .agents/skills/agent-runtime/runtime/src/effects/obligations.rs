@@ -121,6 +121,8 @@ pub(super) enum ProcessEnd {
 pub(super) enum PaneEnd {
     Close(Close),
     Gone,
+    /// The controller record still owns this pane for the next recovery.
+    ReturnedForRecovery,
     /// The predecessor's stop sent no signal: its window returns to the
     /// record it came from, settled by that answer.
     NotSignalled,
@@ -761,6 +763,7 @@ impl Obligations {
                 PaneEnd::Close(Close::AlreadyGone) | PaneEnd::Gone => Ok("pane-gone".to_owned()),
                 PaneEnd::Close(Close::Unreadable { cause }) => Err(format!("pane-close:{cause}")),
                 PaneEnd::NotSignalled => Ok("not-signalled".to_owned()),
+                PaneEnd::ReturnedForRecovery => Ok("returned-for-recovery".to_owned()),
             },
             Discharge::Window { .. } => Ok("server-gone".to_owned()),
             Discharge::Receipt(end) => match end {

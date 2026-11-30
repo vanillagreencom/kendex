@@ -340,6 +340,8 @@ The watch's retention duty runs the retention [workflow-state.md § Recording po
 
 ### Succession
 
+When the recorded controller cannot sign in or exits before answering its first brief, the fleet watch reports `overseer-walled` or `overseer-dead`. With succession enabled and an eligible successor, the watch requests a transfer with the corresponding `walled` or `dead` cause. That recovery can use an older handoff. Follow or restore the watch under [§ 4](#4-watch-and-advance). If the replacement remains pending, read [Recovery outcomes](../references/overseer-session-events.md#recovery-outcomes).
+
 At an overseer trigger under [oversee-events.md § The overseer's own marks](../references/oversee-events.md#the-overseers-own-marks), take these steps:
 
 1. Wait for a safe point: finish any `merged` event, answer each lane waiting on a root answer, and collect every attached child's return.
@@ -372,12 +374,13 @@ At an overseer trigger under [oversee-events.md § The overseer's own marks](../
    ```
 
 6. Read the outcome.
-   - Exit 0 is confirmed, or a recorded runner waiting for the predecessor to exit; an open `.result.settled` is not publication.
+   - Exit 0 means the transfer is confirmed or its open intent has recorded a runner. Only a confirmed `.result.settled` publishes the successor.
    - Exit 3 is a closed failure, its note in `.result.settled.observation.note`.
    - Exit 75 leaves the intent open: read it before anything else.
-   - The predecessor retires only once the successor reads ready.
+   - The predecessor retires only after the successor records its first model response to the brief.
    - A readiness refusal stops the successor, leaves the predecessor in control and tells the owner once.
    - These notes hold their account out of the walk for 30 minutes, until a confirmed hand-over, or until `register --fleet` on that account: `successor-not-ready`, `successor-not-up`, `successor-unobservable`, `successor-exited`, `successor-wrong-account`, `brief-unconfirmed` and `launch-gate-refused`. Any other note holds nothing.
+   - A `brief-unconfirmed` with cause `answer-unrecorded` leaves the account eligible. The successor took the brief and the separate model response wait expired.
    - A `successor-not-signed-in` holds its account the same way only when its cause is `auth-wall`: the successor's first turn met a login wall. A refusal before any window opened holds nothing, since the walk already passes over an account holding no sign-in.
    - A `successor-not-signed-in`: sign in the account it names, or exclude it, then request the transfer again.
    - A `successor-asking`: its `step` names the first-run question on the successor's screen, `folder-trust` or `bypass-consent`. Answer that step in the account's config dir before requesting the transfer again; each request before then opens the same question. A dialog no step names fails `successor-not-ready` with the screen it read.
