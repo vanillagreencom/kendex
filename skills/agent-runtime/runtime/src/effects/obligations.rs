@@ -232,7 +232,7 @@ impl Discharge {
 pub(super) struct Obligations {
     record: ObligationRecord,
     held: Vec<String>,
-    publication_note: Option<String>,
+    blocker: Option<Box<crate::intent::Held>>,
 }
 
 /// Every obligation discharged. Made only by [`Obligations::settled`] and
@@ -271,7 +271,7 @@ impl Obligations {
                 revision: 0,
             },
             held: Vec::new(),
-            publication_note: None,
+            blocker: None,
         }
     }
 
@@ -292,7 +292,7 @@ impl Obligations {
         Ok(Some(Obligations {
             record,
             held: Vec::new(),
-            publication_note: None,
+            blocker: None,
         }))
     }
 
@@ -817,13 +817,7 @@ impl Obligations {
             .iter()
             .find(|held| !handles.contains(&held.obligation))
         {
-            let observation = observation_value(&held.obligation);
-            let kind = observation["kind"].as_str().unwrap();
-            self.publication_note = Some(match (kind, held.role) {
-                ("receipt", _) => "receipt-unread".to_owned(),
-                ("pane", Some(Role::Predecessor)) => "predecessor-window-unread".to_owned(),
-                _ => format!("{kind}-standing"),
-            });
+            self.blocker = Some(Box::new(held.clone()));
             return Err(self);
         }
         for handle in handles {
@@ -874,7 +868,13 @@ impl Obligations {
 impl Operation<'_> {
     /// The note from this publication attempt's first blocking obligation.
     pub(crate) fn publication_note(&mut self) -> String {
-        self.obligations.publication_note.take().unwrap()
+        let held = self.obligations.blocker.take().unwrap();
+        let kind = &observation_value(&held.obligation)["kind"];
+        match (kind.as_str().unwrap(), held.role) {
+            ("receipt", _) => "receipt-unread".to_owned(),
+            ("pane", Some(Role::Predecessor)) => "predecessor-window-unread".to_owned(),
+            (kind, _) => format!("{kind}-standing"),
+        }
     }
 }
 
@@ -1741,7 +1741,7 @@ mod tests {
             .clone()
             .publish([runner_pane.clone(), runner.clone()])
             .expect_err("the predecessor's window and the receipt stand");
-        assert_eq!(held.publication_note.as_deref(), Some("receipt-unread"));
+        assert_eq!(held.blocker.as_deref(), held.record.standing.first());
         // A failed publication discharges nothing: the runner's own handles
         // stand too, consumed only by one that settles.
         assert_eq!(
