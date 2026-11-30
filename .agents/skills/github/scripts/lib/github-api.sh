@@ -363,8 +363,10 @@ load_bot_token() {
     local token="" token_source="" caller_source="" token_home="the environment"
 
     if kendex_github_lane_auth; then
-        token="$(kendex_github_lane_token)" || return 1
-        printf 'GH_TOKEN=%s\n' "$token"
+        kendex_github_lane_check || return 1
+        # Keep the callers' selected-identity shape. The dispatcher clears
+        # this handle when a caller passes it as GH_TOKEN, then loads the App.
+        printf 'ORCH_LANE_GH_TOKEN_FILE=lane-dispatch\n'
         return 0
     fi
 

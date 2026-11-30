@@ -38,6 +38,11 @@ done
 
 # shellcheck source=lib/gh-auth.sh
 source "$SCRIPT_DIR/lib/gh-auth.sh"
+if kendex_github_lane_auth; then
+  kendex_github_lane_check || exit 2
+  printf 'GH_TOKEN=\nGITHUB_TOKEN=\n'
+  exit 0
+fi
 
 # The keyring probe stays silent: what gh says of it can name the account.
 auth_status() {

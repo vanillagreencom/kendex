@@ -33,6 +33,20 @@ kendex_github_lane_auth() {
   [[ "${AGENT_RUNTIME_CONFINED:-}" == 1 && "${ORCH_LANE_GH_TOKEN_FILE+x}" ]]
 }
 
+# The mount supplies these links even when a local proof clears the
+# command environment. They hold paths only.
+kendex_github_lane_bindings() {
+  local program_dir="$1" name="$2"
+  KENDEX_LANE_REAL_PROGRAM="$(readlink -- "$program_dir/$name")" &&
+    [[ "$KENDEX_LANE_REAL_PROGRAM" == /* && -x "$KENDEX_LANE_REAL_PROGRAM" ]] &&
+    ORCH_LANE_GH_TOKEN_FILE="$(readlink -- "$program_dir/token")" &&
+    [[ "$ORCH_LANE_GH_TOKEN_FILE" == /* ]] || {
+      echo 'github-lane-auth: refused=bindings-unavailable' >&2
+      return 1
+    }
+  export AGENT_RUNTIME_CONFINED=1 ORCH_LANE_GH_TOKEN_FILE
+}
+
 kendex_github_lane_token() {
   local file="${ORCH_LANE_GH_TOKEN_FILE:-}" token
   if [[ ! -f "$file" || -L "$file" ]] || ! token="$(cat -- "$file")"; then
@@ -44,6 +58,10 @@ kendex_github_lane_token() {
     return 1
   fi
   printf '%s\n' "$token"
+}
+
+kendex_github_lane_check() {
+  kendex_github_run_bounded "${KENDEX_GITHUB_AUTH_TIMEOUT:-10}"     gh api installation/repositories --hostname github.com --jq '.total_count' >/dev/null
 }
 
 kendex_github_has_env_token() {
@@ -189,6 +207,10 @@ kendex_github_token_auth_status_capture() {
 }
 
 kendex_github_auth_status() {
+  if kendex_github_lane_auth; then
+    kendex_github_lane_check
+    return
+  fi
   local auth_timeout="${KENDEX_GITHUB_AUTH_TIMEOUT:-10}"
 
   if kendex_github_has_env_token; then
@@ -203,6 +225,15 @@ kendex_github_auth_status_capture() {
   local auth_timeout="$1"
   local stdout_file="$2"
   local stderr_file="$3"
+
+  if kendex_github_lane_auth; then
+    kendex_github_run_bounded_capture "$auth_timeout" "$stdout_file" "$stderr_file"       gh api installation/repositories --hostname github.com --jq '.total_count' || {
+        local status=$?
+        _kendex_github_record_auth_failure ORCH_LANE_GH_TOKEN_FILE "$status" unknown
+        return "$status"
+      }
+    return 0
+  fi
 
   if kendex_github_has_env_token; then
     kendex_github_token_auth_status_capture "$auth_timeout" "$stdout_file" "$stderr_file"
@@ -220,6 +251,10 @@ kendex_github_auth_status_capture() {
 }
 
 kendex_github_keyring_auth_status() {
+  if kendex_github_lane_auth; then
+    kendex_github_lane_check
+    return
+  fi
   local auth_timeout="${KENDEX_GITHUB_AUTH_TIMEOUT:-10}" output="" status=0
   output="$(kendex_github_run_bounded "$auth_timeout" env -u GH_TOKEN -u GITHUB_TOKEN gh auth status 2>&1)" || status=$?
   [[ "$status" -ne 0 ]] || return 0
@@ -297,10 +332,9 @@ kendex_github_resolve_op_reference_to_var() {
 
 kendex_github_sanitize_gh_env() {
   if kendex_github_lane_auth; then
-    unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN
-    GH_TOKEN="$(kendex_github_lane_token)" || return 1
-    export GH_TOKEN
-    return 0
+    unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+    kendex_github_lane_check
+    return
   fi
   command -v gh >/dev/null 2>&1 || return 0
   [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] && return 0
@@ -347,9 +381,9 @@ kendex_github_select_auth_token_source() { # MODE OUT_VAR
   local _select_var _select_token
 
   if kendex_github_lane_auth; then
-    kendex_github_sanitize_gh_env || return 1
-    printf -v "$_select_out" '%s' GH_TOKEN
-    return 0
+    # This selector returns an environment variable containing a token.
+    # The lane dispatcher owns the credential and never exports it here.
+    return 1
   fi
 
   case "$_select_mode" in
@@ -389,6 +423,10 @@ kendex_github_apply_selected_auth_token() {
   local token="" selected_var="" resolved=""
 
   unset KENDEX_GITHUB_SELECTED_TOKEN_SOURCE
+  if kendex_github_lane_auth; then
+    unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+    return 0
+  fi
   kendex_github_select_auth_token_source "${1:-default}" selected_var || return 1
   token="${!selected_var}"
 
@@ -461,8 +499,8 @@ kendex_github_load_token() {
   local load_status=0
 
   if kendex_github_lane_auth; then
-    kendex_github_lane_token
-    return
+    KENDEX_GITHUB_TOKEN_LOAD_FAILURE=absent
+    return 1
   fi
 
   unset KENDEX_GITHUB_TOKEN_LOAD_FAILURE KENDEX_GITHUB_TOKEN_AUTH_FAILURE
@@ -721,73 +759,250 @@ kendex_github_git_collect_https_rewrites() {
   fi
 }
 
-_kendex_github_lane_git_url() {
-  kendex_github_git_url_is_github_ssh "$1" ||
-    [[ "$1" =~ ^https?://([^/@]*@)?github\.com(:[0-9]+)?/ ]]
-}
-
-_kendex_github_lane_unsafe_git_url() {
-  [[ "$1" =~ ^(http://([^/@]*@)?|https://[^/@]*@)github\.com(:[0-9]+)?/ ]]
-}
-
-_kendex_github_lane_git_credential() {
-  [[ "${1:-}" == get ]] || return 0
-  local key value protocol="" host="" token
-  while IFS='=' read -r key value && [[ -n "$key" ]]; do
-    case "$key" in
-      protocol) protocol="$value" ;;
-      host) host="$value" ;;
+# Preserve Git's working directory and command-scope config for every lookup.
+_kendex_github_lane_git() (
+  unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+  local -a prefix=() operation=() targets=() locations=() rewrites=() auth=()
+  local verb target arg options=1 multiple=0 all="" branch="" remotes="" remote="" status=0
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      -C|-c|--git-dir|--work-tree|--namespace|--config-env)
+        [[ "$#" -ge 2 ]] || break
+        prefix+=("$1" "$2"); shift 2 ;;
+      -*) prefix+=("$1"); shift ;;
+      *) break ;;
     esac
   done
-  if [[ "$protocol" != https || ( "$host" != github.com && "$host" != github.com:443 ) ]]; then
-    echo 'github-lane-auth: refused=credential-target' >&2
-    return 1
-  fi
-  token="$(kendex_github_lane_token)" || return 1
-  printf 'username=x-access-token\npassword=%s\n' "$token"
-}
+  case "${1:-}" in
+    push|fetch|pull|ls-remote|clone) ;;
+    *) git ${prefix[@]+"${prefix[@]}"} "$@"; return ;;
+  esac
+  verb="$1"; operation=("$@"); shift
+  local repo_option="" repo_location=-1 position
+  while [[ "$#" -gt 0 ]]; do
+    arg="$1"; shift
+    position=$((${#operation[@]} - $# - 1))
+    if [[ "$options" -eq 1 ]]; then
+      case "$arg" in
+        --) options=0; continue ;;
+        -h|--help|--get-url) git ${prefix[@]+"${prefix[@]}"} "${operation[@]}"; return ;;
+        --all) [[ "$verb" != fetch ]] || all=1; continue ;;
+        --no-all) [[ "$verb" != fetch ]] || all=0; continue ;;
+        --multiple) [[ "$verb" != fetch ]] || multiple=1; continue ;;
+        --repo=*) repo_option="${arg#*=}"; repo_location="$position"; continue ;;
+        --repo) repo_option="${1:-}"; repo_location=$((position + 1)); shift; continue ;;
+        --receive-pack|--exec|--upload-pack|--server-option|--jobs|-j|-o|-u|--origin|-b|--branch|--depth|--deepen|--shallow-since|--shallow-exclude|--filter|--reference|--reference-if-able|--separate-git-dir|--template|--config)
+          # -u is --set-upstream on push, and --upload-pack on ls-remote.
+          [[ "$arg" == -u && "$verb" == push ]] || { [[ "$#" -gt 0 ]] && shift; }
+          continue ;;
+        -*) continue ;;
+      esac
+    fi
+    targets+=("$arg")
+    locations+=("$position")
+    [[ "$multiple" -eq 1 ]] || break
+  done
 
-_kendex_github_lane_git() (
-  local work_dir="$1" lib headers status=0 header rewrite
-  shift
-  if kendex_github_git_args_have_url_matching _kendex_github_lane_unsafe_git_url "$@" ||
-    kendex_github_git_repo_has_remote_matching "$work_dir" _kendex_github_lane_unsafe_git_url; then
-    echo 'github-lane-auth: refused=unsafe-remote' >&2
+  if [[ -z "${targets[0]+x}" && -n "$repo_option" ]]; then
+    targets+=("$repo_option")
+    locations+=("$repo_location")
+  fi
+  if [[ "$verb" == fetch && -z "$all" && -z "${targets[0]+x}" ]]; then
+    all="$(git ${prefix[@]+"${prefix[@]}"} config --type=bool --get fetch.all)" || all=""
+    if [[ "$all" == true ]]; then all=1; else all=0; fi
+  fi
+  if [[ "${all:-0}" -eq 1 || -z "${targets[0]+x}" ]]; then
+    remotes="$(git ${prefix[@]+"${prefix[@]}"} remote)" || return
+    if [[ "${all:-0}" -eq 1 ]]; then
+      while IFS= read -r remote; do
+        [[ -n "$remote" ]] || continue
+        local skip
+        skip="$(git ${prefix[@]+"${prefix[@]}"} config --type=bool --get "remote.$remote.skipFetchAll")" || skip=""
+        [[ "$skip" == true ]] || targets+=("$remote")
+      done <<<"$remotes"
+    else
+      branch="$(git ${prefix[@]+"${prefix[@]}"} symbolic-ref --quiet --short HEAD 2>/dev/null)" || branch=""
+      if [[ "$verb" == push ]]; then
+        if [[ -n "$branch" ]]; then
+          remote="$(git ${prefix[@]+"${prefix[@]}"} config --get "branch.$branch.pushRemote")" || remote=""
+        fi
+        if [[ -z "$remote" ]]; then
+          remote="$(git ${prefix[@]+"${prefix[@]}"} config --get remote.pushDefault)" || remote=""
+        fi
+      fi
+      if [[ -z "$remote" && -n "$branch" ]]; then
+        remote="$(git ${prefix[@]+"${prefix[@]}"} config --get "branch.$branch.remote")" || remote=""
+      fi
+      if [[ -z "$remote" ]]; then
+        remote=origin
+        [[ -z "$remotes" || "$remotes" == *$'\n'* ]] || remote="$remotes"
+      fi
+      targets+=("$remote")
+    fi
+  fi
+
+  if [[ "$verb" == fetch ]]; then
+    local group
+    local -a fetch_targets=() fetch_locations=() members=()
+    local i=0 member
+    for target in ${targets[@]+"${targets[@]}"}; do
+      # A configured remote takes precedence over a group of the same name.
+      if ! git ${prefix[@]+"${prefix[@]}"} remote get-url -- "$target" >/dev/null 2>&1 &&
+        group="$(git ${prefix[@]+"${prefix[@]}"} config --get-all "remotes.$target" 2>/dev/null)"
+      then
+        while IFS=$' \t' read -r -a members; do
+          for member in ${members[@]+"${members[@]}"}; do
+            fetch_targets+=("$member")
+            fetch_locations+=(-1)
+          done
+        done <<<"$group"
+      else
+        fetch_targets+=("$target")
+        fetch_locations+=("${locations[i]:--1}")
+      fi
+      i=$((i + 1))
+    done
+    targets=(${fetch_targets[@]+"${fetch_targets[@]}"})
+    locations=(${fetch_locations[@]+"${fetch_locations[@]}"})
+  fi
+
+  local identity url urls raw raw_url canon key before after explicit index=0 github=0 other=0
+  local public_url='(^|[@/])([Ss][Ss][Hh]\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]\.?[:/]'
+  local -a lookup=() canonical=()
+  # clone treats its operand as a URL, even when run inside a checkout.
+  for target in ${targets[@]+"${targets[@]}"}; do
+    position="${locations[index]:--1}"
+    index=$((index + 1))
+    key=url
+    explicit=1
+    lookup=(ls-remote --get-url -- "$target")
+    if [[ "$verb" != clone ]] && git ${prefix[@]+"${prefix[@]}"} remote get-url -- "$target" >/dev/null 2>&1; then
+      explicit=0
+      lookup=(remote get-url)
+      if [[ "$verb" == push ]]; then
+        lookup+=(--push)
+        if git ${prefix[@]+"${prefix[@]}"} config --get "remote.$target.pushurl" >/dev/null; then
+          key=pushurl
+        fi
+      fi
+      if [[ "$verb" == push ]]; then
+        lookup+=(--all)
+      fi
+      lookup+=(-- "$target")
+      raw="$(git ${prefix[@]+"${prefix[@]}"} config --get-all "remote.$target.$key")" || raw=""
+    else
+      raw="$target"
+    fi
+    urls="$(git ${prefix[@]+"${prefix[@]}"} "${lookup[@]}" 2>/dev/null)" || {
+      echo 'github-lane-auth: refused=remote-unreadable' >&2
+      return 1
+    }
+    canonical=()
+    while IFS= read -r url; do
+      [[ -n "$url" ]] || continue
+      status=0
+      identity="$(kendex_github_url_candidate "$url" 2>/dev/null)" || status=$?
+      case "$status:$identity" in
+        0:github.com/*)
+          github=1
+          case "$url" in
+            http://*|git://*|https://*@*)
+              echo 'github-lane-auth: refused=unsafe-remote' >&2
+              return 1 ;;
+          esac
+          canon="https://$identity.git"
+          raw_url="${raw%%$'\n'*}"
+          if [[ "$url" != "$canon" ]]; then
+            if [[ "$explicit" -eq 1 && "$position" -ge 0 ]]; then
+              # A command-scope alias can already own this entire operand.
+              # Replace the URL operand and check its actual rewrite, while
+              # preserving the names of configured remotes for Git tracking.
+              case "${operation[position]}" in
+                --repo=*) operation[position]="--repo=$canon" ;;
+                *) operation[position]="$canon" ;;
+              esac
+              lookup=(ls-remote --get-url -- "$canon")
+            else
+              [[ -n "$raw_url" ]] || return 1
+              rewrites+=(-c "url.$canon.insteadOf=$raw_url")
+            fi
+          fi
+          canonical+=("$canon")
+          ;;
+        0:*) other=1 ;;
+        1:)
+          if [[ "$url" =~ $public_url ]]; then
+            echo 'github-lane-auth: refused=unsafe-remote' >&2
+            return 1
+          fi
+          other=1
+          ;;
+        *) echo 'github-lane-auth: refused=remote-unreadable' >&2; return 1 ;;
+      esac
+      if [[ "$raw" == *$'\n'* ]]; then
+        raw="${raw#*$'\n'}"
+      else
+        raw=""
+      fi
+    done <<<"$urls"
+    if [[ "$github" -eq 1 && "$other" -eq 1 ]]; then
+      echo 'github-lane-auth: refused=mixed-remotes' >&2
+      return 1
+    fi
+    if [[ -n "${canonical[0]+x}" ]]; then
+      before="$(printf '%s\n' "${canonical[@]}")"
+      after="$(git ${prefix[@]+"${prefix[@]}"} ${rewrites[@]+"${rewrites[@]}"} "${lookup[@]}" 2>/dev/null)" || after=""
+      if [[ "$after" != "$before" ]]; then
+        echo 'github-lane-auth: refused=unverified-https-rewrite' >&2
+        return 1
+      fi
+    fi
+  done
+  if [[ "$github" -eq 0 ]]; then
+    git ${prefix[@]+"${prefix[@]}"} "${operation[@]}"
+    return
+  fi
+
+  # Git 2.46 added proactive auth. Older Git can try libcurl's ambient
+  # netrc before asking the only helper this route allows.
+  local version
+  version="$(git version)" || return
+  if ! [[ "$version" =~ ^git\ version\ ([0-9]+)\.([0-9]+) ]] ||
+    (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 46) ))
+  then
+    echo 'github-lane-auth: refused=git-proactive-auth-unavailable required-git=2.46' >&2
     return 1
   fi
-  lib="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || return 1
-  # URL-scoped headers can be more specific than the host-wide reset.
-  headers="$(git -C "$work_dir" config --name-only --get-regexp '^http\..*extraheader$')" || status=$?
+  local http_config value
+  local http_scope='^http\..+\.(cookiefile|emptyauth|extraheader|followredirects|proactiveauth)$'
+  status=0
+  http_config="$(git ${prefix[@]+"${prefix[@]}"} config --name-only --get-regexp "$http_scope")" || status=$?
   [[ "$status" -le 1 ]] || return "$status"
-  local -a args=(
-    -c credential.helper=
-    -c "credential.helper=!\"\$KENDEX_LANE_GIT_BASH\" -c 'source \"\$KENDEX_LANE_GIT_LIB\" && _kendex_github_lane_git_credential \"\$@\"' bash"
-    -c http.extraHeader=
-    -c protocol.ssh.allow=never
-  )
-  while IFS= read -r header; do
-    [[ -n "$header" ]] || continue
-    args+=(-c "$header=")
-  done <<<"$headers"
-  while IFS= read -r rewrite; do
-    [[ -n "$rewrite" ]] || continue
-    args+=(-c "url.https://github.com/.insteadOf=$rewrite")
-  done < <(kendex_github_git_collect_https_rewrites "$work_dir" "$@" | awk 'NF && !seen[$0]++')
-  unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
-  KENDEX_LANE_GIT_BASH="$BASH" KENDEX_LANE_GIT_LIB="$lib/gh-auth.sh" \
-    GIT_ASKPASS=false GIT_TERMINAL_PROMPT=0 git "${args[@]}" "$@"
+  auth=(-c credential.helper= -c 'credential.helper=!"$KENDEX_LANE_GH_DISPATCHER" auth git-credential'
+    -c http.extraHeader= -c http.cookieFile= -c http.emptyAuth=false
+    -c http.proactiveAuth=basic -c http.followRedirects=false -c protocol.ssh.allow=never)
+  while IFS= read -r key; do
+    case "${key##*.}" in
+      emptyauth|followredirects) value=false ;;
+      proactiveauth) value=basic ;;
+      cookiefile|extraheader) value="" ;;
+      *) continue ;;
+    esac
+    auth+=(-c "$key=$value")
+  done <<<"$http_config"
+  GIT_ASKPASS=false GIT_TERMINAL_PROMPT=0 git ${prefix[@]+"${prefix[@]}"} ${rewrites[@]+"${rewrites[@]}"} "${auth[@]}" "${operation[@]}"
 )
 
 kendex_github_git() {
   local work_dir rewrite arg git_command="" skip_value=0 read_https=0 rewrite_ssh=0
   local -a git_args=()
   if kendex_github_lane_auth; then
-    work_dir="$(kendex_github_git_work_dir_from_args "$@")"
-    if kendex_github_git_args_have_url_matching _kendex_github_lane_git_url "$@" ||
-      kendex_github_git_repo_has_remote_matching "$work_dir" _kendex_github_lane_git_url; then
-      _kendex_github_lane_git "$work_dir" "$@"
+    if ! declare -F _kendex_github_lane_pinned_git >/dev/null; then
+      git "$@"
       return
     fi
+    _kendex_github_lane_git "$@"
+    return
   fi
   if kendex_github_git_should_use_read_token "$@"; then
     read_https=1

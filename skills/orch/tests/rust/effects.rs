@@ -14151,7 +14151,7 @@ fn launch_record_of(cwd: &Path) -> Value {
 #[cfg(target_os = "linux")]
 fn probe_script(harness: &Path) -> String {
     format!(
-        "#!/bin/bash\n[ \"${{1:-}}\" != --version ] || exec '{harness}' \"$@\"\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
+        "#!/bin/bash\n[ \"${{1:-}}\" != --version ] || exec '{harness}' \"$@\"\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo probe=done\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
         harness = harness.display()
     )
 }
@@ -14199,7 +14199,42 @@ impl Confined {
         std::fs::create_dir_all(&tools).unwrap();
         write_executable(
             &tools.join("gh"),
-            "#!/bin/sh\ncase \"$1 $2\" in\n  'auth token')\n    if [ -n \"${PROBE_LAUNCHER_AUTH_LOG:-}\" ]; then echo called > \"$PROBE_LAUNCHER_AUTH_LOG\"; fi\n    if [ -n \"${GH_TOKEN:-}\" ]; then printf '%s\\n' \"$GH_TOKEN\"; exit 0; fi\n    if [ -S \"${XDG_RUNTIME_DIR:-/none}/bus\" ]; then echo synthetic-operator-login; exit 0; fi\n    exit 1 ;;\n  'auth git-credential')\n    [ \"${3:-}\" = get ] && [ -n \"${GH_TOKEN:-}\" ] || exit 1\n    cat >/dev/null\n    printf 'username=x-access-token\\npassword=%s\\n' \"$GH_TOKEN\" ;;\n  *) exit 4 ;;\nesac\n",
+            r#"#!/bin/sh
+authenticates() {
+    [ -n "${PROBE_REPO_AUTH_FILE:-}" ] && [ "${GH_TOKEN:-}" = "$(cat "$PROBE_REPO_AUTH_FILE")" ] || {
+        echo 'gh: Bad credentials (HTTP 401)' >&2
+        exit 1
+    }
+}
+case "$1 $2" in
+  'auth token')
+    if [ -n "${PROBE_LAUNCHER_AUTH_LOG:-}" ]; then echo called > "$PROBE_LAUNCHER_AUTH_LOG"; fi
+    if [ -n "${GH_TOKEN:-}" ]; then printf '%s\n' "$GH_TOKEN"; exit 0; fi
+    if [ -S "${XDG_RUNTIME_DIR:-/none}/bus" ]; then echo synthetic-operator-login; exit 0; fi
+    exit 1 ;;
+  'auth git-credential')
+    [ "${3:-}" = get ] && [ -n "${GH_TOKEN:-}" ] || exit 1
+    cat >/dev/null
+    printf 'username=x-access-token\npassword=%s\n' "$GH_TOKEN" ;;
+  'repo view') authenticates; echo fixture/lane ;;
+  'pr view') authenticates; cat "$PROBE_PR_FIXTURES/pr.json" ;;
+  'api installation/repositories') authenticates; echo 1 ;;
+  'api '*)
+    authenticates
+    case "$2" in
+      */check-runs\?*) fixture=check-runs ;;
+      */check-suites\?*) fixture=check-suites ;;
+      */status\?*) fixture=status ;;
+      */actions/runs\?*) fixture=actions-runs ;;
+      */rules/branches/*) fixture=rules ;;
+      */branches/*) fixture=branch ;;
+      */actions/workflows\?*) fixture=workflows ;;
+      *) exit 4 ;;
+    esac
+    cat "$PROBE_PR_FIXTURES/$fixture.json" ;;
+  *) exit 4 ;;
+esac
+"#,
         );
         let probe = root.join("probe").join("claude");
         std::fs::create_dir_all(probe.parent().unwrap()).unwrap();
@@ -14267,7 +14302,7 @@ impl Confined {
                     text.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
                 }
             }
-            if text.lines().filter(|l| l.starts_with("gh=")).count() >= launches {
+            if text.lines().filter(|l| *l == "probe=done").count() >= launches {
                 return text;
             }
             assert!(
@@ -15264,6 +15299,7 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
     let wt = world.linked_worktree("ken-connected");
     let executor = world.dir.path().join("executor");
     git_checkout(&executor);
+    github_skill_under(&executor);
     git(
         &executor,
         &[
@@ -15595,8 +15631,47 @@ fn a_lane_whose_pane_names_a_host_temporary_folder_writes_the_wrapper_s_own() {
 /// lane cannot read either host backing file.
 #[test]
 #[cfg(target_os = "linux")]
+fn a_confined_lane_dispatches_git_and_gh_with_only_the_inherited_path() {
+    let world = Confined::new();
+    let cwd = world.runner.state_dir();
+    let expected = cwd.join("expected-app");
+    std::fs::write(&expected, LANES_APP_FIXTURE).unwrap();
+    world.probe_env("GH_TOKEN", "synthetic-ambient-primary");
+    world.probe_env("GITHUB_TOKEN", "synthetic-ambient-secondary");
+    world.probe_env("PROBE_REPO_AUTH_FILE", expected.to_str().unwrap());
+    world.probe_env(
+        "PROBE_RUN",
+        r#"
+        lane_bin="$XDG_RUNTIME_DIR/kendex-lane-github/scripts/lane-bin"
+        if [ "$(command -v gh)" = "$lane_bin/gh" ] && [ "$(command -v git)" = "$lane_bin/git" ]; then
+            echo path=dispatchers
+        fi
+        if [ -z "${GH_TOKEN+x}${GITHUB_TOKEN+x}${GH_BOT_TOKEN+x}" ]; then echo ambient=cleared; fi
+        env -i PATH="$PATH" git rev-parse --git-dir >/dev/null && echo clean-git=accepted
+        repo=$(env -i PATH="$PATH" PROBE_REPO_AUTH_FILE="$PROBE_REPO_AUTH_FILE" gh repo view)
+        if [ "$repo" = fixture/lane ]; then echo clean-gh=accepted; fi
+        "#,
+    );
+    world.launch(&launch_request("KEN-DISPATCH", cwd));
+    let probe = world.probe("KEN-DISPATCH", 1);
+    for result in [
+        "path=dispatchers",
+        "ambient=cleared",
+        "clean-git=accepted",
+        "clean-gh=accepted",
+    ] {
+        assert!(
+            probe.lines().any(|line| line == result),
+            "{result}: {probe}"
+        );
+    }
+    let close = effect_report(&world.runner.op_fleet(&terminal_close("KEN-DISPATCH")));
+    assert_eq!(close["intent"]["outcome"], "confirmed");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
-    use std::os::unix::fs::PermissionsExt;
     let mut world = Confined::new();
     let cwd = world.linked_worktree("gh-proof");
     let remote = cwd.join("tmp/push-proof.git");
@@ -15647,6 +15722,68 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
             "Authorization: synthetic-personal-header",
         ],
     );
+    let hook = cwd.join("tmp/hooks");
+    std::fs::create_dir(&hook).unwrap();
+    git(&cwd, &["config", "core.hooksPath", hook.to_str().unwrap()]);
+    write_executable(
+        &hook.join("pre-push"),
+        r#"#!/bin/sh
+set -eu
+test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_BOT_TOKEN:-}"
+case "$(command -v git):$(command -v gh)" in
+    */kendex-lane-github/scripts/lane-bin/git:*/kendex-lane-github/scripts/lane-bin/gh) ;;
+    *) exit 1 ;;
+esac
+git rev-parse --verify HEAD >/dev/null
+test "$(gh repo view)" = fixture/lane
+printf accepted >tmp/hook-verdict
+"#,
+    );
+    let head = git(&cwd, &["rev-parse", "HEAD"]);
+    let branch = git(&cwd, &["branch", "--show-current"]);
+    git(&cwd, &["config", "remote.pushDefault", "repair"]);
+    git(
+        &cwd,
+        &[
+            "config",
+            "remote.repair.url",
+            "ssh://git@ssh.github.com:443/owner/repo.git",
+        ],
+    );
+    git(&cwd, &["config", "push.default", "current"]);
+    let pr_fixtures = cwd.join("tmp/pr-fixtures");
+    std::fs::create_dir(&pr_fixtures).unwrap();
+    let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/rust/fixtures/gh");
+    for file in [
+        "check-runs",
+        "check-suites",
+        "status",
+        "actions-runs",
+        "rules",
+        "branch",
+        "workflows",
+    ] {
+        let name = format!("{file}.json");
+        let reply = std::fs::read_to_string(seed.join(&name)).unwrap();
+        let reply = reply.replace("737bce791577e140436490e0fed5751bb5144a61", &head);
+        std::fs::write(pr_fixtures.join(name), reply).unwrap();
+    }
+    std::fs::write(
+        pr_fixtures.join("pr.json"),
+        json!({"headRefOid": head, "baseRefName": "main", "state": "OPEN"}).to_string(),
+    )
+    .unwrap();
+    let pr_state = item_record(&cwd.join("tmp/pr-state"), "KEN-4687");
+    std::fs::write(
+        pr_state,
+        include_str!("fixtures/workflow-state-KEN-4687.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        cwd.join("tmp/pr-request.json"),
+        json!({"op": "verify-pr", "repo": "owner/repo", "pr": 7}).to_string(),
+    )
+    .unwrap();
     let wrapper = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../github/scripts/git-https-auth")
         .canonicalize()
@@ -15662,59 +15799,78 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
         "PROBE_RUN",
         &format!(
             r#"
-            token=$(jq -er '.gh_token' "$AGENT_RUNTIME_GRANTS") &&
-            if cat "$token" >/dev/null 2>&1; then echo token=readable; else echo token=hidden; fi
+            test "$(jq -c '.gh_token' "$AGENT_RUNTIME_GRANTS")" = null && echo snapshot=absent
+            test -z "${{ORCH_LANES_GITHUB_TOKEN_FILE+x}}" && echo issuer-env=cleared
             seat=$(jq -er --arg home "$CLAUDE_CONFIG_DIR" '.seat_mounts[] | select(.destination == $home) | .source' "$AGENT_RUNTIME_GRANTS") &&
             if cat "$seat/.credentials.json" >/dev/null 2>&1; then echo backing=readable; else echo backing=hidden; fi
-            if cat '{}' >/dev/null 2>&1; then echo issuer=readable; else echo issuer=hidden; fi
+            if cat '{issuer}' >/dev/null 2>&1; then echo issuer=readable; else echo issuer=hidden; fi
             if ! touch "$(dirname "$ORCH_LANE_GH_TOKEN_FILE")/write-probe" 2>/dev/null; then echo projection=read-only; fi
             test -s "$CLAUDE_CONFIG_DIR/.credentials.json" && echo native-seat=readable
+            export GIT_EXEC_PATH="$PWD/tmp/transport" PROBE_REPO_AUTH_FILE="$PWD/tmp/expected-app"
+            export PROBE_PR_FIXTURES="$PWD/tmp/pr-fixtures"
             publish() {{
-                GH_TOKEN=synthetic-ambient KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never GIT_EXEC_PATH="$PWD/tmp/transport" \
-                    '{}' push origin "HEAD:refs/heads/$1"
+                GH_TOKEN=synthetic-ambient KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never                     '{wrapper}' push origin "HEAD:refs/heads/$1"
+            }}
+            verify_pr() {{
+                GH_TOKEN=synthetic-ambient '{runtime}' --no-private-env --state-dir "$PWD/tmp/pr-state"                     op --item KEN-4687 --request "$PWD/tmp/pr-request.json"
             }}
             wait_for_host() {{
                 for attempt in $(seq 1 200); do
-                    [ ! -e "$1" ] || return 0
+                    [ ! -f "$1" ] || return 0
                     sleep 0.05
                 done
                 return 1
             }}
+            result() {{
+                printf '%s' "$2" > "tmp/$1.tmp" && mv "tmp/$1.tmp" "tmp/$1"
+            }}
             publish credential-proof && echo push=accepted
+            test "$(cat tmp/hook-verdict)" = accepted && echo hook=accepted
             (
                 wait_for_host tmp/want-rotation || exit 1
-                if publish refused; then result=accepted; else result=refused; fi
-                printf '%s' "$result" > tmp/refusal.tmp && mv tmp/refusal.tmp tmp/refusal
+                if publish refused; then result refusal accepted; else result refusal refused; fi
                 wait_for_host tmp/rotation-published || exit 1
-                if publish renewed; then result=accepted; else result=refused; fi
-                printf '%s' "$result" > tmp/renewal.tmp && mv tmp/renewal.tmp tmp/renewal
-            ) </dev/null >/dev/null 2>&1 &
+                if env -u GH_REPO -u GITHUB_REPOSITORY gh repo view >tmp/repo-answer &&
+                    grep -qx fixture/lane tmp/repo-answer; then result gh accepted; else result gh refused; fi
+                verify_pr >tmp/pr-answer && result gate done
+                if GH_TOKEN=synthetic-ambient git -C "$PWD" push; then result repair accepted; else result repair refused; fi
+                wait_for_host tmp/removal-published || exit 1
+                if GH_TOKEN=synthetic-ambient gh repo view >tmp/missing-gh.out 2>tmp/missing-gh.err; then
+                    result missing-gh accepted
+                else
+                    result missing-gh refused
+                fi
+                verify_pr >tmp/missing-pr-answer && result missing-gate done
+                if publish missing-push; then result missing-push accepted; else result missing-push refused; fi
+            ) </dev/null >tmp/credential-background.log 2>&1 &
             "#,
-            issuer.display(),
-            wrapper.display(),
+            issuer = issuer.display(),
+            wrapper = wrapper.display(),
+            runtime = binary().display(),
         ),
     );
     let report = world.launch(&launch_request("KEN-G", &cwd));
     assert_eq!(
-        report["intent"]["observation"]["gh_token"], "handed",
+        report["intent"]["observation"]["gh_token"], "projected",
         "{report}"
     );
     let probe = world.probe_in(&cwd, "KEN-G", 1);
     for result in [
         "bus=hidden",
-        "token=hidden",
+        "snapshot=absent",
+        "issuer-env=cleared",
         "backing=hidden",
         "issuer=hidden",
         "projection=read-only",
         "native-seat=readable",
         "push=accepted",
+        "hook=accepted",
     ] {
         assert!(
             probe.lines().any(|line| line == result),
             "{result}: {probe}"
         );
     }
-    let head = git(&cwd, &["rev-parse", "HEAD"]);
     assert_eq!(git(&remote, &["rev-parse", "credential-proof"]), head);
     let await_status = |name: &str| {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -15722,37 +15878,68 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
             if let Ok(status) = std::fs::read_to_string(cwd.join("tmp").join(name)) {
                 break status;
             }
-            assert!(Instant::now() < deadline, "no {name} result from lane");
+            assert!(
+                Instant::now() < deadline,
+                "no {name} result from lane: {}",
+                std::fs::read_to_string(cwd.join("tmp/credential-background.log"))
+                    .unwrap_or_default()
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     };
     let current = "ghs_synthetic-replacement";
     std::fs::write(cwd.join("tmp/expected-app"), current).unwrap();
     std::fs::write(cwd.join("tmp/want-rotation"), "").unwrap();
-    assert_eq!(await_status("refusal"), "refused");
+    assert_eq!(
+        await_status("refusal"),
+        "refused",
+        "{}",
+        std::fs::read_to_string(cwd.join("tmp/credential-background.log")).unwrap()
+    );
     assert!(git(&remote, &["for-each-ref", "refs/heads/refused"]).is_empty());
     let staged = world.dir.path().join("rt/issuer-next-token");
     std::fs::write(&staged, current).unwrap();
     std::fs::rename(staged, &issuer).unwrap();
-    git(
-        &cwd,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            "git@github.com:test/lane.git",
-        ],
-    );
     std::fs::write(cwd.join("tmp/rotation-published"), "").unwrap();
-    assert_eq!(await_status("renewal"), "accepted");
-    assert_eq!(git(&remote, &["rev-parse", "renewed"]), head);
+    assert_eq!(await_status("gh"), "accepted");
+    assert_eq!(await_status("gate"), "done");
+    let gate = |name: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(cwd.join("tmp").join(name)).unwrap()).unwrap()
+    };
+    let verified = gate("pr-answer");
+    assert_eq!(verified["result"]["head"], head, "{verified}");
+    assert_eq!(verified["result"]["verdict"], "pass", "{verified}");
+    assert_eq!(await_status("repair"), "accepted");
+    assert_eq!(
+        git(&remote, &["rev-parse", &format!("refs/heads/{branch}")]),
+        head
+    );
+    let hidden = world.dir.path().join("rt/issuer-removed");
+    std::fs::rename(&issuer, &hidden).unwrap();
+    std::fs::write(cwd.join("tmp/removal-published"), "").unwrap();
+    assert_eq!(await_status("missing-gh"), "refused");
+    assert!(
+        std::fs::read_to_string(cwd.join("tmp/missing-gh.err"))
+            .unwrap()
+            .contains("refused=token-unreadable")
+    );
+    assert_eq!(await_status("missing-gate"), "done");
+    let refused = gate("missing-pr-answer");
+    assert_eq!(refused["result"]["status"], "unreadable", "{refused}");
+    assert!(
+        refused["result"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("refused=token-unreadable")
+    );
+    assert_eq!(await_status("missing-push"), "refused");
+    assert!(git(&remote, &["for-each-ref", "refs/heads/missing-push"]).is_empty());
+    std::fs::rename(hidden, &issuer).unwrap();
     assert!(!launcher_auth.exists());
     let private = Path::new(report["intent"]["seat_view"].as_str().unwrap());
     assert!(private.starts_with(world.dir.path().join("rt")));
-    let token = private.join("gh-token");
-    let mode = std::fs::metadata(&token).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
-    assert!(std::fs::read_to_string(&token).unwrap() == LANES_APP_FIXTURE);
+    assert!(!private.join("gh-token").exists());
+    assert!(private.join("programs/git").is_symlink());
     let mailbox = cwd.join("tmp/lane-mail/KEN-G");
     assert!(!mailbox.join("gh-token").exists());
     assert!(!mailbox.join("seat-views").exists());
@@ -15802,6 +15989,15 @@ fn a_confined_launch_requires_the_runtime_directory_and_app_token_file() {
         );
         assert!(report["intent"]["seat_view"].is_null(), "{report}");
     }
+    let unrelated = world.dir.path().join("rt/lanes-app/unrelated");
+    std::fs::write(&unrelated, "fixture").unwrap();
+    let report = effect_report(&world.runner.op_fleet(&launch_request("KEN-DGH", cwd)));
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["detail"], "expected-dedicated-issuer-directory",
+        "{report}"
+    );
+    std::fs::remove_file(unrelated).unwrap();
     let linked = launch_request("KEN-LRT", cwd);
     let seat = Path::new(linked["account"].as_str().unwrap());
     std::os::unix::fs::symlink(world.dir.path().join("rt"), seat.join("linked-runtime")).unwrap();

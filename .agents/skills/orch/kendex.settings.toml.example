@@ -199,6 +199,7 @@
 # subdirectory. Only that file belongs there. The lane receives a read-only
 # view of this subdirectory. For renewal, atomically replace the token
 # file from a staging file outside the issuer directory on the same filesystem.
+# Lane GitHub transport requires Git 2.46 or newer for proactive authentication.
 # ORCH_LANES_GITHUB_TOKEN_FILE = "/run/user/1000/lanes-app/token"
 
 # --- Validation ---------------------------------------------------------------

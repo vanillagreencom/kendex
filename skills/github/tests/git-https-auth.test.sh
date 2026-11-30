@@ -43,6 +43,9 @@ set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE KENDEX_GITHUB_AUTH_TIMEOUT KENDEX_GITHUB_GIT_HTTPS_FALLBACK ORCH_GH_READ_TOKEN_FILE ORCH_GH_PUSH_TOKEN_FILE
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/gh-stub.sh
+source "$TEST_DIR/lib/gh-stub.sh"
+gh_stub_isolate_auth
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
 GIT_HELPER="$REPO_ROOT/skills/github/scripts/git-https-auth"
 mkdir -p "$REPO_ROOT/tmp"
@@ -372,24 +375,102 @@ else
   assert_eq "${control%%$'\n'*}" '  FAIL  push selector control' "must-fail control rejects lost push selection"
 fi
 
-echo "=== confined lane GitHub API selection ==="
+echo "=== confined lane dispatch and selected destination ==="
+lane="$TMP_ROOT/kendex-lane-github"
+mkdir -p "$lane/programs"
+cp -R "$REPO_ROOT/skills/github/scripts" "$lane/"
+ln -s "$TMP_ROOT/projected-app" "$lane/programs/token"
+
+cat >"$TMP_ROOT/bin/lane-gh" <<'EOF_GH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${GH_TOKEN:-}" == "$(cat "$STUB_EXPECTED_APP")" ]] || { echo 'fixture: credential rejected' >&2; exit 1; }
+case "$1 $2" in
+  'api installation/repositories') echo 1 ;;
+  'auth git-credential') printf 'username=fixture\npassword=%s\n' "$GH_TOKEN" ;;
+  *) exit 4 ;;
+esac
+EOF_GH
+cat >"$TMP_ROOT/bin/lane-git" <<'EOF_GIT'
+#!/usr/bin/env bash
+set -euo pipefail
+args=("$@") prefix=()
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    -C|-c) prefix+=("$1" "$2"); shift 2 ;;
+    push)
+      [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_BOT_TOKEN:-}" ]]
+      if [[ "${LANE_TEST_TARGET:-}" == other ]]; then
+        ! "$REAL_GIT" "${prefix[@]}" config --get protocol.ssh.allow >/dev/null
+        printf 'native SSH\n'
+      else
+        [[ "${GIT_ASKPASS:-}" == false && "${GIT_TERMINAL_PROMPT:-}" == 0 ]]
+        "$REAL_GIT" "${prefix[@]}" credential fill >/dev/null <<'CREDENTIAL'
+protocol=https
+host=github.com
+
+CREDENTIAL
+        printf 'App credential accepted\n'
+      fi
+      exit ;;
+    *) break ;;
+  esac
+done
+exec "$REAL_GIT" "${args[@]}"
+EOF_GIT
+chmod +x "$TMP_ROOT/bin/lane-gh" "$TMP_ROOT/bin/lane-git"
+ln -s "$TMP_ROOT/bin/lane-gh" "$lane/programs/gh"
+ln -s "$TMP_ROOT/bin/lane-git" "$lane/programs/git"
+
+lane_app_env() {
+  export PATH="$lane/scripts/lane-bin:$PATH" REAL_GIT
+  export AGENT_RUNTIME_CONFINED=1 ORCH_LANE_GH_TOKEN_FILE="$TMP_ROOT/projected-app"
+  export STUB_EXPECTED_APP="$TMP_ROOT/expected-app"
+  export GH_TOKEN=synthetic-personal GITHUB_TOKEN=synthetic-secondary GH_BOT_TOKEN=synthetic-bot
+}
+
 lane_api_result() (
   source "$REPO_ROOT/skills/github/scripts/lib/github-api.sh"
-  export AGENT_RUNTIME_CONFINED=1 ORCH_LANE_GH_TOKEN_FILE="$TMP_ROOT/projected-app"
-  export GH_TOKEN=synthetic-personal GITHUB_TOKEN=synthetic-secondary GH_BOT_TOKEN=synthetic-bot
-  printf '%s\n' ghs_synthetic-initial > "$ORCH_LANE_GH_TOKEN_FILE"
-  [[ "$(load_bot_token)" == GH_TOKEN=ghs_synthetic-initial ]] || exit 1
-  printf '%s\n' ghs_synthetic-renewed > "$TMP_ROOT/app-next"
+  lane_app_env
+  printf '%s\n' ghs_synthetic-initial >"$ORCH_LANE_GH_TOKEN_FILE"
+  cp -- "$ORCH_LANE_GH_TOKEN_FILE" "$STUB_EXPECTED_APP"
+  [[ "$(load_bot_token)" == ORCH_LANE_GH_TOKEN_FILE=lane-dispatch ]] || exit 1
+  [[ "$("$lane/scripts/gh-auth-ladder" --project "$selector_repo")" == $'GH_TOKEN=\nGITHUB_TOKEN=' ]] || exit 1
+  printf '%s\n' ghs_synthetic-renewed >"$TMP_ROOT/app-next"
+  cp -- "$TMP_ROOT/app-next" "$STUB_EXPECTED_APP"
   mv -- "$TMP_ROOT/app-next" "$ORCH_LANE_GH_TOKEN_FILE"
   kendex_github_sanitize_gh_env || exit 1
-  [[ "$GH_TOKEN" == ghs_synthetic-renewed && -z "${GITHUB_TOKEN+x}${GH_BOT_TOKEN+x}" ]] || exit 1
+  [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_BOT_TOKEN:-}" ]] || exit 1
   mv -- "$ORCH_LANE_GH_TOKEN_FILE" "$TMP_ROOT/app-expired"
   ! load_bot_token || exit 1
   ! kendex_github_sanitize_gh_env || exit 1
-  [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_BOT_TOKEN:-}" ]] || exit 1
+  ! "$lane/scripts/gh-auth-ladder" --project "$selector_repo" || exit 1
+  mv -- "$TMP_ROOT/app-expired" "$ORCH_LANE_GH_TOKEN_FILE"
   printf 'renewed and refused'
 )
-assert_eq "$(lane_api_result 2>"$TMP_ROOT/lane-api.err")" "renewed and refused" "read and mutation selection see replaced App token and refuse without ambient auth"
+assert_eq "$(lane_api_result 2>"$TMP_ROOT/lane-api.err")" "renewed and refused" "API and ladder report renewable selection without exporting the App token"
+assert_eq "$(grep -c 'refused=token-unreadable' "$TMP_ROOT/lane-api.err")" 3 "API, sanitizer and ladder preserve a missing token refusal"
+
+lane_git_result() (
+  lane_app_env
+  git -C "$selector_repo" "$@"
+)
+for endpoint in https://github.com/owner/repo.git https://GitHub.COM/owner/repo.git git@github.com:owner/repo.git ssh://git@ssh.github.com:443/owner/repo.git; do
+  assert_eq "$(lane_git_result push "$endpoint" HEAD 2>&1)" "App credential accepted" "explicit $endpoint reaches App HTTPS helper"
+done
+assert_eq "$(lane_git_result -c 'url.git@github.com:owner/repo.git.insteadOf=publication:target' push publication:target HEAD 2>&1)" \
+  "App credential accepted" "an exact command-scope publication alias reaches the same HTTPS helper"
+git -C "$selector_repo" remote add upstream https://github.com/upstream/repo.git
+git -C "$selector_repo" remote set-url origin git@fixture.invalid:owner/repo.git
+assert_eq "$(LANE_TEST_TARGET=other lane_git_result push origin HEAD 2>&1)" "native SSH" "selected non-GitHub SSH remains native beside GitHub upstream"
+git -C "$selector_repo" remote set-url --push origin ssh://git@ssh.github.com:443/owner/repo.git
+assert_eq "$(lane_git_result push origin HEAD 2>&1)" "App credential accepted" "named push uses its own push URL"
+git -C "$selector_repo" config remote.pushDefault origin
+branch="$(git -C "$selector_repo" branch --show-current)"
+git -C "$selector_repo" config "branch.$branch.pushRemote" upstream
+assert_eq "$(lane_git_result push 2>&1)" "App credential accepted" "branch pushRemote takes precedence over remote.pushDefault"
+git -C "$selector_repo" remote set-url --add --push origin git@fixture.invalid:owner/repo.git
+assert_eq "$(lane_git_result push origin HEAD 2>&1)" "github-lane-auth: refused=mixed-remotes" "mixed push URLs refuse before Git contacts either target"
 
 printf '\npass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

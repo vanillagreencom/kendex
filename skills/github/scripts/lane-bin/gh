@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set +x
+set -euo pipefail
+
+bin="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/gh-auth.sh
+source "$bin/../lib/gh-auth.sh"
+kendex_github_lane_bindings "$bin/../../programs" gh
+
+refuse() { printf 'github-lane-auth: refused=%s\n' "$1" >&2; exit 1; }
+public_host() { [[ "$1" == [Gg][Ii][Tt][Hh][Uu][Bb].[Cc][Oo][Mm] ]]; }
+
+repo_host() {
+  local selected="$1"
+  case "$selected" in
+    https://*) selected="${selected#https://}"; public_host "${selected%%/*}" ;;
+    *://*) return 1 ;;
+    */*/*) public_host "${selected%%/*}" ;;
+    *) return 0 ;;
+  esac
+}
+
+unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_DEBUG
+export GH_CONFIG_DIR="$bin/../../programs/gh-config" GH_PROMPT_DISABLED=1
+case "${1:-}" in
+  ''|--version|version|--help|-h|help) exec "$KENDEX_LANE_REAL_PROGRAM" "$@" ;;
+esac
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    --help|-h) exec "$KENDEX_LANE_REAL_PROGRAM" "$@" ;;
+  esac
+done
+case "${1:-} ${2:-}" in
+  'auth git-credential') [[ "${3:-}" == get ]] || exit 0 ;;
+  'auth status') ;;
+  auth\ *|extension\ *|alias\ *) refuse interactive-auth ;;
+esac
+
+public_host "${GH_HOST:-github.com}" || refuse credential-host
+repo_host "${GH_REPO:-}" && repo_host "${GITHUB_REPOSITORY:-}" || refuse credential-host
+selector=""
+for arg in "$@"; do
+  case "$selector" in
+    host) public_host "$arg" || refuse credential-host; selector=""; continue ;;
+    repo) repo_host "$arg" || refuse credential-host; selector=""; continue ;;
+  esac
+  case "$arg" in
+    --show-token|--with-token) refuse interactive-auth ;;
+    --hostname) selector=host ;;
+    --hostname=*) public_host "${arg#*=}" || refuse credential-host ;;
+    --repo|-R) selector=repo ;;
+    --repo=*) repo_host "${arg#*=}" || refuse credential-host ;;
+    -R?*) repo_host "${arg#-R}" || refuse credential-host ;;
+    http://*|https://*)
+      case "${1:-}:$arg" in
+        api:https://api.github.com/*) ;;
+        api:*) refuse credential-host ;;
+        pr:*|issue:*|run:*|repo:*) repo_host "$arg" || refuse credential-host ;;
+      esac
+      ;;
+  esac
+done
+if [[ "${1:-} ${2:-}" == 'repo view' && "${3:-}" != -* ]]; then
+  repo_host "${3:-}" || refuse credential-host
+fi
+export GH_HOST=github.com
+if [[ "${1:-} ${2:-}" == 'auth git-credential' ]]; then
+  request="" protocol="" host=""
+  while IFS= read -r line && [[ -n "$line" ]]; do
+    case "$line" in
+      protocol=*) protocol="${line#*=}" ;;
+      host=*) host="${line#*=}" ;;
+      url=*) refuse credential-target ;;
+    esac
+    request+="$line"$'\n'
+  done
+  [[ "$protocol" == https ]] && public_host "${host%:443}" || refuse credential-target
+  GH_TOKEN="$(kendex_github_lane_token)"
+  export GH_TOKEN
+  exec "$KENDEX_LANE_REAL_PROGRAM" "$@" <<<"$request"
+fi
+GH_TOKEN="$(kendex_github_lane_token)"
+export GH_TOKEN
+exec "$KENDEX_LANE_REAL_PROGRAM" "$@"

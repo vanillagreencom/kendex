@@ -55,6 +55,24 @@
 # point of that suite, and moving it in here would bury it. Those suites read
 # `gh_stub_calls` and assert on the argv, or keep a bespoke fake.
 
+# The auth suites set their own fixtures after clearing launcher inputs.
+gh_stub_isolate_auth() {
+  unset AGENT_RUNTIME_CONFINED KENDEX_LANE_ORIGIN ORCH_LANE_GH_TOKEN_FILE
+  unset KENDEX_LANE_REAL_PROGRAM KENDEX_LANE_GH_DISPATCHER KENDEX_LANE_GIT_BASH KENDEX_LANE_GIT_LIB
+  unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST GH_REPO GITHUB_REPOSITORY
+  unset ORCH_GH_READ_TOKEN_FILE ORCH_GH_PUSH_TOKEN_FILE KENDEX_GITHUB_VALIDATED_TOKEN
+  unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_SYSTEM GIT_ASKPASS GIT_TERMINAL_PROMPT SSH_ASKPASS
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  local fixture_dir
+  local -a caller_path fixture_path=()
+  IFS=: read -r -a caller_path <<<"$PATH"
+  for fixture_dir in "${caller_path[@]}"; do
+    case "$fixture_dir" in */kendex-lane-github/scripts/lane-bin) continue ;; esac
+    fixture_path+=("$fixture_dir")
+  done
+  PATH="$(IFS=:; printf '%s' "${fixture_path[*]}")"
+}
+
 # _gh_stub_seed — stage the three identity answers. Install and reset both
 # start from them, so the seeded owner/repo is written in one place.
 #

@@ -21,6 +21,9 @@ export WORKTREE_DEFAULT_BRANCH=main
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../github/tests/lib/gh-stub.sh
+source "$TEST_DIR/../../github/tests/lib/gh-stub.sh"
+gh_stub_isolate_auth
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
 # shellcheck source=lib/github-origin.sh
@@ -224,6 +227,19 @@ while IFS='|' read -r label credentials want; do
   assert_eq "$(run_credential "$WORKTREE_SCRIPT" $credentials)" "$want" "$label"
 done <<<"$CREDENTIAL_ROWS"
 
+lane="$TMP_ROOT/kendex-lane-github"
+mkdir -p "$lane/programs"
+cp -R "$PACKAGE_DIR/../github/scripts" "$lane/"
+ln -s "$(command -v git)" "$lane/programs/git"
+ln -s "$TMP_ROOT/bin/gh" "$lane/programs/gh"
+ln -s "$TMP_ROOT/missing-app" "$lane/programs/token"
+assert_eq "$(run_credential "$WORKTREE_SCRIPT" "PATH=$lane/scripts/lane-bin:$GH_PATH" \
+    AGENT_RUNTIME_CONFINED=1 "ORCH_LANE_GH_TOKEN_FILE=$TMP_ROOT/missing-app" GH_TOKEN=ghp_synthetic)" \
+  "rc=2 out= err=worktree-github-auth-refused: github.com/acme/widgets;worktree-merge-unverified: topic reads=" \
+  "a missing App projection holds the merge lookup even with ambient auth"
+assert_eq "$(grep -c "  Merge status of branch 'topic'.*refused=token-unreadable$" "$TMP_ROOT/err")" \
+  "1" "the merge-held diagnostic carries the actual App refusal"
+
 echo
 echo "=== must-fail control: with the keyring fallback cut, a stale token leaves the question unanswered ==="
 
@@ -233,9 +249,9 @@ mkdir -p "$TMP_ROOT/auth-pkg"
 cp -R "$PACKAGE_DIR" "$TMP_ROOT/auth-pkg/worktree"
 cp -R "$PACKAGE_DIR/../github" "$TMP_ROOT/auth-pkg/github"
 AUTH_MUTANT="$TMP_ROOT/auth-pkg/worktree/scripts/worktree"
-assert_eq "$(grep -c '^  kendex_github_sanitize_gh_env >/dev/null$' "$AUTH_MUTANT")" "1" \
+assert_eq "$(grep -c '^  kendex_github_sanitize_gh_env >/dev/null || return 1$' "$AUTH_MUTANT")" "1" \
   "control finds the sanitizer call"
-sed -i.bak 's/^  kendex_github_sanitize_gh_env >\/dev\/null$/  : kendex_github_sanitize_gh_env >\/dev\/null/' "$AUTH_MUTANT"
+sed -i.bak 's/^  kendex_github_sanitize_gh_env >\/dev\/null || return 1$/  : kendex_github_sanitize_gh_env >\/dev\/null/' "$AUTH_MUTANT"
 assert_eq "$(cmp -s "$AUTH_MUTANT.bak" "$AUTH_MUTANT" && printf unchanged || printf changed)" "changed" \
   "control disarms it only in its private copy"
 rm -f -- "${AUTH_MUTANT:?}.bak"

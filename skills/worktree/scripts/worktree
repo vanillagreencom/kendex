@@ -509,6 +509,7 @@ release_item_branches() { # ITEM
 # unasked, inherited (no github skill: gh reads the caller's environment) or
 # selected.
 GITHUB_READ_AUTH=unasked
+GITHUB_READ_AUTH_ERROR=""
 GITHUB_ANSWER=""
 GITHUB_ORIGIN_STATUS=""
 GITHUB_ORIGIN_HOST=""
@@ -587,6 +588,7 @@ github_read_auth() {
   local err_file="" state="" fallback=none selected=1
   [[ "$GITHUB_READ_AUTH" == unasked ]] || return 0
   if [[ "$BASH_SUBSHELL" -gt 0 ]]; then
+    GITHUB_READ_AUTH_ERROR='the GitHub read credential was asked for in a subshell'
     worktree_message github-auth-subshell "${FUNCNAME[*]:1}" "Error: a GitHub read chose its credential inside a subshell, which forgets the choice; the reader must run in the script's own shell." >&2
     return 1
   fi
@@ -600,10 +602,12 @@ github_read_auth() {
   fi
   if [[ "$selected" -eq 0 ]]; then
     if kendex_github_lane_auth; then
-      if [[ -n "$err_file" ]]; then
-        cat -- "$err_file" >&2
-        rm -f -- "${err_file:?}"
+      GITHUB_READ_AUTH_ERROR='the GitHub read credential was refused'
+      if [[ -s "$err_file" ]]; then
+        IFS= read -r GITHUB_READ_AUTH_ERROR <"$err_file" || true
       fi
+      [[ -z "$err_file" ]] || rm -f -- "${err_file:?}"
+      worktree_message github-auth-refused "$GITHUB_ORIGIN_REPO" "$GITHUB_READ_AUTH_ERROR" >&2
       GITHUB_READ_AUTH=unasked
       return 1
     fi
@@ -2396,7 +2400,7 @@ merged_pr_for_branch() {
     GITHUB_ANSWER='branch has no local tip to compare a merged pull request against'
     return 2
   fi
-  github_read_auth || { GITHUB_ANSWER='the GitHub read credential was asked for in a subshell'; return 2; }
+  github_read_auth || { GITHUB_ANSWER="$GITHUB_READ_AUTH_ERROR"; return 2; }
   # A fork inspection branch is named fork-pr-<n> (see resolve_pr_head), and
   # GitHub files that PR under the contributor's head name, so a --head query
   # can never find it. The number in the name is the lookup key instead.
@@ -2502,7 +2506,7 @@ merged_fork_pr_at_tip() {
 # that could not answer, never an answer of "not merged".
 merge_commit_for_pr() { # PR
   local pr="$1" err_file="" oid="" detail="" rc=0
-  github_read_auth || { GITHUB_ANSWER='the GitHub read credential was asked for in a subshell'; return 2; }
+  github_read_auth || { GITHUB_ANSWER="$GITHUB_READ_AUTH_ERROR"; return 2; }
   if ! err_file="$(mktemp "${TMPDIR:-/tmp}/worktree-merge-commit.XXXXXX")"; then
     GITHUB_ANSWER='could not create a scratch file for the gh diagnostic'
     return 2

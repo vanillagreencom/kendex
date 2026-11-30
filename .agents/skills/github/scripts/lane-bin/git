@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+bin="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/gh-auth.sh
+source "$bin/../lib/gh-auth.sh"
+# shellcheck source=../lib/gh-origin.sh
+source "$bin/../lib/gh-origin.sh"
+kendex_github_lane_bindings "$bin/../../programs" git
+export KENDEX_LANE_GH_DISPATCHER="$bin/gh"
+_kendex_github_lane_pinned_git() { "$KENDEX_LANE_REAL_PROGRAM" "$@"; }
+git() { _kendex_github_lane_pinned_git "$@"; }
+kendex_github_git "$@"

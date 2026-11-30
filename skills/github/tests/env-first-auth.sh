@@ -10,6 +10,9 @@ set -euo pipefail
 unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN KENDEX_GITHUB_VALIDATED_TOKEN
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/gh-stub.sh
+source "$TEST_DIR/lib/gh-stub.sh"
+gh_stub_isolate_auth
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TMP_ROOT"' EXIT

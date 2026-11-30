@@ -34,7 +34,8 @@ config.
 Confined local lanes use the launcher-projected App credential for GitHub
 HTTPS and SSH targets. The helper reads the issuer's current token when Git
 asks, and GitHub SSH targets use HTTPS. The command refuses without a token
-and disables ambient Git credentials and prompts on this route.
+and disables ambient Git credentials and prompts on this route. Git 2.46
+or newer is required for proactive authentication.
 EOF
 }
 
@@ -44,6 +45,11 @@ case "${1:-}" in
     exit 0
     ;;
 esac
+
+if kendex_github_lane_auth; then
+  kendex_github_git "$@"
+  exit $?
+fi
 
 WORK_DIR="$(kendex_github_git_work_dir_from_args "$@")"
 ENV_ROOT="$(cd "$WORK_DIR" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null || true)"

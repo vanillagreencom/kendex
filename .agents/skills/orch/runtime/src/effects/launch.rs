@@ -729,6 +729,19 @@ fn prepare_launch(
     for (name, value) in granted.env() {
         intent.env.insert(name, value);
     }
+    if granted.private_path().is_some() {
+        intent.env_remove.extend(
+            [
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "GH_BOT_TOKEN",
+                "GH_ENTERPRISE_TOKEN",
+                "GITHUB_ENTERPRISE_TOKEN",
+                crate::settings::LANE_GITHUB_TOKEN_FILE_KEY,
+            ]
+            .map(str::to_owned),
+        );
+    }
     intent.grants = Some(granted.grants.clone());
     let needs_project_version =
         harness == Harness::Claude && intent.env.contains_key(CLAUDE_PROJECT_NAME_VAR);
@@ -1185,8 +1198,8 @@ fn local_launch(
         Ok(context) => context,
         Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&e))),
     };
-    // The existing seat_view slot also holds the token's cleanup root on
-    // launches without a projected seat.
+    // The seat_view slot also holds the executable metadata on launches
+    // without a projected seat.
     let view = prep.granted.private_path();
     let launch_id = operation.intent_id().to_owned();
     if let Some(path) = view {

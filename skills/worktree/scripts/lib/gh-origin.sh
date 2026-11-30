@@ -18,14 +18,8 @@ kendex_github_cloud_host() { # HOST
 # configured keeps the forge identity through transport rewrites. effective
 # serves the offline resolver whose existing callers read the transport URL.
 kendex_github_origin_candidate() { # ROOT configured|effective
-  local root="$1" mode="$2" url="" host="" slug="" ssh_config="" line="" rc=0
-  local uri='^(https?|ssh|git)://([^/@]*@)?([A-Za-z0-9][A-Za-z0-9.-]*)(:[0-9]+)?/(.+)$'
-  local scp='^([^/@:]+@)?([A-Za-z0-9][A-Za-z0-9.-]*):([^/].*)$'
-  local hostname='^[A-Za-z0-9][A-Za-z0-9.-]*$'
-  local ipv4='^[0-9]+(\.[0-9]+){3}$'
-  local public_ssh='^([Ss][Ss][Hh]\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]$'
-  local operation="" absent="" scheme="" user="" port=""
-  local ssh_options=()
+  local root="$1" mode="$2" url="" rc=0
+  local operation="" absent=""
   case "$mode" in
     configured)
       operation='git config --get-all remote.origin.url'
@@ -46,7 +40,19 @@ kendex_github_origin_candidate() { # ROOT configured|effective
     printf '%s failed (exit %s): %s\n' "$operation" "$rc" "$url" >&2
     return 2
   fi
-  url="${url%%$'\n'*}"
+  kendex_github_url_candidate "${url%%$'\n'*}"
+}
+
+# Print the normalized identity of one selected Git URL.
+kendex_github_url_candidate() { # URL
+  local url="$1" host="" slug="" ssh_config="" line="" rc=0
+  local uri='^(https?|ssh|git)://([^/@]*@)?([A-Za-z0-9][A-Za-z0-9.-]*)(:[0-9]+)?/(.+)$'
+  local scp='^([^/@:]+@)?([A-Za-z0-9][A-Za-z0-9.-]*):([^/].*)$'
+  local hostname='^[A-Za-z0-9][A-Za-z0-9.-]*$'
+  local ipv4='^[0-9]+(\.[0-9]+){3}$'
+  local public_ssh='^([Ss][Ss][Hh]\.)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]$'
+  local scheme="" user="" port=""
+  local ssh_options=()
   if [[ "$url" =~ $uri ]]; then
     scheme="${BASH_REMATCH[1]}" host="${BASH_REMATCH[3]}" slug="${BASH_REMATCH[5]}"
     user="${BASH_REMATCH[2]}" port="${BASH_REMATCH[4]}"
@@ -94,6 +100,7 @@ kendex_github_origin_candidate() { # ROOT configured|effective
   # IP literals remain native Git destinations.
   [[ "$host" =~ $hostname && ! "$host" =~ $ipv4 ]] || return 1
   host="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$host")" || return 2
+  host="${host%.}"
   [[ "$host" != ssh.github.com ]] || host=github.com
   printf '%s/%s\n' "$host" "$slug"
 }

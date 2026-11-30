@@ -112,7 +112,11 @@ fn resolve(resolver: &Path, dir: &Path, function: &'static str) -> Result<String
                         kendex_github_apply_selected_auth_token user >/dev/null 2>&1 || true
                         kendex_github_sanitize_gh_env || exit 3
                     fi
-                    branch=$("$2" "$3") || exec git symbolic-ref refs/remotes/origin/HEAD
+                    branch=$("$2" "$3") || {
+                        status=$?
+                        if kendex_github_lane_auth && [ "$status" != 3 ]; then exit 3; fi
+                        exec git symbolic-ref refs/remotes/origin/HEAD
+                    }
                     printf 'refs/remotes/origin/%s\n' "$branch"
                 else
                     "$2" "$3"

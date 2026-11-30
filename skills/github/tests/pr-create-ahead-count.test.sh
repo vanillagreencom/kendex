@@ -11,6 +11,9 @@
 set -euo pipefail
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/gh-stub.sh
+source "$TEST_DIR/lib/gh-stub.sh"
+gh_stub_isolate_auth
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
 PR_CREATE="$REPO_ROOT/skills/github/scripts/commands/pr-create.sh"
 
