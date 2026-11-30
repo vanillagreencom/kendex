@@ -1708,6 +1708,9 @@ pub(super) fn launch_lane(
             if r.host().is_some() {
                 record["checkout"] = Value::String(r.mail_root.clone());
             }
+            if r.hosted() {
+                record[state::UNSTARTED] = Value::Bool(true);
+            }
             let own = r.own_obligation().map(serde_json::to_value).transpose()?;
             if let Some(obligation) = obligation.clone().or(own) {
                 record["obligation"] = obligation;
@@ -2581,6 +2584,7 @@ pub(super) fn record_launch_outcome(
                 record::set(lane, "mail_root_confirmed", true);
             }
             record::set(lane, "status", LaneStatus::Running.word());
+            record::delete(lane, state::UNSTARTED);
             sandbox_ended(lane);
             record::delete(lane, state::RESTART_CLOSED);
             record::set(lane, "running_at", at);
@@ -2625,24 +2629,27 @@ pub(super) fn record_launch_outcome(
                 .as_ref()
                 .is_some_and(|l| occupancy::identity_of(l).is_none());
             // The checkout a hosted launch's preparation wrote as its root
-            // is a placeholder until the host confirms one. A first launch
-            // that failed before its harness started leaves no session that
-            // wrote a box there, so the record keeps no root and its close
-            // reads none ([`Lane::launch_unstarted`]). A launch over a
-            // standing record (`relaunch`) keeps the placeholder: a session
-            // that ran under that record may have written a box its close
-            // must still read.
-            let unrooted = before.mail_host().is_some()
-                && !before.mail_root_confirmed
-                && selection.as_ref().is_some_and(|s| !s.relaunch)
-                && failed_before_harness(intent);
+            // is a placeholder until the host confirms one. Over a record no
+            // session has run under, a launch that failed before its
+            // harness started leaves no box there: the record keeps no root
+            // and its close reads none ([`Lane::launch_unstarted`]). Any
+            // other failure, a held launch a close settled included, ends
+            // the mark and keeps the placeholder the close reads pending.
+            let unstarted = before.unstarted()
+                && r.observation
+                    .as_ref()
+                    .and_then(|o| o.get(state::HARNESS_UNSTARTED))
+                    .and_then(Value::as_bool)
+                    == Some(true);
             let lane = lane_doc_mut(path, doc, index)?;
             record::set(lane, "status", LaneStatus::Stopped.word());
             if pane_gone && pane_only {
                 record::set(lane, "launch", Value::Null);
             }
-            if unrooted {
+            if unstarted {
                 record::set(lane, "mail_root", Value::Null);
+            } else {
+                record::delete(lane, state::UNSTARTED);
             }
             if r.observation
                 .as_ref()
@@ -2668,33 +2675,6 @@ pub(super) fn record_launch_outcome(
         Outcome::NotStarted => {}
     }
     Ok(())
-}
-
-/// Whether a hosted launch's failure is its own answer at a phase before
-/// any harness on its host: no hold before it (`not-started`), and its last
-/// recorded phase none, or its provider's `start` or `create` asked. A
-/// launch held at such a step with its answer lost (`<step>-unknown`),
-/// which a close settles `failed`, keeps its pending root: that close reads
-/// the box `unread` with `root-pending`, as for any pending root. A window opening
-/// or the detached harness's start (`host-exec`) may have run a harness.
-fn failed_before_harness(intent: &Intent) -> bool {
-    if intent.outcome != Outcome::NotStarted {
-        return false;
-    }
-    match intent.phase.as_ref() {
-        None => true,
-        Some(Phase::Preparing { step, .. }) => {
-            step == state::HOST_START || step == state::HOST_CREATE
-        }
-        Some(
-            Phase::Opening { .. }
-            | Phase::WindowOpened { .. }
-            | Phase::Delivering { .. }
-            | Phase::Delivered { .. }
-            | Phase::IdentityRead { .. }
-            | Phase::CloudCreate { .. },
-        ) => false,
-    }
 }
 
 /// The one write of a lane record's native session: the launch's confirm

@@ -915,28 +915,55 @@ impl Lane {
             && self.extra.get(SANDBOX).and_then(Value::as_str) != Some(STANDING)
     }
 
-    /// Whether the lane's box is in a sandbox a park stopped, holding
-    /// nothing the park did not read: a parked record, one that owes a park,
-    /// or a failed relaunch from a park ([`Self::park_unresumed`]). Such a
-    /// sandbox answers no read.
-    pub fn mail_parked(&self) -> bool {
-        self.status == LaneStatus::Parked
-            || self.extra.contains_key(PARK_OWED)
-            || self.park_unresumed()
+    /// What a close reads of the lane's box before the provider's close
+    /// takes its sandbox: the one judgement the close's ask read and its
+    /// last-mail read both take ([`CloseMail`]).
+    pub fn close_mail(&self) -> CloseMail {
+        if self.status == LaneStatus::Parked || self.park_unresumed() || self.launch_unstarted() {
+            CloseMail::Unread
+        } else if self.extra.contains_key(PARK_OWED) {
+            CloseMail::AsksOnly
+        } else {
+            CloseMail::Read
+        }
     }
 
-    /// Whether the lane is a hosted launch that failed before its harness
-    /// started, with no session confirmed under the record since: `stopped`
-    /// with no mail root and no `running_at`. A confirm writes `running_at`,
-    /// and a launch's preparation writes a root that only such a failure
-    /// clears. No session ran to write its box, so a close reads none, and
-    /// the provider's close settles its sandbox.
-    pub fn launch_unstarted(&self) -> bool {
-        self.status == LaneStatus::Stopped
-            && self.mail_host().is_some()
-            && self.mail_root.is_none()
-            && self.running_at.is_none()
+    /// Whether no session has run under the record, and the sandbox a
+    /// close settles is one the record's own launches asked for
+    /// ([`UNSTARTED`]).
+    pub fn unstarted(&self) -> bool {
+        self.extra.get(UNSTARTED).and_then(Value::as_bool) == Some(true)
     }
+
+    /// Whether the lane is a `stopped` record no session has run under
+    /// ([`Self::unstarted`]): its launches failed before any harness
+    /// started, so no session wrote a box, and the provider's close settles
+    /// its sandbox. The mark, not the record's `mail_root` or `running_at`,
+    /// says so: a confirmed launch whose host named no root also leaves
+    /// `mail_root` null, and every launch's preparation empties
+    /// `running_at`.
+    pub fn launch_unstarted(&self) -> bool {
+        self.status == LaneStatus::Stopped && self.unstarted()
+    }
+}
+
+/// What a close reads of a hosted lane's box before the provider's close
+/// takes its sandbox ([`Lane::close_mail`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseMail {
+    /// Its asks, an unanswered one refusing the close of an open item, and
+    /// its mail past the watch's cursor.
+    Read,
+    /// Its asks alone: a record that owes a park ([`PARK_OWED`]). The
+    /// park's sandbox stop failed, so the sandbox stands and an ask still
+    /// unanswered reads; its mail past the cursor is the park's, which read
+    /// it when the mark was written.
+    AsksOnly,
+    /// Nothing. A parked record and a failed relaunch from a park
+    /// ([`Lane::park_unresumed`]) have a sandbox the park stopped, which
+    /// answers no read and holds nothing the park did not read. A record no
+    /// session ran under ([`Lane::launch_unstarted`]) has no box.
+    Unread,
 }
 
 /// What the tracker judged the lane's item: shipped, or ended any other
@@ -1004,15 +1031,19 @@ pub const HOST_ABSENT: &str = "host-absent";
 pub const SANDBOX: &str = "sandbox";
 pub const STANDING: &str = "standing";
 
-/// The preparation steps a launch records as its intent's phase before
-/// asking (`Phase::Preparing`), each read as `<step>-unknown` where its
-/// answer is lost. A hosted launch that fails at `host-start` or
-/// `host-create` started no harness on its host.
-pub const HOST_START: &str = "host-start";
-pub const HOST_CREATE: &str = "host-create";
-pub const HOST_EXEC: &str = "host-exec";
-pub const WORKTREE_CREATE: &str = "worktree-create";
-pub const WORKTREE_PUSH: &str = "worktree-push";
+/// The lane field `true` where no session has run under a hosted record
+/// and the sandbox a close settles is one the record's own launches asked
+/// for. A first hosted launch writes it, a relaunch's preparation keeps it,
+/// and a confirmed launch removes it. A failed launch keeps it only where
+/// its effect reports [`HARNESS_UNSTARTED`], and then empties the pending
+/// `mail_root`; any other failure removes it.
+pub const UNSTARTED: &str = "unstarted";
+
+/// The launch outcome's member `true` where a hosted launch failed before it
+/// asked for its harness's start, on no answer that names another holder of
+/// the item (`item-owned`, `host-create-busy`). A launch held with a step's
+/// answer lost, which a close settles `failed`, carries none.
+pub const HARNESS_UNSTARTED: &str = "harness_unstarted";
 
 /// The lane field holding the wait a park asked for whose sandbox stop has
 /// not confirmed: a stopped lane whose sandbox stands because its park

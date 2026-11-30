@@ -11069,31 +11069,63 @@ fn a_part_way_hosted_relaunch_keeps_its_slot_until_a_close_confirms_its_sandbox_
 
 /// A hosted launch whose create the provider refused started no harness:
 /// its full close reads no box, and confirms with the provider's close
-/// whether the provider still lists the stopped sandbox or lists none. A
-/// relaunch over a record an earlier session confirmed under is not one:
-/// that session's box is still read, so a box that does not read beside a
-/// sandbox still listed refuses the close.
+/// whether the provider still lists the stopped sandbox or lists none, a
+/// retry over that record refused the same way included. A relaunch over a
+/// record an earlier session confirmed under is not one: that session's box
+/// is still read, so a box that does not read beside a sandbox still listed
+/// refuses the close. Nor is a create refused `item-owned`: the sandbox the
+/// provider lists may be another session's, so the close reads its box and
+/// never asks the provider's close.
 #[test]
 fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_ran() {
     const STOPPED: &str = "o/r/KEN-H\tstopped\t-\tlane.example\n";
-    for (case, ran_before, list, closes) in [
+    const RUNNING: &str = "o/r/KEN-H\trunning\t-\tlane.example\n";
+    let refused = || json!({"exit": 1, "stderr": "lane-host-ssh: create-failed item=KEN-H\n"});
+    let owned = || json!({"exit": 75});
+    // Each create in launch order, whether it asks `--relaunch`.
+    for (case, confirmed_before, creates, list, closes) in [
         (
             "first launch, its stopped sandbox listed",
             false,
+            vec![(false, refused())],
             STOPPED,
             true,
         ),
-        ("first launch, no sandbox listed", false, "", true),
-        ("relaunch after a confirmed launch", true, STOPPED, false),
+        (
+            "first launch, no sandbox listed",
+            false,
+            vec![(false, refused())],
+            "",
+            true,
+        ),
+        (
+            "a retry over a refused first launch, refused again",
+            false,
+            vec![(false, refused()), (true, refused())],
+            STOPPED,
+            true,
+        ),
+        (
+            "relaunch after a confirmed launch",
+            true,
+            vec![(true, refused())],
+            STOPPED,
+            false,
+        ),
+        (
+            "first launch, its create refused item-owned",
+            false,
+            vec![(false, owned())],
+            RUNNING,
+            false,
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
         let world = HostedLaunch::new(&server, dir.path(), record);
         let account = world.runner.state_dir().display().to_string();
-        let mut create =
-            format!("create --item KEN-H --repo o/r --harness claude --account {account}");
-        if ran_before {
+        if confirmed_before {
             let mut fleet = world.runner.fleet();
             let mut prior = lane("KEN-H", "stopped", &world.runner, Value::Null);
             prior["host"] = json!(world.provider());
@@ -11105,43 +11137,42 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
             prior["running_at"] = json!("2026-01-29T15:21:00Z");
             fleet["lanes"] = json!([prior]);
             world.runner.write_fleet(&fleet);
-            create.push_str(" --relaunch");
         }
         let fixture = world.scripts.join("lane-host.json");
         let mut answers: Value =
             serde_json::from_str(&std::fs::read_to_string(&fixture).unwrap()).unwrap();
-        answers[create] = json!({"exit": 1, "stderr": "lane-host-ssh: create-failed item=KEN-H\n"});
+        for (relaunch, answer) in &creates {
+            let flag = if *relaunch { " --relaunch" } else { "" };
+            answers[format!(
+                "create --item KEN-H --repo o/r --harness claude --account {account}{flag}"
+            )] = answer.clone();
+        }
         answers["close --item KEN-H"] = json!({"stdout": "kept=none\n"});
         answers["list"] = json!({ "stdout": list });
         std::fs::write(&fixture, serde_json::to_string(&answers).unwrap()).unwrap();
-        let launch = effect_report(&world.runner.op_fleet(&world.request()));
-        assert_eq!(launch["intent"]["outcome"], "failed", "{case}: {launch}");
+        for _ in &creates {
+            let launch = effect_report(&world.runner.op_fleet(&world.request()));
+            assert_eq!(launch["intent"]["outcome"], "failed", "{case}: {launch}");
+        }
         let fleet = world.runner.fleet();
         let failed = &fleet["lanes"][0];
         assert_eq!(failed["status"], "stopped", "{case}");
-        // A first launch's failed create keeps no root; a relaunch keeps
-        // the pending checkout an earlier session's box may sit under.
-        assert_eq!(
-            failed["mail_root"].is_null(),
-            !ran_before,
-            "{case}: {failed}"
-        );
+        // A launch that started no harness under a record no session ran
+        // under keeps no root; any other keeps its pending checkout.
+        assert_eq!(failed["mail_root"].is_null(), closes, "{case}: {failed}");
         let closed = reply(
             &world
                 .runner
                 .op_fleet(&json!({"op": "close-lane", "item": "KEN-H"})),
         );
+        let provider_closed = world
+            .calls()
+            .iter()
+            .any(|c| c.ends_with(" close --item KEN-H"));
         if closes {
             assert_eq!(closed["result"]["word"], "closed", "{case}: {closed}");
             assert_eq!(world.runner.fleet()["lanes"][0]["status"], "done", "{case}");
-            assert!(
-                world
-                    .calls()
-                    .iter()
-                    .any(|c| c.ends_with(" close --item KEN-H")),
-                "{case}: the provider's close: {:?}",
-                world.calls()
-            );
+            assert!(provider_closed, "{case}: {:?}", world.calls());
         } else {
             assert_eq!(
                 closed["refusal"]["key"], "mail-read-failed",
@@ -11152,6 +11183,7 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
                 "stopped",
                 "{case}"
             );
+            assert!(!provider_closed, "{case}: {:?}", world.calls());
         }
     }
 }
