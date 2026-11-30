@@ -2412,7 +2412,7 @@ fn terminal_close_retries_supersession_after_completion_writes_done() {
                 r#"#!/bin/bash
 set -eu
 root=${{0%/*}}
-if [[ "$1 $2" == 'issues bulk-get' && -e "$root/tracker-unread" ]]; then
+if [[ "$1 ${{2-}}" == 'issues bulk-get' && -e "$root/tracker-unread" ]]; then
     echo tracker-refused >&2
     exit 1
 fi
@@ -2424,7 +2424,7 @@ if [[ '{mode}' == if-terminal && "$*" == 'issues bulk-get KEN-1 --format=raw' ]]
     fi
     touch "$root/precheck-read"
 fi
-if [[ "$1 $2 ${{3-}}" != 'issues complete {item}' ]]; then
+if [[ "$1 ${{2-}} ${{3-}}" != 'issues complete {item}' ]]; then
     exec "$root/linear" "$@"
 fi
 case "${{4-}}" in
@@ -2878,6 +2878,92 @@ fn the_heartbeat_slot_names_the_open_unblocked_items_no_lane_holds() {
         "KEN-2, in progress, is joined to a running lane: not owed: {:?}",
         inventory.owed.iter().map(|row| &row.id).collect::<Vec<_>>()
     );
+}
+
+/// The owed and Verifying reads take the team's state and label names from
+/// the linear package's role mapping: in a team that renamed them, its
+/// active, review and verification states and its outside-blocker label
+/// each read as their role, and the default names read as no role.
+#[test]
+fn renamed_lifecycle_states_and_the_blocked_label_read_through_the_providers_roles() {
+    let mut world = World::new();
+    std::fs::write(
+        world.dir.path().join("workflow-roles.env"),
+        "LINEAR_TEAM=kendex\nLINEAR_STATE_ACTIVE=Doing\nLINEAR_STATE_REVIEW='Under Review'\n\
+         LINEAR_STATE_VERIFYING=Checking\nLINEAR_LABEL_BLOCKED=waiting-outside\n",
+    )
+    .unwrap();
+    let at = "2026-08-16T00:00:00Z";
+    let labeled = |id: &str, label: &str| {
+        let mut row = item(id, at, "Todo", "unstarted", json!(2), &[]);
+        row["labels"] = json!([label]);
+        row
+    };
+    let items = vec![
+        item("KEN-1", at, "Doing", "started", json!(2), &[]),
+        item("KEN-2", at, "Under Review", "started", json!(2), &[]),
+        item("KEN-3", at, "Checking", "started", json!(2), &[]),
+        item("KEN-4", at, "In Progress", "started", json!(2), &[]),
+        item("KEN-5", at, "Verifying", "started", json!(2), &[]),
+        labeled("KEN-6", "waiting-outside"),
+        labeled("KEN-7", "blocked"),
+    ];
+    let nodes: Vec<Value> = items
+        .iter()
+        .map(|row| json!({"identifier": row["id"], "state": {"type": row["state_type"]}, "children": {"nodes": []}}))
+        .collect();
+    world.linear(
+        "statuses list",
+        json!({"body": [
+            {"name": "Doing", "type": "started"}, {"name": "Under Review", "type": "started"},
+            {"name": "Checking", "type": "started"}, {"name": "In Progress", "type": "started"},
+            {"name": "Verifying", "type": "started"}, {"name": "Todo", "type": "unstarted"},
+            {"name": "Done", "type": "completed"}
+        ]}),
+    );
+    world.linear("issues list", json!({"body": items}));
+    world.linear(
+        "issues bulk-get",
+        json!({"body": {"issues": {"nodes": nodes}}}),
+    );
+    let ctx = world.context(world.settings(&[]), None);
+    let shared = ctx.shared.clone();
+    let mut body = tracker::body(ctx);
+    pass(
+        &mut body,
+        &mut Baseline::default(),
+        &FakeClock::new(),
+        SINCE_EPOCH + 1000,
+    )
+    .unwrap();
+    let latest = shared.lock().unwrap();
+    let inventory = latest.tracker.as_ref().unwrap();
+    let owed: Vec<(&str, OwedState)> = inventory
+        .owed
+        .iter()
+        .map(|row| (row.id.as_str(), row.state))
+        .collect();
+    assert_eq!(
+        owed,
+        [
+            ("KEN-1", OwedState::InProgress),
+            ("KEN-2", OwedState::InReview),
+            ("KEN-7", OwedState::Todo),
+        ]
+    );
+    let verifying: Vec<&str> = inventory
+        .verifying
+        .iter()
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(verifying, ["KEN-3"]);
+    let label_held: Vec<&str> = inventory
+        .open
+        .iter()
+        .filter(|(_, hold)| **hold == OpenHold::Label)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert_eq!(label_held, ["KEN-6"]);
 }
 
 /// The heartbeat owes Todo and Backlog items that can start. It owes

@@ -3620,6 +3620,43 @@ fn a_keep_over_a_refused_full_close_is_refused_and_asks_no_provider_close() {
     );
 }
 
+/// A merged lane whose item stands in the team's verification state with
+/// no open box owes its boxes nothing, by the name the linear package's role
+/// mapping gives that state: the close reads no pull request (the `gh` on
+/// `PATH` answers none) and ends the lane.
+#[test]
+fn a_merged_item_in_the_teams_renamed_verification_state_closes_with_no_box_work() {
+    let mut fleet = Fleet::hosted(4);
+    let bin = fleet.state_dir().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh")).unwrap();
+    std::fs::write(bin.join("gh.json"), "{}").unwrap();
+    fleet
+        .env
+        .push(("PATH".to_owned(), tool_path(&[bin.as_path()])));
+    std::fs::write(
+        fleet.state_dir().join("workflow-roles.env"),
+        "LINEAR_TEAM=kendex\nLINEAR_STATE_VERIFYING=Checking\n",
+    )
+    .unwrap();
+    let reply = json!({
+        "issues bulk-get": {"body": {"issues": {"nodes": [
+            {"identifier": "KEN-1", "state": {"type": "started"}, "description": "", "children": {"nodes": []}}
+        ]}}},
+        "graphql BoxItem": {"body": {"issue": {"description": "", "state": {"name": "Checking", "type": "started"}}}},
+    });
+    std::fs::write(fleet.state_dir().join("linear.json"), reply.to_string()).unwrap();
+    fleet.write_lanes(vec![hosted_lane("KEN-1")]);
+    let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
+    assert_eq!(answer["result"]["word"], "closed", "{answer}");
+    assert_eq!(fleet.lane("KEN-1")["status"], "done", "{answer}");
+    assert!(
+        fleet.lines("bin/gh.log").is_empty(),
+        "no pull request read: {:?}",
+        fleet.lines("bin/gh.log")
+    );
+}
+
 /// A merged hosted lane whose clone left its host closes all the same: the
 /// shipped provider over a host holding no clone refuses `status` and
 /// `stop` `<verb>-unowned` with status 75 and answers its `close`
@@ -6634,6 +6671,49 @@ fn a_container_closes_only_when_its_children_end() {
             }
             _ => {}
         }
+    }
+}
+
+/// A container whose children all ended canceled is set to the canceled
+/// state by the name the linear package's role mapping gives the team.
+#[test]
+fn a_container_whose_children_all_canceled_takes_the_teams_canceled_state() {
+    for (case, roles, state) in [
+        ("default roles", None, "Canceled"),
+        (
+            "renamed",
+            Some("LINEAR_TEAM=kendex\nLINEAR_STATE_CANCELED=Dropped\n"),
+            "Dropped",
+        ),
+    ] {
+        let container = Container::new(
+            container_replies("started", json!([child("KEN-1", "canceled")]), false),
+            None,
+        );
+        if let Some(roles) = roles {
+            std::fs::write(
+                container.fleet.state_dir().join("workflow-roles.env"),
+                roles,
+            )
+            .unwrap();
+        }
+        let out = container.close("KEN-C");
+        assert_eq!(
+            stdout_of(&out),
+            "closed KEN-C\n",
+            "{case}: {}",
+            stderr(&out)
+        );
+        let updates: Vec<String> = container
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("issues update"))
+            .collect();
+        assert_eq!(
+            updates,
+            [format!("issues update KEN-C --state {state}")],
+            "{case}"
+        );
     }
 }
 

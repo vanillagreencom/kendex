@@ -9,7 +9,8 @@
 # absent; a key with no entry is a failed call (exit 1, as the CLI exits on
 # a refused request). A `done-when` read is the real linear CLI's own,
 # which parses a description and reads nothing, so the row
-# proves the runtime through the parser it ships with. Every call appends
+# proves the runtime through the parser it ships with. Every call but the
+# `workflow-roles` read below appends
 # its arguments to $LINEAR_FAKE_LOG, one line each, so a row can assert
 # what was read, in what batches, and what was not. With the two names
 # unset, the map and the log are `linear.json` and `linear.log` beside the
@@ -37,6 +38,21 @@ if [ "${0##*/}" = curl ]; then
   exit 0
 fi
 : "${LINEAR_FAKE_REPLIES:=$here/linear.json}"
+# The role names are the linear package's own mapping
+# (`lib/issue-validation.sh`, which `linear.sh workflow-roles` calls once
+# the project's settings are loaded): with LINEAR_TEAM blank its defaults,
+# and a row renames a role by planting `workflow-roles.env`, the settings
+# the mapping reads, beside the reply map. A local read, it stays out of the
+# log of tracker requests.
+if [ "${1:-}" = workflow-roles ]; then
+  roles="$(dirname "$LINEAR_FAKE_REPLIES")/workflow-roles.env"
+  LINEAR_TEAM=
+  if [ -f "$roles" ]; then set -a; . "$roles" || exit 65; set +a; fi
+  lib="$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")/../../../../../linear/scripts/lib"
+  . "$lib/issue-validation.sh" || exit 65
+  DEFAULT_TEAM=$LINEAR_TEAM linear_workflow_roles
+  exit
+fi
 : "${LINEAR_FAKE_LOG:=$here/linear.log}"
 printf '%s\n' "$*" >> "$LINEAR_FAKE_LOG"
 : "${LINEAR_FAKE_COMMENTS:=$(dirname "$LINEAR_FAKE_LOG")/linear-comments.jsonl}"

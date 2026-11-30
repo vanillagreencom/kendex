@@ -592,6 +592,47 @@ fn merged_review_is_reported_before_age_and_a_failed_probe_keeps_its_finding() {
     assert!(kinds(&report).contains(&("started-stale", "T-1")));
 }
 
+/// Reconciliation compares the review and verification states by the names
+/// the linear package's role mapping gives the team: in a team that renamed
+/// them, its review state with a merged pull request reads merged-in-review
+/// and its verification state is judged, while the default names are other
+/// started states, fresh and judged as neither.
+#[test]
+fn renamed_review_and_verification_states_reconcile_through_the_providers_roles() {
+    let proved = "## Done when\n- [x] proof\n  Evidence: tests";
+    let world = World::new(vec![
+        issue("T-1", "Awaiting Review", "started", "", None),
+        issue("T-2", "Checking", "started", proved, None),
+        issue("T-3", "In Review", "started", "", None),
+        issue("T-4", "Verifying", "started", proved, None),
+    ]);
+    fs::write(
+        world.dir.path().join("workflow-roles.env"),
+        "LINEAR_TEAM=T\nLINEAR_STATE_REVIEW='Awaiting Review'\nLINEAR_STATE_VERIFYING=Checking\n",
+    )
+    .unwrap();
+    let gh = world.dir.path().join("gh");
+    support::write_executable(
+        &gh,
+        "#!/bin/sh\necho '[{\"state\":\"MERGED\",\"mergedAt\":\"2026-10-01T00:00:00Z\",\"isCrossRepository\":false}]'\n",
+    );
+    let report = reconcile::run(
+        &world.settings(&[]),
+        Some(999999),
+        &[],
+        None,
+        Some(&gh),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        kinds(&report),
+        [("merged-in-review", "T-1"), ("verifying-empty", "T-2")],
+        "{report:?}"
+    );
+    assert_eq!(report.counts.items, 1);
+}
+
 fn release_item(id: &str) -> Value {
     issue(
         id,

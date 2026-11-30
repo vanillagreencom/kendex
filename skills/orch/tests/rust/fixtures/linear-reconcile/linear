@@ -2,6 +2,16 @@
 set -euo pipefail
 here="$(dirname "${BASH_SOURCE[0]}")"
 real="$(python3 -B -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve().parents[5] / "linear/scripts")' "${BASH_SOURCE[0]}")"
+if [[ "${1:-}" == workflow-roles ]]; then
+  # The linear package's own role mapping over the row's settings: with
+  # LINEAR_TEAM blank its defaults; a row's `workflow-roles.env` renames a
+  # role. A local read, it stays out of the call log.
+  LINEAR_TEAM=
+  if [[ -f "$here/workflow-roles.env" ]]; then set -a; source "$here/workflow-roles.env"; set +a; fi
+  source "$real/lib/issue-validation.sh"
+  DEFAULT_TEAM=$LINEAR_TEAM linear_workflow_roles
+  exit
+fi
 printf '%s\n' "$*" >>"$here/linear.log"
 if [[ "${1:-}" == done-when ]]; then
   # A row plants a failing dependency of the real parser under parser-path/.

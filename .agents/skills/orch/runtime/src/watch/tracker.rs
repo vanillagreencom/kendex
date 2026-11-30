@@ -152,16 +152,16 @@ pub enum OwedState {
 }
 
 impl OwedState {
-    /// A started state by the name orch gives it; work not yet begun by
-    /// its tracker type, since a team names its Backlog and Todo states as
-    /// it likes. Triage is the triage pass's, never owed.
-    fn of_item(name: &str, state_type: &str) -> Option<OwedState> {
-        match (state_type, name) {
-            ("backlog", _) => Some(OwedState::Backlog),
-            ("unstarted", _) => Some(OwedState::Todo),
-            (_, "In Progress") => Some(OwedState::InProgress),
-            (_, "In Review") => Some(OwedState::InReview),
-            (_, "Verifying") => Some(OwedState::Verifying),
+    /// Work not yet begun by its tracker type, since a team names its
+    /// Backlog and Todo states as it likes; a started state by the name the
+    /// team's roles give it. Triage is the triage pass's, never owed.
+    fn of_item(name: &str, state_type: &str, roles: &RoleStates) -> Option<OwedState> {
+        match state_type {
+            "backlog" => Some(OwedState::Backlog),
+            "unstarted" => Some(OwedState::Todo),
+            _ if name == roles.active => Some(OwedState::InProgress),
+            _ if name == roles.review => Some(OwedState::InReview),
+            _ if name == roles.verifying => Some(OwedState::Verifying),
             _ => None,
         }
     }
@@ -405,6 +405,14 @@ impl Linear<'_> {
         Ok(Answered::Value(output.stdout))
     }
 
+    /// The team's role names: a local read, so a quota receipt is no answer.
+    fn roles(&self) -> Result<WorkflowRoles> {
+        match self.json("workflow-roles", &WORKFLOW_ROLES)? {
+            Answered::Value(roles) => Ok(roles),
+            Answered::Quota(_) => Err(invalid("workflow-roles", "quota", "unexpected")),
+        }
+    }
+
     /// One call, its stdout decoded as `T`; an answer `T` cannot decode
     /// refuses `tracker-list-invalid`.
     fn json<T: DeserializeOwned>(&self, read: &'static str, args: &[&str]) -> Result<Answered<T>> {
@@ -421,6 +429,33 @@ impl Linear<'_> {
 }
 
 // --- the wire shapes ---------------------------------------------------------
+
+/// The linear package's `workflow-roles` read: the provider's settings
+/// alone, no tracker request.
+pub(crate) const WORKFLOW_ROLES: [&str; 1] = ["workflow-roles"];
+
+/// Its answer, the names the project's team gives each lifecycle state and
+/// workflow label. The provider owns the mapping; orch compares against the
+/// names it answers and keeps no copy.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct WorkflowRoles {
+    pub(crate) states: RoleStates,
+    pub(crate) labels: RoleLabels,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RoleStates {
+    pub(crate) active: String,
+    pub(crate) review: String,
+    pub(crate) verifying: String,
+    pub(crate) canceled: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RoleLabels {
+    /// The label for a blocker outside the tracker.
+    pub(crate) blocked: String,
+}
 
 /// `statuses list --format=safe`: `[{name, type}]`.
 #[derive(Debug, Deserialize)]
@@ -451,15 +486,12 @@ struct OpenItem {
     labels: Vec<String>,
 }
 
-/// The label for a blocker outside the tracker.
-const BLOCKED_LABEL: &str = "blocked";
-
 impl OpenItem {
     /// A relation that holds launch takes precedence over the label.
-    fn hold(&self) -> OpenHold {
+    fn hold(&self, blocked: &str) -> OpenHold {
         if !self.blocked_by_launch.is_empty() {
             OpenHold::Relation
-        } else if self.labels.iter().any(|l| l == BLOCKED_LABEL) {
+        } else if self.labels.iter().any(|l| l == blocked) {
             OpenHold::Label
         } else {
             OpenHold::Unblocked
@@ -1407,7 +1439,8 @@ fn read_list(
         .map(|(parent, _)| parent.as_str())
         .filter(|parent| !parent.is_empty())
         .collect();
-    let inventory = inventory_of(&items, &containers, &parents, fleet, read_at);
+    let roles = linear.roles()?;
+    let inventory = inventory_of(&items, &containers, &parents, &roles, fleet, read_at);
     Ok(Answered::Value((items, inventory)))
 }
 
@@ -1447,6 +1480,7 @@ fn inventory_of(
     items: &[OpenItem],
     containers: &BTreeSet<String>,
     parents: &BTreeSet<&str>,
+    roles: &WorkflowRoles,
     fleet: &FleetState,
     read_at: u64,
 ) -> TrackerInventory {
@@ -1456,13 +1490,13 @@ fn inventory_of(
     let mut verifying = Vec::new();
     let mut open = BTreeMap::new();
     for item in items.iter().filter(|item| !item.owner_ask) {
-        let hold = item.hold();
+        let hold = item.hold(&roles.labels.blocked);
         open.insert(item.id.clone(), hold);
         let container = containers.contains(&item.id);
         let state = if container {
             Some(OwedState::Verifying)
         } else {
-            OwedState::of_item(&item.state, &item.state_type)
+            OwedState::of_item(&item.state, &item.state_type, &roles.states)
         };
         let Some(state) = state else { continue };
         let priority = priority_word(&item.priority);
