@@ -1422,8 +1422,8 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// The projected room of one account on a window that can stop it: each
 /// plan window it spends and, for a launch, the 5-hour window, charged
 /// `S × burn`, one hour of burn per spender; the least room decides.
-/// `S` counts live lanes, seated controllers and the candidate for either
-/// kind of launch. Each is charged one hour, since a reading is retaken within
+/// `S` counts live lanes, the controller seats that will remain and the
+/// candidate for either kind of launch. Each is charged one hour, since a reading is retaken within
 /// the hour and a session charged to a weekly reset would wall an account
 /// with days of room; a controller hands over at its own mark, so it never
 /// runs to a far reset on one account. `burn` is the window's burn
@@ -1986,14 +1986,14 @@ impl PickAnswer {
 
 /// The seats from this machine's records and the provider's `seat=1`
 /// rows, and local lane charges from the fleet and recorded workers.
-/// Each launch charges those seats, the larger of the local and
-/// provider lane counts, and the candidate. A `cloud-session` host also
+/// Each launch charges the seats that will remain, the larger of the local
+/// and provider lane counts, and the candidate. A `cloud-session` host also
 /// supplies the accounts it may launch on.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FleetFacts {
     /// The controllers seated per canonical config dir ([`FleetFacts::seat`]).
     pub seats: BTreeMap<String, u32>,
-    /// The controllers other than the caller seated per canonical config dir.
+    /// The seats that remain for the caller's successor per canonical config dir.
     pub others: BTreeMap<String, u32>,
     pub charges: BTreeMap<String, u32>,
     /// The instant, as epoch seconds, each charged lane began spending on
@@ -2015,24 +2015,21 @@ impl FleetFacts {
     /// The seats from this machine's seat records, `local`, and the
     /// provider's `seat=1` rows among `rows`. An account counts each
     /// controller whose recorded harness holds it, and one where none is
-    /// recorded here and the provider marks it: the provider's mark names
-    /// no controller, and a controller this machine records is the one it
-    /// marks wherever one stands. The other controllers on an account are
-    /// those another seat record holds, and one the provider's mark names
-    /// where no seat is recorded here, but never the mark on the account
-    /// the caller's own seat names, which is the caller.
+    /// recorded here and the provider marks it. The mark names no
+    /// controller. If the caller's own seat is proved live, the mark on
+    /// that account is already covered by the local seats. A mark with no
+    /// held local seat remains charged when the caller is replaced.
     pub fn seat(&mut self, rows: &[AccountRow], local: &crate::group::Seats) {
-        let own = local.own.as_ref().map(|(account, _)| account);
-        let mut seats = local.others.clone();
+        let mut others = local.others.clone();
+        let mut seats = others.clone();
         if let Some((account, true)) = &local.own {
             *seats.entry(account.clone()).or_insert(0) += 1;
         }
-        let mut others = local.others.clone();
         for row in rows.iter().filter(|r| r.seat) {
-            if !seats.contains_key(&row.canon) && Some(&row.canon) != own {
+            if !seats.contains_key(&row.canon) {
+                seats.insert(row.canon.clone(), 1);
                 others.insert(row.canon.clone(), 1);
             }
-            seats.entry(row.canon.clone()).or_insert(1);
         }
         self.seats = seats;
         self.others = others;
@@ -2042,7 +2039,8 @@ impl FleetFacts {
 /// Judge one row for `req`: the one limit every pick, handoff mark and
 /// overseer mark is held to. The bound is the request's, or the setting,
 /// on every account. A lane or overseer launch charges the candidate plus
-/// every live lane and seated controller. The local lane count covers the
+/// every live lane and seated controller that will remain after launch.
+/// The local lane count covers the
 /// fleet and recorded workers. The provider's count covers all its
 /// repositories and can overlap the local count, so use the larger one.
 fn judge(
@@ -2083,11 +2081,14 @@ fn judge(
     };
     let wall = binding.as_ref().map(|b| b.pct);
     let pool = matches!(row.harness, Harness::Copilot | Harness::Pi);
-    let seats = if launch || (!req.for_overseer && !pool) {
-        facts.seats.get(&row.canon).copied().unwrap_or(0)
+    let seated = if launch && req.for_overseer {
+        facts.others.get(&row.canon)
+    } else if launch || (!req.for_overseer && !pool) {
+        facts.seats.get(&row.canon)
     } else {
-        0
+        None
     };
+    let seats = seated.copied().unwrap_or(0);
     let seat = seats > 0;
     let spending = u64::from(claims) + if launch { u64::from(seats) + 1 } else { 0 };
     let spenders = Spenders {

@@ -485,7 +485,7 @@ pub fn walk(
 /// The seats per account come from this machine's seat records and the
 /// provider's `seat=1` rows. Local lane charges come from this fleet's
 /// state and recorded workers. The judge charges either launch candidate
-/// alongside the seats and the larger of the local and provider lane
+/// alongside the seats that will remain and the larger of the local and provider lane
 /// counts. A missing provider count leaves the local charges in place.
 /// Every lane record
 /// charges its account while the occupancy reader proves its identity

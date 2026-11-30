@@ -1751,12 +1751,9 @@ fn an_overseers_choice_takes_an_account_another_controller_sits_on_where_it_has_
     }
 }
 
-/// The other controllers an overseer's choice charges: each another seat
-/// record holds while its harness runs, and one a provider's mark names on
-/// an account no seat here holds, but never the mark on the account the
-/// caller's own seat names, which is the caller. Once the other record's
-/// harness is gone its seat charges nothing, and the provider's mark on
-/// the free account is the one controller charged.
+/// A successor takes its live predecessor's seat. A lane charges every
+/// occupied seat. An unreadable seat stays charged, and an anonymous
+/// provider mark still counts after the local controller's process is gone.
 #[test]
 fn the_controllers_an_overseers_choice_charges_are_the_other_seats_and_marks() {
     let mut world = World::new(&[]);
@@ -1779,48 +1776,83 @@ fn the_controllers_an_overseers_choice_charges_are_the_other_seats_and_marks() {
         &other,
     )
     .unwrap();
-    let seats = group::seats(
-        &world.settings.account_state.get().unwrap(),
-        Some(&world.fleet_path()),
-        &process::still_runs,
-    )
-    .unwrap();
+    let account_state = world.settings.account_state.get().unwrap();
+    let live = |reader: &dyn Fn(&process::Identity) -> Reading<process::Identity>| {
+        group::seats(&account_state, Some(&world.fleet_path()), reader).unwrap()
+    };
+    let separate = live(&process::still_runs);
+    let gone = live(&|_| Reading::Gone);
+    let unread = live(&|_| Reading::Unreadable {
+        cause: "process-unreadable",
+    });
+    group::seat(&account_state, &elsewhere, &leader, &own).unwrap();
+    let shared = live(&process::still_runs);
     harness.kill().unwrap();
     harness.wait().unwrap();
-    assert_eq!(seats.others.len(), 1, "the other record's seat: {seats:?}");
-    let own_seat = seats
-        .own
-        .as_ref()
-        .map(|(account, _)| account.clone())
-        .unwrap();
-    let mut marked_own = measured("own", 50, 5);
-    marked_own["config_dir"] = json!(own_seat);
+
+    let mut marked_own = measured("own", 50, 85);
+    marked_own["config_dir"] = json!(own);
     marked_own["seat"] = json!(1);
     let mut marked_free = measured("free", 20, 5);
     marked_free["seat"] = json!(1);
     let rows = rows(&[marked_own, marked_free], &world.settings);
-    let mut facts = FleetFacts::default();
-    facts.seat(&rows, &seats);
-    let mut expected = seats.others.clone();
-    expected.insert(rows[1].canon.clone(), 1);
-    assert_eq!(facts.others, expected, "{seats:?}");
-    let gone = group::seats(
-        &world.settings.account_state.get().unwrap(),
-        Some(&world.fleet_path()),
-        &|_| Reading::Gone,
-    )
-    .unwrap();
-    assert!(
-        gone.others.is_empty(),
-        "a gone leader holds no seat: {gone:?}"
-    );
-    let mut facts = FleetFacts::default();
-    facts.seat(&rows, &gone);
-    assert_eq!(
-        facts.others,
-        [(rows[1].canon.clone(), 1)].into_iter().collect(),
-        "{gone:?}"
-    );
+    let settings = world.settings.accounts.get().unwrap();
+    let other = agent_runtime::accounts::wall::canon(&other);
+    let own = rows[0].canon.as_str();
+    let free = rows[1].canon.as_str();
+    let cases = [
+        (
+            "live",
+            separate,
+            vec![other.as_str(), free],
+            [2, 1],
+            [5, 10],
+        ),
+        ("shared", shared, vec![own, free], [3, 2], [0, 5]),
+        ("gone", gone, vec![own, free], [2, 2], [5, 5]),
+        (
+            "unread",
+            unread,
+            vec![other.as_str(), own, free],
+            [2, 2],
+            [5, 5],
+        ),
+    ];
+    for (case, seats, remaining, spending, headroom) in cases {
+        let mut facts = FleetFacts::default();
+        facts.seat(&rows, &seats);
+        for (index, for_overseer) in [false, true].into_iter().enumerate() {
+            let req = PickRequest {
+                for_overseer,
+                ..claude(None)
+            };
+            let record = accounts::judge_one(&rows[0], &req, &facts, &settings, now()).record();
+            assert_eq!(
+                record["projected_headroom_pct"],
+                json!(headroom[index]),
+                "{case} for_overseer={for_overseer}: {record}"
+            );
+            assert_eq!(
+                record["spending_sessions"],
+                json!(spending[index]),
+                "{case}: {record}"
+            );
+            let verdict = if headroom[index] > 5 {
+                "room"
+            } else {
+                "walled"
+            };
+            assert_eq!(record["verdict"], json!(verdict), "{case}: {record}");
+        }
+        assert_eq!(
+            facts.others,
+            remaining
+                .into_iter()
+                .map(|account| (account.to_owned(), 1))
+                .collect(),
+            "{case}: {seats:?}"
+        );
+    }
 }
 
 /// The account a Pi lane spends follows its model's provider, and

@@ -169,11 +169,10 @@ pub fn seat(account_state: &Path, record: &Path, leader: &Identity, account: &st
 /// them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Seats {
-    /// Per account, the seats of the other controllers whose harness
-    /// [`leader_holds`] it.
+    /// Per account, the seats that stay charged for a successor. An
+    /// unreadable identity stays charged, including the caller's.
     pub others: BTreeMap<String, u32>,
-    /// The account the caller's own seat names, whether or not its harness
-    /// still runs, and whether it holds it.
+    /// The account the caller's seat names and whether its identity is proved live.
     pub own: Option<(String, bool)>,
 }
 
@@ -194,10 +193,13 @@ pub fn seats(
     };
     let mut seats = Seats::default();
     for (name, leader, account) in accounted(&seats_dir(account_state))? {
-        let held = leader_holds(&leader, still_runs);
-        if own.as_deref() == Some(name.as_str()) {
-            seats.own = Some((account, held));
-        } else if held {
+        let own_seat = own.as_deref() == Some(name.as_str());
+        let reading = still_runs(&leader);
+        let replaceable = own_seat && matches!(reading, Reading::Live(_));
+        if own_seat {
+            seats.own = Some((account.clone(), replaceable));
+        }
+        if !replaceable && matches!(reading, Reading::Live(_) | Reading::Unreadable { .. }) {
             *seats.others.entry(account).or_insert(0) += 1;
         }
     }
