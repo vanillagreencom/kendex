@@ -70,7 +70,9 @@ fn project(home: &Path, siblings: &[Sibling]) -> PathBuf {
             "one",
         ],
     );
-    let project = home.join("dev/app");
+    // Joined by component: the answer's `file` is compared as text, and a
+    // `/` inside one component stays a `/` on Windows.
+    let project = home.join("dev").join("app");
     fs::create_dir_all(project.join(".claude")).expect("project folder");
     fs::write(project.join("kendex.toml"), manifest).expect("manifest");
     let fetched = kendex(home, &project, &["source", "refresh"]);
@@ -281,7 +283,7 @@ fn a_refused_set_names_its_reason_and_writes_nothing() {
                 project
             }
             World::HarnessOnly => {
-                let project = home.join("dev/app");
+                let project = home.join("dev").join("app");
                 fs::create_dir_all(project.join(".claude")).expect("project folder");
                 project
             }
