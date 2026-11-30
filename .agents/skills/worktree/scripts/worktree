@@ -1385,6 +1385,7 @@ parse_push_args() {
   PUSH_TO_BASE=""
   PUSH_CANDIDATE_HEAD=""
   PUSH_CANDIDATE_BASE=""
+  PUSH_ATTEMPT_FILE=""
   local arg_seen=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1392,6 +1393,12 @@ parse_push_args() {
       --no-rebase) PUSH_AUTO_REBASE=false; shift ;;
       --preserve-head) PUSH_PRESERVE_HEAD=true; shift ;;
       --prepare-base) PUSH_PREPARE_BASE=true; shift ;;
+      --record-attempt)
+        if [[ $# -lt 2 || "$2" != /* || -n "$PUSH_ATTEMPT_FILE" ]]; then
+          worktree_message push-attempt-path "${2:-missing}" "Pass one absolute path for the push attempt." >&2
+          return 1
+        fi
+        PUSH_ATTEMPT_FILE="$2"; shift 2 ;;
       --publish-candidate)
         if [[ -n "$PUSH_CANDIDATE_HEAD" || $# -lt 3 || ! "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ || ! "$3" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
           worktree_message push-candidate-identities "${2:-missing}" "Pass complete head and base commit identities once for candidate publication." >&2
@@ -1464,6 +1471,28 @@ parse_push_args() {
     fi
   fi
 }
+
+# The caller owns the attempt path. Publish the complete record before Git
+# starts so an interrupted caller can still read exactly what was sent.
+record_push_attempt() ( # FILE WT REMOTE REF HEAD LEASE BEFORE
+  local file="$1" urls="" url="" authority="" repositories="" scratch=""
+  urls="$(without_committed_settings git_with_github_https_auth -C "$2" remote get-url --push --all "$3" 2>/dev/null)" &&
+    [[ -n "$urls" ]] || return 1
+  while IFS= read -r url; do
+    if [[ "$url" == *://* ]]; then
+      authority="${url#*://}"
+      authority="${authority%%/*}"
+      if [[ "$authority" == *@* && ( "$url" != ssh://* || "${authority%@*}" == *:* ) ]]; then
+        # The repository identity needs the host and path, not URL credentials.
+        url="${url%%://*}://${authority##*@}${url#*://"$authority"}"
+      fi
+    fi
+    repositories="${repositories:+$repositories$'\n'}$url"
+  done <<<"$urls"
+  scratch="$(mktemp "$file.XXXXXX")" || return 1
+  trap 'rm -f -- "$scratch"' EXIT
+  printf '%s\0' "$repositories" "$4" "$5" "$6" "$7" "$$" >"$scratch" && mv -f -- "$scratch" "$file"
+)
 
 # One path segment in the alphabet an issue ID is spelled in: a name composed
 # under the worktree base dir that cannot climb out of it or name a subtree.
@@ -5576,6 +5605,17 @@ case "${1:-}" in
     PUSH_OUTPUT=""
     PUSH_TARGET="${CURRENT_BRANCH:-HEAD}"
     [[ -z "$PUSH_TO_BASE" ]] || PUSH_TARGET="$DEFAULT_BRANCH"
+    if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
+      SEND_HEAD="$(git -C "$WT_PATH" rev-parse --verify "${PUSH_REF%%:*}")" || exit 1
+      SEND_REF="refs/heads/$PUSH_TARGET"
+      if [[ -z "$CURRENT_BRANCH" ]] || ! record_push_attempt "$PUSH_ATTEMPT_FILE" "$WT_PATH" "$REMOTE" "$SEND_REF" \
+          "$SEND_HEAD" "${PUSH_LEASE[0]-}" "$PUSH_TO_BASE"; then
+        worktree_message push-attempt-unrecorded "$PUSH_TARGET" "Could not record the push attempt before transport." >&2
+        exit 1
+      fi
+      PUSH_REF="$SEND_HEAD:$SEND_REF"
+      PUSH_UPSTREAM_ARGS=()
+    fi
     # Capture Git's vendor text so a failed push can emit its stable record
     # first. A successful push is defined by its exit status and stays quiet.
     if ! PUSH_OUTPUT="$(
@@ -5599,10 +5639,10 @@ case "${1:-}" in
     if [[ "$(restack_state_get "$WT_PATH" branch)" == "$CURRENT_BRANCH" ]]; then
       clear_restack_push_authorization "$WT_PATH"
     fi
-    if [[ -n "$PUSH_CANDIDATE_HEAD" && -n "$SET_UPSTREAM" ]]; then
+    if [[ ( -n "$PUSH_CANDIDATE_HEAD" || -n "$PUSH_ATTEMPT_FILE" ) && -n "$SET_UPSTREAM" && -z "$PUSH_TO_BASE" ]]; then
       if ! git -C "$WT_PATH" config "branch.$CURRENT_BRANCH.remote" "$REMOTE" ||
          ! git -C "$WT_PATH" config "branch.$CURRENT_BRANCH.merge" "refs/heads/$CURRENT_BRANCH"; then
-        worktree_message push-candidate-tracking-failed "$REMOTE/$CURRENT_BRANCH" "The candidate was published, but Git tracking setup failed. Repair the branch tracking configuration." >&2
+        worktree_message push-candidate-tracking-failed "$REMOTE/$CURRENT_BRANCH" "The commit was published, but Git tracking setup failed. Repair the branch tracking configuration." >&2
         exit 1
       fi
     fi

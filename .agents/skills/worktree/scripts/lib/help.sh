@@ -685,6 +685,11 @@ An existing rewrite authorization permits a non-fast-forward update only
 under its exact saved remote lease. Without that authorization Git requires
 a fast-forward or an absent branch. This form takes no other push options.
 
+Managed publication can pass --record-attempt FILE with an absolute path.
+Before transport, worktree writes the push URLs without credentials, destination ref, source
+commit, Git lease, prepared base and publisher PID as NUL-terminated fields.
+A failed record write prevents the send. Git still runs its pre-push hook.
+
 Candidate publication: --publish-candidate takes complete commit identities.
 HEAD_OID must be the current head of a materialized non-default item branch.
 BASE_OID must equal the freshly fetched origin/<default> commit and already

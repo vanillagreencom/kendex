@@ -253,6 +253,8 @@ impl Repo {
     /// A `git` ahead of the real one whose `push` the row decides: `fail`
     /// refuses the transport as an unreachable remote does, `kill` ends the
     /// worktree skill's process with a signal so the push's answer is lost.
+    /// `land-and-kill` and `land-and-fail` first let Git publish. The latter
+    /// exits numerically and leaves the remote unreadable until the retry.
     fn planted_git(&self, behaviour: &str) -> String {
         let bin = self.root.join(format!("bin-{behaviour}"));
         fs::create_dir_all(&bin).unwrap();
@@ -265,16 +267,24 @@ impl Repo {
         )
         .trim()
         .to_owned();
+        // No `--`: dash's `kill` reads it as a process number and refuses.
+        let kill = "pg=$(ps -o pgid= -p $$ | tr -d ' '); kill -KILL -$pg; exit 128";
         let act = match behaviour {
-            "fail" => "printf 'fatal: fixture transport down\\n' >&2; exit 128",
-            // No `--`: dash's `kill` reads it as a process number and refuses.
-            "kill" => "pg=$(ps -o pgid= -p $$ | tr -d ' '); kill -KILL -$pg; exit 128",
+            "fail" => "printf 'fatal: fixture transport down\\n' >&2; exit 128".to_owned(),
+            "kill" => kill.to_owned(),
+            "land-and-kill" => format!("'{real}' \"$@\" || exit $?; {kill}"),
+            "land-and-fail" => format!("'{real}' \"$@\" || exit $?; exit 128"),
             _ => unreachable!(),
+        };
+        let unread = if behaviour == "land-and-fail" {
+            "[ \"$a\" != ls-remote ] || exit 128;"
+        } else {
+            ""
         };
         write_executable(
             &bin.join("git"),
             format!(
-                "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = push ] && [ -e '{flag}' ]; then {act}; fi; done\nexec '{real}' \"$@\"\n",
+                "#!/bin/sh\nif [ -e '{flag}' ]; then\nfor a in \"$@\"; do {unread} if [ \"$a\" = push ]; then {act}; fi; done\nfi\nexec '{real}' \"$@\"\n",
                 flag = self.root.join(format!("{behaviour}.on")).display()
             ),
         );
@@ -1966,7 +1976,7 @@ mod push {
         assert_eq!(result(&lost)["push"]["status"], "unknown");
         let path = repo.planted_git("fail");
         let refused = result(&push(&path));
-        assert_eq!(refused["previous"], "confirmed");
+        assert_eq!(refused["previous"], "not-landed");
         assert_eq!(refused["push"]["status"], "failed");
         assert_eq!(repo.remote("ken-1"), original);
         assert_eq!(
@@ -2005,6 +2015,18 @@ mod push {
             &repo.head()[..7],
             "the rewrite's map is reconciled"
         );
+        let base = repo.remote("main");
+        git(
+            &repo.main,
+            &["push", "origin", &format!("{base}:refs/heads/ken-1")],
+        );
+        let ambiguous = repo.push("branch");
+        assert_eq!(
+            refusal(&ambiguous),
+            "orch-runtime: push-attempt-unsettled cause=remote-moved"
+        );
+        assert_eq!(repo.read()["push_attempt"], record["push_attempt"]);
+        git(&repo.main, &["push", "origin", ":refs/heads/ken-1"]);
         repo.lift("kill");
         let out = repo.op_env(
             "KEN-1",
@@ -2018,6 +2040,67 @@ mod push {
         );
         assert_eq!(repo.read()["push_attempt"]["state"], "confirmed");
         assert_eq!(repo.remote("ken-1"), repo.head());
+    }
+
+    #[test]
+    fn retry_settles_the_recorded_send_after_the_checkout_rebases_again() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        let lease = repo.head();
+        assert_eq!(exit(&repo.push("branch")), Some(0));
+        repo.advance("moved");
+        let request = json!({"op": "record-push", "mode": "branch", "worktree": repo.wt});
+        let path = repo.planted_git("land-and-kill");
+        let lost = result(&repo.op_env("KEN-1", &request, &[("PATH", &path)]));
+        assert_eq!(lost["push"]["status"], "unknown");
+        let sent = repo.head();
+        assert_ne!(sent, lease);
+        assert_eq!(repo.remote("ken-1"), sent);
+        let base = repo.advance("moved-again");
+        git(&repo.wt, &["rebase", &base]);
+        assert_ne!(repo.head(), sent);
+        let other = repo.root.join("other.git");
+        git(&repo.root, &["init", "--bare", other.to_str().unwrap()]);
+        git(
+            &repo.wt,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                other.to_str().unwrap(),
+            ],
+        );
+        let fail = repo.planted_git("fail");
+        let attempt = repo.read()["push_attempt"].clone();
+        let retry = result(&repo.op_env("KEN-1", &request, &[("PATH", &fail)]));
+        assert_eq!(retry["previous"], "confirmed");
+        assert_eq!(attempt["state"], "attempted");
+        assert_eq!(attempt["send"]["head"], sent);
+        assert_eq!(attempt["send"]["lease"], lease);
+        assert_eq!(attempt["send"]["ref"], "refs/heads/ken-1");
+        assert_eq!(
+            attempt["send"]["repositories"],
+            json!([repo.root.join("origin.git")])
+        );
+        assert_eq!(repo.remote("ken-1"), sent);
+    }
+
+    #[test]
+    fn a_numeric_transport_failure_with_no_remote_read_stays_attempted() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        let path = repo.planted_git("land-and-fail");
+        let request = json!({"op": "record-push", "mode": "branch", "worktree": repo.wt});
+        let lost = repo.op_env("KEN-1", &request, &[("PATH", &path)]);
+        assert_eq!(exit(&lost), Some(75));
+        assert_eq!(result(&lost)["push"]["status"], "unknown");
+        assert_eq!(repo.read()["push_attempt"]["state"], "attempted");
+        assert_eq!(repo.remote("ken-1"), repo.head());
+        repo.lift("land-and-fail");
+        let retry = result(&repo.op_env("KEN-1", &request, &[("PATH", &path)]));
+        assert_eq!(retry["previous"], "confirmed");
+        assert_eq!(repo.read()["push_attempt"]["state"], "confirmed");
     }
 }
 

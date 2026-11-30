@@ -11,10 +11,10 @@
 //! `record-push` alone: a direct `git push` passes it.
 //!
 //! The push's answer is read three-valued: a push that never started pushed
-//! nothing; one that answered has its status; one whose answer was lost
-//! (its bound passed, a signal ended it) may have landed, so its
-//! `push_attempt`, written before the start, stays `attempted` and the next
-//! call settles it from the remote before it pushes again.
+//! nothing; a receipt or explicit refusal gives a verdict. A lost answer
+//! can follow a signal, a timeout or a generic Git failure. The pre-send
+//! receipt binds that attempt to the repository, ref, OID and lease until
+//! a remote read can settle it.
 use agent_runtime::record::{self, Document, Locking};
 use std::collections::BTreeSet;
 use std::fs;
@@ -222,18 +222,27 @@ fn valid_item(item: &str) -> bool {
 
 /// `git -C dir args` through the one runner: its stdout, or `Err` with the
 /// first line of its stderr where it did not succeed.
+fn git(dir: &Path, operation: &'static str, args: &[&str]) -> std::result::Result<String, String> {
+    git_using(dir, Path::new("git"), operation, args)
+}
+
 #[allow(
     clippy::disallowed_methods,
-    reason = "the push's reads of the worktree's repository through the one runner: they act on nothing"
+    reason = "read-only Git probes use the one runner"
 )]
-fn git(dir: &Path, operation: &'static str, args: &[&str]) -> std::result::Result<String, String> {
+fn git_using(
+    dir: &Path,
+    executable: &Path,
+    operation: &'static str,
+    args: &[&str],
+) -> std::result::Result<String, String> {
     let dir = dir.display().to_string();
     let mut argv = vec!["-C", dir.as_str()];
     argv.extend_from_slice(args);
     let out = host::run_tagged_in(
         TAG,
         "git",
-        Path::new("git"),
+        executable,
         operation,
         &argv,
         Place::default(),
@@ -1096,8 +1105,96 @@ fn mark_attempt(
     )
 }
 
-/// A push an earlier call left `attempted` is settled before a second one:
-/// it landed where the remote holds the commit it would have published.
+#[derive(Serialize, Deserialize)]
+struct SendIdentity {
+    repositories: Vec<String>,
+    #[serde(rename = "ref")]
+    reference: String,
+    head: String,
+    lease: Option<String>,
+    before: String,
+    publisher: u32,
+}
+
+impl SendIdentity {
+    fn read(path: &Path) -> Result<Option<Self>> {
+        let bytes = match fs::read_to_string(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(agent_runtime::Error::io("push-attempt-read", path, e).into()),
+        };
+        let fields: Vec<_> = bytes.split('\0').collect();
+        let [repositories, reference, head, lease, before, publisher, ""] = fields.as_slice()
+        else {
+            return Err(unsettled("invalid-receipt"));
+        };
+        Ok(Some(Self {
+            repositories: repositories.lines().map(str::to_owned).collect(),
+            reference: (*reference).to_owned(),
+            head: (*head).to_owned(),
+            lease: lease
+                .strip_prefix(&format!("--force-with-lease={reference}:"))
+                .map(str::to_owned),
+            before: (*before).to_owned(),
+            publisher: publisher
+                .parse()
+                .map_err(|_| unsettled("invalid-publisher"))?,
+        }))
+    }
+
+    /// A third OID leaves open whether the push landed and was then replaced.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a dead caller can leave its Git group running"
+    )]
+    fn landed(&self, worktree: &Path, auth: &Path) -> Result<bool> {
+        let processes = agent_runtime::process::table().map_err(|e| unsettled(e.cause))?;
+        if processes.iter().any(|row| row.pgrp == self.publisher) {
+            return Err(unsettled("publisher-running"));
+        }
+        let expected = self.lease.as_deref().unwrap_or(&self.before);
+        let mut status = None;
+        for repository in &self.repositories {
+            let remote = git_using(
+                worktree,
+                auth,
+                "ls-remote",
+                &["ls-remote", "--refs", "--", repository, &self.reference],
+            )
+            .map_err(|_| unsettled("remote-unreadable"))?;
+            let oid = remote
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .find(|(_, reference)| *reference == self.reference)
+                .map_or("", |(oid, _)| oid);
+            let landed = oid == self.head;
+            if !landed && oid != expected {
+                return Err(unsettled("remote-moved"));
+            }
+            if status
+                .replace(landed)
+                .is_some_and(|previous| previous != landed)
+            {
+                return Err(unsettled("partial-publication"));
+            }
+        }
+        status.ok_or_else(|| unsettled("missing-repository"))
+    }
+
+    fn delivery(&self, env: &Env) -> Receipt {
+        Receipt {
+            base: self.reference.trim_start_matches("refs/heads/").into(),
+            before: self.before.clone(),
+            commit: self.head.clone(),
+            at: Some(env.iso()),
+        }
+    }
+}
+
+fn unsettled(cause: &str) -> Error {
+    refuse("push-attempt-unsettled", &[("cause", cause)])
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the settle's read of the item's attempt record before its transition"
@@ -1105,9 +1202,9 @@ fn mark_attempt(
 fn settle(
     path: &Path,
     worktree: &Path,
-    published: &str,
+    auth: &Path,
     locking: Locking,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, SendIdentity)>> {
     let Some(snapshot) = state::load(path)? else {
         return Ok(None);
     };
@@ -1117,23 +1214,32 @@ fn settle(
     if attempt["state"] != "attempted" {
         return Ok(None);
     }
-    let remote = git(
-        worktree,
-        "ls-remote",
-        &["ls-remote", "origin", "refs/heads/*"],
-    )
-    .map_err(|cause| refuse("push-attempt-unsettled", &[("cause", &cause)]))?;
-    let landed = remote
-        .lines()
-        .any(|l| l.split('\t').next() == Some(published));
+    let send = if let Some(send) = attempt.get("send") {
+        serde_json::from_value::<SendIdentity>(send.clone())
+            .map_err(|_| unsettled("invalid-record"))?
+    } else {
+        let receipt = attempt["receipt"]
+            .as_str()
+            .ok_or_else(|| unsettled("legacy-attempt"))?;
+        if !valid_item(receipt) {
+            return Err(unsettled("invalid-receipt-path"));
+        }
+        SendIdentity::read(&path.with_file_name(receipt))?
+            .ok_or_else(|| unsettled("missing-receipt"))?
+    };
+    let landed = send.landed(worktree, auth)?;
     let word = if landed { "confirmed" } else { "not-landed" };
     let mut settled = attempt.clone();
     settled["state"] = json!(word);
     settled["settled_from"] = json!("remote");
-    // This read finds the SHA on any branch. The retry below owns the
-    // publication receipt and is what can clear the landing.
-    mark_attempt(path, Some(settled), None, locking)?;
-    Ok(Some(word.to_owned()))
+    settled["send"] = serde_json::to_value(&send)?;
+    mark_attempt(
+        path,
+        Some(settled),
+        landed.then_some(send.head.as_str()),
+        locking,
+    )?;
+    Ok(Some((word.to_owned(), send)))
 }
 
 /// The `prefix` receipt line of `stdout`, as `base= before= commit= [at=]`.
@@ -1351,10 +1457,10 @@ fn validate_range(worktree: &Path, base: &str, commit: &str) -> Result<Value> {
     Ok(answer)
 }
 
-/// Run `r` against the item record at `path`.
+/// Serialize publishers in this checkout while a call observes or sends.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the push's one read of the item record before its effects, binding the request to it"
+    reason = "one publisher at a time owns the worktree rebase map and attempt"
 )]
 pub fn run(
     path: &Path,
@@ -1365,11 +1471,37 @@ pub fn run(
     locking: Locking,
     confined: bool,
 ) -> Result<Pushed> {
+    let (worktree, git_dir) = resolve(r.worktree())?;
+    let run = || run_resolved(path, r, settings, flags, env, locking, confined, worktree);
+    if r.publishes() {
+        not_read_only(state::item_of(path).unwrap_or_default(), &git_dir)?;
+        return record::locked(&git_dir.join("kendex-push"), locking, run);
+    }
+    run()
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the push's one read of the item record before its effects, binding the request to it"
+)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the run takes the request with its already resolved worktree"
+)]
+fn run_resolved(
+    path: &Path,
+    r: &RecordPush,
+    settings: &Settings,
+    flags: &settings::Flags,
+    env: &Env,
+    locking: Locking,
+    confined: bool,
+    worktree: PathBuf,
+) -> Result<Pushed> {
     let item = state::item_of(path).unwrap_or_default().to_owned();
     if !valid_item(&item) {
         return Err(refuse("invalid-issue", &[("issue", &item)]));
     }
-    let (worktree, git_dir) = resolve(r.worktree())?;
     let preserve = matches!(r, RecordPush::Branch { preserve: true, .. });
     let bound_worktree = if preserve {
         let at_worktree = crate::validate::entry::resolve_at(&worktree, flags)?;
@@ -1384,9 +1516,6 @@ pub fn run(
     } else {
         None
     };
-    if r.publishes() {
-        not_read_only(&item, &git_dir)?;
-    }
     let mut reply = Pushed {
         mode: r.word(),
         exit: 0,
@@ -1549,6 +1678,33 @@ pub fn run(
         }
         _ => {}
     }
+    let auth = at_worktree
+        .roots
+        .project
+        .join(".agents/skills/github/scripts/git-https-auth");
+    let auth = if auth.is_file() {
+        auth.as_path()
+    } else {
+        Path::new("git")
+    };
+    if let Some((status, send)) = settle(path, &worktree, auth, locking)? {
+        if let RecordPush::Publish { base, head, .. } = r
+            && status == "confirmed"
+            && send.before == *base
+            && send.head == *head
+        {
+            reply.delivery = Some(send.delivery(env));
+            reply.push = Some(PushRun {
+                status: PushStatus::Confirmed,
+                exit: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+            reply.previous = Some(status);
+            return Ok(reply);
+        }
+        reply.previous = Some(status);
+    }
     if let RecordPush::Prepare { .. } = r {
         let push = prepare_once(
             settings,
@@ -1588,16 +1744,9 @@ pub fn run(
         }
         return Ok(reply);
     }
-    let mut args: Vec<String> = Vec::new();
-    let published = match r {
-        RecordPush::Branch { args: given, .. } | RecordPush::Checkpoint { args: given, .. } => {
-            if preserve {
-                args.push("--preserve-head".to_owned());
-            } else {
-                args.clone_from(given);
-            }
-            current.clone()
-        }
+    let mut args = match r {
+        RecordPush::Branch { .. } if preserve => vec!["--preserve-head".to_owned()],
+        RecordPush::Branch { args, .. } | RecordPush::Checkpoint { args, .. } => args.clone(),
         RecordPush::Publish {
             base,
             head: prepared,
@@ -1649,27 +1798,53 @@ pub fn run(
                     &[("commit", prepared), ("head", &after)],
                 ));
             }
-            args = vec!["--to-base".to_owned(), base.clone()];
-            prepared.clone()
+            vec!["--to-base".to_owned(), base.clone()]
         }
         _ => unreachable!("the read-only modes answered above"),
     };
-    reply.previous = settle(path, &worktree, &published, locking)?;
-    mark_attempt(
-        path,
-        Some(
-            json!({"state": "attempted", "mode": r.word(), "head": published, "at": env.now_secs}),
-        ),
-        None,
-        locking,
-    )?;
-    let push = match push_once(settings, &worktree, &args, preserve) {
+    let name = format!("push-attempt-{}", env.round_id());
+    let attempt_path = path.with_file_name(&name);
+    let mut attempt =
+        json!({"state": "attempted", "mode": r.word(), "receipt": name, "at": env.now_secs});
+    if record.is_some() {
+        args.extend([
+            "--record-attempt".into(),
+            attempt_path.display().to_string(),
+        ]);
+        mark_attempt(path, Some(attempt.clone()), None, locking)?;
+    }
+    let mut push = match push_once(settings, &worktree, &args, preserve) {
         Ok(push) => push,
         Err(e) => {
             mark_attempt(path, None, None, locking)?;
             return Err(e);
         }
     };
+    let send = SendIdentity::read(&attempt_path)?;
+    if let Some(send) = &send {
+        attempt["head"] = json!(send.head);
+        attempt["send"] = serde_json::to_value(send)?;
+        // The generic Git failure includes losing the server's answer.
+        // Named hook and lease rejections already say transport refused.
+        if push.status == PushStatus::Failed
+            && push
+                .stderr
+                .lines()
+                .any(|line| line.starts_with("worktree-push-failed: "))
+        {
+            match send.landed(&worktree, auth) {
+                Ok(true) => {
+                    push.status = PushStatus::Confirmed;
+                    attempt["settled_from"] = json!("remote");
+                    if matches!(r, RecordPush::Publish { .. }) {
+                        reply.delivery = Some(send.delivery(env));
+                    }
+                }
+                Ok(false) => attempt["settled_from"] = json!("remote"),
+                Err(_) => push.status = PushStatus::Unknown,
+            }
+        }
+    }
     // The push rebases before it publishes, so its own hop is in the map
     // whatever its answer.
     remember_landing(path, &item, &worktree, &map, locking, false)
@@ -1679,37 +1854,37 @@ pub fn run(
     {
         reply.reconciled.extend(reports);
     }
-    match &push.status {
-        PushStatus::Unknown => {}
-        PushStatus::Confirmed => {
-            let confirmed = head(&worktree)?;
-            if preserve && confirmed != current {
-                return Err(after_push(
-                    refuse(
-                        "preserve-head-moved",
-                        &[("before", &current), ("head", &confirmed)],
-                    ),
-                    &push,
-                ));
-            }
-            mark_attempt(
-                path,
-                Some(
-                    json!({"state": "confirmed", "mode": r.word(), "head": confirmed, "at": env.now_secs}),
+    if preserve && push.status == PushStatus::Confirmed {
+        let confirmed = head(&worktree)?;
+        if confirmed != current {
+            return Err(after_push(
+                refuse(
+                    "preserve-head-moved",
+                    &[("before", &current), ("head", &confirmed)],
                 ),
-                Some(&confirmed),
-                locking,
-            )?;
-            reply.head = preserve.then_some(confirmed);
+                &push,
+            ));
         }
-        PushStatus::Failed => mark_attempt(
-            path,
-            Some(
-                json!({"state": "failed", "mode": r.word(), "exit": push.exit, "at": env.now_secs}),
-            ),
-            None,
-            locking,
-        )?,
+        reply.head = Some(confirmed);
+    }
+    attempt["state"] = json!(match push.status {
+        PushStatus::Confirmed => "confirmed",
+        PushStatus::Unknown if send.is_some() => "attempted",
+        PushStatus::Unknown | PushStatus::Failed => "failed",
+    });
+    attempt["exit"] = json!(push.exit);
+    let landing = send
+        .as_ref()
+        .filter(|_| push.status == PushStatus::Confirmed);
+    mark_attempt(
+        path,
+        Some(attempt),
+        landing.map(|send| send.head.as_str()),
+        locking,
+    )?;
+    if send.is_some() {
+        fs::remove_file(&attempt_path)
+            .map_err(|e| agent_runtime::Error::io("push-attempt-remove", &attempt_path, e))?;
     }
     reply.exit = match push.status {
         PushStatus::Confirmed => 0,
@@ -1732,6 +1907,7 @@ pub fn run(
         });
     }
     if reply.exit == 0
+        && reply.delivery.is_none()
         && let RecordPush::Publish { .. } = r
     {
         reply.delivery = Some(
