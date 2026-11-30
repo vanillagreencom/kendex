@@ -62,7 +62,7 @@ Use a regular browser window with the user's mouse and keyboard under [Desktop a
 
 When the assistant cannot finish, put the page in front of the user or send a link they can open. Give them any text they need and identify the step to take. The user sees the page and controls the browser and input. For a human check, follow [Bot checks](#bot-checks), including its condition for resuming.
 
-## Harness extension support
+### Harness extension support
 
 | Harness | Regular browser extension route | Vendor sources checked 2026-11-29 |
 | --- | --- | --- |
