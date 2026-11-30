@@ -76,7 +76,7 @@ What each case reports, and what to do:
   - Only as review-gate's dependency: the run logs `refresh-render=skipped package=bot-instructions cause=unconfigured` and continues.
   - Listed: with a committed `GITHUB_STANDARD_BOT_REVIEW`, the run logs the same skip and continues. Without it, the run stops with `refresh-error=bot-instructions-render`.
 
-Refresh does not configure review files. To add them to a repository with no `[bot-instructions]` table, follow bot-instructions' [add-repository workflow](../../bot-instructions/workflows/add-repository.md), which writes the table and adopts the existing files, then set this package up.
+Refresh does not configure review files. To add them to a repository with no `[bot-instructions]` table, follow the [add-repository workflow](../workflows/add-repository.md), which writes the table and adopts the existing files, then set this package up.
 
 A setup is recorded only in the clone that ran it. To set this package up:
 

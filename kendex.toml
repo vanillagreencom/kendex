@@ -21,9 +21,9 @@ tags = ["agents", "skills", "hooks", "official"]
 # a whole set with one preview, or pick from it. Members are bare names in
 # one list per kind, the shape `[bundles]` is read in. `workflow` is
 # orchestration, code-review and commit-guards plus deep-research and
-# bot-instructions in one install; the partial bundles remain available.
+# GitHub repository settings in one install; the partial bundles remain available.
 [bundles.workflow]
-description = "Orchestration, code review and commit guards in one install, with deep-research and bot-instructions"
+description = "Orchestration, code review and commit guards in one install, with deep-research and GitHub repository settings"
 agents = [
   "reviewer-arch",
   "reviewer-correctness",
@@ -47,7 +47,6 @@ skills = [
   "review-gate",
   "harness-ci",
   "change-scope",
-  "bot-instructions",
   "github-repository-settings",
   "second-opinion",
   "code-quality",
@@ -187,6 +186,9 @@ hooks = ["claude-attention", "claude-question-attention"]
 # hooks, commands, mcp-servers, output-styles, pi-extensions), each name with
 # a migration line (empty for none). A consumer still declaring one keeps it
 # installed, with one notice carrying it, until `kendex refresh --prune`.
+[retired.skills]
+bot-instructions = 'Replace your skills.bot-instructions declaration with skills.github-repository-settings and set GITHUB_STANDARD_BOT_REVIEW = "on" under [env] in kendex.settings.toml if you have no mode set.'
+
 [retired.hooks]
 block-worktree-refresh = ""
 doc-drift-check = ""

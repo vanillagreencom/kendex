@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Keep checkout installation links so local review points at installed doctrine.
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -L)"
+
 fail() {
   printf 'github-repository-settings: %s=%s\n%s\n' "$1" "$2" "$3" >&2
   exit 2
@@ -53,9 +56,9 @@ def armed(root, name):
     return True
 
 
-def retire(root, skills):
+def retire(root, scripts):
     # Keep marker discovery, ownership and region parsing in the shared library.
-    sys.path.insert(0, str(Path(skills) / "bot-instructions/scripts"))
+    sys.path.insert(0, scripts)
     from lib import marker, render, tree, validators_repo, writer
     from lib.errors import RenderError
 
@@ -81,7 +84,7 @@ def retire(root, skills):
 
 
 def main():
-    operation, root, skills = sys.argv[1:]
+    operation, root, scripts = sys.argv[1:]
     try:
         if operation == "armed":
             if armed(root, "github-repository-settings"):
@@ -94,7 +97,7 @@ def main():
         if operation == "core-retire" and armed(root, "bot-instructions"):
             print("github-repository-settings: cleanup-preserved=bot-instructions")
             return 0
-        retire(root, skills)
+        retire(root, scripts)
         return 0
     except Exception as error:
         print(f"github-repository-settings: {operation}-failed={root}", file=sys.stderr)
@@ -112,10 +115,18 @@ usage() {
 Usage: github-repository-settings <adopt|render|retire|setup-install|setup-retire|region-bounds|check [--staged]> [options]
 
 Options: --repo PATH, --dry-run, --discover, --json, --help
+check accepts --spec PATH to read doctrine and the routing table from a different package copy.
 region-bounds forwards --input PATH to the shared library without repository settings.
 The bot-instructions library owns render, preview and check semantics.
 Exit codes: 0 clean, 1 findings, 2 could not complete.
 EOF
+}
+
+in_directory() {
+  case "$2" in
+    /*|[A-Za-z]:[\\/]*|\\\\*) printf '%s' "$2" ;;
+    *) printf '%s/%s' "$1" "$2" ;;
+  esac
 }
 
 case "${1:-}" in
@@ -124,11 +135,8 @@ case "${1:-}" in
   adopt|render|retire|setup-install|setup-retire|check) verb=$1; shift ;;
   *) fail usage "${1:-missing}" 'Choose adopt, render, retire or check; Set up runs setup-install.' ;;
 esac
-# Keep checkout installation links so local review points at installed doctrine.
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -L)"
-skills_dir="$(cd -- "$script_dir/../.." && pwd -L)"
-library="$skills_dir/bot-instructions/scripts/bot-instructions"
-[ -x "$library" ] || fail dependency bot-instructions 'Install the required bot-instructions package beside this package.'
+library="$script_dir/bot-instructions"
+[ -x "$library" ] || fail dependency bot-instructions 'The renderer is missing from this package.'
 # OwnedRegion replaces the declared installer's arguments with this protocol.
 # Its input is a host-supplied snapshot, independent of settings and arming.
 if [ "$verb" = region-bounds ]; then
@@ -137,6 +145,8 @@ fi
 repo=.
 preview=false
 staged=false
+json=false
+spec=''
 args=("$verb")
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -156,30 +166,43 @@ while [ "$#" -gt 0 ]; do
       preview=true; args+=("$1"); shift ;;
     --json)
       [ "$verb" = check ] || fail usage --json 'Only check accepts --json.'
+      json=true
       args+=("$1"); shift ;;
+    --spec)
+      [ "$verb" = check ] || fail usage --spec 'Only check accepts --spec.'
+      [ "$#" -ge 2 ] && [ -n "$2" ] || fail usage --spec 'Supply a package path.'
+      spec="$(in_directory "$PWD" "$2")"
+      args+=("$1" "$spec"); shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *) fail usage "$1" 'Use --help for supported options.' ;;
   esac
 done
 
-cd -- "$repo" || fail repository "$repo" 'Could not open the repository.'
+# The trusted verifier uses check --spec without --staged. Keep its working
+# directory outside the checked project for descendant executable lookup.
+if [ -n "$spec" ] && [ "$staged" = false ]; then
+  repo="$(cd -- "$repo" && pwd -P)" || fail repository "$repo" 'Could not open the repository.'
+else
+  cd -- "$repo" || fail repository "$repo" 'Could not open the repository.'
+  repo=$PWD
+fi
 # Core owns consent and arming. Ordinary writes only read its existing record;
 # setup-install is the declared operation core licenses before recording setup.
 if [ "$preview" = false ] && { [ "$verb" = render ] || [ "$verb" = adopt ] || [ "$verb" = retire ]; }; then
-  effects armed "$PWD" "$skills_dir" || exit 2
+  effects armed "$PWD" "$script_dir" || exit 2
 fi
 # Core licenses this declared operation for removal and failed-install cleanup,
 # including partial writes made before core could record successful setup.
 if [ "$verb" = retire ] || [ "$verb" = setup-retire ]; then
   operation=retire
   [ "$verb" != setup-retire ] || operation=core-retire
-  effects "$operation" "$PWD" "$skills_dir"
+  effects "$operation" "$PWD" "$script_dir"
   exit $?
 fi
-settings="$skills_dir/review-gate/scripts/lib/settings.sh"
-[ -r "$settings" ] || fail dependency review-gate 'Install the required review-gate package beside this package.'
+review_gate_lib="$script_dir/../../review-gate/scripts/lib"
+[ -r "$review_gate_lib/settings.sh" ] || fail dependency review-gate 'Install the required review-gate package beside this package.'
 # shellcheck source=../../review-gate/scripts/lib/settings.sh
-source "$settings" || exit 2
+source "$review_gate_lib/settings.sh" || exit 2
 if [ "$staged" = true ]; then
   staged_settings="$(mktemp -d)" || fail scratch settings 'Could not create the staged settings copies.'
   trap 'rm -rf -- "$staged_settings"' EXIT
@@ -188,13 +211,26 @@ fi
 # No arming record clones, so the committed setting is the adoption mark
 # check reads. It has no default: check takes an unset value as not adopted
 # and every write refuses it, so each write is one check judges.
-review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '')" || exit 2
+if [ -n "$spec" ] && [ "$staged" = false ]; then
+  rg_settings_nested_source="$repo/$rg_settings_nested_source"
+  rg_settings_root_source="$repo/$rg_settings_root_source"
+  if [ -n "${REVIEW_GATE_SETTINGS_FILE:-}" ]; then
+    REVIEW_GATE_SETTINGS_FILE="$(in_directory "$repo" "$REVIEW_GATE_SETTINGS_FILE")"
+  fi
+  private="$(rg_private_file)" || exit 2
+  review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '' "$(in_directory "$repo" "$private")")" || exit 2
+else
+  review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '')" || exit 2
+fi
 case "$verb:$review" in
   *:off) output=local ;;
   *:on) output=full ;;
   check:)
     printf '%s\n' 'github-repository-settings: not-adopted=unset' \
       'Set GITHUB_STANDARD_BOT_REVIEW to adopt review-file checks.' >&2
+    if [ "$json" = true ]; then
+      printf '%s\n' '{"version":1,"paths":[]}'
+    fi
     exit 0
     ;;
   *) fail setting GITHUB_STANDARD_BOT_REVIEW 'Choose off or on.' ;;
@@ -208,5 +244,5 @@ if [ "$verb" = adopt ] && [ "$preview" = false ]; then
   [ "$status" -le 1 ] || exit "$status"
 fi
 status=0
-"$library" "${args[@]}" --repo "$PWD" --output "$output" || status=$?
+"$library" "${args[@]}" --repo "$repo" --output "$output" || status=$?
 exit "$status"

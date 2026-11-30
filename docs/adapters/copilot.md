@@ -92,4 +92,4 @@ Copilot CLI discovers skills from `.claude/skills` and `.agents/skills`; the sec
 
 A project declaring Claude Code receives its native style only. kendex writes no style block into repository `AGENTS.md`. Claude Code reads that file itself, so a style block would load the same style twice. The no-block case is in `crates/core/tests/output_styles.rs`.
 
-`.github/copilot-instructions.md` remains the bot-instructions package's file.
+`.github/copilot-instructions.md` remains the github-repository-settings package's file.

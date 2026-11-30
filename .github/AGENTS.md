@@ -2,7 +2,7 @@
 
 This repository's own continuous integration and the instruction files its review bots read. Nothing here is catalog content.
 
-- The bot-instructions package renders `copilot-instructions.md`, `instructions/code-review.md` and `instructions/*.instructions.md`, and each names its generator in a comment.
+- The github-repository-settings package renders `copilot-instructions.md`, `instructions/code-review.md` and `instructions/*.instructions.md`, and each names its generator in a comment.
   - To change one, change `[bot-instructions]` in the effective manifest and re-render, never the file.
 - `instructions/code-review.md` is this repository's whole review doctrine.
   - `AGENTS.md` § Code Review Rules is the directive line that sends Codex there.

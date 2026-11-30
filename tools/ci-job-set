@@ -322,7 +322,7 @@ fi
 
 # --suite-kendex OS PATH [ORCH_SHARD] reports checkout or none for one suite.
 # The shared suite runner supplies orch's owning shard from shard_of.
-# --suite-shards PATH prints the shards that run one suite's package, on one
+# --suite-shards PATH prints the shards that run the suite, on one
 # line, space-separated, and an empty line where no shard runs it. tools/guard's
 # scoped selection reads it to keep seeding the suites CI does not run.
 suite_path="" suite_os="" suite_shard="" suite_query=""
@@ -1490,7 +1490,8 @@ reads() { # DOCS
 # and `pi-extensions/pi-claude-bridge` or `pi-extensions` for a Pi package;
 # a skill's tests/rust/ file is no shell suite's. mode=path prints each file
 # that has one, mode=package its `<package> <how>`, <how> `suite` under a
-# tests/ directory or in a Pi package and `script` elsewhere.
+# tests/ directory or in a Pi package and `script` elsewhere, and
+# mode=package-path its `<package> <path>`.
 PACKAGE_AWK='
   /^skills\/[^\/]+\/(scripts|tests)\// { split($0, part, "/"); package = "skills/" part[2] }
   /^refresh\// { package = "refresh" }
@@ -1501,6 +1502,7 @@ PACKAGE_AWK='
   /^skills\/[^\/]+\/tests\/rust\// { package = "" }
   package == "" { next }
   mode == "path" { print; package = ""; next }
+  mode == "package-path" { print package " " $0; package = ""; next }
   { print package " " (($0 ~ /\/tests\// || package ~ /^pi-extensions/) ? "suite" : "script"); package = "" }
 '
 
@@ -1521,7 +1523,7 @@ want_shard() { # SHARD...
 # every skill's suites no other step claims, so a skill named here by no arm
 # is its. tools/tests/orch-shard-partition.test.sh holds this table to those
 # steps, suite by suite.
-want_package() { # PACKAGE
+want_package() { # PACKAGE [SUITE]
   local suite
   case "$1" in
     skills/orch)
@@ -1534,7 +1536,15 @@ want_package() { # PACKAGE
       else want_shard review-gate refresh; fi ;;
     skills/commit-guards) want_shard guards-commit guards-commit-tail guards-hooks guards-hooks-tail ;;
     skills/linear) want_shard linear linear-controls ;;
-    skills/bot-instructions | skills/preflight) want_shard linear ;;
+    skills/preflight) want_shard linear ;;
+    skills/github-repository-settings)
+      # Keep the settings suites with the existing checkout-kendex build.
+      # The renderer battery uses Python and stays on linear.
+      case "${2:-$suite_path}" in
+        */github-repository-settings.test.sh | */validate-standard.test.sh) want_shard rest ;;
+        "") want_shard linear rest ;;
+        *) want_shard linear ;;
+      esac ;;
     skills/worktree) want_shard worktree worktree-restack ;;
     # macOS runs no `jarvis` leg: `rest` keeps the family there, less the
     # session and succession suites `guards-hooks` and `guards-tools` run and
@@ -1743,10 +1753,10 @@ project() {
   done
   # One mapping over every other suite: PACKAGE_AWK prints a line for each
   # suite that has a package, in order.
-  packages="$(printf '%s' "$other" | awk -v mode=package "$PACKAGE_AWK")" ||
+  packages="$(printf '%s' "$other" | awk -v mode=package-path "$PACKAGE_AWK")" ||
     die suite-package-unread "the reached suites could not be mapped to their packages"
-  while read -r package _; do
-    [ -z "$package" ] || want_package "$package"
+  while read -r package suite; do
+    [ -z "$package" ] || want_package "$package" "$suite"
   done <<<"$packages"
   [ -n "$orch" ] || return 0
   for os in Linux macOS; do
@@ -1862,7 +1872,7 @@ $replacements"
             *) package="${suite%%/*}" ;;
           esac
           want=" "
-          want_package "$package"
+          want_package "$package" "$suite"
           suite_shards=$want ;;
       esac
       for shard in $need; do

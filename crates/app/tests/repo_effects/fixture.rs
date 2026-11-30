@@ -117,7 +117,7 @@ pub fn fixture() -> Fixture {
             .canonicalize()
             .unwrap(),
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../skills/bot-instructions")
+            .join("../../skills/github-repository-settings")
             .canonicalize()
             .unwrap(),
     ];

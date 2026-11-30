@@ -144,7 +144,7 @@ sourced_paths() { # CATALOG CATALOG_PATH FILE
         sub(/^<<-?[[:space:]]*["\047]?/, "", tag); heredoc = tag
       }
     }
-    text ~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*="\$\(cd "\$\(dirname "(\$\{BASH_SOURCE\[0\]\}|\$0)"\)" && pwd\)"/ {
+    text ~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*="\$\(cd (-- )?"\$\(dirname (-- )?"(\$\{BASH_SOURCE\[0\]\}|\$0)"\)" && pwd( -[LP])?\)"/ {
       name = text; sub(/^[[:space:]]*/, "", name); sub(/=.*/, "", name)
       dirs[name] = dir
       next
@@ -293,14 +293,16 @@ fixture_rows=0
 while IFS='|' read -r label edit expected; do
   fixture_rows=$((fixture_rows + 1))
   fixture="$SANDBOX/catalog-$fixture_rows"
-  mkdir -p "$fixture/change-scope/references" "$fixture/orch" "$fixture/bot-instructions/schemas"
+  mkdir -p "$fixture/change-scope/references" "$fixture/orch" "$fixture/github-repository-settings/schemas"
   cp -R "$CATALOG/change-scope/scripts" "$fixture/change-scope/scripts"
   cp "$REAL_CONF" "$fixture/change-scope/references/narrow-change.conf"
   # orch's libraries stand beside the fixture so a spelled source of one
   # resolves to a catalog file and is named undeclared, never unresolved.
   cp -R "$CATALOG/orch/scripts" "$fixture/orch/scripts"
-  cp -R "$CATALOG/bot-instructions/scripts" "$fixture/bot-instructions/scripts"
-  cp "$CATALOG/bot-instructions/schemas/repo-toml.md" "$fixture/bot-instructions/schemas/repo-toml.md"
+  mkdir -p "$fixture/review-gate/scripts"
+  cp -R "$CATALOG/review-gate/scripts/lib" "$fixture/review-gate/scripts/lib"
+  cp -R "$CATALOG/github-repository-settings/scripts" "$fixture/github-repository-settings/scripts"
+  cp "$CATALOG/github-repository-settings/schemas/repo-toml.md" "$fixture/github-repository-settings/schemas/repo-toml.md"
   conf="$fixture/change-scope/references/narrow-change.conf"
   measured="$fixture/change-scope/scripts/change-scope"
   case "$edit" in

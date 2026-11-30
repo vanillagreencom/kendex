@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Inputs: skills/github-repository-settings/SKILL.md, skills/github-repository-settings/scripts/,
+# skills/github-repository-settings/schemas/renders.md,
+# skills/review-gate/scripts/lib/settings.sh, skills/review-gate/scripts/lib/diagnostics.sh.
 # One class per diff, at every class and every boundary, and standard for
 # every diff the script cannot prove into a narrower one.
 #
@@ -537,7 +540,7 @@ while IFS='|' read -r label help_mode path expected flag; do
     --repo "$repo" --event pull_request --base "$base" --head HEAD
   assert_eq "$label reads help once" 'verify --help' "$(cat "$KENDEX_STUB_HELP_CALLS")"
   option=""
-  [ "$flag" = false ] || option=" --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../bot-instructions"
+  [ "$flag" = false ] || option=" --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../github-repository-settings"
   assert_eq "$label passes only supported options" \
     "verify --scope project --json$option --base $base --at-record" \
     "$(cat "$KENDEX_STUB_CALLS")"
@@ -726,7 +729,7 @@ assert_eq "and the refused run still says how many positions it weighed" \
   "render-coverage: named=7" \
   "$(printf '%s\n' "$unowned_err" | grep '^render-coverage: ')"
 assert_eq "the verifier is asked for its document against the range's base, at the record's commits" \
-  "verify --scope project --json --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../bot-instructions --base $(git -C "$repo" merge-base "$base" HEAD) --at-record" \
+  "verify --scope project --json --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../github-repository-settings --base $(git -C "$repo" merge-base "$base" HEAD) --at-record" \
   "$(cat "$KENDEX_STUB_CALLS")"
 
 # A registry file kendex writes keys in is owned only where the row that
@@ -1513,7 +1516,7 @@ assert_eq "and the verifier was not run" "0" \
 # same siblings the shipped one does. A case that needs a mutant writes its
 # own body over the path this prints.
 plant_package() { # ROOT -> prints the planted change-scope path
-  plant_layout "$1" bot-instructions >/dev/null
+  plant_layout "$1" github-repository-settings >/dev/null
   printf '%s' "$1/change-scope/scripts/change-scope"
 }
 
@@ -2107,7 +2110,30 @@ else
   catalog="$render_home/catalog"
   consumer="$render_home/dev/app"
   mkdir -p "$catalog/skills/demo" "$catalog/skills/second" "$consumer"
-  cp -R "$TEST_DIR/../../bot-instructions" "$catalog/skills/bot-instructions"
+  bot_spec="$TEST_DIR/../../github-repository-settings"
+  for package in github-repository-settings review-gate; do
+    cp -R "$TEST_DIR/../../$package" "$catalog/skills/$package"
+  done
+  for package in reviewer harness-ci; do
+    mkdir -p "$catalog/skills/$package"
+    printf -- '---\nname: %s\ndescription: Fixture dependency\n---\n' "$package" >"$catalog/skills/$package/SKILL.md"
+  done
+  old_verifier=false
+  bot_owners=github-repository-settings
+  if [ "${KENDEX_RELEASE_TEST:-}" = 1 ] && [[ "$(kendex --version)" == 'kendex 1.25.0'* ]]; then
+    old_verifier=true
+    bot_owners="bot-instructions $bot_owners"
+    legacy="$catalog/skills/bot-instructions"
+    mkdir -p "$legacy/scripts"
+    cp -R "$bot_spec/scripts/lib" "$bot_spec/scripts/bot-instructions" "$legacy/scripts/"
+    cp -R "$bot_spec/schemas" "$legacy/schemas"
+    sed -e 's/^name: github-repository-settings$/name: bot-instructions/' \
+      -e 's/^  required: \[reviewer, review-gate\]$/  required: [reviewer]/' \
+      -e 's/scripts\/github-repository-settings setup-install/scripts\/bot-instructions render/' \
+      -e 's/scripts\/github-repository-settings setup-retire/scripts\/bot-instructions retire/' \
+      -e 's/scripts\/github-repository-settings check/scripts\/bot-instructions check/' \
+      "$bot_spec/SKILL.md" >"$legacy/SKILL.md"
+  fi
 
   # kendex reaches this sandbox alone: its home, its caches and its state are
   # all under SANDBOX, so the suite never writes the developer's own install.
@@ -2530,9 +2556,10 @@ MANIFEST_EDIT
   # A refresh can replace only a stale bot output while the installed package
   # and its record stay current. The old summary produces the base's stale
   # file; the declared summary is restored before that base is committed.
-  bot_consumer="$render_home/dev/bot-app"
-  mkdir -p "$bot_consumer"
-  cat >"$bot_consumer/kendex.toml" <<TOML
+  for owner in $bot_owners; do
+    bot_consumer="$render_home/dev/bot-app-$owner"
+    mkdir -p "$bot_consumer"
+    cat >"$bot_consumer/kendex.toml" <<TOML
 schema = 7
 
 [sources.cat]
@@ -2542,7 +2569,7 @@ repo = "file://$catalog"
 harnesses = ["claude"]
 method = "copy"
 
-[skills.bot-instructions]
+[skills.$owner]
 source = "cat"
 
 [bot-instructions]
@@ -2556,53 +2583,75 @@ summary = "The previous project summary."
 codex = true
 copilot = true
 TOML
-  printf '# Bot app\n\n## Code Review Rules\n' >"$bot_consumer/AGENTS.md"
-  fixture_repo "$bot_consumer"
-  git -C "$bot_consumer" add -A
-  git -C "$bot_consumer" commit -q -m "the bot consumer before kendex"
-  kendex_here "$bot_consumer" apply -y --leave
-  bot_launcher="$bot_consumer/.claude/skills/bot-instructions/scripts/bot-instructions"
-  "$bot_launcher" adopt --repo "$bot_consumer" >"$SANDBOX/bot-adopt" 2>&1
-  kendex_here "$bot_consumer" bot-instructions-render
-  assert_eq "the old bot manifest has exactly one summary to replace" 1 \
-    "$(grep -cF 'The previous project summary.' "$bot_consumer/kendex.toml")"
-  sed 's/The previous project summary\./The current project summary./' \
-    "$bot_consumer/kendex.toml" >"$SANDBOX/bot-manifest"
-  assert_eq "the declared bot summary differs from the stale render input" differs \
-    "$(cmp -s "$SANDBOX/bot-manifest" "$bot_consumer/kendex.toml" && echo same || echo differs)"
-  mv "$SANDBOX/bot-manifest" "$bot_consumer/kendex.toml"
-  git -C "$bot_consumer" add -A
-  git -C "$bot_consumer" commit -q -m "a current install with stale bot instructions"
-  bot_base="$(git -C "$bot_consumer" rev-parse HEAD)"
-  kendex_here "$bot_consumer" bot-instructions-render
-  git -C "$bot_consumer" add -A
-  git -C "$bot_consumer" commit -q -m "re-render the copilot instructions"
-  assert_eq "the bot refresh changes only the copilot instructions" \
-    ".github/copilot-instructions.md" \
-    "$(git -C "$bot_consumer" diff --name-only "$bot_base" HEAD)"
-  bot_render_head="$(git -C "$bot_consumer" rev-parse HEAD)"
-  printf '\nA rule the renderer did not produce.\n' \
-    >>"$bot_consumer/.github/copilot-instructions.md"
-  git -C "$bot_consumer" add -A
-  git -C "$bot_consumer" commit -q -m "a hand edit to the copilot instructions"
+    printf '# Bot app\n\n## Code Review Rules\n' >"$bot_consumer/AGENTS.md"
+    printf '[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\n' >"$bot_consumer/kendex.settings.toml"
+    fixture_repo "$bot_consumer"
+    git -C "$bot_consumer" add -A
+    git -C "$bot_consumer" commit -q -m "the bot consumer before kendex"
+    kendex_here "$bot_consumer" apply -y --leave
+    bot_launcher="$bot_consumer/.claude/skills/$owner/scripts/bot-instructions"
+    "$bot_launcher" adopt --repo "$bot_consumer" >"$SANDBOX/bot-adopt" 2>&1
+    kendex_here "$bot_consumer" bot-instructions-render
+    assert_eq "the old bot manifest has exactly one summary to replace" 1 \
+      "$(grep -cF 'The previous project summary.' "$bot_consumer/kendex.toml")"
+    sed 's/The previous project summary\./The current project summary./' \
+      "$bot_consumer/kendex.toml" >"$SANDBOX/bot-manifest"
+    assert_eq "the declared bot summary differs from the stale render input" differs \
+      "$(cmp -s "$SANDBOX/bot-manifest" "$bot_consumer/kendex.toml" && echo same || echo differs)"
+    mv "$SANDBOX/bot-manifest" "$bot_consumer/kendex.toml"
+    git -C "$bot_consumer" add -A
+    git -C "$bot_consumer" commit -q -m "a current install with stale bot instructions"
+    bot_base="$(git -C "$bot_consumer" rev-parse HEAD)"
+    kendex_here "$bot_consumer" bot-instructions-render
+    git -C "$bot_consumer" add -A
+    git -C "$bot_consumer" commit -q -m "re-render the copilot instructions"
+    assert_eq "the bot refresh changes only the copilot instructions" \
+      ".github/copilot-instructions.md" \
+      "$(git -C "$bot_consumer" diff --name-only "$bot_base" HEAD)"
+    bot_render_head="$(git -C "$bot_consumer" rev-parse HEAD)"
+    printf '\nA rule the renderer did not produce.\n' \
+      >>"$bot_consumer/.github/copilot-instructions.md"
+    git -C "$bot_consumer" add -A
+    git -C "$bot_consumer" commit -q -m "a hand edit to the copilot instructions"
 
-  bot_verify_status=0
-  (cd -- "$bot_consumer" && env -i PATH="$PATH" SystemRoot="${SystemRoot:-}" \
-    TMPDIR="${TMPDIR:-$SANDBOX}" HOME="$render_home" KENDEX_REAL_HOME=1 \
-    XDG_CONFIG_HOME="$render_home/.config" \
-    XDG_CACHE_HOME="$render_home/.cache" \
-    XDG_DATA_HOME="$render_home/.local/share" \
-    KENDEX_BACKGROUND_REFRESH=off kendex verify --scope project --json \
-      --bot-instructions-from "$TEST_DIR/../../bot-instructions") \
-    >"$SANDBOX/bot-verify.json" 2>"$SANDBOX/bot-verify.stderr" || bot_verify_status=$?
-  assert_eq "trusted verify exits nonzero for edited bot instructions" false \
-    "$([ "$bot_verify_status" -eq 0 ] && echo true || echo false)"
-  assert_eq "trusted verify reports clean=false for edited bot instructions" false \
-    "$(jq -r '.clean' "$SANDBOX/bot-verify.json")"
-  assert_eq "trusted verify reports one failed bot row with no ownership positions" true \
-    "$(jq '[.rows[] | select(.kind == "bot-instructions")] |
-      length == 1 and .[0].state == "failed" and (.[0].positions | length) == 0' \
-      "$SANDBOX/bot-verify.json")"
+    verify_bot() {
+      bot_verify_status=0
+      (cd -- "$bot_consumer" && env -i PATH="$PATH" SystemRoot="${SystemRoot:-}" \
+      TMPDIR="${TMPDIR:-$SANDBOX}" HOME="$render_home" KENDEX_REAL_HOME=1 \
+      XDG_CONFIG_HOME="$render_home/.config" \
+      XDG_CACHE_HOME="$render_home/.cache" \
+      XDG_DATA_HOME="$render_home/.local/share" \
+      KENDEX_BACKGROUND_REFRESH=off kendex verify --scope project --json \
+        --bot-instructions-from "$bot_spec") \
+      >"$SANDBOX/bot-verify.json" 2>"$SANDBOX/bot-verify.stderr" || bot_verify_status=$?
+    }
+    edited="$(git -C "$bot_consumer" rev-parse HEAD)"
+    git -C "$bot_consumer" checkout -q --detach "$bot_render_head"
+    verify_bot
+    assert_eq "trusted verify accepts the current render for $owner" 0 "$bot_verify_status"
+    if [ "$old_verifier:$owner" = true:github-repository-settings ]; then
+      assert_eq "the released verifier grants no ownership for the merged package" 0 \
+        "$(jq '[.rows[] | select(.kind == "bot-instructions")] | length' "$SANDBOX/bot-verify.json")"
+      class="$(classify_stderr --repo "$bot_consumer" --event pull_request --base "$bot_base" --head "$bot_render_head")"
+      assert_eq "without whole-file proof the review output uses its ordinary class" \
+        "class=trivial measured=true cause=documentation-paths lines=2" \
+        "$(sed -n 's/^class: //p' <<<"$class")"
+    else
+      assert_eq "trusted verify owns the complete review file for $owner" true \
+        "$(jq 'any(.rows[] | select(.kind == "bot-instructions") | .positions[];
+          .path == ".github/copilot-instructions.md" and .owns == "file")' "$SANDBOX/bot-verify.json")"
+      git -C "$bot_consumer" checkout -q --detach "$edited"
+      verify_bot
+      assert_eq "trusted verify exits nonzero for edited bot instructions" false \
+        "$([ "$bot_verify_status" -eq 0 ] && echo true || echo false)"
+      assert_eq "trusted verify reports clean=false for edited bot instructions" false \
+        "$(jq -r '.clean' "$SANDBOX/bot-verify.json")"
+      assert_eq "trusted verify reports one failed bot row with no ownership positions" true \
+        "$(jq '[.rows[] | select(.kind == "bot-instructions")] |
+          length == 1 and .[0].state == "failed" and (.[0].positions | length) == 0' \
+          "$SANDBOX/bot-verify.json")"
+    fi
+  done
 
   # Replay the real producer's refresh onto a base with a repository policy.
   # The setting stays unchanged across that diff, so render ownership cannot

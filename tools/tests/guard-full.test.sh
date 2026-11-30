@@ -15,7 +15,7 @@ TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export GUARD_MIN_FREE_GB=1000000 GUARD_EXHAUSTED_FREE_MB=1000000000
 
 echo "=== bot instructions: full validation reads the worktree; the staged check is the chain's lane ==="
-BOT="$REPO/.agents/skills/bot-instructions/scripts/bot-instructions"
+BOT="$REPO/.agents/skills/github-repository-settings/scripts/bot-instructions"
 printf '\n[bot-instructions.bots]\ncodex = true\ncopilot = true\n' >>"$R/kendex.toml"
 printf '\n## Code Review Rules\n\nFixture rules.\n' >>"$R/AGENTS.md"
 git -C "$R" add -A

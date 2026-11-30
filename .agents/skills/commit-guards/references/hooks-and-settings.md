@@ -16,7 +16,7 @@ Read when changing the hook order or diagnosing a commit that did not run a lane
 2. `preflight --staged`, when installed; a first commit skips it.
 3. One review-file owner's staged check:
    - `github-repository-settings check --staged` when that package resolves, except in the case below.
-   - The exception: bot-instructions also resolves, and kendex's arming record stands for bot-instructions but not for github-repository-settings, in this work tree or the main checkout. That case, and a tree without github-repository-settings, run `bot-instructions check --staged` when installed.
+   - Use the legacy checker when both packages resolve and kendex's arming record stands for bot-instructions but not for github-repository-settings, in this work tree or the main checkout. That case, and a tree without github-repository-settings, run `bot-instructions check --staged` when installed.
    - The hook reads no lock, so it differs from kendex's selection in two states. With neither record, kendex keeps a dependency-only github-repository-settings behind bot-instructions. With only bot-instructions' record, kendex keeps an explicitly installed github-repository-settings selected.
    - A failing or unrunnable selected owner never falls back.
    - An attested `unconfigured` result with `renders=none` at exit `0` or the older exit `2` means not adopted and blocks nothing.

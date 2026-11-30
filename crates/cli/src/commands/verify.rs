@@ -56,7 +56,7 @@ pub struct Output {
     /// A git revision of the project; with --json, each shared file kendex writes keys in under the project scope says whether the rest of it is as that revision held it, and base_owned lists the whole files and trees that revision's install record names
     #[arg(long, requires = "json", value_name = "REV")]
     pub base: Option<String>,
-    /// Run this trusted bot-instructions package's checker once to compare whole bot files. DIR must be outside the checked project. The installed package supplies doctrine data only; no installed checker runs under this licence
+    /// Run this trusted github-repository-settings package's checker once to compare whole bot files. DIR must be outside the checked project. The installed owner supplies doctrine data
     #[arg(long, value_name = "DIR")]
     pub bot_instructions_from: Option<PathBuf>,
 }

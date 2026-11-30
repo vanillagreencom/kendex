@@ -534,7 +534,7 @@ impl Repo {
         self.generated_region_in(
             path,
             heading,
-            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills/bot-instructions"),
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills/github-repository-settings"),
         )
     }
 

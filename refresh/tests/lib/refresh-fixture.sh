@@ -175,11 +175,11 @@ PROJECT_ORDER_CONTROL
       git -C "$repo" checkout -q -B main "$base"
       git -C "$repo" clean -fdq
       printf 'schema = 7\n' >"$repo/kendex.toml"
-      mkdir -p "$repo/packaging/jarvis home/.agents/skills/bot-instructions/scripts"
+      mkdir -p "$repo/packaging/jarvis home/.agents/skills/github-repository-settings/scripts"
       printf 'schema = 7\n' >"$repo/packaging/jarvis home/kendex.toml"
       printf 'stale\n' >"$repo/packaging/jarvis home/rendered.txt"
       printf 'stale\n' >"$repo/packaging/jarvis home/bot.txt"
-      cat >"$repo/packaging/jarvis home/.agents/skills/bot-instructions/scripts/bot-instructions" <<'PROJECT_BOT'
+      cat >"$repo/packaging/jarvis home/.agents/skills/github-repository-settings/scripts/github-repository-settings" <<'PROJECT_BOT'
 #!/usr/bin/env bash
 set -euo pipefail
 [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${TEST_SECRET:-}" ] || exit 51
@@ -188,12 +188,12 @@ set -euo pipefail
 git diff --exit-code -- rendered.txt
 printf 'updated\n' >bot.txt
 PROJECT_BOT
-      chmod +x "$repo/packaging/jarvis home/.agents/skills/bot-instructions/scripts/bot-instructions"
+      chmod +x "$repo/packaging/jarvis home/.agents/skills/github-repository-settings/scripts/github-repository-settings"
       # An unselected project must stay stale and cannot extend root selection.
       mkdir -p "$repo/unselected"
       printf 'schema = 7\n' >"$repo/unselected/kendex.toml"
       printf 'stale\n' >"$repo/unselected/rendered.txt"
-      printf '[env]\nKENDEX_REFRESH_PROJECTS = "unselected"\n' >"$repo/packaging/jarvis home/kendex.settings.toml"
+      printf '[env]\nKENDEX_REFRESH_PROJECTS = "unselected"\nGITHUB_STANDARD_BOT_REVIEW = "on"\n' >"$repo/packaging/jarvis home/kendex.settings.toml"
       PROJECT_SETTING_ENV=()
       LAND_TOKEN='' LAND_CONFIGURED=''
       case "$name" in

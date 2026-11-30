@@ -1,4 +1,4 @@
-//! The installed bot-instructions package driven through kendex's own
+//! The installed github-repository-settings package driven through kendex's own
 //! render and removal routes. Every case here runs the package's shell
 //! script, which kendex launches through `sh`.
 #![cfg(unix)]
@@ -19,8 +19,9 @@ use kendex_core::manifest::Method;
 use kendex_core::model::{HarnessId, ItemKind, Scope};
 use kendex_core::process::Hardened;
 
-const CODEX_PACKAGE: &str = ".agents/skills/bot-instructions";
-const CLAUDE_PACKAGE: &str = ".claude/skills/bot-instructions";
+const PACKAGE: &str = "github-repository-settings";
+const CODEX_PACKAGE: &str = ".agents/skills/github-repository-settings";
+const CLAUDE_PACKAGE: &str = ".claude/skills/github-repository-settings";
 
 mod owner_selection;
 mod owner_transfer;
@@ -69,29 +70,47 @@ fn fixture_with_arming(manifest: &str, armed: bool) -> Fixture {
 
 #[allow(clippy::unwrap_used)]
 fn fixture_at(manifest: &str, armed: bool, harness: HarnessId, package_rel: &str) -> Fixture {
+    let fixture = blank_fixture(manifest);
+    let Fixture { root, env, .. } = &fixture;
+    let package = root.join(package_rel);
+    copy_tree(
+        &test_util::checkout_root().join("skills/github-repository-settings"),
+        &package,
+    );
+    copy_tree(
+        &test_util::checkout_root().join("skills/review-gate/scripts/lib"),
+        &package.parent().unwrap().join("review-gate/scripts/lib"),
+    );
+    fs::write(
+        root.join("kendex.settings.toml"),
+        "[env]\nGITHUB_STANDARD_BOT_REVIEW = \"on\"\n",
+    )
+    .unwrap();
+    git(root, &["add", "-A"]);
+    record_install(env, root, harness, package);
+    if armed {
+        let repo = kendex_core::guard::Repo::at(root).unwrap();
+        kendex_core::repo_effects::armed::arm(
+            kendex_core::repo_effects::armed::record_dir(&repo, false),
+            PACKAGE,
+        )
+        .unwrap();
+    }
+    fixture
+}
+
+#[allow(clippy::unwrap_used)]
+fn blank_fixture(manifest: &str) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let base = rooted(&tmp);
     let root = base.join("consumer");
     let env = Env::fake(base.join("home"), FakeOs::Linux);
-    let package = root.join(package_rel);
-    copy_tree(
-        &test_util::checkout_root().join("skills/bot-instructions"),
-        &package,
-    );
+    fs::create_dir(&root).unwrap();
     fs::write(root.join("kendex.toml"), manifest).unwrap();
     git(&root, &["init", "--quiet"]);
     git(&root, &["config", "gc.auto", "0"]);
     git(&root, &["config", "maintenance.auto", "false"]);
     git(&root, &["add", "-A"]);
-    record_install(&env, &root, harness, package);
-    if armed {
-        let repo = kendex_core::guard::Repo::at(&root).unwrap();
-        kendex_core::repo_effects::armed::arm(
-            kendex_core::repo_effects::armed::record_dir(&repo, false),
-            "bot-instructions",
-        )
-        .unwrap();
-    }
     Fixture {
         scope: Scope::Project { root: root.clone() },
         env,
@@ -104,7 +123,7 @@ fn fixture_at(manifest: &str, armed: bool, harness: HarnessId, package_rel: &str
 /// package, the record `installed_declaration` reads.
 #[allow(clippy::unwrap_used)]
 fn record_install(env: &Env, root: &Path, harness: HarnessId, package: PathBuf) {
-    record_named_install(env, root, harness, "bot-instructions", package);
+    record_named_install(env, root, harness, PACKAGE, package);
 }
 
 fn record_named_install(env: &Env, root: &Path, harness: HarnessId, name: &str, package: PathBuf) {
@@ -193,7 +212,8 @@ fn enabled_fixture_with_arming(armed: bool) -> Fixture {
 #[allow(clippy::unwrap_used)]
 fn enabled_fixture_at(armed: bool, harness: HarnessId, package_rel: &str) -> Fixture {
     let canonical = fs::read_to_string(
-        test_util::checkout_root().join("skills/bot-instructions/tests/fixtures/canonical.toml"),
+        test_util::checkout_root()
+            .join("skills/github-repository-settings/tests/fixtures/canonical.toml"),
     )
     .unwrap();
     let fixture = fixture_at(&canonical, armed, harness, package_rel);
@@ -208,7 +228,7 @@ fn enabled_fixture_at(armed: bool, harness: HarnessId, package_rel: &str) -> Fix
     }
     fs::copy(
         test_util::checkout_root()
-            .join("skills/bot-instructions/tests/fixtures/coderabbit-schema.json"),
+            .join("skills/github-repository-settings/tests/fixtures/coderabbit-schema.json"),
         fixture
             .root
             .join(".bot-instructions/coderabbit-schema.json"),
@@ -225,7 +245,7 @@ fn enabled_fixture_at(armed: bool, harness: HarnessId, package_rel: &str) -> Fix
         ("src/tests/t.rs", "x\n"),
         (
             ".kendex-generated.json",
-            "[\".agents/skills/bot-instructions/SKILL.md\",\".agents/skills/dev/SKILL.md\",\".claude/agents/a.md\",\".claude/settings.json\",\".kendex-generated.json\"]\n",
+            "[\".agents/skills/github-repository-settings/SKILL.md\",\".agents/skills/dev/SKILL.md\",\".claude/agents/a.md\",\".claude/settings.json\",\".kendex-generated.json\"]\n",
         ),
         (
             "AGENTS.md",
@@ -241,7 +261,7 @@ fn enabled_fixture_at(armed: bool, harness: HarnessId, package_rel: &str) -> Fix
     }
     git(&fixture.root, &["add", "-A"]);
     adopt_at(&fixture.root, package_rel);
-    run_package_at(&fixture.root, package_rel, "render");
+    run_package_at(&fixture.root, package_rel, "setup-install");
     git(&fixture.root, &["add", "-A"]);
     fixture
 }
@@ -266,14 +286,17 @@ fn trusted_verification_compares_whole_bot_files_without_running_installed_code(
                 fs::write(&copilot, format!("{text}\nHand-written rules.\n")).unwrap();
             }
             Change::Launcher => {
-                fs::write(
-                    fixture
-                        .root
-                        .join(CODEX_PACKAGE)
-                        .join("scripts/bot-instructions"),
-                    "#!/bin/sh\ntouch judged-code-ran\nexit 1\n",
-                )
-                .unwrap();
+                for path in [
+                    ".agents/skills/github-repository-settings/scripts/github-repository-settings",
+                    ".agents/skills/github-repository-settings/scripts/bot-instructions",
+                    ".agents/skills/review-gate/scripts/lib/settings.sh",
+                ] {
+                    fs::write(
+                        fixture.root.join(path),
+                        "#!/bin/sh\ntouch judged-code-ran\nexit 1\n",
+                    )
+                    .unwrap();
+                }
             }
         }
         let before = fs::read(&copilot).unwrap();
@@ -281,7 +304,7 @@ fn trusted_verification_compares_whole_bot_files_without_running_installed_code(
         let positions = bot_instructions::verify(
             &fixture.env,
             &fixture.scope,
-            &test_util::checkout_root().join("skills/bot-instructions"),
+            &test_util::checkout_root().join("skills/github-repository-settings"),
         );
         match change {
             Change::Output => assert!(matches!(
@@ -311,7 +334,7 @@ fn trusted_verification_compares_whole_bot_files_without_running_installed_code(
         assert!(
             !kendex_core::repo_effects::armed::recorded(
                 kendex_core::repo_effects::armed::record_dir(&repo, false),
-                "bot-instructions",
+                PACKAGE,
             )
             .unwrap()
         );
@@ -338,7 +361,7 @@ fn trusted_verification_excludes_caller_settings_and_interpreter_imports() {
         let positions = bot_instructions::verify(
             &env,
             &scope,
-            &test_util::checkout_root().join("skills/bot-instructions"),
+            &test_util::checkout_root().join("skills/github-repository-settings"),
         )
         .unwrap()
         .unwrap();
@@ -430,10 +453,10 @@ fn trusted_verification_excludes_caller_settings_and_interpreter_imports() {
 #[allow(clippy::unwrap_used)]
 fn trusted_verification_refuses_code_in_the_checked_project() {
     let fixture = enabled_fixture_with_arming(false);
-    for trusted in [
-        fixture.root.join(CODEX_PACKAGE),
-        fixture.root.parent().unwrap().to_owned(),
-    ] {
+    let ancestor = fixture.root.parent().unwrap();
+    fs::create_dir(ancestor.join("scripts")).unwrap();
+    fs::write(ancestor.join("scripts/github-repository-settings"), "").unwrap();
+    for trusted in [fixture.root.join(CODEX_PACKAGE), ancestor.to_owned()] {
         let verified = bot_instructions::verify(&fixture.env, &fixture.scope, &trusted);
         assert!(matches!(
             verified,
@@ -449,10 +472,48 @@ fn trusted_verification_without_configuration_grants_no_positions() {
     let verified = bot_instructions::verify(
         &fixture.env,
         &fixture.scope,
-        &test_util::checkout_root().join("skills/bot-instructions"),
+        &test_util::checkout_root().join("skills/github-repository-settings"),
     )
     .unwrap();
     assert!(verified.is_some_and(|positions| positions.is_empty()));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn trusted_verification_uses_the_selected_owners_output_mode() {
+    for mode in ["off", ""] {
+        let fixture = enabled_fixture_with_arming(false);
+        let settings = fixture.root.join("kendex.settings.toml");
+        fs::write(
+            &settings,
+            format!("[env]\nGITHUB_STANDARD_BOT_REVIEW = \"{mode}\"\n"),
+        )
+        .unwrap();
+        if mode == "off" {
+            run_package(&fixture.root, "setup-install");
+        }
+        // Local mode checks the owned region but reports whole files only.
+        // Unset mode grants no positions even if an earlier full render exists.
+        let copilot = fixture.root.join(".github/copilot-instructions.md");
+        fs::write(copilot, "edited remote instructions\n").unwrap();
+        let trusted = test_util::checkout_root().join("skills/github-repository-settings");
+        assert!(
+            bot_instructions::verify(&fixture.env, &fixture.scope, &trusted)
+                .unwrap()
+                .is_some_and(|positions| positions.is_empty())
+        );
+        if mode == "off" {
+            let agents = fixture.root.join("AGENTS.md");
+            let before = fs::read_to_string(&agents).unwrap();
+            let after = before.replace("SKILL.md#doctrine", "SKILL.md#edited");
+            assert_ne!(before, after);
+            fs::write(agents, after).unwrap();
+            assert!(matches!(
+                bot_instructions::verify(&fixture.env, &fixture.scope, &trusted),
+                Err(kendex_core::error::CoreError::Guard { check, .. }) if check == "bot-instructions"
+            ));
+        }
+    }
 }
 
 /// A caller can select an older or incompatible trusted checker. Its report
@@ -464,7 +525,7 @@ fn trusted_verification_rejects_unusable_reports() {
 
     let fixture = fixture_with_arming("schema = 8\n", false);
     let trusted = fixture.root.parent().unwrap().join("trusted");
-    let launcher = trusted.join("scripts/bot-instructions");
+    let launcher = trusted.join("scripts/github-repository-settings");
     fs::create_dir_all(launcher.parent().unwrap()).unwrap();
     for report in [
         "check clean",
@@ -487,13 +548,13 @@ fn trusted_verification_rejects_unusable_reports() {
 fn trusted_verification_refuses_a_launcher_link_into_the_checked_project() {
     let fixture = enabled_fixture_with_arming(false);
     let trusted = fixture.root.parent().unwrap().join("trusted");
-    let launcher = trusted.join("scripts/bot-instructions");
+    let launcher = trusted.join("scripts/github-repository-settings");
     fs::create_dir_all(launcher.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(
         fixture
             .root
             .join(CODEX_PACKAGE)
-            .join("scripts/bot-instructions"),
+            .join("scripts/github-repository-settings"),
         &launcher,
     )
     .unwrap();
@@ -549,7 +610,12 @@ fn package_output(root: &Path, package_rel: &str, verb: &str) -> std::process::O
 
 #[allow(clippy::unwrap_used)]
 fn package_run(root: &Path, package_rel: &str, args: &[&str]) -> std::process::Output {
-    let script = root.join(package_rel).join("scripts/bot-instructions");
+    let launcher = if args.first() == Some(&"adopt") {
+        "scripts/bot-instructions"
+    } else {
+        "scripts/github-repository-settings"
+    };
+    let script = root.join(package_rel).join(launcher);
     let mut argv: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
     argv.extend(["--repo".into(), root.as_os_str().to_owned()]);
     Hardened::package_script(
@@ -640,7 +706,7 @@ fn a_doctrine_update_rerenders_enabled_surfaces_and_adds_them_to_the_change_set(
 
     let doctrine = fixture
         .root
-        .join(".agents/skills/bot-instructions/SKILL.md");
+        .join(".agents/skills/github-repository-settings/SKILL.md");
     let current = fs::read_to_string(&doctrine).expect("the installed doctrine reads");
     let changed = current.replacen(
         "Raise a defect only in changed lines",
@@ -681,7 +747,7 @@ fn a_doctrine_update_rerenders_enabled_surfaces_and_adds_them_to_the_change_set(
         agents.clone(),
         "## Code Review Rules".to_owned(),
         fixture.root.join(CODEX_PACKAGE),
-        "scripts/bot-instructions render".to_owned(),
+        "scripts/github-repository-settings setup-install".to_owned(),
     )
     .expect("the package reports a valid region");
     assert_eq!(generated.regions, BTreeSet::from([expected_region.clone()]));
@@ -772,13 +838,10 @@ fn a_render_once_runs_an_unarmed_copy_and_records_nothing() {
         .expect("the copy is found");
     assert_eq!(ran.code, 0, "the render failed: {ran:?}");
     assert!(copilot.exists(), "the render wrote nothing");
-    let declared = kendex_core::engine::installed_declaration(
-        &fixture.env,
-        &fixture.scope,
-        "bot-instructions",
-    )
-    .expect("the declaration reads")
-    .expect("the package declares its effect");
+    let declared =
+        kendex_core::engine::installed_declaration(&fixture.env, &fixture.scope, PACKAGE)
+            .expect("the declaration reads")
+            .expect("the package declares its effect");
     assert!(
         !kendex_core::repo_effects::armed_here(&fixture.scope, &declared)
             .expect("the setup record reads"),
@@ -829,7 +892,7 @@ fn an_invalid_manifest_names_the_input_and_the_render_repair() {
         "the refusal did not name the manifest:\n{error}"
     );
     assert!(
-        error.contains("'.agents/skills/bot-instructions/scripts/bot-instructions' 'render'"),
+        error.contains("'.agents/skills/github-repository-settings/scripts/github-repository-settings' 'setup-install'"),
         "the refusal did not name the render repair:\n{error}"
     );
     assert!(
@@ -844,7 +907,7 @@ fn a_claude_only_copy_runs_and_names_its_installed_repair_command() {
         "schema = 8\n\n[bot-instructions]\nschema = 1\n\n[bot-instructions.bots]\ncopilot = true\n",
         true,
         HarnessId::Claude,
-        ".claude/skills/bot-instructions",
+        ".claude/skills/github-repository-settings",
     );
 
     let error = bot_instructions::render(&fixture.env, &fixture.scope)
@@ -852,11 +915,11 @@ fn a_claude_only_copy_runs_and_names_its_installed_repair_command() {
         .to_string();
 
     assert!(
-        error.contains("'.claude/skills/bot-instructions/scripts/bot-instructions' 'render'"),
+        error.contains("'.claude/skills/github-repository-settings/scripts/github-repository-settings' 'setup-install'"),
         "the refusal did not name the installed Claude copy:\n{error}"
     );
     assert!(
-        !error.contains(".agents/skills/bot-instructions/scripts"),
+        !error.contains(".agents/skills/github-repository-settings/scripts"),
         "the refusal derived an uninstalled shared copy:\n{error}"
     );
 }
@@ -881,11 +944,13 @@ fn a_claude_only_copy_names_its_running_launcher_in_drift_repairs() {
     assert_eq!(output.status.code(), Some(1));
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains("run `.claude/skills/bot-instructions/scripts/bot-instructions render`"),
+        error.contains(
+            "run `.claude/skills/github-repository-settings/scripts/bot-instructions render`"
+        ),
         "the drift repair did not name the running Claude copy:\n{error}"
     );
     assert!(
-        !error.contains(".agents/skills/bot-instructions/scripts"),
+        !error.contains(".agents/skills/github-repository-settings/scripts"),
         "the drift repair named an uninstalled shared copy:\n{error}"
     );
 }
@@ -897,7 +962,7 @@ fn an_unarmed_install_runs_no_package_code_and_names_the_setup_step() {
     let before = fs::read_to_string(&copilot).expect("the adopted fixture was rendered");
     let doctrine = fixture
         .root
-        .join(".agents/skills/bot-instructions/SKILL.md");
+        .join(".agents/skills/github-repository-settings/SKILL.md");
     let current = fs::read_to_string(&doctrine).expect("the installed doctrine reads");
     let changed = current.replacen(
         "Raise a defect only in changed lines",
@@ -918,7 +983,7 @@ fn an_unarmed_install_runs_no_package_code_and_names_the_setup_step() {
             .map(bot_instructions::Skipped::line)
             .as_deref(),
         Some(
-            "bot-instructions: render skipped; use Set up on the bot-instructions package page, or remove and add it with --allow-repo-effects, then apply again"
+            "github-repository-settings: render skipped; use Set up on the github-repository-settings package page, or remove and add it with --allow-repo-effects, then apply again"
         )
     );
     assert_eq!(
@@ -933,13 +998,10 @@ fn removal_revokes_automatic_rendering_before_a_declined_reinstall() {
     let fixture = enabled_fixture();
     let lock_path = kendex_core::lock::lock_path(&fixture.env, &fixture.scope);
     let installed = kendex_core::lock::load(&lock_path).expect("the installed lock reads");
-    let declared = kendex_core::engine::installed_declaration(
-        &fixture.env,
-        &fixture.scope,
-        "bot-instructions",
-    )
-    .expect("the declaration reads")
-    .expect("the package declares its effect");
+    let declared =
+        kendex_core::engine::installed_declaration(&fixture.env, &fixture.scope, PACKAGE)
+            .expect("the declaration reads")
+            .expect("the package declares its effect");
     let mut said = Vec::new();
 
     kendex_core::repo_effects::undo(
@@ -949,7 +1011,8 @@ fn removal_revokes_automatic_rendering_before_a_declined_reinstall() {
     )
     .expect("removal retires the effect");
     assert!(
-        said.iter().any(|line| line.contains("rendering retired")),
+        said.iter()
+            .any(|line| line.contains("removed .github/copilot-instructions.md")),
         "the uninstaller did not report retirement: {said:?}"
     );
     assert!(
@@ -965,7 +1028,7 @@ fn removal_revokes_automatic_rendering_before_a_declined_reinstall() {
     kendex_core::lock::save(&lock_path, &empty).expect("the removal writes its lock");
     kendex_core::lock::save(&lock_path, &installed).expect("the reinstall writes its lock");
     let copilot = fixture.root.join(".github/copilot-instructions.md");
-    let before = fs::read_to_string(&copilot).expect("the earlier render reads");
+    assert!(!copilot.exists(), "retirement kept a marked output");
     let doctrine = declared.root.join("SKILL.md");
     let changed = fs::read_to_string(&doctrine)
         .expect("the reinstalled doctrine reads")
@@ -982,9 +1045,8 @@ fn removal_revokes_automatic_rendering_before_a_declined_reinstall() {
         rendered.skipped().is_some(),
         "the declined setup was not named"
     );
-    assert_eq!(
-        fs::read_to_string(copilot).expect("the old output remains"),
-        before,
+    assert!(
+        !copilot.exists(),
         "the declined reinstall executed the renderer"
     );
 }
@@ -1057,14 +1119,20 @@ fn as_shipped(_: &Path, text: String) -> String {
 }
 
 fn no_installer(_: &Path, text: String) -> String {
-    without(text, "  installer: \"scripts/bot-instructions render\"\n")
+    without(
+        text,
+        "  installer: \"scripts/github-repository-settings setup-install\"\n",
+    )
 }
 
 fn no_checker(_: &Path, text: String) -> String {
-    let text = without(text, "  checker: \"scripts/bot-instructions check\"\n");
+    let text = without(
+        text,
+        "  checker: \"scripts/github-repository-settings check\"\n",
+    );
     without(
         text,
-        "  staged-checker: \"scripts/bot-instructions check --staged\"\n",
+        "  staged-checker: \"scripts/github-repository-settings check --staged\"\n",
     )
 }
 
@@ -1076,18 +1144,18 @@ fn plain_checker_only(package: &Path, text: String) -> String {
     let script = package.join("scripts/plain-check");
     fs::write(
         &script,
-        "#!/bin/sh\nif [ \"$#\" -ne 0 ]; then\n  echo \"plain-check: unknown argument $1\" >&2\n  exit 2\nfi\nexec \"$(dirname \"$0\")/bot-instructions\" check\n",
+        "#!/bin/sh\nif [ \"$#\" -ne 0 ]; then\n  echo \"plain-check: unknown argument $1\" >&2\n  exit 2\nfi\nexec \"$(dirname \"$0\")/github-repository-settings\" check\n",
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let text = replaced(
         text,
-        "  checker: \"scripts/bot-instructions check\"\n",
+        "  checker: \"scripts/github-repository-settings check\"\n",
         "  checker: \"scripts/plain-check\"\n",
     );
     without(
         text,
-        "  staged-checker: \"scripts/bot-instructions check --staged\"\n",
+        "  staged-checker: \"scripts/github-repository-settings check --staged\"\n",
     )
 }
 
@@ -1111,12 +1179,12 @@ fn check_cannot_answer(package: &Path, text: String) -> String {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let text = replaced(
         text,
-        "  checker: \"scripts/bot-instructions check\"\n",
+        "  checker: \"scripts/github-repository-settings check\"\n",
         "  checker: \"scripts/fail-check\"\n",
     );
     replaced(
         text,
-        "  staged-checker: \"scripts/bot-instructions check --staged\"\n",
+        "  staged-checker: \"scripts/github-repository-settings check --staged\"\n",
         "  staged-checker: \"scripts/fail-check\"\n",
     )
 }
@@ -1511,13 +1579,10 @@ fn a_package_whose_files_the_offer_would_carry_stale_holds_the_commit() {
                 "{what}: manifest carry premise"
             );
         }
-        let effects = kendex_core::engine::installed_declaration(
-            &fixture.env,
-            &fixture.scope,
-            "bot-instructions",
-        )
-        .unwrap()
-        .unwrap();
+        let effects =
+            kendex_core::engine::installed_declaration(&fixture.env, &fixture.scope, PACKAGE)
+                .unwrap()
+                .unwrap();
         let walked = std::slice::from_ref(&effects);
         let deferred = match row.defers {
             Defers::Nothing => commit_offer::Deferred::default(),
@@ -1552,7 +1617,7 @@ fn a_package_whose_files_the_offer_would_carry_stale_holds_the_commit() {
             Holds::Nothing => assert!(stale.is_empty(), "{what}: {stale:?}"),
             Holds::NotSetUp => {
                 assert_eq!(stale.len(), 1, "{what}: {stale:?}");
-                assert_eq!(stale[0].disclosure.name, "bot-instructions", "{what}");
+                assert_eq!(stale[0].disclosure.name, PACKAGE, "{what}");
                 assert_eq!(stale[0].why, Staleness::NotSetUp, "{what}");
             }
             Holds::OutOfDate => {
@@ -1677,7 +1742,7 @@ fn a_linked_work_tree_names_the_main_checkout_in_its_skip_line() {
     assert_eq!(
         rendered.skipped().map(bot_instructions::Skipped::line),
         Some(format!(
-            "bot-instructions: render skipped in this work tree; it is set up in the main checkout at {}, and each work tree is set up on its own: use Set up on the bot-instructions package page, then apply again",
+            "github-repository-settings: render skipped in this work tree; it is set up in the main checkout at {}, and each work tree is set up on its own: use Set up on the github-repository-settings package page, then apply again",
             kendex_core::paths::slashed(&fixture.root)
         ))
     );
@@ -1815,7 +1880,7 @@ fn a_commit_is_held_only_where_the_check_over_it_fails() {
             Reading::Untaken,
             Edit::Nothing,
             Carries::AllBut(doctrine.as_str()),
-            OverCommit::Split(&[".agents/skills/bot-instructions/SKILL.md"]),
+            OverCommit::Split(&[".agents/skills/github-repository-settings/SKILL.md"]),
         ),
         (
             "every pending change, the doctrine included",

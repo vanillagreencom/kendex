@@ -111,7 +111,7 @@ while IFS='|' read -r label lock changes want calls proof; do
   assert_eq "$label: verifiers run" "$calls" "$(paste -sd' ' - <"$VERIFIER_CALLS")"
   case "$proof" in
     legacy) want_args='verify --scope project --json' ;;
-    bot) want_args="verify --scope project --json --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../bot-instructions" ;;
+    bot) want_args="verify --scope project --json --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../github-repository-settings" ;;
     none) want_args='' ;;
     *) echo "lock-verifier: unknown proof capability $proof" >&2; exit 1 ;;
   esac

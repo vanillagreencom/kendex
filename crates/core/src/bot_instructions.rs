@@ -220,7 +220,22 @@ pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Vec<Pos
     let Scope::Project { root } = scope.canonical() else {
         return Ok(None);
     };
-    let Some(installed) = crate::engine::installed_declaration(env, scope, PACKAGE)? else {
+    const WRAPPER: &str = "scripts/github-repository-settings";
+    const RENDERER: &str = "scripts/bot-instructions";
+    let wrapper = trusted.join(WRAPPER);
+    // The explicitly supplied predecessor checker keeps its original contract.
+    // A present wrapper selects the merged route even if its entry cannot run.
+    let merged = match std::fs::symlink_metadata(&wrapper) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(CoreError::io(&wrapper, error)),
+    };
+    let installed = if merged {
+        configuration_owner(env, scope)?
+    } else {
+        crate::engine::installed_declaration(env, scope, PACKAGE)?
+    };
+    let Some(installed) = installed else {
         return Ok(None);
     };
     let trusted =
@@ -234,7 +249,11 @@ pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Vec<Pos
     let report = crate::repo_effects::run_trusted_script_program(
         scope,
         &trusted,
-        "scripts/bot-instructions",
+        if merged && installed.name == CONFIGURATION_PACKAGE {
+            WRAPPER
+        } else {
+            RENDERER
+        },
         vec![
             "check".into(),
             "--repo".into(),
