@@ -262,6 +262,7 @@ The fleet record `workflow-state-oversee.json` holds the init object and the mem
 | `handoff` | object | `record-overseer-ledger` entry `handoff` | The overseer's own hand-off: `{handoff_file, pane_key, session_id, context, written_at}`. |
 | `last_backlog_audit` | object | `record-overseer-ledger` entry `backlog-audit` | `{at, backlog}`: the team Backlog count at the last full audit, stamped by the runtime. |
 | `launch_queue` | string[] | `record-overseer-ledger` entry `launch-queue` | The items the last selection chose and has not launched, in launch order, replaced whole. |
+| `launch_queue_age` | string[] | `record-overseer-ledger` entry `launch-queue` | The same items in enqueue order, oldest first. |
 | `triaged` | object[] | `record-overseer-ledger` entry `triage` | `{issue, reason, verdict}` per issue the triage verifier judged, `verdict` being `kept` or `canceled`. |
 | `alerts_triaged` | object[] | `record-overseer-ledger` entry `alert-verdict` | `{repo, kind, number, verdict, item, reason}` per security alert judged. |
 | `standing` | object[] | `state standing add`, `state standing lift` | The owner's standing instructions, `{at, id, scope, end, text, holds_launches?}`. |
@@ -274,6 +275,7 @@ The members' rules, in the table's order:
 - `handoff`: `written_at` is stamped under the fleet log's time rule.
 - `last_backlog_audit`: the [heartbeat audit](../references/heartbeat-audit.md) reads it.
 - `launch_queue`: it holds the order, never the membership: the watch names each owed tracker item under every heartbeat.
+- `launch_queue_age`: fleet queue writes update it in the same transaction as `launch_queue`. An older record starts from the previous dispatch order. Surviving items keep their relative enqueue order and new or returning items enter at the end.
 - `triaged`: the watch rebuilds its acknowledged triage keys from it.
 - `alerts_triaged`: `verdict` is `filed` with its fix item, or `dismissed` with `item` null ([security-alerts.md § Triage](../references/security-alerts.md#triage)).
 - `alerts_triaged`: the watch reports no alert it names.

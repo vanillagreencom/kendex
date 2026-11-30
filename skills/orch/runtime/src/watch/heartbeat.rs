@@ -5,8 +5,8 @@
 //! the accounts judge; the `verifying` lines of the verification duty's
 //! last pass; the `owed` lines of the tracker duty's last pass with their
 //! wall verdicts through the accounts judge's chooser; fresh launch
-//! verdicts for queued items when the lane cap has room; the standing
-//! tracker quota receipt; the reducer's standing attention; and one line
+//! verdicts and file waits for queued items when the lane cap has room;
+//! the standing tracker quota receipt; the reducer's attention; and one line
 //! naming the open unblocked items no lane holds. The tracker, GitHub and
 //! verification duties' slots supply its inventory. The queue verdicts
 //! use live admission reads. The body hands back `next_due: None`, so
@@ -462,6 +462,84 @@ fn queued_unread(error: &Error) -> bool {
     }
 }
 
+fn queued_file(error: &Error) -> Option<(String, String)> {
+    if !matches!(error.key(), "launch-overlap" | "join-unreachable") {
+        return None;
+    }
+    let (mut file, mut holder) = (None, None);
+    for (field, value) in error.fields() {
+        match field.as_str() {
+            "file" => file = Some(value),
+            "holder" => holder = Some(value),
+            _ => {}
+        }
+    }
+    file.zip(holder)
+}
+
+const QUEUE_WAIT_ROW: &str = "launch-queue-file-wait";
+const QUEUE_WAIT_BOUND: u64 = 12 * 60 * 60;
+
+fn queue_file_waits(
+    tick: &Tick,
+    queue: &[String],
+    checks: &[(&str, crate::error::Result<()>)],
+    changes: &mut Vec<Change>,
+) -> Vec<String> {
+    let clear = |identity| Change::Clear {
+        kind: QUEUE_WAIT_ROW.to_owned(),
+        identity,
+    };
+    for item in tick.baseline.identities(QUEUE_WAIT_ROW) {
+        if !queue.contains(&item) {
+            changes.push(clear(item));
+        }
+    }
+    let mut files = BTreeMap::<_, (Vec<&str>, u64)>::new();
+    for &(item, ref verdict) in checks {
+        let prior = tick.baseline.get(QUEUE_WAIT_ROW, item);
+        let refusal = verdict.as_ref().err();
+        if let Some((file, holder)) = refusal.and_then(queued_file) {
+            // The queue records order without timestamps. Count from the
+            // first observed wait on this file, even if its holder changes.
+            let since = prior
+                .and_then(|row| row.split_once(' '))
+                .filter(|(_, was_file)| *was_file == file)
+                .and_then(|(since, _)| since.parse::<u64>().ok())
+                .unwrap_or_else(|| {
+                    changes.push(Change::Set {
+                        kind: QUEUE_WAIT_ROW.to_owned(),
+                        identity: item.to_owned(),
+                        value: format!("{} {file}", tick.wall),
+                    });
+                    tick.wall
+                });
+            let (waiting, oldest) = files.entry((file, holder)).or_default();
+            waiting.push(item);
+            *oldest = (*oldest).max(tick.wall.saturating_sub(since));
+        } else if prior.is_some()
+            && !refusal.is_some_and(|error| {
+                queued_unread(error)
+                    || matches!(error.key(), "tracker-quota-held" | "queue-repo-unresolved")
+            })
+        {
+            changes.push(clear(item.to_owned()));
+        }
+    }
+    files
+        .into_iter()
+        .filter(|(_, (waiting, oldest))| waiting.len() >= 2 || *oldest >= QUEUE_WAIT_BOUND)
+        .map(|((file, holder), (waiting, oldest))| {
+            format!(
+                "launch-contention file={} holder={} waiting={} oldest={oldest}s",
+                file.escape_debug(),
+                holder.escape_debug(),
+                waiting.join(",")
+            )
+        })
+        .collect()
+}
+
 // --- the body ----------------------------------------------------------------------------------
 
 #[allow(
@@ -659,6 +737,7 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
             &reads,
         ) {
             Ok(checks) => {
+                let waits = queue_file_waits(tick, &fleet.launch_queue, &checks, &mut changes);
                 for (item, verdict) in checks {
                     if let Err(error) = &verdict
                         && queued_unread(error)
@@ -671,6 +750,7 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
                     }
                     body(queued_line(item, verdict));
                 }
+                waits.into_iter().for_each(&mut body);
             }
             Err(error) => {
                 fail(format!("launch-queue-unread cause={} {error}", error.key()));

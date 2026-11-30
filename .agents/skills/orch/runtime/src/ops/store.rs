@@ -547,6 +547,22 @@ pub fn run_write(
             let mut doc = snapshot.doc.clone();
             let report = transition(path, &mut doc, store, env, write)?;
             super::records::check_owned(&snapshot.doc, &doc)?;
+            if Kind::of_path(path) == Kind::Fleet {
+                if snapshot.doc.get(ledger::QUEUE_AGE) != doc.get(ledger::QUEUE_AGE) {
+                    return Err(super::records::owned_refusal(
+                        ledger::QUEUE_AGE,
+                        "record-overseer-ledger",
+                        "derived from launch_queue",
+                    ));
+                }
+                if snapshot.doc.get("launch_queue") != doc.get("launch_queue") {
+                    let previous: Vec<String> =
+                        record::field(path, &snapshot.doc, "launch_queue")?.unwrap_or_default();
+                    let items: Vec<String> =
+                        record::field(path, &doc, "launch_queue")?.unwrap_or_default();
+                    ledger::record_queue_age(path, &mut doc, &previous, &items)?;
+                }
+            }
             record::store(path, &snapshot.doc, &doc, locking)?;
             Ok(report)
         },

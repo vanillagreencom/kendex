@@ -181,8 +181,11 @@ On every surface the watch reports a lane's questions as `lane-question` and new
 2. Where code shows a dependency that holds an item, first record its blocking relation under the linear skill's `references/writes.md` § Blocked Label vs Issue Relations.
    - The launch's admission applies the [Ancestor gate](../references/skill-rules.md#ancestor-gate) to a `linear` item, reading the item and every container ancestor.
    - [lane-directive.md § Launch gate](../references/lane-directive.md#launch-gate) holds its refusals; a relaunch is judged as [§ Recovery relaunch](../references/lane-directive.md#recovery-relaunch) states.
-3. Keep the order in the fleet state's `launch_queue`.
-   - The tracker sets its membership, never the handoff.
+3. Order the fleet state's `launch_queue` by tracker priority first, with 1 first and unset priority last. At equal priority, put the item with more distinct open waiters first. Break a remaining tie with the older queue entry first.
+   - Count an open item once if its `blocked_by_open` includes the candidate or its current launch refusal names the candidate as holder. Read blocking relations across the open tracker items, including those held out of selection. Use the current heartbeat's launch refusals.
+   - Read the recorded enqueue order with `orch-runtime state get --fleet /launch_queue_age` for the age tie. If the field is absent, use the current `launch_queue` order. Put new entries behind existing entries with equal priority and waiter count.
+   - The tracker sets membership. Write the ordered queue as [oversee-events.md § Keep the report's inputs current](../references/oversee-events.md#keep-the-reports-inputs-current) says.
+   - When a holder releases a file, start its still-eligible waiters in this order as capacity permits. A fresh launch refusal holds that item while selection proceeds to the next.
    - Every heartbeat names each owed tracker item the queue lacks as an `owed` line ([oversee-events.md § Event kinds](../references/oversee-events.md#event-kinds), `heartbeat`).
 4. Launch only where the cap has room.
    - One oversee session runs per repository.

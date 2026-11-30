@@ -4,6 +4,7 @@
 //! each; the pointer verbs reach them only through the checks below.
 
 use agent_runtime::record::{self, Document};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use crate::state;
 use agent_runtime::journal::Env;
 
 const TRACKER_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const QUEUE_AGE: &str = "launch_queue_age";
 
 fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
     agent_runtime::Error::refused(key, fields).into()
@@ -316,6 +318,27 @@ pub(crate) fn handoff(doc: &mut Document, env: &Env, mut value: Value) -> Result
     Ok(json!({"entry": "handoff", "pointer": "/handoff", "value": value}))
 }
 
+pub(super) fn record_queue_age(
+    path: &Path,
+    doc: &mut Document,
+    previous: &[String],
+    items: &[String],
+) -> Result<()> {
+    let age: Vec<String> = record::field(path, doc, QUEUE_AGE)?.unwrap_or_default();
+    // Keep surviving enqueue positions. A legacy queue supplies its
+    // dispatch order for entries that have no recorded position yet.
+    let mut pending: BTreeSet<_> = items.iter().collect();
+    let age: Vec<_> = age
+        .iter()
+        .filter(|item| previous.contains(item))
+        .chain(previous)
+        .chain(items)
+        .filter(|item| pending.remove(item))
+        .collect();
+    record::set(doc, QUEUE_AGE, json!(age));
+    Ok(())
+}
+
 pub(crate) fn record_overseer_ledger(
     path: &Path,
     doc: &mut Document,
@@ -333,8 +356,12 @@ pub(crate) fn record_overseer_ledger(
             if let Some(item) = queue_fault(items) {
                 return Err(refused("launch-queue-entry", &[("item", item)]));
             }
-            record::set(doc, "launch_queue", json!(items));
-            ("/launch_queue", json!(items))
+            let previous: Vec<String> =
+                record::field(path, doc, "launch_queue")?.unwrap_or_default();
+            record_queue_age(path, doc, &previous, items)?;
+            let queue = json!(items);
+            record::set(doc, "launch_queue", queue.clone());
+            ("/launch_queue", queue)
         }
         RecordOverseerLedger::Triage { file } => {
             let row = one_value(file)?;
