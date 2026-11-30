@@ -3,7 +3,7 @@
 #
 # Usage:
 #   change-scope --event EVENT [--base REF] [--head REF] [--repo DIR]
-#                [--paths-output FILE]
+#                [--paths-output FILE] [--needs-render-verifier]
 #   change-scope launch [--production N] [--body FILE] [--floor CLASS]...
 #                [--path PATH]... [--base REF --head REF] [--repo DIR]
 #
@@ -58,6 +58,10 @@
 # settings files that commit holds and their bytes. The render proof weighs a
 # private checkout of the head revision, never the judged checkout's working
 # tree.
+# --needs-render-verifier prints needs_render_verifier=true|false in place
+# of a class. It stops before running kendex. A full-range proof needs a
+# render candidate; a mixed trivial proof needs an inventoried changed path.
+# The answer gates prerequisite setup and grants no class or skip.
 # stdout carries change_class=render|trivial|micro|small|standard and nothing
 # else, stderr the changed paths and the reason, and exit 2 a wiring error
 # that carries no verdict. The stderr `class:` line also carries `measured=`,
@@ -320,6 +324,7 @@ base=""
 head="HEAD"
 repo="."
 paths_output=""
+render_probe=false
 changed=""
 # The changed kendex manifests and JSON settings files, one per line.
 QUICK_FILES=""
@@ -517,6 +522,7 @@ while [ "$#" -gt 0 ]; do
     --head) need_value "$1" "$#" "${2:-}"; head="$2"; shift 2 ;;
     --repo) need_value "$1" "$#" "${2:-}"; repo="$2"; shift 2 ;;
     --paths-output) need_value "$1" "$#" "${2:-}"; paths_output="$2"; shift 2 ;;
+    --needs-render-verifier) render_probe=true; shift ;;
     -h | --help) usage; exit 0 ;;
     *) die "cause=unknown-argument argument=$1" "unknown argument '$1'" ;;
   esac
@@ -562,6 +568,10 @@ quick_proof() { # CLASS
 
 answer() { # CLASS FIELDS [measured]
   local quick=false
+  if [ "$render_probe" = true ]; then
+    printf 'needs_render_verifier=false\n'
+    exit 0
+  fi
   if [ -n "$SETTINGS_ADMITTED" ] && [ "$1" = small ]; then
     set -- standard "$2 $SETTINGS_ADMITTED" measured
   fi
@@ -793,8 +803,39 @@ RENDER_REFUSAL=""
 RENDER_MEASURED=""
 VERIFY_JSON=""
 RENDER_BOT_INSTRUCTIONS=false
-renders_match() {
+
+# harness-only validated both committed inventories. Include paths listed
+# at either endpoint so a dropped inventory entry still needs proof.
+range_inventory_index() {
+  git -C "$repo" show "$base_rev:.kendex-generated.json" "$head_rev:.kendex-generated.json" |
+    jq -cs 'add | INDEX(.[]; if type == "string" then . else .path end)'
+}
+
+full_render_candidate() {
+  local candidate
+  [ "$harness_verdict" != harness_only=true ] || return 0
+  # A path missing from both inventories cannot pass the full proof's
+  # candidacy check outside .github/. Leave that directory to the reader
+  # that owns the adopted caller and bot-instructions exceptions.
+  range_inventory_index | jq -e --rawfile paths "$paths_file" '
+    . as $inventory
+    | $paths | split("\n")
+    | all(. == "" or startswith(".github/") or $inventory[.] != null)
+  ' >/dev/null || return 1
+  candidate="$("$HARNESS_ONLY" --mode render-candidate --event "$event" \
+    --repo "$repo" --base "$base_rev" --head "$head_rev" --output /dev/null)" || return 1
+  [ "$candidate" = render_candidate=true ]
+}
+
+renders_match() { # [mixed]
   local verify_args verify_help counts checked failed version verifier=kendex kind=path verifier_version
+  if [ "$render_probe" = true ]; then
+    local needed=false
+    # The mixed proof enters with its inventoried paths already selected.
+    if [ "${1:-}" = mixed ] || full_render_candidate; then needed=true; fi
+    printf 'needs_render_verifier=%s\n' "$needed"
+    exit 0
+  fi
   if [ "$changed" = .kendex-lock.json ] && [ -n "${HARNESS_CI_LOCK_KENDEX:-}" ]; then
     verifier="$HARNESS_CI_LOCK_KENDEX"
     kind=lock
@@ -1200,17 +1241,15 @@ fi
 # lists read.
 docs_read
 
-# harness-only validated both committed inventories. Use their union so an
-# edit that also drops a path from the inventory still has to prove it.
 prove_mixed_renders() {
   local inventoried
-  inventoried="$(git -C "$repo" show "$base_rev:.kendex-generated.json" "$head_rev:.kendex-generated.json" |
-    jq -sr --arg changed "$changed" '
-      (add | map(if type == "string" then . else .path end)) as $inventory
-      | $changed | split("\n")[] | . as $path | select($inventory | index($path) != null)
+  inventoried="$(range_inventory_index |
+    jq -r --arg changed "$changed" '
+      . as $inventory
+      | $changed | split("\n")[] | select($inventory[.] != null)
     ')" || answer standard "cause=mixed-render-paths-unreadable"
   [ -n "$inventoried" ] || return 0
-  renders_match && render_paths_covered "$inventoried" ||
+  renders_match mixed && render_paths_covered "$inventoried" ||
     answer standard "$RENDER_REFUSAL" "$RENDER_MEASURED"
 }
 
