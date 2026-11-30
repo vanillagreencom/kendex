@@ -698,6 +698,7 @@ fn report(
         resolved_sources,
         recorded_gone: item_pass.recorded_gone,
         own_edit_rows: item_pass.own_edit_rows,
+        record_trails: item_pass.record_trails,
         generated: generated.editing(edited, generated_paths::recorded(env, scope, lock)?),
         scope_positions: generated_paths::scope_positions(env, scope, lock),
         scope_errors,

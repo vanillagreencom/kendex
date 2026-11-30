@@ -67,6 +67,13 @@ pub enum State {
     /// A finding that never fails the run, `--strict` included; the row's
     /// detail names the remedy.
     Notice,
+    /// The install record, holding nothing else wrong, trails its sources:
+    /// each entry the detail names is the base revision's record entry
+    /// unchanged, and its render on disk is already what its source
+    /// renders now, so its source and rendered hashes alone are behind.
+    /// Only a run with a base record reaches it. It fails the run: the
+    /// record is still not what this pass records.
+    RecordTrails,
 }
 
 impl State {
@@ -299,6 +306,9 @@ pub fn floor_at(root: &Path, rev: &str) -> Floor {
 pub struct Standing {
     pub path: PathBuf,
     pub problems: Vec<String>,
+    /// The record's entries, by key, whose hashes alone trail their
+    /// sources ([`State::RecordTrails`]). Empty for every other file.
+    pub trails: Vec<String>,
     pub remedy: Option<Remedy>,
 }
 
@@ -339,6 +349,7 @@ pub fn inventory(scope: &Scope, report: &EngineReport) -> Result<Option<Standing
         return Ok(planned.then(|| Standing {
             path,
             problems: vec!["not written yet".to_owned()],
+            trails: Vec::new(),
             remedy: None,
         }));
     };
@@ -365,6 +376,7 @@ pub fn inventory(scope: &Scope, report: &EngineReport) -> Result<Option<Standing
     Ok(Some(Standing {
         path,
         problems,
+        trails: Vec::new(),
         remedy: None,
     }))
 }
@@ -379,6 +391,7 @@ pub fn adopted_workflows(report: &EngineReport) -> Vec<Standing> {
         .map(|(path, workflow)| Standing {
             path: path.clone(),
             problems: workflow.problems.clone(),
+            trails: Vec::new(),
             remedy: None,
         })
         .collect()
@@ -400,11 +413,13 @@ pub fn adopted_workflows(report: &EngineReport) -> Vec<Standing> {
 /// record would be the record against itself. Each entry the pass also
 /// records is compared with the entry it would write, this machine's half
 /// aside, in the record the pass computed whether or not its plan writes
-/// one. The sources and sets are compared both ways: one recorded that
-/// the pass records nothing for (undeclared, disabled, or read from a
-/// path), and one the pass would record that the record does not carry,
-/// are each named, so a provenance entry deleted by hand fails the row
-/// as a planted one does. A keyed shim on one side only is named the same
+/// one; an entry that is the base record's own and differs only in the
+/// hashes of a render already in sync is listed in `trails` instead
+/// ([`State::RecordTrails`]). The sources and sets are compared both
+/// ways: one recorded that the pass records nothing for (undeclared,
+/// disabled, or read from a path), and one the pass would record that the
+/// record does not carry, are each named, so a provenance entry deleted
+/// by hand fails the row as a planted one does. A keyed shim on one side only is named the same
 /// way: one the pass keeps that the record lacks, as a build predating the
 /// field leaves the record, and one the record carries that the pass no
 /// longer keeps, whether its retirement still plans an edit or has
@@ -465,7 +480,7 @@ pub fn record(
         }).into());
     }
     let planned = &report.record;
-    problems.extend(entry_problems(env, lock, planned, refresh.clone()));
+    let trails = entry_problems(env, lock, report, floor, refresh.clone(), &mut problems);
     for (name, recorded) in &lock.sources {
         problems.extend(source_problem(
             env,
@@ -521,13 +536,37 @@ pub fn record(
     }
     Ok(Some(Standing {
         path,
-        remedy: problems.iter().find_map(|problem| problem.remedy.clone()),
+        remedy: record_remedy(&problems, &trails, refresh),
         problems: problems.into_iter().map(|problem| problem.detail).collect(),
+        trails,
     }))
 }
 
-fn entry_problems(env: &Env, lock: &Lock, planned: &Lock, refresh: Option<Remedy>) -> Vec<Problem> {
-    let mut problems = Vec::new();
+/// The record row's action: the first problem's that has one, else a
+/// refresh where entries trail, since the record is still not current.
+fn record_remedy(
+    problems: &[Problem],
+    trails: &[String],
+    refresh: Option<Remedy>,
+) -> Option<Remedy> {
+    match problems.iter().find_map(|problem| problem.remedy.clone()) {
+        Some(remedy) => Some(remedy),
+        None => trails.first().and(refresh),
+    }
+}
+
+/// Each recorded entry's problems, into `problems`, and the keys of the
+/// entries whose hashes alone trail their sources ([`trails`]), which
+/// fail on nothing else. A source commit is held to history either way.
+fn entry_problems(
+    env: &Env,
+    lock: &Lock,
+    report: &EngineReport,
+    floor: &Floor,
+    refresh: Option<Remedy>,
+    problems: &mut Vec<Problem>,
+) -> Vec<String> {
+    let mut trailing = Vec::new();
     for (key, entry) in &lock.entries {
         // The key is what every reader looks an entry up by, and the
         // fields are what the entry says of itself; an entry the plan
@@ -538,10 +577,12 @@ fn entry_problems(env: &Env, lock: &Lock, planned: &Lock, refresh: Option<Remedy
             problems.push(format!("{key}: not the entry it names").into());
             continue;
         }
-        let Some(would_record) = planned.entries.get(key) else {
+        let Some(would_record) = report.record.entries.get(key) else {
             continue;
         };
-        if let Some(field) = differs(entry, would_record) {
+        if trails(report, floor, key, entry, would_record) {
+            trailing.push(key.clone());
+        } else if let Some(field) = differs(entry, would_record) {
             problems.push(Problem {
                 detail: format!("{key}: {field} is not what this pass records"),
                 remedy: if matches!(field, "sourceHash" | "renderedHash") {
@@ -559,7 +600,33 @@ fn entry_problems(env: &Env, lock: &Lock, planned: &Lock, refresh: Option<Remedy
             refresh.clone(),
         ));
     }
-    problems
+    trailing
+}
+
+/// Whether `recorded` trails its source and nothing else: the plan found
+/// its render in sync ([`EngineReport::record_trails`]), the base
+/// revision's record holds this same entry, so the branch did not write
+/// it, and with the source and rendered hashes taken from the entry the
+/// pass would record, [`differs`] finds nothing. A hash the branch planted
+/// is not the base's, and any other field keeps its own failure.
+fn trails(
+    report: &EngineReport,
+    floor: &Floor,
+    key: &str,
+    recorded: &LockEntry,
+    would_record: &LockEntry,
+) -> bool {
+    let Floor::Record(base) = floor else {
+        return false;
+    };
+    let hashes_aside = LockEntry {
+        source_hash: would_record.source_hash.clone(),
+        rendered_hash: would_record.rendered_hash.clone(),
+        ..recorded.clone()
+    };
+    report.record_trails.contains(key)
+        && base.entries.get(key) == Some(recorded)
+        && differs(&hashes_aside, would_record).is_none()
 }
 
 /// The first field on which a recorded entry is not the one the pass
@@ -1166,6 +1233,85 @@ mod tests {
     use super::*;
     use crate::engine::{Held, HeldPin};
     use crate::test_util::rooted;
+
+    const KEY: &str = "skill:dev:claude";
+
+    /// The entry the record holds for [`KEY`], as a clone carries it.
+    fn recorded() -> LockEntry {
+        LockEntry {
+            requirer_provenance: None,
+            registration: None,
+            output_style: None,
+            name: "dev".into(),
+            kind: crate::model::ItemKind::Skill,
+            harness: crate::model::HarnessId::Claude,
+            source: ".".into(),
+            source_repo: ".".into(),
+            machine: None,
+            source_hash: "source-before".into(),
+            source_commit: None,
+            selector: None,
+            rendered_hash: Some("render-before".into()),
+            enabled: true,
+            upstream_skills: None,
+            emitted: None,
+            reasons: BTreeSet::from([crate::lock::Reason::Requested]),
+        }
+    }
+
+    /// An entry the plan found in sync trails only against a base record
+    /// that holds it, and only where its hashes are all that differ from
+    /// what the pass records. Each other row keeps a failure on the
+    /// record. A render out of sync and a hash the branch planted are the
+    /// command's rows, in `crates/cli/tests/verify_at_record.rs`.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_entry_trails_only_as_the_base_records_it_with_a_render_in_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = rooted(&tmp);
+        let env = Env::fake(&root, crate::env::FakeOs::Linux);
+        let moved = LockEntry {
+            source_hash: "source-after".into(),
+            rendered_hash: Some("render-after".into()),
+            ..recorded()
+        };
+        let based = || {
+            let mut base = Lock::default();
+            base.entries.insert(KEY.into(), recorded());
+            Floor::Record(base)
+        };
+        for (case, would_record, floor, trails) in [
+            ("as the base records it", moved.clone(), based(), true),
+            ("with no base record", moved.clone(), Floor::Open, false),
+            (
+                "with an unreadable base record",
+                moved.clone(),
+                Floor::Unreadable,
+                false,
+            ),
+            (
+                "with another field the pass records otherwise",
+                LockEntry {
+                    enabled: false,
+                    ..moved.clone()
+                },
+                based(),
+                false,
+            ),
+        ] {
+            let mut lock = Lock::default();
+            lock.entries.insert(KEY.into(), recorded());
+            let mut report = EngineReport::observed(
+                crate::apply::Plan::landed(Scope::Global, Vec::new()).unwrap(),
+            );
+            report.record.entries.insert(KEY.into(), would_record);
+            report.record_trails.insert(KEY.into());
+            let mut problems = Vec::new();
+            let found = entry_problems(&env, &lock, &report, &floor, None, &mut problems);
+            assert_eq!(found == vec![KEY.to_owned()], trails, "{case}: {found:?}");
+            assert_eq!(problems.is_empty(), trails, "{case}: {problems:?}");
+        }
+    }
 
     /// The held planner produces head pins and reads their lower bound
     /// from the base record. Only the checked head can be refreshed.

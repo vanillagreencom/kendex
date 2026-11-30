@@ -238,6 +238,13 @@ impl Tally {
 /// source has moved on. That commit is held to the source's history and,
 /// with `--base`, to no older than the commit the base revision's record
 /// names. A package with a revision of its own resolves as usual.
+///
+/// An installation whose source moved under a render already its output
+/// passes its row, since its content is in sync. With `--base` and
+/// `--at-record`, a record that is wrong only in such entries' hashes,
+/// each held as the base revision's record holds it, is a
+/// [`State::RecordTrails`] row rather than a failed one; either still
+/// closes the run non-zero.
 pub fn run(
     env: &Env,
     names: Vec<String>,
@@ -436,7 +443,7 @@ fn installation_rows(
             continue;
         }
         tally.checked += 1;
-        let (detail, remedy) = say_row(env, style, entry, report, &placer.named)
+        let (detail, remedy) = say_row(env, style, key, entry, report, &placer.named)
             .map(|Problem { detail, remedy }| (detail, remedy))
             .unzip();
         tally.failed += usize::from(detail.is_some());
@@ -670,6 +677,11 @@ fn bookkeeping_rows(
         let name = spelled(&placer.root, &standing.path);
         let problem = say_bookkeeping(style, kind, &name, &standing);
         tally.bookkeeping_failed += usize::from(problem.is_some());
+        let state = match (standing.problems.is_empty(), standing.trails.is_empty()) {
+            (false, _) => State::Failed,
+            (true, false) => State::RecordTrails,
+            (true, true) => State::Ok,
+        };
         let position = Position {
             path: standing.path.clone(),
             owns: Owns::File,
@@ -678,14 +690,7 @@ fn bookkeeping_rows(
         if kind == "record" {
             positions.extend_from_slice(&report.scope_positions);
         }
-        let mut row = placer.row(
-            kind,
-            &name,
-            None,
-            State::of(problem.is_none()),
-            problem,
-            &positions,
-        );
+        let mut row = placer.row(kind, &name, None, state, problem, &positions);
         row.remedy = standing.remedy;
         tally.rows.push(row);
     }
@@ -1264,12 +1269,24 @@ fn say_shim(style: &Style, shim: &ShimStanding) -> Option<String> {
 
 /// One bookkeeping file's row, printed only where it fails: a passing one
 /// is the ordinary state of every project and says nothing a reader came
-/// for, while the machine-readable document carries it either way.
+/// for, while the machine-readable document carries it either way. A
+/// record that trails its sources fails too, each trailing entry named
+/// once after the problems.
 fn say_bookkeeping(style: &Style, kind: &str, name: &str, standing: &Standing) -> Option<String> {
-    if standing.problems.is_empty() {
+    if standing.problems.is_empty() && standing.trails.is_empty() {
         return None;
     }
-    let problem = standing.problems.join("; ");
+    let trails = standing
+        .trails
+        .iter()
+        .map(|key| format!("{key}: sourceHash trails its source, whose render is already on disk"));
+    let problem = standing
+        .problems
+        .iter()
+        .cloned()
+        .chain(trails)
+        .collect::<Vec<_>>()
+        .join("; ");
     ui::stderr(&style.report_verdict(&format!("{kind} {name}"), Some(&problem)));
     say_remedy(style, standing.remedy.as_ref());
     Some(problem)
@@ -1285,22 +1302,35 @@ fn say_bookkeeping(style: &Style, kind: &str, name: &str, standing: &Standing) -
 fn say_row(
     env: &Env,
     style: &Style,
+    key: &str,
     entry: &kendex_core::lock::LockEntry,
     report: &kendex_core::engine::EngineReport,
     named: &str,
 ) -> Option<Problem> {
-    let problem = report.drift.iter().find(|row| {
-        row.name == entry.name
-            && row.kind == entry.kind
-            && row.harness == entry.harness
-            && matches!(
-                row.state,
-                DriftState::Missing
-                    | DriftState::Stale
-                    | DriftState::Conflict
-                    | DriftState::Orphaned
-            )
-    });
+    let failing: Vec<&kendex_core::engine::DriftRow> = report
+        .drift
+        .iter()
+        .filter(|row| {
+            row.name == entry.name
+                && row.kind == entry.kind
+                && row.harness == entry.harness
+                && matches!(
+                    row.state,
+                    DriftState::Missing
+                        | DriftState::Stale
+                        | DriftState::Conflict
+                        | DriftState::Orphaned
+                )
+        })
+        .collect();
+    // A source that moved under a render already its output leaves the
+    // installation in sync: its one Stale row says the record trails,
+    // which the record row answers for (rule 12: content, not
+    // provenance). Any other row beside it still fails the installation.
+    let problem = match failing.as_slice() {
+        [row] if row.state == DriftState::Stale && report.record_trails.contains(key) => None,
+        rows => rows.first().copied(),
+    };
     // Only genuine can't-build-it notes fail the row; advisory
     // render/parse warnings share the "{name}:" prefix and must not
     // read as an unavailable source.

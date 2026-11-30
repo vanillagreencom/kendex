@@ -30,6 +30,9 @@ pub(super) struct ItemPass {
     /// The conflict rows the person's own edit to a shared file accounts
     /// for (`EngineReport::own_edit_rows`).
     pub(super) own_edit_rows: BTreeSet<(crate::model::ItemKind, String, crate::model::HarnessId)>,
+    /// The entries whose record alone trails the render
+    /// (`EngineReport::record_trails`).
+    pub(super) record_trails: BTreeSet<String>,
 }
 
 impl ItemPass {
@@ -69,6 +72,7 @@ pub(super) fn plan_items(
     let mut fork_edits = Vec::new();
     let mut recorded_gone = Vec::new();
     let mut own_edit_rows = BTreeSet::new();
+    let mut record_trails = BTreeSet::new();
     let mut planned = BTreeSet::new();
     for item in &state.items {
         if state.addition_kept.contains(&item.key) {
@@ -107,6 +111,7 @@ pub(super) fn plan_items(
             kept,
             written,
             own_edit_rows: &mut own_edit_rows,
+            record_trails: &mut record_trails,
         };
         if holds::hold_rev_conflict(item, scope, lock, &state.rev_conflicts, &mut sink) {
             continue;
@@ -149,6 +154,7 @@ pub(super) fn plan_items(
         fork_edits,
         recorded_gone,
         own_edit_rows,
+        record_trails,
     })
 }
 
