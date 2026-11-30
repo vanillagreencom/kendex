@@ -703,15 +703,22 @@ pub fn user_texts_after(harness: Harness, file: &Path, cursor: u64) -> Result<Ve
     Ok(texts)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BriefProgress {
     Missing,
     Delivered,
     Answered,
+    Failed(Failure),
 }
 
 /// A reply belongs to the matched brief after the recorded cursor and
-/// before the next user turn. Codex also names its turn on both items.
+/// before the next user turn. Codex and Copilot name turns on some rows.
+/// Hooks report completed turns and need not run on a provider refusal.
+/// The Codex app-server read and history APIs expose stored state. They
+/// do not subscribe to a turn on another TUI connection, and item
+/// pagination requires a paginated store. The Copilot SDK's live events
+/// are for its own managed session. Read each interactive CLI's bound
+/// transcript in place, without launching or resuming a second session.
 pub(crate) fn brief_progress(
     harness: Harness,
     file: &Path,
@@ -720,28 +727,49 @@ pub(crate) fn brief_progress(
 ) -> Result<BriefProgress> {
     let mut turns = 0;
     let mut matched = false;
-    let mut codex_turn = None;
+    let turn_key = |row: &Value| match harness {
+        Harness::Codex => row.pointer("/payload/turn_id").cloned(),
+        Harness::Copilot => row.pointer("/data/interactionId").cloned(),
+        Harness::Claude | Harness::Pi => None,
+    };
+    let mut turn = None;
     let mut progress = BriefProgress::Missing;
     read_session_rows(harness, file, |row| {
         if let Some(text) = user_text(harness, row) {
             turns += 1;
+            if !lead_row(harness, row) {
+                return false;
+            }
             matched = turns > cursor && normalize_user_text(&text) == expected;
             if matched {
                 progress = BriefProgress::Delivered;
-                if harness == Harness::Codex {
-                    codex_turn = row.pointer("/payload/turn_id").cloned();
-                }
+                turn = turn_key(row);
             }
-        } else if matched
-            && lead_row(harness, row)
-            && (row.get("type").and_then(Value::as_str) == Some("response_item")
-                || codex_turn
-                    .as_ref()
-                    .is_none_or(|turn| row.pointer("/payload/turn_id") == Some(turn)))
-            && model_answer(harness, row)
-        {
-            progress = BriefProgress::Answered;
-            return true;
+        } else if matched && lead_row(harness, row) {
+            // Raw Codex output has no turn id. A new task starts a new
+            // turn even if its user item is still being written.
+            if harness == Harness::Codex
+                && row.pointer("/payload/type").and_then(Value::as_str) == Some("task_started")
+            {
+                matched = false;
+                return false;
+            }
+            let row_turn = turn_key(row);
+            if turn
+                .as_ref()
+                .zip(row_turn.as_ref())
+                .is_some_and(|(brief, row)| brief != row)
+            {
+                return false;
+            }
+            if let Some(failure) = turn_end(harness, row).flatten() {
+                progress = BriefProgress::Failed(failure);
+                return true;
+            }
+            if model_answer(harness, row) {
+                progress = BriefProgress::Answered;
+                return true;
+            }
         }
         false
     })?;
@@ -774,59 +802,57 @@ fn read_session_rows(
     Ok(())
 }
 
-/// The answer records each native session produces. Claude can write a
-/// refusal as a synthetic assistant message, and Pi can write partial text
-/// on a failed turn (`fixtures/stops/pi-stream.jsonl`).
+/// Text from Claude and Pi message rows and Copilot's `assistant.message`
+/// is recorded alongside the user rows in the native format probes below.
+/// Codex rust-v0.172.0 `rollout/src/policy.rs` persists `AgentMessage`
+/// items in paginated history and `agent_message` events in legacy history.
+/// `protocol/src/items.rs` gives the stored paginated tag `Text`.
 fn model_answer(harness: Harness, row: &Value) -> bool {
-    let text_is_present = |value| {
-        content_texts(value, "text")
+    let text_is_present = |value, tag| {
+        content_texts(value, tag)
             .iter()
             .any(|text| !text.trim().is_empty())
     };
-    let has_tool = |content: Option<&Value>, call_kind: &str| {
-        content.and_then(Value::as_array).is_some_and(|parts| {
-            parts
-                .iter()
-                .any(|part| part.get("type").and_then(Value::as_str) == Some(call_kind))
-        })
-    };
     let kind = row.get("type").and_then(Value::as_str);
-    match harness {
-        Harness::Claude => {
-            kind == Some("assistant")
-                && row.get("isApiErrorMessage").and_then(Value::as_bool) != Some(true)
-                && row.pointer("/message/model").and_then(Value::as_str) != Some("<synthetic>")
-                && row.pointer("/message/role").and_then(Value::as_str) == Some("assistant")
-                && (text_is_present(row.pointer("/message/content"))
-                    || has_tool(row.pointer("/message/content"), "tool_use"))
+    // Claude can write a synthetic API error with the shape of a reply.
+    // Pi, Codex and Copilot failures are read first by the caller.
+    if harness == Harness::Claude
+        && (row.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true)
+            || row.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>"))
+    {
+        return false;
+    }
+    let text = match harness {
+        Harness::Claude | Harness::Pi => {
+            kind == Some(if harness == Harness::Claude {
+                "assistant"
+            } else {
+                "message"
+            }) && row.pointer("/message/role").and_then(Value::as_str) == Some("assistant")
+                && text_is_present(row.pointer("/message/content"), "text")
         }
         Harness::Codex => match (kind, row.pointer("/payload/type").and_then(Value::as_str)) {
             (Some("event_msg"), Some("item_completed")) => {
                 row.pointer("/payload/item/type").and_then(Value::as_str) == Some("AgentMessage")
-                    && text_is_present(row.pointer("/payload/item/content"))
+                    && text_is_present(row.pointer("/payload/item/content"), "Text")
             }
-            (Some("response_item"), Some("function_call" | "custom_tool_call")) => true,
+            (Some("event_msg"), Some("agent_message")) => {
+                text_is_present(row.pointer("/payload/message"), "text")
+            }
+            (Some("response_item"), Some("message")) => {
+                row.pointer("/payload/role").and_then(Value::as_str) == Some("assistant")
+                    && text_is_present(row.pointer("/payload/content"), "output_text")
+            }
             _ => false,
         },
-        Harness::Copilot => match kind {
-            Some("assistant.message") => text_is_present(row.pointer("/data/content")),
-            Some("tool.execution_start") => row
-                .pointer("/data/toolCallId")
-                .and_then(Value::as_str)
-                .is_some(),
-            _ => false,
-        },
-        Harness::Pi => {
-            kind == Some("message")
-                && row.pointer("/message/role").and_then(Value::as_str) == Some("assistant")
-                && !matches!(
-                    row.pointer("/message/stopReason").and_then(Value::as_str),
-                    Some("error" | "aborted")
-                )
-                && (text_is_present(row.pointer("/message/content"))
-                    || has_tool(row.pointer("/message/content"), "toolCall"))
+        Harness::Copilot => {
+            kind == Some("assistant.message")
+                && text_is_present(row.pointer("/data/content"), "text")
         }
-    }
+    };
+    text || entries(harness, row)
+        .into_iter()
+        .any(|entry| matches!(entry, Entry::Call { id, .. } if !id.is_empty()))
 }
 
 /// A turn a harness's own session record ends on a failure: its typed
@@ -965,7 +991,23 @@ fn turn_end(harness: Harness, row: &Value) -> Option<Option<Failure>> {
             }
             _ => None,
         },
-        Harness::Claude | Harness::Pi => None,
+        Harness::Pi => {
+            if row.get("type")?.as_str()? != "message"
+                || row.pointer("/message/role")?.as_str()? != "assistant"
+            {
+                return None;
+            }
+            let error = row.pointer("/message/stopReason")?.as_str()?;
+            matches!(error, "error" | "aborted").then(|| {
+                Some(Failure {
+                    error: Some(error.to_owned()),
+                    message: text(row.pointer("/message/errorMessage")).unwrap_or_default(),
+                    status: None,
+                    at,
+                })
+            })
+        }
+        Harness::Claude => None,
     }
 }
 
@@ -986,6 +1028,9 @@ fn user_text(harness: Harness, row: &Value) -> Option<String> {
         }
         Harness::Codex => {
             let payload = row.get("payload")?;
+            if kind == Some("event_msg") && payload.get("type")?.as_str()? == "user_message" {
+                return payload.get("message")?.as_str().map(str::to_owned);
+            }
             let item = payload.get("item")?;
             if kind != Some("event_msg")
                 || payload.get("type")?.as_str()? != "item_completed"
@@ -2180,8 +2225,20 @@ mod tests {
             (
                 Harness::Codex,
                 r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"brief-turn","item":{"type":"UserMessage","content":[{"type":"text","text":"brief"}]}}}"#,
-                r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"earlier-turn","item":{"type":"AgentMessage","content":[{"type":"text","text":"Done."}]}}}"#,
-                r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"brief-turn","item":{"type":"AgentMessage","content":[{"type":"text","text":"Ready."}]}}}"#,
+                r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"earlier-turn","item":{"type":"AgentMessage","content":[{"type":"Text","text":"Done."}]}}}"#,
+                r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"brief-turn","item":{"type":"AgentMessage","content":[{"type":"Text","text":"Ready."}]}}}"#,
+            ),
+            (
+                Harness::Codex,
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"brief"}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"Rules"}]}}"#,
+                r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Ready."}}"#,
+            ),
+            (
+                Harness::Codex,
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"brief"}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Injected instructions"}]}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Ready."}]}}"#,
             ),
             (
                 Harness::Copilot,
@@ -2192,7 +2249,7 @@ mod tests {
             (
                 Harness::Pi,
                 r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"brief"}]}}"#,
-                r#"{"type":"message","message":{"role":"assistant","stopReason":"error","content":[{"type":"text","text":"Partial answer"}]}}"#,
+                r#"{"type":"message","message":{"role":"toolResult","content":[{"type":"text","text":"Result"}]}}"#,
                 r#"{"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Ready."}]}}"#,
             ),
         ];

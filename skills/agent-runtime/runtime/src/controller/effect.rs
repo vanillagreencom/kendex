@@ -16,6 +16,7 @@
 //! that consumes them with the runner's.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
@@ -42,6 +43,7 @@ use crate::launch::{
 use crate::observe::WallKind;
 use crate::reading::Reading;
 use crate::settings::{ControllerSettings, EngineSettings, LaunchSettings};
+use crate::stop::Kind;
 
 /// What a controller effect reads beside the engine's run: the engine's,
 /// the launch's and the hand-over's settings as the opener's load read
@@ -129,6 +131,16 @@ impl Mode {
             EffectOp::LaunchSession | EffectOp::CloseResources | EffectOp::StopController => {
                 unreachable!("a succession reconcile is dispatched for a transfer or a start")
             }
+        }
+    }
+
+    fn answer_wait(self, settings: &EngineSettings) -> Result<Option<Duration>> {
+        match self {
+            // The controller job budget includes the launch margin beyond
+            // short pane checks. A model response can take that long even
+            // after the composer records the prompt.
+            Self::Transfer => super::run::job_bound(settings).map(Some),
+            Self::Start => Ok(None),
         }
     }
 }
@@ -351,8 +363,21 @@ fn unconfirmed_after_retirement(
     })
 }
 
-fn successor_auth_wall(successor: &Successor) -> Value {
-    json!({"cause": "auth-wall", "account": successor.named_account().1})
+fn successor_turn_refusal(successor: &Successor, kind: Option<Kind>) -> (&'static str, Value) {
+    if kind == Some(Kind::Auth) {
+        (
+            "successor-not-signed-in",
+            json!({
+                "cause": "auth-wall",
+                "account": successor.named_account().1.or_else(|| successor.seat.clone()),
+            }),
+        )
+    } else {
+        (
+            "successor-not-up",
+            json!({"cause": "first-turn-failed", "stop_kind": kind}),
+        )
+    }
 }
 
 /// The home a successor keeps where no account names one, the lane
@@ -1310,14 +1335,12 @@ fn succeed(
         &file,
         turns_before,
         &read_brief(held)?,
+        mode.answer_wait(run.settings.engine)?,
     )? {
         TurnConfirm::Recorded => None,
-        TurnConfirm::AuthWall => {
-            return waiting.refused(
-                operation,
-                "successor-not-signed-in",
-                successor_auth_wall(&successor),
-            );
+        TurnConfirm::TurnFailed { kind } => {
+            let (note, observation) = successor_turn_refusal(&successor, kind);
+            return waiting.refused(operation, note, observation);
         }
         TurnConfirm::PaneGone => {
             return runner_gone_before_retirement(
@@ -1363,11 +1386,8 @@ fn succeed(
     let unready =
         match operation.await_state(&pane, successor.harness, &owns, Some(runner_id), &ready)? {
             Polled::Ready { .. } if wall.get() => {
-                return waiting.refused(
-                    operation,
-                    "successor-not-signed-in",
-                    successor_auth_wall(&successor),
-                );
+                let (note, observation) = successor_turn_refusal(&successor, Some(Kind::Auth));
+                return waiting.refused(operation, note, observation);
             }
             Polled::Ready { .. } => None,
             Polled::Gone => {
@@ -1556,6 +1576,7 @@ fn complete_transfer(
     phase: &Phase,
     retired: Retired,
     watch: Option<Companion>,
+    answer_wait: Option<Duration>,
 ) -> Result<EffectOutcome> {
     let by = retired.by;
     // Reached only from `retired` on, or a `window-opened`/`identity-read`
@@ -1734,6 +1755,7 @@ fn complete_transfer(
         file,
         turns_before,
         &read_brief(Path::new(brief))?,
+        answer_wait,
     )? {
         TurnConfirm::Recorded => publish(
             operation,
@@ -1747,10 +1769,10 @@ fn complete_transfer(
             retired,
             watch,
         ),
-        TurnConfirm::AuthWall => {
+        TurnConfirm::TurnFailed { kind } => {
             let stop = stop_runner(&mut operation, pane, Some(&successor.target), runner)?;
-            let mut observation = successor_auth_wall(successor);
-            observation["note"] = json!("successor-not-signed-in");
+            let (note, mut observation) = successor_turn_refusal(successor, kind);
+            observation["note"] = json!(note);
             observation["runner"] = json!(stop);
             failed_after_retirement(
                 operation,
@@ -2752,6 +2774,7 @@ fn judge_resolved(
         phase,
         retired,
         watch,
+        mode.answer_wait(run.settings.engine)?,
     )
 }
 

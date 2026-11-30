@@ -6,12 +6,12 @@
 
 use std::convert::Infallible;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::harness::Harness;
 use crate::host;
 use crate::launch::LaunchCommand;
-use crate::observe::{self, ProcessReading, State};
+use crate::observe::{self, ProcessReading, State, WallKind};
 use crate::process::{self, Identity};
 use crate::reading::Reading;
 use serde_json::{Value, json};
@@ -20,8 +20,9 @@ use super::host::{Foreground, Observed, Recorded, SessionFloor, unanswering};
 use super::obligations::{Discharge, Obligations, PaneEnd, PaneRef, ReceiptEnd};
 use super::{Close, Operation, POLL, Pane, Server, Target, receipt};
 use crate::error::Result;
-use crate::intent::{EffectOp, Obligation, Opening, Phase, Role};
+use crate::intent::{Obligation, Opening, Phase, Role};
 use crate::session::{self, BriefProgress};
+use crate::stop::Kind;
 
 /// Why a window did not open with its line typed. `Refused` is a host refusal before the
 /// launcher was asked, nothing of the effect's standing; `Unanswered` is a
@@ -60,7 +61,7 @@ pub enum Polled {
 /// the verify bound, the last screen reading, and the refusal where seen.
 pub enum TurnConfirm {
     Recorded,
-    AuthWall,
+    TurnFailed { kind: Option<Kind> },
     PaneGone,
     PaneUnobservable { cause: String },
     Unconfirmed { observation: Value },
@@ -71,6 +72,20 @@ pub enum TurnConfirm {
 /// account's policy, which a live start saw end within the minute.
 const RESUBMIT_GAP: Duration = Duration::from_secs(2);
 const RESUBMITS: u32 = 5;
+
+struct BriefDeadline {
+    delivery: Instant,
+    answer: Option<Instant>,
+}
+
+impl BriefDeadline {
+    fn reached(&mut self, now: Instant, answer_wait: Option<Duration>) -> bool {
+        match answer_wait {
+            Some(wait) => now >= *self.answer.get_or_insert_with(|| now + wait),
+            None => now >= self.delivery,
+        }
+    }
+}
 
 /// What a reconcile at `opening` settled on, the same reading
 /// for a launch and a succession.
@@ -591,37 +606,49 @@ impl Operation<'_> {
     }
 
     /// Confirm the brief in the runner's own session after its recorded
-    /// cursor. A transfer also needs the model's answer to that brief and
-    /// stops at an auth wall. When the harness refuses the submit and keeps its
+    /// cursor. A transfer gets a separate answer bound from the moment the
+    /// brief is seen. Terminal evidence can end either wait before its bound.
+    /// When the harness refuses the submit and keeps its
     /// draft, press Enter again each [`RESUBMIT_GAP`], up to [`RESUBMITS`]
     /// times. At the bound, read the screen before returning to the caller.
-    pub fn await_delivered_turn(
+    pub(crate) fn await_delivered_turn(
         &mut self,
         harness: Harness,
         pane: &Pane,
         file: &Path,
         turns_before: u64,
         brief: &str,
+        answer_wait: Option<Duration>,
     ) -> Result<TurnConfirm> {
         let verify = self.run.settings.verify.get()?;
-        let deadline = self.now() + verify;
+        let mut deadline = BriefDeadline {
+            delivery: self.now() + verify,
+            answer: None,
+        };
         let expected = session::normalize_user_text(brief);
-        let needs_answer = self.op == EffectOp::RequestTransfer;
         let mut presses = 0;
         let mut refused = false;
         let mut next_look = self.now() + RESUBMIT_GAP;
         loop {
-            let progress = if needs_answer {
+            let progress = if answer_wait.is_some() {
                 session::brief_progress(harness, file, turns_before, &expected)?
             } else if session::user_texts_after(harness, file, turns_before)?.contains(&expected) {
                 BriefProgress::Delivered
             } else {
                 BriefProgress::Missing
             };
-            if progress == BriefProgress::Answered
-                || (!needs_answer && progress == BriefProgress::Delivered)
-            {
-                return Ok(TurnConfirm::Recorded);
+            match &progress {
+                BriefProgress::Answered => return Ok(TurnConfirm::Recorded),
+                BriefProgress::Delivered if answer_wait.is_none() => {
+                    return Ok(TurnConfirm::Recorded);
+                }
+                BriefProgress::Failed(failure) => {
+                    let row = crate::rows::failure_row(harness, failure);
+                    return Ok(TurnConfirm::TurnFailed {
+                        kind: crate::rows::stop_of(&row),
+                    });
+                }
+                BriefProgress::Delivered | BriefProgress::Missing => {}
             }
             match self.pane_pid(pane)? {
                 Reading::Live(_) => {}
@@ -633,15 +660,26 @@ impl Operation<'_> {
                 }
             }
             let now = self.now();
-            let at_bound = now >= deadline;
+            let answering = if progress == BriefProgress::Delivered {
+                answer_wait
+            } else {
+                None
+            };
+            let at_bound = deadline.reached(now, answering);
             let screen = (now >= next_look || at_bound).then(|| host::capture(pane));
-            if needs_answer
+            if answer_wait.is_some()
                 && screen.as_ref().is_some_and(|read| {
-                    read.as_ref()
-                        .is_ok_and(|screen| observe::auth_wall(screen, harness))
+                    read.as_ref().is_ok_and(|screen| {
+                        matches!(
+                            observe::pane_wall(screen, harness),
+                            Some((WallKind::Auth, _))
+                        )
+                    })
                 })
             {
-                return Ok(TurnConfirm::AuthWall);
+                return Ok(TurnConfirm::TurnFailed {
+                    kind: Some(Kind::Auth),
+                });
             }
             if now >= next_look {
                 next_look = now + RESUBMIT_GAP;
@@ -666,6 +704,7 @@ impl Operation<'_> {
                 });
                 if progress == BriefProgress::Delivered {
                     observation["cause"] = json!("answer-unrecorded");
+                    observation["answer_secs"] = json!(answering.map(|wait| wait.as_secs()));
                 } else if refused {
                     observation["cause"] = json!("submit-refused");
                     observation["presses"] = json!(presses);
@@ -1297,6 +1336,23 @@ mod tests {
     }
 
     #[test]
+    fn the_answer_gets_its_own_bound_once_the_brief_is_seen() {
+        let start = Instant::now();
+        let delivery = Duration::from_secs(15);
+        let answer = Duration::from_secs(90);
+        let just_before_delivery = start + delivery - Duration::from_secs(1);
+        let mut deadline = BriefDeadline {
+            delivery: start + delivery,
+            answer: None,
+        };
+        assert!(!deadline.reached(just_before_delivery, None));
+        assert!(deadline.reached(start + delivery, None));
+        assert!(!deadline.reached(just_before_delivery, Some(answer)));
+        assert!(!deadline.reached(start + delivery, Some(answer)));
+        assert!(deadline.reached(just_before_delivery + answer, Some(answer)));
+    }
+
+    #[test]
     fn the_brief_wait_requires_the_brief_after_its_cursor() {
         let dir = tempfile::tempdir().unwrap();
         let server = host::Private::start(dir.path());
@@ -1352,7 +1408,7 @@ mod tests {
                 .collect();
             std::fs::write(&file, rows).unwrap();
             let answer = operation
-                .await_delivered_turn(Harness::Claude, &fields.pane, &file, cursor, "brief")
+                .await_delivered_turn(Harness::Claude, &fields.pane, &file, cursor, "brief", None)
                 .unwrap();
             if recorded {
                 assert!(
@@ -1366,5 +1422,20 @@ mod tests {
                 );
             }
         }
+        std::fs::write(&file, r#"{"type":"user","message":{"content":"brief"}}"#).unwrap();
+        let answer = operation
+            .await_delivered_turn(
+                Harness::Claude,
+                &fields.pane,
+                &file,
+                0,
+                "brief",
+                Some(Duration::ZERO),
+            )
+            .unwrap();
+        assert!(matches!(
+            answer,
+            TurnConfirm::Unconfirmed { observation } if observation["cause"] == "answer-unrecorded"
+        ));
     }
 }

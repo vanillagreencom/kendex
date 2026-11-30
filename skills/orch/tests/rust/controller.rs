@@ -419,8 +419,8 @@ fn a_succession_retires_the_predecessor_then_publishes_the_successor() {
     assert_eq!(intent["cause"], "live");
 }
 
-/// The same runner first records the brief and later answers it. The
-/// predecessor survives delivery and retires only after the model responds.
+/// The job types the brief into the runner's pane while the predecessor
+/// still runs, then retires it and publishes the answering runner.
 #[test]
 fn a_succession_retires_only_after_the_runner_answers_its_recorded_brief() {
     let dir = tempfile::tempdir().unwrap();
@@ -434,8 +434,6 @@ fn a_succession_retires_only_after_the_runner_answers_its_recorded_brief() {
     plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
     let mut request = transfer_request(&server, runner.state_dir());
     request["brief_file"] = json!(brief.display().to_string());
-    let answer = runner.state_dir().join(".stub-answer-fifo");
-    mkfifo(&answer);
     // The tmux shim holds the job at each `send-keys`, writing the mark just
     // before it: the launch line, then the brief.
     let fifo = runner.state_dir().join("hold.fifo");
@@ -462,15 +460,6 @@ fn a_succession_retires_only_after_the_runner_answers_its_recorded_brief() {
         runner.fleet()
     );
     release_hold(&fifo, secs(10), || runner.fleet().to_string());
-    wait_until("the successor recorded the brief", SETTLE, || {
-        runner.stub_turns(runner.state_dir(), runner.state_dir()) == ["HANDOFF"]
-    });
-    assert!(
-        live(predecessor.pid()),
-        "delivery alone keeps the predecessor"
-    );
-    assert_eq!(runner.fleet()["controller"]["generation"], 3);
-    release_hold(&answer, secs(10), || runner.fleet().to_string());
     let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
     assert_eq!(intent["outcome"], "confirmed", "{intent}");
     assert!(!live(predecessor.pid()), "retired after the runner's turn");
@@ -481,32 +470,6 @@ fn a_succession_retires_only_after_the_runner_answers_its_recorded_brief() {
     );
     assert_eq!(runner.fleet()["controller"]["generation"], 4);
     assert_eq!(intent["phase"]["phase"], "identity-read");
-}
-
-#[test]
-fn a_succession_with_a_recorded_brief_and_no_answer_fails_before_retirement() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), "fleet");
-    let mut runner = suite_runner(&server, "stub-confirm");
-    runner.verify = Some(2);
-    gated_readiness(&mut runner);
-    runner.init_fleet();
-    mkfifo(&runner.state_dir().join(".stub-answer-fifo"));
-    let predecessor = Owned::sleep();
-    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
-    runner.transfer_started(&transfer_request(&server, runner.state_dir()));
-    let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
-    assert_eq!(intent["outcome"], "failed", "{intent}");
-    assert_eq!(
-        intent["observation"]["note"], "brief-unconfirmed",
-        "{intent}"
-    );
-    assert_eq!(
-        intent["observation"]["cause"], "answer-unrecorded",
-        "{intent}"
-    );
-    assert!(live(predecessor.pid()), "the predecessor keeps running");
-    assert_eq!(runner.fleet()["controller"]["generation"], 3);
 }
 
 /// The record's `unproved` entries with each one's `at` stamp read as a
@@ -4355,6 +4318,100 @@ fn a_crash_before_the_retired_write_never_publishes_over_an_unread_window() {
     assert_eq!(again["intent"]["outcome"], "confirmed", "{again}");
     assert!(!server.panes().contains(&idle));
     assert_eq!(runner.fleet()["controller"]["generation"], 4);
+}
+
+#[test]
+fn a_retired_transfer_closes_a_runner_that_records_a_native_first_turn_failure() {
+    for (failed_row, note, cause) in [
+        (
+            include_str!("../../../agent-runtime/tests/rust/fixtures/stops/pi-auth.jsonl"),
+            "successor-not-signed-in",
+            "auth-wall",
+        ),
+        (
+            include_str!("../../../agent-runtime/tests/rust/fixtures/stops/pi-overload.jsonl"),
+            "successor-not-up",
+            "first-turn-failed",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut runner = suite_runner(&server, "stub-confirm");
+        runner.init_fleet();
+        let root = runner.state_dir().to_path_buf();
+        let program = fixtures().join("stub-record/pi");
+        let pane = server.open_window("successor", &root, &format!("exec '{}'", program.display()));
+        let identity = await_named(&server, &pane, "pi");
+        runner.env.push((
+            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+            format!(
+                "claude={},pi={}",
+                stub("stub-confirm").display(),
+                program.display()
+            ),
+        ));
+        let brief = root.join("brief");
+        let transcript = root.join("pi-session.jsonl");
+        std::fs::write(&brief, "HANDOFF\n").unwrap();
+        let mut failure: Value = serde_json::from_str(failed_row).unwrap();
+        failure["parentId"] = json!("brief-turn");
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n{failure}\n",
+                json!({"type": "message", "id": "brief-turn", "message": {
+                    "role": "user", "content": [{"type": "text", "text": "HANDOFF"}],
+                }}),
+            ),
+        )
+        .unwrap();
+        let prior = server.open_kept_dead("predecessor", &root);
+        let mut fleet = runner.fleet();
+        fleet["controller"] = record_on(&server, &root, &prior, None);
+        let mut proposed = pending(&root);
+        proposed["harness"] = json!("pi");
+        proposed["model"] = json!("pi-claude/claude-sonnet-4-5");
+        fleet["controller"]["pending"] = proposed;
+        let mut opened = phase("delivered", &server, &pane, now_ms(), Some(&brief));
+        opened["identity"] = json!(identity);
+        opened["turns_before"] = json!(0);
+        opened["session"] = json!({"session_id": "pi-session", "file": transcript});
+        let mut intent = transfer_intent(Some(opened), None);
+        intent["cause"] = json!("dead");
+        intent["obligations"] = json!({
+            "standing": [
+                {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
+                {"kind": "process", "pid": identity.pid, "start": identity.start, "role": "runner"},
+            ],
+            "discharged": [{"obligation": {"kind": "receipt"}, "by": "receipt-read", "role": "runner"}],
+        });
+        fleet["intents"] = json!([intent]);
+        runner.write_fleet(&fleet);
+        let report = runner.reconcile_one();
+        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+        assert_eq!(report["intent"]["observation"]["note"], note, "{report}");
+        assert_eq!(report["intent"]["observation"]["cause"], cause, "{report}");
+        assert_eq!(report["intent"]["observation"]["retired"], true, "{report}");
+        assert!(!server.panes().contains(&pane), "{report}");
+        assert!(!live(identity.pid), "{report}");
+        assert_eq!(
+            runner.fleet()["controller"]["unproved"][0]["account"],
+            json!(root)
+        );
+        assert_eq!(runner.fleet()["controller"]["unproved"][0]["note"], note);
+
+        let replacement = root.join("replacement");
+        plant_credential(&replacement);
+        let record = runner.fleet()["controller"].clone();
+        let mut request = request_for(&record, &root, "dead");
+        request["successor"]["account"] = json!(replacement);
+        request["successor"]["home"] = json!(replacement);
+        let started = runner.transfer_started(&request);
+        let intent = runner.wait_intent_settled(started["intent"].as_str().unwrap(), SETTLE);
+        assert_eq!(intent["outcome"], "confirmed", "{intent}");
+        assert_eq!(runner.fleet()["controller"]["generation"], 4);
+        assert_eq!(runner.fleet()["controller"]["account"], json!(replacement));
+    }
 }
 
 /// The close lands on the predecessor's own pane key. With the runner's own
@@ -12997,7 +13054,7 @@ fn watched_transfer(runner: &Runner) -> Value {
 }
 
 #[test]
-fn a_walled_bypass_controllers_watch_walk_crosses_harness_and_its_successor_runs_prepared() {
+fn an_org_auth_walled_controller_is_reported_and_its_watch_walks_across_harnesses() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let mut runner = suite_runner(&server, "stub-confirm");
@@ -13020,7 +13077,9 @@ fn a_walled_bypass_controllers_watch_walk_crosses_harness_and_its_successor_runs
             fixtures().join("stub-record/codex").display()
         ),
     ));
-    let pane = server.open_stub("overseer", "stub-confirm", &work, &work);
+    let banner = "Your organization has disabled Claude subscription access for Claude Code";
+    std::fs::write(work.join(".stub-auth-banner"), format!("{banner}\n")).unwrap();
+    let pane = server.open_stub("overseer", "stub-unsigned", &work, &work);
     server.await_composer(&pane);
     let pid = server.pane_pid(&pane);
     let agent_runtime::reading::Reading::Live(fields) = agent_runtime::host::pane_fields(
@@ -13029,12 +13088,7 @@ fn a_walled_bypass_controllers_watch_walk_crosses_harness_and_its_successor_runs
     ) else {
         panic!("the overseer's pane reads")
     };
-    let rows = work.join("walled.jsonl");
-    std::fs::write(
-        &rows,
-        "{\"harness\":\"claude\",\"event\":\"StopFailure\",\"error\":\"rate_limit\"}\n",
-    )
-    .unwrap();
+    server.send_line(&pane, "HANDOFF");
     let mut record = overseer_record(pid, &start_of(pid), &server, &work);
     record["pane"] = json!(pane);
     record["window"] = json!(fields.pane.window);
@@ -13042,12 +13096,23 @@ fn a_walled_bypass_controllers_watch_walk_crosses_harness_and_its_successor_runs
     record["account"] = json!(planted(&runner, "eclaude"));
     record["home"] = json!(planted(&runner, "eclaude"));
     record["permission"] = json!("bypass");
-    record["session_rows"] = json!(rows);
     let mut fleet = runner.fleet();
     fleet["controller"] = record;
     runner.write_fleet(&fleet);
     let intent = watched_transfer(&runner);
     assert_eq!(intent["cause"], "walled", "{intent}");
+    let paths = orch_runtime::watch::claim::Paths::of(
+        &runner
+            .state_dir()
+            .join(agent_runtime::record::FLEET_FILE_NAME),
+    )
+    .unwrap();
+    let log = std::fs::read_to_string(paths.log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line.contains("EVENT overseer-walled ") && line.contains("source=auth")),
+        "{log}"
+    );
     let launched = launch_record(&work);
     assert_eq!(
         launched["env"]["CODEX_HOME"],

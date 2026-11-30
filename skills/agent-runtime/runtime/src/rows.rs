@@ -30,7 +30,7 @@ use serde_json::{Map, Value};
 
 use crate::clock::SystemClock;
 use crate::harness::Harness;
-use crate::observe::{self, WallKind};
+use crate::observe::WallKind;
 use crate::process;
 use crate::reading::Reading;
 use crate::record::Wait;
@@ -186,23 +186,13 @@ fn failure_cause(row: &Row) -> Option<&str> {
     }
 }
 
-/// The wall a failed Pi turn's message names: a refused sign-in, or the
-/// account's limit banner. Pi names no error kind of its own.
-fn pi_wall(message: &str) -> Option<WallKind> {
-    if observe::pi_auth_failure(message) {
-        Some(WallKind::Auth)
-    } else {
-        observe::limit_banner(message).map(|_| WallKind::Usage)
-    }
-}
-
 /// The kind of stop a failed turn's row names: its word and status
 /// ([`stop::of_failure`]) on Claude, Codex and Copilot, its message on Pi.
 fn failed_kind(harness: Harness, row: &Row) -> Option<Kind> {
     match harness {
-        Harness::Pi => {
-            Some(pi_wall(row.message.as_deref().unwrap_or("")).map_or(Kind::Provider, Kind::from))
-        }
+        Harness::Pi => Some(
+            stop::pi_wall(row.message.as_deref().unwrap_or("")).map_or(Kind::Provider, Kind::from),
+        ),
         Harness::Claude | Harness::Codex | Harness::Copilot => {
             stop::of_failure(harness, failure_cause(row), row.status)
         }
@@ -227,8 +217,7 @@ pub fn stop_of(row: &Row) -> Option<Kind> {
     }
 }
 
-/// The StopFailure row a failed turn in a Codex or Copilot session record
-/// stands for, judged by the same table as a hook's row.
+/// A session's recorded failure uses the same stop table as a hook row.
 pub fn failure_row(harness: Harness, failure: &Failure) -> Row {
     Row {
         harness: Some(harness.name().to_owned()),
@@ -397,7 +386,7 @@ pub fn judge_session(row: &Row) -> SessionVerdict {
         }
     }
     if harness == Harness::Pi {
-        return pi_wall(message)
+        return stop::pi_wall(message)
             .map_or(SessionVerdict::Live, |kind| SessionVerdict::Walled { kind });
     }
     SessionVerdict::Live
@@ -451,7 +440,7 @@ pub fn judge_lane(row: &Row) -> Reading<LaneVerdict> {
     };
     match (event, row.stop_reason.as_deref()) {
         ("UserPromptSubmit" | "PreToolUse", _) => Reading::Live(LaneVerdict::Working),
-        ("Stop", Some("error")) => match pi_wall(row.message.as_deref().unwrap_or("")) {
+        ("Stop", Some("error")) => match stop::pi_wall(row.message.as_deref().unwrap_or("")) {
             Some(kind) => Reading::Live(LaneVerdict::Walled { kind }),
             None => idle(),
         },

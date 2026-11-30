@@ -163,6 +163,16 @@ pub(crate) fn auth_banner(harness: Harness, text: &str) -> bool {
     of_cause(harness, cause) == Some(Kind::Auth)
 }
 
+/// Pi records a provider refusal as a status and body in the failed
+/// assistant message and StopFailure hook (`fixtures/stops/pi-auth.jsonl`).
+pub(crate) fn pi_wall(message: &str) -> Option<WallKind> {
+    if message.starts_with("401 ") {
+        Some(WallKind::Auth)
+    } else {
+        crate::observe::usage_wall(message).then_some(WallKind::Usage)
+    }
+}
+
 /// The kind of a failed turn that a row states with its word and its HTTP
 /// status. Copilot types a refused sign-in and a spent pool by status. A
 /// Codex or Copilot failure row comes only from the turn its own record

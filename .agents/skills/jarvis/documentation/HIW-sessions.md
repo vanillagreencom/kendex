@@ -21,7 +21,7 @@ Before a normal handover, Jarvis collects the attached agents it launched. An em
 
 ## The next session
 
-Jarvis saves the handoff and starts the successor. The previous assistant stays in control until the successor confirms its identity and receives the start instructions. The successor reads the recovery context, checks open tracker work and messages, and loads further guidance for the action it selects.
+Jarvis saves the handoff and starts the successor. The previous assistant stays in control until the successor's identity and first model response to the start instructions are recorded. The successor reads the recovery context, checks open tracker work and messages, and loads further guidance for the action it selects.
 
 Old or incomplete notes widen the source checks. Unread evidence remains an unresolved next action.
 

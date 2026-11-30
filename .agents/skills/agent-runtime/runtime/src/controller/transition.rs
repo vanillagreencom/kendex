@@ -752,6 +752,13 @@ fn mark_unproved(record: &mut Document, observation: Option<&Value>, at: &str) {
     else {
         return;
     };
+    // A delivered brief waiting for model output proves no defect in
+    // the account.
+    if note == "brief-unconfirmed"
+        && field("cause").and_then(Value::as_str) == Some("answer-unrecorded")
+    {
+        return;
+    }
     // A sign-in refused before any window opened read the account's files
     // and proved nothing of a session on it; the walk already leaves out an
     // account the same reader finds signed out. Only the launched runner's
@@ -924,11 +931,11 @@ fn record_transfer_outcome(
             // as the recovery route's own, and the record names nothing
             // else.
             let generation = overseer(path, doc)?.generation;
+            let record = record::object_mut(path, doc, MEMBER)?;
+            mark_unproved(record, r.observation.as_ref(), at);
             // Read retirement from this outcome's observation, not the
             // intent's stored one, which a reconcile overwrites.
             if !retired(r.observation.as_ref()) {
-                let record = record::object_mut(path, doc, MEMBER)?;
-                mark_unproved(record, r.observation.as_ref(), at);
                 match &intent.original_pending {
                     Some(original) => record::set(record, "pending", original.clone()),
                     None => {
@@ -2613,6 +2620,14 @@ mod tests {
             "a refusal before any window holds nothing"
         );
         assert_eq!(
+            attempt(
+                Outcome::Failed,
+                json!({"retired": false, "note": "brief-unconfirmed", "cause": "answer-unrecorded"})
+            ),
+            None,
+            "a slow model answer proves nothing about the account"
+        );
+        assert_eq!(
             marks(
                 json!({"retired": false, "note": "successor-not-signed-in", "cause": "auth-wall"})
             ),
@@ -2624,6 +2639,14 @@ mod tests {
             "replaced"
         );
         assert_eq!(attempt(Outcome::Confirmed, json!({"retired": true})), None);
+        fs::write(&path, FLEET).unwrap();
+        assert_eq!(
+            marks(
+                json!({"retired": true, "note": "successor-not-signed-in", "cause": "auth-wall"})
+            ),
+            (json!(account), json!("successor-not-signed-in")),
+            "a terminal auth refusal after retirement holds the account"
+        );
     }
 
     /// An outcome that changes nothing of the record

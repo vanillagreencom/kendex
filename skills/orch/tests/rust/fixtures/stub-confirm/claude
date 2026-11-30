@@ -14,7 +14,7 @@ fi
 # under CLAUDE_CONFIG_DIR (`projects/<cwd slug>/<id>.jsonl`, as agent-runtime's
 # `session` module reads it: a
 # `user` row with a string `content`, `sessionId` and `cwd`), followed by an
-# answer. A test can hold that answer at a FIFO in the working directory.
+# answer.
 # It launches no model and reaches no account; it stands in for a harness on
 # a private server until its stdin closes, which a kill-server or a window
 # kill does.
@@ -51,12 +51,6 @@ while IFS= read -r line; do
   escaped="${escaped//\"/\\\"}"
   printf '{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"%s"},"uuid":"%s-%s","timestamp":"%s","sessionId":"%s","cwd":"%s"}\n' \
     "$escaped" "$session" "$RANDOM" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$session" "$cwd" >> "$rows"
-  gate="$cwd/.stub-answer-fifo"
-  if [ -p "$gate" ]; then
-    exec 9<>"$gate"
-    read -r -t "${HOLD_BOUND_SECS:-120}" -u 9 _ || exit 124
-    exec 9<&-
-  fi
   printf '{"type":"assistant","isSidechain":false,"message":{"model":"stub","role":"assistant","content":[{"type":"text","text":"Ready."}]},"sessionId":"%s","cwd":"%s"}\n' \
     "$session" "$cwd" >> "$rows"
 done
