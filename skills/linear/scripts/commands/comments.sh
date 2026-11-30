@@ -533,8 +533,8 @@ delete_comment() {
 action="${1:-help}"
 shift || true
 
-# Comment creation routes by the issue identifier.
-linear_guard_write_action "$action" "update delete" "$@" || exit 1
+# No action here takes the configured-team gate: create addresses its issue,
+# and update and delete address an existing comment by its ID.
 
 case "$action" in
     list)

@@ -5,7 +5,8 @@
 # A team name resolves inside whatever workspace LINEAR_API_KEY reaches, so a
 # hardcoded default silently targets another project's tracker. With no team
 # configured, a team-scoped create refuses before any API call. Existing-issue
-# writes use the issue's team. Reads drop the team filter when unset.
+# writes use the issue's team, and comment edits and deletes address their
+# comment by ID. Reads drop the team filter when unset.
 #
 # One table. A row names the project's settings file, the exported LINEAR_TEAM,
 # the command, and everything the command left behind, rendered as one line:
@@ -58,6 +59,12 @@ case "$query" in
   ;;
 *"commentCreate(input:"*)
   printf '%s' '{"data":{"commentCreate":{"success":true,"comment":{"id":"comment-uuid","body":"b","createdAt":"2026-07-30T00:00:00Z","user":{"name":"tester"}}}}}___HTTP_CODE___200'
+  ;;
+*"commentUpdate(id:"*)
+  printf '%s' '{"data":{"commentUpdate":{"success":true,"comment":{"id":"comment-uuid","body":"edited","createdAt":"2026-07-30T00:00:00Z","updatedAt":"2026-07-30T00:00:00Z","user":{"name":"tester"},"issue":{"identifier":"TEAM-1","updatedAt":"2026-07-30T00:00:00Z"}}}}}___HTTP_CODE___200'
+  ;;
+*"commentDelete(id:"*)
+  printf '%s' '{"data":{"commentDelete":{"success":true}}}___HTTP_CODE___200'
   ;;
 *"projectCreate(input:"*)
   printf '%s' '{"data":{"projectCreate":{"success":true,"project":{"id":"project-uuid","name":"P","url":"https://linear.app/x/project/P","state":"planned"}}}}___HTTP_CODE___200'
@@ -237,6 +244,8 @@ issues create is refused|none|-|err|issues create --title "Cross-workspace write
 issues update uses the issue team with no configured team|none|-|err|issues update TEAM-1 --state Done --labels backend|inactive update GetIssue(),GetState(name="Done",teamId="7d1e4b2a-9c3f-4a68-b5e0-2f8c6d1a9e47",inline-team),GetLabel(name="backend",teamName="IssueTeam",inline-team),UpdateIssue()
 issues update resolves under the issue team, not the configured spelling of it|TEAM|-|err|issues update TEAM-1 --state Done --labels backend|ok IssueTeam(),GetTeam(name="TEAM"),GetIssue(),GetState(name="Done",teamId="7d1e4b2a-9c3f-4a68-b5e0-2f8c6d1a9e47",inline-team),GetLabel(name="backend",teamName="IssueTeam",inline-team),UpdateIssue()
 comments create reaches the API with no configured team|none|-|err|comments create TEAM-1 --body hello|ok CreateComment(input.body="> Posted by Agent: unknown, Model: unknown, Effort: unknown\n\nhello\n")
+comments update by comment ID reaches the API with no configured team|none|-|err|comments update comment-uuid --body edited|ok UpdateComment(input.body="edited\n")
+comments delete by comment ID reaches the API with no configured team|none|-|err|comments delete comment-uuid|ok DeleteComment()
 projects create is refused|none|-|err|projects create --name "New project"|refused
 cycles create is refused|none|-|err|cycles create --start 2026-08-01 --end 2026-08-15|refused
 labels create is refused|none|-|err|labels create --name backend|refused
