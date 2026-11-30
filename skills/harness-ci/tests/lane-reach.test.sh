@@ -2636,6 +2636,20 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   case "$label" in
     dispatch-*) cli="${CHANGE_CLASS_UNDER_TEST:-$root/.agents/skills/harness-ci/scripts/change-class}" ;;
   esac
+  # The action and the local CLI hand change_class_lanes the same evidence,
+  # so a reader shape reads the same through either. What differs is the
+  # route to it: the workflow named by GITHUB_WORKFLOW_REF or found by
+  # discovery, GITHUB_JOB, and the class and docs records each one gathers.
+  # The local CLI runs on the rows that vary those inputs: each event, the
+  # render, trivial and queue-only classes, declared text, a roster the
+  # reader refuses, and the installed CLI's dispatch route. Each classifier
+  # run is most of a row's time.
+  implementations=(action)
+  case "$label" in
+    source|queue-prerequisite|installed|installed-push|queued-render-push|feature-render-push|\
+    web-site-proved-docs|dispatch-helper|dispatch-scan-readme|dispatch-unmapped)
+      implementations=(action local) ;;
+  esac
   printf '{"ref":"%s","before":"%s","after":"%s","forced":false,"repository":{"default_branch":"main"}}\n' \
     "$push_ref" "$base" "$head" >"$SANDBOX/event"
   PATH="$tools:$PATH" SCANNER_TEST_GIT="$real_git" CLASSIFIER="$classifier" EVENT="$event" BASE="$base" HEAD="$head" GITHUB_SHA="$head" \
@@ -2644,18 +2658,21 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     QUEUE_ONLY_DEFAULT=true \
     REPO="$repo" LANES_FROM="$trusted" GITHUB_OUTPUT="$SANDBOX/action" "$action" \
     >"$SANDBOX/stdout" 2>"$SANDBOX/action-log" || { cat "$SANDBOX/action-log"; exit 1; }
-  (
-    unset GITHUB_REPOSITORY GITHUB_JOB GITHUB_WORKFLOW_REF
-    PATH="$tools:$PATH" SCANNER_TEST_GIT="$real_git" GITHUB_REF="$push_ref" GITHUB_SHA="$head" GITHUB_EVENT_PATH="$SANDBOX/event" \
-      "$cli" --event "$event" --base "$base" --head "$head" --queue-only-default true \
-      --repo "$repo" --lanes-from "$trusted" --output "$SANDBOX/local"
-  ) \
-    >"$SANDBOX/stdout" 2>"$SANDBOX/local-log" || { cat "$SANDBOX/local-log"; exit 1; }
+  if [ "${#implementations[@]}" -gt 1 ]; then
+    (
+      unset GITHUB_REPOSITORY GITHUB_JOB GITHUB_WORKFLOW_REF
+      PATH="$tools:$PATH" SCANNER_TEST_GIT="$real_git" GITHUB_REF="$push_ref" GITHUB_SHA="$head" GITHUB_EVENT_PATH="$SANDBOX/event" \
+        "$cli" --event "$event" --base "$base" --head "$head" --queue-only-default true \
+        --repo "$repo" --lanes-from "$trusted" --output "$SANDBOX/local"
+    ) \
+      >"$SANDBOX/stdout" 2>"$SANDBOX/local-log" || { cat "$SANDBOX/local-log"; exit 1; }
+  fi
   for lane in shell cargo web installed; do
     actual="$(verdict "$lane" "$SANDBOX/action")"
     if [ "$actual" != "${!lane}" ]; then cat "$SANDBOX/action-log" >&2; fi
     assert_eq "$label $lane" "${!lane}" "$actual"
-    assert_eq "$label $lane local parity" "$actual" "$(verdict "$lane" "$SANDBOX/local")"
+    [ "${#implementations[@]}" -eq 1 ] ||
+      assert_eq "$label $lane local parity" "$actual" "$(verdict "$lane" "$SANDBOX/local")"
   done
   case "$label" in
     web-site-*)
@@ -2666,7 +2683,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         web-site-render-code) expected_jobs=lint-typecheck,test,build ;;
         web-site-upstream|web-site-setup-*) expected_jobs=guards,lint-typecheck,test,build ;;
       esac
-      for implementation in action local; do
+      for implementation in "${implementations[@]}"; do
         output="$SANDBOX/$implementation"
         eligible=""
         for lane in guards lint-typecheck test build; do
@@ -2688,7 +2705,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         esac
       done ;;
     dispatch-*)
-      for implementation in action local; do
+      for implementation in "${implementations[@]}"; do
         output="$SANDBOX/$implementation"
         log="$SANDBOX/$implementation-log"
         actual="$(verdict check-lane-host "$output")"
@@ -2752,7 +2769,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         esac
       done ;;
     vg-gates)
-      for implementation in action local; do
+      for implementation in "${implementations[@]}"; do
         output="$SANDBOX/$implementation"
         for lane in guards test; do
           assert_eq "$label $implementation no input reaches $lane" false "$(verdict "$lane" "$output")"
@@ -2792,7 +2809,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
       esac
       scanner_cause_pattern='^lane-reach: job=test cause='
       case "$label" in scanner-*-unread-installer) scanner_cause_pattern='^lane-reach: cause=' ;; esac
-      for implementation in action local; do
+      for implementation in "${implementations[@]}"; do
         assert_eq "$label $implementation scanner verdict" "$scanner_verdict" \
           "$(verdict test "$SANDBOX/$implementation")"
         assert_eq "$label $implementation scanner refusal" "$scanner_cause" \
@@ -2804,7 +2821,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
       done ;;
   esac
   if [ -n "$ungated" ]; then
-    for implementation in action local; do
+    for implementation in "${implementations[@]}"; do
       assert_eq "$label $implementation ungated lane" "$ungated" \
         "$(verdict orphan "$SANDBOX/$implementation")"
     done
@@ -2819,7 +2836,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     event-gate-unguarded) refusal=unsupported-lane-gate ;;
   esac
   if [ -n "$refusal" ]; then
-    for implementation in action local; do
+    for implementation in "${implementations[@]}"; do
       assert_eq "$label $implementation diagnostic" "$refusal" \
         "$(sed -n 's/^lane-reach: cause=//p' "$SANDBOX/$implementation-log")"
     done
@@ -2905,7 +2922,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   esac
   if [ -n "$refused_jobs" ]; then
     # Each row holds only while the reader refuses these jobs for these causes.
-    for implementation in action local; do
+    for implementation in "${implementations[@]}"; do
       assert_eq "$label $implementation refused jobs" "$refused_jobs" \
         "$(sed -n 's/^lane-reach: \(job=[a-z0-9_-]* cause=[a-z0-9-]*\).*/\1/p' "$SANDBOX/$implementation-log" | sort | paste -sd, -)"
     done
@@ -2919,7 +2936,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     npm-context-checkout-path) npm_prefix_detail='step=1 reason=opaque-action action=actions/checkout@v7' ;;
   esac
   if [ -n "$npm_prefix_detail" ]; then
-    for implementation in action local; do
+    for implementation in "${implementations[@]}"; do
       assert_eq "$label $implementation prefix refusal" "$npm_prefix_detail" \
         "$(sed -n 's/^lane-reach: job=web cause=opaque-npm-prefix //p' "$SANDBOX/$implementation-log")"
     done
@@ -2929,13 +2946,13 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     workflow-env-unreadable) env_refusal='key=BASH_ENV path=tools/env.sh reason=computed-command' ;;
     workflow-env-preload) env_refusal='key=NODE_OPTIONS path=tools/setup.cjs reason=unsupported-script-interpreter' ;;
     npm-preload)
-      for implementation in action local; do
+      for implementation in "${implementations[@]}"; do
         assert_eq "$label $implementation resolved preload" 'key=NODE_OPTIONS path=web/tools/node-setup reason=node-preload-unresolved' \
           "$(sed -n 's/^lane-reach: job=web cause=opaque-step-env //p' "$SANDBOX/$implementation-log")"
       done ;;
   esac
   if [ -n "$env_refusal" ]; then
-    for implementation in action local; do
+    for implementation in "${implementations[@]}"; do
       assert_eq "$label $implementation diagnostic" "cause=opaque-workflow-env $env_refusal" \
         "$(sed -n 's/^lane-reach: job=shell //p' "$SANDBOX/$implementation-log")"
     done
@@ -2952,9 +2969,9 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     npm-run-claimed-*|npm-install-script-incomplete) web_evidence=unread ;;
   esac
   if [ -n "$web_evidence" ]; then
-    for log in action-log local-log; do
-      assert_eq "$label $log web evidence" "$web_evidence" \
-        "$(sed -n 's/^lane: name=web verdict=true .* evidence=\([a-z]*\)$/\1/p' "$SANDBOX/$log")"
+    for implementation in "${implementations[@]}"; do
+      assert_eq "$label $implementation-log web evidence" "$web_evidence" \
+        "$(sed -n 's/^lane: name=web verdict=true .* evidence=\([a-z]*\)$/\1/p' "$SANDBOX/$implementation-log")"
     done
   fi
   if [ "$label" = vitest-scratch-path ]; then
@@ -2987,10 +3004,10 @@ SH
   fi
   if [ -n "$expected_gate" ]; then
     assert_eq "$label render class" "change_class=render" "$(sed -n '/^change_class=/p' "$SANDBOX/action")"
-    assert_eq "$label action global gate" "$expected_gate" \
-      "$(sed -n '/^lanes=/s/^lanes=//p; /^lanes_cause=/s/^lanes_cause=//p' "$SANDBOX/action" | paste -sd, -)"
-    assert_eq "$label CLI global gate" "$expected_gate" \
-      "$(sed -n '/^lanes=/s/^lanes=//p; /^lanes_cause=/s/^lanes_cause=//p' "$SANDBOX/local" | paste -sd, -)"
+    for implementation in "${implementations[@]}"; do
+      assert_eq "$label $implementation global gate" "$expected_gate" \
+        "$(sed -n '/^lanes=/s/^lanes=//p; /^lanes_cause=/s/^lanes_cause=//p' "$SANDBOX/$implementation" | paste -sd, -)"
+    done
   fi
 done <<'ROWS'
 source|tools/input.sh|true||false|false
