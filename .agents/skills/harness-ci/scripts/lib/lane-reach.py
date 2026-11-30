@@ -244,6 +244,7 @@ ONE_PATH, PATH_LIST = "path", "paths"
 PNPM_SETUP = r"pnpm/action-setup@(?:v?\d+(?:\.\d+){0,2}(?:-[A-Za-z0-9.-]+)?|[0-9a-fA-F]{40})"
 SETUP_ACTIONS = {
     r"actions/setup-node@[^\s]+": ({"node-version": None, "node-version-file": ONE_PATH, "cache": None,
+                                    "package-manager-cache": None,
                                     "cache-dependency-path": PATH_LIST, "check-latest": None,
                                     "architecture": None}, ["package.json"]),
     PNPM_SETUP: ({"version": None, "package_json_file": ONE_PATH, "cache": None,
@@ -1926,12 +1927,15 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
 
 
 def setup_can_restore(step):
-    # The supported Node setup inputs cannot rule out automatic npm caching.
-    # pnpm setup leaves its cache off by default.
-    # https://github.com/actions/setup-node/blob/v7.1.0/action.yml
-    # https://github.com/pnpm/action-setup/blob/v6.1.1/action.yml
+    inputs = step.get("with", {})
+    if inputs.get("cache", "false").strip().lower() != "false":
+        return True
+    # setup-node defaults automatic npm caching to on. An explicit cache of
+    # "false" fails package-manager lookup before the action can restore.
+    # https://github.com/actions/setup-node/blob/v7.1.0/src/main.ts
+    # https://github.com/actions/setup-node/blob/v7.1.0/src/cache-restore.ts
     return (step["uses"].startswith("actions/setup-node@")
-            or step.get("with", {}).get("cache", "false").strip().lower() != "false")
+            and inputs.get("package-manager-cache", "true").strip().lower() != "false")
 
 
 def verified_scanner_reads(evidence, reads):
