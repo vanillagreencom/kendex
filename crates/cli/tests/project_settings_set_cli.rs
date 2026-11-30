@@ -186,20 +186,31 @@ fn an_allowed_value_is_written_under_env_and_read_back() {
     }
 }
 
+/// The project a refusal row runs in, beyond the declaring package alone.
+enum World {
+    Alone,
+    Beside(Sibling),
+    /// The private env file holds this text.
+    Private(&'static str),
+    /// A harness folder and no `kendex.toml`: a project nothing declares
+    /// anything in.
+    HarnessOnly,
+}
+
 /// An app parses the refusal line the help promises, so its start is
 /// asserted exactly; the explanation after it is not.
 #[test]
 #[allow(clippy::expect_used, reason = "fixture preconditions")]
 fn a_refused_set_names_its_reason_and_writes_nothing() {
-    let rows: [(&str, &str, &str, Option<Sibling>); 6] = [
-        ("REPLY_STYLE", "loud", "not-allowed", None),
-        ("SIGNATURE", "two\nlines", "not-allowed", None),
-        ("UNDECLARED", "x", "not-declared", None),
+    let rows: [(&str, &str, &str, World); 9] = [
+        ("REPLY_STYLE", "loud", "not-allowed", World::Alone),
+        ("SIGNATURE", "two\nlines", "not-allowed", World::Alone),
+        ("UNDECLARED", "x", "not-declared", World::Alone),
         (
             "REPLY_STYLE",
             "technical",
             "not-allowed",
-            Some(Sibling {
+            World::Beside(Sibling {
                 name: "summaries",
                 template: Some(
                     "[env]\n# How summaries read.\n# values: plain | brief\nREPLY_STYLE = \"plain\"\n",
@@ -211,7 +222,7 @@ fn a_refused_set_names_its_reason_and_writes_nothing() {
             "API_TOKEN",
             "x",
             "credential",
-            Some(Sibling {
+            World::Beside(Sibling {
                 name: "vault",
                 template: Some("[secrets]\n# The token.\nAPI_TOKEN = \"\"\n"),
                 enabled: true,
@@ -221,17 +232,45 @@ fn a_refused_set_names_its_reason_and_writes_nothing() {
             "REPLY_STYLE",
             "technical",
             "contested",
-            Some(Sibling {
+            World::Beside(Sibling {
                 name: "vault",
                 template: Some("[secrets]\n# The style, as a secret.\nREPLY_STYLE = \"\"\n"),
                 enabled: true,
             }),
         ),
+        // The shared loader fails the whole file on a line it cannot read
+        // as an assignment, so no script loads the override above it.
+        (
+            "REPLY_STYLE",
+            "technical",
+            "unread",
+            World::Private("REPLY_STYLE=plain\nthis is not an assignment\n"),
+        ),
+        ("UNDECLARED", "x", "not-declared", World::HarnessOnly),
+        (
+            "KENDEX_USER_EMAIL",
+            "a@example.com",
+            "credential",
+            World::HarnessOnly,
+        ),
     ];
-    for (key, value, reason, sibling) in rows {
+    for (key, value, reason, world) in rows {
         let tmp = tempfile::tempdir().expect("fixture home");
         let home = rooted(&tmp);
-        let project = project(&home, sibling.as_slice());
+        let project = match world {
+            World::Alone => project(&home, &[]),
+            World::Beside(sibling) => project(&home, &[sibling]),
+            World::Private(text) => {
+                let project = project(&home, &[]);
+                fs::write(project.join(".env.local"), text).expect("private file");
+                project
+            }
+            World::HarnessOnly => {
+                let project = home.join("dev/app");
+                fs::create_dir_all(project.join(".claude")).expect("project folder");
+                project
+            }
+        };
         let before = snapshot(&project);
 
         let output = set(&home, &project, key, value);

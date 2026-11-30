@@ -24,8 +24,8 @@
 //! comment — means something to a loader that the replacement would drop,
 //! so the key is reported and left alone rather than rewritten into
 //! kendex's own shape. What a public key reads as is the other question,
-//! and [`loaded`] answers it in `kendex-env.sh`'s grammar, whatever shape
-//! wrote the line.
+//! and [`loader_lines`] and [`loaded`] answer it in `kendex-env.sh`'s
+//! grammar, whatever shape wrote the line.
 
 use std::ops::Range;
 
@@ -166,6 +166,72 @@ fn single_quoted(value: &str) -> Option<&str> {
         .filter(|inside| !inside.contains('\''))
 }
 
+/// One line `kendex-env.sh` reads as an assignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoaderLine<'a> {
+    key: &'a str,
+    /// 1-based.
+    line: u32,
+    /// The text after the `=`.
+    raw: &'a str,
+    export: bool,
+}
+
+/// Why `kendex-env.sh` loads nothing from this file, whichever keys its
+/// caller asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unloadable {
+    pub problem: String,
+    /// 1-based.
+    pub line: u32,
+}
+
+/// The file as `kendex_read_env_file` walks it before it reads any value:
+/// every line is blank, a `#` comment or `[export ]NAME=...`, each
+/// trimmed. A leading byte-order mark (`kendex_bom_guard`) or any other
+/// line fails the load for every caller, so it fails here for every key,
+/// not only the one a caller asks about.
+pub fn loader_lines(text: &str) -> std::result::Result<Vec<LoaderLine<'_>>, Unloadable> {
+    if text.starts_with('\u{FEFF}') {
+        return Err(Unloadable {
+            problem: "the file opens with a byte-order mark, so the shared loader reads none of it"
+                .to_owned(),
+            line: 1,
+        });
+    }
+    let mut out = Vec::new();
+    for (index, raw) in text.split('\n').enumerate() {
+        let line = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        let content = raw.trim_matches([' ', '\t', '\r', '\n']);
+        if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+        let (export, rest) = match content.strip_prefix("export") {
+            Some(after) if after.starts_with(shell_space) => {
+                (true, after.trim_start_matches(shell_space))
+            }
+            _ => (false, content),
+        };
+        match rest.split_once('=') {
+            Some((key, raw)) if crate::settings_template::is_env_name(key) => {
+                out.push(LoaderLine {
+                    key,
+                    line,
+                    raw,
+                    export,
+                });
+            }
+            _ => {
+                return Err(Unloadable {
+                    problem: "the line is not blank, a comment or NAME=value, so the shared loader reads none of the file".to_owned(),
+                    line,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// What the shared shell loader, `kendex-env.sh`, sets one key to from
 /// this file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,55 +241,32 @@ pub enum Loaded {
     /// The value of the last line assigning it, which is the one that
     /// lands.
     Value(String),
-    /// A line assigning it is one the loader refuses, and a refused line
-    /// fails its whole load: no script reads any value from this file.
+    /// A line assigning it holds a value the loader refuses, which fails
+    /// the load of every caller asking for this key.
     Refused { problem: String, lines: Vec<u32> },
 }
 
-/// What `kendex-env.sh` loads for `key` from `text`, given the file's
-/// [`assignments`]: a port of its `kendex_read_env_file` line walk and
-/// `kendex_env_line_value`, which read a bare word, a quoted string, and
-/// either with a trailing comment.
+/// What `kendex-env.sh` loads for `key`, given the file's
+/// [`loader_lines`]: a port of `kendex_env_line_value`, which reads a
+/// bare word, a quoted string, and either with a trailing comment.
 ///
 /// This is content, not presence. Only a public key's value may be asked
 /// for: a caller asking about a key some package declares under
 /// `[secrets]` would put a credential in its answer.
-pub fn loaded(text: &str, assignments: &[Assignment], key: &str) -> Loaded {
+pub fn loaded(lines: &[LoaderLine<'_>], key: &str) -> Loaded {
     let mut value = None;
-    for one in assignments.iter().filter(|one| one.key == key) {
-        match text
-            .get(one.span.clone())
-            .map(line_content)
-            .and_then(loader_value)
-        {
+    for one in lines.iter().filter(|one| one.key == key) {
+        match value_word(one.raw, one.export) {
             Some(read) => value = Some(read),
             None => {
                 return Loaded::Refused {
-                    problem: "the shared loader refuses this line, so no script loads a value from this file".to_owned(),
+                    problem: "the shared loader refuses this value, so no script asking for the key loads anything from this file".to_owned(),
                     lines: vec![one.line],
                 };
             }
         }
     }
     value.map_or(Loaded::Absent, Loaded::Value)
-}
-
-/// The value `kendex-env.sh` assigns from one line, or `None` where it
-/// fails the load on it. The line is trimmed, may open with `export`, and
-/// names its key with no space before the `=`.
-fn loader_value(content: &str) -> Option<String> {
-    let line = content.trim_matches([' ', '\t', '\r', '\n']);
-    let (export, rest) = match line.strip_prefix("export") {
-        Some(after) if after.starts_with(shell_space) => {
-            (true, after.trim_start_matches(shell_space))
-        }
-        _ => (false, line),
-    };
-    let (key, raw) = rest.split_once('=')?;
-    if !crate::settings_template::is_env_name(key) {
-        return None;
-    }
-    value_word(raw, export)
 }
 
 /// `kendex_env_line_value`: what the shell reads as the literal text of

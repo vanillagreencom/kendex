@@ -268,8 +268,27 @@ pub fn set_setting(
     plan.ops.retain(
         |planned| matches!(&planned.op, crate::apply::Op::WriteFile { path, .. } if *path == file),
     );
-    // No op where the file already holds the value.
-    if !plan.is_empty() {
+    if plan.is_empty() {
+        // An empty plan is no proof the plan read the key: a project with
+        // no kendex.toml plans nothing and refuses nothing. Only a key the
+        // project reads as a setting can already hold the value.
+        match before {
+            KeyRead::Public(..) => {}
+            KeyRead::Private => {
+                return Err(SetRefusal::Credential {
+                    key: key.to_owned(),
+                });
+            }
+            KeyRead::Undeclared => {
+                return Err(SetRefusal::Write(
+                    SettingsRefusal::NotDeclaredHere {
+                        key: key.to_owned(),
+                    }
+                    .into(),
+                ));
+            }
+        }
+    } else {
         crate::apply::execute(env, &plan)?;
     }
     let read_back = |problem: String| SetRefusal::ReadBack {

@@ -26,8 +26,9 @@
 //! project.
 //!
 //! The private env file is read the way the shared loader,
-//! `kendex-env.sh`, reads it ([`env_file::loaded`]), not in the narrower
-//! shape kendex writes there.
+//! `kendex-env.sh`, reads it ([`env_file::loader_lines`],
+//! [`env_file::loaded`]), not in the narrower shape kendex writes there.
+//! A private file it refuses whole leaves the project unread.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -358,10 +359,17 @@ fn answers(
     let file = crate::settings_secret::private_file(root, &layers)
         .map_err(|problem| Unread::PrivateFile { problem })?;
     let private = private_text(root, &file)?;
-    let assignments = private
-        .as_deref()
-        .map(env_file::assignments)
-        .unwrap_or_default();
+    // A private file the shared loader refuses whole stops it before it
+    // reads any key, as a refused settings file does above.
+    let private_lines = match private.as_deref().map(env_file::loader_lines) {
+        None => Vec::new(),
+        Some(Ok(lines)) => lines,
+        Some(Err(refused)) => {
+            return Err(Unread::PrivateFile {
+                problem: format!("{file} line {}: {}", refused.line, refused.problem),
+            });
+        }
+    };
     let layer_sites = |at: usize| {
         layers
             .get(at)
@@ -376,10 +384,7 @@ fn answers(
         // The key is public by every installed declaration, so its value is
         // one the packages commit to configuration. An empty value is an
         // answer too: the layers below never answer under it.
-        let loaded = private.as_deref().map_or(env_file::Loaded::Absent, |text| {
-            env_file::loaded(text, &assignments, key)
-        });
-        let answer = match loaded {
+        let answer = match env_file::loaded(&private_lines, key) {
             env_file::Loaded::Value(value) => Some((Answer::Value(value), private_layer())),
             env_file::Loaded::Refused { problem, lines } => {
                 Some((Answer::Undecided { problem, lines }, private_layer()))
