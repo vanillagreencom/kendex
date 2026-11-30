@@ -16,10 +16,12 @@
 # Arguments: the project root.
 # Stdout: the branch.
 # Exit: 0 answered; 1 not answered, with a first line on stderr of
-# `default-branch: repo-invalid value=<slug>` or
-# `default-branch: unreadable repo=<slug>` and gh's words after it; 3 the
-# project root names no GitHub repository, with nothing printed, so a caller
-# holding a forge-neutral answer can use it.
+# `default-branch: repo-invalid value=<slug>`,
+# `default-branch: origin-unreadable root=<root>` and the resolver's words
+# after it, or `default-branch: unreadable repo=<slug>` and gh's words after
+# it (`root=<root>` in place of the repo when no scratch file could be made);
+# 3 the project root names no GitHub repository, with nothing printed, so a
+# caller holding a forge-neutral answer can use it.
 #
 # A subshell, so the scratch file's trap leaves the caller's traps alone.
 # errors is not local: bash 3.2 drops a function's locals before an exit
@@ -31,20 +33,31 @@ kendex_github_default_branch() (
     printf '%s\n' "$WORKTREE_DEFAULT_BRANCH"
     exit 0
   fi
-  slug=$(kendex_github_resolve_gh_repo "$root") || rc=$?
-  case "$rc" in
-    0) ;;
-    1) exit 3 ;;
-    *)
-      printf 'default-branch: repo-invalid value=%s\n' "$slug" >&2
-      exit 1
-      ;;
-  esac
   if ! errors=$(mktemp); then
-    printf 'default-branch: unreadable repo=%s\n  scratch=mktemp-failed\n' "$slug" >&2
+    printf 'default-branch: unreadable root=%s\n  scratch=mktemp-failed\n' "$root" >&2
     exit 1
   fi
   trap 'rm -f -- "$errors"' EXIT
+  # The resolver's words wait in the scratch file so the key line leads.
+  slug=$(kendex_github_resolve_gh_repo "$root" 2>"$errors") || rc=$?
+  case "$rc" in
+    0) ;;
+    1) exit 3 ;;
+    2)
+      printf 'default-branch: repo-invalid value=%s\n' "$slug" >&2
+      exit 1
+      ;;
+    3)
+      printf 'default-branch: origin-unreadable root=%s\n' "$root" >&2
+      sed 's/^/  /' <"$errors" >&2
+      exit 1
+      ;;
+    *)
+      printf 'default-branch: resolver-exit=%s root=%s\n' "$rc" "$root" >&2
+      sed 's/^/  /' <"$errors" >&2
+      exit 1
+      ;;
+  esac
   # The answer is stdout alone: gh can write a hint to stderr on success, as
   # 2.105.0 does. A branch name holds no whitespace, so an answer that does
   # is not a branch. Stderr is the diagnostic of either failure.
