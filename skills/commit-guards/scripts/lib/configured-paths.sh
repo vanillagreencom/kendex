@@ -228,18 +228,23 @@ gg_read_blob() { # SHA PATH NOUN — the blob's bytes into $GG_TMP/blob
     || gg_fail_cause blob-read "$2:$1" "$GG_TMP/blob.err" "cannot read blob $1 for $(gg_shown "$2") — refusing to skip an unread $3"
 }
 
+gg_list_index_entries() { # OUTPUT — NUL-delimited "<tag> <mode> <sha> <stage>\t<path>"
+  # git ls-files would emit one record per stage for an unmerged path.
+  gg_require_merged_index
+  git ls-files -tsz >"$1" 2>"$GG_TMP/dependency.err" \
+    || gg_fail_cause index-read "$?" "$GG_TMP/dependency.err" "git ls-files failed"
+}
+
 gg_walk_configured_paths() { # NOUN UNREAD-NOUN ON_FILE
   local noun="$1" unread="$2" on_file="$3" rec f mode rest sha
   GG_WALK_SKIPPED=0
   GG_WALK_SRC=""
   : >"$GG_TMP/skipped.z"
-  # `ls-files -s` emits one record per STAGE for an unmerged path, so the walk
-  # would read rival blobs as separate files.
-  gg_require_merged_index
-  git ls-files -sz >"$GG_TMP/files.z" 2>"$GG_TMP/dependency.err" \
-    || gg_fail_cause index-read "$?" "$GG_TMP/dependency.err" "git ls-files failed"
+  gg_list_index_entries "$GG_TMP/files.z"
   while IFS= read -r -d '' rec; do
-    # Record shape: "<mode> <sha> <stage>\t<path>".
+    # git ls-files -t marks skip-worktree entries S, even in an expanded index.
+    [ "${rec%% *}" != S ] || continue
+    rec="${rec#* }"
     f="${rec#*"$GG_TAB"}"
     gg_matches_path_glob "$f" || continue
     gg_is_excluded "$f" && continue

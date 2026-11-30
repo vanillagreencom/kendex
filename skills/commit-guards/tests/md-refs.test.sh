@@ -42,7 +42,7 @@ assert_eq() { # LABEL EXPECT ACTUAL
 # stable record printed, in order, joined by ';'. ENVS is a comma-separated list of
 # assignments; ARGS are passed through.
 R=""
-run() { # ENVS ARGS [default-sources]
+run() { # ENVS ARGS [default-sources] [UNAVAILABLE_OID]
   local envs=() rc=0 out="" sources=('COMMIT_GUARDS_MD_REFS_SOURCE_PATHS=*.rs *.ts *.sh *.toml *.svg *.h *.c')
   [ -z "$1" ] || IFS=',' read -ra envs <<<"$1"
   [ "${3:-}" != default-sources ] || sources=()
@@ -53,8 +53,9 @@ run() { # ENVS ARGS [default-sources]
     XDG_CONFIG_HOME="$XDG_CONFIG_HOME" GIT_CONFIG_NOSYSTEM=1 LC_ALL=C \
     ${sources[@]+"${sources[@]}"} \
     ${envs[@]+"${envs[@]}"} "$MDR" $2 2>&1)" || rc=$?
-  out="$(printf '%s\n' "$out" | LC_ALL=C awk '
+  out="$(printf '%s\n' "$out" | LC_ALL=C awk -v unavailable_oid="${4:-}" '
     /^[a-z][a-z-]*: [a-z-]+=/ { print; next }
+    unavailable_oid != "" && index($0, unavailable_oid) { print; next }
     /^[[:space:]]*dependency-order-control:/ {
       sub(/^[[:space:]]*/, "")
       print
@@ -522,6 +523,42 @@ assert_eq "an unclosed quote's notice names the reader's cause and marks its cit
   "$(printf '%s\n' "$CAUSE" | LC_ALL=C awk '/^md-refs: extraction=|^  comment-reader:|^  citations=/' | LC_ALL=C paste -sd ';' -)"
 
 echo "=== scopes: touched, --staged, --all ==="
+fx_sparse_scope() {
+  local path oid source_oid
+  repo sparse-scope
+  put records/AGENTS.md '# Private\n\n[broken](private-missing.md)\n'
+  put records/guide.md '# Visible\n'
+  put records/details.txt 'Private detail.\n'
+  put records/private.sh '# AGENTS.md \302\247 Missing\n'
+  put visible/read.sh '# ../AGENTS.md \302\247 Top\n'
+  commit seed
+  put AGENTS.md '# Top\n\n[guide](records/guide.md#visible) [bad](records/guide.md#missing)\n\n`records/details.txt::missing`\n'
+  commit cite
+  run '' '--base HEAD^'
+  printf '\n'
+
+  git -C "$R" sparse-checkout set --cone visible
+  put visible/staged.txt 'Staged change.\n'
+
+  # Keep each path indexed while making its blob unavailable, as in a
+  # blobless clone. A bulk git grep read can print an object error and
+  # still succeed, so run also retains diagnostics naming the source OID.
+  for path in records/AGENTS.md records/guide.md records/details.txt records/private.sh; do
+    [ "$(git -C "$R" ls-files -t -- "$path")" = "S $path" ] || return 2
+    oid="$(git -C "$R" rev-parse ":$path")"
+    mv -- "$R/.git/objects/${oid:0:2}/${oid:2}" "$TMP/$oid"
+    if git -C "$R" cat-file -e "$oid"; then return 2; fi
+    [ "$path" != records/private.sh ] || source_oid="$oid"
+  done
+  run '' '--base HEAD^' '' "$source_oid"
+  printf '\n'
+  run '' --staged '' "$source_oid"
+}
+full_scope="rc=1 $(dead AGENTS.md 3 "$(noslug '](records/guide.md#missing)' records/guide.md missing)");$(dead AGENTS.md 5 "$(nophrase records/details.txt::missing records/details.txt missing)");$(dead records/AGENTS.md 3 "$(untracked '](private-missing.md)' records/private-missing.md)");$(dead records/private.sh 1 "$(noprefix 'AGENTS.md § Missing' records/AGENTS.md Missing)");$(failed 4 6 2 2)"
+sparse_scope="rc=0 $(clean 4 1 1)"
+assert_eq "both scoped scans read no skip-worktree blobs and judge their targets by path" \
+  "$full_scope"$'\n'"$sparse_scope"$'\n'"$sparse_scope" "$(fx_sparse_scope)"
+
 seeded() { repo "$1"; put ok.md '# OK\n'; put AGENTS.md '[dead](nope.md)\n'; commit seed; } # NAME — a committed dead link, nothing staged
 fx_staged_live() { seeded staged-live; put docs/architecture/overview.md '[live](../../ok.md)\n'; }
 fx_touched_staged() { seeded touched-staged; put AGENTS.md '[dead](nope.md) again\n'; }
