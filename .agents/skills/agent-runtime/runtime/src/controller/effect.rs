@@ -1945,7 +1945,7 @@ fn publish(
         pid: identity.identity().pid as u64,
         start: identity.identity().start.clone(),
     })?;
-    operation.read_receipt()?;
+    operation.read_receipt_with(Some((pane, identity.identity())))?;
     // The whole recorded set is consumed. The predecessor's handles the
     // retirement added are discharged first: its identity by this run's
     // read, its window by the close made in this run or now. The runner's

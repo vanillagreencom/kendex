@@ -487,25 +487,37 @@ impl Operation<'_> {
     /// before the judge read an identity reads the receipt here, so no
     /// terminal settles over an unread receipt.
     pub fn read_receipt(&mut self) -> Result<()> {
+        self.read_receipt_with(None)
+    }
+
+    pub(crate) fn read_receipt_with(&mut self, runner: Option<(&Pane, &Identity)>) -> Result<()> {
         if !self.obligations.stands(&Obligation::Receipt) {
             return Ok(());
         }
         match receipt::read(&self.receipt_path(), &self.intent_id) {
+            Ok(receipt::Reading::Present(r)) if runner.is_some_and(|(p, _)| p.id != r.pane) => {
+                let cause = "pane-mismatch";
+                return self.discharge(Discharge::Receipt(ReceiptEnd::Invalid { cause }));
+            }
             Ok(receipt::Reading::Present(registered)) => {
                 self.obligations
                     .discharge(Discharge::Receipt(ReceiptEnd::Read));
-                if !self.obligations.names_pid(registered.pid) {
+                let pid = registered.pid;
+                // The launch file execs in the pane's root, which can wait for the harness.
+                let launcher = |(pane, runner): (&Pane, &Identity)| {
+                    matches!(host::pane_fields(&pane.server, &pane.id), Reading::Live(fields) if fields.pid == pid)
+                        && matches!(
+                            observe::foreground(pid, &|_| false, Some(runner)),
+                            ProcessReading::Harness { .. }
+                        )
+                };
+                if !self.obligations.names_pid(pid) && !runner.is_some_and(launcher) {
                     let role = self.principal_role();
-                    self.obligations.add(
-                        Obligation::Pid {
-                            pid: registered.pid,
-                        },
-                        role,
-                        self.harness,
-                    );
+                    self.obligations
+                        .add(Obligation::Pid { pid }, role, self.harness);
                     self.obligations.discharge(Discharge::Pid {
-                        pid: registered.pid,
-                        read: process::identity(registered.pid),
+                        pid,
+                        read: process::identity(pid),
                     });
                 }
             }
@@ -948,9 +960,10 @@ mod tests {
     #[test]
     fn controller_start_reconciles_a_receipted_runner_at_identity_read() {
         use crate::controller::{effect, run, transition};
-        use crate::effects::testing::{FLEET, run as engine_run, settings};
-        use crate::protocol::Outcome;
-        use crate::settings::{ControllerSettings, Judged, Keys, LaunchSettings, layered};
+        use crate::effects::testing::{FLEET, run as engine_run};
+        use crate::settings::{
+            ControllerSettings, EngineSettings, HARNESS_BINARIES_KEY, Keys, LaunchSettings, layered,
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -959,24 +972,18 @@ mod tests {
         let pane = "%0";
         let runner = "printf '❯\u{a0} ready\\n'; exec /bin/sleep 60";
         private.ask(&["respawn-pane", "-k", "-t", pane, runner]);
-        let Reading::Live(fields) = host::pane_fields(server, pane) else {
-            panic!("the runner pane is live");
+        let runner = host::pane_fields(server, pane).map(|fields| process::identity(fields.pid));
+        let Reading::Live(Reading::Live(identity)) = runner else {
+            panic!("the runner's process is live: {runner:?}");
         };
-        let Reading::Live(identity) = process::identity(fields.pid) else {
-            panic!("the runner's process is live");
-        };
-        let mut engine = settings(&root);
-        engine.harness_binaries = Judged::of(
-            "harness-binaries",
-            Ok([(Harness::Claude, "/bin/sleep".into())].into()),
-        );
         let keys = Keys {
             read: &[],
             load: &[],
         };
-        let values = layered(&root, &[], false, &keys).unwrap();
+        let binaries = [(HARNESS_BINARIES_KEY.into(), "claude=/bin/sleep".into())];
+        let values = layered(&root, &binaries, false, &keys).unwrap();
         let settings = effect::Settings {
-            engine: &engine,
+            engine: &EngineSettings::read(&values),
             launch: &LaunchSettings::read(&values),
             controller: &ControllerSettings::read(&values),
             inherited: Default::default(),
@@ -985,31 +992,25 @@ mod tests {
         };
         let path = crate::record::fleet_path(&root);
         let env = crate::journal::Env::system().unwrap();
-        let mut engine = engine_run(
-            &path,
-            &engine,
-            &env,
-            &root,
-            root.join("lane-mail"),
-            &crate::clock::SystemClock,
-        );
+        let clock = &crate::clock::SystemClock;
+        let mail = root.join("lane-mail");
+        let mut engine = engine_run(&path, settings.engine, &env, &root, mail, clock);
         engine.outcome_arm = transition::outcome_arm;
         let run = effect::Run {
             engine,
             settings: &settings,
             companion: |_| unreachable!(),
         };
-        let mut fleet: Value = serde_json::from_str(FLEET).unwrap();
         let id = "start-controller:overseer:3:1-1";
+        let mut fleet: Value = serde_json::from_str(FLEET).unwrap();
         fleet["controller"] =
             json!({"generation": 3, "pending": {"harness": "claude", "cwd": root}});
         fleet["intents"] = json!([{
-            "id": id, "op": "start-controller", "target": "overseer:3",
-            "created_at": "2026-01-29T15:20:00Z", "outcome": "unconfirmed",
+            "id": id, "op": "start-controller", "target": "overseer:3", "outcome": "unconfirmed",
+            "created_at": "2026-01-29T15:20:00Z",
             "phase": {
-                "phase": "identity-read", "pane": pane, "server": server.pid,
-                "server_start": server.start,
-                "socket": server.socket, "since_ms": 0, "home": root,
+                "phase": "identity-read", "pane": pane, "since_ms": 0, "home": root,
+                "server": server.pid, "server_start": server.start, "socket": server.socket,
                 "pid": identity.pid, "start": identity.start,
             },
             "obligations": {"standing": [
@@ -1026,20 +1027,13 @@ mod tests {
         }).to_string()).unwrap();
 
         let intent = run::reconcile_intent(&run, id).unwrap().intent;
-        assert_eq!(
-            intent.outcome,
-            Outcome::Confirmed,
-            "{:?}",
-            intent.observation
-        );
+        assert_eq!(intent.outcome, crate::protocol::Outcome::Confirmed);
         let obligations = intent.obligations.unwrap();
         assert!(obligations.standing.is_empty());
-        assert!(
-            obligations
-                .discharged
-                .iter()
-                .any(|row| row.obligation == Obligation::Receipt && row.by == "receipt-read")
-        );
+        let receipt_read = |row: &crate::intent::Discharged| {
+            row.by == "receipt-read" && row.obligation == Obligation::Receipt
+        };
+        assert!(obligations.discharged.iter().any(receipt_read));
         assert_eq!(process::identity(identity.pid), Reading::Live(identity));
     }
 
