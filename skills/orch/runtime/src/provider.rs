@@ -88,10 +88,12 @@ enum Wait {
     Bound,
 }
 
-/// Every verb the provider contract names (`schemas/lane-host.md`), with
-/// the pool it takes and how long it waits for a slot; `capabilities` takes
-/// none.
-const VERBS: [(&str, Option<(Pool, Wait)>); 20] = [
+/// A verb's name with the pool it takes and how long it waits for a slot.
+type Verb = (&'static str, Option<(Pool, Wait)>);
+
+/// Every verb the provider contract names (`schemas/lane-host.md`);
+/// `capabilities` takes no pool.
+const VERBS: [Verb; 20] = [
     ("capabilities", None),
     ("create", Some((Pool::Long, Wait::Bound))),
     ("wait", Some((Pool::Long, Wait::Bound))),
@@ -332,7 +334,7 @@ pub fn installed_validate_host() -> Option<String> {
 }
 
 /// The verb's static name, pool and wait, or `verb-invalid`.
-fn verb_of(verb: &str) -> Result<(&'static str, Option<(Pool, Wait)>), Failure> {
+fn verb_of(verb: &str) -> Result<Verb, Failure> {
     VERBS
         .iter()
         .find(|(name, _)| *name == verb)
@@ -992,7 +994,7 @@ mod tests {
         ] {
             let home = tempfile::tempdir().unwrap();
             let provider = home.path().join("provider");
-            crate::write_executable(&provider, &format!("#!/bin/sh\n{work}echo started\n"));
+            crate::write_executable(&provider, format!("#!/bin/sh\n{work}echo started\n"));
             let slots = home.path().join(SLOT_DIR).join("long");
             std::fs::create_dir_all(&slots).unwrap();
             let held = slots.join(format!("slot.{}.held", std::process::id()));
