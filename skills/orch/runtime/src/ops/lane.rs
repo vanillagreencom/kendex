@@ -37,8 +37,8 @@ use super::{
 use crate::error::{Error, Result, RetiredEnd, WalledWindow};
 use crate::settings::{CLOUD_LANE_CAP_KEY, LANE_CAP_KEY};
 use crate::state::{
-    self, CloseGround, CloseKind, Lane, LaneMembers, LaneStatus, ModelClass, OwnSandbox,
-    Reservation, Selection, TerminalVerdict, Unstarted,
+    self, CloseGround, CloseKind, Lane, LaneMembers, LaneStatus, ModelClass, Reservation,
+    Selection, TerminalVerdict,
 };
 use agent_runtime::accounts::{PickAnswer, PickRequest};
 use agent_runtime::intent::Intent;
@@ -1664,16 +1664,7 @@ pub(super) fn launch_lane(
             record::set(lane, "session_since", at.as_str());
             record::set(lane, "running_at", Value::Null);
             record::set(lane, "status", LaneStatus::Preparing.word());
-            // No session has run under the record yet; the sandbox an
-            // earlier attempt's provider acknowledged is this attempt's to
-            // prove again.
-            if lane.get(state::UNSTARTED).is_some() {
-                record::set(
-                    lane,
-                    state::UNSTARTED,
-                    serde_json::to_value(Unstarted { sandbox: None })?,
-                );
-            }
+            record::delete(lane, state::UNSTARTED);
             // What this launch states of the lane, over what the record
             // keeps: a grant judged now, and the lineage where the record
             // binds none. A relaunch keeps the
@@ -1717,9 +1708,6 @@ pub(super) fn launch_lane(
             }
             if r.host().is_some() {
                 record["checkout"] = Value::String(r.mail_root.clone());
-            }
-            if r.hosted() {
-                record[state::UNSTARTED] = serde_json::to_value(Unstarted { sandbox: None })?;
             }
             let own = r.own_obligation().map(serde_json::to_value).transpose()?;
             if let Some(obligation) = obligation.clone().or(own) {
@@ -2594,7 +2582,6 @@ pub(super) fn record_launch_outcome(
                 record::set(lane, "mail_root_confirmed", true);
             }
             record::set(lane, "status", LaneStatus::Running.word());
-            record::delete(lane, state::UNSTARTED);
             sandbox_ended(lane);
             record::delete(lane, state::RESTART_CLOSED);
             record::set(lane, "running_at", at);
@@ -2633,59 +2620,31 @@ pub(super) fn record_launch_outcome(
                 .as_ref()
                 .and_then(|o| o.get("observed"))
                 .is_some_and(|o| o == "gone");
-            let before = lane_at(path, doc, index)?;
-            let pane_only = before
+            let pane_only = lane_at(path, doc, index)?
                 .launch
                 .as_ref()
                 .is_some_and(|l| occupancy::identity_of(l).is_none());
             // The checkout a hosted launch's preparation wrote as its root
-            // is a placeholder until the host confirms one. Over a record no
-            // session has run under, a launch that failed before it asked
-            // for its harness's start keeps the mark; the sandbox its
-            // provider acknowledged, on this host for this repository, is
-            // the one its close settles with no box read
-            // ([`Lane::launch_unstarted`]), so the record keeps no root.
-            // With no sandbox acknowledged, the sandbox the provider lists
-            // may be another session's: the placeholder stays and the close
-            // reads the box. Any other failure, a held launch a close
-            // settled included, ends the mark.
-            let reported = r
+            // is a placeholder until the host confirms one. A first launch
+            // whose create the provider acknowledged, failed before it
+            // asked for its harness's start, left no session to write a box
+            // there: the record keeps no root and its close reads none
+            // ([`Lane::launch_unstarted`]). Every other failure keeps the
+            // placeholder the close reads pending.
+            let unstarted = r
                 .observation
                 .as_ref()
                 .and_then(|o| o.get(state::HARNESS_UNSTARTED))
-                .and_then(Value::as_str);
-            let created = match reported {
-                Some(state::SANDBOX_CREATED) => Some(true),
-                Some(state::SANDBOX_UNPROVED) => Some(false),
-                Some(_) | None => None,
-            };
-            let unstarted = created
-                .filter(|_| before.unstarted().is_some())
-                .map(|created| Unstarted {
-                    sandbox: before
-                        .host
-                        .clone()
-                        .filter(|_| created)
-                        .map(|host| OwnSandbox {
-                            host,
-                            repo: before.repo.clone(),
-                        }),
-                });
+                .and_then(Value::as_bool)
+                == Some(true);
             let lane = lane_doc_mut(path, doc, index)?;
             record::set(lane, "status", LaneStatus::Stopped.word());
             if pane_gone && pane_only {
                 record::set(lane, "launch", Value::Null);
             }
-            match &unstarted {
-                Some(mark) => {
-                    if mark.sandbox.is_some() {
-                        record::set(lane, "mail_root", Value::Null);
-                    }
-                    record::set(lane, state::UNSTARTED, serde_json::to_value(mark)?);
-                }
-                None => {
-                    record::delete(lane, state::UNSTARTED);
-                }
+            if unstarted {
+                record::set(lane, "mail_root", Value::Null);
+                record::set(lane, state::UNSTARTED, true);
             }
             if r.observation
                 .as_ref()

@@ -33,10 +33,7 @@ use crate::marker;
 use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
 use crate::settings::{LaneOutput, Settings};
-use crate::state::{
-    self, HARNESS_UNSTARTED, Lane, LaneMembers, SANDBOX, SANDBOX_CREATED, SANDBOX_UNPROVED,
-    STANDING,
-};
+use crate::state::{self, HARNESS_UNSTARTED, Lane, LaneMembers, SANDBOX, STANDING};
 use crate::watch::hosted::{self, Launch, PaneKind, ParkKind};
 use agent_runtime::effects::prepare::{
     Kept, Spec, Unready, accountless_kept, build_launch, build_runtimes, check_directory,
@@ -959,13 +956,8 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
             if sandbox.stands {
                 outcome.annotate(SANDBOX, json!(STANDING));
             }
-            if !sandbox.harness_asked && outcome.failed() {
-                let sandbox = if sandbox.created {
-                    SANDBOX_CREATED
-                } else {
-                    SANDBOX_UNPROVED
-                };
-                outcome.annotate(HARNESS_UNSTARTED, json!(sandbox));
+            if sandbox.created && !sandbox.harness_asked && outcome.failed() {
+                outcome.annotate(HARNESS_UNSTARTED, json!(true));
             }
             if !sandbox.notices.lines.is_empty() {
                 outcome.annotate(CREATE_STDERR, json!(sandbox.notices.lines));
@@ -1291,9 +1283,10 @@ struct HostSandbox {
     /// The lane's start answered the item unknown: no kept disk was there
     /// to resume, and the create made a fresh sandbox.
     absent: bool,
-    /// The provider acknowledged this launch's `create`, asked for this
-    /// item and repository: it answered or accepted a preparation. A
-    /// `start` is no such proof, since it names the item alone.
+    /// The provider acknowledged a first launch's `create`, asked for this
+    /// item and repository with no `--relaunch` and after no `start`: it
+    /// answered or accepted a preparation. A relaunch's create reuses the
+    /// worktree the host holds, an earlier lane's box with it.
     created: bool,
     /// The harness's start was asked, through the window or the provider:
     /// a session may have run. A failure before it ran none
@@ -1420,8 +1413,9 @@ fn hosted_launch(
     let mut created = hosted::create(
         &scripts, provider, &r.item, repo, &r.harness, account, relaunch,
     );
-    sandbox.created = created.is_ok();
-    sandbox.stands |= sandbox.created;
+    // Neither a start nor `--relaunch` was asked only on a first launch.
+    sandbox.created = !starts && !relaunch && created.is_ok();
+    sandbox.stands |= created.is_ok();
     if let Ok(made) = &mut created {
         sandbox.notices = std::mem::take(&mut made.notices);
     }

@@ -11072,17 +11072,15 @@ fn a_part_way_hosted_relaunch_keeps_its_slot_until_a_close_confirms_its_sandbox_
     }
 }
 
-/// A hosted record no session has run under, whose last launch's provider
-/// acknowledged its sandbox (an accepted create whose preparation then
-/// failed), closes with no box read and the provider's close, whether the
-/// provider still lists the stopped sandbox or lists none, a retry over
-/// that record acknowledged again included. Where no answer proved the
-/// sandbox the launch's own (a create refused outright, `item-owned`,
-/// `host-create-busy`, `repo-mismatch` on a replaced provider, or a launch
-/// that failed before it asked any create), the record keeps its pending
-/// root: the close reads the box, so a sandbox still listed refuses it and
-/// the provider's close is never asked. So does a relaunch over a record a
-/// confirmed launch ran a session under.
+/// A first hosted launch whose create the provider acknowledged (an
+/// accepted create whose preparation then failed) closes with no box read
+/// and the provider's close while the provider still lists the stopped
+/// sandbox. Every other failed launch keeps its pending root: a create
+/// refused outright, `item-owned` or `host-create-busy`, a launch that
+/// failed before it asked any create, and any relaunch, whose
+/// `create --relaunch` reuses the worktree the host holds. Its close reads
+/// the box, so a sandbox still listed refuses it and the provider's close
+/// is never asked.
 #[test]
 fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_ran() {
     const STOPPED: &str = "o/r/KEN-H\tstopped\t-\tlane.example\n";
@@ -11120,13 +11118,6 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
             Ends::Unread,
         ),
         (
-            "accepted create, its preparation failed, no sandbox listed",
-            Before::Nothing,
-            vec![launch(PROVIDER, true, accepted())],
-            "",
-            Ends::Unread,
-        ),
-        (
             "a retry over an accepted create, accepted again",
             Before::Nothing,
             vec![
@@ -11134,7 +11125,7 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
                 launch(PROVIDER, true, accepted()),
             ],
             STOPPED,
-            Ends::Unread,
+            Ends::Refused,
         ),
         (
             "create refused, no sandbox listed",
@@ -11208,10 +11199,32 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
             std::fs::write(&fixture, serde_json::to_string(&answers).unwrap()).unwrap();
         };
         if before == Before::Confirmed {
-            // A real confirmed first launch ends the mark; its harness then
-            // ends and the record stands stopped, as a keep leaves it.
+            // A first launch's acknowledged create whose preparation failed
+            // marks the record; a confirmed relaunch over it must not keep
+            // the mark. Its harness then ends and the record stands
+            // stopped, as a keep leaves it.
+            let line = format!("ssh-target=lane.example\tpath={host}\tremote-prefix=exec bash -c");
+            let first_create =
+                format!("create --item KEN-H --repo o/r --harness claude --account {account}");
+            answer(&|answers| {
+                answers[first_create.as_str()] =
+                    json!({"exit": 75, "stdout": format!("{line}\tstate=preparing\n")});
+                answers[format!("{first_create} --relaunch")] =
+                    json!({"stdout": format!("{line}\n")});
+                answers["wait --item KEN-H"] = json!({"exit": 1});
+            });
             let first = effect_report(&world.runner.op_fleet(&world.request()));
-            assert_eq!(first["intent"]["outcome"], "confirmed", "{case}: {first}");
+            assert_eq!(first["intent"]["outcome"], "failed", "{case}: {first}");
+            assert_eq!(
+                world.runner.fleet()["lanes"][0]["unstarted"],
+                true,
+                "{case}"
+            );
+            let confirmed = effect_report(&world.runner.op_fleet(&world.request()));
+            assert_eq!(
+                confirmed["intent"]["outcome"], "confirmed",
+                "{case}: {confirmed}"
+            );
             let mut fleet = world.runner.fleet();
             reap(u32::try_from(fleet["lanes"][0]["launch"]["pid"].as_u64().unwrap()).unwrap());
             assert!(
