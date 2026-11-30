@@ -370,10 +370,9 @@ export function readCallText(args: any, theme: any, cwd?: string, hyperlinks?: b
 	return `${toolLabel(theme, "Read ")}${renderToolPathText(args?.path ?? args?.file_path ?? "", theme, cwd, undefined, hyperlinks)}${range ? theme.fg("accent", range) : ""}`;
 }
 
-export function bashCallText(args: any, theme: any, cwd?: string): string {
-	const max = Math.max(20, Math.floor(settingNumber("commandPreviewChars", 96, cwd)));
+export function bashCallText(args: any, theme: any, expanded: boolean, cwd?: string): string {
 	const rawCommand = typeof args?.command === "string" ? args.command : "";
-	const command = truncateText(rawCommand, max, cwd);
+	const command = expanded ? rawCommand : truncateText(rawCommand, Math.max(20, Math.floor(settingNumber("commandPreviewChars", 96, cwd))), cwd);
 	const commandLines = splitTerminalLines(command);
 	const [firstLine = "", ...continuationLines] = commandLines;
 	const styledFirstLine = theme.fg("accent", firstLine);
