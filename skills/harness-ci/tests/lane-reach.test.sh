@@ -1265,10 +1265,24 @@ edit_workflow '    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/che
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'a verified scanner before the test lane'
 scanner_base="$(git -C "$repo" rev-parse HEAD)"
-scanner_node_setup='      - uses: actions/setup-node@v7\n        with:\n          node-version: 24\n'
+scanner_node_setup='      - uses: actions/setup-node@v7\n        with:\n          node-version-file: .nvmrc\n'
+scanner_node_no_auto='          package-manager-cache: false\n'
 scanner_command='          .agents/skills/commit-guards/scripts/install-gitleaks "$RUNNER_TEMP/gitleaks"\n'
 scanner_path_command='          echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"\n'
-for variant in commented extra-command comment-expression step-env cached no-contract wrong-owner indirect attributes wrong-path implicit-shell opaque-prefix setup-cache setup-cache-after; do
+vitest_metadata_step='      - name: unit tests
+        working-directory: web
+        env:
+          EVENT: ${{ github.event_name }}
+          CLASSIFIED: ${{ needs.changes.result }}
+          CHANGED_PATHS: ${{ needs.changes.outputs.changed_paths }}
+          SHARD: ${{ matrix.shard }}
+        run: ./node_modules/.bin/vitest run
+'
+vitest_shards='    strategy:\n      matrix:\n        shard: [1, 2]\n'
+changed_paths_output='      changed_paths: ${{ steps.classify.outputs.changed_paths }}\n'
+lanes_output='      lanes: ${{ steps.classify.outputs.lanes }}\n'
+for variant in commented extra-command comment-expression step-env cached no-contract wrong-owner indirect attributes wrong-path implicit-shell opaque-prefix \
+  setup-cache setup-cache-after setup-cache-off setup-cache-false setup-cache-pnpm; do
   git -C "$repo" checkout -qb "fixture-scanner-$variant" "$scanner_base"
   case "$variant" in
     commented)
@@ -1313,11 +1327,29 @@ YAML
     setup-cache)
       edit_workflow '      - run: cat ./tools/check-fixed.sh\n' "$scanner_node_setup" ;;
     setup-cache-after)
-      edit_workflow '      - run: cat ./tools/check.sh\n' "$scanner_node_setup"'      - run: cat ./tools/check.sh\n'
+      edit_workflow '      - run: cat ./tools/check.sh\n' \
+        "$scanner_node_setup$scanner_node_no_auto"'          cache: npm\n      - run: cat ./tools/check.sh\n'
       printf 'cache=/tmp/fixture-cache\n' >"$repo/.npmrc" ;;
+    setup-cache-off)
+      # VG's Node setup follows the commented scanner and precedes the unit
+      # step. The public fixture uses a literal Vitest command and graph.
+      edit_workflow "$lanes_output" "$lanes_output$changed_paths_output" \
+        "    runs-on: \${{ vars.CI_RUNNER_2V || 'ubuntu-latest' }}\n    steps:\n" \
+        "    runs-on: \${{ vars.CI_RUNNER_2V || 'ubuntu-latest' }}\n$vitest_shards    steps:\n" \
+        "$scanner_command" '          # Install the verified scanner.\n'"$scanner_command" \
+        '      - run: cat ./tools/check.sh\n' "$scanner_node_setup$scanner_node_no_auto$vitest_metadata_step" ;;
+    setup-cache-false)
+      edit_workflow '      - run: cat ./tools/check.sh\n' \
+        "$scanner_node_setup$scanner_node_no_auto"'          cache: false\n      - run: cat ./tools/check.sh\n' ;;
+    setup-cache-pnpm)
+      edit_workflow '      - run: cat ./tools/check.sh\n' \
+        '      - uses: pnpm/action-setup@v6\n        with:\n          version: 11.28.5\n          cache: true\n      - run: cat ./tools/check.sh\n'
+      printf '%s\n' '{}' >"$repo/package.json"
+      printf '%s\n' 'lockfileVersion: "9.0"' >"$repo/pnpm-lock.yaml" ;;
   esac
   case "$variant" in
-    setup-cache|setup-cache-after)
+    setup-cache|setup-cache-after|setup-cache-off|setup-cache-false)
+      printf '%s\n' 24 >"$repo/.nvmrc"
       printf '%s\n' '{"packageManager":"npm@11.19.1"}' >"$repo/package.json"
       printf '%s\n' '{"lockfileVersion":3,"requires":true,"packages":{"":{}}}' >"$repo/package-lock.json" ;;
   esac
@@ -1325,13 +1357,33 @@ YAML
   git -C "$repo" commit -qm "scanner $variant"
 done
 
+# Setup-node runs package-manager version probes even with caching disabled.
+# npm's userconfig and Yarn's two rc formats can select a second file. The
+# fixtures change those files without running them.
+while IFS='|' read -r variant config setting input; do
+  git -C "$repo" checkout -qb "fixture-scanner-setup-probe-$variant" fixture-scanner-setup-cache-off
+  mkdir -p "$repo/$(dirname "$input")"
+  printf '%s\n' "$setting" >"$repo/$config"
+  : >"$repo/$input"
+  if [ "$variant" = yarn-env ]; then
+    edit_workflow '      - uses: actions/setup-node@v7\n' \
+      '      - uses: actions/setup-node@v7\n        env:\n          YARN_CONFIG: tools/yarn-probe.yml\n'
+  fi
+  git -C "$repo" add -A
+  git -C "$repo" commit -qm "setup-node version probe: $variant"
+done <<'ROWS'
+npm|.npmrc|userconfig=./tools/npm-probe.ini|tools/npm-probe.ini
+yarn-classic|.yarnrc|yarn-path "./.yarn/releases/probe.cjs"|.yarn/releases/probe.cjs
+yarn-modern|.yarnrc.yml|yarnPath: ./.yarn/releases/probe.cjs|.yarn/releases/probe.cjs
+yarn-env|tools/yarn-probe.yml|yarnPath: ../.yarn/releases/probe.cjs|.yarn/releases/probe.cjs
+ROWS
+
 # The unit step passes CI metadata beside the literal Vitest command. A
 # change to an unrelated module inside web/ proves the graph completed.
 git -C "$repo" checkout -qb fixture-vitest-step-env "$static_base"
-edit_workflow '      lanes: ${{ steps.classify.outputs.lanes }}\n' \
-  '      lanes: ${{ steps.classify.outputs.lanes }}\n      changed_paths: ${{ steps.classify.outputs.changed_paths }}\n' \
+edit_workflow "$lanes_output" "$lanes_output$changed_paths_output" \
   '    steps:\n      - uses: actions/checkout@v7\n      - working-directory: web\n        run: ./node_modules/.bin/vitest run\n' \
-  '    strategy:\n      matrix:\n        shard: [1, 2]\n    steps:\n      - uses: actions/checkout@v7\n      - name: unit tests\n        working-directory: web\n        env:\n          EVENT: ${{ github.event_name }}\n          CLASSIFIED: ${{ needs.changes.result }}\n          CHANGED_PATHS: ${{ needs.changes.outputs.changed_paths }}\n          SHARD: ${{ matrix.shard }}\n        run: ./node_modules/.bin/vitest run\n'
+  "$vitest_shards"'    steps:\n      - uses: actions/checkout@v7\n'"$vitest_metadata_step"
 git -C "$repo" commit -qam 'Vitest step receives event, result, changed paths and shard'
 while IFS='|' read -r variant new; do
   git -C "$repo" checkout -qb "fixture-vitest-step-env-$variant" fixture-vitest-step-env
@@ -2368,6 +2420,9 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     vg-gates) base="$vg_gates_base" ;;
     scanner-direct|scanner-prefix|scanner-tail|scanner-installer-input|scanner-*-unread|scanner-*-unread-installer)
       base="$scanner_base" ;;
+    scanner-setup-cache-off-hit|scanner-setup-probe-added)
+      base="$(git -C "$repo" rev-parse fixture-scanner-setup-cache-off)" ;;
+    scanner-setup-probe-removed) base="$(git -C "$repo" rev-parse fixture-scanner-setup-probe-yarn-modern)" ;;
     scanner-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     shared-runtime) base="$shared_runtime_base" ;;
     shell-symlink) base="$symlink_base" ;;
@@ -2478,6 +2533,8 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
       git -C "$repo" rm -q -- "$path"; mkdir "$repo/$path"; printf 'restored\n' >"$repo/$path/restored.txt" ;;
     shared-root-config) printf '{"private":true}\n' >"$repo/$path" ;;
     scanner-setup-cache-after) printf 'cache=/tmp/fixture-cache-changed\n' >"$repo/$path" ;;
+    scanner-setup-probe-added) printf '%s\n' 'yarnPath: ./web/bridge.mjs' >"$repo/$path" ;;
+    scanner-setup-probe-removed) git -C "$repo" rm -q -- "$path" ;;
     vitest-inherited|push-unresolved)
       printf '{"compilerOptions":{"experimentalDecorators":false}}\n' >"$repo/$path" ;;
     # A row's PATH field can name several paths, split at blanks.
@@ -2705,8 +2762,9 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         "$(dispatch_workflow_jobs "$repo" "$SANDBOX/action" "$base" "$head" "$event" guards test)" ;;
     scanner-*)
       case "$label" in
-        scanner-direct|scanner-commented) scanner_verdict=false; scanner_cause='' ;;
-        scanner-prefix|scanner-tail) scanner_verdict=true; scanner_cause='' ;;
+        scanner-direct|scanner-commented|scanner-setup-cache-off|scanner-setup-cache-false)
+          scanner_verdict=false; scanner_cause='' ;;
+        scanner-prefix|scanner-tail|scanner-setup-cache-off-hit) scanner_verdict=true; scanner_cause='' ;;
         scanner-installer-input) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=changed-installer-input' ;;
         scanner-cached) scanner_verdict=true; scanner_cause='opaque-gitleaks-cache-restore' ;;
         scanner-no-contract) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=installer-contract' ;;
@@ -2717,8 +2775,16 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         scanner-implicit-shell|scanner-step-env)
           scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=step-context' ;;
         scanner-opaque-prefix) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=unproved-prefix' ;;
-        scanner-setup-cache|scanner-setup-cache-after)
+        scanner-setup-cache|scanner-setup-cache-after|scanner-setup-cache-pnpm)
           scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=cache-capable-setup' ;;
+        scanner-setup-probe-npm)
+          scanner_verdict=true; scanner_cause='opaque-node-setup reason=package-manager-config path=.npmrc' ;;
+        scanner-setup-probe-yarn-classic)
+          scanner_verdict=true; scanner_cause='opaque-node-setup reason=package-manager-config path=.yarnrc' ;;
+        scanner-setup-probe-yarn-modern|scanner-setup-probe-added|scanner-setup-probe-removed)
+          scanner_verdict=true; scanner_cause='opaque-node-setup reason=package-manager-config path=.yarnrc.yml' ;;
+        scanner-setup-probe-yarn-env)
+          scanner_verdict=true; scanner_cause='opaque-node-setup reason=package-manager-env key=YARN_CONFIG' ;;
         scanner-inventory-unread*)
           scanner_verdict=true; scanner_cause='opaque-ownership-read operation=read-blob path=.kendex-generated.json reason=git-exit-42' ;;
         scanner-lock-unread*)
@@ -2970,6 +3036,16 @@ scanner-implicit-shell|tools/other/context.sh||||
 scanner-opaque-prefix|tools/other/context.sh||||
 scanner-setup-cache|tools/other/context.sh||||
 scanner-setup-cache-after|.npmrc||||
+scanner-setup-cache-off|web/spare-é.mjs||||
+scanner-setup-cache-off-hit|web/café.mjs||||
+scanner-setup-cache-false|tools/other/context.sh||||
+scanner-setup-cache-pnpm|tools/other/context.sh||||
+scanner-setup-probe-npm|tools/npm-probe.ini||||
+scanner-setup-probe-yarn-classic|.yarn/releases/probe.cjs||||
+scanner-setup-probe-yarn-modern|.yarn/releases/probe.cjs||||
+scanner-setup-probe-yarn-env|.yarn/releases/probe.cjs||||
+scanner-setup-probe-added|.yarnrc.yml||||
+scanner-setup-probe-removed|.yarnrc.yml||||
 scanner-inventory-unread|tools/other/context.sh||||
 scanner-lock-unread|tools/other/context.sh||||
 scanner-inventory-unread-installer|.agents/skills/commit-guards/scripts/install-gitleaks||||

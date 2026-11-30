@@ -244,6 +244,7 @@ ONE_PATH, PATH_LIST = "path", "paths"
 PNPM_SETUP = r"pnpm/action-setup@(?:v?\d+(?:\.\d+){0,2}(?:-[A-Za-z0-9.-]+)?|[0-9a-fA-F]{40})"
 SETUP_ACTIONS = {
     r"actions/setup-node@[^\s]+": ({"node-version": None, "node-version-file": ONE_PATH, "cache": None,
+                                    "package-manager-cache": None,
                                     "cache-dependency-path": PATH_LIST, "check-latest": None,
                                     "architecture": None}, ["package.json"]),
     PNPM_SETUP: ({"version": None, "package_json_file": ONE_PATH, "cache": None,
@@ -1684,7 +1685,7 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, ru
             # reader reaches it. Claims cannot substitute for those reads.
             cause = f"opaque-action action={step['uses']}"
             try:
-                pnpm_setup = setup_reads(evidence, step, step_reads, setup_env)
+                pnpm_setup = setup_reads(evidence, step, step_reads, setup_env, inherited)
                 require(pnpm_setup is not None, cause)
             except ShapeUnreadable as error:
                 raise Unreadable(cause) from error
@@ -1716,7 +1717,7 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, ru
                         npm_checkout |= expression(condition.strip()) == "true"
                     else:
                         require_shape(re.fullmatch(r"actions/setup-node@[^\s]+", step["uses"])
-                                      and setup_reads(evidence, step, set(), setup_env) is not None,
+                                      and setup_reads(evidence, step, set(), setup_env, inherited) is not None,
                                       f"opaque-action action={step['uses']}")
                 else:
                     require(step.get("shell", default.get("shell", "bash")) == "bash", "unsupported-shell")
@@ -1831,7 +1832,7 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                     proved_checkout or expression(step.get("if", "true").strip()) == "true"
                 )
             else:
-                if setup is None and setup_reads(evidence, step, ordinary, setup_env) is None:
+                if setup is None and setup_reads(evidence, step, ordinary, setup_env, inherited) is None:
                     opaque_action = step["uses"]
                 elif scanner is not None and setup_can_restore(step):
                     raise Unreadable("opaque-gitleaks-path reason=cache-capable-setup")
@@ -1926,12 +1927,15 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
 
 
 def setup_can_restore(step):
-    # The supported Node setup inputs cannot rule out automatic npm caching.
-    # pnpm setup leaves its cache off by default.
-    # https://github.com/actions/setup-node/blob/v7.1.0/action.yml
-    # https://github.com/pnpm/action-setup/blob/v6.1.1/action.yml
+    inputs = step.get("with", {})
+    if inputs.get("cache", "false").strip().lower() != "false":
+        return True
+    # setup-node defaults automatic npm caching to on. An explicit cache of
+    # "false" fails package-manager lookup before the action can restore.
+    # https://github.com/actions/setup-node/blob/v7.1.0/src/main.ts
+    # https://github.com/actions/setup-node/blob/v7.1.0/src/cache-restore.ts
     return (step["uses"].startswith("actions/setup-node@")
-            or step.get("with", {}).get("cache", "false").strip().lower() != "false")
+            and inputs.get("package-manager-cache", "true").strip().lower() != "false")
 
 
 def verified_scanner_reads(evidence, reads):
@@ -1979,7 +1983,7 @@ def checkout_reads_head(evidence, step):
     return True
 
 
-def setup_reads(evidence, step, reads, workflow_env):
+def setup_reads(evidence, step, reads, workflow_env, inherited):
     """Record a supported setup action's reads and return its resolved inputs."""
     accepted = [value for pattern, value in SETUP_ACTIONS.items() if re.fullmatch(pattern, step["uses"])]
     given = step.get("with", {})
@@ -2010,6 +2014,24 @@ def setup_reads(evidence, step, reads, workflow_env):
         path, passed = evidence.checkout_path(".", path)
         reads.update({path} | passed)
         reads.update(name for name in evidence.changed if under(name, path))
+    if step["uses"].startswith("actions/setup-node@") and not setup_can_restore(step):
+        # setup-node probes npm and Yarn before checking either cache input.
+        # npm can load another config and Yarn can delegate to project code.
+        # https://github.com/actions/setup-node/blob/v7.1.0/src/util.ts
+        # https://github.com/npm/cli/blob/v11.19.1/workspaces/config/lib/index.js
+        # https://github.com/yarnpkg/yarn/blob/v1.22.22/src/cli/index.js
+        configs = {".npmrc", ".yarnrc", ".yarnrc.yml"}
+        reads.update(configs)
+        for files in (evidence.files, evidence.head_files):
+            config = next((path for path in files if path.lower() in configs), None)
+            if config is not None:
+                reads.add(config)
+                raise Unreadable(f"opaque-node-setup reason=package-manager-config path={config}")
+        env_keys = step_env_keys | {key.upper() for _, key, _, _ in inherited}
+        for key in sorted(env_keys):
+            require(key not in {"HOME", "USERPROFILE", "XDG_CONFIG_HOME"}
+                    and not key.startswith(("NPM_CONFIG_", "YARN_")),
+                    f"opaque-node-setup reason=package-manager-env key={key}")
     version_file = given.get("node-version-file", "").strip()
     if version_file and evidence.files.get(os.path.normpath(version_file)) in {"100644", "100755"}:
         try:
