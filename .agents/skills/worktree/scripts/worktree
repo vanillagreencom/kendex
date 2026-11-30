@@ -238,15 +238,21 @@ git_stored_history() {
 # branch and its deletion reach: ORIGIN_PUSH_URL is that destination after
 # Git's URL rewrites, and ORIGIN_PUSH_ENDPOINT an alias mapped to it. Fails
 # where origin has no single push destination or the alias misses it.
-bind_origin_push() { # WT
+bind_push_endpoint() { # WT URL
   local wt="$1" resolved=""
-  ORIGIN_PUSH_ENDPOINT="kendex-worktree-prune:$$"
+  ORIGIN_PUSH_URL="$2"
+  ORIGIN_PUSH_ENDPOINT="kendex-worktree-push:$$"
+  resolved="$(git -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" ls-remote --get-url -- "$ORIGIN_PUSH_ENDPOINT")" &&
+    [[ "$resolved" == "$ORIGIN_PUSH_URL" ]]
+}
+
+bind_origin_push() { # WT
+  local wt="$1" url=""
   # get-url returns the destination after Git's URL rewrites. Map an alias
   # for discovery so Git never applies a second rewrite to that destination.
-  ORIGIN_PUSH_URL="$(git_with_bounded_github_https_auth -C "$wt" remote get-url --push --all origin)" &&
-    [[ -n "$ORIGIN_PUSH_URL" && "$ORIGIN_PUSH_URL" != *$'\n'* ]] &&
-    resolved="$(git -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" ls-remote --get-url -- "$ORIGIN_PUSH_ENDPOINT")" &&
-    [[ "$resolved" == "$ORIGIN_PUSH_URL" ]]
+  url="$(git_with_bounded_github_https_auth -C "$wt" remote get-url --push --all origin)" &&
+    [[ -n "$url" && "$url" != *$'\n'* ]] &&
+    bind_push_endpoint "$wt" "$url"
 }
 
 # Bounded git from WT with ORIGIN_PUSH_ENDPOINT mapped to the destination
@@ -254,8 +260,23 @@ bind_origin_push() { # WT
 origin_push_git() { # WT GIT-ARG...
   local wt="$1"
   shift
-  git_with_bounded_github_https_auth -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" "$@"
+  local runner=git_with_github_https_auth
+  if declare -F kendex_github_run_bounded >/dev/null; then
+    runner=git_with_bounded_github_https_auth
+  fi
+  "$runner" -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" "$@"
 }
+
+# One exact ref at a previously resolved push URL. Empty stdout means absent.
+push_endpoint_oid() ( # WT URL REF
+  local rows="" oid=""
+  bind_push_endpoint "$1" "$2" || return 1
+  rows="$(origin_push_git "$1" ls-remote --refs -- "$ORIGIN_PUSH_ENDPOINT" "$3")" || return 1
+  [[ -n "$rows" ]] || return 0
+  oid="${rows%%$'\t'*}"
+  [[ "$rows" == "$oid"$'\t'"$3" && "$oid" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+  printf '%s\n' "$oid"
+)
 
 # The refs the bound push destination advertises for PATTERN...: one
 # `<oid>\t<ref>` row each, after a `ref: <target>\t<ref>` row for a symbolic
@@ -1386,6 +1407,7 @@ parse_push_args() {
   PUSH_CANDIDATE_HEAD=""
   PUSH_CANDIDATE_BASE=""
   PUSH_ATTEMPT_FILE=""
+  PUSH_RECOVER_TARGET=""
   local arg_seen=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1393,6 +1415,9 @@ parse_push_args() {
       --no-rebase) PUSH_AUTO_REBASE=false; shift ;;
       --preserve-head) PUSH_PRESERVE_HEAD=true; shift ;;
       --prepare-base) PUSH_PREPARE_BASE=true; shift ;;
+      --recover-target)
+        [[ $# -ge 2 && -z "$PUSH_RECOVER_TARGET" && -n "$2" ]] || return 1
+        PUSH_RECOVER_TARGET="$2"; shift 2 ;;
       --record-attempt)
         if [[ $# -lt 2 || "$2" != /* || -n "$PUSH_ATTEMPT_FILE" ]]; then
           worktree_message push-attempt-path "${2:-missing}" "Pass one absolute path for the push attempt." >&2
@@ -1472,11 +1497,19 @@ parse_push_args() {
   fi
 }
 
-# The caller owns the attempt path. Publish the complete record before Git
-# starts so an interrupted caller can still read exactly what was sent.
-record_push_attempt() ( # FILE WT REMOTE REF HEAD LEASE BEFORE
-  local file="$1" urls="" url="" authority="" repositories="" scratch=""
-  urls="$(without_committed_settings git_with_github_https_auth -C "$2" remote get-url --push --all "$3" 2>/dev/null)" &&
+# The caller owns the attempt path. Replace each phase whole so a failed
+# write leaves the earlier phase standing.
+write_push_attempt() ( # FILE JQ-ARG...
+  local file="$1" scratch=""
+  shift
+  scratch="$(mktemp "$file.XXXXXX")" || return 1
+  trap 'rm -f -- "$scratch"' EXIT
+  jq -cn "$@" >"$scratch" && mv -f -- "$scratch" "$file"
+)
+
+push_urls() ( # WT REMOTE
+  local urls="" url="" authority=""
+  urls="$(without_committed_settings git_with_github_https_auth -C "$1" remote get-url --push --all "$2" 2>/dev/null)" &&
     [[ -n "$urls" ]] || return 1
   while IFS= read -r url; do
     if [[ "$url" == *://* ]]; then
@@ -1487,12 +1520,39 @@ record_push_attempt() ( # FILE WT REMOTE REF HEAD LEASE BEFORE
         url="${url%%://*}://${authority##*@}${url#*://"$authority"}"
       fi
     fi
-    repositories="${repositories:+$repositories$'\n'}$url"
+    printf '%s\n' "$url"
   done <<<"$urls"
-  scratch="$(mktemp "$file.XXXXXX")" || return 1
-  trap 'rm -f -- "$scratch"' EXIT
-  printf '%s\0' "$repositories" "$4" "$5" "$6" "$7" "$$" >"$scratch" && mv -f -- "$scratch" "$file"
 )
+
+# A plain send keeps its transport behavior even when a read is unavailable.
+# Record null for that observation and an empty string for an absent ref.
+record_push_attempt() ( # FILE WT REMOTE REF HEAD LEASE BEFORE
+  local repositories="" observations="" url="" oid="" lease=null
+  repositories="$(push_urls "$2" "$3")" || return 1
+  if [[ -n "$6" ]]; then
+    lease="$(jq -cn --arg value "${6#--force-with-lease="$4":}" '$value')" || return 1
+  elif [[ -z "$7" ]]; then
+    while IFS= read -r url; do
+      if oid="$(push_endpoint_oid "$2" "$url" "$4" 2>/dev/null)"; then
+        observations+="$(jq -cn --arg oid "$oid" '$oid')"$'\n'
+      else
+        observations+=$'null\n'
+      fi
+    done <<<"$repositories"
+  fi
+  write_push_attempt "$1" --arg repositories "$repositories" --argjson observations "$(jq -cs . <<<"$observations")" \
+    --arg ref "$4" --arg head "$5" --argjson lease "$lease" --arg before "$7" --argjson publisher "$$" \
+    '{version:1, phase:"sending", publisher:$publisher, repositories:($repositories | split("\n")),
+      observations:$observations, ref:$ref, head:$head, lease:$lease, before:$before}'
+)
+
+install_push_tracking() { # WT REMOTE BRANCH
+  if ! git -C "$1" config "branch.$3.remote" "$2" ||
+     ! git -C "$1" config "branch.$3.merge" "refs/heads/$3"; then
+    worktree_message push-candidate-tracking-failed "$2/$3" "The commit was published, but Git tracking setup failed. Repair the branch tracking configuration." >&2
+    return 1
+  fi
+}
 
 # One path segment in the alphabet an issue ID is spelled in: a name composed
 # under the worktree base dir that cannot climb out of it or name a subtree.
@@ -5250,12 +5310,35 @@ case "${1:-}" in
     echo "{\"uncommitted\": $UNCOMMITTED, \"unpushed\": $UNPUSHED, \"unpushed_commits\": ${UNPUSHED_LIST:-[]}}"
     ;;
 
+  push-read)
+    [[ $# -ge 4 ]] || exit 1
+    WT_PATH="$2"
+    SEND_REF="$3"
+    shift 3
+    require_registered_project_worktree "$WT_PATH" "read its push endpoints" || exit 1
+    read_committed_unexport || exit 1
+    {
+      for SEND_URL in "$@"; do
+        SEND_OID="$(push_endpoint_oid "$WT_PATH" "$SEND_URL" "$SEND_REF")" || exit 1
+        jq -cn --arg oid "$SEND_OID" '$oid' || exit 1
+      done
+    } | jq -cs '{version:1, oids:.}'
+    ;;
+
   push)
     shift || true
     # ${1+"$@"}: under Bash 3.2 with set -u, "$@" with no positional
     # parameters left is an unbound-variable error, and `push` with no
     # arguments at all is the ordinary current-checkout call.
     parse_push_args ${1+"$@"} || exit 1
+    if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
+      [[ -z "$PUSH_RECOVER_TARGET" ]] || exit 1
+      if ! write_push_attempt "$PUSH_ATTEMPT_FILE" --argjson publisher "$$" \
+          '{version:1, phase:"preparing", publisher:$publisher}'; then
+        worktree_message push-attempt-unrecorded "$PUSH_ATTEMPT_FILE" "Could not record the publisher before preparation." >&2
+        exit 1
+      fi
+    fi
     ARG="$PUSH_ARG"
     SET_UPSTREAM="$PUSH_SET_UPSTREAM"
     AUTO_REBASE="$PUSH_AUTO_REBASE"
@@ -5302,6 +5385,23 @@ case "${1:-}" in
     if ! git -C "$WT_PATH" remote get-url "$REMOTE" >/dev/null 2>&1; then
       worktree_message push-remote-fallback "$REMOTE" "Warning: Remote '$REMOTE' not found, falling back to origin" >&2
       REMOTE="origin"
+    fi
+
+    if [[ -n "$PUSH_RECOVER_TARGET" ]]; then
+      [[ "$BASE_DELIVERY" != true ]] || exit 1
+      SEND_BRANCH="$(git -C "$WT_PATH" branch --show-current)" || exit 1
+      [[ -n "$SEND_BRANCH" ]] || exit 1
+      SEND_HEAD="$(git -C "$WT_PATH" rev-parse --verify HEAD)" || exit 1
+      read_committed_unexport || exit 1
+      SEND_URLS="$(push_urls "$WT_PATH" "$REMOTE")" || exit 1
+      jq -e --arg head "$SEND_HEAD" --arg ref "refs/heads/$SEND_BRANCH" --arg urls "$SEND_URLS" \
+        '.version == 1 and .head == $head and .ref == $ref and .repositories == ($urls | split("\n"))' \
+        <<<"$PUSH_RECOVER_TARGET" >/dev/null || exit 1
+      if [[ -n "$SET_UPSTREAM" ]] || ! git -C "$WT_PATH" config "branch.$SEND_BRANCH.remote" >/dev/null; then
+        install_push_tracking "$WT_PATH" "$REMOTE" "$SEND_BRANCH" || true
+      fi
+      jq -cn '{version:1, matched:true}'
+      exit
     fi
 
     # An earlier rewrite of this branch may have gone without a derivable map
@@ -5640,11 +5740,7 @@ case "${1:-}" in
       clear_restack_push_authorization "$WT_PATH"
     fi
     if [[ ( -n "$PUSH_CANDIDATE_HEAD" || -n "$PUSH_ATTEMPT_FILE" ) && -n "$SET_UPSTREAM" && -z "$PUSH_TO_BASE" ]]; then
-      if ! git -C "$WT_PATH" config "branch.$CURRENT_BRANCH.remote" "$REMOTE" ||
-         ! git -C "$WT_PATH" config "branch.$CURRENT_BRANCH.merge" "refs/heads/$CURRENT_BRANCH"; then
-        worktree_message push-candidate-tracking-failed "$REMOTE/$CURRENT_BRANCH" "The commit was published, but Git tracking setup failed. Repair the branch tracking configuration." >&2
-        exit 1
-      fi
+      install_push_tracking "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" || exit 1
     fi
     if [[ -n "$PUSH_TO_BASE" ]]; then
       BASE_PUSH_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || exit 1

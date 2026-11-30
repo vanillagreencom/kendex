@@ -686,9 +686,14 @@ under its exact saved remote lease. Without that authorization Git requires
 a fast-forward or an absent branch. This form takes no other push options.
 
 Managed publication can pass --record-attempt FILE with an absolute path.
-Before transport, worktree writes the push URLs without credentials, destination ref, source
-commit, Git lease, prepared base and publisher PID as NUL-terminated fields.
+Worktree writes a versioned JSON record with the publisher PID before preparation.
+Before transport it adds the effective push URLs without credentials, destination
+ref, source commit, Git lease or prepared base, and any plain-push ref observations.
 A failed record write prevents the send. Git still runs its pre-push hook.
+Managed retry uses push-read /path REF URL... to read the recorded ref at each
+effective URL. With --recover-target JSON, push matches the current destination
+against an already confirmed send and restores its requested tracking without
+sending again.
 
 Candidate publication: --publish-candidate takes complete commit identities.
 HEAD_OID must be the current head of a materialized non-default item branch.
