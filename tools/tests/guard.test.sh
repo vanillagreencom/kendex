@@ -567,12 +567,15 @@ echo "=== a staged skill runtime change runs that runtime's formatter ==="
 # Skill Tests refuses its formatting differences. Each row stages an edit to
 # its paths, with the render beside a skill source, and counts the runtime's
 # formatter calls and the workspace's. The table counts its own rows.
-mkdir -p "$R/skills/demo/runtime/src" "$R/.agents/skills/demo/runtime/src"
-printf '[package]\nname = "demo-runtime"\n' >"$R/skills/demo/runtime/Cargo.toml"
+mkdir -p "$R/skills/demo/runtime/src" "$R/skills/demo/tests/rust"
+printf '[package]\nname = "demo-runtime"\n\n[[test]]\nname = "smoke"\npath = "../tests/rust/smoke.rs"\n' >"$R/skills/demo/runtime/Cargo.toml"
 printf 'fn first() {}\n' >"$R/skills/demo/runtime/src/lib.rs"
-cp "$R/skills/demo/runtime/Cargo.toml" "$R/.agents/skills/demo/runtime/Cargo.toml"
-cp "$R/skills/demo/runtime/src/lib.rs" "$R/.agents/skills/demo/runtime/src/lib.rs"
-git -C "$R" add -- skills/demo/runtime .agents/skills/demo/runtime
+printf '#[test]\nfn smoke() {}\n' >"$R/skills/demo/tests/rust/smoke.rs"
+for path in runtime/Cargo.toml runtime/src/lib.rs tests/rust/smoke.rs; do
+  mkdir -p "$R/.agents/skills/demo/${path%/*}"
+  cp "$R/skills/demo/$path" "$R/.agents/skills/demo/$path"
+done
+git -C "$R" add -- skills/demo .agents/skills/demo
 git -C "$R" commit -qm 'test: skill runtime fixture'
 RUNTIME_FMT='fmt --check --manifest-path skills/demo/runtime/Cargo.toml'
 before=$((PASS + FAIL))
@@ -599,7 +602,8 @@ while IFS='|' read -r label paths fail expected runtime_calls workspace_calls; d
   git -C "$R" reset -q --hard HEAD
 done <<ROWS
 an unformatted skill runtime source is refused, naming its manifest|skills/demo/runtime/src/lib.rs|$RUNTIME_FMT|1|1|0
-a formatted skill runtime source passes|skills/demo/runtime/src/lib.rs||0|1|0
+a runtime manifest change alone formats that runtime|skills/demo/runtime/Cargo.toml||0|1|0
+a runtime's [[test]] target under tests/rust formats that runtime|skills/demo/tests/rust/smoke.rs||0|1|0
 a runtime's source and manifest format that runtime once|skills/demo/runtime/src/lib.rs skills/demo/runtime/Cargo.toml||0|1|0
 a skill change with no Rust input runs no formatter|skills/demo/scripts/demo.sh||0|0|0
 a crate and a runtime change format the workspace and the runtime|crates/core/src/lib.rs skills/demo/runtime/src/lib.rs||0|1|1
