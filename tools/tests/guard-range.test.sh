@@ -118,7 +118,7 @@ TOML
   git -C "$R" commit -qm 'native skill runtime fixture'
 
   for row in 'Clippy warning|#bool_assert_comparison|staged' 'type mismatch|E0308|staged' \
-    'type mismatch|E0308|clean worktree'; do
+    'type mismatch|E0308|clean worktree' 'missing include||intent to add'; do
     IFS='|' read -r fault expected worktree <<<"$row"
     {
       printf '%s\n' '#[test]' 'fn integration() {'
@@ -127,15 +127,20 @@ TOML
           printf '%s\n' '    let value = std::hint::black_box(true);' '    assert_eq!(value, true);'
           ;;
         'type mismatch') printf '%s\n' '    let _: u32 = "wrong type";' ;;
+        'missing include') printf '%s\n' '    let _ = include_str!("planned-input.txt");' ;;
       esac
       printf '%s\n' '}'
     } >"$R/$test_path"
     git -C "$R" add -- "$test_path"
     # A partial commit can leave the file clean in the worktree while the
     # fault is still in the proposed commit.
-    if [ "$worktree" = 'clean worktree' ]; then
-      git -C "$R" restore --source=HEAD --worktree -- "$test_path"
-    fi
+    case "$worktree" in
+      'clean worktree') git -C "$R" restore --source=HEAD --worktree -- "$test_path" ;;
+      'intent to add')
+        printf 'unstaged fixture\n' >"$R/skills/demo/tests/rust/planned-input.txt"
+        git -C "$R" add -N -- skills/demo/tests/rust/planned-input.txt
+        ;;
+    esac
     FULL_GUARD=0 run_guard CARGO_TARGET_DIR="$TMP/tmp/native-skill-runtime"
     [ "$RC" -eq 1 ] && grep -Fxq "guard: clippy=$manifest" <<<"$OUT" && [[ "$OUT" == *"$expected"* ]] \
       && ok "commit guard refuses a skill runtime test's $fault ($worktree)" \

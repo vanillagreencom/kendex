@@ -206,7 +206,7 @@ finding_text() { # KEY VALUE [CAUSE] — the English for one key, and the whole 
     clippy)
       printf 'cargo clippy failed for %s.\n' "$2" ;;
     runtime-index)
-      printf 'could not check out the staged inputs for skill runtime Cargo checks (exit %s).\n' "$2" ;;
+      printf 'could not prepare the proposed commit for skill runtime Cargo checks (exit %s).\n' "$2" ;;
     cargo-fmt)
       case "$2" in
         workspace) echo "cargo fmt --check refused the workspace." ;;
@@ -646,9 +646,16 @@ lane_on() { # LANE — tools/ci-job-set's name for it
 # selection run skips: the suite reach and the Rust checks both read them.
 # runtime_facts fills RUNTIME_FACTS before the reach.
 RUNTIME_FACTS=$'\n'
+runtime_index_tree=""
 runtime_manifest_exists() { # MANIFEST
   if [ "$MODE" = default ]; then
-    git cat-file -e ":$1" 2>/dev/null
+    if [ -z "$runtime_index_tree" ]; then
+      runtime_index_tree=$(git write-tree) || {
+        say runtime-index "$?"
+        runtime_index_tree=unread
+      }
+    fi
+    [ "$runtime_index_tree" != unread ] && git cat-file -e "$runtime_index_tree:$1" 2>/dev/null
   else
     [ -f "$1" ]
   fi
@@ -1625,11 +1632,16 @@ fi
 
 runtime_snapshot=""
 if [ "$cargo_available" -eq 1 ] && [ "$standalone_rust" -eq 1 ] && [ "$MODE" = default ]; then
-  # A partially staged change must compile the index. Runtime integration
+  # A partially staged change must compile the proposed commit. Integration
   # targets also read sibling skills and shared config, so keep their paths
-  # intact in one checkout without altering the caller's files or index.
+  # intact in one checkout. A private index populated from the tree omits
+  # intent-to-add paths, which checkout-index otherwise writes as empty files.
   runtime_snapshot="$GUARD_TMP/staged-rust"
-  git checkout-index --all --ignore-skip-worktree-bits --prefix="$runtime_snapshot/" || {
+  (
+    export GIT_INDEX_FILE="$GUARD_TMP/staged-rust.index"
+    git read-tree "$runtime_index_tree" &&
+      git checkout-index --all --ignore-skip-worktree-bits --prefix="$runtime_snapshot/"
+  ) || {
     say runtime-index "$?"
     standalone_rust=0
   }
