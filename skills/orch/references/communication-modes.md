@@ -247,7 +247,7 @@ The handoff is a current snapshot. Its two sections carry what no other record h
 
 - For a live self-succession, `request-transfer` refuses a handoff whose Start here generation is missing or differs from the fleet record.
 - The model-switch recovery keeps the installed content below a new Start here line (`handoff --keep-prior`).
-- A dead or walled recovery uses the existing handoff with bounded live records, even when the handoff is stale or absent.
+- The watch's [dead or walled recovery](../workflows/oversee.md#succession) skips the handoff generation check. It uses the existing snapshot and bounded live records, or starts from the live records alone if there is no snapshot.
 - Keep no archive copy: commits, the tracker, mailboxes and Slack hold the history.
 
 What stays out of the handoff, and where it goes:

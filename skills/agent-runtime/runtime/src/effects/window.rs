@@ -20,7 +20,8 @@ use super::host::{Foreground, Observed, Recorded, SessionFloor, unanswering};
 use super::obligations::{Discharge, Obligations, PaneEnd, PaneRef, ReceiptEnd};
 use super::{Close, Operation, POLL, Pane, Server, Target, receipt};
 use crate::error::Result;
-use crate::intent::{Obligation, Opening, Phase, Role};
+use crate::intent::{EffectOp, Obligation, Opening, Phase, Role};
+use crate::session::{self, BriefProgress};
 
 /// Why a window did not open with its line typed. `Refused` is a host refusal before the
 /// launcher was asked, nothing of the effect's standing; `Unanswered` is a
@@ -59,6 +60,7 @@ pub enum Polled {
 /// the verify bound, the last screen reading, and the refusal where seen.
 pub enum TurnConfirm {
     Recorded,
+    AuthWall,
     PaneGone,
     PaneUnobservable { cause: String },
     Unconfirmed { observation: Value },
@@ -588,9 +590,9 @@ impl Operation<'_> {
         }
     }
 
-    /// Confirm the brief as a user turn in the runner's own session after
-    /// the cursor recorded before delivery. Stop waiting if the pane is gone
-    /// or unreadable. When the harness refuses the submit and keeps its
+    /// Confirm the brief in the runner's own session after its recorded
+    /// cursor. A transfer also needs the model's answer to that brief and
+    /// stops at an auth wall. When the harness refuses the submit and keeps its
     /// draft, press Enter again each [`RESUBMIT_GAP`], up to [`RESUBMITS`]
     /// times. At the bound, read the screen before returning to the caller.
     pub fn await_delivered_turn(
@@ -603,14 +605,21 @@ impl Operation<'_> {
     ) -> Result<TurnConfirm> {
         let verify = self.run.settings.verify.get()?;
         let deadline = self.now() + verify;
-        let expected = crate::session::normalize_user_text(brief);
+        let expected = session::normalize_user_text(brief);
+        let needs_answer = self.op == EffectOp::RequestTransfer;
         let mut presses = 0;
         let mut refused = false;
         let mut next_look = self.now() + RESUBMIT_GAP;
         loop {
-            if crate::session::user_texts_after(harness, file, turns_before)?
-                .iter()
-                .any(|text| text == &expected)
+            let progress = if needs_answer {
+                session::brief_progress(harness, file, turns_before, &expected)?
+            } else if session::user_texts_after(harness, file, turns_before)?.contains(&expected) {
+                BriefProgress::Delivered
+            } else {
+                BriefProgress::Missing
+            };
+            if progress == BriefProgress::Answered
+                || (!needs_answer && progress == BriefProgress::Delivered)
             {
                 return Ok(TurnConfirm::Recorded);
             }
@@ -623,27 +632,46 @@ impl Operation<'_> {
                     });
                 }
             }
-            if self.now() >= next_look {
-                next_look = self.now() + RESUBMIT_GAP;
+            let now = self.now();
+            let at_bound = now >= deadline;
+            let screen = (now >= next_look || at_bound).then(|| host::capture(pane));
+            if needs_answer
+                && screen.as_ref().is_some_and(|read| {
+                    read.as_ref()
+                        .is_ok_and(|screen| observe::auth_wall(screen, harness))
+                })
+            {
+                return Ok(TurnConfirm::AuthWall);
+            }
+            if now >= next_look {
+                next_look = now + RESUBMIT_GAP;
                 // A capture that fails settles nothing: no press, no refusal.
-                refused = host::capture(pane)
-                    .is_ok_and(|screen| observe::submit_refused(&screen, harness));
-                if refused && presses < RESUBMITS && host::send_key(pane, "Enter").is_ok() {
+                refused = screen.as_ref().is_some_and(|read| {
+                    read.as_ref()
+                        .is_ok_and(|screen| observe::submit_refused(screen, harness))
+                });
+                if progress == BriefProgress::Missing
+                    && refused
+                    && presses < RESUBMITS
+                    && host::send_key(pane, "Enter").is_ok()
+                {
                     presses += 1;
                 }
             }
-            if self.now() >= deadline {
+            if at_bound {
                 let mut observation = json!({
                     "turns_before": turns_before,
                     "file": file,
                     "verify_secs": verify.as_secs(),
                 });
-                if refused {
+                if progress == BriefProgress::Delivered {
+                    observation["cause"] = json!("answer-unrecorded");
+                } else if refused {
                     observation["cause"] = json!("submit-refused");
                     observation["presses"] = json!(presses);
                 }
                 // The caller can stop the runner as soon as the wait returns.
-                match host::capture(pane) {
+                match screen.expect("the verification bound reads the pane") {
                     Ok(screen) => observation["screen_tail"] = json!(observe::screen_tail(&screen)),
                     Err(error) => observation["screen_cause"] = json!(error.to_string()),
                 }

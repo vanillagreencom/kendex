@@ -287,21 +287,33 @@ fn successor_exited(
     {
         let _ = operation.close_window(token)?;
     }
+    failed_after_retirement(
+        operation,
+        opened,
+        runner,
+        session_id,
+        retired,
+        json!({"cause": cause, "note": "successor-exited"}),
+    )
+}
+
+fn failed_after_retirement(
+    mut operation: Operation,
+    opened: &OpenedPane,
+    runner: Option<&Identity>,
+    session_id: Option<String>,
+    retired: &Retired,
+    mut observation: Value,
+) -> Result<EffectOutcome> {
     operation.read_receipt()?;
     operation.read_standing_processes()?;
     if let Some(prior) = crate::effects::predecessor_identity(retired.overseer) {
         operation.read_process(&prior)?;
     }
     operation.close_overseer_window(retired.overseer)?;
-    let mut outcome = operation.settle(
-        Word::Failed,
-        json!({
-            "cause": cause,
-            "retired": true,
-            "retired_by": retired.by,
-            "note": "successor-exited",
-        }),
-    );
+    observation["retired"] = json!(true);
+    observation["retired_by"] = json!(retired.by);
+    let mut outcome = operation.settle(Word::Failed, observation);
     if !outcome.ended() {
         outcome = outcome.with_wire(Wire {
             launch: Some(runner_wire(opened, runner)),
@@ -337,6 +349,10 @@ fn unconfirmed_after_retirement(
         server_socket: Some(opened.socket.clone()),
         ..Wire::default()
     })
+}
+
+fn successor_auth_wall(successor: &Successor) -> Value {
+    json!({"cause": "auth-wall", "account": successor.named_account().1})
 }
 
 /// The home a successor keeps where no account names one, the lane
@@ -1248,10 +1264,9 @@ fn succeed(
 
     // --- Prove the runner ready while the predecessor still runs: the
     // account its launch named read back in its environment, its own
-    // session file bound, the held brief typed and taken as a user turn
-    // there, and its screen up after that turn with no login wall. A
-    // session that cannot sign in shows it only once it takes a turn, so
-    // nothing short of the first turn proves it. No predecessor is retired
+    // session file bound, and the held brief taken there. A transfer also
+    // needs its first model output: a session can accept a prompt and
+    // still show a sign-in refusal instead of answering. No predecessor is retired
     // for a runner that fails here (`Waiting`). ---
     let runner_id = runner.identity();
     let waiting = Waiting {
@@ -1297,6 +1312,13 @@ fn succeed(
         &read_brief(held)?,
     )? {
         TurnConfirm::Recorded => None,
+        TurnConfirm::AuthWall => {
+            return waiting.refused(
+                operation,
+                "successor-not-signed-in",
+                successor_auth_wall(&successor),
+            );
+        }
         TurnConfirm::PaneGone => {
             return runner_gone_before_retirement(
                 operation,
@@ -1344,7 +1366,7 @@ fn succeed(
                 return waiting.refused(
                     operation,
                     "successor-not-signed-in",
-                    json!({"cause": "auth-wall", "account": successor.named_account().1}),
+                    successor_auth_wall(&successor),
                 );
             }
             Polled::Ready { .. } => None,
@@ -1518,8 +1540,8 @@ fn succeed(
 /// Complete a succession a reconcile found with its predecessor retired:
 /// from `window-opened` (a predecessor that ended by itself before the
 /// brief) bring the runner to its composer and deliver the held brief; from
-/// a delivery, confirm the runner wrote that turn into its own session
-/// file; then read its identity and publish it. Each step is recorded before the wait that
+/// a delivery, confirm the brief in the runner's session and, on a transfer,
+/// its model's answer. Then read its identity and publish it. Each step is recorded before the wait that
 /// follows, so a reconcile resumes here from the phase it finds. `runner` is
 /// the identity the caller already read, or `None` for a reconcile that
 /// reads it afresh; `retired` is what retired the predecessor and the record
@@ -1700,9 +1722,7 @@ fn complete_transfer(
             };
         }
     };
-    // The delivery needs the brief in a user turn after its recorded cursor.
-    // The runner then works that brief, so it is
-    // published idle or working, never held at a dialog.
+    // The same brief proof holds when the predecessor ended on its own.
     let file = Path::new(&session.file);
     let brief = opened
         .brief
@@ -1727,6 +1747,20 @@ fn complete_transfer(
             retired,
             watch,
         ),
+        TurnConfirm::AuthWall => {
+            let stop = stop_runner(&mut operation, pane, Some(&successor.target), runner)?;
+            let mut observation = successor_auth_wall(successor);
+            observation["note"] = json!("successor-not-signed-in");
+            observation["runner"] = json!(stop);
+            failed_after_retirement(
+                operation,
+                opened,
+                runner,
+                Some(session.session_id),
+                &retired,
+                observation,
+            )
+        }
         TurnConfirm::PaneGone => successor_exited(
             operation,
             opened,

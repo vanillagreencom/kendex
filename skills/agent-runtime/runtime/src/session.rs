@@ -689,30 +689,144 @@ pub fn text_digest(text: &str) -> u32 {
 }
 
 pub fn user_texts_after(harness: Harness, file: &Path, cursor: u64) -> Result<Vec<String>> {
+    let mut turns = 0;
+    let mut texts = Vec::new();
+    read_session_rows(harness, file, |row| {
+        if let Some(text) = user_text(harness, row) {
+            turns += 1;
+            if turns > cursor {
+                texts.push(normalize_user_text(&text));
+            }
+        }
+        false
+    })?;
+    Ok(texts)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BriefProgress {
+    Missing,
+    Delivered,
+    Answered,
+}
+
+/// A reply belongs to the matched brief after the recorded cursor and
+/// before the next user turn. Codex also names its turn on both items.
+pub(crate) fn brief_progress(
+    harness: Harness,
+    file: &Path,
+    cursor: u64,
+    expected: &str,
+) -> Result<BriefProgress> {
+    let mut turns = 0;
+    let mut matched = false;
+    let mut codex_turn = None;
+    let mut progress = BriefProgress::Missing;
+    read_session_rows(harness, file, |row| {
+        if let Some(text) = user_text(harness, row) {
+            turns += 1;
+            matched = turns > cursor && normalize_user_text(&text) == expected;
+            if matched {
+                progress = BriefProgress::Delivered;
+                if harness == Harness::Codex {
+                    codex_turn = row.pointer("/payload/turn_id").cloned();
+                }
+            }
+        } else if matched
+            && lead_row(harness, row)
+            && (row.get("type").and_then(Value::as_str) == Some("response_item")
+                || codex_turn
+                    .as_ref()
+                    .is_none_or(|turn| row.pointer("/payload/turn_id") == Some(turn)))
+            && model_answer(harness, row)
+        {
+            progress = BriefProgress::Answered;
+            return true;
+        }
+        false
+    })?;
+    Ok(progress)
+}
+
+fn read_session_rows(
+    harness: Harness,
+    file: &Path,
+    mut stop_after: impl FnMut(&Value) -> bool,
+) -> Result<()> {
     let rows_file = match harness {
         Harness::Copilot => file.with_file_name("events.jsonl"),
         Harness::Claude | Harness::Codex | Harness::Pi => file.to_path_buf(),
     };
     let f = match fs::File::open(&rows_file) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("open", &rows_file, e)),
     };
-    let mut turns = 0_u64;
-    let mut texts = Vec::new();
     for line in BufReader::new(f).lines() {
         let line = line.map_err(|e| Error::io("read", &rows_file, e))?;
         let Ok(row) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if let Some(text) = user_text(harness, &row) {
-            turns += 1;
-            if turns > cursor {
-                texts.push(normalize_user_text(&text));
-            }
+        if stop_after(&row) {
+            break;
         }
     }
-    Ok(texts)
+    Ok(())
+}
+
+/// The answer records each native session produces. Claude can write a
+/// refusal as a synthetic assistant message, and Pi can write partial text
+/// on a failed turn (`fixtures/stops/pi-stream.jsonl`).
+fn model_answer(harness: Harness, row: &Value) -> bool {
+    let text_is_present = |value| {
+        content_texts(value, "text")
+            .iter()
+            .any(|text| !text.trim().is_empty())
+    };
+    let has_tool = |content: Option<&Value>, call_kind: &str| {
+        content.and_then(Value::as_array).is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| part.get("type").and_then(Value::as_str) == Some(call_kind))
+        })
+    };
+    let kind = row.get("type").and_then(Value::as_str);
+    match harness {
+        Harness::Claude => {
+            kind == Some("assistant")
+                && row.get("isApiErrorMessage").and_then(Value::as_bool) != Some(true)
+                && row.pointer("/message/model").and_then(Value::as_str) != Some("<synthetic>")
+                && row.pointer("/message/role").and_then(Value::as_str) == Some("assistant")
+                && (text_is_present(row.pointer("/message/content"))
+                    || has_tool(row.pointer("/message/content"), "tool_use"))
+        }
+        Harness::Codex => match (kind, row.pointer("/payload/type").and_then(Value::as_str)) {
+            (Some("event_msg"), Some("item_completed")) => {
+                row.pointer("/payload/item/type").and_then(Value::as_str) == Some("AgentMessage")
+                    && text_is_present(row.pointer("/payload/item/content"))
+            }
+            (Some("response_item"), Some("function_call" | "custom_tool_call")) => true,
+            _ => false,
+        },
+        Harness::Copilot => match kind {
+            Some("assistant.message") => text_is_present(row.pointer("/data/content")),
+            Some("tool.execution_start") => row
+                .pointer("/data/toolCallId")
+                .and_then(Value::as_str)
+                .is_some(),
+            _ => false,
+        },
+        Harness::Pi => {
+            kind == Some("message")
+                && row.pointer("/message/role").and_then(Value::as_str) == Some("assistant")
+                && !matches!(
+                    row.pointer("/message/stopReason").and_then(Value::as_str),
+                    Some("error" | "aborted")
+                )
+                && (text_is_present(row.pointer("/message/content"))
+                    || has_tool(row.pointer("/message/content"), "toolCall"))
+        }
+    }
 }
 
 /// A turn a harness's own session record ends on a failure: its typed
@@ -2049,6 +2163,58 @@ mod tests {
                     }
                     other => panic!("{name}: {other:?}"),
                 },
+            }
+        }
+    }
+
+    #[test]
+    fn a_brief_needs_an_answer_from_its_own_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                Harness::Claude,
+                r#"{"type":"user","message":{"role":"user","content":"brief"}}"#,
+                r#"{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error"}]}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"call","name":"Read"}]}}"#,
+            ),
+            (
+                Harness::Codex,
+                r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"brief-turn","item":{"type":"UserMessage","content":[{"type":"text","text":"brief"}]}}}"#,
+                r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"earlier-turn","item":{"type":"AgentMessage","content":[{"type":"text","text":"Done."}]}}}"#,
+                r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"brief-turn","item":{"type":"AgentMessage","content":[{"type":"text","text":"Ready."}]}}}"#,
+            ),
+            (
+                Harness::Copilot,
+                r#"{"type":"user.message","data":{"content":"brief"}}"#,
+                r#"{"type":"tool.execution_start","agentId":"child","data":{"toolCallId":"child-call","toolName":"view"}}"#,
+                r#"{"type":"assistant.message","data":{"content":"Ready."}}"#,
+            ),
+            (
+                Harness::Pi,
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"brief"}]}}"#,
+                r#"{"type":"message","message":{"role":"assistant","stopReason":"error","content":[{"type":"text","text":"Partial answer"}]}}"#,
+                r#"{"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Ready."}]}}"#,
+            ),
+        ];
+        for (harness, brief, ignored, answer) in cases {
+            let file = dir.path().join("events.jsonl");
+            let unrelated = brief.replace("\"brief\"", "\"other\"");
+            for (rows, cursor, wanted) in [
+                (vec![brief, answer], 1, BriefProgress::Missing),
+                (vec![answer, brief, ignored], 0, BriefProgress::Delivered),
+                (
+                    vec![brief, unrelated.as_str(), answer],
+                    0,
+                    BriefProgress::Delivered,
+                ),
+                (vec![brief, ignored, answer], 0, BriefProgress::Answered),
+            ] {
+                fs::write(&file, rows.join("\n")).unwrap();
+                assert_eq!(
+                    brief_progress(harness, &file, cursor, "brief").unwrap(),
+                    wanted,
+                    "{harness:?}: {rows:?}"
+                );
             }
         }
     }

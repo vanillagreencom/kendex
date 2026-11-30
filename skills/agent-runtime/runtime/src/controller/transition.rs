@@ -403,8 +403,9 @@ fn refuse_off(path: &Path, current: &Overseer) -> Result<()> {
 /// exactly one `Start here:` line and its `generation=` is that of the
 /// record the requester saw, which the transition's compare-and-swap holds
 /// the record to; else `handoff-stale` naming what was found (`several`,
-/// `none` or the generation), and nothing is written. A dead or walled
-/// recovery's caller cannot write a live snapshot, so only `live` asks. A
+/// `none` or the generation), and nothing is written. The watch's dead and
+/// walled recoveries can replace a controller that never answered its brief
+/// and could not write a snapshot, so only `live` asks. A
 /// relative handoff is read under the successor's directory, else the
 /// record's.
 fn handoff_current(r: &RequestTransfer) -> Result<()> {
@@ -723,7 +724,7 @@ fn record_controller_outcome(
 
 /// The notes of a failed attempt that leave its successor's account
 /// unproved: the successor did not come up, sign in, read back as the
-/// account its launch named, or take its brief. A failure on the
+/// account its launch named, or take and answer its brief. A failure on the
 /// predecessor's side says nothing of the account and marks none.
 pub const UNPROVED_NOTES: &[&str] = &[
     "successor-not-ready",

@@ -143,6 +143,26 @@ pub fn of_cause(harness: Harness, cause: &str) -> Option<Kind> {
         .map(|(_, _, kind)| *kind)
 }
 
+/// Pane banners can carry the provider's typed word or its display text.
+/// The account restriction in Fleet's 2026-11-30 succession displayed the
+/// organization message for Claude's `oauth_org_not_allowed`.
+pub(crate) fn auth_banner(harness: Harness, text: &str) -> bool {
+    let text = text.strip_prefix("Please run /login · ").unwrap_or(text);
+    let text = text.strip_prefix("API Error: ").unwrap_or(text);
+    let text = text
+        .strip_prefix("401 ")
+        .or_else(|| text.strip_prefix("403 "))
+        .unwrap_or(text);
+    let cause = match (harness, text.trim_end_matches('.')) {
+        (
+            Harness::Claude,
+            "Your organization has disabled Claude subscription access for Claude Code",
+        ) => "oauth_org_not_allowed",
+        (_, word) => word,
+    };
+    of_cause(harness, cause) == Some(Kind::Auth)
+}
+
 /// The kind of a failed turn that a row states with its word and its HTTP
 /// status. Copilot types a refused sign-in and a spent pool by status. A
 /// Codex or Copilot failure row comes only from the turn its own record

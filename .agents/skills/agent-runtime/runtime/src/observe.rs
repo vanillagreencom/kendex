@@ -708,6 +708,28 @@ pub fn composer_drawn(slice: &str, harness: Harness) -> bool {
 /// The account's banner in the slice, empty when the harness drew none or
 /// a turn is in flight (limit-shaped text mid-turn is the session's own).
 pub fn limit_banner(slice: &str) -> Option<String> {
+    read_banner(slice, &|row| AUTH_FAILURE.is_match(row), true)
+}
+
+fn auth_banner(slice: &str, harness: Harness) -> Option<String> {
+    read_banner(
+        slice,
+        &|row| {
+            let text = row
+                .trim_start()
+                .trim_start_matches(['⎿', '■', '✗', '●'])
+                .trim();
+            AUTH_FAILURE.is_match(row) || crate::stop::auth_banner(harness, text)
+        },
+        false,
+    )
+}
+
+pub(crate) fn auth_wall(screen: &str, harness: Harness) -> bool {
+    auth_banner(&below_last_turn(screen), harness).is_some()
+}
+
+fn read_banner(slice: &str, auth: &dyn Fn(&str) -> bool, include_usage: bool) -> Option<String> {
     if is_working(slice) {
         return None;
     }
@@ -715,12 +737,12 @@ pub fn limit_banner(slice: &str) -> Option<String> {
     let mut banner = Vec::new();
     let mut i = 0;
     while let Some(&row) = rows.get(i) {
-        if USAGE_LIMIT.is_match(row) || AUTH_FAILURE.is_match(row) {
+        if (include_usage && USAGE_LIMIT.is_match(row)) || auth(row) {
             banner.push(row);
             // Codex draws its error as one paragraph under `■`, and a pane
             // narrower than it wraps the rest, the reset clause among it, onto
             // the rows below (`fixtures/stops/codex-purchase-offer.txt`).
-            if CODEX_API_ERROR.is_match(row) {
+            if include_usage && CODEX_API_ERROR.is_match(row) {
                 while let Some(&next) = rows.get(i + 1)
                     && !next.trim().is_empty()
                     && !MARKER.is_match(next)
@@ -730,7 +752,7 @@ pub fn limit_banner(slice: &str) -> Option<String> {
                 }
             }
         } else if let Some(&next) = rows.get(i + 1)
-            && wrapped_auth_failure(row, next)
+            && wrapped_auth_failure(row, next, auth)
         {
             banner.extend([row, next]);
             i += 1;
@@ -747,10 +769,8 @@ pub fn limit_banner(slice: &str) -> Option<String> {
 /// where either row is a wall's line alone is no wrap: the joined text of a
 /// blank row and a wall line under it would match, and carry the blank row
 /// into the banner.
-fn wrapped_auth_failure(row: &str, next: &str) -> bool {
-    !AUTH_FAILURE.is_match(row)
-        && !AUTH_FAILURE.is_match(next)
-        && AUTH_FAILURE.is_match(&format!("{} {}", row.trim_end(), next.trim_start()))
+fn wrapped_auth_failure(row: &str, next: &str, auth: &dyn Fn(&str) -> bool) -> bool {
+    !auth(row) && !auth(next) && auth(&format!("{} {}", row.trim_end(), next.trim_start()))
 }
 
 /// Whether a failed Pi turn's `errorMessage` is a refused sign-in. Pi writes
@@ -761,11 +781,12 @@ pub fn pi_auth_failure(message: &str) -> bool {
 }
 
 pub fn is_auth_failure(banner: &str) -> bool {
+    let auth = |row: &str| AUTH_FAILURE.is_match(row);
     banner.lines().any(|l| AUTH_FAILURE.is_match(l))
         || banner
             .lines()
             .zip(banner.lines().skip(1))
-            .any(|(row, next)| wrapped_auth_failure(row, next))
+            .any(|(row, next)| wrapped_auth_failure(row, next, &auth))
 }
 
 /// Judge one captured pane drawn by `harness`. `process` is who holds the
@@ -800,13 +821,13 @@ fn judge_slice(
         | ProcessReading::Harness { .. }
         | ProcessReading::Unread { .. } => {}
     }
+    if let Some(banner) = auth_banner(slice, harness) {
+        return State::Walled {
+            kind: WallKind::Auth,
+            banner,
+        };
+    }
     if let Some(banner) = limit_banner(slice) {
-        if is_auth_failure(&banner) {
-            return State::Walled {
-                kind: WallKind::Auth,
-                banner,
-            };
-        }
         match account_room {
             None | Some(false) => {
                 return State::Walled {
