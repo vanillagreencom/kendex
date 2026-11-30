@@ -619,7 +619,7 @@ impl Said {
             ),
             Said::ItemInvalid => "LANE_MAIL_ITEM is not spelled in the alphabet a work item is spelled in, ASCII letters, digits, dot, underscore and hyphen, and is never . or ..; refusing rather than reading a mailbox it does not name".to_owned(),
             Said::ItemAmbiguous(Some(item)) => format!(
-                "more than one directory under tmp/lane-mail/ matches the launch marker for {item}. Remove the extra directory and keep the mailbox with the work item's exact spelling."
+                "more than one directory under tmp/lane-mail/ matches the launch marker for {item}. The directory with the work item's exact spelling is its mailbox. Keep both directories and their mail until you have read all unread envelopes in the other directory."
             ),
             Said::ItemAmbiguous(None) => "more than one directory under tmp/lane-mail/ lowercases to this branch, so the lane's own mailbox is not decided; set LANE_MAIL_ITEM, or remove the mailbox that is not this lane's".to_owned(),
             Said::MailboxUnreadable(path) => format!("could not read {} to resolve the lane's mailbox:", path.display()),

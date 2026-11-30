@@ -895,12 +895,12 @@ fn the_item_is_the_markers_or_the_one_the_brief_or_branch_names() {
         (out.code, out.first()),
         (2, "lane-mail-check: item=ambiguous")
     );
-    assert!(out.stderr.contains("matches the launch marker for ken-1"));
-    assert!(
-        out.stderr
-            .contains("keep the mailbox with the work item's exact spelling")
+    assert_eq!(
+        out.stderr.lines().nth(1),
+        Some(
+            "more than one directory under tmp/lane-mail/ matches the launch marker for ken-1. The directory with the work item's exact spelling is its mailbox. Keep both directories and their mail until you have read all unread envelopes in the other directory."
+        )
     );
-    assert!(!out.stderr.contains("set LANE_MAIL_ITEM"));
 
     fs::remove_file(world.common().join("lane-mail").join(ITEM)).unwrap();
     git(&world.lane, &["checkout", "-q", ITEM]);
