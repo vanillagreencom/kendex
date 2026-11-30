@@ -165,14 +165,56 @@ echo "=== lanes-app refresh approval attention ==="
 REFRESH_ROW="$(pr_row 7 open armed false "$NOW" | jq -c '.head.ref="kendex/refresh" | .user={login:"vanillagreen-fleet-lanes[bot]",type:"Bot"}')"
 REFRESH_PRS="[$REFRESH_ROW]"
 CI_GREEN="$(jq -cn --arg head "$HEAD_A" '{check_runs:[{name:"CI",head_sha:$head,status:"completed",conclusion:"success"}]}')"
-REFRESH_ENV="STUB_OPEN_PRS=$REFRESH_PRS;STUB_DECISION=REVIEW_REQUIRED;STUB_HEAD_DATE=$NOW;STUB_CI_RAW=$CI_GREEN"
+GREEN_ENV="STUB_DECISION=REVIEW_REQUIRED;STUB_HEAD_DATE=$NOW;STUB_CI_RAW=$CI_GREEN"
+FLEET_SETTINGS="$TMP_ROOT/fleet-settings.toml"
+CONSUMER_SETTINGS="$TMP_ROOT/consumer-settings.toml"
+NESTED_SETTINGS="$TMP_ROOT/nested-settings.toml"
+printf '[env]\nREVIEW_GATE_REFRESH_REVIEW = "overseer"\nREVIEW_GATE_REFRESH_BRANCH = "kendex/refresh"\nREVIEW_GATE_REFRESH_AUTHOR = "vanillagreen-fleet-lanes[bot]"\n' >"$FLEET_SETTINGS"
+printf '[env]\nREVIEW_GATE_REFRESH_REVIEW = "overseer"\nREVIEW_GATE_REFRESH_BRANCH = "maintenance/catalog"\nREVIEW_GATE_REFRESH_AUTHOR = "widgets-refresh[bot]"\n' >"$CONSUMER_SETTINGS"
+REFRESH_ENV="$GREEN_ENV;STUB_OPEN_PRS=$REFRESH_PRS;STUB_POLICY_REPO=acme/widgets;STUB_ROOT_SETTINGS=$FLEET_SETTINGS"
+CONSUMER_ROW="$(jq -c '.head.ref="maintenance/catalog" | .user.login="widgets-refresh[bot]" | .auto_merge=null' <<<"$REFRESH_ROW")"
+CONSUMER_ENV="$GREEN_ENV;STUB_OPEN_PRS=[$CONSUMER_ROW];GH_REPO=acme/connected;STUB_POLICY_REPO=acme/connected;STUB_ROOT_SETTINGS=$CONSUMER_SETTINGS;STUB_DEFAULT_BRANCH=trunk;STUB_BASE_REF=trunk"
+CONSUMER_STALE="STUB_HEAD_DATE=$OLD;STUB_OPEN_PRS=[$(jq -c --arg at "$OLD" '.created_at=$at' <<<"$CONSUMER_ROW")]"
+git -C "$PROJECT" remote add origin https://github.com/acme/widgets.git
+cp "$FLEET_SETTINGS" "$PROJECT/kendex.settings.toml"
+WATCH_CWD="$PROJECT/sub"
+table \
+  "the connected consumer's declared app and branch report readiness from the fleet checkout|--awaiting-after 3600|$CONSUMER_ENV|rc=1 kinds=refresh-ready subjects=7~aaaaaaaa" \
+  "the publisher identity from the fleet checkout is ordinary for the connected consumer|--awaiting-after 3600|$CONSUMER_ENV;STUB_OPEN_PRS=$REFRESH_PRS|rc=0 kinds=none" \
+  "another watched repository cannot use this consumer's policy|--awaiting-after 3600|$CONSUMER_ENV;GH_REPO=acme/another|rc=0 kinds=none" \
+  "the same repository slug on another host keeps ordinary attention|--awaiting-after 3600|$CONSUMER_ENV;$CONSUMER_STALE;GH_HOST=github.example|rc=1 kinds=awaiting-stale" \
+  "a renamed repository keeps ordinary attention through its alias|--awaiting-after 3600|$CONSUMER_ENV;$CONSUMER_STALE;STUB_REPO_URL=https://github.com/acme/renamed|rc=1 kinds=awaiting-stale subjects=7~aaaaaaaa" \
+  "a refresh PR against another base cannot use the default-branch policy|--awaiting-after 3600|$CONSUMER_ENV;STUB_BASE_REF=release|rc=0 kinds=none" \
+  "caller variables cannot override the consumer's policy|--awaiting-after 3600|$CONSUMER_ENV;REVIEW_GATE_REFRESH_REVIEW=copilot;REVIEW_GATE_REFRESH_BRANCH=wrong;REVIEW_GATE_REFRESH_AUTHOR=wrong[bot]|rc=1 kinds=refresh-ready subjects=7~aaaaaaaa" \
+  "missing published policy does not accept the caller or former publisher identity|--awaiting-after 3600|$GREEN_ENV;STUB_OPEN_PRS=$REFRESH_PRS;REVIEW_GATE_REFRESH_REVIEW=overseer;REVIEW_GATE_REFRESH_BRANCH=kendex/refresh;REVIEW_GATE_REFRESH_AUTHOR=vanillagreen-fleet-lanes[bot]|rc=0 kinds=none"
+printf '[env]\nREVIEW_GATE_REFRESH_REVIEW = "copilot"\n' >"$NESTED_SETTINGS"
+table "opting out keeps the ordinary review clock even with both identity settings|--awaiting-after 3600|$CONSUMER_ENV;$CONSUMER_STALE;STUB_NESTED_SETTINGS=$NESTED_SETTINGS|rc=1 kinds=awaiting-stale"
+printf '[env]\nREVIEW_GATE_REFRESH_BRANCH = "maintenance/catalog"\nREVIEW_GATE_REFRESH_AUTHOR = "widgets-refresh[bot]"\n' >"$NESTED_SETTINGS"
+table "branch and app alone keep ordinary review when the route is absent|--awaiting-after 3600|$CONSUMER_ENV;STUB_ROOT_SETTINGS=$NESTED_SETTINGS;REVIEW_GATE_REFRESH_REVIEW=overseer|rc=0 kinds=none"
+printf '[env]\nREVIEW_GATE_REFRESH_AUTHOR = "another[bot]"\n' >"$NESTED_SETTINGS"
+table "the higher-priority published settings file can change the consumer app|--awaiting-after 3600|$CONSUMER_ENV;STUB_NESTED_SETTINGS=$NESTED_SETTINGS|rc=0 kinds=none"
+printf '[env]\nREVIEW_GATE_REFRESH_AUTHOR = "first[bot]"\nREVIEW_GATE_REFRESH_AUTHOR = "second[bot]"\n' >"$NESTED_SETTINGS"
+table \
+  "malformed published settings report a global policy error|--awaiting-after 3600|$CONSUMER_ENV;STUB_NESTED_SETTINGS=$NESTED_SETTINGS|rc=2 stdout=empty diagnostic=review-gate-error=watch-refresh-settings-unreadable+value=acme/connected" \
+  "a truncated policy blob reports a global policy error|--awaiting-after 3600|$CONSUMER_ENV;STUB_POLICY_BLOB={\"__typename\":\"Blob\",\"isBinary\":false,\"isTruncated\":true,\"text\":\"\"}|rc=2 stdout=empty diagnostic=review-gate-error=watch-refresh-settings-unreadable+value=acme/connected" \
+  "a policy blob without a default branch reports a global policy error|--awaiting-after 3600|$CONSUMER_ENV;STUB_DEFAULT_BRANCH=null|rc=2 stdout=empty diagnostic=review-gate-error=watch-refresh-settings-unreadable+value=acme/connected" \
+  "a reply missing the repository URL reports a global policy error|--awaiting-after 3600|$CONSUMER_ENV;STUB_POLICY_DROP=url|rc=2 stdout=empty diagnostic=review-gate-error=watch-refresh-settings-unreadable+value=acme/connected" \
+  "a reply missing a requested policy field reports a global policy error|--awaiting-after 3600|$CONSUMER_ENV;STUB_POLICY_DROP=nestedSettings|rc=2 stdout=empty diagnostic=review-gate-error=watch-refresh-settings-unreadable+value=acme/connected"
+SEPARATE="$TMP_ROOT/separate"
+git init -q --separate-git-dir="$TMP_ROOT/git-directory" "$SEPARATE"
+git -C "$SEPARATE" config gc.auto 0
+git -C "$SEPARATE" config maintenance.auto false
+git -C "$SEPARATE" remote add origin https://github.com/acme/connected.git
+WATCH_CWD="$SEPARATE"
+table "the watched consumer is ready with a separate local Git directory|--awaiting-after 3600|$CONSUMER_ENV|rc=1 kinds=refresh-ready subjects=7~aaaaaaaa"
+WATCH_CWD="$TMP_ROOT/cwd"
 # Fleet#1298: an armed force-pushed head, empty app suites and successful CI.
 # Its suite-name-filtered GraphQL read returned no suites; the same head read
 # without that filter returned CI. These responses came from the live API.
 FLEET_HEAD=ed24149ea5bf4f1cc29eedd37c3dcf474be219c8
 FLEET_ROW="$(jq -c --arg head "$FLEET_HEAD" '.number=1298 | .head.sha=$head' <<<"$REFRESH_ROW")"
 FLEET_GREEN="$(jq -c --arg head "$FLEET_HEAD" '.check_runs[0].head_sha=$head' <<<"$CI_GREEN")"
-FLEET_ENV="STUB_OPEN_PRS=[$FLEET_ROW];STUB_DECISION=REVIEW_REQUIRED;STUB_HEAD_DATE=2026-10-13T20:31:24Z;STUB_CI_SUITE_FILTER_EMPTY=yes"
+FLEET_ENV="$REFRESH_ENV;STUB_OPEN_PRS=[$FLEET_ROW];STUB_HEAD_DATE=2026-10-13T20:31:24Z;STUB_CI_SUITE_FILTER_EMPTY=yes"
 for mode in listing named paginated; do
   args=""
   pages=""
@@ -207,7 +249,7 @@ ARMED_ENV="STUB_OPEN_PRS=$P7;STUB_CI_RAW=$CI_RED"
 for conclusion in failure timed_out startup_failure; do
   failed="$(jq -c --arg c "$conclusion" '.check_runs[0].conclusion=$c' <<<"$CI_GREEN")"
   table \
-    "refresh aggregate $conclusion reports its current head||$REFRESH_ENV;STUB_CI_RAW=$failed|rc=1 kinds=ci-failed subjects=7~aaaaaaaa" \
+    "unarmed consumer refresh aggregate $conclusion reports its current head||$CONSUMER_ENV;STUB_CI_RAW=$failed|rc=1 kinds=ci-failed subjects=7~aaaaaaaa" \
     "armed aggregate $conclusion reports its current head||$ARMED_ENV;STUB_CI_RAW=$failed|rc=1 kinds=ci-failed subjects=7~aaaaaaaa" \
     "queued aggregate $conclusion reports its current head||$ARMED_ENV;STUB_OPEN_PRS=$P7U;STUB_QUEUED=yes;STUB_CI_RAW=$failed|rc=1 kinds=ci-failed queued_notes=1"
 done

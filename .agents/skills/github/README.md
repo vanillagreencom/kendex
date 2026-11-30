@@ -23,7 +23,7 @@ kendex add vanillagreencom/kendex --skill github
 
 You run a command through `scripts/github.sh`. The CLI reads your project settings and selects the configured GitHub credentials. It calls GitHub and returns the requested result. Write commands report the outcome of the requested action.
 
-The pull-request watcher, `scripts/pr-watch.sh`, reads GitHub's review state. It reports open threads, objections, approved pull requests that nothing will merge, and approvals that do not arrive within the wait period. It also reports an unapproved kendex refresh pull request opened by the vanillagreen-fleet-lanes[bot] app as soon as that head's CI check passes.
+The pull-request watcher, `scripts/pr-watch.sh`, reads GitHub's review state. It reports open threads, objections, approved pull requests that nothing will merge, and approvals that do not arrive within the wait period. For a consumer that selects overseer review, it reports an unapproved refresh as soon as its current-head CI check passes. The refresh branch and Bot author must match the policy published on the watched repository's default branch.
 
 ## Setup
 

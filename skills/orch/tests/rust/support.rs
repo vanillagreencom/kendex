@@ -481,7 +481,7 @@ pub fn reducer_pull(
     unresolved: usize,
 ) -> Value {
     json!({"number": number, "state": "OPEN", "isDraft": false, "headRefOid": head,
-        "headRefName": format!("pr-{number}"), "createdAt": "2026-08-15T09:00:00Z",
+        "headRefName": format!("pr-{number}"), "baseRefName": "main", "createdAt": "2026-08-15T09:00:00Z",
         "author": {"login": "dev", "__typename": "User"},
         "autoMergeRequest": if armed { json!({"mergeMethod": "SQUASH"}) } else { Value::Null },
         "isInMergeQueue": false, "mergeQueueEntry": null, "reviewDecision": review,
@@ -493,13 +493,27 @@ pub fn reducer_pull(
             "nodes": vec![json!({"isResolved": false}); unresolved]}})
 }
 
-/// The repository's open pull requests `pulls` as the `gh` fixture answers
-/// the reducer's paged read (`graphql pulls owner=O name=N`), one page, the
-/// merge queue off.
-pub fn reducer_listing(pulls: Vec<Value>) -> Value {
-    json!({"body": {"data": {"repository": {
-        "pullRequests": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": pulls},
-        "mergeQueue": null}}}})
+/// The repository fields shared by the reducer's named and listed reads.
+/// A null Git object is GitHub's reply for an absent settings file.
+pub fn reducer_repository(repo: &str, root_settings: Value) -> Value {
+    json!({
+        "mergeQueue": null,
+        "url": format!("https://github.com/{repo}"),
+        "defaultBranchRef": {"name": "main"},
+        "object(expression:\"HEAD:kendex.settings.toml\")": root_settings,
+        "object(expression:\"HEAD:.kendex/settings.toml\")": null,
+    })
+}
+
+/// The repository's open pull requests as the `gh` fixture answers the
+/// reducer's paged read (`graphql pulls owner=O name=N`), one page.
+pub fn reducer_listing(repo: &str, pulls: Vec<Value>, root_settings: Value) -> Value {
+    let mut repository = reducer_repository(repo, root_settings);
+    repository["pullRequests"] = json!({
+        "pageInfo": {"hasNextPage": false, "endCursor": null},
+        "nodes": pulls,
+    });
+    json!({"body": {"data": {"repository": repository}}})
 }
 
 /// The mark an isolated row's child runs under, naming the row.

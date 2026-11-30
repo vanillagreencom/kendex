@@ -2711,7 +2711,7 @@ fn plant_github(bin: &Path, sign_in: Value) {
             {"body": {"total_count": 0, "workflows": []}},
         format!("repos/{SIGN_IN_REPO}/pulls?state=open&per_page=100&page=1"): {"body": []},
         format!("repos/{SIGN_IN_REPO}/issues?state=open&per_page=100&page=1"): {"body": []},
-        "graphql pulls owner=owner name=repo": reducer_listing(Vec::new()),
+        "graphql pulls owner=owner name=repo": reducer_listing(SIGN_IN_REPO, Vec::new(), Value::Null),
         "sign-in": sign_in,
     });
     plant_whole(&bin.join("gh.json"), bin, &quiet.to_string());

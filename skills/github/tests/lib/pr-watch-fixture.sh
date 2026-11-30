@@ -30,7 +30,7 @@ assert_eq() {
 # here for want of the file.
 mkdir -p "$TMP_ROOT/scripts/lib" "$TMP_ROOT/bin" "$TMP_ROOT/cwd"
 cp "$SKILL_ROOT/scripts/pr-watch.sh" "$TMP_ROOT/scripts/"
-cp "$SKILL_ROOT/scripts/lib/kendex-env.sh" "$SKILL_ROOT/scripts/lib/refresh-identity.sh" "$TMP_ROOT/scripts/lib/"
+cp "$SKILL_ROOT/scripts/lib/"{kendex-env,refresh-identity}.sh "$TMP_ROOT/scripts/lib/"
 chmod +x "$TMP_ROOT/scripts/pr-watch.sh"
 
 # Parametrized gh stub. It answers the watcher's three GraphQL reads (the
@@ -65,6 +65,13 @@ chmod +x "$TMP_ROOT/scripts/pr-watch.sh"
 #   STUB_COMMITS        the PR's listed commit count (default 1)
 #   STUB_CI_RAW         check-runs pages for the head commit
 #   STUB_CI_MORE        "yes" -> the CI suites answer another page
+#   STUB_POLICY_REPO   repository slug that owns the supplied policy files
+#   STUB_ROOT_SETTINGS, STUB_NESTED_SETTINGS  paths to published settings text
+#   STUB_POLICY_BLOB   if set, replace the root blob with this wire object
+#   STUB_BASE_REF      the PR's base ref (default main)
+#   STUB_DEFAULT_BRANCH  repository default ref (default main, null for no ref)
+#   STUB_REPO_URL      canonical repository URL after a rename
+#   STUB_POLICY_DROP   omit a named policy field from the reply
 #   STUB_CI_SUITE_FILTER_EMPTY "yes" -> the suite-name filter returns no
 #                       suites, as fleet#1298 did despite its CI check run
 #   STUB_READY_AT, STUB_REOPENED_AT, STUB_REREQUEST_AT  one timeline event
@@ -97,9 +104,15 @@ case "$*" in
     fi ;;
 esac
 [[ "${1:-}" == api && "${2:-}" == graphql ]] || { echo "unexpected gh command: $*" >&2; exit 1; }
-query="" prev="" request=""
+query="" prev="" request="" owner="" name=""
 for arg in "$@"; do
-  [[ "$prev" != -f || "$arg" != query=* ]] || query="${arg#query=}"
+  if [[ "$prev" == -f ]]; then
+    case "$arg" in
+      query=*) query="${arg#query=}" ;;
+      owner=*) owner="${arg#owner=}" ;;
+      name=*) name="${arg#name=}" ;;
+    esac
+  fi
   prev="$arg"
 done
 case "$*" in
@@ -130,8 +143,20 @@ if [[ "$kind" != round ]]; then
 fi
 ci="${STUB_CI_RAW:-}"
 [[ -n "$ci" ]] || ci='{"check_runs":[]}'
-answer="$(printf '%s\n' "$ci" | jq -nc --arg kind "$kind" --arg query "$query" --arg request "$request" '
+answer="$(printf '%s\n' "$ci" | jq -nc --arg kind "$kind" --arg query "$query" --arg request "$request" \
+  --arg repo "$owner/$name" --rawfile root "${STUB_ROOT_SETTINGS:-/dev/null}" \
+  --rawfile nested "${STUB_NESTED_SETTINGS:-/dev/null}" '
   def opt($v): if $v == "null" then null else $v end;
+  def request_query: if $kind == "round" then $request | fromjson | .query else $query end;
+  def blob($text): {__typename:"Blob", isBinary:false, isTruncated:false, text:$text};
+  def policy:
+    {url: ($ENV.STUB_REPO_URL // "https://\($ENV.GH_HOST // "github.com")/\($repo)"),
+     defaultBranchRef: (if $ENV.STUB_DEFAULT_BRANCH == "null" then null else {name: ($ENV.STUB_DEFAULT_BRANCH // "main")} end),
+     rootSettings: (if $ENV.STUB_POLICY_REPO != $repo then null
+       elif $ENV.STUB_POLICY_BLOB then $ENV.STUB_POLICY_BLOB | fromjson
+       elif $ENV.STUB_ROOT_SETTINGS then blob($root) else null end),
+     nestedSettings: (if $ENV.STUB_POLICY_REPO == $repo and $ENV.STUB_NESTED_SETTINGS then blob($nested) else null end)}
+    | if $ENV.STUB_POLICY_DROP then del(.[$ENV.STUB_POLICY_DROP]) else . end;
   def rows: ($ENV.STUB_OPEN_PRS // "[]") | try fromjson catch [];
   def generated: {pageInfo: {hasNextPage: (($ENV.STUB_THREADS_NEXTPAGE // "false") == "true")},
     nodes: [range(($ENV.STUB_UNRESOLVED // "0") | tonumber) | {isResolved: false}]};
@@ -168,7 +193,7 @@ answer="$(printf '%s\n' "$ci" | jq -nc --arg kind "$kind" --arg query "$query" -
     else [] end)};
   [try inputs catch "unparsable"] as $ci_pages
   | def ci_suites:
-      (if $kind == "round" then $request | fromjson | .query else $query end) as $q
+      request_query as $q
       | if $ENV.STUB_CI_SUITE_FILTER_EMPTY == "yes"
            and ($q | test("checkSuites\\([^)]*checkName:"))
         then [] else $ci_pages | map(suite) end;
@@ -178,6 +203,7 @@ answer="$(printf '%s\n' "$ci" | jq -nc --arg kind "$kind" --arg query "$query" -
       + (if has("draft") then {isDraft: .draft} else {} end)
       + (if (.head | type) == "object" and (.head | has("sha")) then {headRefOid: .head.sha} else {} end)
       + {headRefName: (.head.ref? // null)}
+      + (if request_query | test("\\bbaseRefName\\b") then {baseRefName: ($ENV.STUB_BASE_REF // "main")} else {} end)
       + (if has("created_at") then {createdAt: .created_at} else {} end)
       + (if has("user") then {author: (.user | if type == "object"
           then {login: (if .type == "Bot" then .login | sub("\\[bot\\]$"; "") else .login end), __typename: (.type // "User")}
@@ -220,6 +246,9 @@ answer="$(printf '%s\n' "$ci" | jq -nc --arg kind "$kind" --arg query "$query" -
            | if $ENV.STUB_ROUND_QUEUED then .isInMergeQueue = ($ENV.STUB_ROUND_QUEUED == "true") else . end
            | if $ENV.STUB_ROUND_DROP then del(.[$ENV.STUB_ROUND_DROP]) else . end)} ) | from_entries)}}
    end) as $answer
+  | (if ($query | contains("rootSettings:object(expression:\"HEAD:kendex.settings.toml\")"))
+      and ($query | contains("nestedSettings:object(expression:\"HEAD:.kendex/settings.toml\")"))
+    then $answer | .data.repository += policy else $answer end) as $answer
   | if $kind != "round" and $ENV.STUB_REVIEW_RAW and (review_raw | has("errors"))
     then {errors: review_raw.errors} + $answer else $answer end')" || exit 1
 printf '%s\n' "$answer"
@@ -260,7 +289,8 @@ P7="$(jq -cn --argjson r "$(pr_row 7)" '[$r]')"
 # run_watch ENV FLAGS... — runs the sandboxed pr-watch from WATCH_CWD with
 # the stub PATH and GH_REPO set; ENV is a semicolon-separated list of `env`
 # arguments (JSON values carry commas). OUT is stdout and stderr together, the
-# way the scheduler sees it; RC the exit status. The default WATCH_CWD is in
+# way the scheduler sees it; RC is the exit status. The file watch.stdout
+# preserves the payload boundary. The default WATCH_CWD is in
 # no git repository, so no project settings reach the watcher.
 WATCH_BIN="$TMP_ROOT/scripts/pr-watch.sh"   # a mutant row swaps this
 LIVE_WATCH="$WATCH_BIN"
@@ -270,15 +300,21 @@ run_watch() {
   shift
   [[ -z "$env_list" ]] || IFS=';' read -ra env_args <<<"$env_list"
   set +e
-  OUT=$(cd "$WATCH_CWD" && PATH="$TMP_ROOT/bin:$PATH" \
-    env GH_REPO=acme/widgets ${env_args[@]+"${env_args[@]}"} "$WATCH_BIN" "$@" 2>&1)
+  (cd "$WATCH_CWD" && PATH="$TMP_ROOT/bin:$PATH" \
+    env GH_HOST=github.com GH_REPO=acme/widgets ${env_args[@]+"${env_args[@]}"} "$WATCH_BIN" "$@") \
+    >"$TMP_ROOT/watch.stdout" 2>"$TMP_ROOT/watch.stderr"
   RC=$?
   set -e
+  OUT="$(<"$TMP_ROOT/watch.stdout")"
+  if [[ -s "$TMP_ROOT/watch.stderr" ]]; then
+    OUT="${OUT:+$OUT$'\n'}$(<"$TMP_ROOT/watch.stderr")"
+  fi
 }
 
 # observe EXPECT — prints the run's value of every `name=` field EXPECT names,
 # in EXPECT's order:
 #   rc               exit status
+#   stdout           whether the reducer emitted any stdout
 #   kinds            the kind column of every finding line, in order, or none
 #                    (the tab-separated output is the contract --help states)
 #   subjects         PR number and head prefix of each finding, or none
@@ -291,6 +327,7 @@ observe() {
     name="${token%%=*}"
     case "$name" in
       rc) value="$RC" ;;
+      stdout) value=empty; [[ ! -s "$TMP_ROOT/watch.stdout" ]] || value=present ;;
       kinds) value="$(awk -F'\t' 'NF >= 3 {print $3}' <<<"$OUT" | paste -sd, - || true)"; value="${value:-none}" ;;
       subjects) value="$(awk -F'\t' 'NF >= 3 {print $1 "~" $2}' <<<"$OUT" | paste -sd, -)"; value="${value:-none}" ;;
       threads)

@@ -24,40 +24,44 @@ cp "$TMP_ROOT/scripts/lib/refresh-identity.sh" "$TMP_ROOT/before/lib/"
 printf '%s\n' 'rg_message() { exit 70; }' >"$TMP_ROOT/before/lib/diagnostics.sh"
 printf '%s\n' 'rg_setting() { exit 70; }' >"$TMP_ROOT/before/lib/settings.sh"
 chmod +x "$TMP_ROOT/before/pr-watch.sh"
+ORDINARY_SETTINGS="$TMP_ROOT/ordinary-settings.toml"
+printf '[env]\nPR_REVIEW_WAIT_SECS = "900"\n' >"$ORDINARY_SETTINGS"
 
-pass_cost() { # PRS [PAGES] [NAMED] sets COST, GH_CALLS, JQ_CALLS, OUT
-  local rows n flags=(--awaiting-after 60)
+pass_cost() { # PRS [PAGES] [MODE] [SETTINGS] sets COST, GH_CALLS, JQ_CALLS, OUT
+  local rows n settings_env="" flags=(--awaiting-after 60)
   rows="$(jq -cn --argjson n "$1" --argjson r "$(pr_row 1)" '[range(1; $n + 1) as $i | $r | .number = $i]')"
   if [[ "${3:-}" == named ]]; then
     for ((n=1; n <= $1; n++)); do flags+=("$n"); done
   fi
+  if [[ "${4:-}" == published ]]; then
+    settings_env=";STUB_POLICY_REPO=acme/widgets;STUB_ROOT_SETTINGS=$ORDINARY_SETTINGS"
+  fi
   process_count_reset "$COUNT_DIR"
-  run_watch "PATH=$COUNT_DIR/bin:$TMP_ROOT/bin:$PATH;BASH_ENV=$COUNT_DIR/bash-env;STUB_OPEN_PRS=$rows;STUB_DECISION=REVIEW_REQUIRED;STUB_HEAD_DATE=$OLD;STUB_THREADS_PAGES=${2:-1}" "${flags[@]}"
+  run_watch "PATH=$COUNT_DIR/bin:$TMP_ROOT/bin:$PATH;BASH_ENV=$COUNT_DIR/bash-env;STUB_OPEN_PRS=$rows;STUB_DECISION=REVIEW_REQUIRED;STUB_HEAD_DATE=$OLD;STUB_THREADS_PAGES=${2:-1}$settings_env" "${flags[@]}"
   assert_eq "$RC $(grep -c "$(printf '\tawaiting-stale\t')" <<<"$OUT" || true)" "1 $1" "$1 stale PRs print $1 lines"
   [[ -s "$COUNT_DIR/existing" && -s "$COUNT_DIR/trace" ]] || { printf 'process-count: missing-watcher-trace\n' >&2; exit 1; }
   COST="$(process_count_total "$COUNT_DIR")"
   GH_CALLS="$(process_count_total "$COUNT_DIR" gh)"
   JQ_CALLS="$(process_count_total "$COUNT_DIR" jq)"
-  printf 'pass evidence: watch=%s prs=%s pages=%s mode=%s births=%s gh=%s jq=%s\n' "${WATCH_BIN#"$TMP_ROOT"/}" "$1" "${2:-1}" "${3:-list}" "$COST" "$GH_CALLS" "$JQ_CALLS"
+  printf 'pass evidence: watch=%s prs=%s pages=%s mode=%s settings=%s births=%s gh=%s jq=%s\n' \
+    "${WATCH_BIN#"$TMP_ROOT"/}" "$1" "${2:-1}" "${3:-list}" "${4:-absent}" "$COST" "$GH_CALLS" "$JQ_CALLS"
 }
 
-echo '=== one first-page read per repository, independent of PRs and lines ==='
-for mode in list named; do
-  for prs in 2 8 16; do
-    pass_cost "$prs" 1 "$mode"
-    [[ "$prs" != 2 ]] || BASE_COST="$COST"
-    assert_eq "$COST" "$BASE_COST" "$mode: $prs PRs start as many processes as 2 PRs"
-    assert_eq "$GH_CALLS" 1 "$mode: $prs first-page PRs make exactly one gh call"
-    assert_eq "$JQ_CALLS" 1 "$mode: $prs first-page PRs use one jq reduction"
+echo '=== repository policy and thread-page costs are independent of PR count ==='
+for settings in absent published; do
+  policy_reductions=0
+  [[ "$settings" != published ]] || policy_reductions=1
+  for route in 'list 1' 'named 1' 'list 2'; do
+    read -r mode pages <<<"$route"
+    for prs in 2 8 16; do
+      pass_cost "$prs" "$pages" "$mode" "$settings"
+      [[ "$prs" != 2 ]] || BASE_COST="$COST"
+      workload="$mode $settings: $prs PRs with $pages thread page(s)"
+      assert_eq "$COST" "$BASE_COST" "$workload starts as many processes as 2 PRs"
+      assert_eq "$GH_CALLS" "$pages" "$workload uses one gh call per shared page"
+      assert_eq "$JQ_CALLS" "$((pages + policy_reductions))" "$workload adds at most one repository policy reduction"
+    done
   done
-done
-
-echo '=== extra thread pages share a round across every PR ==='
-for prs in 2 8 16; do
-  pass_cost "$prs" 2
-  [[ "$prs" != 2 ]] || BASE_COST="$COST"
-  assert_eq "$COST" "$BASE_COST" "$prs PRs share the extra page without per-PR processes"
-  assert_eq "$GH_CALLS" 2 "$prs PRs share one extra gh call for the next page depth"
 done
 
 echo '=== original watcher grows with PRs on the same fixture ==='

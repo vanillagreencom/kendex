@@ -2,12 +2,13 @@
 # pr-watch — reduce every open PR to normalized needs-attention lines, each
 # read from GitHub's own review state: unresolved review threads, the pull
 # request's reviewDecision, its auto-merge arm, its merge-queue entry and a
-# current-head CI aggregate for armed, queued and lanes-app refresh PRs. A PR
+# current-head CI aggregate for armed, queued and consumer refresh PRs. A PR
 # sitting steadily over an open thread TRANSITIONS NOTHING, so a watcher keyed
 # on state transitions idles for hours over a thread posted minutes after its
 # last pass; this reducer reports the standing state on every call.
 # A pass batches the initial read into one gh process and one jq reduction.
-# Listing pages stay in that gh process. Further thread-page depths each
+# Published settings add one reduction to use the shared settings parser.
+# Listing pages stay in the gh process. Further thread-page depths each
 # take one shared gh call and jq reduction, independent of the PR count.
 # The authoritative contract — attention kinds, output format, exit
 # codes, env — is print_usage below: run with --help.
@@ -45,7 +46,7 @@ Usage: pr-watch.sh [PR# ...] [--awaiting-after SECS]
 Reduce every open PR to normalized needs-attention lines, read from GitHub's
 review state: unresolved review threads, the PR's reviewDecision, its
 auto-merge arm, its merge-queue entry and the current-head CI aggregate for
-armed, queued and lanes-app refresh PRs. One invocation answers: does any
+armed, queued and consumer refresh PRs. One invocation answers: does any
 open PR need attention RIGHT NOW?
 
   PR# ...            watch only these PRs (default: every open PR)
@@ -79,14 +80,14 @@ Attention kinds:
                      Drafts are never reported. Time for a re-review trigger
                      or the fallback approval
   refresh-ready      reviewDecision REVIEW_REQUIRED on a non-draft head
-                     whose exact branch is kendex/refresh and whose author
-                     is vanillagreen-fleet-lanes[bot] with type Bot. Its
-                     current-head CI aggregate completed successfully.
+                     whose exact branch and Bot author match the identity
+                     declared by the consumer. Its current-head CI
+                     aggregate completed successfully.
                      Reported immediately, without a quiet period or lane.
                      The overseer still proves the render before approval
   ci-failed          a completed CI check on the current non-draft head
                      concluded FAILURE, TIMED_OUT or STARTUP_FAILURE on an
-                     armed, queued or exact lanes-app refresh PR, under any
+                     armed, queued or matching consumer refresh PR, under any
                      reviewDecision. Reported beside threads-open and
                      changes-requested. Only the check named CI is covered;
                      a required check with another name is not covered
@@ -110,9 +111,10 @@ targets (a stacked PR's base among them), is not an approval: that PR gets
 neither a disarmed nor an awaiting-stale line.
 
 One pass reads every PR in one gh call per repository. The open-PR listing
-may send several GraphQL requests inside that call. Each further thread-page
-depth takes one extra gh call and jq reduction shared by every PR that needs
-it. No subprocess starts per PR or per attention line.
+may send several GraphQL requests inside that call. Published settings add
+one jq reduction per repository pass. Each further thread-page depth takes
+one extra gh call and jq reduction shared by every PR that needs it. No
+subprocess starts per PR or per attention line.
 
 Output: one tab-separated line per finding on stdout:
   <pr-number> <TAB> <head-sha-8> <TAB> <kind> <TAB> <detail>
@@ -132,6 +134,14 @@ Settings: PR_REVIEW_WAIT_SECS from the environment, else the project
 settings at the git root of the working directory, read as the github.sh
 router reads them. Without --awaiting-after, unreadable project settings
 are a global failure.
+
+Refresh identity: on github.com, read kendex.settings.toml and
+.kendex/settings.toml from the watched repository's default branch.
+REVIEW_GATE_REFRESH_REVIEW must be overseer and both REVIEW_GATE_REFRESH_BRANCH
+and REVIEW_GATE_REFRESH_AUTHOR must match. The PR must target that default
+branch. A repository alias gets ordinary attention only, since refresh
+approval uses the canonical slug. An unreadable refresh policy is a global
+failure.
 
 Consumers: orch's workflows treat this as the single state reducer for
 multi-PR watching (the orch runtime's verify-review operation remains the
@@ -225,7 +235,7 @@ fi
 # here starts a process per pull request or per output line.
 # CheckSuiteFilter names suites, not their check runs. Select CI inside each
 # suite so a GitHub Actions aggregate remains visible.
-PR_STATE_FIELDS='number state isDraft headRefOid headRefName createdAt author{login __typename}
+PR_STATE_FIELDS='number state isDraft headRefOid headRefName baseRefName createdAt author{login __typename}
   autoMergeRequest{mergeMethod} isInMergeQueue mergeQueueEntry{position} reviewDecision
   commits(last:1){totalCount nodes{commit{oid committedDate
     checkSuites(first:10){pageInfo{hasNextPage}
@@ -236,6 +246,20 @@ PR_FIELDS="$PR_STATE_FIELDS reviewThreads(first:100){pageInfo{hasNextPage endCur
 # GitHub can clear both PR queue fields while rebuilding merge groups.
 # The repository queue supplies an independent view in the same request.
 QUEUE_FIELDS='mergeQueue{entries(first:100){pageInfo{hasNextPage} nodes{pullRequest{number}}}}'
+# Repository.object answers null for an absent path. Commit.file reports a
+# GraphQL error for that same ordinary case, aborting the entire PR read.
+POLICY_FIELDS=""
+POLICY_FRAGMENT=""
+policy_requested=false
+case "${GH_HOST:-github.com}" in
+  [gG][iI][tT][hH][uU][bB].[cC][oO][mM])
+    policy_requested=true
+    POLICY_FIELDS='url defaultBranchRef{name}
+      rootSettings:object(expression:"HEAD:kendex.settings.toml"){...SettingsBlob}
+      nestedSettings:object(expression:"HEAD:.kendex/settings.toml"){...SettingsBlob}'
+    POLICY_FRAGMENT='fragment SettingsBlob on GitObject{__typename ... on Blob{text isBinary isTruncated}}'
+    ;;
+esac
 owner="${GH_REPO%%/*}"
 name="${GH_REPO#*/}"
 now="$(date +%s)" || {
@@ -256,13 +280,13 @@ if [ -n "$PR_ARGS" ]; then
     selection="$selection p$number:pullRequest(number:$number){...PR}"
   done
   main="$(gh api graphql -f owner="$owner" -f name="$name" \
-      -f query="query(\$owner:String!,\$name:String!){repository(owner:\$owner,name:\$name){$selection $QUEUE_FIELDS}} fragment PR on PullRequest{$PR_FIELDS}" \
+      -f query="query(\$owner:String!,\$name:String!){repository(owner:\$owner,name:\$name){$selection $QUEUE_FIELDS $POLICY_FIELDS}} fragment PR on PullRequest{$PR_FIELDS} $POLICY_FRAGMENT" \
       2>/dev/null)" || main_read=failed
   [ "$main_read" = failed ] || [ -n "$main" ] || main_read=empty
 else
   mode=list
   main="$(gh api graphql --paginate -f owner="$owner" -f name="$name" \
-      -f query="query(\$owner:String!,\$name:String!,\$endCursor:String){repository(owner:\$owner,name:\$name){pullRequests(states:OPEN,first:50,after:\$endCursor,orderBy:{field:CREATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{...PR}} $QUEUE_FIELDS}} fragment PR on PullRequest{$PR_FIELDS}")" || {
+      -f query="query(\$owner:String!,\$name:String!,\$endCursor:String){repository(owner:\$owner,name:\$name){pullRequests(states:OPEN,first:50,after:\$endCursor,orderBy:{field:CREATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{...PR}} $QUEUE_FIELDS $POLICY_FIELDS}} fragment PR on PullRequest{$PR_FIELDS} $POLICY_FRAGMENT")" || {
     watch_message watch-list-failed "$GH_REPO" "::error::pr-watch: could not list open PRs" >&2
     exit 2
   }
@@ -295,6 +319,32 @@ def epoch:
     end
   end;
 def finding($n; $head; $kind; $detail): {n: $n, head: $head[0:8], kind: $kind, detail: $detail};
+
+def settings_text:
+  if . == null then ""
+  elif .__typename == "Blob" and .isBinary == false and .isTruncated == false
+       and (.text | type) == "string" and (.text | contains("\u0000") or contains("\u001e") | not)
+  then .text
+  else error("policy blob is unreadable") end;
+
+def refresh_settings($repo):
+  if ($policy_requested | not) or $repo == null then ""
+  elif ($repo.url | type) != "string" then "global\twatch-refresh-settings-unreadable\tmissing repository URL"
+  # GitHub resolves renamed repositories for ordinary review. Refresh
+  # approval receives the requested slug, which must bind to the policy.
+  elif ($repo.url | ascii_downcase) != ("https://github.com/\($owner)/\($name)" | ascii_downcase)
+  then ""
+  elif ($repo | has("rootSettings") and has("nestedSettings") | not)
+  then "global\twatch-refresh-settings-unreadable\tmissing policy fields"
+  elif $repo.rootSettings == null and $repo.nestedSettings == null then ""
+  elif ($repo.defaultBranchRef.name | type) != "string" or $repo.defaultBranchRef.name == ""
+  then "global\twatch-refresh-settings-unreadable\tmissing default branch"
+  else (try ([$repo.rootSettings, $repo.nestedSettings] | map(settings_text)) catch null) as $files
+  | if $files == null then "global\twatch-refresh-settings-unreadable\tunreadable policy blob"
+    # Settings text can contain newlines. The record separator binds the two
+    # files without placing either one in an external process argument.
+    else "policy\t\($repo.defaultBranchRef.name)\n\($files | join("\u001e"))" end
+  end;
 
 # The unresolved count across pages. Past 20 pages, or at a truthy
 # hasNextPage whose cursor cannot advance, the count fails closed as
@@ -429,7 +479,7 @@ def reduce_pr($n; $initial; $later; $repository):
       # an open thread holds the re-arm and stale-review nudges.
       | (try $p.commits.nodes[0].commit catch null) as $commit
       # GraphQL omits the [bot] suffix REST gives an app author.
-      | ((try ({head: {ref: $p.headRefName},
+      | ($p.baseRefName == $refresh_base and (try ({head: {ref: $p.headRefName},
                    user: ($p.author | if type == "object"
                      then {login: (if .__typename == "Bot" then "\(.login)[bot]" else .login end), type: .__typename}
                      else null end)} | refresh_identity) catch false) == true) as $refresh
@@ -491,6 +541,8 @@ def page_of($n): try .data.repository["p\($n)"] catch null;
        else {n: $n, p: (if ($pages | length) == 1 then $pages[0] | page_of($n) else null end), repository: $pages[0].data.repository} end]
    end) as $prs
 | if $prs == null then "global\twatch-list-malformed"
+  else (if $refresh_base == "" and $read == "ok" then refresh_settings($pages[0].data.repository) else "" end) as $policy
+  | if $policy != "" then $policy
   else [$prs[] | . as $e
     | if $e.unread then [finding($e.n; "--------"; "error"; "could not read PR #\($e.n)")]
       else reduce_pr($e.n; $e.p;
@@ -505,12 +557,14 @@ def page_of($n): try .data.repository["p\($n)"] catch null;
     else "exit\t\(if any($all[]; .kind == "error") then 2 elif ($all | length) > 0 then 1 else 0 end)",
       ($all[] | "\(.n)\t\(.head)\t\(.kind)\t\(.detail)")
     end
-  end'
+  end end'
 
 # A PR whose threads run past a page gets its next page in one request shared
 # by every such PR, so a pass grows with the deepest thread history, not with
 # the PR count.
 rounds=()
+refresh_base=""
+refresh_policy=""
 reduction_input() {
   # gh can return full shared pages larger than the OS argument limit.
   # Native GraphQL documents have no _watch_round field; the marker binds
@@ -526,6 +580,8 @@ while :; do
   reduced="$(reduction_input | jq -nr --arg mode "$mode" --arg numbers "$PR_ARGS" --arg read "$main_read" \
       --arg state_fields "$PR_STATE_FIELDS" \
       --arg queue_fields "$QUEUE_FIELDS" \
+      --argjson policy_requested "$policy_requested" --arg refresh_base "$refresh_base" \
+      --arg refresh_branch "${refresh_policy%%$'\n'*}" --arg refresh_author "${refresh_policy#*$'\n'}" \
       --arg owner "$owner" --arg name "$name" --argjson now "$now" --argjson wait "$AWAITING_AFTER" \
       "def refresh_identity: $REFRESH_IDENTITY_JQ; $REDUCE_JQ")" || {
     watch_message watch-reduce-failed "$GH_REPO" "::error::pr-watch: the reduction failed" >&2
@@ -533,6 +589,15 @@ while :; do
   }
   control="${reduced%%$'\n'*}"
   case "$control" in
+    policy$'\t'*)
+      refresh_base="${control#policy$'\t'}"
+      files="${reduced#*$'\n'}"
+      refresh_policy="$(watch_refresh_policy "${files%%$'\x1e'*}" "${files#*$'\x1e'}")" || {
+        watch_message watch-refresh-settings-unreadable "$GH_REPO" 'Could not parse the consumer refresh identity.' >&2
+        exit 2
+      }
+      continue
+      ;;
     walk$'\t'*) request="${control#walk$'\t'}" ;;
     *) break ;;
   esac
@@ -546,6 +611,10 @@ case "$control" in
   exit$'\t'[012]) ;;
   global$'\t'watch-list-malformed)
     watch_message watch-list-malformed "$GH_REPO" "::error::pr-watch: open-PR listing pages are malformed (broken read or a row without a number)" >&2
+    exit 2
+    ;;
+  global$'\t'watch-refresh-settings-unreadable$'\t'*)
+    watch_message watch-refresh-settings-unreadable "$GH_REPO" "Could not read the consumer refresh identity (${control##*$'\t'})." >&2
     exit 2
     ;;
   *)
