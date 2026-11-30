@@ -25,9 +25,10 @@ For a cross-team relation:
 2. Confirm `credential: "app-token"` with `auth-check`.
 3. Check that the actor can access both teams.
 
-For a blocker tracked in Linear, `issues block --by ITEM` requires the blocking relation and attempts to post a comment. The command can succeed if the comment fails. For an external blocker such as a vendor or license, use the `blocked` label and a comment.
+For a blocker tracked in Linear, `issues block --by ITEM` requires the blocking relation and attempts to post a comment. The command can succeed if the comment fails. For an external blocker such as a vendor or license, use the label from `.labels.blocked` in `workflow-roles` and a comment. `issues unblock` removes that label.
 
-- Blocking relations may connect issues with the same direct parent, two top-level issues, or a blocked leaf to an issue outside its ancestors.
+- Under the default `LINEAR_BLOCKING_POLICY=planning`, blocking relations may connect issues with the same direct parent, two top-level issues, or a blocked leaf to an issue outside its ancestors.
+- Set `LINEAR_BLOCKING_POLICY=ancestry` to allow cross-parent dependencies, including when the blocked issue has children.
 - An ancestor/descendant pair is refused at any depth. Use `--related` for traceability.
 - The two issues need not share a project.
 
@@ -37,11 +38,11 @@ A blocking relation pointing at a Done or Canceled issue is **satisfied history,
 - Audits must never classify it as stale.
 - The only legitimate audit output for a completed-blocker relation is a scheduling signal ("gates cleared, ready to schedule").
 - `issues remove-relation` refuses such a relation before any write, with one `linear: refused=completed-blocker` line.
-- Its `--peer-rule-violation` route, the project-management skill's tpm-audit structural repair, removes one only when the pair breaks the blocking-level rule above.
+- The project-management skill's tpm-audit structural repair, `--peer-rule-violation`, removes one only when the pair breaks the planning policy.
 
 Normalized issue lists, gets and their `children` rows, bulk gets, relation reads, and session status keep each blocking relation in `blocked_by`. They list only nonterminal blockers in `blocked_by_open`.
 
-Safe gets and their `children` rows, safe lists and the `owed` selection also carry `blocked_by_launch`. A Verifying blocker drops out of this field unless it is a projected owner ask. A projected owner ask holds the launch through Verifying.
+Safe and compact issue gets and lists, safe child rows, and the `owed` selection carry `blocked_by_launch`. A blocker in the verifying role drops out of this field unless it is a projected owner ask. A projected owner ask holds the launch through Verifying.
 
 ## Owner ask issues
 
@@ -55,8 +56,8 @@ Call `linear.sh owner-ask --help` for the adapter operations. `comments owner-qu
 
 What each option accepts: `issues --help`.
 
-- Resolve state names from `statuses list` for the issue's team.
-- Verifying is a started state after In Review.
+- Resolve literal state names from `statuses list` for the issue's team or use the configured [workflow roles](../SKILL.md#workflow-roles).
+- The verifying role names a started state after review.
 
 A **name** selects one project on `issues create` / `update` / `bulk-update --project`, `projects list-dependencies`, `milestones --project`, and `initiatives add-project` / `remove-project`.
 
@@ -74,7 +75,7 @@ A **name** selects one project on `issues create` / `update` / `bulk-update --pr
 
 - `issues update --labels` and `issues activate --agent` resolve names live against the issue's own team and workspace labels.
 - `--clear-labels` is the only way to empty the set.
-- `agent:*` labels are mutually exclusive, one per issue. `issues activate` applies them with the "In Progress" transition (semantics: `issues --help`).
+- `agent:*` labels are mutually exclusive, one per issue. `issues activate` applies them with the active transition (semantics: `issues --help`).
 - A "labelIds not exclusive child labels" error means two labels from one exclusive group.
 
 `issues activate` and `--assignee`: `issues --help` § Activate Options, Workflow Actions and Create Options.

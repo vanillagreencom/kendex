@@ -111,7 +111,14 @@ The transport retries a rate refusal, a 5xx query or download, or an unanswered 
 - The `--team` filter of `issues list`, `projects list` and `labels list` takes a key or name too.
 - Run `auth-check --strict` before the first mutation that needs a configured team in a project.
 
-An issue write outside `LINEAR_TEAM` refuses before any write with `linear: refused=cross-team ... route=peer-mail`. Its `fix=` line names where the work goes.
+The default `LINEAR_ISSUE_TEAM_POLICY=bound` refuses issue writes outside the configured team with `linear: refused=cross-team ... route=peer-mail`. The `workspace` policy resolves the issue or create target in the credential's workspace and lets Linear authorize the write.
+
+## Workflow roles
+
+Set the lifecycle state and workflow label names in `kendex.settings.toml` under `[env]`. [The settings example](kendex.settings.toml.example) lists the defaults.
+
+- `linear.sh workflow-roles` prints the configured `states` and `labels` maps without a tracker request. Use the mapped names with literal-name options.
+- Issue reads keep Linear's display names and state types.
 
 ## Issue Creation Routing
 

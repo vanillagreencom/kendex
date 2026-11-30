@@ -35,6 +35,7 @@ Resources:
   auth-check      Credential, actor and team preflight (--strict fails with no team)
   auth-mint       Mint app token JSON from the client pair without writing files
   done-when       Parse a description's Done-when checklist (parse); reads nothing
+  workflow-roles  Read this project's Linear state and label role names
   journal         Opt-in bounded attempt metadata (start, stop, read)
 
 Every read goes to Linear's API as it runs, except that a read given
@@ -91,11 +92,12 @@ Environment:
                   bypass app selection or refusal of an incomplete app pair.
   LINEAR_TEAM     Target for writes that need a configured team; no default.
                   Set it in kendex.settings.toml [env] (committed, non-secret).
-                  Existing-issue writes use the issue team, and an issue
+                  Under the default bound issue policy, an issue
                   create, field change, archive or trash outside this team
                   is refused (comments, relations and reads are not). With no
                   team, other writes refuse and reads run without a team
                   filter.
+                  See the settings example for workspace issue policy.
                   Only issues/projects/cycles/
                   labels create, labels audit, projects audit, cycles list
                   and statuses list/get take --team <key-or-name> as a
@@ -128,6 +130,12 @@ case "$resource" in
 esac
 
 case "$resource" in
+    workflow-roles)
+        [[ $# -eq 0 ]] || { echo 'Usage: linear.sh workflow-roles' >&2; exit 1; }
+        LINEAR_SKIP_API_KEY_RESOLUTION=1
+        source "$SCRIPT_DIR/lib/common.sh"
+        linear_workflow_roles
+        ;;
     journal)
         LINEAR_SKIP_API_KEY_RESOLUTION=1
         source "$SCRIPT_DIR/lib/common.sh"

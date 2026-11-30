@@ -2,7 +2,7 @@
 
 Multi-step procedures built from the `linear` skill's commands. Command syntax is in `SKILL.md`.
 
-Every state change that reflects a decision (cancel, absorb, rescope, reparent, reprioritize) gets a comment recording why in the same step.
+Every state change that reflects a decision (cancel, absorb, rescope, reparent, reprioritize) gets a comment recording why in the same step. Resolve the state roles through `scripts/linear.sh workflow-roles` before passing names to `--state`.
 
 ## State Transitions
 
@@ -25,7 +25,7 @@ Cancel, duplicate, and absorb first disposition every open descendant, including
 7. Cancel a child only with independent authorization for that child.
    - Record its reason.
    - Resolve its descendants first.
-8. After the descendants are detached or terminal, use `comments create` + `issues update --state "Canceled"` on the parent.
+8. After the descendants are detached or terminal, use `comments create` + `issues update --state "[CANCELED_STATE]"` on the parent.
 9. Name the surviving issue in the comment on both sides of an absorb.
 
 ## Quota Holds
@@ -134,7 +134,7 @@ To make the change:
 ## Bulk and Cycle Assignment
 
 ```bash
-scripts/linear.sh issues bulk-update [ID_1] [ID_2] --cycle [CYCLE_ID] --state "Todo"
+scripts/linear.sh issues bulk-update [ID_1] [ID_2] --cycle [CYCLE_ID] --state "[TODO_STATE]"
 ```
 
 When a child's state or cycle changes:
@@ -157,7 +157,7 @@ scripts/linear.sh initiatives update [INITIATIVE_ID] --status Active
 
 ```bash
 scripts/linear.sh issues create \
-  --state "Backlog" \
+  --state "[BACKLOG_STATE]" \
   --title "[TITLE]" --project "[TARGET_PROJECT]" --labels "[VALIDATED_LABELS]" \
   --priority [PRIORITY] --estimate [ESTIMATE] --description-file [PATH]
 ```

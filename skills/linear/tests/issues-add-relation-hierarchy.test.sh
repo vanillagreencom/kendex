@@ -112,6 +112,7 @@ run_add_relation() {
   env -i HOME="$TMP_ROOT" PATH="$TMP_ROOT/bin:$PATH" \
     LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=TestTeam \
     FIXTURE_PROJECT_A="$FIXTURE_PROJECT_A" FIXTURE_PROJECT_B="$FIXTURE_PROJECT_B" \
+    LINEAR_BLOCKING_POLICY="${LINEAR_BLOCKING_POLICY:-planning}" \
     CURL_PAYLOAD_LOG="$payload_log" \
     "$BASH" "$TMP_ROOT/.agents/skills/linear/scripts/linear.sh" issues add-relation "$@"
 }
@@ -184,6 +185,9 @@ assert "blocking query reads child status and nested ancestry" \
   jq -s -e '[.[] | select(.query | contains("ValidateBlocking")) | .query] | all(.[]; contains("children(first: 1,") and contains("pageInfo { hasNextPage }") and contains("parent { identifier parent {"))' "$TMP_ROOT/payloads.jsonl" >/dev/null
 reject "cross-bundle container (CC-766 --blocks CC-769)" CC-766 --blocks CC-769
 assert "cross-bundle container: level category" jq -e '.error | startswith("Blocking-level violation:")' "$TMP_ROOT/err" >/dev/null
+LINEAR_BLOCKING_POLICY=ancestry accept "ancestry policy allows a cross-bundle container" "766>769" CC-766 --blocks CC-769
+LINEAR_BLOCKING_POLICY=ancestry reject "ancestry policy still refuses a grandparent" CC-766 --blocks CC-761
+assert "ancestry policy retains the ancestor category" jq -e '.error | startswith("Hierarchy violation:")' "$TMP_ROOT/err" >/dev/null
 reject "archived-child container" CC-766 --blocks CC-792
 assert "archived-child container: level category" jq -e '.error | startswith("Blocking-level violation:")' "$TMP_ROOT/err" >/dev/null
 

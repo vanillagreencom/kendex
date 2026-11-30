@@ -124,6 +124,23 @@ assert_issue "live bundle child filters by state type" "$live_bundle" '.children
 assert_jq "live bundle root names launch blockers" "$live_bundle" '.blocked_by_launch == ["KEN-2"]'
 assert_jq "live bundle child names launch blockers" "$live_bundle" '.children[0].blocked_by_launch == ["KEN-2"]'
 
+renamed_launch_blockers() {
+  local main="$main" bundle live
+  main="$(jq -c '.inverseRelations.nodes[0].issue.state.name = "Post-release check"' <<<"$main")"
+  bundle="$(jq -c --argjson child "$child" '.children.nodes = [$child]' <<<"$main")"
+  live="$(LINEAR_STATE_VERIFYING='Post-release check' run_live issues get KEN-1 --format=safe)"
+  assert_jq "renamed verification is open and clears launch" "$live" \
+    '.blocked_by_open == ["KEN-2"] and .blocked_by_launch == []'
+  live="$(LINEAR_STATE_VERIFYING='Post-release check' run_live issues list --format=compact)"
+  assert_jq "compact launch also clears renamed verification" "$live" \
+    '.[0] | .blocked_by_open == ["KEN-2"] and .blocked_by_launch == []'
+  bundle="$(jq -c '.inverseRelations.nodes[0].issue.description = "<!-- kendex-owner-ask: issue-2 -->"' <<<"$bundle")"
+  live="$(LINEAR_STATE_VERIFYING='Post-release check' run_live issues get KEN-1 --format=safe)"
+  assert_jq "a projected owner ask in renamed verification still holds launch" "$live" \
+    '.blocked_by_launch == ["KEN-2"]'
+}
+renamed_launch_blockers
+
 live_relations="$(run_live issues list-relations KEN-1 --format=safe)"
 assert_jq "live relations keep history and filter open blockers" "$live_relations" \
   '[.blocked_by[].id] == ["KEN-2", "KEN-3", "KEN-4"] and [.blocked_by_open[].id] == ["KEN-2"]'

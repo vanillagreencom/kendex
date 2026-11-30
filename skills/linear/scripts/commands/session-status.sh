@@ -186,18 +186,23 @@ get_session_status() {
     local all_cycles_page
     all_cycles_page=$(graphql_pages "$cycles_query" "$(jq -c '{filter: .}' <<<"$cycle_filter")" cycles) || return 1
 
+    local roles active_states
+    roles=$(linear_workflow_roles) || return 1
+    active_states=$(jq -c '.states | [.backlog, .todo, .active, .review]' <<<"$roles") || return 1
     local started_ids project_issues research_issues blocked_issues review_children review_parents descendants all_issues
     started_ids=$(jq -c '[.[] | select(.state == "started") | .id]' <<<"$all_projects") || return 1
     project_issues='[]'
     if [[ "$started_ids" != "[]" ]]; then
-        project_issues=$(session_issues "$(jq -c '{project: {id: {in: .}},
-            state: {name: {in: ["Backlog", "Todo", "In Progress", "In Review"]}}}' <<<"$started_ids")") || return 1
+        project_issues=$(session_issues "$(jq -c --argjson states "$active_states" '{project: {id: {in: .}},
+            state: {name: {in: $states}}}' <<<"$started_ids")") || return 1
     fi
-    research_issues=$(session_issues "$(jq -cn --arg date "$research_date" '{labels: {name: {eq: "research"}},
+    research_issues=$(session_issues "$(jq -cn --arg date "$research_date" --arg research "$LINEAR_LABEL_RESEARCH" '{labels: {name: {eq: $research}},
         state: {type: {eq: "completed"}}, updatedAt: {gte: $date}}')") || return 1
     blocked_issues=$(session_issues_by_id "$(jq -c '[.[].relations.nodes[] | select(.type == "blocks") | .relatedIssue.id] | unique' \
         <<<"$research_issues")") || return 1
-    review_children=$(session_issues '{"parent": {"state": {"name": {"eq": "In Review"}}}, "state": {"type": {"nin": ["completed", "canceled"]}}}') || return 1
+    review_children=$(session_issues "$(jq -cn --arg review "$LINEAR_STATE_REVIEW" '
+        {parent: {state: {name: {eq: $review}}}, state: {type: {nin: ["completed", "canceled"]}}}
+    ')") || return 1
     review_parents=$(session_issues_by_id "$(jq -c '[.[].parent.id] | unique' <<<"$review_children")") || return 1
     descendants=$(session_descendants "$(jq -cs 'add | map(.id) | unique' <<<"$project_issues"$'\n'"$review_children")") || return 1
     all_issues=$(jq -cs 'add | unique_by(.id)' \
@@ -240,13 +245,13 @@ get_session_status() {
     # --- Active projects (was Q3) ---
     # All started projects with dependencies, sorted by priority (urgent first, none last)
     local projects_json
-    projects_json=$(jq '[.[] | select(.state == "started") | {
+    projects_json=$(jq --arg perpetual "$LINEAR_LABEL_PERPETUAL" '[.[] | select(.state == "started") | {
         id: .id,
         name: .name,
         state: .state,
         priority: (.priority // 0),
         progress: (.progress // 0),
-        perpetual: ([(.labels.nodes // [])[] | .name] | any(. == "perpetual")),
+        perpetual: ([(.labels.nodes // [])[] | .name] | any(. == $perpetual)),
         blocked_by: [
             (.relations.nodes // [])[] |
             select(.type == "dependency") |
@@ -325,8 +330,10 @@ get_session_status() {
     if [[ -n "$project_ids" ]]; then
         # The issue set and the project list arrive on stdin, not as arguments:
         # either can outgrow one argument's size limit.
-        issues_json=$(jq -s --arg pids "$project_ids" "$ISSUE_RELATION_JQ"'
+        issues_json=$(jq -s --arg pids "$project_ids" --argjson roles "$roles" \
+            --argjson active_states "$active_states" "$ISSUE_RELATION_JQ"'
             .[1] as $projects | .[0] |
+            $roles.states as $states | $roles.labels.research as $research |
             # Build project ID set, name lookup, and priority lookup
             ($pids | split(",")) as $pid_list |
             ([($projects // [])[] | {(.id): .name}] | add // {}) as $project_names |
@@ -336,7 +343,7 @@ get_session_status() {
             # Filter to issues in any started project, active states
             [.[] |
                 select(.project.id as $pid | $pid_list | any(. == $pid)) |
-                select(.state.name == "Backlog" or .state.name == "Todo" or .state.name == "In Progress" or .state.name == "In Review")
+                select(.state.name | IN($active_states[]))
             ] as $project_issues |
 
             # Load all issues for children lookup
@@ -397,44 +404,44 @@ get_session_status() {
                 actionable: [$project_issues[] |
                     select(is_sub_issue | not) |
                     select(is_blocked | not) |
-                    select(.state.name == "Todo") |
-                    select(has_label("research") | not) |
+                    select(.state.name == $states.todo) |
+                    select(has_label($research) | not) |
                     select(has_label("agent:human") | not) |
                     format_issue
                 ] | sort_by(.project_priority, .priority),
 
                 in_progress: [$project_issues[] |
                     select(is_sub_issue | not) |
-                    select(.state.name == "In Progress") |
-                    select(has_label("research") | not) |
+                    select(.state.name == $states.active) |
+                    select(has_label($research) | not) |
                     select(has_label("agent:human") | not) |
                     format_issue
                 ] | sort_by(.priority),
 
                 research_pending: [$project_issues[] |
-                    select(has_label("research")) |
-                    select(.state.name == "Todo" or .state.name == "Backlog") |
+                    select(has_label($research)) |
+                    select(.state.name | IN($states.todo, $states.backlog)) |
                     format_research
                 ] | sort_by(.priority),
 
                 research_ready: [$project_issues[] |
-                    select(has_label("research")) |
-                    select(.state.name == "In Progress" or .state.name == "In Review") |
+                    select(has_label($research)) |
+                    select(.state.name | IN($states.active, $states.review)) |
                     format_research
                 ] | sort_by(.priority),
 
                 backlog: [$project_issues[] |
                     select(is_sub_issue | not) |
                     select(is_blocked | not) |
-                    select(.state.name == "Backlog") |
-                    select(has_label("research") | not) |
+                    select(.state.name == $states.backlog) |
+                    select(has_label($research) | not) |
                     format_issue
                 ] | sort_by(.priority),
 
                 blocked: [$project_issues[] |
                     select(is_sub_issue | not) |
                     select(is_blocked) |
-                    select(has_label("research") | not) |
+                    select(has_label($research) | not) |
                     format_issue
                 ] | sort_by(.priority)
             }
@@ -443,7 +450,7 @@ get_session_status() {
 
     # --- PR blockers (was Q5) ---
     local pr_blockers_json
-    pr_blockers_json=$(jq '
+    pr_blockers_json=$(jq --arg review "$LINEAR_STATE_REVIEW" --arg verifying "$LINEAR_STATE_VERIFYING" '
         . as $all |
 
         # Recursive children from the merged read
@@ -469,8 +476,8 @@ get_session_status() {
             # Find the parent among the issues read to check its state
             .parent.identifier as $parent_id |
             ($all[] | select(.identifier == $parent_id)) as $parent_issue |
-            select($parent_issue.state.name == "In Review") |
-            select(.state.name != "In Review" and .state.name != "Verifying") |
+            select($parent_issue.state.name == $review) |
+            select(.state.name | IN($review, $verifying) | not) |
             {
                 id: .identifier,
                 title,
@@ -481,7 +488,7 @@ get_session_status() {
                 parent_title: ($parent_issue.title // ""),
                 children: (
                     children_flat(0) |
-                    [.[] | select(.state_type != "completed" and .state_type != "canceled" and .state != "Verifying")]
+                    [.[] | select(.state_type != "completed" and .state_type != "canceled" and .state != $verifying)]
                 )
             }
         ]

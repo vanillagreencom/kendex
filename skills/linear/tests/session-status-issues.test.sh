@@ -44,6 +44,10 @@ config=$(cat)
 payload=$(sed -n 's/^data = //p' <<<"$config" | jq -r)
 jq -c '.variables' <<<"$payload" >>"$CALLS"
 jq -cj '
+def names:
+    if $ENV.RENAMED_FIXTURE == "1" then
+        {todo: "Ready, queued", research: "Discovery", review: "Peer check", verifying: "Post-release check", perpetual: "Standing"}
+    else {todo: "Todo", research: "research", review: "In Review", verifying: "Verifying", perpetual: "perpetual"} end;
 def closed: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: []};
 def issue($id; $state; $type; $labels; $extra): {id: ("uuid-" + $id), identifier: $id, title: $id, description: "",
     url: "", priority: 2, state: {name: $state, type: $type},
@@ -51,28 +55,28 @@ def issue($id; $state; $type; $labels; $extra): {id: ("uuid-" + $id), identifier
     project: {id: "p1", name: "Project"}, cycle: null, parent: null, archivedAt: null, trashed: null,
     relations: closed, inverseRelations: closed} + $extra;
 def page($rows): {pageInfo: {hasNextPage: false, endCursor: null}, nodes: $rows};
-def research: {labels: {name: {eq: "research"}}, state: {type: {eq: "completed"}},
+def research: {labels: {name: {eq: names.research}}, state: {type: {eq: "completed"}},
     updatedAt: {gte: "2026-09-14T12:00:00.000Z"}};
 .query as $q | .variables.filter as $f | ($q | test("includeArchived: *true")) as $archived | (
 if ($q | test("SessionProjects")) then {data: {projects: page([{id: "p1", name: "Project", description: "", state: "started",
-    progress: 0, priority: 1, sortOrder: 1, labels: closed, relations: closed, inverseRelations: closed}])}}
+    progress: 0, priority: 1, sortOrder: 1, labels: page([{name: names.perpetual}]), relations: closed, inverseRelations: closed}])}}
 elif ($q | test("SessionCycles")) then {data: {cycles: page([])}}
 elif ($f.project != null) then {data: {issues: page([
-    issue("KEN-1"; "Todo"; "unstarted"; ["agent:runtime"]; {}),
+    issue("KEN-1"; names.todo; "unstarted"; ["agent:runtime"]; {}),
     issue("KEN-2"; "Todo"; "unstarted"; ["agent:runtime"]; {archivedAt: "2026-10-01T00:00:00.000Z", trashed: true})])}}
 elif ($f == research) then {data: {issues: page([
-    issue("KEN-3"; "Done"; "completed"; ["research"]; {project: null}),
+    issue("KEN-3"; "Done"; "completed"; [names.research]; {project: null}),
     issue("KEN-4"; "Done"; "completed"; ["research"]; {project: null, archivedAt: "2026-10-01T00:00:00.000Z"})])}}
-elif ($f.parent.state != null) then {data: {issues: page([
+elif ($f.parent.state.name.eq == names.review) then {data: {issues: page([
     issue("KEN-5"; "Todo"; "unstarted"; []; {project: null, parent: {id: "uuid-KEN-7", identifier: "KEN-7", title: "KEN-7"}}),
-    issue("KEN-8"; "Verifying"; "started"; []; {project: null, parent: {id: "uuid-KEN-7", identifier: "KEN-7", title: "KEN-7"}}),
+    issue("KEN-8"; names.verifying; "started"; []; {project: null, parent: {id: "uuid-KEN-7", identifier: "KEN-7", title: "KEN-7"}}),
     issue("KEN-6"; "Todo"; "unstarted"; []; {project: null, parent: {id: "uuid-KEN-7", identifier: "KEN-7", title: "KEN-7"},
         archivedAt: "2026-10-01T00:00:00.000Z", trashed: true})])}}
 elif ($f.parent.id != null) then {data: {issues: page([
     $f.parent.id.in[] | select(. == "uuid-KEN-5")
-    | issue("KEN-9"; "Verifying"; "started"; []; {project: null, parent: {id: "uuid-KEN-5", identifier: "KEN-5", title: "KEN-5"}})])}}
+    | issue("KEN-9"; names.verifying; "started"; []; {project: null, parent: {id: "uuid-KEN-5", identifier: "KEN-5", title: "KEN-5"}})])}}
 elif ($f.id != null) then {data: {issues: page([$f.id.in[] | select(. == "uuid-KEN-7")
-    | issue("KEN-7"; "In Review"; "started"; []; {project: null})])}}
+    | issue("KEN-7"; names.review; "started"; []; {project: null})])}}
 else {data: {issues: page([])}} end)
 | .data |= map_values(.nodes |= map(select(.archivedAt == null or $archived) | del(.archivedAt, .trashed)))' <<<"$payload"
 printf '___HTTP_CODE___200'
@@ -97,3 +101,33 @@ assert_jq "a trashed pending child is left out of pr_blockers" "$out" '[.pr_bloc
 
 assert_jq "Verifying is absent from development blocker items" "$out" '[.pr_blockers[].id] | index("KEN-8") == null'
 assert_jq "Verifying is absent from development blocker child work" "$out" '[.pr_blockers[].children[].id] | index("KEN-9") == null'
+
+cat >"$TMP_ROOT/kendex.settings.toml" <<'TOML'
+[env]
+LINEAR_STATE_TODO = "Ready, queued"
+LINEAR_STATE_REVIEW = "Peer check"
+LINEAR_STATE_VERIFYING = "Post-release check"
+LINEAR_LABEL_RESEARCH = "Discovery"
+LINEAR_LABEL_PERPETUAL = "Standing"
+TOML
+
+: >"$TMP_ROOT/calls"
+rc=0
+out=$(cd -- "$TMP_ROOT" && env -i PATH="$TMP_ROOT/bin:$PATH" HOME="$TMP_ROOT" LINEAR_API_KEY_OVERRIDE=test-key \
+    CALLS="$TMP_ROOT/calls" RENAMED_FIXTURE=1 "$BASH" .agents/skills/linear/scripts/linear.sh session-status --research-days 14 \
+    2>"$TMP_ROOT/err") || rc=$?
+assert_eq "session-status with renamed roles succeeds" "$rc" 0
+assert_jq "the live filters use the renamed state and label names" "$(jq -cs . "$TMP_ROOT/calls")" '
+    any(.[]; .filter.state.name.in == ["Backlog", "Ready, queued", "In Progress", "Peer check"]) and
+    any(.[]; .filter.labels.name.eq == "Discovery") and
+    any(.[]; .filter.parent.state.name.eq == "Peer check")'
+assert_jq "renamed roles classify actionable work, research, projects and review blockers" "$out" '
+    [.issues.actionable[].id] == ["KEN-1"] and .research.count == 1 and
+    [.projects[] | select(.perpetual) | .id] == ["p1"] and
+    [.pr_blockers[].id] == ["KEN-5"] and [.pr_blockers[].children[]] == []'
+
+roles=$(cd -- "$TMP_ROOT" && env -i PATH="$TMP_ROOT/bin:$PATH" HOME="$TMP_ROOT" \
+    "$BASH" .agents/skills/linear/scripts/linear.sh workflow-roles)
+assert_jq "workflow-roles reports the configured names without tracker credentials" "$roles" '
+    .states.todo == "Ready, queued" and .states.review == "Peer check" and
+    .labels.research == "Discovery" and .labels.perpetual == "Standing"'

@@ -68,7 +68,8 @@ jq -cj --arg alias_team "${ALIAS_TEAM:?}" '
        projectMilestone: null, cycle: null, parent: null, team: $i.team, priority: 3, estimate: null,
        sortOrder: 1.0, createdAt: "2026-10-05T00:00:00Z", updatedAt: "2026-10-05T00:00:00Z",
        archivedAt: null, trashed: null,
-       labels: page(if $i.identifier == "KEN-1" then [{name: "skills"}] else [] end),
+       labels: page(if $i.identifier == "KEN-1" then [{name: "skills"}] +
+         (if $ENV.BLOCKED_FIXTURE == "1" then [{name: "External wait"}] else [] end) else [] end),
        children: page([]), comments: page([]),
        relations: page([{id: "a7b6c5d4-e3f2-4a1b-9c0d-8e7f6a5b4c3d", type: "related",
          relatedIssue: {id: "x", identifier: (if $i.identifier == "KEN-1" then "VGS-1" else "KEN-1" end),
@@ -116,7 +117,8 @@ run() {
   fi
   : >"$CURL_LOG"
   (cd -- "$PROJECT" && env -i HOME="$TMP_ROOT" PATH="$PROJECT/bin:$PATH" \
-    ALIAS_TEAM="$alias_team" LINEAR_API_KEY_OVERRIDE=stub KENDEX_USER_EMAIL= LINEAR_REQUIRE_REACH= CURL_LOG="$CURL_LOG" \
+    ALIAS_TEAM="$alias_team" LINEAR_ISSUE_TEAM_POLICY="${LINEAR_ISSUE_TEAM_POLICY:-bound}" LINEAR_API_KEY_OVERRIDE=stub KENDEX_USER_EMAIL= LINEAR_REQUIRE_REACH= CURL_LOG="$CURL_LOG" \
+    LINEAR_LABEL_BLOCKED="${LINEAR_LABEL_BLOCKED:-}" BLOCKED_FIXTURE="${BLOCKED_FIXTURE:-}" LINEAR_STATE_ACTIVE="${LINEAR_STATE_ACTIVE:-}" \
     "$BASH" "$LINEAR" "$@") >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
   writes=$(jq -r 'select(.query | test("^\\s*mutation")) | .query | capture("\\{\\s*(?<f>[A-Za-z]+)").f' "$CURL_LOG" | paste -sd, -)
   guard=$(grep -m1 -E '^linear: (refused=cross-team|cross-team-guard=)' "$TMP_ROOT/err" || true)
@@ -205,6 +207,32 @@ while IFS='|' read -r label team calls args rc writes guard alias_team; do
   assert_eq "$label" "$(run "$team" "$calls" "$alias_team" "${argv[@]}")" "$expected"
   [[ -z "$cause" ]] || assert_file_contains "$label" "$TMP_ROOT/err" "$cause"
 done <<<"$ROWS"
+
+assert_eq "workspace policy allows an explicit foreign team create" \
+  "$(LINEAR_ISSUE_TEAM_POLICY=workspace run KEN - OTHER issues create --team vsys --title t)" \
+  'rc=0 calls=- writes=issueCreate guard=-'
+assert "the allowed create targets the resolved team" jq -se --arg id "$VGS_TEAM_UUID" \
+  'any(.[]; (.query | contains("mutation")) and .variables.input.teamId == $id)' "$CURL_LOG"
+assert_eq "workspace policy allows a write to a moved issue" \
+  "$(LINEAR_ISSUE_TEAM_POLICY=workspace run OWN - OTHER issues update OWN-7 --title t)" \
+  'rc=0 calls=- writes=issueUpdate guard=-'
+assert_eq "workspace policy still refuses an unread issue team before mutation" \
+  "$(LINEAR_ISSUE_TEAM_POLICY=workspace run KEN - OTHER issues update DEAD-7 --title t)" \
+  'rc=1 calls=- writes=- guard=linear: refused=cross-team-unread action=update issue=DEAD-7'
+
+assert_eq "activation writes with the renamed active role" \
+  "$(LINEAR_STATE_ACTIVE=Building run KEN - OTHER issues activate KEN-1)" \
+  'rc=0 calls=- writes=issueUpdate guard=-'
+assert "activation resolves the mapped name within the issue team" jq -se --arg team "$KEN_TEAM_UUID" '
+  [.[] | select(.query | contains("workflowStates(filter:")) | .variables | {name, teamId}]
+  == [{name: "Building", teamId: $team}]' "$CURL_LOG"
+
+assert_eq "unblock removes the renamed blocked role and posts a comment" \
+  "$(LINEAR_LABEL_BLOCKED='External wait' BLOCKED_FIXTURE=1 run KEN - OTHER issues unblock KEN-1)" \
+  'rc=0 calls=- writes=issueUpdate,commentCreate guard=-'
+assert "unblock only resolves and writes the label left on the issue" jq -se '
+  [.[] | select(.query | contains("issueLabels(filter:")) | .variables.name] == ["skills"] and
+  any(.[]; (.query | contains("issueUpdate")) and .variables.input.labelIds == ["label-uuid"])' "$CURL_LOG"
 
 assert_eq "blocking writes only a relation and a comment, preserving labels" \
   "$(run KEN - OTHER issues block "$KEN_UUID" --by VGS-1)" \

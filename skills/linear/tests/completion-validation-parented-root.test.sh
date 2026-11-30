@@ -63,6 +63,14 @@ assert_result "case2 parented root In Progress" true  true  "CC-R1" "In Progress
 assert_result "case2 parented root Backlog"     false false "CC-R1" "Backlog"     "CC-PARENT" "true" "session-root"
 assert_result "case2 parented root Todo"        false false "CC-R1" "Todo"        "CC-PARENT" "true" "session-root"
 
+renamed_completion_states() {
+    local LINEAR_STATE_ACTIVE=Building LINEAR_STATE_REVIEW='Peer check' LINEAR_STATE_DONE=Shipped
+    assert_result "renamed review accepts a parented session root" true true CC-R1 "Peer check" CC-PARENT true session-root started
+    assert_result "the former review name cannot pass" false false CC-R1 "In Review" CC-PARENT true session-root started
+    assert_result "a container child can finish in the renamed state" true true CC-R1 Shipped CC-PARENT true container-child completed
+}
+renamed_completion_states
+
 # --- Case 3: managed session-root issue WITHOUT a parent ---
 assert_result "case3 standalone root In Progress" true  true  "CC-R2" "In Progress" "" "true" "session-root"
 assert_result "case3 standalone root In Review"   true  true  "CC-R2" "In Review"   "" "true" "session-root"

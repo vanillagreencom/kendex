@@ -84,6 +84,10 @@ linear_settings_names=(
     LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET LINEAR_FORMAT LINEAR_JOURNAL_DIR
     LINEAR_OWNER_ASK_TEAM LINEAR_OWNER_ASK_PROJECT ORCH_OWNER_EMAIL
     LINEAR_REQUIRE_REACH LINEAR_RETRY_BASE_DELAY
+    LINEAR_STATE_BACKLOG LINEAR_STATE_TODO LINEAR_STATE_ACTIVE LINEAR_STATE_REVIEW
+    LINEAR_STATE_VERIFYING LINEAR_STATE_DONE LINEAR_STATE_CANCELED
+    LINEAR_LABEL_BLOCKED LINEAR_LABEL_RESEARCH LINEAR_LABEL_PERPETUAL
+    LINEAR_ISSUE_TEAM_POLICY LINEAR_BLOCKING_POLICY
     LINEAR_TAXONOMY_FILE LINEAR_TEAM LINEAR_TEAM_PREFIX
 )
 kendex_load_project_env "$PROJECT_ROOT" -- "${linear_settings_names[@]}"
@@ -1226,7 +1230,7 @@ linear_guard_write_action() {
     linear_require_team_target
 }
 
-# Cross-team guard
+# Issue team policy
 # -----------------------------------------------------------------------------
 # Every lane writes with one app token, and Linear lets an app token write in
 # every public team whatever team access the app's settings name, so no
@@ -1234,8 +1238,8 @@ linear_guard_write_action() {
 # issue create, a change to an existing issue's fields, an archive and a trash
 # land only in this checkout's own team (LINEAR_TEAM). Reads, comments and
 # relations are not
-# guarded. No setting turns the guards off; with no LINEAR_TEAM they say they
-# are inactive and let the write through.
+# guarded. The workspace policy leaves write permission to Linear after the
+# provider resolves the target. The default retains the checkout binding.
 
 # This checkout's team as a {id, key, name} node, read once per invocation into
 # LINEAR_OWN_TEAM. Call it in the command's own shell, not `$(...)`.
@@ -1275,13 +1279,17 @@ LINEAR_TEAM_PASSED=" "
 # team's name, and only resolve_team_node refuses that ambiguity.
 # Usage: linear_guard_issue_team ACTION REF... || return 1
 linear_guard_issue_team() {
-    local action="$1" ref team vars result refs=()
+    local action="$1" policy="${LINEAR_ISSUE_TEAM_POLICY:-bound}" ref team vars result refs=()
     shift
     for ref in "$@"; do
         [[ "$LINEAR_TEAM_PASSED" == *" $ref "* ]] || refs+=("$ref")
     done
     [[ ${#refs[@]} -gt 0 ]] || return 0
-    if [[ -z "$DEFAULT_TEAM" ]]; then
+    case "$policy" in
+    bound | workspace) ;;
+    *) echo 'linear: invalid LINEAR_ISSUE_TEAM_POLICY (expected bound or workspace)' >&2; return 1 ;;
+    esac
+    if [[ "$policy" == bound && -z "$DEFAULT_TEAM" ]]; then
         linear_cross_team_inactive "$action"
         LINEAR_TEAM_PASSED+="${refs[*]} "
         return 0
@@ -1295,19 +1303,30 @@ linear_guard_issue_team() {
             echo "The issue's team could not be read (see the previous error), so nothing was written." >&2
             return 1
         fi
-        linear_own_team || return 1
-        if [[ "$team" != "$(jq -r '.key' <<<"$LINEAR_OWN_TEAM")" ]]; then
-            linear_cross_team_refusal "$action" "$team" "$ref"
-            return 1
+        if [[ "$policy" == bound ]]; then
+            linear_own_team || return 1
+            if [[ "$team" != "$(jq -r '.key' <<<"$LINEAR_OWN_TEAM")" ]]; then
+                linear_cross_team_refusal "$action" "$team" "$ref"
+                return 1
+            fi
         fi
         LINEAR_TEAM_PASSED+="$ref "
     done
 }
 
-# Refuse an issue create whose --team names another team than LINEAR_TEAM.
-# Usage: linear_guard_create_team "$explicit_team" || return 1
+# Refuse an issue create outside the selected team policy. Keep the resolved
+# id for the label, state, and issue writes that follow.
 linear_guard_create_team() {
-    local explicit="$1" target
+    local explicit="$1" target policy="${LINEAR_ISSUE_TEAM_POLICY:-bound}"
+    case "$policy" in
+    workspace)
+        target=$(resolve_team_node "$LINEAR_TEAM_TARGET") || return 1
+        LINEAR_TEAM_TARGET=$(jq -er '.id | strings | select(length > 0)' <<<"$target")
+        return
+        ;;
+    bound) ;;
+    *) echo 'linear: invalid LINEAR_ISSUE_TEAM_POLICY (expected bound or workspace)' >&2; return 1 ;;
+    esac
     [[ -n "$explicit" && "$explicit" != "$DEFAULT_TEAM" ]] || return 0
     if [[ -z "$DEFAULT_TEAM" ]]; then
         linear_cross_team_inactive create
@@ -1315,7 +1334,8 @@ linear_guard_create_team() {
     fi
     target=$(resolve_team_node "$explicit") || return 1
     linear_own_team || return 1
-    [[ "$(jq -r '.id' <<<"$target")" == "$(jq -r '.id' <<<"$LINEAR_OWN_TEAM")" ]] && return 0
+    LINEAR_TEAM_TARGET=$(jq -er '.id | strings | select(length > 0)' <<<"$target") || return 1
+    [[ "$LINEAR_TEAM_TARGET" == "$(jq -r '.id' <<<"$LINEAR_OWN_TEAM")" ]] && return 0
     linear_cross_team_refusal create "$(jq -r '.key' <<<"$target")"
     return 1
 }

@@ -46,7 +46,7 @@ Workflow Actions (composite operations for dev):
                  (--include-children-of <ID> for bundles; --container when the
                  target is a container parent closing after its children)
 
-Cross-team guard: with LINEAR_TEAM set, update, bulk-update, activate, block,
+Default bound issue policy: with LINEAR_TEAM set, update, bulk-update, activate, block,
 unblock, complete, archive and trash|delete refuse an issue of another team
 before any write, with
 `linear: refused=cross-team action=<verb> issue=<ID> team=<KEY>
@@ -543,7 +543,6 @@ unset _want_help _skip_value _arg
 
 source "$SCRIPT_DIR/../lib/common.sh"
 source "$SCRIPT_DIR/../lib/attachments.sh"
-source "$SCRIPT_DIR/../lib/issue-validation.sh"
 
 read_description_file() {
     local description_file="$1"
@@ -1573,8 +1572,6 @@ create_issue() {
     # before any API call.
     linear_set_team_target "$team"
     linear_require_team_target || return 1
-    local explicit_team="$team"
-    team="$LINEAR_TEAM_TARGET"
 
     if [ -z "$title" ]; then
         echo '{"error": "Required: --title"}' >&2
@@ -1619,11 +1616,11 @@ create_issue() {
     fi
 
     # The first request: the checks above need none, so they refuse first.
-    linear_guard_create_team "$explicit_team" || return 1
+    linear_guard_create_team "$team" || return 1
 
     # The same team id scopes project names, labels and the issue mutation.
     local team_id
-    team_id=$(resolve_team_id "$team") || return 1
+    team_id=$(resolve_team_id "$LINEAR_TEAM_TARGET") || return 1
 
     # Resolve --project and --milestone BEFORE uploading: each can still
     # refuse — an unknown project, a milestone name with no project, an
@@ -2945,18 +2942,24 @@ add_relation() {
 
     # issue-validation.sh owns the blocking-level rule and the query facts.
     if [ "$relation_type" = "blocks" ]; then
+        local policy="${LINEAR_BLOCKING_POLICY:-planning}" child_fields=""
+        case "$policy" in
+        planning) child_fields="$BLOCKING_CHILD_FIELDS" ;;
+        ancestry) ;;
+        *) echo 'linear: invalid LINEAR_BLOCKING_POLICY (expected planning or ancestry)' >&2; return 1 ;;
+        esac
         local validation_query="
         query ValidateBlocking(\$id1: String!, \$id2: String!) {
             issue1: issue(id: \$id1) { id $BLOCKING_PARENT_FIELDS }
-            issue2: issue(id: \$id2) { id $BLOCKING_PARENT_FIELDS $BLOCKING_CHILD_FIELDS }
+            issue2: issue(id: \$id2) { id $BLOCKING_PARENT_FIELDS $child_fields }
         }"
         local validation_result
         validation_result=$(graphql_query "$validation_query" "{\"id1\": \"$issue_id\", \"id2\": \"$related_issue_uuid\"}") || return 1
 
         local facts nodes
         nodes=$(jq -c '{blocker: .issue1, blocked: .issue2}' <<<"$validation_result") || return 1
-        facts=$(blocking_level_facts "$nodes") || return 1
-        if ! blocking_level_ok "$facts"; then
+        facts=$(blocking_level_facts "$nodes" "$policy") || return 1
+        if ! blocking_level_ok "$facts" "$policy"; then
             local violation_message
             violation_message=$(blocking_level_violation_message "$facts") || return 1
             printf '%s\n' "$violation_message" >&2
@@ -3018,9 +3021,11 @@ refuse_completed_blocker() {
         "$(jq -cn --arg id "$1" '{id: $id}')") || return 1
     blocker=$(jq -r "$ISSUE_RELATION_JQ"'.issueRelation | select(.type == "blocks" and (.issue | issue_is_open | not)) | "blocker=\(.issue.identifier) state=\(.issue.state.name)"' <<<"$relation") || return 1
     [ -n "$blocker" ] || return 0
-    nodes=$(jq -c '.issueRelation | {blocker: .issue, blocked: .relatedIssue}' <<<"$relation") || return 1
-    facts=$(blocking_level_facts "$nodes") || return 1
-    if [ "$2" = "true" ] && ! blocking_level_ok "$facts"; then return 0; fi
+    if [ "$2" = "true" ]; then
+        nodes=$(jq -c '.issueRelation | {blocker: .issue, blocked: .relatedIssue}' <<<"$relation") || return 1
+        facts=$(blocking_level_facts "$nodes" planning) || return 1
+        if ! blocking_level_ok "$facts" planning; then return 0; fi
+    fi
     echo "linear: refused=completed-blocker $blocker section=\"linear references/writes.md § Blocked Label vs Issue Relations\"" >&2
     return 1
 }
@@ -3236,7 +3241,7 @@ activate_issue() {
         return 1
     fi
 
-    local update_args=(--state "In Progress")
+    local update_args=(--state "$LINEAR_STATE_ACTIVE")
     if [ -n "$agent" ]; then
         # Agent labels are exclusive: replace any existing agent:* label and
         # preserve all other labels (--labels replaces the full set).
@@ -3360,7 +3365,7 @@ unblock_issue() {
     local issue_result
     issue_result=$(get_issue "$issue_id" --format=raw)
     local current_labels
-    current_labels=$(echo "$issue_result" | jq -r '[.issue.labels.nodes[].name | select(. != "blocked")] | join(",")')
+    current_labels=$(jq -r --arg blocked "$LINEAR_LABEL_BLOCKED" '[.issue.labels.nodes[].name | select(. != $blocked)] | join(",")' <<<"$issue_result") || return 1
 
     # Update labels (removing blocked)
     local update_result
@@ -3487,7 +3492,7 @@ complete_superseded_issues() {
             return 1
         fi
         disposition_status=0
-        disposition_result=$(update_issue "$superseded_id" --state Canceled) || disposition_status=$?
+        disposition_result=$(update_issue "$superseded_id" --state "$LINEAR_STATE_CANCELED") || disposition_status=$?
         if [ "$disposition_status" -ne 0 ] || ! jq -e '.success == true' <<<"$disposition_result" >/dev/null; then
             jq -cn --arg issue "$superseded_id" --argjson status "$disposition_status" \
                 '{error: "supersession-cancel", operation: "issueUpdate", issue: $issue, exit: $status}' >&2
@@ -3513,7 +3518,7 @@ retry_issue_supersession() {
         return 1
     fi
     complete_superseded_issues "$replacement" "${description%.}" "$identity" || return 1
-    jq -cn --arg issue "$replacement" '{success: true, identifier: $issue, state: "Done"}'
+    jq -cn --arg issue "$replacement" --arg state "$LINEAR_STATE_DONE" '{success: true, identifier: $issue, state: $state}'
 }
 
 # Complete an issue from its checklist and recorded evidence.
@@ -3716,7 +3721,7 @@ complete_issue() {
             return 1
         }
     fi
-    local completion_state
+    local completion_phase completion_state
     local update_args=()
     local done_when_checked=""
     local issue_result description tick missing_count box_count
@@ -3746,14 +3751,19 @@ complete_issue() {
               fix: "Move each box under ## Done when. Issue state unchanged."}' <<<"$tick" >&2
         return 1
     fi
-    completion_state=$(jq -r '.completion_state // ""' <<<"$tick") || return 1
-    if [ -z "$completion_state" ]; then
+    completion_phase=$(jq -r '.completion_state // ""' <<<"$tick") || return 1
+    if [ -z "$completion_phase" ]; then
         jq -c '{error: "post-merge-checklist", errors, unmet_branch_boxes, missing_evidence_boxes}' <<<"$tick" >&2
         return 1
     fi
     # Checklist proof does not establish a merge. Keep the development phase
     # until the existing post-merge route supplies its merge timestamp.
-    if [[ "$completion_state" == Verifying && -z "$post_merge_at" ]]; then
+    case "$completion_phase" in
+        Done) completion_state="$LINEAR_STATE_DONE" ;;
+        Verifying) completion_state="$LINEAR_STATE_VERIFYING" ;;
+        *) return 1 ;;
+    esac
+    if [[ "$completion_phase" == Verifying && -z "$post_merge_at" ]]; then
         completion_state=$(jq -er '.issue.state | select(.type == "started") | .name | strings | select(length > 0)' <<<"$issue_result") || {
             jq -cn --arg id "$issue_id" '{error: "completion-phase", id: $id, fix: "issues complete --post-merge-at"}' >&2
             return 1
@@ -3825,7 +3835,7 @@ complete_issue() {
 
     local update_result
     local update_rc=0
-    if [ "$completion_state" = Done ] && jq -e '.issue.state.type == "completed"' <<<"$issue_result" >/dev/null && ! jq -e '.changed' <<<"$tick" >/dev/null; then
+    if [ "$completion_phase" = Done ] && jq -e '.issue.state.type == "completed"' <<<"$issue_result" >/dev/null && ! jq -e '.changed' <<<"$tick" >/dev/null; then
         update_result=$(jq -c '{success: true, identifier: .issue.identifier, already_done: true}' <<<"$issue_result") || return 1
     else
         set +e
@@ -3874,13 +3884,13 @@ complete_issue() {
 
     # Only the filing's explicit block grants cancellation authority. Related
     # links are informational, and a Verifying item has not completed yet.
-    if [ "$completion_state" = Done ]; then
+    if [ "$completion_phase" = Done ]; then
         local replacement
         replacement=$(jq -er '.issue.identifier' <<<"$issue_result") || return 1
         if ! complete_superseded_issues "$replacement" "${description%.}" "$source_uuid"; then
             printf '%s\n' "$update_result"
-            jq -cn --arg issue "$replacement" \
-                '{error: "supersession-incomplete", issue: $issue, state: "Done", already_done: true,
+            jq -cn --arg issue "$replacement" --arg state "$completion_state" \
+                '{error: "supersession-incomplete", issue: $issue, state: $state, already_done: true,
                   retry: {resource: "issues", action: "complete", issue: $issue, options: ["--retry-supersession"]}}' >&2
             return 1
         fi

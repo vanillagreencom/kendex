@@ -37,11 +37,13 @@ answer="$(jq -j --rawfile d "${DESCRIPTION_FILE:?}" --rawfile replacement "${REP
   def setting($name; $default): ($ENV[$name] // "") | if . == "" then $default else . end;
   def connection($nodes): {pageInfo: {hasNextPage: false, endCursor: null}, nodes: $nodes};
   def state_named: {Verifying: "state-verifying", Done: "state-done", Todo: "state-todo", Canceled: "state-canceled",
-    "In Progress": "state-in-progress", "In Review": "state-in-review", "In QA": "state-in-qa"}[.];
+    "In Progress": "state-in-progress", "In Review": "state-in-review", "In QA": "state-in-qa",
+    "Post-release check": "state-check", Shipped: "state-shipped"}[.];
   def state_of_id: {"state-verifying": {name: "Verifying", type: "started"}, "state-done": {name: "Done", type: "completed"},
     "state-todo": {name: "Todo", type: "unstarted"}, "state-canceled": {name: "Canceled", type: "canceled"},
     "state-in-review": {name: "In Review", type: "started"},
-    "state-in-progress": {name: "In Progress", type: "started"}, "state-in-qa": {name: "In QA", type: "started"}}[.];
+    "state-in-progress": {name: "In Progress", type: "started"}, "state-in-qa": {name: "In QA", type: "started"},
+    "state-check": {name: "Post-release check", type: "started"}, "state-shipped": {name: "Shipped", type: "completed"}}[.];
   def issue_read($v):
     {uuid: "issue-uuid", identifier: "CC-720", state: setting("CURRENT_STATE"; "In Review"),
      type: setting("CURRENT_TYPE"; "started"), description: $d, archived: null, trashed: null} as $source
@@ -303,6 +305,19 @@ for row in '1|state-verifying' 'all|state-done'; do
   out="$(run_complete "$verification" "$log" CC-720 --post-merge-at "$merged" --done-when-met "$met" --evidence-file "$proof" 2>"$TMP_ROOT/verification.err")"
   assert_jq "post-merge $met selects its state" "$(updates "$log")" ".variables.input.stateId == \"$expected\""
 done
+while IFS='|' read -r met state_id state_name; do
+  log="$TMP_ROOT/renamed-$met.jsonl"
+  rc=0
+  out=$(LINEAR_STATE_DONE=Shipped LINEAR_STATE_VERIFYING='Post-release check' \
+    run_complete "$verification" "$log" CC-720 --post-merge-at "$merged" --done-when-met "$met" --evidence-file "$proof" \
+    2>"$TMP_ROOT/renamed.err") || rc=$?
+  assert_eq "renamed completion $met succeeds" "$rc" 0
+  assert_jq "renamed completion writes the mapped state $met" "$(updates "$log")" ".variables.input.stateId == \"$state_id\""
+  assert_jq "renamed completion reports the Linear state name $met" "$out" ".state == \"$state_name\""
+done <<'ROWS'
+1|state-check|Post-release check
+all|state-shipped|Shipped
+ROWS
 log="$TMP_ROOT/ordinary.jsonl"
 out="$(run_complete "$verification" "$log" CC-720 --done-when-met 1 --evidence-file "$proof" 2>"$TMP_ROOT/ordinary.err")" || true
 assert_jq "without merge flags an open post-merge box keeps its started state" "$(updates "$log")" '.variables.input.stateId == "state-in-review"'

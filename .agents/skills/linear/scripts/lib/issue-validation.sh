@@ -2,6 +2,30 @@
 
 set -euo pipefail
 
+# The project maps workflow roles to Linear display names. Keep parser phases
+# (Done and Verifying) separate from the state names written to the tracker.
+LINEAR_STATE_BACKLOG="${LINEAR_STATE_BACKLOG:-Backlog}"
+LINEAR_STATE_TODO="${LINEAR_STATE_TODO:-Todo}"
+LINEAR_STATE_ACTIVE="${LINEAR_STATE_ACTIVE:-In Progress}"
+LINEAR_STATE_REVIEW="${LINEAR_STATE_REVIEW:-In Review}"
+export LINEAR_STATE_VERIFYING="${LINEAR_STATE_VERIFYING:-Verifying}"
+LINEAR_STATE_DONE="${LINEAR_STATE_DONE:-Done}"
+LINEAR_STATE_CANCELED="${LINEAR_STATE_CANCELED:-Canceled}"
+LINEAR_LABEL_BLOCKED="${LINEAR_LABEL_BLOCKED:-blocked}"
+LINEAR_LABEL_RESEARCH="${LINEAR_LABEL_RESEARCH:-research}"
+LINEAR_LABEL_PERPETUAL="${LINEAR_LABEL_PERPETUAL:-perpetual}"
+
+# Config-only read for workflows that pass literal state and label names.
+linear_workflow_roles() {
+	jq -cn --arg backlog "$LINEAR_STATE_BACKLOG" --arg todo "$LINEAR_STATE_TODO" \
+		--arg active "$LINEAR_STATE_ACTIVE" --arg review "$LINEAR_STATE_REVIEW" \
+		--arg verifying "$LINEAR_STATE_VERIFYING" --arg done "$LINEAR_STATE_DONE" \
+		--arg canceled "$LINEAR_STATE_CANCELED" --arg blocked "$LINEAR_LABEL_BLOCKED" \
+		--arg research "$LINEAR_LABEL_RESEARCH" --arg perpetual "$LINEAR_LABEL_PERPETUAL" \
+		'{states: {$backlog, $todo, $active, $review, $verifying, $done, $canceled},
+		  labels: {$blocked, $research, $perpetual}}'
+}
+
 # Expected completion state(s) for an issue, keyed by its ROLE in the validation.
 #
 #   bundle-child  A sub-issue processed under its parent session as part of
@@ -28,21 +52,11 @@ set -euo pipefail
 completion_expected_states() {
 	local role="${1:-session-root}"
 
-	if [[ "$role" == "bundle-child" ]]; then
-		printf 'Done\n'
-		return 0
-	fi
-	if [[ "$role" == "container-child" ]]; then
-		printf 'Done\n'
-		return 0
-	fi
-
-	if [[ "$role" == "container" ]]; then
-		return 0
-	fi
-
-	printf 'In Progress\n'
-	printf 'In Review\n'
+	case "$role" in
+		bundle-child | container-child) printf '%s\n' "$LINEAR_STATE_DONE" ;;
+		container) ;;
+		*) printf '%s\n' "$LINEAR_STATE_ACTIVE" "$LINEAR_STATE_REVIEW" ;;
+	esac
 }
 
 # True when $state is one of the accepted states for the given role.
@@ -51,7 +65,7 @@ completion_state_matches() {
 	local role="${2:-session-root}"
 	local state_type="${3:-}"
 	local expected
-	if [[ "$role" == "bundle-child" && "$state_type" == started && "$state" != Verifying ]]; then
+	if [[ "$role" == "bundle-child" && "$state_type" == started && "$state" != "$LINEAR_STATE_VERIFYING" ]]; then
 		return 0
 	fi
 
@@ -119,8 +133,8 @@ build_completion_validation_result() {
 			checklist=$(done_when_parse "$description" '[]') || return 1
 			# A started child passes on the parser's own completion answer, so
 			# the post-merge `issues complete` cannot refuse a child this passed.
-			state_ok=$(jq -r --arg state "$state" '
-				if $state == "Done" then .completion_state == "Done"
+			state_ok=$(jq -r --arg state "$state" --arg done "$LINEAR_STATE_DONE" '
+				if $state == $done then .completion_state == "Done"
 				else (.boxes | length) > 0 and .completion_state != null end
 			' <<<"$checklist") || return 1
 		elif [[ "$role" == "session-root" ]]; then
@@ -172,7 +186,7 @@ BLOCKING_CHILD_FIELDS='children(first: 1, includeArchived: true) { nodes { id } 
 # of a leaf or a complete ancestry; structural repair must not delete on them.
 blocking_level_facts() {
 	local facts
-	facts=$(jq -ce '
+	facts=$(jq -ce --arg policy "$2" '
 		def chain:
 			if type != "object" or (.identifier | type) != "string" or .identifier == "" or (has("parent") | not)
 			then error("incomplete ancestry")
@@ -180,7 +194,7 @@ blocking_level_facts() {
 			else [.parent.identifier] + (.parent | chain) end;
 		.blocker as $a | .blocked as $b
 		| ($a | chain) as $ancestors_a | ($b | chain) as $ancestors_b
-		| if ($b.children.nodes | type) != "array" or ($b.children.pageInfo.hasNextPage | type) != "boolean"
+		| if $policy == "planning" and (($b.children.nodes | type) != "array" or ($b.children.pageInfo.hasNextPage | type) != "boolean")
 		  then error("missing children") else
 		  {blocker: $a.identifier, blocked: $b.identifier,
 		   parent1: ($ancestors_a[0] // ""), parent2: ($ancestors_b[0] // ""),
@@ -193,12 +207,12 @@ blocking_level_facts() {
 	printf '%s' "$facts"
 }
 
-# blocking_level_ok FACTS: the single acceptance predicate.
+# blocking_level_ok FACTS POLICY: ancestry is mandatory under either policy.
 blocking_level_ok() {
-	jq -e '
+	jq -e --arg policy "$2" '
 		. as $f
 		| (($f.ancestors1 | index($f.blocked)) == null and ($f.ancestors2 | index($f.blocker)) == null)
-		  and (.parent1 == .parent2 or (.has_children | not))
+		  and ($policy == "ancestry" or .parent1 == .parent2 or (.has_children | not))
 	' <<<"$1" >/dev/null
 }
 
