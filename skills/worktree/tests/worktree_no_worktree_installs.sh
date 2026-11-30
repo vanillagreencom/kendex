@@ -10,8 +10,7 @@
 # stdout, its stderr and what is left: every package-manager call, and every
 # entry of the worktree (a link with its target).
 set -euo pipefail
-# The fixtures' origin is a local path that names no GitHub repository, so
-# the suite names the default branch.
+# The suite names the default branch for its local Git transport.
 export WORKTREE_DEFAULT_BRANCH=main
 export MSYS=winsymlinks:nativestrict
 # A pre-commit hook exports GIT_DIR and GIT_INDEX_FILE, which point every git
@@ -22,6 +21,8 @@ unset WORKTREE_SETUP_CMD WORKTREE_TEST_PR_HEAD SETUP_TEST_EXIT
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
+# shellcheck source=lib/github-origin.sh
+source "$TEST_DIR/lib/github-origin.sh"
 WORKTREE_SCRIPT="${WORKTREE_SCRIPT:-$(cd "$TEST_DIR/.." && pwd)/scripts/worktree}"
 ORIGINAL_WORKTREE_SCRIPT="$WORKTREE_SCRIPT"
 TMP_ROOT="$(mktemp -d)" || { echo "worktree_no_worktree_installs: scratch=mktemp-failed" >&2; exit 1; }
@@ -72,7 +73,7 @@ ROOT=""
 MAIN=""
 WT=""
 
-make_repo() {
+make_repo() { # [github]
   mkdir -p "$MAIN"
   git -C "$MAIN" init -q -b main
   git -C "$MAIN" config user.email test@example.com
@@ -84,7 +85,11 @@ make_repo() {
   git -C "$MAIN" add base.txt
   git -C "$MAIN" commit -q -m base
   git init -q --bare "$ROOT/origin.git"
-  git -C "$MAIN" remote add origin "$ROOT/origin.git"
+  if [[ "${1:-}" == github ]]; then
+    fixture_github_origin "$MAIN" "$ROOT/origin.git"
+  else
+    git -C "$MAIN" remote add origin "$ROOT/origin.git"
+  fi
   git -C "$MAIN" push -q -u origin main
 }
 
@@ -105,6 +110,7 @@ tool() {
 step() {
   case "$1" in
     repo) make_repo ;;
+    github-repo) make_repo github ;;
     # The package files that make the checkout, or a directory of it, a JS package.
     npm) tracked package.json '{ "name": "app", "devDependencies": {} }'; tracked package-lock.json '{}' ;;
     pnpm) tracked package.json '{ "name": "app", "packageManager": "pnpm@10.33.2" }'; tracked pnpm-lock.yaml 'lockfileVersion: "9.0"' ;;
@@ -402,9 +408,10 @@ while IFS='|' read -r mode command rc calls out err stash consumer; do
 done <<<"$SETUP_ROWS"
 
 hosted_recovery_row() {
-  local route="$1" command="" mode=success stash=no git_dir="" record=missing
+  local route="$1" command="" mode=success stash=no git_dir="" record=missing repo_step=repo
   SETUP_CASE_SERIAL=$((SETUP_CASE_SERIAL + 1))
-  build "hosted-$route-$SETUP_CASE_SERIAL" repo
+  [[ "$route" != pr ]] || repo_step=github-repo
+  build "hosted-$route-$SETUP_CASE_SERIAL" "$repo_step"
   setup_fixture success
   WT="$ROOT/.worktrees/repo/lane"
   export SETUP_TEST_EXIT=1

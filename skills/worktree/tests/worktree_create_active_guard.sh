@@ -2,16 +2,18 @@
 # `worktree create` against active work: the ownership guards, the option
 # parsing and `--base <default>` as one table, then the concurrent claim.
 set -euo pipefail
-# The fixtures' origin is a local path that names no GitHub repository, so
-# the suite names the default branch.
+# The fixture sets its default branch without a GitHub settings read.
 export WORKTREE_DEFAULT_BRANCH=main
 # A pre-commit hook exports GIT_DIR and GIT_INDEX_FILE, which point every git
 # call below at the real repository; -C overrides neither.
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
+unset GH_HOST GH_REPO GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
+# shellcheck source=lib/github-origin.sh
+source "$TEST_DIR/lib/github-origin.sh"
 WORKTREE_SCRIPT="${WORKTREE_SCRIPT:-$(cd "$TEST_DIR/.." && pwd)/scripts/worktree}"
 TMP_ROOT="$(mktemp -d)" || { echo "worktree_create_active_guard: scratch=mktemp-failed" >&2; exit 1; }
 [[ -d $TMP_ROOT && ! -L $TMP_ROOT ]] || { echo "worktree_create_active_guard: scratch=not-a-directory value=[$TMP_ROOT]" >&2; exit 1; }
@@ -57,12 +59,16 @@ make_repo() {
   git init -q --bare "$root/origin.git"
   git -C "$root/origin.git" config gc.auto 0
   git -C "$root/origin.git" config maintenance.auto false
-  git -C "$root/main" remote add origin "$root/origin.git"
+  fixture_github_origin "$root/main" "$root/origin.git"
   git -C "$root/main" push -q -u origin main
 
   cat >"$root/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+tokens=
+[[ -z "${GH_ENTERPRISE_TOKEN:-}" ]] || tokens=primary
+[[ -z "${GITHUB_ENTERPRISE_TOKEN:-}" ]] || tokens="$tokens+secondary"
+printf '%s\t%s\t%s\t%s\t%s\n' "${GH_HOST:-}" "${GH_REPO:-}" "${1:-}" "${2:-}" "${tokens:--}" >>"${GH_STATE:?}/calls"
 # --state is honoured: the script asks this command two different questions,
 # for OPEN pull requests as an ownership signal and for MERGED ones as the
 # proof a squash-merged branch is not rebasable. This fixture's branch has no
@@ -77,7 +83,40 @@ if [[ -f "${GH_STATE:?}/gh-hint" ]]; then
   printf 'hint: if you need to wait for this pull request to be reviewed, merged, or closed\n' >&2
 fi
 case "${1:-}:${2:-}" in
+  auth:token)
+    if [[ -f "$GH_STATE/legacy-gh" ]]; then
+      printf 'unknown command "token" for "gh auth"\n' >&2
+      exit 1
+    fi
+    if [[ -f "$GH_STATE/saved-login" || -n "$tokens" ]]; then
+      printf 'fixture credential\n'
+    else
+      printf 'no oauth token found for %s\n' "${4:?}" >&2
+      exit 1
+    fi
+    ;;
+  config:get)
+    if [[ -f "$GH_STATE/unreadable-config" ]]; then
+      printf 'fixture account store unavailable\n' >&2
+      exit 1
+    elif [[ "${4:-}" == --host && "${5:-}" == github.corp.example && ( -f "$GH_STATE/saved-login" || -f "$GH_STATE/unreadable-login" ) ]]; then
+      printf 'saved-account\n'
+    elif [[ ! -f "$GH_STATE/legacy-gh" ]]; then
+      printf '%s\n' 'could not find key "user"' >&2
+      exit 1
+    fi
+    ;;
+  api:repos/acme/widgets)
+    [[ ! -f "$GH_STATE/unreadable-login" ]] || exit 1
+    printf 'main\n'
+    ;;
+  api:user) printf 'HTTP/2 200 OK\r\n\r\nfixture-user\n' ;;
   pr:list)
+    [[ ! -f "$GH_STATE/unreadable-login" ]] || exit 1
+    if [[ -f "$GH_STATE/cloud-token" && "${GH_TOKEN:-}" != fixture-cloud ]]; then
+      printf 'fixture cloud credential unavailable\n' >&2
+      exit 1
+    fi
     if [[ -f "${GH_STATE:?}/fail-gh" ]]; then
       printf 'simulated gh failure\n' >&2
       exit 42
@@ -232,6 +271,92 @@ step() {
       ;;
     fail-gh) touch "$ROOT/gh-state/fail-gh" ;;
     gh-hint) touch "$ROOT/gh-state/gh-hint" ;;
+    git-only) git -C "$MAIN" remote set-url origin "$ROOT/origin.git" ;;
+    other-forge)
+      local url=https://gitlab.example/acme/widgets.git
+      git -C "$MAIN" config "url.$ROOT/origin.git.insteadOf" "$url"
+      git -C "$MAIN" remote set-url origin "$url"
+      git init -q --bare "$ROOT/secondary.git"
+      git -C "$ROOT/secondary.git" config gc.auto 0
+      git -C "$ROOT/secondary.git" config maintenance.auto false
+      git -C "$MAIN" config "url.$ROOT/secondary.git.insteadOf" https://github.com/elsewhere/project.git
+      git -C "$MAIN" remote add secondary https://github.com/elsewhere/project.git
+      git -C "$MAIN" config --local remote.secondary.gh-resolved base
+      git -C "$MAIN" config --local remote.origin.gh-resolved base
+      touch "$ROOT/gh-state/legacy-gh"
+      ;;
+    ssh-other-forge)
+      local url=git@gitlab.example:acme/widgets.git
+      git -C "$MAIN" config "url.$ROOT/origin.git.insteadOf" "$url"
+      git -C "$MAIN" remote set-url origin "$url"
+      ;;
+    github-enterprise)
+      local url=ssh://git@github.corp.example:22/acme/widgets.git
+      git -C "$MAIN" config "url.$ROOT/origin.git.insteadOf" "$url"
+      git -C "$MAIN" remote set-url origin "$url"
+      ;;
+    ssh-alias:*)
+      local url="${1#ssh-alias:}" real_ssh
+      real_ssh="$(command -v ssh)" || return 1
+      cat >"$ROOT/ssh-config" <<'CONFIG'
+Match originalhost github-key-one user git
+  HostName github.com
+Match originalhost github-key-port user git exec "test %p = 443"
+  HostName github.com
+Host git-nas
+  HostName fd00::123
+CONFIG
+      {
+        printf '%s\n' '#!/usr/bin/env bash'
+        printf 'exec %q -F %q "$@"\n' "$real_ssh" "$ROOT/ssh-config"
+      } >"$ROOT/bin/ssh"
+      chmod +x "$ROOT/bin/ssh"
+      git -C "$MAIN" config "url.$ROOT/origin.git.insteadOf" "$url"
+      git -C "$MAIN" remote set-url origin "$url"
+      ;;
+    saved-login) touch "$ROOT/gh-state/saved-login" ;;
+    unreadable-login) touch "$ROOT/gh-state/unreadable-login" ;;
+    unreadable-config) touch "$ROOT/gh-state/unreadable-config" ;;
+    cloud-token)
+      local url=https://tenant.ghe.com/acme/widgets.git
+      git -C "$MAIN" config "url.$ROOT/origin.git.insteadOf" "$url"
+      git -C "$MAIN" remote set-url origin "$url"
+      touch "$ROOT/gh-state/cloud-token"
+      ROW_ENV+=(GH_TOKEN=fixture-cloud GITHUB_TOKEN=)
+      ;;
+    no-gh)
+      fixture_path_without_gh "$ROOT/no-gh"
+      ROW_ENV+=(PATH="$ROOT/no-gh")
+      ;;
+    no-ssh-or-gh)
+      fixture_path_without_gh "$ROOT/no-ssh-or-gh" ssh
+      ROW_ENV+=(PATH="$ROOT/no-ssh-or-gh")
+      ;;
+    enterprise-env)
+      ROW_ENV+=(GH_ENTERPRISE_TOKEN=fixture-primary GITHUB_ENTERPRISE_TOKEN=fixture-secondary)
+      ;;
+    settings-host|settings-repo)
+      case "$1" in
+        settings-host) printf '[env]\nGH_HOST = "github.corp.example"\n' ;;
+        settings-repo) printf '[env]\nGH_REPO = "github.corp.example/acme/widgets"\n' ;;
+      esac >"$MAIN/kendex.settings.toml"
+      git -C "$MAIN" add kendex.settings.toml
+      git -C "$MAIN" commit -q -m 'fixture project selector'
+      git -C "$MAIN" push -q origin main
+      ;;
+    origin-config-error)
+      cat >"$ROOT/bin/git" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${3:-}" == config && "${4:-}" == --get-all && "${5:-}" == remote.origin.url ]]; then
+  printf 'fixture origin config unreadable\n' >&2
+  exit 128
+fi
+exec "${GIT_REAL:?}" "$@"
+STUB
+      chmod +x "$ROOT/bin/git"
+      ROW_ENV+=(GIT_REAL="$REAL_GIT")
+      ;;
     # A git whose every `fetch` fails, ahead of the real one on the row's PATH.
     fail-fetch)
       cat >"$ROOT/bin/git" <<'STUB'
@@ -399,6 +524,10 @@ err_text() {
     transfer-mismatch) printf 'worktree-transfer-branch-mismatch: expected=other actual=topic' ;;
     incomplete) printf 'worktree-path-incomplete: <topic>' ;;
     gh-fail) printf 'worktree-pr-query-failed: topic' ;;
+    gh-required) printf 'worktree-gh-required: ownership' ;;
+    forge-unreadable) printf 'worktree-forge-unreadable: <main>' ;;
+    default-unreadable) printf 'worktree-default-branch-unreadable: <main>' ;;
+    merge-unverified) printf 'worktree-merge-unverified: topic' ;;
     pr-missing) printf 'worktree-pr-branch-missing: 42' ;;
     fetch-fail) printf 'worktree-ownership-fetch-failed: origin' ;;
     *+*) err_text "${1%%+*}"; printf ';'; err_text "${1#*+}" ;;
@@ -480,6 +609,58 @@ while IFS= read -r row; do
   assert_eq "$(run "$command")" "rc=$rc out=$(out_text "$out") err=$(err_text "$err") $want_state" "$label"
 done <<<"$ROWS"
 [[ "$((PASS + FAIL))" -gt 0 ]] || { echo "no row was asserted (a probe run renders rows instead)" >&2; exit 2; }
+
+# The origin controls which repository may supply PR evidence. The fake gh
+# is callable even in the Git-only fixtures and would refuse a PR lookup.
+echo "=== the origin selects ownership evidence ==="
+while IFS='|' read -r label fixture host command rc out err want_state queries credentials; do
+  n=$((n + 1))
+  # shellcheck disable=SC2086 # fixture is a list of steps
+  build "forge-$n" $fixture
+  git -C "$MAIN" remote set-head origin main
+  : >"$ROOT/gh-state/calls"
+  case "$host" in
+    -) ;;
+    */*) ROW_ENV+=(GH_HOST= GH_REPO="$host") ;;
+    *) ROW_ENV+=(GH_HOST="$host" GH_REPO=elsewhere/project) ;;
+  esac
+  ROW_ENV+=(WORKTREE_DEFAULT_BRANCH= GITHUB_REPOSITORY=elsewhere/project)
+  assert_eq "$(run "$command") gh=$(awk -F '\t' '$3 == "pr" { print $1 "/" $2 }' "$ROOT/gh-state/calls" | sort -u)" \
+    "rc=$rc out=$(out_text "$out") err=$(err_text "$err") $want_state gh=$queries" "$label"
+  if [[ -z "$queries" ]]; then
+    assert_eq "$(awk -F '\t' '!($3 == "auth" && $4 == "token") && !($3 == "config" && $4 == "get")' "$ROOT/gh-state/calls")" "" \
+      "$label skips GitHub network reads"
+  fi
+  if [[ "$fixture" == git-only* ]]; then
+    assert_eq "$(cat "$ROOT/gh-state/calls")" "" "$label skips local gh lookups as well"
+  fi
+  if [[ -n "$credentials" ]]; then
+    assert_eq "$(awk -F '\t' '$3 == "config" || $3 == "pr" { print $3 "=" $5 }' "$ROOT/gh-state/calls" | sort -u | paste -sd ',' -)" \
+      "$credentials" "$label checks credential scope in each gh operation"
+  fi
+done <<'FORGE_ROWS'
+Git-only origin creates a worktree without gh|git-only fail-gh|other.example|create topic|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-||
+Other forge honors its live remote ref with an older gh and a stale gh default|other-forge remote:topic fail-gh|gitlab.example|create topic|75|-|dup:topic:remote|main=main@end/clean cfg=- trees= branches=- dirty=-||
+An SSH-shaped other forge honors its live rewritten ref without SSH or gh|other-forge ssh-other-forge remote:topic no-ssh-or-gh|-|create topic|75|-|dup:topic:remote|main=main@end/clean cfg=- trees= branches=- dirty=-||
+GitHub origin owns the PR despite inherited redirects|open-pr|other.example|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-|github.com/github.com/acme/widgets|
+Enterprise saved login owns the PR without the foreign tokens|github-enterprise saved-login open-pr enterprise-env|other.example|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-|github.corp.example/github.corp.example/acme/widgets|config=-,pr=-
+Enterprise automation can use its matching environment tokens|github-enterprise open-pr enterprise-env|github.corp.example|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-|github.corp.example/github.corp.example/acme/widgets|pr=primary+secondary
+Enterprise automation can use matching caller GH_REPO|github-enterprise open-pr enterprise-env|github.corp.example/acme/widgets|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-|github.corp.example/github.corp.example/acme/widgets|pr=primary+secondary
+Tracked GH_HOST leaves the saved account as the credential source|settings-host github-enterprise saved-login open-pr enterprise-env|-|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-|github.corp.example/github.corp.example/acme/widgets|config=-,pr=-
+Tracked GH_REPO leaves the saved account as the credential source|settings-repo github-enterprise saved-login open-pr enterprise-env|-|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-|github.corp.example/github.corp.example/acme/widgets|config=-,pr=-
+Enterprise automation still requires gh with a bound host and credential|github-enterprise open-pr enterprise-env no-gh|github.corp.example|create topic|1|-|default-unreadable+gh-required|main=main@end/clean cfg=- trees= branches=- dirty=-||
+Cloud automation uses a matching host-qualified GH_REPO when GH_HOST is unset|cloud-token open-pr|tenant.ghe.com/acme/widgets|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-|tenant.ghe.com/tenant.ghe.com/acme/widgets|
+Enterprise saved login can inspect a PR without a gh default|github-enterprise saved-login remote:topic pr-json|other.example|create topic --pr 42|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@pre branches=topic dirty=-|github.corp.example/github.corp.example/acme/widgets|
+An SCP deploy-key alias resolves to the GitHub API host|ssh-alias:git@github-key-one:acme/widgets.git open-pr|other.example|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-|github.com/github.com/acme/widgets|
+An ssh URL alias uses the configured user and port|ssh-alias:ssh://git@github-key-port:443/acme/widgets.git open-pr|other.example|create topic|75|-|dup:topic:pr|main=main@end/clean cfg=- trees= branches=- dirty=-|github.com/github.com/acme/widgets|
+An SSH alias to a native IPv6 host uses Git|ssh-alias:git@git-nas:acme/widgets.git fail-gh|other.example|create topic|0|topic|-|main=main@end/clean cfg=true trees=topic:reg@topic@end branches=topic dirty=-||
+Unreadable origin refutes a new claim|origin-config-error open-pr|other.example|create topic|1|-|default-unreadable+forge-unreadable|main=main@end/clean cfg=- trees= branches=- dirty=-||
+Unreadable origin is unavailable for explicit PR resolution|origin-config-error|other.example|create topic --pr 42|1|-|forge-unreadable|main=main@end/clean cfg=- trees= branches=- dirty=-||
+Unreadable origin leaves the merge verdict unavailable|origin-config-error local:topic|other.example|merged topic|2|-|default-unreadable+merge-unverified|main=main@end/clean cfg=- trees= branches=topic dirty=-||
+No saved account leaves native Git in charge|github-enterprise remote:topic|other.example|create topic|75|-|dup:topic:remote|main=main@end/clean cfg=- trees= branches=- dirty=-||config=-
+An unreadable account store stops the claim|github-enterprise unreadable-config|other.example|create topic|1|-|default-unreadable+forge-unreadable|main=main@end/clean cfg=- trees= branches=- dirty=-||config=-
+An Enterprise login with an unreadable keyring stops the claim|github-enterprise unreadable-login|other.example|create topic|1|-|default-unreadable+gh-fail|main=main@end/clean cfg=- trees= branches=- dirty=-|github.corp.example/github.corp.example/acme/widgets|
+FORGE_ROWS
 
 # --- a failed gh read's diagnostic -----------------------------------------------
 # The err column above pins the keyed record alone; gh's stderr is the

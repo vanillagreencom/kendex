@@ -14,8 +14,7 @@
 # its head and upstream, the main checkout's branch and head, origin's branch heads (refs/heads only, not its pull refs)
 # and the remotes the main checkout has.
 set -euo pipefail
-# The fixtures' origin is a local path that names no GitHub repository, so
-# the suite names the default branch.
+# The fixture sets its default branch without a GitHub settings read.
 export WORKTREE_DEFAULT_BRANCH=main
 
 # A pre-commit hook exports GIT_DIR and GIT_INDEX_FILE, which point every git
@@ -25,6 +24,8 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
+# shellcheck source=lib/github-origin.sh
+source "$TEST_DIR/lib/github-origin.sh"
 WORKTREE_SCRIPT="${WORKTREE_SCRIPT:-$(cd "$TEST_DIR/.." && pwd)/scripts/worktree}"
 TMP_ROOT="$(mktemp -d)" || { echo "worktree_create_fork_pr: scratch=mktemp-failed" >&2; exit 1; }
 [[ -d $TMP_ROOT && ! -L $TMP_ROOT ]] || { echo "worktree_create_fork_pr: scratch=not-a-directory value=[$TMP_ROOT]" >&2; exit 1; }
@@ -153,7 +154,7 @@ step() {
       printf 'WORKTREE_BASE_DIR="../trees"\n' >"$MAIN/.env.local"
       # HEAD names main so the clone checks it out whatever the host's default branch is.
       git init -q --bare -b main "$ROOT/origin.git"
-      git -C "$MAIN" remote add origin "$ROOT/origin.git"
+      fixture_github_origin "$MAIN" "$ROOT/origin.git"
       git -C "$MAIN" push -q -u origin main
       OIDS="$OIDS base=$(git -C "$MAIN" rev-parse HEAD)"
       git clone -q "$ROOT/origin.git" "$FORK"

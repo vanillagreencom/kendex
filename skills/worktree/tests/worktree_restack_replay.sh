@@ -10,8 +10,7 @@
 # reds the row: passing execution policies that reject `git rebase` is the
 # point of the engine.
 set -euo pipefail
-# The fixtures' origin is a local path that names no GitHub repository, so
-# the suite names the default branch.
+# The fixture sets its default branch without a GitHub settings read.
 export WORKTREE_DEFAULT_BRANCH=main
 # A pre-commit hook exports GIT_DIR and GIT_INDEX_FILE, which point every git
 # call below at the real repository; -C overrides neither.
@@ -21,6 +20,8 @@ unset COMMIT_GUARDS_CHANGELOG_PATHS
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
+# shellcheck source=lib/github-origin.sh
+source "$TEST_DIR/lib/github-origin.sh"
 WORKTREE_SCRIPT="${WORKTREE_SCRIPT:-$(cd "$TEST_DIR/.." && pwd)/scripts/worktree}"
 SETTINGS_LIB="$(cd "$TEST_DIR/../../commit-guards/scripts/lib" && pwd)/settings.sh"
 TMP_ROOT="$(mktemp -d)" || { echo "worktree_restack_replay: scratch=mktemp-failed" >&2; exit 1; }
@@ -123,7 +124,7 @@ make_repo() {
 make_pair() {
   make_repo "$MAIN"
   git init -q --bare "$ROOT/origin.git"
-  git -C "$MAIN" remote add origin "$ROOT/origin.git"
+  fixture_github_origin "$MAIN" "$ROOT/origin.git"
   git -C "$MAIN" push -q -u origin main
   (cd "$MAIN" && "$WORKTREE_SCRIPT" create "$ISSUE" >/dev/null 2>&1)
 }
@@ -197,7 +198,7 @@ step() {
       git -C "$MAIN" add kendex.settings.toml
       git -C "$MAIN" commit -q -m 'main: settings'
       git init -q --bare "$ROOT/origin.git"
-      git -C "$MAIN" remote add origin "$ROOT/origin.git"
+      fixture_github_origin "$MAIN" "$ROOT/origin.git"
       git -C "$MAIN" push -q -u origin main
       (cd "$MAIN" && "$WORKTREE_SCRIPT" create "$ISSUE" >/dev/null 2>&1)
       printf '[env]\nCOMMIT_GUARDS_CHANGELOG_PATHS = "branch-value"\n' >"$WT/kendex.settings.toml"

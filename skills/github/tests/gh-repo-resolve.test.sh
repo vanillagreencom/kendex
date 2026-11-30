@@ -53,16 +53,39 @@ chmod +x "$TMP_ROOT/bin/gh"
 # Project roots for the remote fallback: a github.com origin in the ssh form
 # and in the https form with and without its .git suffix, no remote at all, and
 # an origin on another host whose PATH carries github.com.
-for name in origin-repo https-origin https-bare-origin no-remote foreign-origin; do
+for name in origin-repo https-origin https-bare-origin no-remote foreign-origin ssh-443 ssh-scp-alias ssh-url-alias; do
   mkdir -p "$TMP_ROOT/$name"
   git -C "$TMP_ROOT/$name" init -q
   git -C "$TMP_ROOT/$name" config user.email test@example.com
   git -C "$TMP_ROOT/$name" config user.name Test
+  git -C "$TMP_ROOT/$name" config gc.auto 0
+  git -C "$TMP_ROOT/$name" config maintenance.auto false
 done
 git -C "$TMP_ROOT/origin-repo" remote add origin git@github.com:remote-owner/remote-repo.git
 git -C "$TMP_ROOT/https-origin" remote add origin https://github.com/remote-owner/remote-repo.git
 git -C "$TMP_ROOT/https-bare-origin" remote add origin https://github.com/remote-owner/remote-repo
 git -C "$TMP_ROOT/foreign-origin" remote add origin https://gitlab.example/group/github.com/owner/repo
+git -C "$TMP_ROOT/ssh-443" remote add origin ssh://git@SSH.GitHub.com:443/remote-owner/remote-repo.git
+git -C "$TMP_ROOT/ssh-scp-alias" remote add origin git@github-key-one:remote-owner/remote-repo.git
+git -C "$TMP_ROOT/ssh-url-alias" remote add origin ssh://git@github-key-port:443/remote-owner/remote-repo.git
+real_ssh="$(command -v ssh)"
+cat >"$TMP_ROOT/ssh-config" <<'CONFIG'
+Match originalhost github-key-one user git
+  HostName github.com
+Match originalhost github-key-port user git exec "test %p = 443"
+  HostName github.com
+CONFIG
+{
+  printf '%s\n' '#!/usr/bin/env bash'
+  printf '%s\n' 'if [[ "${STUB_SSH_FAIL:-}" == 1 ]]; then exit 42; fi'
+  printf 'exec %q -F %q "$@"\n' "$real_ssh" "$TMP_ROOT/ssh-config"
+} >"$TMP_ROOT/bin/ssh"
+chmod +x "$TMP_ROOT/bin/ssh"
+mkdir -p "$TMP_ROOT/no-ssh"
+for exe in bash git tr; do
+  ln -s "$(command -v "$exe")" "$TMP_ROOT/no-ssh/$exe"
+done
+ln -s "$TMP_ROOT/bin/gh" "$TMP_ROOT/no-ssh/gh"
 
 # run_resolve ENV ROOT LIB FN — call FN with ENV (a comma-separated list of
 # `env` arguments) against ROOT, after sourcing LIB. Sets OUT and RC.
@@ -121,6 +144,12 @@ table \
   'an unresolvable checkout falls back to the origin remote, without its .git suffix||origin-repo|rc=0 out=remote-owner/remote-repo' \
   'an https origin loses its .git suffix the same way||https-origin|rc=0 out=remote-owner/remote-repo' \
   'an https origin without .git keeps its last segment||https-bare-origin|rc=0 out=remote-owner/remote-repo' \
+  'a canonical SSH host identifies GitHub with a Git transport wrapper|STUB_SSH_FAIL=1|origin-repo|rc=0 out=remote-owner/remote-repo' \
+  'the canonical SSH-over-443 host identifies GitHub with a Git transport wrapper|STUB_SSH_FAIL=1|ssh-443|rc=0 out=remote-owner/remote-repo' \
+  'an SCP alias names the resolved GitHub repository||ssh-scp-alias|rc=0 out=remote-owner/remote-repo' \
+  'an ssh URL alias names the resolved GitHub repository||ssh-url-alias|rc=0 out=remote-owner/remote-repo' \
+  "the configured SSH host identifies public GitHub without OpenSSH|PATH=$TMP_ROOT/no-ssh|origin-repo|rc=0 out=remote-owner/remote-repo" \
+  'an invoked SSH alias lookup that fails leaves the checkout unreadable|STUB_SSH_FAIL=1|ssh-scp-alias|rc=3 out=empty' \
   'an origin on another host carrying github.com in its path resolves nothing||foreign-origin|rc=1 out=empty' \
   'no GH_REPO, no gh answer and no origin resolves nothing, never a default||no-remote|rc=1 out=empty'
 
@@ -151,12 +180,27 @@ echo "=== must-fail control ==="
 # verdict the rule exists to prevent.
 MUTANT="$TMP_ROOT/gh-repo-mutant.sh"
 cp "$LIB" "$MUTANT"
+cp "${LIB%/*}/gh-origin.sh" "$TMP_ROOT/gh-origin.sh"
 assert_eq "$(grep -Fc -- 'if [ -n "${GH_REPO:-}" ]; then' "$MUTANT")" "1" "control finds the live rule"
 sed -i.bak 's/^  if \[ -n "${GH_REPO:-}" \]; then$/  if [ -n "" ]; then/' "$MUTANT"
 assert_eq "$(grep -Fc -- 'if [ -n "${GH_REPO:-}" ]; then' "$MUTANT")" "0" "control applied the mutation"
 run_resolve 'GH_REPO=other/elsewhere,STUB_REPO_VIEW=cwd-owner/cwd-repo' origin-repo "$MUTANT" "$FN"
 assert_eq "$(observe 'rc=0 out=cwd-owner/cwd-repo')" "rc=0 out=cwd-owner/cwd-repo" \
   "must-fail control: without the GH_REPO branch the checkout's repository wins" "$ERR"
+
+origin_lib="${LIB%/*}/gh-origin.sh"
+assert_eq "$(cmp -s "$origin_lib" "$REPO_ROOT/skills/worktree/scripts/lib/gh-origin.sh" && printf same)" same \
+  "the standalone worktree carries the GitHub origin resolver verbatim"
+assert_eq "$(cmp -s "$origin_lib" "$REPO_ROOT/.agents/skills/worktree/scripts/lib/gh-origin.sh" && printf same)" same \
+  "the tracked worktree render carries the same resolver"
+assert_eq "$(cmp -s "$origin_lib" "$REPO_ROOT/.agents/skills/github/scripts/lib/gh-origin.sh" && printf same)" same \
+  "the tracked GitHub render carries the same resolver"
+
+mkdir -p "$TMP_ROOT/missing-origin-library"
+cp "$LIB" "$TMP_ROOT/missing-origin-library/gh-repo.sh"
+missing_rc=0
+"$BASH" -c 'source "$1"' bash "$TMP_ROOT/missing-origin-library/gh-repo.sh" 2>"$TMP_ROOT/missing-origin-library/err" || missing_rc=$?
+assert_eq "$missing_rc" 1 "sourcing the repository resolver reports a missing origin library"
 
 echo
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"

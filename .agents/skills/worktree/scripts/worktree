@@ -155,6 +155,7 @@ source "$SCRIPT_DIR/lib/kendex-env.sh"
 # committed_settings_keys.
 CALLER_ENV_NAMES=""
 case "${1:-}" in path|exists) ;; *) CALLER_ENV_NAMES="$(compgen -e)" ;; esac
+readonly CALLER_GH_HOST="${GH_HOST:-}" CALLER_GH_REPO="${GH_REPO:-}"
 # The names worktree takes from the project's files: its own settings and
 # the private file's selector, then the list of each sibling package that
 # stands beside it: github's, which its GitHub reads take, and
@@ -197,6 +198,10 @@ if [[ "${1:-}" != path && "${1:-}" != exists && -f "$GITHUB_REPO_LIB" && -f "$GI
   source "$GITHUB_REPO_LIB"
   # shellcheck source=../../github/scripts/lib/repo-settings.sh
   source "$GITHUB_SETTINGS_LIB"
+fi
+if [[ "${1:-}" != path && "${1:-}" != exists ]] && ! declare -F kendex_github_origin_candidate >/dev/null; then
+  # shellcheck source=lib/gh-origin.sh
+  source "$SCRIPT_DIR/lib/gh-origin.sh"
 fi
 
 # A subshell, because kendex_github_git exports the router's credential choice
@@ -505,7 +510,79 @@ release_item_branches() { # ITEM
 # selected.
 GITHUB_READ_AUTH=unasked
 GITHUB_ANSWER=""
+GITHUB_ORIGIN_STATUS=""
+GITHUB_ORIGIN_HOST=""
+GITHUB_ORIGIN_REPO=""
+GITHUB_ORIGIN_ERROR=""
 unset GITHUB_READ_GH_TOKEN GITHUB_READ_GITHUB_TOKEN
+
+# gh treats environment tokens as host families. Bind them to the caller's
+# selected host before asking gh to use the origin's host.
+github_scope_host() { # HOST
+  local host="$1" caller_host="$CALLER_GH_HOST" caller_repo="$CALLER_GH_REPO"
+  if [[ -z "$caller_host" && "$caller_repo" == */*/* ]] && kendex_github_valid_slug "${caller_repo#*/}"; then
+    caller_host="${caller_repo%%/*}"
+  fi
+  caller_host="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"${caller_host:-github.com}")" || return 1
+  if [[ "$caller_host" != "$host" ]]; then
+    unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+  elif kendex_github_cloud_host "$host"; then
+    unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+  else
+    unset GH_TOKEN GITHUB_TOKEN
+  fi
+  export GH_HOST="$host"
+  unset GH_REPO GITHUB_REPOSITORY
+}
+
+# A host-bound credential selects its server even when gh is missing.
+# gh config get reads the saved account offline without checking the keyring.
+# gh config list omits user. Older gh (v2.4) succeeds with empty stdout for a
+# missing key. Current gh uses exit 1 for both a missing key and a failed
+# configuration read, so only its exact missing-key result proves absence.
+# https://cli.github.com/manual/gh_config_get
+# https://github.com/cli/cli/blob/v2.102.0/pkg/cmd/config/get/get.go
+github_enterprise_selected() ( # HOST
+  local host="$1" account=""
+  github_scope_host "$host" || return 2
+  [[ -z "${GH_ENTERPRISE_TOKEN:-}${GITHUB_ENTERPRISE_TOKEN:-}" ]] || return 0
+  command -v gh >/dev/null 2>&1 || return 1
+  account="$(
+    local diagnostic="" rc=0
+    { diagnostic="$(GH_NO_UPDATE_NOTIFIER=1 gh config get user --host "$host" 2>&1 >&3)" || rc=$?; } 3>&1
+    case "$rc" in
+      (0) exit 0 ;;
+      (1) [[ "$diagnostic" != 'could not find key "user"' ]] || exit 1 ;;
+    esac
+    printf 'gh config get user for %s failed (exit %s)\n' "$host" "$rc" >&2
+    exit 2
+  )" || return "$?"
+  [[ -n "$account" ]]
+)
+
+# Cache the decision and any diagnostic. Each caller assigns the consequence
+# of an unreadable origin according to the operation's own proof contract.
+github_ownership_repo() {
+  if [[ -z "$GITHUB_ORIGIN_STATUS" ]]; then
+    local candidate="" host="" rc=0
+    candidate="$(kendex_github_origin_candidate "$PROJECT_ROOT" configured 2>&1)" || rc=$?
+    if [[ "$rc" == 0 ]]; then
+      host="${candidate%%/*}"
+      if ! kendex_github_cloud_host "$host"; then
+        GITHUB_ORIGIN_ERROR="$(github_enterprise_selected "$host" 2>&1)" || rc=$?
+      fi
+    elif [[ "$rc" == 2 ]]; then
+      GITHUB_ORIGIN_ERROR="$candidate"
+    fi
+    if [[ "$rc" == 0 ]]; then
+      GITHUB_ORIGIN_HOST="$host"
+      GITHUB_ORIGIN_REPO="$candidate"
+    fi
+    GITHUB_ORIGIN_STATUS="$rc"
+  fi
+  return "$GITHUB_ORIGIN_STATUS"
+}
+
 github_read_auth() {
   local err_file="" state="" fallback=none
   [[ "$GITHUB_READ_AUTH" == unasked ]] || return 0
@@ -514,6 +591,7 @@ github_read_auth() {
     return 1
   fi
   GITHUB_READ_AUTH=inherited
+  kendex_github_cloud_host "$GITHUB_ORIGIN_HOST" || return 0
   declare -F kendex_github_sanitize_gh_env >/dev/null 2>&1 || return 0
   if ! err_file="$(mktemp "${TMPDIR:-/tmp}/worktree-github-auth.XXXXXX")"; then
     state="$(github_read_select)" || return 0
@@ -535,6 +613,7 @@ github_read_auth() {
 # The selection and the sanitizer, run in a subshell so their exports stay
 # there; prints the outcome for github_read_auth to read.
 github_read_select() {
+  github_scope_host "$GITHUB_ORIGIN_HOST" || return 1
   kendex_github_apply_selected_auth_token user >/dev/null 2>&1 || true
   # Set by the sanitizer below alone, never by whoever launched this script.
   unset KENDEX_GITHUB_AUTH_FALLBACK
@@ -548,13 +627,21 @@ github_read_select() {
 github_read() { # COMMAND...
   github_read_auth || return 1
   (
+    github_scope_host "$GITHUB_ORIGIN_HOST" || return 1
     if [[ "$GITHUB_READ_AUTH" == selected ]]; then
       unset GH_TOKEN GITHUB_TOKEN
       [[ -z "${GITHUB_READ_GH_TOKEN+x}" ]] || export GH_TOKEN="$GITHUB_READ_GH_TOKEN"
       [[ -z "${GITHUB_READ_GITHUB_TOKEN+x}" ]] || export GITHUB_TOKEN="$GITHUB_READ_GITHUB_TOKEN"
     fi
-    "$@"
+    # Bind each read to the same repository whose origin Git inspects.
+    GH_REPO="$GITHUB_ORIGIN_REPO" "$@"
   )
+}
+
+# The settings reader takes an owner/name API path. GH_HOST still selects
+# the server for that call.
+worktree_github_default_branch() {
+  GH_REPO="${GH_REPO#*/}" kendex_github_default_branch "$PROJECT_ROOT"
 }
 
 restack_state_get() {
@@ -1539,27 +1626,26 @@ resolve_worktree_base_dir TREES_DIR
 # 1 without the refusal, for a caller that works without the branch.
 DEFAULT_BRANCH=""
 resolve_default_branch() { # [optional]
-  local answer="" rc=0 recorded=""
+  local answer="" rc=0 origin_status=0 recorded=""
   [[ -z "$DEFAULT_BRANCH" ]] || return 0
   if [[ -n "${WORKTREE_DEFAULT_BRANCH:-}" ]]; then
     DEFAULT_BRANCH="$WORKTREE_DEFAULT_BRANCH"
     return 0
   fi
   if declare -F kendex_github_default_branch >/dev/null 2>&1; then
-    # The reader writes stderr only when it fails, so one capture holds the
-    # branch or its diagnostic, which goes under this script's own record.
-    # It answers for this checkout, as merged_pr_for_branch does: an inherited
-    # GH_REPO would name another repository's default branch.
-    github_read_auth
-    answer="$( (cd "$PROJECT_ROOT" && unset GH_REPO && github_read kendex_github_default_branch "$PROJECT_ROOT") 2>&1)" || rc=$?
-    case "$rc" in
-      0) DEFAULT_BRANCH="$answer"; return 0 ;;
-      3) ;;
-      *)
-        worktree_message default-branch-unreadable "$PROJECT_ROOT" "Warning: GitHub did not name the repository's default branch; git's record of origin's HEAD answers. Set WORKTREE_DEFAULT_BRANCH to name it." >&2
-        sed 's/^/  /' <<<"$answer" >&2
+    github_ownership_repo || origin_status=$?
+    case "$origin_status" in
+      0)
+        github_read_auth
+        answer="$(github_read worktree_github_default_branch 2>&1)" || rc=$?
+        [[ "$rc" != 0 ]] || { DEFAULT_BRANCH="$answer"; return 0; }
         ;;
+      2) rc=2; answer="$GITHUB_ORIGIN_ERROR" ;;
     esac
+    if [[ "$rc" != 0 && "$rc" != 3 ]]; then
+      worktree_message default-branch-unreadable "$PROJECT_ROOT" "Warning: GitHub did not name the repository's default branch; git's record of origin's HEAD answers. Set WORKTREE_DEFAULT_BRANCH to name it." >&2
+      sed 's/^/  /' <<<"$answer" >&2
+    fi
   fi
   recorded="$(git -C "$PROJECT_ROOT" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)" || recorded=""
   if [[ "$recorded" != origin/?* ]]; then
@@ -2233,9 +2319,17 @@ source "$SCRIPT_DIR/lib/base-reading.sh"
 # it has none.
 open_pr_for_branch() {
   local branch="$1"
-  local output="" err_file="" rc=0
+  local output="" err_file="" rc=0 origin_status=0
   GITHUB_ANSWER=""
   [[ -n "$branch" ]] || return 0
+  github_ownership_repo || origin_status=$?
+  case "$origin_status" in
+    1) return 0 ;;
+    2)
+      worktree_message forge-unreadable "$PROJECT_ROOT" "Error: Could not select the repository for branch ownership: $GITHUB_ORIGIN_ERROR" >&2
+      return 1
+      ;;
+  esac
   if ! command -v gh >/dev/null 2>&1; then
     worktree_message gh-required "ownership" "Error: gh is required for authoritative pull-request ownership discovery." >&2
     return 1
@@ -2260,11 +2354,8 @@ open_pr_for_branch() {
   GITHUB_ANSWER="$output"
 }
 
-# Merge proof for a branch ancestry cannot see. Work that lands by squash — the
-# whole fleet, through the merge queue — is rewritten into a fresh commit, so
-# the branch tip is an ancestor of nothing and `merge-base --is-ancestor`
-# reports a merged branch as pending forever. The forge's merged PR is the
-# proof that survives the rewrite.
+# Squash merging writes a new commit without the topic tip as an ancestor.
+# The forge's merged PR record can still prove that the exact tip landed.
 #
 # The proof is COMMIT identity, never the branch name. `issue_branch_name`
 # derives one name per issue, so every worktree ever made for an issue reuses
@@ -2273,15 +2364,17 @@ open_pr_for_branch() {
 # be the exact commit some merged PR carried, and `--base` keeps the answer to
 # PRs that landed on the default branch.
 #
-# Exit 0: merged, PR number in GITHUB_ANSWER. Exit 1: provably NOT merged, either
-# because no merged PR carries the name or because none of the ones that do has
-# this tip as its head — an identity mismatch is a definite answer, so it reads
-# as unmerged rather than as a failed lookup. Exit 2 stays reserved for a lookup
-# that genuinely cannot answer: gh missing, gh failing, a response this cannot
-# read. 1 and 2 leave a one-line reason in GITHUB_ANSWER; only exit 0
-# authorizes a delete.
+# Exit 0: merged, PR number in GITHUB_ANSWER. Exit 1: GitHub proof does not
+# apply to this origin, or no merged PR carries this branch and tip. Exit 2
+# is an unavailable or unreadable lookup. 1 and 2 leave a one-line reason
+# in GITHUB_ANSWER. Exit 0 alone authorizes a delete.
 merged_pr_for_branch() {
-  local branch="$1" tip="" rows="" err_file="" detail="" oid="" number="" seen="" rc=0
+  local branch="$1" tip="" rows="" err_file="" detail="" oid="" number="" seen="" rc=0 origin_status=0
+  github_ownership_repo || origin_status=$?
+  case "$origin_status" in
+    1) GITHUB_ANSWER='origin has no selected GitHub repository'; return 1 ;;
+    2) GITHUB_ANSWER="$GITHUB_ORIGIN_ERROR"; return 2 ;;
+  esac
   [[ -n "$branch" ]] || { GITHUB_ANSWER='no branch to look up'; return 2; }
   if ! command -v gh >/dev/null 2>&1; then
     GITHUB_ANSWER='gh is not installed'
@@ -2309,15 +2402,11 @@ merged_pr_for_branch() {
   # and fail the parse, turning the proof off for every branch at once.
   # Every merged PR sharing the name is scanned, not just the newest row.
   #
-  # The query answers for THIS checkout:
-  # an inherited GH_REPO / GITHUB_REPOSITORY redirect would let another
-  # repository's same-named branch at the same commit authorize a delete here,
-  # and a fork's PR is someone else's merge, so cross-repository rows are cut.
-  rows="$( (cd "$PROJECT_ROOT" && github_read env -u GH_REPO -u GITHUB_REPOSITORY \
-              gh pr list --state merged --head "$branch" \
+  # A fork's PR is someone else's merge, so cross-repository rows are cut.
+  rows="$(github_read gh pr list --state merged --head "$branch" \
               --base "$DEFAULT_BRANCH" --limit 100 \
               --json number,headRefOid,isCrossRepository \
-              --jq '.[] | select(.isCrossRepository | not) | "\(.headRefOid) \(.number)"') 2>"$err_file" )" || rc=$?
+              --jq '.[] | select(.isCrossRepository | not) | "\(.headRefOid) \(.number)"' 2>"$err_file")" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     detail="$(tr '\n' ' ' <"$err_file")"
     rm -f "$err_file"
@@ -2360,9 +2449,8 @@ merged_fork_pr_at_tip() {
     GITHUB_ANSWER='could not create a scratch file for the gh diagnostic'
     return 2
   fi
-  row="$( (cd "$PROJECT_ROOT" && github_read env -u GH_REPO -u GITHUB_REPOSITORY \
-             gh pr view "$pr" --json state,baseRefName,headRefOid \
-             --jq '[.state, .baseRefName, .headRefOid] | @tsv') 2>"$err_file" )" || rc=$?
+  row="$(github_read gh pr view "$pr" --json state,baseRefName,headRefOid \
+             --jq '[.state, .baseRefName, .headRefOid] | @tsv' 2>"$err_file")" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     detail="$(tr '\n' ' ' <"$err_file")"
     rm -f "$err_file"
@@ -2408,10 +2496,7 @@ merge_commit_for_pr() { # PR
     GITHUB_ANSWER='could not create a scratch file for the gh diagnostic'
     return 2
   fi
-  # Same isolation as merged_pr_for_branch: an inherited GH_REPO or
-  # GITHUB_REPOSITORY redirect would answer for another repository.
-  oid="$( (cd "$PROJECT_ROOT" && github_read env -u GH_REPO -u GITHUB_REPOSITORY \
-             gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid // ""') 2>"$err_file" )" || rc=$?
+  oid="$(github_read gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid // ""' 2>"$err_file")" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     detail="$(tr '\n' ' ' <"$err_file")"
     rm -f -- "${err_file:?}"
@@ -2464,7 +2549,18 @@ merged_branch_commit() { # BRANCH
 # main checkout's branch) and with origin's heads (a push from the inspection
 # worktree would land on an unrelated origin branch of that name).
 resolve_pr_head() {
-  local pr="$1" output="" name="" oid="" cross="" err_file="" rc=0
+  local pr="$1" output="" name="" oid="" cross="" err_file="" rc=0 origin_status=0
+  github_ownership_repo || origin_status=$?
+  case "$origin_status" in
+    1)
+      worktree_message pr-origin-unsupported "$pr" "Error: origin must name a GitHub repository to resolve PR #$pr" >&2
+      return 1
+      ;;
+    2)
+      worktree_message forge-unreadable "$PROJECT_ROOT" "Error: Could not select the repository for PR #$pr: $GITHUB_ORIGIN_ERROR" >&2
+      return 1
+      ;;
+  esac
   if ! command -v gh >/dev/null 2>&1; then
     worktree_message gh-required "$pr" "Error: gh is required to resolve PR #$pr" >&2
     return 1

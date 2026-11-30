@@ -90,9 +90,9 @@ class Layout(NamedTuple):
     outputs: Tuple[Output, ...]
 
 
-# Every output path here is written by a tool this catalog's repositories run:
-# cargo writes target/, npm and pnpm write node_modules/, and Next.js writes
-# .next/ in the kendex.ai checkout.
+# Each layout ties tool-generated output to a project marker before allowing
+# pruning. Cargo writes target/, npm and pnpm write node_modules/, and
+# Next.js writes .next/.
 LAYOUTS = (
     Layout(
         name="cargo",

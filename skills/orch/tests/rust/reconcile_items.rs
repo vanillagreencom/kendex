@@ -102,16 +102,7 @@ impl World {
     /// where gh answers nothing. A row that calls this runs in its isolated
     /// child, whose `gh` on `PATH` refuses.
     fn checkout(&self) {
-        let libs = self.dir.path().join(".agents/skills/github/scripts/lib");
-        fs::create_dir_all(&libs).unwrap();
-        std::os::unix::fs::symlink(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../github/scripts/lib/gh-repo.sh")
-                .canonicalize()
-                .unwrap(),
-            libs.join("gh-repo.sh"),
-        )
-        .unwrap();
+        support::github_skill_under(self.dir.path());
         assert!(
             support::program("git")
                 .arg("-C")

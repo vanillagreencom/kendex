@@ -10,8 +10,7 @@
 # with its first line, the restack record, the remote ref and the rebase map
 # the restack left in the worktree for orch's `record-push`.
 set -euo pipefail
-# The fixtures' origin is a local path that names no GitHub repository, so
-# the suite names the default branch.
+# The fixture sets its default branch without a GitHub settings read.
 export WORKTREE_DEFAULT_BRANCH=main
 export MSYS=winsymlinks:nativestrict
 # A pre-commit hook exports GIT_DIR and GIT_INDEX_FILE, which point every git
@@ -24,6 +23,8 @@ unset ORCH_STATE_DIR
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
+# shellcheck source=lib/github-origin.sh
+source "$TEST_DIR/lib/github-origin.sh"
 PACKAGE_DIR="$(cd "$TEST_DIR/.." && pwd)"
 WORKTREE_SCRIPT="${WORKTREE_SCRIPT:-$PACKAGE_DIR/scripts/worktree}"
 TMP_ROOT="$(mktemp -d)" || { echo "worktree_create_restack: scratch=mktemp-failed" >&2; exit 1; }
@@ -121,7 +122,7 @@ make_pair() {
   git init -q --bare "$ROOT/origin.git"
   git -C "$ROOT/origin.git" config gc.auto 0
   git -C "$ROOT/origin.git" config maintenance.auto false
-  git -C "$MAIN" remote add origin "$ROOT/origin.git"
+  fixture_github_origin "$MAIN" "$ROOT/origin.git"
   git -C "$MAIN" push -q -u origin main
   (cd "$MAIN" && "$WORKTREE_SCRIPT" create "$ISSUE" >/dev/null 2>&1)
 }
