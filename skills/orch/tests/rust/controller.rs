@@ -13318,6 +13318,76 @@ fn a_pi_successor_keeps_pi_s_own_root_and_bills_the_chosen_seat() {
 }
 
 #[test]
+fn one_watch_pass_fetches_usage_only_for_the_overseers_account() {
+    use orch_runtime::schedule::Duty;
+    use orch_runtime::watch::{Baseline, claim::Paths};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let work = runner.state_dir().to_path_buf();
+    let (bin, env) = watch_world(&work);
+    let fixtures = work.join("usage-fixtures");
+    let mut accounts = Vec::new();
+    for name in ["other-a", "own", "other-b"] {
+        let account = work.join(name);
+        std::fs::create_dir(&account).unwrap();
+        std::fs::write(
+            account.join(".credentials.json"),
+            json!({"claudeAiOauth": {"accessToken": name, "subscriptionType": "max"}}).to_string(),
+        )
+        .unwrap();
+        std::fs::copy(
+            fixtures.join("planted.usage.json"),
+            fixtures.join(format!("{name}.usage.json")),
+        )
+        .unwrap();
+        accounts.push(account.display().to_string());
+    }
+    runner.env.extend(env);
+    runner
+        .env
+        .push(("AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(), accounts.join(":")));
+    let claude = named_sleep(&bin, "claude");
+    runner.tools = Some(bin);
+    let pane = server.open_window("overseer", &work, &format!("exec {} 600", claude.display()));
+    let identity = await_named(&server, &pane, "claude");
+    let mut fleet = runner.fleet();
+    let mut record = record_on(&server, &work, &pane, Some((identity.pid, &identity.start)));
+    record["account"] = json!(accounts[1]);
+    record["home"] = json!(accounts[1]);
+    fleet["controller"] = record;
+    runner.write_fleet(&fleet);
+
+    let state = work.join(agent_runtime::record::FLEET_FILE_NAME);
+    let paths = Paths::of(&state).unwrap();
+    let mut watch = isolated();
+    watch
+        .args(["--state-dir", &work.display().to_string()])
+        .args(["watch", "run", "--file", &state.display().to_string()])
+        .args(watch_reach(&runner, &work))
+        .args(["--interval", "240"])
+        .current_dir(&work)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(work.join("watch.err")).unwrap());
+    runner.apply_env(&mut watch);
+    let mut watch = Owned(watch.spawn().expect("watch run"));
+    wait_until("native observation pass completed", SETTLE, || {
+        Baseline::load(&paths.baseline)
+            .unwrap()
+            .passes
+            .contains_key(&Duty::NativeObservation)
+    });
+    stop_live_watch(&runner, &state);
+    assert!(watch.0.wait().unwrap().success());
+
+    let mut requests = lines_of(&fixtures.join("curl.log"));
+    requests.sort_unstable();
+    assert_eq!(requests, ["usage own", "usage-grants own"]);
+}
+
+#[test]
 fn a_dead_controller_recovered_by_the_watch_opens_its_successor_on_the_takeover_brief() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");

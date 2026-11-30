@@ -518,15 +518,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
         return Err(agent_runtime::Error::refused("harness-unnamed", &[]).into());
     };
     let mut pick = |request: &PickRequest| {
-        accounts::pick_fleet(
-            settings,
-            ask.fleet_path,
-            ask.host,
-            None,
-            None,
-            request,
-            ask.now,
-        )
+        accounts::pick_account_for_marks(settings, ask.fleet_path, ask.host, request, ask.now)
     };
     let account = ask.caller.own_account(harness, &mut pick, trigger, ask.now);
     let memory = match (memory_pct, &ask.caller.identity) {

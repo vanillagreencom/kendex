@@ -19,8 +19,8 @@ use std::time::Duration;
 use agent_runtime::accounts::listing::{Ctx, Provider};
 use agent_runtime::accounts::walk::{self, Ground, Hosted, Scope, WalkRequest, Walked};
 use agent_runtime::accounts::{
-    self, AccountRow, Env, FleetFacts, LOCAL, PickAnswer, PickRequest, ProviderDiagnostic, Roster,
-    TAG, names, wall,
+    self, AccountRow, Env, FleetFacts, LOCAL, LocalUsage, PickAnswer, PickRequest,
+    ProviderDiagnostic, Roster, TAG, names, wall,
 };
 use agent_runtime::accounts::{batch, cache};
 use agent_runtime::clock;
@@ -167,7 +167,7 @@ fn roster_naming(
     env: &Env,
     provider: &ProviderSettings,
     source: Option<(&str, ProviderRead)>,
-    req: Option<&PickRequest>,
+    pick: Option<(&PickRequest, LocalUsage)>,
     now: u64,
     reads: &mut Reads,
 ) -> std::result::Result<(Roster, Option<ProviderDiagnostic>), String> {
@@ -191,8 +191,10 @@ fn roster_naming(
             Err(cause) => return Err(format!("host={host} {cause}")),
         }
     }
-    let mut roster = match req {
-        Some(req) => accounts::roster_for_pick(env, reading, req, now),
+    let mut roster = match pick {
+        Some((req, local_usage)) => {
+            accounts::roster_for_pick_scoped(env, reading, req, local_usage, now)
+        }
         None => accounts::roster(env, reading, now),
     }?;
     if let Some(occupancy) = occupancy {
@@ -575,6 +577,7 @@ pub fn walk(
         host: kernel,
         replaces,
         now,
+        local_usage: LocalUsage::All,
     };
     let mut pick = |request: &PickRequest, judge_host: Option<&str>| {
         pick_read(&fleet, judge_host, request, &mut reads.borrow_mut())
@@ -812,12 +815,31 @@ pub fn pick_fleet(
         host,
         replaces,
         now,
+        local_usage: LocalUsage::All,
     };
     let mut reads = Reads {
         live_occupancy: req.launch(),
         ..Reads::default()
     };
     pick_read(&fleet, lane_host, req, &mut reads)
+}
+
+pub(crate) fn pick_account_for_marks(
+    settings: &Settings,
+    fleet_path: &Path,
+    host: &Host,
+    req: &PickRequest,
+    now: u64,
+) -> PickAnswer {
+    let fleet = Fleet {
+        settings,
+        path: fleet_path,
+        host,
+        replaces: None,
+        now,
+        local_usage: LocalUsage::Named,
+    };
+    pick_read(&fleet, None, req, &mut Reads::default())
 }
 
 /// The fleet a pick is judged for: its settings, its record, the
@@ -828,6 +850,7 @@ struct Fleet<'a> {
     host: &'a Host<'a>,
     replaces: Option<&'a str>,
     now: u64,
+    local_usage: LocalUsage,
 }
 
 /// [`pick_fleet`] over the providers `reads` holds, a walk's own.
@@ -843,6 +866,7 @@ fn pick_read(
         host,
         replaces,
         now,
+        local_usage,
     } = fleet;
     if let Some(answer) = accounts::unbilled(req) {
         return answer;
@@ -863,7 +887,7 @@ fn pick_read(
         &env(settings, &judged),
         &provider,
         source,
-        Some(req),
+        Some((req, local_usage)),
         now,
         reads,
     ) {
