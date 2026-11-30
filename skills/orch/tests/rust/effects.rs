@@ -14982,39 +14982,51 @@ fn a_confined_claude_resume_refuses_a_named_legacy_session_without_moving_it() {
 }
 
 /// The Copilot review seat keeps standing code read-only, isolates new
-/// names and shares session-state. The Pi root protects its code folders
-/// and keeps its writable sessions folder.
+/// names and keeps host sessions read-only. The Pi root protects its code
+/// folders and keeps its writable sessions folder.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes_their_sessions() {
+fn confined_lanes_keep_copilot_review_sessions_read_only() {
     let mut world = Confined::new();
     let (_outside, outside) = outside_tmp();
     let copilot = outside.join("copilot1");
     std::fs::create_dir_all(copilot.join("extensions")).unwrap();
     std::fs::write(copilot.join("config.json"), "{}").unwrap();
+    let history = copilot.join("session-state/other/events.jsonl");
+    let event = r#"{"type":"user.message"}"#;
+    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+    std::fs::write(&history, format!("{event}\n")).unwrap();
+    let read_history = format!("cat '{}'", history.display());
     world.runner.env.extend([
         (
             "AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(),
             copilot.display().to_string(),
         ),
-        ("SECOND_OPINION_MODELS".to_owned(), "copilot".to_owned()),
+        ("SECOND_OPINION_MODELS".to_owned(), "pi-copilot".to_owned()),
     ]);
     world.probe_env(
         "PROBE_RUN",
-        &folder_writes(
-            &copilot,
-            &["extensions", "hooks", "packages", "session-state"],
+        &format!(
+            "{read_history}\n{}",
+            folder_writes(
+                &copilot,
+                &["extensions", "hooks", "packages", "session-state"]
+            ),
         ),
     );
     world.launch(&launch_request("KEN-CP", world.runner.state_dir()));
-    let probe = world.probe("KEN-CP", 1);
-    assert!(probe.contains("folder=extensions refused"), "{probe}");
+    let claude_probe = world.probe("KEN-CP", 1);
+    assert!(
+        claude_probe.contains("folder=extensions refused"),
+        "{claude_probe}"
+    );
     for name in ["hooks", "packages"] {
-        assert!(probe.contains(&format!("folder={name} written")), "{probe}");
+        assert!(
+            claude_probe.contains(&format!("folder={name} written")),
+            "{claude_probe}"
+        );
         assert!(!copilot.join(name).exists());
     }
-    assert!(probe.contains("folder=session-state written"), "{probe}");
-    assert!(copilot.join("session-state/probe").is_file());
 
     let root = outside.join("pi-root");
     pi_root_ready(&root);
@@ -15048,14 +15060,19 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
         ),
         (
             "SECOND_OPINION_MODELS".to_owned(),
-            "claude copilot".to_owned(),
+            "claude pi-copilot".to_owned(),
+        ),
+        // The store must stay read-only even inside a writable grant.
+        (
+            "ORCH_LANE_WRITABLE".to_owned(),
+            outside.display().to_string(),
         ),
     ]);
     let copilot_review = copilot.join("session-state/pi-review");
     world.probe_env(
         "PROBE_RUN",
         &format!(
-            "{}\n{}\n{}\n(printf '%s\\n' pi-review > '{}') 2>/dev/null",
+            "{read_history}\n{}\n{}\n{}\n(touch '{}') 2>/dev/null && echo copilot-session=written || echo copilot-session=refused",
             folder_writes(&root, &["extensions", "packages", "sessions"]),
             folder_writes(&seat, &["projects"]),
             folder_writes(&review, &["projects"]),
@@ -15084,12 +15101,25 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
     }
     assert!(probe.contains("folder=sessions written"), "{probe}");
     assert!(!root.join("extensions/probe").exists());
+    assert!(root.join("sessions/probe").is_file());
     assert!(report["intent"]["seat_view"].is_null(), "{report}");
     assert!(seat.join("projects/probe").is_file());
     assert!(review.join("projects/probe").is_file());
+    assert!(
+        claude_probe.lines().any(|line| line == event),
+        "{claude_probe}"
+    );
+    assert!(probe.lines().any(|line| line == event), "{probe}");
+    assert!(
+        claude_probe.contains("folder=session-state refused")
+            && probe.contains("copilot-session=refused"),
+        "Claude probe:\n{claude_probe}\nPi probe:\n{probe}"
+    );
+    assert!(!copilot.join("session-state/probe").exists());
+    assert!(!copilot_review.exists());
     assert_eq!(
-        std::fs::read_to_string(copilot_review).unwrap(),
-        "pi-review\n"
+        std::fs::read_to_string(history).unwrap(),
+        format!("{event}\n")
     );
 }
 

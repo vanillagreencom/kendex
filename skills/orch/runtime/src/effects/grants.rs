@@ -14,7 +14,7 @@ use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
 use agent_runtime::host;
 use agent_runtime::session::{
-    CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, COPILOT_SESSION_STATE, claude_owned_key, claude_slug,
+    CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, claude_owned_key, claude_slug,
 };
 use agent_runtime::trust::CLAUDE_STATE_FILE;
 use serde_json::{Value, json};
@@ -120,8 +120,8 @@ pub(super) struct Granted {
     /// The folders made where absent so their binds stand: the read-only
     /// ones a lane could otherwise plant (kendex's folder under the cache
     /// folder, the shared runtime cache, the launch records' under the
-    /// common git folder and a Codex seat's command rules), and a read-only
-    /// seat's session folders, which the harness could not make there.
+    /// common git folder and a Codex seat's command rules), and session
+    /// folders that need their own mounts.
     kept: Vec<PathBuf>,
     view_dirs: Vec<PathBuf>,
     view_links: Vec<(PathBuf, PathBuf)>,
@@ -276,11 +276,11 @@ fn hold_folder(
     Ok(())
 }
 
-/// Where a read-only seat's session folder binds writable: a link binds the
-/// folder it leads to, at that folder's own path, since bwrap mounts on no
-/// link; one absent is made before the window. A link whose target does
-/// not stand refuses `grant-link-unreadable` naming the link, and one that
-/// cannot be read `grant-seats-unread`.
+/// Where a session folder binds: a link binds the folder it leads to at
+/// that folder's own path, since bwrap mounts on no link. One absent is
+/// made before the window. A link whose target does not stand refuses
+/// `grant-link-unreadable` naming the link, and one that cannot be read
+/// `grant-seats-unread`.
 fn seat_folder(path: PathBuf, made: &mut Vec<PathBuf>) -> Result<PathBuf> {
     let failed = |key: &'static str, e: std::io::Error| {
         refused(
@@ -343,11 +343,6 @@ impl SeatViews {
         let home = backing.join("home");
         self.directories.extend([backing.clone(), home.clone()]);
         self.bind(home.clone(), seat.to_path_buf(), true);
-        let shared = match kind {
-            Harness::Claude => CLAUDE_PROJECTS,
-            Harness::Copilot => COPILOT_SESSION_STATE,
-            Harness::Codex | Harness::Pi => unreachable!("this harness uses its existing grants"),
-        };
         let local = match kind.home_writes() {
             HomeWrites::Folders(folders) if kind == Harness::Claude => folders,
             HomeWrites::Folders(_) | HomeWrites::Whole(_) => &[],
@@ -375,7 +370,7 @@ impl SeatViews {
                 ));
                 continue;
             }
-            if name.is_some_and(|name| name == shared || local.contains(&name)) {
+            if name.is_some_and(|name| local.contains(&name)) {
                 if let Some(target) = resolved(&path).filter(|target| !target.starts_with(seat)) {
                     self.private_targets.push(target);
                 }
@@ -394,10 +389,6 @@ impl SeatViews {
         }
         if kind == Harness::Claude {
             self.claude_projects(operation, seat, &backing, project)?;
-        } else {
-            let destination = seat.join(shared);
-            let source = seat_folder(destination.clone(), &mut self.shared_dirs)?;
-            self.bind(source, destination, true);
         }
         Ok(())
     }
@@ -513,8 +504,9 @@ fn seat_read_failed(path: &Path, e: std::io::Error) -> crate::error::Error {
 }
 
 /// Confined launches give the lane its checkout, item records, caches and
-/// seat views. Each view projects standing entries read-only and binds the
-/// session data the host observes. Pi workers take the ordinary seat grants.
+/// seat views. Each view projects standing entries read-only. A Claude view
+/// shares the lane's project transcripts with the host. Pi workers take the
+/// ordinary seat grants.
 ///
 /// The checkout's tmp must stay inside it so its own caches and views
 /// cannot write another lane's files. Read-only lanes write only their tmp.
@@ -541,7 +533,8 @@ pub(super) fn of(
         .unwrap_or(false);
     let checkout = crate::marker::checkout(mail_root)?;
     let root = resolved(&checkout.root).unwrap_or_else(|| checkout.root.clone());
-    let answer = confine::answer(Host::this(), harness);
+    let host = Host::this();
+    let answer = confine::answer(host, harness);
     let tmp = checkout.root.join("tmp");
     let own_tmp = root.join("tmp");
     if answer == Answer::Confined
@@ -665,8 +658,17 @@ pub(super) fn of(
                 if stands {
                     read_only.push(file);
                 }
+                // Copilot CLI cannot start in the wrapper. Stock Pi reviews
+                // use the Copilot login without writing Copilot sessions.
+                let session_grants = if answer == Answer::Confined
+                    && confine::answer(host, kind) != Answer::Confined
+                {
+                    &mut read_only
+                } else {
+                    &mut writable
+                };
                 for folder in folders {
-                    writable.push(seat_folder(seat.join(folder), &mut kept)?);
+                    session_grants.push(seat_folder(seat.join(folder), &mut kept)?);
                 }
             }
             HomeWrites::Whole(code) => {
