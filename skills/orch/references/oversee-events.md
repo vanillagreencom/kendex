@@ -638,15 +638,12 @@ A marker beside a lane whose record still reads open is a close the watch cannot
 
 - `pick lane=[DIR] [harness=[HARNESS] model=[MODEL]]`, `pick none` or `pick unjudged [CAUSE]`: the lane walk's answer, excluding the spent account. `harness=` and `model=` appear where the walk chose another harness or model. The walk keeps only the entries it judges on the lane's own host ([lane-directive.md § Watch recovery](lane-directive.md#watch-recovery)), so the line names no host.
 - `recovery-stopped cause=no-room-no-reset` or `cause=no-other-account`: no account has room, and no reset or no other account can recover the lane. Tell the owner the recovery is blocked, once. The watch keeps walking.
-- `wall-relaunch-refused lane=[LANE] reason=[REASON]`: the step that stopped the watch's relaunch. Under `stop-failed` or `stop-unanswered`, the harness may still run: start nothing beside it.
+- `wall-relaunch-refused lane=[LANE] reason=[REASON]`: the step that refused to start the recovery job. For a close that fails or remains open inside the job, read the close intent's outcome and observation in the job log. The watch starts the replacement after confirmed close.
 - `account-wall: record-unwritten config_dir=[DIR] cause=[CAUSE]`: the wall's record for that account did not write. Until it writes, launch nothing on that account before the reset.
 
 1. Read the banner and the screen around it. Confirm the banner is the harness's own, not a limit phrase the lane printed. Leave a lane that is still working alone.
-2. Before any stop by hand, apply [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch).
-3. With `pick lane=[DIR]` under `ask`, for a lane that section admits:
-   1. On a hosted lane, run `.agents/skills/orch/scripts/orch-runtime host --host [HOST] stop --item [ITEM] --harness [HARNESS]`, with `[HOST]` from the lane record. Require its `stopped item=[ITEM] processes=[N]` line.
-   2. Keep the window; the relaunch's runtime close closes it.
-   3. Then relaunch with `[DIR]` as the request's `account`, on the lane record's own host, and on the line's `harness=` and `model=` where it names them. A relaunch on another harness closes its brief with the one-sentence continuation from [handoff.md § 2](../workflows/handoff.md#2-launch), naming the matching path from the prior harness's transcript store.
+2. With `pick lane=[DIR]` under `ask`, submit the close in step 2 of [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch). The runtime checks the file claim and records the intent before it stops the hosted writer and closes its window.
+3. After the close confirms, relaunch with `[DIR]` as the request's `account`, on the lane record's host, and with the line's `harness=` and `model=` where it names them. A relaunch on another harness closes its brief with the continuation from [handoff.md § 2](../workflows/handoff.md#2-launch). If the close refuses, repair the named cause before retrying. If it remains open, repeat the same close request and wait for confirmation before launching.
 4. When none qualifies and the line carries `resets=`, keep the window and wait for the reset; § `usage-limit-passed` follows.
    - A `resets=` read from a clock time or weekday is an upper bound.
    - Never launch onto the spent account before its reset.
@@ -661,7 +658,7 @@ For manual recovery, use the close and launch requests in steps 2 and 3 of [Reco
 
 ### `lane-relaunched`
 
-`EVENT lane-relaunched [ITEM] lane=[DIR] from=[DIR]`, then `log=[PATH]`: under `ORCH_WALL_RELAUNCH=auto`, the watch relaunched the lane on the `lane=` account, with its output at `log=`. `-` names no account. A move off a provider that stopped answering carries `provider-move cause=[CAUSE] since=[UTC]` under `log=`.
+`EVENT lane-relaunched [ITEM] lane=[DIR] from=[DIR]`, then `log=[PATH]` names the recovery job for the `lane=` account under `ORCH_WALL_RELAUNCH=auto`. The job records the close result before it asks for the replacement. `-` names no account. A move off a provider that stopped answering carries `provider-move cause=[CAUSE] since=[UTC]` under `log=`.
 
 - Nothing is owed.
 - While that launch runs, inside `ORCH_WATCH_PREPARE_SECS`, its missing window is no `window-gone`.

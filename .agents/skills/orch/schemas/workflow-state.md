@@ -345,7 +345,7 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `window`, `launch` | The lane's tmux window and its confirmed identity `{pane, server, server_start, pid, start}`. |
 | `account`, `home`, `home_implicit` | The account the lane spends, the home its sessions ran under, and `true` where the launch named no home. |
 | `host`, `kind`, `mail_root`, `mail_root_confirmed`, `checkout`, `checkout_common` | Where the lane runs. |
-| `surface` | `tmux`, the lane operations' one surface. |
+| `surface` | `tmux` for managed windows, or the native launcher's surface. |
 | `model`, `effort`, `permission`, `allow_all` | The launch line's model, effort word and permission word, each null where the line names none, and the Copilot allow-all grant. |
 | `class`, `class_reason`, `class_missed` | The model class the assignment runs at (`top`, `standard`, `light`, `fast`), its reason, and a retired attempt below `standard`. |
 | `session_id`, `session_since`, `launched_at`, `running_at` | The bound harness session; the UTC time the launch or relaunch started; the first launch's time; the time the lane read `running`. |
@@ -355,6 +355,10 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `over_cap`, `reservation` | The over-cap reason a launch passed, and `{reason, until}`, a finite hold on the cap slot. |
 | `touched` | The array of included paths. |
 | `touched_excluded` | The optional array of releases after narrowing. |
+| `file_hold` | `admitted`, `passed-review`, or `retained` for a checked file claim. |
+| `file_handoff` | The unresolved launch intent a close has taken over. |
+| `park_files` | The close's checked file snapshot while the park is owed. |
+| `native_surface` | `true` where the native operation prepared a checked launch. |
 | `in_scope` | Append-only paths left out of the overlap judgement. |
 | `unbounded` | `true` where a widening kept the lane's original lack of a path bound. |
 | `carried` | `{item, tracker, repo, at}` per item the admission joined to this lane. |
@@ -379,13 +383,13 @@ The members' rules, in the table's order:
 - `mail_root`: the lane's worktree as its host sees it.
 - A launch over an existing record clears `mail_root_confirmed` and sets `mail_root` to the request's checkout during preparation.
 - A confirmed launch with a provider-backed mailbox sets `mail_root_confirmed` to `true` when its outcome names a root. Without confirmation, a root matching `checkout` is pending.
-- A failed launch sets `mail_root` to `null` only where it writes `unstarted`. Every other failed launch keeps the pending root.
+- A failed launch that restores a retained claim or rolls back a repository move restores the previous binding. A failed managed retry in the same repository without a retained claim keeps its pending root, or sets it to `null` where it writes `unstarted`.
 - `checkout`: the checkout a hosted lane launched from.
 - `checkout_common`: the canonical common git folder admission read from the checkout at `mail_root`.
 - `checkout_common`: a launch writes it on a new record or a changed `mail_root`; a relaunch over the same `mail_root` keeps it.
 - `checkout_common`: it is absent where admission read no checkout, where the launch reads no settings or grants, and where the folder lies under another `.git`, the lane's root or a folder the lane's grants make writable.
 - `checkout_common`: the close removes a clean, merged worktree only from the main checkout of this folder, else of the overseer's own.
-- `surface`: a record a harness's own launcher runs carries another, which `record-surface-lane` steps `create` and `merge` write.
+- `surface`: a lane started by its harness's own launcher uses `record-surface-lane` below.
 - `allow_all`: whether a Copilot lane's line grants the full allow-all mode; it is null on every other harness.
 - `class_missed`, `{class, cause, at}`, stands after a `no_landing` close retired an attempt below `standard`. While it stands, no launch below `standard` runs the item.
 - `launched_at`: the first record's `launched_at` is the fleet start the watch's `--since` takes.
@@ -395,7 +399,9 @@ The members' rules, in the table's order:
 - `reservation`: `reserve-lane` or `park-lane` writes it; a relaunch, `release-lane` and a confirmed close drop it.
 - `touched`, `in_scope`, `carried`: [lane-directive.md § Launch gate](../references/lane-directive.md#launch-gate) and [§ Caps](../references/lane-directive.md#caps) state the judgement.
 - `touched_excluded`: narrowing writes an array to mark the narrowed set. The array can be empty with or without paths left in `touched`. A relaunch keeps it. A fresh launch over a `done` record clears it. [lane-launch.md § Shared files](../references/lane-launch.md#shared-files) owns the command and its brief.
-- `unbounded`: a join or `admit-paths` writes it over a record that renders no `Admitted paths:` line, and while it stands the record renders none. A relaunch keeps it; a launch over a `done` record, judged afresh, removes it.
+- `file_hold`: a checked writer holds its paths through preparation, running, and an unresolved close. A confirmed no-landing close retains an eligible claim. A `passed-review` writer can finish its current run and yields after it stops. A confirmed park or terminal close releases the claim.
+- `file_handoff` and `park_files`: an unsettled handoff protects its checked paths and refuses joins and widening until the close or park settles.
+- `unbounded`: a checked native launch or a widening over an unbounded carrier keeps the brief without an `Admitted paths:` line. For an older tracked native lane with no recorded set, widening carries forward its full Location. An explicit empty set stands as recorded.
 - `obligation`: the parent pair is named together or null together.
 - `obligation`: a launch binds it on a record that carries none.
 - `obligation`: a first launch that names none but names `repo` records the item as its own parent.
@@ -414,9 +420,11 @@ The members' rules, in the table's order:
 - `kept`, `kept_mail`: the close writes both.
 - `cycle`: later launches keep it. [`ops/cycle.rs`](../runtime/src/ops/cycle.rs) owns its fields, among them `obligation`, `stages` and `rounds`.
 
-A lane this runtime did not launch, surface 2 or 3, has its record written whole by `record-surface-lane` step `create` and changed by step `merge`. Neither step applies to a tmux lane.
+On surface 2, `record-surface-lane` step `create` takes a `preparing` lane and its absolute `checkout`. In one transition it checks the writable set, records the claim and opens a `launch-session` intent. Step `close` opens a `close-resources` intent before the native launcher stops or archives the session. `keep` requests recovery retention and `park` requests release on confirmed park. Step `merge` with an `intent_id` records `outcome` and `evidence` for that intent. Confirmed launch requires `session_id` and can carry the absolute `mail_root`. An unconfirmed outcome keeps the claim open. See [lane-launch.md § Lane record](../references/lane-launch.md#lane-record) and [lane-reach.md § Native close](../references/lane-reach.md#native-close).
 
-`orch-runtime state merge --fleet --lane [ITEM] [FILE]` replaces the members the file names and binds `obligation` as the launch does.
+Surface 3 uses the overseer's session. It has no separate native lane record. `record-surface-lane` step `merge` without `intent_id` and `orch-runtime state merge --fleet --lane [ITEM] [FILE]` update metadata and bind `obligation` as the launch does. Checked operations own the protected lifecycle and file claim fields.
+
+Lane intent members record the ownership while a transition is open. `close_files` carries `{files, retain, append_only?}`. Its `files` reading is either `paths` with `include` and `exclude`, or `unreadable` with a `cause`. `previous_files` carries a launch's `{binding, repo, claim}` so both repository claims stay visible until a connected move confirms or fails. `hosted_close` binds `{provider, harness, mail_root, unsettled, writer_exited?}` to the close. A legacy detached close records a provider-verified root in its `host-close-worktree` phase before it acts. A retry uses that root for the same attempt.
 
 A cloud launch's confirmed outcome carries `cloud_repo_access`, `{repositories, url}`: the repositories to check by hand, and the session URL where the overseer answers repository-access cards.
 

@@ -38,7 +38,7 @@ use agent_runtime::effects::{
     EffectOutcome, Foreground, Identity, Observed, ProcessRead, ProcessReading, Reading, State,
     Stop, Word,
 };
-use agent_runtime::intent::Intent;
+use agent_runtime::intent::{EffectOp, Intent, Phase};
 
 fn remove_local_grant_files(lane: &Lane, seat_view: Option<&Path>) -> Result<()> {
     if lane.host.is_none()
@@ -61,11 +61,7 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
     let intent = read_intent(run.engine.path, intent_id)?;
     let members = LaneMembers::of(run.engine.path, &intent)?;
     let fleet = fleet(run.engine.path)?;
-    let hosted = hosted_plan(run.engine.path, &lane, &fleet.intents, &members)?;
-    if let Some(root) = hosted.as_ref().and_then(|plan| plan.mail_root.as_ref()) {
-        lane.mail_root = Some(root.clone());
-        lane.mail_root_confirmed = true;
-    }
+    let mut hosted = hosted_plan(run.engine.path, &lane, &fleet.intents, &members)?;
     let overseer = fleet.overseer;
     let launch = launch_intent_of(run.engine.path, &item)?;
     let harness = pane_harness(run.engine.path, &lane, launch.as_ref())?;
@@ -75,6 +71,24 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
     // record; from here identity and pane come from the set.
     let mut operation = LaneOperation::open_close(run, &intent, &lane)?;
     operation.engine().already_read_stale(stale);
+    // Read the worktree only for the current attempt. A moved lane owns
+    // neither the provider read nor the remote mailbox used by this close.
+    if operation.lane_moved(&lane) {
+        let mut observation = json!({"item": item});
+        keep_receipts(&mut observation, intent.observation.as_ref());
+        return moved_lane(run, operation, overseer.as_ref(), observation);
+    }
+    if let Some(observation) = bind_hosted_worktree(
+        run,
+        &intent,
+        &mut lane,
+        &fleet.intents,
+        hosted.as_mut(),
+        &mut operation,
+    )? {
+        let observation = with_pane(&operation, observation);
+        return Ok(operation.hold(observation));
+    }
     let mut close = Close {
         settings: run.settings,
         item: &item,
@@ -92,13 +106,6 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
         hosted: hosted.as_ref(),
         host_observation: Value::Null,
     };
-    // A lane whose stamp or launch keys are not the intent's is a moved lane
-    // (the one judgement the store applies too): before any signal the close
-    // refuses with no effect; after one it retries on the recorded set alone
-    // and never acts on the new session.
-    if operation.lane_moved(&lane) {
-        return moved_lane(run, operation, close.overseer, close.observed(json!({})));
-    }
     if cloud_writer_owed(&lane) {
         return Ok(close.hold(operation, json!({"note": "cloud-observation-owed"})));
     }
@@ -961,6 +968,81 @@ fn hosted_plan(
     }
 }
 
+const HOST_CLOSE_WORKTREE: &str = "host-close-worktree";
+
+/// Recover the remote mailbox for an older detached launch whose phase
+/// names its provider rather than its worktree. The close's own checkpoint
+/// keeps the proof across a retry that finds the writer already stopped.
+fn bind_hosted_worktree(
+    run: &Run,
+    close: &Intent,
+    lane: &mut Lane,
+    intents: &[Intent],
+    plan: Option<&mut HostedClose>,
+    operation: &mut LaneOperation,
+) -> Result<Option<Value>> {
+    let Some(plan) = plan else { return Ok(None) };
+    let handoff = lane
+        .extra
+        .get(crate::state::FILE_HANDOFF)
+        .and_then(Value::as_str);
+    let legacy = plan.unsettled
+        && plan.mail_root.is_none()
+        && intents.iter().any(|launch| {
+            handoff == Some(launch.id.as_str())
+                && launch.target == lane.item
+                && launch.op == EffectOp::LaunchSession
+                && matches!(&launch.phase, Some(Phase::Preparing { step, at })
+                    if step == "host-exec" && at == &plan.provider)
+        });
+    if legacy {
+        lane.harness = Some(plan.harness.clone());
+        if let Some(Phase::Preparing { step, at }) = &close.phase
+            && step == HOST_CLOSE_WORKTREE
+            && Path::new(at).is_absolute()
+        {
+            plan.mail_root = Some(at.clone());
+        } else if !plan.writer_exited && !writer_absent(close.observation.as_ref()) {
+            let scripts = crate::watch::overseer::scripts_dir(&run.settings.roots.project);
+            let root = match hosted::status(&scripts, &plan.provider, &lane.item, &plan.harness) {
+                Ok(hosted::HostStatus::Exited) => {
+                    plan.writer_exited = true;
+                    return Ok(None);
+                }
+                Ok(hosted::HostStatus::Running) => hosted::capabilities(&scripts, &plan.provider)
+                    .and_then(|caps| {
+                        if !caps.worktree_status {
+                            return Err("worktree-status-unsupported".into());
+                        }
+                        hosted::status_worktree(&scripts, &plan.provider, &lane.item, &plan.harness)
+                    }),
+                Err(cause) => Err(cause),
+            };
+            let root = match root {
+                Ok(root) => root,
+                Err(detail) => {
+                    return Ok(Some(json!({
+                        "item": lane.item,
+                        "host_stop": "ask-check-failed",
+                        "cause": "remote-root-unproved",
+                        "detail": detail,
+                    })));
+                }
+            };
+            operation.engine().record_phase(Phase::Preparing {
+                step: HOST_CLOSE_WORKTREE.into(),
+                at: root.clone(),
+            })?;
+            plan.mail_root = Some(root);
+        }
+    }
+    if let Some(root) = &plan.mail_root {
+        lane.mail_root = Some(root.clone());
+        lane.mail_root_confirmed = true;
+    }
+    Ok(None)
+}
+
 fn writer_absent(observation: Option<&Value>) -> bool {
     observation
         .and_then(|value| value.get("host_writer"))
@@ -1098,10 +1180,10 @@ fn keep_receipts(observation: &mut Value, prior: Option<&Value>) {
 /// the intent retries on the recorded set alone, stopping its standing
 /// processes by token and closing its own panes.
 pub(super) fn reconcile_close(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
-    let (lane, item) = lane_for_intent(run.engine.path, &intent.id)?;
+    let (mut lane, item) = lane_for_intent(run.engine.path, &intent.id)?;
     let fleet = fleet(run.engine.path)?;
     let members = LaneMembers::of(run.engine.path, intent)?;
-    let hosted = hosted_plan(run.engine.path, &lane, &fleet.intents, &members)?;
+    let mut hosted = hosted_plan(run.engine.path, &lane, &fleet.intents, &members)?;
     let overseer = fleet.overseer;
     let overseer = overseer.as_ref();
     let mut operation = LaneOperation::open_close(run, intent, &lane)?;
@@ -1124,6 +1206,16 @@ pub(super) fn reconcile_close(run: &Run, intent: &Intent) -> Result<EffectOutcom
             intent.observation.as_ref(),
         ))
     };
+    if let Some(observation) = bind_hosted_worktree(
+        run,
+        intent,
+        &mut lane,
+        &fleet.intents,
+        hosted.as_mut(),
+        &mut operation,
+    )? {
+        return Ok(hold(operation, observation));
+    }
     if cloud_writer_owed(&lane) {
         return Ok(hold(operation, json!({"note": "cloud-observation-owed"})));
     }

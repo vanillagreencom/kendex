@@ -8354,6 +8354,141 @@ fn a_walled_pane_verb_lane_is_stopped_through_its_provider_before_its_relaunch()
     );
 }
 
+#[test]
+fn a_legacy_detached_close_proves_the_remote_root_before_stopping_its_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server = Server::start(&root, "fleet");
+    let mut fleet = Fleet::new(&server);
+    fleet.runner.verify = Some(3);
+    let checkout = root.join("controller-checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    let remote = root.join("remote-worktree");
+    let host = root.join("provider");
+    let proof = root.join("worktree-proof");
+    let calls = root.join("provider-calls");
+    let stopped = root.join("before-stop.json");
+    let fleet_path = fleet.runner.state_dir().join("workflow-state-oversee.json");
+    write_executable(
+        &host,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\ncase \"$*\" in\ncapabilities) printf '%s\\n' '{VERB_LINE}\tworktree-status=verb' ;;\n'status --item KEN-4 --harness pi') if [ -f '{stopped}' ]; then echo exited; else echo running; fi ;;\n'status --item KEN-4 --harness pi --worktree') cat '{proof}' ;;\n'stop --item KEN-4 --harness pi') cp -- '{fleet_path}' '{stopped}'; echo 'stopped item=KEN-4 processes=1' ;;\n*) exit 64 ;;\nesac\n",
+            calls = calls.display(),
+            stopped = stopped.display(),
+            proof = proof.display(),
+            fleet_path = fleet_path.display(),
+        ),
+    );
+    let mail = root.join("lane-mail");
+    let ask = root.join("unanswered");
+    let mail_root = root.join("checked-mail-root");
+    write_executable(
+        &mail,
+        format!(
+            "#!/bin/sh\n[ \"$*\" = 'pending --item KEN-4 --root {remote} --host' ] || exit 64\nprintf '%s\\n' '{remote}' > '{mail_root}'\nif [ -f '{ask}' ]; then cat '{ask}'; fi\n",
+            remote = remote.display(),
+            mail_root = mail_root.display(),
+            ask = ask.display(),
+        ),
+    );
+    fleet
+        .runner
+        .env
+        .push(("LANE_MAIL_CLI".into(), mail.display().to_string()));
+    let launch = "launch-session:KEN-4:1-1";
+    let mut state = fleet.runner.fleet();
+    state["lanes"] = json!([{
+        "item":"KEN-4", "harness":"pi", "kind":"ssh", "host":host, "surface":"tmux",
+        "status":"preparing", "checkout":checkout, "mail_root":checkout,
+        "session_since":NOW_ISO, "touched":["src/shared.rs"], "file_hold":"admitted"
+    }]);
+    state["intents"] = json!([{
+        "id":launch, "op":"launch-session", "target":"KEN-4", "created_at":NOW_ISO,
+        "lane_since":NOW_ISO, "outcome":"unconfirmed",
+        "phase":{"phase":"preparing", "step":"host-exec", "at":host}
+    }]);
+    fleet.runner.write_fleet(&state);
+    let close = json!({"op":"close-owned-resources", "item":"KEN-4", "no_landing":{
+        "reason":"restart-recovery", "source":"test", "interrupt":true
+    }});
+    let contender = || {
+        reply(
+            &fleet
+                .runner
+                .op_fleet(&json!({"op":"admit-paths", "item":"KEN-C", "paths":["src/shared.rs"]})),
+        )
+    };
+    std::fs::write(&proof, "running\nrelative-root\n").unwrap();
+    let held = effect_report(&fleet.runner.op_fleet(&close));
+    assert_eq!(held["intent"]["outcome"], "unconfirmed", "{held}");
+    assert_eq!(
+        held["intent"]["observation"]["cause"], "remote-root-unproved",
+        "{held}"
+    );
+    assert_eq!(
+        held["intent"]["observation"]["detail"], "status-worktree-invalid",
+        "{held}"
+    );
+    assert_eq!(contender()["refusal"]["key"], "launch-overlap");
+    assert!(!stopped.exists() && !mail_root.exists());
+
+    // Open closes from before the hosted plan was recorded rebuild it from
+    // their still-bound launch, then checkpoint the same proved root.
+    let mut pending = fleet.runner.fleet();
+    pending["intents"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("hosted_close");
+    fleet.runner.write_fleet(&pending);
+    std::fs::write(&proof, format!("running\n{}\n", remote.display())).unwrap();
+    let reconciled = fleet.runner.reconcile_one();
+    assert_eq!(
+        reconciled["intent"]["outcome"], "unconfirmed",
+        "{reconciled}"
+    );
+    assert_eq!(
+        reconciled["intent"]["phase"]["at"],
+        json!(remote),
+        "{reconciled}"
+    );
+    assert!(!stopped.exists() && !mail_root.exists());
+    let root_reads = || {
+        std::fs::read_to_string(&calls)
+            .unwrap()
+            .lines()
+            .filter(|line| line.ends_with(" --worktree"))
+            .count()
+    };
+    assert_eq!(root_reads(), 2);
+
+    std::fs::write(&ask, "{\"id\":\"ask-1\",\"kind\":\"ask\"}\n").unwrap();
+    let blocked = effect_report(&fleet.runner.op_fleet(&close));
+    assert_eq!(blocked["intent"]["outcome"], "unconfirmed", "{blocked}");
+    assert_eq!(
+        blocked["intent"]["observation"]["ask"], "ask-1",
+        "{blocked}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&mail_root).unwrap().trim(),
+        remote.to_str().unwrap()
+    );
+    assert_eq!(contender()["refusal"]["key"], "launch-overlap");
+    assert!(!stopped.exists());
+
+    std::fs::remove_file(ask).unwrap();
+    let closed = effect_report(&fleet.runner.op_fleet(&close));
+    assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+    let before: Value = serde_json::from_slice(&std::fs::read(stopped).unwrap()).unwrap();
+    assert_eq!(before["intents"][1]["phase"]["at"], json!(remote));
+    assert_eq!(
+        before["intents"][1]["close_files"]["files"]["include"],
+        json!(["src/shared.rs"])
+    );
+    assert_eq!(before["lanes"][0]["mail_root"], json!(checkout));
+    assert_eq!(root_reads(), 2);
+    assert_eq!(contender()["ok"], true);
+}
+
 fn checked_hosted_recovery(
     harness: &str,
     capabilities: &str,

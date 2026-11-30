@@ -487,18 +487,16 @@ fn fetch_bytes(
     }
 }
 
-fn status_worktree(scripts: &Path, host: &str, item: &str) -> Result<String, String> {
+pub(crate) fn status_worktree(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    harness: &str,
+) -> Result<String, String> {
     let out = lane_host(
         scripts,
         host,
-        &[
-            "status",
-            "--item",
-            item,
-            "--harness",
-            "claude",
-            "--worktree",
-        ],
+        &["status", "--item", item, "--harness", harness, "--worktree"],
     )?;
     if !out.status.success() {
         return Err(cause_of("status", &out));
@@ -2966,7 +2964,7 @@ pub(super) fn with_session_root<'a>(
     let root = match root.filter(|root| !root.is_empty()) {
         Some(root) => root.to_owned(),
         None if caps.worktree_status && lane.status == LaneStatus::Running => {
-            status_worktree(scripts, host_of(lane), &lane.item)?
+            status_worktree(scripts, host_of(lane), &lane.item, "claude")?
         }
         None => return Ok(Cow::Borrowed(lane)),
     };
