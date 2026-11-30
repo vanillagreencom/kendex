@@ -10302,7 +10302,7 @@ fn a_home_kept_from_workers_is_measured_for_its_overseers_marks_and_refused_to_a
 /// bills is unmeasured, its grant unread.
 #[test]
 fn the_marks_seat_the_controllers_own_account_on_the_picks_own_verdict() {
-    use orch_runtime::watch::overseer::Seat;
+    use agent_runtime::controller::views::Seat;
     let ahead = agent_runtime::accounts::today(now_secs() + 30 * 86_400);
     let passed = agent_runtime::accounts::today(now_secs() - 86_400);
     let (ahead_setting, passed_setting) = (format!("eclaude={ahead}"), format!("eclaude={passed}"));
@@ -10350,7 +10350,7 @@ fn the_marks_seat_the_controllers_own_account_on_the_picks_own_verdict() {
         let marks = judged(&world, &extra, None, &|_, _| {
             agent_runtime::reading::Reading::Live(None)
         });
-        assert_eq!(marks.seat, Some(seat), "{case}: {marks:?}");
+        assert_eq!(marks.own.map(|(_, seat)| seat), Some(seat), "{case}: {marks:?}");
     }
     // case, the grant's dollars left of 200, the model, the seat
     let grants = [
@@ -10391,7 +10391,7 @@ fn the_marks_seat_the_controllers_own_account_on_the_picks_own_verdict() {
             &|_, _| agent_runtime::reading::Reading::Live(None),
             &caller,
         );
-        assert_eq!(marks.seat, Some(seat), "{case}: {marks:?}");
+        assert_eq!(marks.own.map(|(_, seat)| seat), Some(seat), "{case}: {marks:?}");
     }
 }
 
@@ -11107,10 +11107,10 @@ fn judged_as(
 /// it.
 #[test]
 fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
-    use agent_runtime::controller::views::{AccountState, MarkKind};
+    use agent_runtime::controller::views::{AccountState, MarkKind, Seat};
     use agent_runtime::process::Memory;
     use agent_runtime::reading::Reading;
-    use orch_runtime::watch::overseer::{MarkKey, Seat};
+    use orch_runtime::watch::overseer::MarkKey;
     let inert = |_: &agent_runtime::process::Identity, _: agent_runtime::process::Level| {
         Reading::Live(None)
     };
@@ -11137,7 +11137,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
     ) -> Reading<Option<Memory>>;
     // case, the account planted, whether its provider refuses the read,
     // the settings, the context reading, the memory reader, the answer's
-    // key, the own account it read, the seat
+    // key, the own account it read and its seat
     type Row<'a> = (
         &'a str,
         Value,
@@ -11146,8 +11146,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
         Option<&'a str>,
         MemoryRead<'a>,
         MarkKey,
-        Option<AccountState>,
-        Option<Seat>,
+        Option<(AccountState, Seat)>,
     );
     let rows: [Row; 8] = [
         (
@@ -11158,8 +11157,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             None,
             &inert,
             MarkKey::Unmeasured(MarkKind::Rate),
-            Some(AccountState::HasRoom),
-            Some(Seat::Room),
+            Some((AccountState::HasRoom, Seat::Room)),
         ),
         (
             "room below every mark",
@@ -11169,8 +11167,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             None,
             &inert,
             MarkKey::Below,
-            Some(AccountState::HasRoom),
-            Some(Seat::Room),
+            Some((AccountState::HasRoom, Seat::Room)),
         ),
         (
             "headroom at the trigger",
@@ -11180,8 +11177,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             None,
             &inert,
             MarkKey::Reached(MarkKind::Headroom),
-            Some(AccountState::AtTrigger),
-            Some(Seat::NoRoom),
+            Some((AccountState::AtTrigger, Seat::NoRoom)),
         ),
         (
             "provider refused the account read",
@@ -11191,8 +11187,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             None,
             &inert,
             MarkKey::Unmeasured(MarkKind::Headroom),
-            Some(AccountState::Unreadable),
-            Some(Seat::Unread),
+            Some((AccountState::Unreadable, Seat::Unread)),
         ),
         (
             "nothing measured the account",
@@ -11202,8 +11197,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             None,
             &inert,
             MarkKey::Unmeasured(MarkKind::Headroom),
-            Some(AccountState::Unmeasured),
-            Some(Seat::Unmeasured),
+            Some((AccountState::Unmeasured, Seat::Unmeasured)),
         ),
         (
             "no row names the account",
@@ -11213,8 +11207,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             None,
             &inert,
             MarkKey::Unmeasured(MarkKind::Headroom),
-            Some(AccountState::Unmeasured),
-            Some(Seat::Unmeasured),
+            Some((AccountState::Unmeasured, Seat::Unmeasured)),
         ),
         (
             "memory mark over an account the provider refused",
@@ -11224,8 +11217,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             None,
             &capped,
             MarkKey::Reached(MarkKind::Memory),
-            Some(AccountState::Unreadable),
-            Some(Seat::Unread),
+            Some((AccountState::Unreadable, Seat::Unread)),
         ),
         (
             "context due",
@@ -11236,10 +11228,9 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             &inert,
             MarkKey::Reached(MarkKind::Context),
             None,
-            None,
         ),
     ];
-    for (case, account, refused, extra, context, memory, key, own, seat) in rows {
+    for (case, account, refused, extra, context, memory, key, own) in rows {
         let mut world = MarksWorld::new();
         world.plant(refused.then_some("vm"), &[account]);
         world.write_fleet(&world.dir("eclaude"));
@@ -11250,11 +11241,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             std::fs::write(&answers, map.to_string()).unwrap();
         }
         let marks = judged(&world, extra, context, memory);
-        assert_eq!(
-            (marks.key, marks.own, marks.seat),
-            (key, own, seat),
-            "{case}"
-        );
+        assert_eq!((marks.key, marks.own), (key, own), "{case}");
     }
 }
 

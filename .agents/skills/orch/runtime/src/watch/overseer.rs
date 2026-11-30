@@ -67,9 +67,9 @@ use super::{Body, Produced, Runner, Tick};
 use crate::ops::accounts;
 use agent_runtime::accounts::walk::{self, WalkRequest};
 use agent_runtime::accounts::wall::canon;
-use agent_runtime::accounts::{AccountRow, PickAnswer, PickRequest};
+use agent_runtime::accounts::PickRequest;
 use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
-use agent_runtime::controller::views::{AccountState, Caller, MarkKind, Record, text};
+use agent_runtime::controller::views::{AccountState, Caller, MarkKind, Record, Seat, text};
 use agent_runtime::effects::overseer_socket;
 use agent_runtime::settings::{DEFAULT_CONTROLLER_PREFERENCE, Succession};
 
@@ -218,33 +218,11 @@ pub struct Marks {
     pub context: ContextRead,
     /// The judged reading as the handoff record carries it.
     pub decision: Option<Value>,
-    /// The caller's own account as this answer read it; `None` for an
-    /// answer given before the account is read, a due context reading.
-    pub own: Option<AccountState>,
-    /// What the account judge's named pick answered of a start on the
-    /// caller's own account; `None` where `own` is.
-    pub seat: Option<Seat>,
-}
-
-/// The account judge's named pick on the caller's own account as a dead
-/// controller's recovery reads it before it starts the held successor
-/// there ([`dead_successor`]). It is the pick's own verdict: the own
-/// account question (`Caller::own_account`) reads neither an exclusion nor
-/// a stated end, and reads a verdict with no plan window figure, as an API
-/// credit grant's, unreadable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Seat {
-    /// The owner excludes the account (`excluded`), or its stated end has
-    /// come (`retired`), whatever the provider reserves.
-    Leaving(&'static str),
-    /// The pick admits the account at the controller trigger.
-    Room,
-    /// The pick refuses the account at the controller trigger.
-    NoRoom,
-    /// Nothing measured the account's room, or no account is named.
-    Unmeasured,
-    /// The pick could not judge the account.
-    Unread,
+    /// The caller's own account as this answer read it, its state and the
+    /// seat a dead controller's recovery starts by ([`dead_successor`]);
+    /// `None` for an answer given before the account is read, a due context
+    /// reading.
+    pub own: Option<(AccountState, Seat)>,
 }
 
 impl Marks {
@@ -263,23 +241,22 @@ impl Marks {
             context: ContextRead::Unjudged,
             decision: None,
             own: None,
-            seat: None,
         }
     }
 
     /// The account judgement read the caller's own account with room, the
     /// one reading that lifts a usage wall, whatever mark it answers.
     fn reads_room(&self) -> bool {
-        self.own == Some(AccountState::HasRoom)
+        matches!(self.own, Some((AccountState::HasRoom, _)))
     }
 
     /// The cause where this answer left the caller's own account unread:
     /// its headroom unmeasured or unreadable, or not read at all.
     fn account_unread(&self) -> Option<&'static str> {
         match self.own {
-            Some(AccountState::HasRoom | AccountState::AtTrigger) => None,
-            Some(AccountState::Unmeasured) => Some("headroom-none"),
-            Some(AccountState::Unreadable) => Some("headroom-unreadable"),
+            Some((AccountState::HasRoom | AccountState::AtTrigger, _)) => None,
+            Some((AccountState::Unmeasured, _)) => Some("headroom-none"),
+            Some((AccountState::Unreadable, _)) => Some("headroom-unreadable"),
             None => Some("account-not-read"),
         }
     }
@@ -539,11 +516,8 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     let Some(harness) = ask.caller.harness else {
         return Err(agent_runtime::Error::refused("harness-unnamed", &[]).into());
     };
-    let today = agent_runtime::accounts::today(ask.now);
-    // No account named asks the judge nothing.
-    let mut seat = Seat::Unmeasured;
     let mut pick = |request: &PickRequest| {
-        let answer = accounts::pick_fleet(
+        accounts::pick_fleet(
             settings,
             ask.fleet_path,
             ask.host,
@@ -551,9 +525,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
             None,
             request,
             ask.now,
-        );
-        seat = seat_of(&answer, &today);
-        answer
+        )
     };
     let account = ask.caller.own_account(harness, &mut pick, trigger, ask.now);
     let memory = match (memory_pct, &ask.caller.identity) {
@@ -577,8 +549,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     };
     let reached = |kind: MarkKind, value: String, mark: String| {
         let mut m = Marks::new(MarkKey::Reached(kind), succession);
-        m.own = Some(account.state);
-        m.seat = Some(seat);
+        m.own = Some((account.state, account.seat));
         m.value = value;
         m.mark = mark;
         m.account = if account.account.is_empty() {
@@ -626,8 +597,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     }
     let unmeasured = |kind: MarkKind, reason: String| {
         let mut m = Marks::new(MarkKey::Unmeasured(kind), succession);
-        m.own = Some(account.state);
-        m.seat = Some(seat);
+        m.own = Some((account.state, account.seat));
         m.reason = reason;
         m.context = context_read.clone();
         m.decision = decision.clone();
@@ -661,64 +631,12 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
         return Ok(unmeasured(MarkKind::Memory, reason));
     }
     let mut m = Marks::new(MarkKey::Below, succession);
-    m.own = Some(account.state);
-    m.seat = Some(seat);
+    m.own = Some((account.state, account.seat));
     m.headroom = headroom_field;
     m.mark = context_pct.min(CONTEXT_PCT_CEILING).to_string();
     m.context = context_read;
     m.decision = decision;
     Ok(m)
-}
-
-/// The seat the named pick's `answer` reads on `today`. A judged row's
-/// leaving word comes first, since the own account question judges an
-/// excluded or retired account on its figures.
-fn seat_of(answer: &PickAnswer, today: &str) -> Seat {
-    let row = match answer {
-        PickAnswer::Lane(j)
-        | PickAnswer::Walled(j)
-        | PickAnswer::Reserved(j)
-        | PickAnswer::Retired { judged: j, .. }
-        | PickAnswer::Excluded(j)
-        | PickAnswer::Unmeasured(j)
-        | PickAnswer::CloudRepoUnset(j) => Some(&j.row),
-        PickAnswer::None { .. }
-        | PickAnswer::ProviderUnmeasured { .. }
-        | PickAnswer::Unbilled { .. }
-        | PickAnswer::NoRecord
-        | PickAnswer::Unjudged { .. } => None,
-    };
-    if let Some(word) = row.and_then(|row| leaving_word(row, today)) {
-        return Seat::Leaving(word);
-    }
-    match answer {
-        PickAnswer::Lane(_) => Seat::Room,
-        PickAnswer::Walled(_)
-        | PickAnswer::Reserved(_)
-        | PickAnswer::Retired { .. }
-        | PickAnswer::Excluded(_)
-        | PickAnswer::CloudRepoUnset(_) => Seat::NoRoom,
-        PickAnswer::Unmeasured(_)
-        | PickAnswer::NoRecord
-        | PickAnswer::ProviderUnmeasured { .. }
-        | PickAnswer::Unbilled { .. } => Seat::Unmeasured,
-        PickAnswer::None { .. } | PickAnswer::Unjudged { .. } => Seat::Unread,
-    }
-}
-
-/// The word `row` is leaving by on `today`: the owner's exclusion, or a
-/// stated end that has come. The end is read apart from the provider's
-/// reservation, which a pick's standing reads first: a reservation keeps
-/// an account from workers, never from a controller on it. An end nobody
-/// can read states no day, and the named pick answers it unjudged.
-fn leaving_word(row: &AccountRow, today: &str) -> Option<&'static str> {
-    if row.excluded {
-        Some("excluded")
-    } else if row.end().is_some_and(|(date, _)| date <= today) {
-        Some("retired")
-    } else {
-        None
-    }
 }
 
 enum MemoryRead {
@@ -1314,8 +1232,8 @@ const PROVIDER_ROW: &str = "overseer-provider-stop";
 const PROVIDER_MOVE_ROW: &str = "overseer-provider-move";
 
 /// The notices an episode on the controller's pane has given, their states
-/// space-separated, so each is given once per episode: an ended sign-in's
-/// (`auth`), a succession's that found no successor (`no-successor`).
+/// (the `*_STATE` constants [`notice`] takes) space-separated, so each is
+/// given once per episode.
 const NOTICE_ROW: &str = "overseer-notice";
 
 /// One notice owed to the owner, keyed `<pane key>|<state>|<epoch owed>`,
@@ -2469,7 +2387,7 @@ fn dead_successor(held: Pending, pass: &Pass, out: &mut Produced) -> DeadFound {
         DeadFound::Unread(format!("account-unread account={account} reason={reason}"))
     };
     let ineligible = match (pass.judges.marks)(&caller, None) {
-        Ok(marks) => match marks.seat {
+        Ok(marks) => match marks.own.map(|(_, seat)| seat) {
             Some(Seat::Leaving(word)) => word,
             Some(Seat::NoRoom) => "no-room",
             Some(Seat::Room | Seat::Unmeasured) => return DeadFound::Start(Box::new(held)),
@@ -2757,7 +2675,7 @@ fn resume_at_reset(key: &str, pass: &Pass, out: &mut Produced) {
 /// yet, `found` saying why: the case stays pending.
 fn dead_pending(record: &Record, key: &str, found: &str, pass: &Pass, out: &mut Produced) {
     let text = format!(
-        "overseer-dead-pending: the overseer in pane {} (window {}) has stopped and the watch found no successor for it yet: {found}. The watch judges its account and walks again on each pass, and starts it once an account reads room; the remedy is under Recovery outcomes in the orch skill's references/overseer-session-events.md.\n",
+        "overseer-dead-pending: the overseer in pane {} (window {}) has stopped and the watch found no successor for it yet: {found}. The watch judges its account and walks again on each pass, and starts it once it finds an eligible successor; the remedy is under Recovery outcomes in the orch skill's references/overseer-session-events.md.\n",
         record.pane, record.window
     );
     notice(record, key, DEAD_PENDING_STATE, &text, pass, out);

@@ -468,6 +468,21 @@ impl AccountRow {
         matches!(self.stated(false), Word::Retired { date, .. } if date.as_str() <= today)
     }
 
+    /// The word a controller on the account leaves it by on `today`: the
+    /// owner's exclusion, or a stated end that has come. The end is read
+    /// apart from the provider's reservation, which keeps an account from
+    /// workers, never from a controller on it.
+    pub fn leaving(&self, today: &str) -> Option<&'static str> {
+        if self.excluded {
+            Some("excluded")
+        } else if matches!(self.stated(true), Word::Retired { date, .. } if date.as_str() <= today)
+        {
+            Some("retired")
+        } else {
+            None
+        }
+    }
+
     /// The word's own verdict on a pick today: the one
     /// rule the judge, a named pick's answer and the delegated pick's
     /// exclusions read.

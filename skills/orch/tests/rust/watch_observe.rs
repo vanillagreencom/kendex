@@ -28,7 +28,7 @@ use agent_runtime::accounts::walk::{Chosen, WalkAnswer, WalkRequest, Walked};
 use agent_runtime::accounts::wall::{self as account_wall, AccountWall};
 use agent_runtime::clock::{self, Clock};
 use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
-use agent_runtime::controller::views::{AccountState, Caller, MarkKind};
+use agent_runtime::controller::views::{AccountState, Caller, MarkKind, Seat};
 use agent_runtime::harness::Harness;
 use agent_runtime::host::{self, Pane, PaneState};
 use agent_runtime::observe::{self, ProcessReading};
@@ -45,7 +45,7 @@ use orch_runtime::state::{self, FleetState, Lane, Record};
 use orch_runtime::watch::context;
 use orch_runtime::watch::lanes::{self, Readers, Relaunch, WallRoute, WindowRow};
 use orch_runtime::watch::overseer::{
-    self, ContextRead, Judges, MarkKey, Marks, Seat, Slot, Source, Verdict,
+    self, ContextRead, Judges, MarkKey, Marks, Slot, Source, Verdict,
 };
 use orch_runtime::watch::{Baseline, Change, Event, Produced};
 use orch_runtime::watch::{github, hosted};
@@ -2524,16 +2524,14 @@ impl OverseerDriver<'_> {
 /// reads it for that answer: at the trigger for a headroom mark, unread
 /// for an unmeasured headroom, not read for a due context reading, and
 /// with room otherwise, the named pick's seat as that reading's. A row
-/// planting another reading sets `own` or `seat`.
+/// planting another reading sets `own`.
 fn marks(key: MarkKey, value: &str, mark: &str, succession: Succession, account: &str) -> Marks {
-    let (own, seat) = match key {
-        MarkKey::Reached(MarkKind::Headroom) => (Some(AccountState::AtTrigger), Some(Seat::NoRoom)),
-        MarkKey::Unmeasured(MarkKind::Headroom) => {
-            (Some(AccountState::Unreadable), Some(Seat::Unread))
-        }
-        MarkKey::Reached(MarkKind::Context) => (None, None),
+    let own = match key {
+        MarkKey::Reached(MarkKind::Headroom) => Some((AccountState::AtTrigger, Seat::NoRoom)),
+        MarkKey::Unmeasured(MarkKind::Headroom) => Some((AccountState::Unreadable, Seat::Unread)),
+        MarkKey::Reached(MarkKind::Context) => None,
         MarkKey::Reached(_) | MarkKey::Unmeasured(_) | MarkKey::Below => {
-            (Some(AccountState::HasRoom), Some(Seat::Room))
+            Some((AccountState::HasRoom, Seat::Room))
         }
     };
     Marks {
@@ -2550,7 +2548,6 @@ fn marks(key: MarkKey, value: &str, mark: &str, succession: Succession, account:
         context: ContextRead::Unjudged,
         decision: None,
         own,
-        seat,
     }
 }
 
@@ -3804,7 +3801,7 @@ fn a_dead_controller_on_an_account_it_may_not_start_on_is_walked_off_it_or_held(
     let seated = |seat: Seat| {
         move |_: &Caller, _: Option<&str>| {
             let mut m = marks(MarkKey::Below, "", "", Succession::On, SPENT);
-            m.seat = Some(seat);
+            m.own = Some((AccountState::HasRoom, seat));
             Ok(m)
         }
     };
@@ -11486,7 +11483,7 @@ fn a_pending_wall_read_live_on_a_reading_with_no_room_stays_walled_and_asks_no_r
             Succession::On,
             "/home/me/.eclaude",
         );
-        m.own = Some(AccountState::Unreadable);
+        m.own = Some((AccountState::Unreadable, Seat::Unread));
         m
     };
     type Reading<'a> = &'a dyn Fn() -> Marks;
@@ -11594,7 +11591,7 @@ fn a_pending_wall_read_live_on_a_reading_with_no_room_stays_walled_and_asks_no_r
 fn a_pending_wall_whose_pane_runs_a_turn_is_held_with_no_resume_and_no_transfer() {
     let reset = 1_800_000_000 + 3600;
     let room = || marks(MarkKey::Below, "", "", Succession::On, "");
-    let unread = |own: AccountState, reason: &str| {
+    let unread = |own: (AccountState, Seat), reason: &str| {
         let mut m = marks(
             MarkKey::Unmeasured(MarkKind::Headroom),
             "",
@@ -11618,8 +11615,8 @@ fn a_pending_wall_whose_pane_runs_a_turn_is_held_with_no_resume_and_no_transfer(
         m.reserve_only = reserve_only;
         m
     };
-    let unreadable = || unread(AccountState::Unreadable, "headroom-unreadable");
-    let unmeasured = || unread(AccountState::Unmeasured, "headroom-none");
+    let unreadable = || unread((AccountState::Unreadable, Seat::Unread), "headroom-unreadable");
+    let unmeasured = || unread((AccountState::Unmeasured, Seat::Unmeasured), "headroom-none");
     let zero = || zero_on(false);
     let reserve_zero = || zero_on(true);
     let pi_working = std::fs::read_to_string(
