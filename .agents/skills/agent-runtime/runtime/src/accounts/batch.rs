@@ -11,6 +11,7 @@
 //! overage limit and the spend control are reached. The judge applies the
 //! floor ([`super::credit_room`]).
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
@@ -18,7 +19,7 @@ use serde_json::{Map, Value, json};
 
 use super::here::Beside;
 use super::listing::{Ctx, Emit, Reading, Usage, alias, emit, finish};
-use super::{AccountRow, Env, PickRequest, cache, judge_one};
+use super::{AccountRow, Env, PLAN_ENDED, PickRequest, cache, judge_one};
 use crate::clock;
 use crate::error::{Error, Result};
 use crate::harness::Harness;
@@ -120,6 +121,76 @@ fn line_fields(text: &str) -> Map<String, Value> {
     fields
 }
 
+/// A later provider answer clears a confirmed end only when that same
+/// account answers with usage. Keep the evidence in the cached rows so
+/// the Usage, Admission and Occupancy readers all see it.
+pub fn retain_plan_ends(previous: &str, current: String) -> String {
+    let identity = |harness, account: &str| (harness, super::wall::canon(account));
+    let mut ended: BTreeMap<_, _> = previous
+        .lines()
+        .filter_map(words_line)
+        .filter(|row| row.fields.get("status").and_then(Value::as_str) == Some(PLAN_ENDED))
+        .map(|row| {
+            let key = identity(row.harness, &row.account);
+            (key, row)
+        })
+        .collect();
+    if ended.is_empty() {
+        return current;
+    }
+    let carry = |row: &Line, text: &str| {
+        let kept = text
+            .split('\t')
+            .filter(|field| !field.starts_with("status=") && !field.starts_with("detail="))
+            .collect::<Vec<_>>()
+            .join("\t");
+        let detail = row
+            .fields
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        format!("{kept}\tstatus={PLAN_ENDED}\tdetail={detail}")
+    };
+    let mut rows = Vec::new();
+    for text in current.lines() {
+        let read = line(text);
+        let key = match &read {
+            Ok(row) => Some(identity(row.harness, &row.account)),
+            Err(bad) => {
+                let fields = line_fields(text);
+                fields
+                    .get("harness")
+                    .and_then(Value::as_str)
+                    .and_then(Harness::parse)
+                    .map(|harness| identity(harness, &bad.account))
+            }
+        };
+        let Some(prior) = key.and_then(|key| ended.remove(&key)) else {
+            rows.push(text.to_owned());
+            continue;
+        };
+        let fresh = read.is_ok_and(
+            |row| match row.fields.get("status").and_then(Value::as_str) {
+                Some(PLAN_ENDED) => true,
+                None | Some("" | "ok") => row.has_usage,
+                Some(_) => false,
+            },
+        );
+        rows.push(if fresh {
+            text.to_owned()
+        } else {
+            carry(&prior, text)
+        });
+    }
+    rows.extend(ended.into_values().map(|row| {
+        carry(
+            &row,
+            &format!("account={}\tharness={}", row.account, row.harness),
+        )
+    }));
+    rows.join("\n")
+}
+
 /// The account facts a line carries independently of usage: its words
 /// and its live lane count. Keep them even when usage goes unread.
 fn words_line(text: &str) -> Option<Line> {
@@ -127,10 +198,12 @@ fn words_line(text: &str) -> Option<Line> {
     let get = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or("");
     let (account, harness) = (get("account"), get("harness"));
     Harness::parse(harness)?;
+    let ended = get("status") == PLAN_ENDED;
     let words: Vec<String> = PROVIDER_WORDS
         .iter()
         .map(|(key, _)| *key)
         .chain(["lanes"])
+        .chain(ended.then_some(["status", "detail"]).into_iter().flatten())
         .filter(|key| !get(key).is_empty())
         .map(|key| format!("{key}={}", get(key)))
         .collect();
@@ -272,8 +345,7 @@ fn line(text: &str) -> std::result::Result<Line, Unreadable> {
             Value::from(v)
         }
     };
-    let has_usage =
-        age.is_some() || pcts.iter().any(|(_, value)| value.is_some()) || !credits.is_null();
+    let has_usage = pcts.iter().any(|(_, value)| value.is_some()) || !credits.is_null();
     let [weekly, model, monthly, session] = pcts.map(|(_, v)| v);
     let legacy = harness == Harness::Claude
         && session.is_none()
@@ -321,9 +393,7 @@ pub fn consumed_reset(text: &str, now: u64) -> Option<String> {
 /// Each non-empty line of `text` with its number in the text, as a record
 /// measured `through` under `host_pool`'s kind, or the field that left it
 /// unread: a percentage nobody can parse is never judged as room. The
-/// words `plan-ends`, `reserved`, `seat` and `unified-status` are carried
-/// as written where non-empty, an unread line's among them as a row of no reading; the judge
-/// reads them.
+/// account facts, including a confirmed plan end, survive unreadable usage.
 fn rows(
     ctx: &Ctx,
     text: &str,
@@ -382,7 +452,8 @@ fn line_row(ctx: &Ctx, read: Line, host_pool: &str, through: &str) -> Value {
         words.insert("lanes".to_owned(), Value::from(count));
     }
     let detail = get("detail");
-    let facts_only = !has_usage && status == "ok" && detail.is_empty() && !words.is_empty();
+    let facts_only =
+        !has_usage && age.is_none() && status == "ok" && detail.is_empty() && !words.is_empty();
     let grant = grant || detail.starts_with("api-credit-");
     let pool = match harness {
         Harness::Pi if grant => "api-credit",
@@ -460,7 +531,11 @@ pub fn host_rows(ctx: &mut Ctx, text: &str, host_pool: &str) -> Vec<Value> {
 pub fn host_words(ctx: &mut Ctx, text: &str, host_pool: &str) -> Vec<Value> {
     text.lines()
         .filter_map(words_line)
-        .map(|read| line_row(ctx, read, host_pool, "host"))
+        .map(|read| {
+            let mut row = line_row(ctx, read, host_pool, "host");
+            row[FACTS_ONLY] = Value::Bool(true);
+            row
+        })
         .collect()
 }
 
@@ -649,6 +724,92 @@ mod tests {
         ctx.serve_max_age = 300;
         let rows = parse(&mut ctx, text, "plan");
         (rows, ctx.notes)
+    }
+
+    #[test]
+    fn a_walled_overseer_walk_never_takes_a_provider_ended_plan_on_usage_429() {
+        use super::super::walk::{Ground, Hosted, WalkAnswer, walk};
+        use crate::controller::successor::{Leaving, recovery_walk};
+        use crate::controller::views::Caller;
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let account = root.join(".4claude");
+        std::fs::create_dir(&account).unwrap();
+        std::fs::write(
+            account.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+        )
+        .unwrap();
+        let dir = account.to_str().unwrap();
+        let settings = super::super::tests::settings();
+        let accounts = Judged::of("accounts", Ok(settings.clone()));
+        let tokens = Judged::of("tokens", Ok(Vec::new()));
+        let env = Env {
+            accounts: &accounts,
+            account_state: &Judged::of("state", Ok(root.clone())),
+            home: None,
+            copilot_home: None,
+            controller_preference: "claude:opus:high",
+            account_tokens: &tokens,
+        };
+        let caller = Caller {
+            account: Some(root.join(".walled").display().to_string()),
+            model: Some("opus".to_owned()),
+            ..Caller::default()
+        };
+        let req = recovery_walk(&caller, Harness::Claude, Leaving::Account);
+        let local = AccountRow::parse(
+            &json!({"alias":"4claude","config_dir":dir,"harness":"claude","measured_through":"local",
+                    "status":"rate_limited","refused_endpoint":"usage","verdict":"unmeasured"}),
+            &settings,
+        )
+        .unwrap();
+        for (fields, ended) in [("status=plan_ended", true), ("status=rate_limited", false)] {
+            let (provider, notes) = host_through(
+                &format!("account={dir}\tharness=claude\t{fields}"),
+                host_words,
+            );
+            assert!(notes.is_empty(), "{notes:?}");
+            let rows: Vec<_> = std::iter::once(local.clone())
+                .chain(
+                    provider
+                        .iter()
+                        .map(|raw| AccountRow::parse(raw, &settings).unwrap()),
+                )
+                .collect();
+            let result = walk(
+                &env,
+                Ground {
+                    host: &mut |_, _, _| {
+                        Ok(Hosted::Judge {
+                            host: None,
+                            launch: None,
+                        })
+                    },
+                    pick: &mut |req, _| {
+                        pick(&rows, req, &FleetFacts::default(), &settings, &tokens, NOW)
+                    },
+                    controller_launch: None,
+                },
+                &req,
+                NOW,
+            )
+            .unwrap();
+            if ended {
+                assert!(
+                    matches!(result.answer, WalkAnswer::None),
+                    "{:?}",
+                    result.answer
+                );
+            } else {
+                let WalkAnswer::Lane(chosen) = result.answer else {
+                    panic!("eligible usage fallback: {:?}", result.answer);
+                };
+                assert!(chosen.kept_unmeasured);
+                assert_eq!(chosen.account.as_deref(), Some(dir));
+            }
+        }
     }
 
     /// The reset `hours` after [`NOW`].

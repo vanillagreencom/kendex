@@ -10,13 +10,13 @@
 //! account per window.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::usage::{ROUNDING_STEP, Rounding, parse_body, same_reset, utc_resets};
-use super::{MODEL, SESSION, WINDOWS};
+use super::{MODEL, PLAN_ENDED, SESSION, WINDOWS};
 use crate::harness::Harness;
 
 /// How long a refused endpoint is left alone when its answer named no
@@ -73,6 +73,10 @@ pub struct Record {
     pub usage: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_fetched_at: Option<u64>,
+    /// Exact observation time of the figure or confirmed end this slot
+    /// carries. Retry writes keep the figure's stamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observation_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior: Option<Prior>,
     /// The anchor before `prior`, kept while `prior` rose past one rounding
@@ -86,6 +90,8 @@ pub struct Record {
     pub sample_claims: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
+    #[serde(rename = "plan_end", default, skip_serializing)]
+    legacy_plan_end: Option<String>,
     /// The latest fall, kept across later figures: `prior` shows a fall for
     /// one fetch only, and the wall it ends stands until it is read.
     #[serde(rename = "drop", default, skip_serializing_if = "Option::is_none")]
@@ -105,12 +111,22 @@ impl Record {
             fetched_at: now,
             usage: None,
             usage_fetched_at: None,
+            observation_at: None,
             prior: None,
             rated_from: None,
             sample_claims: 1,
             refusal: None,
+            legacy_plan_end: None,
             fall: None,
         }
+    }
+
+    fn legacy_plan_end(&self) -> Option<&str> {
+        self.refusal
+            .as_ref()
+            .filter(|refusal| refusal.status == PLAN_ENDED)
+            .map(|refusal| refusal.detail.as_str())
+            .or(self.legacy_plan_end.as_deref())
     }
 
     /// The stamp of the figure the record holds: its own where it stands
@@ -179,6 +195,162 @@ pub fn record_path(usage_dir: &Path, harness: &str, config_dir: &str) -> PathBuf
     ))
 }
 
+/// Confirmed subscription evidence belongs to the Claude account even
+/// when the listing cannot read a credential. The two usage slots continue
+/// to hold independently scoped figures and retry windows.
+pub(super) struct LocalPlan<'a> {
+    usage_dir: &'a Path,
+    dir: &'a str,
+    account: String,
+    path: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct PlanObservation {
+    account: String,
+    observed_at: u64,
+    ended: Option<String>,
+}
+
+impl PlanObservation {
+    fn order(&self) -> (u64, bool) {
+        (self.observed_at, self.ended.is_some())
+    }
+}
+
+pub(super) fn claude_usage_measured(usage: &Value) -> bool {
+    let buckets = parse_body(Harness::Claude, usage, Rounding::Unrounded);
+    WINDOWS
+        .iter()
+        .chain([&SESSION])
+        .any(|window| buckets[window.field].is_number())
+}
+
+impl<'a> LocalPlan<'a> {
+    pub(super) fn new(usage_dir: &'a Path, dir: &'a str) -> Self {
+        let account = super::wall::canon(dir);
+        let path = record_path(&usage_dir.join("plans"), "claude", &account);
+        Self {
+            usage_dir,
+            dir,
+            account,
+            path,
+        }
+    }
+
+    pub(super) fn observed_at() -> u64 {
+        crate::clock::Clock::wall(&crate::clock::SystemClock)
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| elapsed.as_nanos().try_into().ok())
+            .unwrap_or(0)
+    }
+
+    fn read(&self) -> Result<Option<PlanObservation>, String> {
+        let value = crate::record::read_value(&self.path).map_err(|e| e.to_string())?;
+        let Some(value) = value else { return Ok(None) };
+        let observation: PlanObservation =
+            serde_json::from_value(value).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        if observation.account != self.account {
+            return Err(format!(
+                "{}: plan record names another account",
+                self.path.display()
+            ));
+        }
+        Ok(Some(observation))
+    }
+
+    fn credential_observation(&self) -> Option<PlanObservation> {
+        let mut dirs = vec![self.dir];
+        if self.dir != self.account {
+            dirs.push(&self.account);
+        }
+        dirs.into_iter()
+            .flat_map(|dir| {
+                [
+                    self.usage_dir.to_path_buf(),
+                    self.usage_dir.join("declared"),
+                ]
+                .into_iter()
+                .filter_map(move |slot| {
+                    let record = read_record(&record_path(&slot, "claude", dir))?;
+                    if record.harness != "claude" || record.config_dir != dir {
+                        return None;
+                    }
+                    let ended = record.legacy_plan_end().map(str::to_owned);
+                    let at = if ended.is_some() {
+                        record.fetched_at
+                    } else {
+                        record
+                            .usage
+                            .as_ref()
+                            .filter(|usage| claude_usage_measured(usage))?;
+                        record.figure_at()?
+                    };
+                    Some(PlanObservation {
+                        account: self.account.clone(),
+                        observed_at: record
+                            .observation_at
+                            .unwrap_or_else(|| at.saturating_mul(1_000_000_000)),
+                        ended,
+                    })
+                })
+            })
+            .max_by_key(PlanObservation::order)
+    }
+
+    /// A checkout may still write an older cache format. The producer's
+    /// observation time decides precedence across both credential slots
+    /// and the account record.
+    pub(super) fn end(&self) -> Result<Option<String>, String> {
+        let current = self.read()?;
+        Ok(self
+            .credential_observation()
+            .into_iter()
+            .chain(current)
+            .max_by_key(PlanObservation::order)
+            .and_then(|observation| observation.ended))
+    }
+
+    /// Preserve the winning credential observation before a refresh or
+    /// renewal can overwrite its slot.
+    pub(super) fn preserve(&self) -> Result<(), String> {
+        let current = self.read()?;
+        if let Some(other) = self.credential_observation()
+            && current.is_none_or(|current| current.order() < other.order())
+        {
+            self.observe(other.observed_at, other.ended.as_deref())?;
+        }
+        Ok(())
+    }
+
+    /// Both kinds of observation take the account lock. The refresh lock
+    /// can time out and allow overlapping requests, so an older response
+    /// must not replace a newer observation.
+    pub(super) fn observe(&self, observed_at: u64, ended: Option<&str>) -> Result<(), String> {
+        let mut guard = crate::record::lock(&self.path).map_err(|e| e.to_string())?;
+        guard
+            .with_wait(&crate::record::Wait::DEFAULT.start(), || {
+                Ok(self.update(observed_at, ended))
+            })
+            .map_err(|e| e.to_string())?
+    }
+
+    fn update(&self, observed_at: u64, ended: Option<&str>) -> Result<(), String> {
+        if self
+            .read()?
+            .is_some_and(|current| current.order() > (observed_at, ended.is_some()))
+        {
+            return Ok(());
+        }
+        crate::record::replace_atomically(
+            &self.path,
+            &json!({"account": self.account, "observed_at": observed_at, "ended": ended}),
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
 /// The account and the credential that produced its observations. Stored
 /// logins keep their existing paths. A declared file has its own slot,
 /// shared by successive tokens so rotations do not accumulate cache files.
@@ -190,7 +362,7 @@ pub(super) struct Key<'a> {
 }
 
 impl<'a> Key<'a> {
-    fn stored(harness: &'a str, dir: &'a str) -> Self {
+    pub(super) fn stored(harness: &'a str, dir: &'a str) -> Self {
         Self {
             harness,
             dir,
@@ -212,13 +384,16 @@ impl<'a> Key<'a> {
     }
 
     pub(super) fn read(self, path: &Path) -> Option<Record> {
-        let text = std::fs::read_to_string(path).ok()?;
-        let record: Record = serde_json::from_str(&text).ok()?;
+        let record = read_record(path)?;
         (record.harness == self.harness
             && record.config_dir == self.dir
             && record.credential == self.declared)
             .then_some(record)
     }
+}
+
+fn read_record(path: &Path) -> Option<Record> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
 /// The record at `path` naming `harness` and `config_dir`, or `None`: no
@@ -338,10 +513,16 @@ pub fn write_figure(
     usage: Value,
     now: u64,
 ) -> Record {
-    write_figure_as(path, Key::stored(harness, config_dir), usage, now)
+    write_figure_as(path, Key::stored(harness, config_dir), usage, now, None)
 }
 
-pub(super) fn write_figure_as(path: &Path, key: Key<'_>, usage: Value, now: u64) -> Record {
+pub(super) fn write_figure_as(
+    path: &Path,
+    key: Key<'_>,
+    usage: Value,
+    now: u64,
+    observation_at: Option<u64>,
+) -> Record {
     let existing = key.read(path);
     let held = existing.as_ref().and_then(Record::held_fall);
     let (displaced, anchor, rated_from) = existing.map_or((None, None, None), |r| {
@@ -366,6 +547,7 @@ pub(super) fn write_figure_as(path: &Path, key: Key<'_>, usage: Value, now: u64)
     };
     let record = Record {
         usage: Some(usage),
+        observation_at,
         prior,
         rated_from,
         fall,
@@ -464,9 +646,8 @@ fn step(harness: &str, anchor: &Value, later: &Value) -> Step {
 
 /// Write a refusal over the account's record at `now`, keeping the figure
 /// the record held under its own stamp beside it, with its fall, so a
-/// usage 429 is answered from it. A `plan_ended` refusal keeps none: a
-/// figure from before the plan ended would hand out an account that admits
-/// no launch.
+/// usage 429 is answered from it. A confirmed end discards that
+/// credential's older figure and is recorded separately by the listing.
 /// `Ok(())` where the record stands, else the cause: every caller on the
 /// host then posts again each pass.
 #[allow(
@@ -480,7 +661,14 @@ pub fn write_refusal(
     refusal: Refusal,
     now: u64,
 ) -> Result<(), String> {
-    write_refusal_keeping(path, Key::stored(harness, config_dir), refusal, now, true)
+    write_refusal_keeping(
+        path,
+        Key::stored(harness, config_dir),
+        refusal,
+        now,
+        true,
+        None,
+    )
 }
 
 pub(super) fn write_refusal_keeping(
@@ -489,8 +677,9 @@ pub(super) fn write_refusal_keeping(
     refusal: Refusal,
     now: u64,
     keep: bool,
+    end_observed_at: Option<u64>,
 ) -> Result<(), String> {
-    let kept = (keep && refusal.status != "plan_ended")
+    let kept = (keep && refusal.status != PLAN_ENDED)
         .then(|| key.read(path))
         .flatten()
         .and_then(|r| {
@@ -500,17 +689,24 @@ pub(super) fn write_refusal_keeping(
                 r.usage?,
                 r.prior,
                 r.rated_from,
+                r.observation_at,
             ))
         });
-    let (usage_fetched_at, fall, usage, prior, rated_from) = match kept {
-        Some((at, fall, usage, prior, rated_from)) => {
-            (Some(at), fall, Some(usage), prior, rated_from)
-        }
-        None => (None, None, None, None, None),
+    let (usage_fetched_at, fall, usage, prior, rated_from, observation_at) = match kept {
+        Some((at, fall, usage, prior, rated_from, observation_at)) => (
+            Some(at),
+            fall,
+            Some(usage),
+            prior,
+            rated_from,
+            observation_at,
+        ),
+        None => (None, None, None, None, None, end_observed_at),
     };
     let record = Record {
         usage,
         usage_fetched_at,
+        observation_at,
         prior,
         rated_from,
         refusal: Some(refusal),
@@ -599,6 +795,104 @@ pub fn under_refresh_lock<R>(usage_dir: &Path, f: impl FnOnce() -> R) -> (R, Opt
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn plan_observations_preserve_newer_evidence_when_writes_arrive_out_of_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = LocalPlan::new(dir.path(), "/h/.a");
+        for (observed_at, ended, expected) in [
+            (20, Some("confirmed"), Some("confirmed")),
+            (19, None, Some("confirmed")),
+            (20, None, Some("confirmed")),
+            (21, None, None),
+            (20, Some("confirmed"), None),
+        ] {
+            plan.observe(observed_at, ended).unwrap();
+            assert_eq!(plan.end().unwrap().as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn a_plan_end_uses_the_newest_observation_across_mixed_version_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = LocalPlan::new(dir.path(), "/h/.a");
+        let declared = Key {
+            declared: Some([1; 32]),
+            ..Key::stored("claude", "/h/.a")
+        };
+        let stored = Key::stored("claude", "/h/.a");
+        let end = |stamp| {
+            write_refusal_keeping(
+                &declared.path(dir.path()),
+                declared,
+                Refusal {
+                    endpoint: "usage".into(),
+                    status: "plan_ended".into(),
+                    code: Some("403".into()),
+                    detail: "profile confirmed an end".into(),
+                    expires_at: stamp + REFUSAL_WINDOW_S,
+                },
+                stamp,
+                false,
+                None,
+            )
+            .unwrap();
+        };
+        let measured = |stamp, body| {
+            write_figure(
+                &stored.path(dir.path()),
+                stored.harness,
+                stored.dir,
+                body,
+                stamp,
+            );
+        };
+        let usage = || json!({"seven_day": {"utilization": 20}});
+
+        end(20);
+        measured(30, usage());
+        assert_eq!(plan.end().unwrap(), None, "newer legacy figure");
+
+        end(35);
+        write_refusal(
+            &stored.path(dir.path()),
+            stored.harness,
+            stored.dir,
+            Refusal {
+                endpoint: "usage".into(),
+                status: "rate_limited".into(),
+                code: Some("429".into()),
+                detail: "backoff".into(),
+                expires_at: 40 + REFUSAL_WINDOW_S,
+            },
+            40,
+        )
+        .unwrap();
+        assert!(
+            plan.end().unwrap().is_some(),
+            "429 did not refresh its figure"
+        );
+
+        measured(50, json!({}));
+        assert!(
+            plan.end().unwrap().is_some(),
+            "empty usage does not measure"
+        );
+
+        plan.observe(60_000_000_000, None).unwrap();
+        assert_eq!(plan.end().unwrap(), None, "newer account observation");
+
+        end(70);
+        assert!(plan.end().unwrap().is_some(), "later legacy writer");
+        plan.preserve().unwrap();
+        std::fs::remove_file(declared.path(dir.path())).unwrap();
+        assert!(
+            plan.end().unwrap().is_some(),
+            "persisted before slot overwrite"
+        );
+        measured(90, usage());
+        assert_eq!(plan.end().unwrap(), None, "later mixed-version recovery");
+    }
 
     #[test]
     fn a_kept_figure_keeps_its_own_stamp_and_a_consumed_reset_is_a_miss() {

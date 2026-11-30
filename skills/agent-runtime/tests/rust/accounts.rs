@@ -3104,36 +3104,108 @@ fn a_claude_usage_refusal_keeps_only_current_login_figures_and_fresh_grants() {
 
 #[test]
 fn an_ended_claude_plan_hides_a_fresh_grant() {
-    let mut world = World::new(&[]);
-    world.plant_listing(&[measured("aclaude", 20, 10)]);
-    let path = world.record_path("claude", "aclaude");
-    std::fs::remove_file(&path).unwrap();
-    let token = "token-aclaude";
-    world.plant_answer(
-        token,
-        "usage",
-        &claude_body(json!(10), json!(20), &[]),
-        None,
-    );
-    world.plant_answer(token, "usage-grants", &fable_grant_body(), None);
-    assert!(listed_row(&world, "aclaude")["limit_resets"].is_array());
+    for plan_write_fails in [false, true] {
+        let mut world = World::new(&[]);
+        world.plant_listing(&[measured("aclaude", 20, 10)]);
+        let path = world.record_path("claude", "aclaude");
+        std::fs::remove_file(&path).unwrap();
+        let token = "token-aclaude";
+        let body = claude_body(json!(10), json!(20), &[]);
+        world.plant_answer(token, "usage", &body, None);
+        world.plant_answer(token, "usage-grants", &fable_grant_body(), None);
+        assert!(listed_row(&world, "aclaude")["limit_resets"].is_array());
 
-    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    record["fetched_at"] = json!(now() - 3600);
-    std::fs::write(&path, record.to_string()).unwrap();
-    world.plant_answer(token, "usage", &json!({}), Some("403"));
-    world.plant_answer(
-        token,
-        "profile",
-        &json!({
-            "organization":{"organization_type":"claude_free","subscription_status":"canceled"},
-            "account":{"has_claude_max":false},
-        }),
-        None,
-    );
-    for row in [listed_row(&world, "aclaude"), listed_row(&world, "aclaude")] {
-        assert_eq!(row["status"], json!("plan_ended"), "{row}");
-        assert_eq!(row["limit_resets"], Value::Null, "{row}");
+        let plan_path = agent_runtime::accounts::cache::record_path(
+            &world.path().join("usage/plans"),
+            "claude",
+            &agent_runtime::accounts::wall::canon(&world.dir("aclaude")),
+        );
+        let plan_lock = agent_runtime::record::lock_path(&plan_path);
+        if plan_write_fails {
+            // A directory at the lock file path refuses the real writer
+            // even if the test runs as root. The credential slot is writable.
+            std::fs::remove_file(&plan_lock).unwrap();
+            std::fs::create_dir(&plan_lock).unwrap();
+        }
+        let read_slot =
+            || -> Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+        let write_slot = |record: &Value| {
+            std::fs::write(&path, record.to_string()).unwrap();
+        };
+        let expire_figure = || {
+            let mut record = read_slot();
+            record["fetched_at"] = json!(now() - 3600);
+            write_slot(&record);
+        };
+
+        expire_figure();
+        world.plant_answer(token, "usage", &json!({}), Some("403"));
+        world.plant_answer(
+            token,
+            "profile",
+            &json!({
+                "organization":{"organization_type":"claude_free","subscription_status":"canceled"},
+                "account":{"has_claude_max":false},
+            }),
+            None,
+        );
+        let ended = || {
+            let row = listed_row(&world, "aclaude");
+            assert_eq!(
+                row["status"],
+                json!("plan_ended"),
+                "write failure={plan_write_fails}: {row}"
+            );
+            assert_eq!(row["limit_resets"], Value::Null, "{row}");
+        };
+        ended();
+        ended();
+
+        let mut refusal = read_slot();
+        if plan_write_fails {
+            assert_eq!(
+                refusal["refusal"]["status"],
+                json!("plan_ended"),
+                "{refusal}"
+            );
+            std::fs::remove_dir(&plan_lock).unwrap();
+        }
+        refusal["refusal"]["expires_at"] = json!(now());
+        write_slot(&refusal);
+        world.plant_answer(token, "usage", &json!({}), None);
+        let usage_calls = || {
+            world
+                .curl_log()
+                .iter()
+                .filter(|call| call.starts_with("usage "))
+                .count()
+        };
+        let before = usage_calls();
+        ended();
+        assert_eq!(
+            usage_calls(),
+            before + 1,
+            "the expired refusal forced an empty usage fetch"
+        );
+
+        expire_figure();
+        world.plant_answer(token, "usage", &body, None);
+        let recovered = listed_row(&world, "aclaude");
+        assert_eq!(recovered["status"], json!("ok"), "{recovered}");
+        assert_eq!(recovered["weekly_pct"], json!(20), "{recovered}");
+        assert_eq!(
+            usage_calls(),
+            before + 2,
+            "the expired figure forced a measured usage fetch"
+        );
+
+        // Expiring or losing a credential slot must leave the recovery
+        // recorded at the account, just as it leaves a confirmed end there.
+        std::fs::remove_file(&path).unwrap();
+        world.plant_answer(token, "usage", &json!({}), None);
+        let next = listed_row(&world, "aclaude");
+        assert_eq!(next["status"], json!("no_usage_data"), "{next}");
+        assert_eq!(usage_calls(), before + 3);
     }
 }
 

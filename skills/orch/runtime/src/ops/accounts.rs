@@ -133,8 +133,8 @@ impl Reads {
     }
 }
 
-/// Which facts the route needs from the provider. A local lane already
-/// has a usage and admission authority. Its occupancy lookup is advisory.
+/// Which facts the route needs from the provider. A local lane uses its
+/// own usage. A provider read also supplies any confirmed plan end.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProviderRead {
     Usage,
@@ -161,8 +161,8 @@ fn provider_source<'a>(
     }
 }
 
-/// An overseer's local-usage pick still needs the provider's admission
-/// facts. Explicit local lane placements read only its occupancy.
+/// An overseer's local-usage pick needs the provider's admission facts.
+/// Local lane placements also read its occupancy and confirmed plan ends.
 fn roster_naming(
     env: &Env,
     provider: &ProviderSettings,
@@ -176,7 +176,7 @@ fn roster_naming(
     let mut occupancy_failure = None;
     if let Some((host, mode)) = source {
         match provider_reading(env, provider, host, mode, now, reads) {
-            Ok(Some(provider)) => {
+            Ok(provider) => {
                 if mode == ProviderRead::Occupancy {
                     occupancy_failure =
                         provider.failure.map(|cause| format!("host={host} {cause}"));
@@ -185,7 +185,6 @@ fn roster_naming(
                     reading = Some(provider);
                 }
             }
-            Ok(None) => {}
             Err(cause) if mode == ProviderRead::Occupancy => {
                 occupancy_failure = Some(format!("host={host} {cause}"));
             }
@@ -213,31 +212,53 @@ fn provider_reading(
     mode: ProviderRead,
     now: u64,
     reads: &mut Reads,
-) -> std::result::Result<Option<Provider>, String> {
-    let caps = reads.line(host)?;
-    if mode == ProviderRead::Occupancy
-        && !matches!(
-            caps.launch,
-            Some(Launch::Window | Launch::Ssh | Launch::CloudSession)
-        )
-    {
-        return Ok(None);
-    }
+) -> std::result::Result<Provider, String> {
+    let caps = match reads.line(host) {
+        Err(cause) if mode != ProviderRead::Occupancy => return Err(cause),
+        result => result,
+    };
     let read = env.accounts.get().map_err(|e| e.to_string())?;
-    let pool = caps.pool.word().to_owned();
+    let pool = caps.as_ref().map_or("plan", |caps| caps.pool.word());
     let mut ctx = Ctx::new(env, &read, now)?;
-    let answer = reads.answer(&mut ctx, provider, host);
-    let (rows, failure) = provider_rows(&mut ctx, answer, host, &pool, mode);
-    Ok(Some(Provider {
+    let (rows, failure) = if mode == ProviderRead::Occupancy
+        && caps.as_ref().is_ok_and(|caps| {
+            !matches!(
+                caps.launch,
+                Some(Launch::Window | Launch::Ssh | Launch::CloudSession)
+            )
+        }) {
+        (cached_plan_ends(&mut ctx, host, pool), None)
+    } else {
+        let answer = caps.and_then(|_| reads.answer(&mut ctx, provider, host));
+        provider_rows(&mut ctx, answer, host, pool, mode)
+    };
+    Ok(Provider {
         host: host.to_owned(),
-        pool,
+        pool: pool.to_owned(),
         rows,
         failure,
         notes: ctx.notes,
-    }))
+    })
 }
 
 // --- the provider's rows ----------------------------------------------------------------------
+
+fn provider_cache_path(ctx: &Ctx, host: &str) -> PathBuf {
+    cache::record_path(&ctx.usage_dir, "lane-host", host)
+}
+
+fn cached_provider_rows(record: &cache::Record) -> Option<&str> {
+    record.usage.as_ref()?.get("rows")?.as_str()
+}
+
+fn cached_plan_ends(ctx: &mut Ctx, host: &str, pool: &str) -> Vec<Value> {
+    let record = cache::read(&provider_cache_path(ctx, host), "lane-host", host);
+    let Some(rows) = record.as_ref().and_then(cached_provider_rows) else {
+        return Vec::new();
+    };
+    let ends = batch::retain_plan_ends(rows, String::new());
+    batch::host_words(ctx, &ends, pool)
+}
 
 /// The provider's `accounts` answer, its exit and one tab-separated
 /// `key=value` line per account it holds a credential for, read through
@@ -257,12 +278,12 @@ fn accounts_answer(
     host: &str,
     live_occupancy: bool,
 ) -> Result<AccountsAnswer, String> {
-    let path = cache::record_path(&ctx.usage_dir, "lane-host", host);
+    let path = provider_cache_path(ctx, host);
     let cached = |ctx: &mut Ctx| -> Option<AccountsAnswer> {
         let record = cache::read(&path, "lane-host", host)?;
         let usage = record.usage.as_ref()?;
         let status = usage.get("status")?.as_u64()?;
-        let rows = usage.get("rows")?.as_str()?.to_owned();
+        let rows = cached_provider_rows(&record)?.to_owned();
         let fresh = record.fetched_at <= ctx.now && ctx.now - record.fetched_at < ctx.serve_max_age;
         if !fresh {
             return None;
@@ -312,7 +333,13 @@ fn accounts_answer(
             }
             Err(e) => Err(format!("host-accounts-unreadable host={host} cause={e}")),
         };
-        if let Ok((status, rows)) = &answer {
+        answer.map(|(status, rows)| {
+            let previous = cache::read(&path, "lane-host", host);
+            let prior_rows = previous
+                .as_ref()
+                .and_then(cached_provider_rows)
+                .unwrap_or("");
+            let rows = batch::retain_plan_ends(prior_rows, rows);
             cache::write_figure(
                 &path,
                 "lane-host",
@@ -320,11 +347,11 @@ fn accounts_answer(
                 json!({"status": status, "rows": rows}),
                 ctx.now,
             );
-        }
-        answer.map(|(status, rows)| AccountsAnswer {
-            status,
-            rows,
-            fresh_at: (status == 0).then_some(ctx.now),
+            AccountsAnswer {
+                status,
+                rows,
+                fresh_at: (status == 0).then_some(ctx.now),
+            }
         })
     });
     if let Some(notice) = notice {
@@ -345,9 +372,11 @@ fn provider_rows(
     match answer {
         // The provider's exit 2: it holds no accounts, said beside the
         // rows so an empty listing is never read as an unread one.
-        Ok(AccountsAnswer { status: 2, .. }) => {
+        Ok(AccountsAnswer {
+            status: 2, rows, ..
+        }) => {
             ctx.notes.push(format!("host-accounts-absent host={host}"));
-            (Vec::new(), None)
+            (batch::host_words(ctx, &rows, host_pool), None)
         }
         Ok(answer) => {
             let rows = match mode {
@@ -360,7 +389,12 @@ fn provider_rows(
         }
         Err(cause) => {
             ctx.notes.push(cause.clone());
-            (Vec::new(), Some(cause))
+            let rows = if mode == ProviderRead::Occupancy {
+                cached_plan_ends(ctx, host, host_pool)
+            } else {
+                Vec::new()
+            };
+            (rows, Some(cause))
         }
     }
 }

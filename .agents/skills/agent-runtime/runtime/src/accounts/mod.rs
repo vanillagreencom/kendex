@@ -469,12 +469,13 @@ impl AccountRow {
     }
 
     /// The word a controller on the account leaves it by on `today`: the
-    /// owner's exclusion, or a stated end that has come. The end is read
-    /// apart from the provider's reservation, which keeps an account from
-    /// workers, never from a controller on it.
+    /// owner's exclusion, a confirmed plan end, or a stated end that has
+    /// come. A reservation does not turn out a controller already on it.
     pub fn leaving(&self, today: &str) -> Option<&'static str> {
         if self.excluded {
             Some("excluded")
+        } else if self.plan_ended() {
+            Some(PLAN_ENDED)
         } else if matches!(self.stated(true), Word::Retired { date, .. } if date.as_str() <= today)
         {
             Some("retired")
@@ -516,7 +517,14 @@ impl AccountRow {
 
     /// `plan_ended`: a plan that admits no launch, a wall no reset lifts.
     pub fn plan_ended(&self) -> bool {
-        self.status == "plan_ended"
+        self.status == PLAN_ENDED
+    }
+
+    fn state_plan_end(&mut self, detail: Option<String>) {
+        self.status = PLAN_ENDED.to_owned();
+        self.raw["status"] = json!(PLAN_ENDED);
+        self.raw["detail"] = json!(detail);
+        self.detail = detail;
     }
 
     /// Whether the credential answered: a stated end a measured reading
@@ -525,9 +533,8 @@ impl AccountRow {
         self.status == "ok" || self.usage_refused_429()
     }
 
-    /// Whether the usage endpoint refused the reading with a 429: the
-    /// token was accepted and the plan answered. The token endpoint's 429
-    /// reads the same status and posted no usage query.
+    /// Distinguish usage backoff from token renewal backoff. Neither
+    /// establishes whether the plan still serves.
     fn usage_refused_429(&self) -> bool {
         self.status == "rate_limited" && self.refused_endpoint.as_deref() == Some("usage")
     }
@@ -572,6 +579,9 @@ impl AccountRow {
     /// reads, so a 429 served from a figure that states the 5-hour window
     /// alone is no fallback while that window is spent.
     fn session_spent_until(&self, now: u64) -> Option<String> {
+        if self.plan_ended() {
+            return None;
+        }
         let figure = number(&self.raw, SESSION.field)
             .filter(|pct| *pct >= 100.0)
             .and_then(|_| {
@@ -655,8 +665,8 @@ impl Roster {
         })
     }
 
-    /// Apply a configured provider's occupancy to accounts on a local
-    /// roster. The local roster supplies account eligibility and usage.
+    /// Apply a configured provider's occupancy and confirmed plan ends to
+    /// matching accounts on a local roster.
     pub fn carry_provider_occupancy(&mut self, provider: &[Value], settings: &AccountSettings) {
         for occupancy in provider
             .iter()
@@ -669,6 +679,9 @@ impl Roster {
             {
                 row.provider_lanes = occupancy.provider_lanes;
                 row.seat |= occupancy.seat;
+                if occupancy.plan_ended() && !row.plan_ended() {
+                    row.state_plan_end(occupancy.detail);
+                }
             }
         }
     }
@@ -876,9 +889,9 @@ fn provider_reading(row: &AccountRow) -> bool {
 /// For each paired account using a declared local token, the local usage
 /// and refusals stand. For each remaining pair the provider's fuller
 /// 5-hour window and its age apply while its reset is ahead.
-/// The provider's words (`reserved`, `plan-ends`, `unified-status`) and
-/// Codex reset count still apply. A Claude account keeps its local limit
-/// resets. The roster reports both readings.
+/// The provider's words and Codex reset count still apply. A confirmed
+/// plan end on either reading bars the account. A Claude account keeps
+/// its local limit resets. The roster reports both readings.
 ///
 /// A session that opens on this machine (`opens_here`) signs in as this
 /// machine reads the home's sign-in ([`usage::sign_in`] over `files`),
@@ -952,12 +965,19 @@ fn resolve(
                     .flatten()
                     .filter(|w| reset_epoch(w.resets_at.as_deref()).is_some_and(|at| at > now));
                 let session_age_s = provider.session_age_s;
+                let ended = [&own, &provider]
+                    .into_iter()
+                    .find(|row| row.plan_ended())
+                    .map(|row| row.detail.clone());
                 let mut stands = if signed_in && !measures_declared && !provider.provider_facts_only
                 {
                     prefer(own, provider, billed, model)
                 } else {
                     own
                 };
+                if let Some(detail) = ended {
+                    stands.state_plan_end(detail);
+                }
                 stands.reserved |= reserved;
                 stands.rejected |= rejected;
                 stands.provider_lanes = provider_lanes;
@@ -2403,6 +2423,7 @@ fn judge(
 /// The verdict of an account a request's exclusion covers.
 const EXCLUDED: &str = "excluded";
 const NOT_SIGNED_IN: &str = "not-signed-in";
+pub(super) const PLAN_ENDED: &str = "plan_ended";
 
 /// Whether `req` is a controller's question about one account by name: the
 /// read of its own account at its trigger (`Caller::own_account`) and the
@@ -2679,10 +2700,9 @@ pub fn pick(
 /// login beside a declared token file, and whose 5-hour window neither a session-limit
 /// report nor its kept figure holds spent
 /// ([`AccountRow::session_spent_until`]), the fewest claims first,
-/// then listing order. A 429 from the usage endpoint shows the token was
-/// accepted and the plan answered; the token endpoint's 429 posted no
-/// usage query, and an unreachable endpoint, a 401 or 403 and a reading
-/// with no data show neither, so they are never taken. A spent window
+/// then listing order. A usage 429 is eligible only where no reading
+/// confirmed an ended plan. A token renewal 429 posted no usage query.
+/// Unreachable, unauthorized and empty readings provide no fallback. A spent window
 /// admits no start until its reset, and with no plan window read the judge
 /// reads it unmeasured rather than walled, so it is refused here. Nothing measured
 /// the account taken, so the walk names it unmeasured.

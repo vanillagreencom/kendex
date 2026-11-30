@@ -28,7 +28,7 @@ use super::renewal;
 use super::usage::{
     self, CopilotLogin, Credential, FIVE_HOURS_S, ROUNDING_STEP, Rounding, same_reset,
 };
-use super::{AccountRow, Reads, TAG, WINDOWS, grant};
+use super::{AccountRow, PLAN_ENDED, Reads, TAG, WINDOWS, grant};
 use super::{Env, wall};
 use crate::settings::{AccountSettings, CopilotPool};
 
@@ -391,8 +391,7 @@ pub struct Reading {
     /// The fall of the weekly figure the account's record holds.
     pub fall: Option<cache::Fall>,
     /// The endpoint whose refusal the reading reports, `usage` or `token`:
-    /// a 429 reads `rate_limited` from either, and only the usage
-    /// endpoint's shows the plan answered.
+    /// a 429 can come from either endpoint.
     pub refused_endpoint: Option<&'static str>,
 }
 
@@ -408,6 +407,18 @@ impl Reading {
             rated_from: None,
             fall: None,
             refused_endpoint: None,
+        }
+    }
+
+    fn with_plan_end(self, ended: Option<&str>) -> Reading {
+        match ended {
+            Some(detail) if self.status != PLAN_ENDED => Reading {
+                plan: self.plan,
+                age: self.age,
+                refused_endpoint: self.refused_endpoint,
+                ..Reading::refused(PLAN_ENDED, detail.to_owned())
+            },
+            Some(_) | None => self,
         }
     }
 
@@ -458,7 +469,14 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
     let dir = account.dir.as_str();
     let harness = account.harness;
     let alias = alias(ctx.accounts, dir);
+    let usage_dir = ctx.usage_dir.clone();
+    let local_plan = (harness == Harness::Claude).then(|| cache::LocalPlan::new(&usage_dir, dir));
     let row = |ctx: &Ctx, reading: Reading| {
+        let reading = match local_plan.as_ref().map(cache::LocalPlan::end).transpose() {
+            Ok(ended) => reading.with_plan_end(ended.flatten().as_deref()),
+            Err(_) if reading.status == PLAN_ENDED => reading,
+            Err(cause) => Reading::refused("error", format!("plan evidence unreadable: {cause}")),
+        };
         emit(
             ctx,
             &Emit {
@@ -471,6 +489,17 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
             },
         )
     };
+    if let Some(plan) = &local_plan
+        && let Err(cause) = plan.preserve()
+    {
+        ctx.notes.push(format!(
+            "plan-evidence-unrecorded account={dir} cause={cause}"
+        ));
+        return row(
+            ctx,
+            Reading::refused("error", format!("plan evidence unreadable: {cause}")),
+        );
+    }
     // A Copilot account whose own login yields no reading: the owner's
     // stated pool where one is stated, else the read's own `status`.
     let unread = |ctx: &Ctx, status: &str, why: &str| {
@@ -577,23 +606,13 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
             }
         },
     };
-    let declared = declared.map(|file| {
-        let mut digest = Sha256::new();
-        digest.update(file.as_os_str().as_encoded_bytes());
-        digest.update([0]);
-        digest.update(token.as_bytes());
-        digest.finalize().into()
-    });
     let query = UsageQuery {
         harness,
-        key: cache::Key {
-            harness: harness.name(),
-            dir,
-            declared,
-        },
+        key: usage_key(harness, dir, declared, &token),
         token: &token,
         account_id: &account_id,
         renewed,
+        plan: local_plan.as_ref(),
     };
     let (mut reading, grants) = usage_reading(ctx, &query);
     reading.plan = match (harness, &reading.usage) {
@@ -609,7 +628,7 @@ fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
     // cannot make an older grant a reset candidate.
     let has_usage = reading.usage.is_some();
     let mut row = row(ctx, reading);
-    if has_usage {
+    if has_usage && row["status"] != PLAN_ENDED {
         attach_grants(&mut row, grants);
     }
     // A Pi root's statement is the reading its owner relies on until its own
@@ -828,6 +847,27 @@ struct UsageQuery<'a> {
     token: &'a str,
     account_id: &'a str,
     renewed: bool,
+    plan: Option<&'a cache::LocalPlan<'a>>,
+}
+
+fn usage_key<'a>(
+    harness: Harness,
+    dir: &'a str,
+    declared: Option<&Path>,
+    token: &str,
+) -> cache::Key<'a> {
+    let declared = declared.map(|file| {
+        let mut digest = Sha256::new();
+        digest.update(file.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        digest.update(token.as_bytes());
+        digest.finalize().into()
+    });
+    cache::Key {
+        harness: harness.name(),
+        dir,
+        declared,
+    }
 }
 
 impl UsageQuery<'_> {
@@ -961,7 +1001,12 @@ fn refused_reading(
         reading.refused_endpoint = Some("usage");
         return reading;
     }
-    let mut reading = Reading::refused(&refusal.status, refusal.detail.clone());
+    let status = if refusal.status == PLAN_ENDED {
+        "refused"
+    } else {
+        &refusal.status
+    };
+    let mut reading = Reading::refused(status, refusal.detail.clone());
     reading.age = Some(age);
     reading.refused_endpoint = Some("usage");
     reading
@@ -1003,6 +1048,8 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRea
                     detail: reading.detail.clone(),
                     expires_at,
                 },
+                true,
+                None,
             );
             reading.refused_endpoint = Some("usage");
         }
@@ -1039,9 +1086,9 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRea
     };
     // Only the plain GET is known to carry the usage windows. Publish that
     // figure after saving the grant result so a waiter can see both.
+    let observed_at = cache::LocalPlan::observed_at();
     let grants = claude_grants(ctx, query, Some(url));
-    let path = query.key.path(&ctx.usage_dir);
-    let written = cache::write_figure_as(&path, query.key, usage.clone(), ctx.now);
+    let written = remember_usage(ctx, query, usage.clone(), observed_at);
     let (prior, rated_from) = spans(written.prior, written.rated_from, ctx.now);
     let reading = Reading {
         status: "ok".to_owned(),
@@ -1055,6 +1102,39 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRea
         refused_endpoint: None,
     };
     (reading, grants)
+}
+
+fn remember_usage(
+    ctx: &mut Ctx,
+    query: &UsageQuery<'_>,
+    usage: Value,
+    observed_at: u64,
+) -> cache::Record {
+    let stamp =
+        (query.plan.is_some() && cache::claude_usage_measured(&usage)).then_some(observed_at);
+    if let Some(at) = stamp {
+        observe_plan(ctx, query, at, None);
+    }
+    cache::write_figure_as(
+        &query.key.path(&ctx.usage_dir),
+        query.key,
+        usage,
+        ctx.now,
+        stamp,
+    )
+}
+
+fn observe_plan(ctx: &mut Ctx, query: &UsageQuery<'_>, at: u64, ended: Option<&str>) -> bool {
+    if let Some(plan) = query.plan
+        && let Err(cause) = plan.observe(at, ended)
+    {
+        ctx.notes.push(format!(
+            "plan-evidence-unrecorded account={} cause={cause}",
+            query.key.dir
+        ));
+        return false;
+    }
+    true
 }
 
 type GrantRead = Result<Vec<super::LimitReset>, String>;
@@ -1100,7 +1180,7 @@ fn claude_grants(ctx: &mut Ctx, query: &UsageQuery<'_>, refresh: Option<&str>) -
         ),
         Err(refusal) => (
             Err(refusal.detail.clone()),
-            cache::write_refusal_keeping(&path, query.key, refusal, ctx.now, false),
+            cache::write_refusal_keeping(&path, query.key, refusal, ctx.now, false, None),
         ),
     };
     if let Err(cause) = written {
@@ -1250,23 +1330,32 @@ fn refused_answer(
     let code = answer.code.unwrap_or(0);
     let mut status = usage::refusal_status(code, "refused");
     let mut detail = format!("usage query refused with HTTP {code}");
+    let mut end_stamp = None;
     if harness == Harness::Claude
         && matches!(code, 401 | 403)
         && let Some(ended) = plan_ended(url, query.token)
     {
-        status = "plan_ended".to_owned();
+        status = PLAN_ENDED.to_owned();
         detail = ended;
+        let at = cache::LocalPlan::observed_at();
+        if !observe_plan(ctx, query, at, Some(&detail)) {
+            end_stamp = Some(at);
+        }
     }
     let refusal = Refusal {
         endpoint: "usage".to_owned(),
-        status: status.clone(),
+        status: if status == PLAN_ENDED && end_stamp.is_none() {
+            "refused".to_owned()
+        } else {
+            status.clone()
+        },
         code: Some(code.to_string()),
         detail: detail.clone(),
         expires_at: ctx
             .usage_now()
             .saturating_add(refusal_window(answer.retry_after.as_deref())),
     };
-    remember_usage_refusal(ctx, query, refusal);
+    remember_usage_refusal(ctx, query, refusal, status != PLAN_ENDED, end_stamp);
     let mut reading = match kept {
         Some(figure) => served(
             figure,
@@ -1297,10 +1386,18 @@ fn kept_429_figure(ctx: &Ctx, query: &UsageQuery<'_>) -> Option<Box<cache::Figur
     }
 }
 
-fn remember_usage_refusal(ctx: &mut Ctx, query: &UsageQuery<'_>, refusal: Refusal) {
+fn remember_usage_refusal(
+    ctx: &mut Ctx,
+    query: &UsageQuery<'_>,
+    refusal: Refusal,
+    keep: bool,
+    end_stamp: Option<u64>,
+) {
     let path = query.key.path(&ctx.usage_dir);
-    let keep = keep_usage(ctx, query);
-    if let Err(cause) = cache::write_refusal_keeping(&path, query.key, refusal, ctx.now, keep) {
+    let keep = keep && keep_usage(ctx, query);
+    if let Err(cause) =
+        cache::write_refusal_keeping(&path, query.key, refusal, ctx.now, keep, end_stamp)
+    {
         ctx.notes.push(format!(
             "refusal-unrecorded dir={} cause={cause}",
             ctx.usage_dir.display()
@@ -1415,9 +1512,10 @@ pub fn emit(ctx: &Ctx, e: &Emit) -> Value {
         .map(|u| buckets_of(e.harness, u))
         .unwrap_or_else(|| json!({}));
     usage::utc_resets(&mut buckets);
-    if wall_overlay(ctx, e.dir, fall.as_ref(), &mut buckets)
-        .and_then(|()| session_overlay(ctx, e.dir, &mut buckets))
-        .is_err()
+    if status != PLAN_ENDED
+        && wall_overlay(ctx, e.dir, fall.as_ref(), &mut buckets)
+            .and_then(|()| session_overlay(ctx, e.dir, &mut buckets))
+            .is_err()
     {
         buckets = json!({});
         status = "error".to_owned();
@@ -1613,7 +1711,7 @@ fn binding_and_rate(
     prior: Option<&(Value, u64)>,
     rated_from: Option<&(Value, u64)>,
 ) {
-    let ended = row["status"] == json!("plan_ended");
+    let ended = row["status"] == json!(PLAN_ENDED);
     let measured = matches!(row["status"].as_str(), Some("ok" | "rate_limited"));
     let headroom = row["headroom_pct"].as_f64();
     let bucket = row["binding_bucket"].as_str().map(str::to_owned);
@@ -1784,7 +1882,258 @@ pub fn finish(ctx: &Ctx, row: &mut Value, pool: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accounts::{FleetFacts, PickAnswer, PickRequest, pick};
+    use crate::controller::views::{Caller, Seat};
     use crate::settings::Judged;
+
+    #[test]
+    fn a_confirmed_plan_end_survives_credential_changes_and_backoff_until_measured_recovery() {
+        #[derive(Clone, Copy)]
+        enum CredentialCase {
+            Declared(&'static str),
+            Stored(&'static str),
+            MissingDeclared,
+            MissingStored,
+            UnreadableStored,
+        }
+        use CredentialCase::*;
+
+        let now = 1_800_000_000;
+        let harness = Harness::Claude;
+        let settings = super::super::tests::settings();
+        let accounts = Judged::of("accounts", Ok(settings.clone()));
+        let tokens = Judged::of("tokens", Ok(Vec::new()));
+        for (case, before, after, expires_at) in [
+            (
+                "unchanged, expired backoff",
+                Declared("first"),
+                Declared("first"),
+                now,
+            ),
+            (
+                "rotated, live backoff",
+                Declared("first"),
+                Declared("next"),
+                now + REFUSAL_WINDOW_S,
+            ),
+            (
+                "declared to stored",
+                Declared("first"),
+                Stored("first"),
+                now + REFUSAL_WINDOW_S,
+            ),
+            (
+                "stored to declared",
+                Stored("first"),
+                Declared("first"),
+                now + REFUSAL_WINDOW_S,
+            ),
+            (
+                "empty declared token",
+                Declared("first"),
+                Declared(""),
+                now + REFUSAL_WINDOW_S,
+            ),
+            (
+                "missing declared token",
+                Stored("first"),
+                MissingDeclared,
+                now + REFUSAL_WINDOW_S,
+            ),
+            (
+                "missing stored login",
+                Stored("first"),
+                MissingStored,
+                now + REFUSAL_WINDOW_S,
+            ),
+            (
+                "unreadable stored login",
+                Declared("first"),
+                UnreadableStored,
+                now + REFUSAL_WINDOW_S,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let account = root.join(".4claude");
+            std::fs::create_dir(&account).unwrap();
+            let token_file = root.join("declared-token");
+            let login_file = account.join(".credentials.json");
+            let dir = account.to_str().unwrap();
+            let select = |credential| match credential {
+                Declared(_) | MissingDeclared => Some(token_file.as_path()),
+                Stored(_) | MissingStored | UnreadableStored => None,
+            };
+            let remove_if_present = |file: &Path| match std::fs::remove_file(file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("{file:?}: {error}"),
+            };
+            let plant = |credential| match credential {
+                Declared(token) => std::fs::write(&token_file, token).unwrap(),
+                Stored(token) => std::fs::write(
+                    &login_file,
+                    json!({"claudeAiOauth":{"accessToken":token}}).to_string(),
+                )
+                .unwrap(),
+                MissingDeclared => remove_if_present(&token_file),
+                MissingStored => remove_if_present(&login_file),
+                UnreadableStored => std::fs::write(&login_file, "{").unwrap(),
+            };
+            plant(before);
+            let state = Judged::of("state", Ok(root.clone()));
+            let env = Env {
+                accounts: &accounts,
+                account_state: &state,
+                home: None,
+                copilot_home: None,
+                controller_preference: "",
+                account_tokens: &tokens,
+            };
+            let mut ctx = Ctx::new(&env, &settings, now).unwrap();
+            let usage_dir = ctx.usage_dir.clone();
+            let local_plan = cache::LocalPlan::new(&usage_dir, dir);
+            let query = |credential| {
+                let token = match credential {
+                    Declared(token) | Stored(token) => token,
+                    MissingDeclared | MissingStored | UnreadableStored => {
+                        panic!("{case}: no token")
+                    }
+                };
+                UsageQuery {
+                    harness,
+                    key: usage_key(harness, dir, select(credential), token),
+                    token,
+                    account_id: "",
+                    renewed: false,
+                    plan: Some(&local_plan),
+                }
+            };
+            let prior = query(before);
+            let prior_path = prior.key.path(&usage_dir);
+            cache::write_refusal_keeping(
+                &prior_path,
+                prior.key,
+                Refusal {
+                    endpoint: "usage".to_owned(),
+                    status: "plan_ended".to_owned(),
+                    code: Some("403".to_owned()),
+                    detail: "profile confirmed the subscription was canceled".to_owned(),
+                    expires_at,
+                },
+                now - 1,
+                true,
+                None,
+            )
+            .unwrap();
+
+            let found = Found {
+                harness,
+                dir: dir.to_owned(),
+                configured: true,
+            };
+            let caller = Caller {
+                account: Some(dir.to_owned()),
+                ..Caller::default()
+            };
+            let check = |ctx: &mut Ctx, credential, ended| {
+                let mut raw = measure(ctx, &found, select(credential));
+                finish(ctx, &mut raw, "plan");
+                let row = AccountRow::parse(&raw, &settings).unwrap();
+                let mut choose = |req: &PickRequest| {
+                    pick(
+                        std::slice::from_ref(&row),
+                        req,
+                        &FleetFacts::default(),
+                        &settings,
+                        &tokens,
+                        ctx.now,
+                    )
+                };
+                let named = PickRequest {
+                    lane: Some(dir.to_owned()),
+                    projected: true,
+                    ..PickRequest::new(harness)
+                };
+                let account = caller.own_account(harness, &mut choose, 5, ctx.now);
+                assert_eq!(row.plan_ended(), ended, "{case}: {raw}");
+                if ended {
+                    assert!(
+                        matches!(choose(&named), PickAnswer::Walled(_)),
+                        "{case}: {raw}"
+                    );
+                    assert!(
+                        matches!(
+                            choose(&PickRequest {
+                                for_overseer: true,
+                                ..PickRequest::new(harness)
+                            }),
+                            PickAnswer::None { fallback: None, .. }
+                        ),
+                        "{case}: {raw}"
+                    );
+                    assert_eq!(
+                        row.leaving(&super::super::today(ctx.now)),
+                        Some("plan_ended"),
+                        "{case}"
+                    );
+                    assert_eq!(account.seat, Seat::Leaving("plan_ended"), "{case}");
+                } else {
+                    assert!(
+                        matches!(choose(&named), PickAnswer::Lane(_)),
+                        "{case}: {raw}"
+                    );
+                    assert_eq!(account.seat, Seat::Room, "{case}");
+                }
+            };
+
+            match after {
+                Declared(token) | Stored(token) if !token.is_empty() => {
+                    let mut first_ctx = Ctx::new(&env, &settings, now - 1).unwrap();
+                    check(&mut first_ctx, before, true);
+                    plant(after);
+                    let renewed = query(after);
+                    let record = renewed.key.read(&renewed.key.path(&usage_dir));
+                    assert!(
+                        record
+                            .as_ref()
+                            .is_none_or(|r| cache::refusal(r, "usage", now).is_none()),
+                        "{case}"
+                    );
+                    refused_answer(
+                        &mut ctx,
+                        &renewed,
+                        "",
+                        &usage::Answer {
+                            code: Some(429),
+                            retry_after: None,
+                            body: String::new(),
+                        },
+                        None,
+                    );
+                }
+                _ => plant(after),
+            }
+            check(&mut ctx, after, true);
+
+            let restored = if select(after).is_some() {
+                Declared("restored")
+            } else {
+                Stored("restored")
+            };
+            plant(restored);
+            let restored_query = query(restored);
+            remember_usage(&mut ctx, &restored_query, json!({}), now * 1_000_000_000);
+            check(&mut ctx, restored, true);
+            remember_usage(
+                &mut ctx,
+                &restored_query,
+                json!({"seven_day": {"utilization": 20}}),
+                now * 1_000_000_000 + 1,
+            );
+            check(&mut ctx, restored, false);
+        }
+    }
 
     #[test]
     fn claude_rows_carry_only_unused_unexpired_grants() {
