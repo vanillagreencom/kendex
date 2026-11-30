@@ -275,7 +275,7 @@ The members' rules, in the table's order:
 - `handoff`: `written_at` is stamped under the fleet log's time rule.
 - `last_backlog_audit`: the [heartbeat audit](../references/heartbeat-audit.md) reads it.
 - `launch_queue`: it holds the order, never the membership: the watch names each owed tracker item under every heartbeat.
-- `launch_queue_age`: the ledger writes it with `launch_queue`. It seeds an older record from the previous dispatch order. Surviving items keep their relative enqueue order and new or returning items enter at the end.
+- `launch_queue_age`: fleet queue writes update it in the same transaction as `launch_queue`. An older record starts from the previous dispatch order. Surviving items keep their relative enqueue order and new or returning items enter at the end.
 - `triaged`: the watch rebuilds its acknowledged triage keys from it.
 - `alerts_triaged`: `verdict` is `filed` with its fix item, or `dismissed` with `item` null ([security-alerts.md § Triage](../references/security-alerts.md#triage)).
 - `alerts_triaged`: the watch reports no alert it names.

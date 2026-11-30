@@ -4150,32 +4150,61 @@ fn queue_reranking_keeps_enqueue_order_until_an_item_leaves() {
     let mut fleet = world.fleet();
     fleet["launch_queue"] = json!(["KEN-A", "KEN-B"]);
     world.write_fleet(&fleet);
+    let call = |args: &[&str]| {
+        isolated()
+            .arg("--state-dir")
+            .arg(world.dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let expect = |dispatch: Value, age: &[&str]| {
+        let fleet = world.fleet();
+        assert_eq!(fleet["launch_queue"], dispatch);
+        assert_eq!(fleet["launch_queue_age"], json!(age));
+    };
     for (dispatch, age) in [
         (
             &["KEN-B", "KEN-A", "KEN-C"][..],
             &["KEN-A", "KEN-B", "KEN-C"][..],
         ),
-        (&["KEN-B", "KEN-C"][..], &["KEN-B", "KEN-C"][..]),
+        (&["KEN-B", "KEN-A"][..], &["KEN-A", "KEN-B"][..]),
         (
-            &["KEN-A", "KEN-C", "KEN-B"][..],
-            &["KEN-B", "KEN-C", "KEN-A"][..],
+            &["KEN-C", "KEN-B", "KEN-A"][..],
+            &["KEN-A", "KEN-B", "KEN-C"][..],
         ),
     ] {
-        let out = isolated()
-            .arg("--state-dir")
-            .arg(world.dir.path())
-            .args(["op", "--fleet", "--request-json"])
-            .arg(
-                json!({"op": "record-overseer-ledger", "entry": "launch-queue", "items": dispatch})
-                    .to_string(),
-            )
-            .output()
-            .unwrap();
+        let request =
+            json!({"op": "record-overseer-ledger", "entry": "launch-queue", "items": dispatch});
+        let out = call(&["op", "--fleet", "--request-json", &request.to_string()]);
         assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
-        let fleet = world.fleet();
-        assert_eq!(fleet["launch_queue"], json!(dispatch));
-        assert_eq!(fleet["launch_queue_age"], json!(age));
+        expect(json!(dispatch), age);
     }
+    let out = call(&[
+        "state",
+        "set",
+        "--fleet",
+        "/launch_queue",
+        r#"["KEN-C","KEN-B"]"#,
+    ]);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    expect(json!(["KEN-C", "KEN-B"]), &["KEN-B", "KEN-C"]);
+    let out = call(&["state", "append", "--fleet", "/launch_queue", "KEN-A"]);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    expect(
+        json!(["KEN-C", "KEN-B", "KEN-A"]),
+        &["KEN-B", "KEN-C", "KEN-A"],
+    );
+
+    let out = call(&["state", "set", "--fleet", "/launch_queue_age/0", "KEN-C"]);
+    assert_eq!(reply(&out)["refusal"]["key"], "field-owned");
+    expect(
+        json!(["KEN-C", "KEN-B", "KEN-A"]),
+        &["KEN-B", "KEN-C", "KEN-A"],
+    );
+    let out = call(&["state", "set", "--fleet", "/launch_queue", "null"]);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    expect(Value::Null, &[]);
 }
 
 #[test]
