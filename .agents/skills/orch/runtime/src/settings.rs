@@ -502,6 +502,9 @@ pub struct ReadSettings {
     pub security_alert_token_file: Option<PathBuf>,
     /// Lowercased, deduplicated, in the order given.
     pub connected_repos: Vec<String>,
+    /// The checkout a lane's launch names for reconciliation, from the
+    /// process environment alone.
+    pub(crate) lane_origin: Option<PathBuf>,
     pub owner_asks: OwnerAsks,
 }
 
@@ -1147,6 +1150,9 @@ pub fn load(
         pr_watch_cli: program(PR_WATCH_CLI_KEY, PR_WATCH_CLI_DEFAULT),
         security_alert_token_file: get(SECURITY_ALERT_TOKEN_FILE_KEY).map(PathBuf::from),
         connected_repos,
+        lane_origin: environment.iter().find_map(|(key, value)| {
+            (key == "KENDEX_LANE_ORIGIN" && !value.is_empty()).then(|| PathBuf::from(value))
+        }),
         owner_asks,
     };
     let progress_report_dir =
@@ -1747,6 +1753,7 @@ mod tests {
                 pr_watch_cli: roots.project.join(PR_WATCH_CLI_DEFAULT),
                 security_alert_token_file: None,
                 connected_repos: Vec::new(),
+                lane_origin: None,
                 owner_asks: OwnerAsks::default(),
             }
         );
@@ -1771,6 +1778,7 @@ mod tests {
                 pr_watch_cli: PathBuf::from("/opt/pr-watch.sh"),
                 security_alert_token_file: Some(PathBuf::from("/run/token")),
                 connected_repos: vec!["owner/repo".to_owned(), "other/one".to_owned()],
+                lane_origin: None,
                 owner_asks: OwnerAsks {
                     team: Some("OWNER".to_owned()),
                     project: Some("Owner asks".to_owned()),

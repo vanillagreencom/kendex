@@ -192,18 +192,22 @@ fn named_merges(merged: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
     Ok(named)
 }
 
-/// The merges of `items` in the checkout's repository and the connected
-/// ones ([`github::landings`]); a failed read is its cause, which refuses
-/// only an item whose boxes need its merge.
+/// A lane's token can read its launch checkout's repository. An overseer
+/// also searches the connected repositories. A failed read refuses only
+/// an item whose boxes need its merge.
 fn landed(
     settings: &Settings,
     gh: &Path,
     items: &[Landing],
 ) -> std::result::Result<BTreeMap<String, Vec<String>>, String> {
-    let project = &settings.roots.project;
+    let lane = settings.reads.lane_origin.as_deref();
+    let project = lane.unwrap_or(&settings.roots.project);
     let own = crate::repo::of(&crate::repo::resolver(project), project)
         .map_err(|unread| format!("repo-unread {unread}"))?;
-    let repos = settings.reads.watched([own.as_str()]);
+    let repos = match lane {
+        Some(_) => vec![own.to_ascii_lowercase()],
+        None => settings.reads.watched([own.as_str()]),
+    };
     github::landings(&github::handle(gh), &repos, items).map_err(|e| e.to_string())
 }
 
@@ -418,4 +422,79 @@ pub fn run(
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the regression owns its temporary checkout and GitHub fixture files"
+)]
+mod tests {
+    use super::*;
+    use crate::{settings, write_executable};
+    use agent_runtime::settings::Roots;
+    use std::fs;
+
+    #[test]
+    fn lane_landing_read_skips_unreadable_connected_repositories() {
+        let checkout = tempfile::tempdir().unwrap();
+        let root = checkout.path().canonicalize().unwrap();
+        let roots = Roots {
+            project: root.clone(),
+            common: root.clone(),
+        };
+        let resolver = crate::repo::resolver(&root);
+        fs::create_dir_all(resolver.parent().unwrap()).unwrap();
+        fs::write(
+            &resolver,
+            "kendex_github_resolve_gh_repo() { printf 'Owner/Repo\\n'; }\n",
+        )
+        .unwrap();
+        let gh = root.join("gh");
+        write_executable(
+            &gh,
+            r#"#!/bin/sh
+printf '%s\n' "${2%%/pulls\?*}" >> "${0%/*}/requests"
+case "$2" in
+  repos/owner/repo/pulls\?*) repo=owner/repo ;;
+  repos/other/repo/pulls\?*)
+    if [ ! -f "${0%/*}/connected-access" ]; then
+      printf 'gh: Validation Failed (HTTP 422)\n' >&2
+      exit 1
+    fi
+    repo=other/repo ;;
+  *) exit 2 ;;
+esac
+cat <<EOF
+[{"number":7,"state":"closed","title":"Repair","body":null,
+  "merged_at":"2026-10-01T00:00:00Z","merge_commit_sha":null,"author_association":"NONE",
+  "head":{"ref":"t-1","sha":"0","repo":{"full_name":"$repo","owner":{"login":"${repo%/*}","type":"User"}}},
+  "base":{"ref":"main","sha":"0"},"user":null}]
+EOF
+"#,
+        );
+        let flags = settings::Flags {
+            state_dir: None,
+            private_env: false,
+        };
+        let mut environment = vec![("ORCH_CONNECTED_REPOS".into(), "other/repo".into())];
+        let overseer = settings::load(&roots, &environment, &flags).unwrap();
+        environment.push(("KENDEX_LANE_ORIGIN".into(), root.into_os_string()));
+        let lane = settings::load(&roots, &environment, &flags).unwrap();
+        let items = [Landing {
+            item: "T-1",
+            floor: None,
+            recorded: None,
+        }];
+
+        let found = landed(&lane, &gh, &items).unwrap();
+        assert_eq!(found["T-1"], ["owner/repo#7"]);
+        let requests = fs::read_to_string(checkout.path().join("requests")).unwrap();
+        assert_eq!(requests, "repos/owner/repo\n");
+        assert!(landed(&overseer, &gh, &items).is_err());
+
+        fs::write(checkout.path().join("connected-access"), "").unwrap();
+        let found = landed(&overseer, &gh, &items).unwrap();
+        assert_eq!(found["T-1"], ["owner/repo#7", "other/repo#7"]);
+    }
 }
