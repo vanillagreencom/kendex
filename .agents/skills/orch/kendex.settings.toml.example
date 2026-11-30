@@ -195,9 +195,11 @@
 # ORCH_OVERSEER_REVIEW_LOGIN = "example-overseer[bot]"
 
 # Confined local lanes require XDG_RUNTIME_DIR on the launcher. Point this
-# setting at the lanes GitHub App issuer's installation token file inside
-# that directory. Keep the token itself out of the checkout.
-# ORCH_LANES_GITHUB_TOKEN_FILE = "/run/user/1000/kendex-lanes-token"
+# setting at the lanes GitHub App installation token in its own dedicated
+# subdirectory. Only that file belongs there. The lane receives a read-only
+# view of this subdirectory. For renewal, atomically replace the token
+# file from a staging file outside the issuer directory on the same filesystem.
+# ORCH_LANES_GITHUB_TOKEN_FILE = "/run/user/1000/lanes-app/token"
 
 # --- Validation ---------------------------------------------------------------
 # The project's validation declaration, the one source orch-runtime validate

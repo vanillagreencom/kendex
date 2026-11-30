@@ -29,6 +29,23 @@ _GH_AUTH_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$_GH_AUTH_LIB_DIR/bounded.sh"
 unset _GH_AUTH_LIB_DIR
 
+kendex_github_lane_auth() {
+  [[ "${AGENT_RUNTIME_CONFINED:-}" == 1 && "${ORCH_LANE_GH_TOKEN_FILE+x}" ]]
+}
+
+kendex_github_lane_token() {
+  local file="${ORCH_LANE_GH_TOKEN_FILE:-}" token
+  if [[ ! -f "$file" || -L "$file" ]] || ! token="$(cat -- "$file")"; then
+    echo 'github-lane-auth: refused=token-unreadable' >&2
+    return 1
+  fi
+  if [[ ! "$token" =~ ^ghs_[^[:space:]]+$ ]]; then
+    echo 'github-lane-auth: refused=expected-installation-token' >&2
+    return 1
+  fi
+  printf '%s\n' "$token"
+}
+
 kendex_github_has_env_token() {
   [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]
 }
@@ -279,6 +296,12 @@ kendex_github_resolve_op_reference_to_var() {
 }
 
 kendex_github_sanitize_gh_env() {
+  if kendex_github_lane_auth; then
+    unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN
+    GH_TOKEN="$(kendex_github_lane_token)" || return 1
+    export GH_TOKEN
+    return 0
+  fi
   command -v gh >/dev/null 2>&1 || return 0
   [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] && return 0
   local auth_status=0
@@ -322,6 +345,12 @@ kendex_github_select_auth_token_source() { # MODE OUT_VAR
   local _select_out="${2:?kendex_github_select_auth_token_source: output var required}"
   local -a _select_order
   local _select_var _select_token
+
+  if kendex_github_lane_auth; then
+    kendex_github_sanitize_gh_env || return 1
+    printf -v "$_select_out" '%s' GH_TOKEN
+    return 0
+  fi
 
   case "$_select_mode" in
     bot) _select_order=(GH_BOT_TOKEN GH_TOKEN GITHUB_TOKEN) ;;
@@ -430,6 +459,11 @@ kendex_github_load_token() {
   local resolved=""
   local selected=""
   local load_status=0
+
+  if kendex_github_lane_auth; then
+    kendex_github_lane_token
+    return
+  fi
 
   unset KENDEX_GITHUB_TOKEN_LOAD_FAILURE KENDEX_GITHUB_TOKEN_AUTH_FAILURE
   if kendex_github_select_auth_token_source "$mode" selected; then
@@ -687,9 +721,74 @@ kendex_github_git_collect_https_rewrites() {
   fi
 }
 
+_kendex_github_lane_git_url() {
+  kendex_github_git_url_is_github_ssh "$1" ||
+    [[ "$1" =~ ^https?://([^/@]*@)?github\.com(:[0-9]+)?/ ]]
+}
+
+_kendex_github_lane_unsafe_git_url() {
+  [[ "$1" =~ ^(http://([^/@]*@)?|https://[^/@]*@)github\.com(:[0-9]+)?/ ]]
+}
+
+_kendex_github_lane_git_credential() {
+  [[ "${1:-}" == get ]] || return 0
+  local key value protocol="" host="" token
+  while IFS='=' read -r key value && [[ -n "$key" ]]; do
+    case "$key" in
+      protocol) protocol="$value" ;;
+      host) host="$value" ;;
+    esac
+  done
+  if [[ "$protocol" != https || ( "$host" != github.com && "$host" != github.com:443 ) ]]; then
+    echo 'github-lane-auth: refused=credential-target' >&2
+    return 1
+  fi
+  token="$(kendex_github_lane_token)" || return 1
+  printf 'username=x-access-token\npassword=%s\n' "$token"
+}
+
+_kendex_github_lane_git() (
+  local work_dir="$1" lib headers status=0 header rewrite
+  shift
+  if kendex_github_git_args_have_url_matching _kendex_github_lane_unsafe_git_url "$@" ||
+    kendex_github_git_repo_has_remote_matching "$work_dir" _kendex_github_lane_unsafe_git_url; then
+    echo 'github-lane-auth: refused=unsafe-remote' >&2
+    return 1
+  fi
+  lib="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || return 1
+  # URL-scoped headers can be more specific than the host-wide reset.
+  headers="$(git -C "$work_dir" config --name-only --get-regexp '^http\..*extraheader$')" || status=$?
+  [[ "$status" -le 1 ]] || return "$status"
+  local -a args=(
+    -c credential.helper=
+    -c "credential.helper=!\"\$KENDEX_LANE_GIT_BASH\" -c 'source \"\$KENDEX_LANE_GIT_LIB\" && _kendex_github_lane_git_credential \"\$@\"' bash"
+    -c http.extraHeader=
+    -c protocol.ssh.allow=never
+  )
+  while IFS= read -r header; do
+    [[ -n "$header" ]] || continue
+    args+=(-c "$header=")
+  done <<<"$headers"
+  while IFS= read -r rewrite; do
+    [[ -n "$rewrite" ]] || continue
+    args+=(-c "url.https://github.com/.insteadOf=$rewrite")
+  done < <(kendex_github_git_collect_https_rewrites "$work_dir" "$@" | awk 'NF && !seen[$0]++')
+  unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+  KENDEX_LANE_GIT_BASH="$BASH" KENDEX_LANE_GIT_LIB="$lib/gh-auth.sh" \
+    GIT_ASKPASS=false GIT_TERMINAL_PROMPT=0 git "${args[@]}" "$@"
+)
+
 kendex_github_git() {
   local work_dir rewrite arg git_command="" skip_value=0 read_https=0 rewrite_ssh=0
   local -a git_args=()
+  if kendex_github_lane_auth; then
+    work_dir="$(kendex_github_git_work_dir_from_args "$@")"
+    if kendex_github_git_args_have_url_matching _kendex_github_lane_git_url "$@" ||
+      kendex_github_git_repo_has_remote_matching "$work_dir" _kendex_github_lane_git_url; then
+      _kendex_github_lane_git "$work_dir" "$@"
+      return
+    fi
+  fi
   if kendex_github_git_should_use_read_token "$@"; then
     read_https=1
   fi

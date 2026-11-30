@@ -1383,6 +1383,44 @@ fn reconcile_close_marks_done_only_when_the_identity_is_confirmed_gone() {
 }
 
 #[test]
+fn reconcile_close_removes_the_recorded_private_grant_after_checkout_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let checkout = dir.path().join("removed-checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    let mut worker = lane(
+        "KEN-GONE",
+        "running",
+        &runner,
+        json!({"pane": "%99", "server": server.pid, "pid": GONE_PID, "start": "ticks:1"}),
+    );
+    worker["mail_root"] = json!(checkout);
+    let mut launch = lane_intent("launch-session", "KEN-GONE", "confirmed", None);
+    let private = dir.path().join(format!(
+        "kendex-lane-grants-{}",
+        launch["id"].as_str().unwrap()
+    ));
+    std::fs::create_dir(&private).unwrap();
+    std::fs::write(private.join("gh-token"), LANES_APP_FIXTURE).unwrap();
+    launch["seat_view"] = json!(private);
+    let mut fleet = runner.fleet();
+    fleet["lanes"] = json!([worker]);
+    fleet["intents"] = json!([
+        launch,
+        lane_intent("close-resources", "KEN-GONE", "unconfirmed", None)
+    ]);
+    runner.write_fleet(&fleet);
+    std::fs::remove_dir(checkout).unwrap();
+
+    let report = runner.reconcile_one();
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(runner.fleet()["lanes"][0]["status"], "done");
+    assert!(!private.exists());
+}
+
+#[test]
 fn a_close_stops_the_detached_wake_turn_before_the_lane_reads_done() {
     // The lane's `wake` turn runs outside the pane's process tree, so the
     // close stops it by the identity the record names before the lane reads
@@ -14150,7 +14188,8 @@ impl Confined {
         let root = runner.state_dir().to_path_buf();
         let runtime = dir.path().join("rt");
         std::fs::create_dir_all(&runtime).unwrap();
-        let issuer = runtime.join("lanes-token");
+        std::fs::create_dir(runtime.join("lanes-app")).unwrap();
+        let issuer = runtime.join("lanes-app/token");
         std::fs::write(&issuer, LANES_APP_FIXTURE).unwrap();
         let bus = std::os::unix::net::UnixListener::bind(runtime.join("bus")).unwrap();
         let display = runtime.join("wayland-1");
@@ -15562,6 +15601,58 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
     let cwd = world.linked_worktree("gh-proof");
     let remote = cwd.join("tmp/push-proof.git");
     git(&cwd, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+    let git_exec = cwd.join("tmp/transport");
+    std::fs::create_dir(&git_exec).unwrap();
+    // Git's remote-helper connect protocol carries the actual receive-pack
+    // session only after the fixture authorizes this push.
+    write_executable(
+        &git_exec.join("git-remote-https"),
+        r#"#!/bin/sh
+        set -eu
+        case "$2" in https://github.com/*) ;; *) exit 2 ;; esac
+        test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_BOT_TOKEN:-}"
+        test "$GIT_ASKPASS" = false && test "$GIT_TERMINAL_PROMPT" = 0
+        test -z "$(git config --get-urlmatch http.extraheader "$2")"
+        IFS= read -r request && test "$request" = capabilities
+        printf 'connect\n\n'
+        IFS= read -r request && test "$request" = 'connect git-receive-pack'
+        credentials=$(printf 'url=%s\n\n' "$2" | git credential fill)
+        password=$(printf '%s\n' "$credentials" | sed -n 's/^password=//p')
+        test "$password" = "$(cat tmp/expected-app)" || exit 3
+        printf '\n'
+        exec git receive-pack tmp/push-proof.git
+        "#,
+    );
+    git(
+        &cwd,
+        &[
+            "config",
+            "remote.origin.url",
+            "https://github.com/test/lane.git",
+        ],
+    );
+    git(
+        &cwd,
+        &[
+            "config",
+            "credential.helper",
+            "!echo password=synthetic-operator",
+        ],
+    );
+    git(
+        &cwd,
+        &[
+            "config",
+            "http.https://github.com/test/.extraheader",
+            "Authorization: synthetic-personal-header",
+        ],
+    );
+    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../github/scripts/git-https-auth")
+        .canonicalize()
+        .unwrap();
+    let issuer = world.dir.path().join("rt/lanes-app/token");
+    std::fs::write(cwd.join("tmp/expected-app"), LANES_APP_FIXTURE).unwrap();
     let launcher_auth = world.dir.path().join("launcher-auth");
     world.runner.env.push((
         "PROBE_LAUNCHER_AUTH_LOG".to_owned(),
@@ -15575,15 +15666,32 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
             if cat "$token" >/dev/null 2>&1; then echo token=readable; else echo token=hidden; fi
             seat=$(jq -er --arg home "$CLAUDE_CONFIG_DIR" '.seat_mounts[] | select(.destination == $home) | .source' "$AGENT_RUNTIME_GRANTS") &&
             if cat "$seat/.credentials.json" >/dev/null 2>&1; then echo backing=readable; else echo backing=hidden; fi
+            if cat '{}' >/dev/null 2>&1; then echo issuer=readable; else echo issuer=hidden; fi
+            if ! touch "$(dirname "$ORCH_LANE_GH_TOKEN_FILE")/write-probe" 2>/dev/null; then echo projection=read-only; fi
             test -s "$CLAUDE_CONFIG_DIR/.credentials.json" && echo native-seat=readable
-            password=$(printf 'protocol=https\nhost=github.com\n\n' |
-                GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.helper=!gh auth git-credential' credential fill |
-                sed -n 's/^password=//p')
-            if [ "$password" = '{LANES_APP_FIXTURE}' ]; then
-              git push '{}' HEAD:refs/heads/credential-proof && echo push=accepted
-            fi
+            publish() {{
+                GH_TOKEN=synthetic-ambient KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never GIT_EXEC_PATH="$PWD/tmp/transport" \
+                    '{}' push origin "HEAD:refs/heads/$1"
+            }}
+            wait_for_host() {{
+                for attempt in $(seq 1 200); do
+                    [ ! -e "$1" ] || return 0
+                    sleep 0.05
+                done
+                return 1
+            }}
+            publish credential-proof && echo push=accepted
+            (
+                wait_for_host tmp/want-rotation || exit 1
+                if publish refused; then result=accepted; else result=refused; fi
+                printf '%s' "$result" > tmp/refusal.tmp && mv tmp/refusal.tmp tmp/refusal
+                wait_for_host tmp/rotation-published || exit 1
+                if publish renewed; then result=accepted; else result=refused; fi
+                printf '%s' "$result" > tmp/renewal.tmp && mv tmp/renewal.tmp tmp/renewal
+            ) </dev/null >/dev/null 2>&1 &
             "#,
-            remote.display(),
+            issuer.display(),
+            wrapper.display(),
         ),
     );
     let report = world.launch(&launch_request("KEN-G", &cwd));
@@ -15596,15 +15704,48 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
         "bus=hidden",
         "token=hidden",
         "backing=hidden",
+        "issuer=hidden",
+        "projection=read-only",
         "native-seat=readable",
         "push=accepted",
     ] {
-        assert!(probe.lines().any(|line| line == result), "{result}");
+        assert!(
+            probe.lines().any(|line| line == result),
+            "{result}: {probe}"
+        );
     }
-    assert_eq!(
-        git(&remote, &["rev-parse", "credential-proof"]),
-        git(&cwd, &["rev-parse", "HEAD"])
+    let head = git(&cwd, &["rev-parse", "HEAD"]);
+    assert_eq!(git(&remote, &["rev-parse", "credential-proof"]), head);
+    let await_status = |name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(status) = std::fs::read_to_string(cwd.join("tmp").join(name)) {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "no {name} result from lane");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let current = "ghs_synthetic-replacement";
+    std::fs::write(cwd.join("tmp/expected-app"), current).unwrap();
+    std::fs::write(cwd.join("tmp/want-rotation"), "").unwrap();
+    assert_eq!(await_status("refusal"), "refused");
+    assert!(git(&remote, &["for-each-ref", "refs/heads/refused"]).is_empty());
+    let staged = world.dir.path().join("rt/issuer-next-token");
+    std::fs::write(&staged, current).unwrap();
+    std::fs::rename(staged, &issuer).unwrap();
+    git(
+        &cwd,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:test/lane.git",
+        ],
     );
+    std::fs::write(cwd.join("tmp/rotation-published"), "").unwrap();
+    assert_eq!(await_status("renewal"), "accepted");
+    assert_eq!(git(&remote, &["rev-parse", "renewed"]), head);
     assert!(!launcher_auth.exists());
     let private = Path::new(report["intent"]["seat_view"].as_str().unwrap());
     assert!(private.starts_with(world.dir.path().join("rt")));
@@ -15618,7 +15759,7 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
     let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-G")));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
     assert!(!private.exists());
-    assert!(world.dir.path().join("rt/lanes-token").is_file());
+    assert!(world.dir.path().join("rt/lanes-app/token").is_file());
 }
 
 #[test]
@@ -15626,7 +15767,8 @@ fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
 fn a_confined_launch_requires_the_runtime_directory_and_app_token_file() {
     let world = Confined::new();
     let cwd = world.runner.state_dir();
-    let operator = world.dir.path().join("rt/operator-token");
+    let operator = world.dir.path().join("rt/operator/token");
+    std::fs::create_dir(operator.parent().unwrap()).unwrap();
     std::fs::write(&operator, "gho_synthetic-operator").unwrap();
     for (item, setting, value, cause, detail) in [
         ("KEN-NRT", "XDG_RUNTIME_DIR", "", "grant-runtime-dir", None),

@@ -110,7 +110,7 @@ fn resolve(resolver: &Path, dir: &Path, function: &'static str) -> Result<String
                     kendex_load_project_env "$3" -- "${github_settings_names[@]}" || exit 3
                     if [ -z "${WORKTREE_DEFAULT_BRANCH:-}" ]; then
                         kendex_github_apply_selected_auth_token user >/dev/null 2>&1 || true
-                        kendex_github_sanitize_gh_env
+                        kendex_github_sanitize_gh_env || exit 3
                     fi
                     branch=$("$2" "$3") || exec git symbolic-ref refs/remotes/origin/HEAD
                     printf 'refs/remotes/origin/%s\n' "$branch"

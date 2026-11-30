@@ -38,14 +38,17 @@ use agent_runtime::effects::{
 };
 use agent_runtime::intent::Intent;
 
-fn remove_local_grant_files(lane: &Lane, seat_view: Option<&Path>) -> Result<()> {
-    if lane.host.is_none()
-        && let Some(root) = lane.mail_root.as_deref()
+fn remove_local_grant_files(lane: &Lane, launch: Option<&Intent>) -> Result<()> {
+    if lane.host.is_some() {
+        return Ok(());
+    }
+    let root = lane.mail_root.as_deref().map(Path::new);
+    if let Some(launch) = launch
+        && let Some(view) = &launch.seat_view
     {
-        let root = Path::new(root);
-        if let Some(view) = seat_view {
-            grants::remove_views(root, &lane.item, view)?;
-        }
+        grants::remove_views(root, &lane.item, &launch.id, view)?;
+    }
+    if let Some(root) = root {
         // Lanes launched before private runtime grants kept their token
         // beside the mailbox, even when no seat view was recorded.
         let private = grants::folder(root, &lane.item);
@@ -73,9 +76,7 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
         settings: run.settings,
         item: &item,
         lane: &lane,
-        seat_view: launch
-            .as_ref()
-            .and_then(|launch| launch.seat_view.as_deref()),
+        launch: launch.as_ref(),
         target: harness
             .map(|h| Target::new(&run.settings.engine.harness_binaries, h))
             .transpose()?,
@@ -208,7 +209,7 @@ struct Close<'a> {
     settings: &'a Settings,
     item: &'a str,
     lane: &'a Lane,
-    seat_view: Option<&'a Path>,
+    launch: Option<&'a Intent>,
     target: Option<Target>,
     ground: Option<&'a CloseGround>,
     /// The merge cycle this close records on the lane when it confirms.
@@ -544,7 +545,7 @@ impl Close<'_> {
         }
         // The close-out and worktree release can carry the mailbox into
         // the main checkout. The lane's credential must leave first.
-        remove_local_grant_files(self.lane, self.seat_view)?;
+        remove_local_grant_files(self.lane, self.launch)?;
         // The item's files leave before the provider's close, so a close
         // that stops past this point repeats whole, the removal included.
         let ends_item = self.ground.is_some_and(CloseGround::ends_item);
@@ -1049,12 +1050,7 @@ pub(super) fn reconcile_close(run: &Run, intent: &Intent) -> Result<EffectOutcom
             return Ok(hold(operation, observation));
         }
         let launch = launch_intent_of(run.engine.path, &item)?;
-        remove_local_grant_files(
-            &lane,
-            launch
-                .as_ref()
-                .and_then(|launch| launch.seat_view.as_deref()),
-        )?;
+        remove_local_grant_files(&lane, launch.as_ref())?;
         let mut outcome = operation.settle(
             Word::Confirmed,
             reconcile_observation(&item, observation, intent.observation.as_ref()),

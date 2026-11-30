@@ -81,7 +81,8 @@ export PATH="$TMP_ROOT/bin:$SEALED:$PATH"
 mkdir -p "$TMP_ROOT/home"
 export XDG_RUNTIME_DIR="$TMP_ROOT/runtime"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
-export ORCH_LANES_GITHUB_TOKEN_FILE="$XDG_RUNTIME_DIR/lanes-token"
+mkdir -m 700 "$XDG_RUNTIME_DIR/lanes-app"
+export ORCH_LANES_GITHUB_TOKEN_FILE="$XDG_RUNTIME_DIR/lanes-app/token"
 printf '%s\n' 'ghs_synthetic-installation' > "$ORCH_LANES_GITHUB_TOKEN_FILE"
 # The lane's Claude account holds a stored login, as a signed-in one does: a
 # launch on a named Claude account with none refuses before any window opens

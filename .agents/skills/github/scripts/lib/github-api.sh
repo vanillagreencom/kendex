@@ -362,6 +362,12 @@ is_resolved_github_token() {
 load_bot_token() {
     local token="" token_source="" caller_source="" token_home="the environment"
 
+    if kendex_github_lane_auth; then
+        token="$(kendex_github_lane_token)" || return 1
+        printf 'GH_TOKEN=%s\n' "$token"
+        return 0
+    fi
+
     kendex_github_select_auth_token_source bot token_source || token_source=""
     if [[ -z "$token_source" || "${!token_source}" == op://* ]]; then
         # Load public settings, then .env.local, only when the process env

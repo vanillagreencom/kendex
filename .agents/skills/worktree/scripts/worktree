@@ -584,7 +584,7 @@ github_ownership_repo() {
 }
 
 github_read_auth() {
-  local err_file="" state="" fallback=none
+  local err_file="" state="" fallback=none selected=1
   [[ "$GITHUB_READ_AUTH" == unasked ]] || return 0
   if [[ "$BASH_SUBSHELL" -gt 0 ]]; then
     worktree_message github-auth-subshell "${FUNCNAME[*]:1}" "Error: a GitHub read chose its credential inside a subshell, which forgets the choice; the reader must run in the script's own shell." >&2
@@ -594,9 +594,20 @@ github_read_auth() {
   kendex_github_cloud_host "$GITHUB_ORIGIN_HOST" || return 0
   declare -F kendex_github_sanitize_gh_env >/dev/null 2>&1 || return 0
   if ! err_file="$(mktemp "${TMPDIR:-/tmp}/worktree-github-auth.XXXXXX")"; then
-    state="$(github_read_select)" || return 0
-  elif ! state="$(github_read_select 2>"$err_file")"; then
-    rm -f -- "${err_file:?}"
+    state="$(github_read_select)" || selected=0
+  else
+    state="$(github_read_select 2>"$err_file")" || selected=0
+  fi
+  if [[ "$selected" -eq 0 ]]; then
+    if kendex_github_lane_auth; then
+      if [[ -n "$err_file" ]]; then
+        cat -- "$err_file" >&2
+        rm -f -- "${err_file:?}"
+      fi
+      GITHUB_READ_AUTH=unasked
+      return 1
+    fi
+    [[ -z "$err_file" ]] || rm -f -- "${err_file:?}"
     return 0
   fi
   # Each line is NAME=VALUE, the value printf %q quoted, as eval reads it.
@@ -617,7 +628,7 @@ github_read_select() {
   kendex_github_apply_selected_auth_token user >/dev/null 2>&1 || true
   # Set by the sanitizer below alone, never by whoever launched this script.
   unset KENDEX_GITHUB_AUTH_FALLBACK
-  kendex_github_sanitize_gh_env >/dev/null
+  kendex_github_sanitize_gh_env >/dev/null || return 1
   printf 'fallback=%q\n' "${KENDEX_GITHUB_AUTH_FALLBACK:-none}"
   [[ -z "${GH_TOKEN+x}" ]] || printf 'GITHUB_READ_GH_TOKEN=%q\n' "$GH_TOKEN"
   [[ -z "${GITHUB_TOKEN+x}" ]] || printf 'GITHUB_READ_GITHUB_TOKEN=%q\n' "$GITHUB_TOKEN"

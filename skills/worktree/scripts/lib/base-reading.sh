@@ -51,7 +51,7 @@ base_policy_read() { # WT BRANCH
     fi
     if declare -F kendex_github_apply_selected_auth_token >/dev/null 2>&1; then
       kendex_github_apply_selected_auth_token user >/dev/null 2>&1 || true
-      kendex_github_sanitize_gh_env >/dev/null 2>&1
+      kendex_github_sanitize_gh_env >/dev/null 2>&1 || exit 1
     fi
     env -u GH_REPO -u GITHUB_REPOSITORY gh api "repos/{owner}/{repo}/rules/branches/$uri" --paginate \
       --jq '.[] | select(.type == "merge_queue" or .type == "required_status_checks") | "\(.type) \(.parameters.strict_required_status_checks_policy // false)"' 2>/dev/null

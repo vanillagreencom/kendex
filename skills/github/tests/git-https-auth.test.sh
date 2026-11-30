@@ -271,14 +271,15 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -C|-c) prefix+=("$1" "$2"); shift 2 ;;
     push|fetch)
-      if [[ "$1" == push && "${GIT_TERMINAL_PROMPT:-}" != 0 ]]; then
-        printf 'terminal-prompt-enabled\n' >>"$STUB_SELECTOR_LOG"
+      if [[ "$1" == push ]]; then
+        printf 'git:%s prompts:%s:%s\n' "${ORCH_GH_READ_TOKEN_FILE:-}" "${GIT_ASKPASS:-}" "${GIT_TERMINAL_PROMPT:-}" >>"$STUB_SELECTOR_LOG"
       fi
       "$REAL_GIT" "${prefix[@]}" credential fill >/dev/null <<'CREDENTIAL'
 protocol=https
 host=github.com
 
 CREDENTIAL
+      args=("${prefix[@]}" "$1" "$STUB_SELECTOR_REMOTE" "${@:3}")
       break ;;
     *) break ;;
   esac
@@ -292,10 +293,11 @@ printf 'askpass-called\n' >>"$STUB_SELECTOR_LOG"
 printf 'synthetic-answer\n'
 EOF
 chmod +x "$TMP_ROOT/selector-bin/askpass"
-git init -q --bare "$TMP_ROOT/repos/origin.git"
+git init -q --bare -b main "$TMP_ROOT/repos/origin.git"
 git -C "$TMP_ROOT/repos/origin.git" config gc.auto 0
 git -C "$TMP_ROOT/repos/origin.git" config maintenance.auto false
 selector_repo="$(repo_of local)"
+git -C "$selector_repo" remote set-url origin https://github.com/owner/repo.git
 git -C "$selector_repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m fixture
 cat >"$selector_repo/.git/hooks/pre-push" <<'EOF'
 #!/usr/bin/env bash
@@ -305,8 +307,8 @@ EOF
 chmod +x "$selector_repo/.git/hooks/pre-push"
 printf 'push-token\n' >"$TMP_ROOT/push token"
 
-selection_result() { # auth-library push-file-state
-  local library="$1" state="$2" rc=0
+selection_result() { # wrapper push-file-state
+  local wrapper="$1" state="$2" rc=0
   local -a push_env=()
   case "$state" in
     valid) push_env=("ORCH_GH_PUSH_TOKEN_FILE=$TMP_ROOT/push token") ;;
@@ -319,38 +321,40 @@ selection_result() { # auth-library push-file-state
     PATH="$TMP_ROOT/selector-bin:$TMP_ROOT/bin:$PATH" REAL_GIT="$REAL_GIT" \
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ASKPASS="$TMP_ROOT/selector-bin/askpass" \
     GH_TOKEN=ambient-marker ORCH_GH_READ_TOKEN_FILE="$TMP_ROOT/read-token" \
+    STUB_SELECTOR_REMOTE="$TMP_ROOT/repos/origin.git" \
     KENDEX_GITHUB_GIT_HTTPS_FALLBACK=always STUB_SELECTOR_LOG="$TMP_ROOT/selector.log" \
     ${push_env[@]+"${push_env[@]}"} "$BASH" -c '
       set -euo pipefail
-      source "$1"
       caller_askpass="$GIT_ASKPASS"
       push_rc=0; fetch_rc=0
-      kendex_github_git -C "$2" push origin HEAD:refs/heads/selector >/dev/null 2>&1 || push_rc=$?
-      kendex_github_git -C "$2" fetch origin >/dev/null 2>&1 || fetch_rc=$?
+      "$1" -C "$2" push origin HEAD >/dev/null 2>&1 || push_rc=$?
+      "$1" -C "$2" fetch origin >/dev/null 2>&1 || fetch_rc=$?
       [[ "${GIT_ASKPASS:-}" == "$caller_askpass" && -z "${GIT_TERMINAL_PROMPT+x}" ]]
       printf "push=%s fetch=%s parent=%s\n" "$push_rc" "$fetch_rc" "$ORCH_GH_READ_TOKEN_FILE"
-    ' selector "$library" "$selector_repo" || rc=$?
+    ' selector "$wrapper" "$selector_repo" || rc=$?
   printf 'shell=%s\n' "$rc"
   cat "$TMP_ROOT/selector.log"
 }
 
 expected_selection="push=0 fetch=0 parent=$TMP_ROOT/read-token
 shell=0
+git:$TMP_ROOT/read-token prompts:false:0
 credential:$TMP_ROOT/push token
 hook:$TMP_ROOT/read-token
 credential:$TMP_ROOT/read-token"
-assert_eq "$(selection_result "$REPO_ROOT/skills/github/scripts/lib/gh-auth.sh" valid)" "$expected_selection" "push selects push file; the real hook, same-shell fetch and parent keep read file"
+assert_eq "$(selection_result "$REPO_ROOT/skills/github/scripts/git-https-auth" valid)" "$expected_selection" "Fleet HTTPS push selects member file; Git, hook, fetch and parent keep read file"
 for state in absent empty invalid; do
-  assert_eq "$(selection_result "$REPO_ROOT/skills/github/scripts/lib/gh-auth.sh" "$state")" "push=128 fetch=0 parent=$TMP_ROOT/read-token
+  assert_eq "$(selection_result "$REPO_ROOT/skills/github/scripts/git-https-auth" "$state")" "push=128 fetch=0 parent=$TMP_ROOT/read-token
 shell=0
+git:$TMP_ROOT/read-token prompts:false:0
 refused
 credential:$TMP_ROOT/read-token" "$state push file refuses without prompting despite valid read and ambient credentials"
 done
 
 # Keep the helper and its text; remove only the push selection in a disposable
 # source copy. The same assertion must reject that original defect.
-cp "$REPO_ROOT/skills/github/scripts/lib/"{gh-auth.sh,bounded.sh,group-leader.sh} "$TMP_ROOT/control/"
-python3 - "$TMP_ROOT/control/gh-auth.sh" <<'PY'
+cp -R "$REPO_ROOT/skills/github/scripts" "$TMP_ROOT/control/"
+python3 - "$TMP_ROOT/control/scripts/lib/gh-auth.sh" <<'PY'
 from pathlib import Path
 import sys
 path = Path(sys.argv[1])
@@ -362,11 +366,30 @@ changed = text.replace(binding, '')
 assert changed != text
 path.write_text(changed)
 PY
-if control="$(assert_eq "$(selection_result "$TMP_ROOT/control/gh-auth.sh" valid)" "$expected_selection" 'push selector control'; [[ "$FAIL" -eq 0 ]])"; then
+if control="$(assert_eq "$(selection_result "$TMP_ROOT/control/scripts/git-https-auth" valid)" "$expected_selection" 'push selector control'; [[ "$FAIL" -eq 0 ]])"; then
   assert_eq accepted rejected "must-fail control rejects lost push selection"
 else
   assert_eq "${control%%$'\n'*}" '  FAIL  push selector control' "must-fail control rejects lost push selection"
 fi
+
+echo "=== confined lane GitHub API selection ==="
+lane_api_result() (
+  source "$REPO_ROOT/skills/github/scripts/lib/github-api.sh"
+  export AGENT_RUNTIME_CONFINED=1 ORCH_LANE_GH_TOKEN_FILE="$TMP_ROOT/projected-app"
+  export GH_TOKEN=synthetic-personal GITHUB_TOKEN=synthetic-secondary GH_BOT_TOKEN=synthetic-bot
+  printf '%s\n' ghs_synthetic-initial > "$ORCH_LANE_GH_TOKEN_FILE"
+  [[ "$(load_bot_token)" == GH_TOKEN=ghs_synthetic-initial ]] || exit 1
+  printf '%s\n' ghs_synthetic-renewed > "$TMP_ROOT/app-next"
+  mv -- "$TMP_ROOT/app-next" "$ORCH_LANE_GH_TOKEN_FILE"
+  kendex_github_sanitize_gh_env || exit 1
+  [[ "$GH_TOKEN" == ghs_synthetic-renewed && -z "${GITHUB_TOKEN+x}${GH_BOT_TOKEN+x}" ]] || exit 1
+  mv -- "$ORCH_LANE_GH_TOKEN_FILE" "$TMP_ROOT/app-expired"
+  ! load_bot_token || exit 1
+  ! kendex_github_sanitize_gh_env || exit 1
+  [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_BOT_TOKEN:-}" ]] || exit 1
+  printf 'renewed and refused'
+)
+assert_eq "$(lane_api_result 2>"$TMP_ROOT/lane-api.err")" "renewed and refused" "read and mutation selection see replaced App token and refuse without ambient auth"
 
 printf '\npass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

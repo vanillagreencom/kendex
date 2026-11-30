@@ -371,13 +371,17 @@ pub fn isolated_with_private_env() -> Command {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap()
             .keep();
-        std::fs::write(dir.join("lanes-token"), LANES_APP_FIXTURE).unwrap();
+        std::fs::create_dir(dir.join("lanes-app")).unwrap();
+        std::fs::write(dir.join("lanes-app/token"), LANES_APP_FIXTURE).unwrap();
         dir
     });
     command
         .current_dir(cwd)
         .env("XDG_RUNTIME_DIR", runtime)
-        .env("ORCH_LANES_GITHUB_TOKEN_FILE", runtime.join("lanes-token"));
+        .env(
+            "ORCH_LANES_GITHUB_TOKEN_FILE",
+            runtime.join("lanes-app/token"),
+        );
     command
 }
 

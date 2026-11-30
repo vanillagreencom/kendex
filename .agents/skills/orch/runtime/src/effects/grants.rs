@@ -74,10 +74,11 @@ const OWN_RUNTIME_CACHE: &str = "runtime-cache";
 const SEAT_VIEWS: &str = "seat-views";
 const SEAT_MOUNTS: &str = "kendex-seat-mounts";
 
-fn grant_folder(root: &Path, item: &str) -> String {
-    let mut key = DefaultHasher::new();
-    (root, item).hash(&mut key);
-    format!("kendex-lane-grants-{:016x}", key.finish())
+fn grant_folder(launch: &str) -> Result<String> {
+    if launch.contains(['/', '\0']) {
+        return Err(refused("grant-launch-id", &[]));
+    }
+    Ok(format!("kendex-lane-grants-{launch}"))
 }
 
 /// The second-opinion roster where the setting names none: `DEFAULT_MODELS`
@@ -141,6 +142,7 @@ pub(super) struct Granted {
     /// The shared runtime cache whose binaries the own cache links.
     shared_cache: Option<PathBuf>,
     token: Option<String>,
+    live_token: Option<PathBuf>,
     pi_bridge: Option<PathBuf>,
 }
 
@@ -760,7 +762,8 @@ pub(super) fn of(
     let mut implicit_claude_home = None;
     let grant_dir = runtime_dir
         .as_ref()
-        .map(|dir| dir.join(grant_folder(&root, item)));
+        .map(|dir| grant_folder(operation.intent_id()).map(|name| dir.join(name)))
+        .transpose()?;
     if let Some(view_root) = grant_dir.as_deref().filter(|_| seat_views) {
         let repository = if checkout.common != checkout.git_dir {
             checkout.common.parent().unwrap_or(&root)
@@ -854,7 +857,7 @@ pub(super) fn of(
             .collect::<Result<Vec<_>>>()?,
         Answer::Unconfined { .. } => read_only,
     };
-    let token = if let Some(dir) = &runtime_dir {
+    let (token, live_token) = if let Some(dir) = &runtime_dir {
         // Binds run after the runtime tmpfs. A seat's linked source can
         // also bring a masked directory back at an ordinary seat path.
         let overlaps = |path: &Path| path.starts_with(dir) || dir.starts_with(path);
@@ -873,9 +876,25 @@ pub(super) fn of(
                 &[("key", RUNTIME_DIR_VAR)],
             ));
         }
-        Some(installation_token(settings, dir)?)
+        let (source, token) = installation_token(settings, dir)?;
+        let destination = dir.join("kendex-lane-app");
+        let issuer = source.parent().expect("issuer file is absolute");
+        if issuer == destination {
+            return Err(refused(
+                "grant-github-token",
+                &[
+                    ("key", LANE_GITHUB_TOKEN_FILE_KEY),
+                    ("cause", "issuer-is-projection"),
+                ],
+            ));
+        }
+        let live_token = destination.join(source.file_name().expect("issuer file has a name"));
+        // A directory bind follows the issuer's atomic replacement of the
+        // token inode. Its host path stays masked by the runtime tmpfs.
+        views.bind(issuer.to_path_buf(), destination, false);
+        (Some(token), Some(live_token))
     } else {
-        None
+        (None, None)
     };
     kept.extend(views.shared_dirs);
     let grants = Grants {
@@ -906,6 +925,7 @@ pub(super) fn of(
         own_caches,
         shared_cache,
         token,
+        live_token,
         pi_bridge: (harness == Harness::Pi).then(|| private.join(PI_BRIDGE_FOLDER)),
     })
 }
@@ -1098,7 +1118,7 @@ fn lane_writable(
 }
 
 /// Read the issuer's file inside the same boundary as the per-lane copy.
-fn installation_token(settings: &Settings, runtime_dir: &Path) -> Result<String> {
+fn installation_token(settings: &Settings, runtime_dir: &Path) -> Result<(PathBuf, String)> {
     let fail = |cause| {
         refused(
             "grant-github-token",
@@ -1110,11 +1130,20 @@ fn installation_token(settings: &Settings, runtime_dir: &Path) -> Result<String>
         .as_deref()
         .ok_or_else(|| fail("missing"))?;
     let physical = std::fs::canonicalize(file).map_err(|_| fail("unreadable"))?;
-    let meta = std::fs::metadata(&physical).map_err(|_| fail("unreadable"))?;
+    let meta = std::fs::symlink_metadata(file).map_err(|_| fail("unreadable"))?;
     if !file.is_absolute() || !physical.starts_with(runtime_dir) || !meta.is_file() {
         return Err(fail("expected-file-in-XDG_RUNTIME_DIR"));
     }
-    let text = std::fs::read_to_string(physical).map_err(|_| fail("unreadable"))?;
+    let issuer = physical.parent().expect("absolute token file has a parent");
+    if issuer == runtime_dir {
+        return Err(fail("expected-dedicated-issuer-directory"));
+    }
+    for entry in std::fs::read_dir(issuer).map_err(|_| fail("unreadable"))? {
+        if entry.map_err(|_| fail("unreadable"))?.path() != physical {
+            return Err(fail("expected-dedicated-issuer-directory"));
+        }
+    }
+    let text = std::fs::read_to_string(&physical).map_err(|_| fail("unreadable"))?;
     let token = text.trim();
     // GitHub retains the ghs_ prefix in both installation token formats.
     if !token
@@ -1123,7 +1152,7 @@ fn installation_token(settings: &Settings, runtime_dir: &Path) -> Result<String>
     {
         return Err(fail("expected-installation-token"));
     }
-    Ok(token.to_owned())
+    Ok((physical, token.to_owned()))
 }
 
 impl Granted {
@@ -1137,6 +1166,7 @@ impl Granted {
         let mut env: Vec<_> = [
             (PI_BRIDGE_VAR, self.pi_bridge.as_ref()),
             (RUNTIME_CACHE_VAR, self.own_cache.as_ref()),
+            ("ORCH_LANE_GH_TOKEN_FILE", self.live_token.as_ref()),
             (
                 Harness::Claude.home_var(),
                 self.implicit_claude_home.as_ref(),
@@ -1347,7 +1377,12 @@ pub(crate) fn remove_token(path: &Path) -> Result<()> {
     clippy::disallowed_methods,
     reason = "the close removes the lane's own backing directories after its processes stop"
 )]
-pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<()> {
+pub(crate) fn remove_views(
+    mail_root: Option<&Path>,
+    item: &str,
+    launch: &str,
+    path: &Path,
+) -> Result<()> {
     let failed = |cause: &str| {
         refused(
             "grant-view-remove-failed",
@@ -1360,17 +1395,16 @@ pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<
         Ok(meta) if !meta.is_dir() => return Err(failed("not-a-folder")),
         Ok(_) => {}
     }
-    let root = std::fs::canonicalize(mail_root).map_err(|e| failed(&e.to_string()))?;
-    let item = crate::marker::item_name(item)?;
-    let suffix = crate::marker::mailbox_path(Path::new(""), item).join(SEAT_VIEWS);
-    let old = path.starts_with(&root)
-        && path.ends_with(suffix.strip_prefix("tmp").expect("mailbox is under tmp"));
-    if !old
-        && path
-            .file_name()
-            .is_none_or(|name| name != grant_folder(&root, item).as_str())
-    {
-        return Err(failed("outside-lane-grants"));
+    if path.file_name() != Some(std::ffi::OsStr::new(&grant_folder(launch)?)) {
+        let root = mail_root.ok_or_else(|| failed("mail-root-missing"))?;
+        let root = std::fs::canonicalize(root).map_err(|e| failed(&e.to_string()))?;
+        let suffix = crate::marker::mailbox_path(Path::new(""), crate::marker::item_name(item)?)
+            .join(SEAT_VIEWS);
+        if !path.starts_with(&root)
+            || !path.ends_with(suffix.strip_prefix("tmp").expect("mailbox is under tmp"))
+        {
+            return Err(failed("outside-lane-grants"));
+        }
     }
     let physical = std::fs::canonicalize(path).map_err(|e| failed(&e.to_string()))?;
     if physical != path {

@@ -30,6 +30,11 @@ remote the fallback rewrites, also gets:
 
 The config is per-process only and does not mutate repository or global git
 config.
+
+Confined local lanes use the launcher-projected App credential for GitHub
+HTTPS and SSH targets. The helper reads the issuer's current token when Git
+asks, and GitHub SSH targets use HTTPS. The command refuses without a token
+and disables ambient Git credentials and prompts on this route.
 EOF
 }
 
