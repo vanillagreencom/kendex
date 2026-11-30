@@ -321,7 +321,7 @@ NAMES="crates Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml .cargo cl
 pins() { echo "$(echo $(lane_sources "$1"))|$(echo $(build_names "$2"))"; } # JOB-SET READER
 check "the declared lists are the pinned sets" "$SOURCES|$NAMES" "$(pins "$JOB_SET" "$ROOT/tools/rust-reads")"
 sources="$(lane_sources "$JOB_SET")" names="$(build_names "$ROOT/tools/rust-reads")"
-lane_row() { check "lane source $1 runs every lane" "$ALL_ON" "$(selection standard false "$1")"; } # PATH
+lane_row() { check "lane source $1 runs every lane" "$ALL_ON runtime_rust=true" "$(selection standard false "$1")"; } # PATH
 while IFS= read -r p; do row_spawn lane_row "$p"; done <<<"$sources"
 rows_join
 # A lane source decides which lanes `CI` waits on, so a change to one runs in
@@ -349,7 +349,7 @@ ROWS
 # Each declared build name is a build input. Read in the fixture checkout,
 # where no file names one, so the search adds no further shard.
 while IFS= read -r p; do
-  check "build name $p is a build input" "$(sed 's/ catalog=[^ ]* smoke=[^ ]*//' <<<"$BUILD_ROW")" \
+  check "build name $p is a build input" "$(sed 's/ catalog=[^ ]* smoke=[^ ]*//' <<<"$BUILD_ROW runtime_rust=false")" \
     "$(SELECT_IN="$READ_WORLD" selection micro false "$p" | sed 's/ catalog=[^ ]* smoke=[^ ]*//')"
 done <<<"$names"
 mkdir -p "$TMP/no-crates"
