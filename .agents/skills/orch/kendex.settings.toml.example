@@ -194,6 +194,11 @@
 # ORCH_OVERSEER_REVIEW_TOKEN_FILE = "/run/kendex/overseer-review-token"
 # ORCH_OVERSEER_REVIEW_LOGIN = "example-overseer[bot]"
 
+# Confined local lanes require XDG_RUNTIME_DIR on the launcher. Point this
+# setting at the lanes GitHub App issuer's installation token file inside
+# that directory. Keep the token itself out of the checkout.
+# ORCH_LANES_GITHUB_TOKEN_FILE = "/run/user/1000/kendex-lanes-token"
+
 # --- Validation ---------------------------------------------------------------
 # The project's validation declaration, the one source orch-runtime validate
 # start resolves a run's mode from. A blank command is no declaration. What

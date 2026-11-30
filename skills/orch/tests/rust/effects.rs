@@ -1703,13 +1703,8 @@ fn a_new_window_whose_hook_fails_after_the_window_opened_leaves_no_window() {
     #[cfg(target_os = "linux")]
     {
         assert_eq!(observation["confinement"]["state"], "confined", "{report}");
-        assert!(report["intent"]["seat_view"].is_string(), "{report}");
-        assert!(
-            !runner
-                .state_dir()
-                .join("tmp/lane-mail/KEN-1/seat-views")
-                .exists()
-        );
+        let private = Path::new(report["intent"]["seat_view"].as_str().unwrap());
+        assert!(!private.exists());
     }
     assert_eq!(server.panes(), panes, "the window is closed");
 }
@@ -8100,7 +8095,8 @@ fn a_launch_builds_its_installs_runtimes_before_the_window_and_a_failed_build_op
         "the setup's own refusal, its first build's: {report}"
     );
     assert_eq!(server.panes().len(), 1, "no window opened");
-    assert!(!root.join("tmp/lane-mail/KEN-B/seat-views").exists());
+    let private = Path::new(report["intent"]["seat_view"].as_str().unwrap());
+    assert!(!private.exists());
 
     let report = effect_report(&runner.op_fleet(&launch_request("KEN-C", runner.state_dir())));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
@@ -12729,7 +12725,7 @@ fn a_pi_root_the_private_env_file_names_is_the_root_a_seat_lane_is_judged_and_ru
         request["account"] = json!(seat.display().to_string());
         let path = work.join(format!("{item}.json"));
         std::fs::write(&path, request.to_string()).unwrap();
-        let mut command = program(binary());
+        let mut command = isolated_with_private_env();
         command
             .args(["--state-dir", &work.display().to_string()])
             .args(["op", "--fleet", "--request", &path.display().to_string()])
@@ -14154,6 +14150,8 @@ impl Confined {
         let root = runner.state_dir().to_path_buf();
         let runtime = dir.path().join("rt");
         std::fs::create_dir_all(&runtime).unwrap();
+        let issuer = runtime.join("lanes-token");
+        std::fs::write(&issuer, LANES_APP_FIXTURE).unwrap();
         let bus = std::os::unix::net::UnixListener::bind(runtime.join("bus")).unwrap();
         let display = runtime.join("wayland-1");
         let out = tmux(&display, &["new-session", "-d", "-s", "display"]);
@@ -14162,7 +14160,7 @@ impl Confined {
         std::fs::create_dir_all(&tools).unwrap();
         write_executable(
             &tools.join("gh"),
-            "#!/bin/sh\n# gh's token read: GH_TOKEN first, else the login on the session bus.\nif [ \"$1 $2\" = \"auth token\" ]; then\n  if [ -n \"${GH_TOKEN:-}\" ]; then printf '%s\\n' \"$GH_TOKEN\"; exit 0; fi\n  if [ -S \"${XDG_RUNTIME_DIR:-/none}/bus\" ]; then echo bus-login-token; exit 0; fi\n  echo 'no oauth token found for github.com' >&2; exit 1\nfi\nexit 4\n",
+            "#!/bin/sh\ncase \"$1 $2\" in\n  'auth token')\n    if [ -n \"${PROBE_LAUNCHER_AUTH_LOG:-}\" ]; then echo called > \"$PROBE_LAUNCHER_AUTH_LOG\"; fi\n    if [ -n \"${GH_TOKEN:-}\" ]; then printf '%s\\n' \"$GH_TOKEN\"; exit 0; fi\n    if [ -S \"${XDG_RUNTIME_DIR:-/none}/bus\" ]; then echo synthetic-operator-login; exit 0; fi\n    exit 1 ;;\n  'auth git-credential')\n    [ \"${3:-}\" = get ] && [ -n \"${GH_TOKEN:-}\" ] || exit 1\n    cat >/dev/null\n    printf 'username=x-access-token\\npassword=%s\\n' \"$GH_TOKEN\" ;;\n  *) exit 4 ;;\nesac\n",
         );
         let probe = root.join("probe").join("claude");
         std::fs::create_dir_all(probe.parent().unwrap()).unwrap();
@@ -14172,6 +14170,10 @@ impl Confined {
         runner
             .env
             .push(("XDG_RUNTIME_DIR".to_owned(), runtime.display().to_string()));
+        runner.env.push((
+            "ORCH_LANES_GITHUB_TOKEN_FILE".to_owned(),
+            issuer.display().to_string(),
+        ));
         let path = tmux(&server.socket, &["show-environment", "-g", "PATH"]);
         let path = String::from_utf8_lossy(&path.stdout);
         let path = path.trim().trim_start_matches("PATH=");
@@ -14575,17 +14577,14 @@ fn a_claude_lane_writes_its_own_snapshot_and_leaves_the_shared_snapshot_alone() 
     ));
     let mut request = launch_request("KEN-SNAP", world.runner.state_dir());
     request["account"] = json!(seat);
-    world.launch(&request);
+    let report = world.launch(&request);
     let probe = world.probe("KEN-SNAP", 1);
     assert!(probe.contains("snapshot=written"), "{probe}");
     assert_eq!(
         std::fs::read_to_string(&host_snapshot).unwrap(),
         "host marker\n"
     );
-    let views = world
-        .runner
-        .state_dir()
-        .join("tmp/lane-mail/KEN-SNAP/seat-views");
+    let views = Path::new(report["intent"]["seat_view"].as_str().unwrap());
     assert!(views.is_dir());
     let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-SNAP")));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
@@ -15056,7 +15055,8 @@ fn a_lane_is_refused_the_code_folders_of_a_copilot_seat_and_a_pi_root_and_writes
     }
     assert!(probe.contains("folder=sessions written"), "{probe}");
     assert!(!root.join("extensions/probe").exists());
-    assert!(report["intent"]["seat_view"].is_null(), "{report}");
+    let private = Path::new(report["intent"]["seat_view"].as_str().unwrap());
+    assert_eq!(std::fs::read_dir(private).unwrap().count(), 1);
     assert!(seat.join("projects/probe").is_file());
     assert!(review.join("projects/probe").is_file());
     assert_eq!(
@@ -15552,34 +15552,124 @@ fn a_lane_whose_pane_names_a_host_temporary_folder_writes_the_wrapper_s_own() {
     assert_eq!(std::fs::read_dir(&host).unwrap().count(), 0);
 }
 
-/// A confined lane's `gh` reads the token the launch handed it, the bus it
-/// would read a login over hidden; the token's file is the lane's alone and
-/// is gone after the close.
+/// Git's credential helper receives the issuer's token while the running
+/// lane cannot read either host backing file.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_lane_s_gh_reads_the_handed_token_with_the_bus_hidden_and_the_close_removes_its_file() {
+fn a_lane_can_push_with_the_app_token_while_its_backing_files_stay_hidden() {
     use std::os::unix::fs::PermissionsExt;
-    let world = Confined::new();
-    let report = world.launch(&launch_request("KEN-G", world.runner.state_dir()));
+    let mut world = Confined::new();
+    let cwd = world.linked_worktree("gh-proof");
+    let remote = cwd.join("tmp/push-proof.git");
+    git(&cwd, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+    let launcher_auth = world.dir.path().join("launcher-auth");
+    world.runner.env.push((
+        "PROBE_LAUNCHER_AUTH_LOG".to_owned(),
+        launcher_auth.display().to_string(),
+    ));
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            r#"
+            token=$(jq -er '.gh_token' "$AGENT_RUNTIME_GRANTS") &&
+            if cat "$token" >/dev/null 2>&1; then echo token=readable; else echo token=hidden; fi
+            seat=$(jq -er --arg home "$CLAUDE_CONFIG_DIR" '.seat_mounts[] | select(.destination == $home) | .source' "$AGENT_RUNTIME_GRANTS") &&
+            if cat "$seat/.credentials.json" >/dev/null 2>&1; then echo backing=readable; else echo backing=hidden; fi
+            test -s "$CLAUDE_CONFIG_DIR/.credentials.json" && echo native-seat=readable
+            password=$(printf 'protocol=https\nhost=github.com\n\n' |
+                GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.helper=!gh auth git-credential' credential fill |
+                sed -n 's/^password=//p')
+            if [ "$password" = '{LANES_APP_FIXTURE}' ]; then
+              git push '{}' HEAD:refs/heads/credential-proof && echo push=accepted
+            fi
+            "#,
+            remote.display(),
+        ),
+    );
+    let report = world.launch(&launch_request("KEN-G", &cwd));
     assert_eq!(
         report["intent"]["observation"]["gh_token"], "handed",
         "{report}"
     );
-    let probe = world.probe("KEN-G", 1);
-    assert!(probe.contains("bus=hidden"), "{probe}");
-    assert!(probe.contains("gh=bus-login-token"), "{probe}");
-    let token = world
-        .runner
-        .state_dir()
-        .join("tmp/lane-mail/KEN-G/gh-token");
+    let probe = world.probe_in(&cwd, "KEN-G", 1);
+    for result in [
+        "bus=hidden",
+        "token=hidden",
+        "backing=hidden",
+        "native-seat=readable",
+        "push=accepted",
+    ] {
+        assert!(probe.lines().any(|line| line == result), "{result}");
+    }
+    assert_eq!(
+        git(&remote, &["rev-parse", "credential-proof"]),
+        git(&cwd, &["rev-parse", "HEAD"])
+    );
+    assert!(!launcher_auth.exists());
+    let private = Path::new(report["intent"]["seat_view"].as_str().unwrap());
+    assert!(private.starts_with(world.dir.path().join("rt")));
+    let token = private.join("gh-token");
     let mode = std::fs::metadata(&token).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
+    assert!(std::fs::read_to_string(&token).unwrap() == LANES_APP_FIXTURE);
+    let mailbox = cwd.join("tmp/lane-mail/KEN-G");
+    assert!(!mailbox.join("gh-token").exists());
+    assert!(!mailbox.join("seat-views").exists());
     let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-G")));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
-    assert!(
-        std::fs::symlink_metadata(&token).is_err(),
-        "the token's file is gone after the close"
+    assert!(!private.exists());
+    assert!(world.dir.path().join("rt/lanes-token").is_file());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_launch_requires_the_runtime_directory_and_app_token_file() {
+    let world = Confined::new();
+    let cwd = world.runner.state_dir();
+    let operator = world.dir.path().join("rt/operator-token");
+    std::fs::write(&operator, "gho_synthetic-operator").unwrap();
+    for (item, setting, value, cause, detail) in [
+        ("KEN-NRT", "XDG_RUNTIME_DIR", "", "grant-runtime-dir", None),
+        (
+            "KEN-NGH",
+            "ORCH_LANES_GITHUB_TOKEN_FILE",
+            "",
+            "grant-github-token",
+            Some("missing"),
+        ),
+        (
+            "KEN-OGH",
+            "ORCH_LANES_GITHUB_TOKEN_FILE",
+            operator.to_str().unwrap(),
+            "grant-github-token",
+            Some("expected-installation-token"),
+        ),
+    ] {
+        let report = effect_report(
+            &world
+                .runner
+                .op_fleet_env(&launch_request(item, cwd), &[(setting, value)]),
+        );
+        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+        assert_eq!(report["intent"]["observation"]["cause"], cause, "{report}");
+        assert_eq!(report["intent"]["observation"]["key"], setting, "{report}");
+        assert_eq!(
+            report["intent"]["observation"]["detail"].as_str(),
+            detail,
+            "{report}"
+        );
+        assert!(report["intent"]["seat_view"].is_null(), "{report}");
+    }
+    let linked = launch_request("KEN-LRT", cwd);
+    let seat = Path::new(linked["account"].as_str().unwrap());
+    std::os::unix::fs::symlink(world.dir.path().join("rt"), seat.join("linked-runtime")).unwrap();
+    let report = effect_report(&world.runner.op_fleet(&linked));
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["cause"], "grant-runtime-overlap",
+        "{report}"
     );
+    assert_eq!(world.server.panes().len(), 1);
 }
 
 /// A repository's own tool folder the overseer's `ORCH_LANE_WRITABLE`
@@ -16007,7 +16097,7 @@ fn a_lane_close_removes_its_view_through_an_in_tree_tmp_link() {
     let world = Confined::new();
     let root = world.runner.state_dir();
     git(root, &["branch", "-M", "main"]);
-    let physical = world.linked_worktree("ken-112");
+    world.linked_worktree("ken-112");
     let origin = world.dir.path().join("origin.git");
     git(root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
     git(root, &["remote", "add", "origin", origin.to_str().unwrap()]);
@@ -16053,8 +16143,8 @@ fn a_lane_close_removes_its_view_through_an_in_tree_tmp_link() {
         Path::new("scratch-a")
     );
     let launch = world.launch(&launch_request("KEN-TMP", &wt));
-    let views = physical.join("scratch-a/lane-mail/KEN-TMP/seat-views");
-    assert_eq!(launch["intent"]["seat_view"], json!(views), "{launch}");
+    let views = Path::new(launch["intent"]["seat_view"].as_str().unwrap());
+    assert!(views.starts_with(world.dir.path().join("rt")));
     assert!(views.is_dir());
 
     config("scratch-b");

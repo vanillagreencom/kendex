@@ -1185,16 +1185,18 @@ fn local_launch(
         Ok(context) => context,
         Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&e))),
     };
-    let view = prep.granted.view_path();
-    if let Some(path) = &view {
-        operation.record_seat_view(path.clone())?;
+    // The existing seat_view slot also holds the token's cleanup root on
+    // launches without a projected seat.
+    let view = prep.granted.private_path();
+    if let Some(path) = view {
+        operation.record_seat_view(path.to_path_buf())?;
     }
     if let Err(e) = prep.granted.write() {
         return Ok(rollback_local_views(
             operation.settle(Word::Failed, refusal_observation(&e)),
             Some(&cwd),
             &r.item,
-            view.as_deref(),
+            view,
         ));
     }
     // The tree's setups run once what the grants bind stands: a confined
@@ -1204,7 +1206,7 @@ fn local_launch(
             operation.settle(Word::Failed, refusal_observation(&Error::from(e))),
             Some(&cwd),
             &r.item,
-            view.as_deref(),
+            view,
         ));
     }
     let target = prep.target.clone();
@@ -1241,12 +1243,7 @@ fn local_launch(
             outcome.annotate(&key, value);
         }
     }
-    Ok(rollback_local_views(
-        outcome,
-        Some(&cwd),
-        &r.item,
-        view.as_deref(),
-    ))
+    Ok(rollback_local_views(outcome, Some(&cwd), &r.item, view))
 }
 
 fn rollback_local_views(

@@ -52,6 +52,8 @@ pub fn worktree_env() -> &'static [(&'static str, &'static OsStr)] {
 pub const AGENT_RUNTIME_KEY: &str = "ORCH_AGENT_RUNTIME";
 /// The agent-runtime package's wrapper under the project's install.
 pub const AGENT_RUNTIME_DEFAULT: &str = ".agents/skills/agent-runtime/scripts/agent-runtime";
+/// The existing issuer's installation token file for confined local lanes.
+pub const LANE_GITHUB_TOKEN_FILE_KEY: &str = "ORCH_LANES_GITHUB_TOKEN_FILE";
 /// The lanes the fleet cap admits at once: every lane kind but
 /// `claude-cloud`, which the cloud cap bounds.
 pub const LANE_CAP_KEY: &str = "ORCH_OVERSEER_LANES";
@@ -303,6 +305,7 @@ const READ_KEYS: &[&str] = &[
     CLOSE_SECS_KEY,
     WORKTREE_CLI_KEY,
     AGENT_RUNTIME_KEY,
+    LANE_GITHUB_TOKEN_FILE_KEY,
     LANE_CAP_KEY,
     CLOUD_LANE_CAP_KEY,
     CLAIM_STATE_DIR_KEY,
@@ -625,6 +628,7 @@ pub struct Settings {
     pub engine: EngineSettings,
     /// The launch's posture, a lane's and a controller's.
     pub launch: LaunchSettings,
+    pub lane_github_token_file: Option<PathBuf>,
     /// The hand-over's question dialog, switch and successor preference.
     pub controller: ControllerSettings,
     pub close_grace: Judged<Duration>,
@@ -1208,6 +1212,7 @@ pub fn load(
         review,
         engine: EngineSettings::read(&values),
         launch: LaunchSettings::read(&values),
+        lane_github_token_file: get(LANE_GITHUB_TOKEN_FILE_KEY).map(PathBuf::from),
         controller: ControllerSettings::read(&values),
         close_grace: secs(CLOSE_SECS_KEY, DEFAULT_CLOSE_SECS),
         watch,

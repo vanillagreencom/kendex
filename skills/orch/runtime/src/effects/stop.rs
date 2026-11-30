@@ -46,6 +46,8 @@ fn remove_local_grant_files(lane: &Lane, seat_view: Option<&Path>) -> Result<()>
         if let Some(view) = seat_view {
             grants::remove_views(root, &lane.item, view)?;
         }
+        // Lanes launched before private runtime grants kept their token
+        // beside the mailbox, even when no seat view was recorded.
         let private = grants::folder(root, &lane.item);
         grants::remove_token(&private.join(grants::GH_TOKEN_FILE))?;
     }

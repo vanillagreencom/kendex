@@ -6,13 +6,11 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
 use agent_runtime::confine::{self, Answer, Cause, Grants, Host, SeatMount};
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
-use agent_runtime::host;
 use agent_runtime::session::{
     CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, COPILOT_SESSION_STATE, claude_owned_key, claude_slug,
 };
@@ -21,14 +19,13 @@ use serde_json::{Value, json};
 
 use super::refused;
 use crate::error::Result;
-use crate::settings::Settings;
+use crate::settings::{LANE_GITHUB_TOKEN_FILE_KEY, Settings};
 use crate::state::Lane;
 
 /// The grants as JSON, the lane's to read.
 const GRANTS_FILE: &str = "grants.json";
 
-/// The `gh` token the launch hands a confined lane, mode 0600, removed at
-/// the close.
+/// The token file name, also used to clean up launches made before the move.
 pub(crate) const GH_TOKEN_FILE: &str = "gh-token";
 
 /// The Pi session bridge's folder: the lane's own, so its socket is out of
@@ -75,9 +72,13 @@ const RUNTIME_CACHE_DEFAULT: &str = "agent-runtime";
 /// cargo target folder per key.
 const OWN_RUNTIME_CACHE: &str = "runtime-cache";
 const SEAT_VIEWS: &str = "seat-views";
+const SEAT_MOUNTS: &str = "kendex-seat-mounts";
 
-/// How long `gh auth token` may take.
-const GH_BOUND: Duration = Duration::from_secs(30);
+fn grant_folder(root: &Path, item: &str) -> String {
+    let mut key = DefaultHasher::new();
+    (root, item).hash(&mut key);
+    format!("kendex-lane-grants-{:016x}", key.finish())
+}
 
 /// The second-opinion roster where the setting names none: `DEFAULT_MODELS`
 /// in `skills/second-opinion/scripts/second-opinion`, copied because the
@@ -366,8 +367,9 @@ impl SeatViews {
                 // Host renewal renames a new file over the credential. A
                 // directory bind keeps that replacement visible without
                 // granting the lane a write to the account.
-                let account = backing.join("account");
-                self.directories.push(account.clone());
+                let account = view_root
+                    .with_file_name(SEAT_MOUNTS)
+                    .join(backing.file_name().expect("seat view key"));
                 self.bind(seat.to_path_buf(), account.clone(), false);
                 self.links.push((
                     home.join(CLAUDE_CREDENTIALS_FILE),
@@ -636,7 +638,6 @@ pub(super) fn of(
         }
     }
     let private = folder(&root, item);
-    let view_root = private.join(SEAT_VIEWS);
     let mut seat_paths = Vec::new();
     let seat_views = answer == Answer::Confined && harness != Harness::Pi;
     if seat_views {
@@ -745,10 +746,22 @@ pub(super) fn of(
     } else {
         answer
     };
+    let runtime_dir = match answer {
+        Answer::Confined => Some(
+            env_dir(RUNTIME_DIR_VAR)
+                .and_then(|path| resolved(&path))
+                .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
+                .ok_or_else(|| refused("grant-runtime-dir", &[("key", RUNTIME_DIR_VAR)]))?,
+        ),
+        Answer::Unconfined { .. } => None,
+    };
     let mut views = SeatViews::default();
     let mut claude_key = None;
     let mut implicit_claude_home = None;
-    if answer == Answer::Confined && seat_views {
+    let grant_dir = runtime_dir
+        .as_ref()
+        .map(|dir| dir.join(grant_folder(&root, item)));
+    if let Some(view_root) = grant_dir.as_deref().filter(|_| seat_views) {
         let repository = if checkout.common != checkout.git_dir {
             checkout.common.parent().unwrap_or(&root)
         } else {
@@ -780,7 +793,7 @@ pub(super) fn of(
                     .map(|root| root.join(CLAUDE_STATE_FILE));
                 views.add(
                     operation,
-                    &view_root,
+                    view_root,
                     seat,
                     *kind,
                     &project,
@@ -811,9 +824,6 @@ pub(super) fn of(
             .filter(|path| writable.iter().any(|grant| path.starts_with(grant)))
             .cloned(),
     );
-    if !views.directories.is_empty() {
-        read_only.push(view_root);
-    }
     if lane.read_only
         && let Answer::Unconfined { cause } = answer
     {
@@ -837,10 +847,6 @@ pub(super) fn of(
             .collect(),
         Answer::Unconfined { .. } => Vec::new(),
     };
-    let token = match answer {
-        Answer::Confined => gh_token(),
-        Answer::Unconfined { .. } => None,
-    };
     let read_only = match answer {
         Answer::Confined => read_only
             .into_iter()
@@ -848,18 +854,39 @@ pub(super) fn of(
             .collect::<Result<Vec<_>>>()?,
         Answer::Unconfined { .. } => read_only,
     };
+    let token = if let Some(dir) = &runtime_dir {
+        // Binds run after the runtime tmpfs. A seat's linked source can
+        // also bring a masked directory back at an ordinary seat path.
+        let overlaps = |path: &Path| path.starts_with(dir) || dir.starts_with(path);
+        let workspace_overlap = writable
+            .iter()
+            .chain(&read_only)
+            .chain(&seat_paths)
+            .any(|path| overlaps(path));
+        let seat_overlap = views
+            .mounts
+            .iter()
+            .any(|mount| overlaps(&mount.source) && !views.directories.contains(&mount.source));
+        if workspace_overlap || seat_overlap {
+            return Err(refused(
+                "grant-runtime-overlap",
+                &[("key", RUNTIME_DIR_VAR)],
+            ));
+        }
+        Some(installation_token(settings, dir)?)
+    } else {
+        None
+    };
     kept.extend(views.shared_dirs);
     let grants = Grants {
         writable,
         seats: seat_paths,
         seat_mounts: views.mounts,
         read_only,
-        runtime_dir: std::env::var_os(RUNTIME_DIR_VAR)
-            .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute()),
+        gh_token: grant_dir.map(|dir| dir.join(GH_TOKEN_FILE)),
+        runtime_dir,
         sockets: Vec::new(),
         desktop,
-        gh_token: token.as_ref().map(|_| private.join(GH_TOKEN_FILE)),
         unconfined: linked.then_some(Cause::LinkedSeat),
         file: private.join(GRANTS_FILE),
     };
@@ -1070,28 +1097,38 @@ fn lane_writable(
     Ok(granted)
 }
 
-/// The token the operator's `gh` login answers, `None` where it answers
-/// none: the lane then launches without one, as its record says.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the launch's one read of the operator's `gh` token, handed to the lane it confines"
-)]
-fn gh_token() -> Option<String> {
-    let out = host::run(
-        "gh",
-        Path::new("gh"),
-        "auth-token",
-        &["auth", "token"],
-        GH_BOUND,
-    )
-    .ok()?;
-    let token = host::stdout_text(&out).trim().to_owned();
-    (out.status.success() && !token.is_empty()).then_some(token)
+/// Read the issuer's file inside the same boundary as the per-lane copy.
+fn installation_token(settings: &Settings, runtime_dir: &Path) -> Result<String> {
+    let fail = |cause| {
+        refused(
+            "grant-github-token",
+            &[("key", LANE_GITHUB_TOKEN_FILE_KEY), ("cause", cause)],
+        )
+    };
+    let file = settings
+        .lane_github_token_file
+        .as_deref()
+        .ok_or_else(|| fail("missing"))?;
+    let physical = std::fs::canonicalize(file).map_err(|_| fail("unreadable"))?;
+    let meta = std::fs::metadata(&physical).map_err(|_| fail("unreadable"))?;
+    if !file.is_absolute() || !physical.starts_with(runtime_dir) || !meta.is_file() {
+        return Err(fail("expected-file-in-XDG_RUNTIME_DIR"));
+    }
+    let text = std::fs::read_to_string(physical).map_err(|_| fail("unreadable"))?;
+    let token = text.trim();
+    // GitHub retains the ghs_ prefix in both installation token formats.
+    if !token
+        .strip_prefix("ghs_")
+        .is_some_and(|suffix| !suffix.is_empty() && !suffix.chars().any(char::is_whitespace))
+    {
+        return Err(fail("expected-installation-token"));
+    }
+    Ok(token.to_owned())
 }
 
 impl Granted {
-    pub fn view_path(&self) -> Option<PathBuf> {
-        (!self.view_dirs.is_empty()).then(|| self.grants.file.with_file_name(SEAT_VIEWS))
+    pub fn private_path(&self) -> Option<&Path> {
+        self.grants.gh_token.as_deref().and_then(Path::parent)
     }
 
     /// The launch environment for the granted paths, including Claude's
@@ -1124,12 +1161,8 @@ impl Granted {
             "seats": self.grants.seats,
             "desktop": self.grants.desktop,
         });
-        if self.answer == Answer::Confined {
-            record["gh_token"] = json!(if self.token.is_some() {
-                "handed"
-            } else {
-                "none"
-            });
+        if self.token.is_some() {
+            record["gh_token"] = json!("handed");
         }
         if let Some(dir) = &self.pi_bridge {
             record["pi_bridge_dir"] = json!(dir);
@@ -1144,7 +1177,7 @@ impl Granted {
     /// the item's own folder, the read-only folders, each absent settings
     /// file, hook registration and per-worktree git configuration in its
     /// empty form, the lane's own runtime cache and tool caches, and the token
-    /// at mode 0600 in the lane's private folder, which the marker made.
+    /// at mode 0600 under the launcher-only runtime directory.
     #[allow(
         clippy::disallowed_methods,
         reason = "the launch writes the files its grants bind before the window opens; the token's file is the lane's own, at mode 0600"
@@ -1168,11 +1201,11 @@ impl Granted {
             std::fs::create_dir_all(usage).map_err(|e| failed(usage, e))?;
         }
         std::fs::create_dir_all(&self.item_dir).map_err(|e| failed(&self.item_dir, e))?;
-        if !self.view_dirs.is_empty() {
-            own_folder(&self.grants.file.with_file_name(SEAT_VIEWS))?;
-            for dir in &self.view_dirs {
-                own_folder(dir)?;
-            }
+        if let Some(dir) = self.private_path() {
+            make_folder(dir, 0o700)?;
+        }
+        for dir in &self.view_dirs {
+            own_folder(dir)?;
         }
         for (link, target) in &self.view_links {
             match std::os::unix::fs::symlink(target, link) {
@@ -1221,18 +1254,19 @@ impl Granted {
 /// absent. One that stands as anything but a folder refuses
 /// `grant-write-failed` `not-a-folder`: the lane can plant a link in its
 /// tree, and the launcher writes through none.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the launcher makes the lane's own folders in its tree before the window"
-)]
 fn own_folder(dir: &Path) -> Result<()> {
+    make_folder(dir, 0o777)
+}
+
+fn make_folder(dir: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
     let failed = |cause: &str| {
         refused(
             "grant-write-failed",
             &[("path", &dir.display().to_string()), ("cause", cause)],
         )
     };
-    match std::fs::create_dir(dir) {
+    match std::fs::DirBuilder::new().mode(mode).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(failed(&e.to_string())),
@@ -1329,10 +1363,14 @@ pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<
     let root = std::fs::canonicalize(mail_root).map_err(|e| failed(&e.to_string()))?;
     let item = crate::marker::item_name(item)?;
     let suffix = crate::marker::mailbox_path(Path::new(""), item).join(SEAT_VIEWS);
-    if !path.starts_with(&root)
-        || !path.ends_with(suffix.strip_prefix("tmp").expect("mailbox is under tmp"))
+    let old = path.starts_with(&root)
+        && path.ends_with(suffix.strip_prefix("tmp").expect("mailbox is under tmp"));
+    if !old
+        && path
+            .file_name()
+            .is_none_or(|name| name != grant_folder(&root, item).as_str())
     {
-        return Err(failed("outside-mailbox"));
+        return Err(failed("outside-lane-grants"));
     }
     let physical = std::fs::canonicalize(path).map_err(|e| failed(&e.to_string()))?;
     if physical != path {

@@ -355,14 +355,33 @@ pub fn owner_notices(root: &Path) -> Vec<String> {
 /// fails loudly; a row that wants a duty to work names its program, and a
 /// row that wants another directory sets it after.
 pub fn isolated() -> Command {
+    let mut command = isolated_with_private_env();
+    command.arg("--no-private-env");
+    command
+}
+
+pub fn isolated_with_private_env() -> Command {
     // A directory strictly below the ceiling: git exempts a working
     // directory that is the ceiling itself and would walk up from it.
     let cwd = std::env::temp_dir().join("isolated-cwd");
     std::fs::create_dir_all(&cwd).expect("the isolated working directory");
     let mut command = program(binary());
-    command.arg("--no-private-env").current_dir(cwd);
+    static RUNTIME: OnceLock<PathBuf> = OnceLock::new();
+    let runtime = RUNTIME.get_or_init(|| {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap()
+            .keep();
+        std::fs::write(dir.join("lanes-token"), LANES_APP_FIXTURE).unwrap();
+        dir
+    });
+    command
+        .current_dir(cwd)
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("ORCH_LANES_GITHUB_TOKEN_FILE", runtime.join("lanes-token"));
     command
 }
+
+pub const LANES_APP_FIXTURE: &str = "ghs_synthetic-installation";
 
 /// `dir` made a git checkout of its own: a configured archive root is judged
 /// against the project's worktree list, which git gives only in a checkout.
