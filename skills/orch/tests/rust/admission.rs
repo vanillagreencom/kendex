@@ -2646,7 +2646,6 @@ fn a_holder_that_opened_unbounded_stays_so_through_every_join_and_its_relaunch()
         relaunch["brief_file"] = json!(brief.display().to_string());
         let stub = fixtures().join("stub-record/claude");
         let socket = format!("{},0,0", server.socket.display());
-        let verify = confirm_secs(1).to_string();
         let account_state = fleet.dir.path().join("accounts");
         let out = fleet.op_with(
             &relaunch,
@@ -2658,17 +2657,18 @@ fn a_holder_that_opened_unbounded_stays_so_through_every_join_and_its_relaunch()
                     &format!("claude={}", stub.display()),
                 ),
                 ("ORCH_AGENT_RUNTIME", &agent_runtime().display().to_string()),
-                ("AGENT_RUNTIME_TMUX_VERIFY_SECS", verify.as_str()),
                 (
                     "AGENT_RUNTIME_ACCOUNT_STATE_DIR",
                     &account_state.display().to_string(),
                 ),
             ],
         );
-        // The stub writes its command line before it draws the composer
-        // marker the confirmation reads, so a confirmed relaunch has it.
         let report = effect_report(&out);
         assert_eq!(report["intent"]["outcome"], "confirmed", "{row}: {report}");
+        // The stub draws its own composer only after the command line was
+        // written. Wait for that pane's acknowledgement before reading it.
+        let pane = report["lane"]["launch"]["pane"].as_str().unwrap();
+        server.await_composer(pane);
         let recorded: Value = serde_json::from_str(
             &std::fs::read_to_string(root.join("launch-record.json")).unwrap(),
         )

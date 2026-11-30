@@ -9783,6 +9783,7 @@ const DETACHED_CAPABILITIES: &str = "kind=ssh\tlaunch=ssh\tchannel=mailbox\tfile
 const CLAUDE_AT_COMPOSER: &str = "❯ do the thing\n● Done.\n\n❯\u{a0}\n  ? for shortcuts\n";
 /// The viewer command the planted provider's `viewer-prefix` answers.
 const VIEWER_LINE: &str = "fleet-broker attach KEN-H --viewer";
+const VIEWER_PROMPT: &str = "viewer-ready$";
 
 /// The panes of the server that `before` did not list.
 fn new_panes(server: &Server, before: &[String]) -> Vec<String> {
@@ -9816,7 +9817,7 @@ fn first_line_read(server: &Server, pane: &str) -> String {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     };
-    wait(&|l| l.ends_with(['$', '#']));
+    wait(&|l| l.starts_with(VIEWER_PROMPT));
     server.send_line(pane, "echo row-42");
     let text = wait(&|l| l == "row-42");
     text.lines()
@@ -9881,6 +9882,13 @@ impl HostedLaunch {
 fn a_pane_verb_launch_runs_the_prefix_detached_and_opens_its_viewer_window_untyped() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
+    // The viewer's shell announces readiness without reading host startup files.
+    let command = format!("exec env PS1='{VIEWER_PROMPT} ' bash --noprofile --norc -i");
+    let configured = tmux(
+        &server.socket,
+        &["set-option", "-g", "default-command", &command],
+    );
+    assert!(configured.status.success(), "{}", stderr(&configured));
     let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
     let world = HostedLaunch::new(&server, dir.path(), record);
     world.plant_detached("exec true", json!({}));
@@ -9928,17 +9936,18 @@ fn a_pane_verb_launch_runs_the_prefix_detached_and_opens_its_viewer_window_untyp
         window_option(&server, pane, "@lane-viewer-command"),
         VIEWER_LINE
     );
+    let first = first_line_read(&server, pane);
+    assert_eq!(
+        first,
+        format!("{VIEWER_PROMPT} echo row-42"),
+        "nothing was typed into the window"
+    );
     let environ = std::fs::read(format!("/proc/{}/environ", server.pane_pid(pane))).unwrap();
     assert!(
         !environ
             .split(|b| *b == 0)
             .any(|entry| entry.starts_with(b"CLAUDE_CODE_OAUTH_TOKEN=")),
         "the window's shell holds none of the launching process's variables"
-    );
-    let first = first_line_read(&server, pane);
-    assert!(
-        first.ends_with("$ echo row-42") || first.ends_with("# echo row-42"),
-        "nothing was typed into the window: {first:?}"
     );
     let account = world.runner.state_dir().display().to_string();
     let host = world.host();
