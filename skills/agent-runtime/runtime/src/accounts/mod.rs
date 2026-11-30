@@ -1894,9 +1894,8 @@ impl Judged {
     }
 
     /// The order key of a room row (`lane_selection`, `agent-runtime
-    /// accounts pick`): the tier, a grant first (the allowance that expires
-    /// first), plan windows, Codex credits last; then the grant's end, the
-    /// higher score, fewer claims, more projected headroom, the lower wall.
+    /// accounts pick`): the tier, a grant first, plan windows, Codex
+    /// credits last.
     fn tier(&self) -> u8 {
         if self.grant.is_some() {
             0
@@ -1905,6 +1904,20 @@ impl Judged {
         } else {
             1
         }
+    }
+
+    fn room_expiry(&self) -> Option<u64> {
+        if let Some(grant) = &self.grant {
+            return grant.expires;
+        }
+        if self.credits || self.row.pool != "plan" {
+            return None;
+        }
+        let (day, _) = self.row.end()?;
+        let reset = reset_epoch(self.binding.as_ref()?.resets_at.as_deref())?;
+        let end = clock::epoch_secs(&format!("{day}T00:00:00Z"))?;
+        // Room lost before the binding window refills gets spent first.
+        (end < reset).then_some(end)
     }
 }
 
@@ -2498,7 +2511,8 @@ pub fn judge_one(
 /// under the launch's harness and spending its pool, the directories
 /// `--exclude-lane` names and the accounts `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names left
 /// out; each is judged on its projected wall; the room rows are ordered by
-/// tier (a grant first, plan windows, Codex credits last), the grant's end,
+/// tier (a grant first, plan windows, Codex credits last), the room's expiry
+/// (a grant's end or a stated plan end before the binding window's reset),
 /// the score, fewer claims, more projected headroom and the lower wall, a
 /// seat ranked as any account is; the first is the lane. With `lane` named,
 /// that one
@@ -2572,13 +2586,16 @@ pub fn pick(
     let judged: Vec<Judged> = choosable(rows, billed, req)
         .map(|r| judge(r, req, facts, settings, &today, now))
         .collect();
-    let mut room: Vec<&Judged> = judged.iter().filter(|j| j.verdict == "room").collect();
-    room.sort_by(|a, b| {
+    let mut room: Vec<_> = judged
+        .iter()
+        .filter(|j| j.verdict == "room")
+        .map(|j| (j.room_expiry().unwrap_or(u64::MAX), j))
+        .collect();
+    room.sort_by(|(a_expiry, a), (b_expiry, b)| {
         let neg = |v: Option<f64>| v.map(|n| -n);
-        let expires = |j: &Judged| j.grant.as_ref().and_then(|g| g.expires).unwrap_or(0);
         a.tier()
             .cmp(&b.tier())
-            .then(expires(a).cmp(&expires(b)))
+            .then(a_expiry.cmp(b_expiry))
             .then(
                 neg(a.score)
                     .unwrap_or(f64::INFINITY)
@@ -2598,7 +2615,7 @@ pub fn pick(
                     .total_cmp(&b.wall.unwrap_or(f64::INFINITY)),
             )
     });
-    if let Some(chosen) = room.first() {
+    if let Some((_, chosen)) = room.first() {
         let mut chosen = (*chosen).clone();
         chosen.qualifying = Some(room.len() as u32);
         return PickAnswer::Lane(chosen);
@@ -3147,6 +3164,79 @@ mod tests {
             let judged = grant(&row(raw), 10.0, now).expect("a cloud-credit row is a grant");
             assert_eq!(judged.verdict, verdict, "provider={provider:?}");
             assert_eq!(judged.expires, Some(expires), "provider={provider:?}");
+        }
+    }
+
+    #[test]
+    fn the_pick_spends_plan_room_that_expires_before_the_binding_reset_first() {
+        let now = clock::epoch_secs("2026-11-30T12:00:00Z").unwrap();
+        let before_reset = Some("2026-12-01");
+        let weekly = (Some("2026-12-03T00:00:00Z"), None);
+        let sonnet = (weekly.0, Some("2026-11-30T23:00:00Z"));
+        let settings = AccountSettings {
+            retire: vec![Retirement {
+                name: "scheduled".to_owned(),
+                date: "2026-12-01".to_owned(),
+            }],
+            ..settings()
+        };
+        let plan = |alias: &str, headroom, end, reset, model_reset: Option<&str>| {
+            AccountRow::parse(
+                &json!({
+                    "alias": alias, "harness": "claude", "config_dir": format!("/h/.{alias}"),
+                    "measured_through": "host", "status": "ok", "verdict": "room",
+                    "headroom_pct": headroom,
+                    "binding_bucket": if model_reset.is_some() { "model" } else { "weekly" },
+                    "binding_resets_at": reset, "plan-ends": end,
+                    "model_label": model_reset.map(|_| "Opus"),
+                    "model_pct": model_reset.map(|_| 100 - headroom),
+                    "model_buckets": model_reset.map(|model_reset| json!([
+                        {"label": "Opus", "pct": 100 - headroom, "resets_at": reset},
+                        {"label": "Sonnet", "pct": 90 - headroom, "resets_at": model_reset},
+                    ])),
+                }),
+                &settings,
+            )
+            .unwrap()
+        };
+        let facts = FleetFacts::default();
+        let tokens = settings::Judged::of(settings::ACCOUNT_TOKEN_FILES_KEY, Ok(Vec::new()));
+        for (alias, end, (reset, model_reset), other_end, expected, qualifying) in [
+            ("small", before_reset, weekly, None, "small", 2),
+            ("scheduled", None, weekly, None, "scheduled", 2),
+            (
+                "small",
+                before_reset,
+                weekly,
+                Some("2026-12-02"),
+                "small",
+                2,
+            ),
+            ("small", Some("2026-12-03"), weekly, None, "large", 2),
+            ("small", Some("2026-12-04"), weekly, None, "large", 2),
+            ("small", before_reset, (None, None), None, "large", 2),
+            ("small", Some("2026-11-29"), weekly, None, "large", 1),
+            ("small", Some("2026-11-30"), weekly, None, "large", 1),
+            ("small", None, weekly, None, "large", 2),
+            ("small", before_reset, sonnet, None, "large", 2),
+        ] {
+            let rows = [
+                plan(alias, 33, end, reset, model_reset),
+                plan("large", 80, other_end, weekly.0, model_reset),
+            ];
+            let req = PickRequest {
+                model: model_reset.map(|_| "claude-sonnet-5-5".to_owned()),
+                ..PickRequest::new(Harness::Claude)
+            };
+            let answer = pick(&rows, &req, &facts, &settings, &tokens, now);
+            let PickAnswer::Lane(chosen) = answer else {
+                panic!("expected a pick, got {}", answer.reply());
+            };
+            assert_eq!(
+                chosen.row.alias, expected,
+                "end={end:?}, roster reset={reset:?}, model reset={model_reset:?}"
+            );
+            assert_eq!(chosen.qualifying, Some(qualifying), "end={end:?}");
         }
     }
 
