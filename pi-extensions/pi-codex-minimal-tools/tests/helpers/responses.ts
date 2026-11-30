@@ -19,3 +19,21 @@ export const model: Model<"openai-codex-responses"> = {
 	baseUrl: "https://example.test/backend-api", input: ["text", "image"], reasoning: true,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 272000, maxTokens: 128000,
 };
+
+/**
+ * Whether the host's own openai-codex provider pins the first effort as the request's
+ * effort and sends a configuration_update only on a change. Pi 1.6.1 does
+ * (earendil-works/pi#12361) and builds its prompt through `prepareResponsesPrompt`; an
+ * older Pi starts every request at medium. The shim always pins the first effort, so a
+ * parity row compares the effort fields with Pi only on a host that pins it too.
+ */
+export const hostPinsInitialEffort: boolean = await import("@earendil-works/pi-ai/api/openai-responses-shared").then(
+	(module) => "prepareResponsesPrompt" in module,
+	() => false,
+);
+
+/** A request body without its effort fields: `reasoning` and the configuration_update input items. */
+export function withoutEffort({ reasoning: _reasoning, ...body }: Record<string, unknown>): Record<string, unknown> {
+	const input = body.input as Array<{ type?: string }> | undefined;
+	return input ? { ...body, input: input.filter((item) => item.type !== "configuration_update") } : body;
+}

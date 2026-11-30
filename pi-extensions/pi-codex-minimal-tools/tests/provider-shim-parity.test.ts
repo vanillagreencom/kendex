@@ -3,7 +3,7 @@ import test from "node:test";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { streamSimple as piStreamSimple } from "@earendil-works/pi-ai/api/openai-codex-responses";
 import { buildRequestBody } from "../src/provider-shim.js";
-import { model } from "./helpers/responses.js";
+import { hostPinsInitialEffort, model, withoutEffort } from "./helpers/responses.js";
 
 const typed = { type: "object", properties: { value: { type: "string" } }, required: ["value"] };
 const optional = { type: "object", properties: { value: { type: "string" }, limit: { type: "number" } }, required: ["value"] };
@@ -47,7 +47,8 @@ for (const row of [
 
 // Pi 1.0.0 keeps a replayed tool call's item id only when the same model made it
 // and its prefix matches the item type: fc_ for function_call, ctc_ for
-// custom_tool_call.
+// custom_tool_call. Pi 1.6.1 replays each call with status "completed", as OpenAI
+// returns it, so a history resent after a Codex WebSocket expires still matches.
 const sameModel = { api: model.api, provider: model.provider, model: model.id };
 const otherModel = { ...sameModel, model: "gpt-6-other" };
 const otherProvider = { api: "anthropic-messages", provider: "anthropic", model: "claude-test" };
@@ -60,7 +61,7 @@ for (const row of [
 	{ name: "function call drops a ctc_ id", tool: "lookup", callId: "call_1|ctc_1", source: sameModel, type: "function_call", id: undefined },
 	{ name: "function call from a different model drops an fc_ id", tool: "lookup", callId: "call_1|fc_1", source: otherModel, type: "function_call", id: undefined },
 ]) {
-	test(`replayed tool call item id matches Pi: ${row.name}`, () => {
+	test(`replayed tool call item id and status match Pi: ${row.name}`, () => {
 		const target = { ...model, compat: { supportsOpenAIGrammarTools: true } } as typeof model;
 		const tools = [
 			{ name: "sql", description: "Generate SQL", parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] }, constrainedSampling: { type: "grammar", variants: { openai_lark: "start: /.+/" } } },
@@ -78,6 +79,7 @@ for (const row of [
 		const call = body.input.find((item: any) => item.call_id === "call_1") as any;
 		assert.equal(call?.type, row.type);
 		assert.equal(call.id, row.id);
+		assert.equal(call.status, "completed");
 	});
 }
 
@@ -207,19 +209,26 @@ const toolChanges = normalizeContext({
 	],
 } as never);
 
+// With mid-conversation effort the replies' levels, low then high, and the requested
+// level travel as effort: the first is the request's own, and each later change is an
+// update item (Pi 1.6.1, earendil-works/pi#12361).
 for (const row of [
-	{ name: "every tool in additional_tools items, removals announced", compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true }, reasoning: "high", has: "additional_tools" },
-	{ name: "tool search loads after the last removal", compat: { supportsMidConvoSystemMessages: true, supportsToolSearch: true }, reasoning: "high", has: undefined },
-	{ name: "tool changes folded into the top-level list", compat: {}, reasoning: "high", has: undefined },
-	{ name: "thinking levels as configuration_update items", compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true, supportsMidConvoEffort: true }, reasoning: "medium", has: "configuration_update" },
-	{ name: "Off as a configuration_update item", compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true, supportsMidConvoEffort: true }, reasoning: "off", has: "configuration_update" },
+	{ name: "every tool in additional_tools items, removals announced", compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true }, reasoning: "high", has: "additional_tools", effort: "high", updates: [] },
+	{ name: "tool search loads after the last removal", compat: { supportsMidConvoSystemMessages: true, supportsToolSearch: true }, reasoning: "high", has: undefined, effort: "high", updates: [] },
+	{ name: "tool changes folded into the top-level list", compat: {}, reasoning: "high", has: undefined, effort: "high", updates: [] },
+	{ name: "thinking levels as configuration_update items", compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true, supportsMidConvoEffort: true }, reasoning: "medium", has: "configuration_update", effort: "low", updates: ["high", "medium"] },
+	{ name: "Off as a configuration_update item", compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true, supportsMidConvoEffort: true }, reasoning: "off", has: "configuration_update", effort: "low", updates: ["high", "none"] },
+	{ name: "an unchanged level sends no configuration_update item", compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true, supportsMidConvoEffort: true }, reasoning: "high", has: "configuration_update", effort: "low", updates: ["high"] },
 ]) {
 	test(`request tools, prompt and thinking level match Pi: ${row.name}`, async () => {
 		const target = { ...model, compat: row.compat } as typeof model;
 		const shim = buildRequestBody(target, toolChanges, { reasoning: row.reasoning } as never);
 		const pi = await piRequestBody(target, row.reasoning, toolChanges);
 		if (row.has) assert.ok(shim.input.some((item) => (item as { type?: string }).type === row.has), JSON.stringify(shim.input));
-		assert.deepEqual(wire({ input: shim.input, tools: shim.tools, reasoning: shim.reasoning }), wire({ input: pi.input, tools: pi.tools, reasoning: pi.reasoning }));
+		const updates = shim.input.filter((item) => (item as { type?: string }).type === "configuration_update").map((item) => (item as { reasoning?: { effort?: string } }).reasoning?.effort);
+		assert.deepEqual({ effort: shim.reasoning?.effort, updates }, { effort: row.effort, updates: row.updates });
+		const compared = (body: Record<string, unknown>) => wire(hostPinsInitialEffort ? body : withoutEffort(body));
+		assert.deepEqual(compared({ input: shim.input, tools: shim.tools, reasoning: shim.reasoning }), compared({ input: pi.input, tools: pi.tools, reasoning: pi.reasoning }));
 	});
 }
 

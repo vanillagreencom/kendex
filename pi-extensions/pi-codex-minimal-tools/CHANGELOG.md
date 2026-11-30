@@ -2,6 +2,12 @@
 
 ## Consumer-impacting changes
 
+### Unreleased
+
+- Pi 1.7.0 parity. On a model that takes mid-conversation effort, a Codex request now carries the selected thinking level as its effort. A level change sends a `configuration_update` item only when the level differs from the one before. Before, every request started at `medium` and carried the level as an update item, so the backend could reason less than the selected level.
+- A replayed tool call carries `status: "completed"`, as OpenAI returns it. Before, after an idle Codex WebSocket closed and the history was sent again, GPT-6.2 could drop its earlier reasoning as `prefix_mismatch`.
+- The provider and `/image-gen` read Codex server-sent events in time linear in their size. Before, one 2 MB event that arrived in 1 KB chunks took seconds of processor time. `/image-gen` also reads events that end with CRLF or CR, and a last event that has no blank line after it.
+
 ### 2.1.6
 
 - Pi 1.6.0 parity: the Codex provider shim sends the request Pi's own `openai-codex` provider sends. The system prompt is the first `developer` input item instead of top-level `instructions`, so GPT-6.2 models serve it from the prompt cache. On a model that takes `additional_tools`, every tool is declared in input items and a removed tool is announced as text. On a model that takes mid-conversation effort, a thinking-level change, Off included, travels as a `configuration_update` item and keeps the prompt cache. Thinking Off sends effort `none` with a reasoning summary.

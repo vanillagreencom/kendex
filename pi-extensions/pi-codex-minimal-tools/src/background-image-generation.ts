@@ -10,6 +10,7 @@ import { loadSettings } from "./settings.js";
 import {
 	buildGeneratedImageDisplayText,
 	IMAGE_SAVE_DISPLAY_MESSAGE_TYPE,
+	readSseData,
 	saveOpenAICodexGeneratedImage,
 } from "./provider-shim.js";
 
@@ -342,26 +343,7 @@ export function buildBackgroundImageRequest(options: {
 }
 
 async function* parseSseEvents(response: Response): AsyncIterable<Record<string, unknown>> {
-	if (!response.body) return;
-	const reader = response.body.getReader();
-	const decoder = new TextDecoder();
-	let buffer = "";
-	while (true) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		buffer += decoder.decode(value, { stream: true });
-		let boundary: number;
-		while ((boundary = buffer.indexOf("\n\n")) >= 0) {
-			const raw = buffer.slice(0, boundary);
-			buffer = buffer.slice(boundary + 2);
-			for (const line of raw.split(/\r?\n/)) {
-				if (!line.startsWith("data:")) continue;
-				const data = line.slice(5).trim();
-				if (!data || data === "[DONE]") continue;
-				yield JSON.parse(data) as Record<string, unknown>;
-			}
-		}
-	}
+	for await (const data of readSseData(response)) yield JSON.parse(data) as Record<string, unknown>;
 }
 
 function collectImageResult(results: CodexImageResult[], item: unknown, fallbackImageModel: string): void {
