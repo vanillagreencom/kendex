@@ -1216,8 +1216,8 @@ linear_require_team_target() {
 # argument is read, and only to let `<action> --help` through. The action list
 # therefore holds only the write actions with no --team parser of their own;
 # actions that do parse it call linear_set_team_target + linear_require_team_target
-# after their parse loop, before any API call. Existing-issue writes route by
-# the issue identifier and do not register with this guard.
+# after their parse loop, before any API call. Writes to an existing issue or
+# comment route by its identifier and do not register with this guard.
 # Usage: linear_guard_write_action "$action" "update delete" "$@" || exit 1
 linear_guard_write_action() {
     local action="${1:-}"

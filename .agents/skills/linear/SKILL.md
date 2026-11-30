@@ -105,6 +105,7 @@ The transport retries a rate refusal, a 5xx query or download, or an unanswered 
 `LINEAR_TEAM` has no default.
 
 - Existing-issue writes, including `comments create`, route by the issue identifier and need no configured team.
+- `comments update` and `comments delete` address the comment by its ID and need no configured team.
 - Other writes refuse when it is unset.
 - Reads drop the team filter when it is unset.
 - `--team <key-or-name>` overrides `LINEAR_TEAM` for one call only on `issues create`, `projects create`, `cycles create`, `labels create`, `labels audit`, `projects audit`, `cycles list`, `statuses list` and `statuses get`.
