@@ -803,21 +803,37 @@ RENDER_REFUSAL=""
 RENDER_MEASURED=""
 VERIFY_JSON=""
 RENDER_BOT_INSTRUCTIONS=false
+
+# harness-only validated both committed inventories. Include paths listed
+# at either endpoint so a dropped inventory entry still needs proof.
+range_inventory_index() {
+  git -C "$repo" show "$base_rev:.kendex-generated.json" "$head_rev:.kendex-generated.json" |
+    jq -cs 'add | INDEX(.[]; if type == "string" then . else .path end)'
+}
+
+full_render_candidate() {
+  local candidate
+  [ "$harness_verdict" != harness_only=true ] || return 0
+  # A path missing from both inventories cannot pass the full proof's
+  # candidacy check outside .github/. Leave that directory to the reader
+  # that owns the adopted caller and bot-instructions exceptions.
+  range_inventory_index | jq -e --rawfile paths "$paths_file" '
+    . as $inventory
+    | $paths | split("\n")
+    | all(. == "" or startswith(".github/") or $inventory[.] != null)
+  ' >/dev/null || return 1
+  candidate="$("$HARNESS_ONLY" --mode render-candidate --event "$event" \
+    --repo "$repo" --base "$base_rev" --head "$head_rev" --output /dev/null)" || return 1
+  [ "$candidate" = render_candidate=true ]
+}
+
 renders_match() { # [mixed]
   local verify_args verify_help counts checked failed version verifier=kendex kind=path verifier_version
   if [ "$render_probe" = true ]; then
-    local candidate
-    # The mixed proof has already selected its inventoried paths. Full-range
-    # proofs can only cover candidates across the entire changed path set.
-    if [ "${1:-}" != mixed ]; then
-      candidate="$("$HARNESS_ONLY" --mode render-candidate "${harness_args[@]}" \
-        --output /dev/null)" || candidate=""
-      [ "$candidate" = render_candidate=true ] || {
-        printf 'needs_render_verifier=false\n'
-        exit 0
-      }
-    fi
-    printf 'needs_render_verifier=true\n'
+    local needed=false
+    # The mixed proof enters with its inventoried paths already selected.
+    if [ "${1:-}" = mixed ] || full_render_candidate; then needed=true; fi
+    printf 'needs_render_verifier=%s\n' "$needed"
     exit 0
   fi
   if [ "$changed" = .kendex-lock.json ] && [ -n "${HARNESS_CI_LOCK_KENDEX:-}" ]; then
@@ -1225,14 +1241,12 @@ fi
 # lists read.
 docs_read
 
-# harness-only validated both committed inventories. Use their union so an
-# edit that also drops a path from the inventory still has to prove it.
 prove_mixed_renders() {
   local inventoried
-  inventoried="$(git -C "$repo" show "$base_rev:.kendex-generated.json" "$head_rev:.kendex-generated.json" |
-    jq -sr --arg changed "$changed" '
-      (add | map(if type == "string" then . else .path end)) as $inventory
-      | $changed | split("\n")[] | . as $path | select($inventory | index($path) != null)
+  inventoried="$(range_inventory_index |
+    jq -r --arg changed "$changed" '
+      . as $inventory
+      | $changed | split("\n")[] | select($inventory[.] != null)
     ')" || answer standard "cause=mixed-render-paths-unreadable"
   [ -n "$inventoried" ] || return 0
   renders_match mixed && render_paths_covered "$inventoried" ||
