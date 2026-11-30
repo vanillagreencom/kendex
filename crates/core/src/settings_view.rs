@@ -19,6 +19,8 @@
 //! for it ([`crate::engine::settings_templates`]). Everything after that —
 //! parsing a template strictly, and saying where the consumer's file
 //! stands on each key — is this module's, and none of it is planning.
+//! [`set_setting`] checks one key against these rows and writes through
+//! the engine's plan, never a write of its own.
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -27,6 +29,7 @@ use crate::base::Base;
 use crate::env::Env;
 use crate::error::Result;
 use crate::model::Scope;
+use crate::settings_compare::{Answer, Layer};
 use crate::settings_file::{Current, Site, current_of, sites};
 use crate::settings_secret::{ContestedKey, SecretRow, SecretsRead, SecretsView};
 use crate::settings_template::{TemplateFinding, TemplateSource, read, values_line};
@@ -147,6 +150,146 @@ pub fn scope_settings(env: &Env, scope: &Scope, want: Option<&str>) -> Result<Sc
         secrets: Some(private.view),
         contested,
     })
+}
+
+/// What [`set_setting`] wrote to, and what the project's own files hand
+/// the loaders for the key once it had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingSet {
+    pub file: std::path::PathBuf,
+    /// The value and the layer it comes from, read as
+    /// [`crate::settings_compare`] reads every key. A higher layer that
+    /// assigns the key keeps answering for it, so this can differ from the
+    /// value written.
+    pub read: (Answer, Layer),
+}
+
+/// Why [`set_setting`] wrote nothing, or could not read its value back.
+#[derive(Debug, thiserror::Error)]
+pub enum SetRefusal {
+    #[error(
+        "{key} is not a setting any package installed in this project declares, so nothing was written"
+    )]
+    NotDeclared { key: String },
+    #[error("{key} cannot take this value, so nothing was written — {problem}")]
+    NotAllowed { key: String, problem: String },
+    #[error("{key} cannot be set here, so nothing was written — {problem}")]
+    Contested { key: String, problem: String },
+    /// Read before the write: a key whose answer cannot be read now could
+    /// not be read back either, and what an unread template declares about
+    /// it is unknown.
+    #[error("{key} cannot be read in this project, so nothing was written — {problem}")]
+    Unread { key: String, problem: String },
+    #[error("{key} was written to {file}, but it could not be read back — {problem}")]
+    ReadBack {
+        key: String,
+        file: std::path::PathBuf,
+        problem: String,
+    },
+    /// The plan or its write refused, and nothing was written.
+    #[error(transparent)]
+    Write(#[from] crate::error::CoreError),
+}
+
+/// Write one `[env]` key into a project's `kendex.settings.toml`, then
+/// read it back through the loaders' layers.
+///
+/// The key has to be one an installed package declares, and the value one
+/// every declaring package's `# values:` line allows. The write is the one
+/// a save from the app makes, bound to the first declaring package in name
+/// order, and the plan's other work is left out: this sets one key, and
+/// reconciling the rest of the scope is `kendex apply`'s.
+pub fn set_setting(
+    env: &Env,
+    scope: &Scope,
+    key: &str,
+    value: &str,
+) -> std::result::Result<SettingSet, SetRefusal> {
+    use crate::settings_file::{SettingsDraft, SettingsEdit, SettingsEditValue};
+    let key = key.to_owned();
+    let scope = scope.canonical();
+    let Scope::Project { root } = &scope else {
+        // No settings file outside a project, so no template declares a
+        // key there.
+        return Err(SetRefusal::NotDeclared { key });
+    };
+    let unread = |key: &String, problem: String| SetRefusal::Unread {
+        key: key.clone(),
+        problem,
+    };
+    let settings =
+        scope_settings(env, &scope, None).map_err(|error| unread(&key, error.to_string()))?;
+    if crate::settings_compare::answer_of(env, root, &key)
+        .map_err(|reason| unread(&key, reason.to_string()))?
+        .is_none()
+    {
+        return Err(match settings.contested.iter().find(|one| one.key == key) {
+            Some(contested) => SetRefusal::Contested {
+                key,
+                problem: contested.problem.clone(),
+            },
+            None => SetRefusal::NotDeclared { key },
+        });
+    }
+    let declaring: Vec<(&str, &SettingsRow)> = settings
+        .skills
+        .iter()
+        .filter_map(|skill| match &skill.template {
+            SkillTemplate::Rows { rows, .. } => rows
+                .iter()
+                .find(|row| row.key == key)
+                .map(|row| (skill.skill.as_str(), row)),
+            _ => None,
+        })
+        .collect();
+    let Some((owner, _)) = declaring.first() else {
+        return Err(SetRefusal::NotDeclared { key });
+    };
+    let not_allowed = |problem| SetRefusal::NotAllowed {
+        key: key.clone(),
+        problem,
+    };
+    crate::settings_file::check_value(value).map_err(not_allowed)?;
+    if let Some((skill, row)) = declaring
+        .iter()
+        .find(|(_, row)| !row.values.is_empty() && !row.values.iter().any(|one| one == value))
+    {
+        return Err(not_allowed(format!(
+            "{skill} takes one of {}",
+            row.values.join(", ")
+        )));
+    }
+    let options = crate::engine::PlanOptions {
+        settings_draft: Some(SettingsDraft {
+            edits: vec![SettingsEdit {
+                skill: (*owner).to_owned(),
+                key: key.clone(),
+                value: SettingsEditValue::Set {
+                    value: value.to_owned(),
+                },
+            }],
+            base: settings.base,
+        }),
+        ..crate::engine::PlanOptions::locked()
+    };
+    let file = crate::settings_seed::settings_file_path(root);
+    let mut plan = crate::engine::plan_apply(env, &scope, &options)?.plan;
+    plan.ops.retain(
+        |planned| matches!(&planned.op, crate::apply::Op::WriteFile { path, .. } if *path == file),
+    );
+    // No op where the file already holds the value.
+    if !plan.is_empty() {
+        crate::apply::execute(env, &plan)?;
+    }
+    let read_back = |problem| SetRefusal::ReadBack {
+        key: key.clone(),
+        file: file.clone(),
+        problem,
+    };
+    let read = crate::settings_compare::answer_of(env, root, &key)
+        .map_err(|reason| read_back(reason.to_string()))?
+        .ok_or_else(|| read_back("no installed package declares it any more".to_owned()))?;
+    Ok(SettingSet { file, read })
 }
 
 /// One skill's rows. A skill with settings of its own also shows the

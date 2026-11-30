@@ -187,6 +187,23 @@ pub fn compare_settings(env: &Env, projects: &[PathBuf]) -> SettingsComparison {
     }
 }
 
+/// One project's answer to one key and the layer it came from, read the
+/// way [`compare_settings`] reads every key. `None` where no package
+/// installed there declares the key as a public setting, which includes a
+/// key one of them declares as a credential or contests.
+pub fn answer_of(env: &Env, project: &Path, key: &str) -> Result<Option<(Answer, Layer)>, Unread> {
+    let found = declarations(env, project);
+    let public = found.public?;
+    if found.secret.contains(key) {
+        return Ok(None);
+    }
+    let Some((key, declared)) = public.get_key_value(key) else {
+        return Ok(None);
+    };
+    let one = BTreeMap::from([(key, declared)]);
+    Ok(answers(&found.root, &one)?.into_values().next())
+}
+
 /// What one project's installed packages declare.
 struct Declarations {
     root: PathBuf,
