@@ -558,8 +558,9 @@ require_issue_header_shape() {
 # number to `waived`, `superseded` or `failed`, with its EVIDENCE_JSON text as
 # the authority and reason, replacement ID and criterion, or repair ID and reason.
 # A retired box loses its checkbox and keeps its text, so it is never read as
-# passed and holds no completion state. A ticked box cannot retire, and an
-# open branch box still refuses as unmet: only an open post-merge box retires.
+# passed and holds no completion state. A ticked box cannot retire. An open
+# branch box an authorized person dropped retires as waived; any other open
+# branch box refuses as unmet.
 # A retired line followed by its deeper Reason:, Replacement: or Repair: line
 # keeps its number as a slot, so every later box keeps the number a
 # caller read before the retirement. Replaying the same retirement preserves
@@ -692,7 +693,7 @@ done_when_parse() {
         | . as $r
         | {description: ($r.out | join("\n")), ticked: $r.ticked, changed: ($r.changed or $r.ticked > 0), boxes: $r.boxes,
            outside_boxes: $r.outside,
-           unmet_branch_boxes: [$r.boxes[] | select(.checked == false and .post_merge == false) | .number],
+           unmet_branch_boxes: [$r.boxes[] | select(.checked == false and .post_merge == false and .retired.kind != "waived") | .number],
            missing_evidence_boxes: [$r.boxes[] | select(.checked and (.evidence | test("\\S") | not)) | .number],
            missing: ([if $met == "all" then empty else $met[] end, ($retire | keys[] | tonumber)]
                 | map(select(. > $r.slots)) | unique),
