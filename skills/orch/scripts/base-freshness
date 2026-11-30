@@ -24,7 +24,7 @@
 # Exit codes:
 #   0  check completed, base is current (fresh = true)
 #   4  check completed, base is STALE (fresh = false) — rebase before review
-#   1  freshness could not be established (no origin, fetch or policy read failed);
+#   1  freshness could not be established (no origin, fetch failed);
 #      callers must treat this as stale, never as fresh
 #   2  usage error
 
@@ -93,10 +93,7 @@ fi
 counts="$(git -C "$worktree" rev-list --left-right --count "$base_ref...HEAD")"
 read -r behind ahead <<<"$counts"
 
-if ! base_reading "$worktree" "$base_branch" "$base_ref"; then
-    message policy-unreadable "ref=origin/$base_branch" >&2
-    exit 1
-fi
+base_reading "$worktree" "$base_branch" "$base_ref"
 fresh=false
 case "$BASE_READING" in
     contained | merges-cleanly) fresh=true ;;

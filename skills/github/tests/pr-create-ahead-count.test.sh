@@ -229,10 +229,6 @@ STUB
 cat >"$TMP_ROOT/safety-gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s %s\n' "$1" "$2" >>"$SAFETY_API_LOG"
-if [[ "$1 $2" == 'api repos/{owner}/{repo}' ]]; then
-  echo 1
-  exit 0
-fi
 exit 4
 STUB
 chmod +x "$TMP_ROOT/refusing-git" "$TMP_ROOT/safety-gh"
@@ -246,13 +242,13 @@ while IFS='|' read -r read expected; do
     REAL_GIT="$(command -v git)" || exit 1
     export REAL_GIT REFUSED_GIT_READ="$read"
     export SAFETY_READ_LOG="$TMP_ROOT/safety-reads" SAFETY_API_LOG="$TMP_ROOT/safety-api" SAFETY_BARE="$ORIGIN"
-    gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$read" "$TMP_ROOT/refusing-git" "$TMP_ROOT/safety-gh" "$TMP_ROOT/pr-app" github.com/fixture/safety || exit 1
+    gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$read" "$TMP_ROOT/refusing-git" "$TMP_ROOT/safety-gh" "$TMP_ROOT/pr-app" || exit 1
     GIT_ALLOW_PROTOCOL=file "$PR_CREATE" --base main --dry-run 2>&1
   )" || status=$?
   assert_eq "$status" "1" "confined PR safety stops when $read refuses"
   assert_contains "$out" "github-lane-auth: refused=token-unreadable" "$read keeps the typed refusal"
   assert_eq "$(paste -sd ',' "$TMP_ROOT/safety-reads")" "$expected" "$read stops further remote Git reads"
-  assert_eq "$(cat "$TMP_ROOT/safety-api")" "" "$read stops before the successful installation probe"
+  assert_eq "$(cat "$TMP_ROOT/safety-api")" "" "$read stops before the PR request"
 done <<'ROWS'
 fetch|fetch
 ls-remote|fetch,ls-remote

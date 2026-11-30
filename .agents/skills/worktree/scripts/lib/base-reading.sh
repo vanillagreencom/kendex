@@ -7,56 +7,31 @@
 # and the review gate cannot read one branch two ways.
 #
 # Sourced by scripts/worktree and by orch/scripts/base-freshness. Needs git,
-# and gh and jq for the GitHub rules read.
+# and gh and jq for the rules read; either one missing reads `unverified`.
 
 # Sets BASE_POLICY to the merge rule GitHub reports for BRANCH, from the
 # effective branch rules (organization and repository rulesets together):
 #   queue       a merge_queue rule, and no required_status_checks rule that
 #               demands an up-to-date branch
 #   strict      a required_status_checks rule demands an up-to-date branch
-#   no-queue    no merge_queue rule, or a native origin in a confined lane
-#   unverified  the read failed. In a confined lane, propagate the failure
-# Outside a confined lane, a definite answer is kept in the checkout's own git dir as
+#   no-queue    no merge_queue rule
+#   unverified  the read failed
+# A definite answer is kept in the checkout's own git dir as
 # `kendex-base-policy`, keyed by BRANCH, so a checkout reads GitHub once. An
 # unverified read is not kept, and a cache that cannot be written only costs
 # the next call another read. The repository is the one gh resolves from WT:
 # an inherited GH_REPO or GITHUB_REPOSITORY outranks the working directory for
 # gh, so both come off, or another repository's policy would stand for this
-# checkout's base. In a confined lane the fetch and publication checkouts
-# must share the bound plain origin. The policy uses its explicit identity
-# in the fetch checkout. The ordinary read takes
-# the github skill's user ladder, the pair
+# checkout's base. The read takes the github skill's user ladder, the pair
 # that skill's gh-auth.sh owns, applied inside the read's own substitution so
 # every caller chooses alike and no caller's environment keeps the choice: a
 # GH_TOKEN or GITHUB_TOKEN GitHub refuses yields to a working keyring login.
 # With no github skill beside this one, gh reads the caller's environment.
-base_policy_read() { # WT BRANCH [FETCH_ROOT]
-  local wt="$1" branch="$2" fetch_root="${3:-$1}" read_root="$1"
-  local cache="" line="" uri="" rules="" auth_lib="" lane=0 candidate="" origin_status=0 repo='{owner}/{repo}'
-  auth_lib="$(dirname -- "${BASH_SOURCE[0]}")/../../../github/scripts/lib/gh-auth.sh"
-  if ! declare -F kendex_github_lane_auth >/dev/null 2>&1 && [[ -f "$auth_lib" ]]; then
-    # shellcheck source=../../../github/scripts/lib/gh-auth.sh
-    source "$auth_lib"
-  fi
+base_policy_read() { # WT BRANCH
+  local wt="$1" branch="$2" cache="" line="" uri="" rules="" auth_lib=""
   BASE_POLICY=unverified
-  if declare -F kendex_github_lane_auth >/dev/null 2>&1 && kendex_github_lane_auth; then
-    lane=1
-    if ! declare -F kendex_github_lane_origin >/dev/null 2>&1; then
-      # shellcheck source=gh-origin.sh
-      source "$(dirname -- "${BASH_SOURCE[0]}")/gh-origin.sh" || return
-    fi
-    read_root="$fetch_root"
-    candidate="$(kendex_github_lane_origin "$fetch_root" "$wt")" || origin_status=$?
-    case "$origin_status" in
-      0) ;;
-      1) BASE_POLICY=no-queue; return 0 ;;
-      *) return 1 ;;
-    esac
-    repo="${candidate#*/}"
-  else
-    cache="$(git -C "$wt" rev-parse --git-path kendex-base-policy 2>/dev/null)" || cache=""
-    [[ -z "$cache" || "$cache" == /* ]] || cache="$wt/$cache"
-  fi
+  cache="$(git -C "$wt" rev-parse --git-path kendex-base-policy 2>/dev/null)" || cache=""
+  [[ -z "$cache" || "$cache" == /* ]] || cache="$wt/$cache"
   if [[ -n "$cache" && -f "$cache" ]] && IFS= read -r line <"$cache"; then
     case "$line" in
       "$branch queue" | "$branch strict" | "$branch no-queue")
@@ -65,25 +40,22 @@ base_policy_read() { # WT BRANCH [FETCH_ROOT]
         ;;
     esac
   fi
+  command -v gh >/dev/null 2>&1 || return 0
+  uri="$(jq -rn --arg v "$branch" '$v | @uri' 2>/dev/null)" || return 0
+  auth_lib="$(dirname -- "${BASH_SOURCE[0]}")/../../../github/scripts/lib/gh-auth.sh"
   rules="$(
-    if [[ "$lane" -eq 0 ]]; then
-      exec 2>/dev/null
-    else
-      export GH_HOST=github.com
-      unset GH_REPO GITHUB_REPOSITORY
+    cd -- "$wt" || exit 1
+    if ! declare -F kendex_github_apply_selected_auth_token >/dev/null 2>&1 && [[ -f "$auth_lib" ]]; then
+      # shellcheck source=../../../github/scripts/lib/gh-auth.sh
+      source "$auth_lib"
     fi
-    cd -- "$read_root" || exit 1
-    uri="$(jq -rn --arg v "$branch" '$v | @uri')" || exit 1
     if declare -F kendex_github_apply_selected_auth_token >/dev/null 2>&1; then
       kendex_github_apply_selected_auth_token user >/dev/null 2>&1 || true
-      kendex_github_sanitize_gh_env >/dev/null || exit 1
+      kendex_github_sanitize_gh_env >/dev/null 2>&1
     fi
-    env -u GH_REPO -u GITHUB_REPOSITORY gh api "repos/$repo/rules/branches/$uri" --paginate \
-      --jq '.[] | select(.type == "merge_queue" or .type == "required_status_checks") | "\(.type) \(.parameters.strict_required_status_checks_policy // false)"'
-  )" || {
-    [[ "$lane" -eq 0 ]]
-    return
-  }
+    env -u GH_REPO -u GITHUB_REPOSITORY gh api "repos/{owner}/{repo}/rules/branches/$uri" --paginate \
+      --jq '.[] | select(.type == "merge_queue" or .type == "required_status_checks") | "\(.type) \(.parameters.strict_required_status_checks_policy // false)"' 2>/dev/null
+  )" || return 0
   case $'\n'"$rules"$'\n' in
     *$'\nrequired_status_checks true\n'*) BASE_POLICY=strict ;;
     *$'\nmerge_queue '*) BASE_POLICY=queue ;;
@@ -120,15 +92,14 @@ merge_trial() { # OURS THEIRS GIT...
 #   trial-failed    queue policy, and the trial merge could not run
 #   behind          any other policy
 # Only contained and merges-cleanly let the branch go without a rebase.
-base_reading() { # WT BRANCH BASE_REF [FETCH_ROOT]
+base_reading() { # WT BRANCH BASE_REF
   local wt="$1" branch="$2" base_ref="$3"
   BASE_POLICY=""
   if git -C "$wt" merge-base --is-ancestor "$base_ref" HEAD 2>/dev/null; then
     BASE_READING=contained
     return 0
   fi
-  BASE_READING=unreadable
-  base_policy_read "$wt" "$branch" "${4:-$wt}" || return 1
+  base_policy_read "$wt" "$branch"
   if [[ "$BASE_POLICY" != queue ]]; then
     BASE_READING=behind
     return 0

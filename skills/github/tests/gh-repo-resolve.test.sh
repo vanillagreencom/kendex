@@ -14,9 +14,6 @@ set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
-# shellcheck source=lib/gh-stub.sh
-source "$TEST_DIR/lib/gh-stub.sh"
-gh_stub_isolate_auth
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
@@ -176,15 +173,6 @@ table \
   'a name that is a dot|GH_REPO=owner/.|origin-repo|rc=2 out=owner/.' \
   'a name of two dots|GH_REPO=owner/..|origin-repo|rc=2 out=owner/..'
 
-echo "=== confined repository binding ==="
-bound_result="$(
-  gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github" "$(command -v git)" "$TMP_ROOT/bin/gh" "$TMP_ROOT/absent-token" github.com/remote-owner/remote-repo || exit 1
-  GH_REPO=other/elsewhere
-  source "$LIB"
-  kendex_github_resolve_gh_repo "$TMP_ROOT/origin-repo"
-)"
-assert_eq "$bound_result" 'remote-owner/remote-repo' 'a confined resolver uses the verified origin without an App credential'
-
 echo "=== must-fail control ==="
 # The resolver's one control: a private copy with the GH_REPO branch put back
 # the way it read before the rule existed, keeping the line it lives on.
@@ -194,7 +182,7 @@ MUTANT="$TMP_ROOT/gh-repo-mutant.sh"
 cp "$LIB" "$MUTANT"
 cp "${LIB%/*}/gh-origin.sh" "$TMP_ROOT/gh-origin.sh"
 assert_eq "$(grep -Fc -- 'if [ -n "${GH_REPO:-}" ]; then' "$MUTANT")" "1" "control finds the live rule"
-sed -i.bak 's/^  elif \[ -n "${GH_REPO:-}" \]; then$/  elif [ -n "" ]; then/' "$MUTANT"
+sed -i.bak 's/^  if \[ -n "${GH_REPO:-}" \]; then$/  if [ -n "" ]; then/' "$MUTANT"
 assert_eq "$(grep -Fc -- 'if [ -n "${GH_REPO:-}" ]; then' "$MUTANT")" "0" "control applied the mutation"
 run_resolve 'GH_REPO=other/elsewhere,STUB_REPO_VIEW=cwd-owner/cwd-repo' origin-repo "$MUTANT" "$FN"
 assert_eq "$(observe 'rc=0 out=cwd-owner/cwd-repo')" "rc=0 out=cwd-owner/cwd-repo" \

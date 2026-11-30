@@ -20,24 +20,7 @@ tags: [git, integration]
 .agents/skills/github/scripts/github.sh [-C <path>] <command> [options]
 ```
 
-Confined local lanes need Git 2.46 or later for authenticated GitHub reads and
-writes. Git uses proactive authentication to ask the lane's App credential
-helper before connecting. The dispatcher reports the found and required
-versions if Git is too old. [Git configuration](https://git-scm.com/docs/git-config/2.46.0.html#Documentation/git-config.txt-httpproactiveAuth)
-
-A confined launch binds the main checkout and lane to one `origin` URL.
-Both effective GitHub URLs must equal the configured SSH or HTTPS URL or
-its same-repository HTTPS form. Reset or multiple URL entries, explicit
-`pushurl` and worktree-scoped origin settings refuse. A configured secondary
-remote can stay. Publication must select the named `origin`, including when
-Git or `BOT_REMOTE_NAME` selects the remote. A native origin uses its native
-transport. GitHub CLI repository reads use the bound repository.
-
-The confined dispatcher checks the live origin before reading the App
-credential. It requires a repository-scoped REST endpoint or GraphQL
-query. Opaque GraphQL reads and thread or queue mutations require the
-hosted or control-VM route. Workflow-source reads from another repository
-also use those routes.
+Confined local lanes use the current GitHub App installation token for Git and `gh` on GitHub.com. Git converts GitHub SSH URLs to HTTPS and needs Git 2.46 or later to ask the credential helper before connecting. [Git configuration](https://git-scm.com/docs/git-config/2.46.0.html#Documentation/git-config.txt-httpproactiveAuth)
 
 ## Commands
 

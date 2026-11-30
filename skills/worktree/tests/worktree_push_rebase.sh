@@ -20,9 +20,6 @@ export WORKTREE_DEFAULT_BRANCH=main
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=../../github/tests/lib/gh-stub.sh
-source "$TEST_DIR/../../github/tests/lib/gh-stub.sh"
-gh_stub_isolate_auth
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
 PACKAGE_DIR="$(cd "$TEST_DIR/.." && pwd)"
@@ -1561,86 +1558,6 @@ for candidate_case in first tracked explicit-upstream head-mismatch stale-base u
     assert_eq "$candidate_rc:$(remote_oid origin)" "0:$candidate_head" "must-fail: stale-base refusal assertion detects the changed comparison"
   fi
 done
-
-echo "=== confined publication distinguishes native and GitHub bases ==="
-build confined-policy-refusal pair rules-fail advance fix
-printf 'ghs_synthetic-worktree-policy\n' >"$ROOT/projected"
-cat >"$ROOT/bin/lane-gh" <<'STUB'
-#!/usr/bin/env bash
-case "$1 $2" in
-  'api repos/{owner}/{repo}') echo 1 ;;
-  'api repos/'*'/rules/branches/'*)
-    printf '%s\n' "$2" >>"$POLICY_LOG"
-    echo 'gh: Resource not accessible by integration (HTTP 403)' >&2
-    exit 1 ;;
-  *) exit 4 ;;
-esac
-STUB
-cat >"$ROOT/bin/lane-git" <<'STUB'
-#!/usr/bin/env bash
-args=("$@")
-cwd=""
-while [[ "${1:-}" == -C || "${1:-}" == -c ]]; do
-  [[ "$1" != -C ]] || cwd="$2"
-  shift 2
-done
-if [[ "${1:-}" == version ]]; then echo 'git version 2.56.1'; exit 0; fi
-if [[ "${1:-}" == fetch && "$cwd" == "$BASE_CHECKOUT" ]]; then
-  if [[ "${GIT_TERMINAL_PROMPT:-}" == 0 ]]; then
-    echo app >>"$FETCH_LOG"
-    # Use a file URL so the fixture's native-path rewrite cannot select GitHub again.
-    exec "$REAL_GIT" -C "$cwd" fetch "file://$BASE_FIXTURE" "${args[${#args[@]}-1]}"
-  fi
-  echo native >>"$FETCH_LOG"
-fi
-exec "$REAL_GIT" "${args[@]}"
-STUB
-chmod +x "$ROOT/bin/lane-gh" "$ROOT/bin/lane-git"
-original_head="$(git -C "$WT" rev-parse HEAD)"
-original_remote="$(remote_oid origin)"
-confined_push() (
-  cd "$MAIN"
-  export REAL_GIT BASE_CHECKOUT="$MAIN" BASE_FIXTURE="$native_origin" FETCH_LOG="$ROOT/fetch-log"
-  gh_stub_lane_bind "$ROOT/kendex-lane-github-$1" "$ROOT/bin/lane-git" "$ROOT/bin/lane-gh" "$ROOT/projected" "$repo_binding" "$MAIN" "$WT" || exit 1
-  BOT_REMOTE_NAME="$selected_remote" GIT_ALLOW_PROTOCOL=file POLICY_LOG="$ROOT/policy-log" WORKTREE_DEFAULT_BRANCH=main "$WORKTREE_SCRIPT" push "$WT" --set-upstream
-)
-native_origin="$ROOT/origin.git"
-github_origin=git@github.com:fixture/repo.git
-git -C "$MAIN" remote add bot https://github.com/other/repo.git
-git -C "$MAIN" config extensions.worktreeConfig true
-for origin_case in github bot-selected worktree-override; do
-  git -C "$MAIN" remote set-url origin "$native_origin"
-  git -C "$WT" config --worktree --unset-all remote.origin.fetch || true
-  selected_remote=origin repo_binding=native transport="" endpoint=""
-  case "$origin_case" in
-    github)
-      git -C "$MAIN" remote set-url origin "$github_origin"
-      repo_binding=github.com/fixture/repo transport=app endpoint=repos/fixture/repo/rules/branches/main
-      key='Resource not accessible by integration (HTTP 403)' ;;
-    bot-selected)
-      selected_remote=bot
-      key='refused=publication-remote-not-origin' ;;
-    worktree-override)
-      git -C "$WT" config --worktree remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
-      key='refused=origin-not-plain cause=worktree-config' ;;
-  esac
-  : >"$ROOT/policy-log"
-  : >"$ROOT/fetch-log"
-  rc=0
-  confined_push "$origin_case" >"$ROOT/out" 2>"$ROOT/err" || rc=$?
-  assert_eq "$rc|$(cat "$ROOT/fetch-log")|$(cat "$ROOT/policy-log")" "1|$transport|$endpoint" "$origin_case: refusal precedes any inapplicable fetch or policy request"
-  assert_eq "$(grep -cF "$key" "$ROOT/err" || true)" 1 "$origin_case: worktree preserves the typed refusal"
-  assert_eq "$(git -C "$WT" rev-parse HEAD)|$(remote_oid origin)" "$original_head|$original_remote" "$origin_case: refusal preserves both tips"
-done
-git -C "$WT" config --worktree --unset-all remote.origin.fetch
-: >"$ROOT/policy-log"
-: >"$ROOT/fetch-log"
-rc=0
-confined_push native >"$ROOT/out" 2>"$ROOT/err" || rc=$?
-rebased_head="$(git -C "$WT" rev-parse HEAD)"
-behind="$(git -C "$WT" rev-list --count HEAD..origin/main)"
-assert_eq "$rc|$behind|$(remote_oid origin)" "0|0|$rebased_head" "the native origin still rebases and publishes the topic"
-assert_eq "$(cat "$ROOT/fetch-log")|$(cat "$ROOT/policy-log")" 'native|' "native publication never asks GitHub policy"
 
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

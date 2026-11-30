@@ -199,7 +199,7 @@ if [[ "${1:-}" != path && "${1:-}" != exists && -f "$GITHUB_REPO_LIB" && -f "$GI
   # shellcheck source=../../github/scripts/lib/repo-settings.sh
   source "$GITHUB_SETTINGS_LIB"
 fi
-if [[ "${1:-}" != path && "${1:-}" != exists ]] && ! declare -F kendex_github_lane_origin >/dev/null; then
+if [[ "${1:-}" != path && "${1:-}" != exists ]] && ! declare -F kendex_github_origin_candidate >/dev/null; then
   # shellcheck source=lib/gh-origin.sh
   source "$SCRIPT_DIR/lib/gh-origin.sh"
 fi
@@ -515,7 +515,6 @@ release_item_branches() { # ITEM
 # unasked, inherited (no github skill: gh reads the caller's environment) or
 # selected.
 GITHUB_READ_AUTH=unasked
-GITHUB_READ_AUTH_ERROR=""
 GITHUB_ANSWER=""
 GITHUB_ORIGIN_STATUS=""
 GITHUB_ORIGIN_HOST=""
@@ -571,16 +570,11 @@ github_enterprise_selected() ( # HOST
 # of an unreadable origin according to the operation's own proof contract.
 github_ownership_repo() {
   if [[ -z "$GITHUB_ORIGIN_STATUS" ]]; then
-    local candidate="" host="" rc=0 lane=0
-    if declare -F kendex_github_lane_auth >/dev/null 2>&1 && kendex_github_lane_auth; then
-      lane=1
-      candidate="$(kendex_github_lane_origin "$PROJECT_ROOT" 2>&1)" || rc=$?
-    else
-      candidate="$(kendex_github_origin_candidate "$PROJECT_ROOT" configured 2>&1)" || rc=$?
-    fi
+    local candidate="" host="" rc=0
+    candidate="$(kendex_github_origin_candidate "$PROJECT_ROOT" configured 2>&1)" || rc=$?
     if [[ "$rc" == 0 ]]; then
       host="${candidate%%/*}"
-      if [[ "$lane" == 0 ]] && ! kendex_github_cloud_host "$host"; then
+      if ! kendex_github_cloud_host "$host"; then
         GITHUB_ORIGIN_ERROR="$(github_enterprise_selected "$host" 2>&1)" || rc=$?
       fi
     elif [[ "$rc" == 2 ]]; then
@@ -596,10 +590,9 @@ github_ownership_repo() {
 }
 
 github_read_auth() {
-  local err_file="" state="" fallback=none selected=1
+  local err_file="" state="" fallback=none
   [[ "$GITHUB_READ_AUTH" == unasked ]] || return 0
   if [[ "$BASH_SUBSHELL" -gt 0 ]]; then
-    GITHUB_READ_AUTH_ERROR='the GitHub read credential was asked for in a subshell'
     worktree_message github-auth-subshell "${FUNCNAME[*]:1}" "Error: a GitHub read chose its credential inside a subshell, which forgets the choice; the reader must run in the script's own shell." >&2
     return 1
   fi
@@ -607,22 +600,9 @@ github_read_auth() {
   kendex_github_cloud_host "$GITHUB_ORIGIN_HOST" || return 0
   declare -F kendex_github_sanitize_gh_env >/dev/null 2>&1 || return 0
   if ! err_file="$(mktemp "${TMPDIR:-/tmp}/worktree-github-auth.XXXXXX")"; then
-    state="$(github_read_select)" || selected=0
-  else
-    state="$(github_read_select 2>"$err_file")" || selected=0
-  fi
-  if [[ "$selected" -eq 0 ]]; then
-    if kendex_github_lane_auth; then
-      GITHUB_READ_AUTH_ERROR='the GitHub read credential was refused'
-      if [[ -s "$err_file" ]]; then
-        IFS= read -r GITHUB_READ_AUTH_ERROR <"$err_file" || true
-      fi
-      [[ -z "$err_file" ]] || rm -f -- "${err_file:?}"
-      worktree_message github-auth-refused "$GITHUB_ORIGIN_REPO" "$GITHUB_READ_AUTH_ERROR" >&2
-      GITHUB_READ_AUTH=unasked
-      return 1
-    fi
-    [[ -z "$err_file" ]] || rm -f -- "${err_file:?}"
+    state="$(github_read_select)" || return 0
+  elif ! state="$(github_read_select 2>"$err_file")"; then
+    rm -f -- "${err_file:?}"
     return 0
   fi
   # Each line is NAME=VALUE, the value printf %q quoted, as eval reads it.
@@ -643,7 +623,7 @@ github_read_select() {
   kendex_github_apply_selected_auth_token user >/dev/null 2>&1 || true
   # Set by the sanitizer below alone, never by whoever launched this script.
   unset KENDEX_GITHUB_AUTH_FALLBACK
-  kendex_github_sanitize_gh_env >/dev/null || return 1
+  kendex_github_sanitize_gh_env >/dev/null
   printf 'fallback=%q\n' "${KENDEX_GITHUB_AUTH_FALLBACK:-none}"
   [[ -z "${GH_TOKEN+x}" ]] || printf 'GITHUB_READ_GH_TOKEN=%q\n' "$GH_TOKEN"
   [[ -z "${GITHUB_TOKEN+x}" ]] || printf 'GITHUB_READ_GITHUB_TOKEN=%q\n' "$GITHUB_TOKEN"
@@ -1662,18 +1642,13 @@ resolve_default_branch() { # [optional]
     github_ownership_repo || origin_status=$?
     case "$origin_status" in
       0)
-        github_read_auth || return 1
+        github_read_auth
         answer="$(github_read worktree_github_default_branch 2>&1)" || rc=$?
         [[ "$rc" != 0 ]] || { DEFAULT_BRANCH="$answer"; return 0; }
         ;;
       2) rc=2; answer="$GITHUB_ORIGIN_ERROR" ;;
     esac
     if [[ "$rc" != 0 && "$rc" != 3 ]]; then
-      if kendex_github_lane_auth; then
-        worktree_message default-branch-unreadable "$PROJECT_ROOT" "Error: GitHub did not name the confined lane's default branch." >&2
-        sed 's/^/  /' <<<"$answer" >&2
-        return 1
-      fi
       worktree_message default-branch-unreadable "$PROJECT_ROOT" "Warning: GitHub did not name the repository's default branch; git's record of origin's HEAD answers. Set WORKTREE_DEFAULT_BRANCH to name it." >&2
       sed 's/^/  /' <<<"$answer" >&2
     fi
@@ -2416,7 +2391,7 @@ merged_pr_for_branch() {
     GITHUB_ANSWER='branch has no local tip to compare a merged pull request against'
     return 2
   fi
-  github_read_auth || { GITHUB_ANSWER="$GITHUB_READ_AUTH_ERROR"; return 2; }
+  github_read_auth || { GITHUB_ANSWER='the GitHub read credential was asked for in a subshell'; return 2; }
   # A fork inspection branch is named fork-pr-<n> (see resolve_pr_head), and
   # GitHub files that PR under the contributor's head name, so a --head query
   # can never find it. The number in the name is the lookup key instead.
@@ -2522,7 +2497,7 @@ merged_fork_pr_at_tip() {
 # that could not answer, never an answer of "not merged".
 merge_commit_for_pr() { # PR
   local pr="$1" err_file="" oid="" detail="" rc=0
-  github_read_auth || { GITHUB_ANSWER="$GITHUB_READ_AUTH_ERROR"; return 2; }
+  github_read_auth || { GITHUB_ANSWER='the GitHub read credential was asked for in a subshell'; return 2; }
   if ! err_file="$(mktemp "${TMPDIR:-/tmp}/worktree-merge-commit.XXXXXX")"; then
     GITHUB_ANSWER='could not create a scratch file for the gh diagnostic'
     return 2
@@ -5168,8 +5143,7 @@ case "${1:-}" in
     echo "{\"uncommitted\": $UNCOMMITTED, \"unpushed\": $UNPUSHED, \"unpushed_commits\": ${UNPUSHED_LIST:-[]}}"
     ;;
 
-  push|push-preflight)
-    publication_action="$1"
+  push)
     shift || true
     # ${1+"$@"}: under Bash 3.2 with set -u, "$@" with no positional
     # parameters left is an unbound-variable error, and `push` with no
@@ -5193,19 +5167,6 @@ case "${1:-}" in
     if ! require_registered_project_worktree "$WT_PATH" "push it"; then
       exit 1
     fi
-    REMOTE="${BOT_REMOTE_NAME:-origin}"
-    [[ "$BASE_DELIVERY" != true ]] || REMOTE=origin
-    if declare -F kendex_github_lane_auth >/dev/null 2>&1 && kendex_github_lane_auth; then
-      if [[ "$REMOTE" != origin ]]; then
-        echo 'github-lane-auth: refused=publication-remote-not-origin' >&2
-        exit 1
-      fi
-      origin_status=0
-      kendex_github_lane_origin "$PROJECT_ROOT" "$WT_PATH" >/dev/null || origin_status=$?
-      [[ "$origin_status" -le 1 ]] || exit 1
-    fi
-    # A managed retry uses this same selection before its remote settlement.
-    [[ "$publication_action" != push-preflight ]] || exit 0
     PUSH_CHECKOUT_MODE="$(worktree_checkout_mode "$WT_PATH")" || exit 1
     if [[ -n "$PUSH_CANDIDATE_HEAD" && "$PUSH_CHECKOUT_MODE" == claim ]]; then
       worktree_message push-candidate-checkout "$WT_PATH" "Materialize the item checkout before candidate publication." >&2
@@ -5228,6 +5189,8 @@ case "${1:-}" in
       resolve_default_branch || exit 1
     fi
 
+    REMOTE="${BOT_REMOTE_NAME:-origin}"
+    [[ "$BASE_DELIVERY" != true ]] || REMOTE=origin
     if ! git -C "$WT_PATH" remote get-url "$REMOTE" >/dev/null 2>&1; then
       worktree_message push-remote-fallback "$REMOTE" "Warning: Remote '$REMOTE' not found, falling back to origin" >&2
       REMOTE="origin"
@@ -5312,12 +5275,7 @@ case "${1:-}" in
             exit 1
           fi
         fi
-        # Measure the topic against the fetched ref, with the origin policy
-        # bound to the checkout that supplied the fetch configuration.
-        if ! base_reading "$WT_PATH" "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH" "$PROJECT_ROOT"; then
-          worktree_message push-base-policy-unreadable "origin/$DEFAULT_BRANCH" "Error: Could not determine the merge policy for origin/$DEFAULT_BRANCH." >&2
-          exit 1
-        fi
+        base_reading "$WT_PATH" "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"
         if [[ -n "$PUSH_CANDIDATE_HEAD" ]]; then
           CANDIDATE_BASE_NOW="$(git -C "$WT_PATH" rev-parse --verify "origin/$DEFAULT_BRANCH")" || exit 1
           if [[ "$CANDIDATE_BASE_NOW" != "$PUSH_CANDIDATE_BASE" || "$BASE_READING" != contained ]]; then
