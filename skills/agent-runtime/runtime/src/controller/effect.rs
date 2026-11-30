@@ -1945,6 +1945,7 @@ fn publish(
         pid: identity.identity().pid as u64,
         start: identity.identity().start.clone(),
     })?;
+    operation.read_receipt_with(Some((pane, identity.identity())))?;
     // The whole recorded set is consumed. The predecessor's handles the
     // retirement added are discharged first: its identity by this run's
     // read, its window by the close made in this run or now. The runner's
@@ -2025,15 +2026,18 @@ fn publish(
                 ..Wire::default()
             }))
         }
-        Err(operation) => Ok(unconfirmed_after_retirement(
-            *operation,
-            opened,
-            Some(identity.identity()),
-            session_id,
-            "predecessor-window-unread",
-            by,
-            json!({"predecessor_window": window_word}),
-        )),
+        Err(mut operation) => {
+            let note = operation.publication_note();
+            Ok(unconfirmed_after_retirement(
+                *operation,
+                opened,
+                Some(identity.identity()),
+                session_id,
+                &note,
+                by,
+                json!({"predecessor_window": window_word}),
+            ))
+        }
     }
 }
 

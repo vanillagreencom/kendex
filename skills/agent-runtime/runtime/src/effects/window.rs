@@ -487,25 +487,52 @@ impl Operation<'_> {
     /// before the judge read an identity reads the receipt here, so no
     /// terminal settles over an unread receipt.
     pub fn read_receipt(&mut self) -> Result<()> {
+        self.read_receipt_with(None)
+    }
+
+    pub(crate) fn read_receipt_with(&mut self, runner: Option<(&Pane, &Identity)>) -> Result<()> {
         if !self.obligations.stands(&Obligation::Receipt) {
             return Ok(());
         }
         match receipt::read(&self.receipt_path(), &self.intent_id) {
+            Ok(receipt::Reading::Present(r)) if runner.is_some_and(|(p, _)| p.id != r.pane) => {
+                let cause = "pane-mismatch";
+                return self.discharge(Discharge::Receipt(ReceiptEnd::Invalid { cause }));
+            }
             Ok(receipt::Reading::Present(registered)) => {
+                let pid = registered.pid;
+                let unaccounted = !self.obligations.names_pid(pid);
+                if let Some((pane, runner)) = runner.filter(|_| unaccounted) {
+                    // The launch file execs in the pane's root, which can wait for the harness.
+                    let cause = match host::pane_fields(&pane.server, &pane.id) {
+                        Reading::Live(fields) if fields.pid != pid => None,
+                        Reading::Live(_) => {
+                            let foreground = observe::foreground(pid, &|_| false, Some(runner));
+                            if matches!(foreground, ProcessReading::Harness { .. }) {
+                                return self.discharge(Discharge::Receipt(ReceiptEnd::Read));
+                            }
+                            if let ProcessReading::Unread { cause } = foreground {
+                                Some(cause)
+                            } else {
+                                Some("foreground-changed")
+                            }
+                        }
+                        Reading::Unreadable { cause } => Some(cause),
+                        Reading::Gone => Some("pane-gone"),
+                    };
+                    if let Some(cause) = cause {
+                        return self.discharge(Discharge::Receipt(ReceiptEnd::Unproven { cause }));
+                    }
+                }
                 self.obligations
                     .discharge(Discharge::Receipt(ReceiptEnd::Read));
-                if !self.obligations.names_pid(registered.pid) {
+                if unaccounted {
                     let role = self.principal_role();
-                    self.obligations.add(
-                        Obligation::Pid {
-                            pid: registered.pid,
-                        },
-                        role,
-                        self.harness,
-                    );
+                    self.obligations
+                        .add(Obligation::Pid { pid }, role, self.harness);
                     self.obligations.discharge(Discharge::Pid {
-                        pid: registered.pid,
-                        read: process::identity(registered.pid),
+                        pid,
+                        read: process::identity(pid),
                     });
                 }
             }
@@ -944,6 +971,81 @@ impl Operation<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_start_reconciles_a_receipted_runner_at_identity_read() {
+        use crate::controller::{effect, run, transition};
+        use crate::effects::testing::run as engine_run;
+        use crate::settings::{self as config, HARNESS_BINARIES_KEY};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let private = host::Private::start(&root);
+        let server = &private.0;
+        let pane = "%0";
+        let runner = "printf '❯\u{a0} ready\\n'; exec /bin/sleep 60";
+        private.ask(&["respawn-pane", "-k", "-t", pane, runner]);
+        let runner = host::pane_fields(server, pane).map(|fields| process::identity(fields.pid));
+        let Reading::Live(Reading::Live(identity)) = runner else {
+            panic!("the runner's process is live: {runner:?}");
+        };
+        let read = &[];
+        let keys = config::Keys { read, load: &[] };
+        let binaries = [(HARNESS_BINARIES_KEY.into(), "claude=/bin/sleep".into())];
+        let values = config::layered(&root, &binaries, false, &keys).unwrap();
+        let settings = effect::Settings {
+            engine: &config::EngineSettings::read(&values),
+            launch: &config::LaunchSettings::read(&values),
+            controller: &config::ControllerSettings::read(&values),
+            inherited: Default::default(),
+            opener: |_, _| Default::default(),
+            opener_session: |_| Ok(None),
+        };
+        let path = crate::record::fleet_path(&root);
+        let env = crate::journal::Env::system().unwrap();
+        let clock = &crate::clock::SystemClock;
+        let mail = root.join("lane-mail");
+        let mut engine = engine_run(&path, settings.engine, &env, &root, mail, clock);
+        engine.outcome_arm = transition::outcome_arm;
+        let run = effect::Run {
+            engine,
+            settings: &settings,
+            companion: |_| unreachable!(),
+        };
+        let id = "start-controller:overseer:3:1-1";
+        let fleet = json!({
+            "controller": {"generation": 3, "pending": {"harness": "claude", "cwd": root}},
+            "intents": [{
+                "id": id, "op": "start-controller", "target": "overseer:3", "outcome": "unconfirmed",
+                "created_at": "2026-01-29T15:20:00Z",
+                "phase": {
+                    "phase": "identity-read", "pane": pane, "since_ms": 0, "home": root,
+                    "server": server.pid, "server_start": server.start, "socket": server.socket,
+                    "pid": identity.pid, "start": identity.start,
+                },
+                "obligations": {"standing": [
+                    {"kind": "receipt", "role": "runner"},
+                    {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
+                    {"kind": "process", "pid": identity.pid, "start": identity.start, "role": "runner"},
+                ]},
+            }],
+        });
+        std::fs::write(&path, fleet.to_string()).unwrap();
+        let receipt = crate::record::receipt_path(&root, id);
+        std::fs::create_dir(receipt.parent().unwrap()).unwrap();
+        std::fs::write(&receipt, json!({
+            "intent": id, "pane": pane, "pid": identity.pid, "written_at": "2026-01-29T15:20:00Z",
+        }).to_string()).unwrap();
+
+        let intent = run::reconcile_intent(&run, id).unwrap().intent;
+        assert_eq!(intent.outcome, crate::protocol::Outcome::Confirmed);
+        let obligations = intent.obligations.unwrap();
+        let receipt_read = |row: &crate::intent::Discharged| {
+            row.by == "receipt-read" && row.obligation == Obligation::Receipt
+        };
+        assert!(obligations.discharged.iter().any(receipt_read));
+        assert_eq!(process::identity(identity.pid), Reading::Live(identity));
+    }
 
     /// The session's idle shell, its window beside the runner's, is closed
     /// at the publication only while it stands alone in its window at its

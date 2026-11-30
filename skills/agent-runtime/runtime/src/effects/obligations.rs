@@ -29,7 +29,7 @@ use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::{EffectOp, Obligation, ObligationRecord, OpenedPane, Phase, Role};
 
-use super::{pid_value, predecessor_identity};
+use super::{Operation, pid_value, predecessor_identity};
 
 /// A pane by exact id on the server identity that holds it, pid and tmux
 /// start. A lane record the shell launcher wrote names the server by pid
@@ -147,6 +147,7 @@ pub(super) enum ReceiptEnd {
     Absent,
     Read,
     Invalid { cause: &'static str },
+    Unproven { cause: &'static str },
 }
 
 /// An obligation of the set as it stands, by its key `K`: the one argument an
@@ -231,6 +232,7 @@ impl Discharge {
 pub(super) struct Obligations {
     record: ObligationRecord,
     held: Vec<String>,
+    blocker: Option<Box<crate::intent::Held>>,
 }
 
 /// Every obligation discharged. Made only by [`Obligations::settled`] and
@@ -269,6 +271,7 @@ impl Obligations {
                 revision: 0,
             },
             held: Vec::new(),
+            blocker: None,
         }
     }
 
@@ -289,6 +292,7 @@ impl Obligations {
         Ok(Some(Obligations {
             record,
             held: Vec::new(),
+            blocker: None,
         }))
     }
 
@@ -763,6 +767,7 @@ impl Obligations {
                 ReceiptEnd::Absent => Ok("receipt-absent".to_owned()),
                 ReceiptEnd::Read => Ok("receipt-read".to_owned()),
                 ReceiptEnd::Invalid { cause } => Err(format!("receipt-invalid:{cause}")),
+                ReceiptEnd::Unproven { cause } => Err(format!("receipt-launcher-unread:{cause}")),
             },
             Discharge::Job { end, .. } => match end {
                 JobEnd::UnitGone => Ok("unit-gone".to_owned()),
@@ -807,11 +812,12 @@ impl Obligations {
         handles: impl IntoIterator<Item = Obligation>,
     ) -> std::result::Result<Settled, Obligations> {
         let handles: Vec<Obligation> = handles.into_iter().collect();
-        if self
-            .record
-            .standing_obligations()
-            .any(|o| !handles.contains(o))
+        let standing = &self.record.standing;
+        if let Some(held) = standing
+            .iter()
+            .find(|held| !handles.contains(&held.obligation))
         {
+            self.blocker = Some(Box::new(held.clone()));
             return Err(self);
         }
         for handle in handles {
@@ -856,6 +862,19 @@ impl Obligations {
     /// The revision the store assigned the set at its last write, mirrored.
     pub(super) fn set_revision(&mut self, revision: u64) {
         self.record.revision = revision;
+    }
+}
+
+impl Operation<'_> {
+    /// The note from this publication attempt's first blocking obligation.
+    pub(crate) fn publication_note(&mut self) -> String {
+        let held = self.obligations.blocker.take().unwrap();
+        let kind = &observation_value(&held.obligation)["kind"];
+        match (kind.as_str().unwrap(), held.role) {
+            ("receipt", _) => "receipt-unread".to_owned(),
+            ("pane", Some(Role::Predecessor)) => "predecessor-window-unread".to_owned(),
+            (kind, _) => format!("{kind}-standing"),
+        }
     }
 }
 
@@ -1722,6 +1741,7 @@ mod tests {
             .clone()
             .publish([runner_pane.clone(), runner.clone()])
             .expect_err("the predecessor's window and the receipt stand");
+        assert_eq!(held.blocker.as_deref(), held.record.standing.first());
         // A failed publication discharges nothing: the runner's own handles
         // stand too, consumed only by one that settles.
         assert_eq!(
