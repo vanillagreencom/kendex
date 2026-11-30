@@ -24,6 +24,7 @@ use serde_json::{Map, Value};
 use agent_runtime::accounts::{self, walk};
 use agent_runtime::clock;
 use agent_runtime::controller::{self, views::MarkKind};
+use agent_runtime::effects::HerdrReceipt;
 use agent_runtime::error::{Error, Result};
 use agent_runtime::harness::{self, Harness};
 use agent_runtime::host::{self, Close, PaneFields};
@@ -1496,6 +1497,29 @@ struct LaunchRecord<P = RecordedTarget, F = LaunchFields> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct HerdrOpening {
+    core: host::HerdrCore,
+    attempt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "host", rename_all = "kebab-case")]
+enum PendingTarget {
+    HerdrOpening(HerdrOpening),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum SavedTarget {
+    Open(RecordedTarget),
+    Pending(PendingTarget),
+}
+
+type SavedLaunch = record::Loaded<LaunchRecord<SavedTarget>>;
+type OpenLaunch = (LaunchRecord, u64, Map<String, Value>);
+const HERDR_ATTEMPT_KEY: &str = "herdr_attempt";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "host", rename_all = "lowercase")]
 enum RecordedTarget {
     Tmux(host::Pane),
@@ -1602,26 +1626,214 @@ struct Inspection {
     screen_tail: Vec<String>,
 }
 
-fn read_record(path: &Path) -> Result<(LaunchRecord, u64, Map<String, Value>)> {
+fn saved_launch(path: &Path) -> Result<Option<SavedLaunch>> {
+    match record::read::<LaunchRecord<SavedTarget>>(path, &[RECORD_VERSION]) {
+        Err(Error::RecordVersion { found: 1, .. }) => Ok(record::read::<
+            LaunchRecord<host::RecordedPane>,
+        >(path, &[1])?
+        .map(|legacy| record::Loaded {
+            body: LaunchRecord {
+                pane: SavedTarget::Open(RecordedTarget::Tmux(legacy.body.pane.into_pane())),
+                fields: legacy.body.fields,
+            },
+            revision: legacy.revision,
+            extra: legacy.extra,
+        })),
+        result => result,
+    }
+}
+
+fn read_record(path: &Path) -> Result<OpenLaunch> {
     let missing = || Error::refused("record-missing", &[("path", &path.display().to_string())]);
-    let loaded = match record::read::<LaunchRecord>(path, &[RECORD_VERSION]) {
-        Ok(Some(loaded)) => loaded,
-        Ok(None) => return Err(missing()),
-        Err(Error::RecordVersion { found: 1, .. }) => {
-            let legacy = record::read::<LaunchRecord<host::RecordedPane>>(path, &[1])?
-                .ok_or_else(missing)?;
-            return Ok((
-                LaunchRecord {
-                    pane: RecordedTarget::Tmux(legacy.body.pane.into_pane()),
-                    fields: legacy.body.fields,
-                },
-                legacy.revision,
-                legacy.extra,
-            ));
+    let saved = saved_launch(path)?.ok_or_else(missing)?;
+    match saved.body.pane {
+        SavedTarget::Open(pane) => Ok((
+            LaunchRecord {
+                pane,
+                fields: saved.body.fields,
+            },
+            saved.revision,
+            saved.extra,
+        )),
+        SavedTarget::Pending(PendingTarget::HerdrOpening(opening)) => {
+            finish_herdr_launch(path, &opening, saved.revision, None)
         }
-        Err(error) => return Err(error),
+    }
+}
+
+fn launch_held(cause: &str) -> Error {
+    Error::refused("hc-launch-unconfirmed", &[("cause", cause)])
+}
+
+/// The revision alone cannot distinguish reservations after a file was
+/// removed and recreated. Check the attempt under the same record lock.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the standalone launch resolves only its own reservation under the existing record lock"
+)]
+fn settle_herdr_launch(
+    path: &Path,
+    opening: &HerdrOpening,
+    revision: u64,
+    opened: Option<&RecordedTarget>,
+) -> Result<()> {
+    let pending = serde_json::json!(PendingTarget::HerdrOpening(opening.clone()));
+    let final_pane = opened.map(|pane| serde_json::json!(pane));
+    record::locked(path, record::Locking::FLOCK, || {
+        let mut record = record::read_value(path)?.ok_or_else(|| launch_held("record-changed"))?;
+        if record[record::RECORD_VERSION_KEY] != RECORD_VERSION
+            || record[HERDR_ATTEMPT_KEY] != opening.attempt
+        {
+            return Err(launch_held("record-changed"));
+        }
+        if final_pane
+            .as_ref()
+            .is_some_and(|pane| *pane == record["pane"])
+        {
+            return Ok(());
+        }
+        if record[record::REVISION_KEY] != revision || record["pane"] != pending {
+            return Err(launch_held("record-changed"));
+        }
+        match final_pane {
+            Some(pane) => {
+                record["pane"] = pane;
+                record[record::REVISION_KEY] = Value::from(
+                    revision
+                        .checked_add(1)
+                        .ok_or_else(|| launch_held("record-revision-exhausted"))?,
+                );
+                record::replace_atomically(path, &record)
+            }
+            None => std::fs::remove_file(path)
+                .map_err(|error| Error::io("remove-refused-launch", path, error)),
+        }
+    })
+}
+
+fn opened_herdr_attempt(
+    path: &Path,
+    opening: &HerdrOpening,
+    acknowledged: Option<&host::HerdrTerminal>,
+) -> Result<Option<OpenLaunch>> {
+    let Some(saved) = saved_launch(path)? else {
+        return Ok(None);
     };
-    Ok((loaded.body, loaded.revision, loaded.extra))
+    if saved.extra.get(HERDR_ATTEMPT_KEY).and_then(Value::as_str) != Some(&opening.attempt) {
+        return Err(launch_held("record-changed"));
+    }
+    let SavedTarget::Open(pane) = saved.body.pane else {
+        return Ok(None);
+    };
+    let RecordedTarget::Herdr { terminal, .. } = &pane else {
+        return Err(launch_held("record-changed"));
+    };
+    if terminal.core != opening.core || acknowledged.is_some_and(|ack| ack != terminal) {
+        return Err(launch_held("record-changed"));
+    }
+    Ok(Some((
+        LaunchRecord {
+            pane,
+            fields: saved.body.fields,
+        },
+        saved.revision,
+        saved.extra,
+    )))
+}
+
+fn finish_herdr_launch(
+    path: &Path,
+    opening: &HerdrOpening,
+    revision: u64,
+    acknowledged: Option<&host::HerdrTerminal>,
+) -> Result<OpenLaunch> {
+    let receipt = HerdrReceipt::for_record(path, &opening.attempt)?;
+    let deadline = Instant::now() + host::HERDR_READ_TIMEOUT;
+    let address = loop {
+        if let Some(address) = receipt
+            .address()
+            .map_err(|error| launch_held(error.key()))?
+        {
+            break address;
+        }
+        // A concurrent reader can resolve this attempt and clear its receipt.
+        if let Some(opened) = opened_herdr_attempt(path, opening, acknowledged)? {
+            return Ok(opened);
+        }
+        if acknowledged.is_none() || Instant::now() >= deadline {
+            return Err(launch_held("receipt-missing"));
+        }
+        std::thread::sleep(TURN_POLL);
+    };
+    let terminal = host::HerdrTerminal {
+        core: opening.core.clone(),
+        address,
+    };
+    if acknowledged.is_some_and(|ack| ack != &terminal) {
+        return Err(launch_held("receipt-terminal-mismatch"));
+    }
+    let original = terminal
+        .launch_identity(&opening.attempt)
+        .map_err(|error| launch_held(error.key()))?;
+    let opened = RecordedTarget::Herdr { terminal, original };
+    settle_herdr_launch(path, opening, revision, Some(&opened))?;
+    receipt.remove();
+    opened_herdr_attempt(path, opening, acknowledged)?.ok_or_else(|| launch_held("record-changed"))
+}
+
+fn start_herdr(
+    path: &Path,
+    command: &launch::LaunchCommand,
+    fields: LaunchFields,
+) -> Result<LaunchRecord> {
+    if record::read_value(path)?.is_some() {
+        return Err(Error::refused(
+            "record-exists",
+            &[("path", &path.display().to_string())],
+        ));
+    }
+    let (core, argv) = agent_runtime::effects::prepare::herdr_launch(command)?;
+    let opening = HerdrOpening {
+        core,
+        attempt: Env::system()?.round_id(),
+    };
+    let receipt = HerdrReceipt::for_record(path, &opening.attempt)?;
+    let argv = receipt.argv(argv)?;
+    let mut revision = None;
+    let pending = LaunchRecord {
+        pane: PendingTarget::HerdrOpening(opening.clone()),
+        fields,
+    };
+    let extra = Map::from_iter([(
+        HERDR_ATTEMPT_KEY.to_owned(),
+        Value::from(opening.attempt.clone()),
+    )]);
+    let run = opening
+        .core
+        .run_guarded(&pending.fields.intent.cwd, &argv, || {
+            receipt.arm()?;
+            revision = Some(record::write(
+                path,
+                RECORD_VERSION,
+                &pending,
+                &extra,
+                Expect::Absent,
+            )?);
+            Ok(())
+        });
+    match (run, revision) {
+        (Ok(terminal), Some(revision)) => {
+            Ok(finish_herdr_launch(path, &opening, revision, Some(&terminal))?.0)
+        }
+        (Err(error), Some(revision)) if error.key() == "hc-launch-refused" => {
+            settle_herdr_launch(path, &opening, revision, None)?;
+            receipt.remove();
+            Err(error)
+        }
+        (Err(error), Some(_)) => Err(launch_held(error.key())),
+        (Err(error), None) => Err(error),
+        (Ok(_), None) => unreachable!("the host reserved the record before opening"),
+    }
 }
 
 fn write_record(
@@ -2632,6 +2844,15 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             session,
             window_name,
         } => {
+            // A pending Herdr attempt owns its path even if the caller's
+            // settings changed. The ordinary launch arms still decide
+            // existing-file failures, including the legacy tmux unwind.
+            if record::read_value(&record_path).is_ok_and(|value| {
+                value.is_some_and(|value| value["pane"]["host"] == "herdr-opening")
+            }) {
+                let (record, _, _) = read_record(&record_path)?;
+                return Ok(serde_json::to_value(&record).unwrap_or_default());
+            }
             let text =
                 std::fs::read_to_string(&intent).map_err(|e| Error::io("read", &intent, e))?;
             let mut intent: LaunchIntent =
@@ -2692,34 +2913,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 stopped: None,
             };
             if terminal_host == settings::LaunchHost::Herdr {
-                if record::read_value(&record_path)?.is_some() {
-                    return Err(Error::refused(
-                        "record-exists",
-                        &[("path", &record_path.display().to_string())],
-                    ));
-                }
-                let (core, argv) = agent_runtime::effects::prepare::herdr_launch(&command)?;
-                let (terminal, original) = core.run_guarded(&fields.intent.cwd, &argv)?;
-                let rec = LaunchRecord {
-                    pane: RecordedTarget::Herdr { terminal, original },
-                    fields,
-                };
-                if let Err(error) = write_record(&record_path, &rec, &Map::new(), Expect::Absent) {
-                    let RecordedTarget::Herdr { terminal, original } = &rec.pane else {
-                        unreachable!()
-                    };
-                    return Err(match terminal.stop(original) {
-                        Ok(()) => error,
-                        Err(close) => Error::refused(
-                            "launch-window-unclosed",
-                            &[
-                                ("cause", error.key()),
-                                ("close", close.key()),
-                                ("terminal", rec.pane.id()),
-                            ],
-                        ),
-                    });
-                }
+                let rec = start_herdr(&record_path, &command, fields)?;
                 return Ok(serde_json::to_value(&rec).unwrap_or_default());
             }
             let session = session.ok_or_else(|| Error::refused("tmux-session-missing", &[]))?;

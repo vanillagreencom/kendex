@@ -21,6 +21,7 @@ use crate::launch::{LaunchCommand, shell_quote};
 use serde::Deserialize;
 
 use crate::error::Result;
+use crate::{host, record};
 
 /// The receipt a pane wrote, validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,18 +60,8 @@ struct Wire {
 
 /// Read and validate the receipt at `path` for `intent_id`.
 pub(super) fn read(path: &Path, intent_id: &str) -> Result<Reading> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Reading::Absent),
-        Err(e) => {
-            return Err(crate::Error::refused(
-                "receipt-unreadable",
-                &[
-                    ("path", &path.display().to_string()),
-                    ("cause", &e.to_string()),
-                ],
-            ));
-        }
+    let Some(bytes) = read_bytes(path)? else {
+        return Ok(Reading::Absent);
     };
     let Ok(wire) = serde_json::from_slice::<Wire>(&bytes) else {
         return Ok(Reading::Invalid {
@@ -102,6 +93,20 @@ pub(super) fn read(path: &Path, intent_id: &str) -> Result<Reading> {
         pid,
         written_at: wire.written_at,
     }))
+}
+
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(crate::Error::refused(
+            "receipt-unreadable",
+            &[
+                ("path", &path.display().to_string()),
+                ("cause", &e.to_string()),
+            ],
+        )),
+    }
 }
 
 /// tmux's pane id form, `%` then digits.
@@ -142,16 +147,14 @@ fn launch_path(receipt: &Path) -> PathBuf {
 /// bytes of one line and drops the rest, and a confined command's line runs
 /// past that. The typed line is short whatever the command.
 pub(super) fn launch_line(path: &Path, intent_id: &str, command: &LaunchCommand) -> Result<String> {
-    let receipt = path.display().to_string();
-    let temp = format!("{receipt}.tmp");
     let script = format!(
-        "printf '{{\"intent\":\"%s\",\"pane\":\"%s\",\"pid\":%s,\"written_at\":\"%s\"}}\\n' \
-         {id} \"$TMUX_PANE\" \"$$\" \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > {temp} \
-         && mv {temp} {receipt} && {line}\n",
-        id = shell_quote(intent_id),
-        temp = shell_quote(&temp),
-        receipt = shell_quote(&receipt),
-        line = command.shell_line(),
+        "{} && {}\n",
+        receipt_line(
+            &path.display().to_string(),
+            &shell_quote(intent_id),
+            "\"$TMUX_PANE\""
+        ),
+        command.shell_line(),
     );
     let file = launch_path(path);
     fs::write(&file, script).map_err(|e| crate::Error::io("write-launch", &file, e))?;
@@ -159,6 +162,84 @@ pub(super) fn launch_line(path: &Path, intent_id: &str, command: &LaunchCommand)
         "exec /bin/sh {}",
         shell_quote(&file.display().to_string())
     ))
+}
+
+fn receipt_line(path: &str, intent: &str, pane: &str) -> String {
+    let temp = shell_quote(&format!("{path}.tmp"));
+    let receipt = shell_quote(path);
+    format!(
+        "printf '{{\"intent\":\"%s\",\"pane\":\"%s\",\"pid\":%s,\"written_at\":\"%s\"}}\\n' \
+         {intent} {pane} \"$$\" \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > {temp} && mv {temp} {receipt}"
+    )
+}
+
+/// The first-start command of a reserved Herdr attempt writes the launch
+/// receipt with the local terminal address assigned by its core.
+pub struct HerdrReceipt {
+    path: PathBuf,
+    attempt: String,
+}
+
+impl HerdrReceipt {
+    pub fn for_record(record: &Path, attempt: &str) -> Result<Self> {
+        // Env::round_id produces two decimal values. A stored id must not
+        // let a record select a receipt outside its own directory.
+        let valid = attempt.split_once('-').is_some_and(|(time, nonce)| {
+            [time, nonce]
+                .iter()
+                .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !valid {
+            return Err(crate::Error::refused("receipt-intent-invalid", &[]));
+        }
+        let path = std::path::absolute(record)
+            .map_err(|e| crate::Error::io("resolve-receipt", record, e))?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| crate::Error::refused("receipt-path-invalid", &[]))?;
+        Ok(Self {
+            path: record::receipt_path(dir, attempt),
+            attempt: attempt.to_owned(),
+        })
+    }
+
+    pub fn argv(&self, argv: [String; 3]) -> Result<Vec<String>> {
+        let path = self
+            .path
+            .to_str()
+            .ok_or_else(|| crate::Error::refused("receipt-path-invalid", &[]))?;
+        let line = receipt_line(path, "\"$1\"", "\"${HC_TERMINAL_ID:?}\"");
+        Ok([
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("(umask 077 && {line}) && shift && exec \"$@\""),
+            host::HERDR_RECEIPT_ARG0.into(),
+            self.attempt.clone(),
+        ]
+        .into_iter()
+        .chain(argv)
+        .collect())
+    }
+
+    pub fn arm(&self) -> Result<()> {
+        arm(&self.path)
+    }
+
+    pub fn address(&self) -> Result<Option<host::HerdrAddress>> {
+        let Some(bytes) = read_bytes(&self.path)? else {
+            return Ok(None);
+        };
+        let wire: Wire = serde_json::from_slice(&bytes)
+            .map_err(|_| crate::Error::refused("receipt-invalid", &[]))?;
+        if wire.intent != self.attempt || !u32::try_from(wire.pid).is_ok_and(|pid| pid > 0) {
+            return Err(crate::Error::refused("receipt-invalid", &[]));
+        }
+        Ok(Some(host::HerdrAddress::try_from(wire.pane)?))
+    }
+
+    pub fn remove(&self) {
+        remove(&self.path);
+    }
 }
 
 /// Remove the receipt and its launch file once its intent is closed. Best

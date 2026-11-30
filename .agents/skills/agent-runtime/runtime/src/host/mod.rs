@@ -30,9 +30,10 @@ mod herdr {
 
     const GENERATION: u32 = 1;
     const MINIMUM_VERSION: &str = "0.1.21";
-    const READ_TIMEOUT: Duration = Duration::from_secs(10);
+    pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
     pub const MANAGED_VAR: &str = "AGENT_RUNTIME_MANAGED";
     pub const TERMINAL_VAR: &str = "AGENT_RUNTIME_TERMINAL";
+    pub(crate) const RECEIPT_ARG0: &str = "kendex-launch-receipt";
 
     /// Herdr documents the core id as permanent until its state is wiped.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +84,8 @@ mod herdr {
         pub pid: Option<u32>,
         pub foreground: Option<Foreground>,
         pub labels: BTreeMap<String, String>,
+        #[serde(default)]
+        argv: Vec<String>,
         state: State,
         reason: Option<String>,
         exit_code: Option<i32>,
@@ -161,11 +164,17 @@ mod herdr {
 
         /// Start the configured guarded program explicitly. The guard sees
         /// the mark on every recovery and the first-start word only here.
-        pub fn run_guarded(&self, cwd: &Path, argv: &[String]) -> Result<(TerminalRef, Identity)> {
+        pub fn run_guarded(
+            &self,
+            cwd: &Path,
+            argv: &[String],
+            reserve: impl FnOnce() -> Result<()>,
+        ) -> Result<TerminalRef> {
             with_connection(Some(self), |rpc, core| {
                 let mut entry = guarded_entry(rpc, &core)?;
                 entry.extend(["--first-start".to_owned(), "--".to_owned()]);
                 entry.extend_from_slice(argv);
+                reserve()?;
                 let detail: Detail = rpc.call(
                     "terminal.run",
                     json!({
@@ -173,25 +182,40 @@ mod herdr {
                         "no_notify": true, "env": {MANAGED_VAR: "1"},
                     }),
                 )?;
-                let terminal = TerminalRef {
+                Ok(TerminalRef {
                     core,
-                    address: detail.address.clone(),
-                };
-                let pid = detail
-                    .pid
-                    .filter(|pid| detail.program(*pid) == Program::Live);
-                match pid.map(process::identity) {
-                    Some(Reading::Live(original)) => Ok((terminal, original)),
-                    Some(Reading::Gone | Reading::Unreadable { .. }) | None => Err(Error::refused(
-                        "hc-launch-identity-unreadable",
-                        &[("terminal", terminal.address.as_str())],
-                    )),
-                }
+                    address: detail.address,
+                })
             })
         }
     }
 
     impl TerminalRef {
+        /// Recover a live original program. A kept terminal's replacement
+        /// uses the configured guard alone and no longer carries our argv.
+        pub fn launch_identity(&self, attempt: &str) -> Result<Identity> {
+            let unreadable = || {
+                Error::refused(
+                    "hc-launch-identity-unreadable",
+                    &[("terminal", self.address.as_str())],
+                )
+            };
+            with_connection(Some(&self.core), |rpc, _| {
+                let first = self.detail_on(rpc)?;
+                let pid = first.launch_pid(attempt).ok_or_else(unreadable)?;
+                let Reading::Live(id) = process::identity(pid) else {
+                    return Err(unreadable());
+                };
+                let second = self.detail_on(rpc)?;
+                if second.launch_pid(attempt) == Some(pid)
+                    && matches!(process::still_runs(&id), Reading::Live(_))
+                {
+                    Ok(id)
+                } else {
+                    Err(unreadable())
+                }
+            })
+        }
         pub fn detail(&self) -> Reading<Detail> {
             match with_connection(Some(&self.core), |rpc, _| self.detail_on(rpc)) {
                 Ok(detail) => Reading::Live(detail),
@@ -304,6 +328,24 @@ mod herdr {
                     rpc.call("terminal.read", json!({"terminal": self.address}))?;
                 Ok(screen.text)
             })
+        }
+    }
+
+    impl Detail {
+        fn launch_pid(&self, attempt: &str) -> Option<u32> {
+            let start = self.argv.iter().position(|word| word == "--first-start")?;
+            let [_, separator, shell, flag, _script, argv0, key, ..] = &self.argv[start..] else {
+                return None;
+            };
+            if separator != "--"
+                || shell != "/bin/sh"
+                || flag != "-c"
+                || argv0 != RECEIPT_ARG0
+                || key != attempt
+            {
+                return None;
+            }
+            self.pid.filter(|pid| self.program(*pid) == Program::Live)
         }
     }
 
@@ -536,6 +578,12 @@ mod herdr {
                 (None, Some(error)) => {
                     let key = match (method, error["data"]["kind"].as_str()) {
                         ("terminal.get", Some("not_found")) => "hc-terminal-not-found",
+                        // These are rejected before the holder is asked.
+                        // A spawn failure can name an unacknowledged child.
+                        (
+                            "terminal.run",
+                            Some("invalid_params" | "name_taken" | "invalid_template" | "config"),
+                        ) => "hc-launch-refused",
                         ("terminal.send", Some("blocked")) => "hc-input-blocked",
                         ("terminal.send", Some("finished" | "unavailable" | "not_found")) => {
                             "hc-input-unsent"
@@ -749,10 +797,12 @@ mod herdr {
     }
 }
 
+pub(crate) use herdr::RECEIPT_ARG0 as HERDR_RECEIPT_ARG0;
 pub use herdr::{
     Address as HerdrAddress, Core as HerdrCore, Detail as HerdrDetail,
     Foreground as HerdrForeground, MANAGED_VAR as HERDR_MANAGED_VAR, Program as HerdrProgram,
-    TERMINAL_VAR as HERDR_TERMINAL_VAR, TerminalRef as HerdrTerminal,
+    READ_TIMEOUT as HERDR_READ_TIMEOUT, TERMINAL_VAR as HERDR_TERMINAL_VAR,
+    TerminalRef as HerdrTerminal,
 };
 
 #[cfg(test)]
