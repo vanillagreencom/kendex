@@ -562,11 +562,11 @@ unreadable_inputs
 git -C "$R" reset -q HEAD -- packaging/recipe.txt
 rm -f -- "$R/packaging/recipe.txt"
 
-echo "=== a staged skill runtime change runs that runtime's formatter ==="
+echo "=== a staged skill runtime change runs that runtime's Cargo checks ==="
 # A skill runtime is a Cargo project the workspace formatter never reads, and
 # Skill Tests refuses its formatting differences. Each row stages an edit to
 # its paths, with the render beside a skill source, and counts the runtime's
-# formatter calls and the workspace's. The table counts its own rows.
+# formatter and Clippy calls and the workspace's formatting calls.
 mkdir -p "$R/skills/demo/runtime/src" "$R/skills/demo/tests/rust"
 printf '[package]\nname = "demo-runtime"\n\n[[test]]\nname = "smoke"\npath = "../tests/rust/smoke.rs"\n' >"$R/skills/demo/runtime/Cargo.toml"
 printf 'fn first() {}\n' >"$R/skills/demo/runtime/src/lib.rs"
@@ -578,6 +578,7 @@ done
 git -C "$R" add -- skills/demo .agents/skills/demo
 git -C "$R" commit -qm 'test: skill runtime fixture'
 RUNTIME_FMT='fmt --check --manifest-path skills/demo/runtime/Cargo.toml'
+RUNTIME_CLIPPY='clippy --all-targets --locked --manifest-path skills/demo/runtime/Cargo.toml -- -D warnings'
 before=$((PASS + FAIL))
 while IFS='|' read -r label paths fail expected runtime_calls workspace_calls; do
   for path in $paths; do
@@ -592,12 +593,14 @@ while IFS='|' read -r label paths fail expected runtime_calls workspace_calls; d
   : >"$COMPILE_LOG"
   run_guard PATH="$R/fake-bin:$PATH" COMPILE_LOG="$COMPILE_LOG" FAIL_COMPILE="$fail"
   got_runtime=$(grep -cFx "cargo $RUNTIME_FMT" "$COMPILE_LOG" || :)
+  got_runtime_clippy=$(grep -cFx "cargo $RUNTIME_CLIPPY" "$COMPILE_LOG" || :)
+  got_skill_clippy=$(grep -cE '^cargo clippy .*--manifest-path skills/' "$COMPILE_LOG" || :)
   got_workspace=$(grep -cFx 'cargo fmt --check' "$COMPILE_LOG" || :)
   refused=0
   [[ "$OUT" != *'guard: cargo-fmt=skills/demo/runtime/Cargo.toml'* ]] || refused=1
   [ "$RC" -eq "$expected" ] && [ "$refused" -eq "$expected" ] \
     && [ "$got_runtime" -eq "$runtime_calls" ] && [ "$got_workspace" -eq "$workspace_calls" ] \
-    && ! grep -q 'clippy.*skills/' "$COMPILE_LOG" \
+    && [ "$got_runtime_clippy" -eq "$runtime_calls" ] && [ "$got_skill_clippy" -eq "$runtime_calls" ] \
     && ok "$label" || bad "$label" "rc=$RC out=$OUT calls=$(cat "$COMPILE_LOG")"
   git -C "$R" reset -q --hard HEAD
 done <<ROWS
@@ -605,7 +608,7 @@ an unformatted skill runtime source is refused, naming its manifest|skills/demo/
 a runtime manifest change alone formats that runtime|skills/demo/runtime/Cargo.toml||0|1|0
 a runtime's [[test]] target under tests/rust formats that runtime|skills/demo/tests/rust/smoke.rs||0|1|0
 a runtime's source and manifest format that runtime once|skills/demo/runtime/src/lib.rs skills/demo/runtime/Cargo.toml||0|1|0
-a skill change with no Rust input runs no formatter|skills/demo/scripts/demo.sh||0|0|0
+a skill change with no Rust input runs no Cargo check|skills/demo/scripts/demo.sh||0|0|0
 a crate and a runtime change format the workspace and the runtime|crates/core/src/lib.rs skills/demo/runtime/src/lib.rs||0|1|1
 ROWS
 [ "$((PASS + FAIL))" -gt "$before" ] || { echo "no row was asserted: the skill runtime formatter" >&2; exit 2; }

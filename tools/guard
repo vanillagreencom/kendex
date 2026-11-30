@@ -7,7 +7,8 @@
 # markers, md-type fails markdown its parser
 # cannot end, and md-refs keeps its references live. What is here is
 # what none of them ships.
-# Repository scans read the working tree. COMMIT_GUARDS_PRE_COMMIT_LOCAL_PATHS
+# Repository scans read the working tree. Skill runtime Cargo checks use the
+# proposed commit in default mode. COMMIT_GUARDS_PRE_COMMIT_LOCAL_PATHS
 # in kendex.settings.toml names the paths this default mode reads; a rule over
 # a new path adds it there. Bot instructions use the index at
 # commit time so their configuration, doctrine and outputs agree.
@@ -204,6 +205,8 @@ finding_text() { # KEY VALUE [CAUSE] — the English for one key, and the whole 
       echo "that manifest is missing [lints] workspace = true — workspace lints are not inherited." ;;
     clippy)
       printf 'cargo clippy failed for %s.\n' "$2" ;;
+    runtime-index)
+      printf 'could not prepare the proposed commit for skill runtime Cargo checks (exit %s).\n' "$2" ;;
     cargo-fmt)
       case "$2" in
         workspace) echo "cargo fmt --check refused the workspace." ;;
@@ -433,10 +436,10 @@ case "${1:-}" in
   --help | -h)
     printf '%s\n' 'usage: tools/guard [--selection] [--full | --range BASE]' \
       'Default: repository rules and compile checks for staged product changes,' \
-      '        and cargo fmt --check for each skill runtime with a staged' \
-      '        non-Markdown file under its runtime/ or tests/rust/.' \
+      '        and format and compile checks on the staged snapshot of each skill' \
+      '        runtime with a staged non-Markdown file under runtime/ or tests/rust/.' \
       '--range BASE: the default rules over the changes since BASE, working tree included,' \
-      '        cargo fmt --check for the skill runtimes they touch as above,' \
+      '        format and compile checks for the skill runtimes they touch as above,' \
       '        cargo clippy for the crates they touch, any non-Markdown file inside' \
       '        one included (the workspace for a shared input or a file compiled code includes),' \
       '        the UI checks and suite when they touch a non-Markdown file under ui/, the' \
@@ -640,9 +643,35 @@ lane_on() { # LANE — tools/ci-job-set's name for it
   return 1
 }
 # path_role and its RUNTIME_FACTS stand outside the block below, which a
-# selection run skips: the reach and the formatter selection both read them.
+# selection run skips: the suite reach and the Rust checks both read them.
 # runtime_facts fills RUNTIME_FACTS before the reach.
 RUNTIME_FACTS=$'\n'
+runtime_index_tree=""
+runtime_index_failure() { # STATUS
+  say runtime-index "$1"
+  cat -- "$GUARD_TMP/runtime-index.err" >&2
+  return 1
+}
+runtime_manifest_exists() { # MANIFEST
+  local entry
+  if [ "$MODE" = default ]; then
+    if [ -z "$runtime_index_tree" ]; then
+      runtime_index_tree=$(git write-tree 2>"$GUARD_TMP/runtime-index.err") || {
+        runtime_index_failure "$?"
+        runtime_index_tree=unread
+      }
+    fi
+    [ "$runtime_index_tree" != unread ] || return 1
+    # Reading tree metadata needs no manifest blob in a partial clone.
+    entry=$(git ls-tree --full-tree --name-only "$runtime_index_tree" -- ":(literal)$1" 2>"$GUARD_TMP/runtime-index.err") || {
+      runtime_index_failure "$?"
+      return 1
+    }
+    [ -n "$entry" ]
+  else
+    [ -f "$1" ]
+  fi
+}
 # The role of REL, a path inside the tree DIR (a skill, hooks/ or tools/), in the
 # reach scan; this table, with mapped_suites' header, is the one statement of
 # which files the scan reads and what each is taken to be:
@@ -698,7 +727,7 @@ path_role() { # DIR REL — sets ROLE, empty with status 1
     *:tests/run-all.sh) return 1 ;;
     skills/*:runtime/*.md) ROLE=doc ;;
     skills/*:runtime/*)
-      [ -f "$1/runtime/Cargo.toml" ] || return 1
+      runtime_manifest_exists "$1/runtime/Cargo.toml" || return 1
       ROLE=runtime
       ;;
     skills/*:tests/rust/*)
@@ -1440,6 +1469,8 @@ workspace_rust_input() { # PATH — the workspace manifest, lock, toolchain pin,
 }
 rust_all=0
 rust_manifests=()
+workspace_rust=0
+standalone_rust=0
 ui_changed=0
 [ "$MODE" != full ] || ! lane_on cargo_lint || rust_all=1
 [ "$MODE" != full ] || ! lane_on ui || ui_changed=1
@@ -1458,45 +1489,49 @@ classify_product() { # PATH — widen the compile set for one changed path
     *.md) return 0 ;;
     crates/*/*) ;;
     crates/*.rs) rust_all=1; return 0 ;;
-    skills/*) add_runtime_fmt "$f" ;;
   esac
-  if workspace_rust_input "$f"; then rust_all=1; return 0; fi
   case "$f" in
     crates/*/*.rs | crates/*/Cargo.toml) add_crate "$f" ;;
     ui/*) ui_changed=1 ;;
   esac
 }
-# A skill runtime is a Cargo project outside the workspace, so the workspace
-# formatter never reads it. `cargo fmt --manifest-path` formats the runtime's
-# own files and the [[test]] targets it names under tests/rust/: path_role's
-# runtime roles cover every file it reads.
-runtime_fmt_manifest() { # PATH — sets FMT_MANIFEST to the skill runtime manifest whose formatter reads PATH, empty with status 1
+classify_rust_input() { # PATH — shared compiler inputs and skill runtime inputs
+  case "$1" in
+    *.md) return 0 ;;
+    skills/*) if runtime_manifest "$1"; then add_rust_manifest standalone "$RUNTIME_MANIFEST"; fi ;;
+  esac
+  if workspace_rust_input "$1"; then rust_all=1; fi
+}
+# A skill runtime sits outside the workspace. Its manifest names the targets
+# under runtime/ and tests/rust/, so neither check on the workspace reaches them.
+runtime_manifest() { # PATH — sets RUNTIME_MANIFEST when a skill runtime owns PATH
   local rest=${1#skills/} tree
-  FMT_MANIFEST=""
   case "$1:$rest" in skills/*/*:*) ;; *) return 1 ;; esac
   tree="skills/${rest%%/*}"
   path_role "$tree" "${rest#*/}" || return 1
-  case "$ROLE" in runtime | rust-target | rust-input) ;; *) return 1 ;; esac
-  [ -f "$tree/runtime/Cargo.toml" ] || return 1
-  FMT_MANIFEST="$tree/runtime/Cargo.toml"
+  RUNTIME_MANIFEST="$tree/runtime/Cargo.toml"
+  case "$ROLE" in
+    runtime) ;;
+    rust-target | rust-input) runtime_manifest_exists "$RUNTIME_MANIFEST" ;;
+    *) return 1 ;;
+  esac
 }
-# The manifests to format, one per line, each once.
-runtime_fmt=""
-add_runtime_fmt() { # PATH
-  runtime_fmt_manifest "$1" || return 0
-  grep -Fxq -- "$FMT_MANIFEST" <<<"$runtime_fmt" || runtime_fmt+="$FMT_MANIFEST"$'\n'
+add_rust_manifest() { # OWNER MANIFEST
+  local existing selection="$1:$2"
+  # Guarded: an empty array is unbound under set -u on Bash 3.2.
+  for existing in ${rust_manifests[@]+"${rust_manifests[@]}"}; do
+    [ "$existing" != "$selection" ] || return 0
+  done
+  rust_manifests+=("$selection")
+  case "$1" in workspace) workspace_rust=1 ;; standalone) standalone_rust=1 ;; esac
 }
 add_crate() { # PATH — under crates/<c>/: that crate's manifest joins the compile set
-  local crate manifest existing seen
+  local crate manifest
+  [ -f Cargo.toml ] || return 0
   crate="${1#crates/}"
   manifest="crates/${crate%%/*}/Cargo.toml"
   if [ ! -f "$manifest" ]; then rust_all=1; return 0; fi
-  seen=0
-  # Guarded: an empty array is unbound under set -u on Bash 3.2.
-  for existing in ${rust_manifests[@]+"${rust_manifests[@]}"}; do
-    [ "$existing" != "$manifest" ] || seen=1
-  done
-  [ "$seen" -eq 1 ] || rust_manifests+=("$manifest")
+  add_rust_manifest workspace "$manifest"
 }
 if [ "$MODE" = default ]; then
   GG_CHECK=guard
@@ -1511,15 +1546,9 @@ if [ "$MODE" = default ]; then
     source "$GUARDS/lib/commit-changes.sh"
     gg_settings_index_mode
     gg_commit_changes
-    cat "$GG_TMP/product.z"
-    # Skill runtime paths are no product path, and only their formatter
-    # reads them here.
-    while IFS= read -r -d '' f; do
-      if workspace_rust_input "$f" || runtime_fmt_manifest "$f"; then
-        printf '%s\0' "$f"
-      fi
-    done <"$GG_TMP/staged.z"
-  ) >"$GUARD_TMP/product.z"
+    cat "$GG_TMP/product.z" >"$GUARD_TMP/product.z"
+    cat "$GG_TMP/staged.z" >"$GUARD_TMP/staged.z"
+  )
   classification_status=$?
   if [ "$classification_status" -ne 0 ]; then
     say commit-changes "$classification_status"
@@ -1528,6 +1557,9 @@ if [ "$MODE" = default ]; then
   while IFS= read -r -d '' f; do
     classify_product "$f"
   done <"$GUARD_TMP/product.z"
+  while IFS= read -r -d '' f; do
+    classify_rust_input "$f"
+  done <"$GUARD_TMP/staged.z"
 fi
 
 # A range compiles what the commit chain's product paths leave out as well:
@@ -1540,6 +1572,7 @@ if [ "$MODE" = range ]; then
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     classify_product "$f"
+    classify_rust_input "$f"
     case "$f" in
       *.md) ;;
       crates/*/*) add_crate "$f" ;;
@@ -1568,7 +1601,8 @@ fi
 
 cargo_target="${CARGO_TARGET_DIR:-target}"
 cargo_available=1
-if { { [ -f Cargo.toml ] && { [ "$MODE" = full ] || [ "$rust_all" -eq 1 ] || [ "${#rust_manifests[@]}" -gt 0 ] || [ -n "$runtime_tests" ]; }; } || [ -n "$runtime_fmt" ]; } && ! command -v cargo >/dev/null 2>&1; then
+if [ -f Cargo.toml ] && [ "$rust_all" -eq 1 ]; then workspace_rust=1; fi
+if { [ "$workspace_rust" -eq 1 ] || [ "$standalone_rust" -eq 1 ] || { [ -f Cargo.toml ] && { [ "$MODE" = full ] || [ -n "$runtime_tests" ]; }; }; } && ! command -v cargo >/dev/null 2>&1; then
   unrun missing-tool cargo
   cargo_available=0
 fi
@@ -1608,9 +1642,59 @@ if [ "$MODE" = full ] && [ -f Cargo.toml ]; then
   fi
 fi
 
-fmt_workspace=0
-if [ "$cargo_available" -eq 1 ] && [ -f Cargo.toml ] && { [ "$rust_all" -eq 1 ] || [ "${#rust_manifests[@]}" -gt 0 ]; }; then
-  fmt_workspace=1
+prepare_runtime_snapshot() {
+  local git_dir cache cached_tree
+  # Hold the worktree's one cache slot through Cargo. Repeated candidates
+  # keep both source paths and mtimes. A concurrent check can use a private
+  # run if the cache slot is busy. The lock stays on fd 9 after Python exits.
+  cache="$GUARD_TMP/staged-rust"
+  if git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null) &&
+    mkdir -p -- "$git_dir/kendex-guard-runtime" 2>/dev/null &&
+    [ ! -L "$git_dir/kendex-guard-runtime" ] &&
+    { exec 9>"$git_dir/kendex-guard-runtime/lock"; } 2>/dev/null &&
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; then
+    cache="$git_dir/kendex-guard-runtime"
+  fi
+  runtime_snapshot="$cache/source"
+  runtime_output="$cache/target"
+  if [ -f "$cache/tree" ] && IFS= read -r cached_tree <"$cache/tree" &&
+    [ "$cached_tree" = "$runtime_index_tree" ] && [ -d "$runtime_snapshot" ]; then
+    return 0
+  fi
+  # Export the proposed tree through a private index to omit intent-to-add
+  # files and preserve paths to sibling runtimes. Publish only when complete.
+  {
+    rm -f -- "$cache/tree" &&
+      rm -rf -- "$runtime_snapshot" "$runtime_output" &&
+      (
+        export GIT_INDEX_FILE="$GUARD_TMP/staged-rust.index"
+        git read-tree "$runtime_index_tree" &&
+          git checkout-index --all --ignore-skip-worktree-bits --prefix="$runtime_snapshot/"
+      ) && printf '%s\n' "$runtime_index_tree" >"$cache/tree"
+  } 2>"$GUARD_TMP/runtime-index.err" || runtime_index_failure "$?"
+}
+runtime_cargo() { # RUNTIME_DIRECTORY CARGO_ARGS...
+  local runtime_dir=$1
+  shift
+  if [ -z "$runtime_snapshot" ]; then
+    cargo "$@"
+  else
+    (
+      cd -- "$runtime_snapshot" || exit 1
+      unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
+      # Cargo can store fingerprints outside the configured target directory.
+      CARGO_TARGET_DIR="$runtime_output/$runtime_dir" CARGO_BUILD_BUILD_DIR="$runtime_output/$runtime_dir" cargo "$@"
+    )
+  fi
+}
+rust_tool_available() { # TOOL RUNNER [RUNNER_ARGS...]
+  local tool=$1
+  shift
+  # A rustup minimal profile has Cargo, with optional components absent.
+  "$@" "$tool" --version >/dev/null 2>&1 || { unrun missing-tool "cargo-$tool"; return 1; }
+}
+
+if [ "$cargo_available" -eq 1 ] && [ "$workspace_rust" -eq 1 ]; then
   if cargo tree -p kendex-core -e normal 2>/dev/null | grep -qE '\btauri v'; then
     say tauri-dependency crates/core
   fi
@@ -1619,27 +1703,28 @@ if [ "$cargo_available" -eq 1 ] && [ -f Cargo.toml ] && { [ "$rust_all" -eq 1 ] 
     grep -A1 '^\[lints\]' "$m" | grep -q 'workspace *= *true' ||
       say crate-lints "$m"
   done
-  # No cargo check runs beside clippy: clippy-driver is rustc with lints
-  # added, so it reports every error cargo check reports over the same
-  # packages and targets. Warnings remain advisory. A cargo check first would
-  # build the workspace's check metadata a
-  # second time, under a fingerprint clippy does not reuse.
-  # Cargo alone is present in rustup minimal profiles. These version commands
-  # exercise the selected components without compiling or formatting source.
-  if ! cargo clippy --version >/dev/null 2>&1; then
-    unrun missing-tool cargo-clippy
-  elif [ "$rust_all" -eq 1 ]; then
-    step clippy "cargo clippy --workspace"
-    # Default native targets retain production and build-script length checks;
-    # all targets retain the workspace's other denials, including test helpers.
-    cargo clippy --workspace --quiet -- -D clippy::too_many_lines || say clippy workspace
-    cargo clippy --workspace --all-targets --quiet || say clippy workspace
-  else
-    for manifest in ${rust_manifests[@]+"${rust_manifests[@]}"}; do
-      step clippy "cargo clippy --manifest-path $manifest"
-      cargo clippy --manifest-path "$manifest" --quiet -- -D clippy::too_many_lines || say clippy "$manifest"
-      cargo clippy --manifest-path "$manifest" --all-targets --quiet || say clippy "$manifest"
-    done
+
+  # Clippy reports compiler errors for the same targets as cargo check, which
+  # would build the check metadata again under a different fingerprint.
+  if rust_tool_available clippy cargo; then
+    if [ "$rust_all" -eq 1 ]; then
+      step clippy "cargo clippy --workspace"
+      # Default native targets retain production and build-script length checks;
+      # all targets retain the workspace's other denials, including test helpers.
+      cargo clippy --workspace --quiet -- -D clippy::too_many_lines || say clippy workspace
+      cargo clippy --workspace --all-targets --quiet || say clippy workspace
+    else
+      for selection in ${rust_manifests[@]+"${rust_manifests[@]}"}; do
+        case "$selection" in workspace:*) manifest=${selection#*:} ;; *) continue ;; esac
+        step clippy "cargo clippy --manifest-path $manifest"
+        cargo clippy --manifest-path "$manifest" --quiet -- -D clippy::too_many_lines || say clippy "$manifest"
+        cargo clippy --manifest-path "$manifest" --all-targets --quiet || say clippy "$manifest"
+      done
+    fi
+  fi
+  if rust_tool_available fmt cargo; then
+    fmt_out=$(cargo fmt --check 2>&1) || note cargo-fmt workspace
+    [ -z "$fmt_out" ] || printf '%s\n' "$fmt_out"
   fi
 fi
 # rustfmt exits 0 when writing its diff fails, so each diff goes through a
@@ -1647,20 +1732,31 @@ fi
 # verdict is the one CI gives the same tree: the workspace's Rust job warns on
 # a formatting difference, and Skill Tests refuses one in a skill runtime
 # (.github/workflows/skill-tests.yml).
-if [ "$cargo_available" -eq 1 ] && { [ "$fmt_workspace" -eq 1 ] || [ -n "$runtime_fmt" ]; }; then
-  if ! cargo fmt --version >/dev/null 2>&1; then
-    unrun missing-tool cargo-fmt
-  else
-    if [ "$fmt_workspace" -eq 1 ]; then
-      fmt_out=$(cargo fmt --check 2>&1) || note cargo-fmt workspace
+check_skill_runtimes() (
+  fail=0
+  runtime_snapshot=""
+  if [ "$MODE" = default ]; then prepare_runtime_snapshot || exit "$fail"; fi
+  runtime_clippy=0
+  runtime_fmt=0
+  rust_tool_available clippy runtime_cargo . && runtime_clippy=1
+  rust_tool_available fmt runtime_cargo . && runtime_fmt=1
+  for selection in ${rust_manifests[@]+"${rust_manifests[@]}"}; do
+    case "$selection" in standalone:*) manifest=${selection#*:} ;; *) continue ;; esac
+    runtime_dir="${manifest%/*}"
+    if [ "$runtime_clippy" -eq 1 ]; then
+      step clippy "cargo clippy --manifest-path $manifest"
+      runtime_cargo "$runtime_dir" clippy --all-targets --locked --manifest-path "$manifest" -- -D warnings || say clippy "$manifest"
+    fi
+    if [ "$runtime_fmt" -eq 1 ]; then
+      fmt_out=$(runtime_cargo "$runtime_dir" fmt --check --manifest-path "$manifest" 2>&1) || say cargo-fmt "$manifest"
       [ -z "$fmt_out" ] || printf '%s\n' "$fmt_out"
     fi
-    while IFS= read -r manifest; do
-      [ -n "$manifest" ] || continue
-      fmt_out=$(cargo fmt --check --manifest-path "$manifest" 2>&1) || say cargo-fmt "$manifest"
-      [ -z "$fmt_out" ] || printf '%s\n' "$fmt_out"
-    done <<<"$runtime_fmt"
-  fi
+  done
+  exit "$fail"
+)
+if [ "$cargo_available" -eq 1 ] && [ "$standalone_rust" -eq 1 ]; then
+  check_skill_runtimes
+  case "$?" in 0) ;; 3) [ "$fail" -eq 1 ] || fail=3 ;; *) fail=1 ;; esac
 fi
 
 if [ "$checks_only" -eq 0 ] && [ "$cargo_available" -eq 1 ] && [ -f Cargo.toml ]; then
