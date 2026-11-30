@@ -1482,20 +1482,36 @@ selection_output() { # DIR NAME ; that output's value
   sed -n "s/^$2=//p" "$1/selection.out"
 }
 TARGETS_STEP="the package runtimes' Rust targets"
-targets_runs() { # SELECTION_OUTCOME PACKAGES
-  gh_eval value "$(jq -cn --arg outcome "$1" --arg packages "$2" \
-    '{steps: {"runtime-selection": {outcome: $outcome, outputs: {packages: $packages}}}}')" \
-    "$(step_if "$WORKFLOW" "$TARGETS_STEP")"
+# GitHub keys the steps context by the producer's declared ID.
+# https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#steps-context
+runtime_step_id() { # WORKFLOW STEP
+  awk -v name="      - name: $2" '
+    /^  [A-Za-z0-9_-]+:/ { job = ($1 == "runtime-tests:") }
+    /^      - / { found = job && ($0 == name) }
+    found && /^        id: / && NF == 2 { print $2; read = 1; exit }
+    END { if (!read) exit 1 }
+  ' "$1"
+}
+targets_runs() { # WORKFLOW SELECTION_OUTCOME PACKAGES
+  local selection_id
+  selection_id="$(runtime_step_id "$1" "$SELECTION_STEP")" || return 1
+  gh_eval value "$(jq -cn --arg id "$selection_id" --arg outcome "$2" --arg packages "$3" \
+    '{steps: {($id): {outcome: $outcome, outputs: {packages: $packages}}}}')" \
+    "$(step_if "$1" "$TARGETS_STEP")"
 }
 check "a planned runtime leg runs only where a successful selection holds a package" \
   "true false false" \
-  "$(targets_runs success orch) $(targets_runs success '') $(targets_runs failure orch)"
+  "$(targets_runs "$WORKFLOW" success orch) $(targets_runs "$WORKFLOW" success '') $(targets_runs "$WORKFLOW" failure orch)"
 TIMING_STEP='Report runtime job timing'
-timing_context() { # PART PLAN OUTCOME SECONDS
-  jq -cn --arg part "$1" --arg plan "$2" --arg outcome "$3" --arg seconds "$4" '
+timing_context() { # WORKFLOW PART PLAN OUTCOME SECONDS
+  local selection_id tests_id
+  selection_id="$(runtime_step_id "$1" "$SELECTION_STEP")" || return 1
+  tests_id="$(runtime_step_id "$1" "$TARGETS_STEP")" || return 1
+  jq -cn --arg selection "$selection_id" --arg tests "$tests_id" \
+    --arg part "$2" --arg plan "$3" --arg outcome "$4" --arg seconds "$5" '
     {matrix: {part: $part}, steps: {
-      "runtime-selection": {outputs: {plan: $plan}},
-      "runtime-tests": {outcome: $outcome, outputs: {seconds: $seconds}}
+      ($selection): {outputs: {plan: $plan}},
+      ($tests): {outcome: $outcome, outputs: {seconds: $seconds}}
     }}'
 }
 run_timing_step() { # WORKFLOW CONTEXT DIR
@@ -1523,15 +1539,16 @@ run_timing_step() { # WORKFLOW CONTEXT DIR
     "$BASH" "$block" >"$3/timing.log" 2>&1
 }
 timing_trace() { # WORKFLOW PART RUN_DIR OUTCOME
-  local wf="$1" part="$2" run="$3" outcome="$4" seconds context expr output job_outputs workers
+  local wf="$1" part="$2" run="$3" outcome="$4" seconds context expr output job_outputs timing_id workers
   seconds="$(sed -n 's/^seconds=//p' "$run/test.out")" || return 1
-  context="$(timing_context "$part" "$(selection_output "$run" plan)" "$outcome" "$seconds")" || return 1
+  context="$(timing_context "$wf" "$part" "$(selection_output "$run" plan)" "$outcome" "$seconds")" || return 1
   run_timing_step "$wf" "$context" "$run/report" || { printf 'timing=incomplete\n'; return 0; }
   [[ "$seconds" =~ ^[0-9]+$ ]] || return 1
   grep -Eq "^runtime-step: part=$part seconds=[0-9]+$" "$run/log" || return 1
   grep -Eq "^runtime-job: part=$part seconds=[0-9]+ plan=work tests=success step_seconds=$seconds$" "$run/report/timing.log" || return 1
   job_outputs="$(jq -Rn '[inputs | split("=") | {key: .[0], value: .[1]}] | from_entries' <"$run/report/timing.out")" || return 1
-  context="$(jq -cn --argjson outputs "$job_outputs" '{steps: {"runtime-timing": {outputs: $outputs}}}')" || return 1
+  timing_id="$(runtime_step_id "$wf" "$TIMING_STEP")" || return 1
+  context="$(jq -cn --arg id "$timing_id" --argjson outputs "$job_outputs" '{steps: {($id): {outputs: $outputs}}}')" || return 1
   for output in priority_complete remaining_complete; do
     expr="$(awk -v key="$output:" '
       /^  [A-Za-z0-9_-]+:/ { active = ($1 == "runtime-tests:") }
@@ -1556,7 +1573,7 @@ targets_step() { # WORKFLOW RUST_TARGETS FAILING [PART] [TRACE] ; `green|red: un
   run="$(mktemp -d "$TMP/targets-step.XXXXXX")" || exit 1
   block="$(step_block "$1" "$TARGETS_STEP" "$run/blocks")" || { printf '%s\n' "$block"; return 0; }
   runtime_selection "$1" "$2" "$run" "${4:-remaining}" || return 0
-  if [ "$(targets_runs success "$(selection_output "$run" packages)")" = false ]; then
+  if [ "$(targets_runs "$1" success "$(selection_output "$run" packages)")" = false ]; then
     printf 'skipped\n'
     return 0
   fi
@@ -1683,6 +1700,16 @@ plant "$WORKFLOW" '        if: ${{ !cancelled() }}' '        if: ${{ false }}' \
 check "must-fail: disabling the report loses the completion evidence" \
   "$PRIORITY_UNITS"$'\ntiming=incomplete' \
   "$(targets_step "$TMP/runtime-no-timing.yml" '["orch/*"]' '' priority trace)"
+plant "$WORKFLOW" '        id: runtime-tests' '        id: renamed-tests' \
+  "$TMP/runtime-tests-id.yml" "runtime-tests/$TARGETS_STEP" line
+check "must-fail: renaming the test producer leaves its report without an outcome or seconds" \
+  "$PRIORITY_UNITS"$'\ntiming=incomplete' \
+  "$(targets_step "$TMP/runtime-tests-id.yml" '["orch/*"]' '' priority trace)"
+plant "$WORKFLOW" '        id: runtime-timing' '        id: renamed-timing' \
+  "$TMP/runtime-report-id.yml" "runtime-tests/$TIMING_STEP" line
+check "must-fail: renaming the timing producer leaves its job output absent" \
+  "$PRIORITY_UNITS"$'\ntiming=invalid' \
+  "$(targets_step "$TMP/runtime-report-id.yml" '["orch/*"]' '' priority trace)"
 plant "$WORKFLOW" 'env -u OMP_NUM_THREADS OMP_THREAD_LIMIT=4 bash' 'bash' \
   "$TMP/runtime-no-worker-cap.yml" "runtime-tests/$TARGETS_STEP"
 check "must-fail: dropping the cap lets the battery request twelve slots" \
@@ -1699,7 +1726,7 @@ check "a malformed selection refuses before it can stand a leg down" \
 
 timing_verdict() { # PLAN TEST_OUTCOME [STEP_SECONDS]
   local status=0 context
-  context="$(timing_context priority "$1" "$2" "${3-}")" || return 1
+  context="$(timing_context "$WORKFLOW" priority "$1" "$2" "${3-}")" || return 1
   run_timing_step "$WORKFLOW" "$context" "$TMP/runtime-timing" || status=$?
   printf '%s %s\n' "$status" "$(awk '/^runtime-job: part=/ { print $4, $5 } /^runtime-step: / { print $4 }' \
     "$TMP/runtime-timing/timing.log" | paste -sd ' ' -)"
