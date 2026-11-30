@@ -457,9 +457,8 @@ impl Harness {
         }
     }
 
-    /// The context capacity a harness declares for a model, in tokens: the
-    /// model limit used by orch's full-window check. An adapter's measured
-    /// window can set an earlier handoff mark. Claude Code's table is
+    /// The fallback context capacity for a model, in tokens. A session's
+    /// declared limit takes precedence. The fleet's Claude fallback table is
     /// `CLAUDE_CONTEXT_CAPACITY`, walked in order on the lowercased model,
     /// the first row that matches, the default for a model matching none:
     /// an exact id first, so a model with a measured window is read at it,
@@ -482,6 +481,55 @@ impl Harness {
             Harness::Codex | Harness::Copilot | Harness::Pi => None,
         }
     }
+}
+
+/// With `DISABLE_COMPACT`, Claude Code applies a positive declaration before
+/// resolving the model's context window. The transcript alone cannot establish
+/// which models honor a declaration while compaction is enabled.
+/// https://code.claude.com/docs/en/model-config#which-ids-claude_code_max_context_tokens-applies-to
+pub(crate) fn claude_declared_context_capacity(
+    model: &str,
+    max_tokens: &str,
+    disable_compact: bool,
+) -> Option<u64> {
+    if model.is_empty() || !disable_compact {
+        return None;
+    }
+    // Claude Code 2.1.332 bounds its grouped and scientific forms to 32 characters.
+    const MAX_FORMATTED_LEN: usize = 32;
+    let max_tokens = claude_env_trim(max_tokens);
+    let separators = [',', '_', ' ', '\u{00a0}', '\u{202f}'];
+    let tokens: f64 = if let Some(separator) = max_tokens.chars().find(|ch| separators.contains(ch))
+    {
+        // Grouped values use one separator consistently between three-digit groups.
+        let (first, rest) = max_tokens.split_once(separator)?;
+        let first = first.strip_prefix(['+', '-']).unwrap_or(first);
+        if max_tokens.chars().count() > MAX_FORMATTED_LEN
+            || !(1..=3).contains(&first.len())
+            || !first.bytes().all(|byte| byte.is_ascii_digit())
+            || !rest
+                .split(separator)
+                .all(|group| group.len() == 3 && group.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return None;
+        }
+        max_tokens.replace(separator, "").parse().ok()?
+    } else {
+        if max_tokens.len() > MAX_FORMATTED_LEN && max_tokens.contains(['e', 'E']) {
+            return None;
+        }
+        max_tokens.parse().ok()?
+    };
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    if tokens.fract() != 0.0 || !(1.0..=MAX_SAFE_INTEGER).contains(&tokens) {
+        return None;
+    }
+    Some(tokens as u64)
+}
+
+/// Trim a Claude Code environment value as JavaScript's String.trim does.
+pub(crate) fn claude_env_trim(value: &str) -> &str {
+    value.trim_matches(|ch: char| ch == '\u{feff}' || (ch.is_whitespace() && ch != '\u{0085}'))
 }
 
 pub(crate) fn claude_settings(compaction_off: bool, bypass_consent: bool) -> String {
@@ -586,7 +634,7 @@ impl ModelMatch {
     }
 }
 
-/// Claude Code's declared capacity per model, in the order the walk reads
+/// The fleet's fallback capacity per Claude model, in the order the walk reads
 /// them: the ids with a measured 1,000,000-token window before the family
 /// that would read them at 200,000.
 const CLAUDE_CONTEXT_CAPACITY: [(ModelMatch, u64); 7] = [
@@ -599,7 +647,7 @@ const CLAUDE_CONTEXT_CAPACITY: [(ModelMatch, u64); 7] = [
     (ModelMatch::Family("haiku"), 200_000),
 ];
 
-/// Claude Code's capacity for a model matching no row of the table.
+/// The fleet's fallback for a Claude model matching no row of the table.
 const CLAUDE_CONTEXT_DEFAULT: u64 = 200_000;
 
 impl fmt::Display for Harness {
@@ -866,6 +914,33 @@ const COMM_LEN: usize = 15;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claude_declaration_is_used_only_where_settings_allow_it() {
+        let rows = [
+            ("claude-haiku-4-5", "400000", true, Some(400_000)),
+            ("claude-haiku-4-5", "400000", false, None),
+            ("my-gateway-opus", "400000", false, None),
+            ("my-gateway-opus[1m]", "400000", true, Some(400_000)),
+            ("my-gateway-opus", "1_200_000", true, Some(1_200_000)),
+            ("my-gateway-opus", "4e5", true, Some(400_000)),
+            ("claude-haiku-4-5", "400,000", true, Some(400_000)),
+            ("claude-haiku-4-5", "400 000", true, Some(400_000)),
+            ("claude-haiku-4-5", "400\u{00a0}000", true, Some(400_000)),
+            ("claude-haiku-4-5", "400\u{202f}000", true, Some(400_000)),
+            ("claude-haiku-4-5", "1,200_000", true, None),
+            ("claude-haiku-4-5", "40 00", true, None),
+            ("my-gateway-opus", "0", true, None),
+            ("my-gateway-opus", "invalid", true, None),
+        ];
+        for (model, tokens, disable_compact, expected) in rows {
+            assert_eq!(
+                claude_declared_context_capacity(model, tokens, disable_compact),
+                expected,
+                "{model} {tokens} {disable_compact}"
+            );
+        }
+    }
 
     /// The rows are the spellings orch records: a measured id, a family word
     /// inside a full id or a class alias, a measured id with the `[1m]`

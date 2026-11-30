@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 
-use crate::harness::Harness;
+use crate::harness::{Harness, claude_declared_context_capacity, claude_env_trim};
 use crate::reading::Reading;
 
 /// What one read of a session's file found.
@@ -386,8 +386,39 @@ pub fn claude(text: &str, compaction_off: bool) -> Result<Usage, String> {
 /// session's hooks inherit.
 pub fn claude_compaction_off() -> bool {
     ["DISABLE_AUTO_COMPACT", "DISABLE_COMPACT"]
-        .iter()
-        .any(|name| std::env::var(name).is_ok_and(|value| value == "1"))
+        .into_iter()
+        .any(claude_env_flag)
+}
+
+fn claude_env_flag(key: &str) -> bool {
+    std::env::var(key).is_ok_and(|value| {
+        let value = claude_env_trim(&value);
+        ["1", "true", "yes", "on"]
+            .iter()
+            .any(|flag| value.eq_ignore_ascii_case(flag))
+    })
+}
+
+/// The source label for a session-declared hard window in orch's context record.
+pub const CLAUDE_DECLARED_WINDOW_SOURCE: &str = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
+
+/// Read the transcript from a Claude hook, whose child environment includes
+/// the session's effective settings. The provenance tells a separate reader
+/// when the window is the declared capacity.
+pub fn read_claude_hook(path: &Path) -> Result<(Usage, Option<&'static str>), String> {
+    let disable_compact = claude_env_flag("DISABLE_COMPACT");
+    let compaction_off = disable_compact || claude_compaction_off();
+    let mut usage = read_file(path, |text| claude(text, compaction_off))?;
+    let mut source = None;
+    if let Usage::Measured { model, window, .. } = &mut usage
+        && let Ok(max_tokens) = std::env::var(CLAUDE_DECLARED_WINDOW_SOURCE)
+        && let Some(capacity) =
+            claude_declared_context_capacity(model, &max_tokens, disable_compact)
+    {
+        *window = Some(capacity);
+        source = Some(CLAUDE_DECLARED_WINDOW_SOURCE);
+    }
+    Ok((usage, source))
 }
 
 /// One reading of a Codex rollout: the last `token_count` event's

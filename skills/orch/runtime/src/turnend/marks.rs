@@ -764,10 +764,10 @@ impl<'a> Judge<'a> {
             return Err(self.refuse(turn, said, ""));
         }
         let read = match harness {
-            Harness::Claude => {
-                let off = context::claude_compaction_off();
-                context::read_file(path, |text| context::claude(text, off))
-            }
+            Harness::Claude => context::read_claude_hook(path).map(|(usage, source)| {
+                self.source.set(source);
+                usage
+            }),
             Harness::Codex => {
                 let overrides = std::env::var("ORCH_COMPACTION_OVERRIDES").ok();
                 let config = model::harness_home(agent_runtime::harness::Harness::Codex, self.vars)

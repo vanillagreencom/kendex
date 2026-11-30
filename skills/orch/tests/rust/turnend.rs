@@ -2336,6 +2336,78 @@ impl World {
     }
 }
 
+#[test]
+fn a_claude_turn_end_records_and_uses_the_sessions_declared_window() {
+    let world = World::launched();
+    let haiku = "claude-haiku-4-5";
+    let declaration = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
+    let unlisted = "lane-mail-check: account=unlisted";
+    for (model, flag, limit, tokens, window, source, code, first) in [
+        (
+            haiku,
+            ("DISABLE_COMPACT", "1"),
+            "400,000",
+            210_000,
+            400_000,
+            Some(declaration),
+            0,
+            unlisted,
+        ),
+        (
+            haiku,
+            ("DISABLE_COMPACT", " TrUe "),
+            "400000",
+            210_000,
+            400_000,
+            Some(declaration),
+            0,
+            unlisted,
+        ),
+        (
+            "my-gateway-opus[1m]",
+            ("DISABLE_COMPACT", "1"),
+            "400000",
+            320_001,
+            400_000,
+            Some(declaration),
+            2,
+            "lane-mail-check: context=320001",
+        ),
+        (
+            haiku,
+            ("DISABLE_AUTO_COMPACT", "1"),
+            "400000",
+            210_000,
+            200_000,
+            None,
+            2,
+            "lane-mail-check: context=210000",
+        ),
+    ] {
+        let row = format!("{model} {flag:?} {limit:?} {tokens}");
+        world.untold();
+        let transcript = world.transcript("t.jsonl", &[claude_usage(model, tokens)]);
+        let payload = json!({"session_id": "s1", "transcript_path": transcript}).to_string();
+        let out = world.turn_in(
+            &world.lane,
+            &world.hooks("claude"),
+            &[],
+            &payload,
+            &[
+                flag,
+                (declaration, limit),
+                ("ORCH_HANDOFF_CONTEXT_PCT", "80"),
+            ],
+        );
+        let record = world.record();
+        assert_eq!(record["window"], window, "{row}");
+        assert_eq!(record["model"], model, "{row}");
+        assert_eq!(record["capacity_source"], json!(source), "{row}");
+        assert_eq!(out.code, code, "{row}: {}", out.stderr);
+        assert_eq!(out.first(), first, "{row}");
+    }
+}
+
 /// The record a lane's turn end leaves, and the context mark judged on it:
 /// a reading below the mark passes and is recorded; one strictly past the
 /// share of the window, or at the token count the setting names, whichever
