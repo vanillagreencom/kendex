@@ -1107,6 +1107,29 @@ pub(super) fn judge_item(
     now: u64,
     read: &mut BTreeMap<String, Value>,
 ) -> Result<Item> {
+    judge_with_merge(
+        ctx,
+        item,
+        issue_repo,
+        MergeEvidence::Read(merged_keys.unwrap_or_default()),
+        now,
+        read,
+    )
+}
+
+enum MergeEvidence<'a> {
+    Read(&'a [String]),
+    Unread,
+}
+
+fn judge_with_merge(
+    ctx: &Context,
+    item: &VerifyingItem,
+    issue_repo: Option<&str>,
+    merge: MergeEvidence<'_>,
+    now: u64,
+    read: &mut BTreeMap<String, Value>,
+) -> Result<Item> {
     let (parsed, evidence) = match parse(&ctx.settings, &item.description, &[])? {
         Ok(parsed) => parsed,
         Err(cause) => return Ok(Item::Unparsed { cause }),
@@ -1121,7 +1144,13 @@ pub(super) fn judge_item(
         github_locator(&b.where_).is_some_and(|(_, rest)| rest.as_slice() == ["releases"])
     };
     let merged = if boxes.iter().any(|b| b.needs_merge() || reads_releases(b)) {
-        match merge_of(&ctx.gh, merged_keys.unwrap_or(&[]), read) {
+        let MergeEvidence::Read(keys) = merge else {
+            return Ok(Item::Unread {
+                key: "verifying-merge-unread",
+                cause: "latest merge history is incomplete".to_owned(),
+            });
+        };
+        match merge_of(&ctx.gh, keys, read) {
             Ok(merged) => merged,
             Err(cause) => {
                 return Ok(Item::Unread {
@@ -1520,9 +1549,6 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
     }
     let mut produced = Produced::default();
     for id in pending {
-        if merge_unread.contains(&id) {
-            continue;
-        }
         let prior = tick.baseline.get(SUPERSESSION_ROW, &id);
         if prior == Some(ARMED)
             && items
@@ -1551,14 +1577,20 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
     let mut held: BTreeSet<String> = BTreeSet::new();
     let mut read: BTreeMap<String, Value> = BTreeMap::new();
     for (item, issue) in &items {
-        if merge_unread.contains(&item.id) {
-            continue;
-        }
-        let judged = judge_item(
+        let merge = if merge_unread.contains(&item.id) {
+            // An unread landing cannot establish that the watch should settle a GitHub issue.
+            if issue.is_some() {
+                continue;
+            }
+            MergeEvidence::Unread
+        } else {
+            MergeEvidence::Read(merged_index.get(&item.id).map_or(&[], Vec::as_slice))
+        };
+        let judged = judge_with_merge(
             ctx,
             item,
             issue.as_ref().map(|i| i.repo.as_str()),
-            merged_index.get(&item.id).map(Vec::as_slice),
+            merge,
             tick.wall,
             &mut read,
         )?;

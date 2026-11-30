@@ -1707,7 +1707,15 @@ fn dependency_relaunches_share_candidate_pages() {
                 world.gh(&second, json!({"exit": 1, "stderr": "gh: HTTP 502"}));
             }
             None => {
-                world.gh(OPEN, json!({"body": [open]}));
+                let mut outsider = merged_pull(200, "outside-change");
+                outsider["state"] = json!("open");
+                outsider["merged_at"] = Value::Null;
+                outsider["user"] = json!({"login": "fixture-visitor", "type": "User"});
+                world.gh(
+                    "repos/owner/repo/collaborators/fixture-visitor/permission",
+                    json!({"exit": 1, "stderr": "gh: HTTP 404"}),
+                );
+                world.gh(OPEN, json!({"body": [open, outsider]}));
             }
             Some(other) => panic!("unknown fixture case {other}"),
         }
@@ -1763,9 +1771,13 @@ fn dependency_relaunches_share_candidate_pages() {
             continue;
         }
         assert!(result.failed.is_none(), "{:?}", result.failed);
-        let expected: Vec<_> = (2..=count)
+        let mut expected: Vec<_> = (2..=count)
             .map(|n| format!("EVENT merged {n} ken-{n} owner/repo"))
             .collect();
+        let head = "0".repeat(40);
+        expected.push(format!(
+            "EVENT outside-contribution owner/repo#200 kind=pr author=fixture-visitor head={head}"
+        ));
         assert_eq!(rendered(&result), expected);
         let saved = world.fleet();
         assert_eq!(saved["lanes"][0]["pending_pr"]["pr"], 100);
@@ -1800,7 +1812,7 @@ fn dependency_relaunches_share_candidate_pages() {
 
 #[test]
 fn recorded_only_verifying_landings_start_one_shared_list() {
-    for count in [1, 48] {
+    for (count, mixed) in [(1, false), (48, false), (3, true)] {
         let mut world = World::new();
         quiet_github(&mut world);
         let lanes: Vec<_> = (1..=count)
@@ -1819,7 +1831,15 @@ fn recorded_only_verifying_landings_start_one_shared_list() {
                 json!({"body": row}),
             );
         }
-        page.extend((0..100 - count).map(|n| merged_pull(1000 + n, "other")));
+        if mixed {
+            page[0]["merged_at"] = Value::Null;
+            page.pop();
+            world.gh(
+                "repos/owner/repo/pulls/1",
+                json!({"exit": 1, "stderr": "gh: HTTP 502"}),
+            );
+        }
+        page.extend((page.len() as u64..100).map(|n| merged_pull(1000 + n, "other")));
         world.gh(&closed_page("owner/repo", 1), json!({"body": page}));
         let shared = Shared::default();
         shared.lock().unwrap().tracker = Some(tracker::TrackerInventory {
@@ -1849,10 +1869,12 @@ fn recorded_only_verifying_landings_start_one_shared_list() {
         let inventory = latest.github.as_ref().unwrap();
         assert!(inventory.merge_unread.is_empty());
         for n in 1..=count {
-            assert_eq!(
-                inventory.merged[&format!("KEN-{n}")],
-                [format!("owner/repo#{n}")]
-            );
+            let item = format!("KEN-{n}");
+            if mixed && n == 1 {
+                assert!(!inventory.merged.contains_key(&item));
+            } else {
+                assert_eq!(inventory.merged[&item], [format!("owner/repo#{n}")]);
+            }
         }
         let calls = world.gh_calls();
         let reads: Vec<_> = calls
@@ -1860,11 +1882,11 @@ fn recorded_only_verifying_landings_start_one_shared_list() {
             .filter(|call| call.contains("/pulls?state=closed") || call.contains("/pulls/"))
             .map(String::as_str)
             .collect();
-        assert_eq!(
-            reads,
-            [format!("api {}", closed_page("owner/repo", 1))],
-            "{calls:?}"
-        );
+        let mut expected = vec![format!("api {}", closed_page("owner/repo", 1))];
+        if mixed {
+            expected.push("api repos/owner/repo/pulls/3".to_owned());
+        }
+        assert_eq!(reads, expected, "{calls:?}");
     }
 }
 
@@ -1902,11 +1924,12 @@ fn a_verifying_item_no_live_lane_carries_reads_its_landing() {
     };
     world.linear(
         "issues list",
-        json!({"body": [verifying("KEN-2"), verifying("KEN-3"), verifying("KEN-4")]}),
+        json!({"body": [verifying("KEN-1"), verifying("KEN-2"), verifying("KEN-3"), verifying("KEN-4")]}),
     );
     world.linear(
         "issues bulk-get",
         json!({"body": {"issues": {"nodes": [
+            {"identifier": "KEN-1", "state": {"type": "started"}, "children": {"nodes": []}},
             {"identifier": "KEN-2", "state": {"type": "started"}, "children": {"nodes": []}},
             {"identifier": "KEN-3", "state": {"type": "started"}, "children": {"nodes": []}},
             {"identifier": "KEN-4", "state": {"type": "started"}, "children": {"nodes": []}}
@@ -1950,8 +1973,9 @@ fn a_verifying_item_no_live_lane_carries_reads_its_landing() {
         &closed_page("owner/repo", 2),
         json!({"body": [parent["body"], recorded["body"]]}),
     );
-    world.gh("repos/owner/repo/pulls/9", parent);
+    world.gh("repos/owner/repo/pulls/9", parent.clone());
     world.gh("repos/owner/repo/pulls/7", recorded);
+    world.gh("repos/owner/repo/pulls/10", first);
     let clock = FakeClock::new();
     let settings = world.settings(&[]);
     let ctx = world.context(settings.clone(), None);
@@ -1963,7 +1987,7 @@ fn a_verifying_item_no_live_lane_carries_reads_its_landing() {
     let mut github = github::body(github_context);
     let lines_slot = verifying::Lines::default();
     let mut verification = verifying::body(verifying::Context {
-        settings,
+        settings: settings.clone(),
         gh: world.dir.path().join("gh"),
         shared: shared.clone(),
         lines: lines_slot.clone(),
@@ -2031,6 +2055,60 @@ fn a_verifying_item_no_live_lane_carries_reads_its_landing() {
             "{id}: {said:?}"
         );
     }
+
+    // Start the watch without a floor. The visible carried and uncarried
+    // merges cannot settle their latest-merge boxes when page two fails.
+    page[2] = parent["body"].clone();
+    page[2]["updated_at"] = json!("2026-10-01T00:45:00Z");
+    world.gh(&closed_page("owner/repo", 1), json!({"body": page}));
+    world.gh(
+        &closed_page("owner/repo", 2),
+        json!({"exit": 1, "stderr": "gh: HTTP 502"}),
+    );
+    let mut github =
+        github::body(world.github_context(settings, None, &["owner/repo"], shared.clone()));
+    let read = pass_as(Duty::GitHub, &mut github, &mut baseline, &clock, NOW + 60).unwrap();
+    assert!(read.failed.is_some_and(|cause| cause.contains("HTTP 502")));
+    {
+        let latest = shared.lock().unwrap();
+        let inventory = latest.github.as_ref().unwrap();
+        assert_eq!(
+            inventory.merge_unread,
+            ["KEN-1".to_owned(), "KEN-2".to_owned()].into()
+        );
+        assert_eq!(inventory.merged["KEN-1"], ["owner/repo#10", "owner/repo#9"]);
+        assert_eq!(inventory.merged["KEN-2"], ["owner/repo#9"]);
+        assert_eq!(inventory.merged["KEN-3"], ["owner/repo#7"]);
+    }
+    let prior = "box=1 deadline=2026-10-04T00:00:00Z read=met";
+    baseline.apply(set(verifying::DEADLINE_ROW, "KEN-2", prior));
+    let before = world.gh_calls().len();
+    pass_as(
+        Duty::Verification,
+        &mut verification,
+        &mut baseline,
+        &clock,
+        NOW + 60,
+    )
+    .unwrap();
+    assert_eq!(baseline.get(verifying::DEADLINE_ROW, "KEN-2"), Some(prior));
+    let said = lines_slot.lock().unwrap();
+    assert!(
+        said.iter()
+            .any(|line| line.starts_with("verifying KEN-3 box=1 ")),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .all(|line| !line.starts_with("verifying KEN-1 ")
+                && !line.starts_with("verifying KEN-2 ")),
+        "{said:?}"
+    );
+    assert!(
+        world.gh_calls()[before..]
+            .iter()
+            .all(|call| !call.contains("/pulls/9") && !call.contains("/pulls/10"))
+    );
 }
 
 /// A stopped lane whose item is Done with every box checked gets one
@@ -3294,7 +3372,14 @@ fn verification_retries_supersession_after_done_removes_the_item_from_inventory(
         let baseline_path = world.dir.path().join("baseline-restart.json");
         baseline.store(&baseline_path).unwrap();
         let mut baseline = Baseline::load(&baseline_path).unwrap();
-        shared.lock().unwrap().tracker = Some(tracker::TrackerInventory::default());
+        {
+            let mut latest = shared.lock().unwrap();
+            latest.tracker = Some(tracker::TrackerInventory::default());
+            latest.github = Some(github::Inventory {
+                merge_unread: ["KEN-1".to_owned()].into(),
+                ..github::Inventory::default()
+            });
+        }
         world.linear(
             "issues complete",
             json!({"exit":1,"stderr":format!("{children}\n")}),
@@ -6006,6 +6091,10 @@ fn a_due_check_is_read_through_its_job_and_only_a_met_reading_completes_its_box(
         let settings = world.settings(&[]);
         let ctx = world.context(settings.clone(), None);
         let shared = ctx.shared.clone();
+        shared.lock().unwrap().github = Some(github::Inventory {
+            merge_unread: ["KEN-1".to_owned()].into(),
+            ..github::Inventory::default()
+        });
         let mut tracker = tracker::body(ctx);
         let lines_slot = verifying::Lines::default();
         let mut verification = verifying::body(verifying::Context {

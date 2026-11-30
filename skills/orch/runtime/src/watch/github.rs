@@ -814,14 +814,40 @@ impl MergedPull {
 #[derive(Default)]
 struct ClosedPages {
     pulls: Vec<MergedPull>,
-    seen: BTreeSet<u64>,
+    numbers: BTreeMap<u64, Option<usize>>,
     pages: usize,
     complete: bool,
     oldest: Option<u64>,
     failure: Option<Error>,
 }
 
+enum ListedPull<'a> {
+    Merged(&'a MergedPull),
+    Unmerged,
+    Unread,
+}
+
 impl ClosedPages {
+    fn remember(&mut self, row: ClosedPull) {
+        let number = row.pull.number;
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.numbers.entry(number) {
+            if row.pull.state == "closed" && matches!(row.pull.merged_at, Nullable::Null) {
+                entry.insert(None);
+            } else if let Some(pull) = MergedPull::new(row) {
+                entry.insert(Some(self.pulls.len()));
+                self.pulls.push(pull);
+            }
+        }
+    }
+
+    fn lookup(&self, number: u64) -> ListedPull<'_> {
+        match self.numbers.get(&number) {
+            Some(Some(index)) => ListedPull::Merged(&self.pulls[*index]),
+            Some(None) => ListedPull::Unmerged,
+            None => ListedPull::Unread,
+        }
+    }
+
     fn covers(&self, floor: Option<u64>) -> bool {
         self.complete
             || self
@@ -885,13 +911,9 @@ impl ClosedPulls {
                 .last()
                 .and_then(|p| p.updated_at.as_deref())
                 .and_then(super::tracker::stamp_epoch);
-            listed.pulls.extend(pulls.into_iter().filter_map(|p| {
-                listed
-                    .seen
-                    .insert(p.pull.number)
-                    .then(|| MergedPull::new(p))
-                    .flatten()
-            }));
+            for pull in pulls {
+                listed.remember(pull);
+            }
         }
         Ok(listed)
     }
@@ -1025,28 +1047,22 @@ fn indexed_landings(
         }
     }
     for (repo, candidates) in recorded {
-        let floor = candidates
-            .iter()
-            .map(|(landing, _)| landing.floor)
-            .min()
-            .expect("group has a landing");
-        closed.read_until(gh, repo, |pages| {
-            pages.covers(floor) || candidates.iter().all(|(_, pr)| pages.seen.contains(pr))
-        })?;
+        // Exact numbers do not need the history down to a floor. Use any
+        // shared prefix, or seed one page before falling back by number.
+        let pages = closed.read_until(gh, repo, |pages| pages.pages > 0)?;
         let owner = repo.split('/').next().unwrap_or(repo);
         for (landing, pr) in candidates {
-            // A recorded number has an exact answer even when history stops.
-            if let Some(found) = closed
-                .0
-                .get(repo)
-                .and_then(|pages| pages.pulls.iter().find(|pull| pull.pull.number == pr))
-            {
-                if landing.floor.is_none_or(|floor| found.at >= floor)
-                    && owned_head(&found.pull, owner)
-                {
-                    out.add(landing.item, repo, pr);
+            match pages.lookup(pr) {
+                ListedPull::Merged(found) => {
+                    if landing.floor.is_none_or(|floor| found.at >= floor)
+                        && owned_head(&found.pull, owner)
+                    {
+                        out.add(landing.item, repo, pr);
+                    }
+                    continue;
                 }
-                continue;
+                ListedPull::Unmerged => continue,
+                ListedPull::Unread => {}
             }
             match pull_by_number(gh, repo, pr) {
                 Ok(pull) => {
