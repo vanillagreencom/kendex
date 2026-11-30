@@ -34,8 +34,8 @@
 //! roster line saying `unread`. A provider's `plan-ends` that names no
 //! calendar day is an end nobody can read: the row keeps its figures, is
 //! never picked, and is one `account-plan-end-invalid` line under the
-//! roster. The projection charges each account the lanes its caller counts
-//! live on it ([`FleetFacts`]) and the candidate lane beside them.
+//! roster. A launch projection charges every live lane and seated
+//! controller on the account ([`FleetFacts`]), plus the candidate.
 //!
 //! A provider's rows carry its seats (`seat=1`) and its words (`reserved`,
 //! `plan-ends`). The listing carries this machine's reading of an account
@@ -214,6 +214,11 @@ pub struct AccountRow {
     pub plan_ends: PlanEnd,
     pub reserved: bool,
     pub seat: bool,
+    /// Live lanes on the account across the provider's repositories.
+    provider_lanes: Option<u32>,
+    provider_diagnostic: Option<ProviderDiagnostic>,
+    /// The provider supplied account facts without a usage outcome.
+    provider_facts_only: bool,
     /// The provider states Anthropic refuses the account's requests
     /// (`unified-status=rejected`): walled whatever its figures read
     /// ([`Reads::of`]).
@@ -295,6 +300,11 @@ pub fn names(alias: &str, config_dir: &str, name: &str) -> bool {
 }
 
 impl AccountRow {
+    /// The number of lanes the provider reports across repositories.
+    pub fn provider_lanes(&self) -> Option<u32> {
+        self.provider_lanes
+    }
+
     /// One listing row as the judge reads it, under `settings`' statement.
     /// `None` for a row with no `status` or `verdict`, or a harness none of
     /// the four: a row that failed to render, never a measured account.
@@ -326,6 +336,7 @@ impl AccountRow {
         let retire = listing::retire_date(settings, &alias, &config_dir);
         let excluded = listing::excluded(settings, &alias, &config_dir);
         let usage_age_s = number(raw, "usage_age_s");
+        let provider_facts_only = raw.get(batch::FACTS_ONLY) == Some(&Value::Bool(true));
         Some(AccountRow {
             canon: wall::canon(&config_dir),
             harness,
@@ -353,6 +364,12 @@ impl AccountRow {
             },
             reserved: flag(raw, "reserved"),
             seat: flag(raw, "seat"),
+            provider_lanes: raw
+                .get("lanes")
+                .and_then(Value::as_u64)
+                .and_then(|count| count.try_into().ok()),
+            provider_diagnostic: None,
+            provider_facts_only,
             rejected: string(raw, "unified_status").as_deref() == Some("rejected"),
             limit_resets: if harness == Harness::Claude {
                 raw.get("limit_resets")
@@ -366,7 +383,11 @@ impl AccountRow {
             configured: raw.get("configured") != Some(&Value::Bool(false)),
             alias,
             config_dir,
-            raw: raw.clone(),
+            raw: {
+                let mut record = raw.as_object()?.clone();
+                record.remove(batch::FACTS_ONLY);
+                Value::Object(record)
+            },
         })
     }
 
@@ -619,6 +640,24 @@ impl Roster {
         })
     }
 
+    /// Apply a configured provider's occupancy to accounts on a local
+    /// roster. The local roster supplies account eligibility and usage.
+    pub fn carry_provider_occupancy(&mut self, provider: &[Value], settings: &AccountSettings) {
+        for occupancy in provider
+            .iter()
+            .filter_map(|raw| AccountRow::parse(raw, settings))
+        {
+            if let Some(row) = self
+                .rows
+                .iter_mut()
+                .find(|row| row.harness == occupancy.harness && row.canon == occupancy.canon)
+            {
+                row.provider_lanes = occupancy.provider_lanes;
+                row.seat |= occupancy.seat;
+            }
+        }
+    }
+
     /// The `account <fields>` line of each record, with the word a reader
     /// is shown after the fields where it is not `pick`, and under the
     /// roster one `account-end-contradicted` line per account whose stated
@@ -809,7 +848,8 @@ fn provider_reading(row: &AccountRow) -> bool {
 /// One reading per billed account for a pick of `billed` on `model`: the
 /// listing carries this machine's reading of an account and the provider's
 /// beside it, local first, and a pick judges one of them. The provider's
-/// reading stands, except: a provider row that read nothing (`unreachable`,
+/// reading stands, except: an account-facts-only row leaves the local
+/// outcome intact. A provider row that read nothing (`unreachable`,
 /// or a holding with no figure and no refusal) leaves this machine's
 /// measured reading in place; a Pi root's provider row stands only where it
 /// read the pool, else this machine's reading stands where it holds a
@@ -891,18 +931,21 @@ fn resolve(
                     provider.rejected,
                 );
                 let admission = provider.raw.get("unified_status").cloned();
+                let provider_lanes = provider.provider_lanes;
                 let session = (!measures_declared)
                     .then(|| session_window(&provider))
                     .flatten()
                     .filter(|w| reset_epoch(w.resets_at.as_deref()).is_some_and(|at| at > now));
                 let session_age_s = provider.session_age_s;
-                let mut stands = if signed_in && !measures_declared {
+                let mut stands = if signed_in && !measures_declared && !provider.provider_facts_only
+                {
                     prefer(own, provider, billed, model)
                 } else {
                     own
                 };
                 stands.reserved |= reserved;
                 stands.rejected |= rejected;
+                stands.provider_lanes = provider_lanes;
                 if let (Some(word), Value::Object(raw)) = (admission, &mut stands.raw) {
                     raw.entry("unified_status").or_insert(word);
                 }
@@ -1098,7 +1141,11 @@ fn unbilled_answer(req: &PickRequest) -> PickAnswer {
     if req.lane.is_some() {
         PickAnswer::Unbilled { harness, model }
     } else {
-        PickAnswer::ProviderUnmeasured { harness, model }
+        PickAnswer::ProviderUnmeasured {
+            harness,
+            model,
+            provider_diagnostic: None,
+        }
     }
 }
 
@@ -1182,7 +1229,7 @@ impl PickRequest {
     /// and a named account under `--projected`). The plain named reading is
     /// the question whether an account is out of room now: a running
     /// lane's own charge is among the live ones, so no candidate is added.
-    fn launch(&self) -> bool {
+    pub fn launch(&self) -> bool {
         self.projected || self.lane.is_none()
     }
 }
@@ -1414,9 +1461,8 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// The projected room of one account on a window that can stop it: each
 /// plan window it spends and, for a launch, the 5-hour window, charged
 /// `S × burn`, one hour of burn per spender; the least room decides.
-/// `S` is the sessions that will spend it: the fleet's live lanes on the
-/// account and the candidate a launch places beside them, a lane or a
-/// controller. Each is charged one hour, since a reading is retaken within
+/// `S` counts live lanes, the controller seats that will remain and the
+/// candidate for either kind of launch. Each is charged one hour, since a reading is retaken within
 /// the hour and a session charged to a weekly reset would wall an account
 /// with days of room; a controller hands over at its own mark, so it never
 /// runs to a far reset on one account. `burn` is the window's burn
@@ -1434,15 +1480,8 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// lane launched or relaunched onto the account after the sample, which
 /// spent none of it, cannot dilute the per-lane burn the sample measured.
 ///
-/// On a seat each controller seated on it is one more spender at the
-/// sample, so the measured rate is shared with it. A seat holds nothing back
-/// from the lanes, so no worker sits idle beside a controller: a seated
-/// controller is never charged in a lane's `headroom`, and a worker on a
-/// seat is held to the bound as on any account. An overseer's choice
-/// charges each other controller seated on the account one hour as it
-/// charges its candidate (`burn × (1 + controllers)`), so an account the
-/// controllers there will spend is no room for one more. A
-/// controller whose own account reaches its mark is moved.
+/// Each seated controller also shares the measured rate. A running
+/// session's mark still uses the account's current reading.
 ///
 /// The selection score (`with_lane_selection_score`, `agent-runtime
 /// accounts pick`) is no charge: it is the least, over the projected
@@ -1488,26 +1527,13 @@ fn same_window(row: &AccountRow, binding: &Binding) -> bool {
         && row.rated_label().map(norm) == binding.label.as_deref().map(norm)
 }
 
-/// Who spends a window [`projection`] charges: the fleet's live lanes on
-/// the account, those of them live at the sample, the candidate about to
-/// join them, on a seat the controllers seated on it, and of those the
-/// controllers an overseer's choice charges beside its candidate.
+/// Sessions charged by the projection and the occupancy at the sample.
 #[derive(Clone, Copy)]
 struct Spenders {
-    claims: u32,
+    spending: u64,
+    lanes: u32,
     sampled: u32,
-    candidate: Candidate,
     seats: u32,
-    controllers: u32,
-}
-
-/// The session the launch question places on the account, charged beside
-/// the live lanes: none for the plain named reading.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Candidate {
-    None,
-    Lane,
-    Controller,
 }
 
 /// [`Projection`] of `row` on `binding`.
@@ -1518,17 +1544,16 @@ fn projection(
     burn_default: f64,
 ) -> Projection {
     let Spenders {
-        claims,
+        spending,
+        lanes,
         sampled,
-        candidate,
         seats,
-        controllers,
     } = *spenders;
     let seat = seats > 0;
     let share = if binding.bucket == "model" {
         1.0
     } else {
-        f64::from((sampled + seats).max(1))
+        (u64::from(sampled) + u64::from(seats)).max(1) as f64
     };
     let window = window_hours(&binding.bucket);
     let default = burn_default * 5.0 / window;
@@ -1537,17 +1562,12 @@ fn projection(
         .filter(|_| same_window(row, binding))
         .map(|rate| rate * 60.0 / share);
     let burn = match measured {
-        Some(share) if (claims > 0 || seat) && sampled > 0 => share,
-        Some(share) if claims > 0 || seat => share.max(default),
+        Some(share) if (lanes > 0 || seat) && sampled > 0 => share,
+        Some(share) if lanes > 0 || seat => share.max(default),
         Some(_) | None => default,
     };
-    let spending = match candidate {
-        Candidate::None => claims,
-        Candidate::Lane => claims + 1,
-        Candidate::Controller => claims + 1 + controllers,
-    };
     Projection {
-        headroom: 100.0 - binding.pct - f64::from(spending) * burn,
+        headroom: 100.0 - binding.pct - spending as f64 * burn,
         window: binding.clone(),
         burn,
     }
@@ -1762,6 +1782,11 @@ impl Judged {
         let number = figure;
         record.insert("word".to_owned(), Value::from(self.row.word().text()));
         record.insert("claims".to_owned(), Value::from(self.claims));
+        if let Some(count) = self.row.provider_lanes {
+            record.insert("lanes".to_owned(), Value::from(count));
+        } else {
+            record.insert("cross_repo_lanes".to_owned(), Value::from("unread"));
+        }
         record.insert("wall".to_owned(), self.wall.map_or(Value::Null, number));
         if let Some(binding) = &self.binding {
             record.insert(
@@ -1833,7 +1858,11 @@ impl Judged {
             record.insert("qualifying_count".to_owned(), Value::from(qualifying));
         }
         record.insert("seat".to_owned(), Value::from(self.seat));
-        Value::Object(record)
+        let mut record = Value::Object(record);
+        if let Some(diagnostic) = &self.row.provider_diagnostic {
+            diagnostic.record(&mut record);
+        }
+        record
     }
 
     /// The earliest moment this walled account could have room: a grant
@@ -1864,6 +1893,26 @@ impl Judged {
     }
 }
 
+/// A provider read that failed without invalidating the judgement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderDiagnostic {
+    Occupancy(String),
+    ReplacementStatus(String),
+}
+
+impl ProviderDiagnostic {
+    fn record(&self, record: &mut Value) {
+        let cause = match self {
+            Self::Occupancy(cause) => {
+                record["cross_repo_lanes"] = json!("unread");
+                cause
+            }
+            Self::ReplacementStatus(cause) => cause,
+        };
+        record["cause"] = json!(cause);
+    }
+}
+
 /// The judge's answer, `agent-runtime accounts pick`'s exits by name.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PickAnswer {
@@ -1880,6 +1929,7 @@ pub enum PickAnswer {
         exclusions: Vec<(String, String)>,
         /// Details behind a Claude successor's rejected or unread accounts.
         diagnostics: BTreeMap<String, String>,
+        provider_diagnostic: Option<ProviderDiagnostic>,
         /// In an overseer's choice, the account a successor may still take
         /// where nothing measured has room ([`fallback`]); the overseer walk
         /// alone reads it.
@@ -1909,7 +1959,11 @@ pub enum PickAnswer {
     /// launch (`pick-provider-unmeasured`), a read to repair, never a
     /// window to wait out; and the chooser's answer to a launch whose
     /// model's provider nothing bills ([`unbilled`]).
-    ProviderUnmeasured { harness: Harness, model: String },
+    ProviderUnmeasured {
+        harness: Harness,
+        model: String,
+        provider_diagnostic: Option<ProviderDiagnostic>,
+    },
     /// Exit 5 of `--lane`: the launch names a model whose provider nothing
     /// bills ([`unbilled`]), refused before any row is read. The record
     /// names the harness and the model and carries no `refusal`: the
@@ -1928,6 +1982,60 @@ pub enum PickAnswer {
 }
 
 impl PickAnswer {
+    /// Attach an advisory provider failure without changing the verdict.
+    pub fn with_provider_diagnostic(mut self, diagnostic: Option<ProviderDiagnostic>) -> Self {
+        if let Some(diagnostic) = diagnostic {
+            match &mut self {
+                Self::Lane(judged)
+                | Self::Walled(judged)
+                | Self::Reserved(judged)
+                | Self::Retired { judged, .. }
+                | Self::Excluded(judged)
+                | Self::Unmeasured(judged)
+                | Self::CloudRepoUnset(judged) => judged.row.provider_diagnostic = Some(diagnostic),
+                Self::None {
+                    provider_diagnostic,
+                    fallback,
+                    ..
+                } => {
+                    if let Some(judged) = fallback {
+                        judged.row.provider_diagnostic = Some(diagnostic.clone());
+                    }
+                    *provider_diagnostic = Some(diagnostic);
+                }
+                Self::ProviderUnmeasured {
+                    provider_diagnostic,
+                    ..
+                } => {
+                    *provider_diagnostic = Some(diagnostic);
+                }
+                Self::Unbilled { .. } | Self::NoRecord | Self::Unjudged { .. } => {}
+            }
+        }
+        self
+    }
+
+    fn provider_diagnostic(&self) -> Option<&ProviderDiagnostic> {
+        match self {
+            Self::Lane(judged)
+            | Self::Walled(judged)
+            | Self::Reserved(judged)
+            | Self::Retired { judged, .. }
+            | Self::Excluded(judged)
+            | Self::Unmeasured(judged)
+            | Self::CloudRepoUnset(judged) => judged.row.provider_diagnostic.as_ref(),
+            Self::None {
+                provider_diagnostic,
+                ..
+            }
+            | Self::ProviderUnmeasured {
+                provider_diagnostic,
+                ..
+            } => provider_diagnostic.as_ref(),
+            Self::Unbilled { .. } | Self::NoRecord | Self::Unjudged { .. } => None,
+        }
+    }
+
     /// `agent-runtime accounts pick`'s exit status for this answer.
     pub fn exit(&self) -> i32 {
         match self {
@@ -1949,7 +2057,7 @@ impl PickAnswer {
     /// The reply a caller reads: the answer's word, the exit it maps to,
     /// and the record or the counts `agent-runtime accounts pick` prints.
     pub fn reply(&self) -> Value {
-        let (answer, record) = match self {
+        let (answer, mut record) = match self {
             PickAnswer::Lane(j) => ("lane", j.record()),
             PickAnswer::None {
                 walled,
@@ -1958,7 +2066,7 @@ impl PickAnswer {
                 refusals,
                 exclusions,
                 diagnostics,
-                fallback: _,
+                ..
             } => (
                 "none",
                 json!({
@@ -1976,7 +2084,7 @@ impl PickAnswer {
             PickAnswer::Retired { judged, .. } => ("retired", judged.record()),
             PickAnswer::Excluded(j) => ("excluded", j.record()),
             PickAnswer::Unmeasured(j) => ("unmeasured", j.record()),
-            PickAnswer::ProviderUnmeasured { harness, model } => (
+            PickAnswer::ProviderUnmeasured { harness, model, .. } => (
                 "unmeasured",
                 json!({"harness": harness, "model": model, "refusal": {"cause": "provider-unmeasured", "retry_at": Value::Null}}),
             ),
@@ -1985,24 +2093,39 @@ impl PickAnswer {
             }
             PickAnswer::NoRecord => ("no-record", Value::Null),
             PickAnswer::CloudRepoUnset(j) => ("cloud-repo-unset", j.record()),
-            PickAnswer::Unjudged { cause } => ("unjudged", json!({"cause": cause})),
+            PickAnswer::Unjudged { cause } => {
+                let mut record = json!({"cause": cause});
+                // Orch's single-pick host refusal is a failed accounts read.
+                if cause.starts_with("account-unjudged step=host ") {
+                    record["cross_repo_lanes"] = json!("unread");
+                }
+                ("unjudged", record)
+            }
         };
+        if matches!(self, Self::None { .. } | Self::ProviderUnmeasured { .. })
+            && let Some(diagnostic) = self.provider_diagnostic()
+        {
+            diagnostic.record(&mut record);
+        }
         json!({"answer": answer, "exit": self.exit(), "record": record})
     }
 }
 
-/// What the judge reads beside the rows: the seats per account, from this
-/// machine's seat records and the provider's `seat=1` rows; the fleet's
-/// live charges per account, from this fleet's own records; and the
-/// accounts a `cloud-session` host may launch on.
+/// The seats from this machine's records and the provider's `seat=1`
+/// rows, and local lane charges from the fleet and recorded workers.
+/// Each launch charges the seats that will remain, the larger of the local
+/// and provider lane counts, and the candidate. A `cloud-session` host also
+/// supplies the accounts it may launch on.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FleetFacts {
     /// The controllers seated per canonical config dir ([`FleetFacts::seat`]).
     pub seats: BTreeMap<String, u32>,
-    /// The controllers other than the caller seated per canonical config
-    /// dir, which an overseer's choice charges ([`FleetFacts::seat`]).
+    /// The seats that remain for the caller's successor per canonical config dir.
     pub others: BTreeMap<String, u32>,
     pub charges: BTreeMap<String, u32>,
+    /// The billed harness and canonical account of a replacement's
+    /// predecessor proved present in the provider's lane total.
+    pub replaced_provider_lane: Option<(Harness, String)>,
     /// The instant, as epoch seconds, each charged lane began spending on
     /// its account, per canonical config dir, where its record names one:
     /// the lanes live at a usage sample are the charged lanes whose instant
@@ -2022,24 +2145,21 @@ impl FleetFacts {
     /// The seats from this machine's seat records, `local`, and the
     /// provider's `seat=1` rows among `rows`. An account counts each
     /// controller whose recorded harness holds it, and one where none is
-    /// recorded here and the provider marks it: the provider's mark names
-    /// no controller, and a controller this machine records is the one it
-    /// marks wherever one stands. The other controllers on an account are
-    /// those another seat record holds, and one the provider's mark names
-    /// where no seat is recorded here, but never the mark on the account
-    /// the caller's own seat names, which is the caller.
+    /// recorded here and the provider marks it. The mark names no
+    /// controller. If the caller's own seat is proved live, the mark on
+    /// that account is already covered by the local seats. A mark with no
+    /// held local seat remains charged when the caller is replaced.
     pub fn seat(&mut self, rows: &[AccountRow], local: &crate::group::Seats) {
-        let own = local.own.as_ref().map(|(account, _)| account);
-        let mut seats = local.others.clone();
+        let mut others = local.others.clone();
+        let mut seats = others.clone();
         if let Some((account, true)) = &local.own {
             *seats.entry(account.clone()).or_insert(0) += 1;
         }
-        let mut others = local.others.clone();
         for row in rows.iter().filter(|r| r.seat) {
-            if !seats.contains_key(&row.canon) && Some(&row.canon) != own {
+            if !seats.contains_key(&row.canon) {
+                seats.insert(row.canon.clone(), 1);
                 others.insert(row.canon.clone(), 1);
             }
-            seats.entry(row.canon.clone()).or_insert(1);
         }
         self.seats = seats;
         self.others = others;
@@ -2048,11 +2168,11 @@ impl FleetFacts {
 
 /// Judge one row for `req`: the one limit every pick, handoff mark and
 /// overseer mark is held to. The bound is the request's, or the setting,
-/// on every account: a seat, an account a controller sits on
-/// ([`FleetFacts::seat`]), holds nothing back from a worker. An overseer's
-/// own question reads no seat; its choice among accounts charges each
-/// other controller seated on an account as it charges the candidate, so
-/// overseers that walk together do not all land on one account.
+/// on every account. A lane or overseer launch charges the candidate plus
+/// every live lane and seated controller that will remain after launch.
+/// The local lane count covers the
+/// fleet and recorded workers. The provider's count covers all its
+/// repositories and can overlap the local count, so use the larger one.
 fn judge(
     row: &AccountRow,
     req: &PickRequest,
@@ -2062,12 +2182,22 @@ fn judge(
     now: u64,
 ) -> Judged {
     let max = f64::from(req.bound().unwrap_or(settings.max_pct));
-    let claims = facts.charges.get(&row.canon).copied().unwrap_or(0);
+    let local_claims = facts.charges.get(&row.canon).copied().unwrap_or(0);
+    let replaced = facts
+        .replaced_provider_lane
+        .as_ref()
+        .is_some_and(|(harness, account)| *harness == row.harness && account == &row.canon);
+    let provider_claims = row
+        .provider_lanes
+        .unwrap_or(0)
+        .saturating_sub(u32::from(replaced));
+    let claims = local_claims.max(provider_claims);
     // The lanes live at the reading's sample: the charged lanes that began
     // spending on the account at or before it. A reading with no sample
-    // age (a provider's row with no `observed-age`) is one lane's.
+    // age uses one local lane where present. The provider's extra lanes
+    // have no start time and are projected as arriving after the sample.
     let sampled = match row.usage_age_s {
-        None => 1,
+        None => u32::from(local_claims > 0),
         Some(age) => {
             let sample_at = now as f64 - age;
             facts.started.get(&row.canon).map_or(0, |starts| {
@@ -2089,30 +2219,21 @@ fn judge(
     };
     let wall = binding.as_ref().map(|b| b.pct);
     let pool = matches!(row.harness, Harness::Copilot | Harness::Pi);
-    let overseer_choice = req.for_overseer && req.lane.is_none() && !pool;
-    let controllers = if overseer_choice {
-        facts.others.get(&row.canon).copied().unwrap_or(0)
+    let seated = if launch && req.for_overseer {
+        facts.others.get(&row.canon)
+    } else if launch || (!req.for_overseer && !pool) {
+        facts.seats.get(&row.canon)
     } else {
-        0
+        None
     };
-    let seats = if overseer_choice {
-        controllers
-    } else if req.for_overseer || pool {
-        0
-    } else {
-        facts.seats.get(&row.canon).copied().unwrap_or(0)
-    };
+    let seats = seated.copied().unwrap_or(0);
     let seat = seats > 0;
+    let spending = u64::from(claims) + if launch { u64::from(seats) + 1 } else { 0 };
     let spenders = Spenders {
-        claims,
+        spending,
+        lanes: claims,
         sampled,
-        candidate: match (launch, req.for_overseer) {
-            (false, _) => Candidate::None,
-            (true, false) => Candidate::Lane,
-            (true, true) => Candidate::Controller,
-        },
         seats,
-        controllers,
     };
     let burn = f64::from(settings.burn_pct_per_hour);
     let project = |b: &Binding| projection(row, b, &spenders, burn);
@@ -2220,6 +2341,9 @@ fn judge(
     };
     let mut row = row.clone();
     row.state_end(today);
+    if let Some(raw) = row.raw.as_object_mut() {
+        raw.insert("spending_sessions".to_owned(), Value::from(spending));
+    }
     if let Some((age, bucket)) = stale.as_ref().filter(|_| !refused_relaunch) {
         // The stable key leads for the programs that read it; the reading's
         // own detail, such as a 429's refusal, follows.
@@ -2470,6 +2594,7 @@ pub fn pick(
         return PickAnswer::ProviderUnmeasured {
             harness: req.harness,
             model: model.to_owned(),
+            provider_diagnostic: None,
         };
     }
     let mut exclusions: Vec<_> = judged
@@ -2511,6 +2636,7 @@ pub fn pick(
             .collect(),
         exclusions,
         diagnostics,
+        provider_diagnostic: None,
         fallback: fallback(&judged, req, &files, now).map(Box::new),
     }
 }

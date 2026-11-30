@@ -786,9 +786,8 @@ fn owed((id, state, priority, lane, host, harness, model, delivery): OwedRow<'_>
 /// 2026-10-04 and their shared windows with room, so an Opus launch is
 /// `dated` there and a Sonnet one `queue`; every codex window walled,
 /// codex2 resetting first; the hosted codex record judged on the provider's
-/// own listing under its host (the judge reads the provider's rows and asks
-/// the reader for no pick), where the one codex account has room, and the
-/// host's capability line read for the repository rule.
+/// own listing under its host, where the one codex account has room. The
+/// judge refreshes provider occupancy for the owed placement.
 #[test]
 fn the_heartbeat_body_carries_the_capacity_line_and_moves_no_due_time() {
     let world = World::new();
@@ -1076,16 +1075,15 @@ fn the_heartbeat_body_carries_the_capacity_line_and_moves_no_due_time() {
             && log[at + want.len()].starts_with("EVENT directive-read KEN-1 "),
         "mail ran on both sides of the heartbeat"
     );
-    // What the judge asked the provider: its capability line and its
-    // accounts under the hosted record's host, once each for the listing
-    // and the line again for the repository rule; nothing under no host.
+    // The hosted record reads the listing to identify the billing pool,
+    // then refreshes occupancy for the placement verdict.
     let hosts = lines(&world.path().join("lane-host.log"));
     assert_eq!(
         hosts
             .iter()
             .filter(|h| *h == "ORCH_LANE_HOST=provider-x accounts")
             .count(),
-        1,
+        2,
         "{hosts:?}"
     );
     assert!(

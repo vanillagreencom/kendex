@@ -1,8 +1,8 @@
 //! orch's part of the account reading, which is agent-runtime's
 //! (`agent_runtime::accounts`): what only a fleet holds, passed to the one
 //! judge as arguments. Under a provider, the provider's rows, its seats
-//! (`seat=1`) and its words (`reserved`, `plan-ends`) are read through its
-//! `accounts` verb beside this machine's listing; the fleet's lanes charge
+//! (`seat=1`), lane counts and words (`reserved`, `plan-ends`) are read
+//! through its `accounts` verb beside this machine's listing; fleet lanes charge
 //! the accounts they run on, through the occupancy reader's identities,
 //! never a claim count, a relaunch naming the lane it replaces, whose
 //! charge is left out; a `cloud-session` host admits an account only where
@@ -13,13 +13,14 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::accounts::listing::{Ctx, Provider};
 use agent_runtime::accounts::walk::{self, Ground, Hosted, Scope, WalkRequest, Walked};
 use agent_runtime::accounts::{
-    self, AccountRow, Env, FleetFacts, LOCAL, PickAnswer, PickRequest, Roster, TAG, names, wall,
+    self, AccountRow, Env, FleetFacts, LOCAL, PickAnswer, PickRequest, ProviderDiagnostic, Roster,
+    TAG, names, wall,
 };
 use agent_runtime::accounts::{batch, cache};
 use agent_runtime::clock;
@@ -30,8 +31,8 @@ use serde_json::{Value, json};
 
 use super::occupancy::{self, ChargeReason, ChargeSource, Host};
 use crate::settings::{ProviderSettings, Settings};
-use crate::state::{FleetState, LaneMembers, Record};
-use crate::watch::hosted::{Capabilities, Launch};
+use crate::state::{FleetState, Lane, LaneMembers, LaneStatus, Record};
+use crate::watch::hosted::{self, Capabilities, HostStatus, Launch, Status};
 
 /// A request's own bound; the runner's covers the start.
 const REQUEST_BOUND: Duration = Duration::from_secs(15);
@@ -61,12 +62,15 @@ pub fn roster(
     now: u64,
 ) -> std::result::Result<Roster, String> {
     let restated = settings.accounts_now().map_err(|e| e.to_string())?;
-    let mut roster = roster_naming(
-        settings,
-        &Judged {
-            read: Ok(restated.accounts),
-        },
-        host,
+    let accounts = Judged {
+        read: Ok(restated.accounts),
+    };
+    let provider = settings.provider.get().map_err(|e| e.to_string())?;
+    let source = provider_source(host, provider.host.as_deref(), None);
+    let (mut roster, _) = roster_naming(
+        &env(settings, &accounts),
+        &provider,
+        source,
         None,
         now,
         &mut Reads::default(),
@@ -75,20 +79,40 @@ pub fn roster(
     Ok(roster)
 }
 
-/// What one reading asked of each provider, its capability line and its
-/// `accounts` answer, a failure kept with its cause: a walk asks each
-/// provider once, and nothing here outlives the reading, so a provider that
-/// answers a minute later is asked again by the next.
+/// Each provider's capability line and `accounts` answer for one reading,
+/// including failures. A placement asks for current occupancy once per
+/// provider, even when it judges several entries under that provider.
 #[derive(Default)]
 struct Reads {
-    lines: BTreeMap<String, Result<Capabilities, String>>,
-    answers: BTreeMap<String, Result<(u64, String), String>>,
+    live_occupancy: bool,
+    lines: BTreeMap<PathBuf, Result<Capabilities, String>>,
+    answers: BTreeMap<PathBuf, Result<AccountsAnswer, String>>,
+    /// Proof for the one predecessor a walk can replace.
+    predecessor_status: Option<Result<HostStatus, String>>,
+}
+
+#[derive(Clone)]
+struct AccountsAnswer {
+    status: u64,
+    rows: String,
+    /// A cached count cannot prove that the incumbent stood in its sample.
+    fresh_at: Option<u64>,
+}
+
+/// The dispatch runs a provider at its absolute executable path. Share
+/// that path's answer within a walk while preserving the caller's
+/// spelling for dispatch and the persistent usage cache.
+fn read_key(host: &str) -> PathBuf {
+    if matches!(host, "" | LOCAL | super::CLOUD_KIND) {
+        return PathBuf::from(host);
+    }
+    std::path::absolute(host).unwrap_or_else(|_| PathBuf::from(host))
 }
 
 impl Reads {
     fn line(&mut self, host: &str) -> Result<Capabilities, String> {
         self.lines
-            .entry(host.to_owned())
+            .entry(read_key(host))
             .or_insert_with(|| {
                 crate::provider::capabilities(host, REQUEST_BOUND, TAG)
                     .map_err(|cause| format!("host-capabilities-unread host={host} cause={cause}"))
@@ -101,53 +125,82 @@ impl Reads {
         ctx: &mut Ctx,
         provider: &ProviderSettings,
         host: &str,
-    ) -> Result<(u64, String), String> {
+    ) -> Result<AccountsAnswer, String> {
         self.answers
-            .entry(host.to_owned())
-            .or_insert_with(|| accounts_answer(ctx, provider, host))
+            .entry(read_key(host))
+            .or_insert_with(|| accounts_answer(ctx, provider, host, self.live_occupancy))
             .clone()
     }
 }
 
-/// The parse of a provider's `accounts` answer a listing reads it through:
-/// its rows whole, or its words alone.
-type Parse = fn(&mut Ctx, &str, &str) -> Vec<Value>;
+/// Which facts the route needs from the provider. A local lane already
+/// has a usage and admission authority. Its occupancy lookup is advisory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProviderRead {
+    Usage,
+    Admission,
+    Occupancy,
+}
 
-/// [`roster`] for a pick: an overseer's pick judged on this
-/// machine's listing (`host` local) still reads the configured
-/// provider's words, since a provider's reservation keeps an account from
-/// every placement whoever's figures judge it. `accounts` is the account
-/// settings as [`Settings::accounts_now`] read them for this reading.
+fn provider_source<'a>(
+    host: Option<&'a str>,
+    configured: Option<&'a str>,
+    req: Option<&PickRequest>,
+) -> Option<(&'a str, ProviderRead)> {
+    if let Some(host) = judged_host(host, configured) {
+        return Some((host, ProviderRead::Usage));
+    }
+    let host = judged_host(None, configured)?;
+    let req = req?;
+    if req.for_overseer {
+        Some((host, ProviderRead::Admission))
+    } else if req.launch() {
+        Some((host, ProviderRead::Occupancy))
+    } else {
+        None
+    }
+}
+
+/// An overseer's local-usage pick still needs the provider's admission
+/// facts. Explicit local lane placements read only its occupancy.
 fn roster_naming(
-    settings: &Settings,
-    accounts: &Judged<AccountSettings>,
-    host: Option<&str>,
+    env: &Env,
+    provider: &ProviderSettings,
+    source: Option<(&str, ProviderRead)>,
     req: Option<&PickRequest>,
     now: u64,
     reads: &mut Reads,
-) -> std::result::Result<Roster, String> {
-    let env = env(settings, accounts);
-    let provider = settings.provider.get().map_err(|e| e.to_string())?;
-    let remote = |h: &&str| *h != LOCAL && !h.is_empty();
-    let read: Option<(&str, Parse)> = match host.or(provider.host.as_deref()).filter(remote) {
-        Some(host) => Some((host, batch::host_rows as Parse)),
-        None => provider
-            .host
-            .as_deref()
-            .filter(|h| req.is_some_and(|req| req.for_overseer) && remote(h))
-            .map(|host| (host, batch::host_words as Parse)),
-    };
-    let reading = match read {
-        Some((host, parse)) => Some(
-            provider_reading(&env, &provider, host, parse, now, reads)
-                .map_err(|cause| format!("host={host} {cause}"))?,
-        ),
-        None => None,
-    };
-    match req {
-        Some(req) => accounts::roster_for_pick(&env, reading, req, now),
-        None => accounts::roster(&env, reading, now),
+) -> std::result::Result<(Roster, Option<ProviderDiagnostic>), String> {
+    let mut reading = None;
+    let mut occupancy = None;
+    let mut occupancy_failure = None;
+    if let Some((host, mode)) = source {
+        match provider_reading(env, provider, host, mode, now, reads) {
+            Ok(Some(provider)) => {
+                if mode == ProviderRead::Occupancy {
+                    occupancy_failure =
+                        provider.failure.map(|cause| format!("host={host} {cause}"));
+                    occupancy = Some(provider.rows);
+                } else {
+                    reading = Some(provider);
+                }
+            }
+            Ok(None) => {}
+            Err(cause) if mode == ProviderRead::Occupancy => {
+                occupancy_failure = Some(format!("host={host} {cause}"));
+            }
+            Err(cause) => return Err(format!("host={host} {cause}")),
+        }
     }
+    let mut roster = match req {
+        Some(req) => accounts::roster_for_pick(env, reading, req, now),
+        None => accounts::roster(env, reading, now),
+    }?;
+    if let Some(occupancy) = occupancy {
+        let settings = env.accounts.get().map_err(|e| e.to_string())?;
+        roster.carry_provider_occupancy(&occupancy, &settings);
+    }
+    Ok((roster, occupancy_failure.map(ProviderDiagnostic::Occupancy)))
 }
 
 /// The provider's reading under `host`: the pool its kind declares, then
@@ -157,32 +210,40 @@ fn provider_reading(
     env: &Env,
     provider: &ProviderSettings,
     host: &str,
-    parse: Parse,
+    mode: ProviderRead,
     now: u64,
     reads: &mut Reads,
-) -> std::result::Result<Provider, String> {
+) -> std::result::Result<Option<Provider>, String> {
+    let caps = reads.line(host)?;
+    if mode == ProviderRead::Occupancy
+        && !matches!(
+            caps.launch,
+            Some(Launch::Window | Launch::Ssh | Launch::CloudSession)
+        )
+    {
+        return Ok(None);
+    }
     let read = env.accounts.get().map_err(|e| e.to_string())?;
-    let pool = reads.line(host)?.pool.word().to_owned();
+    let pool = caps.pool.word().to_owned();
     let mut ctx = Ctx::new(env, &read, now)?;
     let answer = reads.answer(&mut ctx, provider, host);
-    let (rows, failure) = provider_rows(&mut ctx, answer, host, &pool, parse);
-    Ok(Provider {
+    let (rows, failure) = provider_rows(&mut ctx, answer, host, &pool, mode);
+    Ok(Some(Provider {
         host: host.to_owned(),
         pool,
         rows,
         failure,
         notes: ctx.notes,
-    })
+    }))
 }
 
 // --- the provider's rows ----------------------------------------------------------------------
 
 /// The provider's `accounts` answer, its exit and one tab-separated
 /// `key=value` line per account it holds a credential for, read through
-/// the dispatch under the host and cached under the same window every
-/// figure here is; an absent verb (exit 2) is cached as well, a failed one
-/// never, since the failure is the transient answer and must not be
-/// replayed for the rest of the window. The read is bounded by
+/// the dispatch under the host. A placement always calls the provider.
+/// Usage-only reads can reuse a cached answer, including an absent verb
+/// (exit 2). The read is bounded by
 /// `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S`, the slot wait held under it. A call
 /// refused at the bound (`host-busy`) is told apart from a verb that failed
 /// (`host-accounts-unreadable`).
@@ -194,9 +255,10 @@ fn accounts_answer(
     ctx: &mut Ctx,
     provider: &ProviderSettings,
     host: &str,
-) -> Result<(u64, String), String> {
+    live_occupancy: bool,
+) -> Result<AccountsAnswer, String> {
     let path = cache::record_path(&ctx.usage_dir, "lane-host", host);
-    let cached = |ctx: &mut Ctx| -> Option<(u64, String)> {
+    let cached = |ctx: &mut Ctx| -> Option<AccountsAnswer> {
         let record = cache::read(&path, "lane-host", host)?;
         let usage = record.usage.as_ref()?;
         let status = usage.get("status")?.as_u64()?;
@@ -211,77 +273,91 @@ fn accounts_answer(
             ));
             return None;
         }
-        Some((status, rows))
+        Some(AccountsAnswer {
+            status,
+            rows,
+            fresh_at: None,
+        })
     };
-    match cached(ctx) {
-        Some(answer) => Ok(answer),
-        None => {
-            let usage_dir = ctx.usage_dir.clone();
-            let (answer, notice) = cache::under_refresh_lock(&usage_dir, || {
-                if let Some(answer) = cached(ctx) {
-                    return Ok(answer);
-                }
-                let bound = match provider.accounts_timeout {
-                    0 => Duration::from_secs(u64::from(u32::MAX)),
-                    secs => Duration::from_secs(secs),
-                };
-                let answer = match crate::provider::call(host, &["accounts"], None, bound, TAG) {
-                    Ok(out) if out.status.success() => {
-                        let rows = String::from_utf8_lossy(&out.stdout).into_owned();
-                        Ok((0, rows))
-                    }
-                    Ok(out) if out.status.code() == Some(2) => Ok((2, String::new())),
-                    Err(crate::provider::Failure::Refused {
-                        key: "host-kind-verb",
-                        exit: 2,
-                        ..
-                    }) => Ok((2, String::new())),
-                    Ok(out) => Err(format!(
-                        "host-accounts-unreadable host={host} exit={} {}",
-                        out.status.code().unwrap_or(-1),
-                        host::stderr_text(&out)
-                    )),
-                    Err(busy @ crate::provider::Failure::Busy { .. }) => {
-                        Err(format!("{busy} step=accounts"))
-                    }
-                    Err(e) => Err(format!("host-accounts-unreadable host={host} cause={e}")),
-                };
-                if let Ok((status, rows)) = &answer {
-                    cache::write_figure(
-                        &path,
-                        "lane-host",
-                        host,
-                        json!({"status": status, "rows": rows}),
-                        ctx.now,
-                    );
-                }
-                answer
-            });
-            if let Some(notice) = notice {
-                ctx.notes.push(notice);
-            }
-            answer
-        }
+    if !live_occupancy && let Some(answer) = cached(ctx) {
+        return Ok(answer);
     }
+    let usage_dir = ctx.usage_dir.clone();
+    let (answer, notice) = cache::under_refresh_lock(&usage_dir, || {
+        if !live_occupancy && let Some(answer) = cached(ctx) {
+            return Ok(answer);
+        }
+        let bound = match provider.accounts_timeout {
+            0 => Duration::from_secs(u64::from(u32::MAX)),
+            secs => Duration::from_secs(secs),
+        };
+        let answer = match crate::provider::call(host, &["accounts"], None, bound, TAG) {
+            Ok(out) if out.status.success() => {
+                let rows = String::from_utf8_lossy(&out.stdout).into_owned();
+                Ok((0, rows))
+            }
+            Ok(out) if out.status.code() == Some(2) => Ok((2, String::new())),
+            Err(crate::provider::Failure::Refused {
+                key: "host-kind-verb",
+                exit: 2,
+                ..
+            }) => Ok((2, String::new())),
+            Ok(out) => Err(format!(
+                "host-accounts-unreadable host={host} exit={} {}",
+                out.status.code().unwrap_or(-1),
+                host::stderr_text(&out)
+            )),
+            Err(busy @ crate::provider::Failure::Busy { .. }) => {
+                Err(format!("{busy} step=accounts"))
+            }
+            Err(e) => Err(format!("host-accounts-unreadable host={host} cause={e}")),
+        };
+        if let Ok((status, rows)) = &answer {
+            cache::write_figure(
+                &path,
+                "lane-host",
+                host,
+                json!({"status": status, "rows": rows}),
+                ctx.now,
+            );
+        }
+        answer.map(|(status, rows)| AccountsAnswer {
+            status,
+            rows,
+            fresh_at: (status == 0).then_some(ctx.now),
+        })
+    });
+    if let Some(notice) = notice {
+        ctx.notes.push(notice);
+    }
+    answer
 }
 
-/// The provider's rows from its `accounts` answer, read by `parse`, or none
-/// with the cause the answer failed with.
+/// The provider's rows with only the facts the route reads, or none with
+/// the cause the answer failed with.
 fn provider_rows(
     ctx: &mut Ctx,
-    answer: Result<(u64, String), String>,
+    answer: Result<AccountsAnswer, String>,
     host: &str,
     host_pool: &str,
-    parse: Parse,
+    mode: ProviderRead,
 ) -> (Vec<Value>, Option<String>) {
     match answer {
         // The provider's exit 2: it holds no accounts, said beside the
         // rows so an empty listing is never read as an unread one.
-        Ok((2, _)) => {
+        Ok(AccountsAnswer { status: 2, .. }) => {
             ctx.notes.push(format!("host-accounts-absent host={host}"));
             (Vec::new(), None)
         }
-        Ok((_, rows)) => (parse(ctx, &rows, host_pool), None),
+        Ok(answer) => {
+            let rows = match mode {
+                ProviderRead::Usage => batch::host_rows(ctx, &answer.rows, host_pool),
+                ProviderRead::Admission | ProviderRead::Occupancy => {
+                    batch::host_words(ctx, &answer.rows, host_pool)
+                }
+            };
+            (rows, None)
+        }
         Err(cause) => {
             ctx.notes.push(cause.clone());
             (Vec::new(), Some(cause))
@@ -325,7 +401,9 @@ impl Hosts<'_> {
         let answered = reads
             .line(host)
             .and_then(|_| reads.answer(&mut ctx, self.provider, host));
-        Ok(answered.err())
+        Ok(answered
+            .err()
+            .map(|cause| format!("{cause} cross_repo_lanes=unread")))
     }
 
     /// Where a walk's entry is judged: the host [`judged_host`] names,
@@ -443,7 +521,10 @@ pub fn walk(
     now: u64,
 ) -> crate::error::Result<Walked> {
     let provider = settings.provider.get()?;
-    let reads = RefCell::new(Reads::default());
+    let reads = RefCell::new(Reads {
+        live_occupancy: true,
+        ..Reads::default()
+    });
     let hosts = Hosts {
         settings,
         provider: &provider,
@@ -482,10 +563,24 @@ pub fn walk(
     Ok(walk::walk(&env(settings, &accounts), ground, &req, now)?)
 }
 
-/// The seats per account, this machine's seat records with the controller
-/// of the fleet's state file as the caller's own beside the provider's
-/// `seat=1` rows, and the fleet's live charges per account from its state
-/// file: every lane record
+/// The seats per account come from this machine's seat records and the
+/// provider's `seat=1` rows. Local lane charges come from this fleet's
+/// state and recorded workers. The judge charges either candidate
+/// alongside the seats that will remain and the larger of the local and
+/// provider lane counts. A missing provider count leaves the local
+/// charges in place.
+pub fn fleet_facts(
+    path: &Path,
+    account_state: &Path,
+    rows: &[AccountRow],
+    replaces: Option<&str>,
+    host: &Host,
+    now: u64,
+) -> std::result::Result<FleetFacts, String> {
+    fleet_ground(path, account_state, rows, replaces, host, now).map(|(facts, _)| facts)
+}
+
+/// Every lane record
 /// charges its account while the occupancy reader proves its identity
 /// live, protects it unknown, or holds it preparing or reserved (a
 /// preparing launch the account its open selection names, none where it
@@ -505,14 +600,14 @@ pub fn walk(
     clippy::disallowed_methods,
     reason = "the accounts judge's one read of the fleet state, a snapshot it judges room on; it acts on nothing"
 )]
-pub fn fleet_facts(
+fn fleet_ground(
     path: &Path,
     account_state: &Path,
     rows: &[AccountRow],
     replaces: Option<&str>,
     host: &Host,
     now: u64,
-) -> std::result::Result<FleetFacts, String> {
+) -> std::result::Result<(FleetFacts, Option<Lane>), String> {
     let mut facts = FleetFacts {
         relaunch: replaces.is_some(),
         ..FleetFacts::default()
@@ -526,7 +621,7 @@ pub fn fleet_facts(
     )
     .map_err(|e| e.to_string())?;
     let Some(snapshot) = crate::state::load(path).map_err(|e| e.to_string())? else {
-        return Ok(facts);
+        return Ok((facts, None));
     };
     let fleet = FleetState::view(path, &snapshot.doc).map_err(|e| e.to_string())?;
     let charges = occupancy::lane_charges(&fleet.lanes, &fleet.intents, now, host);
@@ -569,7 +664,59 @@ pub fn fleet_facts(
             facts.started.entry(canon).or_default().push(start);
         }
     }
-    Ok(facts)
+    let predecessor =
+        replaces.and_then(|item| fleet.lanes.into_iter().find(|lane| lane.item == item));
+    Ok((facts, predecessor))
+}
+
+/// A hosted predecessor can reduce the provider total only when a fresh
+/// answer for its account can include it. The record must bind the same
+/// host and credential before the read, and the host must confirm its
+/// harness still runs. A cached total has no such ownership evidence.
+fn replaced_provider_lane(
+    settings: &Settings,
+    lane: &Lane,
+    source: &str,
+    rows: &[AccountRow],
+    reads: &mut Reads,
+    diagnostic: &mut Option<ProviderDiagnostic>,
+) -> Option<(Harness, String)> {
+    let source_key = read_key(source);
+    if lane.status != LaneStatus::Running || read_key(hosted::host_of(lane)) != source_key {
+        return None;
+    }
+    let fresh_at = reads.answers.get(&source_key)?.as_ref().ok()?.fresh_at?;
+    let started = lane
+        .session_since
+        .as_deref()
+        .or(lane.running_at.as_deref())
+        .and_then(clock::epoch_secs)?;
+    if started >= fresh_at {
+        return None;
+    }
+    let harness = Harness::parse(lane.harness.as_deref()?)?;
+    let billed = harness.billed(lane.model.as_deref().unwrap_or_default())?;
+    let account = wall::canon(lane.account.as_deref()?);
+    if !rows.iter().any(|row| {
+        row.harness == billed && row.canon == account && row.provider_lanes().is_some_and(|n| n > 0)
+    }) || reads.line(source).ok()?.status != Status::Verb
+    {
+        return None;
+    }
+    let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
+    match reads
+        .predecessor_status
+        .get_or_insert_with(|| hosted::status(&scripts, source, &lane.item, harness.name()))
+    {
+        Ok(HostStatus::Running) => Some((billed, account)),
+        Ok(HostStatus::Exited) => None,
+        Err(cause) => {
+            *diagnostic = Some(ProviderDiagnostic::ReplacementStatus(format!(
+                "host={source} step=status {cause}"
+            )));
+            None
+        }
+    }
 }
 
 /// The accounts a `cloud-session` host may launch on: where `host`'s capability line declares
@@ -609,16 +756,13 @@ fn cloud_repo(
 
 /// The pick a caller receives: a launch whose model's provider nothing
 /// bills refused before any read (`accounts::unbilled`); else the listing
-/// under `lane_host` (the provider, `local` this machine's own reading with
-/// the configured provider's words for an overseer's pick, `None` the
-/// fleet's configured provider), the fleet's seats and charges
+/// under `lane_host` (`None` the fleet's configured provider), its
+/// provider occupancy where available, and the fleet's seats and charges
 /// read from its state with the lane `replaces` names left out, the host's
 /// repository rule where one applies, and the judgement over them. An
-/// unread listing, fleet or capability line is unjudged, never a verdict;
-/// so is a pick whose provider's `accounts` read failed or answered busy,
-/// refused with the walk's key, the host and the cause: no pick is judged
-/// on this machine's listing alone, and a failed read is never cached, so
-/// the caller's next pass asks again.
+/// unread required reading is unjudged with the cause. A local lane
+/// can be placed on its local usage and charges when provider occupancy
+/// goes unread.
 pub fn pick_fleet(
     settings: &Settings,
     fleet_path: &Path,
@@ -635,18 +779,11 @@ pub fn pick_fleet(
         replaces,
         now,
     };
-    let mut reads = Reads::default();
-    let answer = pick_read(&fleet, lane_host, req, &mut reads);
-    match reads
-        .answers
-        .iter()
-        .find_map(|(host, read)| Some((host, read.as_ref().err()?)))
-    {
-        Some((host, cause)) => PickAnswer::Unjudged {
-            cause: format!("account-unjudged step=host host={host} cause={cause}"),
-        },
-        None => answer,
-    }
+    let mut reads = Reads {
+        live_occupancy: req.launch(),
+        ..Reads::default()
+    };
+    pick_read(&fleet, lane_host, req, &mut reads)
 }
 
 /// The fleet a pick is judged for: its settings, its record, the
@@ -684,14 +821,14 @@ fn pick_read(
             };
         }
     };
-    let asked = lane_host.or(provider.host.as_deref());
-    let lane_host = asked.filter(|h| *h != LOCAL && !h.is_empty());
-    let roster = match roster_naming(
-        settings,
-        &Judged {
-            read: Ok(accounts.clone()),
-        },
-        asked,
+    let source = provider_source(lane_host, provider.host.as_deref(), Some(req));
+    let judged = Judged {
+        read: Ok(accounts.clone()),
+    };
+    let (roster, mut diagnostic) = match roster_naming(
+        &env(settings, &judged),
+        &provider,
+        source,
         Some(req),
         now,
         reads,
@@ -703,6 +840,13 @@ fn pick_read(
             };
         }
     };
+    if let Some((host, ProviderRead::Usage | ProviderRead::Admission)) = source
+        && let Some(cause) = roster.provider_failure
+    {
+        return PickAnswer::Unjudged {
+            cause: format!("account-unjudged step=host host={host} cause={cause}"),
+        };
+    }
     let rows = roster.rows;
     let account_state = match settings.account_state.get() {
         Ok(dir) => dir,
@@ -712,15 +856,28 @@ fn pick_read(
             };
         }
     };
-    let mut facts = match fleet_facts(fleet_path, &account_state, &rows, replaces, host, now) {
-        Ok(facts) => facts,
-        Err(cause) => {
-            return PickAnswer::Unjudged {
-                cause: format!("fleet-unread {cause}"),
-            };
-        }
-    };
-    if let Some(lane_host) = lane_host {
+    let (mut facts, predecessor) =
+        match fleet_ground(fleet_path, &account_state, &rows, replaces, host, now) {
+            Ok(ground) => ground,
+            Err(cause) => {
+                return PickAnswer::Unjudged {
+                    cause: format!("fleet-unread {cause}"),
+                };
+            }
+        };
+    if let Some((source, _)) = source
+        && let Some(predecessor) = predecessor
+    {
+        facts.replaced_provider_lane = replaced_provider_lane(
+            settings,
+            &predecessor,
+            source,
+            &rows,
+            reads,
+            &mut diagnostic,
+        );
+    }
+    if let Some((lane_host, ProviderRead::Usage)) = source {
         facts.cloud_repo = match cloud_repo(settings, &provider, lane_host, &rows, reads) {
             Ok(admitted) => admitted,
             Err(cause) => return PickAnswer::Unjudged { cause },
@@ -734,6 +891,7 @@ fn pick_read(
         &settings.controller.account_tokens,
         now,
     )
+    .with_provider_diagnostic(diagnostic)
 }
 
 #[cfg(test)]

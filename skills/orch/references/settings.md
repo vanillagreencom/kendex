@@ -258,15 +258,15 @@ The keys' rules, in the table's order:
 - `AGENT_RUNTIME_ACCOUNT_EXCLUDE`: the judge still measures an excluded account, and never picks it.
 - `AGENT_RUNTIME_ACCOUNT_RETIRE`: the judge picks the account until that UTC day, and measures it after.
 - `AGENT_RUNTIME_ACCOUNT_RETIRE`: a provider row's `plan-ends` replaces the entry for that account.
-- `AGENT_RUNTIME_ACCOUNT_RETIRE`: the judge reads this key at each pick, and the provider's row through the usage cache (`AGENT_RUNTIME_USAGE_TTL`).
+- `AGENT_RUNTIME_ACCOUNT_RETIRE`: the judge reads this key at each pick. Usage-only reads can serve the provider's row from the usage cache (`AGENT_RUNTIME_USAGE_TTL`).
 - `AGENT_RUNTIME_ACCOUNT_MAX_PCT`: the judge weighs a launch on the projected room of every plan window the lane spends and of the 5-hour window where the reading carries one; the least room decides.
 - `AGENT_RUNTIME_ACCOUNT_MAX_PCT`: a launch reads an account it would otherwise read `room` as `unmeasured` where its reading is older than one lane, at the burn its projection charges a window, takes to spend the room that window shows below this bound.
-- `AGENT_RUNTIME_ACCOUNT_MAX_PCT`: the projection charges the window, for each live lane on the account and for the candidate, the burn below until the window's reset.
+- `AGENT_RUNTIME_ACCOUNT_MAX_PCT`: a launch applies this bound to the window after the session charge below.
 - `AGENT_RUNTIME_ACCOUNT_MAX_PCT`: a pick's `--max-pct` replaces this key.
 - `AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR`: the 5-hour window is charged all of it an hour, a week 5/168 of it, a month 5/720.
 - `AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR`: it sets how old a reading a launch still trusts, by the `AGENT_RUNTIME_ACCOUNT_MAX_PCT` rule above.
-- `AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR`: each live lane, and the lane or controller a launch adds, is charged one hour of it, whatever the window's reset.
-- `AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR`: in an overseer's choice among accounts, each other controller seated on an account is charged one hour as the candidate is.
+- `AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR`: a lane or overseer launch charges one hour each for the candidate, the controllers that stay seated, and each live lane on the account. An overseer successor leaves out its predecessor's proved live seat.
+- `AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR`: the lane count is the larger of the lane host's count across repositories and the local count from fleet state and recorded workers. See [Accounts rows](../schemas/lane-host.md#accounts-rows) for the count and its fallback.
 - `AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR`: a rate the account measured on that window, shared among the spenders at the sample, replaces this key.
 - `AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR`: where no lane was live at the sample, a lane is charged no less than this key.
 - `AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT`: it holds nothing back from a worker: a worker's pick holds an account a controller sits on to `AGENT_RUNTIME_ACCOUNT_MAX_PCT`, as it holds any account.

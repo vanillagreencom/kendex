@@ -735,7 +735,7 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
     let mut judged = false;
     let mut unread_hosts: Vec<(String, String)> = Vec::new();
     let mut unverified_classes: Vec<(String, String, &'static str)> = Vec::new();
-    let mut unpicked: Vec<(String, &'static str)> = Vec::new();
+    let mut unpicked = Vec::new();
     // A walk that finds no room may still take one unmeasured account
     // (`keep_unmeasured`): the caller's own, met on its entry, else the
     // first account an entry's choice kept as its fallback.
@@ -958,6 +958,13 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
         let judge_host = judge_host.unwrap_or_else(|| LOCAL.to_owned());
         let mut pick = |pr: &PickRequest| judge(pr, Some(&judge_host));
         let answer = pick(&request(None, named.clone(), req.exclude.clone()));
+        let skipped = |reason: &str, lane: Option<&str>| {
+            let mut row = skip(&text, reason, lane);
+            if let Some(diagnostic) = answer.provider_diagnostic() {
+                diagnostic.record(&mut row);
+            }
+            row
+        };
         // The caller's own account, asked by name where its entry's choice
         // found no room: none of room, or a grant pool nothing measured (a
         // Pi caller's `github-copilot/` or `anthropic/` pool). The running
@@ -1010,9 +1017,13 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
             | PickAnswer::CloudRepoUnset(_) => {
                 walked
                     .skipped
-                    .push(skip(&text, word(&answer), named.as_deref()));
+                    .push(skipped(word(&answer), named.as_deref()));
                 walked.unread.push(text.clone());
-                unpicked.push((text.clone(), word(&answer)));
+                let occupancy_unread = matches!(
+                    answer.provider_diagnostic(),
+                    Some(super::ProviderDiagnostic::Occupancy(_))
+                );
+                unpicked.push((text.clone(), word(&answer), occupancy_unread));
                 continue;
             }
             PickAnswer::None {
@@ -1030,10 +1041,10 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
                 }) {
                     walked
                         .skipped
-                        .push(skip(&text, "no-candidate", named.as_deref()));
+                        .push(skipped("no-candidate", named.as_deref()));
                 }
                 for (lane, reason) in exclusions {
-                    let mut skipped = skip(&text, reason, Some(lane));
+                    let mut skipped = skipped(reason, Some(lane));
                     if let Some(detail) = diagnostics.get(lane) {
                         skipped["detail"] = json!(detail);
                     }
@@ -1058,7 +1069,7 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
             | PickAnswer::Excluded(_) => {
                 walked
                     .skipped
-                    .push(skip(&text, word(&answer), named.as_deref()));
+                    .push(skipped(word(&answer), named.as_deref()));
                 None
             }
         };
@@ -1119,8 +1130,11 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
         if !unpicked.is_empty() {
             fields.push(("step", "pick"));
         }
-        for (entry, cause) in &unpicked {
+        for (entry, cause, occupancy_unread) in &unpicked {
             fields.extend([("entry", entry.as_str()), ("cause", *cause)]);
+            if *occupancy_unread {
+                fields.push(("cross_repo_lanes", "unread"));
+            }
         }
         return Err(refused("account-unjudged", &fields));
     }
