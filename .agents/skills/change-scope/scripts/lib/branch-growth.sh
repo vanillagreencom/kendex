@@ -71,7 +71,7 @@ branch_growth_base_ref() {
 # caller reaches no resolver and passes none, so $2 is empty there.
 branch_size_numstat() {
   local worktree="$1" base_resolver="$2" commit="$3" out_name="$4" base_override="${5:-}"
-  local base_ref measured_numstat
+  local base_ref measured_numstat probe
   if [[ -z "$base_override" ]]; then
     branch_growth_base_ref "$worktree" "$base_resolver" base_ref || return 1
   elif git -C "$worktree" cat-file -e "${base_override}^{commit}" 2>/dev/null; then
@@ -87,10 +87,71 @@ branch_size_numstat() {
     || branch_growth_fail "head '$commit' does not resolve to a commit in '$worktree'" || return 1
   BRANCH_GROWTH_BASE_REV="$(git -C "$worktree" merge-base "$base_ref" "$BRANCH_GROWTH_HEAD_REV")" \
     || branch_growth_fail "git could not find a merge base for '$base_ref' and '$commit' in '$worktree'" || return 1
-  measured_numstat="$(git -C "$worktree" -c core.quotePath=false diff --numstat --no-ext-diff --find-renames \
-    "$BRANCH_GROWTH_BASE_REV" "$BRANCH_GROWTH_HEAD_REV" --)" \
-    || branch_growth_fail "git could not compare '$base_ref' with '$commit' in '$worktree'" || return 1
+  if ! measured_numstat="$(git -C "$worktree" -c core.quotePath=false diff --numstat --no-ext-diff --find-renames \
+    "$BRANCH_GROWTH_BASE_REV" "$BRANCH_GROWTH_HEAD_REV" --)"; then
+    probe="$(branch_growth_absent_blobs "$worktree" "$BRANCH_GROWTH_BASE_REV" "$BRANCH_GROWTH_HEAD_REV")"
+    branch_growth_fail "git could not compare '$base_ref' with '$commit' in '$worktree'$probe"
+    return 1
+  fi
   printf -v "$out_name" '%s' "$measured_numstat"
+}
+# Why a numstat read of BASE_REV..HEAD_REV failed, as far as the object store
+# can tell: a blobless clone lacks blobs the read needs, and the lazy fetch it
+# tried did not bring them. The read takes both sides' blob of every path the
+# range changes, rename pairing included, so with renames off the probe lists
+# every blob it can have needed. A submodule entry names a commit of another
+# repository, never a blob here. Prints ` absent=ID,ID` for the blobs the store
+# lacks, nothing where it holds them all, and ` blob-probe=CAUSE` where it
+# cannot tell, so a failure message ends with what restores the read.
+#
+# The probe runs with lazy fetching off and fetches nothing. --no-lazy-fetch
+# came with Git 2.45: an older Git has no local-only object read, so there the
+# probe claims nothing absent.
+branch_growth_absent_blobs() { # WORKTREE BASE_REV HEAD_REV
+  local raw ids checked absent
+  if ! git --no-lazy-fetch version >/dev/null 2>&1; then
+    printf ' blob-probe=no-lazy-fetch-unsupported'
+    return 0
+  fi
+  if ! raw="$(git --no-lazy-fetch -C "$1" diff-tree -r --no-renames --no-abbrev "$2" "$3" -- 2>/dev/null)"; then
+    printf ' blob-probe=diff-tree-failed'
+    return 0
+  fi
+  # Raw lines are `:MODE MODE ID ID STATUS<TAB>PATH`, a zero id for an absent
+  # side; each blob once, in the order git lists them.
+  if ! ids="$(awk -F '\t' '
+    $0 == "" { next }
+    {
+      if (substr($1, 1, 1) != ":" || split(substr($1, 2), f, " ") != 5) exit 3
+      for (side = 1; side <= 2; side++) {
+        mode = f[side]; id = f[side + 2]
+        if (mode != "160000" && id !~ /^0+$/ && !seen[id]++) print id
+      }
+    }' <<<"$raw")"; then
+    printf ' blob-probe=diff-tree-unparsed'
+    return 0
+  fi
+  [ -n "$ids" ] || return 0
+  if ! checked="$(git --no-lazy-fetch -C "$1" cat-file --batch-check <<<"$ids" 2>/dev/null)"; then
+    printf ' blob-probe=cat-file-failed'
+    return 0
+  fi
+  # One `ID missing` or `ID TYPE SIZE` line per id asked, in the order asked.
+  if ! absent="$(BRANCH_GROWTH_PROBED="$ids" awk '
+    BEGIN { asked = split(ENVIRON["BRANCH_GROWTH_PROBED"], want, "\n") }
+    bad { next }
+    {
+      n++
+      words = split($0, w, " ")
+      if (n > asked || w[1] != want[n]) bad = 1
+      else if (words == 2 && w[2] == "missing") { out = out sep w[1]; sep = "," }
+      else if (words != 3) bad = 1
+    }
+    END { if (bad || n != asked) exit 3; if (out != "") print out }' <<<"$checked")"; then
+    printf ' blob-probe=cat-file-unparsed'
+    return 0
+  fi
+  [ -z "$absent" ] || printf ' absent=%s' "$absent"
 }
 BRANCH_GROWTH_RENDER_ROOTS=""
 BRANCH_GROWTH_RENDER_ROOTS_DEFAULT=".agents .claude .codex .pi"

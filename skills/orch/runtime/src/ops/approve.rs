@@ -544,9 +544,8 @@ fn recheck_quick(settings: &Settings, r: &ApproveHead, head: &str, token: &str) 
 }
 
 /// The refusal of a quick proof that could not be read. Each blob the
-/// control clone lacks is named with the fetch that restores it, for the
-/// operator to run: the approval fetches no blob itself, since the clone's
-/// blobless form is the host's to keep.
+/// classifier's probe found absent from the control clone is named with the
+/// fetch that restores it, for the operator to run.
 fn quick_unreadable(head: &str, base: &str, unread: &QuickUnread) -> Error {
     const RESTORE: &str = "Restore the indicated proof read and retry the same approval request.";
     let mut fields = vec![
@@ -571,11 +570,11 @@ fn quick_unreadable(head: &str, base: &str, unread: &QuickUnread) -> Error {
                 ),
             )
         }
-        Some(Blobs::Unread(step)) => {
-            fields.push(("blob-probe", step));
+        Some(Blobs::Unread(cause)) => {
+            fields.push(("blob-probe", cause));
             (None, RESTORE.to_owned())
         }
-        Some(Blobs::Held) | None => (None, RESTORE.to_owned()),
+        None => (None, RESTORE.to_owned()),
     };
     if let Some(absent) = &absent {
         fields.push(("absent", absent));
@@ -1013,11 +1012,10 @@ mod tests {
         let cases = [
             (Some(Blobs::Absent(ids.to_vec())), true, None),
             (
-                Some(Blobs::Unread("cat-file-failed")),
+                Some(Blobs::Unread("cat-file-failed".into())),
                 false,
                 Some("cat-file-failed"),
             ),
-            (Some(Blobs::Held), false, None),
             (None, false, None),
         ];
         for (blobs, absent, probe) in cases {
