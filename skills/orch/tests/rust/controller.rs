@@ -10298,7 +10298,8 @@ fn a_home_kept_from_workers_is_measured_for_its_overseers_marks_and_refused_to_a
 /// apart from the account's own figures: the owner's exclusion and a
 /// stated end that has come are leaving words whatever the provider
 /// reserves, and an API credit grant, which no plan window figures, has
-/// room while funded and none once spent.
+/// room while funded and none once spent. A model whose provider nothing
+/// bills is unmeasured, its grant unread.
 #[test]
 fn the_marks_seat_the_controllers_own_account_on_the_picks_own_verdict() {
     use orch_runtime::watch::overseer::Seat;
@@ -10351,9 +10352,18 @@ fn the_marks_seat_the_controllers_own_account_on_the_picks_own_verdict() {
         });
         assert_eq!(marks.seat, Some(seat), "{case}: {marks:?}");
     }
-    // case, the grant's dollars left of 200, the seat
-    let grants = [("funded", 150.0, Seat::Room), ("spent", 0.0, Seat::NoRoom)];
-    for (case, remaining, seat) in grants {
+    // case, the grant's dollars left of 200, the model, the seat
+    let grants = [
+        ("funded", 150.0, "anthropic/claude-opus-5-5", Seat::Room),
+        ("spent", 0.0, "anthropic/claude-opus-5-5", Seat::NoRoom),
+        (
+            "a provider nothing bills",
+            150.0,
+            "openrouter/some-model",
+            Seat::Unmeasured,
+        ),
+    ];
+    for (case, remaining, model, seat) in grants {
         let mut world = MarksWorld::new();
         let root = world.dir("pi1");
         std::fs::create_dir_all(&root).unwrap();
@@ -10371,7 +10381,7 @@ fn the_marks_seat_the_controllers_own_account_on_the_picks_own_verdict() {
             harness: Some(agent_runtime::harness::Harness::Pi),
             account: Some(root.clone()),
             home: Some(root.clone()),
-            model: Some("anthropic/claude-opus-5-5".to_owned()),
+            model: Some(model.to_owned()),
             ..marks_caller(&world)
         };
         let marks = judged_as(
@@ -11091,13 +11101,16 @@ fn judged_as(
 /// measured below every mark, a headroom mark reads at the trigger, an
 /// account whose provider refused reads unreadable even under a memory
 /// mark answered before its state is judged, and a due context reading
-/// answers before the account is read at all.
+/// answers before the account is read at all. Beside it, the named pick's
+/// seat a dead controller's recovery reads: unread where the provider
+/// refused, unmeasured where nothing measured the account or no row names
+/// it.
 #[test]
 fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
     use agent_runtime::controller::views::{AccountState, MarkKind};
     use agent_runtime::process::Memory;
     use agent_runtime::reading::Reading;
-    use orch_runtime::watch::overseer::MarkKey;
+    use orch_runtime::watch::overseer::{MarkKey, Seat};
     let inert = |_: &agent_runtime::process::Identity, _: agent_runtime::process::Level| {
         Reading::Live(None)
     };
@@ -11112,13 +11125,19 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
     let mut sampled = measured_account("eclaude", 10);
     sampled["usage_rate_state"] = json!("one-sample");
     sampled["usage_rate_pct_per_min"] = Value::Null;
+    let mut nothing_measured = measured_account("eclaude", 10);
+    nothing_measured["status"] = json!("no_usage_data");
+    nothing_measured["verdict"] = json!("unmeasured");
+    for figure in ["headroom_pct", "wall", "weekly_pct", "session_5h_pct"] {
+        nothing_measured[figure] = Value::Null;
+    }
     type MemoryRead<'a> = &'a dyn Fn(
         &agent_runtime::process::Identity,
         agent_runtime::process::Level,
     ) -> Reading<Option<Memory>>;
     // case, the account planted, whether its provider refuses the read,
     // the settings, the context reading, the memory reader, the answer's
-    // key, the own account it read
+    // key, the own account it read, the seat
     type Row<'a> = (
         &'a str,
         Value,
@@ -11128,8 +11147,9 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
         MemoryRead<'a>,
         MarkKey,
         Option<AccountState>,
+        Option<Seat>,
     );
-    let rows: [Row; 6] = [
+    let rows: [Row; 8] = [
         (
             "rate one sample past a reset, under the default wall minutes",
             sampled,
@@ -11139,6 +11159,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             &inert,
             MarkKey::Unmeasured(MarkKind::Rate),
             Some(AccountState::HasRoom),
+            Some(Seat::Room),
         ),
         (
             "room below every mark",
@@ -11149,6 +11170,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             &inert,
             MarkKey::Below,
             Some(AccountState::HasRoom),
+            Some(Seat::Room),
         ),
         (
             "headroom at the trigger",
@@ -11159,6 +11181,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             &inert,
             MarkKey::Reached(MarkKind::Headroom),
             Some(AccountState::AtTrigger),
+            Some(Seat::NoRoom),
         ),
         (
             "provider refused the account read",
@@ -11169,6 +11192,29 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             &inert,
             MarkKey::Unmeasured(MarkKind::Headroom),
             Some(AccountState::Unreadable),
+            Some(Seat::Unread),
+        ),
+        (
+            "nothing measured the account",
+            nothing_measured,
+            false,
+            &[],
+            None,
+            &inert,
+            MarkKey::Unmeasured(MarkKind::Headroom),
+            Some(AccountState::Unmeasured),
+            Some(Seat::Unmeasured),
+        ),
+        (
+            "no row names the account",
+            measured_account("bclaude", 10),
+            false,
+            &[],
+            None,
+            &inert,
+            MarkKey::Unmeasured(MarkKind::Headroom),
+            Some(AccountState::Unmeasured),
+            Some(Seat::Unmeasured),
         ),
         (
             "memory mark over an account the provider refused",
@@ -11179,6 +11225,7 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             &capped,
             MarkKey::Reached(MarkKind::Memory),
             Some(AccountState::Unreadable),
+            Some(Seat::Unread),
         ),
         (
             "context due",
@@ -11189,9 +11236,10 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             &inert,
             MarkKey::Reached(MarkKind::Context),
             None,
+            None,
         ),
     ];
-    for (case, account, refused, extra, context, memory, key, own) in rows {
+    for (case, account, refused, extra, context, memory, key, own, seat) in rows {
         let mut world = MarksWorld::new();
         world.plant(refused.then_some("vm"), &[account]);
         world.write_fleet(&world.dir("eclaude"));
@@ -11202,7 +11250,11 @@ fn each_marks_answer_carries_the_own_account_as_the_judge_read_it() {
             std::fs::write(&answers, map.to_string()).unwrap();
         }
         let marks = judged(&world, extra, context, memory);
-        assert_eq!((marks.key, marks.own), (key, own), "{case}");
+        assert_eq!(
+            (marks.key, marks.own, marks.seat),
+            (key, own, seat),
+            "{case}"
+        );
     }
 }
 

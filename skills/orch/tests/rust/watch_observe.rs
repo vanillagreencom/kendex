@@ -3778,13 +3778,11 @@ fn a_dead_overseer_is_said_and_transferred_once_with_cause_dead() {
 enum DeadOutcome {
     /// The transfer was asked, with `cause: dead`, for this account.
     Moved(&'static str),
-    /// No transfer was asked: the recovery is reported and the owner told
-    /// once that no successor was found.
-    Held,
     /// No transfer was asked: the recovery is pending, the owner told once,
-    /// and each later pass judges and walks again, starting the held
-    /// successor once its account reads room.
-    Waits,
+    /// and each later pass judges and walks again, asking the transfer for
+    /// this account once room returns. A transfer then asked no more owes
+    /// the owner its own notice.
+    Waits(&'static str),
     /// Nothing was decided: the recovery stays announced and the next pass
     /// asks again, until the patience passes, when it is pending and the
     /// owner is told once.
@@ -3794,11 +3792,12 @@ enum DeadOutcome {
 /// A dead controller whose recorded account is leaving, by the owner's
 /// exclusion or a stated end that has come, or reads no room, is never
 /// started again there: its successor comes from the walk that leaves that
-/// account, or, where the walk answers none, nothing is asked and the owner
-/// is told once. An account with no room waits for room; a leaving one is
-/// asked no more. An account nothing measured takes the held successor. An
-/// account the judge could not read, or a walk that could not answer, asks
-/// nothing and is read again on the next pass until the patience passes.
+/// account, or, where the walk answers none, nothing is asked, the owner is
+/// told once and the recovery waits for room on its own account or on one
+/// the walk finds, the leaving account still held out. An account nothing
+/// measured takes the held successor. An account the judge could not read,
+/// or a walk that could not answer, asks nothing and is read again on the
+/// next pass until the patience passes.
 #[test]
 fn a_dead_controller_on_an_account_it_may_not_start_on_is_walked_off_it_or_held() {
     const SPENT: &str = "/home/me/.eclaude";
@@ -3823,13 +3822,21 @@ fn a_dead_controller_on_an_account_it_may_not_start_on_is_walked_off_it_or_held(
             SPENT,
         ))
     };
-    // No room until the row's own reset, which the row sets.
+    // No room, on the account or on any the walk reads, until the row
+    // lifts it.
     let room_back = Cell::new(false);
     let no_room_until_reset = |caller: &Caller, context: Option<&str>| {
         if room_back.get() {
             below(caller, context)
         } else {
             reached(caller, context)
+        }
+    };
+    let walk_none_until_reset = |request: &WalkRequest| {
+        if room_back.get() {
+            walk_b(request)
+        } else {
+            walk_none(request)
         }
     };
     let refused = |_: &Caller, _: Option<&str>| Err("accounts-unread".to_owned());
@@ -3861,14 +3868,14 @@ fn a_dead_controller_on_an_account_it_may_not_start_on_is_walked_off_it_or_held(
         (
             "retired, none eligible",
             &retired,
-            &walk_none,
-            DeadOutcome::Held,
+            &walk_none_until_reset,
+            DeadOutcome::Waits("/home/me/.bclaude"),
         ),
         (
             "no room, none eligible",
             &no_room_until_reset,
             &walk_none,
-            DeadOutcome::Waits,
+            DeadOutcome::Waits(SPENT),
         ),
         ("unreadable", &unreadable, &no_walk, DeadOutcome::Unread),
         ("judge refused", &refused, &no_walk, DeadOutcome::Unread),
@@ -3887,7 +3894,7 @@ fn a_dead_controller_on_an_account_it_may_not_start_on_is_walked_off_it_or_held(
         let pane = server.open_window("overseer", dir.path(), "bash --norc --noprofile");
         let window = window_of(&server, &pane);
         fleet.set_overseer(overseer_at(&server, &pane, &window, dir.path()));
-        let state = fleet.read();
+        let mut state = fleet.read();
         let told: RefCell<Vec<String>> = RefCell::new(Vec::new());
         let noting = |file: &str, text: &str| {
             if file == "overseer-no-successor.txt" {
@@ -3937,17 +3944,7 @@ fn a_dead_controller_on_an_account_it_may_not_start_on_is_walked_off_it_or_held(
                 );
                 assert!(told.borrow().is_empty(), "{case}");
             }
-            DeadOutcome::Held => {
-                assert_eq!(row, Some("reported"), "{case}");
-                assert!(transfers.borrow().is_empty(), "{case}");
-                let walked = walks.get();
-                driver.pass(&state);
-                assert_eq!(walks.get(), walked, "{case}: asked no more");
-                let told = told.borrow();
-                assert_eq!(told.len(), 1, "{case}: the owner is told once");
-                assert!(told[0].contains(SPENT), "{case}: {}", told[0]);
-            }
-            DeadOutcome::Waits => {
+            DeadOutcome::Waits(account) => {
                 assert_eq!(row, Some("pending"), "{case}");
                 let walked = walks.get();
                 driver.pass(&state);
@@ -3958,20 +3955,51 @@ fn a_dead_controller_on_an_account_it_may_not_start_on_is_walked_off_it_or_held(
                 );
                 assert!(walks.get() > walked, "{case}: walked again");
                 assert!(transfers.borrow().is_empty(), "{case}");
-                assert_eq!(told.borrow().len(), 1, "{case}: the owner is told once");
+                {
+                    let told = told.borrow();
+                    assert_eq!(told.len(), 1, "{case}: the owner is told once");
+                    assert!(told[0].contains(SPENT), "{case}: {}", told[0]);
+                }
                 room_back.set(true);
-                driver.pass(&state);
+                // Each transfer asked fails, until it is asked no more.
+                for attempt in 1..=2 {
+                    driver.pass(&state);
+                    assert_eq!(
+                        driver.baseline.get("overseer-dead", &key),
+                        Some("requested"),
+                        "{case}: attempt {attempt}"
+                    );
+                    assert_eq!(
+                        transfers.borrow()[attempt - 1].successor.account.as_deref(),
+                        Some(account),
+                        "{case}: attempt {attempt}"
+                    );
+                    let mut doc = fleet.runner.fleet();
+                    doc["intents"] = json!([{
+                        "id": format!("request-transfer:overseer:{attempt}"),
+                        "op": "request-transfer", "target": "overseer",
+                        "created_at": clock::iso_utc(driver.now - 60), "outcome": "failed",
+                        "observation": {"note": "successor-not-ready"}
+                    }]);
+                    fleet.runner.write_fleet(&doc);
+                    state = fleet.read();
+                    driver.pass(&state);
+                }
                 assert_eq!(
                     driver.baseline.get("overseer-dead", &key),
-                    Some("requested"),
-                    "{case}"
+                    Some("reported"),
+                    "{case}: asked no more"
                 );
-                let transfers = transfers.borrow();
-                assert_eq!(transfers.len(), 1, "{case}");
+                assert_eq!(transfers.borrow().len(), 2, "{case}");
                 assert_eq!(
-                    transfers[0].successor.account.as_deref(),
-                    Some(SPENT),
-                    "{case}: started on its own account once it has room"
+                    told.borrow().len(),
+                    2,
+                    "{case}: the owner is told the recovery ended"
+                );
+                assert_eq!(
+                    driver.baseline.get("overseer-notice", &key),
+                    Some("dead-pending no-successor"),
+                    "{case}"
                 );
             }
             DeadOutcome::Unread => {
