@@ -1890,8 +1890,12 @@ pub(super) fn join(
 
 /// The candidate's brief written to the holder's own inbox through the
 /// mailbox program its turn end reads, `lane-mail send --directive` on the
-/// holder's recorded root, under the delivery `join-<item>`: a repeated join
-/// lands once. The directive opens with `joined item=<item> holder=<holder>`,
+/// holder's recorded root, under the delivery `join-<item>@<launched_at>`.
+/// The key lives as long as the record that carries the candidate: a
+/// relaunch keeps the record's `launched_at` and its `carried`, so a
+/// repeated join lands once, while the mailbox at the root outlives a record
+/// retention drops, and a fresh record's join is a new delivery. The
+/// directive opens with `joined item=<item> holder=<holder>`,
 /// then the holder's widened `Admitted paths:` line where it renders one,
 /// which replaces the set its next dev round is delegated, so that round
 /// asks for none of the paths the join already admitted.
@@ -1941,13 +1945,19 @@ fn tell(path: &Path, a: &Admission, holder: &Lane, env: &Env, host: &Host) -> Re
             writeln!(f, "\n{brief}")
         })
         .map_err(|e| unsent(format!("write:{:?}", e.kind())))?;
+    // The launch writes `launched_at` on every record it creates, so only a
+    // hand-written row lacks one, and its key names the item alone.
+    let delivery = match &holder.launched_at {
+        Some(at) => format!("join-{}@{at}", a.item),
+        None => format!("join-{}", a.item),
+    };
     let sent = crate::mailbox::Mailbox::new(crate::effects::fleet_mailbox(settings).mail_program)
         .bounded(crate::mailbox::BOUND)
         .send_directive(
             &holder.item,
             crate::mailbox::Route::Local { root: Some(root) },
             &file,
-            Some(&format!("join-{}", a.item)),
+            Some(&delivery),
             Some(root),
         );
     let _ = std::fs::remove_file(&file);

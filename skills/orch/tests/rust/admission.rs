@@ -1889,6 +1889,53 @@ fn a_launch_beside_a_running_lane_before_its_review_joins_it_and_its_lane_is_tol
     assert_eq!(inbox(&root, "KEN-H").len(), 1);
 }
 
+/// Retention drops a holder's fleet row while its worktree and mailbox stay.
+/// A fresh record of that holder at the same root that the candidate joins
+/// again gets the brief: the earlier record's delivery in the surviving
+/// mailbox does not suppress it.
+#[test]
+fn a_join_to_a_fresh_record_at_a_root_whose_row_retention_dropped_delivers_its_brief() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    let root = fleet.checkout("h", None);
+    let harness = Owned::sleep();
+    let mut held = holder("KEN-H", "running", Some(&harness), Some(&["src/a.sh"]));
+    held["mail_root"] = json!(root.display().to_string());
+    fleet.write_lanes(vec![held.clone()]);
+    fleet.item("KEN-L", "`src/a.sh`", 0, &[]);
+    let request = launch("KEN-L", &fleet.checkout("l", None));
+    let cap = [("ORCH_OVERSEER_LANES", "1")];
+
+    let out = fleet.op_with(&request, &cap);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    assert_eq!(inbox(&root, "KEN-H").len(), 1);
+
+    fleet.write_lanes(Vec::new());
+    let mut fresh = held;
+    fresh["session_since"] = json!("2026-02-03T09:00:00Z");
+    fresh["launched_at"] = json!("2026-02-03T09:00:00Z");
+    fleet.write_lanes(vec![fresh]);
+
+    let out = fleet.op_with(&request, &cap);
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{}", stderr(&out));
+    let report = joined_or_launched(&answer);
+    assert_eq!(
+        (&report["op"], &report["holder"]),
+        (&json!("joined"), &json!("KEN-H")),
+        "{report}"
+    );
+    let told = inbox(&root, "KEN-H");
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        told[1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("joined item=KEN-L holder=KEN-H"),
+        "{told:?}"
+    );
+}
+
 /// A holder the join cannot judge or reach keeps the candidate out by
 /// name, nothing written: a local holder whose item state is no object
 /// refuses `holder-unreadable read=stage`; a hosted holder in flight whose
