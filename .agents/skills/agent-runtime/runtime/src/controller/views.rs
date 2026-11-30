@@ -228,8 +228,9 @@ pub enum AccountState {
 /// figure, as an API credit grant's, unreadable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Seat {
-    /// The account is leaving ([`crate::accounts::AccountRow::leaving`]),
-    /// whatever the pick answered.
+    /// The judged account is leaving
+    /// ([`crate::accounts::AccountRow::leaving`]), whatever the provider
+    /// reserves; an answer that judged no row reads no leaving word.
     Leaving(&'static str),
     /// The pick admits the account at the trigger.
     Room,
