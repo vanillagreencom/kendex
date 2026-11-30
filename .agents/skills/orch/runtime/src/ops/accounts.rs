@@ -78,12 +78,12 @@ pub fn roster(
     Ok(roster)
 }
 
-/// What one reading asked of each provider, its capability line and its
-/// `accounts` answer, a failure kept with its cause: a walk asks each
-/// provider once, and nothing here outlives the reading, so a provider that
-/// answers a minute later is asked again by the next.
+/// Each provider's capability line and `accounts` answer for one reading,
+/// including failures. A placement asks for current occupancy once per
+/// provider, even when it judges several entries under that provider.
 #[derive(Default)]
 struct Reads {
+    live_occupancy: bool,
     lines: BTreeMap<PathBuf, Result<Capabilities, String>>,
     answers: BTreeMap<PathBuf, Result<AccountsAnswer, String>>,
     /// Proof for the one predecessor a walk can replace.
@@ -127,7 +127,7 @@ impl Reads {
     ) -> Result<AccountsAnswer, String> {
         self.answers
             .entry(read_key(host))
-            .or_insert_with(|| accounts_answer(ctx, provider, host))
+            .or_insert_with(|| accounts_answer(ctx, provider, host, self.live_occupancy))
             .clone()
     }
 }
@@ -237,10 +237,9 @@ fn provider_reading(
 
 /// The provider's `accounts` answer, its exit and one tab-separated
 /// `key=value` line per account it holds a credential for, read through
-/// the dispatch under the host and cached under the same window every
-/// figure here is; an absent verb (exit 2) is cached as well, a failed one
-/// never, since the failure is the transient answer and must not be
-/// replayed for the rest of the window. The read is bounded by
+/// the dispatch under the host. A placement always calls the provider.
+/// Usage-only reads can reuse a cached answer, including an absent verb
+/// (exit 2). Failures are kept only for the current reading. The read is bounded by
 /// `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S`, the slot wait held under it. A call
 /// refused at the bound (`host-busy`) is told apart from a verb that failed
 /// (`host-accounts-unreadable`).
@@ -252,9 +251,13 @@ fn accounts_answer(
     ctx: &mut Ctx,
     provider: &ProviderSettings,
     host: &str,
+    live_occupancy: bool,
 ) -> Result<AccountsAnswer, String> {
     let path = cache::record_path(&ctx.usage_dir, "lane-host", host);
     let cached = |ctx: &mut Ctx| -> Option<AccountsAnswer> {
+        if live_occupancy {
+            return None;
+        }
         let record = cache::read(&path, "lane-host", host)?;
         let usage = record.usage.as_ref()?;
         let status = usage.get("status")?.as_u64()?;
@@ -511,7 +514,10 @@ pub fn walk(
     now: u64,
 ) -> crate::error::Result<Walked> {
     let provider = settings.provider.get()?;
-    let reads = RefCell::new(Reads::default());
+    let reads = RefCell::new(Reads {
+        live_occupancy: true,
+        ..Reads::default()
+    });
     let hosts = Hosts {
         settings,
         provider: &provider,
@@ -761,7 +767,11 @@ pub fn pick_fleet(
         replaces,
         now,
     };
-    pick_read(&fleet, lane_host, req, &mut Reads::default())
+    let mut reads = Reads {
+        live_occupancy: req.launch(),
+        ..Reads::default()
+    };
+    pick_read(&fleet, lane_host, req, &mut reads)
 }
 
 /// The fleet a pick is judged for: its settings, its record, the

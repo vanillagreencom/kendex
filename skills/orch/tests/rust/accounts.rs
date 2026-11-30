@@ -4547,6 +4547,16 @@ fn an_explicit_local_request_under_a_fleet_provider_is_judged_on_the_local_listi
         let worker = provider_fails.then(Owned::sleep);
         if let Some(worker) = worker.as_ref() {
             world.plant_host_listing("provider-x", &[local]);
+            answer_accounts(
+                &world,
+                "provider-x",
+                &format!(
+                    "account={a}\tharness=claude\tweekly-pct=20\tlanes=3\n\
+                     account=/srv/.otherclaude\tharness=claude\tweekly-pct=20\tlanes=0\n"
+                ),
+            );
+            let cached = listed_row(&world, "otherclaude");
+            assert_eq!(cached["lanes"], json!(0), "{cached}");
             world.refuse_accounts("provider-x", 1);
             world.write_fleet(vec![lane("KEN-1", &a, worker.pid(), &worker.start())], None);
         } else {
@@ -4583,7 +4593,7 @@ fn an_explicit_local_request_under_a_fleet_provider_is_judged_on_the_local_listi
                 .iter()
                 .filter(|l| l.ends_with(" accounts"))
                 .count(),
-            1,
+            1 + usize::from(provider_fails),
             "{:?}",
             world.host_log()
         );
@@ -4599,12 +4609,46 @@ fn answer_accounts(world: &World, host: &str, lines: &str) {
 }
 
 #[test]
+fn the_next_hosted_placement_reads_the_other_repositories_new_lanes() {
+    let mut world = World::new(&[
+        ("ORCH_LANE_HOST", "provider-x"),
+        ("AGENT_RUNTIME_USAGE_TTL", "300"),
+    ]);
+    world.write_fleet(Vec::new(), None);
+    world.plant_host_listing("provider-x", &[]);
+    let rows = |lanes| {
+        format!(
+            "account=/srv/.aclaude\tharness=claude\tweekly-pct=20\tsession-5h-pct=85\tlanes={lanes}\n\
+             account=/srv/.bclaude\tharness=claude\tweekly-pct=20\tsession-5h-pct=85\tlanes=0\n"
+        )
+    };
+    answer_accounts(&world, "provider-x", &rows(0));
+    let before = world.pick(&claude(None));
+    assert_eq!(
+        chosen(&before).as_deref(),
+        Some("/srv/.aclaude"),
+        "{before}"
+    );
+    answer_accounts(&world, "provider-x", &rows(3));
+    let after = world.pick(&claude(None));
+    assert_eq!(chosen(&after).as_deref(), Some("/srv/.bclaude"), "{after}");
+    let log = world.host_log();
+    assert_eq!(
+        log.iter()
+            .filter(|line| line.ends_with(" accounts"))
+            .count(),
+        2,
+        "{log:?}"
+    );
+}
+
+#[test]
 fn a_hosted_replacement_excludes_only_a_confirmed_incumbent_from_the_provider_count() {
-    for (case, cached, same_host, status, lanes, other_local, claims, called) in [
+    for (case, warm_cache, same_host, status, lanes, other_local, claims, called) in [
         ("confirmed", false, true, "running", 1, false, 0, true),
         ("exited", false, true, "exited", 1, false, 1, true),
         ("unread", false, true, "unknown", 1, false, 1, true),
-        ("cached", true, true, "running", 1, false, 1, false),
+        ("warm cache", true, true, "running", 1, false, 0, true),
         (
             "different host",
             false,
@@ -4671,8 +4715,8 @@ fn a_hosted_replacement_excludes_only_a_confirmed_incumbent_from_the_provider_co
             json!({"stdout": format!("{status}\n")});
         std::fs::write(fixture, answers.to_string()).unwrap();
         let req = named(account, claude(None));
-        if cached {
-            assert_eq!(world.pick(&req)["answer"], json!("walled"));
+        if warm_cache {
+            assert_eq!(listed_row(&world, "aclaude")["lanes"], json!(lanes));
         }
         let reply = world.pick_replacing(&req, Some("KEN-1"));
         assert_eq!(reply["record"]["lanes"], json!(lanes), "{case}: {reply}");
@@ -4684,7 +4728,7 @@ fn a_hosted_replacement_excludes_only_a_confirmed_incumbent_from_the_provider_co
             log.iter()
                 .filter(|line| line.ends_with(" accounts"))
                 .count(),
-            1,
+            1 + usize::from(warm_cache),
             "{case}: {log:?}"
         );
         assert_eq!(
@@ -4697,37 +4741,35 @@ fn a_hosted_replacement_excludes_only_a_confirmed_incumbent_from_the_provider_co
 }
 
 #[test]
-fn a_cached_provider_answer_whose_consumed_window_has_reset_is_asked_again() {
-    let mut world = World::new(&[("ORCH_LANE_HOST", "provider-x")]);
-    world.write_fleet(Vec::new(), None);
-    world.plant_host_listing("provider-x", &[]);
-    let line = |pct: u64, reset: u64| {
-        format!(
-            "account=/srv/.pclaude\tharness=claude\tweekly-pct={pct}\tweekly-resets={}\n",
-            stamp(reset)
-        )
-    };
-    answer_accounts(&world, "provider-x", &line(100, now() - 60));
-    let first = world.pick(&claude(None));
-    assert_eq!(first["answer"], json!("none"), "{first}");
-    answer_accounts(&world, "provider-x", &line(20, now() + 3600));
-    let after = world.pick(&claude(None));
-    assert_eq!(after["answer"], json!("lane"), "{after}");
-    assert_eq!(
-        after["record"]["config_dir"],
-        json!("/srv/.pclaude"),
-        "{after}"
-    );
-    assert_eq!(
-        world
-            .host_log()
-            .iter()
-            .filter(|l| l.ends_with(" accounts"))
-            .count(),
-        2,
-        "{:?}",
-        world.host_log()
-    );
+fn the_roster_reuses_a_cached_provider_answer_until_its_consumed_window_resets() {
+    for (reset, pct, calls) in [(now() - 60, 20, 2), (now() + 3600, 100, 1)] {
+        let mut world = World::new(&[
+            ("ORCH_LANE_HOST", "provider-x"),
+            ("AGENT_RUNTIME_USAGE_TTL", "300"),
+        ]);
+        world.write_fleet(Vec::new(), None);
+        world.plant_host_listing("provider-x", &[]);
+        let line = |pct, reset| {
+            format!(
+                "account=/srv/.pclaude\tharness=claude\tweekly-pct={pct}\tweekly-resets={}\n",
+                stamp(reset)
+            )
+        };
+        answer_accounts(&world, "provider-x", &line(100, reset));
+        let before = listed_row(&world, "pclaude");
+        assert_eq!(before["weekly_pct"], json!(100), "{before}");
+        answer_accounts(&world, "provider-x", &line(20, now() + 3600));
+        let after = listed_row(&world, "pclaude");
+        assert_eq!(after["weekly_pct"], json!(pct), "{after}");
+        let log = world.host_log();
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.ends_with(" accounts"))
+                .count(),
+            calls,
+            "{log:?}"
+        );
+    }
 }
 
 /// `lane charges` is the count a program outside orch asks for: each live

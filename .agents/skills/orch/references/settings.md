@@ -258,7 +258,7 @@ The keys' rules, in the table's order:
 - `AGENT_RUNTIME_ACCOUNT_EXCLUDE`: the judge still measures an excluded account, and never picks it.
 - `AGENT_RUNTIME_ACCOUNT_RETIRE`: the judge picks the account until that UTC day, and measures it after.
 - `AGENT_RUNTIME_ACCOUNT_RETIRE`: a provider row's `plan-ends` replaces the entry for that account.
-- `AGENT_RUNTIME_ACCOUNT_RETIRE`: the judge reads this key at each pick, and the provider's row through the usage cache (`AGENT_RUNTIME_USAGE_TTL`).
+- `AGENT_RUNTIME_ACCOUNT_RETIRE`: the judge reads this key at each pick. Usage-only reads can serve the provider's row from the usage cache (`AGENT_RUNTIME_USAGE_TTL`).
 - `AGENT_RUNTIME_ACCOUNT_MAX_PCT`: the judge weighs a launch on the projected room of every plan window the lane spends and of the 5-hour window where the reading carries one; the least room decides.
 - `AGENT_RUNTIME_ACCOUNT_MAX_PCT`: a launch reads an account it would otherwise read `room` as `unmeasured` where its reading is older than one lane, at the burn its projection charges a window, takes to spend the room that window shows below this bound.
 - `AGENT_RUNTIME_ACCOUNT_MAX_PCT`: a launch applies this bound to the window after the session charge below.
