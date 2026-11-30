@@ -17,8 +17,8 @@
 //! `validate` take the long pool and every other verb but `capabilities` the
 //! short one, so long calls cannot starve the mail reads; `capabilities`
 //! reads no host state and takes none. A take waits the pool's wait, except
-//! the launch's own `create`, `wait` and `start`, which wait out the call's
-//! bound ([`Wait`]).
+//! the launch's own `create`, `wait` and `start`, which wait up to the call's
+//! bound and then run the provider under the whole of it ([`Wait`]).
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -63,8 +63,9 @@ const SLOT_DIR: &str = ".cache/orch/host-slots";
 /// The file whose lock every take of a pool holds while it counts.
 const SLOT_LOCK: &str = "slots";
 const POLL: Duration = Duration::from_millis(200);
-/// What a call keeps of its own bound after the slot wait: a slot taken at
-/// the end of the bound would start a provider with no time to answer.
+/// What a call waiting its pool's wait keeps of its own bound after the
+/// wait: a slot taken at the end of the bound would start a provider with
+/// no time to answer.
 const RUN_FLOOR: Duration = Duration::from_secs(1);
 
 /// The two pools of the bound.
@@ -80,8 +81,10 @@ enum Wait {
     /// The pool's wait, within the call's bound: a person or the watch waits
     /// on the call, and `host-busy` answers them sooner than a free slot.
     Pool,
-    /// The call's own bound: the launch's own calls, where a refusal at the
-    /// pool's wait closes the launch failed with nothing to send it again.
+    /// The call's own bound, the provider then run under the whole bound:
+    /// the launch's own calls, where a refusal at the pool's wait closes the
+    /// launch failed with nothing to send it again, and a provider cut short
+    /// by a late slot may leave a part-made sandbox the launch is held on.
     Bound,
 }
 
@@ -502,9 +505,11 @@ fn become_provider(dispatch: Option<&Dispatch>, host: &str, verb: &str, args: &[
 
 /// One provider call on `host`, `args` its verb first, `stdin` fed where
 /// given: the slot of the verb's pool taken first, waiting as the verb's
-/// [`Wait`] says and no longer than the call's own `bound` leaves room for,
-/// then the provider run under what is left of it and the slot given back.
-/// The provider sees `ORCH_LANE_HOST` naming itself.
+/// [`Wait`] says, then the provider run and the slot given back. A
+/// [`Wait::Pool`] call waits no longer than `bound` leaves room for and runs
+/// under what is left of it; a [`Wait::Bound`] call waits up to `bound` and
+/// runs under all of it, so it may take twice its bound. The provider sees
+/// `ORCH_LANE_HOST` naming itself.
 pub fn call(
     host: &str,
     args: &[&str],
@@ -532,19 +537,18 @@ fn call_in(
     let program = program(host, verb)?;
     let started = clock.now();
     let _slot = match (dispatch, pool) {
-        (Some(dispatch), Some((pool, wait))) => Some(take(
-            dispatch,
-            pool,
-            wait,
-            verb,
-            args,
-            bound.saturating_sub(RUN_FLOOR),
-            clock,
-        )?),
+        (Some(dispatch), Some((pool, wait))) => {
+            Some(take(dispatch, pool, wait, verb, args, bound, clock)?)
+        }
         (Some(_) | None, None) | (None, Some(_)) => None,
     };
-    let left = bound.saturating_sub(clock.now().saturating_duration_since(started));
-    run(&program, host, verb, args, stdin, left.max(RUN_FLOOR), tag)
+    let run_bound = match pool {
+        Some((_, Wait::Bound)) => bound,
+        Some((_, Wait::Pool)) | None => bound
+            .saturating_sub(clock.now().saturating_duration_since(started))
+            .max(RUN_FLOOR),
+    };
+    run(&program, host, verb, args, stdin, run_bound, tag)
 }
 
 #[allow(
@@ -613,8 +617,9 @@ fn item_of(args: &[&str]) -> String {
 }
 
 /// A slot of `pool` for this process, waiting for one to free up to the
-/// pool's wait held under `limit`, or up to `limit` itself for
-/// [`Wait::Bound`]: `host-busy` once the wait passes with every slot taken,
+/// pool's wait held under the call's `bound` less [`RUN_FLOOR`], or up to
+/// `bound` itself for [`Wait::Bound`]: `host-busy` once the wait passes
+/// with every slot taken,
 /// `slot-failed` where the directory, its lock or a slot cannot be written,
 /// since an unbounded call is never the fallback.
 #[allow(
@@ -627,13 +632,13 @@ fn take(
     wait: Wait,
     verb: &'static str,
     args: &[&str],
-    limit: Duration,
+    bound: Duration,
     clock: &dyn Clock,
 ) -> Result<Slot, Failure> {
     let (cap, pool_wait) = dispatch.pool(pool)?;
     let wait = match wait {
-        Wait::Pool => pool_wait.min(limit),
-        Wait::Bound => limit,
+        Wait::Pool => pool_wait.min(bound.saturating_sub(RUN_FLOOR)),
+        Wait::Bound => bound,
     };
     let home = dispatch
         .home
@@ -958,29 +963,36 @@ mod tests {
         }
     }
 
-    /// The long pool, cap 1, held until just past its 30-second wait: the
-    /// launch's `create`, `wait` and `start` wait on within their own bound
-    /// and run the provider once the slot frees, while each call a person
-    /// or the watch waits on refuses `host-busy` at the pool's wait and runs
-    /// nothing.
+    /// The long pool, cap 1, held until `frees` on the test clock, against
+    /// the call's `bound`. Past the pool's 30-second wait the launch's
+    /// `create`, `wait` and `start` wait on within their own bound and run
+    /// the provider once the slot frees, while each call a person or the
+    /// watch waits on refuses `host-busy` and runs nothing. A slot freed at
+    /// the end of the bound still runs the provider under the whole bound:
+    /// that row's provider takes 2 real seconds, past the one second a
+    /// remainder of the bound would leave it, so it times the run bound's
+    /// wiring and nothing else. A slot freed only past the bound refuses
+    /// `host-busy`.
     #[test]
     #[allow(
         clippy::disallowed_methods,
         reason = "the slot the test process holds, written under its own identity, and the test clock's base instant"
     )]
     fn a_launch_call_waits_its_own_bound_for_a_long_slot() {
-        for (verb, starts) in [
-            ("create", true),
-            ("wait", true),
-            ("start", true),
-            ("close", false),
-            ("stop", false),
-            ("stop-sandbox", false),
-            ("validate", false),
+        for (verb, bound, frees, work, starts) in [
+            ("create", 1800, 31_000, "", true),
+            ("wait", 1800, 31_000, "", true),
+            ("start", 1800, 31_000, "", true),
+            ("close", 1800, 31_000, "", false),
+            ("stop", 1800, 31_000, "", false),
+            ("stop-sandbox", 1800, 31_000, "", false),
+            ("validate", 1800, 31_000, "", false),
+            ("create", 40, 38_900, "sleep 2\n", true),
+            ("create", 40, 41_000, "", false),
         ] {
             let home = tempfile::tempdir().unwrap();
             let provider = home.path().join("provider");
-            crate::write_executable(&provider, "#!/bin/sh\necho started\n");
+            crate::write_executable(&provider, &format!("#!/bin/sh\n{work}echo started\n"));
             let slots = home.path().join(SLOT_DIR).join("long");
             std::fs::create_dir_all(&slots).unwrap();
             let held = slots.join(format!("slot.{}.held", std::process::id()));
@@ -998,7 +1010,7 @@ mod tests {
             let clock = Freeing {
                 base: std::time::Instant::now(),
                 passed: std::sync::Mutex::new(Duration::ZERO),
-                frees: Duration::from_secs(31),
+                frees: Duration::from_millis(frees),
                 held,
             };
             let answer = call_in(
@@ -1006,12 +1018,13 @@ mod tests {
                 provider.to_str().unwrap(),
                 &[verb, "--item", "K-1"],
                 None,
-                Duration::from_secs(1800),
+                Duration::from_secs(bound),
                 "test",
                 &clock,
             );
+            let row = format!("{verb} bound={bound}s frees={frees}ms");
             match (answer, starts) {
-                (Ok(out), true) => assert_eq!(out.stdout, b"started\n", "{verb}"),
+                (Ok(out), true) => assert_eq!(out.stdout, b"started\n", "{row}"),
                 (
                     Err(Failure::Busy {
                         count: 1,
@@ -1020,8 +1033,8 @@ mod tests {
                         item,
                     }),
                     false,
-                ) => assert_eq!((refused, item.as_str()), (verb, "K-1")),
-                (other, _) => panic!("{verb}: {other:?}"),
+                ) => assert_eq!((refused, item.as_str()), (verb, "K-1"), "{row}"),
+                (other, _) => panic!("{row}: {other:?}"),
             }
         }
     }
