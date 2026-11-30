@@ -958,6 +958,13 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
         let judge_host = judge_host.unwrap_or_else(|| LOCAL.to_owned());
         let mut pick = |pr: &PickRequest| judge(pr, Some(&judge_host));
         let answer = pick(&request(None, named.clone(), req.exclude.clone()));
+        let skipped = |reason: &str, lane: Option<&str>| {
+            let mut row = skip(&text, reason, lane);
+            if let Some(diagnostic) = answer.provider_diagnostic() {
+                diagnostic.record(&mut row);
+            }
+            row
+        };
         // The caller's own account, asked by name where its entry's choice
         // found no room: none of room, or a grant pool nothing measured (a
         // Pi caller's `github-copilot/` or `anthropic/` pool). The running
@@ -1010,7 +1017,7 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
             | PickAnswer::CloudRepoUnset(_) => {
                 walked
                     .skipped
-                    .push(skip(&text, word(&answer), named.as_deref()));
+                    .push(skipped(word(&answer), named.as_deref()));
                 walked.unread.push(text.clone());
                 unpicked.push((text.clone(), word(&answer)));
                 continue;
@@ -1030,10 +1037,10 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
                 }) {
                     walked
                         .skipped
-                        .push(skip(&text, "no-candidate", named.as_deref()));
+                        .push(skipped("no-candidate", named.as_deref()));
                 }
                 for (lane, reason) in exclusions {
-                    let mut skipped = skip(&text, reason, Some(lane));
+                    let mut skipped = skipped(reason, Some(lane));
                     if let Some(detail) = diagnostics.get(lane) {
                         skipped["detail"] = json!(detail);
                     }
@@ -1058,7 +1065,7 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
             | PickAnswer::Excluded(_) => {
                 walked
                     .skipped
-                    .push(skip(&text, word(&answer), named.as_deref()));
+                    .push(skipped(word(&answer), named.as_deref()));
                 None
             }
         };

@@ -351,6 +351,7 @@ The account listing asks `accounts` under `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S` ([
 
 - A `harness=claude` row with no `session-5h-pct` whose `model-pct` has no `model-label` states its 5-hour window there, with `model-resets` its reset. Fleet's line takes that form until it names the window.
 - Each placement decision asks `accounts` once per provider for current occupancy. The roster and usage-only reads can serve the cached response.
+- When that refresh fails, a valid cached response still supplies usage and admission. The pick uses the local lane count and reports the failed read.
 - The judge charges the larger of `lanes` and the local count from fleet state and recorded workers. Extra provider lanes have no start time and spend after the usage sample for projection. A missing or unread count leaves the local count in place and the pick record says `cross_repo_lanes: unread`.
 - An explicit local placement uses the local account's usage and admission. It reads the configured provider's occupancy for that same account when available.
 - A replacement leaves out the incumbent from the provider total only when the same host reports a current count for its recorded account and confirms the incumbent runs.

@@ -4587,6 +4587,14 @@ fn an_explicit_local_request_under_a_fleet_provider_is_judged_on_the_local_listi
         assert_eq!(record["word"], json!("pick"), "{result}");
         assert_eq!(record["claims"], json!(claims), "{result}");
         assert_eq!(record["cross_repo_lanes"], unread, "{result}");
+        if provider_fails {
+            assert!(
+                record["cause"]
+                    .as_str()
+                    .is_some_and(|cause| cause.contains("accounts-refused")),
+                "{result}"
+            );
+        }
         assert_eq!(
             world
                 .host_log()
@@ -4597,6 +4605,49 @@ fn an_explicit_local_request_under_a_fleet_provider_is_judged_on_the_local_listi
             "{:?}",
             world.host_log()
         );
+    }
+}
+
+#[test]
+fn a_local_walk_without_room_reports_why_the_provider_occupancy_was_unread() {
+    for (failure, cause) in [
+        ("accounts", Some("accounts-refused")),
+        ("capabilities", Some("host-capabilities-unread")),
+        ("missing row", None),
+    ] {
+        let mut world = World::new(&[
+            ("ORCH_LANE_PREFERENCE", "claude@local:fable:high"),
+            ("ORCH_LANE_HOST", "provider-x"),
+        ]);
+        std::os::unix::fs::symlink(
+            account_fixtures().join("kendex-launch/kendex"),
+            world.path().join("bin/kendex"),
+        )
+        .unwrap();
+        world.write_fleet(Vec::new(), None);
+        world.plant_host_listing("provider-x", &[measured("aclaude", 80, 50)]);
+        match failure {
+            "accounts" => world.refuse_accounts("provider-x", 1),
+            "capabilities" => world.plant_capabilities("provider-x", "unknown\n"),
+            _ => answer_accounts(&world, "provider-x", ""),
+        }
+        let mut command = world.command();
+        command.args(["lane", "walk", "--fleet", "--max-pct", "30"]);
+        let walk = World::reply(command);
+        assert_eq!(walk["answer"], json!("none"), "{failure}: {walk}");
+        assert_eq!(walk["walled"], json!(1), "{failure}: {walk}");
+        let skipped = &walk["skipped"][0];
+        assert_eq!(skipped["reason"], json!("walled"), "{failure}: {walk}");
+        if let Some(cause) = cause {
+            assert_eq!(skipped["cross_repo_lanes"], json!("unread"), "{walk}");
+            let diagnostic = skipped["cause"].as_str().unwrap_or_default();
+            assert!(
+                diagnostic.contains(cause) && diagnostic.contains("provider-x"),
+                "{walk}"
+            );
+        } else {
+            assert_eq!(skipped["cause"], Value::Null, "{walk}");
+        }
     }
 }
 
@@ -4640,6 +4691,85 @@ fn the_next_hosted_placement_reads_the_other_repositories_new_lanes() {
         2,
         "{log:?}"
     );
+}
+
+#[test]
+fn a_failed_occupancy_refresh_keeps_only_valid_cached_usage_and_admission() {
+    for (ttl, reset, reuse) in [
+        ("300", now() + 3600, true),
+        ("0", now() + 3600, false),
+        ("300", now() - 60, false),
+    ] {
+        let mut world = World::new(&[
+            ("ORCH_LANE_HOST", "provider-x"),
+            ("ORCH_LANE_PREFERENCE", "claude:fable:high"),
+            ("AGENT_RUNTIME_USAGE_TTL", ttl),
+        ]);
+        std::os::unix::fs::symlink(
+            account_fixtures().join("kendex-launch/kendex"),
+            world.path().join("bin/kendex"),
+        )
+        .unwrap();
+        world.write_fleet(Vec::new(), None);
+        world.plant_host_listing("provider-x", &[]);
+        answer_accounts(
+            &world,
+            "provider-x",
+            &format!(
+                "account=/srv/.aclaude\tharness=claude\tweekly-pct=20\tsession-5h-pct=20\tlanes=3\n\
+                 account=/srv/.held\tharness=claude\tweekly-pct=100\tweekly-resets={}\treserved=1\n",
+                stamp(reset)
+            ),
+        );
+        assert_eq!(listed_row(&world, "aclaude")["lanes"], json!(3));
+        world.refuse_accounts("provider-x", 1);
+        let pick = world.pick(&claude(None));
+        let record = &pick["record"];
+        assert_eq!(record["cross_repo_lanes"], json!("unread"), "{pick}");
+        assert!(
+            record["cause"]
+                .as_str()
+                .is_some_and(|cause| cause.contains("accounts-refused")),
+            "{pick}"
+        );
+        let expected = if reuse { "lane" } else { "unjudged" };
+        assert_eq!(
+            pick["answer"],
+            json!(expected),
+            "ttl={ttl}, reset={reset}: {pick}"
+        );
+        if reuse {
+            assert_eq!(record["claims"], json!(0), "{pick}");
+            assert_eq!(record["lanes"], Value::Null, "{pick}");
+            assert_eq!(record["weekly_pct"], json!(20), "{pick}");
+            let mut walk = world.command();
+            walk.args(["lane", "walk", "--fleet"]);
+            let walk = World::reply(walk);
+            assert_eq!(walk["chosen"]["account"], json!("/srv/.aclaude"), "{walk}");
+            assert_eq!(walk["chosen"]["record"]["claims"], json!(0), "{walk}");
+            assert_eq!(
+                walk["chosen"]["record"]["cross_repo_lanes"],
+                json!("unread"),
+                "{walk}"
+            );
+            let held = world.pick(&named("/srv/.held", claude(None)));
+            assert_eq!(held["answer"], json!("reserved"), "{held}");
+            assert_eq!(
+                held["record"]["cross_repo_lanes"],
+                json!("unread"),
+                "{held}"
+            );
+            assert_eq!(listed_row(&world, "aclaude")["lanes"], json!(3));
+        }
+        let log = world.host_log();
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.ends_with(" accounts"))
+                .count(),
+            if reuse { 4 } else { 2 },
+            "{log:?}"
+        );
+    }
 }
 
 #[test]
@@ -4706,7 +4836,8 @@ fn a_hosted_replacement_excludes_only_a_confirmed_incumbent_from_the_provider_co
             &world,
             "provider-x",
             &format!(
-                "account={account}\tharness=claude\tweekly-pct=20\tsession-5h-pct=85\tlanes={lanes}\n"
+                "account={account}\tharness=claude\tweekly-pct=20\tsession-5h-pct=85\tlanes={lanes}\n\
+                 account=/srv/.bclaude\tharness=claude\tweekly-pct=20\tsession-5h-pct=85\tlanes=1\n"
             ),
         );
         let fixture = world.path().join("lane-host.json");
@@ -4723,6 +4854,13 @@ fn a_hosted_replacement_excludes_only_a_confirmed_incumbent_from_the_provider_co
         assert_eq!(reply["record"]["claims"], json!(claims), "{case}: {reply}");
         let answer = if claims == 0 { "lane" } else { "walled" };
         assert_eq!(reply["answer"], json!(answer), "{case}: {reply}");
+        if case == "unread" {
+            let cause = reply["record"]["cause"].as_str().unwrap_or_default();
+            assert!(
+                cause.contains("provider-x") && cause.contains("status answer=unknown"),
+                "{reply}"
+            );
+        }
         let log = world.host_log();
         assert_eq!(
             log.iter()
@@ -4737,6 +4875,12 @@ fn a_hosted_replacement_excludes_only_a_confirmed_incumbent_from_the_provider_co
             called,
             "{case}: {log:?}"
         );
+        if case == "confirmed" {
+            let dest = named("/srv/.bclaude", claude(None));
+            let reply = world.pick_replacing(&dest, Some("KEN-1"));
+            assert_eq!(reply["record"]["claims"], json!(1), "destination: {reply}");
+            assert_eq!(reply["answer"], json!("walled"), "destination: {reply}");
+        }
     }
 }
 

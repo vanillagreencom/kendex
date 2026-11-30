@@ -216,6 +216,7 @@ pub struct AccountRow {
     pub seat: bool,
     /// Live lanes on the account across the provider's repositories.
     provider_lanes: Option<u32>,
+    provider_diagnostic: Option<ProviderDiagnostic>,
     /// The provider supplied account facts without a usage outcome.
     provider_facts_only: bool,
     /// The provider states Anthropic refuses the account's requests
@@ -367,6 +368,7 @@ impl AccountRow {
                 .get("lanes")
                 .and_then(Value::as_u64)
                 .and_then(|count| count.try_into().ok()),
+            provider_diagnostic: None,
             provider_facts_only,
             rejected: string(raw, "unified_status").as_deref() == Some("rejected"),
             limit_resets: if harness == Harness::Claude {
@@ -1139,7 +1141,11 @@ fn unbilled_answer(req: &PickRequest) -> PickAnswer {
     if req.lane.is_some() {
         PickAnswer::Unbilled { harness, model }
     } else {
-        PickAnswer::ProviderUnmeasured { harness, model }
+        PickAnswer::ProviderUnmeasured {
+            harness,
+            model,
+            provider_diagnostic: None,
+        }
     }
 }
 
@@ -1852,7 +1858,11 @@ impl Judged {
             record.insert("qualifying_count".to_owned(), Value::from(qualifying));
         }
         record.insert("seat".to_owned(), Value::from(self.seat));
-        Value::Object(record)
+        let mut record = Value::Object(record);
+        if let Some(diagnostic) = &self.row.provider_diagnostic {
+            diagnostic.record(&mut record);
+        }
+        record
     }
 
     /// The earliest moment this walled account could have room: a grant
@@ -1883,6 +1893,26 @@ impl Judged {
     }
 }
 
+/// A provider read that failed without invalidating the judgement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderDiagnostic {
+    Occupancy(String),
+    ReplacementStatus(String),
+}
+
+impl ProviderDiagnostic {
+    fn record(&self, record: &mut Value) {
+        let cause = match self {
+            Self::Occupancy(cause) => {
+                record["cross_repo_lanes"] = json!("unread");
+                cause
+            }
+            Self::ReplacementStatus(cause) => cause,
+        };
+        record["cause"] = json!(cause);
+    }
+}
+
 /// The judge's answer, `agent-runtime accounts pick`'s exits by name.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PickAnswer {
@@ -1899,6 +1929,7 @@ pub enum PickAnswer {
         exclusions: Vec<(String, String)>,
         /// Details behind a Claude successor's rejected or unread accounts.
         diagnostics: BTreeMap<String, String>,
+        provider_diagnostic: Option<ProviderDiagnostic>,
         /// In an overseer's choice, the account a successor may still take
         /// where nothing measured has room ([`fallback`]); the overseer walk
         /// alone reads it.
@@ -1928,7 +1959,11 @@ pub enum PickAnswer {
     /// launch (`pick-provider-unmeasured`), a read to repair, never a
     /// window to wait out; and the chooser's answer to a launch whose
     /// model's provider nothing bills ([`unbilled`]).
-    ProviderUnmeasured { harness: Harness, model: String },
+    ProviderUnmeasured {
+        harness: Harness,
+        model: String,
+        provider_diagnostic: Option<ProviderDiagnostic>,
+    },
     /// Exit 5 of `--lane`: the launch names a model whose provider nothing
     /// bills ([`unbilled`]), refused before any row is read. The record
     /// names the harness and the model and carries no `refusal`: the
@@ -1947,6 +1982,60 @@ pub enum PickAnswer {
 }
 
 impl PickAnswer {
+    /// Attach an advisory provider failure without changing the verdict.
+    pub fn with_provider_diagnostic(mut self, diagnostic: Option<ProviderDiagnostic>) -> Self {
+        if let Some(diagnostic) = diagnostic {
+            match &mut self {
+                Self::Lane(judged)
+                | Self::Walled(judged)
+                | Self::Reserved(judged)
+                | Self::Retired { judged, .. }
+                | Self::Excluded(judged)
+                | Self::Unmeasured(judged)
+                | Self::CloudRepoUnset(judged) => judged.row.provider_diagnostic = Some(diagnostic),
+                Self::None {
+                    provider_diagnostic,
+                    fallback,
+                    ..
+                } => {
+                    if let Some(judged) = fallback {
+                        judged.row.provider_diagnostic = Some(diagnostic.clone());
+                    }
+                    *provider_diagnostic = Some(diagnostic);
+                }
+                Self::ProviderUnmeasured {
+                    provider_diagnostic,
+                    ..
+                } => {
+                    *provider_diagnostic = Some(diagnostic);
+                }
+                Self::Unbilled { .. } | Self::NoRecord | Self::Unjudged { .. } => {}
+            }
+        }
+        self
+    }
+
+    fn provider_diagnostic(&self) -> Option<&ProviderDiagnostic> {
+        match self {
+            Self::Lane(judged)
+            | Self::Walled(judged)
+            | Self::Reserved(judged)
+            | Self::Retired { judged, .. }
+            | Self::Excluded(judged)
+            | Self::Unmeasured(judged)
+            | Self::CloudRepoUnset(judged) => judged.row.provider_diagnostic.as_ref(),
+            Self::None {
+                provider_diagnostic,
+                ..
+            }
+            | Self::ProviderUnmeasured {
+                provider_diagnostic,
+                ..
+            } => provider_diagnostic.as_ref(),
+            Self::Unbilled { .. } | Self::NoRecord | Self::Unjudged { .. } => None,
+        }
+    }
+
     /// `agent-runtime accounts pick`'s exit status for this answer.
     pub fn exit(&self) -> i32 {
         match self {
@@ -1968,7 +2057,7 @@ impl PickAnswer {
     /// The reply a caller reads: the answer's word, the exit it maps to,
     /// and the record or the counts `agent-runtime accounts pick` prints.
     pub fn reply(&self) -> Value {
-        let (answer, record) = match self {
+        let (answer, mut record) = match self {
             PickAnswer::Lane(j) => ("lane", j.record()),
             PickAnswer::None {
                 walled,
@@ -1977,7 +2066,7 @@ impl PickAnswer {
                 refusals,
                 exclusions,
                 diagnostics,
-                fallback: _,
+                ..
             } => (
                 "none",
                 json!({
@@ -1995,7 +2084,7 @@ impl PickAnswer {
             PickAnswer::Retired { judged, .. } => ("retired", judged.record()),
             PickAnswer::Excluded(j) => ("excluded", j.record()),
             PickAnswer::Unmeasured(j) => ("unmeasured", j.record()),
-            PickAnswer::ProviderUnmeasured { harness, model } => (
+            PickAnswer::ProviderUnmeasured { harness, model, .. } => (
                 "unmeasured",
                 json!({"harness": harness, "model": model, "refusal": {"cause": "provider-unmeasured", "retry_at": Value::Null}}),
             ),
@@ -2013,6 +2102,11 @@ impl PickAnswer {
                 ("unjudged", record)
             }
         };
+        if matches!(self, Self::None { .. } | Self::ProviderUnmeasured { .. })
+            && let Some(diagnostic) = self.provider_diagnostic()
+        {
+            diagnostic.record(&mut record);
+        }
         json!({"answer": answer, "exit": self.exit(), "record": record})
     }
 }
@@ -2500,6 +2594,7 @@ pub fn pick(
         return PickAnswer::ProviderUnmeasured {
             harness: req.harness,
             model: model.to_owned(),
+            provider_diagnostic: None,
         };
     }
     let mut exclusions: Vec<_> = judged
@@ -2541,6 +2636,7 @@ pub fn pick(
             .collect(),
         exclusions,
         diagnostics,
+        provider_diagnostic: None,
         fallback: fallback(&judged, req, &files, now).map(Box::new),
     }
 }

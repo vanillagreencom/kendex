@@ -2144,7 +2144,7 @@ fn a_grant_is_spent_before_a_plan_window_the_one_expiring_first_first() {
         now(),
     );
     assert!(
-        matches!(&unmeasured, PickAnswer::ProviderUnmeasured { harness, model } if *harness == Harness::Pi && model == "anthropic/claude-opus-5"),
+        matches!(&unmeasured, PickAnswer::ProviderUnmeasured { harness, model, .. } if *harness == Harness::Pi && model == "anthropic/claude-opus-5"),
         "{unmeasured:?}"
     );
     assert_eq!(unmeasured.exit(), 5);
