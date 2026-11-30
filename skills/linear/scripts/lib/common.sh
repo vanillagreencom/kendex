@@ -1463,7 +1463,7 @@ resolve_team_id() {
 
     # Check if it's already a UUID
     if [[ "$team_ref" =~ $LINEAR_UUID_PATTERN ]]; then
-        printf '%s\n' "${team_ref,,}"
+        printf '%s\n' "$team_ref"
         return 0
     fi
 
