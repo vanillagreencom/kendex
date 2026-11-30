@@ -276,6 +276,18 @@ def owner_tracker_record($outcomes):
         .owner_tracker_bound = true
       else . end
     else . end;
+# A read folds through this index, built in one pass over its rows, so each
+# row reads only the private records naming it and the read costs its rows
+# plus its private records, not their product. Records keep file order under
+# each key. The key is the JSON text of `re`, so a row finds exactly the
+# records whose `re` equals its `id`, an absent one included.
+def owner_private_by_re:
+  reduce (.[] | select(owner_private)) as $row ({}; .[$row.re | tojson] += [$row]);
+def owner_tracker_fold($by_re):
+  owner_tracker_public
+  | ($by_re[.id | tojson] // []) as $own
+  | owner_tracker_record($own)
+  | owner_ask_reserved($own);
 def owner_tracker_release_at:
   (.at | at_epoch) + 300;
 def owner_tracker_snapshot($now):

@@ -2494,12 +2494,10 @@ lm_objects() { # FILE [BOX [AFTER [OUTBOUND]]]
     --rawfile outbound "${4:-/dev/null}" --slurpfile numbers "$numbers" "$MAILBOX_TIME_JQ$MAILBOX_CLASS_JQ$OWNER_TRACKER_JQ"'
     [inputs | input_line_number as $physical | (fromjson? // empty) | objects
       | {physical: $physical, envelope: .}] as $rows
-    | [$rows[].envelope | select(owner_private)] as $private
+    | ([$rows[].envelope] | owner_private_by_re) as $by_re
     | ($outbound | split("\n") | [.[] | fromjson? | objects] | mailbox_answers) as $answers
     | $rows[] | .physical as $physical | .envelope
-    | owner_tracker_public
-    | owner_tracker_record($private)
-    | owner_ask_reserved($private)
+    | owner_tracker_fold($by_re)
     # Snapshot consumers reread every ask; cursor consumers must retain pending
     # asks at their original line. The bound releases interrupted tracker writes.
     | if $snapshot then owner_tracker_snapshot($now) else . end
@@ -3939,10 +3937,13 @@ case "$VERB" in
       fi
       EVENT_FLOOR="$AFTER"
       # The floor costs a host read on a hosted to-lane, so only damage past
-      # --after reads it.
+      # --after reads it. The floor never falls below --after, so a box with
+      # no damage past --after needs no second scan.
       DAMAGED="$(lm_damaged "$WORK_DIR/events.jsonl" "$AFTER" "")" || refuse file-unreadable "$EVENT_FILE"
-      [ -z "$DAMAGED" ] || lm_event_floor
-      lm_invalid "$WORK_DIR/events.jsonl" "$EVENT_FLOOR" "$EVENT_FILE"
+      if [ -n "$DAMAGED" ]; then
+        lm_event_floor
+        lm_invalid "$WORK_DIR/events.jsonl" "$EVENT_FLOOR" "$EVENT_FILE"
+      fi
       lm_header "$WORK_DIR/events.jsonl"
       lm_objects "$WORK_DIR/events.jsonl" "$EVENT_BOX" "$AFTER" "$OUTBOUND" || refuse file-unreadable "$EVENT_FILE"
       if [ "$MARK_READ" -eq 1 ]; then
