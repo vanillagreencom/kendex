@@ -48,6 +48,11 @@ count_literal() {
 }
 
 case "$query" in
+*"teams(filter:"*)
+  response="$(jq -c --arg id "$FIXTURE_TEAM_ID" '
+    {data: {teams: {nodes: [select(.variables.name | IN("KEN", "Kendex")) | {id: $id, key: "KEN", name: "Kendex"}],
+      pageInfo: {hasNextPage: false, endCursor: null}}}}' <<<"$payload")"
+  ;;
 *"SessionProjects"*)
   response="$(jq -cn --argjson rows "$FIXTURE_PROJECTS" '{data:{projects:{nodes:$rows,pageInfo:{hasNextPage:false,endCursor:null}}}}')"
   ;;
@@ -57,7 +62,7 @@ case "$query" in
 *"SessionIssues"*)
   response="$(jq -cn --argjson rows "$FIXTURE_SESSION" '{data:{issues:{nodes:$rows,pageInfo:{hasNextPage:false,endCursor:null}}}}')"
   ;;
-*"ListIssues"*|*"IssueRefs"*)
+*"ListIssues"*|*"IssueRefs"*|*"InventoryIssues"*)
   response="$(jq -cn --argjson issue "$FIXTURE_MAIN" '{data:{issues:{nodes:[$issue],pageInfo:{hasNextPage:false,endCursor:null}}}}')"
   ;;
 *"GetIssueWithBundle"*)
@@ -84,6 +89,7 @@ LINEAR="$TMP_ROOT/.agents/skills/linear/scripts/linear.sh"
 run_live() {
   (cd "$TMP_ROOT" && PATH="$TMP_ROOT/bin:$PATH" LINEAR_API_KEY_OVERRIDE=test-token \
     QUERY_LOG="$TMP_ROOT/query.log" FIXTURE_MAIN="$main" FIXTURE_BUNDLE="$bundle" \
+    FIXTURE_TEAM_ID="${FIXTURE_TEAM_ID:-team-ken}" \
     FIXTURE_SESSION="$session_issues" FIXTURE_PROJECTS="$session_projects" \
     EXPECTED_INVERSE_QUERY="$expected_inverse_query" INVERSE_HAS_TYPE="$inverse_has_type" bash "$LINEAR" "$@")
 }
@@ -123,6 +129,107 @@ assert_issue "live bundle child filters by state type" "$live_bundle" '.children
 # their launch blockers from the one classifier, as the single read does.
 assert_jq "live bundle root names launch blockers" "$live_bundle" '.blocked_by_launch == ["KEN-2"]'
 assert_jq "live bundle child names launch blockers" "$live_bundle" '.children[0].blocked_by_launch == ["KEN-2"]'
+
+renamed_launch_blockers() {
+  local main="$main" bundle live
+  main="$(jq -c '.inverseRelations.nodes[0].issue |= (.state.name = "Post-release check" | .team = {id: "team-ken"})' <<<"$main")"
+  bundle="$(jq -c --argjson child "$child" '.children.nodes = [$child]' <<<"$main")"
+  live="$(LINEAR_TEAM=KEN LINEAR_STATE_VERIFYING='Post-release check' run_live issues get KEN-1 --format=safe)"
+  assert_jq "renamed verification is open and clears launch" "$live" \
+    '.blocked_by_open == ["KEN-2"] and .blocked_by_launch == []'
+  live="$(LINEAR_TEAM=KEN LINEAR_STATE_VERIFYING='Post-release check' run_live issues list --format=compact)"
+  assert_jq "compact launch also clears renamed verification" "$live" \
+    '.[0] | .blocked_by_open == ["KEN-2"] and .blocked_by_launch == []'
+  bundle="$(jq -c '.inverseRelations.nodes[0].issue.description = "<!-- kendex-owner-ask: issue-2 -->"' <<<"$bundle")"
+  live="$(LINEAR_TEAM=KEN LINEAR_STATE_VERIFYING='Post-release check' run_live issues get KEN-1 --format=safe)"
+  assert_jq "a projected owner ask in renamed verification still holds launch" "$live" \
+    '.blocked_by_launch == ["KEN-2"]'
+}
+renamed_launch_blockers
+
+typed_launch_blockers() {
+  local main="$main" bundle live type expected
+  while IFS='|' read -r type expected; do
+    main="$(jq -c --arg t "$type" '
+        .inverseRelations.nodes[0].issue |= (.state = {name: "Post-release check", type: (if $t == "" then null else $t end)}
+            | .team = {id: "team-ken"})' <<<"$main")"
+    bundle="$(jq -c --argjson child "$child" '.children.nodes = [$child]' <<<"$main")"
+    live="$(LINEAR_TEAM=KEN LINEAR_STATE_VERIFYING='Post-release check' run_live issues get KEN-1 --format=safe)"
+    assert_jq "launch verification type $type preserves the read gate" "$live" \
+      ".blocked_by_open == [\"KEN-2\"] and .blocked_by_launch == $expected"
+  done <<'ROWS'
+started|[]
+unstarted|["KEN-2"]
+|["KEN-2"]
+ROWS
+}
+typed_launch_blockers
+
+inventory_team=23f33690-7d09-4054-b00a-8d6a2f933845
+inventory="$TMP_ROOT/retained.json"
+jq -c --arg team "$inventory_team" --arg fields "$ISSUE_INVENTORY_FIELDS" '
+    .inverseRelations.nodes[0].issue |= (.team = {id: $team} | .state.name = "Post-release check")
+    | {$team, $fields, nodes: [.]}' <<<"$main" >"$inventory"
+upper_team="$(tr '[:lower:]' '[:upper:]' <<<"$inventory_team")"
+for team_ref in "$inventory_team" "$upper_team"; do
+  : >"$TMP_ROOT/query.log"
+  live="$(LINEAR_TEAM="$team_ref" LINEAR_STATE_VERIFYING='Post-release check' run_live \
+    issues list --inventory "$inventory" --max --team "$team_ref" --format=safe)"
+  assert_jq "retained inventory corroborates UUID spelling $team_ref" "$live" \
+    '.[0].blocked_by_open == ["KEN-2"] and .[0].blocked_by_launch == []'
+  assert_not "retained inventory with UUID spelling $team_ref sends no requests" test -s "$TMP_ROOT/query.log"
+done
+
+jq '.team |= ascii_upcase | .nodes[0].inverseRelations.nodes[0].issue.team.id |= ascii_upcase' \
+  "$inventory" >"$TMP_ROOT/uppercase-inventory.json"
+: >"$TMP_ROOT/query.log"
+live="$(LINEAR_TEAM="$inventory_team" LINEAR_STATE_VERIFYING='Post-release check' run_live issues list \
+  --inventory "$TMP_ROOT/uppercase-inventory.json" --max --team "$inventory_team" --format=safe)"
+assert_jq "retained UUID and blocker team normalize against a canonical request" "$live" \
+  '.[0].blocked_by_open == ["KEN-2"] and .[0].blocked_by_launch == []'
+assert_not "uppercase retained UUIDs are resolved without lookup" test -s "$TMP_ROOT/query.log"
+
+: >"$TMP_ROOT/query.log"
+rc=0
+LINEAR_TEAM=KEN LINEAR_STATE_VERIFYING='Post-release check' run_live issues list \
+  --inventory "$inventory" --max --team "$inventory_team" --format=safe \
+  >"$TMP_ROOT/inventory.out" 2>"$TMP_ROOT/inventory.err" || rc=$?
+assert_ne "retained identifiers cannot resolve the configured key" "$rc" 0
+assert_file_contains "unbound custom scope reports a keyed refusal" "$TMP_ROOT/inventory.err" "cause=workflow-team-unverified"
+assert_not "unbound custom scope emits no inventory rows" test -s "$TMP_ROOT/inventory.out"
+assert_not "unbound custom scope never attempts an extra lookup" test -s "$TMP_ROOT/query.log"
+
+jq '.nodes = []' "$inventory" >"$TMP_ROOT/empty-inventory.json"
+for team_ref in KEN Kendex; do
+  : >"$TMP_ROOT/query.log"
+  live="$(LINEAR_TEAM="$team_ref" LINEAR_STATE_VERIFYING='Post-release check' FIXTURE_TEAM_ID="$inventory_team" run_live \
+    issues list --inventory "$TMP_ROOT/empty-inventory.json" --max --team "$team_ref" --format=safe)"
+  assert_jq "empty retained inventory replays after resolving $team_ref" "$live" '. == []'
+  assert_eq "the $team_ref lookup also establishes custom workflow scope" "$(grep -c '^queryGetTeam' "$TMP_ROOT/query.log")" 1
+  assert_not "empty retained inventory never recollects issues" grep -q '^queryInventoryIssues' "$TMP_ROOT/query.log"
+done
+
+jq '.team = "9139ebe7-fdc0-4241-a0bf-8f7e9278665a"' "$inventory" >"$TMP_ROOT/other-team-inventory.json"
+: >"$TMP_ROOT/query.log"
+rc=0
+LINEAR_TEAM=KEN LINEAR_STATE_VERIFYING='Post-release check' FIXTURE_TEAM_ID="$inventory_team" run_live \
+  issues list --inventory "$TMP_ROOT/other-team-inventory.json" --max --team KEN --format=safe \
+  >"$TMP_ROOT/inventory.out" 2>"$TMP_ROOT/inventory.err" || rc=$?
+assert_ne "saved issue prefixes cannot authorize an independently mismatched team" "$rc" 0
+assert_file_contains "the resolved team must match the retained UUID" "$TMP_ROOT/inventory.err" "cause=other-team"
+assert_eq "the mismatch still requires an independent key resolution" "$(grep -c '^queryGetTeam' "$TMP_ROOT/query.log")" 1
+
+capture_for_key() {
+  local main live
+  main="$(jq -c '.nodes[0]' "$inventory")"
+  : >"$TMP_ROOT/query.log"
+  live="$(LINEAR_TEAM=KEN LINEAR_STATE_VERIFYING='Post-release check' FIXTURE_TEAM_ID="$inventory_team" run_live \
+    issues list --inventory "$TMP_ROOT/fresh-inventory.json" --max --team KEN --format=safe)"
+  assert_jq "the first capture uses its independently resolved workflow scope" "$live" \
+    '.[0].blocked_by_open == ["KEN-2"] and .[0].blocked_by_launch == []'
+  assert_eq "one lookup supplies the team for the capture and workflow roles" "$(grep -c '^queryGetTeam' "$TMP_ROOT/query.log")" 1
+}
+capture_for_key
 
 live_relations="$(run_live issues list-relations KEN-1 --format=safe)"
 assert_jq "live relations keep history and filter open blockers" "$live_relations" \

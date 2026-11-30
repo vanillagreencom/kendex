@@ -2,7 +2,7 @@
 
 Multi-step procedures built from the `linear` skill's commands. Command syntax is in `SKILL.md`.
 
-Every state change that reflects a decision (cancel, absorb, rescope, reparent, reprioritize) gets a comment recording why in the same step.
+Every state change that reflects a decision (cancel, absorb, rescope, reparent, reprioritize) gets a comment recording why in the same step. For literal state writes, follow [Workflow roles](../SKILL.md#workflow-roles) for the destination team.
 
 ## State Transitions
 
@@ -25,7 +25,7 @@ Cancel, duplicate, and absorb first disposition every open descendant, including
 7. Cancel a child only with independent authorization for that child.
    - Record its reason.
    - Resolve its descendants first.
-8. After the descendants are detached or terminal, use `comments create` + `issues update --state "Canceled"` on the parent.
+8. After the descendants are detached or terminal, use `comments create` + `issues update --state "[CANCELED_STATE]"` on the parent.
 9. Name the surviving issue in the comment on both sides of an absorb.
 
 ## Quota Holds
@@ -61,7 +61,7 @@ An `activate` or `complete` that answers with a quota refusal is held:
 
 1. Keep the held command and its `--summary-file` or body file under `tmp/`. The held command is:
    - After `complete` reports structured `error: supersession-incomplete`: run `retry.action` with `retry.options`. Stdout preserves the successful transition and stderr gives `already_done: true` with `retry.resource`, `retry.action`, `retry.issue`, and `retry.options`. The retry reads the completed checklist from the issue. It needs only `--retry-supersession` and can run after the evidence file is removed.
-   - After a `complete` whose stderr also carries a `State transition to Done failed after the summary comment was posted` line: the `issues complete` rerun that line names, without summary flags and keeping any `--done-when-met`. The summary is already posted, so rerunning with summary flags would post it twice.
+   - After a `complete` whose stderr says the state transition `failed after the summary comment was posted`: the `issues complete` rerun that line names, without summary flags and keeping any `--done-when-met`. The summary is already posted, so rerunning with summary flags would post it twice.
    - Otherwise: the original command.
 2. For `quota.status:"future"`, wait until `quota.reset` through the job runner.
 3. After that wait, or at once for an `elapsed` deadline, run the held command once more.
@@ -134,7 +134,7 @@ To make the change:
 ## Bulk and Cycle Assignment
 
 ```bash
-scripts/linear.sh issues bulk-update [ID_1] [ID_2] --cycle [CYCLE_ID] --state "Todo"
+scripts/linear.sh issues bulk-update [ID_1] [ID_2] --cycle [CYCLE_ID] --state "[TODO_STATE]"
 ```
 
 When a child's state or cycle changes:
@@ -157,7 +157,7 @@ scripts/linear.sh initiatives update [INITIATIVE_ID] --status Active
 
 ```bash
 scripts/linear.sh issues create \
-  --state "Backlog" \
+  --state "[BACKLOG_STATE]" \
   --title "[TITLE]" --project "[TARGET_PROJECT]" --labels "[VALIDATED_LABELS]" \
   --priority [PRIORITY] --estimate [ESTIMATE] --description-file [PATH]
 ```

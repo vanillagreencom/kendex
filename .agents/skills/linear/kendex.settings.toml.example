@@ -3,14 +3,51 @@
 # Which Linear team this project writes to, and how its issues are read and
 # created.
 
-# The target for writes that need a configured team, and the one team whose
-# issues this project creates or changes: a create in, or a field change to
-# an issue of, another team is refused. Comments, relations and reads reach
-# every team.
-# Creating a project, cycle or label can name another team for that call.
+# The default target for writes that need a configured team.
+# Creating an issue, project, cycle or label can name a team for that call.
 # There is no default: while this is empty, writes that need a configured
 # team are refused rather than guessing a team inside the key's workspace.
 LINEAR_TEAM = "" # required
+
+# Issue writes use the configured team's binding by default. A workflow that
+# manages several teams can select workspace, which resolves the actual
+# target and uses the Linear credential's permissions.
+LINEAR_ISSUE_TEAM_POLICY = "bound"
+
+# Both policies refuse ancestor/descendant blocking relations. The planning
+# policy also requires peers for a blocked issue that has children.
+# The ancestry policy allows cross-parent dependencies.
+LINEAR_BLOCKING_POLICY = "planning"
+
+# The backlog state name in this project's Linear team.
+LINEAR_STATE_BACKLOG = "Backlog"
+
+# The unstarted state name for work ready to begin.
+LINEAR_STATE_TODO = "Todo"
+
+# The started state name used to claim work.
+LINEAR_STATE_ACTIVE = "In Progress"
+
+# The started state name for work in review.
+LINEAR_STATE_REVIEW = "In Review"
+
+# The started state name for post-merge verification.
+LINEAR_STATE_VERIFYING = "Verifying"
+
+# The completed state name used to finish work.
+LINEAR_STATE_DONE = "Done"
+
+# The canceled state name used to close superseded work.
+LINEAR_STATE_CANCELED = "Canceled"
+
+# The issue label for blockers outside Linear.
+LINEAR_LABEL_BLOCKED = "blocked"
+
+# The issue label for research work.
+LINEAR_LABEL_RESEARCH = "research"
+
+# The team project label for ongoing work.
+LINEAR_LABEL_PERPETUAL = "perpetual"
 
 # The letters in front of this team's issue numbers, as in PROJ-123. No
 # script reads it today, so changing it changes no command's output.

@@ -3,5 +3,5 @@
 # In Review state, which is exactly the pre-merge state it is meant to hold.
 control_expect "case2 parented root In Review"
 control_replace scripts/lib/issue-validation.sh 1 \
-    '		if completion_state_matches "$state" "$role" "$state_type"; then' \
-    '		if completion_state_matches "$state" "$([[ -n "$parent_id" ]] && echo bundle-child || echo "$role")" "$state_type"; then'
+    '	local role="${5:-session-root}"' \
+    '	local role="${5:-session-root}"; if [[ -n "$parent_id" && "$role" == session-root ]]; then role=bundle-child; fi'

@@ -8,7 +8,7 @@ Maintainer notes. Consumer docs: [README.md](README.md); the agent command refer
 2. Add a `show_help()`.
 3. Register the resource in `scripts/linear.sh`.
 4. Register write actions that need a configured team with `linear_guard_write_action` in `scripts/lib/common.sh`.
-5. Guard a verb that creates an issue, changes an existing issue's fields, archives it or trashes it with the cross-team guard: `linear_guard_create_team` or `linear_guard_issue_team` in `scripts/lib/common.sh`.
+5. Resolve the issue-write target and apply the selected team policy with `linear_guard_create_team` or `linear_guard_issue_team` in `scripts/lib/common.sh`.
 6. Update the Commands table in `SKILL.md`.
 
 Where each job lives:
@@ -21,7 +21,7 @@ Where each job lives:
 
 ## Team targeting
 
-`scripts/lib/common.sh` § Team targeting and § Cross-team guard state the rules at the code.
+`scripts/lib/common.sh` § Team targeting and § Issue team policy state the rules at the code.
 
 - `linear_set_team_target "$team"` registers an explicit `--team` over `LINEAR_TEAM`. Call it in the command's own shell, not `$(...)`, so the value reaches the guards.
 - `statuses` and `cycles` reads apply `LINEAR_TEAM` as their default filter. `issues list` filters by team only when `--team` is passed. That asymmetry is load-bearing for cross-team listings.

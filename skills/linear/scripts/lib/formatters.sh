@@ -2,8 +2,11 @@
 # Linear CLI - Output Formatters
 set -euo pipefail
 
+# shellcheck source=issue-validation.sh
+source "$(dirname "${BASH_SOURCE[0]}")/issue-validation.sh"
+
 readonly ISSUE_BLOCKS_NODE_FIELDS='id type relatedIssue { id identifier title state { name type } }'
-readonly ISSUE_BLOCKED_BY_NODE_FIELDS='id type issue { id identifier title description state { name type } }'
+readonly ISSUE_BLOCKED_BY_NODE_FIELDS='id type issue { id identifier title description state { name type } team { id } }'
 # Every nested connection carries pageInfo: lib/pages.sh completes an open one
 # and refuses a connection that does not say whether it is open.
 readonly ISSUE_BLOCKS_FIELDS="relations { pageInfo { hasNextPage endCursor } nodes { $ISSUE_BLOCKS_NODE_FIELDS } }"
@@ -64,12 +67,16 @@ linear_owner_ask_outcome_ids() {
 }
 
 readonly OWNER_ASK_MARKER='<!-- kendex-owner-ask: '
-readonly ISSUE_RELATION_JQ='
+readonly ISSUE_RELATION_JQ="$LINEAR_WORKFLOW_ROLES_JQ"'
 def issue_owner_ask:
     .id as $id | ($id | type == "string") and
       ((.description // "" | split("\n")[0]) == ("'"$OWNER_ASK_MARKER"'" + $id + " -->"));
 def issue_is_open: (.state.type | IN("completed", "canceled") | not);
-def issue_blocks_launch: issue_is_open and (.state.name != "Verifying" or issue_owner_ask);
+def issue_blocks_launch:
+    def verifying_unknown:
+        workflow_scope != "" and (.team.id // "") == ""
+        and workflow_roles(true).states.verifying != workflow_roles(false).states.verifying;
+    issue_is_open and (verifying_unknown or (issue_matches_role("verifying") | not) or issue_owner_ask);
 def issue_blocks_relations($relations): [($relations // [])[] | select(.type == "blocks")];
 def issue_blocks_ids($relations): issue_blocks_relations($relations) | map(.relatedIssue.identifier);
 def issue_blocks_open_ids($relations): issue_blocks_relations($relations) | map(select(.relatedIssue | issue_is_open) | .relatedIssue.identifier);
@@ -302,6 +309,7 @@ format_issue_compact() {
         blocks: issue_blocks_ids(.issue.relations.nodes),
         blocked_by: issue_blocked_by_ids(.issue.inverseRelations.nodes),
         blocked_by_open: issue_blocked_by_open_ids(.issue.inverseRelations.nodes),
+        blocked_by_launch: issue_blocked_by_launch_ids(.issue.inverseRelations.nodes),
         children: [(.issue.children.nodes // [])[] | {id: .identifier, title: .title, state: .state.name}]
     } + (if .issue | has("dueDate") then {due_date: .issue.dueDate} else {} end)'
 }
@@ -324,7 +332,8 @@ format_issues_list_compact() {
         parent_id: (.parent.identifier // ""),
         blocks: issue_blocks_ids(.relations.nodes),
         blocked_by: issue_blocked_by_ids(.inverseRelations.nodes),
-        blocked_by_open: issue_blocked_by_open_ids(.inverseRelations.nodes)
+        blocked_by_open: issue_blocked_by_open_ids(.inverseRelations.nodes),
+        blocked_by_launch: issue_blocked_by_launch_ids(.inverseRelations.nodes)
     }]'
 }
 

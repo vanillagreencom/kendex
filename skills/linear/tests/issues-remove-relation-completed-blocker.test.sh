@@ -88,6 +88,9 @@ a Done blocker that crosses bundles is refused without the structural-repair fla
 a Done blocker that crosses bundles is refused by relation UUID without the structural-repair flag|00000000-0000-4000-8000-000000000004|1|-|linear: refused=completed-blocker blocker=CC-40 state=Done
 the structural repair removes a Done blocker that crosses bundles|CC-11 --blocked-by CC-40 --peer-rule-violation|0|00000000-0000-4000-8000-000000000004|-
 the structural repair by relation UUID removes a Done blocker that crosses bundles|00000000-0000-4000-8000-000000000004 --peer-rule-violation|0|00000000-0000-4000-8000-000000000004|-
+under ancestry the structural repair keeps an allowed cross-parent container wait|CC-11 --blocked-by CC-40 --peer-rule-violation|1|-|linear: refused=completed-blocker blocker=CC-40 state=Done|ancestry
+under ancestry the structural repair by UUID keeps an allowed cross-parent container wait|00000000-0000-4000-8000-000000000004 --peer-rule-violation|1|-|linear: refused=completed-blocker blocker=CC-40 state=Done|ancestry
+an invalid policy confers no authority to remove completed history|CC-11 --blocked-by CC-40 --peer-rule-violation|1|-|*|invalid
 the structural repair keeps a leaf cross-bundle wait|CC-12 --blocked-by CC-40 --peer-rule-violation|1|-|linear: refused=completed-blocker blocker=CC-40 state=Done
 the structural repair by relation UUID keeps a leaf cross-bundle wait|00000000-0000-4000-8000-000000000008 --peer-rule-violation|1|-|linear: refused=completed-blocker blocker=CC-40 state=Done
 a Done peer blocker whose status name holds PIPE is refused with the structural-repair flag|CC-11 --blocked-by CC-70 --peer-rule-violation|1|-|linear: refused=completed-blocker blocker=CC-70 state=Done PIPE shipped
@@ -96,16 +99,18 @@ the structural repair is refused for a peer pair|CC-11 --blocked-by CC-10 --peer
 a related relation is removed|CC-11 --related CC-50|0|00000000-0000-4000-8000-000000000005|-
 '
 
-while IFS='|' read -r label args want_rc want_deleted want_err; do
+while IFS='|' read -r label args want_rc want_deleted want_err policy; do
   [ -n "$label" ] || continue
   want_err=${want_err//PIPE/|}
   label=${label//PIPE/|}
   [ "$want_err" != - ] || want_err=""
+  policy_env=()
+  [[ -z "$policy" ]] || policy_env+=("LINEAR_BLOCKING_POLICY=$policy")
   : >"$TMP_ROOT/curl.jsonl"
   rc=0
   # shellcheck disable=SC2086 # args is a word list from the table
   (cd -- "$TMP_ROOT" && env -i HOME="$TMP_ROOT" PATH="$TMP_ROOT/bin:$PATH" \
-    LINEAR_API_KEY_OVERRIDE=stub LINEAR_TEAM=CC CURL_LOG="$TMP_ROOT/curl.jsonl" \
+    LINEAR_API_KEY_OVERRIDE=stub LINEAR_TEAM=CC ${policy_env[@]+"${policy_env[@]}"} CURL_LOG="$TMP_ROOT/curl.jsonl" \
     "$BASH" .agents/skills/linear/scripts/linear.sh issues remove-relation $args) \
     >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
   deleted=$(jq -r 'select(.query | contains("issueRelationDelete")) | .variables.id' "$TMP_ROOT/curl.jsonl" | paste -sd, -)

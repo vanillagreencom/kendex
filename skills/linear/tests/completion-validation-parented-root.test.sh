@@ -52,29 +52,60 @@ assert_result() {
 
 # --- Case 1: bundled sub-issue (validated as a child under a parent session) ---
 # Still expects Done.
-assert_result "case1 bundle-child Done"       true  true  "CC-C1" "Done"      "CC-PARENT" "true" "bundle-child"
-assert_result "case1 bundle-child In Review"  false false "CC-C1" "In Review" "CC-PARENT" "true" "bundle-child"
-assert_result "case1 bundle-child In Progress" false false "CC-C1" "In Progress" "CC-PARENT" "true" "bundle-child"
+assert_result "case1 bundle-child Done"       true  true  "CC-C1" "Done"      "CC-PARENT" "true" "bundle-child" "completed"
+assert_result "case1 bundle-child In Review"  false false "CC-C1" "In Review" "CC-PARENT" "true" "bundle-child" "started"
+assert_result "case1 bundle-child In Progress" false false "CC-C1" "In Progress" "CC-PARENT" "true" "bundle-child" "started"
 
 # --- Case 2: managed session-root issue WITH a parent ---
 # Accepts the pre-merge managed state instead of forcing Done.
-assert_result "case2 parented root In Review"   true  true  "CC-R1" "In Review"   "CC-PARENT" "true" "session-root"
-assert_result "case2 parented root In Progress" true  true  "CC-R1" "In Progress" "CC-PARENT" "true" "session-root"
-assert_result "case2 parented root Backlog"     false false "CC-R1" "Backlog"     "CC-PARENT" "true" "session-root"
-assert_result "case2 parented root Todo"        false false "CC-R1" "Todo"        "CC-PARENT" "true" "session-root"
+assert_result "case2 parented root In Review"   true  true  "CC-R1" "In Review"   "CC-PARENT" "true" "session-root" "started"
+assert_result "case2 parented root In Progress" true  true  "CC-R1" "In Progress" "CC-PARENT" "true" "session-root" "started"
+assert_result "case2 parented root Backlog"     false false "CC-R1" "Backlog"     "CC-PARENT" "true" "session-root" "backlog"
+assert_result "case2 parented root Todo"        false false "CC-R1" "Todo"        "CC-PARENT" "true" "session-root" "unstarted"
+
+renamed_completion_states() {
+    local roles foreign_roles
+    export LINEAR_STATE_ACTIVE=Building LINEAR_STATE_REVIEW='Peer check' LINEAR_STATE_DONE=Shipped LINEAR_WORKFLOW_TEAM_ID=local
+    roles=$(linear_workflow_roles '{"team":{"id":"local"}}')
+    foreign_roles=$(linear_workflow_roles '{"team":{"id":"foreign"}}')
+    assert_result "renamed review accepts a parented session root" true true CC-R1 "Peer check" CC-PARENT true session-root started "" "$roles"
+    assert_result "the former review name cannot pass on the configured team" false false CC-R1 "In Review" CC-PARENT true session-root started "" "$roles"
+    assert_result "the default review name passes on another team" true true CC-R1 "In Review" CC-PARENT true session-root started "" "$foreign_roles"
+    assert_result "a container child can finish in the renamed state" true true CC-R1 Shipped CC-PARENT true container-child completed "" "$roles"
+    while IFS='|' read -r role name type wanted; do
+        assert_result "$role checks type $type for $name" "$wanted" "$wanted" \
+            CC-R1 "$name" CC-PARENT true "$role" "$type" "" "$roles"
+    done <<'ROWS'
+session-root|Building|started|true
+session-root|Building|unstarted|false
+session-root|Building||false
+session-root|Peer check|started|true
+session-root|Peer check|unstarted|false
+session-root|Peer check||false
+container-child|Shipped|completed|true
+container-child|Shipped|unstarted|false
+container-child|Shipped||false
+bundle-child|Shipped|completed|true
+bundle-child|Shipped|unstarted|false
+bundle-child|Shipped||false
+ROWS
+    unset LINEAR_STATE_ACTIVE LINEAR_STATE_REVIEW LINEAR_STATE_DONE
+    LINEAR_WORKFLOW_TEAM_ID=""
+}
+renamed_completion_states
 
 # --- Case 3: managed session-root issue WITHOUT a parent ---
-assert_result "case3 standalone root In Progress" true  true  "CC-R2" "In Progress" "" "true" "session-root"
-assert_result "case3 standalone root In Review"   true  true  "CC-R2" "In Review"   "" "true" "session-root"
+assert_result "case3 standalone root In Progress" true  true  "CC-R2" "In Progress" "" "true" "session-root" "started"
+assert_result "case3 standalone root In Review"   true  true  "CC-R2" "In Review"   "" "true" "session-root" "started"
 # A session root is pre-merge, so Done is NOT an accepted pre-merge state.
-assert_result "case3 standalone root Done"        false false "CC-R2" "Done"        "" "true" "session-root"
-assert_result "case3 standalone root Backlog"     false false "CC-R2" "Backlog"     "" "true" "session-root"
+assert_result "case3 standalone root Done"        false false "CC-R2" "Done"        "" "true" "session-root" "completed"
+assert_result "case3 standalone root Backlog"     false false "CC-R2" "Backlog"     "" "true" "session-root" "backlog"
 
 # --- Case 4: ok is true only when state_ok AND has_summary ---
-assert_result "case4 state ok but no summary"  true  false "CC-R3" "In Review" "" "false" "session-root"
-assert_result "case4 summary but bad state"    false false "CC-R3" "Backlog"   "" "true"  "session-root"
-assert_result "case4 state ok and summary"     true  true  "CC-R3" "In Review" "" "true"  "session-root"
-assert_result "case4 bundle child ok"          true  true  "CC-C2" "Done"      "CC-PARENT" "true"  "bundle-child"
+assert_result "case4 state ok but no summary"  true  false "CC-R3" "In Review" "" "false" "session-root" "started"
+assert_result "case4 summary but bad state"    false false "CC-R3" "Backlog"   "" "true"  "session-root" "backlog"
+assert_result "case4 state ok and summary"     true  true  "CC-R3" "In Review" "" "true"  "session-root" "started"
+assert_result "case4 bundle child ok"          true  true  "CC-C2" "Done"      "CC-PARENT" "true"  "bundle-child" "completed"
 
 # --- Case 5: container role (bundle parent completing LAST) ---
 # Args order gains a 6th value: state_type. A container never runs as a

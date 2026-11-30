@@ -43,7 +43,8 @@ Set non-secret keys in committed `kendex.settings.toml` under `[env]`; the key l
 | `LINEAR_JOURNAL_ITEM` | Known carrying issue identifier or `owner/repo#number` |
 | `KENDEX_USER_EMAIL` | Your Linear account email address, in the project's private env file |
 
-- `LINEAR_TEAM` targets creates and writes that do not address an issue. It is also the one team whose issues `linear.sh` creates or changes: [SKILL.md § Team Target](SKILL.md#team-target).
+- `LINEAR_TEAM` targets creates and writes that do not address an issue. [Team Target](SKILL.md#team-target) explains how to choose the issue-write policy.
+- Configure renamed states and labels under [Workflow roles](SKILL.md#workflow-roles).
 - An absent or invalid `LINEAR_JOURNAL_ITEM` stays unread.
 
 - Set application credentials in `.env.local` unless `KENDEX_ENV_FILE` names another private file.

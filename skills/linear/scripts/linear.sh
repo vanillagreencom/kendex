@@ -35,14 +35,14 @@ Resources:
   auth-check      Credential, actor and team preflight (--strict fails with no team)
   auth-mint       Mint app token JSON from the client pair without writing files
   done-when       Parse a description's Done-when checklist (parse); reads nothing
+  workflow-roles  Read local state and label role names (no credential needed)
   journal         Opt-in bounded attempt metadata (start, stop, read)
 
-Every read goes to Linear's API as it runs, except that a read given
---inventory FILE writes one audit pass's team inventory to FILE, and later
-reads given that file answer from it (issues --help, --inventory). The
-removed cache verb refuses naming the live command to run instead, and the
-removed sync verb refuses naming none, since an inventory binds one pass
-and every other read is live.
+Tracker reads use Linear's API. For an audit pass, --inventory FILE
+records a team inventory and subsequent inventory reads use that file
+(issues --help, --inventory). workflow-roles and done-when use local inputs.
+The removed cache verb names the available live command. The removed sync
+verb has no replacement.
 
 Examples:
   # Issues with parent/sub-issues and relations
@@ -91,11 +91,12 @@ Environment:
                   bypass app selection or refusal of an incomplete app pair.
   LINEAR_TEAM     Target for writes that need a configured team; no default.
                   Set it in kendex.settings.toml [env] (committed, non-secret).
-                  Existing-issue writes use the issue team, and an issue
+                  Under the default bound issue policy, an issue
                   create, field change, archive or trash outside this team
                   is refused (comments, relations and reads are not). With no
                   team, other writes refuse and reads run without a team
                   filter.
+                  See the settings example for workspace issue policy.
                   Only issues/projects/cycles/
                   labels create, labels audit, projects audit, cycles list
                   and statuses list/get take --team <key-or-name> as a
@@ -128,6 +129,22 @@ case "$resource" in
 esac
 
 case "$resource" in
+    workflow-roles)
+        if [[ $# -eq 1 && ${1:-} == @(--help|-h|help) ]]; then
+            cat << 'EOF'
+Usage: linear.sh workflow-roles
+
+Print the state and label role names for LINEAR_TEAM as JSON maps, states
+and labels. With no team configured, prints the defaults. Reads local
+project settings and needs no Linear credential.
+EOF
+            exit 0
+        fi
+        [[ $# -eq 0 ]] || { echo 'Usage: linear.sh workflow-roles' >&2; exit 1; }
+        LINEAR_SKIP_API_KEY_RESOLUTION=1
+        source "$SCRIPT_DIR/lib/common.sh"
+        linear_workflow_roles
+        ;;
     journal)
         LINEAR_SKIP_API_KEY_RESOLUTION=1
         source "$SCRIPT_DIR/lib/common.sh"

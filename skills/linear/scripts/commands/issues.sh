@@ -29,7 +29,7 @@ Actions:
   remove-relation Delete an issue relation
 
 Workflow Actions (composite operations for dev):
-  activate       Claim issue: set "In Progress" (--agent applies agent:<name> label).
+  activate       Claim issue in its Active role (--agent applies agent:<name> label).
                  With KENDEX_USER_EMAIL set, an issue nobody is assigned is
                  assigned to that person in the same mutation. One keyed
                  stderr line and the JSON "assignee" field say what happened:
@@ -46,7 +46,7 @@ Workflow Actions (composite operations for dev):
                  (--include-children-of <ID> for bundles; --container when the
                  target is a container parent closing after its children)
 
-Cross-team guard: with LINEAR_TEAM set, update, bulk-update, activate, block,
+Default bound issue policy: with LINEAR_TEAM set, update, bulk-update, activate, block,
 unblock, complete, archive and trash|delete refuse an issue of another team
 before any write, with
 `linear: refused=cross-team action=<verb> issue=<ID> team=<KEY>
@@ -66,7 +66,8 @@ List Options:
                         every named label
   --labels <a,b,c>      Comma-separated labels, every one required (ANDs with
                         --label)
-  --state <name>        Filter by state (e.g., "Todo", "In Progress,Todo")
+  --state <name>        Filter by one state name or a comma-separated list
+  --state-exact <name>  Filter by one literal name, including commas
   --project <name>      Filter by project name
   --project-id <uuid>   Filter by project ID
   --team <ref>          Filter by team key or name (no default; omit = all teams)
@@ -97,11 +98,15 @@ List Options:
   --inventory <file>    Answer from one audit pass's team inventory: read FILE
                         when it exists, else read the team's every issue in
                         every state to its last page into FILE. Needs --team
-                        and --max; takes only --state, --all-projects, --select
+                        and --max; takes only --state/--state-exact, --all-projects, --select
                         full and --format beside them, and refuses any other
                         option before a read. A FILE that is unreadable,
                         malformed, another team's or read with other fields
                         refuses inventory-unread and lists nothing.
+                        Supply the team UUID for offline replay. A team key
+                        or name resolves through Linear. With custom roles,
+                        also supply LINEAR_TEAM as a UUID or use that same
+                        team reference in --team.
 
 Get:
   issues.sh get <id>    Get by UUID or identifier (PROJ-42)
@@ -307,14 +312,16 @@ Relation Options (add-relation):
   --blocked-by <id>     This issue is blocked by another
   --related <id>        Mark as related
   --duplicate <id>      Mark as duplicate
-  --peer-rule-violation remove-relation: the tpm-audit structural repair
+  --peer-rule-violation remove-relation: allow structural repair of a relation
+                        that violates the selected blocking policy
 
 Activate Options:
   --format <fmt>       Output format: ids (identifier only); default is JSON.
   --agent <name>        Apply the exclusive agent:<name> issue label together
-                        with the "In Progress" transition (replaces any existing
+                        with the transition to the team's Active role (replaces any existing
                         agent:* label, preserves other labels). Fails without
                         changing state when the label does not exist.
+  The Active role must resolve to a started Linear state.
 
 Complete Options:
   On Done, exact at-completion entries under **Supersedes**: are commented
@@ -407,6 +414,9 @@ Complete Options:
                          and the text of each retired box.
                          Writes each Evidence: line with the tick and state.
                          Also repairs evidence on selected already-ticked boxes.
+  Complete resolves the team's Done role to a completed state and its
+  Verifying role to a started state. Supersession requires the target team's
+  Canceled role to resolve to a canceled state.
   The comment is posted BEFORE the state transition; if posting fails the issue
   state is unchanged. Text lacking a "Completion Summary"/"Bundle Complete"
   marker is prefixed with a "## Completion Summary" heading so
@@ -414,19 +424,18 @@ Complete Options:
 
 Validate-Completion:
   Pre-merge validation. Session-root issues (positional targets) are expected
-  in "In Progress" or "In Review" — "Done" fails state_ok because managed
+  in the Active or Review role. The Done role fails state_ok because managed
   session roots stay pre-merge until PR merge. This pre-merge state rule applies
   ONLY to the session root, not to expanded bundle children. A session root
   also fails ok when its checklist metadata fails the completion parser
   before merge; the row's errors list each box number, rule and box text.
-  Bundle children expanded via --include-children-of pass in Done, or a started
-  state other than Verifying
+  Bundle children expanded via --include-children-of pass in the Done role,
+  or in a started state outside the Verifying role
   when the shared checklist parser proves every branch box and every checked
   box has evidence. A started child needs a checklist; post-merge boxes are
   optional. Open branch work, an open box outside "## Done when", or invalid
   post-merge metadata fails state_ok.
-  Canceled children are excluded from the expansion:
-  abandoned work can never be "Done" and is not a pending gap. Each validated
+  Children with the canceled state type are excluded. Each validated
   issue must also have a comment containing "Completion Summary" or
   "Bundle Complete", without regard to letter case.
   --container marks the positional target as a CONTAINER parent — a parent
@@ -487,7 +496,7 @@ Examples:
   issues.sh bulk-get PROJ-184 PROJ-185 PROJ-186 PROJ-187    # Multiple issues with full details
 
   # Workflow actions (dev shortcuts)
-  issues.sh activate PROJ-42 --agent rust        # In Progress + agent:rust label
+  issues.sh activate PROJ-42 --agent rust        # Active role + agent:rust label
   issues.sh block PROJ-42 --by PROJ-41 --reason "Need market data types first"
   issues.sh unblock PROJ-43                      # Clear an external blocker
   issues.sh complete PROJ-42                     # Mark done
@@ -518,7 +527,7 @@ _help_takes_value() {
             --estimate | --format | --include-children-of | --inventory | --label | \
             --labels | --limit | --milestone | --parent | --priority | \
             --project | --reason | --related | --search | --sort-order | \
-            --state | --status | --summary | --summary-file | --team | \
+            --state | --status | --state-exact | --summary | --summary-file | --team | \
             --title) return 0 ;;
         *) return 1 ;;
     esac
@@ -543,7 +552,6 @@ unset _want_help _skip_value _arg
 
 source "$SCRIPT_DIR/../lib/common.sh"
 source "$SCRIPT_DIR/../lib/attachments.sh"
-source "$SCRIPT_DIR/../lib/issue-validation.sh"
 
 read_description_file() {
     local description_file="$1"
@@ -570,7 +578,7 @@ list_inventory_scope() {
     shift 3
     while [[ -z "$option" && $# -gt 0 ]]; do
         case "$1" in
-        --team | --state | --status)
+        --team | --state | --status | --state-exact)
             [[ "$1" != --team ]] || team=true
             # parse_filter refuses a missing value; skip whatever follows.
             shift
@@ -584,7 +592,7 @@ list_inventory_scope() {
     if [[ -z "$option" && "$LINEAR_LIST_BOUND" != all ]]; then option=--max; fi
     if [[ -z "$option" && "$team" == false ]]; then option=--team; fi
     [[ -n "$option" ]] || return 0
-    jq -cn --arg option "$option" '{error: ("inventory-unsupported option=" + $option + ": issues list --inventory takes --team and --max, and only --state, --all-projects, --select full and --format beside them")}' >&2
+    jq -cn --arg option "$option" '{error: ("inventory-unsupported option=" + $option + ": issues list --inventory takes --team and --max, and only --state/--state-exact, --all-projects, --select full and --format beside them")}' >&2
     return 1
 }
 
@@ -672,6 +680,7 @@ list_issues() {
     if [[ -n "$inventory" ]]; then
         list_inventory_scope "$with_relations" "$search_given" "$selection" ${args[@]+"${args[@]}"} || return 1
     fi
+    local FILTER_TEAM_REF
     parse_filter ${args[@]+"${args[@]}"} || return 1
     linear_require_format "$selection" full triage owed || return 1
     [[ "$selection" == full ]] || linear_require_format "$FORMAT" safe || return 1
@@ -713,9 +722,12 @@ labels { pageInfo { hasNextPage endCursor } nodes { name } }
         }
     }'
 
-    local result variables team_id
+    local result variables team_id="" retained_inventory=""
     variables="{\"filter\": $FILTER_JSON, \"includeArchived\": $INCLUDE_ARCHIVED_JSON}"
     if [[ -n "$inventory" ]]; then
+        if [[ -e "$inventory" || -L "$inventory" ]]; then
+            retained_inventory="$inventory"
+        fi
         team_id=$(jq -r '.team.id.eq' <<<"$FILTER_JSON") || return 1
         # The state filter Linear would apply, on the rows the read returns
         # with no project state, so each format prints what the live read does.
@@ -729,6 +741,9 @@ labels { pageInfo { hasNextPage endCursor } nodes { name } }
         result=$(linear_list_read "$query" "$variables" issues "$page") || return 1
     fi
 
+    if [[ "$selection" != triage && ( "$FORMAT" == safe || "$FORMAT" == compact ) ]]; then
+        linear_scope_workflow_roles "$retained_inventory" "$FILTER_TEAM_REF" "$team_id" || return 1
+    fi
     if [[ "$selection" == triage ]]; then
         jq '[.issues.nodes[] | {id: .identifier, created_at: .createdAt,
           completed_at: (.completedAt // ""), canceled_at: (.canceledAt // "")}]' <<<"$result"
@@ -850,6 +865,10 @@ bulk_get_issues() {
     local result
     result=$(linear_issue_refs_read "$fields" "$refs") || return 1
     result=$(jq -c '{issues: {nodes: .nodes}, refs}' <<<"$result") || return 1
+
+    if [[ "$FORMAT" == safe || "$FORMAT" == compact ]]; then
+        linear_scope_workflow_roles || return 1
+    fi
 
     # Apply output format
     case "$FORMAT" in
@@ -982,11 +1001,11 @@ bulk_update_issues() {
     # --milestone missing from that issue's project, a label for that issue's
     # team), after earlier issues are written. This loop reads each issue at
     # most once when the state, description write or project lookup needs it:
-    # the guard above pins every issue to LINEAR_TEAM when one is set. The
+    # the bound guard pins every issue to LINEAR_TEAM when one is set. The
     # project resolves in each issue's own team; issue_project_id keeps each
     # team's result for the update_issue subshells below.
     local own_team_id=""
-    if [[ -n "$project" && -n "$DEFAULT_TEAM" ]]; then
+    if [[ -n "$project" && -n "$DEFAULT_TEAM" && "${LINEAR_ISSUE_TEAM_POLICY:-bound}" == bound ]]; then
         linear_own_team || return 1
         own_team_id=$(jq -r '.id' <<<"$LINEAR_OWN_TEAM") || return 1
     fi
@@ -1150,7 +1169,7 @@ get_issue() {
 
     case "$FORMAT" in
     raw) linear_public_result "$result" ;;
-    safe) format_issue_single "$result" ;;
+    safe) linear_scope_workflow_roles && format_issue_single "$result" ;;
     esac
 }
 
@@ -1259,8 +1278,8 @@ get_issue_bundle() {
 
     case "$FORMAT" in
     raw) linear_public_result "$result" ;;
-    compact) format_issue_compact "$result" ;;
-    safe) format_issue_with_bundle "$result" ;;
+    compact) linear_scope_workflow_roles && format_issue_compact "$result" ;;
+    safe) linear_scope_workflow_roles && format_issue_with_bundle "$result" ;;
     esac
 }
 
@@ -1573,8 +1592,6 @@ create_issue() {
     # before any API call.
     linear_set_team_target "$team"
     linear_require_team_target || return 1
-    local explicit_team="$team"
-    team="$LINEAR_TEAM_TARGET"
 
     if [ -z "$title" ]; then
         echo '{"error": "Required: --title"}' >&2
@@ -1619,11 +1636,11 @@ create_issue() {
     fi
 
     # The first request: the checks above need none, so they refuse first.
-    linear_guard_create_team "$explicit_team" || return 1
+    linear_guard_create_team "$team" || return 1
 
     # The same team id scopes project names, labels and the issue mutation.
     local team_id
-    team_id=$(resolve_team_id "$team") || return 1
+    team_id=$(resolve_team_id "$LINEAR_TEAM_TARGET") || return 1
 
     # Resolve --project and --milestone BEFORE uploading: each can still
     # refuse — an unknown project, a milestone name with no project, an
@@ -1945,7 +1962,14 @@ pending_issue_descendants() {
 # therefore tick verified boxes and set Done in one mutation, without a bypass.
 # FLT-1168 reached update from Verifying with an open post-merge box.
 resolve_issue_update_state() {
-    local issue_result="$1" state="$2" description="$3"
+    local issue_result="$1" state="$2" description="$3" state_role="${4:-}"
+    local expected_type="" expected
+    if [[ -n "$state_role" ]]; then
+        expected=$(jq -ce --arg role "$state_role" "$LINEAR_WORKFLOW_ROLES_JQ"'
+            .issue | record_workflow_roles.states[$role]' <<<"$issue_result") || return 1
+        expected_type=$(jq -er '.type' <<<"$expected") || return 1
+        [[ -n "$state" ]] || state=$(jq -er '.name' <<<"$expected") || return 1
+    fi
     local issue_id team_id resolved parsed open_boxes missing_evidence_boxes outside_lines errors state_type closing pending_children
     issue_id=$(jq -r '.issue.identifier' <<<"$issue_result") || return 1
     team_id=$(jq -r '.issue.team.id // empty' <<<"$issue_result") || return 1
@@ -1953,16 +1977,31 @@ resolve_issue_update_state() {
         jq -cn --arg issue "$issue_id" '{error: ("Issue team id missing: " + $issue)}' >&2
         return 1
     fi
-    resolved=$(resolve_state_id "$state" "$team_id" raw) || return 1
+    if ! resolved=$(resolve_state_id "$state" "$team_id" raw) && [[ -z "$expected_type" ]]; then
+        return 1
+    fi
     state_type=$(jq -r '.type // empty' <<<"$resolved") || return 1
+    if [[ -n "$expected_type" && "$state_type" != "$expected_type" ]]; then
+        jq -cn --arg issue "$issue_id" --arg team "$team_id" --arg state "$state" \
+            --arg expected "$expected_type" --arg actual "$state_type" \
+            '{error: "workflow-state-type", issue: $issue, team_id: $team, state: $state,
+              expected_type: $expected, actual_type: (if $actual == "" then null else $actual end)}' >&2
+        return 1
+    fi
     # Every closing type but completed (Canceled, Duplicate) closes the parent
     # without judging its children; completed is held by its checklist below.
     closing=$(jq -r "$STATE_TYPE_CLOSED_JQ"'(.type // "") | state_type_closed and . != "completed"' <<<"$resolved") || return 1
     if [ "$closing" = true ]; then
         pending_children=$(pending_issue_descendants "$issue_result") || return 1
         if [ -n "$pending_children" ]; then
-            printf 'linear: refused=open-children issue=%s children=%s fix=detach-or-cancel-children\n' "$issue_id" "${pending_children//$'\n'/,}" >&2
-            printf 'Keep a child with issues update CHILD --remove-parent, or authorize, comment and cancel each child before its parent.\n' >&2
+            if [[ "$state_role" == canceled ]]; then
+                jq -cn --arg issue "$issue_id" --arg children "$pending_children" \
+                    '{error: "supersession-children", issue: $issue, children: ($children | split("\n")),
+                      remedy: "Disposition the open children before retrying completion."}' >&2
+            else
+                printf 'linear: refused=open-children issue=%s children=%s fix=detach-or-cancel-children\n' "$issue_id" "${pending_children//$'\n'/,}" >&2
+                printf 'Keep a child with issues update CHILD --remove-parent, or authorize, comment and cancel each child before its parent.\n' >&2
+            fi
             return 1
         fi
     fi
@@ -2032,7 +2071,7 @@ require_unsynced_description() {
 }
 
 update_issue() {
-    write_issue_update false "$@"
+    write_issue_update false "" "$@"
 }
 
 # The one merge time every post-merge writer reads: the merged pull request's
@@ -2047,8 +2086,10 @@ require_post_merge_stamp() {
 }
 
 write_issue_update() {
-    local completing="$1" issue_id="$2"
-    shift 2
+    # Composite actions resolve their role transition before any dependent
+    # comment or field write. Literal updates resolve it below as usual.
+    local completing="$1" state_id="$2" issue_id="$3"
+    shift 3
     local merge_at=""
 
     local state=""
@@ -2319,6 +2360,9 @@ write_issue_update() {
         attach_preflight_files "${attach_paths[@]}" || return 1
     fi
     linear_guard_issue_team update "$issue_id" || return 1
+    if [[ "$output_format" == safe || "$output_format" == compact ]]; then
+        linear_scope_workflow_roles || return 1
+    fi
 
     local input_parts=()
 
@@ -2360,14 +2404,14 @@ write_issue_update() {
     local issue_project_id
     issue_project_id=$(echo "$issue_result" | jq -r '.issue.project.id // empty')
 
-    local state_id="" effective_description="$description"
+    local effective_description="$description"
     if [ -n "$state" ]; then
         if [ "$description_set" != true ]; then
             effective_description="$stored_description"
         fi
         state_id=$(resolve_issue_update_state "$issue_result" "$state" "$effective_description") || return 1
-        input_parts+=("\"stateId\": \"$state_id\"")
     fi
+    [[ -z "$state_id" ]] || input_parts+=("\"stateId\": \"$state_id\"")
 
     # Same rule as the label resolution below, applied to the pure argument
     # check: a combination that can only be refused must be refused before any
@@ -2945,18 +2989,21 @@ add_relation() {
 
     # issue-validation.sh owns the blocking-level rule and the query facts.
     if [ "$relation_type" = "blocks" ]; then
+        local policy child_fields=""
+        policy=$(linear_blocking_policy) || return 1
+        [[ "$policy" != planning ]] || child_fields="$BLOCKING_CHILD_FIELDS"
         local validation_query="
         query ValidateBlocking(\$id1: String!, \$id2: String!) {
             issue1: issue(id: \$id1) { id $BLOCKING_PARENT_FIELDS }
-            issue2: issue(id: \$id2) { id $BLOCKING_PARENT_FIELDS $BLOCKING_CHILD_FIELDS }
+            issue2: issue(id: \$id2) { id $BLOCKING_PARENT_FIELDS $child_fields }
         }"
         local validation_result
         validation_result=$(graphql_query "$validation_query" "{\"id1\": \"$issue_id\", \"id2\": \"$related_issue_uuid\"}") || return 1
 
         local facts nodes
         nodes=$(jq -c '{blocker: .issue1, blocked: .issue2}' <<<"$validation_result") || return 1
-        facts=$(blocking_level_facts "$nodes") || return 1
-        if ! blocking_level_ok "$facts"; then
+        facts=$(blocking_level_facts "$nodes" "$policy") || return 1
+        if ! blocking_level_ok "$facts" "$policy"; then
             local violation_message
             violation_message=$(blocking_level_violation_message "$facts") || return 1
             printf '%s\n' "$violation_message" >&2
@@ -3010,17 +3057,28 @@ add_relation() {
     echo "$normalized"
 }
 
-# A Done or Canceled blocker's relation is history, ../../references/writes.md § Blocked Label vs Issue Relations
-# says; $2 = true is tpm-audit's structural repair, for a pair the rule refuses.
+# Completed and canceled blockers are history. A structural repair ($2)
+# may remove that history only for a violation of the selected policy.
 refuse_completed_blocker() {
-    local relation blocker facts nodes
-    relation=$(graphql_query "query RelationBlocker(\$id: String!) { issueRelation(id: \$id) { type issue { state { name type } $BLOCKING_PARENT_FIELDS } relatedIssue { $BLOCKING_PARENT_FIELDS $BLOCKING_CHILD_FIELDS } } }" \
+    local relation blocker facts nodes policy issue_fields=identifier related_fields=""
+    if [[ "$2" == true ]]; then
+        policy=$(linear_blocking_policy) || return 1
+        issue_fields="$BLOCKING_PARENT_FIELDS"
+        local child_fields=""
+        [[ "$policy" != planning ]] || child_fields="$BLOCKING_CHILD_FIELDS"
+        related_fields="relatedIssue { $BLOCKING_PARENT_FIELDS $child_fields }"
+    fi
+    relation=$(graphql_query "query RelationBlocker(\$id: String!) { issueRelation(id: \$id) { type issue { state { name type } $issue_fields } $related_fields } }" \
         "$(jq -cn --arg id "$1" '{id: $id}')") || return 1
     blocker=$(jq -r "$ISSUE_RELATION_JQ"'.issueRelation | select(.type == "blocks" and (.issue | issue_is_open | not)) | "blocker=\(.issue.identifier) state=\(.issue.state.name)"' <<<"$relation") || return 1
     [ -n "$blocker" ] || return 0
-    nodes=$(jq -c '.issueRelation | {blocker: .issue, blocked: .relatedIssue}' <<<"$relation") || return 1
-    facts=$(blocking_level_facts "$nodes") || return 1
-    if [ "$2" = "true" ] && ! blocking_level_ok "$facts"; then return 0; fi
+    if [ "$2" = "true" ]; then
+        nodes=$(jq -c '.issueRelation | {blocker: .issue, blocked: .relatedIssue}' <<<"$relation") || return 1
+        facts=$(blocking_level_facts "$nodes" "$policy") || return 1
+        local status=0
+        blocking_level_ok "$facts" "$policy" || status=$?
+        [[ "$status" -ne 1 ]] || return 0
+    fi
     echo "linear: refused=completed-blocker $blocker section=\"linear references/writes.md § Blocked Label vs Issue Relations\"" >&2
     return 1
 }
@@ -3166,7 +3224,7 @@ remove_relation() {
 # COMPOSITE ACTIONS - Workflow shortcuts combining multiple operations
 # =============================================================================
 
-# Activate an issue: set state to "In Progress"
+# Activate an issue in its team workflow.
 # Usage: activate_issue CC-XXX [--agent <name>]
 # --agent applies the exclusive agent:<name> issue label in the same
 # issueUpdate mutation as the state change. The label is validated before any
@@ -3236,7 +3294,11 @@ activate_issue() {
         return 1
     fi
 
-    local update_args=(--state "In Progress")
+    linear_scope_workflow_roles || return 1
+    local state_id description
+    description=$(jq -r '.issue.description // ""' <<<"$issue_result") || return 1
+    state_id=$(resolve_issue_update_state "$issue_result" "" "$description" active) || return 1
+    local update_args=()
     if [ -n "$agent" ]; then
         # Agent labels are exclusive: replace any existing agent:* label and
         # preserve all other labels (--labels replaces the full set).
@@ -3275,7 +3337,7 @@ activate_issue() {
 
     # One mutation carries the state, the label set and the assignee.
     local update_result
-    update_result=$(update_issue "$issue_id" "${update_args[@]}")
+    update_result=$(write_issue_update false "$state_id" "$issue_id" ${update_args[@]+"${update_args[@]}"}) || return 1
     local update_success
     update_success=$(echo "$update_result" | jq -r '.success // false')
 
@@ -3358,9 +3420,11 @@ unblock_issue() {
 
     # Get current labels and remove "blocked"
     local issue_result
-    issue_result=$(get_issue "$issue_id" --format=raw)
+    issue_result=$(get_issue "$issue_id" --format=raw) || return 1
+    linear_scope_workflow_roles || return 1
     local current_labels
-    current_labels=$(echo "$issue_result" | jq -r '[.issue.labels.nodes[].name | select(. != "blocked")] | join(",")')
+    current_labels=$(jq -r "$LINEAR_WORKFLOW_ROLES_JQ"'.issue | record_workflow_roles.labels.blocked as $blocked
+        | [.labels.nodes[].name | select(. != $blocked)] | join(",")' <<<"$issue_result") || return 1
 
     # Update labels (removing blocked)
     local update_result
@@ -3463,7 +3527,8 @@ complete_superseded_issues() {
             fi
         fi
     done <<<"$description"
-    local superseded_id superseded_result superseded_terminal superseded_closed disposition_result disposition_status pending_children target_id
+    local superseded_id superseded_result superseded_terminal superseded_closed disposition_result disposition_status target_id
+    local target_description state_id
     for superseded_id in ${superseded_ids[@]+"${superseded_ids[@]}"}; do
         if ! superseded_result=$(get_issue "$superseded_id" --format=raw); then
             jq -cn --arg issue "$superseded_id" '{error: "supersession-read", issue: $issue}' >&2
@@ -3475,19 +3540,15 @@ complete_superseded_issues() {
             continue
         fi
         linear_guard_issue_team complete "$superseded_id" || return 1
-        pending_children=$(pending_issue_descendants "$superseded_result") || return 1
-        if [ -n "$pending_children" ]; then
-            jq -cn --arg issue "$superseded_id" --arg children "$pending_children" \
-                '{error: "supersession-children", issue: $issue, children: ($children | split("\n")), remedy: "Disposition the open children before retrying completion."}' >&2
-            return 1
-        fi
+        target_description=$(jq -r '.issue.description // ""' <<<"$superseded_result") || return 1
+        state_id=$(resolve_issue_update_state "$superseded_result" "" "$target_description" canceled) || return 1
         target_id=$(jq -er '.issue.id | strings | select(length > 0)' <<<"$superseded_result") || return 1
         if ! confirm_supersession_comment "$replacement" "$replacement_id" "$superseded_id" "$target_id"; then
             jq -cn --arg issue "$superseded_id" '{error: "supersession-comment", issue: $issue}' >&2
             return 1
         fi
         disposition_status=0
-        disposition_result=$(update_issue "$superseded_id" --state Canceled) || disposition_status=$?
+        disposition_result=$(write_issue_update false "$state_id" "$superseded_id") || disposition_status=$?
         if [ "$disposition_status" -ne 0 ] || ! jq -e '.success == true' <<<"$disposition_result" >/dev/null; then
             jq -cn --arg issue "$superseded_id" --argjson status "$disposition_status" \
                 '{error: "supersession-cancel", operation: "issueUpdate", issue: $issue, exit: $status}' >&2
@@ -3512,8 +3573,9 @@ retry_issue_supersession() {
         jq -cn --arg issue "$issue" '{error: "supersession-checklist-unsettled", issue: $issue}' >&2
         return 1
     fi
+    linear_scope_workflow_roles || return 1
     complete_superseded_issues "$replacement" "${description%.}" "$identity" || return 1
-    jq -cn --arg issue "$replacement" '{success: true, identifier: $issue, state: "Done"}'
+    jq -c '.issue | {success: true, identifier, state: .state.name}' <<<"$result"
 }
 
 # Complete an issue from its checklist and recorded evidence.
@@ -3716,7 +3778,7 @@ complete_issue() {
             return 1
         }
     fi
-    local completion_state
+    local completion_phase completion_state completion_role state_id="" already_done=false ticked_description=""
     local update_args=()
     local done_when_checked=""
     local issue_result description tick missing_count box_count
@@ -3746,15 +3808,25 @@ complete_issue() {
               fix: "Move each box under ## Done when. Issue state unchanged."}' <<<"$tick" >&2
         return 1
     fi
-    completion_state=$(jq -r '.completion_state // ""' <<<"$tick") || return 1
-    if [ -z "$completion_state" ]; then
+    completion_phase=$(jq -r '.completion_state // ""' <<<"$tick") || return 1
+    if [ -z "$completion_phase" ]; then
         jq -c '{error: "post-merge-checklist", errors, unmet_branch_boxes, missing_evidence_boxes}' <<<"$tick" >&2
         return 1
     fi
     # Checklist proof does not establish a merge. Keep the development phase
     # until the existing post-merge route supplies its merge timestamp.
-    if [[ "$completion_state" == Verifying && -z "$post_merge_at" ]]; then
-        completion_state=$(jq -er '.issue.state | select(.type == "started") | .name | strings | select(length > 0)' <<<"$issue_result") || {
+    linear_scope_workflow_roles || return 1
+    case "$completion_phase" in
+        Done) completion_role=done ;;
+        Verifying) completion_role=verifying ;;
+        *) return 1 ;;
+    esac
+    completion_state=$(jq -r --arg role "$completion_role" "$LINEAR_WORKFLOW_ROLES_JQ"'
+        .issue | record_workflow_roles.states[$role].name' <<<"$issue_result") || return 1
+    if [[ "$completion_phase" == Verifying && -z "$post_merge_at" ]]; then
+        completion_state=$(jq -er "$LINEAR_WORKFLOW_ROLES_JQ"'
+            .issue | record_workflow_roles.states.verifying.type as $type |
+            .state | select(.type == $type) | .name | strings | select(length > 0)' <<<"$issue_result") || {
             jq -cn --arg id "$issue_id" '{error: "completion-phase", id: $id, fix: "issues complete --post-merge-at"}' >&2
             return 1
         }
@@ -3792,8 +3864,8 @@ complete_issue() {
     if [ -n "$met_json" ]; then
         done_when_checked=$(jq '.ticked' <<<"$tick") || return 1
     fi
+    ticked_description="$description"
     if jq -e '.changed' <<<"$tick" >/dev/null; then
-        local ticked_description
         ticked_description=$(jq -r '.description + "."' <<<"$tick") || return 1
         require_unsynced_description "$issue_id" "$issue_result" true "$synced_description" || return 1
         update_args+=(--description "${ticked_description%.}")
@@ -3801,7 +3873,12 @@ complete_issue() {
 
     [ "$synced_description" != true ] || update_args+=(--synced-description)
     [ -z "$post_merge_at" ] || update_args+=(--post-merge-at "$post_merge_at")
-    update_args+=(--state "$completion_state")
+    if [[ "$completion_phase" == Done ]] && jq -e '.issue.state.type == "completed"' <<<"$issue_result" >/dev/null && ! jq -e '.changed' <<<"$tick" >/dev/null; then
+        already_done=true
+        completion_state=$(jq -r '.issue.state.name' <<<"$issue_result") || return 1
+    else
+        state_id=$(resolve_issue_update_state "$issue_result" "$completion_state" "${ticked_description%.}" "$completion_role") || return 1
+    fi
 
     if [ -n "$summary" ]; then
         # validate-completion detects the summary by these markers; prefix the
@@ -3825,13 +3902,13 @@ complete_issue() {
 
     local update_result
     local update_rc=0
-    if [ "$completion_state" = Done ] && jq -e '.issue.state.type == "completed"' <<<"$issue_result" >/dev/null && ! jq -e '.changed' <<<"$tick" >/dev/null; then
+    if [[ "$already_done" == true ]]; then
         update_result=$(jq -c '{success: true, identifier: .issue.identifier, already_done: true}' <<<"$issue_result") || return 1
     else
         set +e
         # Ticks and evidence preserve the filed body's headers: an issue filed
         # before the header-shape bar still completes.
-        update_result=$(LINEAR_REQUIRE_REACH='' write_issue_update true "$issue_id" "${update_args[@]}")
+        update_result=$(LINEAR_REQUIRE_REACH='' write_issue_update true "$state_id" "$issue_id" ${update_args[@]+"${update_args[@]}"})
         update_rc=$?
         set -e
     fi
@@ -3874,13 +3951,13 @@ complete_issue() {
 
     # Only the filing's explicit block grants cancellation authority. Related
     # links are informational, and a Verifying item has not completed yet.
-    if [ "$completion_state" = Done ]; then
+    if [ "$completion_phase" = Done ]; then
         local replacement
         replacement=$(jq -er '.issue.identifier' <<<"$issue_result") || return 1
         if ! complete_superseded_issues "$replacement" "${description%.}" "$source_uuid"; then
             printf '%s\n' "$update_result"
-            jq -cn --arg issue "$replacement" \
-                '{error: "supersession-incomplete", issue: $issue, state: "Done", already_done: true,
+            jq -cn --arg issue "$replacement" --arg state "$completion_state" \
+                '{error: "supersession-incomplete", issue: $issue, state: $state, already_done: true,
                   retry: {resource: "issues", action: "complete", issue: $issue, options: ["--retry-supersession"]}}' >&2
             return 1
         fi
@@ -3898,7 +3975,7 @@ complete_issue() {
          + (if $checked != "" then {done_when_checked: ($checked | tonumber)} else {} end)'
 }
 
-# Validate issue completion: check state is "In Progress" and has Completion Summary comment
+# Validate issue completion against its workflow role and summary comment.
 # Usage: validate_completion CC-XXX [CC-YYY ...]
 #        validate_completion CC-XXX --include-children-of CC-XXX
 #        validate_completion CC-XXX --include-children-of CC-XXX --container
@@ -4009,19 +4086,19 @@ validate_completion() {
     local results="[]"
     local all_ok="true"
 
+    linear_scope_workflow_roles || return 1
     local i
     for i in "${!issue_ids[@]}"; do
         local issue_id="${issue_ids[$i]}"
         local role="${roles[$i]}"
         # Get issue state
         local issue
-        issue=$(get_issue "$issue_id" --format=safe) || return 1
-        local state
-        state=$(echo "$issue" | jq -r '.state // ""')
-        local state_type
-        state_type=$(echo "$issue" | jq -r '.state_type // ""')
-        local parent_id
-        parent_id=$(echo "$issue" | jq -r '.parent_id // ""')
+        issue=$(get_issue "$issue_id" --format=raw | jq -c '.issue') || return 1
+        local state state_type parent_id workflow_roles
+        state=$(jq -r '.state.name // ""' <<<"$issue") || return 1
+        state_type=$(jq -r '.state.type // ""' <<<"$issue") || return 1
+        parent_id=$(jq -r '.parent.identifier // ""' <<<"$issue") || return 1
+        workflow_roles=$(linear_workflow_roles "$issue") || return 1
 
         # Check for Completion Summary comment
         local comments
@@ -4032,7 +4109,7 @@ validate_completion() {
 
         local result description
         description=$(jq -r '(.description // "") + "."' <<<"$issue") || return 1
-        result=$(build_completion_validation_result "$issue_id" "$state" "$parent_id" "$has_summary" "$role" "$state_type" "${description%.}") || return 1
+        result=$(build_completion_validation_result "$issue_id" "$state" "$parent_id" "$has_summary" "$role" "$state_type" "${description%.}" "$workflow_roles") || return 1
 
         if [ "$(echo "$result" | jq -r '.ok')" != "true" ]; then
             all_ok="false"

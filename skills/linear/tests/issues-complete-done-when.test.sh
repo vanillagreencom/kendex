@@ -37,11 +37,13 @@ answer="$(jq -j --rawfile d "${DESCRIPTION_FILE:?}" --rawfile replacement "${REP
   def setting($name; $default): ($ENV[$name] // "") | if . == "" then $default else . end;
   def connection($nodes): {pageInfo: {hasNextPage: false, endCursor: null}, nodes: $nodes};
   def state_named: {Verifying: "state-verifying", Done: "state-done", Todo: "state-todo", Canceled: "state-canceled",
-    "In Progress": "state-in-progress", "In Review": "state-in-review", "In QA": "state-in-qa"}[.];
+    "In Progress": "state-in-progress", "In Review": "state-in-review", "In QA": "state-in-qa",
+    "Post-release check": "state-check", Shipped: "state-shipped"}[.];
   def state_of_id: {"state-verifying": {name: "Verifying", type: "started"}, "state-done": {name: "Done", type: "completed"},
     "state-todo": {name: "Todo", type: "unstarted"}, "state-canceled": {name: "Canceled", type: "canceled"},
     "state-in-review": {name: "In Review", type: "started"},
-    "state-in-progress": {name: "In Progress", type: "started"}, "state-in-qa": {name: "In QA", type: "started"}}[.];
+    "state-in-progress": {name: "In Progress", type: "started"}, "state-in-qa": {name: "In QA", type: "started"},
+    "state-check": {name: "Post-release check", type: "started"}, "state-shipped": {name: "Shipped", type: "completed"}}[.];
   def issue_read($v):
     {uuid: "issue-uuid", identifier: "CC-720", state: setting("CURRENT_STATE"; "In Review"),
      type: setting("CURRENT_TYPE"; "started"), description: $d, archived: null, trashed: null} as $source
@@ -84,6 +86,8 @@ answer="$(jq -j --rawfile d "${DESCRIPTION_FILE:?}" --rawfile replacement "${REP
     elif ($query | contains("workflowStates(filter:")) then
       (($v.name | state_named) // error("unsupported workflow state: \($v.name)")) as $id
       | {data: {workflowStates: connection([{id: $id, type: ($id | state_of_id | .type)}])}}
+    elif ($query | contains("teams(filter:")) then
+      {data: {teams: connection([{key: "CC", id: "7d1e4b2a-9c3f-4a68-b5e0-2f8c6d1a9e47", name: "Claude"}])}}
     elif ($query | contains("issue(id:")) then issue_read($v)
     elif ($query | contains("issueUpdate(id:")) then issue_update($v.input)
     else {errors: [{message: "unexpected query"}]} end | tojson),
@@ -102,7 +106,7 @@ run_complete() { # DESCRIPTION_FILE PAYLOAD_LOG ARG...
   shift 2
   : >"$payload_log"
   (cd "$TMP_ROOT" && PATH="$TMP_ROOT/bin:$PATH" \
-    LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM='' \
+    LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM="${ROLE_FIXTURE_TEAM:-}" \
     CURL_PAYLOAD_LOG="$payload_log" DESCRIPTION_FILE="$description_file" \
     "$BASH" "$TMP_ROOT/.agents/skills/linear/scripts/linear.sh" issues complete "$@" 2>"$TMP_ROOT/run.err") || rc=$?
   sed '/^linear: cross-team-guard=inactive /d' "$TMP_ROOT/run.err" >&2
@@ -303,6 +307,34 @@ for row in '1|state-verifying' 'all|state-done'; do
   out="$(run_complete "$verification" "$log" CC-720 --post-merge-at "$merged" --done-when-met "$met" --evidence-file "$proof" 2>"$TMP_ROOT/verification.err")"
   assert_jq "post-merge $met selects its state" "$(updates "$log")" ".variables.input.stateId == \"$expected\""
 done
+while IFS='|' read -r met state_id state_name; do
+  log="$TMP_ROOT/renamed-$met.jsonl"
+  rc=0
+  out=$(ROLE_FIXTURE_TEAM=CC LINEAR_STATE_DONE=Shipped LINEAR_STATE_VERIFYING='Post-release check' \
+    run_complete "$verification" "$log" CC-720 --post-merge-at "$merged" --done-when-met "$met" --evidence-file "$proof" \
+    2>"$TMP_ROOT/renamed.err") || rc=$?
+  assert_eq "renamed completion $met succeeds" "$rc" 0
+  assert_jq "renamed completion writes the mapped state $met" "$(updates "$log")" ".variables.input.stateId == \"$state_id\""
+  assert_jq "renamed completion reports the Linear state name $met" "$out" ".state == \"$state_name\""
+done <<'ROWS'
+1|state-check|Post-release check
+all|state-shipped|Shipped
+ROWS
+while IFS='|' read -r met done verifying expected actual; do
+  log="$TMP_ROOT/wrong-type-$met.jsonl"
+  rc=0
+  ROLE_FIXTURE_TEAM=CC LINEAR_STATE_DONE="$done" LINEAR_STATE_VERIFYING="$verifying" \
+    run_complete "$verification" "$log" CC-720 --post-merge-at "$merged" --done-when-met "$met" \
+    --evidence-file "$proof" --summary "Must not be posted" >"$TMP_ROOT/invalid.out" 2>"$TMP_ROOT/invalid.err" || rc=$?
+  assert_ne "completion type $met refuses its mismatched role" "$rc" 0
+  assert "completion type $met identifies the refused transition" jq -e --arg expected "$expected" --arg actual "$actual" '
+    .error == "workflow-state-type" and .issue == "CC-720" and
+    .expected_type == $expected and .actual_type == $actual' "$TMP_ROOT/invalid.err"
+  assert_not "completion type $met sends no mutation" jq -se 'any(.[]; .query | contains("mutation"))' "$log"
+done <<'ROWS'
+all|Post-release check|Verifying|completed|started
+1|Done|Shipped|started|completed
+ROWS
 log="$TMP_ROOT/ordinary.jsonl"
 out="$(run_complete "$verification" "$log" CC-720 --done-when-met 1 --evidence-file "$proof" 2>"$TMP_ROOT/ordinary.err")" || true
 assert_jq "without merge flags an open post-merge box keeps its started state" "$(updates "$log")" '.variables.input.stateId == "state-in-review"'
@@ -616,6 +648,18 @@ assert "the returned retry cancels the superseded item" jq -se \
   'any(.[]; (.query | contains("issueUpdate")) and .variables.id == "CC-740" and .variables.input.stateId == "state-canceled")' "$log"
 assert_not 'the retry repeats a replacement mutation' jq -se \
   'any(.[]; (.query | contains("issueUpdate")) and .variables.id == "CC-720")' "$log"
+
+log="$TMP_ROOT/retry-invalid-canceled.jsonl"
+rc=0
+ROLE_FIXTURE_TEAM=CC LINEAR_STATE_CANCELED='In QA' SUPERSEDED_ID=CC-740 SUPERSEDED_TYPE=started CURRENT_STATE=Done CURRENT_TYPE=completed \
+  run_complete "$TMP_ROOT/retry-written.md" "$log" CC-720 --retry-supersession \
+  >"$TMP_ROOT/retry.out" 2>"$TMP_ROOT/retry.err" || rc=$?
+assert_ne "supersession refuses a canceled role mapped to a started state" "$rc" 0
+assert "the superseded target has a role type error" jq -e '
+  .error == "workflow-state-type" and .issue == "CC-740" and .state == "In QA"
+  and .expected_type == "canceled" and .actual_type == "started"' "$TMP_ROOT/retry.err"
+assert_not "invalid supersession sends neither a comment nor a state mutation" \
+  jq -se 'any(.[]; .query | contains("mutation"))' "$log"
 
 for state in started completed; do
   log="$TMP_ROOT/retry-effect-$state.jsonl"
