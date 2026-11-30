@@ -21,13 +21,14 @@ use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
 use crate::ops::{
-    self, CloseIdentity, CloseLane, CloseMode, CloseOwnedResources, Ended, NoLanding, OwedPark,
-    ParkLane, ParkWait, Report, Request, Terminal, boxes,
+    self, CloseIdentity, CloseLane, CloseMode, CloseOwnedResources, Delivery, Ended, NoLanding,
+    OwedPark, ParkLane, ParkWait, Report, Request, Terminal, boxes,
 };
 use crate::settings::Settings;
 use crate::state::{self, CloseKind, FleetState, Lane, LaneStatus};
 use crate::verify::Answer;
 use crate::verify::wire::{Nullable, ParkPull, ParkPullAnswer};
+use crate::watch::github;
 use crate::watch::hosted::{
     self, Answer as HostAnswer, Asked, Capabilities, HostStopped, PaneKind, Status, StopKind,
     WorktreeHead,
@@ -778,6 +779,53 @@ impl Close<'_> {
         self.persist(ground, landing)
     }
 
+    /// A manual terminal close can bind its joins when GitHub identifies
+    /// one owned merge in the current phase's repository.
+    fn joined_pr(&self, ground: &Ground) -> std::result::Result<Option<Delivery>, String> {
+        if !matches!(
+            ground,
+            Ground::Terminal(t) if t.verdict == state::TerminalVerdict::Completed
+        ) || self.lane.carried.is_empty()
+        {
+            return Ok(None);
+        }
+        let first_join = self
+            .lane
+            .carried
+            .iter()
+            .filter_map(|entry| agent_runtime::clock::epoch_secs(&entry.at))
+            .min()
+            .ok_or_else(|| "join-time-unread".to_owned())?;
+        let floor = self
+            .lane
+            .join_phase_start()
+            .map_or(first_join, |start| start.max(first_join));
+        let repo = crate::repo::of_lane(self.who.repo.as_deref(), &self.settings.roots.project)
+            .map_err(|cause| cause.to_string())?
+            .to_ascii_lowercase();
+        let owned = github::landings(
+            &github::handle(Path::new("gh")),
+            std::slice::from_ref(&repo),
+            &[github::Landing {
+                item: self.item(),
+                floor: Some(floor),
+                recorded: None,
+            }],
+        )
+        .map_err(|cause| cause.to_string())?;
+        let Some([key]) = owned.get(self.item()).map(Vec::as_slice) else {
+            return Ok(None);
+        };
+        let pr = key
+            .rsplit_once('#')
+            .and_then(|(_, number)| number.parse().ok())
+            .ok_or_else(|| "pull-number-unread".to_owned())?;
+        Ok(Some(Delivery::Pr {
+            pr,
+            repo: Some(repo),
+        }))
+    }
+
     /// The landing the close records, read before it acts: the merge cycle
     /// the request's delivery names, and on a ground that completes a
     /// merged item's boxes (`boxes`), their completion. Both are read here
@@ -790,7 +838,20 @@ impl Close<'_> {
         let disposal = self.r.landing.as_ref().map(|l| &l.disposed);
         let mut landing = Landing::default();
         let (mut record, mut open) = (false, false);
-        if let Some(delivery) = &self.r.delivery
+        let inferred = if self.r.delivery.is_none() {
+            match self.joined_pr(ground) {
+                Ok(delivery) => delivery,
+                Err(cause) => {
+                    landing
+                        .notes
+                        .push(format!("joined-landing-unread cause={cause}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(delivery) = self.r.delivery.as_ref().or(inferred.as_ref())
             && !matches!(ground, Ground::Keep(_))
         {
             match crate::ops::cycle::recorded(
@@ -804,6 +865,11 @@ impl Close<'_> {
                 Ok(row) => {
                     landing.notes.extend(row.notes.iter().cloned());
                     landing.cycle = Some(row);
+                }
+                Err(cause) if inferred.is_some() => {
+                    landing
+                        .notes
+                        .push(format!("joined-landing-unread cause={cause}"));
                 }
                 Err(cause) if disposal.is_some_and(|d| d.of.record()) => {
                     landing

@@ -1661,7 +1661,7 @@ pub(super) fn launch_lane(
             close_capacity_wait(path, lane, &at)?;
             unpark(path, lane, index, &at)?;
             if let Some(judged) = &judged {
-                admission::record(path, doc, index, judged)?;
+                admission::record(path, doc, index, judged, &at)?;
             }
             index
         }
@@ -1693,7 +1693,7 @@ pub(super) fn launch_lane(
                 host,
             );
             if let Some(judged) = &judged {
-                admission::record(path, doc, index, judged)?;
+                admission::record(path, doc, index, judged, &at)?;
             }
             index
         }
@@ -2720,8 +2720,12 @@ pub(super) fn record_close_outcome(
                 }
             }
             let cloud = cloud_close_row(lane, &intent.target, at);
-            let cycle = members.cycle.as_ref().map(|c| c.rows(&intent.target, at));
-            if let Some(cycle_row) = &members.cycle {
+            let cycle_row = members
+                .cycle
+                .as_ref()
+                .filter(|_| !matches!(members.close, Some(CloseGround::NoLanding { .. })));
+            let cycle = cycle_row.map(|cycle| cycle.rows(&standing, at));
+            if let Some(cycle_row) = cycle_row {
                 record::set(lane, "cycle", cycle_row.cycle.clone());
             }
             let disposed = members.disposed.as_ref().map(|d| {

@@ -483,15 +483,15 @@ enum Verb {
         #[command(flatten)]
         target: Target,
     },
-    /// Judge the paths a running lane adds, or a launch before its record
-    /// stands, against the fleet's holders under the launch lock, and widen
-    /// the lane record where one stands.
+    /// Judge path additions or release named paths from a running lane's
+    /// admission under the launch lock.
     Admit {
         #[command(flatten)]
         target: Target,
-        /// A JSON `admit-paths` request: the item, its tracker and
-        /// repository, the paths added, the brief, the checkout and range
-        /// the change-scope paths are read over, and the in-scope paths.
+        /// A JSON `admit-paths` request. For widening, send the item and
+        /// paths to add or their sources, such as the brief and checkout
+        /// range. For narrowing, send the item and `remove_paths`. A named
+        /// file under an admitted directory is released from that directory.
         #[arg(long)]
         request: PathBuf,
     },

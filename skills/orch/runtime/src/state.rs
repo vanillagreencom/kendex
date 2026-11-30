@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use agent_runtime::clock;
 use agent_runtime::controller::Overseer;
 use agent_runtime::intent::{Intent, LaunchIdentity, Notice};
 use agent_runtime::record::{self, Document, FLEET_FILE_NAME, field};
@@ -650,6 +651,8 @@ pub struct Carried {
     pub at: String,
 }
 
+pub(crate) const JOIN_PHASE_STARTED_AT: &str = "join_phase_started_at";
+
 /// The bounded path set a narrowed lane forwards to its dev rounds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NarrowedPaths {
@@ -792,6 +795,16 @@ pub struct Lane {
 
 // The one reading of a lane's channel the runtime makes.
 impl Lane {
+    /// The start of the admission that owns the active joins. A relaunch
+    /// changes the session stamp and keeps this boundary.
+    pub(crate) fn join_phase_start(&self) -> Option<u64> {
+        let stamp = match self.extra.get(JOIN_PHASE_STARTED_AT) {
+            Some(value) => value.as_str(),
+            None => self.launched_at.as_deref(),
+        };
+        stamp.and_then(clock::epoch_secs)
+    }
+
     /// The line naming the paths the admission judged the lane to touch,
     /// its `touched`, which every message that opens or changes the lane's
     /// work carries: the lane renders the set into each dev delegation, so
@@ -1076,12 +1089,48 @@ pub struct CycleRow {
 }
 
 impl CycleRow {
-    /// The fleet-log rows of the lines, stamped `at`.
-    pub fn rows(&self, item: &str, at: &str) -> Vec<Value> {
-        self.lines
+    /// The confirmed close's cycle rows. Only the delivery summary owns
+    /// joined membership. The other lines describe cycle diagnostics.
+    pub fn rows(&self, lane: &Lane, at: &str) -> Vec<Value> {
+        let item = &lane.item;
+        let mut rows: Vec<_> = self
+            .lines
             .iter()
             .map(|text| serde_json::json!({"at": at, "kind": "cycle", "item": item, "text": text}))
-            .collect()
+            .collect();
+        let Some(summary) = rows.first_mut().filter(|row| cycle_summary(row).is_some()) else {
+            return rows;
+        };
+        let mut merged = None;
+        if self.cycle.get("pr").and_then(Value::as_u64).is_some() {
+            let Some(repo) = self.cycle.get("repo").and_then(Value::as_str) else {
+                return rows;
+            };
+            summary["repo"] = Value::from(repo);
+            merged = self
+                .cycle
+                .pointer("/stamps/merged")
+                .and_then(Value::as_str)
+                .and_then(clock::epoch_secs);
+            if merged
+                .zip(lane.join_phase_start())
+                .is_some_and(|(merged, start)| merged < start)
+            {
+                return rows;
+            }
+        }
+        summary["carried_items"] = serde_json::json!(
+            lane.carried
+                .iter()
+                .filter(|entry| {
+                    merged.is_none_or(|at| {
+                        clock::epoch_secs(&entry.at).is_some_and(|joined| joined <= at)
+                    })
+                })
+                .map(|entry| &entry.item)
+                .collect::<Vec<_>>()
+        );
+        rows
     }
 }
 

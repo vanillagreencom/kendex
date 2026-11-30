@@ -1835,23 +1835,24 @@ fn union(a: &[String], b: &[String]) -> Vec<String> {
 
 const JOIN_PHASE: &str = "join_phase";
 
-/// Preserve membership on the retiring phase's completion before reusing
-/// its lane row. The close recorded the delivery in both the lane's
-/// cycle and its fleet-log summary. The latest matching summary is the
-/// one owned by that cycle, even for cycle records without stamps.
+/// Backfill a close written before the close outcome recorded membership.
+/// Only a direct commit or a PR with recorded scope identifies a delivery.
 fn snapshot_carried(path: &Path, doc: &mut Document, index: usize) -> Result<()> {
     let lane = lane_doc_mut(path, doc, index)?;
+    if lane.contains_key(state::JOIN_PHASE_STARTED_AT) {
+        return Ok(());
+    }
     let (Some(item), Some(cycle)) = (lane.get("item").and_then(Value::as_str), lane.get("cycle"))
     else {
         return Ok(());
     };
     let (delivery, repo) = if let Some(commit) = cycle.get("commit").and_then(Value::as_str) {
         (format!("commit={commit}"), None)
-    } else if let Some(pr) = cycle.get("pr").and_then(Value::as_u64) {
-        (
-            format!("pr={pr}"),
-            cycle.get("repo").and_then(Value::as_str).map(str::to_owned),
-        )
+    } else if let (Some(pr), Some(repo)) = (
+        cycle.get("pr").and_then(Value::as_u64),
+        cycle.get("repo").and_then(Value::as_str),
+    ) {
+        (format!("pr={pr}"), Some(repo.to_owned()))
     } else {
         return Ok(());
     };
@@ -1894,7 +1895,13 @@ fn snapshot_carried(path: &Path, doc: &mut Document, index: usize) -> Result<()>
 
 /// Record a fresh phase's admission. A same-phase relaunch keeps its
 /// carried work and delivery namespace by leaving this writer alone.
-pub(super) fn record(path: &Path, doc: &mut Document, index: usize, judged: &Judged) -> Result<()> {
+pub(super) fn record(
+    path: &Path,
+    doc: &mut Document,
+    index: usize,
+    judged: &Judged,
+    at: &str,
+) -> Result<()> {
     snapshot_carried(path, doc, index)?;
     let lane = lane_doc_mut(path, doc, index)?;
     // A previous admission or join has already written one of these
@@ -1907,6 +1914,7 @@ pub(super) fn record(path: &Path, doc: &mut Document, index: usize, judged: &Jud
             .expect("fresh admission has a phase stamp");
         record::set(lane, JOIN_PHASE, phase);
     }
+    record::set(lane, state::JOIN_PHASE_STARTED_AT, at);
     set_paths(lane, &judged.touched, None)?;
     record::set(lane, "in_scope", serde_json::to_value(&judged.in_scope)?);
     record::delete(lane, state::UNBOUNDED);

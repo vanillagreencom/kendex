@@ -100,7 +100,7 @@ pub fn record(
 ) -> Result<CycleRow> {
     let item = lane.item.as_str();
     let (tier, tier_note) = launch_tier(lane);
-    let repo = match delivery {
+    let mut repo = match delivery {
         Delivery::Pr { repo: Some(r), .. } => Some(r.clone()),
         Delivery::Pr { repo: None, .. } | Delivery::Commit { .. } => lane.repo.clone(),
     };
@@ -123,6 +123,9 @@ pub fn record(
     let (timeline, merge) = match delivery {
         Delivery::Pr { pr, .. } => {
             let timeline = pr_timeline(settings, *pr, repo.as_deref())?;
+            if let Some(resolved) = timeline.get("repo").and_then(Value::as_str) {
+                repo = Some(resolved.to_owned());
+            }
             let merge = timeline
                 .get("merge_commit")
                 .and_then(Value::as_str)

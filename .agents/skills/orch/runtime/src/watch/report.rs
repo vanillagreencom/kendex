@@ -3,7 +3,6 @@
 
 use agent_runtime::intent::{EffectOp, Intent};
 use agent_runtime::record::Document;
-use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -527,7 +526,6 @@ pub struct Count {
     doc: Document,
     marker: u64,
     floor: u64,
-    fleet: PathBuf,
 }
 
 pub fn due(ctx: &Context, now: u64, session: Option<&Session>) -> Result<Option<String>> {
@@ -596,9 +594,6 @@ pub fn cadence(ctx: &Context, now: u64, session: Option<&Session>) -> Result<Cad
         policy,
         doc,
         marker,
-        fleet: session
-            .and_then(|session| session.fleet.clone())
-            .unwrap_or_else(|| ctx.fleet.clone()),
     }))
 }
 
@@ -611,16 +606,10 @@ pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
         doc,
         marker,
         floor,
-        fleet,
     } = owed;
     let rows = completions(ctx, &doc, floor, now)?;
     let lanes = lanes(&doc)?;
     let mut items = BTreeSet::new();
-    let fleet_repo = LazyCell::new(|| {
-        let resolver = crate::repo::resolver(&ctx.settings.roots.project);
-        let dir = fleet.parent().filter(|dir| !dir.as_os_str().is_empty());
-        crate::repo::origin(&resolver, dir.unwrap_or(Path::new("."))).ok()
-    });
     for landing in &rows {
         let completion = &landing.completion;
         items.insert(completion.item.as_str());
@@ -633,13 +622,7 @@ pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
                 {
                     return false;
                 }
-                let repo = match row.get("repo") {
-                    Some(repo) => repo.as_str(),
-                    // The legacy cycle recorder read an unqualified PR in
-                    // the fleet's checkout. Its origin can prove that scope.
-                    None => fleet_repo.as_deref(),
-                };
-                repo.is_some_and(|repo| repo.eq_ignore_ascii_case(&completion.repo))
+                field(row, "repo").is_some_and(|repo| repo.eq_ignore_ascii_case(&completion.repo))
             })
         });
         if let Some(snapshot) = row.and_then(|row| row.get("carried_items")) {
@@ -652,7 +635,13 @@ pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
             items.extend(
                 lanes
                     .iter()
-                    .filter(|lane| lane.item == completion.item)
+                    .filter(|lane| {
+                        lane.item == completion.item
+                            && (completion.number == 0
+                                || lane
+                                    .join_phase_start()
+                                    .is_none_or(|start| completion.at >= start))
+                    })
                     .flat_map(|lane| lane.carried.iter().map(|carried| carried.item.as_str())),
             );
         }
