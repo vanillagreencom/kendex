@@ -7,7 +7,7 @@ set -euo pipefail
 export LINEAR_STATE_BACKLOG LINEAR_STATE_TODO LINEAR_STATE_ACTIVE LINEAR_STATE_REVIEW
 export LINEAR_STATE_VERIFYING LINEAR_STATE_DONE LINEAR_STATE_CANCELED
 export LINEAR_LABEL_BLOCKED LINEAR_LABEL_RESEARCH LINEAR_LABEL_PERPETUAL
-export LINEAR_WORKFLOW_TEAM_ID="" LINEAR_WORKFLOW_SCOPE_UNREAD=""
+export LINEAR_WORKFLOW_TEAM_ID=""
 
 readonly LINEAR_WORKFLOW_ROLES_JQ='
 def workflow_role_name($configured; $setting; $default):
@@ -30,7 +30,8 @@ def workflow_roles($configured):
      }};
 def workflow_scope: env.LINEAR_WORKFLOW_TEAM_ID;
 def record_workflow_roles:
-    workflow_roles(workflow_scope != "" and .team.id == workflow_scope);
+    workflow_roles(workflow_scope != "" and
+        ((.team.id // "" | ascii_downcase) == (workflow_scope | ascii_downcase)));
 def state_matches_role($expected): .name == $expected.name and .type == $expected.type;
 def issue_matches_role($role):
     record_workflow_roles.states[$role] as $expected | .state | state_matches_role($expected);

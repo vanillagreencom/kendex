@@ -896,14 +896,13 @@ linear_project_scope() {
 }
 
 # Parse common CLI arguments into GraphQL filter
-# Usage: parse_filter INVENTORY "$@"
+# Usage: parse_filter "$@"
 # Sets global FILTER_JSON variable; --limit sets the list bound
-# (linear_list_option), so the caller resets it before.
+# (linear_list_option), so the caller resets it before. FILTER_TEAM_REF retains
+# the selector resolved to FILTER_JSON's team ID for this call.
 # Every value is carried through jq --arg: a label, project, team, or state name
 # holding a quote or backslash must not be able to reshape the filter object.
 parse_filter() {
-    local inventory="$1"
-    shift
     local filter_parts=()
     local team=""
     local include_archived="false"
@@ -1039,16 +1038,7 @@ parse_filter() {
     # Resolved after the loop, so a malformed option refuses before any API call.
     if [ -n "$team" ]; then
         local team_id
-        # A canonical issue key can be proven by a retained inventory. A
-        # display name still uses the existing team lookup.
-        if [[ -n "$inventory" && ( -e "$inventory" || -L "$inventory" ) && "$team" =~ ^[A-Z0-9]+$ ]]; then
-            team_id=$(linear_inventory_team_id "$inventory" "$team") || {
-                linear_inventory_refuse "$inventory" team-unverified
-                return 1
-            }
-        else
-            team_id=$(resolve_team_id "$team") || return 1
-        fi
+        team_id=$(resolve_team_id "$team") || return 1
         filter_parts+=("$(jq -cn --arg v "$team_id" '{team: {id: {eq: $v}}}')")
     fi
 
@@ -1058,6 +1048,7 @@ parse_filter() {
         FILTER_JSON="{}"
     fi
     INCLUDE_ARCHIVED_JSON="$include_archived"
+    FILTER_TEAM_REF="$team"
 }
 
 # Resolve issue identifier (CC-XXX) or UUID to UUID
@@ -1273,17 +1264,22 @@ linear_own_team() {
 # this checkout's workflow rules to another team.
 linear_scope_workflow_roles() {
     [[ -n "$DEFAULT_TEAM" && -z "$LINEAR_WORKFLOW_TEAM_ID" ]] || return 0
-    local inventory="${1:-}" custom
+    local retained_inventory="${1:-}" resolved_ref="${2:-}" resolved_team_id="${3:-}" custom
     custom=$(jq -nr "$LINEAR_WORKFLOW_ROLES_JQ"'workflow_roles(true) != workflow_roles(false)') || return 1
     [[ "$custom" == true ]] || return 0
     if [[ "$DEFAULT_TEAM" =~ $LINEAR_UUID_PATTERN ]]; then
-        LINEAR_WORKFLOW_TEAM_ID="$DEFAULT_TEAM"
+        LINEAR_WORKFLOW_TEAM_ID="${DEFAULT_TEAM,,}"
         return 0
     fi
-    if [[ -n "$inventory" ]]; then
-        LINEAR_WORKFLOW_TEAM_ID=$(linear_inventory_team_id "$inventory" "$DEFAULT_TEAM") ||
-            LINEAR_WORKFLOW_SCOPE_UNREAD=1
+    # The caller can reuse the exact reference its own team filter resolved.
+    # Another spelling might be ambiguous in the workspace.
+    if [[ "$resolved_ref" == "$DEFAULT_TEAM" && -n "$resolved_team_id" ]]; then
+        LINEAR_WORKFLOW_TEAM_ID="$resolved_team_id"
         return 0
+    fi
+    if [[ -n "$retained_inventory" ]]; then
+        linear_inventory_refuse "$retained_inventory" workflow-team-unverified
+        return 1
     fi
     linear_own_team || return 1
     LINEAR_WORKFLOW_TEAM_ID=$(jq -er '.id | strings | select(length > 0)' <<<"$LINEAR_OWN_TEAM")
@@ -1467,7 +1463,7 @@ resolve_team_id() {
 
     # Check if it's already a UUID
     if [[ "$team_ref" =~ $LINEAR_UUID_PATTERN ]]; then
-        echo "$team_ref"
+        printf '%s\n' "${team_ref,,}"
         return 0
     fi
 

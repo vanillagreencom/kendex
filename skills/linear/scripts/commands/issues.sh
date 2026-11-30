@@ -103,8 +103,10 @@ List Options:
                         option before a read. A FILE that is unreadable,
                         malformed, another team's or read with other fields
                         refuses inventory-unread and lists nothing.
-                        Replay with the captured team UUID, or a team key
-                        verified by the saved issue identifiers.
+                        Supply the team UUID for offline replay. A team key
+                        or name resolves through Linear. With custom roles,
+                        also supply LINEAR_TEAM as a UUID or use that same
+                        team reference in --team.
 
 Get:
   issues.sh get <id>    Get by UUID or identifier (PROJ-42)
@@ -678,7 +680,8 @@ list_issues() {
     if [[ -n "$inventory" ]]; then
         list_inventory_scope "$with_relations" "$search_given" "$selection" ${args[@]+"${args[@]}"} || return 1
     fi
-    parse_filter "$inventory" ${args[@]+"${args[@]}"} || return 1
+    local FILTER_TEAM_REF
+    parse_filter ${args[@]+"${args[@]}"} || return 1
     linear_require_format "$selection" full triage owed || return 1
     [[ "$selection" == full ]] || linear_require_format "$FORMAT" safe || return 1
     case "$selection" in
@@ -719,9 +722,12 @@ labels { pageInfo { hasNextPage endCursor } nodes { name } }
         }
     }'
 
-    local result variables team_id
+    local result variables team_id="" retained_inventory=""
     variables="{\"filter\": $FILTER_JSON, \"includeArchived\": $INCLUDE_ARCHIVED_JSON}"
     if [[ -n "$inventory" ]]; then
+        if [[ -e "$inventory" || -L "$inventory" ]]; then
+            retained_inventory="$inventory"
+        fi
         team_id=$(jq -r '.team.id.eq' <<<"$FILTER_JSON") || return 1
         # The state filter Linear would apply, on the rows the read returns
         # with no project state, so each format prints what the live read does.
@@ -736,7 +742,7 @@ labels { pageInfo { hasNextPage endCursor } nodes { name } }
     fi
 
     if [[ "$selection" != triage && ( "$FORMAT" == safe || "$FORMAT" == compact ) ]]; then
-        linear_scope_workflow_roles "$inventory" || return 1
+        linear_scope_workflow_roles "$retained_inventory" "$FILTER_TEAM_REF" "$team_id" || return 1
     fi
     if [[ "$selection" == triage ]]; then
         jq '[.issues.nodes[] | {id: .identifier, created_at: .createdAt,

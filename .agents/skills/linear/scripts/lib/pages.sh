@@ -350,21 +350,6 @@ linear_inventory_refuse() { # FILE CAUSE
         '{error: ("inventory-unread file=" + $file + " cause=" + $cause)}' >&2
 }
 
-# A single-team inventory provides its key when every retained issue
-# identifier has that prefix. With no issues it only proves its UUID.
-linear_inventory_team_id() {
-    local file="$1" ref="$2"
-    [[ -f "$file" && -r "$file" ]] || return 1
-    jq -ers --arg ref "$ref" '
-        select(length == 1) | .[0] |
-        select((.nodes | type == "array" and length > 0)
-            and all(.nodes[];
-                (.identifier | type == "string") and
-                (.identifier | test("-[0-9]+$") and sub("-[0-9]+$"; "") == $ref))) |
-        .team | strings | select(length > 0)
-    ' "$file" 2>/dev/null
-}
-
 # The audit inventory: one pass's complete reading of a team's issues, which
 # `issues list`, `labels audit` and `projects audit` read in place of their own
 # team listing when given --inventory FILE. It holds every non-archived issue
@@ -396,7 +381,8 @@ linear_inventory() (
         cause=$(jq -rs --arg team "$team_id" --arg fields "$fields" '
             if length != 1 or (.[0] | type) != "object" then "malformed"
             else .[0] |
-                if .team != $team then "other-team"
+                if (.team | type) != "string" or (.team | ascii_downcase) != ($team | ascii_downcase)
+                    then "other-team"
                 elif .fields != $fields or (.nodes | type) != "array"
                     or any(.nodes[]; type != "object") then "insufficient"
                 else "ok" end
