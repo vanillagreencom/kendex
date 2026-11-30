@@ -984,6 +984,28 @@ proof_route=false
 paths="${CHANGED_PATHS-__unset__}"
 [ -n "$suite_path" ] || [ "$proof_route" = true ] || [ "$paths" != __unset__ ] || die missing-paths "CHANGED_PATHS is required"
 
+# A class selection's own inputs are refused here, before the checkout reads
+# below cost a whole selection; select_row reads them as valid.
+if [ -z "$suite_path" ] && [ "$proof_route" = false ]; then
+  case "${DOCS_ONLY:-}" in
+    true | false) ;;
+    *) die "invalid-docs-only value=${DOCS_ONLY:-}" "DOCS_ONLY is true or false" ;;
+  esac
+  known=false
+  for event in $EVENTS; do
+    [ "$event" != "${EVENT:-}" ] || known=true
+  done
+  [ "$known" = true ] || die "unsupported-event event=${EVENT:-}" "EVENT is one of: $EVENTS push schedule"
+  case "$CHANGE_CLASS" in
+    render | trivial) ;;
+    micro | small | standard)
+      [ -n "$paths" ] || die "class-without-paths class=$CHANGE_CLASS" \
+        "a measured class arrived with no changed path"
+      ;;
+    *) die "unknown-class class=$CHANGE_CLASS" "no lane selection is declared for this class" ;;
+  esac
+fi
+
 # The value SELECTION holds for NAME. A selection naming no value for a lane
 # ends the step, before any lane has read a selection with it missing.
 sel_get() { # SELECTION NAME
@@ -1839,8 +1861,8 @@ macos_shard() { # SHARDS
 }
 
 # One selection, printed as a word list: the lanes and shards CLASS, DOCS
-# and PATHS select at EVENT. Every rule on those four inputs is here, the
-# refusals included. Run it in a subshell: the readers above take the paths
+# and PATHS select at EVENT. Every rule on those four inputs is here; their
+# refusals ran before the reads. Run it in a subshell: the readers above take the paths
 # from `paths`, which it sets, and the shard projection starts empty each
 # time. The reach it projects, and SKILL_TEXT, are read once, before any
 # selection.
@@ -1858,26 +1880,10 @@ macos_shard() { # SHARDS
 # scans' tree rule, the rest of .github/ and the unplaced-path fallback. A
 # reach or reader that could not be read still runs its whole roster.
 select_row() { # CLASS DOCS PATHS EVENT
-  local class="$1" docs="$2" event="$4" platform=false uitree=false build=false
-  local shards skipped macos=false catalog=false smoke=false linux=false rust matrix="" each known=false
+  local docs="$2" platform=false uitree=false build=false
+  local shards skipped macos=false catalog=false smoke=false linux=false rust matrix=""
   local checkout=false windows=false
   paths="$3"
-  case "$docs" in
-    true | false) ;;
-    *) die "invalid-docs-only value=$docs" "DOCS_ONLY is true or false" ;;
-  esac
-  for each in $EVENTS; do
-    [ "$each" != "$event" ] || known=true
-  done
-  [ "$known" = true ] || die "unsupported-event event=$event" "EVENT is one of: $EVENTS push schedule"
-  case "$class" in
-    render | trivial) ;;
-    micro | small | standard)
-      [ -n "$paths" ] || die "class-without-paths class=$class" \
-        "a measured class arrived with no changed path"
-      ;;
-    *) die "unknown-class class=$class" "no lane selection is declared for this class" ;;
-  esac
 
   if [ -z "$paths" ]; then
     printf '%s' "macos=false ui=false bot_instructions=true cargo_linux=false cargo_macos=false cargo_lint=false cargo_windows=false cargo_windows_check=false catalog=false smoke=false shards=[] skipped_suites=[] rust_targets=[] cargo_linux_matrix=null"
