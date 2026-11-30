@@ -13448,6 +13448,78 @@ fn a_hosted_lane_with_an_unreadable_native_observation_is_not_exited() {
     assert_eq!(world.log("close.log").len(), 3);
 }
 
+/// A provider status read alone cannot confirm an exit while the watch
+/// cannot read the lane's handoff record. This also holds for a retry of
+/// a close sent on a previously confirmed exit.
+#[test]
+fn a_failed_native_observation_blocks_a_hosted_exit_and_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    fleet.set_lanes(vec![hosted_lane(
+        dir.path(),
+        "KEN-4",
+        "gh-4",
+        "/remote/KEN-4",
+    )]);
+    let state = fleet.read();
+    let world = HostedWorld::new(dir.path(), &server, &fleet);
+    write_executable(
+        &world.scripts.join(hosted::ORCH_RUNTIME),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+            world.scripts.join("close.log").display()
+        ),
+    );
+    let plant = |handoff| {
+        world.plant_host(&[
+            ("capabilities", ok(VERB_LINE)),
+            ("status --item KEN-4 --harness claude", ok("exited\n")),
+            ("cat --item KEN-4 /remote/KEN-4/.git", answer(2, "")),
+            (
+                "cat --item KEN-4 /remote/KEN-4/tmp/items/KEN-4/workflow-state-KEN-4.json",
+                handoff,
+            ),
+        ]);
+    };
+    let gone = answer(2, "");
+    let failed = json!({"exit": 1, "stderr": "lane-host: ssh-failed\n"});
+    lane_driver!(server, fleet, readers, driver);
+    driver.scripts = world.scripts.clone();
+    for (observation, close_attempts) in [("first exit", 0), ("close retry", 1)] {
+        plant(gone.clone());
+        assert!(lines(&driver.pass(&state)).is_empty());
+        if close_attempts > 0 {
+            assert_eq!(
+                event_lines(&driver.pass(&state)),
+                ["EVENT lane-exited gh-4"]
+            );
+        }
+        assert_eq!(world.log("close.log").len(), close_attempts);
+        plant(failed.clone());
+        let pass = driver.pass(&state);
+        let events = event_lines(&pass);
+        let attempts = world.log("close.log").len();
+        assert!(
+            events
+                .iter()
+                .all(|line| !line.starts_with("EVENT lane-exited "))
+                && attempts == close_attempts,
+            "{observation}: events={events:?} close-attempts={attempts} failure={:?}",
+            pass.failed
+        );
+        let cause = pass.failed.as_deref().expect("the handoff read failed");
+        assert!(
+            cause.starts_with("handoff-read-failed item=KEN-4 "),
+            "{cause}"
+        );
+        assert_eq!(
+            events,
+            [format!("EVENT lane-unreadable gh-4 cause={cause}")]
+        );
+    }
+}
+
 /// A hosted lane with no recorded pane keys its exit row on the empty pane
 /// key, which an absent row must not read as, so the row standing is the
 /// first pass's record: the lane the provider reads exited is `lane-exited`

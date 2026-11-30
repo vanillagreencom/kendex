@@ -1341,36 +1341,74 @@ pub fn observe(pass: &Pass) -> Produced {
         })
         .collect();
     let mut walls = Vec::new();
-    for obs in &observed {
-        let reading = observe_one(obs, pass, &hosts, cap, &mut out);
+    let mut observed_lanes = Vec::new();
+    let mut hosted_exits = Vec::new();
+    for obs in observed {
+        // Provider status can suggest an exit even while the remaining
+        // reads of the native observation fail. Finish those reads before
+        // publishing an exit or allowing its initial close or retry.
+        if obs.state == LaneState::Exited && hosted::host_of(obs.lane) != "local" {
+            hosted_exits.push(obs);
+            continue;
+        }
+        let reading = observe_one(&obs, pass, &hosts, cap, &mut out);
         walls.push(WallObservation {
             item: obs.lane.item.clone(),
             window: obs.lane.window.clone().unwrap_or_default(),
             reading,
         });
+        if !obs.hosted_unreadable() {
+            observed_lanes.push(obs.lane);
+        }
     }
-    let observed_lanes: Vec<&Lane> = observed
-        .iter()
-        .filter(|o| !o.hosted_unreadable())
-        .map(|o| o.lane)
-        .collect();
     hosted::retry_pending_closes(&observed_lanes, pass, &hosts, &mut out);
-    wall_pauses(&walls, pass, &mut out);
     hosted::prepare(pass, &mut out);
     hosted::cloud_stalls(pass, &hosts, &mut out);
+    observe_lane_records(pass, &hosts, &mut out);
+    walls.extend(hosted_exits.iter().map(|obs| WallObservation {
+        item: obs.lane.item.clone(),
+        window: obs.lane.window.clone().unwrap_or_default(),
+        reading: if out.failed.is_some() {
+            WallReading::Unavailable
+        } else {
+            WallReading::Clear
+        },
+    }));
+    wall_pauses(&walls, pass, &mut out);
+    // Failures from the close itself affect its retry, not what this pass
+    // read before it asked for any hosted exit close.
+    let observation_failure = out.failed.clone();
+    for mut obs in hosted_exits {
+        if let Some(cause) = &observation_failure {
+            obs.state = LaneState::Unreadable {
+                cause: cause.clone(),
+            };
+        }
+        observe_one(&obs, pass, &hosts, cap, &mut out);
+        if observation_failure.is_none() {
+            hosted::retry_pending_closes(&[obs.lane], pass, &hosts, &mut out);
+        }
+    }
+    out
+}
+
+fn observe_lane_records(pass: &Pass, hosts: &Hosts, out: &mut Produced) {
     // The close verb can remove a sandbox and settle its lane in this
-    // duty. The file readers below need that record, even if the verb's
-    // reply was lost.
+    // duty. Refresh after the idle and finished-work closes, before asking
+    // the file readers about sandboxes that may have been removed.
     let current;
-    let pass = if in_flight
+    let pass = if pass
+        .fleet
+        .lanes
         .iter()
+        .filter(|lane| lane.status.in_flight())
         .any(|lane| hosts.of(lane).is_ok_and(|caps| caps.files == Files::Verb))
     {
         current = match read_fleet(pass.fleet_path) {
             Ok(fleet) => fleet,
             Err(cause) => {
-                fail(&mut out, format!("fleet-read-failed cause={cause}"));
-                return out;
+                fail(out, format!("fleet-read-failed cause={cause}"));
+                return;
             }
         };
         &Pass {
@@ -1386,15 +1424,14 @@ pub fn observe(pass: &Pass) -> Produced {
         .iter()
         .filter(|lane| lane.status.in_flight())
     {
-        start_stall(lane, pass, &hosts, &mut out);
+        start_stall(lane, pass, hosts, out);
     }
-    lane_long(pass, &hosts, &mut out);
-    handoffs(pass, &hosts, &mut out);
-    model_facts(pass, &hosts, &mut out);
+    lane_long(pass, hosts, out);
+    handoffs(pass, hosts, out);
+    model_facts(pass, hosts, out);
     if let Some(session) = pass.session {
-        strays(session, pass, &mut out);
+        strays(session, pass, out);
     }
-    out
 }
 
 /// The lane record's own wall: the observations handed to the
