@@ -1236,7 +1236,8 @@ cargo_job_reads() {
     }
     bun && /^          bun-version-file: / { print "setup", $2, crate }
     /^        run: / {
-      block=($2 ~ /^[|>][-+]?$/)
+      scalar=($2 ~ /^&/ ? $3 : $2)
+      block=(scalar ~ /^[|>][-+]?$/)
       if (!block) command=substr($0, 14)
     }
     block && /^          [^ ]/ { command=substr($0, 11) }
