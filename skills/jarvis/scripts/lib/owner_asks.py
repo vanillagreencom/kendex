@@ -406,10 +406,11 @@ class Sources:
 
     def reread(self, mailbox):
         """MAILBOX, an entry of a complete collection, read again alone; None
-        where its destination or registration no longer holds it, as a
-        complete read would omit it. A read of the root alone cannot tell
-        whether the home resolves to the same mailbox, so the collection's
-        own flag stands."""
+        where no declared destination's registration resolves to its root.
+        None decides no membership: a checkout moved to a new registered
+        path keeps its asks under their origin. A read of the root alone
+        cannot tell whether the home resolves to the same mailbox, so the
+        collection's own flag stands."""
         target = self.declared(mailbox["destination"])
         record = None if target is None else self.located(target, mailbox["root"])
         return None if record is None else self.shaped(target, record, mailbox["own"])
@@ -992,8 +993,10 @@ class OwnerAsks:
         root can outlast the action's deadline. The revision covers every row,
         so the row's own mailbox, read again twice alike, replaces its entry
         in the last collection, which keeps its time: no other mailbox was
-        read again. Without a saved collection holding the row, every source
-        is read."""
+        read again. Without a saved collection holding the row, or where no
+        registration resolves to the row's root any more, every source is
+        read: only a complete read decides membership, and current() drops
+        the action records of every row it lacks."""
         saved = self.saved(state)
         if saved is not None:
             mailboxes = saved["source"]["mailboxes"]
@@ -1002,8 +1005,8 @@ class OwnerAsks:
                           and (mailbox["destination"], mailbox["root"]) == (route["destination"], route["root"])), None)
             if index is not None:
                 mailbox = matching(lambda: self.sources.reread(mailboxes[index]))
-                current = [] if mailbox is None else [mailbox]
-                return saved["at"], dict(saved["source"], mailboxes=mailboxes[:index] + current + mailboxes[index + 1:])
+                if mailbox is not None:
+                    return saved["at"], dict(saved["source"], mailboxes=mailboxes[:index] + [mailbox] + mailboxes[index + 1:])
         return self.clock(), matching(lambda: self.sources.collect(state["requests"].values()))
 
     def receipt(self, request, kind, state, cause=""):
