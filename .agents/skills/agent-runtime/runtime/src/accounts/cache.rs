@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::usage::{ROUNDING_STEP, Rounding, parse_body, same_reset, utc_resets};
-use super::{MODEL, SESSION, WINDOWS};
+use super::{MODEL, PLAN_ENDED, SESSION, WINDOWS};
 use crate::harness::Harness;
 
 /// How long a refused endpoint is left alone when its answer named no
@@ -86,6 +86,9 @@ pub struct Record {
     pub sample_claims: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
+    /// A confirmed plan end outlives the endpoint's retry window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_end: Option<String>,
     /// The latest fall, kept across later figures: `prior` shows a fall for
     /// one fetch only, and the wall it ends stands until it is read.
     #[serde(rename = "drop", default, skip_serializing_if = "Option::is_none")]
@@ -109,8 +112,17 @@ impl Record {
             rated_from: None,
             sample_claims: 1,
             refusal: None,
+            plan_end: None,
             fall: None,
         }
+    }
+
+    pub(super) fn plan_end(&self) -> Option<&str> {
+        self.refusal
+            .as_ref()
+            .filter(|refusal| refusal.status == PLAN_ENDED)
+            .map(|refusal| refusal.detail.as_str())
+            .or(self.plan_end.as_deref())
     }
 
     /// The stamp of the figure the record holds: its own where it stands
@@ -190,7 +202,7 @@ pub(super) struct Key<'a> {
 }
 
 impl<'a> Key<'a> {
-    fn stored(harness: &'a str, dir: &'a str) -> Self {
+    pub(super) fn stored(harness: &'a str, dir: &'a str) -> Self {
         Self {
             harness,
             dir,
@@ -343,6 +355,17 @@ pub fn write_figure(
 
 pub(super) fn write_figure_as(path: &Path, key: Key<'_>, usage: Value, now: u64) -> Record {
     let existing = key.read(path);
+    let plan_end = existing
+        .as_ref()
+        .and_then(Record::plan_end)
+        .filter(|_| {
+            let buckets = parse_body(Harness::Claude, &usage, Rounding::Unrounded);
+            !WINDOWS
+                .iter()
+                .chain([&SESSION])
+                .any(|window| buckets[window.field].is_number())
+        })
+        .map(str::to_owned);
     let held = existing.as_ref().and_then(Record::held_fall);
     let (displaced, anchor, rated_from) = existing.map_or((None, None, None), |r| {
         let at = r.figure_at();
@@ -369,6 +392,7 @@ pub(super) fn write_figure_as(path: &Path, key: Key<'_>, usage: Value, now: u64)
         prior,
         rated_from,
         fall,
+        plan_end,
         ..Record::empty(key, now)
     };
     let _ = replace(path, &record);
@@ -464,9 +488,8 @@ fn step(harness: &str, anchor: &Value, later: &Value) -> Step {
 
 /// Write a refusal over the account's record at `now`, keeping the figure
 /// the record held under its own stamp beside it, with its fall, so a
-/// usage 429 is answered from it. A `plan_ended` refusal keeps none: a
-/// figure from before the plan ended would hand out an account that admits
-/// no launch.
+/// usage 429 is answered from it. A confirmed end invalidates older
+/// figures and remains evidence when the endpoint refuses again.
 /// `Ok(())` where the record stands, else the cause: every caller on the
 /// host then posts again each pass.
 #[allow(
@@ -490,9 +513,13 @@ pub(super) fn write_refusal_keeping(
     now: u64,
     keep: bool,
 ) -> Result<(), String> {
-    let kept = (keep && refusal.status != "plan_ended")
-        .then(|| key.read(path))
-        .flatten()
+    let existing = key.read(path);
+    let plan_end = existing
+        .as_ref()
+        .and_then(Record::plan_end)
+        .map(str::to_owned);
+    let kept = existing
+        .filter(|_| keep && refusal.status != PLAN_ENDED && plan_end.is_none())
         .and_then(|r| {
             Some((
                 r.figure_at()?,
@@ -514,6 +541,7 @@ pub(super) fn write_refusal_keeping(
         prior,
         rated_from,
         refusal: Some(refusal),
+        plan_end,
         fall,
         ..Record::empty(key, now)
     };

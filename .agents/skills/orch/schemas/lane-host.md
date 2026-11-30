@@ -356,12 +356,13 @@ The account listing asks `accounts` under `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S` ([
 - A `harness=claude` row with no `session-5h-pct` whose `model-pct` has no `model-label` states its 5-hour window there, with `model-resets` its reset. Fleet's line takes that form until it names the window.
 - Each placement decision asks `accounts` once per provider for current occupancy. The roster and usage-only reads can serve the cached response.
 - The judge charges the larger of `lanes` and the local count from fleet state and recorded workers. Extra provider lanes have no start time and spend after the usage sample for projection. A missing or unread count leaves the local count in place and the pick record says `cross_repo_lanes: unread`.
-- An explicit local placement uses the local account's usage and admission. It reads the configured provider's occupancy for that same account when available.
+- An explicit local placement uses the local account's usage. It carries the configured provider's occupancy and any confirmed plan end for that same account when available.
 - A replacement leaves out the incumbent from the provider total only when the same host reports a current count for its recorded account and confirms the incumbent runs.
 - When a local launch or running controller's account check measures a declared Claude token, that token's windows and refusals govern that account. The provider's account-wide words still apply.
 - For each remaining local and provider pair, the provider's 5-hour window, with its reset and observation age, stands over the chosen reading when it is fuller and its reset is ahead.
 - When a Claude pick specifies a model and compares paired usage rows, a provider reading with no window for that model yields to an `ok` local figure with any model window. If the measured provider's shared windows stand instead, the record carries `scope: unread`. A lone provider row keeps its usage record as read.
-- Only `ok` and `rate_limited` rows are measured. A row whose usage read backs off says `rate_limited`, with its last reading's percentages while that reading is fresh. Any other `status` word leaves the account unmeasured.
+- Only `ok` and `rate_limited` rows can carry measured usage. A row whose usage read backs off says `rate_limited`, with its last reading's percentages while that reading is fresh.
+- A `plan_ended` row bars a pick without a reset. A provider's confirmed end applies even when the pick uses local usage. A later provider answer clears that provider's recorded end when the same account answers successfully with usage.
 - A `detail` starting `api-credit-` marks a Pi row as an API grant.
 - A Pi API grant sits on a `harness=pi` row with no `monthly-pct`: all four fields together, dollars as non-negative decimals with at most two places, a limit above zero, the expiry a timestamp.
 - A Codex credit sits on a `harness=codex` row: all four fields together, the balance a non-negative decimal, each flag `1` or `0`.

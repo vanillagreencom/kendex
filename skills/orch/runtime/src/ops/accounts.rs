@@ -133,8 +133,8 @@ impl Reads {
     }
 }
 
-/// Which facts the route needs from the provider. A local lane already
-/// has a usage and admission authority. Its occupancy lookup is advisory.
+/// Which facts the route needs from the provider. A local lane uses its
+/// own usage. A provider read also supplies any confirmed plan end.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProviderRead {
     Usage,
@@ -161,8 +161,8 @@ fn provider_source<'a>(
     }
 }
 
-/// An overseer's local-usage pick still needs the provider's admission
-/// facts. Explicit local lane placements read only its occupancy.
+/// An overseer's local-usage pick needs the provider's admission facts.
+/// Local lane placements also read its occupancy and confirmed plan ends.
 fn roster_naming(
     env: &Env,
     provider: &ProviderSettings,
@@ -312,7 +312,15 @@ fn accounts_answer(
             }
             Err(e) => Err(format!("host-accounts-unreadable host={host} cause={e}")),
         };
-        if let Ok((status, rows)) = &answer {
+        answer.map(|(status, rows)| {
+            let previous = cache::read(&path, "lane-host", host);
+            let prior_rows = previous
+                .as_ref()
+                .and_then(|record| record.usage.as_ref())
+                .and_then(|usage| usage.get("rows"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let rows = batch::retain_plan_ends(prior_rows, rows);
             cache::write_figure(
                 &path,
                 "lane-host",
@@ -320,11 +328,11 @@ fn accounts_answer(
                 json!({"status": status, "rows": rows}),
                 ctx.now,
             );
-        }
-        answer.map(|(status, rows)| AccountsAnswer {
-            status,
-            rows,
-            fresh_at: (status == 0).then_some(ctx.now),
+            AccountsAnswer {
+                status,
+                rows,
+                fresh_at: (status == 0).then_some(ctx.now),
+            }
         })
     });
     if let Some(notice) = notice {
@@ -345,9 +353,11 @@ fn provider_rows(
     match answer {
         // The provider's exit 2: it holds no accounts, said beside the
         // rows so an empty listing is never read as an unread one.
-        Ok(AccountsAnswer { status: 2, .. }) => {
+        Ok(AccountsAnswer {
+            status: 2, rows, ..
+        }) => {
             ctx.notes.push(format!("host-accounts-absent host={host}"));
-            (Vec::new(), None)
+            (batch::host_words(ctx, &rows, host_pool), None)
         }
         Ok(answer) => {
             let rows = match mode {
