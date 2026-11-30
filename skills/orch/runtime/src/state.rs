@@ -928,23 +928,50 @@ impl Lane {
         }
     }
 
-    /// Whether no session has run under the record, and the sandbox a
-    /// close settles is one the record's own launches asked for
-    /// ([`UNSTARTED`]).
-    pub fn unstarted(&self) -> bool {
-        self.extra.get(UNSTARTED).and_then(Value::as_bool) == Some(true)
+    /// The record's [`UNSTARTED`] mark: no session has run under it. A
+    /// mark that does not read is none, so its close reads the box.
+    pub fn unstarted(&self) -> Option<Unstarted> {
+        serde_json::from_value(self.extra.get(UNSTARTED)?.clone()).ok()
     }
 
-    /// Whether the lane is a `stopped` record no session has run under
-    /// ([`Self::unstarted`]): its launches failed before any harness
-    /// started, so no session wrote a box, and the provider's close settles
-    /// its sandbox. The mark, not the record's `mail_root` or `running_at`,
-    /// says so: a confirmed launch whose host named no root also leaves
-    /// `mail_root` null, and every launch's preparation empties
-    /// `running_at`.
+    /// Whether the lane is a `stopped` record no session has run under,
+    /// whose last launch's provider acknowledged the sandbox the close
+    /// settles, on the host and for the repository the record still names
+    /// ([`Unstarted::sandbox`]). No session wrote a box, so a close reads
+    /// none and the provider's close settles the sandbox. The mark, not
+    /// the record's `mail_root` or `running_at`, says so: a confirmed launch
+    /// whose host named no root also leaves `mail_root` null, and every
+    /// launch's preparation empties `running_at`.
     pub fn launch_unstarted(&self) -> bool {
-        self.status == LaneStatus::Stopped && self.unstarted()
+        self.status == LaneStatus::Stopped
+            && self
+                .unstarted()
+                .and_then(|mark| mark.sandbox)
+                .is_some_and(|own| {
+                    self.host.as_deref() == Some(own.host.as_str()) && self.repo == own.repo
+                })
     }
+}
+
+/// A record's [`UNSTARTED`] mark, `{"sandbox": null}` or
+/// `{"sandbox": {"host", "repo"}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unstarted {
+    /// The sandbox the record's last launch had its provider acknowledge:
+    /// its `create`, asked for the item and the repository, answered `0`
+    /// or an accepted preparation ([`SANDBOX_CREATED`]). None where no
+    /// answer proved one: a failure before any create, a call refused at
+    /// the bound, or a refusal such as `item-owned` or `repo-mismatch`. The
+    /// sandbox the provider lists may then be another session's.
+    pub sandbox: Option<OwnSandbox>,
+}
+
+/// The provider and the repository a launch's acknowledged sandbox was
+/// asked on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnSandbox {
+    pub host: String,
+    pub repo: Option<String>,
 }
 
 /// What a close reads of a hosted lane's box before the provider's close
@@ -1031,19 +1058,22 @@ pub const HOST_ABSENT: &str = "host-absent";
 pub const SANDBOX: &str = "sandbox";
 pub const STANDING: &str = "standing";
 
-/// The lane field `true` where no session has run under a hosted record
-/// and the sandbox a close settles is one the record's own launches asked
-/// for. A first hosted launch writes it, a relaunch's preparation keeps it,
-/// and a confirmed launch removes it. A failed launch keeps it only where
-/// its effect reports [`HARNESS_UNSTARTED`], and then empties the pending
-/// `mail_root`; any other failure removes it.
+/// The lane field marking a hosted record no session has run under
+/// ([`Unstarted`]). A first hosted launch writes it with no sandbox, and a
+/// relaunch's preparation keeps it with none. A failed launch over a
+/// record that carries it, whose outcome reports [`HARNESS_UNSTARTED`],
+/// writes it again, naming the sandbox its provider acknowledged, if any,
+/// and empties the pending `mail_root` where it names one. A confirmed
+/// launch and any other failed launch remove it.
 pub const UNSTARTED: &str = "unstarted";
 
-/// The launch outcome's member `true` where a hosted launch failed before it
-/// asked for its harness's start, on no answer that names another holder of
-/// the item (`item-owned`, `host-create-busy`). A launch held with a step's
-/// answer lost, which a close settles `failed`, carries none.
+/// The launch outcome's member where a hosted launch failed before it
+/// asked for its harness's start: [`SANDBOX_CREATED`] where its provider
+/// acknowledged its `create`, else [`SANDBOX_UNPROVED`]. A launch held with
+/// a step's answer lost, which a close settles `failed`, carries none.
 pub const HARNESS_UNSTARTED: &str = "harness_unstarted";
+pub const SANDBOX_CREATED: &str = "sandbox-created";
+pub const SANDBOX_UNPROVED: &str = "sandbox-unproved";
 
 /// The lane field holding the wait a park asked for whose sandbox stop has
 /// not confirmed: a stopped lane whose sandbox stands because its park

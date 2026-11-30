@@ -122,8 +122,9 @@ A kept branch holds no other part of the close. `result.observation.branches_com
 A hosted lane's box is read from its host before the provider's close takes its sandbox:
 
 - A park reads no box, and neither does a close of a parked record, of one that owes a park, or of a relaunch from a park that failed before its sandbox came back.
-- A close of a `stopped` record that no session has run under ([workflow-state.md](../schemas/workflow-state.md) `unstarted`) reads no box, and the provider's close ends any sandbox it still lists. Its launches failed before any harness started.
-- A close reads the box of a record a session has run under, through a relaunch or a launch over a `done` record too. It also reads the box after a create refused `item-owned` or `host-create-busy`, or after a launch held with a step's answer lost (`host-create-unknown`). The box answers `root-pending` while the provider lists the sandbox.
+- A close reads no box for a `stopped` record that no session has run under and whose last launch's provider acknowledged its sandbox ([workflow-state.md](../schemas/workflow-state.md) `unstarted`). The provider answered that launch's `create` or accepted its preparation, and the launch then failed before it asked for its harness's start. The provider's close ends that sandbox.
+- Apart from the closes above, a close reads the box. That includes a record a session has run under, and a launch whose failure proved no sandbox its own: a failure before any create, a call refused at the bound, a create refused outright, `item-owned`, `host-create-busy` or `repo-mismatch`, and a launch held with a step's answer lost (`host-create-unknown`).
+- Where the record's last launch did not confirm, its root is still the pending checkout: the box answers `root-pending`, and a sandbox the provider still lists refuses the close.
 - `result.observation.mail` holds what the watch had not yet announced: `envelopes`, each with its `id`, `kind`, `text` and `options`, and the box's `count` and `first` id, which the watch's cursor moves to.
 - Handle each envelope as its `lane-notice` or `lane-question` line ([oversee-events.md § Event kinds](oversee-events.md#event-kinds)).
 - The watch says the mail of the closes it makes as those lines and moves its cursor past them. A close you ask moves no cursor, so asking it again can show the same envelopes.

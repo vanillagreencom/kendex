@@ -33,7 +33,10 @@ use crate::marker;
 use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
 use crate::settings::{LaneOutput, Settings};
-use crate::state::{self, HARNESS_UNSTARTED, Lane, LaneMembers, SANDBOX, STANDING};
+use crate::state::{
+    self, HARNESS_UNSTARTED, Lane, LaneMembers, SANDBOX, SANDBOX_CREATED, SANDBOX_UNPROVED,
+    STANDING,
+};
 use crate::watch::hosted::{self, Launch, PaneKind, ParkKind};
 use agent_runtime::effects::prepare::{
     Kept, Spec, Unready, accountless_kept, build_launch, build_runtimes, check_directory,
@@ -956,8 +959,13 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
             if sandbox.stands {
                 outcome.annotate(SANDBOX, json!(STANDING));
             }
-            if sandbox.unstarted && outcome.failed() {
-                outcome.annotate(HARNESS_UNSTARTED, json!(true));
+            if !sandbox.harness_asked && outcome.failed() {
+                let sandbox = if sandbox.created {
+                    SANDBOX_CREATED
+                } else {
+                    SANDBOX_UNPROVED
+                };
+                outcome.annotate(HARNESS_UNSTARTED, json!(sandbox));
             }
             if !sandbox.notices.lines.is_empty() {
                 outcome.annotate(CREATE_STDERR, json!(sandbox.notices.lines));
@@ -1283,11 +1291,14 @@ struct HostSandbox {
     /// The lane's start answered the item unknown: no kept disk was there
     /// to resume, and the create made a fresh sandbox.
     absent: bool,
-    /// No harness's start has been asked, and no answer named another
-    /// holder of the item: a failure now leaves only a sandbox the lane's
-    /// own launch asked for, with no session in it
+    /// The provider acknowledged this launch's `create`, asked for this
+    /// item and repository: it answered or accepted a preparation. A
+    /// `start` is no such proof, since it names the item alone.
+    created: bool,
+    /// The harness's start was asked, through the window or the provider:
+    /// a session may have run. A failure before it ran none
     /// ([`state::HARNESS_UNSTARTED`]).
-    unstarted: bool,
+    harness_asked: bool,
 }
 
 /// A hosted lane: the provider's `create` (and `wait`), the launch record
@@ -1308,7 +1319,6 @@ fn hosted_launch(
     let failed = |operation: Operation, cause: &str| {
         Ok(operation.settle(Word::Failed, json!({"cause": cause})))
     };
-    sandbox.unstarted = true;
     let scripts = scripts_dir(run.settings);
     let caps = match hosted::capabilities(&scripts, provider) {
         Ok(caps) => caps,
@@ -1410,7 +1420,8 @@ fn hosted_launch(
     let mut created = hosted::create(
         &scripts, provider, &r.item, repo, &r.harness, account, relaunch,
     );
-    sandbox.stands |= created.is_ok();
+    sandbox.created = created.is_ok();
+    sandbox.stands |= sandbox.created;
     if let Ok(made) = &mut created {
         sandbox.notices = std::mem::take(&mut made.notices);
     }
@@ -1424,10 +1435,7 @@ fn hosted_launch(
     }
     let created = match created {
         Ok(created) => created,
-        Err(hosted::Asked::Failed(cause)) => {
-            sandbox.unstarted = !held_elsewhere(&cause);
-            return failed(operation, &cause);
-        }
+        Err(hosted::Asked::Failed(cause)) => return failed(operation, &cause),
         // The provider may hold the item: the launch stays held, and keeps
         // its slot, until a close supersedes it and confirms the sandbox
         // gone.
@@ -1541,7 +1549,7 @@ fn hosted_launch(
     // A hosted lane's sessions live on its host and bind nothing here, so
     // every hosted launch starts the harness fresh and the context
     // continues through the handoff record.
-    sandbox.unstarted = false;
+    sandbox.harness_asked = true;
     let mut outcome = match client {
         Client::Window => {
             let target = Target::new(&run.settings.engine.harness_binaries, harness)?;
@@ -1582,18 +1590,6 @@ fn hosted_launch(
         outcome.annotate(COPILOT_MODEL_LIST_UNAVAILABLE, json!(cause));
     }
     Ok(outcome)
-}
-
-/// Whether a create's refusal names another holder of the item, by the
-/// leading key `hosted::create` writes: `item-owned`, a sandbox another
-/// session owns, or `host-create-busy`, the provider's lock another
-/// lifecycle call holds. The sandbox a close would settle may be that
-/// holder's, so the lane keeps its box read.
-fn held_elsewhere(cause: &str) -> bool {
-    matches!(
-        cause.split_whitespace().next(),
-        Some("item-owned" | "host-create-busy")
-    )
 }
 
 /// The launch record on the host, verified rather than trusted: the
