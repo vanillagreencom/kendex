@@ -91,6 +91,13 @@ class RenderError(BotInstructionsError):
     key = "render"
 
 
+class OutputModeRequired(InputError):
+    """A configured repository needs the launcher's explicit output mode."""
+
+    key = "setting"
+    subject = "GITHUB_STANDARD_BOT_REVIEW"
+
+
 class Finding(BotInstructionsError):
     """One validator rejection.
 

@@ -145,7 +145,6 @@ fi
 repo=.
 preview=false
 staged=false
-json=false
 spec=''
 args=("$verb")
 while [ "$#" -gt 0 ]; do
@@ -166,7 +165,6 @@ while [ "$#" -gt 0 ]; do
       preview=true; args+=("$1"); shift ;;
     --json)
       [ "$verb" = check ] || fail usage --json 'Only check accepts --json.'
-      json=true
       args+=("$1"); shift ;;
     --spec)
       [ "$verb" = check ] || fail usage --spec 'Only check accepts --spec.'
@@ -208,31 +206,22 @@ if [ "$staged" = true ]; then
   trap 'rm -rf -- "$staged_settings"' EXIT
   rg_settings_index_sources "$staged_settings" || exit 2
 fi
-# No arming record clones, so the committed setting is the adoption mark
-# check reads. It has no default: check takes an unset value as not adopted
-# and every write refuses it, so each write is one check judges.
+# A trusted check reads public settings from the checked checkout without
+# using it as the launch directory. Ordinary and staged reads keep their layers.
 if [ -n "$spec" ] && [ "$staged" = false ]; then
-  rg_settings_nested_source="$repo/$rg_settings_nested_source"
-  rg_settings_root_source="$repo/$rg_settings_root_source"
-  if [ -n "${REVIEW_GATE_SETTINGS_FILE:-}" ]; then
-    REVIEW_GATE_SETTINGS_FILE="$(in_directory "$repo" "$REVIEW_GATE_SETTINGS_FILE")"
-  fi
-  private="$(rg_private_file)" || exit 2
-  review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '' "$(in_directory "$repo" "$private")")" || exit 2
+  review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '' '' 0 "$repo")" || exit 2
 else
   review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '')" || exit 2
 fi
 case "$verb:$review" in
-  *:off) output=local ;;
-  *:on) output=full ;;
+  *:off) mode=(--output local) ;;
+  *:on) mode=(--output full) ;;
   check:)
     printf '%s\n' 'github-repository-settings: not-adopted=unset' \
       'Set GITHUB_STANDARD_BOT_REVIEW to adopt review-file checks.' >&2
-    if [ "$json" = true ]; then
-      printf '%s\n' '{"version":1,"paths":[]}'
-    fi
     exit 0
     ;;
+  render:|setup-install:) mode=(--require-output-mode) ;;
   *) fail setting GITHUB_STANDARD_BOT_REVIEW 'Choose off or on.' ;;
 esac
 # Core uses this installer for setup, ordinary render and one-run refresh.
@@ -240,9 +229,9 @@ esac
 [ "$verb" != setup-install ] || args[0]=render
 if [ "$verb" = adopt ] && [ "$preview" = false ]; then
   status=0
-  "$library" adopt --dry-run --repo "$PWD" --output "$output" || status=$?
+  "$library" adopt --dry-run --repo "$PWD" "${mode[@]}" || status=$?
   [ "$status" -le 1 ] || exit "$status"
 fi
 status=0
-"$library" "${args[@]}" --repo "$repo" --output "$output" || status=$?
+"$library" "${args[@]}" --repo "$repo" "${mode[@]}" || status=$?
 exit "$status"

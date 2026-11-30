@@ -166,7 +166,7 @@ def checking(root):
 
 def assert_not_adopted(result):
     assert result.returncode == 0, result
-    assert json.loads(result.stdout) == {"version": 1, "paths": []}, result
+    assert result.stdout == "", result
     # Command callers consume these diagnostic records, not the English line.
     assert result.stderr.splitlines()[0] == "github-repository-settings: not-adopted=unset", result
     assert "bot-instructions:" not in result.stderr, result
@@ -193,6 +193,23 @@ def adoption(root):
             else:
                 assert result.returncode == status, (review, result)
             assert snapshot(root) == before
+
+    # The supplied spec uses the checked project's public settings. Private
+    # and explicit-source values in the fixture cannot choose its mode.
+    (root / "kendex.settings.toml").write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\n'
+                                               'KENDEX_ENV_FILE = "private.env"\n')
+    (root / "private.env").write_text("GITHUB_STANDARD_BOT_REVIEW=\n")
+    (root / "override.toml").write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = ""\n')
+    spec = str(launcher(root).parent.parent)
+    result = invoke(root, "check", "--spec", spec, "--json", setting=None,
+                    extra_env={"REVIEW_GATE_SETTINGS_FILE": "override.toml"})
+    assert result.returncode == 1 and "drift:" in result.stderr, result
+    nested = root / ".kendex"
+    nested.mkdir(exist_ok=True)
+    (nested / "settings.toml").symlink_to("../override.toml")
+    result = invoke(root, "check", "--spec", spec, "--json", setting=None)
+    assert result.returncode == 2 and result.stdout == "", result
+    assert result.stderr.startswith("review-gate-error=settings-containment "), result
 
 
 def staged(root):

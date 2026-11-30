@@ -58,12 +58,12 @@ Render and check review files using the shared doctrine below and the repository
 
 ## Setup
 
-1. Choose `off` or `on` for `GITHUB_STANDARD_BOT_REVIEW` in the `[env]` table of `kendex.settings.toml` at the repository root. `off` selects the library's local output, and `on` selects its full output and the bots the manifest enables. It has no default: `adopt`, `render` and setup refuse while it is empty or absent.
+1. Choose `off` or `on` for `GITHUB_STANDARD_BOT_REVIEW` in the `[env]` table of `kendex.settings.toml` at the repository root. `off` selects the library's local output, and `on` selects its full output and the bots the manifest enables. Adoption and rendering configured review files require an explicit mode. An unconfigured repository with no marked review files can refresh without a mode.
 2. Use Set up on this package's desktop page, or run the `kendex add` or `kendex apply` that installs this package with `--allow-repo-effects`, with kendex 1.25.0 or later.
 
 - Local output requires the manifest's `codex` flag and an installed copy of this package inside the checkout.
 - The [settings example](kendex.settings.toml.example) declares the setting.
-- When `GITHUB_STANDARD_BOT_REVIEW` is empty or absent, `check` reports not adopted and exits 0 without judging review files.
+- When `GITHUB_STANDARD_BOT_REVIEW` is empty or absent, `check` reports not adopted and exits 0 without a comparison report. A completed comparison can report an empty set of whole files.
 - This package installs no hosted CI.
 - Core selects one owner and never falls back from an unarmed new owner, with one exception. If this package is installed only as another package's dependency, an installed bot-instructions stays the owner until this package's setup runs here or in the main checkout.
 

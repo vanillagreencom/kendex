@@ -16,8 +16,8 @@ import os
 
 from .constants import CODERABBIT_SCHEMA_PATH
 from . import manifest
-from .errors import (Finding, InputError, ManifestError, SourceUnavailable, SpecError,
-                     Unconfigured, ValidationFailed)
+from .errors import (Finding, InputError, ManifestError, OutputModeRequired, SourceUnavailable,
+                     SpecError, Unconfigured, ValidationFailed)
 from . import config as config_mod
 from . import model as model_mod
 from . import render as render_mod
@@ -84,7 +84,7 @@ class Context:
         config_path = resolved.chosen
         if "bot-instructions" not in resolved.data:
             # `validators.md` § `orphan`, the no-table case.
-            self.build = render_mod.Build(None, {}, {}, None, output_mode)
+            self.build = render_mod.Build(None, {}, {}, None, output_mode or "full")
             stranded = vr.unconfigured_orphans(tree, config_path, self.build.remote)
             if stranded:
                 raise ValidationFailed(stranded)
@@ -93,6 +93,8 @@ class Context:
             # adopt still needs a configured set to take ownership of.
             self.config = Unconfigured(config_path)
             return
+        if output_mode is None:
+            raise OutputModeRequired("Choose off or on.")
         with _as_finding("toml-schema", config_path):
             self.config = config_mod.parse(
                 resolved.data.get("bot-instructions"), f"{config_path} [bot-instructions]"

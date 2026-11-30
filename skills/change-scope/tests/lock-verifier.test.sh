@@ -82,9 +82,10 @@ commit_paths "$repo" "a consumer recording one hook" .agents/skills/orch/SKILL.m
 base="$(git -C "$repo" rev-parse HEAD)"
 
 # label | lock kendex (unset, lock, unversioned, not-executable) | changes
-# | class line | verifier calls | proof capability (legacy, bot, none)
+# | class line | verifier calls | proof capability (legacy, bot, none) | layout
+plant_layout "$SANDBOX/standalone" >/dev/null
 rows=0
-while IFS='|' read -r label lock changes want calls proof; do
+while IFS='|' read -r label lock changes want calls proof layout; do
   rows=$((rows + 1))
   git -C "$repo" checkout -q -B case "$base"
   for change in $changes; do
@@ -105,7 +106,9 @@ while IFS='|' read -r label lock changes want calls proof; do
     not-executable) lock_env=(env HARNESS_CI_LOCK_KENDEX="$not_executable") ;;
     *) echo "lock-verifier: unknown lock kendex $lock" >&2; exit 1 ;;
   esac
-  err="$(PATH="$PINNED_PATH" "${lock_env[@]}" "$CHANGE_SCOPE" --repo "$repo" \
+  classifier=$CHANGE_SCOPE
+  [ "$layout" != standalone ] || classifier="$SANDBOX/standalone/change-scope/scripts/change-scope"
+  err="$(PATH="$PINNED_PATH" "${lock_env[@]}" "$classifier" --repo "$repo" \
     --event pull_request --base "$base" --head HEAD 2>&1 >/dev/null)"
   assert_eq "$label" "$want" "$(printf '%s\n' "$err" | sed -n 's/^class: //p')"
   assert_eq "$label: verifiers run" "$calls" "$(paste -sd' ' - <"$VERIFIER_CALLS")"
@@ -121,6 +124,7 @@ while IFS='|' read -r label lock changes want calls proof; do
   assert_eq "$label: proof arguments" "$want_args" "$(paste -sd' ' - <"$VERIFIER_ARGS")"
 done <<'CASES'
 a record in a shape the pinned release does not know is a render under the lock kendex|lock|record|class=render measured=true cause=renders-match-their-sources|lock|bot
+a standalone classifier keeps non-bot render proof under a verifier that advertises bot checks|lock|record|class=render measured=true cause=renders-match-their-sources|lock|legacy|standalone
 the same record is refused by the pinned release, named with its version|unset|record|class=standard measured=false cause=verify-refused verifier=path version=1.2.0|pinned|legacy
 a render beside the record runs the pinned release though the lock kendex is set|lock|record skill|class=standard measured=false cause=verify-refused verifier=path version=1.2.0|pinned|legacy
 a render with no record change runs the pinned release though the lock kendex is set|lock|skill|class=render measured=true cause=renders-match-their-sources|pinned|legacy
@@ -157,9 +161,9 @@ assert_eq "and ran the pinned release alone" pinned "$(paste -sd' ' - <"$VERIFIE
 
 # Must-fail control: probing the release's help drops the supported option
 # from the rolling lock verifier's proof, despite selecting that verifier.
-help_line='  if verify_help="$("$verifier" verify --help 2>/dev/null </dev/null)" &&'
+help_line='    verify_help="$("$verifier" verify --help 2>/dev/null </dev/null)" &&'
 wrong_help="$(mutant wrong-help change-scope "$help_line" \
-  '  if verify_help="$(kendex verify --help 2>/dev/null </dev/null)" &&')"
+  '    verify_help="$(kendex verify --help 2>/dev/null </dev/null)" &&')"
 : >"$VERIFIER_CALLS"
 : >"$VERIFIER_ARGS"
 PATH="$PINNED_PATH" HARNESS_CI_LOCK_KENDEX="$LOCK_KENDEX" "$wrong_help" \

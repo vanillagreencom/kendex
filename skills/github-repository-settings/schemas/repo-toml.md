@@ -173,14 +173,14 @@ Turning a capability off renders none of its files, and the next `render` remove
 - `validators.md` § `orphan` carries both halves.
 - A file at one of those paths that this package never wrote is the repo's own and is not judged; `adopt` makes one managed, with the capability on.
 
-Retiring every capability, as removing the package does, keeps that order whole:
+To disable every capability while keeping the package installed:
 
 1. Delete every `[[bot-instructions.surface]]` entry first, since a surface set with every route false is refused.
 2. Delete the region's body.
 3. Set every flag false.
 4. Render.
 
-The table itself stays until the package is gone, because a render with no `[bot-instructions]` table removes nothing; `validators.md` § `orphan` says what it reports instead.
+Keep the table through the cleanup render. A render without it removes nothing. See [validators.md § `orphan`](validators.md#orphan) for what it reports, and [Takeover and removal](../SKILL.md#takeover-and-removal) for package removal and the armed predecessor exception.
 
 ### `[bot-instructions.cadence]`
 

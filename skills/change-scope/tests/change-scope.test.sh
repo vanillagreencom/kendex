@@ -2650,6 +2650,20 @@ TOML
         "$(jq '[.rows[] | select(.kind == "bot-instructions")] |
           length == 1 and .[0].state == "failed" and (.[0].positions | length) == 0' \
           "$SANDBOX/bot-verify.json")"
+      if [ "$owner" = github-repository-settings ]; then
+        printf '[env]\nGITHUB_STANDARD_BOT_REVIEW = ""\n' >"$bot_consumer/kendex.settings.toml"
+        verify_bot
+        assert_eq "trusted verify leaves unset review mode uncompared" 0 \
+          "$(jq '[.rows[] | select(.kind == "bot-instructions")] | length' "$SANDBOX/bot-verify.json")"
+
+        printf '[env]\nGITHUB_STANDARD_BOT_REVIEW = "off"\n' >"$bot_consumer/kendex.settings.toml"
+        kendex_here "$bot_consumer" bot-instructions-render
+        verify_bot
+        assert_eq "trusted verify reports a completed local comparison with no whole files" true \
+          "$(jq '[.rows[] | select(.kind == "bot-instructions")] |
+              length == 1 and .[0].state == "ok" and (.[0].positions | length) == 0' \
+              "$SANDBOX/bot-verify.json")"
+      fi
     fi
   done
 

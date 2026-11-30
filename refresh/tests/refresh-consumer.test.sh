@@ -2784,6 +2784,10 @@ EDIT
 # The bot-instructions check the consumer runs, over the tree the run pushed.
 pushed_check() {
   local head
+  if [ "$RC" -ne 0 ] || ! grep -qxF 'refresh-state=pushed pr=1 class=render' <<<"$OUT"; then
+    printf '%s\n' "$OUT" >&2
+    return 2
+  fi
   if ! head="$(git --git-dir="$LEASE_REMOTE" rev-parse refs/heads/kendex/refresh)"; then
     printf '%s\n' "$OUT" >&2
     return 2
@@ -2809,7 +2813,13 @@ for mutation in none unrendered; do
       [ ! -e "$(git -C "$repo" rev-parse --absolute-git-dir)/kendex/armed" ]; then rendered=yes; fi
   case "$mutation:$rendered" in
     none:yes) ok 'a refreshed github-repository-settings package ships with its render, with no arming record' ;;
-    unrendered:no) ok 'control: a refresh that skips the render ships a tree the check refuses' ;;
+    unrendered:no)
+      if [ "$check_rc" -eq 1 ] && [ "$pushed_plans" = yes ] &&
+          grep -qE '^orphan: .+ \[\.github/instructions/docs-plans\.instructions\.md\]$' <<<"$check_out"; then
+        ok 'control: a refresh that skips the render publishes an orphaned review file'
+      else
+        bad 'unrendered publication must report the retired surface as an orphan' "$check_out"
+      fi ;;
     *) bad "refreshed bot-instructions render mutation=$mutation" "$OUT"$'\n'"$check_out" ;;
   esac
   cp "$TMP/bot-runner" "$runner"
@@ -2853,7 +2863,13 @@ for mutation in none unstaged; do
   if [ "$RC" -eq 0 ] && [ "$check_rc" -eq 0 ]; then staged=yes; fi
   case "$mutation:$staged" in
     none:yes) ok 'a refresh that adds a harness subtree pushes exclusions the check accepts' ;;
-    unstaged:no) ok 'control: a render before staging misses the new subtree' ;;
+    unstaged:no)
+      if [ "$check_rc" -eq 1 ] &&
+          grep -qE '^drift: differs from a fresh render, first at line [0-9]+ \[\.github/instructions/code-review\.md\]$' <<<"$check_out"; then
+        ok 'control: a render before staging publishes stale review exclusions'
+      else
+        bad 'unstaged publication must report drift in the review exclusion guide' "$check_out"
+      fi ;;
     *) bad "new harness subtree mutation=$mutation" "$OUT"$'\n'"$check_out" ;;
   esac
   cp "$TMP/bot-runner" "$runner"
@@ -2917,6 +2933,17 @@ for mutation in none unread; do
   esac
   cp "$TMP/bot-runner" "$runner"
 done
+reset_default
+git -C "$repo" rm -q -- kendex.settings.toml
+printf 'schema = 7\n\n[skills.review-gate]\n' >"$repo/kendex.toml"
+commit "$repo"
+git -C "$repo" push -q origin main
+run_refresh bot-unconfigured-dependency pass render
+if [ "$RC" -eq 0 ] && grep -qxF 'refresh-state=pushed pr=1 class=render' <<<"$OUT" &&
+    grep -qxF 'refresh-render=skipped package=bot-instructions cause=unconfigured' <<<"$OUT" &&
+    [ ! -e "$repo/.github/copilot-instructions.md" ]; then
+  ok 'an unconfigured consumer that takes review settings as a dependency publishes with the render skipped'
+else bad 'unconfigured review settings dependency' "$OUT"; fi
 unset REFRESH_BOT LEASE_REMOTE
 # The CLI producer succeeds on a hold. The runner must read its ledger,
 # preserve a fully classified edit set before adoption or publication.

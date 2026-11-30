@@ -386,11 +386,11 @@ fn trusted_verification_excludes_caller_settings_and_interpreter_imports() {
         .unwrap();
     let python = std::path::absolute(python).unwrap();
     let selected_python = tools.join("python3");
+    std::os::unix::fs::symlink(python, tools.join("python-real")).unwrap();
     fs::write(
         &selected_python,
         format!(
-            "#!/bin/sh\n[ -z \"${{{CALLER_SETTING}+x}}\" ] || exit 1\nprintf '%s' invoked > {tool:?}\nexec {python:?} \"$@\"\n",
-            tool = base.join("selected-tool-ran"),
+            "#!/bin/sh\n[ -z \"${{{CALLER_SETTING}+x}}\" ] || exit 1\npwd -P > \"${{0%/*}}/selected-tool-cwd\"\nexec \"${{0%/*}}/python-real\" \"$@\"\n",
         ),
     )
     .unwrap();
@@ -441,9 +441,12 @@ fn trusted_verification_excludes_caller_settings_and_interpreter_imports() {
         String::from_utf8_lossy(&output.stderr),
     );
     assert_eq!(fs::read(base.join("checker-proof")).unwrap(), b"verified");
+    let cwd = fs::read_to_string(selected_python.with_file_name("selected-tool-cwd")).unwrap();
+    let trusted_scripts =
+        test_util::checkout_root().join("skills/github-repository-settings/scripts");
     assert_eq!(
-        fs::read(base.join("selected-tool-ran")).unwrap(),
-        b"invoked"
+        Path::new(cwd.trim_end()),
+        trusted_scripts.canonicalize().unwrap()
     );
     assert!(!base.join("import-ran").exists());
     assert!(!base.join("shell-startup-ran").exists());
@@ -484,11 +487,14 @@ fn trusted_verification_uses_the_selected_owners_output_mode() {
     for mode in ["off", ""] {
         let fixture = enabled_fixture_with_arming(false);
         let settings = fixture.root.join("kendex.settings.toml");
+        let nested = fixture.root.join(".kendex/settings.toml");
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
         fs::write(
-            &settings,
+            nested,
             format!("[env]\nGITHUB_STANDARD_BOT_REVIEW = \"{mode}\"\n"),
         )
         .unwrap();
+        assert!(fs::read_to_string(settings).unwrap().contains("= \"on\""));
         if mode == "off" {
             run_package(&fixture.root, "setup-install");
         }
@@ -497,12 +503,9 @@ fn trusted_verification_uses_the_selected_owners_output_mode() {
         let copilot = fixture.root.join(".github/copilot-instructions.md");
         fs::write(copilot, "edited remote instructions\n").unwrap();
         let trusted = test_util::checkout_root().join("skills/github-repository-settings");
-        assert!(
-            bot_instructions::verify(&fixture.env, &fixture.scope, &trusted)
-                .unwrap()
-                .is_some_and(|positions| positions.is_empty())
-        );
+        let checked = bot_instructions::verify(&fixture.env, &fixture.scope, &trusted).unwrap();
         if mode == "off" {
+            assert_eq!(checked, Some(Vec::new()));
             let agents = fixture.root.join("AGENTS.md");
             let before = fs::read_to_string(&agents).unwrap();
             let after = before.replace("SKILL.md#doctrine", "SKILL.md#edited");
@@ -512,6 +515,8 @@ fn trusted_verification_uses_the_selected_owners_output_mode() {
                 bot_instructions::verify(&fixture.env, &fixture.scope, &trusted),
                 Err(kendex_core::error::CoreError::Guard { check, .. }) if check == "bot-instructions"
             ));
+        } else {
+            assert_eq!(checked, None);
         }
     }
 }
@@ -561,7 +566,8 @@ fn trusted_verification_refuses_a_launcher_link_into_the_checked_project() {
     let verified = bot_instructions::verify(&fixture.env, &fixture.scope, &trusted);
     assert!(matches!(
         verified,
-        Err(kendex_core::error::CoreError::Guard { check, .. }) if check == "repo-effects"
+        Err(kendex_core::error::CoreError::Guard { check, message })
+            if check == "bot-instructions" && message.contains("inside the trusted package")
     ));
 }
 

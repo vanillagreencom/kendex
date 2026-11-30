@@ -161,6 +161,40 @@ fn trusted_verification_reads_the_selected_owner_and_keeps_the_legacy_route() {
             fixture.root.join(format!("{}-{route}.md", row.selected))
         );
 
+        if row.selected == NEW {
+            let skill = fixture
+                .root
+                .join(".agents/skills")
+                .join(NEW)
+                .join("SKILL.md");
+            let merged = fs::read_to_string(&skill).unwrap();
+            fs::write(
+                &skill,
+                merged.replacen(
+                    "repo-effects:",
+                    "dependencies:\n  required: [bot-instructions]\nrepo-effects:",
+                    1,
+                ),
+            )
+            .unwrap();
+            let split = bot_instructions::verify(&fixture.env, &fixture.scope, &trusted);
+            if row.old {
+                let positions = split.unwrap().unwrap();
+                assert_eq!(positions.len(), 1);
+                assert_eq!(
+                    positions[0].path,
+                    fixture.root.join(format!("{OLD}-wrapper.md"))
+                );
+            } else {
+                assert!(
+                    split
+                        .unwrap_err()
+                        .to_string()
+                        .contains("requires bot-instructions doctrine")
+                );
+            }
+        }
+
         fs::remove_file(wrapper).unwrap();
         let positions = bot_instructions::verify(&fixture.env, &fixture.scope, &trusted).unwrap();
         if row.old {
@@ -173,6 +207,11 @@ fn trusted_verification_reads_the_selected_owner_and_keeps_the_legacy_route() {
         } else {
             assert_eq!(positions, None);
         }
+        fs::remove_file(&raw).unwrap();
+        assert!(matches!(
+            bot_instructions::verify(&fixture.env, &fixture.scope, &trusted),
+            Err(kendex_core::error::CoreError::Io { path, .. }) if path == raw
+        ));
         assert!(!fixture.root.join("calls").exists());
     }
 }

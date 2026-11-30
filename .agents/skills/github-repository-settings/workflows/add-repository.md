@@ -10,10 +10,8 @@ Run when configuring a repository's review files. Before the first pass, read [r
 2. Clear any nested `AGENTS.md` carrying a `## Code Review Rules` section.
    - Fold what it holds into `[bot-instructions.doctrine.append]` or a `[[bot-instructions.surface]]` and delete the section, or move the section out of an `AGENTS.md`.
    - `agents-section` refuses every render while one remains.
-3. Do not run `adopt` here. With every capability off it can take nothing over, so it reports nothing on exactly the repo this planning is for.
-4. Run `render`.
-   - It writes nothing and says so, because every flag is off.
-   - That is the staging point, not a finished install: the existing bot files are still the repo's own and still what the bots read.
+3. Set `GITHUB_STANDARD_BOT_REVIEW` in `kendex.settings.toml`. Choose `on` to provision GitHub bot files or `off` for local review only.
+4. Use **Set up** on the github-repository-settings package page while every capability is off. Setup records consent to write. The existing bot files still belong to the repository at this point.
 
 **Pass two, per capability.** Enable `codex` first if this repo wants `copilot` or `coderabbit`, and `qodo` before its two sub-flags.
 
@@ -27,7 +25,7 @@ One capability at a time, finishing each before starting the next so a failure n
    - `qodo_review_md` needs the portal toggle already on.
 7. Set the flag.
    - With the first of `copilot`, `coderabbit`, `macroscope` or `qodo_best_practices`, add the `[[bot-instructions.surface]]` entries planned in step 1.
-8. Run `adopt`.
+8. From the repository root, run the installed package's `adopt` command.
    - It takes over that capability's generated paths, the `AGENTS.md` region the heading opened included.
    - It names every file and region it takes, plus every repo-root or `.github/` markdown file those files point at. That second list is where a repo-wide hand-written reviewer file shows up.
    - Read both lists against the TOML: a claim in one of those files that the TOML does not carry is about to be deleted, or to go on steering reviews from outside the package.

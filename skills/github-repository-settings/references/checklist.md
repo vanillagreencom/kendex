@@ -3,7 +3,7 @@
 ## Before the first pass
 
 - [ ] `python3 --version` is 3.11 or newer where the verbs run: locally and on whatever runs this repo's guards.
-- [ ] `check --staged` runs at commit, as [SKILL.md § Commands](../SKILL.md#commands) sets out.
+- [ ] `check --staged` runs at commit, as [SKILL.md](../SKILL.md#github-repository-settings) sets out.
 - [ ] No wrapper runs it where commit-guards already runs it.
 
 ## Adding a repo

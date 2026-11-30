@@ -90,6 +90,8 @@ def parser():
     )
     p.add_argument("--output", choices=("full", "local"), default="full",
                    help="render, check, adopt: full bot files (default), or only the local AGENTS.md region")
+    p.add_argument("--require-output-mode", dest="output", action="store_const", const=None,
+                   help=argparse.SUPPRESS)
     p.add_argument("--dry-run", action="store_true", help="render, adopt: preview and write nothing")
     p.add_argument("--discover", action="store_true",
                    help="render: list the paths a render may replace, for kendex discovery, and write nothing")

@@ -14,6 +14,8 @@ use crate::repo_effects::{ArmError, DeclaredEffects};
 
 const PACKAGE: &str = "bot-instructions";
 const CONFIGURATION_PACKAGE: &str = "github-repository-settings";
+const WRAPPER: &str = "scripts/github-repository-settings";
+const RENDERER: &str = "scripts/bot-instructions";
 
 /// The configuration packages in selection order, the successor first.
 const ORDER: [&str; 2] = [CONFIGURATION_PACKAGE, PACKAGE];
@@ -220,16 +222,7 @@ pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Vec<Pos
     let Scope::Project { root } = scope.canonical() else {
         return Ok(None);
     };
-    const WRAPPER: &str = "scripts/github-repository-settings";
-    const RENDERER: &str = "scripts/bot-instructions";
-    let wrapper = trusted.join(WRAPPER);
-    // The explicitly supplied predecessor checker keeps its original contract.
-    // A present wrapper selects the merged route even if its entry cannot run.
-    let merged = match std::fs::symlink_metadata(&wrapper) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Err(CoreError::io(&wrapper, error)),
-    };
+    let (trusted, merged) = trusted_checker(&root, trusted)?;
     let installed = if merged {
         configuration_owner(env, scope)?
     } else {
@@ -238,31 +231,35 @@ pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Vec<Pos
     let Some(installed) = installed else {
         return Ok(None);
     };
-    let trusted =
-        crate::paths::canonical(trusted).map_err(|error| CoreError::io(trusted, error))?;
-    if trusted.starts_with(&root) || root.starts_with(&trusted) {
-        return Err(verify_error(
-            &root,
-            "the trusted package overlaps the checked project",
-        ));
-    }
+    let wrapper = merged && installed.name == CONFIGURATION_PACKAGE;
+    let spec = if wrapper {
+        configuration_spec(env, scope, installed.root)?
+    } else {
+        installed.root
+    };
     let report = crate::repo_effects::run_trusted_script_program(
         scope,
         &trusted,
-        if merged && installed.name == CONFIGURATION_PACKAGE {
-            WRAPPER
-        } else {
-            RENDERER
-        },
+        if wrapper { WRAPPER } else { RENDERER },
         vec![
             "check".into(),
             "--repo".into(),
             root.as_os_str().to_owned(),
             "--spec".into(),
-            installed.root.as_os_str().to_owned(),
+            spec.into_os_string(),
             "--json".into(),
         ],
     )?;
+    if wrapper
+        && report.code == 0
+        && report.stdout.is_empty()
+        && report
+            .stderr
+            .first()
+            .is_some_and(|line| line == "github-repository-settings: not-adopted=unset")
+    {
+        return Ok(None);
+    }
     if report.code == 2
         && report
             .stderr
@@ -294,6 +291,57 @@ pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Vec<Pos
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Some(positions))
+}
+
+fn trusted_checker(root: &Path, trusted: &Path) -> Result<(PathBuf, bool)> {
+    let trusted =
+        crate::paths::canonical(trusted).map_err(|error| CoreError::io(trusted, error))?;
+    if trusted.starts_with(root) || root.starts_with(&trusted) {
+        return Err(verify_error(
+            root,
+            "the trusted package overlaps the checked project",
+        ));
+    }
+    // A present wrapper selects this contract even if its entry cannot run.
+    let merged = crate::fs::entry(&trusted.join(WRAPPER))?.is_some();
+    let checker = trusted.join(if merged { WRAPPER } else { RENDERER });
+    let resolved =
+        crate::paths::canonical(&checker).map_err(|error| CoreError::io(&checker, error))?;
+    if !resolved.starts_with(&trusted) || !crate::fs::is_executable(&resolved) {
+        return Err(verify_error(
+            root,
+            format!(
+                "{} is not an executable inside the trusted package",
+                checker.display()
+            ),
+        ));
+    }
+    Ok((trusted, merged))
+}
+
+fn configuration_spec(env: &Env, scope: &Scope, owner_root: PathBuf) -> Result<PathBuf> {
+    let sealed = crate::source_read::SealedSource::open(&owner_root)?;
+    let declaration = owner_root.join("SKILL.md");
+    let text = sealed.read_to_string(&declaration)?;
+    let dependencies = crate::engine::deps::declared_in(&text).ok_or_else(|| {
+        verify_error(
+            &owner_root,
+            "the installed dependency declaration did not read",
+        )
+    })?;
+    if !dependencies.required.iter().any(|name| name == PACKAGE) {
+        return Ok(owner_root);
+    }
+    // The split owner's wrapper used the required sibling's doctrine.
+    // The current trusted wrapper still selects the configured output mode.
+    crate::engine::installed_declaration(env, scope, PACKAGE)?
+        .map(|installed| installed.root)
+        .ok_or_else(|| {
+            verify_error(
+                &owner_root,
+                "the installed owner requires bot-instructions doctrine",
+            )
+        })
 }
 
 #[derive(serde::Deserialize)]
