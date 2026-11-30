@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### Unreleased
+
+- With `rateLimitAutoResume.enabled` set, a session resumes by itself only when its run ended on the rate limit. On Pi 1.6.1 and later, a session also resumed after the user cancelled during the provider's rate-limit backoff, or after a retried request failed with an unrelated error such as HTTP 400.
+
 ### 2.5.2
 
 - Notifications read the source tmux pane and preserve its window name when the locale is not UTF-8.

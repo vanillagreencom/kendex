@@ -369,6 +369,11 @@ export function createRateLimitAutoResumeController(pi: ExtensionAPI, clock: Rat
 		},
 		noteAgentEnd(event: any, ctx: ExtensionContext): boolean {
 			const assistant = lastAssistantMessage(event, ctx);
+			// A user abort, also one inside a provider's rate-limit backoff, never resumes the run.
+			if (assistant?.stopReason === "aborted") {
+				latestHint = undefined;
+				return false;
+			}
 			const text = messageText(assistant);
 			const textShowsRateLimit = Boolean(text && looksLikeRateLimitText(text));
 			if (textShowsRateLimit) {
@@ -382,7 +387,7 @@ export function createRateLimitAutoResumeController(pi: ExtensionAPI, clock: Rat
 					source: reset?.source ?? latestHint?.source ?? "assistant-message",
 				});
 			}
-			const stoppedOnHint = !assistant || assistant?.stopReason === "error" || assistant?.stopReason === "aborted";
+			const stoppedOnHint = !assistant || assistant?.stopReason === "error";
 			if (!textShowsRateLimit && !stoppedOnHint) return false;
 			return latestHint ? scheduleFromHint(latestHint, ctx) : false;
 		},
@@ -402,7 +407,13 @@ export function createRateLimitAutoResumeController(pi: ExtensionAPI, clock: Rat
 			});
 		},
 		noteProviderResponse(event: any, _ctx: ExtensionContext): void {
-			if (Number(event?.status) !== 429) return;
+			const status = Number(event?.status);
+			if (status !== 429) {
+				// Since Pi 1.6.1 this event fires for every attempt, so any later response
+				// replaces an earlier 429 the provider retried.
+				if (Number.isFinite(status)) latestHint = undefined;
+				return;
+			}
 			const reset = extractResetAtFromHeaders(event?.headers, clock.now());
 			noteHint({
 				model: stringValue(event?.model?.id) ?? stringValue(event?.model),

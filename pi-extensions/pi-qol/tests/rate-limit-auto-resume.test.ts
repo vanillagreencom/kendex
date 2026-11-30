@@ -152,9 +152,12 @@ const lifecycleRows: Array<{
 			messages: [{ errorMessage: "429 rate limit", role: "assistant" }],
 		},
 		{
-			name: "provider response headers",
-			hint: ({ controller, ctx }: Harness) => controller.noteProviderResponse({ headers: { "retry-after": "60" }, status: 429 }, ctx),
-			messages: [{ errorMessage: "429 rate limit", role: "assistant" }],
+			name: "provider response headers of the terminal 429 after a retried 429",
+			hint: ({ controller, ctx }: Harness) => {
+				controller.noteProviderResponse({ headers: { "retry-after": "5" }, status: 429 }, ctx);
+				controller.noteProviderResponse({ headers: { "retry-after": "60" }, status: 429 }, ctx);
+			},
+			messages: [{ errorMessage: "OpenAI API error (429): Rate limit reached", role: "assistant", stopReason: "error" }],
 		},
 		{
 			name: "message_end text",
@@ -202,16 +205,35 @@ const lifecycleRows: Array<{
 		}],
 		expected: [{ scheduled: false, sent: [], timers: [] }],
 	},
-	{
-		name: "successful assistant turn ignores a transient provider 429",
+	// Pi 1.6.1 and later report every provider attempt, so a 429 precedes each of these run ends.
+	...[
+		{
+			name: "successful assistant turn ignores a transient provider 429",
+			laterStatuses: [200],
+			final: { content: [{ text: "done", type: "text" }], role: "assistant", stopReason: "stop" },
+		},
+		{
+			name: "cancel during provider backoff",
+			laterStatuses: [],
+			final: { errorMessage: "Request aborted", role: "assistant", stopReason: "aborted" },
+		},
+		{
+			name: "retry ending in HTTP 400 after a 429",
+			laterStatuses: [400],
+			final: { errorMessage: "OpenAI API error (400): Unsupported parameter", role: "assistant", stopReason: "error" },
+		},
+	].map(({ name, laterStatuses, final }) => ({
+		name: `${name} schedules no continuation`,
 		enabled: true,
-		actions: [({ clock, controller, ctx }) => {
+		actions: [({ clock, controller, ctx }: Harness) => {
 			controller.noteProviderResponse({ headers: { "retry-after": "60" }, status: 429 }, ctx);
-			const scheduled = controller.noteAgentEnd({ messages: [{ content: [{ text: "done", type: "text" }], role: "assistant", stopReason: "stop" }] }, ctx);
+			for (const status of laterStatuses) controller.noteProviderResponse({ headers: {}, status }, ctx);
+			controller.noteMessageEnd({ message: final }, ctx);
+			const scheduled = controller.noteAgentEnd({ messages: [final] }, ctx);
 			return { scheduled, timers: clock.timers };
 		}],
 		expected: [{ scheduled: false, timers: [] }],
-	},
+	})),
 	...[
 		{ name: "setting disabled before delivery", cancel: (_h: Harness) => writeQolConfig({ "rateLimitAutoResume.enabled": false }), cleared: false },
 		{ name: "new turn before delivery", cancel: ({ controller, ctx }: Harness) => controller.noteAgentStart(ctx), cleared: true },
