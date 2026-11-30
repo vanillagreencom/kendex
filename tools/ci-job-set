@@ -1008,14 +1008,13 @@ fi
 
 # The value SELECTION holds for NAME. A selection naming no value for a lane
 # ends the step, before any lane has read a selection with it missing.
+# One regular expression: a shell pattern match across the selection costs
+# the square of its length, and skipped_suites alone runs to tens of
+# kilobytes.
 sel_get() { # SELECTION NAME
-  local rest=" $1 "
-  case "$rest" in
-    *" $2="*) ;;
-    *) die "lane-unselected lane=$2" "the row declares no value for this lane" ;;
-  esac
-  rest="${rest#*" $2="}"
-  printf '%s' "${rest%% *}"
+  local field=" $2=([^ ]*) "
+  [[ " $1 " =~ $field ]] || die "lane-unselected lane=$2" "the row declares no value for this lane"
+  printf '%s' "${BASH_REMATCH[1]}"
 }
 
 any() { # REGEX — is some changed path inside it?
@@ -1142,25 +1141,25 @@ tracked_file() { # PATH
 
 # Check inputs from the declared inventory before the reach discovers
 # consumers. A checkout glob alone cannot distinguish absent from unread.
+# Each input file, then each of its directories not checked before, in
+# inventory order; awk keeps the checked set, which a string search would
+# rescan for every file.
 suite_inputs_readable() {
-  local file dir dirs=$'\n'
-  while IFS= read -r file; do
-    case "$file" in skills/* | hooks/* | refresh/* | tools/* | pi-extensions/*) ;; *) continue ;; esac
-    if [ ! -f "$file" ] || [ ! -r "$file" ]; then
-      printf 'ci-job-set: checkout-input=unread path=%s\n' "$file" >&2
-      return 1
-    fi
-    dir=$file
-    while [[ $dir == */* ]]; do
-      dir=${dir%/*}
-      [[ $dirs != *$'\n'"$dir"$'\n'* ]] || break
-      if [ ! -r "$dir" ] || [ ! -x "$dir" ]; then
-        printf 'ci-job-set: checkout-input=unread path=%s\n' "$dir" >&2
-        return 1
-      fi
-      dirs+="$dir"$'\n'
-    done
-  done <<<"$TRACKED_FILES"
+  local inputs kind path
+  inputs="$(awk '
+    /^(skills|hooks|refresh|tools|pi-extensions)\// {
+      print "file\t" $0
+      dir = $0
+      while (sub(/\/[^\/]*$/, "", dir) && !(dir in seen)) { seen[dir] = 1; print "dir\t" dir }
+    }' <<<"$TRACKED_FILES")" || return 1
+  while IFS=$'\t' read -r kind path; do
+    [ -n "$kind" ] || continue
+    case "$kind" in
+      file) [ -f "$path" ] && [ -r "$path" ] ;;
+      dir) [ -r "$path" ] && [ -x "$path" ] ;;
+      *) false ;;
+    esac || { printf 'ci-job-set: checkout-input=unread path=%s\n' "$path" >&2; return 1; }
+  done <<<"$inputs"
 }
 
 # Job-owned inputs include the Windows package roots, the Linux Bun pin and

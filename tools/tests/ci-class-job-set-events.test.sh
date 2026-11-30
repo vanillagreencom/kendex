@@ -10,6 +10,8 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/ci-job-set-world.sh
 . "$TEST_DIR/lib/ci-job-set-world.sh"
+# shellcheck source=lib/ci-job-set-reads.sh
+. "$TEST_DIR/lib/ci-job-set-reads.sh"
 
 # An event the workflow does not classify on is refused, with the parity
 # call or without: a manual dispatch runs the nightly jobs whole with no
@@ -57,10 +59,7 @@ ROWS
 # derives its one event alone, so the same copy answers it.
 # ARGUMENT|EVENT|EXPECTED; an argument other than --event-parity or
 # --runtime-publish is refused.
-mkdir -p "$TMP/parity/tools"
-cp -R "$ROOT/tools/lib" "$TMP/parity/tools/lib"
-cp "$ROOT/tools/macos-test-contracts" "$ROOT/tools/macos-test-contracts.json" "$TMP/parity/tools/"
-cp "$ROOT/tools/rust-reads" "$TMP/parity/tools/rust-reads"
+reads_tools "$TMP/parity"
 awk '
   /\[ "\$SHELL_FULL" = false \] \|\| macos=true/ {
     print; print "  [ \"$event\" = merge_group ] || macos=false"; n++; next
@@ -101,11 +100,7 @@ parity_call_row() {
 }
 row_spawn parity_call_row
 # Control: a copy that drops the reach's progress lines breaks the row.
-mkdir -p "$TMP/progress/tools"
-cp -R "$ROOT/tools/lib" "$TMP/progress/tools/lib"
-cp "$ROOT/tools/guard" "$ROOT/tools/rust-reads" "$ROOT/tools/macos-test-contracts" "$ROOT/tools/macos-test-contracts.json" \
-  "$TMP/progress/tools/"
-ln -s "$ROOT/skills" "$TMP/progress/skills"
+reads_tools "$TMP/progress"
 sed "/^      'guard-progress: '\*) printf /d" "$JOB_SET" >"$TMP/progress/tools/ci-job-set"
 chmod +x "$TMP/progress/tools/ci-job-set"
 ! cmp -s "$JOB_SET" "$TMP/progress/tools/ci-job-set" || exit 1
@@ -659,9 +654,7 @@ ROWS
 # A copy of the selector with one edit to PUBLISHED_RUN, or a refusal where
 # the edit no longer matches one condition.
 filter_copy() { # NAME FROM TO
-  mkdir -p "$TMP/$1/tools"
-  cp -R "$ROOT/tools/lib" "$TMP/$1/tools/lib"
-  cp "$ROOT/tools/rust-reads" "$ROOT/tools/macos-test-contracts" "$ROOT/tools/macos-test-contracts.json" "$ROOT/tools/guard" "$TMP/$1/tools/"
+  reads_tools "$TMP/$1"
   FROM="$2" TO="$3" awk '/^PUBLISHED_RUN=/ { on = 1 } on { n += gsub(ENVIRON["FROM"], ENVIRON["TO"]) } /\$path.$/ { on = 0 } { print } END { exit n != 1 }' \
     "$JOB_SET" >"$TMP/$1/tools/ci-job-set" ||
     { echo "PUBLISHED_RUN no longer holds one '$2' in $JOB_SET" >&2; exit 1; }
@@ -818,10 +811,7 @@ row_spawn two_group_row
 
 # Control: a selector that trusts each job's head without checking it counts
 # a foreign head's success as proof, so the foreign-head-job row fails.
-mkdir -p "$TMP/trusting/tools"
-cp -R "$ROOT/tools/lib" "$TMP/trusting/tools/lib"
-cp "$ROOT/tools/rust-reads" "$ROOT/tools/macos-test-contracts" "$ROOT/tools/macos-test-contracts.json" "$TMP/trusting/tools/"
-cp "$ROOT/tools/guard" "$TMP/trusting/tools/"
+reads_tools "$TMP/trusting"
 awk '{ n += gsub(/select\(\.head_sha == \$sha and \.run_id == \$id\)/, "select(.run_id == $id)") } { print } END { exit n != 1 }' \
   "$JOB_SET" >"$TMP/trusting/tools/ci-job-set" ||
   { echo "the job head check is no longer one select in $JOB_SET" >&2; exit 1; }
@@ -864,16 +854,10 @@ PUSH_AFTER=0000000000000000000000000000000000000000
 check "unread push range refuses selection" exit=2 "$(push_select all-proved)"
 PUSH_AFTER="$saved_after"
 # Copies of the selector and of the guard it asks, each with one edit.
-control_copy() { # NAME
-  mkdir -p "$TMP/$1/tools"
-  cp -R "$ROOT/tools/lib" "$TMP/$1/tools/lib"
-  cp "$ROOT/tools/rust-reads" "$ROOT/tools/macos-test-contracts" "$ROOT/tools/macos-test-contracts.json" \
-    "$ROOT/tools/guard" "$JOB_SET" "$TMP/$1/tools/"
-}
 # Must-fail: retain matched path logic but force every shard selected on main.
-control_copy main-control
+reads_tools "$TMP/main-control"
 awk -v roster="$ROSTER" '/^  main_linux=\$SHELL_SHARDS$/ { print; print "  main_linux=" sprintf("%c", 39) roster sprintf("%c", 39); n++; next } { print } END { exit n != 1 }' "$JOB_SET" >"$TMP/main-control/tools/ci-job-set"
-control_copy guard-control
+reads_tools "$TMP/guard-control"
 sed '/^    if \[ "\$f" = \.kendex-lock\.json \]; then$/,/^    fi$/d' "$ROOT/tools/guard" >"$TMP/guard-control/tools/guard"
 ! cmp -s "$ROOT/tools/guard" "$TMP/guard-control/tools/guard" || exit 1
 lock_row() {
@@ -897,7 +881,7 @@ row_spawn guard_control_row
 
 # A pending first push can be replaced by a lock-only second push. The
 # successful baseline still precedes both, so the first input remains owed.
-control_copy event-control
+reads_tools "$TMP/event-control"
 awk '{ n += sub(/git diff --name-only --no-renames "\$PREVIOUS_PUSH"/, "git diff --name-only --no-renames \"$PUSH_BEFORE\"") } { print } END { exit n != 1 }' \
   "$JOB_SET" >"$TMP/event-control/tools/ci-job-set"
 coalesce() { # PATH TEXT — a push of TEXT onto PATH, then a lock-only push after it

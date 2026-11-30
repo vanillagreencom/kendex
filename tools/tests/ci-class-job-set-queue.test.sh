@@ -10,6 +10,8 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/ci-job-set-world.sh
 . "$TEST_DIR/lib/ci-job-set-world.sh"
+# shellcheck source=lib/ci-job-set-reads.sh
+. "$TEST_DIR/lib/ci-job-set-reads.sh"
 
 source "$TEST_DIR/lib/ci-job-set-case.sh"
 

@@ -10,6 +10,8 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/ci-job-set-world.sh
 . "$TEST_DIR/lib/ci-job-set-world.sh"
+# shellcheck source=lib/ci-job-set-reads.sh
+. "$TEST_DIR/lib/ci-job-set-reads.sh"
 
 source "$TEST_DIR/lib/ci-job-set-case.sh"
 
@@ -68,10 +70,7 @@ check "compiled catalog prose selects both jobs" 'catalog=true
 smoke=true' "$(catalog_bits "$(SELECT_IN="$READ_WORLD" selection trivial true docs/a.md)")"
 # Plant the inverse of the inputs rule. The assertions remain the same as the
 # positive table; the copy must fail at least one of them.
-mkdir -p "$TMP/catalog/tools"
-cp -R "$ROOT/tools/lib" "$TMP/catalog/tools/lib"
-cp "$ROOT/tools/macos-test-contracts" "$ROOT/tools/macos-test-contracts.json" "$TMP/catalog/tools/"
-cp "$ROOT/tools/rust-reads" "$TMP/catalog/tools/rust-reads"
+reads_tools "$TMP/catalog"
 catalog_copy="$TMP/catalog/tools/ci-job-set"
 needle='  catalog_input && catalog=true'
 replacement='  catalog_input && catalog=false'
@@ -298,8 +297,8 @@ ROWS
 [ "$world_rows" -ge 20 ] || { echo "the world table read $world_rows rows" >&2; exit 1; }
 
 # Each refusal the shard selection makes, from a planted copy beside the
-# real reach.
-cp "$ROOT/tools/guard" "$TMP/rule/tools/guard"
+# suite's reads.
+reads_tools "$TMP/rule"
 # EDIT#PATH#EXPECTED — a copy of the script with a planted fault. Fields split
 # on `#`, since an edit spells `$@`.
 while IFS='#' read -r edit path expected; do
