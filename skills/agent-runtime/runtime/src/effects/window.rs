@@ -93,6 +93,7 @@ enum BriefWait<'a> {
     Observe {
         answer: Duration,
         previous: Option<&'a Value>,
+        runner: Option<(&'a Identity, &'a Target)>,
     },
 }
 
@@ -648,8 +649,8 @@ impl Operation<'_> {
         )
     }
 
-    /// One read for a reconcile. Keep the first time a phase was observed
-    /// in the outcome so later passes share its deadline.
+    /// One read for a reconcile, with at most one retry of a retained draft.
+    /// Keep the deadline and retry budget in the outcome across passes.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe_delivered_turn(
         &mut self,
@@ -660,6 +661,7 @@ impl Operation<'_> {
         brief: &str,
         answer: Duration,
         previous: Option<&Value>,
+        runner: Option<(&Identity, &Target)>,
     ) -> Result<TurnConfirm> {
         self.check_brief(
             harness,
@@ -667,7 +669,11 @@ impl Operation<'_> {
             file,
             turns_before,
             brief,
-            BriefWait::Observe { answer, previous },
+            BriefWait::Observe {
+                answer,
+                previous,
+                runner,
+            },
         )
     }
 
@@ -726,15 +732,15 @@ impl Operation<'_> {
                 }
                 BriefProgress::Delivered | BriefProgress::Missing => {}
             }
-            match self.pane_pid(pane)? {
-                Reading::Live(_) => {}
+            let pane_pid = match self.pane_pid(pane)? {
+                Reading::Live(pid) => pid,
                 Reading::Gone => return Ok(TurnConfirm::PaneGone),
                 Reading::Unreadable { cause } => {
                     return Ok(TurnConfirm::PaneUnobservable {
                         cause: cause.to_owned(),
                     });
                 }
-            }
+            };
             let now = self.now();
             let answering = if progress == BriefProgress::Delivered {
                 answer_wait
@@ -743,7 +749,9 @@ impl Operation<'_> {
             };
             let observed_limit = match wait {
                 BriefWait::Poll(_) => None,
-                BriefWait::Observe { answer, previous } => {
+                BriefWait::Observe {
+                    answer, previous, ..
+                } => {
                     let answering = answering.is_some();
                     let wall_ms = self
                         .clock
@@ -751,16 +759,17 @@ impl Operation<'_> {
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |d| d.as_millis() as u64);
                     let budget = if answering { answer } else { verify };
+                    let previous =
+                        previous.filter(|limit| limit["answering"].as_bool() == Some(answering));
                     let until = previous
-                        .filter(|limit| limit["answering"].as_bool() == Some(answering))
                         .and_then(|limit| limit["until_ms"].as_u64())
                         .unwrap_or_else(|| wall_ms.saturating_add(budget.as_millis() as u64));
-                    Some((answering, until, wall_ms >= until))
+                    Some((wall_ms, until, previous))
                 }
             };
             let at_bound = observed_limit.map_or_else(
                 || deadline.reached(now, answering),
-                |(_, _, expired)| expired,
+                |(wall_ms, until, _)| wall_ms >= until,
             );
             let screen = (observed_limit.is_some() || now >= next_look || at_bound)
                 .then(|| host::capture(pane));
@@ -776,21 +785,60 @@ impl Operation<'_> {
                     reason: "first-turn-failed",
                 });
             }
-            if let Some((answering, until, false)) = observed_limit {
-                return Ok(TurnConfirm::Pending {
-                    observation: json!({"brief_wait": {"answering": answering, "until_ms": until}}),
-                });
-            }
-            if observed_limit.is_none() && now >= next_look {
-                next_look = now + RESUBMIT_GAP;
-                // A capture that fails settles nothing: no press, no refusal.
-                refused = screen.as_ref().is_some_and(|read| {
-                    read.as_ref()
-                        .is_ok_and(|screen| observe::submit_refused(screen, harness))
-                });
+            let refused_now = screen.as_ref().is_some_and(|read| {
+                read.as_ref()
+                    .is_ok_and(|screen| observe::submit_refused(screen, harness))
+            });
+            if let Some((wall_ms, until, previous)) = observed_limit {
+                let mut pending = json!({"answering": answering.is_some(), "until_ms": until});
+                if progress == BriefProgress::Missing {
+                    let gap_ms = RESUBMIT_GAP.as_millis() as u64;
+                    let mut next_press = previous
+                        .and_then(|wait| wait["next_press_ms"].as_u64())
+                        .unwrap_or_else(|| wall_ms.saturating_add(gap_ms));
+                    presses = previous
+                        .and_then(|wait| wait["presses"].as_u64())
+                        .and_then(|read| u32::try_from(read).ok())
+                        .unwrap_or(0);
+                    refused = previous.is_some_and(|wait| wait["refused"].as_bool() == Some(true));
+                    if refused_now
+                        && let BriefWait::Observe {
+                            runner: Some((id, target)),
+                            ..
+                        } = wait
+                        && matches!(
+                            observe::foreground(pane_pid, &|name| target.owns(name), Some(id)),
+                            ProcessReading::Harness { .. },
+                        )
+                    {
+                        refused = true;
+                        if !at_bound && wall_ms >= next_press && presses < RESUBMITS {
+                            self.write_signal()?;
+                            // Charge the attempt if tmux cannot confirm its send.
+                            let _ = host::send_key(pane, "Enter");
+                            presses += 1;
+                            next_press = wall_ms.saturating_add(gap_ms);
+                        }
+                    }
+                    pending["next_press_ms"] = json!(next_press);
+                    pending["presses"] = json!(presses);
+                    pending["refused"] = json!(refused);
+                }
+                if !at_bound {
+                    return Ok(TurnConfirm::Pending {
+                        observation: json!({"brief_wait": pending}),
+                    });
+                }
+            } else if now >= next_look || at_bound {
+                let retry_due = now >= next_look;
+                if retry_due {
+                    next_look = now + RESUBMIT_GAP;
+                }
+                refused = refused_now;
                 if progress == BriefProgress::Missing
                     && refused
                     && presses < RESUBMITS
+                    && retry_due
                     && host::send_key(pane, "Enter").is_ok()
                 {
                     presses += 1;

@@ -94,10 +94,18 @@ def main():
         # The list is read at each turn, so a row can sign an account out
         # after the session on it started.
         fixture = json.loads(Path(".fixture.json").read_text())
-        if account in fixture.get("unsigned", []):
+        unsigned = account in fixture.get("unsigned", [])
+        usage_wall = prompt == fixture.get("usage_wall_at_prompt")
+        if unsigned:
             print(LOGIN_WALL, flush=True)
-        if prompt == fixture.get("usage_wall_at_prompt"):
+        if usage_wall:
             print(USAGE_WALL, flush=True)
+        if not (unsigned or usage_wall):
+            with file.open("a") as stream:
+                stream.write(json.dumps({
+                    "type": "assistant", "sessionId": session,
+                    "message": {"role": "assistant", "content": "Handoff received."},
+                }) + "\n")
         print(COMPOSER, flush=True)
 
 

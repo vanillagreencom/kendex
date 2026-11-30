@@ -752,10 +752,13 @@ fn mark_unproved(record: &mut Document, observation: Option<&Value>, at: &str) {
     else {
         return;
     };
-    // A delivered brief waiting for model output proves no defect in
-    // the account.
+    // Waiting on model output or on Copilot's managed policy to load
+    // proves no defect in the account.
     if note == "brief-unconfirmed"
-        && field("cause").and_then(Value::as_str) == Some("answer-unrecorded")
+        && matches!(
+            field("cause").and_then(Value::as_str),
+            Some("answer-unrecorded" | "submit-refused")
+        )
     {
         return;
     }

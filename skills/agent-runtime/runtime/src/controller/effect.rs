@@ -388,10 +388,13 @@ fn successor_turn_refusal(
             json!({"cause": "usage-wall", "stop_kind": kind}),
         )
     } else {
-        (
-            "successor-turn-failed",
-            json!({"cause": reason, "stop_kind": kind}),
-        )
+        // Jarvis continues its walk after the attempted account is stamped.
+        let note = if kind == Some(Kind::Provider) {
+            "successor-not-up"
+        } else {
+            "successor-turn-failed"
+        };
+        (note, json!({"cause": reason, "stop_kind": kind}))
     }
 }
 
@@ -1780,6 +1783,7 @@ fn complete_transfer(
             &brief,
             answer,
             previous_wait,
+            runner.map(|id| (id, &successor.target)),
         )?,
         None => operation.await_delivered_turn(
             successor.harness,
