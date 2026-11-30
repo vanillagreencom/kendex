@@ -463,35 +463,57 @@ impl AccountRow {
     }
 }
 
+/// One account's row. A declared token whose usage query the endpoint
+/// refused after accepting it, with no figure kept, takes its figure or
+/// its confirmed ended plan from the folder login the roster reads,
+/// `usage_source` naming the reading used and `detail` both causes.
 fn measure(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
-    let mut row = measure_login(ctx, account, declared);
+    let (mut row, accepted) = measure_login(ctx, account, declared);
     if declared.is_none() {
         return row;
     }
     row["usage_source"] = json!("declared-token");
-    if row["refused_endpoint"] == "usage"
-        && matches!(row["status"].as_str(), Some("refused" | "rate_limited"))
-        && row["headroom_pct"].is_null()
-    {
-        // The roster reads the same account through its folder login.
-        // Its usage can fill this gap while the declared token still owns sign-in.
-        let mut folder = measure_login(ctx, account, None);
-        if !folder["headroom_pct"].is_null() {
-            folder["usage_source"] = json!("folder-login");
-            return folder;
-        }
-        let declared_cause = row["detail"].as_str().unwrap_or("no usage figure");
-        let folder_cause = folder["detail"].as_str().unwrap_or("no usage figure");
-        row["detail"] = json!(format!(
-            "declared-token: {declared_cause}; folder-login: {folder_cause}"
-        ));
+    if !accepted || row["status"] == PLAN_ENDED || !row["headroom_pct"].is_null() {
+        return row;
     }
-    row
+    let (mut folder, _) = measure_login(ctx, account, None);
+    let cause = |row: &Value| match row["detail"].as_str() {
+        Some(detail) => detail.to_owned(),
+        None => row["status"]
+            .as_str()
+            .unwrap_or("no usage figure")
+            .to_owned(),
+    };
+    let causes = format!(
+        "declared-token: {}; folder-login: {}",
+        cause(&row),
+        cause(&folder)
+    );
+    // An ended plan the folder login's profile confirmed walls the account,
+    // whatever the declared token's refusal said.
+    let ended = folder["status"] == PLAN_ENDED;
+    if !ended && folder["headroom_pct"].is_null() {
+        row["detail"] = json!(causes);
+        return row;
+    }
+    // The launch signs in with the declared token, so the usage 429 an
+    // unmeasured succession may take is that token's own; the folder
+    // login's 429 shows nothing of the declared token.
+    if !ended && row["status"] == "rate_limited" {
+        folder["status"] = json!("rate_limited");
+        folder["refused_endpoint"] = json!("usage");
+    } else if !ended {
+        folder["refused_endpoint"] = Value::Null;
+    }
+    folder["usage_source"] = json!("folder-login");
+    folder["detail"] = json!(causes);
+    folder
 }
 
 /// One credential's row: its usage answered from its record or fetched
-/// under the host-wide lock.
-fn measure_login(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Value {
+/// under the host-wide lock; with it, whether a usage refusal in it shows
+/// the endpoint accepted the credential.
+fn measure_login(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> (Value, bool) {
     let dir = account.dir.as_str();
     let harness = account.harness;
     let alias = alias(ctx.accounts, dir);
@@ -521,9 +543,12 @@ fn measure_login(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Val
         ctx.notes.push(format!(
             "plan-evidence-unrecorded account={dir} cause={cause}"
         ));
-        return row(
-            ctx,
-            Reading::refused("error", format!("plan evidence unreadable: {cause}")),
+        return (
+            row(
+                ctx,
+                Reading::refused("error", format!("plan evidence unreadable: {cause}")),
+            ),
+            false,
         );
     }
     // A Copilot account whose own login yields no reading: the owner's
@@ -567,37 +592,46 @@ fn measure_login(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Val
                 } else {
                     "error"
                 };
-                return row(
-                    ctx,
-                    Reading::refused(status, format!("{cause} at {}", file.display())),
+                return (
+                    row(
+                        ctx,
+                        Reading::refused(status, format!("{cause} at {}", file.display())),
+                    ),
+                    false,
                 );
             }
         },
         (Harness::Copilot | Harness::Pi, None) => match copilot_token(harness, dir) {
             Ok(token) => (token, String::new(), String::new()),
-            Err(LoginUnread { status, why }) => return unread(ctx, status, &why),
+            Err(LoginUnread { status, why }) => return (unread(ctx, status, &why), false),
         },
         (Harness::Claude | Harness::Codex, None) => match usage::credential(harness, dir) {
             Credential::Missing(path) => {
-                return row(
-                    ctx,
-                    Reading::refused("no_credentials", format!("no credential file at {path}")),
+                return (
+                    row(
+                        ctx,
+                        Reading::refused("no_credentials", format!("no credential file at {path}")),
+                    ),
+                    false,
                 );
             }
             Credential::Invalid(path) => {
-                return row(
-                    ctx,
-                    Reading::refused(
-                        "error",
-                        format!("credential file unreadable or invalid at {path}"),
+                return (
+                    row(
+                        ctx,
+                        Reading::refused(
+                            "error",
+                            format!("credential file unreadable or invalid at {path}"),
+                        ),
                     ),
+                    false,
                 );
             }
             Credential::NoToken { path, plan } => {
                 let mut reading =
                     Reading::refused("no_credentials", format!("no access token in {path}"));
                 reading.plan = plan;
-                return row(ctx, reading);
+                return (row(ctx, reading), false);
             }
             Credential::Token {
                 token,
@@ -612,7 +646,7 @@ fn measure_login(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Val
                         "refresh token expired; sign in again".to_owned(),
                     );
                     reading.plan = plan;
-                    return row(ctx, reading);
+                    return (row(ctx, reading), false);
                 }
                 if usage::expired(expires_ms, ctx.now) {
                     match renewed_token(ctx, harness, dir) {
@@ -623,7 +657,7 @@ fn measure_login(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Val
                         Err(reading) => {
                             let mut reading = *reading;
                             reading.plan = plan;
-                            return row(ctx, reading);
+                            return (row(ctx, reading), false);
                         }
                     }
                 } else {
@@ -640,7 +674,11 @@ fn measure_login(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Val
         renewed,
         plan: local_plan.as_ref(),
     };
-    let (mut reading, grants) = usage_reading(ctx, &query);
+    let UsageRead {
+        mut reading,
+        grants,
+        accepted,
+    } = usage_reading(ctx, &query);
     reading.plan = match (harness, &reading.usage) {
         (Harness::Copilot | Harness::Pi, Some(Usage::Body(body))) => body
             .get("copilot_plan")
@@ -666,12 +704,12 @@ fn measure_login(ctx: &mut Ctx, account: &Found, declared: Option<&Path>) -> Val
             Some(detail) => format!("{status}: {detail}"),
             None => status.clone(),
         };
-        return unread(ctx, &status, &why);
+        return (unread(ctx, &status, &why), false);
     }
     if renewed {
         row["refreshable"] = json!(true);
     }
-    row
+    (row, accepted)
 }
 
 /// A Copilot account's token from its stored login: a Pi root's
@@ -903,21 +941,44 @@ impl UsageQuery<'_> {
     }
 }
 
+/// A credential's usage reading, the grant read beside it, and whether a
+/// usage refusal in it shows the endpoint accepted the credential
+/// ([`refusal_accepted`]).
+struct UsageRead {
+    reading: Reading,
+    grants: GrantRead,
+    accepted: bool,
+}
+
+impl UsageRead {
+    /// A reading this listing fetched no fresh figure for, with the grants
+    /// its record holds.
+    fn of(ctx: &mut Ctx, query: &UsageQuery<'_>, reading: Reading, accepted: bool) -> UsageRead {
+        UsageRead {
+            reading,
+            grants: claude_grants(ctx, query, None),
+            accepted,
+        }
+    }
+}
+
 /// The account's usage: its fresh figure or live refusal, else a request
 /// under the host-wide lock. A waiter can use the holder's result if it
 /// belongs to the same credential. A stored credential newer than its
 /// record invalidates the read, except when this listing renewed it.
-fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> (Reading, GrantRead) {
+fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> UsageRead {
     let path = query.key.path(&ctx.usage_dir);
     let harness = query.harness;
     let dir = query.key.dir;
-    let record = |ctx: &mut Ctx| -> Option<Reading> {
+    let record = |ctx: &mut Ctx| -> Option<(Reading, bool)> {
         if !query.renewed && query.credential_newer(&path) {
             return None;
         }
         let record = query.key.read(&path)?;
         match cache::figure(&record, harness, Some(ctx.serve_max_age), ctx.now) {
-            FigureRead::Served(figure) => return Some(served(figure, "ok", String::new())),
+            FigureRead::Served(figure) => {
+                return Some((served(figure, "ok", String::new()), false));
+            }
             FigureRead::Reset(reset) => ctx
                 .notes
                 .push(format!("usage-cache-reset account={dir} resets-at={reset}")),
@@ -927,10 +988,14 @@ fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> (Reading, GrantRead) 
         // the lock since ctx.now. Use the clock at the refusal read.
         let now = ctx.usage_now();
         let (refusal, age) = cache::refusal(&record, "usage", now)?;
-        Some(refused_reading(&record, harness, &refusal, age, now))
+        let accepted = refusal_accepted(&refusal);
+        Some((
+            refused_reading(&record, harness, &refusal, age, now),
+            accepted,
+        ))
     };
-    if let Some(reading) = record(ctx) {
-        return (reading, claude_grants(ctx, query, None));
+    if let Some((reading, accepted)) = record(ctx) {
+        return UsageRead::of(ctx, query, reading, accepted);
     }
     let url = match harness {
         Harness::Claude => ctx.accounts.claude_usage_url.clone(),
@@ -938,16 +1003,16 @@ fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> (Reading, GrantRead) 
         Harness::Codex => ctx.accounts.codex_usage_url.clone(),
     };
     let usage_dir = ctx.usage_dir.clone();
-    let (reading, notice) = cache::under_refresh_lock(&usage_dir, || {
-        if let Some(reading) = record(ctx) {
-            return (reading, claude_grants(ctx, query, None));
+    let (read, notice) = cache::under_refresh_lock(&usage_dir, || {
+        if let Some((reading, accepted)) = record(ctx) {
+            return UsageRead::of(ctx, query, reading, accepted);
         }
         fetch(ctx, query, &url)
     });
     if let Some(notice) = notice {
         ctx.notes.push(notice);
     }
-    reading
+    read
 }
 
 /// Whether the credential file is newer than the record: a renewed login
@@ -1038,6 +1103,19 @@ fn refused_reading(
     reading
 }
 
+/// Whether a usage-endpoint refusal shows the endpoint accepted the
+/// credential: a 429, a cold 429 whose one retry then failed, or a 403 the
+/// profile did not confirm as an ended plan. A 401 is a credential the
+/// endpoint did not accept, and a 5xx shows nothing of it.
+fn refusal_accepted(refusal: &Refusal) -> bool {
+    match refusal.code.as_deref() {
+        Some(code) => code == "429" || (code == "403" && refusal.status == "refused"),
+        // `fetch` records the failed retry of a cold 429 with no code, as
+        // `unreachable` or `error`; every other usage refusal carries one.
+        None => matches!(refusal.status.as_str(), "unreachable" | "error"),
+    }
+}
+
 /// Refresh the usage endpoint. The first 429 with no usable figure gets
 /// one retry after at most five seconds. Publish only the terminal result:
 /// a concurrent reader can serve the cache without taking the refresh lock.
@@ -1045,8 +1123,7 @@ fn refused_reading(
     clippy::disallowed_methods,
     reason = "the listing's one bounded wait before its one retry of a refused cold account, on the refusal's own window"
 )]
-fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRead) {
-    let failed = |ctx: &mut Ctx, reading| (reading, claude_grants(ctx, query, None));
+fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> UsageRead {
     let request = || request(query.harness, url, query.token, query.account_id, false);
     let mut answer = request();
     let mut kept = None;
@@ -1063,23 +1140,20 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRea
     }
     let unread = |ctx: &mut Ctx, status: &str, detail: String| {
         let mut reading = Reading::refused(status, detail);
+        let mut accepted = false;
         if let Some(expires_at) = retry_until {
-            remember_usage_refusal(
-                ctx,
-                query,
-                Refusal {
-                    endpoint: "usage".to_owned(),
-                    status: reading.status.clone(),
-                    code: None,
-                    detail: reading.detail.clone(),
-                    expires_at,
-                },
-                true,
-                None,
-            );
+            let refusal = Refusal {
+                endpoint: "usage".to_owned(),
+                status: reading.status.clone(),
+                code: None,
+                detail: reading.detail.clone(),
+                expires_at,
+            };
+            accepted = refusal_accepted(&refusal);
+            remember_usage_refusal(ctx, query, refusal, true, None);
             reading.refused_endpoint = Some("usage");
         }
-        failed(ctx, reading)
+        UsageRead::of(ctx, query, reading, accepted)
     };
     let Some(answer) = answer else {
         let detail = if retry_until.is_some() {
@@ -1090,8 +1164,8 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRea
         return unread(ctx, "unreachable", detail.to_owned());
     };
     if answer.code.is_some_and(|c| !(200..300).contains(&c)) {
-        let reading = refused_answer(ctx, query, url, &answer, kept);
-        return failed(ctx, reading);
+        let (reading, accepted) = refused_answer(ctx, query, url, &answer, kept);
+        return UsageRead::of(ctx, query, reading, accepted);
     }
     if answer.body.is_empty() {
         return unread(
@@ -1127,7 +1201,11 @@ fn fetch(ctx: &mut Ctx, query: &UsageQuery<'_>, url: &str) -> (Reading, GrantRea
         fall: written.fall,
         refused_endpoint: None,
     };
-    (reading, grants)
+    UsageRead {
+        reading,
+        grants,
+        accepted: false,
+    }
 }
 
 fn remember_usage(
@@ -1344,14 +1422,15 @@ fn request(
 /// An endpoint's refusal as the account's reading, recorded for its
 /// window: a 401 or 403 the profile confirms as an ended plan reads
 /// `plan_ended`, and a 429 is answered from the figure kept beside the
-/// record while that figure is younger than five hours.
+/// record while that figure is younger than five hours; with it, whether
+/// the refusal shows the endpoint accepted the credential.
 fn refused_answer(
     ctx: &mut Ctx,
     query: &UsageQuery<'_>,
     url: &str,
     answer: &usage::Answer,
     kept: Option<Box<cache::Figure>>,
-) -> Reading {
+) -> (Reading, bool) {
     let harness = query.harness;
     let code = answer.code.unwrap_or(0);
     let mut status = usage::refusal_status(code, "refused");
@@ -1381,6 +1460,7 @@ fn refused_answer(
             .usage_now()
             .saturating_add(refusal_window(answer.retry_after.as_deref())),
     };
+    let accepted = status != PLAN_ENDED && refusal_accepted(&refusal);
     remember_usage_refusal(ctx, query, refusal, status != PLAN_ENDED, end_stamp);
     let mut reading = match kept {
         Some(figure) => served(
@@ -1391,7 +1471,7 @@ fn refused_answer(
         None => Reading::refused(&status, detail),
     };
     reading.refused_endpoint = Some("usage");
-    reading
+    (reading, accepted)
 }
 
 fn keep_usage(ctx: &Ctx, query: &UsageQuery<'_>) -> bool {
@@ -2165,8 +2245,81 @@ mod tests {
     fn controller_walk_uses_folder_login_when_declared_usage_is_refused() {
         use super::super::{self as accounts, PickRequest, walk};
 
+        /// The folder login's usage record.
+        #[derive(Clone, Copy)]
+        enum Folder {
+            /// A figure fetched now.
+            Fresh,
+            /// A live 429 beside a figure four hours old, its 5-hour
+            /// window at 80%.
+            KeptStale,
+            /// A live 429 and no figure.
+            Refused,
+            /// A 403 the profile confirmed as an ended plan.
+            Ended,
+        }
+        /// The walk's answer for the account; `causes`: its skipped
+        /// detail names each reading's own refusal.
+        #[derive(Clone, Copy)]
+        enum Expect {
+            Room,
+            KeptUnmeasured,
+            None { reason: &'static str, causes: bool },
+        }
+        // The declared token's refusal: its code and status as `fetch`
+        // records them (no code: a cold 429 whose one retry failed).
+        let declared_403 = (Some(403), "refused");
+        let declared_429 = (Some(429), "rate_limited");
+        let declared_401 = (Some(401), "refused");
+        let retry_failed = (None, "unreachable");
+        let cases = [
+            (declared_403, Folder::Fresh, Expect::Room),
+            (declared_429, Folder::Fresh, Expect::Room),
+            (retry_failed, Folder::Fresh, Expect::Room),
+            (
+                declared_401,
+                Folder::Fresh,
+                Expect::None {
+                    reason: "unmeasured",
+                    causes: false,
+                },
+            ),
+            (
+                declared_403,
+                Folder::Refused,
+                Expect::None {
+                    reason: "unmeasured",
+                    causes: true,
+                },
+            ),
+            (
+                retry_failed,
+                Folder::Refused,
+                Expect::None {
+                    reason: "unmeasured",
+                    causes: true,
+                },
+            ),
+            (
+                declared_403,
+                Folder::KeptStale,
+                Expect::None {
+                    reason: "unmeasured",
+                    causes: true,
+                },
+            ),
+            (declared_429, Folder::KeptStale, Expect::KeptUnmeasured),
+            (
+                declared_429,
+                Folder::Ended,
+                Expect::None {
+                    reason: "walled",
+                    causes: false,
+                },
+            ),
+        ];
         let now = clock::epoch_secs("2026-11-29T23:00:00Z").unwrap();
-        for (declared_code, folder_has_figure) in [(403, true), (429, true), (403, false)] {
+        for ((declared_code, declared_status), folder_state, expect) in cases {
             let root = tempfile::tempdir().unwrap();
             let home = root.path().join(".claude");
             std::fs::create_dir(&home).unwrap();
@@ -2196,34 +2349,44 @@ mod tests {
             let usage_dir = state.get().unwrap().join("usage");
             let folder_key = usage_key(Harness::Claude, dir, None, "folder");
             let declared_key = usage_key(Harness::Claude, dir, Some(&file), "declared");
-            let refuse = |key: cache::Key, code| {
+            let refuse = |key: cache::Key, code: Option<u16>, status: &str, detail: &str| {
                 let refusal = Refusal {
                     endpoint: "usage".to_owned(),
-                    status: usage::refusal_status(code, "refused"),
-                    code: Some(code.to_string()),
-                    detail: format!("usage query refused with HTTP {code}"),
+                    status: status.to_owned(),
+                    code: code.map(|code| code.to_string()),
+                    detail: detail.to_owned(),
                     expires_at: now + REFUSAL_WINDOW_S,
                 };
-                cache::write_refusal_keeping(&key.path(&usage_dir), key, refusal, now, false, None)
+                cache::write_refusal_keeping(&key.path(&usage_dir), key, refusal, now, true, None)
                     .unwrap();
             };
-            refuse(declared_key, declared_code);
-            if folder_has_figure {
+            let figure = |at: u64| {
                 cache::write_figure_as(
                     &folder_key.path(&usage_dir),
                     folder_key,
-                    json!({"seven_day":{"utilization":20,"resets_at":"2026-12-02T00:00:00Z"}}),
-                    now,
+                    json!({
+                        "seven_day": {"utilization": 20, "resets_at": "2026-12-02T00:00:00Z"},
+                        "five_hour": {"utilization": 80, "resets_at": "2026-11-30T00:00:00Z"},
+                    }),
+                    at,
                     None,
                 );
-            } else {
-                refuse(folder_key, 429);
-            }
-            let roster = accounts::roster(&env, None, now).unwrap();
-            assert_eq!(
-                roster.rows[0].headroom_pct,
-                folder_has_figure.then_some(80.0)
+            };
+            refuse(
+                declared_key,
+                declared_code,
+                declared_status,
+                "declared-refusal",
             );
+            match folder_state {
+                Folder::Fresh => figure(now),
+                Folder::KeptStale => {
+                    figure(now - 4 * 3600);
+                    refuse(folder_key, Some(429), "rate_limited", "folder-refusal");
+                }
+                Folder::Refused => refuse(folder_key, Some(429), "rate_limited", "folder-refusal"),
+                Folder::Ended => refuse(folder_key, Some(403), "plan_ended", "folder-ended"),
+            }
             let walked = walk::walk(
                 &env,
                 walk::Ground {
@@ -2260,27 +2423,33 @@ mod tests {
             )
             .unwrap()
             .reply();
-            if folder_has_figure {
-                assert_eq!(
-                    walked["answer"], "lane",
-                    "declared HTTP {declared_code}: {walked}"
-                );
-                assert_eq!(walked["chosen"]["account"], dir);
-                assert_eq!(walked["chosen"]["kept_unmeasured"], false);
-                assert_eq!(walked["chosen"]["record"]["headroom_pct"], 80);
-                assert_eq!(walked["chosen"]["record"]["usage_source"], "folder-login");
-            } else {
-                assert_eq!(walked["answer"], "none", "{walked}");
-                assert_eq!(walked["skipped"][0]["reason"], "unmeasured", "{walked}");
-                let detail = walked["skipped"][0]["detail"].as_str().unwrap();
-                assert!(
-                    detail.contains("declared-token:") && detail.contains("403"),
-                    "{walked}"
-                );
-                assert!(
-                    detail.contains("folder-login:") && detail.contains("429"),
-                    "{walked}"
-                );
+            let case = format!("declared {declared_code:?} {declared_status}: {walked}");
+            match expect {
+                Expect::Room => {
+                    assert_eq!(walked["answer"], "lane", "{case}");
+                    assert_eq!(walked["chosen"]["account"], dir, "{case}");
+                    assert_eq!(walked["chosen"]["kept_unmeasured"], false, "{case}");
+                    let record = &walked["chosen"]["record"];
+                    assert_eq!(record["headroom_pct"], 80, "{case}");
+                    assert_eq!(record["usage_source"], "folder-login", "{case}");
+                }
+                Expect::KeptUnmeasured => {
+                    assert_eq!(walked["answer"], "lane", "{case}");
+                    assert_eq!(walked["chosen"]["kept_unmeasured"], true, "{case}");
+                }
+                Expect::None { reason, causes } => {
+                    assert_eq!(walked["answer"], "none", "{case}");
+                    let skipped = &walked["skipped"][0];
+                    assert_eq!(skipped["reason"], reason, "{case}");
+                    let detail = skipped["detail"].as_str().unwrap_or_default();
+                    assert_eq!(
+                        detail.contains(
+                            "declared-token: declared-refusal; folder-login: folder-refusal"
+                        ),
+                        causes,
+                        "{case}"
+                    );
+                }
             }
         }
     }
