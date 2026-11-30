@@ -937,6 +937,11 @@ parse_filter() {
                 end')")
             shift 2
             ;;
+        --state-exact)
+            linear_require_option_value "$@" || return 1
+            filter_parts+=("$(jq -cn --arg v "$2" '{state: {name: {eq: $v}}}')")
+            shift 2
+            ;;
         --project)
             linear_require_option_value "$@" || return 1
             linear_project_scope "$project_scope" "$1" || return 1
@@ -1250,6 +1255,18 @@ linear_own_team() {
         LINEAR_OWN_TEAM=""
         return 1
     }
+}
+
+# Reads stay workspace-wide. Resolve the team before applying any non-default
+# names so key/name collisions or historical issue identifiers cannot move
+# this checkout's workflow rules to another team.
+linear_scope_workflow_roles() {
+    [[ -n "$DEFAULT_TEAM" && -z "$LINEAR_WORKFLOW_TEAM_ID" ]] || return 0
+    local custom
+    custom=$(jq -nr "$LINEAR_WORKFLOW_ROLES_JQ"'workflow_roles(true) != workflow_roles(false)') || return 1
+    [[ "$custom" == true ]] || return 0
+    linear_own_team || return 1
+    LINEAR_WORKFLOW_TEAM_ID=$(jq -er '.id | strings | select(length > 0)' <<<"$LINEAR_OWN_TEAM")
 }
 
 linear_cross_team_inactive() {

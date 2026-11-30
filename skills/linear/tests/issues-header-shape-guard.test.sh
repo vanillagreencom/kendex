@@ -49,7 +49,7 @@ reply="$(jq -nj --arg data "${data%%$'\n'*}" --rawfile filed "${DESCRIPTION_FILE
   ($data | fromjson | fromjson) as $payload
   | ($payload | tojson), "\n",
     ($payload.query | if contains("workflowStates(filter:") then
-        {data: {workflowStates: connection([{id: "state-done"}])}}
+        {data: {workflowStates: connection([{id: "state-done", type: "completed"}])}}
       elif contains("issueCreate(input:") then
         {data: {issueCreate: {success: true, issue: issue($filed)}}}
       elif contains("issueUpdate(id:") then

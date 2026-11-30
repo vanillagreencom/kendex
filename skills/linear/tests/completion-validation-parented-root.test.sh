@@ -64,10 +64,16 @@ assert_result "case2 parented root Backlog"     false false "CC-R1" "Backlog"   
 assert_result "case2 parented root Todo"        false false "CC-R1" "Todo"        "CC-PARENT" "true" "session-root"
 
 renamed_completion_states() {
-    local LINEAR_STATE_ACTIVE=Building LINEAR_STATE_REVIEW='Peer check' LINEAR_STATE_DONE=Shipped
-    assert_result "renamed review accepts a parented session root" true true CC-R1 "Peer check" CC-PARENT true session-root started
-    assert_result "the former review name cannot pass" false false CC-R1 "In Review" CC-PARENT true session-root started
-    assert_result "a container child can finish in the renamed state" true true CC-R1 Shipped CC-PARENT true container-child completed
+    local roles foreign_roles
+    export LINEAR_STATE_ACTIVE=Building LINEAR_STATE_REVIEW='Peer check' LINEAR_STATE_DONE=Shipped LINEAR_WORKFLOW_TEAM_ID=local
+    roles=$(linear_workflow_roles '{"team":{"id":"local"}}')
+    foreign_roles=$(linear_workflow_roles '{"team":{"id":"foreign"}}')
+    assert_result "renamed review accepts a parented session root" true true CC-R1 "Peer check" CC-PARENT true session-root started "" "$roles"
+    assert_result "the former review name cannot pass on the configured team" false false CC-R1 "In Review" CC-PARENT true session-root started "" "$roles"
+    assert_result "the default review name passes on another team" true true CC-R1 "In Review" CC-PARENT true session-root started "" "$foreign_roles"
+    assert_result "a container child can finish in the renamed state" true true CC-R1 Shipped CC-PARENT true container-child completed "" "$roles"
+    unset LINEAR_STATE_ACTIVE LINEAR_STATE_REVIEW LINEAR_STATE_DONE
+    LINEAR_WORKFLOW_TEAM_ID=""
 }
 renamed_completion_states
 

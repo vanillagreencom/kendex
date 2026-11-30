@@ -3,8 +3,8 @@
 control_expect "live bundle root filters by state type"
 control_expect "production inverse projection requests state type"
 control_replace scripts/lib/formatters.sh 1 \
-    'readonly ISSUE_BLOCKED_BY_NODE_FIELDS='"'"'id type issue { id identifier title description state { name type } }'"'"'' \
-    'readonly ISSUE_BLOCKED_BY_NODE_FIELDS='"'"'id type issue { id identifier title description state { name } }'"'"''
+    'readonly ISSUE_BLOCKED_BY_NODE_FIELDS='"'"'id type issue { id identifier title description state { name type } team { id } }'"'"'' \
+    'readonly ISSUE_BLOCKED_BY_NODE_FIELDS='"'"'id type issue { id identifier title description state { name } team { id } }'"'"''
 
 # The bundle root loses its launch field, the one the launch gate reads.
 control_expect "live bundle root names launch blockers"

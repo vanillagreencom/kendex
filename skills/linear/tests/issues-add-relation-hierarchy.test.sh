@@ -106,13 +106,14 @@ if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
 fi
 
 run_add_relation() {
-  local payload_log="$1"
+  local payload_log="$1" policy_env=()
   shift
+  [[ -z "${LINEAR_BLOCKING_POLICY:-}" ]] || policy_env+=("LINEAR_BLOCKING_POLICY=$LINEAR_BLOCKING_POLICY")
   : >"$payload_log"
   env -i HOME="$TMP_ROOT" PATH="$TMP_ROOT/bin:$PATH" \
     LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=TestTeam \
     FIXTURE_PROJECT_A="$FIXTURE_PROJECT_A" FIXTURE_PROJECT_B="$FIXTURE_PROJECT_B" \
-    LINEAR_BLOCKING_POLICY="${LINEAR_BLOCKING_POLICY:-planning}" \
+    ${policy_env[@]+"${policy_env[@]}"} \
     CURL_PAYLOAD_LOG="$payload_log" \
     "$BASH" "$TMP_ROOT/.agents/skills/linear/scripts/linear.sh" issues add-relation "$@"
 }

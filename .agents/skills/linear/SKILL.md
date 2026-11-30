@@ -115,9 +115,10 @@ The default `LINEAR_ISSUE_TEAM_POLICY=bound` refuses issue writes outside the co
 
 ## Workflow roles
 
-Set the lifecycle state and workflow label names in `kendex.settings.toml` under `[env]`. [The settings example](kendex.settings.toml.example) lists the defaults.
+Set `LINEAR_TEAM` and the lifecycle state and workflow label names in `kendex.settings.toml` under `[env]`. The provider uses those names for the configured team and the default names for other teams. [The settings example](kendex.settings.toml.example) lists the defaults.
 
-- `linear.sh workflow-roles` prints the configured `states` and `labels` maps without a tracker request. Use the mapped names with literal-name options.
+- `linear.sh workflow-roles` prints the configured `states` and `labels` maps without a Linear credential or tracker request.
+- Pass an emitted state name to `issues list --state-exact NAME` for a literal match, including when the name contains a comma. `issues list --state` also accepts a comma-separated list.
 - Issue reads keep Linear's display names and state types.
 
 ## Issue Creation Routing

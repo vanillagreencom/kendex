@@ -48,6 +48,9 @@ count_literal() {
 }
 
 case "$query" in
+*"teams(filter:"*)
+  response='{"data":{"teams":{"nodes":[{"id":"team-ken","key":"KEN","name":"Kendex"}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'
+  ;;
 *"SessionProjects"*)
   response="$(jq -cn --argjson rows "$FIXTURE_PROJECTS" '{data:{projects:{nodes:$rows,pageInfo:{hasNextPage:false,endCursor:null}}}}')"
   ;;
@@ -126,16 +129,16 @@ assert_jq "live bundle child names launch blockers" "$live_bundle" '.children[0]
 
 renamed_launch_blockers() {
   local main="$main" bundle live
-  main="$(jq -c '.inverseRelations.nodes[0].issue.state.name = "Post-release check"' <<<"$main")"
+  main="$(jq -c '.inverseRelations.nodes[0].issue |= (.state.name = "Post-release check" | .team = {id: "team-ken"})' <<<"$main")"
   bundle="$(jq -c --argjson child "$child" '.children.nodes = [$child]' <<<"$main")"
-  live="$(LINEAR_STATE_VERIFYING='Post-release check' run_live issues get KEN-1 --format=safe)"
+  live="$(LINEAR_TEAM=KEN LINEAR_STATE_VERIFYING='Post-release check' run_live issues get KEN-1 --format=safe)"
   assert_jq "renamed verification is open and clears launch" "$live" \
     '.blocked_by_open == ["KEN-2"] and .blocked_by_launch == []'
-  live="$(LINEAR_STATE_VERIFYING='Post-release check' run_live issues list --format=compact)"
+  live="$(LINEAR_TEAM=KEN LINEAR_STATE_VERIFYING='Post-release check' run_live issues list --format=compact)"
   assert_jq "compact launch also clears renamed verification" "$live" \
     '.[0] | .blocked_by_open == ["KEN-2"] and .blocked_by_launch == []'
   bundle="$(jq -c '.inverseRelations.nodes[0].issue.description = "<!-- kendex-owner-ask: issue-2 -->"' <<<"$bundle")"
-  live="$(LINEAR_STATE_VERIFYING='Post-release check' run_live issues get KEN-1 --format=safe)"
+  live="$(LINEAR_TEAM=KEN LINEAR_STATE_VERIFYING='Post-release check' run_live issues get KEN-1 --format=safe)"
   assert_jq "a projected owner ask in renamed verification still holds launch" "$live" \
     '.blocked_by_launch == ["KEN-2"]'
 }

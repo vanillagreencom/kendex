@@ -2,28 +2,43 @@
 
 set -euo pipefail
 
-# The project maps workflow roles to Linear display names. Keep parser phases
-# (Done and Verifying) separate from the state names written to the tracker.
-LINEAR_STATE_BACKLOG="${LINEAR_STATE_BACKLOG:-Backlog}"
-LINEAR_STATE_TODO="${LINEAR_STATE_TODO:-Todo}"
-LINEAR_STATE_ACTIVE="${LINEAR_STATE_ACTIVE:-In Progress}"
-LINEAR_STATE_REVIEW="${LINEAR_STATE_REVIEW:-In Review}"
-export LINEAR_STATE_VERIFYING="${LINEAR_STATE_VERIFYING:-Verifying}"
-LINEAR_STATE_DONE="${LINEAR_STATE_DONE:-Done}"
-LINEAR_STATE_CANCELED="${LINEAR_STATE_CANCELED:-Canceled}"
-LINEAR_LABEL_BLOCKED="${LINEAR_LABEL_BLOCKED:-blocked}"
-LINEAR_LABEL_RESEARCH="${LINEAR_LABEL_RESEARCH:-research}"
-LINEAR_LABEL_PERPETUAL="${LINEAR_LABEL_PERPETUAL:-perpetual}"
+# jq can read only exported settings. The scoped team is set by common.sh
+# after resolving LINEAR_TEAM in the credential's workspace.
+export LINEAR_STATE_BACKLOG LINEAR_STATE_TODO LINEAR_STATE_ACTIVE LINEAR_STATE_REVIEW
+export LINEAR_STATE_VERIFYING LINEAR_STATE_DONE LINEAR_STATE_CANCELED
+export LINEAR_LABEL_BLOCKED LINEAR_LABEL_RESEARCH LINEAR_LABEL_PERPETUAL
+export LINEAR_WORKFLOW_TEAM_ID=""
 
-# Config-only read for workflows that pass literal state and label names.
+readonly LINEAR_WORKFLOW_ROLES_JQ='
+def workflow_role_name($configured; $setting; $default):
+    if $configured then (env[$setting] | select(. != "")) // $default else $default end;
+def workflow_roles($configured):
+    def name($setting; $default): workflow_role_name($configured; $setting; $default);
+    {states: {
+        backlog: name("LINEAR_STATE_BACKLOG"; "Backlog"),
+        todo: name("LINEAR_STATE_TODO"; "Todo"),
+        active: name("LINEAR_STATE_ACTIVE"; "In Progress"),
+        review: name("LINEAR_STATE_REVIEW"; "In Review"),
+        verifying: name("LINEAR_STATE_VERIFYING"; "Verifying"),
+        done: name("LINEAR_STATE_DONE"; "Done"),
+        canceled: name("LINEAR_STATE_CANCELED"; "Canceled")
+     }, labels: {
+        blocked: name("LINEAR_LABEL_BLOCKED"; "blocked"),
+        research: name("LINEAR_LABEL_RESEARCH"; "research"),
+        perpetual: name("LINEAR_LABEL_PERPETUAL"; "perpetual")
+     }};
+def workflow_scope: env.LINEAR_WORKFLOW_TEAM_ID;
+def issue_workflow_roles:
+    workflow_roles(workflow_scope != "" and .team.id == workflow_scope);
+'
+
+# Config-only read, or the effective names for an issue from a live read.
 linear_workflow_roles() {
-	jq -cn --arg backlog "$LINEAR_STATE_BACKLOG" --arg todo "$LINEAR_STATE_TODO" \
-		--arg active "$LINEAR_STATE_ACTIVE" --arg review "$LINEAR_STATE_REVIEW" \
-		--arg verifying "$LINEAR_STATE_VERIFYING" --arg done "$LINEAR_STATE_DONE" \
-		--arg canceled "$LINEAR_STATE_CANCELED" --arg blocked "$LINEAR_LABEL_BLOCKED" \
-		--arg research "$LINEAR_LABEL_RESEARCH" --arg perpetual "$LINEAR_LABEL_PERPETUAL" \
-		'{states: {$backlog, $todo, $active, $review, $verifying, $done, $canceled},
-		  labels: {$blocked, $research, $perpetual}}'
+	if [[ $# -eq 0 ]]; then
+		jq -cn "$LINEAR_WORKFLOW_ROLES_JQ"'workflow_roles(true)'
+	else
+		jq -c "$LINEAR_WORKFLOW_ROLES_JQ"'issue_workflow_roles' <<<"$1"
+	fi
 }
 
 # Expected completion state(s) for an issue, keyed by its ROLE in the validation.
@@ -50,12 +65,12 @@ linear_workflow_roles() {
 #
 # Named completion states. Bundle phase acceptance also uses the state type.
 completion_expected_states() {
-	local role="${1:-session-root}"
+	local role="$1" states="$2"
 
 	case "$role" in
-		bundle-child | container-child) printf '%s\n' "$LINEAR_STATE_DONE" ;;
+		bundle-child | container-child) jq -r '.done' <<<"$states" ;;
 		container) ;;
-		*) printf '%s\n' "$LINEAR_STATE_ACTIVE" "$LINEAR_STATE_REVIEW" ;;
+		*) jq -r '.active, .review' <<<"$states" ;;
 	esac
 }
 
@@ -63,9 +78,10 @@ completion_expected_states() {
 completion_state_matches() {
 	local state="${1:-}"
 	local role="${2:-session-root}"
-	local state_type="${3:-}"
-	local expected
-	if [[ "$role" == "bundle-child" && "$state_type" == started && "$state" != "$LINEAR_STATE_VERIFYING" ]]; then
+	local state_type="$3" states="$4"
+	local expected verifying
+	verifying=$(jq -r '.verifying' <<<"$states") || return 1
+	if [[ "$role" == "bundle-child" && "$state_type" == started && "$state" != "$verifying" ]]; then
 		return 0
 	fi
 
@@ -74,14 +90,14 @@ completion_state_matches() {
 		if [[ "$state" == "$expected" ]]; then
 			return 0
 		fi
-	done < <(completion_expected_states "$role")
+	done < <(completion_expected_states "$role" "$states")
 
 	return 1
 }
 
 # Build the completion-validation result JSON for one issue.
 #
-# Args: issue_id state parent_id has_summary [role] [state_type] [description]
+# Args: issue_id state parent_id has_summary [role] [state_type] [description] [workflow_roles]
 #
 # The distinguishing "role" is supplied explicitly by the caller (positional
 # target => session-root; bundle-expanded child => bundle-child; positional
@@ -115,7 +131,10 @@ build_completion_validation_result() {
 	local has_summary="$4"
 	local role="${5:-session-root}"
 	local state_type="${6:-}"
-	local description="${7:-}" checklist='{}'
+	local description="${7:-}" roles="${8:-}" checklist='{}'
+	local states
+	[[ -n "$roles" ]] || roles=$(linear_workflow_roles '{}') || return 1
+	states=$(jq -c '.states' <<<"$roles") || return 1
 	local state_ok="false"
 	local ok="false"
 
@@ -126,15 +145,15 @@ build_completion_validation_result() {
 		fi
 		checklist=$(done_when_parse "$description" '[]') || return 1
 	else
-		if completion_state_matches "$state" "$role" "$state_type"; then
+		if completion_state_matches "$state" "$role" "$state_type" "$states"; then
 			state_ok="true"
 		fi
 		if [[ "$role" == "bundle-child" && "$state_ok" == true ]]; then
 			checklist=$(done_when_parse "$description" '[]') || return 1
 			# A started child passes on the parser's own completion answer, so
 			# the post-merge `issues complete` cannot refuse a child this passed.
-			state_ok=$(jq -r --arg state "$state" --arg done "$LINEAR_STATE_DONE" '
-				if $state == $done then .completion_state == "Done"
+			state_ok=$(jq -r --arg state "$state" --argjson states "$states" '
+				if $state == $states.done then .completion_state == "Done"
 				else (.boxes | length) > 0 and .completion_state != null end
 			' <<<"$checklist") || return 1
 		elif [[ "$role" == "session-root" ]]; then
@@ -181,6 +200,15 @@ build_completion_validation_result() {
 # reached, because Linear has not established where the chain ends.
 BLOCKING_PARENT_FIELDS='identifier parent { identifier parent { identifier parent { identifier parent { identifier parent { identifier parent { identifier parent { identifier parent { identifier parent { identifier parent { identifier } } } } } } } } } }'
 BLOCKING_CHILD_FIELDS='children(first: 1, includeArchived: true) { nodes { id } pageInfo { hasNextPage } }'
+
+# Select the same policy for relation creation and structural repair.
+linear_blocking_policy() {
+	local policy="${LINEAR_BLOCKING_POLICY:-planning}"
+	case "$policy" in
+	planning | ancestry) printf '%s\n' "$policy" ;;
+	*) echo 'linear: invalid LINEAR_BLOCKING_POLICY (expected planning or ancestry)' >&2; return 1 ;;
+	esac
+}
 
 # Linear's relation queries produce these nodes. Missing fields are not proof
 # of a leaf or a complete ancestry; structural repair must not delete on them.

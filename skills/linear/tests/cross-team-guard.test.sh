@@ -74,7 +74,11 @@ jq -cj --arg alias_team "${ALIAS_TEAM:?}" '
        relations: page([{id: "a7b6c5d4-e3f2-4a1b-9c0d-8e7f6a5b4c3d", type: "related",
          relatedIssue: {id: "x", identifier: (if $i.identifier == "KEN-1" then "VGS-1" else "KEN-1" end),
            title: "t", state: {name: "Todo", type: "unstarted"}}}]),
-       inverseRelations: page([])};
+       inverseRelations: page(if $i.identifier == "KEN-1" and $ENV.FOREIGN_BLOCKER_STATE != "" then [
+         {id: "foreign-blocker", type: "blocks", issue: {id: "foreign", identifier: "VGS-2",
+           state: {name: $ENV.FOREIGN_BLOCKER_STATE, type: "started"},
+           team: (if $ENV.BLOCKER_TEAM_UNREAD == "1" then null else {id: teams[1].id} end)}}
+       ] else [] end)};
   .query as $q | (.variables // {}) as $v
   | if ($q | test("^\\s*mutation")) then
       ($q | capture("\\{\\s*(?<f>[A-Za-z]+)").f) as $f
@@ -96,9 +100,16 @@ jq -cj --arg alias_team "${ALIAS_TEAM:?}" '
       {data: {teams: page([teams[] | select(.key == $v.name or .name == $v.name)])}}
     elif ($q | contains("issue(id:")) and ($v.id == "ffffffff-ffff-4fff-8fff-ffffffffffff" or $v.id == "DEAD-7") then
       {errors: [{message: "issue service unavailable"}]}
-    elif ($q | contains("issue(id:")) then {data: {issue: issue($v.id)}}
+    elif ($q | contains("issue(id:")) then {data: {issue: (issue($v.id)
+      | if $q | contains("team { id }") then . else .inverseRelations.nodes |= map(del(.issue.team)) end)}}
+    elif ($q | contains("projects(filter:")) then
+      {data: {projects: page([select($v.teamId == teams[0].id or $ENV.PROJECT_FIXTURE == "shared") |
+        {id: ("project-" + $v.teamId), state: "started", teams: page([{name: "team"}])}])}}
     elif ($q | contains("issueLabels(filter:")) then {data: {issueLabels: page([{id: "label-uuid"}])}}
-    elif ($q | contains("workflowStates(filter:")) then {data: {workflowStates: page([{id: "state-uuid"}])}}
+    elif ($q | contains("workflowStates(filter:")) then
+      {data: {workflowStates: page([{id: ("state-" + $v.teamId)}
+        + if $ENV.STATE_TYPE_FIXTURE == "unread" then {}
+          else {type: (if $ENV.STATE_TYPE_FIXTURE == "" then "started" else $ENV.STATE_TYPE_FIXTURE end)} end])}}
     else {errors: [{message: "unexpected fixture query"}]} end' <<<"$payload"
 printf '%s' '___HTTP_CODE___200'
 SH
@@ -115,10 +126,14 @@ run() {
   else
     printf '[env]\nLINEAR_TEAM = "%s"\n' "$team" >"$PROJECT/kendex.settings.toml"
   fi
+  local policy_env=()
+  [[ -z "${LINEAR_ISSUE_TEAM_POLICY:-}" ]] || policy_env+=("LINEAR_ISSUE_TEAM_POLICY=$LINEAR_ISSUE_TEAM_POLICY")
   : >"$CURL_LOG"
   (cd -- "$PROJECT" && env -i HOME="$TMP_ROOT" PATH="$PROJECT/bin:$PATH" \
-    ALIAS_TEAM="$alias_team" LINEAR_ISSUE_TEAM_POLICY="${LINEAR_ISSUE_TEAM_POLICY:-bound}" LINEAR_API_KEY_OVERRIDE=stub KENDEX_USER_EMAIL= LINEAR_REQUIRE_REACH= CURL_LOG="$CURL_LOG" \
+    ALIAS_TEAM="$alias_team" ${policy_env[@]+"${policy_env[@]}"} LINEAR_API_KEY_OVERRIDE=stub KENDEX_USER_EMAIL= LINEAR_REQUIRE_REACH= CURL_LOG="$CURL_LOG" \
     LINEAR_LABEL_BLOCKED="${LINEAR_LABEL_BLOCKED:-}" BLOCKED_FIXTURE="${BLOCKED_FIXTURE:-}" LINEAR_STATE_ACTIVE="${LINEAR_STATE_ACTIVE:-}" \
+    LINEAR_STATE_VERIFYING="${LINEAR_STATE_VERIFYING:-}" FOREIGN_BLOCKER_STATE="${FOREIGN_BLOCKER_STATE:-}" \
+    BLOCKER_TEAM_UNREAD="${BLOCKER_TEAM_UNREAD:-}" PROJECT_FIXTURE="${PROJECT_FIXTURE:-}" STATE_TYPE_FIXTURE="${STATE_TYPE_FIXTURE:-}" \
     "$BASH" "$LINEAR" "$@") >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
   writes=$(jq -r 'select(.query | test("^\\s*mutation")) | .query | capture("\\{\\s*(?<f>[A-Za-z]+)").f' "$CURL_LOG" | paste -sd, -)
   guard=$(grep -m1 -E '^linear: (refused=cross-team|cross-team-guard=)' "$TMP_ROOT/err" || true)
@@ -225,7 +240,8 @@ assert_eq "activation writes with the renamed active role" \
   'rc=0 calls=- writes=issueUpdate guard=-'
 assert "activation resolves the mapped name within the issue team" jq -se --arg team "$KEN_TEAM_UUID" '
   [.[] | select(.query | contains("workflowStates(filter:")) | .variables | {name, teamId}]
-  == [{name: "Building", teamId: $team}]' "$CURL_LOG"
+  == [{name: "Building", teamId: $team}]
+  and any(.[]; (.query | contains("issueUpdate")) and .variables.input.stateId == ("state-" + $team))' "$CURL_LOG"
 
 assert_eq "unblock removes the renamed blocked role and posts a comment" \
   "$(LINEAR_LABEL_BLOCKED='External wait' BLOCKED_FIXTURE=1 run KEN - OTHER issues unblock KEN-1)" \
@@ -245,3 +261,50 @@ assert "blocking attaches the relation and comment to the dependent" \
   ' "$CURL_LOG"
 assert_jq "blocking reports the canonical identifier" "$(cat "$TMP_ROOT/out")" \
   '. == {success: true, identifier: "KEN-1", action: "blocked", blocked_by: "VGS-1"}'
+
+assert_eq "foreign activation uses its own default active role" \
+  "$(LINEAR_ISSUE_TEAM_POLICY=workspace LINEAR_STATE_ACTIVE=Building run KEN - OTHER issues activate VGS-1)" \
+  'rc=0 calls=- writes=issueUpdate guard=-'
+assert "foreign activation resolves and writes under the target team" jq -se --arg team "$VGS_TEAM_UUID" '
+  [.[] | select(.query | contains("workflowStates(filter:")) | .variables | {name, teamId}]
+  == [{name: "In Progress", teamId: $team}]
+  and any(.[]; (.query | contains("issueUpdate")) and .variables.input.stateId == ("state-" + $team))' "$CURL_LOG"
+
+while IFS='|' read -r state_type expected; do
+  assert_eq "activation refuses type $state_type before any mutation" \
+    "$(LINEAR_STATE_ACTIVE=Building STATE_TYPE_FIXTURE="$state_type" run KEN - OTHER issues activate KEN-1)" \
+    'rc=1 calls=- writes=- guard=-'
+  assert "activation names the rejected role and type $state_type" \
+    jq -e --arg team "$KEN_TEAM_UUID" --argjson type "$expected" '
+      .error == "workflow-state-type" and .issue == "KEN-1" and .team_id == $team and .state == "Building"
+      and .expected_type == "started" and .actual_type == $type
+    ' "$TMP_ROOT/err"
+done <<'ROWS'
+unstarted|"unstarted"
+unread|null
+ROWS
+
+while IFS='|' read -r state unread expected; do
+  assert_eq "foreign blocker $state with unread=$unread is readable" \
+    "$(LINEAR_STATE_VERIFYING='Post-release check' FOREIGN_BLOCKER_STATE="$state" BLOCKER_TEAM_UNREAD="$unread" \
+      run KEN - OTHER issues get KEN-1 --format=safe)" 'rc=0 calls=- writes=- guard=-'
+  assert_jq "foreign blocker $state with unread=$unread keeps its own launch classification" "$(cat "$TMP_ROOT/out")" \
+    ".blocked_by_open == [\"VGS-2\"] and .blocked_by_launch == $expected"
+done <<'ROWS'
+Verifying|0|[]
+Post-release check|0|["VGS-2"]
+Verifying|1|["VGS-2"]
+ROWS
+
+assert_eq "a missing project on a foreign target refuses the whole batch before mutation" \
+  "$(LINEAR_ISSUE_TEAM_POLICY=workspace run KEN - OTHER issues bulk-update KEN-1 VGS-1 --project Ship)" \
+  'rc=1 calls=- writes=- guard=-'
+assert "project preflight resolves the name in each actual team" jq -se --arg ken "$KEN_TEAM_UUID" --arg vgs "$VGS_TEAM_UUID" '
+  [.[] | select(.query | contains("projects(filter:")) | .variables.teamId] == [$ken, $vgs]' "$CURL_LOG"
+assert_eq "one project lookup per actual team supplies the whole batch" \
+  "$(LINEAR_ISSUE_TEAM_POLICY=workspace PROJECT_FIXTURE=shared run KEN - OTHER issues bulk-update KEN-1 VGS-1 VGS-1 --project Ship)" \
+  'rc=0 calls=- writes=issueUpdate,issueUpdate,issueUpdate guard=-'
+assert "mutations reuse each team's project resolution" jq -se --arg ken "$KEN_TEAM_UUID" --arg vgs "$VGS_TEAM_UUID" '
+  [.[] | select(.query | contains("projects(filter:")) | .variables.teamId] == [$ken, $vgs] and
+  [.[] | select(.query | contains("issueUpdate")) | .variables.input.projectId] ==
+  [("project-" + $ken), ("project-" + $vgs), ("project-" + $vgs)]' "$CURL_LOG"

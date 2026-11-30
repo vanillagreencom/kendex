@@ -35,15 +35,14 @@ Resources:
   auth-check      Credential, actor and team preflight (--strict fails with no team)
   auth-mint       Mint app token JSON from the client pair without writing files
   done-when       Parse a description's Done-when checklist (parse); reads nothing
-  workflow-roles  Read this project's Linear state and label role names
+  workflow-roles  Read local state and label role names (no credential needed)
   journal         Opt-in bounded attempt metadata (start, stop, read)
 
-Every read goes to Linear's API as it runs, except that a read given
---inventory FILE writes one audit pass's team inventory to FILE, and later
-reads given that file answer from it (issues --help, --inventory). The
-removed cache verb refuses naming the live command to run instead, and the
-removed sync verb refuses naming none, since an inventory binds one pass
-and every other read is live.
+Tracker reads use Linear's API. For an audit pass, --inventory FILE
+records a team inventory and subsequent inventory reads use that file
+(issues --help, --inventory). workflow-roles and done-when use local inputs.
+The removed cache verb names the available live command. The removed sync
+verb has no replacement.
 
 Examples:
   # Issues with parent/sub-issues and relations
@@ -131,6 +130,15 @@ esac
 
 case "$resource" in
     workflow-roles)
+        if [[ $# -eq 1 && ${1:-} == @(--help|-h|help) ]]; then
+            cat << 'EOF'
+Usage: linear.sh workflow-roles
+
+Print the configured state and label role names as JSON maps, states and
+labels. Reads local project settings and needs no Linear credential.
+EOF
+            exit 0
+        fi
         [[ $# -eq 0 ]] || { echo 'Usage: linear.sh workflow-roles' >&2; exit 1; }
         LINEAR_SKIP_API_KEY_RESOLUTION=1
         source "$SCRIPT_DIR/lib/common.sh"
