@@ -1357,6 +1357,27 @@ YAML
   git -C "$repo" commit -qm "scanner $variant"
 done
 
+# Setup-node runs package-manager version probes even with caching disabled.
+# npm's userconfig and Yarn's two rc formats can select a second file. The
+# fixtures change those files without running them.
+while IFS='|' read -r variant config setting input; do
+  git -C "$repo" checkout -qb "fixture-scanner-setup-probe-$variant" fixture-scanner-setup-cache-off
+  mkdir -p "$repo/$(dirname "$input")"
+  printf '%s\n' "$setting" >"$repo/$config"
+  : >"$repo/$input"
+  if [ "$variant" = yarn-env ]; then
+    edit_workflow '      - uses: actions/setup-node@v7\n' \
+      '      - uses: actions/setup-node@v7\n        env:\n          YARN_CONFIG: tools/yarn-probe.yml\n'
+  fi
+  git -C "$repo" add -A
+  git -C "$repo" commit -qm "setup-node version probe: $variant"
+done <<'ROWS'
+npm|.npmrc|userconfig=./tools/npm-probe.ini|tools/npm-probe.ini
+yarn-classic|.yarnrc|yarn-path "./.yarn/releases/probe.cjs"|.yarn/releases/probe.cjs
+yarn-modern|.yarnrc.yml|yarnPath: ./.yarn/releases/probe.cjs|.yarn/releases/probe.cjs
+yarn-env|tools/yarn-probe.yml|yarnPath: ../.yarn/releases/probe.cjs|.yarn/releases/probe.cjs
+ROWS
+
 # The unit step passes CI metadata beside the literal Vitest command. A
 # change to an unrelated module inside web/ proves the graph completed.
 git -C "$repo" checkout -qb fixture-vitest-step-env "$static_base"
@@ -2399,7 +2420,9 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     vg-gates) base="$vg_gates_base" ;;
     scanner-direct|scanner-prefix|scanner-tail|scanner-installer-input|scanner-*-unread|scanner-*-unread-installer)
       base="$scanner_base" ;;
-    scanner-setup-cache-off-hit) base="$(git -C "$repo" rev-parse fixture-scanner-setup-cache-off)" ;;
+    scanner-setup-cache-off-hit|scanner-setup-probe-added)
+      base="$(git -C "$repo" rev-parse fixture-scanner-setup-cache-off)" ;;
+    scanner-setup-probe-removed) base="$(git -C "$repo" rev-parse fixture-scanner-setup-probe-yarn-modern)" ;;
     scanner-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     shared-runtime) base="$shared_runtime_base" ;;
     shell-symlink) base="$symlink_base" ;;
@@ -2510,6 +2533,8 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
       git -C "$repo" rm -q -- "$path"; mkdir "$repo/$path"; printf 'restored\n' >"$repo/$path/restored.txt" ;;
     shared-root-config) printf '{"private":true}\n' >"$repo/$path" ;;
     scanner-setup-cache-after) printf 'cache=/tmp/fixture-cache-changed\n' >"$repo/$path" ;;
+    scanner-setup-probe-added) printf '%s\n' 'yarnPath: ./web/bridge.mjs' >"$repo/$path" ;;
+    scanner-setup-probe-removed) git -C "$repo" rm -q -- "$path" ;;
     vitest-inherited|push-unresolved)
       printf '{"compilerOptions":{"experimentalDecorators":false}}\n' >"$repo/$path" ;;
     # A row's PATH field can name several paths, split at blanks.
@@ -2752,6 +2777,14 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
         scanner-opaque-prefix) scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=unproved-prefix' ;;
         scanner-setup-cache|scanner-setup-cache-after|scanner-setup-cache-pnpm)
           scanner_verdict=true; scanner_cause='opaque-gitleaks-path reason=cache-capable-setup' ;;
+        scanner-setup-probe-npm)
+          scanner_verdict=true; scanner_cause='opaque-node-setup reason=package-manager-config path=.npmrc' ;;
+        scanner-setup-probe-yarn-classic)
+          scanner_verdict=true; scanner_cause='opaque-node-setup reason=package-manager-config path=.yarnrc' ;;
+        scanner-setup-probe-yarn-modern|scanner-setup-probe-added|scanner-setup-probe-removed)
+          scanner_verdict=true; scanner_cause='opaque-node-setup reason=package-manager-config path=.yarnrc.yml' ;;
+        scanner-setup-probe-yarn-env)
+          scanner_verdict=true; scanner_cause='opaque-node-setup reason=package-manager-env key=YARN_CONFIG' ;;
         scanner-inventory-unread*)
           scanner_verdict=true; scanner_cause='opaque-ownership-read operation=read-blob path=.kendex-generated.json reason=git-exit-42' ;;
         scanner-lock-unread*)
@@ -3007,6 +3040,12 @@ scanner-setup-cache-off|web/spare-é.mjs||||
 scanner-setup-cache-off-hit|web/café.mjs||||
 scanner-setup-cache-false|tools/other/context.sh||||
 scanner-setup-cache-pnpm|tools/other/context.sh||||
+scanner-setup-probe-npm|tools/npm-probe.ini||||
+scanner-setup-probe-yarn-classic|.yarn/releases/probe.cjs||||
+scanner-setup-probe-yarn-modern|.yarn/releases/probe.cjs||||
+scanner-setup-probe-yarn-env|.yarn/releases/probe.cjs||||
+scanner-setup-probe-added|.yarnrc.yml||||
+scanner-setup-probe-removed|.yarnrc.yml||||
 scanner-inventory-unread|tools/other/context.sh||||
 scanner-lock-unread|tools/other/context.sh||||
 scanner-inventory-unread-installer|.agents/skills/commit-guards/scripts/install-gitleaks||||
