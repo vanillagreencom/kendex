@@ -295,7 +295,7 @@ while IFS='|' read -r label git_path tail; do
     --base "$blobless_base" --head "$blobless_head" 2>&1 >/dev/null)" || true
   blobless_class="$(printf '%s\n' "$blobless_err" | sed -n 's/^class: //p')"
   assert_eq "$label: an unfinished size read is a size failure" true \
-    "$(case "$blobless_class" in 'class=standard measured=false cause=size-measurement-failed detail='*) echo true ;; *) echo false ;; esac)"
+    "$(case "$blobless_class" in ('class=standard measured=false cause=size-measurement-failed detail='*) echo true ;; (*) echo false ;; esac)"
   assert_eq "$label: the class line ends with what the clone lacks" "$tail" "${blobless_class##* }"
   blobless_missing="$(git -C "$blobless_clone" rev-list --objects --missing=print "$blobless_head")"
   blobless_still=""
