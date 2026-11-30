@@ -1398,10 +1398,12 @@ pub(super) fn launch_lane(
     // admits a launch or finds its own standing: every lane of the
     // request's kind, the one a relaunch replaces counted for what the
     // relaunch does not replace.
-    let reservation = record
-        .and_then(|lane| lane.reservation.as_ref())
-        .map(|hold| (hold, clock::epoch_secs(&hold.until)))
-        .filter(|(_, until)| until.is_none_or(|until| env.now_secs < until));
+    let reservation = record.and_then(|lane| {
+        let until = clock::epoch_secs(&lane.reservation.as_ref()?.until);
+        (until.is_none_or(|until| env.now_secs < until)
+            || wall_handoff_holds(lane, &intents, env.now_secs))
+        .then_some(until)
+    });
     let transfer = match record.zip(reservation) {
         Some((lane, _)) => record::field::<WallTransfer>(path, &lane.extra, WALL_TRANSFER)?,
         None => None,
@@ -1416,7 +1418,7 @@ pub(super) fn launch_lane(
     // expiry, so a failed recovery can release only a hold it created.
     let held_for_wall = transfer.is_some();
     let replaces_wall_slot = wall_closed
-        && reservation.is_some_and(|(_, until)| until.is_some())
+        && reservation.flatten().is_some()
         && record.is_some_and(|lane| matches_wall_replacement(lane, r));
     let replacing = own
         .as_ref()
@@ -1748,8 +1750,9 @@ pub(super) fn launch_lane(
 
 pub(crate) const WALL_RESERVATION: &str = "wall-relaunch";
 const WALL_TRANSFER: &str = "wall_transfer";
-// The close and replacement run as one detached chain. If it disappears,
-// the lease expires even when the watch never sees a receipt.
+const WALL_STOP_TIMED_OUT: &str = "wall_stop_timed_out";
+// A lost replacement eventually gives the slot back after a timed-out
+// close settles.
 const WALL_RESERVATION_SECS: u64 = 30 * 60;
 
 /// The current reservation remains the only occupancy charge. This owner
@@ -1778,14 +1781,45 @@ fn wall_close(reason: &str, source: &str) -> bool {
         )
 }
 
-fn confirmed_wall_close(path: &Path, lane: &Lane, intents: &[Intent], id: &str) -> Result<bool> {
-    let Some(close) = intents
-        .iter()
-        .find(|intent| intent.id == id && intent.target == lane.item)
+fn wall_close_intent<'a>(lane: &Lane, intents: &'a [Intent], id: &str) -> Option<&'a Intent> {
+    intents.iter().find(|intent| {
+        intent.id == id && intent.target == lane.item && intent.op == EffectOp::CloseResources
+    })
+}
+
+/// The exact close owns its slot until it settles. Only a stop timeout
+/// earns a handoff past the original reservation after confirmation.
+/// Derive that term without changing an inherited reservation.
+pub(super) fn wall_handoff_holds(lane: &Lane, intents: &[Intent], now: u64) -> bool {
+    let Some(WallTransfer::Closing(id)) = lane
+        .extra
+        .get(WALL_TRANSFER)
+        .and_then(|value| WallTransfer::deserialize(value).ok())
     else {
+        return false;
+    };
+    wall_close_intent(lane, intents, &id).is_some_and(|close| {
+        close.open()
+            || (close.outcome == Outcome::Confirmed
+                && close.reconciled.is_none()
+                && close
+                    .extra
+                    .get(WALL_STOP_TIMED_OUT)
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                && close
+                    .completed_at
+                    .as_deref()
+                    .and_then(clock::epoch_secs)
+                    .is_some_and(|at| now < at.saturating_add(WALL_RESERVATION_SECS)))
+    })
+}
+
+fn confirmed_wall_close(path: &Path, lane: &Lane, intents: &[Intent], id: &str) -> Result<bool> {
+    let Some(close) = wall_close_intent(lane, intents, id) else {
         return Ok(false);
     };
-    if close.op != EffectOp::CloseResources || close.outcome != Outcome::Confirmed {
+    if close.outcome != Outcome::Confirmed || close.reconciled.is_some() {
         return Ok(false);
     }
     let members = LaneMembers::of(path, close)?;
@@ -2319,8 +2353,27 @@ pub(super) fn release_lane(
             current: lanes[index].session_since.clone(),
         });
     }
+    // A refused replacement can ask the watch to release this hold while
+    // the close still owns it. Check the owner under the fleet write lock.
+    let wall_release = r.reason.as_deref() == Some(WALL_RESERVATION);
+    if wall_release
+        && let Some(WallTransfer::Closing(id)) =
+            record::field(path, &lanes[index].extra, WALL_TRANSFER)?
+        && !journal::intents_matching(path, doc, |intent| {
+            intent.id == id
+                && intent.target == r.item
+                && intent.op == EffectOp::CloseResources
+                && intent.open()
+        })?
+        .is_empty()
+    {
+        return Ok(LaneReleased {
+            lane: lane_at(path, doc, index)?,
+            released_now: false,
+        });
+    }
     let lane = lane_doc_mut(path, doc, index)?;
-    let released_now = if r.reason.as_deref() == Some(WALL_RESERVATION) {
+    let released_now = if wall_release {
         end_wall_transfer(lane)
     } else if r.reason.as_deref().is_none_or(|reason| {
         lane.get("reservation")
@@ -2837,13 +2890,34 @@ impl RecoveryReason {
 pub(super) fn record_close_outcome(
     path: &Path,
     doc: &mut Document,
-    intent: &Intent,
+    intent: &mut Intent,
     r: &RecordOutcome,
     at: &str,
     index: usize,
     recorded: &mut TargetMoved,
 ) -> Result<()> {
     let members = LaneMembers::of(path, intent)?;
+    // The stop effect reports timeout_pid. Reconciliation replaces the
+    // observation, so keep the timeout on the intent that owns this slot.
+    if intent.extra.get(WALL_STOP_TIMED_OUT).is_none()
+        && [r.observation.as_ref(), intent.observation.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|o| o.get("timeout_pid").and_then(Value::as_u64).is_some())
+        && matches!(
+            record::field(path, lane_doc_mut(path, doc, index)?, WALL_TRANSFER)?,
+            Some(WallTransfer::Closing(id)) if id == intent.id
+        )
+    {
+        let (index, _) = journal::find_intent(path, doc, &intent.id)?;
+        let rows = record::array_mut(path, doc, "intents")?;
+        record::set(
+            record::element_mut(path, rows, index, "intents")?,
+            WALL_STOP_TIMED_OUT,
+            true,
+        );
+        record::set(&mut intent.extra, WALL_STOP_TIMED_OUT, true);
+    }
     match r.outcome {
         Outcome::Confirmed => {
             let mut row = json!({
@@ -3766,6 +3840,105 @@ mod tests {
             matches!(apply(&launch_on("/new", Some("/old".to_owned()))).unwrap().report,
             Report::LaunchLane(replacement) if replacement.lane.status == LaneStatus::Preparing)
         );
+    }
+
+    #[test]
+    fn a_wall_close_holds_past_reservation_expiry_and_gives_its_replacement_one_lease() {
+        let now = env().now_secs;
+        let after_expiry = now + WALL_RESERVATION_SECS + 1;
+        for inherited in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fleet_file(dir.path());
+            let identity = Identity {
+                pid: 6000,
+                start: "ticks:6000".into(),
+            };
+            let mut predecessor = record("KEN-W", "running", Some(&identity));
+            predecessor["account"] = json!("/old");
+            if inherited {
+                predecessor["reservation"] = json!({
+                    "reason": "resume",
+                    "until": clock::iso_utc(now + 1),
+                });
+            }
+            fleet_with(&path, &[predecessor]);
+            let live = std::cell::Cell::new(true);
+            let host = Host {
+                still_runs: &|id| {
+                    if live.get() {
+                        Reading::Live(id.clone())
+                    } else {
+                        Reading::Gone
+                    }
+                },
+                ..kernel(1)
+            };
+            let at = |secs| Env {
+                now_secs: secs,
+                now_nanos: u128::from(secs) * 1_000_000_000,
+                ..env()
+            };
+            let apply = |request: &Request, secs| apply_on(&path, request, &at(secs), LOCK, &host);
+            let close: Request = serde_json::from_value(json!({
+                "op": "close-owned-resources",
+                "item": "KEN-W",
+                "no_landing": {"reason": "usage-limit", "source": "wall-route"},
+            }))
+            .unwrap();
+            let id = intent_id(&apply(&close, now).unwrap());
+            let reservation = lane(&path, "KEN-W").reservation.unwrap();
+            let Request::RecordOutcome(mut timed_out) = outcome(&id, Outcome::Unconfirmed) else {
+                panic!()
+            };
+            timed_out.observation = Some(json!({"identity": "live", "timeout_pid": identity.pid}));
+            apply(&Request::RecordOutcome(timed_out), now).unwrap();
+            let Request::RecordOutcome(mut pending) = outcome(&id, Outcome::Unconfirmed) else {
+                panic!()
+            };
+            pending.observation = Some(json!({"reconcile": "close", "stop": "pending"}));
+            apply(&Request::RecordOutcome(pending), now + 1).unwrap();
+
+            live.set(false);
+            assert_eq!(
+                apply(&launch("KEN-F"), after_expiry).unwrap_err().key(),
+                "cap-reached",
+                "the open close still owns the slot"
+            );
+            let release = Request::ReleaseLane(ReleaseLane {
+                item: "KEN-W".into(),
+                session_since: lane(&path, "KEN-W").session_since.unwrap(),
+                reason: Some(WALL_RESERVATION.to_owned()),
+            });
+            let Report::ReleaseLane(released) = apply(&release, after_expiry).unwrap().report
+            else {
+                panic!()
+            };
+            assert!(!released.released_now);
+
+            let Request::RecordOutcome(mut confirmed) = outcome(&id, Outcome::Confirmed) else {
+                panic!()
+            };
+            confirmed.observation = Some(json!({"reconcile": "close", "identity": "gone"}));
+            apply(&Request::RecordOutcome(confirmed), after_expiry).unwrap();
+            let fleet = fleet(&path);
+            assert_eq!(fleet.lanes[0].reservation.as_ref(), Some(&reservation));
+            let charges_at = |secs| {
+                occupancy::occupancy(&fleet.lanes, &fleet.intents, None, secs, &host, 1).occupancy
+            };
+            let handoff_end = after_expiry + WALL_RESERVATION_SECS;
+            assert_eq!(charges_at(handoff_end - 1), 1);
+            assert_eq!(charges_at(handoff_end), 0);
+            let replacement = Request::LaunchLane(Box::new(LaunchLane {
+                account: Some("/new".to_owned()),
+                exclude_account: Some("/old".to_owned()),
+                effort: Some("high".to_owned()),
+                ..launch_fields("KEN-W")
+            }));
+            assert!(matches!(
+                apply(&replacement, after_expiry).unwrap().report,
+                Report::LaunchLane(replacement) if replacement.lane.status == LaneStatus::Preparing
+            ));
+        }
     }
 
     /// A deliberate hold and its release: a stopped lane with a

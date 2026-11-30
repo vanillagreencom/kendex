@@ -40,6 +40,7 @@
 
 use agent_runtime::controller::successor::{self as choice, Leaving};
 use agent_runtime::controller::{Pending, TransferCause};
+use agent_runtime::effects::job::Launch as JobLaunch;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -64,7 +65,7 @@ use super::lanes::{
 use super::owner_alert::{self, Word};
 use super::wake;
 use super::{Body, Produced, Runner, Tick};
-use crate::ops::accounts;
+use crate::ops::{accounts, wall};
 use agent_runtime::accounts::PickRequest;
 use agent_runtime::accounts::walk::{self, WalkRequest};
 use agent_runtime::accounts::wall::canon;
@@ -74,7 +75,7 @@ use agent_runtime::effects::overseer_socket;
 use agent_runtime::settings::{DEFAULT_CONTROLLER_PREFERENCE, Succession};
 
 use crate::settings::{Settings, WatchSettings};
-use crate::state::FleetState;
+use crate::state::{FleetState, LaneStatus};
 
 /// The gap alert's notice file under the state directory.
 const GAP_ALERT_FILE: &str = "overseer-context-gap.txt";
@@ -675,11 +676,8 @@ pub type RelaunchStart<'a> = &'a dyn Fn(&Relaunch) -> Result<(), String>;
 pub type PaneMemoryRead<'a> = &'a dyn Fn(u32) -> Reading<Option<u64>>;
 
 /// The job name and record of a wall relaunch, beside its log.
-fn relaunch_record(r: &Relaunch) -> (String, PathBuf) {
-    (
-        format!("wall-relaunch-{}", r.item),
-        r.log.with_extension("unit"),
-    )
+fn relaunch_record(item: &str, log: &Path) -> (String, PathBuf) {
+    (format!("wall-relaunch-{item}"), log.with_extension("unit"))
 }
 
 /// Where a relaunch's exit status lands: `<marker>.exit`, the file its
@@ -706,26 +704,110 @@ if [ -n "$close" ]; then
     stage=close
     run_op "$close"
 fi
-if [ "$rc" -eq 0 ] || [ "$rc" -eq 75 ]; then
+if [ "$rc" -eq 0 ]; then
     stage=launch
     run_op "$launch"
 fi
 receipt=$(mktemp "${exit_file%/*}/.relaunch-exit.XXXXXX") || exit 1
 trap 'rm -f -- "$receipt"' EXIT
 printf '%s' "${reply##*$'\n'}" |
-    jq -Rsc --argjson exit "$rc" --argjson move "$move" --arg stage "$stage" '
+    jq -Rsc --argjson exit "$rc" --argjson move "$move" --arg stage "$stage" \
+        --arg cwd "$launch_cwd" --arg session "$AGENT_RUNTIME_TMUX_SESSION" \
+        --arg entry "$entry" --arg state "$state" --arg launch "$launch" '
         {protocol: "orch-wall-relaunch-v1", exit: $exit, move: $move,
          stage: $stage, reply: (try fromjson catch null)}
+        | if $stage == "close" and $exit == 75 then
+              .continuation = {$cwd, $session, $entry, $state, $launch}
+          else . end
     ' >"$receipt" 2>>"$log" &&
     mv -- "$receipt" "$exit_file" || exit 1
 exit "$rc"
 "#;
 
-#[derive(serde::Deserialize)]
+#[derive(Serialize, serde::Deserialize)]
 struct RelaunchMove {
     to: String,
     from: String,
     route: RelaunchRoute,
+}
+
+#[derive(serde::Deserialize)]
+struct RelaunchContinuation {
+    cwd: PathBuf,
+    session: String,
+    entry: String,
+    state: String,
+    launch: String,
+}
+
+fn continue_relaunch(
+    marker: &Marker,
+    marker_path: &Path,
+    destination: &RelaunchMove,
+    next: RelaunchContinuation,
+    now: u64,
+) -> Result<JobLaunch, String> {
+    let log = Path::new(&marker.log);
+    let exit = relaunch_exit_path(marker_path);
+    let args = relaunch_argv(
+        &exit,
+        log,
+        &next.cwd,
+        &next.session,
+        destination,
+        vec![next.entry, next.state, String::new(), next.launch],
+    );
+    // The launch owns a fresh prepare window. Replacing the marker also
+    // consumes the close receipt before the job can publish its receipt.
+    wall::write_relaunch_marker(marker_path, &marker.item, now, log).map_err(|e| e.to_string())?;
+    Ok(relaunch_through_runtime(
+        &marker.item,
+        log,
+        &args,
+        now,
+        &agent_runtime::clock::SystemClock,
+    ))
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "write the relaunch's terminal receipt when its continuation could not start"
+)]
+fn record_relaunch_start(
+    started: JobLaunch,
+    marker: &Marker,
+    exit: &Path,
+    destination: &RelaunchMove,
+    out: &mut Produced,
+) -> Result<(), String> {
+    match started {
+        JobLaunch::Started { .. } => Ok(()),
+        JobLaunch::Unanswered { cause } => {
+            let detail = format!(
+                "relaunch-start-unanswered item={} cause={cause}",
+                marker.item
+            );
+            out.failed.get_or_insert_with(|| detail.clone());
+            out.events.push(Event::Tail(detail));
+            Ok(())
+        }
+        JobLaunch::Refused { cause } => {
+            let error = agent_runtime::Error::refused("job-launch-failed", &[("cause", &cause)]);
+            let reply = crate::protocol::Reply::<Value>::refused(&error.into());
+            // Only a definite refusal can stand in for the job's receipt.
+            agent_runtime::record::replace_atomically(
+                exit,
+                &json!({
+                    "protocol": "orch-wall-relaunch-v1",
+                    "exit": 1,
+                    "stage": RelaunchStage::Launch,
+                    "move": destination,
+                    "reply": reply,
+                }),
+            )
+            .map_err(|e| e.to_string())
+        }
+    }
 }
 
 #[derive(Serialize, serde::Deserialize)]
@@ -746,17 +828,38 @@ pub(super) fn relaunch_command(
     route: RelaunchRoute,
     args: Vec<String>,
 ) -> Vec<String> {
-    let moved = json!({"to": relaunch.to, "from": relaunch.spent, "route": route}).to_string();
+    relaunch_argv(
+        &relaunch_exit_path(&relaunch.marker),
+        &relaunch.log,
+        &relaunch.cwd,
+        &relaunch.session,
+        &RelaunchMove {
+            to: relaunch.to.clone(),
+            from: relaunch.spent.clone(),
+            route,
+        },
+        args,
+    )
+}
+
+fn relaunch_argv(
+    exit: &Path,
+    log: &Path,
+    cwd: &Path,
+    session: &str,
+    moved: &RelaunchMove,
+    args: Vec<String>,
+) -> Vec<String> {
     let mut command = vec![
         "bash".to_owned(),
         "-c".to_owned(),
         RELAUNCH_WRAPPER.to_owned(),
         "wall-relaunch".to_owned(),
-        relaunch.log.display().to_string(),
-        relaunch_exit_path(&relaunch.marker).display().to_string(),
-        relaunch.cwd.display().to_string(),
-        relaunch.session.clone(),
-        moved,
+        log.display().to_string(),
+        exit.display().to_string(),
+        cwd.display().to_string(),
+        session.to_owned(),
+        serde_json::to_string(moved).expect("relaunch move consists of strings"),
     ];
     command.extend(args);
     command
@@ -772,12 +875,14 @@ pub fn scripts_dir(project: &Path) -> PathBuf {
 /// keyed by the pass's wall second, so a relaunch never takes the name of
 /// an earlier one of the same item that still runs.
 fn relaunch_through_runtime(
-    r: &Relaunch,
+    item: &str,
+    log: &Path,
+    args: &[String],
     now: u64,
     clock: &dyn agent_runtime::clock::Clock,
-) -> Result<(), String> {
-    let (name, record) = relaunch_record(r);
-    let argv: Vec<&str> = r.args.iter().map(String::as_str).collect();
+) -> JobLaunch {
+    let (name, record) = relaunch_record(item, log);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     let launched = agent_runtime::effects::job::launch_recorded(
         &name,
         &now.to_string(),
@@ -787,7 +892,7 @@ fn relaunch_through_runtime(
         agent_runtime::effects::job::Bounds::default(),
         clock,
     );
-    relaunch_started(launched.answer())
+    launched.answer()
 }
 
 /// A launch that may have started is read as started: the marker written
@@ -2845,20 +2950,18 @@ fn relaunch_markers(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// opening it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelaunchPending {
-    /// The marker stands with no status beside it, inside `prepare` of
-    /// its start.
+    /// The job is waiting for its close to settle, or it has no receipt
+    /// yet and the marker is within `prepare` of its start.
     Pending,
-    /// No marker, a status beside it, or a start `prepare` or more ago:
-    /// the gone window is left to `window-gone`.
+    /// No marker, a final receipt, or a start without a receipt that is
+    /// `prepare` or more ago: the gone window is left to `window-gone`.
     None,
     /// A marker or stamp that could not be read; never "not pending".
     Unreadable { path: PathBuf, cause: String },
 }
 
-/// The lane's marker read once, three-valued: an absent marker, or a
-/// status beside it, is no pending relaunch; a marker or stamp that cannot
-/// be read is unreadable, never "not pending"; otherwise the start inside
-/// `prepare` of now is pending (a start ahead of now is inside it).
+/// A close receipt with a continuation still owns the marker while the
+/// watch waits for confirmation.
 pub fn relaunch_pending(marker: &Path, prepare: Duration, now: u64) -> RelaunchPending {
     let unreadable = |path: &Path, cause: String| RelaunchPending::Unreadable {
         path: path.to_path_buf(),
@@ -2870,8 +2973,12 @@ pub fn relaunch_pending(marker: &Path, prepare: Duration, now: u64) -> RelaunchP
         Err(e) => return unreadable(marker, e.to_string()),
     };
     let exit = relaunch_exit_path(marker);
-    match std::fs::metadata(&exit) {
-        Ok(_) => return RelaunchPending::None,
+    match std::fs::read_to_string(&exit) {
+        Ok(text) => match parse_relaunch_receipt(&text) {
+            Ok(receipt) if receipt.continuation.is_some() => return RelaunchPending::Pending,
+            Ok(_) => return RelaunchPending::None,
+            Err(cause) => return unreadable(&exit, cause),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return unreadable(&exit, e.to_string()),
     }
@@ -2893,7 +3000,8 @@ pub fn relaunch_pending(marker: &Path, prepare: Duration, now: u64) -> RelaunchP
 /// is `lane-prepare-stuck ... reason=relaunch-pending` once per start (the
 /// `wall-relaunch` row keyed `<since>|stuck`, cleared when the status
 /// lands). A receipt naming a persisted or unconfirmed intent waits for
-/// that intent to settle. A legacy numeric unconfirmed receipt waits for
+/// that intent to settle. A confirmed close with a saved continuation
+/// hands the replacement to the same launcher. A legacy numeric receipt waits for
 /// the item's launch intent. A versioned receipt with exit 75 and no
 /// intent ID reports failure. An unreadable receipt or a
 /// failed release leaves the marker for retry. A terminal event is emitted
@@ -2909,6 +3017,7 @@ pub fn relaunch_outcomes(
     now: u64,
     baseline: &Baseline,
     release: &dyn Fn(crate::ops::ReleaseLane) -> Result<(), String>,
+    halted: &dyn Fn(&crate::state::Lane) -> Result<bool, crate::mailbox::Refusal>,
 ) -> Produced {
     let mut out = Produced::default();
     let markers = match relaunch_markers(watch_state_dir) {
@@ -2966,9 +3075,39 @@ pub fn relaunch_outcomes(
                 continue;
             }
         };
+        let mut receipt = receipt;
+        let continuation = receipt.as_mut().and_then(|r| r.continuation.take());
         let destination = receipt.and_then(|r| r.destination);
         let mut events = Vec::new();
         match outcome {
+            RelaunchOutcome::Continue(lane) => {
+                match halted(lane) {
+                    Ok(false) => {}
+                    Ok(true) => continue,
+                    Err(cause) => {
+                        out.failed.get_or_insert(format!(
+                            "relaunch-halt-unread item={} cause={cause}",
+                            fields.item
+                        ));
+                        continue;
+                    }
+                }
+                let (Some(destination), Some(continuation)) = (destination, continuation) else {
+                    unreachable!("continuation requires a versioned close receipt");
+                };
+                match continue_relaunch(&fields, &marker, &destination, continuation, now) {
+                    Ok(started) => {
+                        out.changes.push(clear("wall-relaunch", &fields.item));
+                        if let Err(cause) =
+                            record_relaunch_start(started, &fields, &exit, &destination, &mut out)
+                        {
+                            failed(&mut out, "write", &exit, cause);
+                        }
+                    }
+                    Err(cause) => failed(&mut out, "write", &marker, cause),
+                }
+                continue;
+            }
             RelaunchOutcome::Pending => {
                 let age = now.saturating_sub(fields.since);
                 if fields.since > now || age < prepare.as_secs() {
@@ -3000,13 +3139,19 @@ pub fn relaunch_outcomes(
                     }
                 }
             }
-            RelaunchOutcome::Failed { exit, key } => {
+            RelaunchOutcome::Failed { exit, key, cause } => {
                 events.push(Event::LanePrepareFailed {
                     item: fields.item.clone(),
                     reason: "relaunch-failed".to_owned(),
                     exit,
                     log: fields.log,
                 });
+                if let Some(cause) = cause {
+                    events.push(Event::Tail(format!(
+                        "relaunch-start-refused item={} cause={cause}",
+                        fields.item
+                    )));
+                }
                 if let Some(RelaunchRoute::Wall {
                     lane,
                     session_since,
@@ -3046,12 +3191,14 @@ pub fn relaunch_outcomes(
     out
 }
 
-enum RelaunchOutcome {
+enum RelaunchOutcome<'a> {
     Pending,
+    Continue(&'a crate::state::Lane),
     Confirmed,
     Failed {
         exit: Option<i32>,
         key: Option<String>,
+        cause: Option<String>,
     },
 }
 
@@ -3060,10 +3207,11 @@ struct RelaunchReceipt {
     stage: Option<RelaunchStage>,
     destination: Option<RelaunchMove>,
     refusal: Option<agent_runtime::protocol::Refusal>,
-    launch: Option<(String, bool)>,
+    settled: Option<(String, bool)>,
+    continuation: Option<RelaunchContinuation>,
 }
 
-#[derive(PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum RelaunchStage {
     Close,
@@ -3080,11 +3228,16 @@ enum RelaunchWire {
         #[serde(rename = "move")]
         destination: RelaunchMove,
         reply: Value,
+        continuation: Option<RelaunchContinuation>,
     },
 }
 
 impl RelaunchReceipt {
-    fn outcome(&self, fleet: &FleetState, item: &str) -> Result<RelaunchOutcome, &'static str> {
+    fn outcome<'a>(
+        &self,
+        fleet: &'a FleetState,
+        item: &str,
+    ) -> Result<RelaunchOutcome<'a>, &'static str> {
         use agent_runtime::intent::EffectOp;
         use agent_runtime::protocol::Outcome;
 
@@ -3101,9 +3254,13 @@ impl RelaunchReceipt {
         let failed = |exit| RelaunchOutcome::Failed {
             exit,
             key: refusal.map(|refusal| refusal.key.clone()),
+            cause: refusal
+                .filter(|refusal| refusal.key == "job-launch-failed")
+                .and_then(|refusal| refusal.fields.iter().find(|(key, _)| key == "cause"))
+                .map(|(_, cause)| cause.clone()),
         };
         if persisted.is_some() || pending {
-            let id = persisted.or_else(|| self.launch.as_ref().map(|(id, _)| id));
+            let id = persisted.or_else(|| self.settled.as_ref().map(|(id, _)| id));
             if id.is_none() && self.stage.is_some() {
                 return Ok(failed(Some(self.rc)));
             }
@@ -3130,6 +3287,28 @@ impl RelaunchReceipt {
                 .ok_or("relaunch-intent-absent")?;
             return Ok(if intent.open() {
                 RelaunchOutcome::Pending
+            } else if self.continuation.is_some()
+                && intent.op == EffectOp::CloseResources
+                && intent.outcome == Outcome::Confirmed
+                && intent.reconciled.is_none()
+                && fleet
+                    .intents
+                    .iter()
+                    .rev()
+                    .find(|other| {
+                        other.target == item
+                            && matches!(
+                                other.op,
+                                EffectOp::CloseResources | EffectOp::LaunchSession
+                            )
+                    })
+                    .is_some_and(|latest| latest.id == intent.id)
+                && let Some(lane) = fleet
+                    .lanes
+                    .iter()
+                    .find(|lane| lane.item == item && lane.status == LaneStatus::Stopped)
+            {
+                RelaunchOutcome::Continue(lane)
             } else if (self.stage == Some(RelaunchStage::Launch)
                 || (persisted.is_none() && self.stage.is_none()))
                 && intent.op == EffectOp::LaunchSession
@@ -3137,18 +3316,17 @@ impl RelaunchReceipt {
             {
                 RelaunchOutcome::Confirmed
             } else {
-                // If this is the close's refusal, its confirmation cannot
-                // prove a launch. The detached chain stopped at the close.
                 failed((self.rc != 0 && !pending).then_some(self.rc))
             });
         }
         Ok(
             if self.rc == 0
                 && refusal.is_none()
-                && (self
-                    .launch
-                    .as_ref()
-                    .is_some_and(|(_, confirmed)| *confirmed)
+                && ((self.stage == Some(RelaunchStage::Launch)
+                    && self
+                        .settled
+                        .as_ref()
+                        .is_some_and(|(_, confirmed)| *confirmed))
                     || self.destination.is_none())
             {
                 RelaunchOutcome::Confirmed
@@ -3168,7 +3346,8 @@ fn parse_relaunch_receipt(text: &str) -> Result<RelaunchReceipt, String> {
             stage: None,
             destination: None,
             refusal: None,
-            launch: None,
+            settled: None,
+            continuation: None,
         });
     }
     let RelaunchWire::V1 {
@@ -3176,24 +3355,29 @@ fn parse_relaunch_receipt(text: &str) -> Result<RelaunchReceipt, String> {
         stage,
         destination,
         reply,
+        continuation,
     } = serde_json::from_str(text).map_err(|e| format!("invalid relaunch receipt: {e}"))?;
     let reply = serde_json::from_value::<crate::protocol::Reply<Value>>(reply)
         .ok()
         .filter(|reply| reply.protocol == crate::protocol::PROTOCOL);
-    let (refusal, launch) = match reply {
+    let (refusal, settled) = match reply {
         Some(reply) if reply.ok => {
-            let launch = reply
+            let op = match stage {
+                RelaunchStage::Close => agent_runtime::intent::EffectOp::CloseResources,
+                RelaunchStage::Launch => agent_runtime::intent::EffectOp::LaunchSession,
+            };
+            let settled = reply
                 .result
                 .as_ref()
                 .map(|result| &result["settled"])
-                .filter(|intent| intent["op"] == "launch-session")
+                .filter(|intent| intent["op"] == op.word())
                 .and_then(|intent| {
                     Some((
                         intent["id"].as_str()?.to_owned(),
                         intent["outcome"] == "confirmed",
                     ))
                 });
-            (None, launch)
+            (None, settled)
         }
         Some(reply) => (reply.refusal, None),
         None => (None, None),
@@ -3203,7 +3387,10 @@ fn parse_relaunch_receipt(text: &str) -> Result<RelaunchReceipt, String> {
         stage: Some(stage),
         destination: Some(destination),
         refusal,
-        launch,
+        settled,
+        continuation: continuation.filter(|_| {
+            stage == RelaunchStage::Close && exit == agent_runtime::effects::UNCONFIRMED_EXIT
+        }),
     })
 }
 
@@ -3496,7 +3683,11 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
         let pane_memory = |pid: u32| {
             agent_runtime::process::oom_kills(Path::new("/proc"), Path::new("/sys/fs/cgroup"), pid)
         };
-        let relaunch = |r: &Relaunch| relaunch_through_runtime(r, tick.wall, tick.clock);
+        let relaunch = |r: &Relaunch| {
+            relaunch_started(relaunch_through_runtime(
+                &r.item, &r.log, &r.args, tick.wall, tick.clock,
+            ))
+        };
         let judges = Judges {
             scripts: scripts_dir(&ctx.settings.roots.project),
             marks: &marks,
@@ -3548,6 +3739,8 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
             },
             &ctx.slot,
         );
+        let mailbox = crate::mailbox::Mailbox::new(reach.mail_program);
+        let halted = |lane: &crate::state::Lane| mailbox.lane_halted(lane);
         // Every detached relaunch's outcome, whatever the controller's
         // verdict.
         absorb(
@@ -3568,6 +3761,7 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
                     Err(error) if matches!(error.key(), "attempt-stale" | "lane-missing") => Ok(()),
                     Err(error) => Err(error.to_string()),
                 },
+                &halted,
             ),
         );
         let watched = ctx.slot.read().is_some_and(|j| match j.verdict {
@@ -3576,8 +3770,6 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
         });
         if watched {
             let own: Vec<String> = ctx.own_pane.iter().cloned().collect();
-            let mailbox = crate::mailbox::Mailbox::new(reach.mail_program);
-            let halted = |lane: &crate::state::Lane| mailbox.lane_halted(lane);
             let route = WallRoute {
                 relaunch: watch.wall_relaunch,
                 walk: &lane_walk,
@@ -3649,6 +3841,84 @@ fn absorb(into: &mut Produced, from: Produced) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Record;
+
+    #[test]
+    fn a_continuation_reports_its_start_cause_and_only_a_refusal_settles_it() {
+        let fleet = FleetState::view(Path::new("fleet.json"), &serde_json::Map::new()).unwrap();
+        let cause = "unit start returned an unreadable manager response";
+        let file_stands = |path: &Path| match std::fs::metadata(path) {
+            Ok(metadata) => {
+                assert!(metadata.is_file(), "expected a file at {}", path.display());
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("unreadable {}: {error}", path.display()),
+        };
+        for (answer, refused) in [
+            (
+                JobLaunch::Unanswered {
+                    cause: cause.to_owned(),
+                },
+                false,
+            ),
+            (
+                JobLaunch::Refused {
+                    cause: cause.to_owned(),
+                },
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker_path = wall::relaunch_marker_path(dir.path(), "gh-4");
+            let log = dir.path().join("relaunch.log");
+            let marker = Marker {
+                item: "KEN-4".to_owned(),
+                since: 10,
+                log: log.display().to_string(),
+            };
+            wall::write_relaunch_marker(&marker_path, &marker.item, marker.since, &log).unwrap();
+            let exit = relaunch_exit_path(&marker_path);
+            let destination = RelaunchMove {
+                to: "/new".to_owned(),
+                from: "/old".to_owned(),
+                route: RelaunchRoute::Restart,
+            };
+            let mut produced = Produced::default();
+            record_relaunch_start(answer, &marker, &exit, &destination, &mut produced).unwrap();
+            assert_eq!(file_stands(&exit), refused);
+            let observe = || {
+                relaunch_outcomes(
+                    dir.path(),
+                    &fleet,
+                    Duration::from_secs(60),
+                    marker.since,
+                    &Baseline::default(),
+                    &|_| unreachable!("this relaunch did not reserve a slot"),
+                    &|_| unreachable!("only a confirmed close can hand off a replacement"),
+                )
+            };
+            absorb(&mut produced, observe());
+            if refused {
+                let [
+                    Event::LanePrepareFailed { exit: Some(1), .. },
+                    Event::Tail(detail),
+                ] = produced.events.as_slice()
+                else {
+                    panic!("{produced:?}");
+                };
+                assert!(detail.contains(cause), "{detail}");
+            } else {
+                let [Event::Tail(detail)] = produced.events.as_slice() else {
+                    panic!("{produced:?}");
+                };
+                assert!(detail.contains(cause), "{detail}");
+                assert_eq!(produced.failed.as_ref(), Some(detail));
+            }
+            assert_eq!(file_stands(&marker_path), !refused);
+            assert!(observe().events.is_empty());
+        }
+    }
 
     #[test]
     #[allow(

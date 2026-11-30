@@ -5697,6 +5697,7 @@ fn outcomes(dir: &Path, baseline: &mut Baseline, now: u64) -> Produced {
         now,
         baseline,
         &|_| Ok(()),
+        &|_| Ok(false),
     );
     apply(baseline, &produced);
     produced
@@ -10210,6 +10211,7 @@ fn settled_relaunch(fleet: &Fleet, driver: &LaneDriver<'_>) -> Produced {
         driver.now,
         &driver.baseline,
         &|request| release_relaunch_slot(driver, request),
+        &driver.halted,
     )
 }
 
@@ -10227,6 +10229,266 @@ fn release_relaunch_slot(driver: &LaneDriver<'_>, request: ops::ReleaseLane) -> 
     )
     .map(|_| ())
     .map_err(|e| e.to_string())
+}
+
+#[test]
+fn a_wall_relaunch_keeps_its_slot_until_the_watch_reconciles_a_stop_timeout() {
+    let name = "a_wall_relaunch_keeps_its_slot_until_the_watch_reconciles_a_stop_timeout";
+    if !isolated_row(name) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut fleet = Fleet::new(&server);
+    fleet.runner.env.extend([
+        (settings::LANE_CAP_KEY.to_owned(), "1".to_owned()),
+        ("ORCH_LANE_CLOSE_SECS".to_owned(), "1".to_owned()),
+    ]);
+    let checkout = dir.path().join("checkout");
+    init_checkout(&fleet, &checkout);
+    let checkout = checkout.canonicalize().unwrap();
+    let (pane, identity) = walled_claude(&server, dir.path(), "gh-4", BANNER);
+    let old_account = dir.path().join("old-account");
+    let new_account = dir.path().join("new-account");
+    std::fs::create_dir_all(&old_account).unwrap();
+    plant_credential(&new_account);
+    let mut record = relaunchable(lane_record(
+        "KEN-4",
+        "gh-4",
+        "claude",
+        &server,
+        &pane,
+        Some(&identity),
+        &checkout,
+    ));
+    record["effort"] = json!("high");
+    record["account"] = json!(old_account);
+    record["session_since"] = json!(NOW_ISO);
+    fleet.set_lanes(vec![record]);
+
+    // The continuation is started by the watch, so it needs the test's
+    // isolated fleet environment even after the initial wrapper exits.
+    let scripts = dir.path().join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    let launch_hold = dir.path().join("launch-hold");
+    mkfifo(&launch_hold);
+    let mut runtime = program(binary());
+    fleet.runner.apply_env(&mut runtime);
+    runtime
+        .env("PATH", tool_path(&[&fixtures().join("tmux-hold")]))
+        .env("TMUX_REAL", which_tmux())
+        .env("TMUX_HOLD_FIFO", &launch_hold);
+    let quote = agent_runtime::launch::shell_quote;
+    let environment: Vec<_> = runtime
+        .get_envs()
+        .map(|(key, value)| {
+            quote(&format!(
+                "{}={}",
+                key.to_str().unwrap(),
+                value.unwrap().to_str().unwrap()
+            ))
+        })
+        .collect();
+    let entry = quote(binary().to_str().unwrap());
+    write_executable(
+        &scripts.join("orch-runtime"),
+        format!(
+            "#!/bin/sh\ncase \"$7\" in *.close.json) exec {entry} \"$@\";; esac\nexec env -i {} {entry} \"$@\"\n",
+            environment.join(" ")
+        ),
+    );
+    lane_driver!(server, fleet, readers, driver);
+    driver.scripts = scripts;
+    driver.halted = |lane| Mailbox::new(lane_mail().to_path_buf()).lane_halted(lane);
+    driver.pick = Pick::Lane(new_account.display().to_string());
+    let starting = driver.pass(&fleet.read());
+    assert_eq!(
+        driver.relaunches.borrow().len(),
+        1,
+        "{:?}",
+        lines(&starting)
+    );
+    let relaunch = driver.relaunches.borrow()[0].clone();
+    let receipt_path = overseer::relaunch_exit_path(&relaunch.marker);
+    fleet.runner.tools = Some(fixtures().join("kill-noop"));
+    let stopped = run_relaunch(&fleet, &relaunch);
+    fleet.runner.tools = None;
+    let answer = reply(&stopped);
+    let close = &answer["result"]["settled"];
+    assert_eq!(close["op"], "close-resources", "{answer}");
+    assert_eq!(
+        stopped.status.code(),
+        Some(agent_runtime::effects::UNCONFIRMED_EXIT)
+    );
+    assert_eq!(close["outcome"], "unconfirmed");
+    assert_eq!(close["observation"]["timeout_pid"], identity.pid);
+    let close_id = close["id"].as_str().unwrap();
+    let reservation = fleet.read().lanes[0].reservation.clone().unwrap();
+    assert_eq!(reservation.reason, "wall-relaunch");
+
+    let launch_file = driver.state_dir.join("wall-relaunch-KEN-4.json");
+    let launch: Value = serde_json::from_slice(&std::fs::read(launch_file).unwrap()).unwrap();
+    let refused = reply(&fleet.runner.op_fleet_in(&checkout, &launch, &[]));
+    assert_eq!(refused["refusal"]["key"], "intent-open", "{refused}");
+    let released = reply(&fleet.runner.op_fleet(&json!({
+        "op": "release-lane",
+        "item": "KEN-4",
+        "session_since": NOW_ISO,
+        "reason": "wall-relaunch",
+    })));
+    assert_eq!(
+        released["result"]["report"]["released_now"], false,
+        "{released}"
+    );
+
+    assert_eq!(
+        fleet.runner.reconcile_one()["intent"]["outcome"],
+        "unconfirmed"
+    );
+    let pending = settled_relaunch(&fleet, &driver);
+    assert!(
+        lines(&pending).is_empty() && pending.failed.is_none(),
+        "{pending:?}"
+    );
+    assert!(relaunch.marker.exists() && receipt_path.exists());
+    let held = fleet.read();
+    assert_eq!(held.lanes[0].reservation.as_ref(), Some(&reservation));
+    assert_eq!(
+        held.intents.len(),
+        1,
+        "the close still owns the only intent"
+    );
+    assert_eq!(held.intents[0].id, close_id);
+    assert!(held.intents[0].open());
+
+    assert!(
+        tmux(&server.socket, &["kill-pane", "-t", &pane])
+            .status
+            .success()
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while live(identity.pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the old harness did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let prepare = driver.settings.watch.get().unwrap().prepare;
+    driver.now += prepare.as_secs() + 1;
+    let observed = driver.pass(&fleet.read());
+    assert!(
+        !observed
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::WindowGone { .. })),
+        "{observed:?}"
+    );
+    assert_eq!(driver.relaunches.borrow().len(), 1);
+    assert!(
+        receipt_path.is_file(),
+        "the open close still owns its receipt"
+    );
+
+    let directive = dir.path().join("directive.txt");
+    let send = |kind, words| {
+        std::fs::write(&directive, words).unwrap();
+        let out = program(lane_mail())
+            .current_dir(&checkout)
+            .args(["send", kind, "--item", "KEN-4", "--file"])
+            .arg(&directive)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+    };
+    send("--halt", "Keep the lane stopped while the close settles.");
+    let competitor_checkout = dir.path().join("competitor");
+    init_checkout(&fleet, &competitor_checkout);
+    let competing = launch_request("KEN-5", &competitor_checkout);
+    let expect_cap = || {
+        let refused = reply(
+            &fleet
+                .runner
+                .op_fleet_in(&competitor_checkout, &competing, &[]),
+        );
+        assert_eq!(refused["refusal"]["key"], "cap-reached", "{refused}");
+    };
+    expect_cap();
+    let confirmed = fleet.runner.reconcile_one();
+    assert_eq!(confirmed["intent"]["id"], close_id, "{confirmed}");
+    assert_eq!(confirmed["intent"]["outcome"], "confirmed", "{confirmed}");
+    assert_eq!(
+        fleet.read().lanes[0].reservation.as_ref(),
+        Some(&reservation)
+    );
+    expect_cap();
+
+    let read_halt = driver.halted;
+    driver.halted = |_| {
+        Err(Refusal::NotStarted {
+            verb: "events",
+            cause: "fixture-mailbox-unread".to_owned(),
+        })
+    };
+    let unread = settled_relaunch(&fleet, &driver);
+    driver.halted = read_halt;
+    assert!(
+        unread
+            .failed
+            .as_deref()
+            .is_some_and(|cause| cause.contains("fixture-mailbox-unread")),
+        "{unread:?}"
+    );
+    assert!(receipt_path.is_file());
+
+    let held = settled_relaunch(&fleet, &driver);
+    assert!(held.events.is_empty() && held.failed.is_none(), "{held:?}");
+    assert!(receipt_path.is_file());
+    assert_eq!(fleet.read().intents.len(), 1);
+    send("--directive", "Resume the lane.");
+
+    let resumed = settled_relaunch(&fleet, &driver);
+    assert!(
+        lines(&resumed).is_empty() && resumed.failed.is_none(),
+        "{resumed:?}"
+    );
+    let pending = overseer::relaunch_pending(&relaunch.marker, prepare, driver.now);
+    release_hold(&launch_hold, Duration::from_secs(30), || {
+        std::fs::read_to_string(&relaunch.log).unwrap_or_default()
+    });
+    assert_eq!(pending, overseer::RelaunchPending::Pending);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !receipt_path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the replacement wrote no receipt"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let settled = settled_relaunch(&fleet, &driver);
+    assert!(
+        settled.events.iter().any(|event| matches!(
+            event, Event::LaneRelaunched { item, lane, .. }
+                if item == "KEN-4" && lane == &new_account.display().to_string()
+        )),
+        "{settled:?}\n{}",
+        std::fs::read_to_string(&relaunch.log).unwrap()
+    );
+    let fleet_state = fleet.read();
+    assert_eq!(
+        fleet_state.intents.len(),
+        2,
+        "one close and one replacement"
+    );
+    assert_eq!(fleet_state.lanes[0].status, state::LaneStatus::Running);
+    assert!(fleet_state.lanes[0].reservation.is_none());
+    assert!(!relaunch.marker.exists());
+    assert!(lines(&settled_relaunch(&fleet, &driver)).is_empty());
+    effect_report(&fleet.runner.op_fleet(&json!({
+        "op": "close-owned-resources",
+        "item": "KEN-4",
+        "terminal": {"verdict": "completed", "source": "test"},
+    })));
 }
 
 /// The detached job starts, but its launch transition refuses. Only the
@@ -10425,6 +10687,7 @@ exit 1
                     }
                     release_relaunch_slot(&driver, request)
                 },
+                &driver.halted,
             )
         };
         let pending = observe(&fleet);
@@ -10618,6 +10881,7 @@ fn a_wall_relaunch_whose_replacement_effect_fails_is_said_failed_not_relaunched(
             driver.now,
             &driver.baseline,
             &|_| Ok(()),
+            &driver.halted,
         );
         assert_eq!(
             lines(&outcomes),
@@ -10693,6 +10957,7 @@ fn an_unconfirmed_wall_replacement_keeps_its_marker_until_its_launch_settles_and
                 driver.now,
                 &driver.baseline,
                 &|_| Ok(()),
+                &driver.halted,
             );
             apply(&mut driver.baseline, &produced);
             lines(&produced)

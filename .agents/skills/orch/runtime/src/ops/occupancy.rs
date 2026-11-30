@@ -5,7 +5,9 @@
 //! proven live owned harness identity exists (its recorded launch or wake
 //! process, read through the one identity reader), while its launch intent
 //! is open (the preparing row an admission wrote), or while an
-//! explicit unexpired [`Reservation`] an op wrote stands. A pane, a status
+//! explicit unexpired [`Reservation`] an op wrote stands, or while a wall
+//! close owns its reservation through reconciliation and the launch
+//! handoff. A pane, a status
 //! word, parked disk, a pending return or a native transcript never charges,
 //! and `done`, `stopped` and `parked` are never read as zero: a live
 //! identity charges whatever the status says. An identity that could not be
@@ -24,6 +26,7 @@
 //! | `launch` gone or none, `wake.{pid,start}` reads `Live` | 1 | `wake` |
 //! | `wake` identity `Unreadable` | 1 | `unknown`, the reader's cause |
 //! | `reservation {reason, until}` with `until` after the op clock | 1 | `reservation`, the reason; at or after `until` nothing; an `until` that is no stamp protects as `unknown`, `reservation-until-invalid` |
+//! | expired reservation under its open wall close or the handoff after a stop timeout | 1 | `reservation`, the reason, where neither execution nor another rule charges |
 //! | `preparing` with an open `launch-session` intent on it | 1 | `preparing` |
 //! | no identity recorded at all and status `running` or `preparing` | 1 | `unknown`, `identity-unrecorded` |
 //! | identities gone (a pid live under another start among them), or no identity on `stopped`, `parked` or `done` | none | released by derivation; disk, worktree, mailbox, `pending_pr`, `parked`, `launch`, `recovery`, counters untouched |
@@ -457,7 +460,18 @@ fn counted(
             (None, true) => cloud_charge(lane, open, now_secs),
             (None, false) => lane_charge(lane, open, now_secs, &read_identities(lane, host)),
         };
-        charges.extend(charge);
+        if let Some(charge) = charge {
+            charges.push(charge);
+        } else if own.is_none()
+            && let Some(reservation) = &lane.reservation
+            && super::lane::wall_handoff_holds(lane, intents, now_secs)
+        {
+            charges.push(Charge {
+                source: lane_source(lane),
+                reason: ChargeReason::Reservation,
+                cause: Some(reservation.reason.clone()),
+            });
+        }
     }
     Occupancy {
         cap,

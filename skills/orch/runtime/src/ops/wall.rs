@@ -51,9 +51,12 @@ pub fn relaunch_marker_path(watch_state_dir: &Path, lane: &str) -> PathBuf {
     reason = "the wall relaunch marker, the watch's own file the released outcome reader follows, written before the detached relaunch starts"
 )]
 pub fn write_relaunch_marker(marker: &Path, item: &str, since: u64, log: &Path) -> Result<()> {
-    if let Some(dir) = marker.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| agent_runtime::Error::io("mkdir", dir, e))?;
-    }
+    // The exit receipt can still own a saved launch. Keep it until the new
+    // marker stands, and let a failed removal stop the dispatcher.
+    record::replace_atomically(
+        marker,
+        &json!({"item": item, "since": since, "log": log.display().to_string()}),
+    )?;
     let exit = marker.with_extension(
         marker
             .extension()
@@ -65,8 +68,6 @@ pub fn write_relaunch_marker(marker: &Path, item: &str, since: u64, log: &Path) 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(agent_runtime::Error::io("remove", &exit, e).into()),
     }
-    let text = json!({"item": item, "since": since, "log": log.display().to_string()}).to_string();
-    std::fs::write(marker, text).map_err(|e| agent_runtime::Error::io("write", marker, e))?;
     Ok(())
 }
 
@@ -195,6 +196,47 @@ pub fn record_wall_pauses(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "plant directories at the marker and receipt paths to refuse each filesystem effect"
+    )]
+    fn refresh_publishes_the_marker_before_consuming_the_saved_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = relaunch_marker_path(dir.path(), "gh-2");
+        let exit = crate::watch::overseer::relaunch_exit_path(&marker);
+        let log = dir.path().join("relaunch.log");
+        let saved = br#"{
+            "protocol":"orch-wall-relaunch-v1","exit":75,"stage":"close",
+            "move":{"from":"/old","to":"/new","route":{"kind":"restart"}},
+            "reply":{"protocol":"orch-runtime-v1","ok":true,"result":{"settled":{
+                "op":"close-resources","id":"close-resources:KEN-2:1-1","outcome":"unconfirmed"
+            }}},
+            "continuation":{"cwd":"/work","session":"fleet","entry":"/bin/orch-runtime",
+                "state":"/state","launch":"/state/launch.json"}
+        }"#;
+
+        // A directory at the destination makes publication fail even for
+        // a caller whose privilege bypasses file permissions.
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::write(&exit, saved).unwrap();
+        let error = write_relaunch_marker(&marker, "KEN-2", 20, &log).unwrap_err();
+        assert_eq!(error.key(), "io-failed");
+        assert!(marker.is_dir());
+        assert_eq!(std::fs::read(&exit).unwrap(), saved);
+
+        std::fs::remove_dir(&marker).unwrap();
+        write_relaunch_marker(&marker, "KEN-2", 20, &log).unwrap();
+        assert!(!exit.exists());
+
+        std::fs::create_dir(&exit).unwrap();
+        let error = write_relaunch_marker(&marker, "KEN-2", 30, &log).unwrap_err();
+        assert_eq!(error.key(), "io-failed");
+        let written: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(written, json!({"item": "KEN-2", "since": 30, "log": log}));
+        assert!(exit.is_dir());
+    }
 
     fn env(now_secs: u64) -> Env {
         Env {
