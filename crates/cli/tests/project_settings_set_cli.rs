@@ -183,6 +183,13 @@ fn an_allowed_value_is_written_under_env_and_read_back() {
         assert_eq!(said["read"]["value"], "technical", "{case}");
         assert_eq!(said["read"]["layer"], "root-settings", "{case}");
         assert_eq!(said["read"]["file"], "kendex.settings.toml", "{case}");
+
+        // A save of the value the file already holds plans no write, and
+        // still answers as a set.
+        let written = snapshot(&project);
+        let again = answer(&set(&home, &project, "REPLY_STYLE", "technical"));
+        assert_eq!(snapshot(&project), written, "{case}: a repeated set wrote");
+        assert_eq!(again["read"], said["read"], "{case}");
     }
 }
 
@@ -202,7 +209,7 @@ enum World {
 #[test]
 #[allow(clippy::expect_used, reason = "fixture preconditions")]
 fn a_refused_set_names_its_reason_and_writes_nothing() {
-    let rows: [(&str, &str, &str, World); 9] = [
+    let rows: [(&str, &str, &str, World); 10] = [
         ("REPLY_STYLE", "loud", "not-allowed", World::Alone),
         ("SIGNATURE", "two\nlines", "not-allowed", World::Alone),
         ("UNDECLARED", "x", "not-declared", World::Alone),
@@ -245,6 +252,14 @@ fn a_refused_set_names_its_reason_and_writes_nothing() {
             "technical",
             "unread",
             World::Private("REPLY_STYLE=plain\nthis is not an assignment\n"),
+        ),
+        // A value the shared loader refuses only when a script asks for
+        // this key fails that script's load the same way.
+        (
+            "REPLY_STYLE",
+            "technical",
+            "unread",
+            World::Private("REPLY_STYLE=\"$HOME/plain\"\n"),
         ),
         ("UNDECLARED", "x", "not-declared", World::HarnessOnly),
         (

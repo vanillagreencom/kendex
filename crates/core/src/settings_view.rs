@@ -210,28 +210,19 @@ pub enum SetRefusal {
 /// `# values:` line.
 pub fn set_setting(
     env: &Env,
-    scope: &Scope,
+    project: &std::path::Path,
     key: &str,
     value: &str,
 ) -> std::result::Result<SettingSet, SetRefusal> {
     use crate::error::CoreError;
     use crate::settings_compare::{KeyRead, answer_of};
     use crate::settings_file::{SettingsRefusal, SuppliedSetting};
-    let scope = scope.canonical();
-    let Scope::Project { root } = &scope else {
-        // The plan's own refusal at global scope, where no template
-        // declares a setting.
-        return Err(SetRefusal::Write(
-            SettingsRefusal::NotDeclaredHere {
-                key: key.to_owned(),
-            }
-            .into(),
-        ));
-    };
     let unread = |problem: String| SetRefusal::Unread {
         key: key.to_owned(),
         problem,
     };
+    let root = &crate::paths::canonical(project).map_err(|error| unread(error.to_string()))?;
+    let scope = Scope::Project { root: root.clone() };
     let before = answer_of(env, root, key).map_err(|reason| unread(reason.to_string()))?;
     let settings = scope_settings(env, &scope, None).map_err(|error| unread(error.to_string()))?;
     for skill in &settings.skills {
@@ -268,27 +259,8 @@ pub fn set_setting(
     plan.ops.retain(
         |planned| matches!(&planned.op, crate::apply::Op::WriteFile { path, .. } if *path == file),
     );
-    if plan.is_empty() {
-        // An empty plan is no proof the plan read the key: a project with
-        // no kendex.toml plans nothing and refuses nothing. Only a key the
-        // project reads as a setting can already hold the value.
-        match before {
-            KeyRead::Public(..) => {}
-            KeyRead::Private => {
-                return Err(SetRefusal::Credential {
-                    key: key.to_owned(),
-                });
-            }
-            KeyRead::Undeclared => {
-                return Err(SetRefusal::Write(
-                    SettingsRefusal::NotDeclaredHere {
-                        key: key.to_owned(),
-                    }
-                    .into(),
-                ));
-            }
-        }
-    } else {
+    // No op where the file already holds the value.
+    if !plan.is_empty() {
         crate::apply::execute(env, &plan)?;
     }
     let read_back = |problem: String| SetRefusal::ReadBack {

@@ -215,6 +215,11 @@ pub enum KeyRead {
 /// declares nothing in that project, so it does not leave this read
 /// unread the way it leaves the report: no cross-project credential rule
 /// rides on one project's key.
+///
+/// A private value the shared loader refuses for this key leaves it
+/// unread, as a private file it refuses whole does: either way no script
+/// asking for the key loads. The report keeps it as an undecided answer,
+/// since the project's other keys still load.
 pub fn answer_of(env: &Env, project: &Path, key: &str) -> Result<KeyRead, Unread> {
     let found = declarations(env, project);
     let public = found.public?;
@@ -226,6 +231,14 @@ pub fn answer_of(env: &Env, project: &Path, key: &str) -> Result<KeyRead, Unread
     };
     let one = BTreeMap::from([(key, declared)]);
     match answers(&found.root, &one)?.remove(key) {
+        Some((Answer::Undecided { problem, lines }, Layer::PrivateFile { file })) => {
+            Err(Unread::PrivateFile {
+                problem: format!(
+                    "{file} {}: {problem}",
+                    crate::settings_file::lines_phrase(&lines)
+                ),
+            })
+        }
         Some((answer, layer)) => Ok(KeyRead::Public(answer, layer)),
         None => unreachable!("answers() answers every key it is handed"),
     }

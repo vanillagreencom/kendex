@@ -533,12 +533,15 @@ fn set_setting(
     use kendex_core::settings_file::SettingsRefusal;
     use kendex_core::settings_secret::SecretRefusal;
     use kendex_core::settings_view::SetRefusal;
-    let scope = super::resolve_scopes_at(env, crate::scope::ScopeFilter::Project, project_path)?
+    let root = super::resolve_scopes_at(env, crate::scope::ScopeFilter::Project, project_path)?
         .into_iter()
-        .next()
+        .find_map(|scope| match scope {
+            Scope::Project { root } => Some(root),
+            Scope::Global => None,
+        })
         .ok_or("no project to write")?;
     let set =
-        kendex_core::settings_view::set_setting(env, &scope, key, value).map_err(|refusal| {
+        kendex_core::settings_view::set_setting(env, &root, key, value).map_err(|refusal| {
             let reason = match &refusal {
                 SetRefusal::Write(CoreError::SettingsRefused(
                     SettingsRefusal::NotDeclaredHere { .. } | SettingsRefusal::Undeclared { .. },

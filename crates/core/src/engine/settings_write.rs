@@ -41,9 +41,10 @@ fn cannot_write(scope: &Scope, file: String, detail: String) -> DriftRow {
     }
 }
 
-/// No global template declares a settings key. An edit there gets the
-/// same undeclared-key refusal as a project with no declaration for it.
-fn refuse_global_edits(
+/// No template declares a settings key at global scope, or in a scope
+/// with no kendex.toml. An edit there gets the same undeclared-key refusal
+/// as a project with no declaration for it.
+pub(super) fn refuse_undeclared_edits(
     edits: &[crate::settings_file::SettingsEdit],
     options: &crate::engine::PlanOptions,
 ) -> Result<()> {
@@ -94,7 +95,7 @@ pub(super) fn plan_settings_seed(
     let draft = options.settings_draft.as_ref();
     let edits = draft.map_or(&[][..], |draft| draft.edits.as_slice());
     let Scope::Project { root } = scope else {
-        refuse_global_edits(edits, options)?;
+        refuse_undeclared_edits(edits, options)?;
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
     let Declarations {
