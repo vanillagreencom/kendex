@@ -33,7 +33,7 @@ use crate::watch::hosted::{
     WorktreeHead,
 };
 use crate::watch::lanes::{self, LaneState};
-use crate::watch::tracker::{self, TerminalState};
+use crate::watch::tracker::{self, CloseRead, TerminalState, VerdictUnread};
 use agent_runtime::clock::Clock;
 use agent_runtime::harness::Harness;
 use agent_runtime::intent::Intent;
@@ -161,13 +161,7 @@ impl Identity {
         let derived = tracker.is_none();
         Ok(Identity {
             harness: pick(&lane.harness, &given.harness),
-            tracker: tracker.unwrap_or_else(|| {
-                if lane.item.starts_with("issue-") {
-                    String::new()
-                } else {
-                    "linear".to_owned()
-                }
-            }),
+            tracker: tracker::tracker_of(tracker.as_deref(), &lane.item).to_owned(),
             repo: pick(&lane.repo, &given.repo),
             derived,
         })
@@ -190,8 +184,8 @@ impl Identity {
     }
 }
 
-/// The configured command can be a name on PATH or a file path. Only an
-/// absent program lets a full close skip the settlement read.
+/// The configured command can be a name on PATH or a file path. Absence
+/// permits skipping supersession settlement, but leaves required boxes unread.
 fn linear_cli_absent(path: &Path) -> bool {
     if path
         .parent()
@@ -204,20 +198,34 @@ fn linear_cli_absent(path: &Path) -> bool {
 }
 
 /// The verdict the tracker answered, or its refusal naming the read.
-fn verdict(settings: &Settings, lane: &Lane, who: &Identity, waits: bool) -> Result<TerminalState> {
-    tracker::lane_verdict(settings, lane, &who.tracker, who.repo.as_deref(), waits).map_err(
-        |cause| {
-            refused(
-                "tracker-read-failed",
-                &[
-                    ("item", &lane.item),
-                    ("tracker", &who.tracker),
-                    ("source", who.source()),
-                    ("cause", &cause),
-                ],
-            )
-        },
-    )
+fn verdict(
+    read: &CloseRead<'_>,
+    lane: &Lane,
+    who: &Identity,
+    waits: bool,
+) -> Result<TerminalState> {
+    tracker::lane_verdict(read, lane, &who.tracker, who.repo.as_deref(), waits).map_err(|error| {
+        let (cause, detail) = match error {
+            VerdictUnread::Cause(cause) => (cause, None),
+            VerdictUnread::Linear(error) => {
+                // Keep the quota cause callers defer on, with the read's own refusal.
+                let cause = if error.key() == "supersession-unsettled" {
+                    "quota"
+                } else {
+                    "read-failed"
+                };
+                (cause, Some(error.to_string()))
+            }
+        };
+        let mut fields = vec![
+            ("item", lane.item.as_str()),
+            ("tracker", who.tracker.as_str()),
+            ("source", who.source()),
+            ("cause", cause),
+        ];
+        fields.extend(detail.as_deref().map(|detail| ("detail", detail)));
+        refused("tracker-read-failed", &fields)
+    })
 }
 
 /// The close ground a tracker verdict gives, the cause word an unread or
@@ -311,15 +319,21 @@ pub fn close_lane(
         ));
     }
     let mut prechecked = None;
+    let read = CloseRead::new(
+        settings,
+        &lane,
+        who.may_have_linear_primary(&r.item),
+        &r.mode,
+    );
     let asked = match &r.mode {
         CloseMode::TerminalState => {
-            let state = verdict(settings, &lane, &who, true)?;
+            let state = verdict(&read, &lane, &who, true)?;
             let mut closed = answer(Word::State, Some(lane.status));
             closed.state = Some(state.word());
             return Ok(closed);
         }
         CloseMode::IfTerminal => {
-            let state = verdict(settings, &lane, &who, true)?;
+            let state = verdict(&read, &lane, &who, true)?;
             if state == TerminalState::Open {
                 return Err(refused("item-open", &[("item", &r.item)]));
             }
@@ -389,7 +403,8 @@ pub fn close_lane(
         caps,
         who,
         prechecked,
-        lane,
+        read,
+        lane: &lane,
         socket,
     };
     match caps.stop {
@@ -422,7 +437,8 @@ struct Close<'a> {
     caps: Capabilities,
     who: Identity,
     prechecked: Option<TerminalState>,
-    lane: Lane,
+    read: CloseRead<'a>,
+    lane: &'a Lane,
     /// The controller record's tmux socket, where the lane's server is
     /// looked for first.
     socket: Option<PathBuf>,
@@ -512,7 +528,7 @@ struct Landing {
     cycle: Option<state::CycleRow>,
     disposed: Option<state::LandingDisposal>,
     notes: Vec<String>,
-    comment: Option<String>,
+    comment: Option<(String, String)>,
 }
 
 /// Why the close completes a merged item's boxes on `ground`, and whether
@@ -586,7 +602,7 @@ impl Close<'_> {
 
     fn close_verdict(&self) -> Result<TerminalState> {
         self.prechecked
-            .map_or_else(|| verdict(self.settings, &self.lane, &self.who, false), Ok)
+            .map_or_else(|| verdict(&self.read, self.lane, &self.who, false), Ok)
     }
 
     /// A Claude cloud session, which nothing here stops: the item's files
@@ -706,7 +722,7 @@ impl Close<'_> {
     /// provider where it is hosted, then closed, kept or parked.
     fn running(self) -> Result<Closed> {
         let socket = self.socket.as_deref();
-        let mut judged = lanes::judge(self.settings, &self.lane, socket, None);
+        let mut judged = lanes::judge(self.settings, self.lane, socket, None);
         // A limit banner stays on a parked lane's screen after its window
         // resets, since the lane takes no turn to scroll it away: a usage
         // wall is weighed against the record's account and lifts only where
@@ -720,7 +736,7 @@ impl Close<'_> {
         {
             let read = self.wall(banner);
             if read.lifts() {
-                judged = lanes::judge(self.settings, &self.lane, socket, Some(true));
+                judged = lanes::judge(self.settings, self.lane, socket, Some(true));
             }
             wall = Some(read);
         }
@@ -832,7 +848,7 @@ impl Close<'_> {
                 self.settings,
                 Path::new("gh"),
                 self.path,
-                &self.lane,
+                self.lane,
                 delivery,
                 self.env.now_secs,
             ) {
@@ -854,9 +870,11 @@ impl Close<'_> {
                 }
             }
         }
+        let mut refresh_primary = false;
         if let Some((cause, done)) = boxes
-            && let Some(completion) = self.boxes(cause, done, &mut landing.notes)
+            && let Some((key, completion)) = self.boxes(cause, done, &mut landing.notes)?
         {
+            refresh_primary = completion.may_have_written();
             match completion {
                 boxes::Completion::Settled(note) => landing.notes.extend(note),
                 boxes::Completion::Supersession(retry) => {
@@ -865,11 +883,11 @@ impl Close<'_> {
                         &[("item", self.item()), ("cause", &retry.cause)],
                     ));
                 }
-                boxes::Completion::Unsettled { note, comment }
+                boxes::Completion::Unsettled { note, comment, .. }
                     if disposal.is_some_and(|d| d.of.boxes()) =>
                 {
                     landing.notes.push(note);
-                    landing.comment = comment;
+                    landing.comment = key.map(str::to_owned).zip(comment);
                     open = true;
                 }
                 boxes::Completion::Unsettled { note, .. } => {
@@ -890,12 +908,7 @@ impl Close<'_> {
         {
             // Close ground can keep the item files after an unread tracker
             // verdict. A full close still removes the lane's retry route.
-            // Read after box repair because even an unanswered write can set Done.
-            tracker::settle_lane_supersessions(
-                self.settings,
-                &self.lane,
-                self.who.may_have_linear_primary(self.item()),
-            )?;
+            self.read.settle(self.settings, refresh_primary)?;
         }
         landing.disposed = disposal
             .filter(|_| record || open)
@@ -921,40 +934,61 @@ impl Close<'_> {
         cause: boxes::Cause,
         done: bool,
         notes: &mut Vec<String>,
-    ) -> Option<boxes::Completion> {
+    ) -> Result<Option<(Option<&str>, boxes::Completion)>> {
         if self.who.tracker != "linear" {
-            return None;
+            return Ok(None);
         }
         let (pr, repo) = match &self.r.delivery {
             Some(ops::Delivery::Pr { pr, repo }) => (*pr, repo.clone()),
             Some(ops::Delivery::Commit { .. }) => {
                 notes.push("boxes-unread cause=direct-delivery".to_owned());
-                return None;
+                return Ok(None);
             }
-            None => (
-                self.lane
+            None => {
+                let Some(pr) = self
+                    .lane
                     .extra
                     .get("cycle")
                     .and_then(|c| c.get("pr"))
-                    .and_then(Value::as_u64)?,
-                None,
-            ),
+                    .and_then(Value::as_u64)
+                else {
+                    return Ok(None);
+                };
+                (pr, None)
+            }
         };
         let Some(repo) = repo.or_else(|| self.who.repo.clone()) else {
-            return Some(boxes::Completion::Unsettled {
-                note: "boxes-unticked cause=repo-missing".to_owned(),
-                comment: None,
-            });
+            return Ok(Some((
+                None,
+                boxes::Completion::Unsettled {
+                    note: "boxes-unticked cause=repo-missing".to_owned(),
+                    comment: None,
+                    may_have_written: false,
+                },
+            )));
+        };
+        let item = match self.read.primary_key() {
+            Ok(item) => item,
+            Err(_) if !self.who.may_have_linear_primary(self.item()) => {
+                return Ok(None);
+            }
+            Err(_) if linear_cli_absent(&self.settings.reads.tracker_cli) => {
+                return Ok(Some((
+                    None,
+                    boxes::Completion::Unsettled {
+                        note: "boxes-unticked cause=item-unread".to_owned(),
+                        comment: None,
+                        may_have_written: false,
+                    },
+                )));
+            }
+            Err(error) => return Err(error),
         };
         let merged = boxes::Merged { repo: &repo, pr };
-        Some(boxes::complete(
-            self.settings,
-            Path::new("gh"),
-            self.item(),
-            &merged,
-            cause,
-            done,
-        ))
+        Ok(Some((
+            Some(item),
+            boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done),
+        )))
     }
 
     /// The ground a lane whose work may be over closes on: its item ended
@@ -1028,7 +1062,7 @@ impl Close<'_> {
             self.settings,
             self.path,
             self.host,
-            &self.lane,
+            self.lane,
             self.who.harness.as_deref().and_then(Harness::parse),
             self.env.now_secs,
         );
@@ -1076,12 +1110,12 @@ impl Close<'_> {
     /// recorded merge alone is no proof: a lane resumed on a merged item
     /// works on with its record standing. A read that fails refuses.
     fn merged_and_done(&self) -> Result<bool> {
-        if !(super::stop::record_merged(&self.lane) || self.r.delivery.is_some()) {
+        if !(super::stop::record_merged(self.lane) || self.r.delivery.is_some()) {
             return Ok(false);
         }
         let root = self.lane.mail_root.as_deref().unwrap_or("");
         if !self.hosted() {
-            return match hosted::left_locally(&self.settings.state_dir, &self.lane) {
+            return match hosted::left_locally(&self.settings.state_dir, self.lane) {
                 HostAnswer::Gone => Ok(true),
                 HostAnswer::Live(()) => Ok(false),
                 HostAnswer::Unreadable { cause } => Err(refused(
@@ -1099,7 +1133,7 @@ impl Close<'_> {
                 )),
             };
         }
-        match hosted::record_left(self.scripts, &self.lane) {
+        match hosted::record_left(self.scripts, self.lane) {
             HostAnswer::Gone => Ok(true),
             HostAnswer::Live(()) => Ok(false),
             HostAnswer::Unreadable { cause } => Err(refused(
@@ -1128,7 +1162,7 @@ impl Close<'_> {
         if self.park().is_some_and(|wait| wait.ask.is_some()) {
             return Ok(Ok(()));
         }
-        match lane_operation::pending_ask(&self.settings.lane_mail_cli, &self.lane) {
+        match lane_operation::pending_ask(&self.settings.lane_mail_cli, self.lane) {
             Ok(None) => Ok(Ok(())),
             Ok(Some(ask)) => Err(refused(
                 "ask-unanswered",
@@ -1164,7 +1198,7 @@ impl Close<'_> {
     /// The oldest ask the lane's mailbox holds unanswered; a mailbox that
     /// cannot be read refuses.
     fn open_ask(&self) -> Result<Option<String>> {
-        lane_operation::pending_ask(&self.settings.lane_mail_cli, &self.lane)
+        lane_operation::pending_ask(&self.settings.lane_mail_cli, self.lane)
             .map_err(|unread| self.unread(unread))
     }
 
@@ -1251,7 +1285,7 @@ impl Close<'_> {
             return Ok(());
         }
         let socket = self.socket.as_deref();
-        let read = || match lanes::judge(self.settings, &self.lane, socket, None) {
+        let read = || match lanes::judge(self.settings, self.lane, socket, None) {
             LaneState::Exited | LaneState::Gone => Some(Ok(())),
             LaneState::Unreadable { cause } => Some(Err(refused(
                 "pane-read-failed",
@@ -1411,8 +1445,8 @@ impl Close<'_> {
         {
             closed.notes.push(format!("base-follow {refused}"));
         }
-        if let Some(text) = comment.filter(|_| closed.word == Word::Closed) {
-            let posted = boxes::post(self.settings, self.item(), &text);
+        if let Some((item, text)) = comment.filter(|_| closed.word == Word::Closed) {
+            let posted = boxes::post(self.settings, &item, &text);
             closed.notes.push(format!("boxes-comment={posted}"));
         }
         closed.effect = effected;

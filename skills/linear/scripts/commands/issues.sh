@@ -111,6 +111,8 @@ Bulk Get:
   issues.sh bulk-get <id1> <id2> ...   Get multiple issues with relations
   issues.sh bulk-get --stdin           Read identifiers from stdin (one per line)
   --format <fmt>                      safe (default) | compact | ids | raw
+                                      raw includes refs from the normalized
+                                      inputs to their current identifiers
 
 Bulk Update:
   issues.sh bulk-update <id1> <id2> ... [update-options]
@@ -847,7 +849,7 @@ bulk_get_issues() {
 
     local result
     result=$(linear_issue_refs_read "$fields" "$refs") || return 1
-    result=$(jq -c '{issues: {nodes: .nodes}}' <<<"$result") || return 1
+    result=$(jq -c '{issues: {nodes: .nodes}, refs}' <<<"$result") || return 1
 
     # Apply output format
     case "$FORMAT" in
@@ -3392,26 +3394,30 @@ unblock_issue() {
 # Required effects after Done stay retryable through the same completion verb.
 # The filing cannot decide the disposition of children added before completion.
 supersession_comment_exists() {
-    local id="$1" target="$2" result variables status=0
+    local id="$1" target="$2" result variables diagnostics status=0
     variables=$(jq -cn --arg id "$id" '{id:$id}') || return 2
-    result=$(graphql_query 'query SupersessionComment($id: String!) { comment(id: $id) { id issue { id } } }' "$variables") || status=$?
-    case "$status" in
-        0) ;;
-        2) return 1 ;;
-        *) return 2 ;;
-    esac
-    jq -e --arg id "$id" --arg target "$target" '
-        if has("comment") and .comment == null then false
-        elif .comment.id == $id and .comment.issue.id == $target then true
-        else error("unreadable comment identity") end' <<<"$result" >/dev/null || {
-        status=$?
-        [[ "$status" -eq 1 ]] && return 1
-        return 2
-    }
+    diagnostics=$({
+        result=$(graphql_query 'query SupersessionComment($id: String!) { comment(id: $id) { id issue { id } } }' "$variables") || case $? in
+            2) exit 1 ;;
+            *) exit 2 ;;
+        esac
+        jq -e --arg id "$id" --arg target "$target" '
+            if has("comment") and .comment == null then false
+            elif .comment.id == $id and .comment.issue.id == $target then true
+            else error("unreadable comment identity") end' <<<"$result" >/dev/null || case $? in
+                1) exit 1 ;;
+                *) exit 2 ;;
+            esac
+    } 2>&1) || status=$?
+    # An absent comment permits the write. Only unread lookups report a failure.
+    if [ "$status" -ne 1 ] && [ -n "$diagnostics" ]; then
+        printf '%s\n' "$diagnostics" >&2
+    fi
+    return "$status"
 }
 
 confirm_supersession_comment() {
-    local replacement="$1" replacement_id="$2" target="$3" target_id="$4" id status=0 result
+    local replacement="$1" replacement_id="$2" target="$3" target_id="$4" id status=0 diagnostics
     id=$(linear_effect_uuid kendex-supersession "$replacement_id" "$target_id") || return 1
     supersession_comment_exists "$id" "$target_id" || status=$?
     case "$status" in
@@ -3419,11 +3425,18 @@ confirm_supersession_comment() {
         1) ;;
         *) return 1 ;;
     esac
-    if result=$("$BASH" "$SCRIPT_DIR/comments.sh" create "$target" --id "$id" --body "Superseded by $replacement.") &&
-        jq -e '.success == true' <<<"$result" >/dev/null; then
+    if diagnostics=$({ "$BASH" "$SCRIPT_DIR/comments.sh" create "$target" --id "$id" --body "Superseded by $replacement." |
+        jq -e '.success == true' >/dev/null; } 2>&1); then
+        [ -z "$diagnostics" ] || printf '%s\n' "$diagnostics" >&2
         return 0
     fi
-    supersession_comment_exists "$id" "$target_id"
+    # A confirmed comment no longer owes a write. Its lost reply must not
+    # become the cause of a later cancellation refusal.
+    if supersession_comment_exists "$id" "$target_id"; then
+        return 0
+    fi
+    [ -z "$diagnostics" ] || printf '%s\n' "$diagnostics" >&2
+    return 1
 }
 
 complete_superseded_issues() {

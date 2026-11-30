@@ -5057,6 +5057,61 @@ fn close_lane_reads_a_duplicate_item_as_a_canceled_one() {
     assert_eq!(closes[0], closes[1], "the same close for both");
 }
 
+#[test]
+fn a_full_close_replays_supersession_on_the_moved_issue() {
+    let fleet = Fleet::hosted(4);
+    let mut lane = hosted_lane("OLD-7");
+    lane["status"] = json!("parked");
+    fleet.write_lanes(vec![lane]);
+    std::fs::write(
+        fleet.state_dir().join("linear.json"),
+        json!({
+            "issues bulk-get": {"body": {
+                "refs": {"OLD-7": "KEN-4"},
+                "issues": {"nodes": [{
+                    "identifier": "KEN-4",
+                    "state": {"type": "completed"},
+                    "description": "**Supersedes**:\n- KEN-2 (at-completion): Replaced scope"
+                }]}
+            }},
+            "issues complete": {"body": {"success": true, "identifier": "KEN-4", "state": "Done"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let answer = fleet.close(json!({"op": "close-lane", "item": "OLD-7"}));
+    assert_eq!(answer["result"]["word"], "closed", "{answer}");
+    assert_eq!(fleet.lane("OLD-7")["status"], "done");
+    let calls = fleet.lines("linear.log");
+    let item_calls: Vec<_> = calls
+        .iter()
+        .filter(|line| line.starts_with("issues "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        item_calls,
+        [
+            "issues bulk-get OLD-7 --format=raw",
+            "issues complete KEN-4 --retry-supersession"
+        ]
+    );
+}
+
+#[test]
+fn a_full_close_of_a_reading_lane_skips_linear() {
+    const ITEM: &str = "verify-KEN-4-box-1";
+    let fleet = Fleet::hosted(4);
+    let mut lane = hosted_lane(ITEM);
+    lane["status"] = json!("parked");
+    fleet.write_lanes(vec![lane]);
+
+    let answer = fleet.close(json!({"op": "close-lane", "item": ITEM}));
+    assert_eq!(answer["result"]["word"], "closed", "{answer}");
+    assert_eq!(fleet.lane(ITEM)["status"], "done");
+    assert_eq!(fleet.lines("linear.log"), Vec::<String>::new());
+}
+
 /// The lane's one open ask, as the mailbox's `pending` lists it.
 const ASK_A1: &str = r#"{"kind":"ask","id":"a1"}"#;
 
@@ -8182,6 +8237,78 @@ fn a_landing_the_close_cannot_record_holds_the_lane_until_a_disposal_gives_it_up
 }
 
 // --- a merged lane whose work left its host -------------------------------------
+
+/// A merged close needs the Linear identity before it can repair boxes.
+#[test]
+fn a_close_preserves_a_failed_tracker_read_before_box_repair() {
+    for (stderr, key, cause) in [
+        (
+            Some(r#"{"missing":["KEN-2"]}"#),
+            "tracker-list-failed",
+            r#"{"missing":["KEN-2"]}"#,
+        ),
+        (
+            Some(
+                r#"{"code":"RATELIMITED","quota":{"limit":"requests","status":"missing","reset":"unavailable","reset_epoch":null}}"#,
+            ),
+            "supersession-unsettled",
+            "quota",
+        ),
+        (None, "boxes-unsettled", "item-unread"),
+    ] {
+        let mut fleet = Fleet::boxes_world(
+            "Verifying",
+            &done_when(false),
+            "## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n",
+        );
+        let tracker = if let Some(stderr) = stderr {
+            let mut lane = fleet.lane("KEN-1");
+            lane["carried"] =
+                json!([{"item": "KEN-2", "tracker": "linear", "at": "2026-01-29T16:00:00Z"}]);
+            fleet.write_lanes(vec![lane]);
+            std::fs::write(
+                fleet.state_dir().join("linear.json"),
+                json!({"issues bulk-get": {"exit": 1, "stderr": stderr}}).to_string(),
+            )
+            .unwrap();
+            fleet.state_dir().join("linear.sh")
+        } else {
+            fleet.state_dir().join("missing-linear")
+        };
+        fleet.env.push((
+            "OVERSEE_WATCH_TRACKER".to_owned(),
+            tracker.display().to_string(),
+        ));
+
+        let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
+        assert_eq!(answer["refusal"]["key"], key, "{answer}");
+        assert_eq!(refusal_fields(&answer)["cause"], cause, "{answer}");
+        assert_eq!(fleet.lane("KEN-1")["status"], "running");
+        if stderr.is_some() {
+            assert_eq!(
+                fleet.lines("linear.log"),
+                ["issues bulk-get KEN-1 KEN-2 --format=raw"]
+            );
+        } else {
+            let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1", "landing": {
+                "disposed": {"by": "overseer", "id": "1769700000-9-31",
+                    "reason": "the tracker is unavailable", "of": "boxes"}
+            }}));
+            assert_eq!(answer["result"]["word"], "closed", "{answer}");
+            assert_eq!(fleet.lane("KEN-1")["status"], "done");
+            assert!(
+                fleet.fleet()["fleet_log"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["kind"] == "landing-disposed" && row["of"] == "boxes")
+            );
+            assert_eq!(fleet.issue()["state"]["name"], "Verifying");
+            assert!(fleet.sent("issueUpdate").is_empty());
+            assert!(fleet.sent("commentCreate").is_empty());
+        }
+    }
+}
 
 /// A merged hosted lane whose work left nothing on its host closes whatever
 /// its screen reads: on a provider that captures its own pane drawn at the
