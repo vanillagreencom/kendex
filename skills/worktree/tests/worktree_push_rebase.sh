@@ -1576,41 +1576,82 @@ case "$1 $2" in
   *) exit 4 ;;
 esac
 STUB
-chmod +x "$ROOT/bin/lane-gh"
+cat >"$ROOT/bin/lane-git" <<'STUB'
+#!/usr/bin/env bash
+args=("$@")
+cwd=""
+while [[ "${1:-}" == -C || "${1:-}" == -c ]]; do
+  [[ "$1" != -C ]] || cwd="$2"
+  shift 2
+done
+if [[ "${1:-}" == fetch && "$cwd" == "$BASE_CHECKOUT" ]]; then
+  if [[ "${GIT_TERMINAL_PROMPT:-}" == 0 ]]; then
+    echo app >>"$FETCH_LOG"
+    # Use a file URL so the fixture's native-path rewrite cannot select GitHub again.
+    exec "$REAL_GIT" -C "$cwd" fetch "file://$BASE_FIXTURE" "${args[${#args[@]}-1]}"
+  fi
+  echo native >>"$FETCH_LOG"
+fi
+exec "$REAL_GIT" "${args[@]}"
+STUB
+chmod +x "$ROOT/bin/lane-gh" "$ROOT/bin/lane-git"
 original_head="$(git -C "$WT" rev-parse HEAD)"
 original_remote="$(remote_oid origin)"
 confined_push() (
   cd "$MAIN"
-  gh_stub_lane_bind "$ROOT/kendex-lane-github-$1" "$(command -v git)" "$ROOT/bin/lane-gh" "$ROOT/projected" || exit 1
+  export REAL_GIT BASE_CHECKOUT="$MAIN" BASE_FIXTURE="$native_origin" FETCH_LOG="$ROOT/fetch-log"
+  gh_stub_lane_bind "$ROOT/kendex-lane-github-$1" "$ROOT/bin/lane-git" "$ROOT/bin/lane-gh" "$ROOT/projected" || exit 1
   GIT_ALLOW_PROTOCOL=file POLICY_LOG="$ROOT/policy-log" WORKTREE_DEFAULT_BRANCH=main "$WORKTREE_SCRIPT" push "$WT" --set-upstream
 )
 native_origin="$(git -C "$MAIN" remote get-url origin)"
 github_origin=https://github.com/fixture/repo.git
 git -C "$MAIN" config "url.$native_origin.insteadOf" "$github_origin"
 git -C "$MAIN" config url.https://github.com/.insteadOf lane-https:
-for origin_case in mirror separate-push; do
-  if [[ "$origin_case" == mirror ]]; then
-    git -C "$MAIN" remote set-url origin "$github_origin"
-  else
-    git -C "$MAIN" remote set-url origin "$native_origin"
-    git -C "$MAIN" config remote.origin.pushurl lane-https:fixture/repo.git
-  fi
+git -C "$MAIN" config extensions.worktreeConfig true
+for origin_case in mirror base-fetch-only separate-push; do
+  git -C "$MAIN" remote set-url origin "$native_origin"
+  git -C "$MAIN" config --worktree --unset-all "url.$github_origin.insteadOf" || true
+  git -C "$WT" config --worktree --unset-all remote.origin.pushurl || true
+  transport=native
+  case "$origin_case" in
+    mirror) git -C "$MAIN" remote set-url origin "$github_origin" ;;
+    base-fetch-only)
+      git -C "$MAIN" config --worktree "url.$github_origin.insteadOf" "$native_origin"
+      assert_eq "$(git -C "$WT" remote get-url origin)" "$native_origin" "the topic does not inherit the base fetch rewrite"
+      transport=app ;;
+    separate-push) git -C "$WT" config --worktree remote.origin.pushurl lane-https:fixture/repo.git ;;
+  esac
   : >"$ROOT/policy-log"
+  : >"$ROOT/fetch-log"
   rc=0
   confined_push "$origin_case" >"$ROOT/out" 2>"$ROOT/err" || rc=$?
+  assert_eq "$(cat "$ROOT/fetch-log")" "$transport" "$origin_case: main checkout selects the actual base fetch transport"
   assert_eq "$rc|$(cat "$ROOT/policy-log")" '1|repos/fixture/repo/rules/branches/main' "$origin_case: the required explicit App policy stops publication"
   assert_eq "$(grep -cF 'Resource not accessible by integration (HTTP 403)' "$ROOT/err")" 1 "$origin_case: worktree push reports the App refusal"
   assert_eq "$(grep -c '^worktree-push-base-policy-unreadable:' "$ROOT/err")" 1 "$origin_case: worktree push names the unreadable policy"
   assert_eq "$(git -C "$WT" rev-parse HEAD)|$(remote_oid origin)" "$original_head|$original_remote" "$origin_case: App refusal preserves both tips"
 done
-git -C "$MAIN" config --unset-all remote.origin.pushurl
+# The main checkout's push and the topic checkout's fetch both name
+# GitHub here. The actual main fetch and topic push are native.
 git -C "$MAIN" remote set-url origin "$native_origin"
+git -C "$MAIN" config --worktree remote.origin.pushurl lane-https:fixture/repo.git
+git -C "$WT" config --worktree "url.$github_origin.insteadOf" "$native_origin"
+publish_repo="$ROOT/publication.git"
+git init -q --bare "$publish_repo"
+git -C "$publish_repo" config gc.auto 0
+git -C "$publish_repo" config maintenance.auto false
+git -C "$WT" config --worktree --add remote.origin.pushurl ''
+git -C "$WT" config --worktree --add remote.origin.pushurl "$publish_repo"
+assert_eq "$(git -C "$WT" remote get-url --push --all origin)" "$publish_repo" "the topic reset selects only the new native publication destination"
 : >"$ROOT/policy-log"
+: >"$ROOT/fetch-log"
 rc=0
-confined_push native >"$ROOT/out" 2>"$ROOT/err" || rc=$?
+confined_push native-roles >"$ROOT/out" 2>"$ROOT/err" || rc=$?
 rebased_head="$(git -C "$WT" rev-parse HEAD)"
 behind="$(git -C "$WT" rev-list --count HEAD..origin/main)"
-assert_eq "$rc|$behind|$(remote_oid origin)" "0|0|$rebased_head" "the same confined branch rebases and publishes through a native origin"
+assert_eq "$rc|$behind|$(remote_oid publication)" "0|0|$rebased_head" "the topic rebases onto the main fetch and publishes to its native destination"
+assert_eq "$(remote_oid origin)" "$original_remote" "the base repository's topic ref does not receive the publication"
+assert_eq "$(cat "$ROOT/fetch-log")" native "the main checkout's native fetch does not use the topic's fetch rewrite"
 assert_eq "$(cat "$ROOT/policy-log")" "" "native publication never asks for GitHub policy"
 
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"

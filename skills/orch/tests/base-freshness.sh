@@ -195,7 +195,7 @@ chmod +x "$TMP_ROOT/bin/lane-git"
 confined_read() (
   export REAL_GIT STUB_WT="$WT" STUB_ORIGIN="$ORIGIN" STUB_POLICY_LOG="$TMP_ROOT/policy-log" STUB_FETCH_LOG="$TMP_ROOT/fetch-log"
   gh_stub_lane_bind "$TMP_ROOT/kendex-lane-github-$1" "$TMP_ROOT/bin/lane-git" "$TMP_ROOT/bin/gh" "$TMP_ROOT/projected" || exit 1
-  GH_HOST=foreign.example GH_REPO=foreign.example/other/repo GITHUB_REPOSITORY=other/repo \
+  GIT_ALLOW_PROTOCOL=file GH_HOST=foreign.example GH_REPO=foreign.example/other/repo GITHUB_REPOSITORY=other/repo \
     STUB_RULES="$2" WORKTREE_DEFAULT_BRANCH=main "$BF" "$WT"
 )
 github_url=https://github.com/fixture/repo.git
@@ -205,9 +205,27 @@ git -C "$WT" config --add "url.$ORIGIN.insteadOf" lane-push:fixture/repo.git
 git -C "$WT" config url.https://github.com/.pushInsteadOf lane-push:
 git -C "$WT" config url.https://github.com/other/repo.git.insteadOf https://github.com/fixture/conflict.git
 while IFS='|' read -r name remote push unreadable rules transport code_want api key; do
-  git -C "$WT" remote set-url origin "${remote//NATIVE/$ORIGIN}"
+  git -C "$WT" config --replace-all remote.origin.url "${remote//NATIVE/$ORIGIN}"
   git -C "$WT" config --unset-all remote.origin.pushurl || true
-  [[ "$push" == - ]] || git -C "$WT" config remote.origin.pushurl "$push"
+  case "$push" in
+    -) ;;
+    reset-native|reset-github)
+      git -C "$WT" config --add remote.origin.pushurl https://github.com/cleared/repo.git
+      git -C "$WT" config --add remote.origin.pushurl ''
+      effective_push="$ORIGIN"
+      if [[ "$push" == reset-github ]]; then
+        git -C "$WT" config --add remote.origin.pushurl lane-https:fixture/repo.git
+        effective_push="$github_url"
+      fi
+      assert_eq "$(git -C "$WT" remote get-url --push --all origin)" "$effective_push" "$name: native Git chooses the post-reset push list" ;;
+    reset-fetch)
+      git -C "$WT" config --replace-all remote.origin.url https://github.com/cleared/repo.git
+      git -C "$WT" config --add remote.origin.url ''
+      git -C "$WT" config --add remote.origin.url "$ORIGIN"
+      assert_eq "$(git -C "$WT" remote get-url --all origin)" "$ORIGIN" "$name: native Git chooses the post-reset fetch list" ;;
+    multiline) git -C "$WT" config remote.origin.pushurl $'lane-https:fixture/repo.git\nfixture' ;;
+    *) git -C "$WT" config remote.origin.pushurl "$push" ;;
+  esac
   : >"$TMP_ROOT/policy-log"
   : >"$TMP_ROOT/fetch-log"
   code=0
@@ -226,11 +244,15 @@ mirror|https://github.com/fixture/repo.git|-|0|[]|native|4|repos/fixture/repo/ru
 fetch-alias|lane-https:fixture/repo.git|-|0|refused|app|1|repos/fixture/repo/rules/branches/main|Resource not accessible by integration (HTTP 403)
 push-url|NATIVE|lane-https:fixture/repo.git|0|refused|native|1|repos/fixture/repo/rules/branches/main|Resource not accessible by integration (HTTP 403)
 push-rewrite|lane-push:fixture/repo.git|-|0|refused|native|1|repos/fixture/repo/rules/branches/main|Resource not accessible by integration (HTTP 403)
+push-reset-native|NATIVE|reset-native|0|refused|native|4||-
+push-reset-github|NATIVE|reset-github|0|refused|native|1|repos/fixture/repo/rules/branches/main|Resource not accessible by integration (HTTP 403)
+fetch-reset-native|NATIVE|reset-fetch|0|refused|native|4||-
+invalid-record|NATIVE|multiline|0|refused|native|1||github-origin: unreadable source=configured
 ambiguous|https://github.com/fixture/conflict.git|-|0|refused|app|1||github-origin: ambiguous
 unreadable-push|NATIVE|-|1|refused|native|1||github-origin: unreadable source=push
 ROWS
 assert_eq "$(cat "$WT/.git/kendex-base-policy")" 'main queue' "confined origins leave the non-lane policy cache alone"
-git -C "$WT" remote set-url origin "$ORIGIN"
+git -C "$WT" config --replace-all remote.origin.url "$ORIGIN"
 git -C "$WT" checkout -q issue-42
 rm -f -- "${WT:?}/.git/kendex-base-policy"
 

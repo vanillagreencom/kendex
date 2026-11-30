@@ -5300,7 +5300,9 @@ case "${1:-}" in
             exit 1
           fi
         fi
-        if ! base_reading "$WT_PATH" "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"; then
+        # Measure the topic against the fetched ref, with the origin policy
+        # bound to the checkout that supplied the fetch configuration.
+        if ! base_reading "$WT_PATH" "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH" "$PROJECT_ROOT"; then
           worktree_message push-base-policy-unreadable "origin/$DEFAULT_BRANCH" "Error: Could not determine the merge policy for origin/$DEFAULT_BRANCH." >&2
           exit 1
         fi

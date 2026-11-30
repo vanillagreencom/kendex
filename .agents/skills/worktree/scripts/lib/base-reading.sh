@@ -29,8 +29,9 @@
 # every caller chooses alike and no caller's environment keeps the choice: a
 # GH_TOKEN or GITHUB_TOKEN GitHub refuses yields to a working keyring login.
 # With no github skill beside this one, gh reads the caller's environment.
-base_policy_read() { # WT BRANCH
-  local wt="$1" branch="$2" cache="" line="" uri="" rules="" auth_lib="" lane=0 candidate="" origin_status=0 repo='{owner}/{repo}'
+base_policy_read() { # WT BRANCH [FETCH_ROOT]
+  local wt="$1" branch="$2" fetch_root="${3:-$1}" read_root="$1"
+  local cache="" line="" uri="" rules="" auth_lib="" lane=0 candidate="" origin_status=0 repo='{owner}/{repo}'
   auth_lib="$(dirname -- "${BASH_SOURCE[0]}")/../../../github/scripts/lib/gh-auth.sh"
   if ! declare -F kendex_github_lane_auth >/dev/null 2>&1 && [[ -f "$auth_lib" ]]; then
     # shellcheck source=../../../github/scripts/lib/gh-auth.sh
@@ -43,7 +44,8 @@ base_policy_read() { # WT BRANCH
       # shellcheck source=gh-origin.sh
       source "$(dirname -- "${BASH_SOURCE[0]}")/gh-origin.sh" || return
     fi
-    candidate="$(kendex_github_lane_origin "$wt")" || origin_status=$?
+    read_root="$fetch_root"
+    candidate="$(kendex_github_lane_origin "$fetch_root" "$wt")" || origin_status=$?
     case "$origin_status" in
       0) ;;
       1) BASE_POLICY=no-queue; return 0 ;;
@@ -69,7 +71,7 @@ base_policy_read() { # WT BRANCH
       export GH_HOST=github.com
       unset GH_REPO GITHUB_REPOSITORY
     fi
-    cd -- "$wt" || exit 1
+    cd -- "$read_root" || exit 1
     uri="$(jq -rn --arg v "$branch" '$v | @uri')" || exit 1
     if declare -F kendex_github_apply_selected_auth_token >/dev/null 2>&1; then
       kendex_github_apply_selected_auth_token user >/dev/null 2>&1 || true
@@ -117,7 +119,7 @@ merge_trial() { # OURS THEIRS GIT...
 #   trial-failed    queue policy, and the trial merge could not run
 #   behind          any other policy
 # Only contained and merges-cleanly let the branch go without a rebase.
-base_reading() { # WT BRANCH BASE_REF
+base_reading() { # WT BRANCH BASE_REF [FETCH_ROOT]
   local wt="$1" branch="$2" base_ref="$3"
   BASE_POLICY=""
   if git -C "$wt" merge-base --is-ancestor "$base_ref" HEAD 2>/dev/null; then
@@ -125,7 +127,7 @@ base_reading() { # WT BRANCH BASE_REF
     return 0
   fi
   BASE_READING=unreadable
-  base_policy_read "$wt" "$branch" || return 1
+  base_policy_read "$wt" "$branch" "${4:-$wt}" || return 1
   if [[ "$BASE_POLICY" != queue ]]; then
     BASE_READING=behind
     return 0

@@ -43,18 +43,18 @@ kendex_github_origin_candidate() { # ROOT configured|effective
   kendex_github_url_candidate "${url%%$'\n'*}"
 }
 
-# The config's NUL records distinguish one malformed URL from two URLs.
-_kendex_github_configured_origin_urls() { # ROOT
-  local record url seen=0
+# Git treats an empty value as a reset of its own list, in config order.
+# https://git-scm.com/docs/git-config/2.46.0.html#Documentation/git-config.txt-remoteltnamegturl
+_kendex_github_configured_origin_urls() { # ROOT fetch|push
+  local record url status="" seen=0
+  local -a fetch_urls=() push_urls=()
   while IFS= read -r -d '' record; do
     case "$record" in
-      0) return 0 ;;
-      1) [[ "$seen" == 0 ]]; return ;;
-      *$'\n'*)
-        url="${record#*$'\n'}"
-        [[ -n "$url" && "$url" != *$'\n'* ]] || return 2
-        printf '%s\n' "$url"
-        seen=1 ;;
+      0|1) status="$record"; break ;;
+      remote.origin.url$'\n') fetch_urls=(); seen=1 ;;
+      remote.origin.pushurl$'\n') push_urls=(); seen=1 ;;
+      remote.origin.url$'\n'*) fetch_urls+=("${record#*$'\n'}"); seen=1 ;;
+      remote.origin.pushurl$'\n'*) push_urls+=("${record#*$'\n'}"); seen=1 ;;
       *) return 2 ;;
     esac
   done < <(
@@ -62,7 +62,15 @@ _kendex_github_configured_origin_urls() { # ROOT
     git -C "$1" config --null --get-regexp '^remote\.origin\.(url|pushurl)$' 2>/dev/null || status=$?
     printf '%s\0' "$status"
   )
-  return 2
+  [[ "$status" == 0 || ( "$status" == 1 && "$seen" == 0 ) ]] || return 2
+  if [[ "$2" == push && -n "${push_urls[0]+x}" ]]; then
+    fetch_urls=("${push_urls[@]}")
+  fi
+  for url in ${fetch_urls[@]+"${fetch_urls[@]}"}; do
+    # A NUL record can hold a newline, but the effective URL query is line based.
+    [[ "$url" != *$'\n'* ]] || return 2
+    printf '%s\n' "$url"
+  done
 }
 
 # Identity for confined worktree API reads. Preserve the forge through a
@@ -70,54 +78,57 @@ _kendex_github_configured_origin_urls() { # ROOT
 # push each supply their own effective URLs; the dispatchers still judge
 # the transport for the operation they actually execute.
 # 0 prints github.com/OWNER/NAME, 1 is native or absent, 2 refuses the read.
-kendex_github_lane_origin() { # ROOT
-  local root="$1" source urls configured status=0 missing=0 identity="" key="" candidate normalized url
+kendex_github_lane_origin() { # FETCH_ROOT [PUSH_ROOT]
+  local fetch_root="$1" push_root="${2:-$1}" root operation source urls configured effective
+  local status=0 missing=0 identity="" key="" candidate normalized url
   local -a args
-  if ! configured="$(_kendex_github_configured_origin_urls "$root")"; then
-    echo 'github-origin: unreadable source=configured' >&2
-    return 2
-  fi
-  for source in configured fetch push; do
-    if [[ "$source" == configured ]]; then
-      [[ -n "$configured" ]] || continue
-      urls="$configured"
-    else
-      args=(remote get-url --all)
-      [[ "$source" != push ]] || args+=(--push)
-      status=0
-      urls="$(LC_ALL=C git -C "$root" "${args[@]}" -- origin 2>&1)" || status=$?
-      if [[ "$status" == 2 && -z "$configured" && "$urls" == "error: No such remote 'origin'" ]]; then
-        missing=$((missing + 1))
-        continue
-      fi
-      if [[ "$status" != 0 || -z "$urls" ]]; then
-        printf 'github-origin: unreadable source=%s\n' "$source" >&2
-        return 2
-      fi
+  for operation in fetch push; do
+    root="$fetch_root"
+    args=(remote get-url --all)
+    if [[ "$operation" == push ]]; then
+      root="$push_root"
+      args+=(--push)
     fi
-    while IFS= read -r url; do
-      status=0
-      candidate="$(kendex_github_url_candidate "$url" 2>/dev/null)" || status=$?
-      case "$status" in
-        0) ;;
-        1) continue ;;
-        *) printf 'github-origin: unreadable source=%s\n' "$source" >&2; return 2 ;;
-      esac
-      if [[ "${candidate%%/*}" != github.com ]]; then
-        if kendex_github_cloud_host "${candidate%%/*}"; then
-          echo 'github-origin: unsupported-app-host' >&2
+    if ! configured="$(_kendex_github_configured_origin_urls "$root" "$operation")"; then
+      echo 'github-origin: unreadable source=configured' >&2
+      return 2
+    fi
+    status=0
+    effective="$(LC_ALL=C git -C "$root" "${args[@]}" -- origin 2>&1)" || status=$?
+    if [[ "$status" == 2 && -z "$configured" && "$effective" == "error: No such remote 'origin'" ]]; then
+      missing=$((missing + 1))
+      continue
+    fi
+    if [[ "$status" != 0 || -z "$effective" ]]; then
+      printf 'github-origin: unreadable source=%s\n' "$operation" >&2
+      return 2
+    fi
+    for source in configured "$operation"; do
+      if [[ "$source" == configured ]]; then urls="$configured"; else urls="$effective"; fi
+      while IFS= read -r url; do
+        status=0
+        candidate="$(kendex_github_url_candidate "$url" 2>/dev/null)" || status=$?
+        case "$status" in
+          0) ;;
+          1) continue ;;
+          *) printf 'github-origin: unreadable source=%s\n' "$source" >&2; return 2 ;;
+        esac
+        if [[ "${candidate%%/*}" != github.com ]]; then
+          if kendex_github_cloud_host "${candidate%%/*}"; then
+            echo 'github-origin: unsupported-app-host' >&2
+            return 2
+          fi
+          continue
+        fi
+        normalized="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$candidate")" || return 2
+        if [[ -z "$identity" ]]; then
+          identity="$candidate" key="$normalized"
+        elif [[ "$normalized" != "$key" ]]; then
+          echo 'github-origin: ambiguous' >&2
           return 2
         fi
-        continue
-      fi
-      normalized="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$candidate")" || return 2
-      if [[ -z "$identity" ]]; then
-        identity="$candidate" key="$normalized"
-      elif [[ "$normalized" != "$key" ]]; then
-        echo 'github-origin: ambiguous' >&2
-        return 2
-      fi
-    done <<<"$urls"
+      done <<<"$urls"
+    done
   done
   if [[ "$missing" == 1 ]]; then
     echo 'github-origin: unreadable source=effective' >&2
