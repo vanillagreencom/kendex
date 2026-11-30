@@ -248,18 +248,16 @@ jobs:
           fetch-depth: 0
           path: subject
           persist-credentials: false
-      # Whether the render class is reachable at all. It mirrors change-class's
-      # render branch, `if [ "$harness_verdict" = "harness_only=true" ]`: that
-      # branch is the only reader of kendex and the mirror, so on every other
-      # verdict the install and the refresh below would buy nothing. Read with
-      # the default branch's copy, as the class is.
+      # The trusted classifier decides whether a render proof needs setup,
+      # including the proof of generated paths in a mixed Markdown diff.
+      # The default branch may predate the flag on this workflow's first run.
       - id: render-reach
         if: github.event_name == 'merge_group'
-        # The source repository's harness inventory is available on the default
-        # branch. A failed inventory read must fail classification and run lanes.
+        continue-on-error: true
         run: >-
-          classifier/skills/harness-ci/scripts/harness-only
-          --mode harness --repo subject --event "$EVENT" --base "$BASE" --head "$HEAD"
+          classifier/skills/change-scope/scripts/change-scope
+          --needs-render-verifier --repo subject --event "$EVENT" --base "$BASE" --head "$HEAD"
+          >>"$GITHUB_OUTPUT"
       # The render proof uses the rolling main build because this repository's
       # install record is written by a build of the recording tree. The default
       # branch's installer fetches that published build for every render candidate.
@@ -277,7 +275,7 @@ jobs:
       # annotates the run when either did not succeed.
       - id: kendex
         name: kendex, for the render class
-        if: steps.render-reach.outputs.harness_only == 'true'
+        if: steps.render-reach.outputs.needs_render_verifier == 'true'
         continue-on-error: true
         timeout-minutes: 3
         shell: bash
@@ -291,13 +289,13 @@ jobs:
       # to its own repair.
       - id: mirror
         name: the source mirror the render proof re-renders from
-        if: steps.render-reach.outputs.harness_only == 'true'
+        if: steps.render-reach.outputs.needs_render_verifier == 'true'
         continue-on-error: true
         timeout-minutes: 5
         working-directory: subject
         run: kendex source refresh
       - name: warn when the render proof lost a prerequisite
-        if: steps.render-reach.outputs.harness_only == 'true' && (steps.kendex.outcome != 'success' || steps.mirror.outcome != 'success')
+        if: steps.render-reach.outputs.needs_render_verifier == 'true' && (steps.kendex.outcome != 'success' || steps.mirror.outcome != 'success')
         env:
           KENDEX_OUTCOME: ${{ steps.kendex.outcome }}
           MIRROR_OUTCOME: ${{ steps.mirror.outcome }}
