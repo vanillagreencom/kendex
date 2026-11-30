@@ -601,6 +601,38 @@ pub enum LaneStatus {
     Done,
 }
 
+pub(crate) const FILE_HOLD: &str = "file_hold";
+pub(crate) const FILE_HANDOFF: &str = "file_handoff";
+pub(crate) const PARK_FILES: &str = "park_files";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum FileHold {
+    Admitted,
+    PassedReview,
+    Retained,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reading", rename_all = "kebab-case")]
+pub(crate) enum CheckedFiles {
+    Paths {
+        include: Vec<String>,
+        exclude: Vec<String>,
+    },
+    Unreadable {
+        cause: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CloseFiles {
+    pub files: CheckedFiles,
+    pub retain: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub append_only: Vec<String>,
+}
+
 impl LaneStatus {
     /// The status word as the file holds it.
     pub fn word(self) -> &'static str {
@@ -792,6 +824,10 @@ pub struct Lane {
 
 // The one reading of a lane's channel the runtime makes.
 impl Lane {
+    pub(crate) fn file_hold(&self, path: &Path) -> Result<Option<FileHold>> {
+        Ok(field(path, &self.extra, FILE_HOLD)?)
+    }
+
     /// The line naming the paths the admission judged the lane to touch,
     /// its `touched`, which every message that opens or changes the lane's
     /// work carries: the lane renders the set into each dev delegation, so
@@ -1236,6 +1272,7 @@ pub struct LaneMembers {
     /// and on a close recorded without one, which ends the lane
     /// as done.
     pub close: Option<CloseGround>,
+    pub(crate) close_files: Option<CloseFiles>,
     /// The merge cycle a close writes on its lane when it confirms.
     pub cycle: Option<CycleRow>,
     /// The landing a close gave up, written as its fleet-log row when it
@@ -1256,6 +1293,7 @@ impl LaneMembers {
             selection: field(path, row, "selection")?,
             exclude_account: field(path, row, "exclude_account")?,
             close: field(path, row, "close")?,
+            close_files: field(path, row, "close_files")?,
             cycle: field(path, row, "cycle")?,
             disposed: field(path, row, "disposed")?,
             observed_status: field(path, row, "observed_status")?,
@@ -1271,6 +1309,7 @@ impl LaneMembers {
         put(row, "selection", self.selection.as_ref())?;
         put(row, "exclude_account", self.exclude_account.as_ref())?;
         put(row, "close", self.close.as_ref())?;
+        put(row, "close_files", self.close_files.as_ref())?;
         put(row, "cycle", self.cycle.as_ref())?;
         put(row, "disposed", self.disposed.as_ref())?;
         put(row, "observed_status", self.observed_status.as_ref())

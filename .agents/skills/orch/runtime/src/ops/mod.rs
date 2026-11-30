@@ -504,13 +504,20 @@ fn apply_interleaved(
             transition()
         }
     };
-    if matches!(request, Request::LaunchLane(_) | Request::AdmitPaths(_)) {
+    if matches!(
+        request,
+        Request::LaunchLane(_)
+            | Request::AdmitPaths(_)
+            | Request::CloseOwnedResources(_)
+            | Request::ParkLane(_)
+            | Request::RecordOutcome(_)
+    ) {
         // A lane admission, and the path admission that judges against the
         // same holders, run under the fleet launch lock (`flock` on
         // `<fleet>.launch.lock`) from before the snapshot read through the
         // committed row, so two contenders on one path are judged one after
         // the other; the state file's own lock is taken inside, by the write.
-        return record::locked(&occupancy::launch_lock_base(path), locking, || {
+        return with_file_lock(path, locking, || {
             let applied = commit();
             if let (Request::LaunchLane(r), Err(refusal)) = (request, &applied)
                 && lane::held_for_capacity(refusal)
@@ -531,6 +538,35 @@ fn apply_interleaved(
         });
     }
     commit()
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "one fleet launch lock for admission and the transitions that change its file claims"
+)]
+pub(crate) fn with_file_lock<T>(
+    path: &Path,
+    locking: Locking,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    record::locked(&occupancy::launch_lock_base(path), locking, run)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the lane operation's settings-backed host hands the kernel's readers to the close transition"
+)]
+pub(crate) fn admission_host(settings: &Settings) -> Host<'_> {
+    Host::kernel()
+        .caps(settings)
+        .admitting(Clis {
+            tracker: settings.reads.tracker_cli.clone(),
+            gh: std::path::PathBuf::from("gh"),
+            scope_paths: settings.scope_paths_cli.clone(),
+            resolver: crate::repo::resolver(&settings.roots.project),
+            scripts: crate::watch::overseer::scripts_dir(&settings.roots.project),
+        })
+        .judging(settings)
 }
 
 /// What the settings admit before any transition runs: the programs the

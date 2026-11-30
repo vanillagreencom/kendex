@@ -72,6 +72,7 @@ use agent_runtime::confine::{self, Answer as Confinement};
 use agent_runtime::harness::Harness;
 use agent_runtime::intent::{EffectOp, Intent};
 use agent_runtime::record::{self, Document};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -86,7 +87,10 @@ use super::occupancy::{self, ChargeReason, Host};
 use super::{lane_at, lane_doc_mut, lanes};
 use crate::error::{Error, Result};
 use crate::settings::{Delivery, Settings};
-use crate::state::{self, Carried, Lane, LaneMembers, LaneStatus, NarrowedPaths, StageKind};
+use crate::state::{
+    self, Carried, CheckedFiles, CloseFiles, FileHold, Lane, LaneMembers, LaneStatus,
+    NarrowedPaths, StageKind,
+};
 use crate::verify::wire::{Nullable, Pull, PullFile};
 use crate::verify::{Answer, Gh};
 use agent_runtime::journal::{Env, intents};
@@ -572,6 +576,7 @@ pub(super) struct Judged {
     /// The launch checkout's canonical common git folder, as the binding
     /// read it; `None` where no checkout was read.
     pub checkout_common: Option<PathBuf>,
+    pub passed_review: bool,
 }
 
 /// A live holder before its review that a first launch ships with, at its
@@ -582,6 +587,7 @@ pub(super) struct Judged {
 pub(super) struct Join {
     pub holder: usize,
     tie: Tie,
+    location: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1222,11 +1228,76 @@ fn same_repo(lane: &Lane, repo: Option<&str>) -> bool {
 /// anything else yields.
 enum Holding {
     Live,
+    Closing(Option<CloseFiles>),
+    Retained,
     Unknown(String),
     Yields,
 }
 
-fn holding(lane: &Lane, intents: &[Intent], env: &Env, host: &Host) -> Holding {
+fn closing(lane: &Lane, intents: &[Intent]) -> bool {
+    lane.extra.contains_key(state::PARK_OWED)
+        || lane.extra.contains_key(state::FILE_HANDOFF)
+        || intents.iter().any(|intent| {
+            intent.target == lane.item && intent.op == EffectOp::CloseResources && intent.open()
+        })
+}
+
+fn holding(
+    path: &Path,
+    lane: &Lane,
+    intents: &[Intent],
+    env: &Env,
+    host: &Host,
+) -> Result<Holding> {
+    if let Some(intent) = intents.iter().find(|intent| {
+        intent.target == lane.item && intent.op == EffectOp::CloseResources && intent.open()
+    }) && let Some(files) = LaneMembers::of(path, intent)?.close_files
+    {
+        return Ok(Holding::Closing(Some(files)));
+    }
+    if let Some(files) = record::field(path, &lane.extra, state::PARK_FILES)? {
+        return Ok(Holding::Closing(Some(files)));
+    }
+    if lane.extra.contains_key(state::FILE_HANDOFF) {
+        return Ok(Holding::Closing(None));
+    }
+    match lane.file_hold(path)? {
+        Some(FileHold::Retained) => return Ok(Holding::Retained),
+        Some(FileHold::Admitted | FileHold::PassedReview) if lane.status.in_flight() => {
+            return Ok(if closing(lane, intents) {
+                Holding::Closing(None)
+            } else {
+                match execution(lane, intents, env, host) {
+                    Holding::Live => Holding::Live,
+                    Holding::Unknown(cause) => Holding::Unknown(cause),
+                    _ => Holding::Closing(None),
+                }
+            });
+        }
+        _ => {}
+    }
+    let executing = execution(lane, intents, env, host);
+    Ok(
+        if matches!(executing, Holding::Live) && closing(lane, intents) {
+            Holding::Closing(None)
+        } else {
+            executing
+        },
+    )
+}
+
+fn execution(lane: &Lane, intents: &[Intent], env: &Env, host: &Host) -> Holding {
+    if lane
+        .surface
+        .as_deref()
+        .is_some_and(|surface| surface != "tmux")
+    {
+        return if lane.status.in_flight() {
+            Holding::Live
+        } else {
+            Holding::Yields
+        };
+    }
     if lane.host.is_some() {
         return if lane.status.in_flight() {
             Holding::Live
@@ -1252,6 +1323,38 @@ fn holding(lane: &Lane, intents: &[Intent], env: &Env, host: &Host) -> Holding {
         Some((ChargeReason::Unknown, cause)) => Holding::Unknown(cause.unwrap_or_default()),
         Some((ChargeReason::Reservation | ChargeReason::Sandbox, _)) | None => Holding::Yields,
     }
+}
+
+/// A stored empty set is authoritative. A legacy writer's Location is read
+/// only when the transition needs its claim, through that writer's tracker.
+fn effective_paths<'a>(
+    lane: &'a Lane,
+    heartbeat: Option<&HeartbeatReads>,
+    host: &Host,
+    unreadable: impl Fn(String) -> Error,
+) -> Result<Cow<'a, [String]>> {
+    if lane.read_only {
+        return Ok(Cow::Borrowed(&[]));
+    }
+    if let Some(paths) = lane.touched_paths() {
+        return Ok(Cow::Borrowed(paths));
+    }
+    let tracker = lane
+        .tracker
+        .as_deref()
+        .ok_or_else(|| unreadable("tracker-unnamed".to_owned()))?;
+    require_tracker_read(heartbeat, tracker, "holder")?;
+    let reads = host
+        .admission
+        .as_ref()
+        .ok_or_else(|| unreadable("admission-reads-unavailable".to_owned()))?;
+    let item = item_observation(reads, heartbeat, tracker, &lane.item, lane.repo.as_deref())
+        .map_err(&unreadable)?;
+    let paths = location_paths(&item.item.body).map_err(|cause| unreadable(cause.to_owned()))?;
+    if paths.is_empty() {
+        return Err(unreadable("location-unnamed".to_owned()));
+    }
+    Ok(Cow::Owned(paths))
 }
 
 /// The branch the holder's item state records, read beside the fleet
@@ -1622,7 +1725,7 @@ pub(super) fn relaunch_held(
     heartbeat: Option<&HeartbeatReads>,
     env: &Env,
     host: &Host,
-) -> Result<()> {
+) -> Result<Judged> {
     let unreadable = |read: &'static str, cause: String| Error::TouchedUnreadable {
         item: record.item.clone(),
         read,
@@ -1676,7 +1779,86 @@ pub(super) fn relaunch_held(
         read_only: record.read_only,
         heartbeat,
     };
-    judge(path, lanes, intents, &a, env, host).map(drop)
+    judge(path, lanes, intents, &a, env, host)
+}
+
+/// Carry the files already protected. An old record can gain recovery
+/// authority only after checking its complete set against the fleet.
+pub(super) fn close_files(
+    path: &Path,
+    lanes: &[Lane],
+    intents: &[Intent],
+    lane: &Lane,
+    ground: &state::CloseGround,
+    env: &Env,
+    host: &Host,
+) -> Result<Option<CloseFiles>> {
+    if lane.read_only {
+        return Ok(None);
+    }
+    let holder = holding(path, lane, intents, env, host)?;
+    if let Holding::Closing(Some(files)) = holder {
+        return Ok(Some(files));
+    }
+    let no_landing = matches!(ground, state::CloseGround::NoLanding { .. });
+    let recovery = matches!(ground, state::CloseGround::NoLanding { reason, .. }
+        if super::lane::RecoveryReason::read(reason).is_some());
+    let authority = lane.file_hold(path)?;
+    let eligible = no_landing && lane.status != LaneStatus::Parked;
+    let mut retain = eligible && matches!(authority, Some(FileHold::Admitted | FileHold::Retained));
+    let protecting = !matches!(holder, Holding::Yields);
+    let checked = if eligible && authority.is_none() && (recovery || protecting) {
+        match relaunch_held(
+            path,
+            lanes,
+            intents,
+            lane,
+            lane.tracker.as_deref(),
+            lane.repo.as_deref(),
+            None,
+            env,
+            host,
+        ) {
+            Ok(judged) => {
+                retain = !judged.passed_review && !judged.touched.is_empty();
+                Some(judged.touched)
+            }
+            Err(error) if recovery => return Err(error),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    if !protecting && !retain {
+        return Ok(None);
+    }
+    let read = match checked {
+        Some(include) => Ok(Cow::Owned(include)),
+        None => effective_paths(lane, None, host, |cause| Error::TouchedUnreadable {
+            item: lane.item.clone(),
+            read: "location",
+            cause,
+        }),
+    };
+    let files = match read {
+        Ok(include) => CheckedFiles::Paths {
+            include: include.into_owned(),
+            exclude: lane.touched_excluded().unwrap_or_default().to_vec(),
+        },
+        Err(e) if retain => return Err(e),
+        Err(e) => CheckedFiles::Unreadable {
+            cause: e.to_string(),
+        },
+    };
+    Ok(Some(CloseFiles {
+        files,
+        retain,
+        append_only: if matches!(holder, Holding::Retained) {
+            lane.in_scope.clone().unwrap_or_default()
+        } else {
+            Vec::new()
+        },
+    }))
 }
 
 /// The judgement (the module's table). `lanes` and `intents` are the
@@ -1805,8 +1987,9 @@ pub(super) fn judge(
         let tied = Join {
             holder: index,
             tie: Tie::Blockers(blockers),
+            location: None,
         };
-        let joins = matches!(holding(holder, intents, env, host), Holding::Live)
+        let joins = matches!(holding(path, holder, intents, env, host)?, Holding::Live)
             && before_review(path, holder, a.item, &tied.tie)?;
         if !joins {
             return Err(tied.refusal(a.item, &holder.item));
@@ -1820,51 +2003,65 @@ pub(super) fn judge(
             read,
             cause,
         };
+    let mut passed_review = false;
     for (index, lane) in lanes.iter().enumerate().filter(|_| !touched.is_empty()) {
         if lane.item == a.item || !holds(lane, a.repo) {
             continue;
         }
         // A holder that yields holds nothing, so its set is never read: an
         // item that cannot be read refuses only beside a lane holding paths.
-        let live = match holding(lane, intents, env, host) {
+        let state = holding(path, lane, intents, env, host)?;
+        let live = match &state {
             Holding::Yields => continue,
-            Holding::Live => Ok(()),
+            Holding::Live | Holding::Closing(_) | Holding::Retained => Ok(()),
             Holding::Unknown(cause) => Err(cause),
         };
-        let read;
-        let held = match lane.touched_paths() {
-            Some(_) => PathSet::from(lane),
-            None => {
-                let tracker = lane.tracker.as_deref().ok_or_else(|| {
-                    holder_unreadable(&lane.item, "touched", "tracker-unnamed".to_owned())
-                })?;
-                require_tracker_read(a.heartbeat, tracker, "holder")?;
-                let reads = host.admission.as_ref().ok_or_else(|| {
-                    holder_unreadable(
-                        &lane.item,
-                        "touched",
-                        "admission-reads-unavailable".to_owned(),
-                    )
-                })?;
-                let item = item_observation(
-                    reads,
-                    a.heartbeat,
-                    tracker,
-                    &lane.item,
-                    lane.repo.as_deref(),
-                )
-                .map_err(|c| holder_unreadable(&lane.item, "touched", c))?;
-                read = location_paths(&item.item.body)
-                    .map_err(|c| holder_unreadable(&lane.item, "touched", c.to_owned()))?;
-                PathSet::included(&read)
-            }
+        let (effective, exclude) = match &state {
+            Holding::Closing(Some(CloseFiles { files, .. })) => match files {
+                CheckedFiles::Paths { include, exclude } => {
+                    (Cow::Borrowed(include.as_slice()), exclude.as_slice())
+                }
+                CheckedFiles::Unreadable { cause } => {
+                    return Err(holder_unreadable(&lane.item, "touched", cause.clone()));
+                }
+            },
+            _ => (
+                effective_paths(lane, a.heartbeat, host, |cause| {
+                    holder_unreadable(&lane.item, "touched", cause)
+                })?,
+                lane.touched_excluded().unwrap_or_default(),
+            ),
+        };
+        let held = PathSet {
+            include: &effective,
+            exclude,
         };
         let paths = shared(candidate, held, &in_scope);
-        let Some(file) = paths.first() else {
+        if let Some(join) = join.as_mut().filter(|join| join.holder == index)
+            && let Cow::Owned(location) = &effective
+        {
+            join.location = Some(location.clone());
+        }
+        let retained_scope = match &state {
+            Holding::Retained => lane.in_scope.as_deref().unwrap_or_default(),
+            Holding::Closing(Some(files)) => &files.append_only,
+            _ => &[],
+        };
+        let Some(file) = paths
+            .iter()
+            .find(|file| !retained_scope.iter().any(|scope| covers(scope, file)))
+        else {
             continue;
         };
         if let Err(cause) = live {
-            return Err(holder_unreadable(&lane.item, "identity", cause));
+            return Err(holder_unreadable(&lane.item, "identity", cause.clone()));
+        }
+        if matches!(state, Holding::Closing(_) | Holding::Retained) {
+            return Err(Error::LaunchOverlap {
+                item: a.item.to_owned(),
+                file: file.clone(),
+                holder: lane.item.clone(),
+            });
         }
         // A first launch joins one live holder before its review, and under
         // direct delivery passes one in its review, the publication taking
@@ -1889,9 +2086,16 @@ pub(super) fn judge(
         };
         match before {
             Some(true) if joinable => {
-                join.get_or_insert(Join { holder: index, tie });
+                join.get_or_insert(Join {
+                    holder: index,
+                    tie,
+                    location: match effective {
+                        Cow::Owned(location) => Some(location),
+                        Cow::Borrowed(_) => None,
+                    },
+                });
             }
-            Some(false) if direct => {}
+            Some(false) if direct => passed_review = true,
             _ => {
                 return Err(Error::LaunchOverlap {
                     item: a.item.to_owned(),
@@ -1991,12 +2195,47 @@ pub(super) fn judge(
     if let (Some(join), Some(checkout)) = (&join, a.checkout()) {
         join_checkout(path, a.item, checkout, &lanes[join.holder], intents)?;
     }
+    if let Some(join) = &mut join {
+        let holder = &lanes[join.holder];
+        if holder.touched_paths().is_none() {
+            let location = match join.location.take() {
+                Some(location) => location,
+                None => effective_paths(holder, a.heartbeat, host, |cause| {
+                    holder_unreadable(&holder.item, "touched", cause)
+                })?
+                .into_owned(),
+            };
+            let widened = union(&location, &touched);
+            judge(
+                path,
+                lanes,
+                intents,
+                &Admission {
+                    item: &holder.item,
+                    tracker: None,
+                    repo: holder.repo.as_deref(),
+                    brief_file: None,
+                    repo_dir: None,
+                    scope_range: None,
+                    in_scope: holder.in_scope.as_deref().unwrap_or_default(),
+                    paths: &widened,
+                    launch: Launch::Added,
+                    read_only: false,
+                    heartbeat: a.heartbeat,
+                },
+                env,
+                host,
+            )?;
+            join.location = Some(location);
+        }
+    }
     Ok(Judged {
         touched,
         classified,
         in_scope,
         join,
         checkout_common,
+        passed_review,
     })
 }
 
@@ -2093,6 +2332,16 @@ pub(super) fn record(path: &Path, doc: &mut Document, index: usize, judged: &Jud
     let lane = lane_doc_mut(path, doc, index)?;
     set_paths(lane, &judged.touched, None)?;
     record::set(lane, "in_scope", serde_json::to_value(&judged.in_scope)?);
+    let hold = if judged.passed_review {
+        FileHold::PassedReview
+    } else {
+        FileHold::Admitted
+    };
+    if judged.touched.is_empty() {
+        record::delete(lane, state::FILE_HOLD);
+    } else {
+        record::set(lane, state::FILE_HOLD, serde_json::to_value(hold)?);
+    }
     record::delete(lane, state::UNBOUNDED);
     Ok(())
 }
@@ -2132,10 +2381,39 @@ fn set_paths(lane: &mut Document, touched: &[String], excluded: Option<&[String]
     Ok(())
 }
 
+pub(super) fn retain_files(
+    path: &Path,
+    row: &mut Document,
+    lane: &Lane,
+    files: &CheckedFiles,
+) -> Result<()> {
+    let CheckedFiles::Paths { include, exclude } = files else {
+        return Err(Error::TouchedUnreadable {
+            item: lane.item.clone(),
+            read: "location",
+            cause: format!("retained-files-unreadable path={}", path.display()),
+        });
+    };
+    set_paths(row, include, (!exclude.is_empty()).then_some(exclude))?;
+    if lane.admitted_paths().is_none() && lane.touched_paths().is_none() {
+        record::set(row, state::UNBOUNDED, true);
+    }
+    record::set(
+        row,
+        state::FILE_HOLD,
+        serde_json::to_value(FileHold::Retained)?,
+    );
+    Ok(())
+}
+
 /// Restore released paths only after the added paths have met the holders.
-fn widened(standing: &Lane, added: &[String]) -> (Vec<String>, Option<Vec<String>>) {
+fn widened(
+    standing: &Lane,
+    added: &[String],
+    location: &[String],
+) -> (Vec<String>, Option<Vec<String>>) {
     let set = PathSet::from(standing);
-    let include = union(set.include, added);
+    let include = union(standing.touched_paths().unwrap_or(location), added);
     let exclude = standing.touched_excluded().map(|_| {
         set.exclusions()
             .filter(|file| !added.iter().any(|entry| covers(entry, file)))
@@ -2197,8 +2475,9 @@ pub(super) fn judge_launch<'a>(
     }
     let judged = judge(path, lanes, intents, a, env, host)?;
     match &judged.join {
-        Some(join) => check_join(a, &judged, join.holder, &lanes[join.holder], host)
-            .map(LaunchJudgement::Join),
+        Some(join) => {
+            check_join(a, &judged, join, &lanes[join.holder], host).map(LaunchJudgement::Join)
+        }
         None => Ok(LaunchJudgement::First(judged)),
     }
 }
@@ -2208,11 +2487,15 @@ pub(super) fn judge_launch<'a>(
 fn check_join<'a>(
     a: &Admission,
     judged: &Judged,
-    index: usize,
+    join: &Join,
     holder: &'a Lane,
     host: &Host,
 ) -> Result<CheckedJoin<'a>> {
-    let (touched, excluded) = widened(holder, &judged.touched);
+    let (touched, excluded) = widened(
+        holder,
+        &judged.touched,
+        join.location.as_deref().unwrap_or_default(),
+    );
     if let Some(tier) = holder.extra.get("tier").and_then(Value::as_str) {
         let dir = a.checkout().unwrap_or(Path::new(""));
         if let Some(needs) = wider_cycle(a.item, tier, &touched, dir, host)? {
@@ -2232,7 +2515,7 @@ fn check_join<'a>(
         &judged.in_scope,
     );
     Ok(CheckedJoin {
-        index,
+        index: join.holder,
         holder,
         touched,
         excluded,
@@ -2506,10 +2789,18 @@ pub(super) fn admit_paths(
             }
         },
     };
+    let intents = intents(path, doc)?;
+    if let Some(standing) = position.map(|i| &lanes[i])
+        && closing(standing, &intents)
+    {
+        return Err(Error::from(agent_runtime::Error::refused(
+            "lane-close-open",
+            &[("item", &r.item)],
+        )));
+    }
     if let Some(removed) = &r.remove_paths {
         return narrow(path, doc, position.map(|i| (i, &lanes[i])), r, removed);
     }
-    let intents = intents(path, doc)?;
     let standing_scope = position
         .and_then(|i| lanes[i].in_scope.clone())
         .unwrap_or_default();
@@ -2548,7 +2839,39 @@ pub(super) fn admit_paths(
         standing.mail_root.as_deref().map(Path::new),
         &judged.touched,
     );
-    let (touched, excluded) = widened(standing, &added);
+    let location: Cow<'_, [String]> =
+        if standing.touched_paths().is_none() && standing.tracker.is_some() {
+            effective_paths(standing, None, host, |cause| Error::TouchedUnreadable {
+                item: r.item.clone(),
+                read: "location",
+                cause,
+            })?
+        } else {
+            Cow::Borrowed(&[])
+        };
+    let (touched, excluded) = widened(standing, &added, &location);
+    if !location.is_empty() {
+        judge(
+            path,
+            &lanes,
+            &intents,
+            &Admission {
+                item: &r.item,
+                tracker: None,
+                repo,
+                brief_file: None,
+                repo_dir: None,
+                scope_range: None,
+                in_scope: &judged.in_scope,
+                paths: &touched,
+                launch: Launch::Added,
+                read_only: standing.read_only,
+                heartbeat: None,
+            },
+            env,
+            host,
+        )?;
+    }
     update_paths(
         path,
         doc,
@@ -3646,6 +3969,113 @@ mod tests {
     }
 
     #[test]
+    fn widening_a_legacy_native_lane_keeps_its_location_unbounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let mut row = holder("KEN-H", "running", 11, None);
+        row.surface = Some("gui".into());
+        row.launch = None;
+        let mut doc = object(&path);
+        doc["lanes"] = json!([row]);
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let planted = Planted {
+            items: [("KEN-H".to_owned(), body("`src/original.rs`"))].into(),
+            readings: BTreeMap::new(),
+            ranges: Vec::new(),
+            reads: RefCell::new(Vec::new()),
+        };
+        let still_runs = planted.still_runs();
+        let host = planted.host(&still_runs);
+        let extend = |item, file| {
+            serde_json::from_value(json!({"op":"admit-paths","item":item,"paths":[file]})).unwrap()
+        };
+        super::super::apply_on(&path, &extend("KEN-H", "src/added.rs"), &env(), LOCK, &host)
+            .unwrap();
+        let row = &fleet(&path).lanes[0];
+        assert_eq!(
+            row.touched_paths().unwrap(),
+            ["src/added.rs", "src/original.rs"]
+        );
+        assert!(row.admitted_line().is_none());
+        let refusal = super::super::apply_on(
+            &path,
+            &extend("KEN-C", "src/original.rs"),
+            &env(),
+            LOCK,
+            &host,
+        )
+        .unwrap_err();
+        assert!(matches!(refusal, Error::LaunchOverlap { holder, file, .. }
+            if holder == "KEN-H" && file == "src/original.rs"));
+    }
+
+    #[test]
+    fn recovery_close_keeps_admitted_files_until_terminal_close() {
+        use super::super::{Report, Request, apply_on};
+        use agent_runtime::protocol::Outcome;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let mut row = holder("KEN-H", "running", 11, Some(vec!["src/keep.rs"]));
+        row.extra
+            .insert(state::FILE_HOLD.into(), json!(FileHold::Admitted));
+        let mut doc = object(&path);
+        doc["lanes"] = json!([row]);
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let host = host();
+        let probe: Request = serde_json::from_value(json!({
+            "op": "admit-paths", "item": "KEN-C", "paths": ["src/keep.rs"]
+        }))
+        .unwrap();
+        let close: Request = serde_json::from_value(json!({
+            "op": "close-owned-resources", "item": "KEN-H",
+            "no_landing": {"reason":"restart-recovery", "source":"fixture"}
+        }))
+        .unwrap();
+        let applied = apply_on(&path, &close, &env(), LOCK, &host).unwrap();
+        let Report::CloseOwnedResources(close) = applied.report else {
+            panic!()
+        };
+        let agent_runtime::journal::Effect::Persisted { intent } = close.effect else {
+            panic!()
+        };
+        assert_eq!(
+            apply_on(&path, &probe, &env(), LOCK, &host)
+                .unwrap_err()
+                .key(),
+            "launch-overlap"
+        );
+        let widen: Request = serde_json::from_value(json!({
+            "op": "admit-paths", "item": "KEN-H", "paths": ["src/other.rs"]
+        }))
+        .unwrap();
+        assert_eq!(
+            apply_on(&path, &widen, &env(), LOCK, &host)
+                .unwrap_err()
+                .key(),
+            "lane-close-open"
+        );
+        apply_on(
+            &path,
+            &outcome(&intent.id, Outcome::Confirmed),
+            &env(),
+            LOCK,
+            &host,
+        )
+        .unwrap();
+        assert_eq!(fleet(&path).lanes[0].status, LaneStatus::Stopped);
+        assert_eq!(
+            apply_on(&path, &probe, &env(), LOCK, &host)
+                .unwrap_err()
+                .key(),
+            "launch-overlap"
+        );
+        let id = intend(&path, &super::super::testing::close("KEN-H"));
+        run(&path, &outcome(&id, Outcome::Confirmed)).unwrap();
+        assert!(apply_on(&path, &probe, &env(), LOCK, &host).is_ok());
+    }
+
+    #[test]
     fn effective_release_refuses_when_joined_paths_are_unattributed() {
         let path = fleet_path();
         let mut holder = delegating_holder("running", vec!["src/"]);
@@ -3907,7 +4337,7 @@ mod tests {
             let judged =
                 relaunch_held(&path, &lanes, &[], &record, None, None, None, &env(), &host);
             match (judged, expected) {
-                (Ok(()), None) => {}
+                (Ok(_), None) => {}
                 (Err(Error::LaunchOverlap { file, holder, .. }), Some(expected)) => {
                     assert_eq!((file.as_str(), holder.as_str()), (expected, "KEN-H"));
                 }
@@ -4167,6 +4597,7 @@ mod tests {
             assert_eq!(
                 judged.join,
                 Some(Join {
+                    location: None,
                     holder: 0,
                     tie: Tie::File("scripts/sandbox-shots.sh".into()),
                 }),

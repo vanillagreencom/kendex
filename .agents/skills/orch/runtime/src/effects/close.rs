@@ -1402,7 +1402,7 @@ impl Close<'_> {
             notes,
             comment,
         } = landing;
-        let request = Request::CloseOwnedResources(CloseOwnedResources {
+        let close = CloseOwnedResources {
             item: self.item().to_owned(),
             terminal,
             no_landing,
@@ -1410,9 +1410,15 @@ impl Close<'_> {
             identity: Some(self.r.identity.clone()),
             cycle,
             disposed,
-        });
-        let applied =
-            super::lane_operation::apply_request(self.path, &request, self.env, self.locking)?;
+        };
+        let applied = super::lane_operation::apply_close_request(
+            self.path,
+            &close,
+            self.env,
+            self.locking,
+            self.settings,
+        )?;
+        let request = Request::CloseOwnedResources(close);
         let effected = super::run(
             self.path,
             &request,

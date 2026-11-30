@@ -59,16 +59,19 @@ A directed change's run comes back as the item [directed-change.md](directed-cha
 |---|---|
 | Running or preparing, before its review | Applies the eligibility rules in [lane-directive.md § A joined launch](lane-directive.md#a-joined-launch) |
 | Running or preparing, in its review | Refuses `launch-overlap` naming the `file` and the `holder` |
-| Stopped, parked or gone | Proceeds and records nothing |
+| Admitted local writer with a close open or a confirmed keep | Refuses `launch-overlap` on its protected paths |
+| Released, including a confirmed park or terminal close | Proceeds |
 | Unreadable | Refuses `holder-unreadable` |
 
 - A joined launch's reply's `.result.report` reads `op` `joined` with the `holder`. Send nothing after it.
-- Under `ORCH_DELIVERY=push-base`, a first launch passes a holder in its review.
+- Under `ORCH_DELIVERY=push-base`, a first launch can pass an active holder in its review. The later writer releases its paths when its close confirms.
 - A `github` item's own pull request is no holder against it.
 - The lane record keeps its included entries as `touched`, its scope as `in_scope` and its excluded entries after narrowing as `touched_excluded`.
 - A local or hosted lane's opening brief carries the record's set as one `Admitted paths:` line, ahead of the closing lines [lane-directive.md § Brief file](lane-directive.md#brief-file) lists. That section's item 1 says which records render the line. A `joined` directive carries the holder's widened set the same way, under the same rule ([lane-directive.md § A joined launch](lane-directive.md#a-joined-launch)). Each dev round the lane delegates carries the set ([dev-start.md § 2](../workflows/dev-start.md#2-delegate)).
 
-A running lane that asks for a path outside its admitted set meets the same judge. One ask lists every path a round needs.
+Before launch, list the smallest complete set of writable paths the item needs. Keep read-only inputs in the brief's reading context. Admit all known shared paths together so two lanes do not take one path each and wait for the other. Where new paths create that wait, sequence the work or confirm a park or terminal close that frees the paths.
+
+A running lane that asks for a path outside its admitted set meets the same judge. One ask lists every path a round needs. A lane with a close open cannot widen or narrow its set. Complete the close or settle its failure before retrying the request.
 
 1. Write an `admit-paths` request, `{"item": "[ITEM_KEY]", "paths": ["[PATH]"]}`, with every asked path, with the harness file tool, and run it.
 2. Read the widened set in `result.admitted_paths` when present, else `result.touched`. A refusal names its key in `refusal.key`.

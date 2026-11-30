@@ -1155,12 +1155,28 @@ fn standing_value(obligation: &LaneObligation) -> Value {
 /// launch intent is closed, judged against the host as the command's entry
 /// is. It takes the typed close alone, never a request.
 pub(super) fn persist_close(run: &Run, close: &ops::CloseOwnedResources) -> Result<Applied> {
-    ops::apply_on(
+    apply_close_request(
         run.engine.path,
-        &Request::CloseOwnedResources(close.clone()),
+        close,
         run.engine.env,
         run.engine.locking,
-        &ops::Host::kernel(),
+        run.settings,
+    )
+}
+
+pub(super) fn apply_close_request(
+    path: &Path,
+    close: &ops::CloseOwnedResources,
+    env: &agent_runtime::journal::Env,
+    locking: Locking,
+    settings: &Settings,
+) -> Result<Applied> {
+    ops::apply_on(
+        path,
+        &Request::CloseOwnedResources(close.clone()),
+        env,
+        locking,
+        &ops::admission_host(settings),
     )
 }
 

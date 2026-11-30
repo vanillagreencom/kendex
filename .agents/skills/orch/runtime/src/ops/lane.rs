@@ -1519,6 +1519,16 @@ pub(super) fn launch_lane(
     let intents = intents(path, doc)?;
     let position = lanes.iter().position(|l| l.item == r.item);
     let record = position.map(|index| &lanes[index]);
+    if let Some(lane) = record
+        && let Some(id) = record::field::<String>(path, &lane.extra, state::FILE_HANDOFF)?
+    {
+        return Err(agent_runtime::Error::IntentOpen {
+            intent: id,
+            op: EffectOp::LaunchSession.word(),
+            target: r.item.clone(),
+        }
+        .into());
+    }
     let class = r.class_stated(record)?;
     r.class_shown(class.0)?;
     r.miss_held(class.0, record)?;
@@ -2167,25 +2177,7 @@ pub(super) fn close_owned_resources(
         None => lane,
     };
     let ground = close_ground(&lane, r, host)?;
-    // A recovery ground retires the lane for the record's own relaunch,
-    // which meets the holders of its paths standing now: judged here, by
-    // every caller's close, a relaunch they refuse leaves the lane as it
-    // stood instead of stopped with no relaunch.
-    if let CloseGround::NoLanding { reason, .. } = &ground
-        && RecoveryReason::read(reason).is_some()
-    {
-        admission::relaunch_held(
-            path,
-            &lanes,
-            &open,
-            &lane,
-            lane.tracker.as_deref(),
-            lane.repo.as_deref(),
-            None,
-            env,
-            host,
-        )?;
-    }
+    let close_files = admission::close_files(path, &lanes, &open, &lane, &ground, env, host)?;
     let mut intent = new_intent(EffectOp::CloseResources, &r.item, env)?;
     reserve_wall_slot(
         path,
@@ -2199,6 +2191,7 @@ pub(super) fn close_owned_resources(
     LaneMembers {
         lane_since: lane.session_since.clone(),
         close: Some(ground),
+        close_files,
         cycle: r.cycle.clone(),
         disposed: r.disposed.clone(),
         ..LaneMembers::default()
@@ -2406,6 +2399,9 @@ pub(super) fn park_lane(
             }
             let lane = lane_doc_mut(path, doc, index)?;
             record::set(lane, "status", LaneStatus::Parked.word());
+            record::delete(lane, state::FILE_HOLD);
+            record::delete(lane, state::PARK_FILES);
+            record::delete(lane, state::FILE_HANDOFF);
             record::set(lane, "parked", Value::Object(parked));
             sandbox_ended(lane);
             record::delete(lane, "pending_pr");
@@ -2707,6 +2703,16 @@ pub(super) fn record_launch_outcome(
             let hosted_root =
                 members.mail_root.is_some() && lane_at(path, doc, index)?.mail_host().is_some();
             let lane = lane_doc_mut(path, doc, index)?;
+            if matches!(
+                record::field(path, lane, state::FILE_HOLD)?,
+                Some(state::FileHold::Retained)
+            ) {
+                record::set(
+                    lane,
+                    state::FILE_HOLD,
+                    serde_json::to_value(state::FileHold::Admitted)?,
+                );
+            }
             // The whole selection, null where the request named none: the
             // session that runs is this request's, so no account, model or
             // effort of the earlier session survives into its record.
@@ -2812,6 +2818,20 @@ pub(super) fn record_launch_outcome(
                 == Some(true);
             let lane = lane_doc_mut(path, doc, index)?;
             record::set(lane, "status", LaneStatus::Stopped.word());
+            let superseded = r
+                .observation
+                .as_ref()
+                .and_then(|o| o.get("cause"))
+                .and_then(Value::as_str)
+                == Some("superseded-by-close");
+            if superseded {
+                record::set(lane, state::FILE_HANDOFF, intent.id.as_str());
+            } else if !matches!(
+                record::field(path, lane, state::FILE_HOLD)?,
+                Some(state::FileHold::Retained)
+            ) {
+                record::delete(lane, state::FILE_HOLD);
+            }
             if pane_gone && pane_only {
                 record::set(lane, "launch", Value::Null);
             }
@@ -3048,6 +3068,7 @@ pub(super) fn record_close_outcome(
             let standing = lanes(path, doc)?.swap_remove(index);
             let hosted = standing.provider_hosted();
             let lane = lane_doc_mut(path, doc, index)?;
+            record::delete(lane, state::FILE_HANDOFF);
             if !matches!(record::field(path, lane, WALL_TRANSFER)?, Some(WallTransfer::Closing(id)) if id == intent.id)
             {
                 end_wall_transfer(lane);
@@ -3060,6 +3081,16 @@ pub(super) fn record_close_outcome(
                     ..
                 }) => {
                     record::set(lane, "status", LaneStatus::Stopped.word());
+                    if let Some(files) = &members.close_files {
+                        if files.retain {
+                            admission::retain_files(path, lane, &standing, &files.files)?;
+                        } else {
+                            record::delete(lane, state::FILE_HOLD);
+                        }
+                        if park.is_some() {
+                            record::set(lane, state::PARK_FILES, serde_json::to_value(files)?);
+                        }
+                    }
                     if RecoveryReason::read(reason) == Some(RecoveryReason::RestartRecovery) {
                         record::set(lane, state::RESTART_CLOSED, intent.id.as_str());
                     } else {
@@ -3096,6 +3127,8 @@ pub(super) fn record_close_outcome(
                 )
                 | None => {
                     record::set(lane, "status", LaneStatus::Done.word());
+                    record::delete(lane, state::FILE_HOLD);
+                    record::delete(lane, state::PARK_FILES);
                     sandbox_ended(lane);
                     record::delete(lane, state::RESTART_CLOSED);
                     record::delete(lane, "pending_pr");
