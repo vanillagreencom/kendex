@@ -127,16 +127,18 @@ impl Caller {
                     ..PickRequest::new(harness)
                 });
                 match answer {
-                    PickAnswer::Lane(j) => read_account(&j, AccountState::HasRoom, false, now),
+                    PickAnswer::Lane(j) => {
+                        read_account(&j, AccountState::HasRoom, Seat::Room, false, now)
+                    }
                     PickAnswer::Walled(j)
                     | PickAnswer::Reserved(j)
                     | PickAnswer::Retired { judged: j, .. }
                     | PickAnswer::Excluded(j)
                     | PickAnswer::CloudRepoUnset(j) => {
-                        read_account(&j, AccountState::AtTrigger, true, now)
+                        read_account(&j, AccountState::AtTrigger, Seat::NoRoom, true, now)
                     }
                     PickAnswer::Unmeasured(j) => {
-                        read_account(&j, AccountState::Unmeasured, false, now)
+                        read_account(&j, AccountState::Unmeasured, Seat::Unmeasured, false, now)
                     }
                     PickAnswer::NoRecord
                     | PickAnswer::ProviderUnmeasured { .. }
@@ -220,9 +222,30 @@ pub enum AccountState {
     Unreadable,
 }
 
+/// What the judge's named pick answered of a start on a session's own
+/// account, kept apart from [`AccountState`], which reads neither an
+/// exclusion nor a stated end, and reads a verdict with no plan window
+/// figure, as an API credit grant's, unreadable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seat {
+    /// The judged account is leaving
+    /// ([`crate::accounts::AccountRow::leaving`]), whatever the provider
+    /// reserves; an answer that judged no row reads no leaving word.
+    Leaving(&'static str),
+    /// The pick admits the account at the trigger.
+    Room,
+    /// The pick refuses the account at the trigger.
+    NoRoom,
+    /// Nothing measured the account's room, or no account is named.
+    Unmeasured,
+    /// The pick could not judge the account.
+    Unread,
+}
+
 /// A session's own account as the judge read it at the trigger.
 pub struct AccountRead {
     pub state: AccountState,
+    pub seat: Seat,
     pub headroom: Option<u32>,
     pub account: String,
     pub resets: String,
@@ -289,6 +312,7 @@ fn whole_pct(record: &Value, key: &str) -> Option<u32> {
 fn read_account(
     judged: &crate::accounts::Judged,
     answer: AccountState,
+    seat: Seat,
     at_trigger: bool,
     now: u64,
 ) -> AccountRead {
@@ -312,6 +336,10 @@ fn read_account(
         .flatten();
     AccountRead {
         state,
+        seat: judged
+            .row
+            .leaving(&crate::accounts::today(now))
+            .map_or(seat, Seat::Leaving),
         headroom,
         account: record_text(&record, "alias"),
         resets: record_text(&record, "binding_resets_at"),
@@ -326,6 +354,7 @@ fn read_account(
 fn unmeasured_account() -> AccountRead {
     AccountRead {
         state: AccountState::Unmeasured,
+        seat: Seat::Unmeasured,
         headroom: None,
         account: String::new(),
         resets: String::new(),
@@ -340,6 +369,7 @@ fn unmeasured_account() -> AccountRead {
 fn unreadable_account() -> AccountRead {
     AccountRead {
         state: AccountState::Unreadable,
+        seat: Seat::Unread,
         ..unmeasured_account()
     }
 }

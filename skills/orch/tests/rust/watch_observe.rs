@@ -28,7 +28,7 @@ use agent_runtime::accounts::walk::{Chosen, WalkAnswer, WalkRequest, Walked};
 use agent_runtime::accounts::wall::{self as account_wall, AccountWall};
 use agent_runtime::clock::{self, Clock};
 use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
-use agent_runtime::controller::views::{AccountState, Caller, MarkKind};
+use agent_runtime::controller::views::{AccountState, Caller, MarkKind, Seat};
 use agent_runtime::harness::Harness;
 use agent_runtime::host::{self, Pane, PaneState};
 use agent_runtime::observe::{self, ProcessReading};
@@ -2523,14 +2523,15 @@ impl OverseerDriver<'_> {
 /// A judge's answer as a row plants it, its own account read as the judge
 /// reads it for that answer: at the trigger for a headroom mark, unread
 /// for an unmeasured headroom, not read for a due context reading, and
-/// with room otherwise. A row planting another reading sets `own`.
+/// with room otherwise, the named pick's seat as that reading's. A row
+/// planting another reading sets `own`.
 fn marks(key: MarkKey, value: &str, mark: &str, succession: Succession, account: &str) -> Marks {
     let own = match key {
-        MarkKey::Reached(MarkKind::Headroom) => Some(AccountState::AtTrigger),
-        MarkKey::Unmeasured(MarkKind::Headroom) => Some(AccountState::Unreadable),
+        MarkKey::Reached(MarkKind::Headroom) => Some((AccountState::AtTrigger, Seat::NoRoom)),
+        MarkKey::Unmeasured(MarkKind::Headroom) => Some((AccountState::Unreadable, Seat::Unread)),
         MarkKey::Reached(MarkKind::Context) => None,
         MarkKey::Reached(_) | MarkKey::Unmeasured(_) | MarkKey::Below => {
-            Some(AccountState::HasRoom)
+            Some((AccountState::HasRoom, Seat::Room))
         }
     };
     Marks {
@@ -3767,6 +3768,267 @@ fn a_dead_overseer_is_said_and_transferred_once_with_cause_dead() {
         transfers3.borrow().is_empty(),
         "succession off asks no transfer"
     );
+}
+
+/// What a dead controller's recovery did with an account it may not start on.
+#[derive(Debug)]
+enum DeadOutcome {
+    /// The transfer was asked, with `cause: dead`, for this account.
+    Moved(&'static str),
+    /// No transfer was asked: the recovery is pending, the owner told once,
+    /// and each later pass judges and walks again, asking the transfer for
+    /// this account once room returns. A transfer then asked no more owes
+    /// the owner its own notice.
+    Waits(&'static str),
+    /// Nothing was decided: the recovery stays announced and the next pass
+    /// asks again, until the patience passes, when it is pending and the
+    /// owner is told once.
+    Unread,
+}
+
+/// A dead controller whose recorded account is leaving, by the owner's
+/// exclusion or a stated end that has come, or reads no room, is never
+/// started again there: its successor comes from the walk that leaves that
+/// account, or, where the walk answers none, nothing is asked, the owner is
+/// told once and the recovery waits for room on its own account or on one
+/// the walk finds, the leaving account still held out. An account nothing
+/// measured takes the held successor. An account the judge could not read,
+/// or a walk that could not answer, asks nothing and is read again on the
+/// next pass until the patience passes.
+#[test]
+fn a_dead_controller_on_an_account_it_may_not_start_on_is_walked_off_it_or_held() {
+    const SPENT: &str = "/home/me/.eclaude";
+    let seated = |seat: Seat| {
+        move |_: &Caller, _: Option<&str>| {
+            let mut m = marks(MarkKey::Below, "", "", Succession::On, SPENT);
+            m.own = Some((AccountState::HasRoom, seat));
+            Ok(m)
+        }
+    };
+    let (excluded, retired) = (
+        seated(Seat::Leaving("excluded")),
+        seated(Seat::Leaving("retired")),
+    );
+    let unmeasured = seated(Seat::Unmeasured);
+    let unreadable = |_: &Caller, _: Option<&str>| {
+        Ok(marks(
+            MarkKey::Unmeasured(MarkKind::Headroom),
+            "",
+            "",
+            Succession::On,
+            SPENT,
+        ))
+    };
+    // No room, on the account or on any the walk reads, until the row
+    // lifts it.
+    let room_back = Cell::new(false);
+    let no_room_until_reset = |caller: &Caller, context: Option<&str>| {
+        if room_back.get() {
+            below(caller, context)
+        } else {
+            reached(caller, context)
+        }
+    };
+    let walk_none_until_reset = |request: &WalkRequest| {
+        if room_back.get() {
+            walk_b(request)
+        } else {
+            walk_none(request)
+        }
+    };
+    let refused = |_: &Caller, _: Option<&str>| Err("accounts-unread".to_owned());
+    let walk_refused = |_: &WalkRequest| -> orch_runtime::error::Result<Walked> {
+        Err(agent_runtime::Error::refused("account-unjudged", &[("step", "host")]).into())
+    };
+    type Judge<'a> = &'a dyn Fn(&Caller, Option<&str>) -> Result<Marks, String>;
+    type Walk<'a> = &'a dyn Fn(&WalkRequest) -> orch_runtime::error::Result<Walked>;
+    // case, the account judgement, the walk's answer, the outcome
+    let cases: [(&str, Judge, Walk, DeadOutcome); 8] = [
+        (
+            "excluded",
+            &excluded,
+            &walk_b,
+            DeadOutcome::Moved("/home/me/.bclaude"),
+        ),
+        (
+            "no room",
+            &reached,
+            &walk_b,
+            DeadOutcome::Moved("/home/me/.bclaude"),
+        ),
+        (
+            "unmeasured",
+            &unmeasured,
+            &no_walk,
+            DeadOutcome::Moved(SPENT),
+        ),
+        (
+            "retired, none eligible",
+            &retired,
+            &walk_none_until_reset,
+            DeadOutcome::Waits("/home/me/.bclaude"),
+        ),
+        (
+            "no room, none eligible",
+            &no_room_until_reset,
+            &walk_none,
+            DeadOutcome::Waits(SPENT),
+        ),
+        ("unreadable", &unreadable, &no_walk, DeadOutcome::Unread),
+        ("judge refused", &refused, &no_walk, DeadOutcome::Unread),
+        (
+            "excluded, walk unread",
+            &excluded,
+            &walk_refused,
+            DeadOutcome::Unread,
+        ),
+    ];
+    for (case, judge, walk, outcome) in cases {
+        room_back.set(false);
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let fleet = Fleet::new(&server);
+        let pane = server.open_window("overseer", dir.path(), "bash --norc --noprofile");
+        let window = window_of(&server, &pane);
+        fleet.set_overseer(overseer_at(&server, &pane, &window, dir.path()));
+        let mut state = fleet.read();
+        let told: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let noting = |file: &str, text: &str| {
+            if file == "overseer-no-successor.txt" {
+                told.borrow_mut().push(text.to_owned());
+            }
+            Ok(())
+        };
+        let walks = Cell::new(0);
+        let leaves_spent = |request: &WalkRequest| {
+            walks.set(walks.get() + 1);
+            assert_eq!(
+                request.exclude,
+                [SPENT],
+                "{case}: the walk leaves the account"
+            );
+            walk(request)
+        };
+        overseer_driver!(
+            server,
+            fleet,
+            judge,
+            leaves_spent,
+            readers,
+            transfers,
+            driver
+        );
+        driver.alert = &noting;
+        let key = format!("{} {pane}", server.pid);
+        driver.pass(&state);
+        assert_eq!(
+            driver.baseline.get("overseer-dead", &key),
+            Some("announced"),
+            "{case}"
+        );
+        let asked = driver.pass(&state);
+        let row = driver.baseline.get("overseer-dead", &key);
+        match outcome {
+            DeadOutcome::Moved(account) => {
+                assert_eq!(row, Some("requested"), "{case}");
+                let transfers = transfers.borrow();
+                assert_eq!(transfers.len(), 1, "{case}");
+                assert_eq!(transfers[0].cause, TransferCause::Dead, "{case}");
+                assert_eq!(
+                    transfers[0].successor.account.as_deref(),
+                    Some(account),
+                    "{case}"
+                );
+                assert!(told.borrow().is_empty(), "{case}");
+            }
+            DeadOutcome::Waits(account) => {
+                assert_eq!(row, Some("pending"), "{case}");
+                let walked = walks.get();
+                driver.pass(&state);
+                assert_eq!(
+                    driver.baseline.get("overseer-dead", &key),
+                    Some("pending"),
+                    "{case}"
+                );
+                assert!(walks.get() > walked, "{case}: walked again");
+                assert!(transfers.borrow().is_empty(), "{case}");
+                {
+                    let told = told.borrow();
+                    assert_eq!(told.len(), 1, "{case}: the owner is told once");
+                    assert!(told[0].contains(SPENT), "{case}: {}", told[0]);
+                }
+                room_back.set(true);
+                // Each transfer asked fails, until it is asked no more.
+                for attempt in 1..=2 {
+                    driver.pass(&state);
+                    assert_eq!(
+                        driver.baseline.get("overseer-dead", &key),
+                        Some("requested"),
+                        "{case}: attempt {attempt}"
+                    );
+                    assert_eq!(
+                        transfers.borrow()[attempt - 1].successor.account.as_deref(),
+                        Some(account),
+                        "{case}: attempt {attempt}"
+                    );
+                    let mut doc = fleet.runner.fleet();
+                    doc["intents"] = json!([{
+                        "id": format!("request-transfer:overseer:{attempt}"),
+                        "op": "request-transfer", "target": "overseer",
+                        "created_at": clock::iso_utc(driver.now - 60), "outcome": "failed",
+                        "observation": {"note": "successor-not-ready"}
+                    }]);
+                    fleet.runner.write_fleet(&doc);
+                    state = fleet.read();
+                    driver.pass(&state);
+                }
+                assert_eq!(
+                    driver.baseline.get("overseer-dead", &key),
+                    Some("reported"),
+                    "{case}: asked no more"
+                );
+                assert_eq!(transfers.borrow().len(), 2, "{case}");
+                assert_eq!(
+                    told.borrow().len(),
+                    2,
+                    "{case}: the owner is told the recovery ended"
+                );
+                assert_eq!(
+                    driver.baseline.get("overseer-notice", &key),
+                    Some("dead-pending no-successor"),
+                    "{case}"
+                );
+            }
+            DeadOutcome::Unread => {
+                assert_eq!(row, Some("announced"), "{case}");
+                assert!(
+                    asked
+                        .failed
+                        .as_deref()
+                        .is_some_and(|f| f.starts_with("successor-unread ")),
+                    "{case}: {:?}",
+                    asked.failed
+                );
+                driver.pass(&state);
+                assert_eq!(
+                    driver.baseline.get("overseer-dead", &key),
+                    Some("announced"),
+                    "{case}: inside the patience"
+                );
+                assert!(told.borrow().is_empty(), "{case}");
+                driver.now += agent_runtime::stop::PROVIDER_PATIENCE.as_secs();
+                driver.pass(&state);
+                assert_eq!(
+                    driver.baseline.get("overseer-dead", &key),
+                    Some("pending"),
+                    "{case}: past the patience"
+                );
+                driver.pass(&state);
+                assert!(transfers.borrow().is_empty(), "{case}");
+                assert_eq!(told.borrow().len(), 1, "{case}: the owner is told once");
+            }
+        }
+    }
 }
 
 /// The lane and the controller on the controller's own server, which the
@@ -11221,7 +11483,7 @@ fn a_pending_wall_read_live_on_a_reading_with_no_room_stays_walled_and_asks_no_r
             Succession::On,
             "/home/me/.eclaude",
         );
-        m.own = Some(AccountState::Unreadable);
+        m.own = Some((AccountState::Unreadable, Seat::Unread));
         m
     };
     type Reading<'a> = &'a dyn Fn() -> Marks;
@@ -11329,7 +11591,7 @@ fn a_pending_wall_read_live_on_a_reading_with_no_room_stays_walled_and_asks_no_r
 fn a_pending_wall_whose_pane_runs_a_turn_is_held_with_no_resume_and_no_transfer() {
     let reset = 1_800_000_000 + 3600;
     let room = || marks(MarkKey::Below, "", "", Succession::On, "");
-    let unread = |own: AccountState, reason: &str| {
+    let unread = |own: (AccountState, Seat), reason: &str| {
         let mut m = marks(
             MarkKey::Unmeasured(MarkKind::Headroom),
             "",
@@ -11353,8 +11615,18 @@ fn a_pending_wall_whose_pane_runs_a_turn_is_held_with_no_resume_and_no_transfer(
         m.reserve_only = reserve_only;
         m
     };
-    let unreadable = || unread(AccountState::Unreadable, "headroom-unreadable");
-    let unmeasured = || unread(AccountState::Unmeasured, "headroom-none");
+    let unreadable = || {
+        unread(
+            (AccountState::Unreadable, Seat::Unread),
+            "headroom-unreadable",
+        )
+    };
+    let unmeasured = || {
+        unread(
+            (AccountState::Unmeasured, Seat::Unmeasured),
+            "headroom-none",
+        )
+    };
     let zero = || zero_on(false);
     let reserve_zero = || zero_on(true);
     let pi_working = std::fs::read_to_string(

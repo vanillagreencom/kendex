@@ -69,7 +69,7 @@ use agent_runtime::accounts::PickRequest;
 use agent_runtime::accounts::walk::{self, WalkRequest};
 use agent_runtime::accounts::wall::canon;
 use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
-use agent_runtime::controller::views::{AccountState, Caller, MarkKind, Record, text};
+use agent_runtime::controller::views::{AccountState, Caller, MarkKind, Record, Seat, text};
 use agent_runtime::effects::overseer_socket;
 use agent_runtime::settings::{DEFAULT_CONTROLLER_PREFERENCE, Succession};
 
@@ -218,9 +218,11 @@ pub struct Marks {
     pub context: ContextRead,
     /// The judged reading as the handoff record carries it.
     pub decision: Option<Value>,
-    /// The caller's own account as this answer read it; `None` for an
-    /// answer given before the account is read, a due context reading.
-    pub own: Option<AccountState>,
+    /// The caller's own account as this answer read it, its state and the
+    /// seat a dead controller's recovery starts by ([`dead_successor`]);
+    /// `None` for an answer given before the account is read, a due context
+    /// reading.
+    pub own: Option<(AccountState, Seat)>,
 }
 
 impl Marks {
@@ -245,16 +247,16 @@ impl Marks {
     /// The account judgement read the caller's own account with room, the
     /// one reading that lifts a usage wall, whatever mark it answers.
     fn reads_room(&self) -> bool {
-        self.own == Some(AccountState::HasRoom)
+        matches!(self.own, Some((AccountState::HasRoom, _)))
     }
 
     /// The cause where this answer left the caller's own account unread:
     /// its headroom unmeasured or unreadable, or not read at all.
     fn account_unread(&self) -> Option<&'static str> {
         match self.own {
-            Some(AccountState::HasRoom | AccountState::AtTrigger) => None,
-            Some(AccountState::Unmeasured) => Some("headroom-none"),
-            Some(AccountState::Unreadable) => Some("headroom-unreadable"),
+            Some((AccountState::HasRoom | AccountState::AtTrigger, _)) => None,
+            Some((AccountState::Unmeasured, _)) => Some("headroom-none"),
+            Some((AccountState::Unreadable, _)) => Some("headroom-unreadable"),
             None => Some("account-not-read"),
         }
     }
@@ -547,7 +549,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     };
     let reached = |kind: MarkKind, value: String, mark: String| {
         let mut m = Marks::new(MarkKey::Reached(kind), succession);
-        m.own = Some(account.state);
+        m.own = Some((account.state, account.seat));
         m.value = value;
         m.mark = mark;
         m.account = if account.account.is_empty() {
@@ -595,7 +597,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
     }
     let unmeasured = |kind: MarkKind, reason: String| {
         let mut m = Marks::new(MarkKey::Unmeasured(kind), succession);
-        m.own = Some(account.state);
+        m.own = Some((account.state, account.seat));
         m.reason = reason;
         m.context = context_read.clone();
         m.decision = decision.clone();
@@ -629,7 +631,7 @@ pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
         return Ok(unmeasured(MarkKind::Memory, reason));
     }
     let mut m = Marks::new(MarkKey::Below, succession);
-    m.own = Some(account.state);
+    m.own = Some((account.state, account.seat));
     m.headroom = headroom_field;
     m.mark = context_pct.min(CONTEXT_PCT_CEILING).to_string();
     m.context = context_read;
@@ -1230,8 +1232,8 @@ const PROVIDER_ROW: &str = "overseer-provider-stop";
 const PROVIDER_MOVE_ROW: &str = "overseer-provider-move";
 
 /// The notices an episode on the controller's pane has given, their states
-/// space-separated, so each is given once per episode: an ended sign-in's
-/// (`auth`), a succession's that found no successor (`no-successor`).
+/// (the `*_STATE` constants [`notice`] takes) space-separated, so each is
+/// given once per episode.
 const NOTICE_ROW: &str = "overseer-notice";
 
 /// One notice owed to the owner, keyed `<pane key>|<state>|<epoch owed>`,
@@ -1602,7 +1604,10 @@ fn pass_verdict(pass: &Pass, out: &mut Produced) -> Judged {
             OverseerCase::Walled | OverseerCase::Reserve => true,
         };
     if case == OverseerCase::Dead
-        && matches!(prior.as_str(), "reported" | "requested" | "announced")
+        && matches!(
+            prior.as_str(),
+            "reported" | "requested" | "announced" | PENDING
+        )
     {
         let text = dead_alert_text(&record, source, passes_needed, plan_relaunch);
         dead_turn(&record, &key, &text, pass, out);
@@ -1724,7 +1729,11 @@ fn pass_verdict(pass: &Pass, out: &mut Produced) -> Judged {
             }
         ),
     ));
-    if plan_relaunch && case == OverseerCase::Walled {
+    let patience = match case {
+        OverseerCase::Dead | OverseerCase::Walled => plan_relaunch,
+        OverseerCase::Reserve => false,
+    };
+    if patience {
         out.changes
             .push(set(WALLED_AT_ROW, &key, pass.now.to_string()));
     }
@@ -2020,14 +2029,14 @@ fn pass_next_due() -> std::time::Instant {
 /// The transfer a `requested` row asked for, read by its outcome: in
 /// flight, or confirmed, it holds, a confirmed transfer having moved the
 /// record; failed, it is said as `overseer-relaunch-failed` with the
-/// intent's note as its step. A walked recovery's failure that left its
-/// successor's account unproved is asked again on the next run, whose walk
-/// holds that account out (agent-runtime's retry over successors); any
-/// other failure would ask for the same successor. A dead recovery's
-/// successor is the recorded launch, which no walk chooses, so it is asked
-/// [`DEAD_ATTEMPTS`] times. A recovery asked no more is `reported` and, for
-/// a dead or walled controller, the owner told once with the step as its
-/// cause.
+/// intent's note as its step. A walled or reserve recovery's failure that
+/// left its successor's account unproved is asked again on the next run,
+/// whose walk holds that account out (agent-runtime's retry over
+/// successors); any other failure would ask for the same successor. A dead
+/// recovery, its successor held or walked ([`dead_successor`]), is asked
+/// [`DEAD_ATTEMPTS`] times by its row. A recovery asked no more is
+/// `reported` and, for a dead or walled controller, the owner told once
+/// with the step as its cause, whatever pending notice the episode gave.
 fn transfer_settled(
     record: &Record,
     row: &str,
@@ -2091,16 +2100,18 @@ fn transfer_settled(
     }
 }
 
-/// The epoch seconds a walled case was announced at, keyed by the pane
-/// key: an unread walk's patience runs from it, and it names the wall its
-/// resume at the reset is typed for ([`resume_at_reset`]).
+/// The epoch seconds a walled or dead case was announced at, keyed by the
+/// pane key: an unread walk's or account's patience runs from it, and it
+/// names the wall a walled case's resume at the reset is typed for
+/// ([`resume_at_reset`]).
 const WALLED_AT_ROW: &str = "overseer-walled-at";
 
-/// A walled case's row word once its walk found no successor, or left a
-/// provider unread past its patience. Unlike `reported`, which succession
-/// off and spent attempts also leave, the walk is asked again on each pass,
-/// and a reading of the session live with room resumes it on its own
-/// account.
+/// A walled or dead case's row word once its walk found no successor, or
+/// left a provider or a dead case's account unread past its patience.
+/// Unlike `reported`, which succession off and spent attempts also leave,
+/// the walk is asked again on each pass; a reading of a walled session
+/// live with room resumes it on its own account, and a dead case's
+/// account read with room starts its held successor there.
 const PENDING: &str = "pending";
 
 /// Whether a reading of a walled case's own account can lift it, with that
@@ -2150,13 +2161,12 @@ fn case_prefix(case: OverseerCase) -> &'static str {
 /// the walk's successor, an ended sign-in's telling the owner once which
 /// account to sign in again; with no successor, the case is [`PENDING`]
 /// and the owner gets one notice for the episode, which says whether the
-/// walk answered none or could not read a provider.
+/// walk answered none or could not read a provider. A dead case's
+/// successor is [`dead_recovery`]'s.
 ///
 /// A walk refused or leaving an entry unread decides no successor: its
-/// cause is the duty's failure and the next pass walks again, until a
-/// whole [`stop::PROVIDER_PATIENCE`] passed since the walled case was
-/// announced, when the case is pending and the owner is told once, the
-/// unread line as the cause. A refused request is the duty's failure, said
+/// cause is the duty's failure and the next pass walks again
+/// ([`await_successor`]). A refused request is the duty's failure, said
 /// on the log by the runner, and the row stands so the next pass asks
 /// again. An admitted transfer is `requested` ([`request`]).
 fn transfer(
@@ -2173,39 +2183,70 @@ fn transfer(
         OverseerCase::Walled | OverseerCase::Reserve => "overseer-walled",
     };
     let prefix = case_prefix(case);
-    let caller = Caller::of(record);
-    let (cause, exclude_account, found) = match case {
-        OverseerCase::Dead => (
-            TransferCause::Dead,
-            None,
-            record.held_successor().map_or_else(
-                || Found::None("successor-unrecorded".to_owned()),
-                |pending| Found::Successor(Box::new(pending)),
-            ),
-        ),
-        OverseerCase::Walled | OverseerCase::Reserve => {
-            let found = match record
-                .harness
-                .map(|harness| choice::stop_walk(&caller, harness, Leaving::Account))
-            {
-                Some(Some(mut request)) => {
-                    choice::hold_unproved(&mut request, unproved(pass), pass.now);
-                    walk_successor(&caller, &request, pass, out)
-                }
-                None => Found::None("harness-unrecorded".to_owned()),
-                Some(None) => Found::None("account-unrecorded".to_owned()),
+    let (cause, exclude_account, successor) = match case {
+        OverseerCase::Dead => {
+            let Some(successor) = dead_recovery(record, key, pass, out) else {
+                return;
             };
-            (TransferCause::Walled, record.account.clone(), found)
+            (TransferCause::Dead, None, successor)
         }
+        OverseerCase::Walled | OverseerCase::Reserve => {
+            let Some(successor) = walled_recovery(record, case, verdict, key, own, pass, out)
+            else {
+                return;
+            };
+            (TransferCause::Walled, record.account.clone(), successor)
+        }
+    };
+    let death = match case {
+        OverseerCase::Dead => (pass.baseline.get(OOM_ROW, key)
+            == Some(DeathCause::MemoryCap.word()))
+        .then_some(DeathCause::MemoryCap),
+        OverseerCase::Walled | OverseerCase::Reserve => None,
+    };
+    let asked = RequestTransfer {
+        expected: record.expected(),
+        successor,
+        brief_file: None,
+        session: None,
+        cause,
+        exclude_account,
+        handoff_session_id: None,
+        recovery: None,
+        death,
+    };
+    request(row, key, prefix, asked, pass, out);
+}
+
+/// A walled or reserve case's successor from the walk that leaves its
+/// spent account, or `None` where this pass asks nothing, its row and
+/// notices written.
+fn walled_recovery(
+    record: &Record,
+    case: OverseerCase,
+    verdict: &Verdict,
+    key: &str,
+    own: OwnRoom,
+    pass: &Pass,
+    out: &mut Produced,
+) -> Option<Pending> {
+    let (row, prefix) = ("overseer-walled", case_prefix(case));
+    let caller = Caller::of(record);
+    let found = match record
+        .harness
+        .map(|harness| choice::stop_walk(&caller, harness, Leaving::Account))
+    {
+        Some(Some(mut request)) => {
+            choice::hold_unproved(&mut request, unproved(pass), pass.now);
+            walk_successor(&caller, &request, pass, out)
+        }
+        None => Found::None("harness-unrecorded".to_owned()),
+        Some(None) => Found::None("account-unrecorded".to_owned()),
     };
     let (successor, none, unread) = match found {
         Found::Successor(pending) => (Some(*pending), None, None),
         Found::None(cause) => (None, Some(cause), None),
         Found::Unread(line) => (None, None, Some(line)),
-    };
-    let successor_unread = |out: &mut Produced, line: &str| {
-        out.failed
-            .get_or_insert(format!("successor-unread cause={line}"));
     };
     if let (OverseerCase::Walled, Verdict::Walled { kind, text, .. }) = (case, verdict) {
         let ground = stop::Ground {
@@ -2234,52 +2275,159 @@ fn transfer(
             // is walked on each pass and resumed once its account reads
             // room, so a reset only changes what the owner is told.
             Action::Notify { .. } | Action::WaitForReset | Action::NotifyReset { .. } => {
-                if let Some(line) = &unread
-                    && !unread_patience_passed(key, pass, out)
-                {
-                    return successor_unread(out, line);
-                }
-                let found = match unread {
+                let found = match &unread {
                     Some(line) => format!("the walk could not read a provider: {line}"),
                     None => format!(
                         "the walk answered none: {}",
                         none.unwrap_or_else(|| "walk-none".to_owned())
                     ),
                 };
-                walled_pending(record, key, *kind, &found, own, pass, out);
-                out.changes
-                    .push(set(row, key, format!("{prefix}{PENDING}")));
-                return;
+                await_successor(row, key, prefix, unread.as_deref(), pass, out, |out| {
+                    walled_pending(record, key, *kind, &found, own, pass, out);
+                });
+                return None;
             }
             Action::Resume | Action::MoveProvider => {
                 unreachable!("a wall is moved, waits for its reset or is told")
             }
         }
     } else if let Some(line) = &unread {
-        return successor_unread(out, line);
+        successor_unread(line, out);
+        return None;
     }
-    let Some(successor) = successor else {
+    if successor.is_none() {
         out.changes.push(set(row, key, format!("{prefix}reported")));
-        return;
+    }
+    successor
+}
+
+/// A dead controller's successor ([`dead_successor`]), or `None` where
+/// this pass asks nothing, its row and notices written. A case no later
+/// reading can give a successor is `reported`, the owner told once.
+fn dead_recovery(record: &Record, key: &str, pass: &Pass, out: &mut Produced) -> Option<Pending> {
+    let (row, prefix) = ("overseer-dead", case_prefix(OverseerCase::Dead));
+    let found = match record.held_successor() {
+        Some(held) => dead_successor(held, pass, out),
+        None => DeadFound::Ends("successor-unrecorded".to_owned()),
     };
-    let death = match case {
-        OverseerCase::Dead => (pass.baseline.get(OOM_ROW, key)
-            == Some(DeathCause::MemoryCap.word()))
-        .then_some(DeathCause::MemoryCap),
-        OverseerCase::Walled | OverseerCase::Reserve => None,
+    let (unread, found) = match found {
+        DeadFound::Start(successor) => return Some(*successor),
+        DeadFound::Ends(cause) => {
+            out.changes.push(set(row, key, format!("{prefix}reported")));
+            no_successor(record, key, &cause, pass, out);
+            return None;
+        }
+        DeadFound::Unread(line) => {
+            let found = format!("the watch could not read where to start it: {line}");
+            (Some(line), found)
+        }
+        DeadFound::Waits(cause) => (None, cause),
     };
-    let asked = RequestTransfer {
-        expected: record.expected(),
-        successor,
-        brief_file: None,
-        session: None,
-        cause,
-        exclude_account,
-        handoff_session_id: None,
-        recovery: None,
-        death,
+    await_successor(row, key, prefix, unread.as_deref(), pass, out, |out| {
+        dead_pending(record, key, &found, pass, out);
+    });
+    None
+}
+
+/// A case its succession found no successor for on this pass, `unread`
+/// the line where the read decided nothing. An unread read is the duty's
+/// failure and the next pass asks again, until a whole
+/// [`stop::PROVIDER_PATIENCE`] passed since the case was announced; then,
+/// as where the read answered none, the case is [`PENDING`], asked again
+/// on each pass, and the owner is told by `tell`, once for the episode.
+fn await_successor(
+    row: &str,
+    key: &str,
+    prefix: &str,
+    unread: Option<&str>,
+    pass: &Pass,
+    out: &mut Produced,
+    tell: impl FnOnce(&mut Produced),
+) {
+    if let Some(line) = unread
+        && !unread_patience_passed(key, pass, out)
+    {
+        return successor_unread(line, out);
+    }
+    tell(out);
+    out.changes
+        .push(set(row, key, format!("{prefix}{PENDING}")));
+}
+
+/// A read that decided no successor, as the duty's failure.
+fn successor_unread(line: &str, out: &mut Produced) {
+    out.failed
+        .get_or_insert(format!("successor-unread cause={line}"));
+}
+
+/// What a dead controller's recovery found.
+enum DeadFound {
+    /// The successor to start.
+    Start(Box<Pending>),
+    /// The account judge or the walk decided nothing: the cause.
+    Unread(String),
+    /// No successor now, which a later reading can give: the cause.
+    Waits(String),
+    /// No successor, and none a later reading can give: the cause.
+    Ends(String),
+}
+
+/// A dead controller's successor: the held one, unless the account it
+/// would start on is leaving or reads no room, when the walk that leaves
+/// that account chooses, and a walk that answers none waits for one, the
+/// account's room returning or another account's. An account nothing
+/// measured takes the held one: a successor walled at its first turn is
+/// the walled case's to walk off. An account the judge could not read
+/// decides nothing, so a start never lands on an account whose word nobody
+/// read.
+fn dead_successor(held: Pending, pass: &Pass, out: &mut Produced) -> DeadFound {
+    let caller = pending_caller(&held);
+    let account = caller.account.as_deref().unwrap_or("unrecorded");
+    let unread = |reason: &str| {
+        DeadFound::Unread(format!("account-unread account={account} reason={reason}"))
     };
-    request(row, key, prefix, asked, pass, out);
+    let ineligible = match (pass.judges.marks)(&caller, None) {
+        Ok(marks) => match marks.own.map(|(_, seat)| seat) {
+            Some(Seat::Leaving(word)) => word,
+            Some(Seat::NoRoom) => "no-room",
+            Some(Seat::Room | Seat::Unmeasured) => return DeadFound::Start(Box::new(held)),
+            Some(Seat::Unread) | None => {
+                return unread(marks.account_unread().unwrap_or("account-not-read"));
+            }
+        },
+        Err(cause) => return unread(&cause),
+    };
+    let Some(mut request) = caller
+        .harness
+        .and_then(|harness| choice::stop_walk(&caller, harness, Leaving::Account))
+    else {
+        return DeadFound::Ends("account-unrecorded".to_owned());
+    };
+    choice::hold_unproved(&mut request, unproved(pass), pass.now);
+    match walk_successor(&caller, &request, pass, out) {
+        Found::Successor(successor) => DeadFound::Start(successor),
+        Found::Unread(line) => DeadFound::Unread(line),
+        Found::None(none) => DeadFound::Waits(format!(
+            "account {account} is not eligible ({ineligible}) and the walk answered none: {none}"
+        )),
+    }
+}
+
+/// The session a held successor would start, as the account judge and
+/// the walk read a caller.
+fn pending_caller(pending: &Pending) -> Caller {
+    Caller {
+        harness: pending.harness.as_deref().and_then(Harness::parse),
+        account: pending.account.clone(),
+        home: pending.home.clone(),
+        model: pending.model.clone(),
+        effort: pending.effort.clone(),
+        cwd: pending.cwd.clone(),
+        permission: pending.permission,
+        extra_args: pending.extra_args.clone(),
+        handoff: pending.handoff.clone(),
+        identity: None,
+    }
 }
 
 /// The one request a recovery makes: admitted, the case `row` is
@@ -2390,8 +2538,8 @@ fn walk_successor(
     }
 }
 
-/// Whether a whole [`stop::PROVIDER_PATIENCE`] passed since the walled
-/// case under `key` was announced ([`WALLED_AT_ROW`]). An announced case
+/// Whether a whole [`stop::PROVIDER_PATIENCE`] passed since the walled or
+/// dead case under `key` was announced ([`WALLED_AT_ROW`]). An announced case
 /// with no instant kept, as a watch of an earlier build leaves one, starts
 /// its patience on this pass.
 fn unread_patience_passed(key: &str, pass: &Pass, out: &mut Produced) -> bool {
@@ -2416,6 +2564,9 @@ const NO_SUCCESSOR_STATE: &str = "no-successor";
 /// A pending walled case's notice state. A transfer the same episode later
 /// asks no more owes its own `no-successor` notice.
 const WALLED_STATE: &str = "walled";
+/// A pending dead case's notice state, apart from `no-successor` for the
+/// same reason as [`WALLED_STATE`].
+const DEAD_PENDING_STATE: &str = "dead-pending";
 /// The notice state of a walled case whose own account read failed past
 /// its reset.
 const ACCOUNT_UNREAD_STATE: &str = "account-unread";
@@ -2520,7 +2671,17 @@ fn resume_at_reset(key: &str, pass: &Pass, out: &mut Produced) {
     ));
 }
 
-/// The owner's one notice for a succession that found no successor, with
+/// The owner's one notice for a dead case the watch found no successor for
+/// yet, `found` saying why: the case stays pending.
+fn dead_pending(record: &Record, key: &str, found: &str, pass: &Pass, out: &mut Produced) {
+    let text = format!(
+        "overseer-dead-pending: the overseer in pane {} (window {}) has stopped and the watch found no successor for it yet: {found}. The watch judges its account and walks again on each pass, and starts it once it finds an eligible successor; the remedy is under Recovery outcomes in the orch skill's references/overseer-session-events.md.\n",
+        record.pane, record.window
+    );
+    notice(record, key, DEAD_PENDING_STATE, &text, pass, out);
+}
+
+/// The owner's one notice for a succession the watch asks no more, with
 /// its cause.
 fn no_successor(record: &Record, key: &str, cause: &str, pass: &Pass, out: &mut Produced) {
     let text = format!(
