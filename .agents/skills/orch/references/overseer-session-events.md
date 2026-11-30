@@ -65,7 +65,7 @@ The line announces a recovery; the duty's next run submits its request. An admit
 Replace the overseer by hand ([oversee.md § Controller start and adoption](../workflows/oversee.md#controller-start-and-adoption)):
 
 - after `retry=exhausted`, which the `overseer-no-successor` notice reports;
-- wherever the watch requests no recovery: under `AGENT_RUNTIME_CONTROLLER_SUCCESSION=off`, for a dead record that supplies no successor, or while a dead controller's case is pending.
+- wherever the watch requests no recovery: under `AGENT_RUNTIME_CONTROLLER_SUCCESSION=off`, or for a dead record that supplies no successor.
 
 While a pass reads the controller exited or walled, or a controller intent stands open, the native-observation duty judges no lane. The other duties keep their schedule, so the watch still reads lane mail and owner asks.
 
