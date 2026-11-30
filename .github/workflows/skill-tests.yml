@@ -831,6 +831,7 @@ jobs:
             printf 'key=dbus-dev-v1-%s-%s-%s\n' "$ImageOS" "$ImageVersion" "$RUNNER_ARCH" >>"$GITHUB_OUTPUT"
           fi
       - name: Restore libdbus development packages
+        id: dbus-restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.dbus.outputs.key != ''
         with:
@@ -842,18 +843,23 @@ jobs:
         env:
           APT_ARCHIVES_DIR: ${{ runner.temp }}/dbus-archives
           APT_IMAGE_FIRST: '1'
+          DBUS_CACHE_HIT: ${{ steps.dbus-restore.outputs.cache-hit }}
         run: |
           set -euo pipefail
           shopt -s nullglob
           packages=("$APT_ARCHIVES_DIR"/*.deb)
           if [ "${#packages[@]}" -gt 0 ]; then
-            # With no repositories, APT can resolve only installed packages
-            # and the restored archives.
-            sudo apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null \
-              install -y "${packages[@]}"
-            pkg-config --exists --print-errors dbus-1
-            echo 'dbus-dev: source=cache'
-            exit 0
+            if [ "$DBUS_CACHE_HIT" = true ]; then
+              # With no repositories, APT can resolve only installed packages
+              # and the restored archives.
+              sudo apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null \
+                install -y "${packages[@]}"
+              pkg-config --exists --print-errors dbus-1
+              echo 'dbus-dev: source=cache'
+              exit 0
+            fi
+            # A failed extraction can leave a subset of the cache on disk.
+            rm -f -- "${packages[@]}"
           fi
           mkdir -p "$APT_ARCHIVES_DIR"
           tools/apt-install libdbus-1-dev

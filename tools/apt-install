@@ -13,13 +13,13 @@
 #
 # Both tries keep the image's suites and signing key and leave out the
 # runner's third-party sources. The image's sources file is read, never
-# changed: the first try reads a rewritten copy under RUNNER_TEMP.
+# changed: the archive.ubuntu.com try reads a rewrite under RUNNER_TEMP.
 #
 # Usage: tools/apt-install PACKAGE...
 # Environment: APT_ACQUIRE_OPTIONS (apt-get -o options, word-split), RUNNER_TEMP,
 #   APT_IMAGE_SOURCES (override the image's sources file), APT_IMAGE_FIRST=1
-#   (prefer the image's sources), APT_ARCHIVES_DIR (dedicated empty directory
-#   for this invocation's cacheable downloads).
+#   (prefer the image's sources), APT_ARCHIVES_DIR (empty directory for the
+#   keychain cache, using a 45-second deadline and a strict index update).
 # Exit: 0 installed, 1 no try installed, 2 usage.
 # A refusal opens with `apt-install: <key>=<value>` on stderr. A failed try
 # reads `<try>=<phase>:<status>`. A fallback prints a `::warning` annotation
@@ -30,7 +30,13 @@ set -euo pipefail
 image_sources="${APT_IMAGE_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}"
 read -r -a acquire <<<"$APT_ACQUIRE_OPTIONS"
 archives="${APT_ARCHIVES_DIR:-}"
-if [ -n "$archives" ]; then acquire+=(-o "Dir::Cache::archives=$archives"); fi
+# The release and app-shell jobs download the full webview dependency set.
+deadline=10m
+if [ -n "$archives" ]; then
+  deadline=45s
+  # A cache entry needs one complete index and archive set from its mirror.
+  acquire+=(-o "Dir::Cache::archives=$archives" -o APT::Update::Error-Mode=any)
+fi
 arch="$(dpkg --print-architecture)" || { echo 'apt-install: arch=unreadable' >&2; exit 1; }
 
 failed=()
@@ -38,15 +44,14 @@ install_from() { # TRY SOURCES PACKAGE...
   local try="$1" status
   local options=("${acquire[@]}" -o "Dir::Etc::sourcelist=$2" -o Dir::Etc::sourceparts=/dev/null)
   shift 2
-  # Keep the keychain step's 45-second acquisition limit. Run timeout as
-  # root so its signals also reach APT's download processes.
-  sudo timeout --kill-after=5s 45s "$BASH" -c '
+  # Run timeout as root so its signals also reach APT's download processes.
+  sudo timeout --kill-after=5s "$deadline" "$BASH" -c '
     option_count="$1"
     shift
     options=("${@:1:option_count}")
     shift "$option_count"
     trap "exit 143" TERM
-    apt-get "${options[@]}" update --error-on=any &&
+    apt-get "${options[@]}" update &&
       exec apt-get "${options[@]}" install --download-only -y "$@"
   ' apt-acquire "${#options[@]}" "${options[@]}" "$@" || {
     status=$?

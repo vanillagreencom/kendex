@@ -9,8 +9,8 @@
 # The rows table is `label|arch|image_first|fail|rc|calls|out`:
 #   arch    what dpkg prints, `-` for a dpkg that fails
 #   image_first  `1` exercises the libdbus cache-miss path
-#   fail    `<mirror>:<verb>:<status>` failures, `stall` instead of a
-#           status to wait for the acquisition deadline, `-` for none
+#   fail    `<mirror>:<verb>:<status>` failures, `stall` to wait for the
+#           deadline, `warn` for a transient update warning, `-` for none
 #   rc      the tool's exit status
 #   calls   the apt-get calls in order, `;`-terminated
 #   out     the tool's output lines, `;`-terminated, `-` for none. The
@@ -42,7 +42,7 @@ SUDO
 cat >"$TMP_ROOT/bin/apt-get" <<'APT'
 #!/usr/bin/env bash
 set -euo pipefail
-sourcelist='' sourceparts='' timeout='' archives='' mode='' verb='' packages=()
+sourcelist='' sourceparts='' timeout='' archives='' update_error='' mode='' verb='' packages=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o)
@@ -51,11 +51,13 @@ while [ "$#" -gt 0 ]; do
         Dir::Etc::sourceparts=*) sourceparts="${2#*=}" ;;
         Dir::Cache::archives=*) archives="${2#*=}" ;;
         Acquire::https::Timeout=*) timeout="${2#*=}" ;;
+        APT::Update::Error-Mode=*) update_error="${2#*=}" ;;
       esac
       shift 2 ;;
     --download-only) mode=download; shift ;;
     --no-download) mode=local; shift ;;
-    -y | --error-on=any) shift ;;
+    --error-on=any) update_error=any; shift ;;
+    -y) shift ;;
     clean)
       [ -n "$APT_ARCHIVES_DIR" ] && [ "$archives" = "$APT_ARCHIVES_DIR" ] || exit 92
       rm -f -- "$archives"/*.deb
@@ -75,11 +77,24 @@ if [ "$verb" = install ] && [ -n "$mode" ]; then verb="$mode"; fi
 call="$mirror $verb"
 [ "${#packages[@]}" -eq 0 ] || call+=" ${packages[*]}"
 printf '%s;' "$call" >>"$FAKE_LOG_DIR/calls"
+# The timeout shim gives each invocation its own token. Requiring the same
+# token for both calls detects an untimed download or a second deadline.
+if [ "$verb" = update ]; then
+  printf '%s\n' "${FAKE_DEADLINE_ID:-}" >"$FAKE_LOG_DIR/$mirror.deadline"
+elif [ "$verb" = download ]; then
+  update_deadline="$(cat "$FAKE_LOG_DIR/$mirror.deadline")"
+  [ -n "$update_deadline" ] && [ "$update_deadline" = "${FAKE_DEADLINE_ID:-}" ] || exit 94
+fi
 for failure in $FAKE_FAIL; do
   [ "${failure%:*}" = "$mirror:$verb" ] || continue
   if [ -n "$archives" ]; then touch "$archives/failed.deb"; fi
-  if [ "${failure##*:}" = stall ]; then exec sleep 30; fi
-  exit "${failure##*:}"
+  case "${failure##*:}" in
+    stall) exec sleep 30 ;;
+    warn)
+      [ "$update_error" != any ] || exit 100
+      break ;;
+    *) exit "${failure##*:}" ;;
+  esac
 done
 if [ "$verb" = download ] && [ -n "$archives" ]; then touch "$archives/success.deb"; fi
 # A local install that takes longer than the download limit must still finish.
@@ -92,6 +107,8 @@ printf '%s\n' "$FAKE_ARCH"
 DPKG
 cat >"$TMP_ROOT/bin/timeout" <<'TIMEOUT'
 #!/usr/bin/env bash
+[ -z "$APT_ARCHIVES_DIR" ] || [ "$2" = 45s ] || exit 93
+export FAKE_DEADLINE_ID="$$"
 # Shorten the timer in the stall fixture. GNU timeout still sends the signal.
 if [[ $FAKE_FAIL == *:stall ]]; then
   exec "$REAL_TIMEOUT" "$1" 1s "${@:3}"
@@ -158,7 +175,7 @@ run_tool() { # ARCH FAIL PACKAGE...
 }
 
 ROWS="
-official installs|amd64||-|0|official update;official download libdbus-1-dev libgtk-3-dev;official local libdbus-1-dev libgtk-3-dev;|-
+official installs after an update warning|amd64||official:update:warn|0|official update;official download libdbus-1-dev libgtk-3-dev;official local libdbus-1-dev libgtk-3-dev;|-
 official update fails|amd64||official:update:100|0|official update;image update;image download libdbus-1-dev libgtk-3-dev;image local libdbus-1-dev libgtk-3-dev;|::warning title=apt mirror::official=acquire:100, retrying with image sources;
 official update stalls|amd64||official:update:stall|0|official update;image update;image download libdbus-1-dev libgtk-3-dev;image local libdbus-1-dev libgtk-3-dev;|::warning title=apt mirror::official=acquire:124, retrying with image sources;
 image package download fails|amd64|1|image:download:100|0|image update;image download libdbus-1-dev libgtk-3-dev;clean;official update;official download libdbus-1-dev libgtk-3-dev;official local libdbus-1-dev libgtk-3-dev;|::warning title=apt mirror::image=acquire:100, retrying with official sources;
@@ -178,7 +195,7 @@ while IFS='|' read -r label arch image_first fail rc calls out; do
   assert_eq "$CALLS" "$calls" "$label: apt-get calls"
   assert_eq "$OUT" "$out" "$label: output"
   [ "$arch" != amd64 ] ||
-    assert_eq "$(cat "$TMP_ROOT/log/official.sources")" "$OFFICIAL_BYTES" "$label: first try reads archive.ubuntu.com with the image's suites and key"
+    assert_eq "$(cat "$TMP_ROOT/log/official.sources")" "$OFFICIAL_BYTES" "$label: the archive.ubuntu.com try keeps the image's suites and key"
   assert_eq "$(cat "$TMP_ROOT/ubuntu.sources")" "$IMAGE_BYTES" "$label: the image's sources are unchanged"
   assert_eq "$(ls -A "$TMP_ROOT/runner-temp")" '' "$label: the rewritten copy is removed"
   [ "$image_first" != 1 ] ||
