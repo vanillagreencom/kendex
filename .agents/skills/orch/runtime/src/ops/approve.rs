@@ -17,7 +17,7 @@ use super::copilot_wait::{self, CopilotWait};
 use super::loaded;
 use crate::error::{Error, Result};
 use crate::settings::Settings;
-use crate::verify::review::{self, Flight};
+use crate::verify::review::{self, Blobs, Flight, QuickUnread};
 use crate::verify::wire::{IssueComment, Nullable};
 use crate::verify::{Answer, Gh, Unreadable, Unrun};
 use agent_runtime::clock::Clock;
@@ -510,23 +510,19 @@ fn recheck_quick(settings: &Settings, r: &ApproveHead, head: &str, token: &str) 
         )
     };
     let base = review::quick_notice_base(notice, r.pr, head).ok_or_else(stale)?;
-    let unreadable = |reason: &str| {
-        refuse(
-            "quick-proof-unreadable",
-            &[
-                ("head", head),
-                ("base", base),
-                ("reason", reason),
-                (
-                    "fix",
-                    "Restore the indicated proof read and retry the same approval request.",
-                ),
-            ],
-        )
-    };
     let gh = app(settings, token);
-    let pull = review::pull(&gh, &r.repo, r.pr)
-        .map_err(|cause| unreadable(&Unreadable::from(cause).reason))?;
+    let pull = review::pull(&gh, &r.repo, r.pr).map_err(|cause| {
+        let unread = Unreadable::from(cause);
+        quick_unreadable(
+            head,
+            base,
+            &QuickUnread {
+                reason: unread.reason,
+                detail: unread.detail,
+                blobs: None,
+            },
+        )
+    })?;
     if pull.head.sha != head {
         return Err(stale());
     }
@@ -543,8 +539,48 @@ fn recheck_quick(settings: &Settings, r: &ApproveHead, head: &str, token: &str) 
                 ),
             ],
         )),
-        Err(reason) => Err(unreadable(&reason)),
+        Err(unread) => Err(quick_unreadable(head, base, &unread)),
     }
+}
+
+/// The refusal of a quick proof that could not be read. Each blob the
+/// classifier's probe found absent from the control clone is named with the
+/// fetch that restores it, for the operator to run.
+fn quick_unreadable(head: &str, base: &str, unread: &QuickUnread) -> Error {
+    const RESTORE: &str = "Restore the indicated proof read and retry the same approval request.";
+    let mut fields = vec![
+        ("head", head),
+        ("base", base),
+        ("reason", unread.reason.as_str()),
+    ];
+    if let Some(detail) = &unread.detail {
+        fields.push(("detail", detail));
+    }
+    let (absent, fix) = match &unread.blobs {
+        Some(Blobs::Absent(ids)) => {
+            let fetches: Vec<String> = ids
+                .iter()
+                .map(|id| format!("git fetch --no-tags --no-write-fetch-head origin {id}"))
+                .collect();
+            (
+                Some(ids.join(" ")),
+                format!(
+                    "Fetch each absent blob into the control clone, then retry the same approval request: {}",
+                    fetches.join("; ")
+                ),
+            )
+        }
+        Some(Blobs::Unread(cause)) => {
+            fields.push(("blob-probe", cause));
+            (None, RESTORE.to_owned())
+        }
+        None => (None, RESTORE.to_owned()),
+    };
+    if let Some(absent) = &absent {
+        fields.push(("absent", absent));
+    }
+    fields.push(("fix", &fix));
+    refuse("quick-proof-unreadable", &fields)
 }
 
 pub fn run(
@@ -943,4 +979,75 @@ fn confirm(
         Ok(())
     })?;
     Ok(reply(Status::Confirmed, head, "approved", Some(value)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(unread: &QuickUnread) -> Vec<(String, String)> {
+        match quick_unreadable("h", "b", unread) {
+            Error::Runtime(agent_runtime::Error::Refused { key, fields }) => {
+                assert_eq!(key, "quick-proof-unreadable");
+                fields
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    fn field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        fields
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The refusal carries the classifier's own words and every blob the
+    /// control clone lacks. Its fix holds the exact fetch for each id, the
+    /// command the overseer runs in that clone, and names none where no
+    /// blob is known absent.
+    #[test]
+    fn an_unread_quick_proof_names_each_absent_blob_with_its_fetch() {
+        let ids = ["a".repeat(40), "b".repeat(40)];
+        let cases = [
+            (Some(Blobs::Absent(ids.to_vec())), true, None),
+            (
+                Some(Blobs::Unread("cat-file-failed".into())),
+                false,
+                Some("cat-file-failed"),
+            ),
+            (None, false, None),
+        ];
+        for (blobs, absent, probe) in cases {
+            let unread = QuickUnread {
+                reason: "size-measurement-failed".into(),
+                detail: Some("detail=git could not compare".into()),
+                blobs: blobs.clone(),
+            };
+            let fields = refusal(&unread);
+            assert_eq!(field(&fields, "head"), Some("h"), "{blobs:?}");
+            assert_eq!(field(&fields, "base"), Some("b"), "{blobs:?}");
+            assert_eq!(
+                field(&fields, "reason"),
+                Some("size-measurement-failed"),
+                "{blobs:?}"
+            );
+            assert_eq!(
+                field(&fields, "detail"),
+                Some("detail=git could not compare"),
+                "{blobs:?}"
+            );
+            assert_eq!(field(&fields, "blob-probe"), probe, "{blobs:?}");
+            let named: Option<Vec<&str>> =
+                field(&fields, "absent").map(|ids| ids.split(' ').collect());
+            let wanted: Option<Vec<&str>> =
+                absent.then(|| ids.iter().map(String::as_str).collect());
+            assert_eq!(named, wanted, "{blobs:?}");
+            let fix = field(&fields, "fix").unwrap();
+            for id in &ids {
+                let fetch = format!("git fetch --no-tags --no-write-fetch-head origin {id}");
+                assert_eq!(fix.contains(&fetch), absent, "{fix}");
+            }
+        }
+    }
 }

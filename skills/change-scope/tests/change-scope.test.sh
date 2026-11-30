@@ -244,6 +244,70 @@ assert_eq 'the judged clone can fetch the missing blob with its relative remote'
 assert_eq 'native relative fetch keeps the judged working tree at its original commit' "$base" \
   "$(git -C "$partial" rev-parse HEAD)"
 
+# A size read a blobless clone cannot finish names the blobs it lacks: those
+# of the three-dot range's changed paths, both sides, never a blob of the
+# base's later commits, one it already holds, or a submodule's commit. The
+# remote answers, but lacks the added file's blob, so the read's one lazy
+# fetch fails and the probe's own reads must fetch none of the others.
+blobless="$(new_repo change-scope-blobless)"
+git -C "$blobless" config uploadpack.allowFilter true
+git -C "$blobless" config uploadpack.allowAnySHA1InWant true
+printf 'k0\n' >"$blobless/kept"
+printf 'c0\n' >"$blobless/changed"
+printf 'g0\n' >"$blobless/gone"
+git -C "$blobless" add -A
+git -C "$blobless" commit -q -m fork
+blobless_fork="$(git -C "$blobless" rev-parse HEAD)"
+git -C "$blobless" checkout -q -b pr
+printf 'c1\n' >"$blobless/changed"
+printf 'a1\n' >"$blobless/added"
+git -C "$blobless" rm -q gone
+git -C "$blobless" add -A
+git -C "$blobless" update-index --add --cacheinfo "160000,5555555555555555555555555555555555555555,sub"
+git -C "$blobless" commit -q -m head
+blobless_head="$(git -C "$blobless" rev-parse HEAD)"
+git -C "$blobless" checkout -q main
+printf 'k1\n' >"$blobless/kept"
+git -C "$blobless" commit -q -am base
+blobless_base="$(git -C "$blobless" rev-parse HEAD)"
+blobless_absent="$(git -C "$blobless" rev-parse "$blobless_head:added"),$(git -C "$blobless" rev-parse "$blobless_head:changed"),$(git -C "$blobless" rev-parse "$blobless_fork:gone")"
+blobless_clone="$SANDBOX/blobless-clone"
+git clone -q --no-checkout --filter=blob:none --no-single-branch "file://$blobless" "$blobless_clone"
+git -C "$blobless_clone" config gc.auto 0
+git -C "$blobless_clone" config maintenance.auto false
+git -C "$blobless_clone" cat-file -e "$blobless_fork:changed"
+blobless_unserved="${blobless_absent%%,*}"
+rm -- "$blobless/.git/objects/${blobless_unserved:0:2}/${blobless_unserved:2}"
+# Git before 2.45 has no local-only object read; the probe says so there.
+if git --no-lazy-fetch version >/dev/null 2>&1; then
+  blobless_tail="absent=$blobless_absent"
+else
+  blobless_tail=blob-probe=no-lazy-fetch-unsupported
+fi
+# The same refusal from a Git without --no-lazy-fetch, whatever this one is.
+old_git="$SANDBOX/old-git"
+mkdir -p "$old_git"
+printf '#!/bin/sh\nfor arg in "$@"; do\n  [ "$arg" != --no-lazy-fetch ] || { echo "unknown option: $arg" >&2; exit 129; }\ndone\nexec %s "$@"\n' \
+  "'$(command -v git)'" >"$old_git/git"
+chmod +x "$old_git/git"
+while IFS='|' read -r label git_path tail; do
+  blobless_err="$(PATH="$git_path$PATH" "$CHANGE_SCOPE" --repo "$blobless_clone" --event pull_request \
+    --base "$blobless_base" --head "$blobless_head" 2>&1 >/dev/null)" || true
+  blobless_class="$(printf '%s\n' "$blobless_err" | sed -n 's/^class: //p')"
+  assert_eq "$label: an unfinished size read is a size failure" true \
+    "$(case "$blobless_class" in ('class=standard measured=false cause=size-measurement-failed detail='*) echo true ;; (*) echo false ;; esac)"
+  assert_eq "$label: the class line ends with what the clone lacks" "$tail" "${blobless_class##* }"
+  blobless_missing="$(git -C "$blobless_clone" rev-list --objects --missing=print "$blobless_head")"
+  blobless_still=""
+  for id in ${blobless_absent//,/ }; do
+    if grep -qx "?$id" <<<"$blobless_missing"; then blobless_still="$blobless_still,$id"; fi
+  done
+  assert_eq "$label: the probe fetched none of the absent blobs" "$blobless_absent" "${blobless_still#,}"
+done <<ROWS
+this git||$blobless_tail
+a git without --no-lazy-fetch|$old_git:|blob-probe=no-lazy-fetch-unsupported
+ROWS
+
 # The public transport is a local release fixture. The classifier still runs
 # its own fetch and release comparison; no ownership operation is stubbed.
 release_catalog="$(new_repo released-caller)"

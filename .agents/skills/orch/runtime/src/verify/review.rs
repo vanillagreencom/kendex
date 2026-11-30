@@ -212,6 +212,49 @@ struct CommitId {
     sha: String,
 }
 
+/// Why a quick range went unproved: the failed read's key, that read's own
+/// words, and what the classifier's size reader found of the range's blobs.
+/// It prints as its key alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuickUnread {
+    pub reason: String,
+    pub detail: Option<String>,
+    /// `None` where the class line names no blob finding.
+    pub blobs: Option<Blobs>,
+}
+
+impl From<&str> for QuickUnread {
+    fn from(reason: &str) -> QuickUnread {
+        QuickUnread::from(reason.to_owned())
+    }
+}
+
+impl From<String> for QuickUnread {
+    fn from(reason: String) -> QuickUnread {
+        QuickUnread {
+            reason,
+            detail: None,
+            blobs: None,
+        }
+    }
+}
+
+impl std::fmt::Display for QuickUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+/// What change-scope's size reader found of the range's changed blobs when
+/// it could not count the range: the tail of its class line's detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Blobs {
+    /// `absent=ID,ID`: the ids the clone lacks, in the classifier's order.
+    Absent(Vec<String>),
+    /// `blob-probe=CAUSE`: the probe could not tell, and claims no blob absent.
+    Unread(String),
+}
+
 /// The notice's base is usable only with the pull request and full head the
 /// gate wrote. An older notice ended at `cause=quick` and carries no proof.
 pub(crate) fn quick_notice_base<'a>(notice: &'a str, pr: u64, head: &str) -> Option<&'a str> {
@@ -232,7 +275,7 @@ pub(crate) fn quick(
     checkout: &Path,
     repository: &str,
     pull: &Pull,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, QuickUnread> {
     let Nullable::Present(merge) = &pull.merge_commit_sha else {
         return Err("test-merge-missing".into());
     };
@@ -346,29 +389,65 @@ pub(crate) fn quick(
     )
     .map_err(|e| format!("classifier-{}", e.key()))?;
     let log = String::from_utf8_lossy(&answer.stderr);
-    let class_cause = |prefix: &str| {
-        log.split('\n').find_map(|line| {
-            line.split_once(prefix)
-                .filter(|(kind, _)| kind.starts_with("class: class="))
-                .and_then(|(_, cause)| cause.split_whitespace().next())
-        })
-    };
     if !answer.status.success() {
-        return Err(format!(
-            "classifier-exit-{}",
-            answer.status.code().unwrap_or(1)
-        ));
+        return Err(format!("classifier-exit-{}", answer.status.code().unwrap_or(1)).into());
     }
     let mut proofs = log
         .split('\n')
         .filter_map(|line| line.strip_prefix("quick-proof: proved="));
     match (proofs.next(), proofs.next()) {
         (Some("true"), None) => Ok(Some(base.sha.clone())),
-        (Some("false"), None) => match class_cause(" measured=false cause=") {
-            Some(cause) => Err(cause.to_owned()),
+        (Some("false"), None) => match unmeasured(&log) {
+            Some(unread) => Err(unread),
             None => Ok(None),
         },
         _ => Err("quick-proof-unreadable".into()),
+    }
+}
+
+/// The classifier's `measured=false` class line: its cause token, and the
+/// rest of that line as the classifier's own account of it, less the blob
+/// finding the size reader ends that account with.
+fn unmeasured(log: &str) -> Option<QuickUnread> {
+    log.split('\n').find_map(|line| {
+        let (kind, rest) = line.split_once(" measured=false cause=")?;
+        if !kind.starts_with("class: class=") {
+            return None;
+        }
+        let rest = rest.trim();
+        let (cause, detail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if cause.is_empty() {
+            return None;
+        }
+        let (detail, blobs) = blob_finding(detail.trim());
+        Some(QuickUnread {
+            reason: cause.to_owned(),
+            detail: (!detail.is_empty()).then(|| detail.to_owned()),
+            blobs,
+        })
+    })
+}
+
+/// The detail's last word as a blob finding, and the detail before it. A
+/// last word of neither form stays in the detail.
+fn blob_finding(detail: &str) -> (&str, Option<Blobs>) {
+    let (before, last) = detail.rsplit_once(' ').unwrap_or(("", detail));
+    let object_id = |id: &str| {
+        matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let blobs = if let Some(ids) = last.strip_prefix("absent=") {
+        let ids: Vec<&str> = ids.split(',').collect();
+        ids.iter()
+            .all(|id| object_id(id))
+            .then(|| Blobs::Absent(ids.iter().map(|id| (*id).to_owned()).collect()))
+    } else {
+        last.strip_prefix("blob-probe=")
+            .filter(|cause| !cause.is_empty())
+            .map(|cause| Blobs::Unread(cause.to_owned()))
+    };
+    match blobs {
+        Some(blobs) => (before.trim_end(), Some(blobs)),
+        None => (detail, None),
     }
 }
 
@@ -811,5 +890,67 @@ mod tests {
         );
         assert!(!judged.approved);
         assert_eq!(judged.changes_requested, 1);
+    }
+
+    /// The class line the classifier prints on an unmeasured range, read
+    /// back as the refusal's reason, detail and blob finding.
+    #[test]
+    fn an_unmeasured_class_line_reads_its_cause_detail_and_blob_finding() {
+        let (a, b) = ("a".repeat(40), "b".repeat(64));
+        let compare = "detail=git could not compare 'x' with 'y' in '/c'";
+        let line = |tail: &str| {
+            format!(
+                "class: class=standard measured=false cause=size-measurement-failed {compare}{tail}"
+            )
+        };
+        let cases = [
+            (String::new(), None),
+            (
+                "class: class=trivial measured=true cause=quick-files".into(),
+                None,
+            ),
+            (
+                "class: class=standard measured=false cause=unresolved-endpoint".into(),
+                Some(("unresolved-endpoint", None, None)),
+            ),
+            (
+                line(""),
+                Some(("size-measurement-failed", Some(compare.to_owned()), None)),
+            ),
+            (
+                line(&format!(" absent={a},{b}")),
+                Some((
+                    "size-measurement-failed",
+                    Some(compare.to_owned()),
+                    Some(Blobs::Absent(vec![a.clone(), b.clone()])),
+                )),
+            ),
+            (
+                line(" blob-probe=no-lazy-fetch-unsupported"),
+                Some((
+                    "size-measurement-failed",
+                    Some(compare.to_owned()),
+                    Some(Blobs::Unread("no-lazy-fetch-unsupported".into())),
+                )),
+            ),
+            // A word that is not an object id leaves the detail whole.
+            (
+                line(" absent=HEAD"),
+                Some((
+                    "size-measurement-failed",
+                    Some(format!("{compare} absent=HEAD")),
+                    None,
+                )),
+            ),
+        ];
+        for (log, wanted) in cases {
+            let wanted = wanted.map(|(reason, detail, blobs)| QuickUnread {
+                reason: reason.into(),
+                detail,
+                blobs,
+            });
+            let log = format!("quick-proof: proved=false\n{log}\n");
+            assert_eq!(unmeasured(&log), wanted, "{log}");
+        }
     }
 }
