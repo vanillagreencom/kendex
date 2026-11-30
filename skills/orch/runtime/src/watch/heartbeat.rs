@@ -46,16 +46,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agent_runtime::clock;
-use serde::Deserialize;
-
+use crate::error::Error;
 use crate::state::Lane;
 use crate::verify::wire::Pull;
+use agent_runtime::clock;
 
 use crate::ops::Host;
-use crate::ops::{accounts, lane};
+use crate::ops::admission::{HeartbeatReads, ListedPull};
+use crate::ops::{Clis, accounts, lane};
 use crate::settings::Settings;
-use crate::watch::tracker::{OwedItem, Shared};
+use crate::watch::tracker::{OpenHold, OwedItem, Shared, TerminalState};
 use crate::watch::verifying::Lines;
 use crate::watch::{Body, Change, Event, Produced, Runner, Tick, ended, github};
 use agent_runtime::accounts::{PickAnswer, PickRequest, Roster, text_or_dash};
@@ -151,14 +151,6 @@ pub(super) const OPEN_ROW: &str = "open-pr-idle";
 const IDLE_BOUND: u64 = 12 * 60 * 60;
 type Lanes<'a> = BTreeMap<&'a str, (&'a Lane, bool)>;
 
-#[derive(Deserialize)]
-struct OpenPull {
-    // An absent GitHub `pull-request-simple` date leaves the row visible with unread age.
-    updated_at: Option<String>,
-    #[serde(flatten)]
-    pull: Pull,
-}
-
 fn owns_pull(lane: &Lane, pull: &Pull, repo: &str, primary_repo: Option<&str>) -> bool {
     let recorded = github::recorded(lane);
     let recorded_repo = recorded.as_ref().map(|(repo, _)| repo.as_str());
@@ -179,17 +171,15 @@ fn owns_pull(lane: &Lane, pull: &Pull, repo: &str, primary_repo: Option<&str>) -
 fn open_lines(
     ctx: &Context,
     repo: &str,
+    reads: &HeartbeatReads,
     lanes: Option<&Lanes<'_>>,
     bot_fix: &BTreeMap<String, String>,
     now: u64,
     idle: &mut Vec<String>,
 ) -> Vec<String> {
-    let gh = github::handle(&ctx.gh);
-    let path = format!("repos/{repo}/pulls?state=open");
-    let pulls = match gh.list::<OpenPull>("open-pulls", &path) {
-        Ok(Some(pulls)) => pulls,
-        unread => {
-            let cause = unread.as_ref().err().map_or("not-found", |e| e.key());
+    let pulls = match reads.listing(&ctx.gh, repo) {
+        Ok(pulls) => pulls,
+        Err(cause) => {
             note("open-pulls", &format!("repo={repo} cause={cause}"));
             idle.push(format!("Unread open pull requests for {repo}"));
             return vec![format!("{repo}\topen-prs unread")];
@@ -199,7 +189,7 @@ fn open_lines(
         return vec![format!("{repo}\topen-prs empty")];
     }
     let mut lines = Vec::new();
-    for OpenPull { pull, updated_at } in pulls {
+    for ListedPull { pull, updated_at } in pulls.iter() {
         let number = pull.number;
         let key = format!("{repo}#{number}");
         let updated = updated_at.as_deref().and_then(super::tracker::stamp_epoch);
@@ -208,7 +198,7 @@ fn open_lines(
         let mut owners = lanes
             .into_iter()
             .flat_map(BTreeMap::values)
-            .filter(|(lane, _)| owns_pull(lane, &pull, repo, primary));
+            .filter(|(lane, _)| owns_pull(lane, pull, repo, primary));
         let (status, item, active, cause) = match (owners.next(), owners.next()) {
             (None, _) if lanes.is_none() => ("unread", "-", false, ""),
             (None, _) => ("none", "-", false, ""),
@@ -459,22 +449,46 @@ fn queued_line(item: &str, verdict: crate::error::Result<()>) -> String {
     line
 }
 
+fn queued_unread(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::TouchedUnreadable { .. }
+            | Error::LaunchBlockedUnread { .. }
+            | Error::HolderUnreadable { .. }
+            | Error::HoldersUnreadable { .. }
+    ) || matches!(
+        error.key(),
+        "overseer-unjudged" | "item-repo-unresolved" | "harness-unreadable" | "tier-unjudged"
+    )
+}
+
 // --- the body ----------------------------------------------------------------------------------
 
 #[allow(
     clippy::disallowed_methods,
-    reason = "the heartbeat's one construction of the kernel host for the owed verdicts' occupancy read; the judge acts on nothing"
+    reason = "the heartbeat's one construction of the kernel host for the owed and queue verdicts; the reads act on nothing"
 )]
 fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
     // The occupancy reader the owed verdicts' judge charges live lanes
     // through, as the overseer duty's walk and the `lane pick` verb
     // build it.
-    let host = Host::kernel();
+    let project = &ctx.settings.roots.project;
+    let host = Host::kernel()
+        .caps(&ctx.settings)
+        .admitting(Clis {
+            tracker: ctx.settings.reads.tracker_cli.clone(),
+            gh: ctx.gh.clone(),
+            scope_paths: ctx.settings.scope_paths_cli.clone(),
+            resolver: crate::repo::resolver(project),
+            scripts: crate::watch::overseer::scripts_dir(project),
+        })
+        .judging(&ctx.settings);
+    let reads = HeartbeatReads::default();
     let (owed, quota, open, github, (open_items, terminal)) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         (
             latest.tracker.as_ref().map(|t| t.owed.clone()),
-            latest.quota.as_ref().map(|q| q.line(tick.wall)),
+            latest.quota.clone(),
             latest.tracker.as_ref().map(|t| t.open_unblocked.clone()),
             latest.github.clone(),
             (
@@ -567,7 +581,15 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         body("open-prs empty".to_owned());
     }
     for repo in &ctx.repos {
-        for line in open_lines(ctx, repo, lanes.as_ref(), &bot_fix, tick.wall, &mut idle) {
+        for line in open_lines(
+            ctx,
+            repo,
+            &reads,
+            lanes.as_ref(),
+            &bot_fix,
+            tick.wall,
+            &mut idle,
+        ) {
             body(line);
         }
     }
@@ -624,15 +646,49 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         Ok(fleet) => match lane::queued_launch_checks(
             &ctx.path,
             fleet,
-            &ctx.settings,
             &env,
-            ctx.repos.first().map(String::as_str),
-            &ctx.gh,
+            match ctx.repos.as_slice() {
+                [repo] => Some(repo.as_str()),
+                _ => None,
+            },
+            quota
+                .as_ref()
+                .is_some_and(|receipt| receipt.holds(tick.wall)),
+            &host,
+            &reads,
         ) {
-            Ok(checks) => {
+            Ok(lane::QueueChecks::Rows(checks)) => {
                 for (item, verdict) in checks {
+                    let verdict = verdict.and_then(|()| {
+                        let cause = match (
+                            open_items.as_ref().and_then(|open| open.get(item)),
+                            terminal.get(item),
+                        ) {
+                            (_, Some(TerminalState::Completed | TerminalState::Canceled)) => {
+                                "selection-terminal"
+                            }
+                            (Some(OpenHold::Label), _) => "selection-blocked",
+                            _ => return Ok(()),
+                        };
+                        Err(Error::ItemIneligible {
+                            item: item.to_owned(),
+                            cause,
+                        })
+                    });
+                    if let Err(error) = &verdict
+                        && queued_unread(error)
+                    {
+                        fail(format!(
+                            "launch-queue-unread item={} key={} {error}",
+                            item.escape_debug(),
+                            error.key()
+                        ));
+                    }
                     body(queued_line(item, verdict));
                 }
+            }
+            Ok(lane::QueueChecks::QuotaHeld) => {
+                body("launch-queue unread cause=tracker-quota".to_owned())
             }
             Err(error) => {
                 fail(format!("launch-queue-unread cause={} {error}", error.key()));
@@ -642,7 +698,7 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         Err(_) => body("launch-queue unread".to_owned()),
     }
     if let Some(quota) = quota {
-        body(quota);
+        body(quota.line(tick.wall));
     }
     // `pr_watch_context`: the reducer's standing attention, as the GitHub
     // duty's last pass left it.

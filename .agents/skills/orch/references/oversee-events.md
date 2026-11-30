@@ -900,9 +900,10 @@ A refused `write`:
    - `verdict=dated harness=[H] until=[UTC]`: every account for the record's harness and model is walled. Launch and queue nothing. When first judged so, name the item with its `until=` in the chat and in that summary. Each heartbeat judges it again.
    - `verdict=unjudged harness=[H]`: the host's account listing or the judge failed, as the watch's stderr names. The next heartbeat judges it again.
    - When the lane cap has room, each `launch-queue [ITEM] verdict=[VERDICT]` line gives this pass's launch check for a queued item with no running, preparing or parked record. The check is read-only. The lines follow queue order.
-   - Launch each item with `verdict=ready` under [oversee.md § 3](../workflows/oversee.md#3-launch) as the cap permits. The heartbeat judges the available inputs. The launch judges its full request under the launch lock.
+   - Run [oversee.md § 2](../workflows/oversee.md#2-select-work) against the live tracker before acting on ready rows. Launch each still-selected item with `verdict=ready` under [§ 3](../workflows/oversee.md#3-launch) as the cap permits. The launch judges its full request under the launch lock.
    - A refusal gives its current key and fields, including the holder for `launch-overlap`. Use the refusal for this pass only and drop it from the [handoff](communication-modes.md#handoff).
-   - `launch-queue unread` reports a failed queue or capacity read.
+   - `queue-repo-unresolved` means the heartbeat lacks a repository for the item. Use live selection to resolve it as part of the launch workflow.
+   - `launch-queue unread` reports a failed queue or capacity read. With `cause=tracker-quota`, the queue waits for the current tracker quota reset.
 5. Run each of these:
    - Run § Lane proposals over every fleet issue in its tracker and repository group.
    - Apply [heartbeat-audit.md](heartbeat-audit.md), apart from the proposal sweep and the `triage` verifier.

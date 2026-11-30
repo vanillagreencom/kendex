@@ -4003,7 +4003,11 @@ fn queue_lane(
 /// The heartbeat over `world` watching `owner/repo`, under the settings
 /// `extra` names.
 fn queue_heartbeat(world: &World, extra: &[(&str, &str)]) -> watch::Body<'static> {
-    heartbeat::body(heartbeat::Context {
+    heartbeat::body(queue_context(world, extra))
+}
+
+fn queue_context(world: &World, extra: &[(&str, &str)]) -> heartbeat::Context {
+    heartbeat::Context {
         settings: world.settings(extra),
         path: world.fleet_path(),
         max_loops: 25,
@@ -4016,7 +4020,7 @@ fn queue_heartbeat(world: &World, extra: &[(&str, &str)]) -> watch::Body<'static
         locking: Locking::FLOCK,
         nonce: 7,
         owner: None,
-    })
+    }
 }
 
 /// The records and mailboxes of `world`, by path: the fleet record, the
@@ -4058,6 +4062,19 @@ fn queue_lines(
     clock: &FakeClock,
     wall: u64,
 ) -> Vec<String> {
+    rendered(&queue_pass(world, body, baseline, clock, wall))
+        .into_iter()
+        .filter(|line| line.starts_with("launch-queue "))
+        .collect()
+}
+
+fn queue_pass(
+    world: &World,
+    body: &mut watch::Body,
+    baseline: &mut Baseline,
+    clock: &FakeClock,
+    wall: u64,
+) -> Produced {
     let before = held_bytes(world);
     let produced = pass_as(Duty::Heartbeat, body, baseline, clock, wall).unwrap();
     assert_eq!(
@@ -4065,10 +4082,7 @@ fn queue_lines(
         before,
         "a heartbeat writes no record and sends no mail"
     );
-    rendered(&produced)
-        .into_iter()
-        .filter(|line| line.starts_with("launch-queue "))
-        .collect()
+    produced
 }
 
 /// The overseer's launch of `item` under the lane cap `cap`, through the
@@ -4132,7 +4146,36 @@ fn a_queued_item_refused_by_its_holder_reads_ready_once_the_holder_closes() {
     if !isolated_row("a_queued_item_refused_by_its_holder_reads_ready_once_the_holder_closes") {
         return;
     }
-    let world = queued_world();
+    let mut world = queued_world();
+    let root = world.dir.path();
+    let tracker = root.join("queue-linear");
+    let second = root.join("second-issue.json");
+    std::fs::write(
+        &tracker,
+        r#"#!/usr/bin/env bash
+here="$(dirname "$0")"
+if [ "${1:-} ${2:-} ${3:-}" = "issues get KEN-A" ]; then
+  cat "$here/second-issue.json"
+  exit
+fi
+exec "$here/linear" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&tracker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let second_issue = json!({"id": "KEN-A", "uuid": "uuid-KEN-A", "title": "KEN-A",
+        "description": "**Location**: `src/b.sh`\n", "labels": [], "children": [],
+        "in_pr_bundle": false, "owner_ask": false, "parent_id": "", "blocked_by_launch": []});
+    std::fs::write(&second, second_issue.to_string()).unwrap();
+    let mut pull = merged_pull(8, "unowned");
+    pull["state"] = json!("open");
+    pull["changed_files"] = json!(1);
+    let list = "repos/owner/repo/pulls?state=open&per_page=100&page=1";
+    let detail = "repos/owner/repo/pulls/8";
+    let files = "repos/owner/repo/pulls/8/files?per_page=100&page=1";
+    world.gh(list, json!({"body": [pull.clone()]}));
+    world.gh(detail, json!({"body": pull}));
+    world.gh(files, json!({"body": [{"filename": "src/other.sh"}]}));
     let holder = Owned::sleep();
     let running = Owned::sleep();
     let mut held = queue_lane(&world, "KEN-H", "running", Some(&holder), &["src/a.sh"]);
@@ -4140,7 +4183,7 @@ fn a_queued_item_refused_by_its_holder_reads_ready_once_the_holder_closes() {
     let mut parked = queue_lane(&world, "KEN-P", "parked", None, &["docs/p.md"]);
     parked["parked"] = json!({"head": "abc", "repo": "owner/repo", "at": SINCE, "ask": "a-p"});
     let mut fleet = json!({"issue_id": "oversee", "triaged": [], "fleet_log": [],
-    "launch_queue": ["KEN-F", "KEN-P", "KEN-Q"],
+    "launch_queue": ["KEN-F", "KEN-P", "KEN-Q", "KEN-A"],
     "lanes": [
         held,
         queue_lane(&world, "KEN-F", "running", Some(&running), &["docs/f.md"]),
@@ -4149,12 +4192,15 @@ fn a_queued_item_refused_by_its_holder_reads_ready_once_the_holder_closes() {
     world.write_fleet(&fleet);
     let clock = FakeClock::new();
     let mut baseline = Baseline::default();
-    let mut body = queue_heartbeat(&world, &[]);
+    let mut body = queue_heartbeat(
+        &world,
+        &[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())],
+    );
 
     let overlap = "launch-queue KEN-Q verdict=launch-overlap file=src/a.sh holder=KEN-H";
     assert_eq!(
         queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000),
-        vec![overlap.to_owned()]
+        [overlap, "launch-queue KEN-A verdict=ready"]
     );
     let (key, fields) = real_launch_refusal(&world, "KEN-Q", "4");
     assert_eq!(key, "launch-overlap", "the launch meets the same holder");
@@ -4162,19 +4208,139 @@ fn a_queued_item_refused_by_its_holder_reads_ready_once_the_holder_closes() {
         fields.contains(&("holder".to_owned(), "KEN-H".to_owned())),
         "{fields:?}"
     );
+    let mut now_held = second_issue.clone();
+    now_held["owner_ask"] = json!(true);
+    let before = held_bytes(&world);
+    std::fs::write(&second, now_held.to_string()).unwrap();
     assert_eq!(
         queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1240),
-        vec![overlap.to_owned()],
+        [
+            overlap,
+            "launch-queue KEN-A verdict=item-ineligible cause=owner-ask"
+        ],
         "each pass reads the check again"
     );
+    assert_eq!(held_bytes(&world), before);
+    std::fs::write(&second, second_issue.to_string()).unwrap();
 
     fleet["lanes"][0]["status"] = json!("done");
     fleet["lanes"][0]["launch"] = Value::Null;
     world.write_fleet(&fleet);
+    let gh_calls = world.gh_calls().len();
+    let linear_calls = world.linear_calls().len();
     assert_eq!(
         queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1480),
-        vec!["launch-queue KEN-Q verdict=ready".to_owned()],
+        [
+            "launch-queue KEN-Q verdict=ready",
+            "launch-queue KEN-A verdict=ready"
+        ],
         "the first pass after the holder closes"
+    );
+    let pulls: Vec<_> = world
+        .gh_calls()
+        .into_iter()
+        .skip(gh_calls)
+        .filter(|call| call.contains("/pulls"))
+        .collect();
+    assert_eq!(
+        pulls,
+        [
+            format!("api {list}"),
+            format!("api {detail}"),
+            format!("api {files}")
+        ]
+    );
+    assert_eq!(
+        world
+            .linear_calls()
+            .iter()
+            .skip(linear_calls)
+            .filter(|call| call.starts_with("teams get"))
+            .count(),
+        1
+    );
+
+    world.linear(
+        "issues get",
+        json!({"stderr": "fixture tracker unavailable", "exit": 1}),
+    );
+    let unread = queue_pass(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1720);
+    assert!(rendered(&unread).windows(2).any(|rows| rows
+        == [
+            "launch-queue KEN-Q verdict=touched-unreadable read=item",
+            "launch-queue KEN-A verdict=ready",
+        ]));
+    let failed = unread.failed.unwrap_or_default();
+    assert!(
+        failed.contains("launch-queue-unread item=KEN-Q key=touched-unreadable"),
+        "{failed}"
+    );
+    assert!(failed.contains("fixture tracker unavailable"), "{failed}");
+}
+
+#[test]
+fn a_queued_item_waits_for_the_tracker_quota_reset() {
+    if !isolated_row("a_queued_item_waits_for_the_tracker_quota_reset") {
+        return;
+    }
+    let world = queued_world();
+    world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": []}));
+    let context = queue_context(&world, &[]);
+    let reset = SINCE_EPOCH + 1240;
+    context.shared.lock().unwrap().quota = Some(tracker::Quota {
+        limit: tracker::QuotaLimit::Requests,
+        status: tracker::QuotaStatus::Future,
+        reset: agent_runtime::clock::iso_utc(reset),
+        reset_epoch: Some(reset),
+    });
+    let clock = FakeClock::new();
+    let mut baseline = Baseline::default();
+    let mut body = heartbeat::body(context);
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000),
+        ["launch-queue unread cause=tracker-quota"]
+    );
+    assert!(world.linear_calls().is_empty());
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, reset),
+        ["launch-queue KEN-Q verdict=ready"]
+    );
+    assert!(
+        world
+            .linear_calls()
+            .iter()
+            .any(|call| call.starts_with("issues get KEN-Q"))
+    );
+}
+
+#[test]
+fn a_queue_without_repository_hints_does_not_take_the_first_watched_repo() {
+    if !isolated_row("a_queue_without_repository_hints_does_not_take_the_first_watched_repo") {
+        return;
+    }
+    let mut world = queued_world();
+    quiet_audits(&mut world, "other/repo");
+    world.write_fleet(
+        &json!({"issue_id": "oversee", "launch_queue": ["KEN-Q", "issue-7"], "lanes": []}),
+    );
+    let mut context = queue_context(&world, &[]);
+    context.repos.push("other/repo".to_owned());
+    let clock = FakeClock::new();
+    let mut baseline = Baseline::default();
+    let mut body = heartbeat::body(context);
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000),
+        [
+            "launch-queue KEN-Q verdict=queue-repo-unresolved",
+            "launch-queue issue-7 verdict=queue-repo-unresolved"
+        ]
+    );
+    assert!(world.linear_calls().is_empty());
+    assert!(
+        world
+            .gh_calls()
+            .iter()
+            .all(|call| !call.starts_with("issue view"))
     );
 }
 
@@ -4281,9 +4447,19 @@ fn a_queued_join_checks_the_holders_tier_without_writing() {
     world.linear(
         "issues get",
         json!({"body": {"id": "KEN-Q", "uuid": "uuid-KEN-Q", "title": "KEN-Q",
-            "description": "Some text.\n**Location**: `src/a.sh`, `.github/workflows/ci.yml`\n",
+            "description": "Some text.",
             "labels": [], "children": [], "in_pr_bundle": false, "owner_ask": false,
             "parent_id": "", "blocked_by_launch": []}}),
+    );
+    world.linear(
+        "comments list",
+        json!({"body": [
+            {"created_at": "2026-08-03T00:00:00Z",
+             "body": "Triage contract:\n**Location**: `src/a.sh`, `.github/workflows/ci.yml`"},
+            {"created_at": "2026-08-01T00:00:00Z",
+             "body": "Triage contract:\n**Location**: `docs/old.md`"},
+            {"created_at": "2026-08-04T00:00:00Z", "body": "**Location**: `docs/new.md`"}
+        ]}),
     );
     let holder = Owned::sleep();
     let mut held = queue_lane(&world, "KEN-H", "running", Some(&holder), &["src/a.sh"]);

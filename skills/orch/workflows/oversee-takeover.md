@@ -66,7 +66,7 @@ The overseer mailbox carries owner and delegate notes, and data notices a progra
    - Leave queue launch refusals out of the [handoff](../references/communication-modes.md#handoff), including any from the preceding session. Use the fresh heartbeat verdict for each queued item.
    - A selection that stops leaves the queue as it is.
    - Write the result as [oversee-events.md § Keep the report's inputs current](../references/oversee-events.md#keep-the-reports-inputs-current) does. Then launch under [oversee.md § 3](oversee.md#3-launch) where the cap has room.
-   - On each [heartbeat](../references/oversee-events.md#heartbeat), launch each item whose `launch-queue` line reads `verdict=ready` under [oversee.md § 3](oversee.md#3-launch) as the cap permits.
+   - On each [heartbeat](../references/oversee-events.md#heartbeat), follow its live selection and dispatch procedure for ready rows.
 8. Read the overseer's readiness with `.agents/skills/orch/scripts/orch-runtime ready --duty overseer`.
    - Report each missing key for an opted-in Linear projection. Keep recording owner asks in the mailbox while the projection is unavailable.
 

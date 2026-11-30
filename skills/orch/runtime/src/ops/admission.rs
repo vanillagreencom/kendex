@@ -72,8 +72,10 @@ use agent_runtime::confine::{self, Answer as Confinement};
 use agent_runtime::harness::Harness;
 use agent_runtime::intent::{EffectOp, Intent};
 use agent_runtime::record::{self, Document};
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use agent_runtime::host;
@@ -160,10 +162,80 @@ pub(super) struct OpenPulls {
 /// Why the pull requests could not be read: which read (`repo`, `pulls`,
 /// `pull`), the repository as named (the slug, or the checkout it
 /// was to be read from) and the cause.
+#[derive(Clone)]
 pub(super) struct PullsFailure {
     pub read: &'static str,
     pub repo: String,
     pub cause: String,
+}
+
+/// The open list the heartbeat displays and hands to launch admission.
+#[derive(Deserialize)]
+pub(crate) struct ListedPull {
+    pub(crate) updated_at: Option<String>,
+    #[serde(flatten)]
+    pub(crate) pull: Pull,
+}
+
+type Observed<T, E = ReadFailure> = std::result::Result<Rc<T>, E>;
+type Cache<K, T, E = ReadFailure> = RefCell<BTreeMap<K, Observed<T, E>>>;
+
+fn observe<K: Ord, T, E: Clone>(
+    cache: Option<&Cache<K, T, E>>,
+    key: impl FnOnce() -> K,
+    read: impl FnOnce() -> std::result::Result<T, E>,
+) -> Observed<T, E> {
+    match cache {
+        Some(cache) => cache
+            .borrow_mut()
+            .entry(key())
+            .or_insert_with(|| read().map(Rc::new))
+            .clone(),
+        None => read().map(Rc::new),
+    }
+}
+
+/// Shared admission observations from one heartbeat. Tracker items and
+/// verdicts are read for each candidate. The locked launch reads anew.
+#[derive(Default)]
+pub(crate) struct HeartbeatReads {
+    listings: Cache<String, Vec<ListedPull>>,
+    pulls: Cache<String, OpenPulls, PullsFailure>,
+    files: Cache<(String, u64), Vec<String>>,
+    checkouts: Cache<PathBuf, Option<Repository>>,
+    repos: Cache<PathBuf, String>,
+    teams: Cache<String, String>,
+    asks: Cache<(), Vec<crate::mailbox::Envelope>>,
+}
+
+impl HeartbeatReads {
+    pub(crate) fn listing(&self, gh: &Path, repo: &str) -> Observed<Vec<ListedPull>> {
+        observe(
+            Some(&self.listings),
+            || repo.to_ascii_lowercase(),
+            || {
+                crate::watch::github::handle(gh)
+                    .list("open-pulls", &format!("repos/{repo}/pulls?state=open"))
+                    .map_err(|error| format!("{} {error}", error.key()))?
+                    .ok_or_else(|| "not-found".to_owned())
+            },
+        )
+    }
+
+    fn open_pulls(&self, clis: &Clis, repo: &str) -> Observed<OpenPulls, PullsFailure> {
+        observe(
+            Some(&self.pulls),
+            || repo.to_ascii_lowercase(),
+            || {
+                let listed = self.listing(&clis.gh, repo).map_err(|cause| PullsFailure {
+                    read: "pulls",
+                    repo: repo.to_owned(),
+                    cause,
+                })?;
+                read_open_details(clis, repo, listed.iter().map(|entry| entry.pull.number))
+            },
+        )
+    }
 }
 
 /// The item read, by tracker (`linear` or `github`), item and repository.
@@ -385,6 +457,7 @@ pub struct PathsAdmitted {
 }
 
 /// What one judgement reads: the launch's or the added paths' inputs.
+#[derive(Clone, Copy)]
 pub(super) struct Admission<'r> {
     pub item: &'r str,
     pub tracker: Option<&'r str>,
@@ -399,6 +472,8 @@ pub(super) struct Admission<'r> {
     /// The lane changes no repository file, as its launch enforces: it
     /// touches no path and is not held on its item's launch blockers.
     pub read_only: bool,
+    /// The read-only inputs shared by this heartbeat, where it is the caller.
+    pub heartbeat: Option<&'r HeartbeatReads>,
 }
 
 /// What the judged set is to the fleet, which decides what a live holder
@@ -603,6 +678,7 @@ fn owner_ask_blockers(
     item: &str,
     read: &ItemRead,
     ancestors: &[(String, Option<String>)],
+    heartbeat: Option<&HeartbeatReads>,
 ) -> Result<()> {
     let Some(settings) = settings.filter(|s| s.reads.owner_asks.selected()) else {
         return Ok(());
@@ -623,10 +699,18 @@ fn owner_ask_blockers(
                 .ok_or_else(|| unread(id, "issue-uuid-missing".to_owned()))
         })
         .collect::<Result<BTreeSet<_>>>()?;
-    let reach = crate::effects::fleet_mailbox(settings);
-    let blockers: BTreeSet<_> = crate::mailbox::Mailbox::new(reach.mail_program)
-        .pending_owner_asks(&reach.mail_root)
-        .map_err(|cause| unread("owner-mailbox", cause.to_string()))?
+    let asks = observe(
+        heartbeat.map(|pass| &pass.asks),
+        || (),
+        || {
+            let reach = crate::effects::fleet_mailbox(settings);
+            crate::mailbox::Mailbox::new(reach.mail_program)
+                .pending_owner_asks(&reach.mail_root)
+                .map_err(|cause| cause.to_string())
+        },
+    )
+    .map_err(|cause| unread("owner-mailbox", cause))?;
+    let blockers: BTreeSet<_> = asks
         .iter()
         .filter_map(|ask| ask.owner_projection_binding())
         .filter(|binding| {
@@ -1234,15 +1318,23 @@ fn bind(
     settings: Option<&Settings>,
 ) -> Result<Option<PathBuf>> {
     let fleet_dir = path.parent().unwrap_or(Path::new("/"));
-    let fleet = (reads.checkout)(&reads.clis, fleet_dir)
-        .map_err(|_| unjudged("overseer-root", fleet_dir))?;
+    let read_checkout = |dir: &Path| {
+        observe(
+            a.heartbeat.map(|pass| &pass.checkouts),
+            || dir.to_owned(),
+            || (reads.checkout)(&reads.clis, dir),
+        )
+    };
+    let fleet = read_checkout(fleet_dir).map_err(|_| unjudged("overseer-root", fleet_dir))?;
     let mut common = None;
-    let binding = match fleet {
+    let binding = match fleet.as_ref() {
         None => Binding::Own,
         Some(fleet) => {
-            let launch = (reads.checkout)(&reads.clis, checkout)
-                .ok()
-                .flatten()
+            let launch =
+                read_checkout(checkout).map_err(|_| unjudged("checkout-root", checkout))?;
+            let launch = launch
+                .as_ref()
+                .as_ref()
                 .ok_or_else(|| unjudged("checkout-root", checkout))?;
             let same_slug = match (&launch.slug, &fleet.slug) {
                 (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
@@ -1271,8 +1363,8 @@ fn bind(
                             "overseer-foreign",
                             &[
                                 ("item", a.item),
-                                ("repo", &named(&launch)),
-                                ("overseer", &named(&fleet)),
+                                ("repo", &named(launch)),
+                                ("overseer", &named(fleet)),
                                 ("route", "connected-repos,peer-mail"),
                             ],
                         )));
@@ -1283,8 +1375,15 @@ fn bind(
     };
     match (a.tracker, a.repo) {
         (Some("github"), Some(repo)) => {
-            let own = crate::repo::of(&reads.clis.resolver, checkout)
-                .map_err(|_| unresolved(&[("tracker", "github")]))?;
+            let own = observe(
+                a.heartbeat.map(|pass| &pass.repos),
+                || checkout.to_owned(),
+                || {
+                    crate::repo::of(&reads.clis.resolver, checkout)
+                        .map_err(|error| error.to_string())
+                },
+            )
+            .map_err(|_| unresolved(&[("tracker", "github")]))?;
             if !own.eq_ignore_ascii_case(repo) {
                 return Err(item_foreign(repo));
             }
@@ -1293,8 +1392,12 @@ fn bind(
             let Some(team) = settings.and_then(|s| s.linear_team.as_deref()) else {
                 return Ok(common);
             };
-            let key = (reads.team_key)(&reads.clis, team)
-                .map_err(|_| unresolved(&[("tracker", "linear"), ("team", team)]))?;
+            let key = observe(
+                a.heartbeat.map(|pass| &pass.teams),
+                || team.to_owned(),
+                || (reads.team_key)(&reads.clis, team),
+            )
+            .map_err(|_| unresolved(&[("tracker", "linear"), ("team", team)]))?;
             let prefix = a.item.rsplit_once('-').map_or(a.item, |(prefix, _)| prefix);
             if !prefix.eq_ignore_ascii_case(&key) {
                 return Err(item_foreign(prefix));
@@ -1310,31 +1413,12 @@ fn bind(
 /// gate were judged when it was first admitted but whose checkout, tracker
 /// and repository the request may change. Answers the checkout's common
 /// git folder as [`bind`] read it.
-pub(super) fn bound(
-    path: &Path,
-    item: &str,
-    tracker: Option<&str>,
-    repo: Option<&str>,
-    checkout: &Path,
-    host: &Host,
-) -> Result<Option<PathBuf>> {
+fn bound(path: &Path, a: &Admission, checkout: &Path, host: &Host) -> Result<Option<PathBuf>> {
     let reads = host
         .admission
         .as_ref()
         .ok_or_else(|| unjudged("admission-reads-unavailable", checkout))?;
-    let a = Admission {
-        item,
-        tracker,
-        repo,
-        brief_file: None,
-        repo_dir: None,
-        scope_range: None,
-        in_scope: &[],
-        paths: &[],
-        launch: Launch::First(checkout),
-        read_only: false,
-    };
-    bind(path, &a, checkout, reads, host.accounts)
+    bind(path, a, checkout, reads, host.accounts)
 }
 
 /// A relaunch's holders (the module's binding paragraph): the record's
@@ -1360,6 +1444,7 @@ pub(super) fn relaunch_held(
     record: &Lane,
     tracker: Option<&str>,
     repo: Option<&str>,
+    heartbeat: Option<&HeartbeatReads>,
     env: &Env,
     host: &Host,
 ) -> Result<()> {
@@ -1381,7 +1466,7 @@ pub(super) fn relaunch_held(
             // A tracker issue may have become an owner ask since admission.
             refuse_owner_ask(&record.item, &item)?;
             if tracker == "linear" && !record.read_only {
-                owner_ask_blockers(host.accounts, &record.item, &item, &[])?;
+                owner_ask_blockers(host.accounts, &record.item, &item, &[], heartbeat)?;
             }
             Some(item)
         }
@@ -1410,6 +1495,7 @@ pub(super) fn relaunch_held(
         paths: paths.include,
         launch: Launch::Relaunch(paths.exclude),
         read_only: record.read_only,
+        heartbeat,
     };
     judge(path, lanes, intents, &a, env, host).map(drop)
 }
@@ -1435,7 +1521,7 @@ pub(super) fn judge(
             .ok_or_else(|| unreadable(read, "admission-reads-unavailable".to_owned()))
     };
     let checkout_common = match a.checkout() {
-        Some(checkout) => bound(path, a.item, a.tracker, a.repo, checkout, host)?,
+        Some(checkout) => bound(path, a, checkout, host)?,
         None => None,
     };
     let mut body = None;
@@ -1473,11 +1559,23 @@ pub(super) fn judge(
                 other => other?,
             }
             if a.checkout().is_some() {
-                owner_ask_blockers(host.accounts, a.item, &item, &ancestors)?;
+                owner_ask_blockers(host.accounts, a.item, &item, &ancestors, a.heartbeat)?;
             }
         }
-        location_paths(&item.body).map_err(|c| unreadable("location", c.into()))?;
-        body = Some(item.body);
+        let mut description = item.body;
+        if tracker == "linear"
+            && a.heartbeat.is_some()
+            && !a.read_only
+            && !description.lines().any(is_location_line)
+        {
+            let location = read_triage_location(&reads.clis, a.item)
+                .map_err(|cause| unreadable("triage-location", cause))?
+                .ok_or_else(|| unreadable("location", "location-unnamed".to_owned()))?;
+            description.push('\n');
+            description.push_str(&location);
+        }
+        location_paths(&description).map_err(|c| unreadable("location", c.into()))?;
+        body = Some(description);
     }
     let brief = a
         .brief_file
@@ -1629,22 +1727,25 @@ pub(super) fn judge(
                 read: "pulls",
                 cause: "admission-reads-unavailable".to_owned(),
             })?;
-        let read = (reads.pulls)(&reads.clis, a.repo, a.repo_dir).map_err(|failure| {
-            Error::HoldersUnreadable {
-                item: a.item.to_owned(),
-                repo: failure.repo,
-                read: failure.read,
-                cause: failure.cause,
-            }
+        let read = match (a.heartbeat, a.repo) {
+            (Some(pass), Some(repo)) => pass.open_pulls(&reads.clis, repo).map(Some),
+            _ => (reads.pulls)(&reads.clis, a.repo, a.repo_dir).map(|pulls| pulls.map(Rc::new)),
+        };
+        let read = read.map_err(|failure| Error::HoldersUnreadable {
+            item: a.item.to_owned(),
+            repo: failure.repo,
+            read: failure.read,
+            cause: failure.cause,
         })?;
-        if let Some(OpenPulls { repo, pulls }) = read {
+        if let Some(read) = read {
+            let OpenPulls { repo, pulls } = read.as_ref();
             // A holder that owns an open pull request is in its review.
             if let Some(join) = &join {
                 let holder = &lanes[join.holder];
                 let branch = holder_branch(path, &holder.item)?;
                 if pulls
                     .iter()
-                    .any(|pull| names_pull(holder, branch.as_deref(), pull, &repo))
+                    .any(|pull| names_pull(holder, branch.as_deref(), pull, repo))
                 {
                     return Err(join.refusal(a.item, &holder.item));
                 }
@@ -1669,17 +1770,20 @@ pub(super) fn judge(
                         || crate::watch::github::body_closes(&pull.body, &closes)
                         || named
                             .iter()
-                            .any(|(lane, branch)| names_pull(lane, branch.as_deref(), &pull, &repo))
+                            .any(|(lane, branch)| names_pull(lane, branch.as_deref(), pull, repo))
                     {
                         continue;
                     }
-                    let files = read_pull_files(&reads.clis, &repo, &pull).map_err(|cause| {
-                        Error::HoldersUnreadable {
-                            item: a.item.to_owned(),
-                            repo: repo.clone(),
-                            read: "files",
-                            cause,
-                        }
+                    let files = observe(
+                        a.heartbeat.map(|pass| &pass.files),
+                        || (repo.to_ascii_lowercase(), pull.number),
+                        || read_pull_files(&reads.clis, repo, pull),
+                    )
+                    .map_err(|cause| Error::HoldersUnreadable {
+                        item: a.item.to_owned(),
+                        repo: repo.clone(),
+                        read: "files",
+                        cause,
                     })?;
                     if let Some(file) = shared(candidate, PathSet::included(&files), &in_scope)
                         .into_iter()
@@ -1883,8 +1987,23 @@ pub(super) fn judge_launch<'a>(
         let tracker = a.tracker.or(record.tracker.as_deref());
         let repo = a.repo.or(record.repo.as_deref());
         let checkout = a.checkout().expect("a launch has a checkout");
-        let common = bound(path, a.item, tracker, repo, checkout, host)?;
-        relaunch_held(path, lanes, intents, record, tracker, repo, env, host)?;
+        let a = Admission {
+            tracker,
+            repo,
+            ..*a
+        };
+        let common = bound(path, &a, checkout, host)?;
+        relaunch_held(
+            path,
+            lanes,
+            intents,
+            record,
+            tracker,
+            repo,
+            a.heartbeat,
+            env,
+            host,
+        )?;
         return Ok(LaunchJudgement::Relaunch(common));
     }
     let judged = judge(path, lanes, intents, a, env, host)?;
@@ -2221,6 +2340,7 @@ pub(super) fn admit_paths(
             paths: &r.paths,
             launch: Launch::Added,
             read_only: position.is_some_and(|i| lanes[i].read_only),
+            heartbeat: None,
         },
         env,
         host,
@@ -2319,6 +2439,45 @@ fn read_stdout(
         ));
     }
     Ok(output.stdout)
+}
+
+/// The Location line in the newest Triage contract that lane launch
+/// would copy into its brief for a Linear item without one.
+fn read_triage_location(
+    clis: &Clis,
+    item: &str,
+) -> std::result::Result<Option<String>, ReadFailure> {
+    #[derive(Deserialize)]
+    struct Comment {
+        body: String,
+        created_at: String,
+    }
+    let stdout = read_stdout(
+        "linear",
+        &clis.tracker,
+        "triage-location",
+        &["comments", "list", item, "--format=safe"],
+    )?;
+    let comments: Vec<Comment> =
+        serde_json::from_slice(&stdout).map_err(|e| format!("triage-location: {e}"))?;
+    let mut newest = None;
+    for comment in comments
+        .into_iter()
+        .filter(|comment| comment.body.lines().next() == Some("Triage contract:"))
+    {
+        let stamp = comment
+            .created_at
+            .parse::<jiff::Timestamp>()
+            .map_err(|e| format!("triage-location: created_at: {e}"))?;
+        if newest.as_ref().is_none_or(|(at, _)| stamp > *at) {
+            newest = Some((stamp, comment.body));
+        }
+    }
+    Ok(newest.and_then(|(_, body)| {
+        body.lines()
+            .find(|line| is_location_line(line))
+            .map(str::to_owned)
+    }))
 }
 
 /// The production item read: the linear CLI's bundle read for a `linear`
@@ -2561,12 +2720,27 @@ fn read_open_pulls(
         .list(PULLS_READ, &format!("repos/{repo}/pulls?state=open"))
         .map_err(|e| failed("pulls", e.to_string()))?
         .ok_or_else(|| failed("pulls", "not-found".to_owned()))?;
+    read_open_details(clis, &slug, listed.into_iter().map(|pull| pull.number)).map(Some)
+}
+
+fn read_open_details(
+    clis: &Clis,
+    slug: &str,
+    numbers: impl IntoIterator<Item = u64>,
+) -> std::result::Result<OpenPulls, PullsFailure> {
+    let failed = |cause| PullsFailure {
+        read: "pull",
+        repo: slug.to_owned(),
+        cause,
+    };
+    let gh = crate::watch::github::handle(&clis.gh);
+    let repo = slug.to_ascii_lowercase();
     let mut out = Vec::new();
-    for number in listed.iter().map(|pull| pull.number) {
+    for number in numbers {
         let pull: Pull = gh
             .object(PULLS_READ, &format!("repos/{repo}/pulls/{number}"))
-            .map_err(|e| failed("pull", format!("#{number}: {e}")))?
-            .ok_or_else(|| failed("pull", format!("#{number}: not-found")))?;
+            .map_err(|e| failed(format!("#{number}: {e}")))?
+            .ok_or_else(|| failed(format!("#{number}: not-found")))?;
         let same_repo = match &pull.head.repo {
             Nullable::Present(head) => head.full_name.eq_ignore_ascii_case(&repo),
             Nullable::Absent | Nullable::Null => false,
@@ -2574,7 +2748,7 @@ fn read_open_pulls(
         match pull.state.as_str() {
             "open" if same_repo => {}
             "open" | "closed" => continue,
-            other => return Err(failed("pull", format!("#{number}: state {other:?}"))),
+            other => return Err(failed(format!("#{number}: state {other:?}"))),
         }
         out.push(OpenPull {
             number,
@@ -2583,10 +2757,10 @@ fn read_open_pulls(
             changed_files: pull.changed_files.present().copied(),
         });
     }
-    Ok(Some(OpenPulls {
-        repo: slug,
+    Ok(OpenPulls {
+        repo: slug.to_owned(),
         pulls: out,
-    }))
+    })
 }
 
 /// Read both sides of a rename. The files endpoint can truncate the list,
@@ -2809,6 +2983,7 @@ mod tests {
             paths,
             launch: Launch::Added,
             read_only: false,
+            heartbeat: None,
         }
     }
 
@@ -3147,7 +3322,18 @@ mod tests {
         }
         let lanes = fleet(&path).lanes;
         narrowed = lanes[0].clone();
-        relaunch_held(&path, &lanes, &[], &narrowed, None, None, &env(), &host).unwrap();
+        relaunch_held(
+            &path,
+            &lanes,
+            &[],
+            &narrowed,
+            None,
+            None,
+            None,
+            &env(),
+            &host,
+        )
+        .unwrap();
 
         doc["lanes"] = json!([narrowed]);
         let widened_child = admit_paths(&path, &mut doc, &widen(&[child]), &env(), &host).unwrap();
@@ -3455,7 +3641,8 @@ mod tests {
                 accounts: Some(settings),
                 ..planted.host(&still_runs)
             };
-            let judged = relaunch_held(&path, &lanes, &[], &record, None, None, &env(), &host);
+            let judged =
+                relaunch_held(&path, &lanes, &[], &record, None, None, None, &env(), &host);
             match (judged, expected) {
                 (Ok(()), None) => {}
                 (Err(Error::LaunchOverlap { file, holder, .. }), Some(expected)) => {
