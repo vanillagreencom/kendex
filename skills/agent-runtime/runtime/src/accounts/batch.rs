@@ -984,7 +984,7 @@ mod tests {
                 host_words as Parse,
                 "\treserved=1",
                 "ok",
-                ("reserved", "local", "ok", Some(35)),
+                ("lane", "local", "ok", Some(35)),
             ),
             (
                 host_rows as Parse,
@@ -1044,6 +1044,13 @@ mod tests {
                 ),
                 "{local_status} {fields}: {reply}"
             );
+            if fields == "\treserved=1" {
+                assert_eq!(
+                    (&record["word"], &record["verdict"]),
+                    (&json!("reserve"), &json!("room")),
+                    "{reply}"
+                );
+            }
         }
     }
 
