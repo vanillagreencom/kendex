@@ -3017,6 +3017,8 @@ pub(super) fn work_left(
 /// attempt, keep `close-pending` while the notification remains reported.
 /// An unanswered close keeps its marker because it
 /// may have acted. `row` and `key` identify the notification.
+/// The return carries a failed prerequisite read alone. Failures after
+/// the close is asked stand in `out`, with their retry or marker.
 pub fn close_finished(
     lane: &Lane,
     pass: &Pass,
@@ -3025,7 +3027,7 @@ pub fn close_finished(
     key: &str,
     retry: bool,
     out: &mut Produced,
-) {
+) -> Option<String> {
     let name = lane_name(lane);
     let told = pass
         .baseline
@@ -3043,15 +3045,13 @@ pub fn close_finished(
     let merge = finished_merge(pass.baseline, lane);
     if matches!(merge, FinishedMerge::Undated) {
         defer(out, told);
-        return;
+        return None;
     }
     let Ok(caps) = hosts.of(lane) else {
-        return;
+        return None;
     };
     let reason = if matches!(merge, FinishedMerge::Eligible { .. }) {
-        let Some(left) = work_left(lane, pass, &caps) else {
-            return;
-        };
+        let left = work_left(lane, pass, &caps)?;
         match left {
             Answer::Live(Some(path)) if matches!(row, "lane-idle" | "lane-exited") => {
                 if !told {
@@ -3074,17 +3074,15 @@ pub fn close_finished(
                     )));
                 }
                 defer(out, true);
-                return;
+                return None;
             }
-            Answer::Live(_) => return,
+            Answer::Live(_) => return None,
             Answer::Gone => {}
             Answer::Unreadable { cause } => {
-                fail(
-                    out,
-                    format!("worktree-read-failed item={} cause={cause}", lane.item),
-                );
+                let cause = format!("worktree-read-failed item={} cause={cause}", lane.item);
+                fail(out, cause.clone());
                 defer(out, told);
-                return;
+                return Some(cause);
             }
         }
         "finished"
@@ -3094,15 +3092,13 @@ pub fn close_finished(
         if pass.baseline.get(CLOSE_PENDING_ROW, &name).is_some() {
             out.changes.push(clear(CLOSE_PENDING_ROW, &name));
         }
-        return;
+        return None;
     };
     if reason == "finished" && tracker_held(pass, lane) {
         defer(out, told);
-        return;
+        return None;
     }
-    let Some(closed) = close_once(pass, lane, reason, out) else {
-        return;
-    };
+    let closed = close_once(pass, lane, reason, out)?;
     say_closed(&lane.item, &closed, out);
     match closed {
         Closed::Failed { .. } | Closed::Deferred => {
@@ -3112,6 +3108,7 @@ pub fn close_finished(
             out.changes.push(clear(CLOSE_PENDING_ROW, &name));
         }
     }
+    None
 }
 
 /// A lane, local or hosted, read neither idle nor exited: where the GitHub
@@ -3146,30 +3143,36 @@ fn pending_close(value: &str) -> Option<(&str, &str, bool)> {
 /// only one pending at the pass's entry and untouched by it, while its
 /// notification row still reads `<key>|reported`; a row that reads
 /// otherwise, a new key or none, ends the earlier pending close.
-pub fn retry_pending_closes(lanes: &[&Lane], pass: &Pass, hosts: &Hosts, out: &mut Produced) {
-    for lane in lanes {
-        let name = lane_name(lane);
-        let Some(pending) = pass.baseline.get(CLOSE_PENDING_ROW, &name) else {
-            continue;
-        };
-        let Some((row, key, _)) = pending_close(pending) else {
-            out.changes.push(clear(CLOSE_PENDING_ROW, &name));
-            continue;
-        };
-        let touched = out.changes.iter().any(|change| match change {
-            Change::Set { kind, identity, .. } | Change::Clear { kind, identity } => {
-                identity == &name && (kind == CLOSE_PENDING_ROW || kind == row)
-            }
-            Change::Pass { .. } => false,
-        });
-        if touched {
-            continue;
+pub(super) fn retry_pending_close(
+    lane: &Lane,
+    pass: &Pass,
+    hosts: &Hosts,
+    exit_key: Option<&str>,
+    out: &mut Produced,
+) -> Option<String> {
+    let name = lane_name(lane);
+    let pending = pass.baseline.get(CLOSE_PENDING_ROW, &name)?;
+    let Some((row, key, _)) = pending_close(pending) else {
+        out.changes.push(clear(CLOSE_PENDING_ROW, &name));
+        return None;
+    };
+    let touched = out.changes.iter().any(|change| match change {
+        Change::Set { kind, identity, .. } | Change::Clear { kind, identity } => {
+            identity == &name && (kind == CLOSE_PENDING_ROW || kind == row)
         }
-        if pass.baseline.get(row, &name) == Some(format!("{key}|reported").as_str()) {
-            close_finished(lane, pass, hosts, row, key, true, out);
-        } else {
-            out.changes.push(clear(CLOSE_PENDING_ROW, &name));
+        Change::Pass { .. } => false,
+    });
+    if touched {
+        return None;
+    }
+    if pass.baseline.get(row, &name) == Some(format!("{key}|reported").as_str()) {
+        if row == "lane-exited" && host_of(lane) != "local" && exit_key != Some(key) {
+            return None;
         }
+        close_finished(lane, pass, hosts, row, key, true, out)
+    } else {
+        out.changes.push(clear(CLOSE_PENDING_ROW, &name));
+        None
     }
 }
 

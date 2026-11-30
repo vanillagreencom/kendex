@@ -6049,6 +6049,16 @@ impl HostedWorld {
     fn host_log(&self) -> Vec<String> {
         self.log("lane-host.log")
     }
+
+    fn record_close_attempts(&self) {
+        write_executable(
+            &self.scripts.join(hosted::ORCH_RUNTIME),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+                self.scripts.join("close.log").display()
+            ),
+        );
+    }
 }
 
 /// How many closes of `item` the close verb carried to its transition: its
@@ -7230,12 +7240,8 @@ exec '{ssh}' "$@"
         lane_driver!(server, fleet, readers, driver);
         driver.scripts = world.scripts.clone();
         if close {
-            // The previous pass read the exited lane once.
-            driver.baseline.apply(Change::Set {
-                kind: "lane-exited".into(),
-                identity: "gh-1".into(),
-                value: String::new(),
-            });
+            let first = driver.pass(&fleet.read());
+            assert!(event_lines(&first).is_empty() && first.failed.is_none(), "{first:?}");
             let merged = clock::epoch_secs("2026-09-20T11:20:00Z").unwrap();
             driver.baseline.apply(Change::Set {
                 kind: "merged".into(),
@@ -8219,7 +8225,7 @@ fn a_finished_hosted_close_the_tracker_hold_deferred_is_retried_while_its_line_s
     let pane_key = format!("{} {pane}", server.pid);
     assert_eq!(
         driver.baseline.get("close-pending", "gh-1"),
-        Some(format!("lane-exited|{pane_key}").as_str())
+        Some(format!("lane-exited|{pane_key}|2026-09-20T11:00:00Z").as_str())
     );
     assert_eq!(closes(&fleet, "KEN-1"), 0);
 
@@ -13464,13 +13470,7 @@ fn a_failed_native_observation_blocks_a_hosted_exit_and_close() {
     )]);
     let state = fleet.read();
     let world = HostedWorld::new(dir.path(), &server, &fleet);
-    write_executable(
-        &world.scripts.join(hosted::ORCH_RUNTIME),
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
-            world.scripts.join("close.log").display()
-        ),
-    );
+    world.record_close_attempts();
     let plant = |handoff| {
         world.plant_host(&[
             ("capabilities", ok(VERB_LINE)),
@@ -13517,6 +13517,143 @@ fn a_failed_native_observation_blocks_a_hosted_exit_and_close() {
             events,
             [format!("EVENT lane-unreadable gh-4 cause={cause}")]
         );
+    }
+}
+
+/// A close marker the watch left after an unanswered close guards only the
+/// launch named in the marker. A sibling's healthy exit still closes.
+#[test]
+fn a_hosted_exit_survives_another_lanes_unanswered_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    let (world, host) = HostedWorld::ssh(dir.path(), &server, &fleet, &["KEN-4", "KEN-5"]);
+    let _sibling = host.lead("KEN-4", "claude");
+    drop(host.lead("KEN-5", "claude"));
+    fleet.set_lanes(
+        [("KEN-4", "gh-4"), ("KEN-5", "gh-5")]
+            .iter()
+            .map(|(item, window)| {
+                hosted_lane(
+                    dir.path(),
+                    item,
+                    window,
+                    host.lane_root(item).to_str().unwrap(),
+                )
+            })
+            .collect(),
+    );
+    lane_driver!(server, fleet, readers, driver);
+    driver.scripts = world.scripts.clone();
+    let marker = hosted::close_marker_path(
+        lanes::watch_state_dir(&driver.settings.claim_store),
+        "KEN-4",
+    );
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(
+        &marker,
+        json!({"item":"KEN-4", "reason":"exited-twice", "at":driver.now}).to_string(),
+    )
+    .unwrap();
+    let state = fleet.read();
+    let first = driver.pass(&state);
+    let second = driver.pass(&state);
+    for pass in [&first, &second] {
+        assert!(
+            pass.failed
+                .as_deref()
+                .is_some_and(|cause| cause.starts_with("lane-close-unconfirmed item=KEN-4 ")),
+            "{pass:?}"
+        );
+    }
+    assert!(event_lines(&first).is_empty(), "{first:?}");
+    assert_eq!(
+        event_lines(&second),
+        ["EVENT lane-exited gh-5", "EVENT lane-closed KEN-5"]
+    );
+    assert_eq!((closes(&fleet, "KEN-4"), closes(&fleet, "KEN-5")), (0, 1));
+    assert!(marker.exists());
+}
+
+/// Once the provider has supplied the first exit, a launch intent opened
+/// after the watch's first snapshot or an unreadable close prerequisite
+/// can invalidate the next reading. In either case, no close is sent.
+#[test]
+fn a_hosted_exit_requires_a_current_launch_and_a_readable_close_prerequisite() {
+    let outcomes = ["open launch", "changed attempt", "close prerequisite"].map(|case| {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let fleet = Fleet::new(&server);
+        let mut lane = hosted_lane(dir.path(), "KEN-4", "gh-4", "/remote/KEN-4");
+        lane["repo"] = json!("o/r");
+        fleet.set_lanes(vec![lane]);
+        let old = fleet.read();
+        let world = HostedWorld::new(dir.path(), &server, &fleet);
+        world.record_close_attempts();
+        let plant = |git| {
+            world.plant_host(&[
+                ("capabilities", ok(VERB_LINE)),
+                ("status --item KEN-4 --harness claude", ok("exited\n")),
+                ("cat --item KEN-4 /remote/KEN-4/.git", git),
+                ("list", ok("")),
+            ])
+        };
+        lane_driver!(server, fleet, readers, driver);
+        driver.scripts = world.scripts.clone();
+        plant(answer(2, ""));
+        assert!(lines(&driver.pass(&old)).is_empty());
+        let mut new = fleet.runner.fleet();
+        match case {
+            "open launch" => {
+                new["intents"] = json!([{
+                    "id": "launch-session:KEN-4:1-1", "op": "launch-session", "target": "KEN-4",
+                    "created_at": "2027-01-15T07:59:00Z", "outcome": "unconfirmed",
+                    "phase": {"phase": "preparing", "step": "host-exec", "at": provider(dir.path())}
+                }]);
+                fleet.runner.write_fleet(&new);
+            }
+            "changed attempt" => {
+                new["lanes"][0]["session_since"] = json!("2027-01-15T07:59:00Z");
+                fleet.runner.write_fleet(&new);
+            }
+            "close prerequisite" => {
+                driver.baseline.apply(Change::Set {
+                    kind: "merged".into(),
+                    identity: "KEN-4".into(),
+                    value: "o/r#7".into(),
+                });
+                // The handoff's empty listing accounts for its failed .git
+                // read. The close still needs readable worktree evidence.
+                plant(json!({"exit": 1, "stderr": "lane-host: ssh-failed\n"}));
+            }
+            _ => unreachable!(),
+        }
+        let pass = driver.pass(&old);
+        (
+            event_lines(&pass),
+            world.log("close.log").len(),
+            pass.failed,
+            driver.baseline.get("lane-exited", "gh-4").is_none(),
+        )
+    });
+    for ((events, closes, failed, streak_cleared), cause) in outcomes.iter().zip([
+        "launch-pending",
+        "attempt-changed",
+        "worktree-read-failed item=KEN-4 ",
+    ]) {
+        let prefix = format!("EVENT lane-unreadable gh-4 cause={cause}");
+        assert!(
+            events.len() == 1 && events[0].starts_with(&prefix) && *closes == 0 && *streak_cleared,
+            "{cause}: exit confirmation and its close must wait: {outcomes:?}"
+        );
+        if cause.starts_with("worktree-read-failed") {
+            assert!(
+                failed
+                    .as_deref()
+                    .is_some_and(|failed| failed.starts_with(cause)),
+                "{outcomes:?}"
+            );
+        }
     }
 }
 
