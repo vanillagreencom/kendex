@@ -33,7 +33,7 @@ fn a_notice_only_report_ends_with_its_outcome() {
 }
 
 #[test]
-fn pending_rows_keep_each_scopes_age_and_the_report_labels_the_oldest() {
+fn pending_rows_keep_each_scopes_age_in_verbose_and_the_report_labels_the_oldest() {
     let tmp = tempfile::tempdir().unwrap();
     let env = env_in(tmp.path());
     let scopes = [Scope::Global, project_scope(tmp.path())];
@@ -52,21 +52,27 @@ fn pending_rows_keep_each_scopes_age_and_the_report_labels_the_oldest() {
             .iter()
             .flat_map(|section| &section.items)
             .collect();
-        assert_eq!(items.len(), 2);
-        assert!(
-            items
-                .iter()
-                .all(|item| item.class == Class::Settling && item.fix.is_none())
-        );
-        assert!(items[0].text.contains("7h"));
-        assert!(items[1].text.contains("2h"));
+        let verbose = verbosity == Verbosity::Verbose;
+        if verbose {
+            assert_eq!(items.len(), 2);
+            assert!(
+                items
+                    .iter()
+                    .all(|item| item.class == Class::Settling && item.fix.is_none())
+            );
+            assert!(items[0].text.contains("7h"));
+            assert!(items[1].text.contains("2h"));
+        } else {
+            assert!(items.is_empty());
+        }
         assert_eq!(
             page.age.as_deref(),
             Some("(oldest package evaluation: 7h ago)")
         );
         assert!(page.next.is_none());
-        // Session consumers relay this outcome without adding their own count.
-        assert!(render_plain(&report, verbosity).ends_with("2 items pending evaluation.\n"));
+        let text = render_plain(&report, verbosity);
+        assert_eq!(text.contains("pending-fixture"), verbose, "{text}");
+        assert!(text.ends_with("2 items will be evaluated during the next refresh.\n"));
     }
 }
 

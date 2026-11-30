@@ -12,9 +12,8 @@ const NOT_FROM_HERE: &str = "(the main checkout's project: its refresh owner run
 /// How much of a report a reader asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verbosity {
-    /// What a person must act on or know: pending comparisons included,
-    /// no technical detail, and in the session report a count and
-    /// one example per section.
+    /// What a person must act on or know. Settling items appear in the
+    /// outcome count, and the session report shows one example per section.
     Default,
     /// Every line, each with its technical detail.
     Verbose,
@@ -97,11 +96,8 @@ fn next_action(report: &CheckReport) -> Option<Sentence> {
     })
 }
 
-/// A report as its complete rendering shows it: every item with the remedy
-/// it offers, then the evaluation age and the next step. The CLI draws an
-/// explicit check from this, and [`render_plain`] spells the session hook's
-/// bounded report off it, so the two cannot disagree about which item
-/// offers which command.
+/// The items, evaluation age and next step for the explicit check and the
+/// session hook's bounded report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
     pub sections: Vec<PageSection>,
@@ -110,6 +106,22 @@ pub struct Page {
     /// The refresh a reader runs next, or the pull from origin that has
     /// to come before it where a line names one.
     pub next: Option<Sentence>,
+}
+
+impl CheckReport {
+    /// The outcome counts settling items even when their rows are hidden.
+    pub fn settling_summary(&self) -> Option<String> {
+        let count = self
+            .sections
+            .iter()
+            .flat_map(|section| &section.lines)
+            .filter(|line| line.class == Class::Settling)
+            .count();
+        (count > 0).then(|| {
+            let noun = if count == 1 { "item" } else { "items" };
+            format!("{count} {noun} will be evaluated during the next refresh")
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,8 +191,6 @@ impl PageItem {
     }
 }
 
-/// Empty when nothing is left to show: no section, and no age or next step
-/// to go with none.
 pub fn page(report: &CheckReport, verbosity: Verbosity) -> Page {
     let verbose = verbosity == Verbosity::Verbose;
     let sections: Vec<PageSection> = report
@@ -191,6 +201,7 @@ pub fn page(report: &CheckReport, verbosity: Verbosity) -> Page {
             items: section
                 .lines
                 .iter()
+                .filter(|line| verbose || line.class != Class::Settling)
                 .map(|line| PageItem {
                     class: line.class,
                     text: line.text.clone(),
@@ -206,7 +217,13 @@ pub fn page(report: &CheckReport, verbosity: Verbosity) -> Page {
         })
         .filter(|section| !section.items.is_empty())
         .collect();
-    if sections.is_empty() {
+    // A report with hidden settling rows still has an evaluation age.
+    if sections.is_empty()
+        && report
+            .sections
+            .iter()
+            .all(|section| section.lines.is_empty())
+    {
         return Page {
             sections,
             age: None,
@@ -222,8 +239,8 @@ pub fn page(report: &CheckReport, verbosity: Verbosity) -> Page {
     }
 }
 
-/// One line saying how the check ended, over the items the page shows.
-fn outcome(page: &Page) -> String {
+/// One line saying how the check ended.
+fn outcome(page: &Page, settling: Option<String>) -> String {
     let items = || page.sections.iter().flat_map(|section| &section.items);
     let count = |class: &[Class]| items().filter(|item| class.contains(&item.class)).count();
     let items_word = |n: usize| match n {
@@ -232,7 +249,6 @@ fn outcome(page: &Page) -> String {
     };
     let attention = count(&[Class::Drift, Class::Unevaluated]);
     let unknown = count(&[Class::Unknown]);
-    let settling = count(&[Class::Settling]);
     let notices = count(&[Class::Notice]);
     let mut said = Vec::new();
     if attention > 0 {
@@ -245,9 +261,7 @@ fn outcome(page: &Page) -> String {
     if unknown > 0 {
         said.push(format!("kendex could not check {}", items_word(unknown)));
     }
-    if settling > 0 {
-        said.push(format!("{} pending evaluation", items_word(settling)));
-    }
+    said.extend(settling);
     if notices > 0 {
         let settings = page
             .sections
@@ -270,9 +284,9 @@ fn outcome(page: &Page) -> String {
 }
 
 /// The bounded plain-text rendering for the session-start hook. Empty when
-/// nothing is left to show. By default each section is its title with the
-/// item count, one example and how many more there are, then one outcome
-/// line and the next step where a line offers a refresh;
+/// nothing is left to show. By default each visible section has a title,
+/// count and one example. The outcome counts settling items and the next
+/// step appears where a line offers a refresh.
 /// [`Verbosity::Verbose`] lists every item with its
 /// technical detail. Every budget counts its own overflow line, and no line
 /// is cut mid-way: command arguments remain complete.
@@ -295,7 +309,8 @@ pub fn render_plain(report: &CheckReport, verbosity: Verbosity) -> String {
         }
     }
     let page = page(&report, verbosity);
-    if page.sections.is_empty() {
+    let settling = report.settling_summary();
+    if page.sections.is_empty() && settling.is_none() {
         return String::new();
     }
     let mut lines: Vec<String> = Vec::new();
@@ -324,7 +339,7 @@ pub fn render_plain(report: &CheckReport, verbosity: Verbosity) -> String {
         }
     }
     lines.extend(page.age.clone());
-    let tail: Vec<String> = std::iter::once(outcome(&page))
+    let tail: Vec<String> = std::iter::once(outcome(&page, settling))
         .chain(page.next.map(|next| next.to_string()))
         .collect();
 

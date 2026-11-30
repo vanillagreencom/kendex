@@ -218,7 +218,7 @@ fn outcome(status: CheckStatus) -> Status {
 /// Pending comparisons are counted separately from attention in every view.
 fn verdict(checked: &CheckReport, page: &Page, _verbosity: Verbosity) -> Option<(Status, String)> {
     let all = || page.sections.iter().flat_map(|section| &section.items);
-    let settling = all().filter(|item| item.class == Class::Settling).count();
+    let settling = checked.settling_summary();
     let notices = all().any(|item| item.class == Class::Notice);
     let notice_text = if page
         .sections
@@ -229,21 +229,17 @@ fn verdict(checked: &CheckReport, page: &Page, _verbosity: Verbosity) -> Option<
     } else {
         "external command notices are listed above"
     };
-    let pending = format!(
-        "{settling} item{} pending evaluation",
-        if settling == 1 { "" } else { "s" }
-    );
     let items: Vec<_> = all()
         .filter(|item| !matches!(item.class, Class::Settling | Class::Notice))
         .collect();
     if items.is_empty() {
-        return Some(if settling > 0 {
+        return Some(if let Some(settling) = settling {
             (
                 Status::Notice,
                 if notices {
-                    format!("{pending}; {notice_text}")
+                    format!("{settling}; {notice_text}")
                 } else {
-                    pending
+                    settling
                 },
             )
         } else if notices {
@@ -272,8 +268,8 @@ fn verdict(checked: &CheckReport, page: &Page, _verbosity: Verbosity) -> Option<
             false => " — see the lines above",
         }
     );
-    let text = if settling > 0 {
-        format!("{text}; {pending}")
+    let text = if let Some(settling) = settling {
+        format!("{text}; {settling}")
     } else {
         text
     };

@@ -363,16 +363,24 @@ fn the_verdict_counts_the_rows_it_closes() {
     );
 }
 
-/// A pending-only report stays visible and closes with a notice in both
-/// renderings. Command notices cannot hide that pending result.
+/// Scheduled evaluations have one notice at default verbosity. The verbose
+/// report keeps the package names, and attention counts exclude them.
 #[test]
 fn a_check_left_waiting_on_the_refresh_never_claims_all_clear() {
+    let names = ["pending-hook", "pending-skill"];
+    let mut pending = names.map(|name| {
+        line(
+            Class::Settling,
+            &format!(
+                "{name}: source changed since evaluation; comparison pending; refresh requested"
+            ),
+            None,
+        )
+    });
+    pending[0].detail = Some("previous evaluation details".to_owned());
     let mut waiting = CheckReport {
         status: CheckStatus::Drift,
-        sections: vec![section(
-            "source comparison needed",
-            vec![line(Class::Settling, "pending-fixture", None)],
-        )],
+        sections: vec![section("source comparison needed", pending.into())],
         snapshot_age_secs: None,
         ..clean()
     };
@@ -384,35 +392,57 @@ fn a_check_left_waiting_on_the_refresh_never_claims_all_clear() {
             ));
         }
         for verbosity in [Verbosity::Default, Verbosity::Verbose] {
-            let page = page(&waiting, verbosity);
-            assert_eq!(page.sections[0].items[0].class, Class::Settling);
             assert_eq!(
-                super::section_status(&page.sections[0]),
-                crate::ui::Status::Notice
-            );
-            assert_eq!(
-                verdict(&waiting, &page, verbosity).map(|(status, _)| status),
+                verdict(&waiting, &page(&waiting, verbosity), verbosity).map(|(status, _)| status),
                 Some(crate::ui::Status::Notice)
             );
-            for style in [plain(), rich(100)] {
-                let drawn = screen(&style, &waiting, &[Span::Command("here")], verbosity);
-                assert!(!drawn.report.is_empty());
-                assert!(!drawn.verdict.is_empty());
+            let drawn = screen(&plain(), &waiting, &[Span::Command("here")], verbosity);
+            let verbose = verbosity == Verbosity::Verbose;
+            let body = drawn.report.join("\n");
+            for name in names {
+                assert_eq!(body.contains(name), verbose, "{body}");
             }
+            assert_eq!(
+                body.contains("previous evaluation details"),
+                verbose,
+                "{body}"
+            );
+            if !notices && !verbose {
+                assert!(drawn.report.is_empty(), "{body}");
+            }
+            let expected = if notices {
+                "2 items will be evaluated during the next refresh; external command notices are listed above"
+            } else {
+                "2 items will be evaluated during the next refresh"
+            };
+            assert_eq!(drawn.verdict, [expected]);
         }
     }
-    waiting.sections.push(section(
-        "stale",
-        vec![line(Class::Drift, "drift-fixture", None)],
-    ));
+    waiting.sections[0]
+        .lines
+        .push(line(Class::Unevaluated, "unevaluated-fixture", None));
     assert_eq!(
         verdict(
             &waiting,
             &page(&waiting, Verbosity::Default),
             Verbosity::Default
-        )
-        .map(|(status, _)| status),
-        Some(crate::ui::Status::Decision)
+        ),
+        Some((
+            crate::ui::Status::Decision,
+            "1 item needs attention — see the lines above; 2 items will be evaluated during the next refresh".to_owned(),
+        ))
+    );
+    let drawn = screen(
+        &plain(),
+        &waiting,
+        &[Span::Command("here")],
+        Verbosity::Default,
+    );
+    assert!(
+        drawn
+            .report
+            .iter()
+            .any(|line| line.contains("unevaluated-fixture"))
     );
     waiting.status = CheckStatus::Unknown;
     waiting.sections.push(section(
