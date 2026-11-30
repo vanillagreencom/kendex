@@ -159,6 +159,15 @@ const lifecycleRows: Array<{
 			},
 			messages: [{ errorMessage: "OpenAI API error (429): Rate limit reached", role: "assistant", stopReason: "error" }],
 		},
+		// Pi's openai-codex provider ends on a 429 with these texts, which carry no status.
+		...[
+			"You have hit your ChatGPT usage limit (plus plan). Try again in ~42 min.",
+			"Server requested 3600s retry delay (max: 60s)",
+		].map((errorMessage) => ({
+			name: `openai-codex terminal 429 "${errorMessage}"`,
+			hint: ({ controller, ctx }: Harness) => controller.noteProviderResponse({ headers: { "retry-after": "60" }, status: 429 }, ctx),
+			messages: [{ errorMessage, role: "assistant", stopReason: "error" }],
+		})),
 		{
 			name: "message_end text",
 			hint: ({ controller, ctx }: Harness) => controller.noteMessageEnd({ message: { errorMessage: "You're out of extra usage. Try again in 60 seconds", role: "assistant", stopReason: "error" } }, ctx),
@@ -221,6 +230,11 @@ const lifecycleRows: Array<{
 			name: "retry ending in HTTP 400 after a 429",
 			laterStatuses: [400],
 			final: { errorMessage: "OpenAI API error (400): Unsupported parameter", role: "assistant", stopReason: "error" },
+		},
+		{
+			name: "retry failing with no response after a 429",
+			laterStatuses: [],
+			final: { errorMessage: "fetch failed", role: "assistant", stopReason: "error" },
 		},
 	].map(({ name, laterStatuses, final }) => ({
 		name: `${name} schedules no continuation`,

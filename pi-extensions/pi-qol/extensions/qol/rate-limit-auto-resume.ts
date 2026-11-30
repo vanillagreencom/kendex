@@ -11,6 +11,10 @@ const MAX_TIMER_DELAY_MS = 2_147_000_000;
 const DEFAULT_BUFFER_SECONDS = 10;
 const DEFAULT_MAX_DELAY_MINUTES = 24 * 60;
 const RATE_LIMIT_TOKEN = "[rate-limit]";
+// Pi's openai-codex provider ends a run on a 429 with text that carries no status:
+// openai-codex-responses.js `parseErrorResponse` replaces a 429 body with this usage-limit
+// copy, and `validateRetryDelayMs` refuses a retry-after above its cap with this message.
+const CODEX_TERMINAL_429_TEXT = /\bYou have hit your ChatGPT usage limit\b|\bServer requested \d+s retry delay \(max: \d+s\)/;
 
 interface RateLimitTimer {
 	unref?: () => void;
@@ -23,6 +27,7 @@ export interface RateLimitClock {
 }
 
 export interface RateLimitHint {
+	fromProviderResponse?: boolean;
 	message?: string;
 	model?: string;
 	observedAt: number;
@@ -389,7 +394,15 @@ export function createRateLimitAutoResumeController(pi: ExtensionAPI, clock: Rat
 			}
 			const stoppedOnHint = !assistant || assistant?.stopReason === "error";
 			if (!textShowsRateLimit && !stoppedOnHint) return false;
-			return latestHint ? scheduleFromHint(latestHint, ctx) : false;
+			if (!latestHint) return false;
+			// Pi emits no event before a retried attempt, so an attempt that fails with no response,
+			// such as a dropped connection, leaves the earlier 429 stored. That 429 counts only
+			// when the run's terminal error is the 429 itself.
+			if (latestHint.fromProviderResponse && !CODEX_TERMINAL_429_TEXT.test(text)) {
+				latestHint = undefined;
+				return false;
+			}
+			return scheduleFromHint(latestHint, ctx);
 		},
 		noteMessageEnd(event: any, _ctx: ExtensionContext): void {
 			const message = event?.message;
@@ -416,6 +429,7 @@ export function createRateLimitAutoResumeController(pi: ExtensionAPI, clock: Rat
 			}
 			const reset = extractResetAtFromHeaders(event?.headers, clock.now());
 			noteHint({
+				fromProviderResponse: true,
 				model: stringValue(event?.model?.id) ?? stringValue(event?.model),
 				provider: stringValue(event?.provider?.id) ?? stringValue(event?.provider),
 				reason: "HTTP 429",
