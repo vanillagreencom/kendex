@@ -2095,9 +2095,9 @@ mod tests {
                     let renewed = query(after);
                     let record = renewed.key.read(&renewed.key.path(&usage_dir));
                     assert!(
-                        !record
+                        record
                             .as_ref()
-                            .is_some_and(|r| cache::refusal(r, "usage", now).is_some()),
+                            .is_none_or(|r| cache::refusal(r, "usage", now).is_none()),
                         "{case}"
                     );
                     refused_answer(
