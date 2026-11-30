@@ -1,14 +1,11 @@
-//! Live-effect process tests of the controller lifetimes, each driven
+//! Live-effect process tests of the controller lifetimes, normally driven
 //! through the `orch-runtime` executable against a private tmux server and
 //! a stub harness: a self-succession started from the predecessor's own
 //! pane and completed by the detached job, the succession rows, death
 //! recovery with and without a recorded identity, the walled and off
 //! refusals and the explicit stop, the first launch and the adoption. The
-//! runtime's waits run on its own clock in the op and the job, so a row
-//! reaches none of them: every wait here is a bounded poll of a child's own
-//! signal, its bound the suite's (`SETTLE`, which the op's claim wait is
-//! given too), and a stub a short bound must find ready is read through a
-//! gate on its exec, never raced.
+//! subprocess rows poll a child's own signal within `SETTLE`. The live
+//! unanswered-brief row drives the same effect with an injected clock.
 #![allow(
     clippy::disallowed_methods,
     reason = "the process tests hold owned children and a private tmux server and wait on real time for them"
@@ -470,6 +467,136 @@ fn a_succession_retires_only_after_the_runner_answers_its_recorded_brief() {
     );
     assert_eq!(runner.fleet()["controller"]["generation"], 4);
     assert_eq!(intent["phase"]["phase"], "identity-read");
+}
+
+#[test]
+fn a_live_transfer_with_a_delivered_brief_and_no_answer_keeps_the_predecessor() {
+    use std::time::SystemTime;
+
+    use agent_runtime::controller::transition::Request;
+    use agent_runtime::{clock, controller, effects, journal, settings};
+
+    // The launch uses ordinary time until the native transcript proves
+    // delivery. Only a sleep in the production wait can advance the clock
+    // past the response bound.
+    struct AnswerClock<'a> {
+        runner: &'a Runner,
+        offset: std::sync::Mutex<Duration>,
+    }
+    impl clock::Clock for AnswerClock<'_> {
+        fn now(&self) -> Instant {
+            clock::SystemClock.now() + *self.offset.lock().unwrap()
+        }
+        fn wall(&self) -> SystemTime {
+            clock::SystemClock.wall() + *self.offset.lock().unwrap()
+        }
+        fn sleep(&self, duration: Duration) {
+            let root = self.runner.state_dir();
+            if self.runner.stub_turns(root, root) == ["HANDOFF"] {
+                *self.offset.lock().unwrap() += secs(120);
+            } else {
+                clock::SystemClock.sleep(duration);
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let root = runner.state_dir();
+    let predecessor = Owned::sleep();
+    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+    std::fs::write(root.join(".stub-withhold-answer"), "").unwrap();
+    let brief = root.join("brief");
+    std::fs::write(&brief, "HANDOFF\n").unwrap();
+    let mut request = transfer_request(&server, root);
+    request["brief_file"] = json!(brief);
+    let Request::RequestTransfer(transfer) = serde_json::from_value::<Request>(request).unwrap()
+    else {
+        panic!("a transfer request");
+    };
+    let env = journal::Env::system().unwrap();
+    let path = root.join(agent_runtime::record::FLEET_FILE_NAME);
+    let policy = agent_runtime::record::Locking::FLOCK;
+    let controller::transition::Report::RequestTransfer(persisted) = controller::transition::apply(
+        &path,
+        &controller::transition::Request::RequestTransfer(transfer.clone()),
+        &env,
+        policy,
+    )
+    .unwrap() else {
+        panic!("a transfer report");
+    };
+    let journal::Effect::Persisted { intent } = persisted.effect else {
+        panic!("a new transfer");
+    };
+    let keys = settings::Keys {
+        read: &[],
+        load: &[],
+    };
+    let defaults = settings::layered(root, &[], false, &keys).unwrap();
+    let mut engine = settings::EngineSettings::read(&defaults);
+    engine.tmux_session = Some(server.session.clone());
+    engine.account_state = settings::Judged::of("account-state", Ok(root.join("account-state")));
+    engine.harness_binaries = settings::Judged::of(
+        "harness-binaries",
+        Ok([(
+            agent_runtime::harness::Harness::Claude,
+            stub("stub-confirm"),
+        )]
+        .into()),
+    );
+    let config = controller::effect::Settings {
+        engine: &engine,
+        launch: &settings::LaunchSettings::read(&defaults),
+        controller: &settings::ControllerSettings::read(&defaults),
+        inherited: effects::prepare::Inherited {
+            copilot_home: None,
+            pi_root: None,
+            setups: &[],
+        },
+        opener: |_, _| effects::prepare::OpenerEnv::default(),
+        opener_session: |_| Ok(None),
+    };
+    let clock = AnswerClock {
+        runner: &runner,
+        offset: std::sync::Mutex::new(Duration::ZERO),
+    };
+    let run = controller::effect::Run {
+        engine: effects::Run {
+            speaker: "agent-runtime",
+            path: &path,
+            settings: &engine,
+            state_dir: root.to_path_buf(),
+            close_grace: settings::Judged::of("close-grace", Ok(secs(1))),
+            reach: effects::Reach {
+                mail_program: lane_mail().to_path_buf(),
+                mail_root: root.to_path_buf(),
+                socket: Some(server.socket.clone()),
+            },
+            env: &env,
+            locking: policy,
+            clock: &clock,
+            outcome_arm: controller::transition::outcome_arm,
+            job_words: |_, _| unreachable!("the effect runs in this test"),
+        },
+        settings: &config,
+        companion: |_| unreachable!("the transfer starts no watch"),
+    };
+    let outcome = controller::effect::transfer_effect(&run, &intent.id, &transfer).unwrap();
+    let result = effects::apply_outcome(&run.engine, outcome).unwrap();
+    assert_eq!(
+        result.intent.outcome,
+        agent_runtime::protocol::Outcome::Failed
+    );
+    assert_eq!(
+        result.intent.observation.unwrap()["cause"],
+        "answer-unrecorded"
+    );
+    assert_eq!(runner.stub_turns(root, root), ["HANDOFF"]);
+    assert!(live(predecessor.pid()));
+    assert_eq!(runner.fleet()["controller"]["generation"], 3);
+    assert!(runner.fleet()["controller"]["unproved"].is_null());
 }
 
 /// The record's `unproved` entries with each one's `at` stamp read as a
@@ -4321,61 +4448,122 @@ fn a_crash_before_the_retired_write_never_publishes_over_an_unread_window() {
 }
 
 #[test]
-fn a_retired_transfer_closes_a_runner_that_records_a_native_first_turn_failure() {
-    for (failed_row, note, cause) in [
+fn a_retired_transfer_preserves_the_only_recovery_pane_when_its_runner_never_answers() {
+    let pi_brief = r#"{"type":"message","id":"brief-turn","message":{"role":"user","content":[{"type":"text","text":"HANDOFF"}]}}"#;
+    let claude_brief = r#"{"type":"user","message":{"role":"user","content":"HANDOFF"}}"#;
+    let codex_brief = r#"{"type":"event_msg","payload":{"type":"item_completed","turn_id":"brief-turn","item":{"type":"UserMessage","content":[{"type":"text","text":"HANDOFF"}]}}}"#;
+    let cases = [
         (
+            "pi",
+            pi_brief,
             include_str!("../../../agent-runtime/tests/rust/fixtures/stops/pi-auth.jsonl"),
+            None,
             "successor-not-signed-in",
             "auth-wall",
+            true,
         ),
         (
+            "pi",
+            pi_brief,
             include_str!("../../../agent-runtime/tests/rust/fixtures/stops/pi-overload.jsonl"),
-            "successor-not-up",
-            "first-turn-failed",
+            None,
+            "brief-unconfirmed",
+            "answer-unrecorded",
+            false,
         ),
-    ] {
+        (
+            "claude",
+            claude_brief,
+            r#"{"type":"assistant","isApiErrorMessage":true,"message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: 529 Overloaded"}]}}"#,
+            None,
+            "successor-turn-failed",
+            "first-turn-failed",
+            false,
+        ),
+        (
+            "claude",
+            claude_brief,
+            "",
+            Some("You've hit your weekly limit · resets Dec 2 at 8am"),
+            "successor-not-up",
+            "usage-wall",
+            true,
+        ),
+        (
+            "codex",
+            codex_brief,
+            r#"{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"brief-turn","reason":"interrupted"}}"#,
+            None,
+            "successor-turn-failed",
+            "turn-aborted",
+            false,
+        ),
+    ];
+    for (harness, prompt, failed_row, banner, note, cause, held) in cases {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
+        let bootstrap = server.panes().into_iter().next().unwrap();
         let mut runner = suite_runner(&server, "stub-confirm");
         runner.init_fleet();
         let root = runner.state_dir().to_path_buf();
-        let program = fixtures().join("stub-record/pi");
+        let program = if banner.is_some() {
+            stub("stub-unsigned")
+        } else {
+            fixtures().join("stub-record").join(harness)
+        };
         let pane = server.open_window("successor", &root, &format!("exec '{}'", program.display()));
-        let identity = await_named(&server, &pane, "pi");
+        let identity = await_named(&server, &pane, harness);
+        let claude = if harness == "claude" {
+            program.clone()
+        } else {
+            stub("stub-confirm")
+        };
         runner.env.push((
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
             format!(
-                "claude={},pi={}",
-                stub("stub-confirm").display(),
-                program.display()
+                "claude={},codex={},pi={}",
+                claude.display(),
+                fixtures().join("stub-record/codex").display(),
+                fixtures().join("stub-record/pi").display()
             ),
         ));
+        if let Some(banner) = banner {
+            std::fs::write(root.join(".stub-auth-banner"), format!("{banner}\n")).unwrap();
+            server.send_line(&pane, "HANDOFF");
+            wait_until("the stub drew its terminal wall", SETTLE, || {
+                let server_id = agent_runtime::host::server(&server.socket).unwrap();
+                let agent_runtime::reading::Reading::Live(fields) =
+                    agent_runtime::host::pane_fields(&server_id, &pane)
+                else {
+                    return false;
+                };
+                agent_runtime::host::capture(&fields.pane)
+                    .is_ok_and(|screen| screen.contains("weekly limit"))
+            });
+        }
         let brief = root.join("brief");
-        let transcript = root.join("pi-session.jsonl");
+        let transcript = root.join("native-session.jsonl");
         std::fs::write(&brief, "HANDOFF\n").unwrap();
-        let mut failure: Value = serde_json::from_str(failed_row).unwrap();
-        failure["parentId"] = json!("brief-turn");
-        std::fs::write(
-            &transcript,
-            format!(
-                "{}\n{failure}\n",
-                json!({"type": "message", "id": "brief-turn", "message": {
-                    "role": "user", "content": [{"type": "text", "text": "HANDOFF"}],
-                }}),
-            ),
-        )
-        .unwrap();
+        std::fs::write(&transcript, format!("{prompt}\n{failed_row}\n")).unwrap();
         let prior = server.open_kept_dead("predecessor", &root);
+        let out = tmux(&server.socket, &["kill-pane", "-t", &bootstrap]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(server.panes().len(), 2);
         let mut fleet = runner.fleet();
+        fleet.as_object_mut().unwrap().remove("tmux");
         fleet["controller"] = record_on(&server, &root, &prior, None);
         let mut proposed = pending(&root);
-        proposed["harness"] = json!("pi");
-        proposed["model"] = json!("pi-claude/claude-sonnet-4-5");
+        proposed["harness"] = json!(harness);
+        proposed["model"] = json!(match harness {
+            "pi" => "pi-claude/claude-sonnet-4-5",
+            "codex" => "gpt-6.1-sol",
+            _ => "opus",
+        });
         fleet["controller"]["pending"] = proposed;
         let mut opened = phase("delivered", &server, &pane, now_ms(), Some(&brief));
         opened["identity"] = json!(identity);
         opened["turns_before"] = json!(0);
-        opened["session"] = json!({"session_id": "pi-session", "file": transcript});
+        opened["session"] = json!({"session_id": "native-session", "file": transcript});
         let mut intent = transfer_intent(Some(opened), None);
         intent["cause"] = json!("dead");
         intent["obligations"] = json!({
@@ -4387,18 +4575,38 @@ fn a_retired_transfer_closes_a_runner_that_records_a_native_first_turn_failure()
         });
         fleet["intents"] = json!([intent]);
         runner.write_fleet(&fleet);
+        if cause == "answer-unrecorded" {
+            let pending = runner.reconcile_one();
+            assert_eq!(pending["intent"]["outcome"], "unconfirmed", "{pending}");
+            let until = pending["intent"]["observation"]["brief_wait"]["until_ms"]
+                .as_u64()
+                .unwrap();
+            assert_eq!(
+                pending["intent"]["observation"]["brief_wait"]["answering"],
+                true
+            );
+            let pending = runner.reconcile_one();
+            assert_eq!(
+                pending["intent"]["observation"]["brief_wait"]["until_ms"],
+                until
+            );
+            assert!(live(identity.pid));
+            // Restart with the same persisted deadline already elapsed.
+            let mut fleet = runner.fleet();
+            fleet["intents"][0]["observation"]["brief_wait"]["until_ms"] = json!(1);
+            runner.write_fleet(&fleet);
+        }
         let report = runner.reconcile_one();
         assert_eq!(report["intent"]["outcome"], "failed", "{report}");
         assert_eq!(report["intent"]["observation"]["note"], note, "{report}");
         assert_eq!(report["intent"]["observation"]["cause"], cause, "{report}");
         assert_eq!(report["intent"]["observation"]["retired"], true, "{report}");
-        assert!(!server.panes().contains(&pane), "{report}");
+        assert_eq!(server.panes(), [prior.clone()], "{report}");
+        // Closing the sole pane would respawn its original command in place.
+        assert!(server.pane_dead(&prior), "{report}");
         assert!(!live(identity.pid), "{report}");
-        assert_eq!(
-            runner.fleet()["controller"]["unproved"][0]["account"],
-            json!(root)
-        );
-        assert_eq!(runner.fleet()["controller"]["unproved"][0]["note"], note);
+        let account = runner.fleet()["controller"]["unproved"][0]["account"].clone();
+        assert_eq!(account, if held { json!(root) } else { Value::Null });
 
         let replacement = root.join("replacement");
         plant_credential(&replacement);
@@ -4406,11 +4614,19 @@ fn a_retired_transfer_closes_a_runner_that_records_a_native_first_turn_failure()
         let mut request = request_for(&record, &root, "dead");
         request["successor"]["account"] = json!(replacement);
         request["successor"]["home"] = json!(replacement);
-        let started = runner.transfer_started(&request);
+        let binaries = format!("claude={}", stub("stub-confirm").display());
+        let started = runner.transfer_started_env(
+            &request,
+            &[
+                ("AGENT_RUNTIME_TMUX_SESSION", ""),
+                ("AGENT_RUNTIME_HARNESS_BINARIES", &binaries),
+            ],
+        );
         let intent = runner.wait_intent_settled(started["intent"].as_str().unwrap(), SETTLE);
         assert_eq!(intent["outcome"], "confirmed", "{intent}");
         assert_eq!(runner.fleet()["controller"]["generation"], 4);
         assert_eq!(runner.fleet()["controller"]["account"], json!(replacement));
+        assert!(!server.panes().contains(&prior));
     }
 }
 

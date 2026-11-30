@@ -709,6 +709,7 @@ pub(crate) enum BriefProgress {
     Delivered,
     Answered,
     Failed(Failure),
+    Ended { reason: &'static str },
 }
 
 /// A reply belongs to the matched brief after the recorded cursor and
@@ -746,11 +747,10 @@ pub(crate) fn brief_progress(
                 turn = turn_key(row);
             }
         } else if matched && lead_row(harness, row) {
+            let event = turn_lifecycle(harness, row);
             // Raw Codex output has no turn id. A new task starts a new
             // turn even if its user item is still being written.
-            if harness == Harness::Codex
-                && row.pointer("/payload/type").and_then(Value::as_str) == Some("task_started")
-            {
+            if matches!(event, Some(TurnLifecycle::Started)) {
                 matched = false;
                 return false;
             }
@@ -762,9 +762,22 @@ pub(crate) fn brief_progress(
             {
                 return false;
             }
-            if let Some(failure) = turn_end(harness, row).flatten() {
-                progress = BriefProgress::Failed(failure);
-                return true;
+            match event {
+                Some(TurnLifecycle::Completed(Some(failure))) => {
+                    progress = BriefProgress::Failed(failure);
+                    return true;
+                }
+                Some(TurnLifecycle::Completed(None) | TurnLifecycle::Aborted) => {
+                    let reason = if matches!(event, Some(TurnLifecycle::Aborted)) {
+                        "turn-aborted"
+                    } else {
+                        "turn-ended-without-answer"
+                    };
+                    progress = BriefProgress::Ended { reason };
+                    return true;
+                }
+                Some(TurnLifecycle::Retrying) => return false,
+                Some(TurnLifecycle::Started) | None => {}
             }
             if model_answer(harness, row) {
                 progress = BriefProgress::Answered;
@@ -817,8 +830,7 @@ fn model_answer(harness: Harness, row: &Value) -> bool {
     // Claude can write a synthetic API error with the shape of a reply.
     // Pi, Codex and Copilot failures are read first by the caller.
     if harness == Harness::Claude
-        && (row.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true)
-            || row.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>"))
+        && row.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>")
     {
         return false;
     }
@@ -869,9 +881,9 @@ pub struct Failure {
 /// How the last turn in a Codex rollout or a Copilot `events.jsonl` ended:
 /// `Live(Some)` on a failure, `Live(None)` for a turn that ended otherwise,
 /// is still running or never began. `file` names a Copilot session by any
-/// file in its directory, as [`user_texts_after`] takes it. Claude Code and
-/// Pi write their failure as a hook row instead, so their records are
-/// refused, never read as holding none.
+/// file in its directory, as [`user_texts_after`] takes it. This watch
+/// reader supports Codex and Copilot only. Succession also reads scoped
+/// Claude Code and Pi failure evidence through [`brief_progress`].
 ///
 /// - Codex: an `event_msg` `task_complete` whose `error` carries
 ///   `codex_error_info` and `message`; a `task_started` opens the next turn.
@@ -882,7 +894,7 @@ pub fn last_failure(harness: Harness, file: &Path) -> Reading<Option<Failure>> {
     let (rows_file, marks): (PathBuf, &[&str]) = match harness {
         Harness::Codex => (
             file.to_path_buf(),
-            &["\"task_started\"", "\"task_complete\""],
+            &["\"task_started\"", "\"task_complete\"", "\"turn_aborted\""],
         ),
         Harness::Copilot => (
             file.with_file_name("events.jsonl"),
@@ -924,8 +936,10 @@ pub fn last_failure(harness: Harness, file: &Path) -> Reading<Option<Failure>> {
         if !lead_row(harness, &row) {
             continue;
         }
-        if let Some(end) = turn_end(harness, &row) {
-            last = end;
+        match turn_lifecycle(harness, &row) {
+            Some(TurnLifecycle::Completed(failure)) => last = failure,
+            Some(TurnLifecycle::Started | TurnLifecycle::Aborted) => last = None,
+            Some(TurnLifecycle::Retrying) | None => {}
         }
     }
     Reading::Live(last)
@@ -944,9 +958,14 @@ fn codex_error_word(info: Option<&Value>) -> Option<String> {
     }
 }
 
-/// A row that opens a turn (`Some(None)`) or ends one on a failure
-/// (`Some(Some)`); `None` for a row that does neither.
-fn turn_end(harness: Harness, row: &Value) -> Option<Option<Failure>> {
+enum TurnLifecycle {
+    Started,
+    Completed(Option<Failure>),
+    Aborted,
+    Retrying,
+}
+
+fn turn_lifecycle(harness: Harness, row: &Value) -> Option<TurnLifecycle> {
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
     let at = text(row.get("timestamp"))
         .and_then(|stamp| stamp.parse::<jiff::Timestamp>().ok())
@@ -958,28 +977,29 @@ fn turn_end(harness: Harness, row: &Value) -> Option<Option<Failure>> {
             }
             let payload = row.get("payload")?;
             match payload.get("type")?.as_str()? {
-                "task_started" => Some(None),
-                "task_complete" => {
-                    Some(
-                        payload
-                            .get("error")
-                            .filter(|e| !e.is_null())
-                            .map(|e| Failure {
-                                error: codex_error_word(e.get("codex_error_info")),
-                                status: None,
-                                message: text(e.get("message")).unwrap_or_default(),
-                                at,
-                            }),
-                    )
-                }
+                "task_started" => Some(TurnLifecycle::Started),
+                // Codex 0.172.0 flushes this terminal event after regular
+                // items (core/src/tasks/mod.rs and rollout/src/policy.rs).
+                "turn_aborted" => Some(TurnLifecycle::Aborted),
+                "task_complete" => Some(TurnLifecycle::Completed(
+                    payload
+                        .get("error")
+                        .filter(|e| !e.is_null())
+                        .map(|e| Failure {
+                            error: codex_error_word(e.get("codex_error_info")),
+                            status: None,
+                            message: text(e.get("message")).unwrap_or_default(),
+                            at,
+                        }),
+                )),
                 _ => None,
             }
         }
         Harness::Copilot => match row.get("type")?.as_str()? {
-            "user.message" => Some(None),
+            "user.message" => Some(TurnLifecycle::Started),
             "session.error" => {
                 let data = row.get("data")?;
-                Some(Some(Failure {
+                Some(TurnLifecycle::Completed(Some(Failure {
                     error: text(data.get("errorType")),
                     status: data
                         .get("statusCode")
@@ -987,7 +1007,7 @@ fn turn_end(harness: Harness, row: &Value) -> Option<Option<Failure>> {
                         .and_then(|code| u16::try_from(code).ok()),
                     message: text(data.get("message")).unwrap_or_default(),
                     at,
-                }))
+                })))
             }
             _ => None,
         },
@@ -998,16 +1018,35 @@ fn turn_end(harness: Harness, row: &Value) -> Option<Option<Failure>> {
                 return None;
             }
             let error = row.pointer("/message/stopReason")?.as_str()?;
-            matches!(error, "error" | "aborted").then(|| {
-                Some(Failure {
-                    error: Some(error.to_owned()),
-                    message: text(row.pointer("/message/errorMessage")).unwrap_or_default(),
-                    status: None,
-                    at,
-                })
-            })
+            let message = text(row.pointer("/message/errorMessage")).unwrap_or_default();
+            match error {
+                "aborted" => Some(TurnLifecycle::Aborted),
+                // Pi 1.7.0's agent-session.ts can retry a provider error
+                // after writing it to the transcript.
+                // The released auth fixture is terminal; a provider error
+                // can still be followed by the model's answer.
+                "error" if crate::stop::pi_wall(&message).is_some() => {
+                    Some(TurnLifecycle::Completed(Some(Failure {
+                        error: Some(error.to_owned()),
+                        message,
+                        status: None,
+                        at,
+                    })))
+                }
+                "error" => Some(TurnLifecycle::Retrying),
+                _ => None,
+            }
         }
-        Harness::Claude => None,
+        Harness::Claude => (row.get("type").and_then(Value::as_str) == Some("assistant")
+            && row.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true))
+        .then(|| {
+            TurnLifecycle::Completed(Some(Failure {
+                error: text(row.get("error")),
+                message: content_text(row.pointer("/message/content"), "text"),
+                status: None,
+                at,
+            }))
+        }),
     }
 }
 
@@ -2219,7 +2258,7 @@ mod tests {
             (
                 Harness::Claude,
                 r#"{"type":"user","message":{"role":"user","content":"brief"}}"#,
-                r#"{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error"}]}}"#,
+                r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Synthetic prefill"}]}}"#,
                 r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"call","name":"Read"}]}}"#,
             ),
             (
@@ -2249,7 +2288,7 @@ mod tests {
             (
                 Harness::Pi,
                 r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"brief"}]}}"#,
-                r#"{"type":"message","message":{"role":"toolResult","content":[{"type":"text","text":"Result"}]}}"#,
+                include_str!("../../tests/rust/fixtures/stops/pi-overload.jsonl").trim(),
                 r#"{"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Ready."}]}}"#,
             ),
         ];

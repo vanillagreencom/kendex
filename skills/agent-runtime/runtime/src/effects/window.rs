@@ -61,10 +61,20 @@ pub enum Polled {
 /// the verify bound, the last screen reading, and the refusal where seen.
 pub enum TurnConfirm {
     Recorded,
-    TurnFailed { kind: Option<Kind> },
+    TurnFailed {
+        kind: Option<Kind>,
+        reason: &'static str,
+    },
     PaneGone,
-    PaneUnobservable { cause: String },
-    Unconfirmed { observation: Value },
+    PaneUnobservable {
+        cause: String,
+    },
+    Pending {
+        observation: Value,
+    },
+    Unconfirmed {
+        observation: Value,
+    },
 }
 
 /// How long a refused submit stands before Enter is pressed again, and how
@@ -76,6 +86,14 @@ const RESUBMITS: u32 = 5;
 struct BriefDeadline {
     delivery: Instant,
     answer: Option<Instant>,
+}
+
+enum BriefWait<'a> {
+    Poll(Option<Duration>),
+    Observe {
+        answer: Duration,
+        previous: Option<&'a Value>,
+    },
 }
 
 impl BriefDeadline {
@@ -620,6 +638,52 @@ impl Operation<'_> {
         brief: &str,
         answer_wait: Option<Duration>,
     ) -> Result<TurnConfirm> {
+        self.check_brief(
+            harness,
+            pane,
+            file,
+            turns_before,
+            brief,
+            BriefWait::Poll(answer_wait),
+        )
+    }
+
+    /// One read for a reconcile. Keep the first time a phase was observed
+    /// in the outcome so later passes share its deadline.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_delivered_turn(
+        &mut self,
+        harness: Harness,
+        pane: &Pane,
+        file: &Path,
+        turns_before: u64,
+        brief: &str,
+        answer: Duration,
+        previous: Option<&Value>,
+    ) -> Result<TurnConfirm> {
+        self.check_brief(
+            harness,
+            pane,
+            file,
+            turns_before,
+            brief,
+            BriefWait::Observe { answer, previous },
+        )
+    }
+
+    fn check_brief(
+        &mut self,
+        harness: Harness,
+        pane: &Pane,
+        file: &Path,
+        turns_before: u64,
+        brief: &str,
+        wait: BriefWait<'_>,
+    ) -> Result<TurnConfirm> {
+        let answer_wait = match wait {
+            BriefWait::Poll(answer) => answer,
+            BriefWait::Observe { answer, .. } => Some(answer),
+        };
         let verify = self.run.settings.verify.get()?;
         let mut deadline = BriefDeadline {
             delivery: self.now() + verify,
@@ -644,9 +708,21 @@ impl Operation<'_> {
                 }
                 BriefProgress::Failed(failure) => {
                     let row = crate::rows::failure_row(harness, failure);
+                    let kind = match crate::rows::stop_of(&row) {
+                        wall @ Some(Kind::Auth | Kind::Usage) => wall,
+                        other => host::capture(pane)
+                            .ok()
+                            .and_then(|screen| observe::pane_wall(&screen, harness))
+                            .map(|(kind, _)| Kind::from(kind))
+                            .or(other),
+                    };
                     return Ok(TurnConfirm::TurnFailed {
-                        kind: crate::rows::stop_of(&row),
+                        kind,
+                        reason: "first-turn-failed",
                     });
+                }
+                BriefProgress::Ended { reason } => {
+                    return Ok(TurnConfirm::TurnFailed { kind: None, reason });
                 }
                 BriefProgress::Delivered | BriefProgress::Missing => {}
             }
@@ -665,23 +741,47 @@ impl Operation<'_> {
             } else {
                 None
             };
-            let at_bound = deadline.reached(now, answering);
-            let screen = (now >= next_look || at_bound).then(|| host::capture(pane));
+            let observed_limit = match wait {
+                BriefWait::Poll(_) => None,
+                BriefWait::Observe { answer, previous } => {
+                    let answering = answering.is_some();
+                    let wall_ms = self
+                        .clock
+                        .wall()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as u64);
+                    let budget = if answering { answer } else { verify };
+                    let until = previous
+                        .filter(|limit| limit["answering"].as_bool() == Some(answering))
+                        .and_then(|limit| limit["until_ms"].as_u64())
+                        .unwrap_or_else(|| wall_ms.saturating_add(budget.as_millis() as u64));
+                    Some((answering, until, wall_ms >= until))
+                }
+            };
+            let at_bound = observed_limit.map_or_else(
+                || deadline.reached(now, answering),
+                |(_, _, expired)| expired,
+            );
+            let screen = (observed_limit.is_some() || now >= next_look || at_bound)
+                .then(|| host::capture(pane));
             if answer_wait.is_some()
-                && screen.as_ref().is_some_and(|read| {
-                    read.as_ref().is_ok_and(|screen| {
-                        matches!(
-                            observe::pane_wall(screen, harness),
-                            Some((WallKind::Auth, _))
-                        )
-                    })
-                })
+                && let Some((kind, _)) = screen
+                    .as_ref()
+                    .and_then(|read| read.as_ref().ok())
+                    .and_then(|screen| observe::pane_wall(screen, harness))
+                && (kind == WallKind::Auth || progress == BriefProgress::Delivered)
             {
                 return Ok(TurnConfirm::TurnFailed {
-                    kind: Some(Kind::Auth),
+                    kind: Some(kind.into()),
+                    reason: "first-turn-failed",
                 });
             }
-            if now >= next_look {
+            if let Some((answering, until, false)) = observed_limit {
+                return Ok(TurnConfirm::Pending {
+                    observation: json!({"brief_wait": {"answering": answering, "until_ms": until}}),
+                });
+            }
+            if observed_limit.is_none() && now >= next_look {
                 next_look = now + RESUBMIT_GAP;
                 // A capture that fails settles nothing: no press, no refusal.
                 refused = screen.as_ref().is_some_and(|read| {

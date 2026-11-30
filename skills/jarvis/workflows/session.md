@@ -208,7 +208,7 @@ Load each named section with `jarvis-section` before the step that acts on it.
 7. Read `jarvis-session status --home HOME` for the transfer.
    - An open transfer answers `handing-over`; read its status before retrying `succeed`.
    - A failed attempt whose note holds its account, such as `successor-not-ready` or a login wall at the successor's first turn, records that account `unproved`, and `succeed` goes on to the next account, never to one it already tried.
-   - Any other failure, such as `successor-asking` with its `step`, ends `handover-failed` naming its note.
+   - Any other failure, such as `successor-asking` with its `step`, ends `handover-failed`. If Jarvis first received an open transfer, its result may omit the eventual failure note. Read the closed intent in the controller record for its observation and cause, including `brief-unconfirmed` with `answer-unrecorded`.
    - With no successor left, status reports `handover-failed`. Keep the handoff and the recorded failure cause.
    - An unfinished wall transfer keeps its spent-account exclusion on every retry, retries without the flag included; a completed transfer ends it, and a new explicit wall binds the current controller's account.
    - Boot and Start do not resume the retired predecessor.

@@ -306,6 +306,7 @@ fn successor_exited(
         session_id,
         retired,
         json!({"cause": cause, "note": "successor-exited"}),
+        false,
     )
 }
 
@@ -316,13 +317,18 @@ fn failed_after_retirement(
     session_id: Option<String>,
     retired: &Retired,
     mut observation: Value,
+    keep_recovery: bool,
 ) -> Result<EffectOutcome> {
     operation.read_receipt()?;
     operation.read_standing_processes()?;
     if let Some(prior) = crate::effects::predecessor_identity(retired.overseer) {
         operation.read_process(&prior)?;
     }
-    operation.close_overseer_window(retired.overseer)?;
+    if keep_recovery {
+        operation.return_recovery_pane(retired.overseer)?;
+    } else {
+        operation.close_overseer_window(retired.overseer)?;
+    }
     observation["retired"] = json!(true);
     observation["retired_by"] = json!(retired.by);
     let mut outcome = operation.settle(Word::Failed, observation);
@@ -363,7 +369,11 @@ fn unconfirmed_after_retirement(
     })
 }
 
-fn successor_turn_refusal(successor: &Successor, kind: Option<Kind>) -> (&'static str, Value) {
+fn successor_turn_refusal(
+    successor: &Successor,
+    kind: Option<Kind>,
+    reason: &'static str,
+) -> (&'static str, Value) {
     if kind == Some(Kind::Auth) {
         (
             "successor-not-signed-in",
@@ -372,10 +382,15 @@ fn successor_turn_refusal(successor: &Successor, kind: Option<Kind>) -> (&'stati
                 "account": successor.named_account().1.or_else(|| successor.seat.clone()),
             }),
         )
-    } else {
+    } else if kind == Some(Kind::Usage) {
         (
             "successor-not-up",
-            json!({"cause": "first-turn-failed", "stop_kind": kind}),
+            json!({"cause": "usage-wall", "stop_kind": kind}),
+        )
+    } else {
+        (
+            "successor-turn-failed",
+            json!({"cause": reason, "stop_kind": kind}),
         )
     }
 }
@@ -1338,8 +1353,8 @@ fn succeed(
         mode.answer_wait(run.settings.engine)?,
     )? {
         TurnConfirm::Recorded => None,
-        TurnConfirm::TurnFailed { kind } => {
-            let (note, observation) = successor_turn_refusal(&successor, kind);
+        TurnConfirm::TurnFailed { kind, reason } => {
+            let (note, observation) = successor_turn_refusal(&successor, kind, reason);
             return waiting.refused(operation, note, observation);
         }
         TurnConfirm::PaneGone => {
@@ -1354,7 +1369,11 @@ fn succeed(
         TurnConfirm::PaneUnobservable { cause } => {
             Some(("pane-unobservable", json!({"cause": cause})))
         }
+        TurnConfirm::Unconfirmed { observation } if mode == Mode::Transfer => {
+            return waiting.refused(operation, "brief-unconfirmed", observation);
+        }
         TurnConfirm::Unconfirmed { observation } => Some(("brief-unconfirmed", observation)),
+        TurnConfirm::Pending { .. } => unreachable!("the detached transfer owns the wait"),
     };
     if let Some((note, observation)) = unconfirmed {
         return waiting.unready(operation, Some(session.session_id), note, observation);
@@ -1386,7 +1405,8 @@ fn succeed(
     let unready =
         match operation.await_state(&pane, successor.harness, &owns, Some(runner_id), &ready)? {
             Polled::Ready { .. } if wall.get() => {
-                let (note, observation) = successor_turn_refusal(&successor, Some(Kind::Auth));
+                let (note, observation) =
+                    successor_turn_refusal(&successor, Some(Kind::Auth), "first-turn-failed");
                 return waiting.refused(operation, note, observation);
             }
             Polled::Ready { .. } => None,
@@ -1577,6 +1597,7 @@ fn complete_transfer(
     retired: Retired,
     watch: Option<Companion>,
     answer_wait: Option<Duration>,
+    previous_wait: Option<&Value>,
 ) -> Result<EffectOutcome> {
     let by = retired.by;
     // Reached only from `retired` on, or a `window-opened`/`identity-read`
@@ -1749,14 +1770,50 @@ fn complete_transfer(
         .brief
         .as_deref()
         .ok_or_else(|| Error::refused("brief-missing", &[]))?;
-    match operation.await_delivered_turn(
-        successor.harness,
-        pane,
-        file,
-        turns_before,
-        &read_brief(Path::new(brief))?,
-        answer_wait,
-    )? {
+    let brief = read_brief(Path::new(brief))?;
+    let confirmed = match answer_wait {
+        Some(answer) => operation.observe_delivered_turn(
+            successor.harness,
+            pane,
+            file,
+            turns_before,
+            &brief,
+            answer,
+            previous_wait,
+        )?,
+        None => operation.await_delivered_turn(
+            successor.harness,
+            pane,
+            file,
+            turns_before,
+            &brief,
+            None,
+        )?,
+    };
+    let rejection = match &confirmed {
+        TurnConfirm::TurnFailed { kind, reason } => {
+            Some(successor_turn_refusal(successor, *kind, reason))
+        }
+        TurnConfirm::Unconfirmed { observation } if answer_wait.is_some() => {
+            Some(("brief-unconfirmed", observation.clone()))
+        }
+        _ => None,
+    };
+    if let Some((note, mut observation)) = rejection {
+        let stop = stop_runner(&mut operation, pane, Some(&successor.target), runner)?;
+        observation["note"] = json!(note);
+        observation["runner"] = json!(stop);
+        return failed_after_retirement(
+            operation,
+            opened,
+            runner,
+            Some(session.session_id),
+            &retired,
+            observation,
+            true,
+        );
+    }
+    match confirmed {
         TurnConfirm::Recorded => publish(
             operation,
             successor,
@@ -1769,20 +1826,7 @@ fn complete_transfer(
             retired,
             watch,
         ),
-        TurnConfirm::TurnFailed { kind } => {
-            let stop = stop_runner(&mut operation, pane, Some(&successor.target), runner)?;
-            let (note, mut observation) = successor_turn_refusal(successor, kind);
-            observation["note"] = json!(note);
-            observation["runner"] = json!(stop);
-            failed_after_retirement(
-                operation,
-                opened,
-                runner,
-                Some(session.session_id),
-                &retired,
-                observation,
-            )
-        }
+        TurnConfirm::TurnFailed { .. } => unreachable!("a terminal first turn was rejected above"),
         TurnConfirm::PaneGone => successor_exited(
             operation,
             opened,
@@ -1800,15 +1844,17 @@ fn complete_transfer(
             by,
             json!({"cause": cause, "turns_before": turns_before, "file": session.file}),
         )),
-        TurnConfirm::Unconfirmed { observation } => Ok(unconfirmed_after_retirement(
-            operation,
-            opened,
-            runner,
-            Some(session.session_id),
-            "brief-unconfirmed",
-            by,
-            observation,
-        )),
+        TurnConfirm::Pending { observation } | TurnConfirm::Unconfirmed { observation } => {
+            Ok(unconfirmed_after_retirement(
+                operation,
+                opened,
+                runner,
+                Some(session.session_id),
+                "brief-unconfirmed",
+                by,
+                observation,
+            ))
+        }
     }
 }
 
@@ -2356,6 +2402,25 @@ pub fn reconcile_stop(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
 /// turn and identity steps give `confirmed` or `unconfirmed` with the
 /// runner kept.
 pub fn reconcile_transfer(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
+    let deadline = intent
+        .observation
+        .as_ref()
+        .and_then(|seen| seen.get("brief_wait"));
+    let mut outcome = reconcile_transfer_with_deadline(run, intent, deadline)?;
+    if let Some(deadline) = deadline
+        && !outcome.ended()
+        && !outcome.notes("brief_wait")
+    {
+        outcome.annotate("brief_wait", deadline.clone());
+    }
+    Ok(outcome)
+}
+
+fn reconcile_transfer_with_deadline(
+    run: &Run,
+    intent: &Intent,
+    previous_wait: Option<&Value>,
+) -> Result<EffectOutcome> {
     let overseer = read_overseer(run.engine.path)?;
     let generation = overseer.generation.unwrap_or(0);
     let mode = Mode::of(intent.op);
@@ -2496,6 +2561,7 @@ pub fn reconcile_transfer(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
             .as_deref()
             .map(|words| watch_companion(run, words))
             .transpose()?,
+        previous_wait,
     )?;
     if let Some(registered) = receipted {
         outcome.annotate("registered", registered);
@@ -2567,6 +2633,7 @@ fn judge_resolved(
     unproven: Option<&'static str>,
     phase: &Phase,
     watch: Option<Companion>,
+    previous_wait: Option<&Value>,
 ) -> Result<EffectOutcome> {
     let generation = overseer.generation.unwrap_or(0);
     let opened = phase
@@ -2775,6 +2842,7 @@ fn judge_resolved(
         retired,
         watch,
         mode.answer_wait(run.settings.engine)?,
+        previous_wait,
     )
 }
 
