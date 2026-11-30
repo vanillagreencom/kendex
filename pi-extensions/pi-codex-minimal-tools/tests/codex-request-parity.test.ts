@@ -5,12 +5,15 @@ import test, { type TestContext } from "node:test";
 import { zstdDecompressSync } from "node:zlib";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { codexWebSocket, providerWorld, sseResponse, textResponseEvents } from "./helpers/provider.js";
+import { hostPinsInitialEffort, withoutEffort } from "./helpers/responses.js";
 
 /* The shim replaces Pi's own openai-codex provider, so a real Pi session sends the
  * same two turns once through each: Pi's requests are the expected ones. gpt-6.2-sol
  * takes mid-conversation system messages, `additional_tools` and mid-conversation
  * effort, so the thinking-level change between the turns travels as configuration_update
- * items. Over WebSocket the headers are the handshake's and the body is the sent frame. */
+ * items. Over WebSocket the headers are the handshake's and the body is the sent frame.
+ * A Pi below 1.6.1 starts each request at medium; on such a host the effort fields are
+ * held to the expected values alone. */
 
 const MODEL_ID = "gpt-6.2-sol";
 type Transport = "sse" | "websocket";
@@ -90,13 +93,15 @@ async function sessionRequests(t: TestContext, fixture: ReturnType<typeof provid
 	return { headers: socket.handshakes, bodies: socket.requests };
 }
 
-/** The session without the per-session ids, which differ between two sessions. */
-function withoutSessionIds({ headers, bodies }: CapturedSession): CapturedSession {
+/** The session without the per-session ids, which differ between two sessions, and without effort fields Pi does not pin. */
+function comparable({ headers, bodies }: CapturedSession): CapturedSession {
 	return {
 		headers: headers.map(({ "session-id": _session, "x-client-request-id": _request, ...rest }) => rest),
-		bodies: bodies.map(({ prompt_cache_key: _cacheKey, ...fields }) => fields),
+		bodies: bodies.map(({ prompt_cache_key: _cacheKey, ...fields }) => (hostPinsInitialEffort ? fields : withoutEffort(fields))),
 	};
 }
+
+const effortUpdates = (body: Record<string, unknown>) => (body.input as InputItem[]).filter((item) => item.type === "configuration_update").map((item) => item.reasoning?.effort);
 
 type InputItem = { type?: string; role?: string; content?: unknown; tools?: Array<{ name?: string }>; reasoning?: { effort?: string } };
 
@@ -110,7 +115,7 @@ for (const transport of ["sse", "websocket"] as const) {
 		const pi = await sessionRequests(t, fixture, "pi", transport);
 		const shim = await sessionRequests(t, fixture, "shim", transport);
 
-		for (const { headers: [headers], bodies: [first, second] } of [pi, shim]) {
+		for (const { headers: [headers], bodies: [first] } of [pi, shim]) {
 			const input = first!.input as InputItem[];
 			assert.equal(first!.instructions, undefined, "no top-level instructions");
 			const prompt = input.find((item) => item.content !== undefined);
@@ -124,10 +129,14 @@ for (const transport of ["sse", "websocket"] as const) {
 			else assert.ok(headers!["session-id"]);
 			assert.equal(headers!.session_id, undefined);
 			assert.match(headers!["user-agent"] ?? "", /^pi\/\d+\.\d+\.\d+ \(/);
-			// The second turn carries the new level as the last configuration_update item.
-			const updates = (second!.input as InputItem[]).filter((item) => item.type === "configuration_update");
-			assert.equal(updates.at(-1)?.reasoning?.effort, "high", JSON.stringify(second!.input));
 		}
-		assert.deepEqual(withoutSessionIds(shim), withoutSessionIds(pi));
+		// The first level is each request's own effort, and the second turn carries the change as an update.
+		for (const { bodies: [first, second] } of hostPinsInitialEffort ? [pi, shim] : [shim]) {
+			assert.equal((first!.reasoning as InputItem["reasoning"])?.effort, "low");
+			assert.deepEqual(effortUpdates(first!), [], JSON.stringify(first!.input));
+			assert.equal((second!.reasoning as InputItem["reasoning"])?.effort, "low");
+			assert.deepEqual(effortUpdates(second!), ["high"], JSON.stringify(second!.input));
+		}
+		assert.deepEqual(comparable(shim), comparable(pi));
 	});
 }

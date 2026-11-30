@@ -56,12 +56,10 @@ interface ConvertResponsesMessagesOptions {
 	/** Tools a Pi below 0.86 loads by name from a tool result's `addedToolNames`. */
 	deferredTools?: ReadonlyMap<string, Tool>;
 	toolOptions?: ConvertResponsesToolsOptions;
-	/**
-	 * Effort of the reply being generated. When set, the thinking level travels as
-	 * configuration_update items, one before every earlier reply of this model with the
-	 * level recorded on it and one at the end, so a level change leaves earlier input,
-	 * and the prompt cache, unchanged.
-	 */
+}
+
+interface PrepareResponsesPromptOptions extends ConvertResponsesMessagesOptions {
+	/** Effort of the reply being generated. `prepareResponsesPrompt` states where it and earlier efforts go. */
 	configurationUpdateEffort?: string;
 }
 
@@ -363,12 +361,33 @@ function parseTextSignature(signature: string | undefined): { id: string; phase?
 	return { id: signature };
 }
 
+/** Input items for replay, as Codex WebSocket continuation uses them. `prepareResponsesPrompt` builds a request. */
 export function convertResponsesMessages<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	allowedToolCallProviders: ReadonlySet<string>,
 	options?: ConvertResponsesMessagesOptions,
 ): ResponseInput {
+	return prepareResponsesPrompt(model, context, allowedToolCallProviders, options).input;
+}
+
+/**
+ * A request's input items and, with `configurationUpdateEffort`, the effort the request
+ * itself carries, `requestEffortBaseline`. That baseline is the earliest effort recorded
+ * on a replayed reply of this same model (provider, API and model id), else
+ * `configurationUpdateEffort`. Each later recorded effort, and `configurationUpdateEffort`
+ * at the end, adds a configuration_update item only where it differs from the effort
+ * before it, so a level change leaves earlier input, and the prompt cache, unchanged.
+ * The Codex backend can reason less on medium plus a high update than on a request-level
+ * high (earendil-works/pi#12361), so the first effort is pinned as the request's own, as
+ * Pi 1.6.1's `effortBaseline: "initial"` does.
+ */
+export function prepareResponsesPrompt<TApi extends Api>(
+	model: Model<TApi>,
+	context: Context,
+	allowedToolCallProviders: ReadonlySet<string>,
+	options?: PrepareResponsesPromptOptions,
+): { input: ResponseInput; requestEffortBaseline?: string } {
 	const messages: ResponseInput = [];
 	const loadedToolNames = new Set<string>();
 	const normalizeIdPart = (part: string) => {
@@ -432,7 +451,15 @@ export function convertResponsesMessages<TApi extends Api>(
 		}
 		if (toolSupport === "additions") pushToolSearchLoad(tools, seed);
 	};
+	let requestEffortBaseline: string | undefined;
+	let previousEffort: string | undefined;
 	const pushConfigurationUpdate = (effort: string): void => {
+		if (previousEffort === effort) return;
+		previousEffort = effort;
+		if (requestEffortBaseline === undefined) {
+			requestEffortBaseline = effort;
+			return;
+		}
 		messages.push({ type: "configuration_update", reasoning: { effort } } as ResponseInput[number]);
 	};
 	if (!isTranscript(source) && context.systemPrompt) {
@@ -502,20 +529,22 @@ export function convertResponsesMessages<TApi extends Api>(
 					// type: fc_ for function_call, ctc_ for custom_tool_call.
 					const itemIdPrefix = customInputProperty === undefined ? "fc_" : "ctc_";
 					if (isDifferentModel || !itemId?.startsWith(itemIdPrefix)) itemId = undefined;
+					// OpenAI returns tool calls with status "completed" and keeps them on a Codex WebSocket.
+					// When that socket expires and the whole history is sent again, a call without the
+					// status no longer matches, and GPT-6.2 drops the reasoning after it as
+					// `prefix_mismatch` (earendil-works/pi#12367). Always "completed": an unfinished tool
+					// call fails its stream, and failed replies are not replayed.
+					const replayedCall = { ...(itemId ? { id: itemId } : {}), call_id: callId, name: block.name, status: "completed" };
 					if (customInputProperty !== undefined) {
 						output.push({
 							type: "custom_tool_call",
-							...(itemId ? { id: itemId } : {}),
-							call_id: callId,
-							name: block.name,
+							...replayedCall,
 							input: sanitizeSurrogates(getGrammarToolInput(block.name, block.arguments, customInputProperty)),
 						} as ResponseInput[number]);
 					} else {
 						output.push({
 							type: "function_call",
-							...(itemId ? { id: itemId } : {}),
-							call_id: callId,
-							name: block.name,
+							...replayedCall,
 							arguments: JSON.stringify(block.arguments),
 						} as ResponseInput[number]);
 					}
@@ -562,7 +591,7 @@ export function convertResponsesMessages<TApi extends Api>(
 	}
 	if (options?.configurationUpdateEffort !== undefined) pushConfigurationUpdate(options.configurationUpdateEffort);
 
-	return messages;
+	return { input: messages, requestEffortBaseline };
 }
 
 export function convertResponsesTools(tools: readonly Tool[], options?: ConvertResponsesToolsOptions): OpenAITool[] {

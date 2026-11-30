@@ -5,7 +5,7 @@ import * as piAi from "@earendil-works/pi-ai";
 // transcript-tool helpers. Pi 0.75 does not expose the canonical subpaths, and
 // Pi below 1.4.0 exports an older `resolveTranscriptTools`, so static imports
 // would break the package's supported baseline. Keep this module aligned with
-// @earendil-works/pi-ai 1.6.0 api/constrained-sampling, api/openai-responses-shared
+// @earendil-works/pi-ai 1.7.0 api/constrained-sampling, api/openai-responses-shared
 // `getResponsesToolSupport` and utils/transcript `resolveTranscriptTools`, and
 // 0.82.1 utils/deferred-tools.
 interface JsonSchemaConstrainedSampling {

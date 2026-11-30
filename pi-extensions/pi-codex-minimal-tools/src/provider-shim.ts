@@ -33,6 +33,7 @@ import {
 	declaredTools,
 	getResponsesToolSupport,
 	isTranscript,
+	prepareResponsesPrompt,
 	processResponsesStream,
 	resolveRequestTranscript,
 	resolveTranscriptTools,
@@ -60,8 +61,6 @@ const SESSION_WEBSOCKET_CACHE_TTL_MS = 5 * 60 * 1000;
 const SESSION_WEBSOCKET_MAX_AGE_MS = 45 * 60 * 1000;
 // The Responses API rejects max_output_tokens below 16 (earendil-works/pi#6265).
 const MIN_OUTPUT_TOKENS = 16;
-// Fixed reasoning.effort while configuration_update items carry the thinking level.
-const CONFIGURATION_UPDATE_REQUEST_EFFORT = "medium";
 const REQUEST_COMPRESSION_ZSTD_LEVEL = 3;
 const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH = 64;
 const PREVIOUS_RESPONSE_NOT_FOUND_CODE = "previous_response_not_found";
@@ -553,8 +552,9 @@ function resolveReasoningEffort<TApi extends Api>(model: Model<TApi>, effort: st
 }
 
 /**
- * The effort Pi's openai-codex `streamSimple` requests, and, on a model that takes
- * mid-conversation effort, the configuration_update effort that carries it instead.
+ * The effort Pi's openai-codex `streamSimple` requests and, on a model that takes
+ * mid-conversation effort, its resolved form, which `prepareResponsesPrompt` places
+ * as the request's effort or as a configuration_update item.
  */
 function codexReasoning<TApi extends Api>(model: Model<TApi>, options: SimpleStreamOptions | undefined): { reasoningEffort?: string; configurationUpdateEffort?: string } {
 	const clamped = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : "off";
@@ -598,7 +598,7 @@ export function buildRequestBody<TApi extends Api>(model: Model<TApi>, context: 
 	// The system prompt leads the input as a developer item, never top-level `instructions`:
 	// from GPT-6.2 on the backend appends `instructions` after the input, so every turn
 	// changed the prompt ahead of the system prompt and it was never served from cache.
-	const messages = convertResponsesMessages(model, transcript, CODEX_TOOL_CALL_PROVIDERS, {
+	const { input, requestEffortBaseline } = prepareResponsesPrompt(model, transcript, CODEX_TOOL_CALL_PROVIDERS, {
 		grammarToolInputProperties,
 		supportsMidConvoSystemMessages,
 		supportsAdditionalTools,
@@ -613,7 +613,7 @@ export function buildRequestBody<TApi extends Api>(model: Model<TApi>, context: 
 		model: model.id,
 		store: false,
 		stream: true,
-		input: messages,
+		input,
 		text: { verbosity: ((options as { textVerbosity?: string } | undefined)?.textVerbosity ?? "low") as string },
 		include: ["reasoning.encrypted_content"],
 		prompt_cache_key: clampOpenAIPromptCacheKey(cacheSessionId),
@@ -639,7 +639,7 @@ export function buildRequestBody<TApi extends Api>(model: Model<TApi>, context: 
 	}
 
 	if (reasoningEffort !== undefined) {
-		const effort = configurationUpdateEffort === undefined ? resolveReasoningEffort(model, reasoningEffort) : CONFIGURATION_UPDATE_REQUEST_EFFORT;
+		const effort = requestEffortBaseline ?? resolveReasoningEffort(model, reasoningEffort);
 		if (effort !== null) {
 			body.reasoning = {
 				effort,
@@ -794,41 +794,83 @@ export async function fetchWithResponseHeaderTimeout(
 	}
 }
 
-async function* parseSSE(response: Response): AsyncIterable<StreamEventShape> {
+/**
+ * Server-sent event data from a UTF-8 byte stream, read as pi-ai's `utils/sse` `SseDecoder`
+ * reads it: lines end with LF, CRLF or CR, and a blank line ends an event. Only new text
+ * is scanned and an incomplete line is read once when it ends, so a large event that
+ * arrives in many chunks, such as a streamed image result, costs time linear in its size.
+ * pi-ai below 1.6.1 has no such decoder, so the shim keeps its own.
+ */
+class SseDataDecoder {
+	private readonly decoder = new TextDecoder();
+	/** The incomplete last line. */
+	private pendingLine = "";
+	/** The last text ended with CR, so a leading LF of the next text completes that CRLF. */
+	private skipLeadingLf = false;
+	private data: string[] = [];
+
+	/** The data of each event these bytes complete. */
+	push(bytes: Uint8Array): string[] {
+		return this.decodeText(this.decoder.decode(bytes, { stream: true }));
+	}
+
+	/** The data of the remaining events, with a last one the stream ended without a blank line. */
+	end(): string[] {
+		const events = this.decodeText(this.decoder.decode());
+		if (this.pendingLine) this.decodeLine(this.pendingLine, events);
+		this.pendingLine = "";
+		this.skipLeadingLf = false;
+		this.decodeLine("", events);
+		return events;
+	}
+
+	private decodeText(text: string): string[] {
+		const events: string[] = [];
+		let start = this.skipLeadingLf && text.startsWith("\n") ? 1 : 0;
+		if (text.length > 0) this.skipLeadingLf = false;
+		for (let index = start; index < text.length; index++) {
+			const char = text[index];
+			if (char !== "\r" && char !== "\n") continue;
+			this.decodeLine(this.pendingLine + text.slice(start, index), events);
+			this.pendingLine = "";
+			if (char === "\r") {
+				if (index + 1 === text.length) this.skipLeadingLf = true;
+				else if (text[index + 1] === "\n") index++;
+			}
+			start = index + 1;
+		}
+		this.pendingLine += text.slice(start);
+		return events;
+	}
+
+	private decodeLine(line: string, events: string[]): void {
+		if (line === "") {
+			if (this.data.length > 0) events.push(this.data.join("\n"));
+			this.data = [];
+			return;
+		}
+		const colon = line.indexOf(":");
+		if ((colon === -1 ? line : line.slice(0, colon)) !== "data") return;
+		const value = colon === -1 ? "" : line.slice(colon + 1);
+		this.data.push(value.startsWith(" ") ? value.slice(1) : value);
+	}
+}
+
+/** The trimmed data of each event in an SSE response body, leaving out empty data and `[DONE]`. */
+export async function* readSseData(response: Response): AsyncIterable<string> {
 	if (!response.body) return;
 
 	const reader = response.body.getReader();
-	const decoder = new TextDecoder();
-	let buffer = "";
+	const sse = new SseDataDecoder();
 
 	try {
 		while (true) {
 			const { done, value } = await reader.read();
-
-			buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-			buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-			// EOF ends the residual frame: the backend may close right after the
+			// EOF ends the residual event: the backend may close right after the
 			// terminal event without the blank line that normally closes it.
-			if (done && buffer.trim()) buffer += "\n\n";
-			let idx = buffer.indexOf("\n\n");
-			while (idx !== -1) {
-				const chunk = buffer.slice(0, idx);
-				buffer = buffer.slice(idx + 2);
-				const dataLines = chunk
-					.split("\n")
-					.filter((line) => line.startsWith("data:"))
-					.map((line) => line.slice(5).trim());
-				if (dataLines.length > 0) {
-					const data = dataLines.join("\n").trim();
-					if (data && data !== "[DONE]") {
-						try {
-							yield JSON.parse(data) as StreamEventShape;
-						} catch {
-							// Ignore malformed SSE chunks and continue consuming the stream.
-						}
-					}
-				}
-				idx = buffer.indexOf("\n\n");
+			for (const data of done ? sse.end() : sse.push(value)) {
+				const trimmed = data.trim();
+				if (trimmed && trimmed !== "[DONE]") yield trimmed;
 			}
 			if (done) break;
 		}
@@ -843,6 +885,19 @@ async function* parseSSE(response: Response): AsyncIterable<StreamEventShape> {
 		} catch {
 			// ignore lock release errors
 		}
+	}
+}
+
+async function* parseSSE(response: Response): AsyncIterable<StreamEventShape> {
+	for await (const data of readSseData(response)) {
+		let event: StreamEventShape;
+		try {
+			event = JSON.parse(data) as StreamEventShape;
+		} catch {
+			// Ignore malformed SSE chunks and continue consuming the stream.
+			continue;
+		}
+		yield event;
 	}
 }
 
