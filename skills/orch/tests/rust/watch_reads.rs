@@ -4141,6 +4141,65 @@ fn real_launch_refusal(world: &World, item: &str, cap: &str) -> (String, Vec<(St
     )
 }
 
+#[test]
+fn a_heartbeat_names_new_contention_and_a_twelve_hour_single_file_wait() {
+    const CASE: &str = "a_heartbeat_names_new_contention_and_a_twelve_hour_single_file_wait";
+    if !isolated_row(CASE) {
+        return;
+    }
+    let world = queued_world();
+    let process = Owned::sleep();
+    let mut holder = queue_lane(&world, "KEN-H", "running", Some(&process), &["src/a.sh"]);
+    holder["pending_pr"] = json!({"pr": 7, "repo": "owner/repo", "head": "abc"});
+    let mut fleet = json!({"issue_id": "oversee", "triaged": [], "fleet_log": [],
+        "launch_queue": ["KEN-Q"], "lanes": [holder]});
+    let clock = FakeClock::new();
+    let mut baseline = Baseline::default();
+    let mut body = queue_heartbeat(&world, &[]);
+    for (elapsed, queue, expected) in [
+        (0, &[][..], None),
+        (
+            0,
+            &["KEN-Q", "KEN-A"][..],
+            Some("launch-contention file=src/a.sh holder=KEN-H waiting=KEN-Q,KEN-A oldest=0s"),
+        ),
+        (43_199, &["KEN-Q"][..], None),
+        (
+            43_200,
+            &["KEN-Q"][..],
+            Some("launch-contention file=src/a.sh holder=KEN-H waiting=KEN-Q oldest=43200s"),
+        ),
+        (43_201, &[][..], None),
+        (43_202, &["KEN-Q"][..], None),
+    ] {
+        fleet["launch_queue"] = json!(queue);
+        world.write_fleet(&fleet);
+        let pass = queue_pass(
+            &world,
+            &mut body,
+            &mut baseline,
+            &clock,
+            SINCE_EPOCH + elapsed,
+        );
+        let verdicts: Vec<_> = queue
+            .iter()
+            .map(|item| {
+                format!("launch-queue {item} verdict=launch-overlap file=src/a.sh holder=KEN-H")
+            })
+            .collect();
+        assert_eq!(rendered_queue(&pass), verdicts);
+        let contention: Vec<_> = rendered(&pass)
+            .into_iter()
+            .filter(|line| line.starts_with("launch-contention "))
+            .collect();
+        assert_eq!(
+            contention,
+            expected.into_iter().collect::<Vec<_>>(),
+            "at {elapsed}s"
+        );
+    }
+}
+
 /// A queued item a live holder in its review refuses `launch-overlap`
 /// reads that refusal on the heartbeat with room under the cap, and reads
 /// ready on the first heartbeat after its holder closes: no earlier pass's
