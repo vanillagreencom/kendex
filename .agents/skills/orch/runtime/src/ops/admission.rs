@@ -809,6 +809,7 @@ fn named_paths(text: &str, source: PathSource) -> Vec<String> {
     let mut paths: Vec<String> = ticks(text, source)
         .into_iter()
         .filter(|t| is_path(t))
+        .map(|t| reserved(&t))
         .collect();
     let is_render_root = |p: &str| p.trim_end_matches('/') == SKILLS_RENDER.trim_end_matches('/');
     if paths.iter().any(|p| is_render_root(p)) {
@@ -828,9 +829,14 @@ fn named_paths(text: &str, source: PathSource) -> Vec<String> {
 
 /// Whether a backticked token reads as a path: one holding a `/`, less a
 /// URL, or a file name with an extension (`Cargo.lock`, `.gitignore`), and
-/// never an option word. A function, a field or a version names no file.
+/// never an option word or a pattern wild from its first part, which has
+/// no folder to reserve ([`reserved`]). A function, a field or a version
+/// names no file.
 fn is_path(token: &str) -> bool {
     if token.starts_with('-') || token.contains("://") {
+        return false;
+    }
+    if token.split('/').next().is_some_and(is_wild) {
         return false;
     }
     if token.contains('/') {
@@ -844,6 +850,25 @@ fn is_path(token: &str) -> bool {
             && ext.chars().all(|c| c.is_ascii_alphanumeric())
     });
     name_chars && extension
+}
+
+/// A reservation names files and folders, and overlap is judged on the
+/// names alone ([`meets`]), so a pattern such as `scripts/rows/*.sh` read
+/// as a name would hold no file it matches. A path token holding a
+/// wildcard reserves the folder above its first wildcard part, which holds
+/// every file the pattern can match.
+fn reserved(token: &str) -> String {
+    let parts: Vec<&str> = token.split('/').collect();
+    match parts.iter().position(|part| is_wild(part)) {
+        Some(at) => format!("{}/", parts[..at].join("/")),
+        None => token.to_owned(),
+    }
+}
+
+/// `[` is no wildcard here: frameworks put it in real file names
+/// (`app/[slug]/page.tsx`), which stay exact names.
+fn is_wild(part: &str) -> bool {
+    part.contains(['*', '?'])
 }
 
 /// The touched set: the body's Location paths, the brief's edit paths, the
@@ -2803,8 +2828,18 @@ mod tests {
 
     #[test]
     fn text_names_the_tokens_that_read_as_paths() {
-        let rows: [(&str, &[&str]); 9] = [
+        let rows: [(&str, &[&str]); 11] = [
             ("", &[]),
+            // A pattern reserves the folder above its first wildcard part.
+            (
+                "`scripts/smoke/rows/*.sh`, `src/**/t.rs`, `ui/a?/b`, `**/x.rs`, `*/y`",
+                &["scripts/smoke/rows/", "src/", "ui/"],
+            ),
+            // A bracket part is a real name, not a pattern.
+            (
+                "`app/[slug]/page.tsx`, `[id]/x.vue`",
+                &["app/[slug]/page.tsx", "[id]/x.vue"],
+            ),
             (
                 "Edit `src/a.sh` and `docs/`. Run `cargo test`, pass `--json`, see \
                  `https://x.y/z`, read `README.md`, line `src/b.rs:12`.",
@@ -3284,6 +3319,46 @@ mod tests {
             &planted.host(&planted.still_runs()),
         );
         assert!(judged.is_ok(), "a done lane holds nothing: {judged:?}");
+    }
+
+    /// A holder whose Location names a pattern holds the files it matches,
+    /// so a running lane's added file meets that holder first, not only a
+    /// later one whose folder holds it.
+    #[test]
+    fn a_holders_location_pattern_holds_the_files_it_matches() {
+        let live = |pid| {
+            Reading::Live(Identity {
+                pid,
+                start: "ticks:1".into(),
+            })
+        };
+        let planted = Planted {
+            items: [("KEN-A".to_owned(), body("`scripts/smoke/rows/*.sh`"))].into(),
+            readings: [(11, live(11)), (12, live(12))].into(),
+            ranges: Vec::new(),
+            reads: RefCell::new(Vec::new()),
+        };
+        let lanes = vec![
+            holder("KEN-A", "running", 11, None),
+            holder("KEN-B", "running", 12, Some(vec!["scripts/smoke/rows/"])),
+        ];
+        let paths = ["scripts/smoke/rows/bar-controls.sh".to_owned()];
+        let judged = judge(
+            &fleet_path(),
+            &lanes,
+            &[],
+            &Admission {
+                tracker: None,
+                ..admission("KEN-C", &paths)
+            },
+            &env(),
+            &planted.host(&planted.still_runs()),
+        );
+        assert!(
+            matches!(&judged, Err(Error::LaunchOverlap { file, holder, .. })
+                if file == "scripts/smoke/rows/bar-controls.sh" && holder == "KEN-A"),
+            "{judged:?}"
+        );
     }
 
     /// A live holder with no recorded set is read from its item, once, and
