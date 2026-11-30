@@ -945,6 +945,104 @@ impl Operation<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn controller_start_reconciles_a_receipted_runner_at_identity_read() {
+        use crate::controller::{effect, run, transition};
+        use crate::effects::testing::{FLEET, run as engine_run, settings};
+        use crate::protocol::Outcome;
+        use crate::settings::{ControllerSettings, Judged, Keys, LaunchSettings, layered};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let private = host::Private::start(&root);
+        let server = &private.0;
+        let pane = "%0";
+        let runner = "printf '❯\u{a0} ready\\n'; exec /bin/sleep 60";
+        private.ask(&["respawn-pane", "-k", "-t", pane, runner]);
+        let Reading::Live(fields) = host::pane_fields(server, pane) else {
+            panic!("the runner pane is live");
+        };
+        let Reading::Live(identity) = process::identity(fields.pid) else {
+            panic!("the runner's process is live");
+        };
+        let mut engine = settings(&root);
+        engine.harness_binaries = Judged::of(
+            "harness-binaries",
+            Ok([(Harness::Claude, "/bin/sleep".into())].into()),
+        );
+        let keys = Keys {
+            read: &[],
+            load: &[],
+        };
+        let values = layered(&root, &[], false, &keys).unwrap();
+        let settings = effect::Settings {
+            engine: &engine,
+            launch: &LaunchSettings::read(&values),
+            controller: &ControllerSettings::read(&values),
+            inherited: Default::default(),
+            opener: |_, _| Default::default(),
+            opener_session: |_| Ok(None),
+        };
+        let path = crate::record::fleet_path(&root);
+        let env = crate::journal::Env::system().unwrap();
+        let mut engine = engine_run(
+            &path,
+            &engine,
+            &env,
+            &root,
+            root.join("lane-mail"),
+            &crate::clock::SystemClock,
+        );
+        engine.outcome_arm = transition::outcome_arm;
+        let run = effect::Run {
+            engine,
+            settings: &settings,
+            companion: |_| unreachable!(),
+        };
+        let mut fleet: Value = serde_json::from_str(FLEET).unwrap();
+        let id = "start-controller:overseer:3:1-1";
+        fleet["controller"] =
+            json!({"generation": 3, "pending": {"harness": "claude", "cwd": root}});
+        fleet["intents"] = json!([{
+            "id": id, "op": "start-controller", "target": "overseer:3",
+            "created_at": "2026-01-29T15:20:00Z", "outcome": "unconfirmed",
+            "phase": {
+                "phase": "identity-read", "pane": pane, "server": server.pid,
+                "server_start": server.start,
+                "socket": server.socket, "since_ms": 0, "home": root,
+                "pid": identity.pid, "start": identity.start,
+            },
+            "obligations": {"standing": [
+                {"kind": "receipt", "role": "runner"},
+                {"kind": "pane", "pane": pane, "server": server.pid, "server_start": server.start, "role": "runner"},
+                {"kind": "process", "pid": identity.pid, "start": identity.start, "role": "runner"},
+            ]},
+        }]);
+        std::fs::write(&path, fleet.to_string()).unwrap();
+        let receipt = crate::record::receipt_path(&root, id);
+        std::fs::create_dir(receipt.parent().unwrap()).unwrap();
+        std::fs::write(&receipt, json!({
+            "intent": id, "pane": pane, "pid": identity.pid, "written_at": "2026-01-29T15:20:00Z",
+        }).to_string()).unwrap();
+
+        let intent = run::reconcile_intent(&run, id).unwrap().intent;
+        assert_eq!(
+            intent.outcome,
+            Outcome::Confirmed,
+            "{:?}",
+            intent.observation
+        );
+        let obligations = intent.obligations.unwrap();
+        assert!(obligations.standing.is_empty());
+        assert!(
+            obligations
+                .discharged
+                .iter()
+                .any(|row| row.obligation == Obligation::Receipt && row.by == "receipt-read")
+        );
+        assert_eq!(process::identity(identity.pid), Reading::Live(identity));
+    }
+
     /// The session's idle shell, its window beside the runner's, is closed
     /// at the publication only while it stands alone in its window at its
     /// prompt: a shell running a command, keeping a job in the background

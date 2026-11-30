@@ -29,7 +29,7 @@ use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::{EffectOp, Obligation, ObligationRecord, OpenedPane, Phase, Role};
 
-use super::{pid_value, predecessor_identity};
+use super::{Operation, pid_value, predecessor_identity};
 
 /// A pane by exact id on the server identity that holds it, pid and tmux
 /// start. A lane record the shell launcher wrote names the server by pid
@@ -231,6 +231,7 @@ impl Discharge {
 pub(super) struct Obligations {
     record: ObligationRecord,
     held: Vec<String>,
+    publication_note: Option<&'static str>,
 }
 
 /// Every obligation discharged. Made only by [`Obligations::settled`] and
@@ -269,6 +270,7 @@ impl Obligations {
                 revision: 0,
             },
             held: Vec::new(),
+            publication_note: None,
         }
     }
 
@@ -289,6 +291,7 @@ impl Obligations {
         Ok(Some(Obligations {
             record,
             held: Vec::new(),
+            publication_note: None,
         }))
     }
 
@@ -807,11 +810,28 @@ impl Obligations {
         handles: impl IntoIterator<Item = Obligation>,
     ) -> std::result::Result<Settled, Obligations> {
         let handles: Vec<Obligation> = handles.into_iter().collect();
-        if self
+        if let Some(held) = self
             .record
-            .standing_obligations()
-            .any(|o| !handles.contains(o))
+            .standing
+            .iter()
+            .find(|held| !handles.contains(&held.obligation))
         {
+            self.publication_note = Some(match &held.obligation {
+                Obligation::Receipt => "receipt-unread",
+                Obligation::Process(_) => "process-standing",
+                Obligation::Pid { .. } => "pid-standing",
+                Obligation::Pane { .. } | Obligation::PaneUnaddressed { .. }
+                    if held.role == Some(Role::Predecessor) =>
+                {
+                    "predecessor-window-unread"
+                }
+                Obligation::Pane { .. } | Obligation::PaneUnaddressed { .. } => "pane-standing",
+                Obligation::Window { .. } => "window-standing",
+                Obligation::JobSidecar { .. }
+                | Obligation::JobUnit { .. }
+                | Obligation::JobGroup(_)
+                | Obligation::JobPgid { .. } => "job-standing",
+            });
             return Err(self);
         }
         for handle in handles {
@@ -856,6 +876,15 @@ impl Obligations {
     /// The revision the store assigned the set at its last write, mirrored.
     pub(super) fn set_revision(&mut self, revision: u64) {
         self.record.revision = revision;
+    }
+}
+
+impl Operation<'_> {
+    /// The note from this publication attempt's first blocking obligation.
+    pub(crate) fn publication_note(&self) -> &'static str {
+        self.obligations
+            .publication_note
+            .expect("publication refuses only for a standing obligation")
     }
 }
 
@@ -1722,6 +1751,7 @@ mod tests {
             .clone()
             .publish([runner_pane.clone(), runner.clone()])
             .expect_err("the predecessor's window and the receipt stand");
+        assert_eq!(held.publication_note, Some("receipt-unread"));
         // A failed publication discharges nothing: the runner's own handles
         // stand too, consumed only by one that settles.
         assert_eq!(
