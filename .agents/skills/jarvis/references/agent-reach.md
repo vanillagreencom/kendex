@@ -204,6 +204,7 @@ The home's `JARVIS_FORWARD_CONFIRM` setting decides step 1. Off, the default, fo
    - For a console request, ask with `lane-mail notice --item overseer --to owner --ref R --file PATH`, where `R` is its envelope id.
 2. Write one record under the home's `tmp/`.
 3. Run `.agents/skills/jarvis/scripts/jarvis-session forward --home HOME --record PATH`.
+   - A consumer that checks consent against the settings can pass `--expected-destination` with the `JARVIS_MAIN_HOST` value from `main-host --get` and `--expected-mode` with `forward_confirm` (`on` or `off`) from `status --main`. Use the values from the consent decision. Each flag is optional. If a supplied value differs from the settings used to enqueue, the call refuses with `setting-changed` and names the setting in `field`.
    - Remove the record only after exit 0 or 75.
 4. Exit 0 means delivered. Exit 75 means queued in the local outbox for the watch-loop to retry.
    - Tell the owner which, that Jarvis main takes the request, and that the request and answer will appear in his Slack channel.
@@ -239,6 +240,7 @@ To resume an open forward after a crash, reuse the same record. It keeps its del
 |---|---|
 | `role-main` | Act here; this computer is Jarvis main. |
 | `setting-invalid` | Fix the setting its second line names, `JARVIS_MAIN_HOST` or `JARVIS_FORWARD_CONFIRM`. |
+| `setting-changed` | Read the settings again and reevaluate consent before forwarding. |
 | `record-unreadable`, `record-invalid` | Fix the record, including any field it names. |
 | `confirmation-early`, `confirmation-unclear` | Ask again and cite the new answer. |
 | `answered-already` | Read the kept answer from `status --main` or its Slack thread. |

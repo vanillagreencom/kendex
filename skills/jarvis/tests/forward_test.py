@@ -491,6 +491,39 @@ class Forward(MailWorld):
         self.assertEqual(self.drain_failures().returncode, 0)
         self.assertEqual([row.get("delivery_id") for row in self.directives()], [self.key(record)])
 
+    def test_forward_refuses_changed_expected_settings_before_enqueue(self):
+        self.mode.write_text("down")
+        self.env["JARVIS_FORWARD_CONFIRM"] = "on"
+        main = self.jarvis("main-host", "--get")
+        self.assertEqual(main.returncode, 0, main.stderr)
+        destination = json.loads(main.stdout)["JARVIS_MAIN_HOST"]
+        self.assertEqual(destination, self.env["JARVIS_MAIN_HOST"])
+        expected_mode = self.status()["forward_confirm"]
+        self.assertEqual(expected_mode, "on")
+        expected = ("--expected-destination", destination, "--expected-mode", expected_mode)
+
+        # Seed the queue through the original invocation with neither flag.
+        seeded = self.forward(self.record())
+        self.assertEqual(seeded.returncode, 75, seeded.stderr)
+        queue = self.outbox_path().read_bytes()
+        calls = self.ssh_calls()
+        other_home = make_project(self.root / "other-main")
+        for field, value in (("JARVIS_MAIN_HOST", "main.example:" + str(other_home)),
+                             ("JARVIS_FORWARD_CONFIRM", "off")):
+            with self.subTest(setting=field):
+                result = self.jarvis("forward", "--record", self.write(self.record()), *expected,
+                                     env=dict(self.env, **{field: value}))
+                self.assertEqual(self.outbox_path().read_bytes(), queue)
+                self.assertEqual(self.ssh_calls(), calls)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stderr.split()[2:], ["cause=setting-changed", "field=" + field])
+
+        record = self.record()
+        result = self.jarvis("forward", "--record", self.write(record), *expected)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        queued = next(row for row in self.outbox()["entries"] if row["key"] == self.key(record))
+        self.assertEqual(queued["destination"], self.env["JARVIS_MAIN_HOST"])
+
     def test_queued_forward_refuses_a_changed_destination(self):
         original = self.env["JARVIS_MAIN_HOST"]
         other_home = make_project(self.root / "other-main")

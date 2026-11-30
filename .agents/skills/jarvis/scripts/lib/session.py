@@ -1572,6 +1572,8 @@ def main():
         elif verb == "forward":
             # Text crosses this file, never argv.
             command.add_argument("--record", required=True)
+            command.add_argument("--expected-destination")
+            command.add_argument("--expected-mode", choices=("on", "off"))
         elif verb == "forward-wait":
             command.add_argument("--key", required=True)
             command.add_argument("--timeout", type=int)
