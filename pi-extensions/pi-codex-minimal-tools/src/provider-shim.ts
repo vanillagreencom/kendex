@@ -552,8 +552,10 @@ function resolveReasoningEffort<TApi extends Api>(model: Model<TApi>, effort: st
 }
 
 /**
- * The effort Pi's openai-codex `streamSimple` requests, and, on a model that takes
- * mid-conversation effort, the configuration_update effort that carries it instead.
+ * The effort Pi's openai-codex `streamSimple` requests and, on a model that takes
+ * mid-conversation effort, its resolved form for `prepareResponsesPrompt`: the request's
+ * own effort when no earlier reply set one, else a configuration_update item when it
+ * differs from the effort before it.
  */
 function codexReasoning<TApi extends Api>(model: Model<TApi>, options: SimpleStreamOptions | undefined): { reasoningEffort?: string; configurationUpdateEffort?: string } {
 	const clamped = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : "off";

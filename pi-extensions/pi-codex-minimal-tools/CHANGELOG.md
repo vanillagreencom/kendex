@@ -4,7 +4,7 @@
 
 ### Unreleased
 
-- Pi 1.7.0 parity. On a model that takes mid-conversation effort, a Codex request now carries the selected thinking level as its effort. A level change sends a `configuration_update` item only when the level differs from the one before. Before, every request started at `medium` and carried the level as an update item, so the backend could reason less than the selected level.
+- Pi 1.7.0 parity. On a model that takes mid-conversation effort, a Codex request now carries the session's first thinking level as its own effort, and each later level change travels as a `configuration_update` item. An item is sent only when the level differs from the one before. Before, every request carried `medium` as its effort and the level as an update item, so the backend could reason less than the selected level.
 - A replayed tool call carries `status: "completed"`, as OpenAI returns it. Before, after an idle Codex WebSocket closed and the history was sent again, GPT-6.2 could drop its earlier reasoning as `prefix_mismatch`.
 - The provider and `/image-gen` read Codex server-sent events in time linear in their size. Before, one 2 MB event that arrived in 1 KB chunks took seconds of processor time. `/image-gen` also reads events that end with CRLF or CR, and a last event that has no blank line after it.
 
