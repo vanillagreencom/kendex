@@ -59,27 +59,42 @@ pub(super) fn out_of_reach(
     name: &str,
     templates: &mut BTreeMap<String, TemplateSource>,
 ) {
-    seeds_nothing(
+    record(
         scope,
         name,
-        "nothing here could read this skill's source, so what it declares is unknown",
+        TemplateSource::Unreadable(
+            "nothing here could read this skill's source, so what it declares is unknown"
+                .to_owned(),
+        ),
         templates,
     );
 }
 
-/// Why this skill seeds nothing even though its source read fine.
+/// Why this skill seeds nothing even though its source read fine: it is
+/// installed here in no form that reads a setting, so it declares none.
 pub(super) fn seeds_nothing(
     scope: &Scope,
     name: &str,
     reason: &str,
     templates: &mut BTreeMap<String, TemplateSource>,
 ) {
+    record(
+        scope,
+        name,
+        TemplateSource::Inactive(reason.to_owned()),
+        templates,
+    );
+}
+
+fn record(
+    scope: &Scope,
+    name: &str,
+    source: TemplateSource,
+    templates: &mut BTreeMap<String, TemplateSource>,
+) {
     // Project scope only: a global install seeds no settings, so a pass
     // there has nothing to say about a template either way.
     if matches!(scope, Scope::Project { .. }) {
-        templates.insert(
-            name.to_owned(),
-            TemplateSource::Unreadable(reason.to_owned()),
-        );
+        templates.insert(name.to_owned(), source);
     }
 }

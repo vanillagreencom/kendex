@@ -78,7 +78,9 @@ pub enum SettingsCommand {
     /// Write one setting a package installed in the project declares, then read it back
     ///
     /// The key goes under [env] in the project's kendex.settings.toml, and
-    /// the value has to be one every package declaring the key allows.
+    /// nothing else in the project changes. Where a package declaring the
+    /// key has a `# values:` line, the value has to be one it lists, and a
+    /// value the loaders would refuse stops the set before it writes.
     /// Prints one JSON object on stdout: `key`, `written` (the value
     /// written), `file` (the settings file) and `read`, what the project's
     /// files now hand the package scripts. `read` holds `value`, null where
@@ -88,7 +90,11 @@ pub enum SettingsCommand {
     /// shipping it. A file above kendex.settings.toml that assigns the key
     /// keeps answering for it, so `read` can differ from `written`. The
     /// environment of this command is left out. A refusal writes nothing,
-    /// and its line starts `settings-set: refused=REASON key=KEY`
+    /// and its plain stderr line starts `Error: settings-set: refused=REASON
+    /// key=KEY`, REASON one of not-declared, not-allowed, credential,
+    /// contested, unread or write. A value written but not read back exits
+    /// with `Error: settings-set: unread-after-write key=KEY`, and the file
+    /// holds the value
     Set {
         key: String,
         value: String,
@@ -522,7 +528,10 @@ fn set_setting(
     value: &str,
     project_path: Option<&std::path::Path>,
 ) -> CliResult {
+    use kendex_core::error::CoreError;
     use kendex_core::settings_compare::Layer;
+    use kendex_core::settings_file::SettingsRefusal;
+    use kendex_core::settings_secret::SecretRefusal;
     use kendex_core::settings_view::SetRefusal;
     let scope = super::resolve_scopes_at(env, crate::scope::ScopeFilter::Project, project_path)?
         .into_iter()
@@ -531,9 +540,17 @@ fn set_setting(
     let set =
         kendex_core::settings_view::set_setting(env, &scope, key, value).map_err(|refusal| {
             let reason = match &refusal {
-                SetRefusal::NotDeclared { .. } => "refused=not-declared",
-                SetRefusal::NotAllowed { .. } => "refused=not-allowed",
-                SetRefusal::Contested { .. } => "refused=contested",
+                SetRefusal::Write(CoreError::SettingsRefused(
+                    SettingsRefusal::NotDeclaredHere { .. } | SettingsRefusal::Undeclared { .. },
+                )) => "refused=not-declared",
+                SetRefusal::NotListed { .. }
+                | SetRefusal::Write(CoreError::SettingsRefused(SettingsRefusal::Value {
+                    ..
+                })) => "refused=not-allowed",
+                SetRefusal::Credential { .. } => "refused=credential",
+                SetRefusal::Write(CoreError::SecretRefused(SecretRefusal::Sensitivity {
+                    ..
+                })) => "refused=contested",
                 SetRefusal::Unread { .. } => "refused=unread",
                 SetRefusal::Write(_) => "refused=write",
                 SetRefusal::ReadBack { .. } => "unread-after-write",

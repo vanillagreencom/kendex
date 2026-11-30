@@ -6,54 +6,112 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use crate::test_util::{fixture_env, rooted, source_path};
+use crate::test_util::{fixture_env, git, rooted};
 
-const TEMPLATE: &str =
-    "[env]\n# How replies read.\n# values: plain | technical\nREPLY_STYLE = \"plain\"\n";
+const TEMPLATE: &str = "[env]\n# How replies read.\n# values: plain | technical\nREPLY_STYLE = \"plain\"\n\n# A line under every reply.\nSIGNATURE = \"\"\n";
 
 /// The project's settings before a set: the key at its default, with a
-/// comment and an undeclared key around it that the write must keep.
-const SETTINGS: &str =
-    "# Ours.\n[env]\n# How replies read.\nREPLY_STYLE = \"plain\"\nOTHER = \"kept\"\n";
+/// comment, an undeclared key and a legacy agent label around it that the
+/// write must keep. Any pass but a single set renames that label.
+const SETTINGS: &str = "# Ours.\n[env]\n# How replies read.\nREPLY_STYLE = \"plain\"\nOTHER = \"kept\"\nLINEAR_AGENT_LABELS = \"agent:generalist\"\n";
 
-/// A project declaring one skill whose template lists the values its key
-/// takes.
+/// A second package in the catalog and the project, private to a row.
+struct Sibling {
+    name: &'static str,
+    template: Option<&'static str>,
+    enabled: bool,
+}
+
+/// A project declaring `replies`, whose template lists the values its key
+/// takes, and each sibling, all from kendex's own catalog served from the
+/// fixture home: its agent labels are the ones a pass renames. The
+/// catalog is fetched, and nothing is installed, so the plan a set makes
+/// carries every other write of the scope too.
 #[allow(clippy::expect_used, reason = "fixture preconditions")]
-fn project(home: &Path) -> PathBuf {
-    let skill = home.join("catalog/skills/replies");
-    fs::create_dir_all(&skill).expect("skill folder");
-    fs::write(
-        skill.join("SKILL.md"),
-        "---\nname: replies\ndescription: writes replies\n---\nBody.\n",
-    )
-    .expect("skill");
-    fs::write(skill.join("kendex.settings.toml.example"), TEMPLATE).expect("template");
+fn project(home: &Path, siblings: &[Sibling]) -> PathBuf {
+    let catalog = home
+        .join("git")
+        .join(kendex_core::manifest::DEFAULT_SOURCE_REPO);
+    let skill = |name: &str, template: Option<&str>| {
+        let dir = catalog.join("skills").join(name);
+        fs::create_dir_all(&dir).expect("skill folder");
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: a skill\n---\nBody.\n"),
+        )
+        .expect("skill");
+        if let Some(template) = template {
+            fs::write(dir.join("kendex.settings.toml.example"), template).expect("template");
+        }
+    };
+    skill("replies", Some(TEMPLATE));
+    let mut manifest = format!(
+        "schema = 8\n\n[sources.cat]\nrepo = \"{}\"\n\n[install]\nharnesses = [\"claude\"]\nmethod = \"symlink\"\n\n[skills.replies]\nsource = \"cat\"\n",
+        kendex_core::manifest::DEFAULT_SOURCE_REPO
+    );
+    for sibling in siblings {
+        skill(sibling.name, sibling.template);
+        manifest.push_str(&format!(
+            "\n[skills.{}]\nsource = \"cat\"\nenabled = {}\n",
+            sibling.name, sibling.enabled
+        ));
+    }
+    fs::write(catalog.join("kendex.toml"), "is_source_catalog = true\n").expect("catalog");
+    git(&catalog, &["init", "--quiet", "-b", "main"]);
+    git(&catalog, &["add", "-A"]);
+    git(
+        &catalog,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "one",
+        ],
+    );
     let project = home.join("dev/app");
     fs::create_dir_all(project.join(".claude")).expect("project folder");
-    fs::write(
-        project.join("kendex.toml"),
-        format!(
-            "schema = 8\n\n[sources.cat]\n{}\n\n[install]\nharnesses = [\"claude\"]\nmethod = \"symlink\"\n\n[skills.replies]\nsource = \"cat\"\n",
-            source_path(&home.join("catalog"))
-        ),
-    )
-    .expect("manifest");
+    fs::write(project.join("kendex.toml"), manifest).expect("manifest");
+    let fetched = kendex(home, &project, &["source", "refresh"]);
+    assert!(fetched.status.success(), "{fetched:?}");
     fs::write(project.join("kendex.settings.toml"), SETTINGS).expect("settings");
     project
 }
 
 #[allow(clippy::expect_used, reason = "fixture preconditions")]
-fn set(home: &Path, project: &Path, key: &str, value: &str) -> Output {
+fn kendex(home: &Path, cwd: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_kendex"))
-        .args(["project", "settings", "set", key, value, "--project-path"])
-        .arg(project)
-        .current_dir(home)
+        .args(args)
+        .current_dir(cwd)
         .env_clear()
         .envs(fixture_env(home))
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("KENDEX_BACKGROUND_REFRESH", "off")
+        .env("KENDEX_UI", "plain")
+        .env(
+            "KENDEX_GIT_BASE",
+            format!("file://{}", home.join("git").display()),
+        )
         .output()
         .expect("kendex runs")
+}
+
+fn set(home: &Path, project: &Path, key: &str, value: &str) -> Output {
+    let path = project.display().to_string();
+    kendex(
+        home,
+        home,
+        &[
+            "project",
+            "settings",
+            "set",
+            key,
+            value,
+            "--project-path",
+            &path,
+        ],
+    )
 }
 
 #[allow(clippy::expect_used, reason = "the answer is the command's contract")]
@@ -82,70 +140,131 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
+/// The write lands on the key alone, whatever else the scope's plan holds
+/// and whatever else is installed beside the declaring package.
 #[test]
 #[allow(clippy::expect_used, reason = "fixture preconditions")]
 fn an_allowed_value_is_written_under_env_and_read_back() {
-    let tmp = tempfile::tempdir().expect("fixture home");
-    let home = rooted(&tmp);
-    let project = project(&home);
-
-    let said = answer(&set(&home, &project, "REPLY_STYLE", "technical"));
-
-    let written = fs::read_to_string(project.join("kendex.settings.toml")).expect("settings");
-    assert_eq!(
-        written,
-        SETTINGS.replace("REPLY_STYLE = \"plain\"", "REPLY_STYLE = \"technical\"")
-    );
-    assert_eq!(said["key"], "REPLY_STYLE");
-    assert_eq!(said["written"], "technical");
-    assert_eq!(
-        said["file"],
-        project.join("kendex.settings.toml").display().to_string()
-    );
-    assert_eq!(said["read"]["value"], "technical");
-    assert_eq!(said["read"]["layer"], "root-settings");
-    assert_eq!(said["read"]["file"], "kendex.settings.toml");
-}
-
-/// The refusal line's leading key is what a calling app reads, so it is
-/// asserted; the explanation after it is not.
-#[test]
-#[allow(clippy::expect_used, reason = "fixture preconditions")]
-fn an_undeclared_key_and_a_value_outside_the_declaration_are_refused_writing_nothing() {
-    for (key, value, reason) in [
-        ("REPLY_STYLE", "loud", "not-allowed"),
-        ("UNDECLARED", "x", "not-declared"),
-    ] {
+    let rows: [(&str, &[Sibling]); 2] = [
+        ("alone", &[]),
+        (
+            "beside a switched-off skill",
+            &[Sibling {
+                name: "other",
+                template: None,
+                enabled: false,
+            }],
+        ),
+    ];
+    for (case, siblings) in rows {
         let tmp = tempfile::tempdir().expect("fixture home");
         let home = rooted(&tmp);
-        let project = project(&home);
+        let project = project(&home, siblings);
+        let file = project.join("kendex.settings.toml");
+        let mut before = snapshot(&project);
+
+        let said = answer(&set(&home, &project, "REPLY_STYLE", "technical"));
+
+        let mut after = snapshot(&project);
+        assert_eq!(
+            after.remove(&file),
+            Some(
+                SETTINGS
+                    .replace("REPLY_STYLE = \"plain\"", "REPLY_STYLE = \"technical\"")
+                    .into_bytes()
+            ),
+            "{case}"
+        );
+        before.remove(&file);
+        assert_eq!(after, before, "{case}: wrote outside the settings file");
+        assert_eq!(said["key"], "REPLY_STYLE", "{case}");
+        assert_eq!(said["written"], "technical", "{case}");
+        assert_eq!(said["file"], file.display().to_string(), "{case}");
+        assert_eq!(said["read"]["value"], "technical", "{case}");
+        assert_eq!(said["read"]["layer"], "root-settings", "{case}");
+        assert_eq!(said["read"]["file"], "kendex.settings.toml", "{case}");
+    }
+}
+
+/// An app parses the refusal line the help promises, so its start is
+/// asserted exactly; the explanation after it is not.
+#[test]
+#[allow(clippy::expect_used, reason = "fixture preconditions")]
+fn a_refused_set_names_its_reason_and_writes_nothing() {
+    let rows: [(&str, &str, &str, Option<Sibling>); 6] = [
+        ("REPLY_STYLE", "loud", "not-allowed", None),
+        ("SIGNATURE", "two\nlines", "not-allowed", None),
+        ("UNDECLARED", "x", "not-declared", None),
+        (
+            "REPLY_STYLE",
+            "technical",
+            "not-allowed",
+            Some(Sibling {
+                name: "summaries",
+                template: Some(
+                    "[env]\n# How summaries read.\n# values: plain | brief\nREPLY_STYLE = \"plain\"\n",
+                ),
+                enabled: true,
+            }),
+        ),
+        (
+            "API_TOKEN",
+            "x",
+            "credential",
+            Some(Sibling {
+                name: "vault",
+                template: Some("[secrets]\n# The token.\nAPI_TOKEN = \"\"\n"),
+                enabled: true,
+            }),
+        ),
+        (
+            "REPLY_STYLE",
+            "technical",
+            "contested",
+            Some(Sibling {
+                name: "vault",
+                template: Some("[secrets]\n# The style, as a secret.\nREPLY_STYLE = \"\"\n"),
+                enabled: true,
+            }),
+        ),
+    ];
+    for (key, value, reason, sibling) in rows {
+        let tmp = tempfile::tempdir().expect("fixture home");
+        let home = rooted(&tmp);
+        let project = project(&home, sibling.as_slice());
         let before = snapshot(&project);
 
         let output = set(&home, &project, key, value);
 
         assert!(!output.status.success(), "{key}: {output:?}");
         assert!(output.stdout.is_empty(), "{key}: {output:?}");
-        let stable = format!("settings-set: refused={reason} key={key};");
+        let stable = format!("Error: settings-set: refused={reason} key={key};");
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains(&stable),
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .any(|line| line.starts_with(&stable)),
             "{key}: {output:?}"
         );
         assert_eq!(snapshot(&project), before, "{key} wrote");
     }
 }
 
+/// A private file that assigns the key keeps answering for it, in any
+/// shape the shared loader reads.
 #[test]
 #[allow(clippy::expect_used, reason = "fixture preconditions")]
 fn a_higher_layer_holding_the_key_is_named_in_the_read_back() {
-    let tmp = tempfile::tempdir().expect("fixture home");
-    let home = rooted(&tmp);
-    let project = project(&home);
-    fs::write(project.join(".env.local"), "REPLY_STYLE='plain'\n").expect("private file");
+    for private in ["REPLY_STYLE='plain'\n", "REPLY_STYLE=plain\n"] {
+        let tmp = tempfile::tempdir().expect("fixture home");
+        let home = rooted(&tmp);
+        let project = project(&home, &[]);
+        fs::write(project.join(".env.local"), private).expect("private file");
 
-    let said = answer(&set(&home, &project, "REPLY_STYLE", "technical"));
+        let said = answer(&set(&home, &project, "REPLY_STYLE", "technical"));
 
-    assert_eq!(said["written"], "technical");
-    assert_eq!(said["read"]["value"], "plain");
-    assert_eq!(said["read"]["layer"], "private-file");
-    assert_eq!(said["read"]["file"], ".env.local");
+        assert_eq!(said["written"], "technical", "{private:?}");
+        assert_eq!(said["read"]["value"], "plain", "{private:?}");
+        assert_eq!(said["read"]["layer"], "private-file", "{private:?}");
+        assert_eq!(said["read"]["file"], ".env.local", "{private:?}");
+    }
 }

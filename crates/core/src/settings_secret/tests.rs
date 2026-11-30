@@ -115,6 +115,53 @@ fn a_line_kendex_did_not_write_is_reported_rather_than_rewritten() {
     }
 }
 
+/// What a public key reads as is the shared loader's answer, not the shape
+/// kendex writes. Each row's answer was recorded once from
+/// `kendex_read_env_file` in `kendex-env.sh`, asked for `K`: `=` and the
+/// value it loads, `absent`, or `refused`.
+#[test]
+fn a_value_is_read_as_the_shared_loader_reads_it() {
+    let rows: [(&str, &str); 27] = [
+        ("K=main", "=main"),
+        ("K='plain'", "=plain"),
+        ("K=\"plain\"", "=plain"),
+        ("K=plain # note", "=plain"),
+        ("K='a b' # note", "=a b"),
+        ("K='a'#x", "refused"),
+        ("K=\"$HOME\"", "refused"),
+        ("K=\"a`b`\"", "refused"),
+        ("K=$HOME", "refused"),
+        ("K=~/x", "refused"),
+        ("K=a:~/x", "refused"),
+        ("export K={a,b}", "refused"),
+        ("K={a,b}", "={a,b}"),
+        ("export K=main", "=main"),
+        ("  K=main", "=main"),
+        ("K =main", "refused"),
+        ("K=", "="),
+        ("K=''", "="),
+        ("K=a b", "refused"),
+        ("K=\"a'b\"", "=a'b"),
+        ("K='a\"b\\c'", "=a\"b\\c"),
+        ("K=\"a\\b\"", "refused"),
+        ("K=a#b", "=a#b"),
+        ("K=a;b", "refused"),
+        ("K=one\nK=two", "=two"),
+        ("K=one\nK=$x", "refused"),
+        ("OTHER=x", "absent"),
+    ];
+    for (text, want) in rows {
+        let loaded = env_file::loaded(text, &env_file::assignments(text), "K");
+        match (want, &loaded) {
+            ("absent", env_file::Loaded::Absent) => {}
+            ("refused", env_file::Loaded::Refused { lines, .. }) if !lines.is_empty() => {}
+            (want, env_file::Loaded::Value(value))
+                if want.strip_prefix('=') == Some(value.as_str()) => {}
+            _ => panic!("{text:?} read as {loaded:?}"),
+        }
+    }
+}
+
 /// A secret is appended as a single-quoted assignment, and every other
 /// byte of the file stays where it was.
 #[test]

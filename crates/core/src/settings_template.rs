@@ -55,7 +55,8 @@ use std::collections::BTreeSet;
 use crate::settings_seed::SETTINGS_TEMPLATE;
 
 /// Where a skill's template stands for one scope: the bytes it ships, that
-/// it ships none, or why nothing there could read one. Whether there is a
+/// it ships none, why nothing there could read one, or why the skill
+/// declares nothing there. Whether there is a
 /// template to read is a different question from what one says, and only a
 /// scope pass can answer it — [`crate::engine::settings_templates`] does,
 /// and [`crate::settings_view`] reads the answer through this.
@@ -65,8 +66,12 @@ pub enum TemplateSource {
     Text(String),
     /// The skill ships no `kendex.settings.toml.example`.
     Absent,
-    /// Nothing there could read one, and why.
+    /// Nothing there could read one, and why: what it declares is unknown.
     Unreadable(String),
+    /// The skill is installed here in no form that reads a setting —
+    /// switched off, or held by no tool here — so it declares nothing
+    /// here, and why. Its template was not read.
+    Inactive(String),
 }
 
 /// What a settings notice knows about one installation. A catalog read

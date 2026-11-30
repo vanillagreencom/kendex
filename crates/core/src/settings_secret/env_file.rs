@@ -23,7 +23,9 @@
 //! module did not write — an `export`, an expansion, a value carrying a
 //! comment — means something to a loader that the replacement would drop,
 //! so the key is reported and left alone rather than rewritten into
-//! kendex's own shape.
+//! kendex's own shape. What a public key reads as is the other question,
+//! and [`loaded`] answers it in `kendex-env.sh`'s grammar, whatever shape
+//! wrote the line.
 
 use std::ops::Range;
 
@@ -164,17 +166,97 @@ fn single_quoted(value: &str) -> Option<&str> {
         .filter(|inside| !inside.contains('\''))
 }
 
-/// The value one assignment holds, read by the same decoder that decides
-/// its shape: `Some` exactly for a [`Shape::Holds`] or [`Shape::Empty`]
-/// line of this text. Every byte between the quotes is the value, as the
-/// shell reads it.
+/// What the shared shell loader, `kendex-env.sh`, sets one key to from
+/// this file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Loaded {
+    /// No line assigns it.
+    Absent,
+    /// The value of the last line assigning it, which is the one that
+    /// lands.
+    Value(String),
+    /// A line assigning it is one the loader refuses, and a refused line
+    /// fails its whole load: no script reads any value from this file.
+    Refused { problem: String, lines: Vec<u32> },
+}
+
+/// What `kendex-env.sh` loads for `key` from `text`, given the file's
+/// [`assignments`]: a port of its `kendex_read_env_file` line walk and
+/// `kendex_env_line_value`, which read a bare word, a quoted string, and
+/// either with a trailing comment.
 ///
 /// This is content, not presence. Only a public key's value may be asked
 /// for: a caller asking about a key some package declares under
 /// `[secrets]` would put a credential in its answer.
-pub fn value_of<'a>(text: &'a str, at: &Assignment) -> Option<&'a str> {
-    let (_, rest, plain) = split_assignment(line_content(text.get(at.span.clone())?))?;
-    plain.then(|| single_quoted(rest)).flatten()
+pub fn loaded(text: &str, assignments: &[Assignment], key: &str) -> Loaded {
+    let mut value = None;
+    for one in assignments.iter().filter(|one| one.key == key) {
+        match text
+            .get(one.span.clone())
+            .map(line_content)
+            .and_then(loader_value)
+        {
+            Some(read) => value = Some(read),
+            None => {
+                return Loaded::Refused {
+                    problem: "the shared loader refuses this line, so no script loads a value from this file".to_owned(),
+                    lines: vec![one.line],
+                };
+            }
+        }
+    }
+    value.map_or(Loaded::Absent, Loaded::Value)
+}
+
+/// The value `kendex-env.sh` assigns from one line, or `None` where it
+/// fails the load on it. The line is trimmed, may open with `export`, and
+/// names its key with no space before the `=`.
+fn loader_value(content: &str) -> Option<String> {
+    let line = content.trim_matches([' ', '\t', '\r', '\n']);
+    let (export, rest) = match line.strip_prefix("export") {
+        Some(after) if after.starts_with(shell_space) => {
+            (true, after.trim_start_matches(shell_space))
+        }
+        _ => (false, line),
+    };
+    let (key, raw) = rest.split_once('=')?;
+    if !crate::settings_template::is_env_name(key) {
+        return None;
+    }
+    value_word(raw, export)
+}
+
+/// `kendex_env_line_value`: what the shell reads as the literal text of
+/// one assignment's right-hand side, or `None` where it would run a
+/// command, expand a name or split words.
+fn value_word(raw: &str, export: bool) -> Option<String> {
+    let end = raw
+        .find(|c: char| shell_space(c) || "\"'$`\\&;|()<>".contains(c))
+        .unwrap_or(raw.len());
+    let (word, after) = raw.split_at(end);
+    let comment = after.trim_start_matches(shell_space);
+    if after.is_empty() || (comment.len() < after.len() && comment.starts_with('#')) {
+        // Tildes expand at the start of an assignment word and after a
+        // colon, and an export argument brace-expands.
+        if word.starts_with('~') || word.contains(":~") || (export && word.contains('{')) {
+            return None;
+        }
+        return Some(word.to_owned());
+    }
+    let quote = raw.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    // A `#` touching the closing quote is part of the shell's word, not a
+    // comment, so the loader refuses the line rather than drop it.
+    let close = raw[1..].find(quote)?;
+    if raw[1 + close + 1..].starts_with('#') {
+        return None;
+    }
+    let value = crate::settings_toml::decoded(raw)?;
+    (quote == '\'' || !value.contains(['$', '`'])).then_some(value)
+}
+
+/// The bytes `[[:space:]]` matches under the loader's C locale.
+fn shell_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r')
 }
 
 /// One line of the file without its terminator, LF or CRLF.

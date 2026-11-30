@@ -18,9 +18,16 @@
 //! contest, leaves the report before any layer is read for it, so no secret
 //! value is ever held here to print. A project whose templates cannot all
 //! be read is unread, never compared: nothing could say which of its keys
-//! are secret. Every key a template there whose text can be read assigns
-//! under `[secrets]`, on a line that breaks the grammar or not, still
-//! leaves the report for every other project.
+//! are secret. A package switched off there, or held by no tool there,
+//! leaves it unread too: nothing read that package's template, so nothing
+//! could say which keys it declares as credentials. Every key a template
+//! there whose text can be read assigns under `[secrets]`, on a line that
+//! breaks the grammar or not, still leaves the report for every other
+//! project.
+//!
+//! The private env file is read the way the shared loader,
+//! `kendex-env.sh`, reads it ([`env_file::loaded`]), not in the narrower
+//! shape kendex writes there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -144,7 +151,10 @@ pub fn compare_settings(env: &Env, projects: &[PathBuf]) -> SettingsComparison {
     let mut unread = Vec::new();
     let mut answered: BTreeMap<String, Vec<(Answer, Holder)>> = BTreeMap::new();
     for (project, found) in scanned {
-        let public = match found.public {
+        let public = match found
+            .public
+            .and_then(|public| found.inactive.map_or(Ok(public), Err))
+        {
             Ok(public) => public,
             Err(reason) => {
                 unread.push(UnreadProject {
@@ -187,29 +197,48 @@ pub fn compare_settings(env: &Env, projects: &[PathBuf]) -> SettingsComparison {
     }
 }
 
-/// One project's answer to one key and the layer it came from, read the
-/// way [`compare_settings`] reads every key. `None` where no package
-/// installed there declares the key as a public setting, which includes a
-/// key one of them declares as a credential or contests.
-pub fn answer_of(env: &Env, project: &Path, key: &str) -> Result<Option<(Answer, Layer)>, Unread> {
+/// What one project's files say about one key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyRead {
+    /// A public setting there: its answer, and the layer that gave it.
+    Public(Answer, Layer),
+    /// A package there declares it as a credential, or two of them
+    /// disagree about whether it is one, so no value of it is read.
+    Private,
+    /// No package installed there declares it.
+    Undeclared,
+}
+
+/// One project's reading of one key, the way [`compare_settings`] reads
+/// every key. A package switched off there, or held by no tool there,
+/// declares nothing in that project, so it does not leave this read
+/// unread the way it leaves the report: no cross-project credential rule
+/// rides on one project's key.
+pub fn answer_of(env: &Env, project: &Path, key: &str) -> Result<KeyRead, Unread> {
     let found = declarations(env, project);
     let public = found.public?;
     if found.secret.contains(key) {
-        return Ok(None);
+        return Ok(KeyRead::Private);
     }
     let Some((key, declared)) = public.get_key_value(key) else {
-        return Ok(None);
+        return Ok(KeyRead::Undeclared);
     };
     let one = BTreeMap::from([(key, declared)]);
-    Ok(answers(&found.root, &one)?.into_values().next())
+    match answers(&found.root, &one)?.remove(key) {
+        Some((answer, layer)) => Ok(KeyRead::Public(answer, layer)),
+        None => unreachable!("answers() answers every key it is handed"),
+    }
 }
 
 /// What one project's installed packages declare.
 struct Declarations {
     root: PathBuf,
     /// Each public key and every `(package, default)` declaring it, or why
-    /// the project cannot be compared.
+    /// what the project declares is unknown.
     public: Result<BTreeMap<String, Vec<(String, String)>>, Unread>,
+    /// The first package, by name, switched off here or held by no tool
+    /// here. It declares nothing here, and nothing read its template.
+    inactive: Option<Unread>,
     /// The keys kendex or any readable template here declares as a
     /// credential, or contests. Collected whether or not the project can
     /// be compared.
@@ -220,6 +249,7 @@ fn declarations(env: &Env, project: &Path) -> Declarations {
     let unread = |reason| Declarations {
         root: project.to_path_buf(),
         public: Err(reason),
+        inactive: None,
         secret: BTreeSet::new(),
     };
     let root = match crate::paths::canonical(project) {
@@ -240,6 +270,7 @@ fn declarations(env: &Env, project: &Path) -> Declarations {
             }
         };
     let mut first_unread = None;
+    let mut first_inactive = None;
     let mut public: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     // `declared` and `contested` pass over a template that breaks the
     // grammar. Every key its author assigns under `[secrets]`, on a
@@ -251,6 +282,13 @@ fn declarations(env: &Env, project: &Path) -> Declarations {
             TemplateSource::Absent => continue,
             TemplateSource::Unreadable(reason) => {
                 first_unread.get_or_insert_with(|| Unread::Template {
+                    skill: skill.clone(),
+                    problem: reason.clone(),
+                });
+                continue;
+            }
+            TemplateSource::Inactive(reason) => {
+                first_inactive.get_or_insert_with(|| Unread::Template {
                     skill: skill.clone(),
                     problem: reason.clone(),
                 });
@@ -290,6 +328,7 @@ fn declarations(env: &Env, project: &Path) -> Declarations {
     Declarations {
         root,
         public: first_unread.map_or(Ok(public), Err),
+        inactive: first_inactive,
         secret,
     }
 }
@@ -334,29 +373,18 @@ fn answers(
     let mut out = BTreeMap::new();
     for (key, declared) in public {
         let private_layer = || Layer::PrivateFile { file: file.clone() };
-        let answer = match env_file::standing(&assignments, key) {
-            env_file::Standing::At(at) => Some((
-                // The key is public by every installed declaration, so its
-                // value is one the packages commit to configuration.
-                match private
-                    .as_deref()
-                    .and_then(|text| env_file::value_of(text, &at))
-                {
-                    Some(value) => Answer::Value(value.to_owned()),
-                    None => Answer::Undecided {
-                        problem: "kendex could not read back the value on this line".to_owned(),
-                        lines: vec![at.line],
-                    },
-                },
-                private_layer(),
-            )),
-            // Sourcing `KEY=''` leaves the key holding nothing, and that
-            // is what every loader reads: the layers below never answer.
-            env_file::Standing::Empty(_) => Some((Answer::Value(String::new()), private_layer())),
-            env_file::Standing::Blocked { problem, lines } => {
+        // The key is public by every installed declaration, so its value is
+        // one the packages commit to configuration. An empty value is an
+        // answer too: the layers below never answer under it.
+        let loaded = private.as_deref().map_or(env_file::Loaded::Absent, |text| {
+            env_file::loaded(text, &assignments, key)
+        });
+        let answer = match loaded {
+            env_file::Loaded::Value(value) => Some((Answer::Value(value), private_layer())),
+            env_file::Loaded::Refused { problem, lines } => {
                 Some((Answer::Undecided { problem, lines }, private_layer()))
             }
-            env_file::Standing::Absent => None,
+            env_file::Loaded::Absent => None,
         }
         .or_else(|| settings_answer(&nested, key, Layer::NestedSettings))
         .or_else(|| settings_answer(&tracked, key, Layer::RootSettings))
