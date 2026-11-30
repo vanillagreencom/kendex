@@ -4227,6 +4227,91 @@ fn a_cap_refused_queued_item_reads_ready_once_a_lane_parks_or_closes() {
     }
 }
 
+/// A stopped lane keeps its released paths. A done lane's new phase
+/// meets the holders using the current item's Location again.
+#[test]
+fn a_queued_relaunch_keeps_its_exclusions_until_the_lane_is_done() {
+    if !isolated_row("a_queued_relaunch_keeps_its_exclusions_until_the_lane_is_done") {
+        return;
+    }
+    let world = queued_world();
+    let holder = Owned::sleep();
+    let mut held = queue_lane(&world, "KEN-H", "running", Some(&holder), &["src/a.sh"]);
+    held["pending_pr"] = json!({"pr": 7, "repo": "owner/repo", "head": "abc"});
+    let mut stopped = queue_lane(&world, "KEN-Q", "stopped", None, &["src"]);
+    stopped["mail_root"] = json!(world.dir.path());
+    stopped["touched_excluded"] = json!(["src/a.sh"]);
+    let mut fleet = json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"],
+        "lanes": [held, stopped]});
+    world.write_fleet(&fleet);
+    let clock = FakeClock::new();
+    let mut baseline = Baseline::default();
+    let mut body = queue_heartbeat(&world, &[]);
+
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000),
+        ["launch-queue KEN-Q verdict=ready"]
+    );
+    fleet["lanes"][1]["status"] = json!("done");
+    world.write_fleet(&fleet);
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1240),
+        ["launch-queue KEN-Q verdict=launch-overlap file=src/a.sh holder=KEN-H"]
+    );
+}
+
+/// Check the wider tier over a join's file set before the heartbeat
+/// says it can be joined. Neither verdict widens the holder or sends mail.
+#[test]
+fn a_queued_join_checks_the_holders_tier_without_writing() {
+    if !isolated_row("a_queued_join_checks_the_holders_tier_without_writing") {
+        return;
+    }
+    let mut world = queued_world();
+    git_checkout(world.dir.path());
+    for (key, value) in [("gc.auto", "0"), ("maintenance.auto", "false")] {
+        let out = program("git")
+            .args(["config", key, value])
+            .current_dir(world.dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git config {key}: {}", stderr(&out));
+    }
+    github_skill_under(world.dir.path());
+    world.linear(
+        "issues get",
+        json!({"body": {"id": "KEN-Q", "uuid": "uuid-KEN-Q", "title": "KEN-Q",
+            "description": "Some text.\n**Location**: `src/a.sh`, `.github/workflows/ci.yml`\n",
+            "labels": [], "children": [], "in_pr_bundle": false, "owner_ask": false,
+            "parent_id": "", "blocked_by_launch": []}}),
+    );
+    let holder = Owned::sleep();
+    let mut held = queue_lane(&world, "KEN-H", "running", Some(&holder), &["src/a.sh"]);
+    held["mail_root"] = json!(world.dir.path());
+    held["tier"] = json!("micro");
+    let mut fleet = json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": [held]});
+    world.write_fleet(&fleet);
+    let paths =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../change-scope/scripts/harness-only");
+    let clock = FakeClock::new();
+    let mut baseline = Baseline::default();
+    let mut body = queue_heartbeat(
+        &world,
+        &[("CHANGE_SCOPE_PATHS_CLI", paths.to_str().unwrap())],
+    );
+
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000),
+        ["launch-queue KEN-Q verdict=join-tier-narrower holder=KEN-H tier=micro needs=standard"]
+    );
+    fleet["lanes"][0]["tier"] = json!("standard");
+    world.write_fleet(&fleet);
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1240),
+        ["launch-queue KEN-Q verdict=ready"]
+    );
+}
+
 /// The terminal state read of a GitHub-tracked item and a container's
 /// Verifying reading, both through the one batch each.
 #[test]

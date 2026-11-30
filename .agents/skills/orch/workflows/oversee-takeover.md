@@ -63,7 +63,7 @@ The overseer mailbox carries owner and delegate notes, and data notices a progra
    - Read the current queue with `orch-runtime state get --fleet /launch_queue`.
    - Run [oversee.md § 2](oversee.md#2-select-work) selection against the tracker live, through every page. It judges each item by its last lane record of any status, from the `/lanes` read step 6 made.
    - Read the handoff's queue list as an index only. Once the selection completes, an item the list names that the selection does not keep leaves the queue, and an item the selection keeps that the list lacks joins it.
-   - Drop every earlier launch refusal when applying [communication-modes.md § Handoff](../references/communication-modes.md#handoff), including refusals from the preceding session. Keep only holds the live check confirms.
+   - Leave queue launch refusals out of the [handoff](../references/communication-modes.md#handoff), including any from the preceding session. Use the fresh heartbeat verdict for each queued item.
    - A selection that stops leaves the queue as it is.
    - Write the result as [oversee-events.md § Keep the report's inputs current](../references/oversee-events.md#keep-the-reports-inputs-current) does. Then launch under [oversee.md § 3](oversee.md#3-launch) where the cap has room.
    - On each [heartbeat](../references/oversee-events.md#heartbeat), launch each item whose `launch-queue` line reads `verdict=ready` under [oversee.md § 3](oversee.md#3-launch) as the cap permits.

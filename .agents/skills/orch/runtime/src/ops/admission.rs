@@ -1852,24 +1852,59 @@ fn widened(standing: &Lane, added: &[String]) -> (Vec<String>, Option<Vec<String
     (include, exclude)
 }
 
-/// The join's one writer, under the launch lock: the widened touched set is
-/// judged first by the one tier function at the holder's recorded tier, a
-/// set that needs a wider cycle refusing `join-tier-narrower`; then the
-/// holder's record carries the candidate once, its touched set and scope
-/// widened by the candidate's, and the candidate's brief reaches the
-/// holder's own mailbox with the widened set where the holder held one
-/// ([`tell`]). Answers the holder's record as written.
-pub(super) fn join(
+/// The widened paths that a join may record at the holder's current tier.
+pub(super) struct CheckedJoin<'a> {
+    index: usize,
+    holder: &'a Lane,
+    touched: Vec<String>,
+    excluded: Option<Vec<String>>,
+    in_scope: Vec<String>,
+}
+
+pub(super) enum LaunchJudgement<'a> {
+    First(Judged),
+    Relaunch(Option<PathBuf>),
+    Join(CheckedJoin<'a>),
+}
+
+/// The launch admission used by the overseer's queue read and the locked
+/// transition. A relaunch binds its effective tracker and checkout, then
+/// checks the record's paths against the current holders.
+pub(super) fn judge_launch<'a>(
     path: &Path,
-    doc: &mut Document,
+    lanes: &'a [Lane],
+    intents: &[Intent],
+    a: &Admission,
+    relaunch: Option<&Lane>,
+    env: &Env,
+    host: &Host,
+) -> Result<LaunchJudgement<'a>> {
+    if let Some(record) = relaunch {
+        let tracker = a.tracker.or(record.tracker.as_deref());
+        let repo = a.repo.or(record.repo.as_deref());
+        let checkout = a.checkout().expect("a launch has a checkout");
+        let common = bound(path, a.item, tracker, repo, checkout, host)?;
+        relaunch_held(path, lanes, intents, record, tracker, repo, env, host)?;
+        return Ok(LaunchJudgement::Relaunch(common));
+    }
+    let judged = judge(path, lanes, intents, a, env, host)?;
+    match &judged.join {
+        Some(join) => check_join(a, &judged, join.holder, &lanes[join.holder], host)
+            .map(LaunchJudgement::Join),
+        None => Ok(LaunchJudgement::First(judged)),
+    }
+}
+
+/// Judge the widened set at the holder's recorded tier before either
+/// caller can admit the join.
+fn check_join<'a>(
     a: &Admission,
     judged: &Judged,
     index: usize,
-    env: &Env,
+    holder: &'a Lane,
     host: &Host,
-) -> Result<Lane> {
-    let holder = lane_at(path, doc, index)?;
-    let (touched, excluded) = widened(&holder, &judged.touched);
+) -> Result<CheckedJoin<'a>> {
+    let (touched, excluded) = widened(holder, &judged.touched);
     if let Some(tier) = holder.extra.get("tier").and_then(Value::as_str) {
         let dir = a.checkout().unwrap_or(Path::new(""));
         if let Some(needs) = wider_cycle(a.item, tier, &touched, dir, host)? {
@@ -1884,6 +1919,36 @@ pub(super) fn join(
             )));
         }
     }
+    let in_scope = union(
+        holder.in_scope.as_deref().unwrap_or_default(),
+        &judged.in_scope,
+    );
+    Ok(CheckedJoin {
+        index,
+        holder,
+        touched,
+        excluded,
+        in_scope,
+    })
+}
+
+/// Record the checked join under the launch lock and tell the holder once
+/// through its own mailbox. Answers the holder's record as written.
+pub(super) fn join(
+    path: &Path,
+    doc: &mut Document,
+    a: &Admission,
+    checked: CheckedJoin,
+    env: &Env,
+    host: &Host,
+) -> Result<Lane> {
+    let CheckedJoin {
+        index,
+        holder,
+        touched,
+        excluded,
+        in_scope,
+    } = checked;
     let mut carried = holder.carried.clone();
     if !carried.iter().any(|c| c.item == a.item) {
         carried.push(Carried {
@@ -1893,15 +1958,11 @@ pub(super) fn join(
             at: env.iso(),
         });
     }
-    let in_scope = union(
-        holder.in_scope.as_deref().unwrap_or_default(),
-        &judged.in_scope,
-    );
     update_paths(
         path,
         doc,
         index,
-        &holder,
+        holder,
         &touched,
         excluded.as_deref(),
         &in_scope,
