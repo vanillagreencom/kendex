@@ -1,6 +1,10 @@
-import { beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { Theme, ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { newStackItem, renderStackItemText, setStackItemResultText } from "../tool-renderer/stack.js";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { clearPackageConfigCache } from "../tool-renderer/package-config.js";
+import { CONFIG_ID } from "../tool-renderer/settings.js";
+import { clearStackState, newStackItem, renderStackItemText, setStackItemResultText } from "../tool-renderer/stack.js";
 import { commandExit } from "../tool-renderer/text.js";
 import { createBashRenderers } from "../tool-renderer/tools.js";
 import { useWorld } from "./helpers/world.js";
@@ -11,6 +15,7 @@ let definition: ToolRenderers;
 beforeEach(() => {
 	definition = createBashRenderers(world().cwd);
 });
+afterEach(clearStackState);
 
 const cases = [
 	{ name: "success", text: "hello", isError: false, status: "exit 0" },
@@ -45,4 +50,44 @@ for (const [text, expected] of [
 	["Command exited with code 23\nmore output", null],
 ] as const) {
 	test(`exit footer: ${JSON.stringify(text)}`, () => expect(commandExit(text)).toBe(expected));
+}
+
+for (const layout of ["pending", "standalone", "anchor-list", "rows"] as const) {
+	test(`Bash command expansion: ${layout}`, () => {
+		const { cwd } = world();
+		const stacked = layout === "anchor-list" || layout === "rows";
+		if (stacked) {
+			const config = { [CONFIG_ID]: { stackToolCalls: true, stackChildDisplay: layout } };
+			writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ kendex: { extensionManager: { config } } }));
+			clearPackageConfigCache();
+		}
+		const firstLine = `echo ${"a".repeat(100)}`;
+		const lastLine = "echo command-ending";
+		const args = { command: `${firstLine}\n${lastLine}` };
+		const result = { content: [{ type: "text" as const, text: "command-output" }], details: undefined };
+		const isPartial = layout === "pending";
+		const context = {
+			args, cwd, state: {}, isError: false, toolCallId: "long-command", executionStarted: true,
+			argsComplete: true, isPartial, showImages: false, lastComponent: undefined, invalidate() {},
+		};
+		if (layout === "rows") {
+			definition.renderResult!(result, { expanded: false, isPartial }, theme, {
+				...context, expanded: false, args: { command: "echo first" }, toolCallId: "anchor",
+			});
+		}
+		for (const expanded of [false, true]) {
+			const component = isPartial
+				? definition.renderCall!(args, theme, { ...context, expanded })
+				: definition.renderResult!(result, { expanded, isPartial }, theme, { ...context, expanded });
+			const output = component.render(240).join("\n");
+			if (expanded) {
+				expect(output).toContain(firstLine);
+				expect(output).toContain(lastLine);
+			} else {
+				expect(output).toContain("…");
+				expect(output).not.toContain(lastLine);
+			}
+			expect(output.includes("command-output")).toBe(expanded && (layout === "standalone" || layout === "anchor-list"));
+		}
+	});
 }

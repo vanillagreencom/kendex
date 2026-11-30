@@ -195,9 +195,9 @@ export function contextToolCallId(context: any, toolName: string, args: any): st
 	return String(context?.toolCallId ?? context?.id ?? `${toolName}:${JSON.stringify(args ?? {})}`);
 }
 
-export function stackItemCallText(item: StackItem, theme: any, cwd?: string): string {
+export function stackItemCallText(item: StackItem, theme: any, cwd?: string, expanded = false): string {
 	if (item.toolName === "read") return readCallText(item.args, theme, cwd);
-	if (item.toolName === "bash") return bashCallText(item.args, theme, cwd);
+	if (item.toolName === "bash") return bashCallText(item.args, theme, expanded, cwd);
 	return readOnlyCallText(item.toolName, item.args, theme, cwd);
 }
 
@@ -235,10 +235,10 @@ function stackItemPreview(item: StackItem, theme: any, expanded: boolean, cwd?: 
 	return preview(item.resultText, Math.max(1, Math.floor(settingNumber("searchPreviewLines", 80, cwd))), "head", cwd);
 }
 
-export function renderStackItemText(item: StackItem, theme: any, expanded: boolean, cwd?: string, branch = "├"): string {
+export function renderStackItemText(item: StackItem, theme: any, expanded: boolean, cwd?: string, branch = "├", showPreview = true): string {
 	const typedBranch = branch as TreeBranch;
-	let text = `${treeConnector(theme, typedBranch, cwd)}${stackItemCallText(item, theme, cwd)}${theme.fg("dim", " · ")}${stackItemSummary(item, theme)}`;
-	if (expanded) {
+	let text = `${treeConnector(theme, typedBranch, cwd)}${stackItemCallText(item, theme, cwd, expanded)}${theme.fg("dim", " · ")}${stackItemSummary(item, theme)}`;
+	if (expanded && showPreview) {
 		const previewText = stackItemPreview(item, theme, expanded, cwd);
 		if (previewText) {
 			const stem = item.toolName === "bash" ? treeConnector(theme, "│", cwd) : treeStem(theme, typedBranch, cwd);
@@ -301,7 +301,7 @@ export function renderStackedToolResult(toolName: StackableToolName, result: any
 	if (batch.anchorId === id) return renderStackBatch(items, theme, expanded, effectiveCwd, childDisplay);
 	if (childDisplay !== "rows") return makeEmpty();
 	const index = Math.max(0, items.findIndex((candidate) => candidate.id === id));
-	return makeTruncatedLines(renderStackItemText(item, theme, false, effectiveCwd, index === items.length - 1 ? "└" : "├"));
+	return makeTruncatedLines(renderStackItemText(item, theme, expanded, effectiveCwd, index === items.length - 1 ? "└" : "├", false));
 }
 
 export function registerStackEvents(pi: ExtensionAPI): void {

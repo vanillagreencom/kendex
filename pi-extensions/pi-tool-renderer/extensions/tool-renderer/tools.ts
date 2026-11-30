@@ -218,13 +218,13 @@ export function createBashRenderers(cwd: string): ToolRenderers {
 		renderShell: "self",
 		renderCall(args: any, theme: any, context: any) {
 			markBashStarted(context);
-			return renderPendingCall(bashCallText(args ?? {}, theme, context?.cwd ?? cwd), theme, context, cwd);
+			return renderPendingCall(bashCallText(args ?? {}, theme, context?.expanded ?? false, context?.cwd ?? cwd), theme, context, cwd);
 		},
 		renderResult(result: any, { expanded, isPartial }: any, theme: any, context: any) {
 			const stacked = stackToolCalls(context?.cwd ?? cwd);
 			if (stacked) return renderStackedToolResult("bash", result, isPartial, expanded, theme, context, cwd);
 			const effectiveCwd = context?.cwd ?? cwd;
-			const call = bashCallText(context?.args ?? {}, theme, effectiveCwd);
+			const call = bashCallText(context?.args ?? {}, theme, expanded, effectiveCwd);
 			const output = textContent(result);
 			const liveTailState = markBashStarted(context);
 			if (isPartial) {
