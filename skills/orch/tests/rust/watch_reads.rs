@@ -3963,6 +3963,270 @@ fn the_heartbeat_applies_selection_holds_and_reports_the_stopped_blocker() {
     );
 }
 
+/// The queued item every launch-queue row reads: an open item of the
+/// fleet's team naming `src/a.sh`, no launch blocker, the team read the
+/// launch's binding takes, and a quiet `owner/repo` whose open pull request
+/// list is empty.
+fn queued_world() -> World {
+    let mut world = World::new();
+    world.linear("teams get", json!({"body": {"key": "KEN"}}));
+    world.linear(
+        "issues get",
+        json!({"body": {"id": "KEN-Q", "uuid": "uuid-KEN-Q", "title": "KEN-Q",
+            "description": "Some text.\n**Location**: `src/a.sh`\n", "labels": [], "children": [],
+            "in_pr_bundle": false, "owner_ask": false, "parent_id": "", "blocked_by_launch": []}}),
+    );
+    quiet_github(&mut world);
+    world
+}
+
+/// A lane record of `owner/repo` as the launch writes one, its harness
+/// the live `process` where one is named.
+fn queue_lane(
+    world: &World,
+    item: &str,
+    status: &str,
+    process: Option<&Owned>,
+    touched: &[&str],
+) -> Value {
+    let launch = process.map_or(
+        Value::Null,
+        |p| json!({"pane": "%7", "server": 41020, "pid": p.pid(), "start": p.start()}),
+    );
+    json!({"item": item, "tracker": "linear", "repo": "owner/repo", "harness": "claude",
+        "window": format!("fleet:{item}"),
+        "mail_root": world.dir.path().join("w").join(item).display().to_string(),
+        "session_since": "2026-01-29T15:00:00Z", "launched_at": "2026-01-29T15:00:00Z",
+        "status": status, "launch": launch, "touched": touched})
+}
+
+/// The heartbeat over `world` watching `owner/repo`, under the settings
+/// `extra` names.
+fn queue_heartbeat(world: &World, extra: &[(&str, &str)]) -> watch::Body<'static> {
+    heartbeat::body(heartbeat::Context {
+        settings: world.settings(extra),
+        path: world.fleet_path(),
+        max_loops: 25,
+        interval: Duration::from_secs(240),
+        since: None,
+        repos: vec!["owner/repo".to_owned()],
+        gh: world.dir.path().join("gh"),
+        shared: Shared::default(),
+        verifying: verifying::Lines::default(),
+        locking: Locking::FLOCK,
+        nonce: 7,
+        owner: None,
+    })
+}
+
+/// The records and mailboxes of `world`, by path: the fleet record, the
+/// item states, the fleet mailbox and the lanes' mail roots.
+fn held_bytes(world: &World) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("json" | "jsonl")
+            ) {
+                out.insert(path.clone(), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for root in ["items", "tmp", "w"] {
+        walk(&world.dir.path().join(root), &mut out);
+    }
+    out.insert(
+        world.fleet_path(),
+        std::fs::read(world.fleet_path()).unwrap(),
+    );
+    out
+}
+
+/// One heartbeat pass at `wall`: its `launch-queue` lines, with every
+/// record and mailbox byte of `world` the same after it as before.
+fn queue_lines(
+    world: &World,
+    body: &mut watch::Body,
+    baseline: &mut Baseline,
+    clock: &FakeClock,
+    wall: u64,
+) -> Vec<String> {
+    let before = held_bytes(world);
+    let produced = pass_as(Duty::Heartbeat, body, baseline, clock, wall).unwrap();
+    assert_eq!(
+        held_bytes(world),
+        before,
+        "a heartbeat writes no record and sends no mail"
+    );
+    rendered(&produced)
+        .into_iter()
+        .filter(|line| line.starts_with("launch-queue "))
+        .collect()
+}
+
+/// The overseer's launch of `item` under the lane cap `cap`, through the
+/// executable over the world's fixtures: its refusal key and fields, with
+/// nothing written.
+fn real_launch_refusal(world: &World, item: &str, cap: &str) -> (String, Vec<(String, String)>) {
+    let request = world.dir.path().join("launch-request.json");
+    std::fs::write(
+        &request,
+        json!({"op": "launch-lane", "item": item, "tracker": "linear", "repo": "owner/repo",
+            "harness": "claude", "mail_root": world.dir.path().display().to_string(),
+            "model": "claude-fable-5-1", "class": CLASS, "class_reason": CLASS_REASON})
+        .to_string(),
+    )
+    .unwrap();
+    let before = held_bytes(world);
+    let out = isolated()
+        .arg("--state-dir")
+        .arg(world.dir.path())
+        .args(["op", "--fleet", "--request"])
+        .arg(&request)
+        .env(
+            "TMUX",
+            format!("{},0,0", world.dir.path().join("no-such.sock").display()),
+        )
+        .env("AGENT_RUNTIME_TMUX_SESSION", "fleet")
+        .env("ORCH_OVERSEER_LANES", cap)
+        .env("OVERSEE_WATCH_TRACKER", world.dir.path().join("linear"))
+        .env("LINEAR_TEAM", "kendex")
+        .env("LANE_MAIL_CLI", lane_mail())
+        .env("PATH", tool_path(&[world.dir.path()]))
+        .current_dir(world.dir.path())
+        .output()
+        .unwrap();
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(held_bytes(world), before, "a refused launch writes nothing");
+    let fields = answer["refusal"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pair| {
+            (
+                pair[0].as_str().unwrap().to_owned(),
+                pair[1].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    (
+        answer["refusal"]["key"].as_str().unwrap().to_owned(),
+        fields,
+    )
+}
+
+/// A queued item a live holder in its review refuses `launch-overlap`
+/// reads that refusal on the heartbeat with room under the cap, and reads
+/// ready on the first heartbeat after its holder closes: no earlier pass's
+/// refusal stands. A running and a parked queue member get no line.
+#[test]
+fn a_queued_item_refused_by_its_holder_reads_ready_once_the_holder_closes() {
+    if !isolated_row("a_queued_item_refused_by_its_holder_reads_ready_once_the_holder_closes") {
+        return;
+    }
+    let world = queued_world();
+    let holder = Owned::sleep();
+    let running = Owned::sleep();
+    let mut held = queue_lane(&world, "KEN-H", "running", Some(&holder), &["src/a.sh"]);
+    held["pending_pr"] = json!({"pr": 7, "repo": "owner/repo", "head": "abc"});
+    let mut parked = queue_lane(&world, "KEN-P", "parked", None, &["docs/p.md"]);
+    parked["parked"] = json!({"head": "abc", "repo": "owner/repo", "at": SINCE, "ask": "a-p"});
+    let mut fleet = json!({"issue_id": "oversee", "triaged": [], "fleet_log": [],
+    "launch_queue": ["KEN-F", "KEN-P", "KEN-Q"],
+    "lanes": [
+        held,
+        queue_lane(&world, "KEN-F", "running", Some(&running), &["docs/f.md"]),
+        parked
+    ]});
+    world.write_fleet(&fleet);
+    let clock = FakeClock::new();
+    let mut baseline = Baseline::default();
+    let mut body = queue_heartbeat(&world, &[]);
+
+    let overlap = "launch-queue KEN-Q verdict=launch-overlap file=src/a.sh holder=KEN-H";
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000),
+        vec![overlap.to_owned()]
+    );
+    let (key, fields) = real_launch_refusal(&world, "KEN-Q", "4");
+    assert_eq!(key, "launch-overlap", "the launch meets the same holder");
+    assert!(
+        fields.contains(&("holder".to_owned(), "KEN-H".to_owned())),
+        "{fields:?}"
+    );
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1240),
+        vec![overlap.to_owned()],
+        "each pass reads the check again"
+    );
+
+    fleet["lanes"][0]["status"] = json!("done");
+    fleet["lanes"][0]["launch"] = Value::Null;
+    world.write_fleet(&fleet);
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1480),
+        vec!["launch-queue KEN-Q verdict=ready".to_owned()],
+        "the first pass after the holder closes"
+    );
+}
+
+/// Under a full ordinary lane cap the heartbeat names no queued item, as
+/// the launch refuses `cap-reached`; once the lane holding the slot parks
+/// or closes, its live identity cleared, the next heartbeat reads the same
+/// item ready.
+#[test]
+fn a_cap_refused_queued_item_reads_ready_once_a_lane_parks_or_closes() {
+    if !isolated_row("a_cap_refused_queued_item_reads_ready_once_a_lane_parks_or_closes") {
+        return;
+    }
+    let rows: [(&str, Value); 2] = [
+        (
+            "parked",
+            json!({"head": "abc", "repo": "owner/repo", "at": SINCE, "ask": "a-r"}),
+        ),
+        ("done", Value::Null),
+    ];
+    for (status, parked) in rows {
+        let world = queued_world();
+        let running = Owned::sleep();
+        let mut fleet = json!({"issue_id": "oversee", "triaged": [], "fleet_log": [],
+            "launch_queue": ["KEN-Q"],
+            "lanes": [queue_lane(&world, "KEN-R", "running", Some(&running), &["docs/r.md"])]});
+        world.write_fleet(&fleet);
+        let clock = FakeClock::new();
+        let mut baseline = Baseline::default();
+        let mut body = queue_heartbeat(&world, &[("ORCH_OVERSEER_LANES", "1")]);
+
+        assert_eq!(
+            queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000),
+            Vec::<String>::new(),
+            "{status}: no room, no queue line"
+        );
+        let (key, fields) = real_launch_refusal(&world, "KEN-Q", "1");
+        assert_eq!(key, "cap-reached", "{status}: {fields:?}");
+
+        fleet["lanes"][0]["status"] = json!(status);
+        fleet["lanes"][0]["launch"] = Value::Null;
+        if !parked.is_null() {
+            fleet["lanes"][0]["parked"] = parked;
+        }
+        world.write_fleet(&fleet);
+        assert_eq!(
+            queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1240),
+            vec!["launch-queue KEN-Q verdict=ready".to_owned()],
+            "{status}: the next pass after the slot frees"
+        );
+    }
+}
+
 /// The terminal state read of a GitHub-tracked item and a container's
 /// Verifying reading, both through the one batch each.
 #[test]

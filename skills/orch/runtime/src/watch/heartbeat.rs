@@ -4,12 +4,13 @@
 //! marked by the GitHub duty's `bot-fix` row; the account roster through
 //! the accounts judge; the `verifying` lines of the verification duty's
 //! last pass; the `owed` lines of the tracker duty's last pass with their
-//! wall verdicts through the accounts judge's chooser; the standing
+//! wall verdicts through the accounts judge's chooser; fresh launch
+//! verdicts for queued items when the lane cap has room; the standing
 //! tracker quota receipt; the reducer's standing attention; and one line
 //! naming the open unblocked items no lane holds. The tracker, GitHub and
-//! verification duties' slots are its inventory inputs, read from no
-//! tracker or GitHub source of its own, and it hands back `next_due: None`,
-//! so nothing it does moves its own due time.
+//! verification duties' slots supply its inventory. The queue verdicts
+//! use live admission reads. The body hands back `next_due: None`, so
+//! nothing it does moves its own due time.
 //!
 //! Ahead of the line stand the `lane-ended` lines of the lanes whose
 //! harness ended while no read says their item ended (`watch::ended`), over
@@ -40,6 +41,7 @@
 use agent_runtime::intent::Owner;
 use agent_runtime::record::Locking;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -51,7 +53,7 @@ use crate::state::Lane;
 use crate::verify::wire::Pull;
 
 use crate::ops::Host;
-use crate::ops::accounts;
+use crate::ops::{accounts, lane};
 use crate::settings::Settings;
 use crate::watch::tracker::{OwedItem, Shared};
 use crate::watch::verifying::Lines;
@@ -442,6 +444,21 @@ fn owed_line(
     )
 }
 
+fn queued_line(item: &str, verdict: crate::error::Result<()>) -> String {
+    let key = verdict.as_ref().err().map_or("ready", |e| e.key());
+    let mut line = format!("launch-queue {} verdict={key}", item.escape_debug());
+    if let Err(error) = verdict {
+        for (field, value) in error
+            .fields()
+            .into_iter()
+            .filter(|(field, _)| field != "item")
+        {
+            let _ = write!(line, " {field}={}", value.escape_debug());
+        }
+    }
+    line
+}
+
 // --- the body ----------------------------------------------------------------------------------
 
 #[allow(
@@ -597,6 +614,33 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
             }
         }
     }
+    let env = Env {
+        now_secs: tick.wall,
+        now_nanos: u128::from(tick.wall) * 1_000_000_000,
+        nonce: ctx.nonce,
+        owner: ctx.owner.clone(),
+    };
+    match &fleet {
+        Ok(fleet) => match lane::queued_launch_checks(
+            &ctx.path,
+            fleet,
+            &ctx.settings,
+            &env,
+            ctx.repos.first().map(String::as_str),
+            &ctx.gh,
+        ) {
+            Ok(checks) => {
+                for (item, verdict) in checks {
+                    body(queued_line(item, verdict));
+                }
+            }
+            Err(error) => {
+                fail(format!("launch-queue-unread cause={} {error}", error.key()));
+                body("launch-queue unread".to_owned());
+            }
+        },
+        Err(_) => body("launch-queue unread".to_owned()),
+    }
     if let Some(quota) = quota {
         body(quota);
     }
@@ -625,12 +669,6 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
     // The notices whose send got no answer, sent once more here and never
     // on every request: a mark the store refused is its line, a retry that
     // could not run the pass's partial failure.
-    let env = Env {
-        now_secs: tick.wall,
-        now_nanos: u128::from(tick.wall) * 1_000_000_000,
-        nonce: ctx.nonce,
-        owner: ctx.owner.clone(),
-    };
     match crate::effects::send_unanswered_notices(
         &ctx.path,
         &ctx.settings,
