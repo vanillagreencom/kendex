@@ -13575,12 +13575,18 @@ fn a_hosted_exit_survives_another_lanes_unanswered_close() {
     assert!(marker.exists());
 }
 
-/// Once the provider has supplied the first exit, a launch intent opened
-/// after the watch's first snapshot or an unreadable close prerequisite
-/// can invalidate the next reading. In either case, no close is sent.
+/// A hosted exit needs the current attempt and readable close evidence.
+/// Recovery can stop the predecessor and write its marker before a new
+/// launch intent exists, so the marker alone also withholds a close.
 #[test]
 fn a_hosted_exit_requires_a_current_launch_and_a_readable_close_prerequisite() {
-    let outcomes = ["open launch", "changed attempt", "close prerequisite"].map(|case| {
+    let cases = [
+        "open launch",
+        "changed attempt",
+        "relaunch marker",
+        "close prerequisite",
+    ];
+    let outcomes = cases.map(|case| {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let fleet = Fleet::new(&server);
@@ -13602,6 +13608,7 @@ fn a_hosted_exit_requires_a_current_launch_and_a_readable_close_prerequisite() {
         driver.scripts = world.scripts.clone();
         plant(answer(2, ""));
         assert!(lines(&driver.pass(&old)).is_empty());
+        assert!(driver.baseline.get("lane-exited", "gh-4").is_some());
         let mut new = fleet.runner.fleet();
         match case {
             "open launch" => {
@@ -13615,6 +13622,11 @@ fn a_hosted_exit_requires_a_current_launch_and_a_readable_close_prerequisite() {
             "changed attempt" => {
                 new["lanes"][0]["session_since"] = json!("2027-01-15T07:59:00Z");
                 fleet.runner.write_fleet(&new);
+            }
+            "relaunch marker" => {
+                let watch_dir = lanes::watch_state_dir(&driver.settings.claim_store);
+                std::fs::create_dir_all(watch_dir).unwrap();
+                plant_marker(watch_dir, "gh-4", "KEN-4", driver.now);
             }
             "close prerequisite" => {
                 driver.baseline.apply(Change::Set {
@@ -13639,6 +13651,7 @@ fn a_hosted_exit_requires_a_current_launch_and_a_readable_close_prerequisite() {
     for ((events, closes, failed, streak_cleared), cause) in outcomes.iter().zip([
         "launch-pending",
         "attempt-changed",
+        "relaunch-pending",
         "worktree-read-failed item=KEN-4 ",
     ]) {
         let prefix = format!("EVENT lane-unreadable gh-4 cause={cause}");
@@ -13652,6 +13665,11 @@ fn a_hosted_exit_requires_a_current_launch_and_a_readable_close_prerequisite() {
                     .as_deref()
                     .is_some_and(|failed| failed.starts_with(cause)),
                 "{outcomes:?}"
+            );
+        } else if cause == "relaunch-pending" {
+            assert!(
+                failed.is_none(),
+                "the relaunch marker is the only hold: {outcomes:?}"
             );
         }
     }
