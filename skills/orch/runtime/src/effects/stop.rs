@@ -511,12 +511,14 @@ impl Close<'_> {
 
     /// The lane's last mail, read before the provider's close takes its
     /// box. A box a park stopped answers no read and holds nothing the park
-    /// did not read ([`Lane::mail_parked`]), so none is read.
+    /// did not read ([`Lane::mail_parked`]), and a launch that failed before
+    /// its harness started has none ([`Lane::launch_unstarted`]), so none is
+    /// read.
     fn last_mail(
         &self,
         operation: &LaneOperation,
     ) -> std::result::Result<Option<ClosingMail>, Unread> {
-        if self.lane.mail_parked() {
+        if self.lane.mail_parked() || self.lane.launch_unstarted() {
             return Ok(None);
         }
         operation.last_mail(self.lane)

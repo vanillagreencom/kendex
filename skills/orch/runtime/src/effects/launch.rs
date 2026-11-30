@@ -33,7 +33,10 @@ use crate::marker;
 use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
 use crate::settings::{LaneOutput, Settings};
-use crate::state::{self, Lane, LaneMembers, SANDBOX, STANDING};
+use crate::state::{
+    self, HOST_CREATE, HOST_EXEC, HOST_START, Lane, LaneMembers, SANDBOX, STANDING,
+    WORKTREE_CREATE, WORKTREE_PUSH,
+};
 use crate::watch::hosted::{self, Launch, PaneKind, ParkKind};
 use agent_runtime::effects::prepare::{
     Kept, Spec, Unready, accountless_kept, build_launch, build_runtimes, check_directory,
@@ -2353,14 +2356,6 @@ fn package(
 
 /// The note a cloud launch is held under where the create's answer was lost.
 const CLOUD_CREATE_UNKNOWN: &str = "cloud-create-unknown";
-
-/// The preparation steps a launch records before asking, each read as
-/// `<step>-unknown` where its answer is lost.
-const HOST_START: &str = "host-start";
-const HOST_CREATE: &str = "host-create";
-const HOST_EXEC: &str = "host-exec";
-const WORKTREE_CREATE: &str = "worktree-create";
-const WORKTREE_PUSH: &str = "worktree-push";
 
 /// A launch held over a preparation that gave no answer: the step, where it
 /// was asked and the runner's cause, for the person whose close settles it.

@@ -2619,14 +2619,30 @@ pub(super) fn record_launch_outcome(
                 .as_ref()
                 .and_then(|o| o.get("observed"))
                 .is_some_and(|o| o == "gone");
-            let pane_only = lane_at(path, doc, index)?
+            let before = lane_at(path, doc, index)?;
+            let pane_only = before
                 .launch
                 .as_ref()
                 .is_some_and(|l| occupancy::identity_of(l).is_none());
+            // The checkout a hosted launch's preparation wrote as its root
+            // is a placeholder until the host confirms one. A first launch
+            // that failed before its harness started leaves no session that
+            // wrote a box there, so the record keeps no root and its close
+            // reads none ([`Lane::launch_unstarted`]). A launch over a
+            // standing record (`relaunch`) keeps the placeholder: a session
+            // that ran under that record may have written a box its close
+            // must still read.
+            let unrooted = before.mail_host().is_some()
+                && !before.mail_root_confirmed
+                && selection.as_ref().is_some_and(|s| !s.relaunch)
+                && harness_unstarted(intent.phase.as_ref());
             let lane = lane_doc_mut(path, doc, index)?;
             record::set(lane, "status", LaneStatus::Stopped.word());
             if pane_gone && pane_only {
                 record::set(lane, "launch", Value::Null);
+            }
+            if unrooted {
+                record::set(lane, "mail_root", Value::Null);
             }
             if r.observation
                 .as_ref()
@@ -2652,6 +2668,27 @@ pub(super) fn record_launch_outcome(
         Outcome::NotStarted => {}
     }
     Ok(())
+}
+
+/// Whether a hosted launch's last recorded phase precedes any harness on
+/// its host: none recorded, or its provider's `start` or `create` asked. A
+/// window opening or the detached harness's start (`host-exec`) may have
+/// run one.
+fn harness_unstarted(phase: Option<&Phase>) -> bool {
+    match phase {
+        None => true,
+        Some(Phase::Preparing { step, .. }) => {
+            step == state::HOST_START || step == state::HOST_CREATE
+        }
+        Some(
+            Phase::Opening { .. }
+            | Phase::WindowOpened { .. }
+            | Phase::Delivering { .. }
+            | Phase::Delivered { .. }
+            | Phase::IdentityRead { .. }
+            | Phase::CloudCreate { .. },
+        ) => false,
+    }
 }
 
 /// The one write of a lane record's native session: the launch's confirm

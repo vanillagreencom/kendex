@@ -11067,6 +11067,95 @@ fn a_part_way_hosted_relaunch_keeps_its_slot_until_a_close_confirms_its_sandbox_
     }
 }
 
+/// A hosted launch whose create the provider refused started no harness:
+/// its full close reads no box, and confirms with the provider's close
+/// whether the provider still lists the stopped sandbox or lists none. A
+/// relaunch over a record an earlier session confirmed under is not one:
+/// that session's box is still read, so a box that does not read beside a
+/// sandbox still listed refuses the close.
+#[test]
+fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_ran() {
+    const STOPPED: &str = "o/r/KEN-H\tstopped\t-\tlane.example\n";
+    for (case, ran_before, list, closes) in [
+        (
+            "first launch, its stopped sandbox listed",
+            false,
+            STOPPED,
+            true,
+        ),
+        ("first launch, no sandbox listed", false, "", true),
+        ("relaunch after a confirmed launch", true, STOPPED, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
+        let world = HostedLaunch::new(&server, dir.path(), record);
+        let account = world.runner.state_dir().display().to_string();
+        let mut create =
+            format!("create --item KEN-H --repo o/r --harness claude --account {account}");
+        if ran_before {
+            let mut fleet = world.runner.fleet();
+            let mut prior = lane("KEN-H", "stopped", &world.runner, Value::Null);
+            prior["host"] = json!(world.provider());
+            prior["kind"] = json!("ssh");
+            prior["checkout"] = json!(account);
+            prior["mail_root"] = json!(world.host());
+            prior["mail_root_confirmed"] = json!(true);
+            prior["launched_at"] = json!("2026-01-29T15:20:00Z");
+            prior["running_at"] = json!("2026-01-29T15:21:00Z");
+            fleet["lanes"] = json!([prior]);
+            world.runner.write_fleet(&fleet);
+            create.push_str(" --relaunch");
+        }
+        let fixture = world.scripts.join("lane-host.json");
+        let mut answers: Value =
+            serde_json::from_str(&std::fs::read_to_string(&fixture).unwrap()).unwrap();
+        answers[create] = json!({"exit": 1, "stderr": "lane-host-ssh: create-failed item=KEN-H\n"});
+        answers["close --item KEN-H"] = json!({"stdout": "kept=none\n"});
+        answers["list"] = json!({ "stdout": list });
+        std::fs::write(&fixture, serde_json::to_string(&answers).unwrap()).unwrap();
+        let launch = effect_report(&world.runner.op_fleet(&world.request()));
+        assert_eq!(launch["intent"]["outcome"], "failed", "{case}: {launch}");
+        let fleet = world.runner.fleet();
+        let failed = &fleet["lanes"][0];
+        assert_eq!(failed["status"], "stopped", "{case}");
+        // A first launch's failed create keeps no root; a relaunch keeps
+        // the pending checkout an earlier session's box may sit under.
+        assert_eq!(
+            failed["mail_root"].is_null(),
+            !ran_before,
+            "{case}: {failed}"
+        );
+        let closed = reply(
+            &world
+                .runner
+                .op_fleet(&json!({"op": "close-lane", "item": "KEN-H"})),
+        );
+        if closes {
+            assert_eq!(closed["result"]["word"], "closed", "{case}: {closed}");
+            assert_eq!(world.runner.fleet()["lanes"][0]["status"], "done", "{case}");
+            assert!(
+                world
+                    .calls()
+                    .iter()
+                    .any(|c| c.ends_with(" close --item KEN-H")),
+                "{case}: the provider's close: {:?}",
+                world.calls()
+            );
+        } else {
+            assert_eq!(
+                closed["refusal"]["key"], "mail-read-failed",
+                "{case}: {closed}"
+            );
+            assert_eq!(
+                world.runner.fleet()["lanes"][0]["status"],
+                "stopped",
+                "{case}"
+            );
+        }
+    }
+}
+
 /// An accountless Claude lane runs under the operator's own config dir,
 /// which the launch never writes a trust pair into: only a named account's
 /// config is the launch's to prepare.

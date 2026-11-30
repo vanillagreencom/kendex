@@ -646,7 +646,9 @@ impl Close<'_> {
     /// was read when the mark was written, and no session has run since to
     /// add an ask. Nor does a failed relaunch from a park
     /// ([`Lane::park_unresumed`]): its sandbox is still stopped, as the
-    /// park that read its mailbox left it.
+    /// park that read its mailbox left it. Nor does a launch that failed
+    /// before its harness started ([`Lane::launch_unstarted`]): no session
+    /// ran to write its box.
     fn stopped(self) -> Result<Closed> {
         if let Some(wait) = self.park() {
             let owed = self.owed(wait);
@@ -665,7 +667,10 @@ impl Close<'_> {
         } else {
             self.by_verdict(Ground::Exited, &mut notes)?
         };
-        if !matches!(ground, Ground::Terminal(_)) && !self.lane.park_unresumed() {
+        if !matches!(ground, Ground::Terminal(_))
+            && !self.lane.park_unresumed()
+            && !self.lane.launch_unstarted()
+        {
             self.refuse_ask_unless_gone(&mut notes)?;
         }
         if self.keep() {

@@ -924,6 +924,19 @@ impl Lane {
             || self.extra.contains_key(PARK_OWED)
             || self.park_unresumed()
     }
+
+    /// Whether the lane is a hosted launch that failed before its harness
+    /// started, with no session confirmed under the record since: `stopped`
+    /// with no mail root and no `running_at`. A confirm writes `running_at`,
+    /// and a launch's preparation writes a root that only such a failure
+    /// clears. No session ran to write its box, so a close reads none, and
+    /// the provider's close settles its sandbox.
+    pub fn launch_unstarted(&self) -> bool {
+        self.status == LaneStatus::Stopped
+            && self.mail_host().is_some()
+            && self.mail_root.is_none()
+            && self.running_at.is_none()
+    }
 }
 
 /// What the tracker judged the lane's item: shipped, or ended any other
@@ -990,6 +1003,16 @@ pub const HOST_ABSENT: &str = "host-absent";
 /// close, park or launch.
 pub const SANDBOX: &str = "sandbox";
 pub const STANDING: &str = "standing";
+
+/// The preparation steps a launch records as its intent's phase before
+/// asking (`Phase::Preparing`), each read as `<step>-unknown` where its
+/// answer is lost. A hosted launch that fails at `host-start` or
+/// `host-create` started no harness on its host.
+pub const HOST_START: &str = "host-start";
+pub const HOST_CREATE: &str = "host-create";
+pub const HOST_EXEC: &str = "host-exec";
+pub const WORKTREE_CREATE: &str = "worktree-create";
+pub const WORKTREE_PUSH: &str = "worktree-push";
 
 /// The lane field holding the wait a park asked for whose sandbox stop has
 /// not confirmed: a stopped lane whose sandbox stands because its park
