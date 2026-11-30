@@ -16,6 +16,8 @@ mod support;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use agent_runtime::process::{Identity, still_runs};
+use agent_runtime::reading::Reading;
 use serde_json::{Value, json};
 use support::*;
 
@@ -972,13 +974,28 @@ fn a_predecessor_stop_whose_record_names_another_leader_stops_nothing() {
 /// answers the close request with `close` and the launch request with
 /// `launch` and runs neither, refuses the `starting` mark where `starting`
 /// is not 0, and hands every other mark to the binary.
-fn install_stand_in(root: &Path, calls: &Path, close: &str, starting: &str, launch: &str) {
+fn install_stand_in(
+    root: &Path,
+    calls: &Path,
+    close: &str,
+    starting: &str,
+    launch: &str,
+    close_hold: Option<&Path>,
+) {
     let scripts = root.join(".agents/skills/orch/scripts");
     std::fs::create_dir_all(&scripts).unwrap();
+    let wait = close_hold
+        .map(|path| {
+            format!(
+                "exec 9<> '{}'; read -r -t 60 -u 9 release || exit 124; ",
+                path.display()
+            )
+        })
+        .unwrap_or_default();
     write_executable(
         &scripts.join("orch-runtime"),
         format!(
-            "#!/bin/bash\nprintf '%s\\n' \"$*\" >> '{calls}'\ncase \"$*\" in\n  *.close.json) exit {close} ;;\n  *'\"mark\":\"starting\"'*) [ {starting} -eq 0 ] || exit {starting} ;;\n  *'--effect-exit --request '*) exit {launch} ;;\nesac\nexec '{binary}' --no-private-env \"$@\"\n",
+            "#!/bin/bash\nprintf '%s\\n' \"$*\" >> '{calls}'\ncase \"$*\" in\n  *.close.json) {wait}exit {close} ;;\n  *'\"mark\":\"starting\"'*) [ {starting} -eq 0 ] || exit {starting} ;;\n  *'--effect-exit --request '*) exit {launch} ;;\nesac\nexec '{binary}' --no-private-env \"$@\"\n",
             calls = calls.display(),
             binary = binary().display(),
         ),
@@ -1007,7 +1024,9 @@ fn a_recovery_job_launches_only_after_its_close_and_marks_what_the_launch_met() 
         runner.init_fleet();
         let work = runner.state_dir().to_path_buf();
         let calls = work.join("entry-calls");
-        install_stand_in(&work, &calls, close, starting, launch);
+        let close_hold = work.join("close.fifo");
+        mkfifo(&close_hold);
+        install_stand_in(&work, &calls, close, starting, launch, Some(&close_hold));
         let mut fleet = planted_lane(&runner, &work);
         switched(&mut fleet, false, Vec::new());
         runner.write_fleet(&fleet);
@@ -1015,11 +1034,15 @@ fn a_recovery_job_launches_only_after_its_close_and_marks_what_the_launch_met() 
         let out = runner.op_fleet(&recovery("current", &bound));
         let answer = reply(&out);
         assert_eq!(answer["ok"], true, "{name}: {}", stderr(&out));
-        let pid = answer["result"]["job"]["pid"]
-            .as_u64()
-            .unwrap_or_else(|| panic!("{name}: {answer}")) as u32;
+        let job: Identity = serde_json::from_value(answer["result"]["job"].clone())
+            .unwrap_or_else(|e| panic!("{name}: {e}: {answer}"));
+        // An immediate close failure can exit before the launcher reads
+        // the job's identity. Release the close once the launch reports it.
+        release_hold(&close_hold, Duration::from_secs(30), || {
+            format!("{name}: {answer}")
+        });
         let deadline = Instant::now() + Duration::from_secs(60);
-        while live(pid) {
+        while !matches!(still_runs(&job), Reading::Gone) {
             assert!(Instant::now() < deadline, "{name}: the job never ended");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -1067,7 +1090,7 @@ fn a_recorded_empty_account_names_no_account_on_the_relaunch() {
         let runner = Runner::new(&server, "stub-record");
         runner.init_fleet();
         let work = runner.state_dir().to_path_buf();
-        install_stand_in(&work, &work.join("entry-calls"), "1", "0", "0");
+        install_stand_in(&work, &work.join("entry-calls"), "1", "0", "0", None);
         let mut fleet = planted_lane(&runner, &work);
         fleet["lanes"][0]["account"] = json!(account);
         switched(&mut fleet, false, Vec::new());

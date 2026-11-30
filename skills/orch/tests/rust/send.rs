@@ -13,6 +13,7 @@ mod support;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::*;
@@ -1539,26 +1540,41 @@ fn a_cloud_launch_and_its_directive_sign_in_by_the_accounts_stored_login() {
     let token = dir.path().join("eclaude.token");
     std::fs::write(&token, "file-token\n").unwrap();
     let setting = format!("{}={}", world.account.display(), token.display());
-    let log = dir.path().join("claude.log");
-    let signed = dir.path().join("sign-in.log");
+    let launch_log = dir.path().join("claude-launch.log");
+    let launch_sign_in = dir.path().join("launch-sign-in.log");
+    let send_log = dir.path().join("claude-send.log");
+    let send_sign_in = dir.path().join("send-sign-in.log");
+    // The CLI fixture appends its sign-in line after writing the invocation.
+    let sign_in = |path: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match std::fs::read_to_string(path) {
+                Ok(log) if log.ends_with('\n') => return log,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("read {}: {e}", path.display()),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no sign-in at {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
     let report = effect_report(&world.launch(
         "CC-40",
         &[
-            ("CLAUDE_CLOUD_LOG", log.as_path()),
-            ("CLAUDE_CLOUD_SIGN_IN_LOG", signed.as_path()),
+            ("CLAUDE_CLOUD_LOG", launch_log.as_path()),
+            ("CLAUDE_CLOUD_SIGN_IN_LOG", launch_sign_in.as_path()),
             ("CLAUDE_CODE_OAUTH_TOKEN", Path::new("inherited")),
             ("AGENT_RUNTIME_ACCOUNT_TOKEN_FILES", Path::new(&setting)),
         ],
     ));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
-    assert_eq!(
-        std::fs::read_to_string(&signed).unwrap(),
-        "token=unset\n",
-        "{report}"
-    );
+    assert_eq!(sign_in(&launch_sign_in), "token=unset\n", "{report}");
     let directive = dir.path().join("directive.txt");
     std::fs::write(&directive, TEXT).unwrap();
-    std::fs::remove_file(&log).unwrap();
     let sent = world.run(
         &[
             "send",
@@ -1568,26 +1584,26 @@ fn a_cloud_launch_and_its_directive_sign_in_by_the_accounts_stored_login() {
             &directive.display().to_string(),
         ],
         &[
-            ("CLAUDE_CLOUD_LOG", log.as_path()),
-            ("CLAUDE_CLOUD_SIGN_IN_LOG", signed.as_path()),
+            ("CLAUDE_CLOUD_LOG", send_log.as_path()),
+            ("CLAUDE_CLOUD_SIGN_IN_LOG", send_sign_in.as_path()),
             ("CLAUDE_CODE_OAUTH_TOKEN", Path::new("inherited")),
             ("LANE_MAIL_CLI", &real_lane_mail()),
         ],
     );
     assert_eq!(result(&sent)["send"]["result"], "sent", "{}", stderr(&sent));
     assert_eq!(
-        std::fs::read_to_string(&log)
+        sign_in(&send_sign_in),
+        "token=unset\n",
+        "the send signs in as the create did: {}",
+        stderr(&sent)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&send_log)
             .unwrap()
             .lines()
             .collect::<Vec<_>>(),
         one_call(&world.account),
         "the directive is queued into the created session under its account"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&signed).unwrap(),
-        "token=unset\ntoken=unset\n",
-        "the send signs in as the create did: {}",
-        stderr(&sent)
     );
 }
 

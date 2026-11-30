@@ -3145,13 +3145,15 @@ fn the_detached_producer_records_before_launch_and_the_real_executor_closes_and_
 fn a_failed_unit_call_whose_unit_runs_is_the_job_a_start_waits_on_and_never_opens_a_second_job() {
     let w = World::new();
     let (path, manager) = manager(&w);
-    let fifo = w.root.join("held");
-    assert!(program("mkfifo").arg(&fifo).status().unwrap().success());
     let ready = w.root.join("ready");
+    let release = w.root.join("release");
+    // The command stays alive through the manager readback and a second
+    // start. If the row fails, removal of its world also releases the job.
     let command = format!(
-        "exec 9<> '{}'; echo ready > '{}'; read -r -t 20 -u 9 answer",
-        fifo.display(),
-        ready.display()
+        "touch '{}'; until [ -e '{}' ]; do [ -d '{}' ] || exit 1; sleep 0.05; done",
+        ready.display(),
+        release.display(),
+        w.root.display(),
     );
     let env = [
         ("PATH", path.as_str()),
@@ -3174,19 +3176,25 @@ fn a_failed_unit_call_whose_unit_runs_is_the_job_a_start_waits_on_and_never_open
             .count(),
         1
     );
-    fs::write(&fifo, "release\n").unwrap();
+    fs::write(&release, "").unwrap();
     assert_eq!(w.wait_closed(dir)["outcome"], "pass");
     w.wait_marked(dir);
-    // The ad-hoc entry waits on the found unit for its verdict.
+    // The ad-hoc entry finds the manager's unit before the command can
+    // exit. Follow that same run for its verdict after releasing it.
+    fs::remove_file(&release).unwrap();
     let wt = w.worktree.display().to_string();
-    let out = w.entry(
-        &["--worktree", &wt, "--poll", "1", "--fresh"],
-        &[
-            ("PATH", path.as_str()),
-            ("VALIDATE_MANAGER_DIR", manager.as_str()),
-            ("VALIDATE_START_ANSWER", "lost"),
-        ],
+    let started = w.entry(
+        &["--worktree", &wt, "--poll", "1", "--fresh", "--budget", "1"],
+        &env,
     );
+    assert_eq!(started.status.code(), Some(3), "{}", stderr(&started));
+    let dir = directory(&started);
+    assert_eq!(
+        field(text(&started).lines().last().unwrap(), "state"),
+        "running"
+    );
+    fs::write(&release, "").unwrap();
+    let out = w.entry(&["--wait", "--run-dir", &dir], &env);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(
         field(text(&out).lines().last().unwrap(), "validate"),

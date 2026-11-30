@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use agent_runtime::clock;
 use serde_json::{Value, json};
@@ -7838,6 +7838,13 @@ impl Fleet {
             .join("linear/scripts/linear.sh");
         fleet.env.extend([
             ("PATH".to_owned(), tool_path(&[bin.as_path()])),
+            // Linear looks for quota holds in both its cache and temp
+            // directory. Keep both in this fixture's world.
+            (
+                "XDG_CACHE_HOME".to_owned(),
+                fleet.state_dir().join("cache").display().to_string(),
+            ),
+            ("TMPDIR".to_owned(), fleet.state_dir().display().to_string()),
             (
                 "OVERSEE_WATCH_TRACKER".to_owned(),
                 linear.display().to_string(),
@@ -7861,6 +7868,29 @@ impl Fleet {
             &std::fs::read_to_string(self.state_dir().join("bin/linear-api.json")).unwrap(),
         )
         .unwrap()
+    }
+
+    /// Read the complete issue written by the fake API after its mutation.
+    fn issue_after_update(&self, before: &Value) -> Value {
+        let path = self.state_dir().join("bin/linear-api.json");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(bytes) = std::fs::read(&path)
+                && let Ok(issue) = serde_json::from_slice::<Value>(&bytes)
+                && issue
+                    .get("description")
+                    .is_some_and(|description| description != before)
+            {
+                return issue;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{} never recorded the update: {:?}",
+                path.display(),
+                self.sent("issueUpdate")
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The GraphQL payloads the CLI sent whose document names `operation`.
@@ -8032,11 +8062,16 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         } else {
             assert!(disposed.is_empty(), "{name}: {disposed:?}");
         }
-        let issue = fleet.issue();
+        let updates_expected = case.note.is_some_and(|n| n.starts_with("boxes-ticked"));
+        let issue = if updates_expected {
+            fleet.issue_after_update(&before)
+        } else {
+            fleet.issue()
+        };
         assert_eq!(issue["state"]["name"], case.after, "{name}: {issue}");
         let description = issue["description"].as_str().unwrap();
         let updates = fleet.sent("issueUpdate");
-        if case.note.is_some_and(|n| n.starts_with("boxes-ticked")) {
+        if updates_expected {
             let cause = if case.absent || case.state != "Done" {
                 "sandbox-gone"
             } else {
@@ -8084,6 +8119,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         "## Done when\n\n- [x] first\n- [ ] second\n",
         proved,
     );
+    let before = fleet.issue()["description"].clone();
     let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
     let notes: Vec<&str> = answer["result"]["notes"]
         .as_array()
@@ -8097,7 +8133,11 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         ["boxes-ticked by=close cause=sandbox-gone boxes=1,2"],
         "{answer}"
     );
-    assert_eq!(fleet.issue()["state"]["name"], "Done", "{answer}");
+    assert_eq!(
+        fleet.issue_after_update(&before)["state"]["name"],
+        "Done",
+        "{answer}"
+    );
 
     let box_notes = |answer: &Value| -> Vec<String> {
         answer["result"]["notes"]
