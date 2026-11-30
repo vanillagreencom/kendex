@@ -302,12 +302,11 @@ impl Fleet {
             .collect()
     }
 
-    fn report_context(&self, repos: Vec<String>, issues: &str) -> report::Context {
-        let root = self.state_dir();
+    fn report_context(&self, root: &Path, repos: Vec<String>, issues: &str) -> report::Context {
         let settings = settings::load(
             &Roots {
-                project: root.clone(),
-                common: root.clone(),
+                project: root.to_path_buf(),
+                common: root.to_path_buf(),
             },
             &[
                 (report::ISSUES_KEY.into(), issues.into()),
@@ -315,7 +314,7 @@ impl Fleet {
                 ("LANE_MAIL_CLI".into(), lane_mail().as_os_str().to_owned()),
             ],
             &Flags {
-                state_dir: Some(root),
+                state_dir: Some(self.state_dir()),
                 private_env: false,
             },
         )
@@ -773,9 +772,11 @@ fn a_launch_over_a_done_record_is_judged_as_a_first_launch() {
 /// supply its joined IDs when the recorded delivery identity agrees.
 #[test]
 fn pr_cadence_reads_only_the_matching_completed_join_snapshot() {
+    if !support::isolated_row("pr_cadence_reads_only_the_matching_completed_join_snapshot") {
+        return;
+    }
     let mut fleet = Fleet::new();
     fleet.init_fleet();
-    let root = fleet.checkout("state", Some("https://github.com/o/r.git"));
     let mut merged = fake_pull(7, "ken-h", &[]);
     merged.state = "closed";
     let mut replies = gh_map(&[merged]);
@@ -783,7 +784,7 @@ fn pr_cadence_reads_only_the_matching_completed_join_snapshot() {
     replies[search] = json!({"body":{"total_count":1,"incomplete_results":false,
         "items":[{"number":7,"pull_request":{}}]}});
     fleet.gh_api(&replies);
-    let mut ctx = fleet.report_context(vec!["o/r".to_owned()], "1");
+    let mut ctx = fleet.report_context(&fleet.state_dir(), vec!["o/r".to_owned()], "1");
     ctx.gh = fleet.dir.path().join("gh");
     std::os::unix::fs::symlink(fixtures().join("gh/gh"), &ctx.gh).unwrap();
     let mut active = holder("KEN-H", "stopped", None, None);
@@ -818,7 +819,7 @@ fn pr_cadence_reads_only_the_matching_completed_join_snapshot() {
         (Some("O/R"), None, 2),
         (Some("O/R"), Some(json!([])), 1),
         (Some("O/R"), Some(json!(["KEN-C", "KEN-D"])), 3),
-        (None, Some(json!([])), 1),
+        (None, Some(json!([])), 2),
     ] {
         let mut row = cycle("KEN-H", 7, repo);
         if let Some(items) = snapshot {
@@ -833,22 +834,168 @@ fn pr_cadence_reads_only_the_matching_completed_join_snapshot() {
             ))
         );
     }
-    git(
-        &root,
-        &[
-            "remote",
-            "set-url",
-            "origin",
-            "https://github.com/o/other.git",
-        ],
-    );
+    doc["lanes"][0]["join_phase_started_at"] = json!("2026-01-29T15:01:00Z");
+    fleet.write_fleet(doc);
     assert_eq!(
         report::due(&ctx, now, Some(&session)).unwrap().as_deref(),
-        Some("report-due reason=issues since=2026-01-29T14:00:00Z landed=2")
+        Some("report-due reason=issues since=2026-01-29T14:00:00Z landed=1"),
+        "the old PR cannot borrow a newer phase's joins"
     );
     replies[search] = json!({"body":{"total_count":0,"incomplete_results":false,"items":[]}});
     fleet.gh_api(&replies);
     assert_eq!(report::due(&ctx, now, Some(&session)).unwrap(), None);
+}
+
+/// Close a joined carrier before fresh admission. The manual close uses
+/// the owned merge search. The explicit delivery takes the repository
+/// from the real timeline even when fleet storage is outside the checkout.
+#[test]
+fn terminal_pr_closes_preserve_joined_items_across_fresh_admission() {
+    if !support::isolated_row("terminal_pr_closes_preserve_joined_items_across_fresh_admission") {
+        return;
+    }
+    for explicit in [false, true] {
+        let mut fleet = Fleet::new();
+        fleet.init_fleet();
+        let name = if explicit { "project" } else { "state" };
+        let project = fleet.checkout(name, Some("https://github.com/o/r.git"));
+        git(&project, &["config", "gc.auto", "0"]);
+        git(&project, &["config", "maintenance.auto", "false"]);
+        if explicit {
+            let skills = project.join(".agents/skills");
+            std::fs::create_dir_all(&skills).unwrap();
+            std::os::unix::fs::symlink(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../github"),
+                skills.join("github"),
+            )
+            .unwrap();
+            assert!(!fleet.state_dir().join(".git").exists());
+        }
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let start = now - 300;
+        let join = clock::iso_utc(now - 240);
+        let merge = clock::iso_utc(now - 120);
+        let mut pull = fake_pull(7, "ken-h", &[]);
+        pull.state = "closed";
+        let mut replies = gh_map(&[pull]);
+        replies["repos/o/r/pulls/7"]["body"]["merged_at"] = json!(merge);
+        replies["sign-in"] = json!({"stored":"valid"});
+        let search = |stamp: &str, tail: &str| {
+            format!(
+                "search/issues?q=repo%3Ao%2Fr%20is%3Apr%20is%3Amerged%20merged%3A%3E%3D{}{tail}&per_page=100&page=1",
+                stamp.replace(':', "%3A")
+            )
+        };
+        let hit = json!({"body":{"total_count":1,"incomplete_results":false,
+            "items":[{"number":7,"pull_request":{}}]}});
+        replies[search(&clock::iso_utc(start), "").as_str()] = hit.clone();
+        replies[search(
+            &join,
+            "%20%28%28head%3Aken-h%20OR%20%22KEN-H%22%29%29%20in%3Atitle%2Cbody",
+        )
+        .as_str()] = hit;
+        replies["graphql number=7 cursor="] = json!({"body":{"data":{"repository":{"pullRequest":{
+            "number": 7, "state": "MERGED", "body": "", "createdAt": clock::iso_utc(start),
+            "mergedAt": merge, "author": {"login": "lane-app"}, "headRefName": "", "headRepository": null,
+            "mergeCommit": {"__typename": "Commit", "oid": "m1",
+                "checkSuites": {"__typename": "CheckSuiteConnection", "pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": []}},
+            "commits(first: 1)": {"nodes": [{"commit": {"authoredDate": clock::iso_utc(start)}}]},
+            "commits(last: 1)": {"nodes": [{"commit": {"__typename": "Commit", "oid": "h2",
+                "committedDate": clock::iso_utc(start),
+                "status": {"context": {"state": "SUCCESS", "createdAt": clock::iso_utc(start)}},
+                "checkSuites": {"__typename": "CheckSuiteConnection", "pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": []}}}]},
+            "commits(last: 100)": {"totalCount": 0, "nodes": []},
+            "reviews": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": []},
+            "timelineItems": {"pageInfo": {"hasNextPage": false}, "nodes": []}
+        }}}}});
+        fleet.gh_api(&replies);
+
+        let terminal = fleet.dir.path().join("terminal-linear");
+        write_executable(
+            &terminal,
+            r#"#!/usr/bin/env bash
+case "$*" in
+    "issues bulk-get KEN-H --format=raw")
+        printf '%s\n' '{"issues":{"nodes":[{"identifier":"KEN-H","state":{"type":"completed"}}]}}'
+        ;;
+    "issues bulk-get KEN-H KEN-L --format=raw")
+        printf '%s\n' '{"issues":{"nodes":[{"identifier":"KEN-H","state":{"type":"completed"}},{"identifier":"KEN-L","state":{"type":"unstarted"}}]}}'
+        ;;
+    *) exec "$FIXTURE_LINEAR" "$@" ;;
+esac
+"#,
+        );
+        let mut carrier = holder("KEN-H", "stopped", None, Some(&["src/a.sh"]));
+        carrier["mail_root"] = json!(project);
+        carrier["carried"] = json!([{"item":"KEN-L","tracker":"linear","at":join}]);
+        fleet.write_lanes(vec![carrier]);
+        let mut close = json!({"op":"close-lane","item":"KEN-H"});
+        if explicit {
+            close["delivery"] = json!({"pr":{"pr":7}});
+        }
+        let op = |name: &str, request: &Value| {
+            let file = fleet.request_file(name, request);
+            fleet
+                .command(&["op", "--fleet", "--request", file.to_str().unwrap()])
+                .current_dir(&project)
+                .env("OVERSEE_WATCH_TRACKER", &terminal)
+                .env("FIXTURE_LINEAR", fixtures().join("linear-items/linear.sh"))
+                .env("GH_TOKEN", "fixture")
+                .output()
+                .unwrap()
+        };
+        let out = op("close", &close);
+        let closed = reply(&out);
+        assert_eq!(closed["result"]["word"], "closed", "{closed}");
+        assert_eq!(
+            closed["result"]["effect"]["report"]["intent"]["close"]["ground"],
+            "terminal"
+        );
+        let log = fleet.fleet()["fleet_log"].clone();
+        let row = log
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "cycle")
+            .unwrap_or_else(|| panic!("delivery {explicit}: {closed}"));
+        assert_eq!(row["repo"], "o/r");
+        assert_eq!(row["carried_items"], json!(["KEN-L"]));
+        assert_eq!(fleet.lane("KEN-H")["cycle"]["repo"], "o/r");
+
+        let mut ctx = fleet.report_context(&project, vec!["o/r".to_owned()], "2");
+        ctx.gh = fleet.dir.path().join("gh");
+        std::os::unix::fs::symlink(fixtures().join("gh/gh"), &ctx.gh).unwrap();
+        let session = report::Session {
+            start,
+            fleet: Some(fleet.fleet_path()),
+        };
+        let expected = format!(
+            "report-due reason=issues since={} landed=2",
+            clock::iso_utc(start)
+        );
+        assert_eq!(
+            report::due(&ctx, now + 60, Some(&session))
+                .unwrap()
+                .as_deref(),
+            Some(expected.as_str())
+        );
+
+        fleet.item("KEN-H", "`src/a.sh`", 0, &[]);
+        let fresh = op("fresh", &launch("KEN-H", &project));
+        assert_eq!(joined_or_launched(&reply(&fresh))["op"], "launch-lane");
+        assert!(fleet.lane("KEN-H").get("carried").is_none());
+        assert_eq!(fleet.fleet()["fleet_log"], log);
+        assert_eq!(
+            report::due(&ctx, now + 60, Some(&session))
+                .unwrap()
+                .as_deref(),
+            Some(expected.as_str())
+        );
+    }
 }
 
 /// A stopped record holds nothing, so a running lane is admitted a path it
@@ -2109,7 +2256,7 @@ fn replaying_a_join_preserves_released_paths_and_the_original_delivery() {
     assert_eq!(closed["status"], "done");
     assert_eq!(closed["cycle"]["commit"], head.trim());
 
-    let mut log = fleet.fleet()["fleet_log"].as_array().unwrap().clone();
+    let log = fleet.fleet()["fleet_log"].as_array().unwrap().clone();
     let row = log
         .iter()
         .position(|row| {
@@ -2119,8 +2266,8 @@ fn replaying_a_join_preserves_released_paths_and_the_original_delivery() {
         })
         .unwrap();
     let at = clock::epoch_secs(log[row]["at"].as_str().unwrap()).unwrap();
-    assert!(log[row].get("carried_items").is_none());
-    let ctx = fleet.report_context(vec![], "2");
+    assert_eq!(log[row]["carried_items"], json!(["KEN-L"]));
+    let ctx = fleet.report_context(&root, vec![], "2");
     let session = report::Session {
         start: at - 60,
         fleet: Some(fleet.fleet_path()),
@@ -2133,9 +2280,8 @@ fn replaying_a_join_preserves_released_paths_and_the_original_delivery() {
     assert_eq!(
         count().as_deref(),
         Some(expected.as_str()),
-        "legacy row uses active joins"
+        "confirmed push records both items"
     );
-    log[row]["carried_items"] = json!(["KEN-L"]);
 
     // Reopen the carrier on the same mailbox. The launch transition is
     // real, but this fixture has no tmux server to start its harness.
