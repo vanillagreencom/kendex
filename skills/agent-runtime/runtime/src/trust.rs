@@ -442,10 +442,69 @@ fn codex(home_given: &Path, dir: &Path) -> Result<Prepared> {
     if codex_trusted(&private, dir, h)? != Some(true) {
         return Err(refused("entry-unreadable", h, &private, None));
     }
+    prune_codex_sidecars(account, &home)?;
     Ok(Prepared {
         route: Route::LaunchHome,
         home,
     })
+}
+
+fn prune_codex_sidecars(account: &Path, home: &Path) -> Result<()> {
+    let failed = |path: &Path, e: std::io::Error| {
+        refused("home-link", Harness::Codex, path, Some(&e.to_string()))
+    };
+    for entry in fs::read_dir(home).map_err(|e| failed(home, e))? {
+        let entry = entry.map_err(|e| failed(home, e))?;
+        let name = entry.file_name();
+        let Some((store, suffix)) = name.to_str().and_then(|name| name.rsplit_once('-')) else {
+            continue;
+        };
+        // Codex checkpoints can remove these companion files while the
+        // main stores remain. The launch's grants refuse dangling links.
+        // Store inventory: openai/codex rust-v0.172.0, state/src/sqlite.rs.
+        if !matches!(suffix, "wal" | "shm" | "journal")
+            || !matches!(
+                store,
+                "logs_2.sqlite"
+                    | "goals_1.sqlite"
+                    | "memories_1.sqlite"
+                    | "memories_v2_1.sqlite"
+                    | "queue_1.sqlite"
+                    | "state_5.sqlite"
+                    | "thread_history_1.sqlite"
+            )
+        {
+            continue;
+        }
+        let path = entry.path();
+        let target = match entry.file_type() {
+            Ok(kind) if kind.is_symlink() => match fs::read_link(&path) {
+                Ok(target) => target,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(failed(&path, e)),
+            },
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(failed(&path, e)),
+        };
+        // The projection above spells its targets as account.join(name).
+        // A standing account entry belongs to the normal grant checks even
+        // when that entry is itself a link.
+        if target != account.join(name) {
+            continue;
+        }
+        match fs::symlink_metadata(&target) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(failed(&target, e)),
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(failed(&path, e)),
+        }
+    }
+    Ok(())
 }
 
 /// Whether `line` is a table header, and if so the table it opens into
@@ -1160,6 +1219,61 @@ mod tests {
             fs::read_link(home.join("models_cache.json")).unwrap(),
             lane.join("models_cache.json")
         );
+    }
+
+    #[test]
+    fn a_reused_codex_home_drops_only_its_stale_sqlite_sidecar_links() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let account = account(&root, "reuse", None, false);
+        let dir = root.join("worktree");
+        fs::create_dir(&dir).unwrap();
+        let stale = [
+            "state_5.sqlite-wal",
+            "thread_history_1.sqlite-shm",
+            "memories_v2_1.sqlite-journal",
+        ];
+        let live = "goals_1.sqlite-wal";
+        let unrelated = "models_cache.json";
+        for name in stale.into_iter().chain([live, unrelated]) {
+            fs::write(account.join(name), "standing").unwrap();
+        }
+        let home = prepare(Harness::Codex, &account, &dir, false).unwrap().home;
+        for name in stale.into_iter().chain([live, unrelated]) {
+            assert_eq!(fs::read_link(home.join(name)).unwrap(), account.join(name));
+        }
+        for name in stale.into_iter().chain([unrelated]) {
+            fs::remove_file(account.join(name)).unwrap();
+        }
+        let local = home.join("logs_2.sqlite-wal");
+        fs::write(&local, "local").unwrap();
+        let foreign = home.join("queue_1.sqlite-shm");
+        let foreign_target = root.join("another-account/queue_1.sqlite-shm");
+        symlink(&foreign_target, &foreign).unwrap();
+        let account_link = "memories_1.sqlite-wal";
+        symlink(
+            root.join("another-account/memories_1.sqlite-wal"),
+            account.join(account_link),
+        )
+        .unwrap();
+
+        let prepared = prepare(Harness::Codex, &home, &dir, false).unwrap();
+
+        assert_eq!(prepared.route, Route::LaunchHome);
+        assert_eq!(prepared.home, home);
+        for name in stale {
+            assert_eq!(
+                fs::symlink_metadata(home.join(name)).unwrap_err().kind(),
+                ErrorKind::NotFound,
+                "{name}"
+            );
+        }
+        for name in [live, unrelated, account_link] {
+            assert_eq!(fs::read_link(home.join(name)).unwrap(), account.join(name));
+        }
+        assert_eq!(fs::read(home.join(live)).unwrap(), b"standing");
+        assert_eq!(fs::read(local).unwrap(), b"local");
+        assert_eq!(fs::read_link(foreign).unwrap(), foreign_target);
     }
 
     /// The private home is where Codex writes the answer given at the pane,
