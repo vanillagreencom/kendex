@@ -11,6 +11,10 @@ const MAX_TIMER_DELAY_MS = 2_147_000_000;
 const DEFAULT_BUFFER_SECONDS = 10;
 const DEFAULT_MAX_DELAY_MINUTES = 24 * 60;
 const RATE_LIMIT_TOKEN = "[rate-limit]";
+// Pi's openai-codex provider ends a run on a 429 with text that carries no status:
+// openai-codex-responses.js `parseErrorResponse` replaces a 429 body with this usage-limit
+// copy, and `validateRetryDelayMs` refuses a retry-after above its cap with this message.
+const CODEX_TERMINAL_429_TEXT = /\bYou have hit your ChatGPT usage limit\b|\bServer requested \d+s retry delay \(max: \d+s\)/;
 
 interface RateLimitTimer {
 	unref?: () => void;
@@ -23,6 +27,7 @@ export interface RateLimitClock {
 }
 
 export interface RateLimitHint {
+	fromProviderResponse?: boolean;
 	message?: string;
 	model?: string;
 	observedAt: number;
@@ -369,6 +374,11 @@ export function createRateLimitAutoResumeController(pi: ExtensionAPI, clock: Rat
 		},
 		noteAgentEnd(event: any, ctx: ExtensionContext): boolean {
 			const assistant = lastAssistantMessage(event, ctx);
+			// A user abort, also one inside a provider's rate-limit backoff, never resumes the run.
+			if (assistant?.stopReason === "aborted") {
+				latestHint = undefined;
+				return false;
+			}
 			const text = messageText(assistant);
 			const textShowsRateLimit = Boolean(text && looksLikeRateLimitText(text));
 			if (textShowsRateLimit) {
@@ -382,9 +392,17 @@ export function createRateLimitAutoResumeController(pi: ExtensionAPI, clock: Rat
 					source: reset?.source ?? latestHint?.source ?? "assistant-message",
 				});
 			}
-			const stoppedOnHint = !assistant || assistant?.stopReason === "error" || assistant?.stopReason === "aborted";
+			const stoppedOnHint = !assistant || assistant?.stopReason === "error";
 			if (!textShowsRateLimit && !stoppedOnHint) return false;
-			return latestHint ? scheduleFromHint(latestHint, ctx) : false;
+			if (!latestHint) return false;
+			// Pi emits no event before a retried attempt, so an attempt that fails with no response,
+			// such as a dropped connection, leaves the earlier 429 stored. That 429 counts only
+			// when the run's terminal error is the 429 itself.
+			if (latestHint.fromProviderResponse && !CODEX_TERMINAL_429_TEXT.test(text)) {
+				latestHint = undefined;
+				return false;
+			}
+			return scheduleFromHint(latestHint, ctx);
 		},
 		noteMessageEnd(event: any, _ctx: ExtensionContext): void {
 			const message = event?.message;
@@ -402,9 +420,16 @@ export function createRateLimitAutoResumeController(pi: ExtensionAPI, clock: Rat
 			});
 		},
 		noteProviderResponse(event: any, _ctx: ExtensionContext): void {
-			if (Number(event?.status) !== 429) return;
+			const status = Number(event?.status);
+			if (status !== 429) {
+				// Since Pi 1.6.1 this event fires for every attempt, so any later response
+				// replaces an earlier 429 the provider retried.
+				if (Number.isFinite(status)) latestHint = undefined;
+				return;
+			}
 			const reset = extractResetAtFromHeaders(event?.headers, clock.now());
 			noteHint({
+				fromProviderResponse: true,
 				model: stringValue(event?.model?.id) ?? stringValue(event?.model),
 				provider: stringValue(event?.provider?.id) ?? stringValue(event?.provider),
 				reason: "HTTP 429",
