@@ -26,7 +26,7 @@
 //! | `launch` gone or none, `wake.{pid,start}` reads `Live` | 1 | `wake` |
 //! | `wake` identity `Unreadable` | 1 | `unknown`, the reader's cause |
 //! | `reservation {reason, until}` with `until` after the op clock | 1 | `reservation`, the reason; at or after `until` nothing; an `until` that is no stamp protects as `unknown`, `reservation-until-invalid` |
-//! | expired reservation under its open wall close or confirmed handoff | 1 | `reservation`, the reason, where neither execution nor another rule charges |
+//! | expired reservation under its open wall close or the handoff after a stop timeout | 1 | `reservation`, the reason, where neither execution nor another rule charges |
 //! | `preparing` with an open `launch-session` intent on it | 1 | `preparing` |
 //! | no identity recorded at all and status `running` or `preparing` | 1 | `unknown`, `identity-unrecorded` |
 //! | identities gone (a pid live under another start among them), or no identity on `stopped`, `parked` or `done` | none | released by derivation; disk, worktree, mailbox, `pending_pr`, `parked`, `launch`, `recovery`, counters untouched |

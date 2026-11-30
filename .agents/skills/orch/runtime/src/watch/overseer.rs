@@ -3847,6 +3847,14 @@ mod tests {
     fn a_continuation_reports_its_start_cause_and_only_a_refusal_settles_it() {
         let fleet = FleetState::view(Path::new("fleet.json"), &serde_json::Map::new()).unwrap();
         let cause = "unit start returned an unreadable manager response";
+        let file_stands = |path: &Path| match std::fs::metadata(path) {
+            Ok(metadata) => {
+                assert!(metadata.is_file(), "expected a file at {}", path.display());
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("unreadable {}: {error}", path.display()),
+        };
         for (answer, refused) in [
             (
                 JobLaunch::Unanswered {
@@ -3878,7 +3886,7 @@ mod tests {
             };
             let mut produced = Produced::default();
             record_relaunch_start(answer, &marker, &exit, &destination, &mut produced).unwrap();
-            assert_eq!(exit.is_file(), refused);
+            assert_eq!(file_stands(&exit), refused);
             let observe = || {
                 relaunch_outcomes(
                     dir.path(),
@@ -3907,7 +3915,7 @@ mod tests {
                 assert!(detail.contains(cause), "{detail}");
                 assert_eq!(produced.failed.as_ref(), Some(detail));
             }
-            assert_eq!(marker_path.is_file(), !refused);
+            assert_eq!(file_stands(&marker_path), !refused);
             assert!(observe().events.is_empty());
         }
     }

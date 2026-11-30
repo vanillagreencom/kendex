@@ -1750,7 +1750,9 @@ pub(super) fn launch_lane(
 
 pub(crate) const WALL_RESERVATION: &str = "wall-relaunch";
 const WALL_TRANSFER: &str = "wall_transfer";
-// A lost launcher eventually gives the slot back after its close settles.
+const WALL_STOP_TIMED_OUT: &str = "wall_stop_timed_out";
+// A lost replacement eventually gives the slot back after a timed-out
+// close settles.
 const WALL_RESERVATION_SECS: u64 = 30 * 60;
 
 /// The current reservation remains the only occupancy charge. This owner
@@ -1785,9 +1787,9 @@ fn wall_close_intent<'a>(lane: &Lane, intents: &'a [Intent], id: &str) -> Option
     })
 }
 
-/// The exact close owns its slot until it settles. A confirmed close leaves
-/// the watch one lease to launch the replacement. Derive that term from the
-/// journal so an ordinary reservation inherited from the lane keeps its term.
+/// The exact close owns its slot until it settles. Only a stop timeout
+/// earns a handoff past the original reservation after confirmation.
+/// Derive that term without changing an inherited reservation.
 pub(super) fn wall_handoff_holds(lane: &Lane, intents: &[Intent], now: u64) -> bool {
     let Some(WallTransfer::Closing(id)) = lane
         .extra
@@ -1800,6 +1802,11 @@ pub(super) fn wall_handoff_holds(lane: &Lane, intents: &[Intent], now: u64) -> b
         close.open()
             || (close.outcome == Outcome::Confirmed
                 && close.reconciled.is_none()
+                && close
+                    .extra
+                    .get(WALL_STOP_TIMED_OUT)
+                    .and_then(Value::as_bool)
+                    == Some(true)
                 && close
                     .completed_at
                     .as_deref()
@@ -2883,13 +2890,34 @@ impl RecoveryReason {
 pub(super) fn record_close_outcome(
     path: &Path,
     doc: &mut Document,
-    intent: &Intent,
+    intent: &mut Intent,
     r: &RecordOutcome,
     at: &str,
     index: usize,
     recorded: &mut TargetMoved,
 ) -> Result<()> {
     let members = LaneMembers::of(path, intent)?;
+    // The stop effect reports timeout_pid. Reconciliation replaces the
+    // observation, so keep the timeout on the intent that owns this slot.
+    if intent.extra.get(WALL_STOP_TIMED_OUT).is_none()
+        && [r.observation.as_ref(), intent.observation.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|o| o.get("timeout_pid").and_then(Value::as_u64).is_some())
+        && matches!(
+            record::field(path, lane_doc_mut(path, doc, index)?, WALL_TRANSFER)?,
+            Some(WallTransfer::Closing(id)) if id == intent.id
+        )
+    {
+        let (index, _) = journal::find_intent(path, doc, &intent.id)?;
+        let rows = record::array_mut(path, doc, "intents")?;
+        record::set(
+            record::element_mut(path, rows, index, "intents")?,
+            WALL_STOP_TIMED_OUT,
+            true,
+        );
+        record::set(&mut intent.extra, WALL_STOP_TIMED_OUT, true);
+    }
     match r.outcome {
         Outcome::Confirmed => {
             let mut row = json!({
@@ -3859,7 +3887,16 @@ mod tests {
             .unwrap();
             let id = intent_id(&apply(&close, now).unwrap());
             let reservation = lane(&path, "KEN-W").reservation.unwrap();
-            apply(&outcome(&id, Outcome::Unconfirmed), now).unwrap();
+            let Request::RecordOutcome(mut timed_out) = outcome(&id, Outcome::Unconfirmed) else {
+                panic!()
+            };
+            timed_out.observation = Some(json!({"identity": "live", "timeout_pid": identity.pid}));
+            apply(&Request::RecordOutcome(timed_out), now).unwrap();
+            let Request::RecordOutcome(mut pending) = outcome(&id, Outcome::Unconfirmed) else {
+                panic!()
+            };
+            pending.observation = Some(json!({"reconcile": "close", "stop": "pending"}));
+            apply(&Request::RecordOutcome(pending), now + 1).unwrap();
 
             live.set(false);
             assert_eq!(
@@ -3878,7 +3915,11 @@ mod tests {
             };
             assert!(!released.released_now);
 
-            apply(&outcome(&id, Outcome::Confirmed), after_expiry).unwrap();
+            let Request::RecordOutcome(mut confirmed) = outcome(&id, Outcome::Confirmed) else {
+                panic!()
+            };
+            confirmed.observation = Some(json!({"reconcile": "close", "identity": "gone"}));
+            apply(&Request::RecordOutcome(confirmed), after_expiry).unwrap();
             let fleet = fleet(&path);
             assert_eq!(fleet.lanes[0].reservation.as_ref(), Some(&reservation));
             let charges_at = |secs| {

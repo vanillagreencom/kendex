@@ -10292,7 +10292,7 @@ fn a_wall_relaunch_keeps_its_slot_until_the_watch_reconciles_a_stop_timeout() {
     let entry = quote(binary().to_str().unwrap());
     write_executable(
         &scripts.join("orch-runtime"),
-        &format!(
+        format!(
             "#!/bin/sh\ncase \"$7\" in *.close.json) exec {entry} \"$@\";; esac\nexec env -i {} {entry} \"$@\"\n",
             environment.join(" ")
         ),
