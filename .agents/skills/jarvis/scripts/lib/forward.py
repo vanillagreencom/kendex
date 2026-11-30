@@ -654,7 +654,7 @@ class Forwarder:
                     state["collection"] = dict(self.reach, at=watch.epoch())
         return self.events()
 
-    def forward(self, path):
+    def forward(self, path, *, expected_destination=None, expected_mode=None):
         self.satellite()
         if self.role.kind == "invalid":
             raise Refusal("setting-invalid", "JARVIS_MAIN_HOST")
@@ -662,6 +662,12 @@ class Forwarder:
             # The setting asks for the owner's step before a send, so a value
             # it cannot read sends nothing rather than dropping the step.
             raise Refusal("setting-invalid", "JARVIS_FORWARD_CONFIRM")
+        # VGS Jarvis Voice judges consent before calling forward. Compare its
+        # expectations against the same settings snapshot the enqueue uses.
+        if expected_destination is not None and expected_destination != self.destination:
+            raise Refusal("setting-changed", "field=JARVIS_MAIN_HOST")
+        if expected_mode is not None and expected_mode != self.forward_confirm:
+            raise Refusal("setting-changed", "field=JARVIS_FORWARD_CONFIRM")
         record = checked_record(path, self.forward_confirm == "on")
         request, confirmation = record["request"], record.get("confirmation")
         standing = None
@@ -786,7 +792,8 @@ def main(args, home_state):
         home = str(Path(args.home).resolve(strict=True))
         forwarder = Forwarder(os.environ["JARVIS_BASH"], home, home_state(home))
         if args.verb == "forward":
-            answer = forwarder.forward(args.record)
+            answer = forwarder.forward(args.record, expected_destination=args.expected_destination,
+                                       expected_mode=args.expected_mode)
             print(json.dumps(answer, separators=(",", ":")), flush=True)
             return 0 if answer["state"] == "delivered" else 75
         if args.verb == "forward-drain":
