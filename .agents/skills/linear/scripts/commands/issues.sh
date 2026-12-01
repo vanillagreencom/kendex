@@ -278,6 +278,8 @@ Update Options:
                         writes none, is written as its end time, as complete
                         writes it, and the native due date counts from that
                         end. Writing the stored body is a description write.
+                        Required when an update sets or keeps Verifying with
+                        an open merge-relative deadline.
   --format <fmt>        Output format for the updated issue: safe | compact | ids |
                         raw. When omitted, emits the mutation summary
                         ({success, identifier, url, data}) as before. An
@@ -995,43 +997,60 @@ bulk_update_issues() {
     fi
     linear_guard_issue_team bulk-update "${identifiers[@]}" || return 1
 
-    # The state check and the project check run here, before any write, so
-    # neither refusal leaves an issue Done, moved or with uploaded assets.
-    # update_issue still refuses per issue in the write loop below (a
-    # --milestone missing from that issue's project, a label for that issue's
-    # team), after earlier issues are written. This loop reads each issue at
-    # most once when the state, description write or project lookup needs it:
-    # the bound guard pins every issue to LINEAR_TEAM when one is set. The
-    # project resolves in each issue's own team; issue_project_id keeps each
-    # team's result for the update_issue subshells below.
-    local own_team_id=""
+    # Preflight state, merge deadlines and projects before the first write.
+    # A milestone or label lookup can still fail in the per-issue write loop.
+    # The bound guard pins every issue to LINEAR_TEAM when one is set, and
+    # issue_project_id keeps each team's result for the update_issue subshells.
+    local own_team_id="" check_merge_stamp=false allow_absent=false
+    local absent_targets=() target id
+    if [[ -z "$merge_at" ]]; then
+        check_merge_stamp=true
+        linear_scope_workflow_roles || return 1
+        # The added deadline-only read preserves per-item failures on absence.
+        if [[ -z "$state" && -z "$project" && ( "$description_write" == false || "$synced_description" == true ) ]]; then
+            allow_absent=true
+        fi
+    fi
     if [[ -n "$project" && -n "$DEFAULT_TEAM" && "${LINEAR_ISSUE_TEAM_POLICY:-bound}" == bound ]]; then
         linear_own_team || return 1
         own_team_id=$(jq -r '.id' <<<"$LINEAR_OWN_TEAM") || return 1
     fi
     # A merge time writes a stored body whose deadline it resolves, so it
     # takes the synced-description check below for each issue it changes.
-    if [[ -n "$state" || -n "$project" || ( ( "$description_write" == true || -n "$merge_at" ) && "$synced_description" == false ) ]]; then
+    if [[ "$check_merge_stamp" == true || -n "$state" || -n "$project" || ( ( "$description_write" == true || -n "$merge_at" ) && "$synced_description" == false ) ]]; then
         local preflight_failed=0 issue_result effective_description team_id issue_write stored_body materialized
-        for id in "${identifiers[@]}"; do
+        for target in "${!identifiers[@]}"; do
+            id="${identifiers[$target]}"
             issue_result=""
-            if [[ -n "$state" || -z "$own_team_id" || "$description_write" == true || -n "$merge_at" ]] && ! issue_result=$(get_issue "$id" --format=raw); then
+            if [[ "$check_merge_stamp" == true || -n "$state" || -z "$own_team_id" || "$description_write" == true || -n "$merge_at" ]] &&
+                ! issue_result=$(get_issue "$id" --format=raw "$allow_absent"); then
                 preflight_failed=1
                 continue
             fi
+            if [[ "$allow_absent" == true ]] && jq -e 'has("issue") and .issue == null' <<<"$issue_result" >/dev/null; then
+                absent_targets[$target]=true
+                continue
+            fi
+            if [[ "$check_merge_stamp" == true ]]; then
+                require_bulk_deadline_fields "$id" "$issue_result" "$state" "$description_set" || return 1
+            fi
             issue_write="$description_write"
             if [[ "$issue_write" == false && -n "$merge_at" ]]; then
-                stored_body=$(jq -r '.issue.description // ""' <<<"$issue_result") || return 1
+                read_stored_issue_description "$issue_result" stored_body || return 1
                 materialized=$(done_when_materialize "$stored_body" "$merge_at") || return 1
                 [ -z "$materialized" ] || issue_write=true
             fi
             require_unsynced_description "$id" "$issue_result" "$issue_write" "$synced_description" || preflight_failed=1
-            if [ -n "$state" ]; then
+            if [[ -n "$state" || "$check_merge_stamp" == true ]]; then
                 effective_description="$description"
-                if [ "$description_set" != true ]; then
-                    effective_description=$(jq -r '.issue.description // ""' <<<"$issue_result") || return 1
+                if [[ "$description_set" != true ]]; then
+                    read_stored_issue_description "$issue_result" effective_description || return 1
                 fi
-                resolve_issue_update_state "$issue_result" "$state" "$effective_description" >/dev/null || preflight_failed=1
+                if [[ -n "$state" ]]; then
+                    resolve_issue_update_state "$issue_result" "$state" "$effective_description" "" "$check_merge_stamp" >/dev/null || preflight_failed=1
+                else
+                    require_verifying_merge_stamp "$issue_result" "$effective_description" || preflight_failed=1
+                fi
             fi
             if [ -n "$project" ]; then
                 team_id="$own_team_id"
@@ -1055,11 +1074,15 @@ bulk_update_issues() {
     local stderr_file
     stderr_file=$(mktemp)
 
-    for id in "${identifiers[@]}"; do
+    for target in "${!identifiers[@]}"; do
+        id="${identifiers[$target]}"
         local result
         local update_rc=0
         : >"$stderr_file"
-        if result=$(update_issue "$id" "${update_args[@]}" 2>"$stderr_file"); then
+        if [[ "${absent_targets[$target]-}" == true ]]; then
+            result=$(issue_not_found "$id") || return 1
+            update_rc=1
+        elif result=$(update_issue "$id" "${update_args[@]}" 2>"$stderr_file"); then
             update_rc=0
         else
             update_rc=$?
@@ -1109,14 +1132,40 @@ bulk_update_issues() {
     fi
 }
 
-# One issue read by QUERY, refused when Linear answers no issue for ID.
-# Usage: result=$(issue_read "$query" "$issue_id")
+issue_not_found() {
+    jq -cn --arg id "$1" '{error: ("Issue not found: " + $id)}'
+}
+
+# A full issue read can fail on a nested entity. Only a not-found Issue
+# on the identity-only query confirms absence of the requested issue.
+confirm_issue_absence() {
+    local answer status=0
+    answer=$(graphql_query 'query IssueIdentity($id: String!) { issue(id: $id) { id } }' "$1" 2>&1) || status=$?
+    [[ "$status" == 2 ]] || return 1
+    jq -es 'length == 1 and .[0].error == "Entity not found: Issue"' <<<"$answer" >/dev/null
+}
+
+# An internal bulk read marks confirmed absence with a null issue.
 issue_read() {
-    local variables result
+    local variables result status=0 allow_absent="${3:-false}"
     variables=$(jq -cn --arg id "$2" '{id: $id}') || return 1
-    result=$(graphql_query "$1" "$variables") || return 1
-    if ! jq -e '.issue.id | strings | select(length > 0)' <<<"$result" >/dev/null; then
-        jq -cn --arg id "$2" '{error: ("Issue not found: " + $id)}' >&2
+    result=$(graphql_query "$1" "$variables") || status=$?
+    if [[ "$status" != 0 ]]; then
+        if [[ "$allow_absent" == true && "$status" == 2 ]] && confirm_issue_absence "$variables"; then
+            printf '%s\n' '{"issue":null}'
+            return 0
+        fi
+        return 1
+    fi
+    if ! jq -e '
+        if type == "object" and (.issue | type) == "object"
+        then .issue.id | type == "string" and length > 0
+        else false end' <<<"$result" >/dev/null; then
+        if [[ "$allow_absent" == true ]]; then
+            jq -cn --arg issue "$2" '{error: "bulk-issue-unreadable", issue: $issue}' >&2
+        else
+            issue_not_found "$2" >&2
+        fi
         return 1
     fi
     printf '%s\n' "$result"
@@ -1124,11 +1173,11 @@ issue_read() {
 
 # The commands' own read of the issue they act on: its fields, direct
 # children and relations, raw or safe.
-# Usage: get_issue ID [--format=raw|safe]
+# Usage: get_issue ID [--format=raw|safe] [ALLOW_ABSENT]
 get_issue() {
     # Read by lib/pages.sh when a children connection is left open.
     local LINEAR_ISSUE_CHILD_MODE=brief LINEAR_CHILD_DEPTH=1
-    local issue_id="$1" result
+    local issue_id="$1" result allow_absent="${3:-false}"
     FORMAT="${DEFAULT_FORMAT}"
     shift
     case "${1:-}" in
@@ -1165,7 +1214,7 @@ get_issue() {
                 children { pageInfo { hasNextPage endCursor } nodes { id identifier title state { name } } }
 '"$ISSUE_RELATION_FIELDS"'
             }
-        }' "$issue_id") || return 1
+        }' "$issue_id" "$allow_absent") || return 1
 
     case "$FORMAT" in
     raw) linear_public_result "$result" ;;
@@ -1958,12 +2007,62 @@ pending_issue_descendants() {
     jq -r "$STATE_TYPE_CLOSED_JQ"'.[] | select(.state_type | state_type_closed | not) | .id' <<<"$descendants"
 }
 
+# Assign in the caller's shell so command substitution cannot trim the body.
+read_stored_issue_description() {
+    local body_with_sentinel
+    body_with_sentinel=$(jq -r '(.issue.description // "") + "."' <<<"$1") || return 1
+    printf -v "$2" '%s' "${body_with_sentinel%.}"
+}
+
+# Only the actual target state and body can establish that the batch is safe.
+require_bulk_deadline_fields() {
+    local id="$1" issue_result="$2" state="$3" description_set="$4"
+    if ! jq -e --arg state "$state" --argjson description_set "$description_set" "$LINEAR_WORKFLOW_ROLES_JQ"'
+        def nonempty: type == "string" and length > 0;
+        .issue
+        | ($state != "" or ((.state.name | nonempty) and (.state.type | nonempty)))
+          and ($description_set
+            or ($state == "" and (issue_matches_role("verifying") | not))
+            or (has("description") and (.description | type | IN("string", "null"))))
+          and (workflow_scope == "" or (.team.id | nonempty))' <<<"$issue_result" >/dev/null; then
+        jq -cn --arg issue "$id" '
+            {error: "bulk-deadline-input-unreadable", issue: $issue,
+             fix: "Read the issue state, team and description before retrying."}' >&2
+        return 1
+    fi
+}
+
+# Judge an update's resulting state and body before it can write or upload.
+# A relative deadline on an open merge-triggered box needs the caller's merge time.
+require_verifying_merge_stamp() {
+    local issue_result="$1" description="$2" parsed="${3-}" state="${4-}" state_type="${5-}"
+    local verifying
+    verifying=$(jq -r --arg name "$state" --arg type "$state_type" "$LINEAR_WORKFLOW_ROLES_JQ"'
+        .issue | if $name != "" then .state = {$name, $type} else . end
+        | issue_matches_role("verifying")' <<<"$issue_result") || return 1
+    [[ "$verifying" == true ]] || return 0
+    if [[ -z "$parsed" ]]; then
+        parsed=$(done_when_parse "$description" '[]') || return 1
+    fi
+
+    local boxes
+    boxes=$(jq -c '[.errors[].box] as $invalid
+        | [.boxes[] | select(.post_merge and (.checked | not) and .retired == null
+            and .trigger_kind == "merge" and .deadline_hours != null and .deadline_end == null)
+          | .number | select(. as $number | ($invalid | index($number)) == null)]' <<<"$parsed") || return 1
+    [[ "$boxes" != '[]' ]] || return 0
+    jq -c --argjson boxes "$boxes" \
+        '{error: "post-merge-timestamp-required", issue: .issue.identifier, boxes: $boxes,
+          fix: "Pass --post-merge-at with the UTC merge or push timestamp."}' <<<"$issue_result" >&2
+    return 1
+}
+
 # Both update routes use the description that will be written. Completion can
 # therefore tick verified boxes and set Done in one mutation, without a bypass.
 # FLT-1168 reached update from Verifying with an open post-merge box.
 resolve_issue_update_state() {
     local issue_result="$1" state="$2" description="$3" state_role="${4:-}"
-    local expected_type="" expected
+    local check_merge_stamp="${5:-false}" expected_type="" expected
     if [[ -n "$state_role" ]]; then
         expected=$(jq -ce --arg role "$state_role" "$LINEAR_WORKFLOW_ROLES_JQ"'
             .issue | record_workflow_roles.states[$role]' <<<"$issue_result") || return 1
@@ -2006,6 +2105,9 @@ resolve_issue_update_state() {
         fi
     fi
     parsed=$(done_when_parse "$description" '[]') || return 1
+    if [[ "$check_merge_stamp" == true ]]; then
+        require_verifying_merge_stamp "$issue_result" "$description" "$parsed" "$state" "$state_type" || return 1
+    fi
     # The completion answer `issues complete` reads decides; the keys below
     # only name its cause.
     if ! jq -e '.completion_state == "Done"' <<<"$parsed" >/dev/null; then
@@ -2360,7 +2462,11 @@ write_issue_update() {
         attach_preflight_files "${attach_paths[@]}" || return 1
     fi
     linear_guard_issue_team update "$issue_id" || return 1
-    if [[ "$output_format" == safe || "$output_format" == compact ]]; then
+    local check_merge_stamp=false
+    if [[ "$completing" == false && -z "$state_id" && -z "$merge_at" ]]; then
+        check_merge_stamp=true
+    fi
+    if [[ "$check_merge_stamp" == true || "$output_format" == safe || "$output_format" == compact ]]; then
         linear_scope_workflow_roles || return 1
     fi
 
@@ -2372,9 +2478,8 @@ write_issue_update() {
     local description_write
     description_write=$(issue_description_write "$description_set" ${attach_paths[@]+"${attach_paths[@]}"}) || return 1
     local stored_description=""
-    if [[ "$description_write" == true || "$completing" == true || -n "$state" || -n "$merge_at" ]]; then
-        stored_description=$(jq -r '(.issue.description // "") + "."' <<<"$issue_result") || return 1
-        stored_description="${stored_description%.}"
+    if [[ "$check_merge_stamp" == true || "$description_write" == true || "$completing" == true || -n "$state" || -n "$merge_at" ]]; then
+        read_stored_issue_description "$issue_result" stored_description || return 1
     fi
     # Judge an owner action line against the stored body it was placed on.
     if [[ "$description_set" == true ]]; then
@@ -2404,12 +2509,12 @@ write_issue_update() {
     local issue_project_id
     issue_project_id=$(echo "$issue_result" | jq -r '.issue.project.id // empty')
 
-    local effective_description="$description"
-    if [ -n "$state" ]; then
-        if [ "$description_set" != true ]; then
-            effective_description="$stored_description"
-        fi
-        state_id=$(resolve_issue_update_state "$issue_result" "$state" "$effective_description") || return 1
+    local effective_description="$stored_description"
+    [[ "$description_set" != true ]] || effective_description="$description"
+    if [[ -n "$state" ]]; then
+        state_id=$(resolve_issue_update_state "$issue_result" "$state" "$effective_description" "" "$check_merge_stamp") || return 1
+    elif [[ "$check_merge_stamp" == true ]]; then
+        require_verifying_merge_stamp "$issue_result" "$effective_description" || return 1
     fi
     [[ -z "$state_id" ]] || input_parts+=("\"stateId\": \"$state_id\"")
 

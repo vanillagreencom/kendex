@@ -577,7 +577,8 @@ done_when_parse() {
     local evidence='{}' retire='{}'
     [[ $# -lt 4 ]] || evidence="$4"
     [[ $# -lt 5 ]] || retire="$5"
-    jq -cn --arg desc "$1" --argjson met "$2" --arg merged "${3:-}" --argjson evidence "$evidence" --argjson retire "$retire" '
+    # A stored body can exceed argv, and jq 1.7.1 raw slurp can split UTF-8.
+    printf '%s' "$1" | jq -cn --rawfile desc /dev/stdin --argjson met "$2" --arg merged "${3:-}" --argjson evidence "$evidence" --argjson retire "$retire" '
         def fence_run: (try capture("^[ \\t]*(?<run>`{3,}|~{3,})").run catch null) // null;
         def retirement_labels: {Waived: "Reason", Superseded: "Replacement", Failed: "Repair"};
         def issue_id_pattern: "[A-Z][A-Z0-9]*-[1-9][0-9]*";

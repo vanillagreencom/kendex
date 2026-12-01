@@ -111,7 +111,9 @@ out="$(
             # shellcheck disable=SC1090
             source "$issues_sh"
             graphql_request() { [[ "$1" == *"teams(filter:"* ]] || return 1; printf "%s" "{\"teams\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"id\":\"team-uuid\",\"key\":\"CC\",\"name\":\"Claude\"}]}}"; }
-            get_issue() { printf "%s" "{\"issue\":{\"team\":{\"name\":\"Test\"}}}"; }
+            get_issue() {
+                printf "%s" "{\"issue\":{\"id\":\"uuid-1\",\"identifier\":\"CC-1\",\"team\":{\"name\":\"Test\"},\"state\":{\"name\":\"Todo\",\"type\":\"unstarted\"},\"description\":null}}"
+            }
             attach_download_from_text() { :; }
             graphql_query() {
                 if [[ "$1" == *"query IssueTeam("* ]]; then
@@ -137,7 +139,9 @@ out="$(
             # shellcheck disable=SC1090
             source "$issues_sh"
             graphql_request() { [[ "$1" == *"teams(filter:"* ]] || return 1; printf "%s" "{\"teams\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"id\":\"team-uuid\",\"key\":\"CC\",\"name\":\"Claude\"}]}}"; }
-            get_issue() { printf "%s" "{\"issue\":{\"team\":{\"name\":\"Test\"}}}"; }
+            get_issue() {
+                printf "%s" "{\"issue\":{\"id\":\"uuid-1\",\"identifier\":\"CC-1\",\"team\":{\"name\":\"Test\"},\"state\":{\"name\":\"Todo\",\"type\":\"unstarted\"},\"description\":null}}"
+            }
             attach_download_from_text() { :; }
             graphql_query() {
                 if [[ "$1" == *"query IssueTeam("* ]]; then
