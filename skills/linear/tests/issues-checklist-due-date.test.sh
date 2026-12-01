@@ -103,7 +103,11 @@ ticked_mixed="$absolute"$'\n'"${earliest/\[ \]/[x]}"$'\n  Evidence: observed res
 ordinary="$prefix"$'\n- [ ] Read the branch output.'
 ticked="${absolute/\[ \]/[x]}"$'\n  Evidence: observed result'
 ticked_relative="${final_relative/\[ \]/[x]}"$'\n  Evidence: observed result'
-waived="${absolute/\[ \]/Waived:}"$'\n  Reason: observed result'
+# The four-byte character straddles jq 1.7.1's raw-input boundary.
+waive_prefix='- [ ] Post-merge: Check usage '
+printf -v waive_padding '%*s' "$((4092 - ${#waive_prefix}))" ''
+waive_body="$prefix"$'\n'"$waive_prefix${waive_padding// /x}😀; Where: service; Why after merge: live use; Deadline: 2026-10-03T01:00:00Z"
+waived="${waive_body/\[ \]/Waived:}"$'\n  Reason: observed result'
 printf '%s\n' '1: observed result' '2: observed result' >"$TMP_ROOT/evidence"
 printf 'PNGDATA' >"$TMP_ROOT/shot.png"
 log="$TMP_ROOT/requests"
@@ -232,7 +236,7 @@ complete-materializes|complete|relative|omitted|materialized|Verifying|2026-10-0
 complete-materializes-window-end|complete|merge_relative|omitted|merge_materialized|Verifying|2026-10-04
 tick-earliest|complete|mixed|omitted|ticked_mixed|Verifying|2026-10-03
 tick-final-relative|complete|final_relative|omitted|ticked_relative|Done|null
-waive-final|complete|absolute|omitted|waived|Done|null
+waive-final|complete|waive_body|omitted|waived|Done|null
 synced-materialization|complete|relative|omitted|omitted||omitted
 ROWS
 
