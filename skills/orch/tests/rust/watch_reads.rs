@@ -3061,7 +3061,10 @@ esac
                 .to_owned()
         };
         std::fs::write(&blocked, "").unwrap();
-        let settings = world.settings(&[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())]);
+        let settings = world.settings(&[
+            ("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap()),
+            ("COMMUNICATION_TECHNICAL", "on"),
+        ]);
         if mode == "watch" {
             let context = world.context(settings, None);
             let report = watch::report::Context {

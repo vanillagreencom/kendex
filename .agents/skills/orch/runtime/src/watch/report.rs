@@ -263,14 +263,35 @@ fn intents(doc: &Document) -> Result<Vec<Intent>> {
 /// The hold the watch keeps on `item`'s close, as the report words it: the
 /// tracker duty's `terminal-close` row (a landing it could not record, or a
 /// close it was refused), else the item's open `close-resources` intent.
-fn hold(baseline: &super::Baseline, intents: &[Intent], item: &str) -> Option<String> {
+struct CloseHold {
+    technical: String,
+    reason: &'static str,
+    blocked: bool,
+}
+
+fn hold(baseline: &super::Baseline, intents: &[Intent], item: &str) -> Option<CloseHold> {
     if let Some(value) = baseline.get(super::tracker::TERMINAL_CLOSE_ROW, item) {
         return Some(match super::tracker::held_close(value) {
-            Some(cause) => format!("landing unrecorded ({cause})"),
-            None => format!(
-                "close refused ({})",
-                super::tracker::refused_close(value).map_or("unread", |(_, cause)| cause)
-            ),
+            Some(cause) => CloseHold {
+                technical: format!("landing unrecorded ({cause})"),
+                reason: "paused because the finished work could not be recorded",
+                blocked: true,
+            },
+            None => {
+                let refusal = super::tracker::refused_close(value);
+                CloseHold {
+                    technical: format!(
+                        "close refused ({})",
+                        refusal.map_or("unread", |(_, cause)| cause)
+                    ),
+                    reason: if refusal.is_some() {
+                        "paused because closing the finished work failed"
+                    } else {
+                        "the close status of the finished work could not be read"
+                    },
+                    blocked: true,
+                }
+            }
         });
     }
     // An open intent of another operation leaves no close in flight.
@@ -288,11 +309,15 @@ fn hold(baseline: &super::Baseline, intents: &[Intent], item: &str) -> Option<St
             .unwrap_or("unread")
             .to_owned()
     };
-    Some(format!(
-        "close unconfirmed (host_close={} cause={})",
-        seen("host_close"),
-        seen("cause")
-    ))
+    Some(CloseHold {
+        technical: format!(
+            "close unconfirmed (host_close={} cause={})",
+            seen("host_close"),
+            seen("cause")
+        ),
+        reason: "waiting for confirmation that the finished work has closed",
+        blocked: false,
+    })
 }
 
 struct Window {
@@ -434,6 +459,8 @@ struct Created {
     blocks: Vec<String>,
     blocked_by: Vec<String>,
     related: Vec<String>,
+    description: Option<String>,
+    blocked_by_launch: Option<Vec<String>>,
 }
 
 /// One row of the tracker CLI's triage selection: the times the closed
@@ -771,124 +798,326 @@ fn cell(text: &str) -> String {
         .replace('|', "\\|")
 }
 
+/// The opening accepted by Linear's require_issue_header_shape: an optional
+/// owner-action header, then a Story whose quote can continue across lines.
 fn story(description: &str) -> Option<String> {
-    let text = description
-        .trim_start()
-        .lines()
-        .next()?
-        .strip_prefix("> **Story:**")?
-        .trim()
-        .trim_end_matches('.');
-    // The issue template puts the outcome last. Prefer its explicit cue
-    // when the outcome spans more than one sentence.
-    let outcome = text.split_once("After this change, ").map_or_else(
-        || text.rsplit(". ").next(),
-        |(_, after)| after.split(". ").next(),
-    )?;
-    (!outcome.is_empty()).then(|| cell(outcome))
+    let mut lines = description.trim_start().lines().peekable();
+    if lines.peek().is_some_and(|line| {
+        line.strip_prefix("**")
+            .and_then(|line| line.split_once(", what you do:** "))
+            .is_some_and(|(name, _)| !name.is_empty() && !name.contains(char::is_whitespace))
+    }) {
+        lines.next();
+    }
+    let first = lines.by_ref().find(|line| !line.trim().is_empty())?;
+    let first = first.strip_prefix("> **Story:**")?;
+    let mut opening = vec![first];
+    while let Some(line) = lines.next_if(|line| line.starts_with('>')) {
+        opening.push(&line[1..]);
+    }
+    let opening = cell(&opening.join(" "));
+    let after = opening
+        .match_indices("After this change")
+        .find_map(|(at, cue)| {
+            (at == 0 || opening[..at].ends_with(". "))
+                .then(|| &opening[at + cue.len()..])
+                .and_then(|text| text.strip_prefix(", ").or_else(|| text.strip_prefix(' ')))
+        });
+    let text = sentence(after.unwrap_or(&opening));
+    (!text.is_empty()
+        && !text.starts_with("Today ")
+        && !text.starts_with("What remains")
+        && !text.contains(['`', '/', '#'])
+        && !text
+            .split_whitespace()
+            .any(|word| word.contains('_') || word.starts_with("gpt-") || word.contains(".toml")))
+    .then(|| text.trim_end_matches('.').to_owned())
 }
 
-#[derive(serde::Deserialize)]
+fn sentence(text: &str) -> &str {
+    let text = text.trim();
+    let end = text.find(". ").unwrap_or(text.len());
+    &text[..end]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum IssueRef {
+    Linear(String),
+    GitHub(String, u64),
+}
+
+impl IssueRef {
+    fn for_item(item: &str, lane: Option<&Lane>, primary: Option<&str>) -> Option<Self> {
+        use super::verifying::{ReadingItem, is_reading_lane, reading_item};
+        let repo = lane.and_then(|lane| lane.repo.as_deref()).or(primary);
+        if is_reading_lane(item) {
+            return match reading_item(lane?).ok()?.0 {
+                ReadingItem::Linear(item) => Some(Self::Linear(item.to_owned())),
+                ReadingItem::GitHub(repo, number) => Some(Self::GitHub(repo.to_owned(), number)),
+            };
+        }
+        if super::tracker::tracker_of(lane.and_then(|lane| lane.tracker.as_deref()), item)
+            == "linear"
+        {
+            let (team, number) = item.split_once('-')?;
+            (!team.is_empty()
+                && team.bytes().all(|b| b.is_ascii_alphanumeric())
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| Self::Linear(item.to_owned()))
+        } else {
+            Some(Self::GitHub(
+                repo?.to_owned(),
+                item.strip_prefix("issue-")?.parse().ok()?,
+            ))
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Linear(id) => id.clone(),
+            Self::GitHub(_, number) => format!("issue-{number}"),
+        }
+    }
+}
+
+#[derive(Default)]
 struct ReportIssue {
-    url: String,
-    #[serde(alias = "body")]
-    description: Option<String>,
-    #[serde(default)]
-    blocked_by_open: Vec<String>,
+    url: Option<String>,
+    outcome: Option<String>,
+    launch: Option<LaunchHold>,
+}
+
+enum LaunchHold {
+    Clear,
+    Prerequisite(Option<String>),
+    Other,
+}
+
+fn dependency_reason(outcome: Option<&str>) -> String {
+    outcome.map_or_else(
+        || "waiting for a change it depends on".to_owned(),
+        |outcome| format!("waiting for the change that delivers “{outcome}”"),
+    )
+}
+
+impl LaunchHold {
+    fn reason(&self) -> Option<String> {
+        match self {
+            Self::Clear => None,
+            Self::Prerequisite(outcome) => Some(dependency_reason(outcome.as_deref())),
+            Self::Other => Some("waiting for a reported obstacle to be cleared".to_owned()),
+        }
+    }
+}
+
+fn note_issue_read(source: &str, key: Option<&str>, cause: &str) {
+    let item = key.map_or(String::new(), |id| format!(" issue={id}"));
+    let _ = writeln!(
+        std::io::stderr(),
+        "report-issues-unread source={source}{item} cause={}",
+        cell(cause)
+    );
 }
 
 fn report_issues(
     ctx: &Context,
-    lanes: &[Lane],
-    items: BTreeSet<&str>,
-) -> BTreeMap<String, ReportIssue> {
-    let mut args = vec!["issues", "bulk-get", "--format=safe"];
-    let mut github = Vec::new();
-    for item in items {
-        let lane = lanes.iter().find(|lane| lane.item == item);
-        match super::tracker::tracker_of(lane.and_then(|l| l.tracker.as_deref()), item) {
-            "linear"
-                if item.split_once('-').is_some_and(|(team, number)| {
-                    !team.is_empty()
-                        && team.bytes().all(|b| b.is_ascii_alphanumeric())
-                        && !number.is_empty()
-                        && number.bytes().all(|b| b.is_ascii_digit())
-                }) =>
-            {
-                args.push(item);
-            }
-            _ => {
-                let repo = lane
-                    .and_then(|l| l.repo.as_deref())
-                    .or_else(|| ctx.repos.first().map(String::as_str));
-                if let Some(((owner, name), number)) = repo.and_then(|r| r.split_once('/')).zip(
-                    item.strip_prefix("issue-")
-                        .and_then(|n| n.parse::<u32>().ok()),
-                ) {
-                    github.push((item, owner, name, number));
+    requested: BTreeSet<IssueRef>,
+    created: Option<&[Created]>,
+    tracker: Option<&TrackerInventory>,
+    now: u64,
+) -> BTreeMap<IssueRef, ReportIssue> {
+    use super::tracker::{BulkNode, Linear, OpenHold};
+    use crate::verify::wire::Nullable;
+
+    let mut issues = BTreeMap::new();
+    let mut linear = BTreeSet::new();
+    for row in created.into_iter().flatten() {
+        issues.insert(
+            IssueRef::Linear(row.id.clone()),
+            ReportIssue {
+                url: Some(row.url.clone()),
+                outcome: row.description.as_deref().and_then(story),
+                launch: row.blocked_by_launch.as_ref().map(|blockers| {
+                    if blockers.is_empty() {
+                        LaunchHold::Clear
+                    } else {
+                        LaunchHold::Prerequisite(None)
+                    }
+                }),
+            },
+        );
+    }
+    for item in tracker
+        .into_iter()
+        .flat_map(|inventory| &inventory.verifying)
+    {
+        issues
+            .entry(IssueRef::Linear(item.id.clone()))
+            .or_insert_with(|| ReportIssue {
+                outcome: story(&item.description),
+                ..ReportIssue::default()
+            });
+        linear.extend(
+            item.blocked_by_open
+                .iter()
+                .map(String::as_str)
+                .filter(|id| !issues.contains_key(&IssueRef::Linear((*id).to_owned()))),
+        );
+    }
+    linear.extend(
+        created
+            .into_iter()
+            .flatten()
+            .filter(|row| requested.contains(&IssueRef::Linear(row.id.clone())))
+            .flat_map(|row| row.blocked_by_launch.iter().flatten().map(String::as_str))
+            .filter(|id| !issues.contains_key(&IssueRef::Linear((*id).to_owned()))),
+    );
+    linear.extend(requested.iter().filter_map(|key| match key {
+        IssueRef::Linear(id) if issues.get(key).is_none_or(|facts| facts.url.is_none()) => {
+            Some(id.as_str())
+        }
+        _ => None,
+    }));
+    let outcome = |node: &BulkNode| match &node.description {
+        Nullable::Present(description) => story(description),
+        Nullable::Null | Nullable::Absent => None,
+    };
+    let linear: Vec<_> = linear.into_iter().collect();
+    if !linear.is_empty() {
+        match Linear::report_issues(&ctx.settings, &linear) {
+            Ok(Answered::Value(reply)) => {
+                for &id in &linear {
+                    let Some(node) = reply.node(id) else {
+                        note_issue_read("Linear", Some(id), "missing-row");
+                        continue;
+                    };
+                    let launch = tracker.and_then(|inventory| inventory.open.get(&node.identifier));
+                    let launch = match (launch, node.open_report_blockers()) {
+                        (Some(OpenHold::Label), _) => Some(LaunchHold::Other),
+                        (Some(OpenHold::Unblocked), _) => Some(LaunchHold::Clear),
+                        (Some(OpenHold::Relation), candidates) => {
+                            let mut eligible =
+                                candidates.into_iter().flatten().filter(|candidate| {
+                                    tracker.is_some_and(|read| {
+                                        read.open.contains_key(&candidate.identifier)
+                                            && !read
+                                                .verifying
+                                                .iter()
+                                                .any(|item| item.id == candidate.identifier)
+                                    })
+                                });
+                            let one = eligible.next().filter(|_| eligible.next().is_none());
+                            Some(LaunchHold::Prerequisite(one.as_ref().and_then(outcome)))
+                        }
+                        (None, Some(candidates))
+                            if candidates.is_empty() && node.has_no_labels() =>
+                        {
+                            Some(LaunchHold::Clear)
+                        }
+                        (None, _) => None,
+                    };
+                    let facts = issues
+                        .entry(IssueRef::Linear(id.to_owned()))
+                        .or_insert_with(|| ReportIssue {
+                            outcome: outcome(node),
+                            ..ReportIssue::default()
+                        });
+                    facts.url.clone_from(&node.url);
+                    if facts.launch.is_none() {
+                        facts.launch = launch;
+                    }
                 }
             }
+            Ok(Answered::Quota(quota)) => note_issue_read("Linear", None, &quota.line(now)),
+            Err(cause) => note_issue_read("Linear", None, &cause.to_string()),
         }
     }
-    let mut issues = BTreeMap::new();
-    if args.len() > 3 {
-        #[derive(serde::Deserialize)]
-        struct LinearIssue {
-            id: String,
-            #[serde(flatten)]
-            issue: ReportIssue,
-        }
-        let read = escapes::command(
-            &ctx.settings.roots.project,
-            &ctx.settings.reads.tracker_cli,
-            &args,
-            120,
-        )
-        .ok()
-        .and_then(|text| serde_json::from_str::<Vec<LinearIssue>>(&text).ok());
-        if let Some(rows) = read {
-            issues.extend(rows.into_iter().map(|row| (row.id, row.issue)));
+    for row in created.into_iter().flatten() {
+        let Some([id]) = row.blocked_by_launch.as_deref() else {
+            continue;
+        };
+        let outcome = issues
+            .get(&IssueRef::Linear(id.clone()))
+            .and_then(|facts| facts.outcome.clone());
+        if let Some(facts) = issues.get_mut(&IssueRef::Linear(row.id.clone())) {
+            facts.launch = Some(LaunchHold::Prerequisite(outcome));
         }
     }
+    let github: Vec<_> = requested
+        .iter()
+        .filter_map(|key| match key {
+            IssueRef::GitHub(repo, number) => repo
+                .split_once('/')
+                .map(|(owner, name)| (key, owner, name, number)),
+            IssueRef::Linear(_) => None,
+        })
+        .collect();
     if !github.is_empty() {
         let query: String = github.iter().enumerate().map(|(i, (_, owner, name, number))| {
-            format!(
-                "i{i}: repository(owner:{}, name:{}) {{ issue(number:{number}) {{ body url }} }} ",
-                json!(owner), json!(name)
-            )
+            format!("i{i}: repository(owner:{}, name:{}) {{ issue(number:{number}) {{ body url }} }} ",
+                json!(owner), json!(name))
         }).collect();
         let query = format!("query=query ReportIssueStories {{ {query} }}");
         let gh = super::github::handle(&ctx.gh).tagged(TAG);
-        if let Ok(crate::verify::Answer::Printed { stdout, .. }) =
-            gh.run("issue-stories", &["api", "graphql", "-f", &query], None)
-            && let Ok(reply) = serde_json::from_slice::<Value>(&stdout)
-        {
-            for (i, (item, ..)) in github.iter().enumerate() {
-                if let Some(issue) = reply.pointer(&format!("/data/i{i}/issue"))
-                    && let Ok(issue) = serde_json::from_value(issue.clone())
-                {
-                    issues.insert((*item).to_owned(), issue);
+        let reply = match gh.run("issue-stories", &["api", "graphql", "-f", &query], None) {
+            Ok(crate::verify::Answer::Printed { stdout, .. }) => {
+                serde_json::from_slice::<Value>(&stdout).map_err(|cause| cause.to_string())
+            }
+            Ok(crate::verify::Answer::Failed(failed)) => {
+                match serde_json::from_slice::<Value>(&failed.stdout) {
+                    Ok(reply)
+                        if reply
+                            .get("errors")
+                            .and_then(Value::as_array)
+                            .is_some_and(|errors| !errors.is_empty()) =>
+                    {
+                        note_issue_read("GitHub", None, &failed.detail());
+                        Ok(reply)
+                    }
+                    _ => Err(failed.detail()),
                 }
             }
+            Err(cause) => Err(cause.detail()),
+        };
+        match reply {
+            Ok(reply) => {
+                for (i, (key, ..)) in github.iter().enumerate() {
+                    let issue = reply.pointer(&format!("/data/i{i}/issue"));
+                    if let Some((body, url)) =
+                        issue.and_then(|issue| field(issue, "body").zip(field(issue, "url")))
+                    {
+                        issues.insert(
+                            (*key).clone(),
+                            ReportIssue {
+                                url: Some(url.to_owned()),
+                                outcome: story(body),
+                                launch: Some(LaunchHold::Clear),
+                            },
+                        );
+                    } else {
+                        note_issue_read("GitHub", Some(&key.label()), "missing-row");
+                    }
+                }
+            }
+            Err(cause) => note_issue_read("GitHub", None, &cause),
         }
     }
     issues
 }
 
-fn item_line(item: &str, issue: Option<&ReportIssue>, status: &str) -> String {
+fn item_line(label: &str, issue: Option<&ReportIssue>, status: &str) -> String {
     let key = issue
-        .filter(|i| !i.url.is_empty())
-        .map_or_else(|| cell(item), |issue| format!("[{item}]({})", issue.url));
-    let outcome = issue.and_then(|i| i.description.as_deref()).and_then(story);
-    let outcome = outcome
-        .as_deref()
-        .unwrap_or("The expected benefit is unavailable");
+        .and_then(|i| i.url.as_deref())
+        .filter(|url| !url.is_empty())
+        .map_or_else(|| cell(label), |url| format!("[{label}]({url})"));
+    let outcome = issue.map_or("The issue details could not be read", |issue| {
+        issue
+            .outcome
+            .as_deref()
+            .unwrap_or("The expected benefit is unavailable")
+    });
     format!("- {key} {outcome} _({status})_.\n")
-}
-
-fn idle_item(row: &str) -> Option<&str> {
-    row.split_whitespace()
-        .find_map(|word| word.strip_prefix("item=").filter(|item| *item != "-"))
 }
 
 /// The Verifying list where no tracker duty filled the slot, as in the
@@ -938,14 +1167,18 @@ fn launch_holds(doc: &Document, now: u64, technical: bool) -> Vec<String> {
                 if clock::epoch_secs(end).is_some_and(|at| at <= now) {
                     continue;
                 }
-                let text = cell(field(row, "text").unwrap_or("The reason is unavailable"));
+                let text = field(row, "text").filter(|text| !text.contains(['/', '\\', '`']));
                 lines.push(if technical { format!(
                     "- Standing launch hold {}: {}; end: {}; since {}.\n",
                     cell(&id),
                     cell(field(row, "text").unwrap_or("unread")),
                     cell(end),
                     cell(field(row, "at").unwrap_or("unread"))
-                ) } else { format!("- New work is on hold: {text}\n") });
+                ) } else if let Some(text) = text {
+                    format!("- New work is on hold: {}\n", cell(text))
+                } else {
+                    "- New work is on hold and a plain reason is unavailable.\n".to_owned()
+                });
             }
             Some(_) if !technical => lines.push("- A standing instruction could not be checked for a delay.\n".into()),
             Some(other) => lines.push(format!(
@@ -1031,7 +1264,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
     if !technical {
         let [approved, fallback, unchanged, unrecognized] = counts;
         if counts != [0; 4] {
-            out.push_str(&format!("\nReview approvals: {approved} after a second request, {fallback} from a substitute reviewer, {unchanged} after the original reviewer declined a second review, {unrecognized} with no recorded reason.\n"));
+            out.push_str(&format!("\nReview approvals: {approved} after a second request, {fallback} from a substitute reviewer, {unchanged} by the overseer after comments were answered on unchanged work, {unrecognized} with no recorded reason.\n"));
         }
     } else if counts.iter().all(|n| *n == 0) {
         out.push_str("\nUse 1: none\n");
@@ -1080,6 +1313,14 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         .get(super::heartbeat::OPEN_ROW, "fleet")
         .map(serde_json::from_str::<(u64, Vec<String>)>)
         .transpose()?;
+    let intents = intents(&doc)?;
+    let issue_ref = |item: &str| {
+        IssueRef::for_item(
+            item,
+            lanes.iter().find(|lane| lane.item == item),
+            ctx.repos.first().map(String::as_str),
+        )
+    };
     let issues = if technical {
         BTreeMap::new()
     } else {
@@ -1091,15 +1332,30 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             .chain(merged.iter().flatten().map(|row| row.item.as_str()))
             .chain(queue.iter().copied())
             .chain(linked_created.iter().map(|(issue, _)| issue.id.as_str()))
-            .chain(
-                idle.iter()
-                    .flat_map(|(_, rows)| rows)
-                    .filter_map(|row| idle_item(row)),
-            )
+            .chain(idle.iter().flat_map(|(_, rows)| rows).filter_map(|row| {
+                match super::heartbeat::idle_row(row) {
+                    super::heartbeat::IdleRow::Item(item) => Some(item),
+                    _ => None,
+                }
+            }))
+            .filter_map(issue_ref)
             .collect();
-        report_issues(ctx, &lanes, items)
+        report_issues(ctx, items, created.as_deref(), tracker.as_ref().ok(), now)
     };
-    let plain = |item: &str, status: &str| item_line(item, issues.get(item), status);
+    let facts = |item: &str| issue_ref(item).and_then(|key| issues.get(&key));
+    let plain = |item: &str, status: &str| {
+        if let Some(key) = issue_ref(item) {
+            item_line(&key.label(), issues.get(&key), status)
+        } else {
+            let label = if super::verifying::is_reading_lane(item) {
+                "Verification worker"
+            } else {
+                item
+            };
+            item_line(label, None, status)
+        }
+    };
+    let dependency = |id: &str| dependency_reason(facts(id).and_then(|i| i.outcome.as_deref()));
     match tracker {
         Ok(inventory) => {
             let count = inventory.verifying.iter().filter(|i| !i.container).count();
@@ -1114,10 +1370,13 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                     cell(&item.id),
                     clock::iso_utc(now),
                     cell(&item.created_at)
-                ) } else if item.blocked_by_open.is_empty() {
-                    plain(&item.id, "waiting to confirm the change works after release")
-                } else {
-                    plain(&item.id, "the final check waits for another change to finish")
+                ) } else {
+                    let status = if let Some(prerequisite) = item.blocked_by_open.first() {
+                        dependency(prerequisite)
+                    } else {
+                        super::verifying::report_check(&ctx.settings, item, now).to_owned()
+                    };
+                    plain(&item.id, &status)
                 });
             }
         }
@@ -1137,6 +1396,74 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
     let mut lane_blockers = Vec::new();
     let mut reasons = BTreeMap::new();
     let mut activity = BTreeMap::new();
+    if !technical {
+        use super::ended::RecordedWait;
+        for lane in lanes.iter().filter(|lane| lane.status != LaneStatus::Done) {
+            let item = lane.item.as_str();
+            let launch = facts(item).and_then(|issue| issue.launch.as_ref());
+            let hold = hold(&baseline, &intents, item);
+            let reason = if let Some(hold) = hold {
+                Some((hold.reason.to_owned(), hold.blocked))
+            } else {
+                match super::ended::report_wait(lane) {
+                    Some(RecordedWait::Merge) if !lane.status.in_flight() => {
+                        Some(("waiting for its change to be integrated".to_owned(), false))
+                    }
+                    Some(RecordedWait::MergeAfterDependency) => Some((
+                        "waiting to integrate its change after the change it depends on".to_owned(),
+                        true,
+                    )),
+                    Some(RecordedWait::Dependency) => Some((
+                        launch.and_then(LaunchHold::reason).unwrap_or_else(|| {
+                            "waiting for a related change to be integrated".to_owned()
+                        }),
+                        true,
+                    )),
+                    Some(RecordedWait::Owner) => Some((
+                        "waiting for the owner's answer before work can continue".to_owned(),
+                        true,
+                    )),
+                    Some(RecordedWait::Hold) => Some((
+                        "on hold until the overseer restarts the work".to_owned(),
+                        true,
+                    )),
+                    Some(RecordedWait::Unread) => Some((
+                        "the reason work is paused could not be read".to_owned(),
+                        true,
+                    )),
+                    Some(RecordedWait::Merge) | None => launch
+                        .and_then(LaunchHold::reason)
+                        .map(|reason| (reason, true)),
+                }
+            };
+            if let Some(reason) = reason {
+                reasons.insert(item, reason);
+            } else if launch.is_none()
+                && matches!(lane.status, LaneStatus::Preparing | LaneStatus::Running)
+            {
+                reasons.insert(
+                    item,
+                    (
+                        "whether another change is blocking the work could not be read".to_owned(),
+                        true,
+                    ),
+                );
+            }
+        }
+        for &item in &queue {
+            let launch = facts(item).and_then(|issue| issue.launch.as_ref());
+            let reason = if super::heartbeat::queued_file_wait(&baseline, item) {
+                Some("waiting because another change needs the same files".to_owned())
+            } else if let Some(launch) = launch {
+                launch.reason()
+            } else {
+                Some("whether the work can start could not be read".to_owned())
+            };
+            if let Some(reason) = reason {
+                reasons.insert(item, (reason, true));
+            }
+        }
+    }
     let mut unread = BTreeMap::new();
     for lane in lanes
         .iter()
@@ -1168,6 +1495,8 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         }
         let mut status = if lane.status == LaneStatus::Preparing {
             "getting ready to start"
+        } else if super::verifying::is_reading_lane(&lane.item) {
+            "checking whether the change works"
         } else {
             "work is underway"
         };
@@ -1199,17 +1528,25 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                         }
                         reasons.insert(
                             lane.item.as_str(),
-                            match (state, word("kind")) {
-                                ("asking", _) => "waiting for an answer before work can continue",
-                                ("rate-limit-switch", _) => {
-                                    "waiting to switch accounts after reaching a usage limit"
+                            (
+                                match (state, word("kind")) {
+                                    ("asking", _) => {
+                                        "waiting for an answer before work can continue"
+                                    }
+                                    ("rate-limit-switch", _) => {
+                                        "waiting to switch accounts after reaching a usage limit"
+                                    }
+                                    ("walled", "auth") => {
+                                        "paused because the worker could not sign in"
+                                    }
+                                    ("walled", "usage") => {
+                                        "paused because the account reached its usage limit"
+                                    }
+                                    _ => "paused because the account is unavailable",
                                 }
-                                ("walled", "auth") => "paused because the worker could not sign in",
-                                ("walled", "usage") => {
-                                    "paused because the account reached its usage limit"
-                                }
-                                _ => "paused because the account is unavailable",
-                            },
+                                .to_owned(),
+                                true,
+                            ),
                         );
                     }
                     // A read that failed or settles nothing leaves open
@@ -1219,7 +1556,27 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                         unread.insert(&lane.item, format!("{state} ({})", word("cause")));
                     }
                     "exited" | "gone" => status = "the worker stopped",
-                    "idle" => status = "the worker is paused",
+                    "working" => {
+                        status = if super::verifying::is_reading_lane(&lane.item) {
+                            "checking whether the change works"
+                        } else {
+                            "work is underway"
+                        }
+                    }
+                    "idle" => {
+                        let reason = if facts.get("capacity").and_then(Value::as_bool) == Some(true)
+                        {
+                            Some("paused because the provider has no capacity")
+                        } else if word("cause") == "api-error" {
+                            Some("paused because the provider did not complete the request")
+                        } else {
+                            None
+                        };
+                        status = "the worker is paused";
+                        if let Some(reason) = reason {
+                            reasons.insert(lane.item.as_str(), (reason.to_owned(), true));
+                        }
+                    }
                     _ => {}
                 }
                 if let Some(stop) = facts.get("post_pr_stop").filter(|stop| !stop.is_null()) {
@@ -1234,13 +1591,25 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                         Ok(stop) => {
                             reasons.insert(
                                 lane.item.as_str(),
-                                match stop.gate.as_str() {
-                                    "review" => "paused because the review needs attention",
-                                    "checks" | "ci" => {
-                                        "paused because the automated checks need attention"
+                                (
+                                    match (stop.gate.as_str(), stop.name.as_str()) {
+                                        ("merge", "disarm-unconfirmed") => {
+                                            "the change can still merge while no worker is watching"
+                                        }
+                                        ("merge", _) => {
+                                            "paused because the change cannot be merged safely yet"
+                                        }
+                                        ("review", _) => {
+                                            "paused because the review needs attention"
+                                        }
+                                        ("checks" | "ci", _) => {
+                                            "paused because the automated checks need attention"
+                                        }
+                                        _ => "paused because a required check needs attention",
                                     }
-                                    _ => "paused because a required check needs attention",
-                                },
+                                    .to_owned(),
+                                    true,
+                                ),
                             );
                         }
                         // A stop the store's writer would refuse settles
@@ -1275,7 +1644,9 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         }
         let row = row.unwrap_or_else(|| {
             activity.insert(lane.item.as_str(), status);
-            let status = reasons.get(lane.item.as_str()).copied().unwrap_or(status);
+            let status = reasons
+                .get(lane.item.as_str())
+                .map_or(status, |(reason, _)| reason);
             let row = plain(&lane.item, status);
             out.push_str(&row);
             row
@@ -1344,6 +1715,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             if rows.is_empty() {
                 out.push_str("- None recorded in the window.\n");
             }
+            let mut shown = BTreeSet::new();
             for super::github::Completion {
                 item,
                 repo,
@@ -1353,6 +1725,9 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             } in rows
             {
                 if !technical {
+                    if !shown.insert(item.clone()) {
+                        continue;
+                    }
                     let status = if verifying.contains(&item) {
                         "the change has been integrated and final checks are pending"
                     } else {
@@ -1394,7 +1769,6 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         out.push_str("\nThe count of changes that introduced problems is unavailable.\n");
     }
     out.push_str("\n```\nIn progress\n```\n\n");
-    let intents = intents(&doc)?;
     let mut listed = Vec::new();
     for lane in lanes.iter().filter(|l| l.status != LaneStatus::Done) {
         // A lane out of flight is listed only while the watch holds its
@@ -1433,26 +1807,11 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
     };
     for (lane, held, recorded) in listed {
         if !technical {
-            let status = if let Some(reason) = reasons.get(lane.item.as_str()) {
-                reason
-            } else if held.is_some() {
-                "waiting for confirmation that the work is finished"
-            } else if issues
-                .get(&lane.item)
-                .is_some_and(|issue| !issue.blocked_by_open.is_empty())
-            {
-                "waiting for another change to finish first"
-            } else if let Some(status) = activity.get(lane.item.as_str()) {
-                status
-            } else {
-                match lane.status {
-                    LaneStatus::Preparing => "getting ready to start",
-                    LaneStatus::Running => "work is underway",
-                    LaneStatus::Parked => "waiting for the change to be integrated",
-                    LaneStatus::Stopped => "the worker stopped",
-                    LaneStatus::Done => "the work is finished",
-                }
-            };
+            let status = reasons
+                .get(lane.item.as_str())
+                .map(|(reason, _)| reason.as_str())
+                .or_else(|| activity.get(lane.item.as_str()).copied())
+                .unwrap_or("the worker is paused");
             out.push_str(&plain(&lane.item, status));
             continue;
         }
@@ -1464,7 +1823,9 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                 Err(e) => format!("pull request unread ({})", cell(&e.to_string())),
             },
         };
-        let held = held.map_or(String::new(), |held| format!("; held: {}", cell(&held)));
+        let held = held.map_or(String::new(), |held| {
+            format!("; held: {}", cell(&held.technical))
+        });
         out.push_str(&format!(
             "- {}: {:?}, {pull}{held}.\n",
             cell(&lane.item),
@@ -1475,28 +1836,46 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         out.push_str(&if technical {
             format!("- Queued {}: launch admission pending.\n", cell(item))
         } else {
-            plain(item, "waiting to start")
+            plain(
+                item,
+                reasons
+                    .get(item)
+                    .map_or("waiting to start", |(reason, _)| reason),
+            )
         });
     }
     out.push_str("\n```\nBlocked\n```\n\n");
     lane_blockers.extend(launch_holds(&doc, now, technical));
     if let Some((at, rows)) = &idle {
+        use super::heartbeat::IdleRow;
         let at = clock::iso_utc(*at);
+        let mut unassigned = 0;
+        let mut idle_unread = false;
         for row in rows {
             if technical {
                 lane_blockers.push(format!("- {}; source: heartbeat; as of {at}.\n", cell(row)));
-            } else if let Some(item) = idle_item(row) {
-                reasons
-                    .entry(item)
-                    .or_insert("the change is waiting because nobody is working on it");
-            } else if row.starts_with("Unread ") || row == "Fleet lane status unread" {
-                lane_blockers.push("- Some stalled work could not be checked.\n".into());
-            } else {
-                lane_blockers.push(
-                    "- A submitted change is waiting and its worker could not be identified.\n"
-                        .into(),
-                );
+                continue;
             }
+            match super::heartbeat::idle_row(row) {
+                IdleRow::Item(item) => {
+                    reasons.entry(item).or_insert_with(|| {
+                        (
+                            "the change is waiting because nobody is working on it".to_owned(),
+                            true,
+                        )
+                    });
+                }
+                IdleRow::Unassigned => unassigned += 1,
+                IdleRow::Unread => idle_unread = true,
+            }
+        }
+        if unassigned > 0 {
+            lane_blockers.push(format!(
+                "- Submitted changes waiting without a known worker: {unassigned}.\n"
+            ));
+        }
+        if idle_unread {
+            lane_blockers.push("- Some stalled work could not be checked.\n".into());
         }
     } else if technical {
         lane_blockers
@@ -1505,15 +1884,9 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         lane_blockers.push("- The check for stalled changes is unavailable.\n".into());
     }
     if !technical {
-        for (item, reason) in &reasons {
-            lane_blockers.push(plain(item, reason));
-        }
-        for (item, issue) in &issues {
-            if !issue.blocked_by_open.is_empty()
-                && !verifying.contains(item)
-                && !reasons.contains_key(item.as_str())
-            {
-                lane_blockers.push(plain(item, "waiting for another change to finish first"));
+        for (item, (reason, blocked)) in &reasons {
+            if *blocked {
+                lane_blockers.push(plain(item, reason));
             }
         }
     }
@@ -1529,7 +1902,10 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                 cell(cause),
                 clock::iso_utc(now)
             )
-        } else if reasons.contains_key(item.as_str()) {
+        } else if reasons
+            .get(item.as_str())
+            .is_some_and(|(_, blocked)| *blocked)
+        {
             continue;
         } else {
             plain(item, "whether work is blocked is unavailable")
@@ -1681,6 +2057,18 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             } else if roster.rows.is_empty() {
                 out.push_str("- No accounts were found.\n");
             }
+            let label = |alias: &str| {
+                if alias.contains(['/', '\\']) || alias.trim().is_empty() {
+                    "Account".to_owned()
+                } else {
+                    cell(alias)
+                }
+            };
+            let mut labels = BTreeMap::<String, usize>::new();
+            for account in &roster.rows {
+                *labels.entry(label(&account.alias)).or_default() += 1;
+            }
+            let mut displayed = BTreeMap::<String, usize>::new();
             for account in roster.rows {
                 let room = if account.plan_ended() {
                     "the plan ended".to_owned()
@@ -1690,7 +2078,13 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                         None => "remaining usage is unavailable".to_owned(),
                     }
                 };
-                out.push_str(&format!("- {}: {room}.\n", cell(&account.alias)));
+                let mut name = label(&account.alias);
+                if labels[&name] > 1 {
+                    let number = displayed.entry(name.clone()).or_default();
+                    *number += 1;
+                    name.push_str(&format!(" {number}"));
+                }
+                out.push_str(&format!("- {name}: {room}.\n"));
             }
         }
         Err(_) if !technical => out.push_str("- Account usage is unavailable.\n"),

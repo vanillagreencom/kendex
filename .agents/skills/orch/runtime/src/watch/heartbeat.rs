@@ -57,7 +57,7 @@ use crate::ops::{Clis, accounts, lane};
 use crate::settings::Settings;
 use crate::watch::tracker::{OwedItem, Shared};
 use crate::watch::verifying::Lines;
-use crate::watch::{Body, Change, Event, Produced, Runner, Tick, ended, github};
+use crate::watch::{Baseline, Body, Change, Event, Produced, Runner, Tick, ended, github};
 use agent_runtime::accounts::{PickAnswer, PickRequest, Roster, text_or_dash};
 use agent_runtime::harness::Harness;
 use agent_runtime::journal::Env;
@@ -148,8 +148,39 @@ fn note(what: &str, cause: &str) {
 // --- the open pull requests ------------------------------------------------------------
 
 pub(super) const OPEN_ROW: &str = "open-pr-idle";
+const OPEN_UNREAD: &str = "Unread open pull requests for ";
+const LANES_UNREAD: &str = "Fleet lane status unread";
 const IDLE_BOUND: u64 = 12 * 60 * 60;
 type Lanes<'a> = BTreeMap<&'a str, (&'a Lane, bool)>;
+
+pub(super) enum IdleRow<'a> {
+    Item(&'a str),
+    Unassigned,
+    Unread,
+}
+
+pub(super) fn idle_row(row: &str) -> IdleRow<'_> {
+    if row.starts_with(OPEN_UNREAD) || row == LANES_UNREAD {
+        return IdleRow::Unread;
+    }
+    let mut fields = row.split_whitespace();
+    let pull = fields.next();
+    let idle = fields.next().and_then(|f| f.strip_prefix("idle="));
+    let lane = fields.next().and_then(|f| f.strip_prefix("lane="));
+    let item = fields.next().and_then(|f| f.strip_prefix("item="));
+    if pull.and_then(|p| p.rsplit_once('#')).is_none() || idle.is_none() || lane.is_none() {
+        return IdleRow::Unread;
+    }
+    match (lane, item) {
+        (Some("none" | "ambiguous"), Some("-")) => IdleRow::Unassigned,
+        (Some("preparing" | "running" | "stopped" | "parked" | "done"), Some(item))
+            if !item.is_empty() && item != "-" =>
+        {
+            IdleRow::Item(item)
+        }
+        _ => IdleRow::Unread,
+    }
+}
 
 fn owns_pull(lane: &Lane, pull: &Pull, repo: &str, primary_repo: Option<&str>) -> bool {
     let recorded = github::recorded(lane);
@@ -181,7 +212,7 @@ fn open_lines(
         Ok(pulls) => pulls,
         Err(cause) => {
             note("open-pulls", &format!("repo={repo} cause={cause}"));
-            idle.push(format!("Unread open pull requests for {repo}"));
+            idle.push(format!("{OPEN_UNREAD}{repo}"));
             return vec![format!("{repo}\topen-prs unread")];
         }
     };
@@ -480,6 +511,10 @@ fn queued_file(error: &Error) -> Option<(String, String)> {
 const QUEUE_WAIT_ROW: &str = "launch-queue-file-wait";
 const QUEUE_WAIT_BOUND: u64 = 12 * 60 * 60;
 
+pub(super) fn queued_file_wait(baseline: &Baseline, item: &str) -> bool {
+    baseline.get(QUEUE_WAIT_ROW, item).is_some()
+}
+
 fn queue_file_waits(
     tick: &Tick,
     queue: &[String],
@@ -657,7 +692,7 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         .unwrap_or_default();
     let mut idle = Vec::new();
     if lanes.is_none() {
-        idle.push("Fleet lane status unread".to_owned());
+        idle.push(LANES_UNREAD.to_owned());
     }
     if ctx.repos.is_empty() {
         body("open-prs empty".to_owned());

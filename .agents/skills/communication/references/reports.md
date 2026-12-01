@@ -161,9 +161,7 @@ In progress
 Blocked
 ```
 
-- *<https://linear.app/your-workspace/issue/FLT-0009|[FLT-0009]>* Waits for its prerequisite
-
-_It launches when *<https://linear.app/your-workspace/issue/KEN-0008|[KEN-0008]>* merges._
+- *<https://linear.app/your-workspace/issue/FLT-0009|[FLT-0009]>* Work resumes automatically once overseers can restart after their plans end.
 
 ```
 Waiting on you
