@@ -653,7 +653,7 @@ done
 # THE RUNTIME PUBLICATION: a push owes each package runtime build whose
 # `<name>-<key>` has no unexpired artifact from a push run of this workflow
 # on this repository's main or a merge-group run on one of main's queue
-# branches, whatever its group proved, and runs the orch-state leg that
+# branches, whatever its group proved, and runs the Linux producer that
 # publishes it. STATES|OWED: each runtime's listing state in the world, and the names
 # owed; each owed name carries the key lib/key.sh gives the head's sources.
 runtime_key() { # RUNTIME_DIR
@@ -674,11 +674,10 @@ publish_rows=0
 publish_row() { # STATES OWED
   publish_world "$1"
   push_select "publish$ROW_TAG" >/dev/null
-  check "runtime publication: $1" "shards=[\"orch-state\"] runtime_publish=$(owed_publish "$2")" \
+  check "runtime publication: $1" "shards=[] runtime_publish=$(owed_publish "$2")" \
     "shards=$(field shards <"$TMP/push-out$ROW_TAG") runtime_publish=$(field runtime_publish <"$TMP/push-out$ROW_TAG")"
-  # The publishing leg alone still runs the Linux shard job.
-  check "runtime publication: $1 runs the Linux shard job alone" "true false" \
-    "$(in_list jobs skill-suites-shard) $(in_list jobs skill-suites-macos-queue)"
+  check "runtime publication: $1 runs only the Linux producer among shell jobs and producers" "true false false false" \
+    "$(in_list jobs package-runtimes-linux) $(in_list jobs package-runtimes-macos) $(in_list jobs skill-suites-shard) $(in_list jobs skill-suites-macos-queue)"
 }
 while IFS='|' read -r states owed; do
   publish_rows=$((publish_rows + 1))
@@ -713,10 +712,9 @@ any_event_row() {
 row_spawn any_event_row
 
 # THE MERGE GROUP'S PUBLICATION: under --runtime-publish a class selection
-# owes the same builds and adds the orch-state leg to its Linux shards in
-# roster order, never to its macOS list, so the group that proves a head
-# publishes its keys before main moves. The path selects shards on both
-# runners and no orch-state leg of its own. Each call is the changes job's.
+# owes the same builds and selects the Linux producer. The group that
+# proves a head publishes before main moves, without adding shell suites.
+# The path selects shards on both runners. Each call is the changes job's.
 GROUP_PATH=skills/youtube-publish/scripts/youtube-publish
 UNREAD_DOC="docs/no-reader"".md"
 GROUP_SELECTION="$TMP/group-selection.json"
@@ -735,32 +733,31 @@ group_queue="$(field queue_macos_shards <<<"$(tr ' ' '\n' <<<"$group_base")")"
   { echo "$GROUP_PATH no longer selects shards on both runners and no orch-state leg: $group_base" >&2; exit 1; }
 row_spawn check "a selection without --runtime-publish publishes no runtime line" '' \
   "$(tr ' ' '\n' <<<"$group_base" | field runtime_publish)"
-with_leg="$(jq -c --argjson roster "$ROSTER" '. as $s | [$roster[] | select(. == "orch-state" or (. as $r | $s | index($r)))]' <<<"$group_shards")"
 group_row() { # SELECTION — `shards=… queue_macos_shards=… runtime_publish=…`
   local lines
   lines="$(tr ' ' '\n' <<<"$1")"
   printf 'shards=%s queue_macos_shards=%s runtime_publish=%s' "$(field shards <<<"$lines")" \
     "$(field queue_macos_shards <<<"$lines")" "$(field runtime_publish <<<"$lines")"
 }
-# STATES|SHARDS|OWED
+# STATES|OWED
 group_rows=0
-group_publish_row() { # STATES SHARDS OWED
+group_publish_row() { # STATES OWED
   check "merge-group publication: $1" \
-    "shards=$2 queue_macos_shards=$group_queue runtime_publish=$(owed_publish "$3")" \
+    "shards=$group_shards queue_macos_shards=$group_queue runtime_publish=$(owed_publish "$2")" \
     "$(group_row "$(group_select "$1")")"
 }
-while IFS='|' read -r states shards owed; do
+while IFS='|' read -r states owed; do
   group_rows=$((group_rows + 1))
-  row_spawn group_publish_row "$states" "$shards" "$owed"
+  row_spawn group_publish_row "$states" "$owed"
 done <<ROWS
-agent-runtime=none orch-runtime=queue|$with_leg|["agent-runtime"]
-agent-runtime=queue|$group_shards|[]
+agent-runtime=none orch-runtime=queue|["agent-runtime"]
+agent-runtime=queue|[]
 ROWS
 [ "$group_rows" -eq 2 ] || { echo "the merge-group publication table read $group_rows rows" >&2; exit 1; }
-# A path outside suite reach adds the publishing leg without any suites.
-# A workflow input selects the whole roster, which includes that same leg.
+# A path outside suite reach selects the Linux producer without any suites.
+# A workflow input selects the whole shell roster and both producers.
 # The group's selection records the same skips, so the push at its head
-# counts no skipped suite proved. CLASS|PATH|STATES|SHARDS|QUEUE|OWED|LEG
+# counts no skipped suite proved. CLASS|PATH|STATES|SHARDS|QUEUE|OWED|LEG|PRODUCERS
 ORCH_CANDIDATES="$(cd "$ROOT" && git ls-files -- ':(glob)skills/orch/tests/*.sh' | awk '!/\/run-all\.sh$/')"
 LEG_ALL="$(cd "$ROOT" && RUNNER_OS=Linux bash skills/orch/tests/run-all.sh --shard-of <<<"$ORCH_CANDIDATES" |
   awk '$1 == "orch-state" { print $2 }' | paste -sd ' ' -)"
@@ -781,22 +778,24 @@ leg_runs() { # SKIPS — the orch-state suites the shard step runs under SKIPS, 
 }
 row_spawn check "control: a skip list --suite-list refuses reads as refused" refused "$(leg_runs '"[]"')"
 verify_rows=0
-verify_row() { # CLASS PATH STATES SHARDS QUEUE OWED LEG
-  local lines skips
-  lines="$(tr ' ' '\n' <<<"$(group_select "$3" "$JOB_SET" "$1" "$2")")"
+verify_row() { # CLASS PATH STATES SHARDS QUEUE OWED LEG PRODUCERS
+  local lines skips producers
+  lines="$(tr ' ' '\n' <<<"$(SELECT_JOBS=true group_select "$3" "$JOB_SET" "$1" "$2")")"
   skips="$(field skipped_suites <<<"$lines")"
+  producers="$(field jobs <<<"$lines" | jq -c '[.[] | select(startswith("package-runtimes-"))]')"
   check "merge-group publication on $1 $2: $3" \
     "shards=$4 queue_macos_shards=$5 runtime_publish=$(owed_publish "$6") leg=$7 selection_skips=$skips" \
     "shards=$(field shards <<<"$lines") queue_macos_shards=$(field queue_macos_shards <<<"$lines") runtime_publish=$(field runtime_publish <<<"$lines") leg=$(leg_runs "$skips") selection_skips=$(jq -c .skipped_suites "$GROUP_SELECTION$ROW_TAG" 2>/dev/null)"
+  check "merge-group producers on $1 $2: $3" "$8" "$producers"
 }
-while IFS='|' read -r class path states shards queue owed leg; do
+while IFS='|' read -r class path states shards queue owed leg producers; do
   verify_rows=$((verify_rows + 1))
-  row_spawn verify_row "$class" "$path" "$states" "$shards" "$queue" "$owed" "$leg"
+  row_spawn verify_row "$class" "$path" "$states" "$shards" "$queue" "$owed" "$leg" "$producers"
 done <<ROWS
-render|README.md|agent-runtime=none orch-runtime=queue|["orch-state"]|[]|["agent-runtime"]|
-trivial|$UNREAD_DOC|agent-runtime=none|$ROSTER|$QUEUE_ALL|["agent-runtime"]|$LEG_ALL
-standard|.github/workflows/skill-tests.yml|agent-runtime=none|$ROSTER|$QUEUE_ALL|["agent-runtime"]|$LEG_ALL
-render|README.md|agent-runtime=queue|[]|[]|[]|
+render|README.md|agent-runtime=none orch-runtime=queue|[]|[]|["agent-runtime"]||["package-runtimes-linux"]
+trivial|$UNREAD_DOC|agent-runtime=none|$ROSTER|$QUEUE_ALL|["agent-runtime"]|$LEG_ALL|["package-runtimes-linux","package-runtimes-macos"]
+standard|.github/workflows/skill-tests.yml|agent-runtime=none|$ROSTER|$QUEUE_ALL|["agent-runtime"]|$LEG_ALL|["package-runtimes-linux","package-runtimes-macos"]
+render|README.md|agent-runtime=queue|[]|[]|[]||[]
 ROWS
 [ "$verify_rows" -eq 4 ] || { echo "the render and trivial publication table read $verify_rows rows" >&2; exit 1; }
 # Control: a selector whose filter admits no merge-group run owes the build

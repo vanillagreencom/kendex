@@ -345,6 +345,7 @@ prefetch one_skill cargo_group_selection micro false 'skills/orch/SKILL.md
 prefetch standard_code cargo_group_selection standard false crates/core/src/lib.rs
 prefetch orch_script group_selection micro false skills/orch/scripts/orch-runtime
 prefetch jarvis_change group_selection micro false skills/jarvis/scripts/task
+prefetch slack group_selection micro false skills/slack/tests/commands.test.sh
 prefetch lane_source selection standard false .github/workflows/skill-tests.yml
 prefetch push_unread push_selection
 prefetch night_unread night_selection
@@ -356,10 +357,11 @@ one_skill="$(fetched one_skill)"
 standard_code="$(fetched standard_code)"
 orch_script="$(fetched orch_script)"
 jarvis_change="$(fetched jarvis_change)"
+slack="$(fetched slack)"
 push_unread="$(fetched push_unread)"
 night_unread="$(fetched night_unread)"
 lane_source="$(fetched lane_source)"
-MAIN_JOBS="cargo-check-windows cargo-linux cargo-macos cargo-tests-windows catalog changes runtime-tests skill-suites-macos-queue skill-suites-shard smoke"
+MAIN_JOBS="cargo-check-windows cargo-linux cargo-macos cargo-tests-windows catalog changes package-runtimes-linux package-runtimes-macos runtime-tests skill-suites-macos-queue skill-suites-shard smoke"
 # A night runs every job a selection can leave out, and its fault report; a
 # manual dispatch runs the same jobs without the report.
 DISPATCH_JOBS="cargo-check-windows cargo-lint cargo-linux cargo-macos cargo-tests-windows catalog changes runtime-tests skill-suites-macos skill-suites-shard smoke ui-tests"
@@ -373,8 +375,8 @@ while IFS='|' read -r event result sel expected; do
 done <<ROWS
 pull_request|skipped||ci
 merge_group|success|$readme|bot-instructions cargo-linux changes ci markdown preflight
-merge_group|success|$one_skill|bot-instructions cargo-linux catalog changes ci markdown preflight skill-suites-shard
-merge_group|success|$standard_code|bot-instructions cargo-check-windows cargo-lint cargo-linux cargo-macos cargo-tests-windows catalog changes ci markdown preflight skill-suites-macos-queue skill-suites-shard smoke
+merge_group|success|$one_skill|bot-instructions cargo-linux catalog changes ci markdown package-runtimes-linux preflight skill-suites-shard
+merge_group|success|$standard_code|bot-instructions cargo-check-windows cargo-lint cargo-linux cargo-macos cargo-tests-windows catalog changes ci markdown package-runtimes-linux package-runtimes-macos preflight skill-suites-macos-queue skill-suites-shard smoke
 push|success|$push_unread|$MAIN_JOBS
 push|failure||$MAIN_JOBS
 schedule|success|$night_unread|$NIGHT_JOBS
@@ -587,25 +589,60 @@ success|$standard_code
 failure|
 ROWS
 
-# The orch-state Linux leg stages the runtime builds the changes job owes
+# The Linux runtime producer stages the runtime builds the changes job owes
 # on a merge group, so a key is published before main moves, and on a push
-# for one still owed; never on a pull request or a night, and never where
-# nothing is owed. EVENT|PUBLISH|RUNS
-publish_if="$(job_steps "$WORKFLOW" skill-suites-shard | awk -F '\t' '$1 == "runtime-publish" { print $2 }')"
+# for one still owed. Both OSes use the same steps. EVENT|OS|RESULT|PUBLISH|RUNS
+publish_if="$(job_steps "$WORKFLOW" package-runtimes-linux | awk -F '\t' '$1 == "runtime-publish" { print $2 }')"
 [ -n "$publish_if" ] && [ "$publish_if" != none ] ||
-  { echo "skill-suites-shard has no runtime-publish step condition: '$publish_if'" >&2; exit 1; }
-while IFS='|' read -r event publish runs; do
-  check "the runtime-publish step runs on $event with runtime_publish $publish: $runs" "$runs" \
-    "$(gh_eval value "$(jq -cn --arg e "$event" --arg p "$publish" '{github: {event_name: $e},
-      matrix: {shard: "orch-state"}, runner: {os: "Linux"},
-      needs: {changes: {result: "success", outputs: {runtime_publish: $p}}}}')" "$publish_if")"
+  { echo "the runtime producer has no runtime-publish step condition: '$publish_if'" >&2; exit 1; }
+while IFS='|' read -r event os result publish runs; do
+  check "runtime publication on $os $event with classification $result and runtime_publish $publish" "$runs" \
+    "$(gh_eval value "$(jq -cn --arg e "$event" --arg os "$os" --arg r "$result" --arg p "$publish" '
+      {github: {event_name: $e}, runner: {os: $os},
+        needs: {changes: {result: $r, outputs: {runtime_publish: $p}}}}')" "$publish_if")"
 done <<'ROWS'
-merge_group|[{"name":"orch-runtime","key":"k"}]|true
-push|[{"name":"orch-runtime","key":"k"}]|true
-pull_request|[{"name":"orch-runtime","key":"k"}]|false
-schedule|[{"name":"orch-runtime","key":"k"}]|false
-merge_group|[]|false
+merge_group|Linux|success|[{"name":"orch-runtime","key":"k"}]|true
+push|Linux|success|[{"name":"orch-runtime","key":"k"}]|true
+merge_group|macOS|success|[{"name":"orch-runtime","key":"k"}]|false
+pull_request|Linux|success|[{"name":"orch-runtime","key":"k"}]|false
+schedule|Linux|success|[{"name":"orch-runtime","key":"k"}]|false
+merge_group|Linux|success|[]|false
+merge_group|Linux|failure||false
 ROWS
+
+# Exercise the workflow's archive and installation steps with the real input
+# keys and small executables. Each step sees a different runner directory.
+runtime_bundle="$TMP/runtime-bundle"
+maker="$runtime_bundle/producer"
+taker="$runtime_bundle/consumer"
+mkdir -p "$maker/bin" "$taker"
+runtime_names="$(
+  cd "$ROOT"
+  refuse() { exit 1; }
+  # shellcheck source=../../skills/agent-runtime/scripts/lib/key.sh
+  . skills/agent-runtime/scripts/lib/key.sh
+  for package in agent-runtime orch; do
+    key="$(agent_runtime_key "skills/$package/runtime")" || exit 1
+    printf '%s-runtime-%s\n' "${package%-runtime}" "$key"
+  done
+)"
+while IFS= read -r binary; do
+  printf '#!/bin/sh\nprintf "%%s\\n" "%s"\n' "$binary" >"$maker/bin/$binary"
+  chmod +x "$maker/bin/$binary"
+done <<<"$runtime_names"
+bundle_body="$(step_field "$WORKFLOW" package-runtimes-linux 'Archive the package runtimes for this run' run)"
+install_body="$(step_field "$WORKFLOW" skill-suites-shard 'Install the package runtimes for the shard' run)"
+[ -n "$bundle_body" ] && [ -n "$install_body" ] || { echo "missing runtime artifact step body" >&2; exit 1; }
+(cd "$ROOT" && RUNNER_TEMP="$maker" AGENT_RUNTIME_CACHE="$maker" "$BASH" -c "$bundle_body")
+cp "$maker/shell-package-runtimes.tar.gz" "$taker/"
+(cd "$ROOT" && RUNNER_TEMP="$taker" GITHUB_ENV="$taker/env" "$BASH" -c "$install_body")
+cache="$(sed -n 's/^AGENT_RUNTIME_CACHE=//p' "$taker/env")"
+executed="$(
+  while IFS= read -r binary; do
+    "$cache/bin/$binary" || exit 1
+  done <<<"$runtime_names"
+)"
+check "the consumer executes both keyed binaries from its own cache" "$runtime_names" "$executed"
 
 # The secrets scan in the content-scan job judges each group and pull
 # request commit against its own parents, which only the whole history
@@ -975,6 +1012,21 @@ runtime-source|$lane_source|runtime-tests|cancelled|1
 runtime-source|$lane_source|runtime-tests|missing|1
 runtime-source|$lane_source|runtime-tests|success|0
 readme|$readme|runtime-tests|skipped|0
+ROWS
+
+# A skipped producer is legal only when no shell shard or publication needs
+# it. On classifier failure the fallback runs both producers for the whole
+# roster (the event table above holds their actual job conditions).
+while IFS='|' read -r row sel job result expected; do
+  RESULTS="$(results_of "$job=$result")"
+  check "$CI_JOB over $job at $result on $row" "$expected" \
+    "$(aggregate "$AGGREGATE" "$(published_jobs merge_group success "$sel")")"
+done <<ROWS
+slack|$slack|package-runtimes-linux|skipped|1
+slack|$slack|package-runtimes-macos|failure|1
+readme|$readme|package-runtimes-linux|skipped|0
+readme|$readme|package-runtimes-macos|skipped|0
+one-skill|$one_skill|package-runtimes-macos|skipped|0
 ROWS
 
 runtime_gate() { # SELECTION RESULT PRIORITY_COMPLETION REMAINING_COMPLETION
