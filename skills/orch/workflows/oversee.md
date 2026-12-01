@@ -347,7 +347,7 @@ When the recorded controller cannot sign in or exits before answering its first 
 
 At an overseer trigger under [oversee-events.md § The overseer's own marks](../references/oversee-events.md#the-overseers-own-marks), take these steps:
 
-At a headroom mark, hold new work and run the successor command in step 4 with `--mark headroom` before writing a handoff. Apply its headroom reset result in step 4. When the choice supplies a successor, save the choice for the steps below.
+At a headroom mark, hold new work and run the successor command in step 4 with `--mark headroom` before writing a handoff. Apply its reset result in step 4. If the session needs a transfer or a manual start, keep the choice and complete steps 1–3 before proceeding.
 
 1. Wait for a safe point: finish any `merged` event, answer each lane waiting on a root answer, and collect every attached child's return.
    - Wait for each inside the current turn.
@@ -358,10 +358,10 @@ At a headroom mark, hold new work and run the successor command in step 4 with `
    - Do not repeat a refused write during this handover.
      - Tell the user the handover has no report, give the cause from its first stderr line, put that line in the handoff, and go on.
 3. Complete § 5 steps 5 and 6, including the snapshot write.
-4. Save the successor's choice.
+4. Save the successor's choice, or reuse the choice read at the headroom mark.
    - Name this controller's pane, and add `--mark [KIND]` (`context`, `headroom`, `rate` or `memory`) at a reported mark.
    - Read `.result.walk.answer` as § Controller start and adoption step 4 says.
-   - At a headroom mark with no successor, follow [Headroom reset](#headroom-reset) for `.result.headroom_reset.action = "wait"`. For `"room"`, continue the same session and handle any other current mark. For a reply with no reset action, take the refusal path in step 7.
+   - At a headroom mark with no successor, follow [Headroom reset](#headroom-reset) for `.result.headroom_reset.action = "wait"`. For `"room"`, continue the same session and handle any other current mark. For a reply with no reset action, take the refusal path in step 7 after completing steps 1–3.
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime successor --fleet --cwd [DIR] --predecessor [PANE] > [CHOICE_FILE]
@@ -393,6 +393,7 @@ At a headroom mark, hold new work and run the successor command in step 4 with `
    - The successor follows the watch under [takeover § 2](oversee-takeover.md#watch-reader) and starts no second watch.
 
 7. Handle a refusal by its key:
+   - Complete steps 1–3 before reporting a manual start or recording the handoff, including when the headroom choice or recheck preceded the snapshot.
    - `succession-off`, under `AGENT_RUNTIME_CONTROLLER_SUCCESSION=off`: tell the user, under [communication-modes.md § Status report](../references/communication-modes.md#status-report), that the handoff is written and a fresh overseer session must start. At an account trigger, keep running ([oversee-events.md § Hand off a lane before it runs out](../references/oversee-events.md#hand-off-a-lane-before-it-runs-out)). At the context mark, record the handoff as the next item says.
    - A walk that answers `none`, or another refused succession: tell the user the snapshot is installed and a fresh overseer must start.
      - Record the handoff with the command the context turn-end refusal prints: a `record-overseer-ledger` `handoff` entry keeping its `handoff_file`, `session_id` and `pane_key`.
@@ -402,6 +403,19 @@ At a headroom mark, hold new work and run the successor command in step 4 with `
 ### Headroom reset
 
 1. Keep the standing watch follow. Hold new work and answer waiting lane questions while the account allows a turn.
-2. Save the headroom choice with its original UTC reset, `.result.expected`, `.result.headroom_reset.session_id` and `.result.headroom_reset.account`. Record the wait in the fleet log through [the ruling record](../references/oversee-events.md), with the pane and reset time.
-3. At or after the reset, run the same `successor --fleet --cwd [DIR] --predecessor [PANE] --mark headroom` command again after watch deliveries or the follow's expiry. Keep following while the account still reads at its mark or a reading is unavailable.
-4. End the wait when the reply gives `.result.headroom_reset.action = "room"` for the saved launch, session and account. Record the continuation in the fleet log with the same pane and reset time, then continue watching in this session. Apply any other current mark through its own succession route.
+2. Keep the original complete `successor` reply in `[CHOICE_FILE]` throughout the wait. Record the pane and original reset in the fleet log through [the ruling record](../references/oversee-events.md). Run the recheck from the fleet checkout.
+
+   ```bash
+   .agents/skills/orch/scripts/orch-runtime headroom-reset --fleet --choice [CHOICE_FILE]
+   ```
+
+3. For `.result.action = "pending"`, use its numeric `.result.recheck_epoch` as `[EPOCH]`. Run this one-shot timer in one additional Claude Code `Monitor` with its maximum timeout. Keep the standing follow in its original Monitor.
+
+   ```bash
+   delay=$(( [EPOCH] - $(date +%s) ))
+   if [ "$delay" -gt 0 ]; then sleep "$delay" || exit; fi
+   printf 'headroom-reset-tick\n'
+   ```
+
+4. On a timer tick, timer exit, or watch delivery, run the immediate recheck. Keep one reset timer at the next recheck time while the result is pending. If the timer fails, report its error and re-arm it once. If it fails again or the recheck command refuses, close the wait through step 5. On watch deliveries or rechecks at or after the original reset, also check for a successor through Succession step 4. If the walk chooses one, recheck the original account once more. Take the ordinary handoff from step 1 if it still reads pending. Keep any retry choice separate from the original `[CHOICE_FILE]`.
+5. End the reset timer when the wait ends. For `"room"`, record continuation with the same pane and reset time, then continue in this session and apply any other current mark through its own route. For `"stop"` or a failed command, use ordinary Succession without reopening this wait. Use `--mark context` for `context-due`. For `launch-changed`, read the current controller and follow its existing recovery or takeover. A clock tick alone proves no room.

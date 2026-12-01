@@ -373,9 +373,7 @@ fn reply(
     })
 }
 
-/// The live Claude overseer's own account after its headroom mark. The
-/// successor command remains a read, so the session carries the wait
-/// through later reads of this same launch's account.
+/// The live Claude overseer's own account at the succession decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadroomReset {
     Near(u64),
@@ -383,17 +381,20 @@ pub enum HeadroomReset {
 }
 
 impl HeadroomReset {
+    pub fn complete_walk(reply: &Value) -> bool {
+        reply["walk"]["answer"] == "none"
+            && reply["walk"]["unread"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            && reply["walk"]["unmeasured"].as_u64() == Some(0)
+    }
+
     /// Keep the old choice for callers that only read the walk. A near
     /// reset can replace a manual stop only after a complete walk chose
     /// none. A room read independently clears a wait already in progress.
     pub fn include_in(self, reply: &mut Value) {
         let result = match self {
-            Self::Near(reset)
-                if reply["walk"]["answer"] == "none"
-                    && reply["walk"]["unread"]
-                        .as_array()
-                        .is_some_and(Vec::is_empty) =>
-            {
+            Self::Near(reset) if Self::complete_walk(reply) => {
                 json!({"action": "wait", "resets_at": crate::clock::iso_utc(reset)})
             }
             Self::Near(_) => return,
@@ -722,15 +723,22 @@ mod tests {
     #[test]
     fn only_a_complete_no_successor_choice_can_start_a_headroom_wait() {
         let at = 1_796_101_200;
-        for (answer, unread, reset, expected) in [
-            ("none", vec![], HeadroomReset::Near(at), Some("wait")),
-            ("none", vec!["host-unread"], HeadroomReset::Near(at), None),
-            ("held", vec![], HeadroomReset::Near(at), None),
-            ("lane", vec![], HeadroomReset::Near(at), None),
-            ("none", vec![], HeadroomReset::Room, Some("room")),
-            ("lane", vec![], HeadroomReset::Room, Some("room")),
+        for (answer, unread, unmeasured, reset, expected) in [
+            ("none", vec![], 0, HeadroomReset::Near(at), Some("wait")),
+            (
+                "none",
+                vec!["host-unread"],
+                0,
+                HeadroomReset::Near(at),
+                None,
+            ),
+            ("none", vec![], 2, HeadroomReset::Near(at), None),
+            ("held", vec![], 0, HeadroomReset::Near(at), None),
+            ("lane", vec![], 0, HeadroomReset::Near(at), None),
+            ("none", vec![], 0, HeadroomReset::Room, Some("room")),
+            ("lane", vec![], 0, HeadroomReset::Room, Some("room")),
         ] {
-            let mut choice = json!({"walk": {"answer": answer, "unread": unread},
+            let mut choice = json!({"walk": {"answer": answer, "unread": unread, "unmeasured":unmeasured},
                 "successor": (answer == "lane").then(|| json!({"harness": "claude"})),
                 "expected": {"pane": "%3"}});
             let ordinary = choice.clone();

@@ -1229,8 +1229,8 @@ impl<'a> Judge<'a> {
         let (prepare, transfer, stop) = if headroom {
             (
                 "choose the successor with",
-                "For a headroom_reset wait reply, follow the headroom reset steps under Succession in the orch skill's workflows/oversee.md. A room reply on the same session and account clears a standing wait. With no successor and a room reply, continue this session. When a successor is chosen for a fresh handoff, rewrite the overseer handoff file and ask",
-                "With no successor or reset action, or when an ordinary succession refuses or exits nonzero,",
+                "For a headroom_reset wait reply, save the reply and follow the headroom reset steps under Succession in the orch skill's workflows/oversee.md. The headroom-reset command checks the saved account and session during the wait. With no successor and a room reply, continue this session. When a successor is chosen for a fresh handoff, rewrite the overseer handoff file and ask",
+                "With no successor or reset action, or when an ordinary succession refuses or exits nonzero, write the progress report and snapshot through the existing Succession workflow before telling the user and recording the handoff below. Then",
             )
         } else {
             (

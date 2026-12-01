@@ -230,6 +230,14 @@ pub struct Marks {
     pub own: Option<(AccountState, Seat)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResetReading {
+    Room,
+    AtMark(u64),
+    Unavailable(&'static str),
+    Stop(&'static str),
+}
+
 impl Marks {
     fn new(key: MarkKey, succession: Succession) -> Marks {
         Marks {
@@ -263,28 +271,51 @@ impl Marks {
         now: u64,
         bound: u64,
     ) -> Option<HeadroomReset> {
-        if harness != Harness::Claude
-            || self.succession != Succession::On
-            || bound == 0
-            || !matches!(self.context, ContextRead::Room { .. })
-        {
+        if harness != Harness::Claude || bound == 0 {
             return None;
+        }
+        match self.reset_reading() {
+            ResetReading::Room => Some(HeadroomReset::Room),
+            ResetReading::AtMark(_) => {
+                near_binding_reset(&self.resets, now, bound).map(HeadroomReset::Near)
+            }
+            ResetReading::Unavailable(_) | ResetReading::Stop(_) => None,
+        }
+    }
+
+    pub(crate) fn reset_reading(&self) -> ResetReading {
+        if self.succession != Succession::On {
+            return ResetReading::Stop("succession-off");
+        }
+        match self.context {
+            ContextRead::Room { .. } => {}
+            ContextRead::Due { .. } => return ResetReading::Stop("context-due"),
+            ContextRead::Unjudged | ContextRead::Unmeasured => {
+                return ResetReading::Unavailable("context-unavailable");
+            }
+        }
+        if matches!(self.own, Some((_, Seat::Leaving(_)))) {
+            return ResetReading::Stop("account-leaving");
         }
         if self.own == Some((AccountState::HasRoom, Seat::Room)) {
-            return Some(HeadroomReset::Room);
+            return ResetReading::Room;
         }
-        let room = self.value.parse::<u32>().ok()?;
-        let mark = self.mark.parse::<u32>().ok()?;
         if self.own != Some((AccountState::AtTrigger, Seat::NoRoom))
             || self.key != MarkKey::Reached(MarkKind::Headroom)
-            || !self.status.is_empty()
-            || self.reserve_only
-            || room == 0
-            || room > mark
         {
-            return None;
+            return ResetReading::Unavailable("account-unavailable");
         }
-        near_binding_reset(&self.resets, now, bound).map(HeadroomReset::Near)
+        if !self.status.is_empty() || self.reserve_only || self.value == "0" {
+            return ResetReading::Stop("account-walled");
+        }
+        match (self.value.parse::<u32>(), self.mark.parse::<u32>()) {
+            (Ok(room), Ok(mark)) if room <= mark => agent_runtime::clock::epoch_secs(&self.resets)
+                .map_or(
+                    ResetReading::Unavailable("reset-unavailable"),
+                    ResetReading::AtMark,
+                ),
+            _ => ResetReading::Unavailable("account-unavailable"),
+        }
     }
 
     /// The cause where this answer left the caller's own account unread:
@@ -1690,14 +1721,15 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             if !held {
                 end_wall(&key, marks_now.as_ref(), pass, out);
             }
-            mark_check(
-                &record,
-                &key,
-                marks_now.as_ref(),
-                pass,
-                out,
-                reset_wait_secs,
-            );
+            let near_reset = matches!(
+                marks_now.as_ref().and_then(|marks| {
+                    marks.headroom_reset(record.harness?, pass.now, reset_wait_secs)
+                }),
+                Some(HeadroomReset::Near(_))
+            ) && matches!((&context, pass.context_record),
+                (Some(Owned::Own(reading)), Some(path))
+                    if reset_context_fresh(reading, path, &record, pass.now));
+            mark_check(&record, &key, marks_now.as_ref(), pass, out, near_reset);
             context_check(&record, &key, context.as_ref(), pass, out);
             if let Some(pid) = pane_pid {
                 oom_baseline(&key, pid, pass, out);
@@ -2115,13 +2147,28 @@ fn context_check(
             return;
         }
     };
-    let age = pass.now.saturating_sub(at);
-    if age > context::STALE_SECS && stop > at {
+    if let Some(age) = stale_context_age(pass.now, at, stop) {
         out.events.push(Event::OverseerContextStale {
             pane: record.pane.clone(),
             age,
         });
     }
+}
+
+fn stale_context_age(now: u64, at: u64, stop: u64) -> Option<u64> {
+    let age = now.saturating_sub(at);
+    (age > context::STALE_SECS && stop > at).then_some(age)
+}
+
+/// A retained reading can authorize a reset wait while it is current.
+pub(crate) fn reset_context_fresh(
+    reading: &context::ContextRecord,
+    path: &Path,
+    record: &Record,
+    now: u64,
+) -> bool {
+    matches!(context::times(reading, path, record.session_rows.as_deref()),
+        Times::Read { at, stop } if at <= now && stale_context_age(now, at, stop).is_none())
 }
 
 /// One standing gap's turn (the owner's turn of `super::owner_alert`):
@@ -3450,7 +3497,7 @@ fn mark_check(
     marks: Option<&Marks>,
     pass: &Pass,
     out: &mut Produced,
-    reset_wait_secs: u64,
+    near_reset: bool,
 ) {
     let Some(marks) = marks else {
         return;
@@ -3500,12 +3547,7 @@ fn mark_check(
         };
         let sentence = match marks.succession {
             Succession::Off => "AGENT_RUNTIME_CONTROLLER_SUCCESSION is off, so no successor opens: rewrite the overseer handoff file and ask the user to start a fresh overseer session.".to_owned(),
-            Succession::On if record.harness.is_some_and(|harness| {
-                matches!(
-                    marks.headroom_reset(harness, pass.now, reset_wait_secs),
-                    Some(HeadroomReset::Near(_))
-                )
-            }) => format!(
+            Succession::On if near_reset => format!(
                 "Hold new work. Check the successor with orch-runtime successor --fleet --cwd {} --predecessor {} --mark headroom. Follow the headroom reset decision under Succession in the orch skill's workflows/oversee.md.",
                 text(record.raw.get("cwd")).unwrap_or_else(|| "[CHECKOUT]".to_owned()),
                 record.pane,
