@@ -4283,7 +4283,7 @@ case "${1:-}" in
               echo "Recovery options:" >&2
               echo "  1. Redo the replay and stop in the conflict state to resolve it:" >&2
               echo "       $0 create $ISSUE --restack --replay" >&2
-              echo "  2. Discard local divergence and recreate fresh from origin/$DEFAULT_BRANCH:" >&2
+              echo "  2. Discard local divergence and recreate fresh from origin/$DEFAULT_BRANCH. For a reviewed pull request, post the carry-or-cut list on the item before the rebuild's first round." >&2
               echo "       $0 remove $ISSUE && $0 create $ISSUE" >&2
               exit 1
             fi
@@ -4360,7 +4360,7 @@ case "${1:-}" in
             echo "Recovery options:" >&2
             echo "  1. Redo the rebase and stop in the conflict state to resolve it:" >&2
             echo "       $0 create $ISSUE --restack" >&2
-            echo "  2. Discard local divergence and recreate fresh from origin/$DEFAULT_BRANCH:" >&2
+            echo "  2. Discard local divergence and recreate fresh from origin/$DEFAULT_BRANCH. For a reviewed pull request, post the carry-or-cut list on the item before the rebuild's first round." >&2
             echo "       $0 remove $ISSUE && $0 create $ISSUE" >&2
             exit 1
           fi

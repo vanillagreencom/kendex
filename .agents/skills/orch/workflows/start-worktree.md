@@ -92,6 +92,9 @@ Set `[TIER]` to `standard` unless the caller supplied it.
      ```
 
    - Exit 1, or a restack that cannot complete → run `worktree restack abort [ISSUE_ID]` where it paused, report the divergence and stop. Never review on an unverified base.
+     - If the overseer rules a rebuild of reviewed work, read the reviewed head preserved on `recovery/*` and the old pull request's unresolved threads.
+     - Before the rebuild's first round, post a carry-or-cut list as a comment on the item. Cite the recovery head and old pull request, list each reviewed fix and unresolved thread, and mark each entry as carried or cut. Use the list to scope the rebuild.
+     - Point the rebuild reviewers to that comment. Reviewers compare the rebuild against the list and block on any reviewed fix missing from the rebuild without a cut entry.
 
 ## 2. Implement
 
