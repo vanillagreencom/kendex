@@ -68,12 +68,11 @@ usage() {
   cat <<EOF
 usage: md-refs [--staged | --base REF | --against REF | --all] [--strict] [--verbose]
 
-A citing file listed under emitted.paths in the indexed .kendex-lock.json,
-including files below a listed directory, warns instead of blocking. A link
-or citation from any other file into a listed path is not judged, neither
-its path nor its heading, while the indexed lock lists it; a target the
-lock no longer lists is judged like any other. A citation between the
-repository's own files is judged in full. --strict
+A citing file listed under emitted.paths in an available indexed
+.kendex-lock.json, including files below a listed directory, warns instead
+of blocking. A link or citation from any other file into a listed path is
+exempt from reference checks. Ordinary reference judgments apply when Git
+marks the lock skip-worktree. --strict
 reads no lock, so it judges every reference and blocks for rendered files
 too, for the catalog install check.
 
@@ -93,7 +92,8 @@ code-span form is. A decision ID there is judged only where it carries a
 '§ Heading'. Nothing else is: outside markdown a link, a bare path and a
 bare ID are prose.
 
---staged and --all check every tracked matching document and source file.
+--staged and --all check every tracked matching document and source file
+that Git has not marked skip-worktree.
 --base REF and --against REF check that same set when the commit range
 carries any change, and nothing when it carries none: three dots for what
 this branch adds since the merge-base with REF, two for what the change
@@ -102,7 +102,10 @@ COMMIT_GUARDS_MD_SCOPE=touched checks the set when any change is staged,
 including a deletion; all checks it unconditionally. Every scope that checks
 anything checks the whole set, because a removed target invalidates
 references in callers the change never touched. Callers and targets both
-resolve against the index. Exclusions apply to both sets.
+resolve against the index. A reference into a skip-worktree target checks
+its tracked path alone. Exclusions apply to both sets. If Git marks the
+indexed exclusions file skip-worktree, the check exits 2 and asks the caller
+to include the file in the sparse checkout.
 
 A matched path this lane cannot read — a symlink, a submodule gitlink, a
 binary blob, a Markdown file with a construct left open, comment text the
@@ -238,8 +241,18 @@ gg_md_scope md-refs "$STAGED" "$ALL"
 GG_MD_MODE=all
 
 gg_tmpdir
+gg_collect_index "$DEC_DIR"
+
+index_path_is_skipped() { # PATH — the resolver's inventory also protects the lock read
+  [ "$GG_INDEX_HAS_SKIP_WORKTREE" -eq 1 ] || return 1
+  local status=0
+  LC_ALL=C grep -qxF -e "$1" -- "$GG_TMP/sparse" || status=$?
+  [ "$status" -le 1 ] || gg_fail sparse-read "$GG_TMP/sparse" "The skip-worktree path list could not be read."
+  return "$status"
+}
+
 LOCK_PATHS=""
-if [ "$STRICT" -eq 0 ]; then
+if [ "$STRICT" -eq 0 ] && ! index_path_is_skipped .kendex-lock.json; then
   gg_md_lock_paths "$GG_TMP/lock-paths"
   LOCK_PATHS="$GG_TMP/lock-paths"
 fi
@@ -247,26 +260,14 @@ gg_md_select markdown
 
 MD_GLOBS_SHOWN="$GG_PATH_GLOBS_SHOWN"
 
-# The index's paths, one per line, are what a reference may land on. A path
-# holding a newline splits here and can be no link target; that direction
-# is loud (the link fails), never a pass.
-git ls-files -z >"$GG_TMP/tracked.z" 2>"$GG_TMP/dependency.err" \
-  || gg_fail_cause index-read "$?" "$GG_TMP/dependency.err" "Git could not list tracked files."
-LC_ALL=C tr '\0' '\n' <"$GG_TMP/tracked.z" >"$GG_TMP/tracked"
-
-DEC_JUDGE=0
+DEC_JUDGE="$GG_INDEX_DECISION_DIR_TRACKED"
 DEC_INDEX=""
-if git ls-files --error-unmatch -- "$DEC_DIR" >/dev/null 2>&1; then
-  DEC_JUDGE=1
-  # The INDEX reserves an ID whose document is gone (the decider's removal
-  # rule), so its rows are read beside the tracked paths, from the index as
-  # every target is.
-  if git ls-files --error-unmatch -- "$DEC_DIR/INDEX.md" >/dev/null 2>&1; then
-    gg_read_blob ":0:$DEC_DIR/INDEX.md" "$DEC_DIR/INDEX.md" "decision index"
-    mv -- "$GG_TMP/blob" "$GG_TMP/dec-index" \
-      || gg_fail index-copy "$DEC_DIR/INDEX.md" "The decision index could not be kept for the resolver."
-    DEC_INDEX="$GG_TMP/dec-index"
-  fi
+if [ -n "$GG_INDEX_DECISION_INDEX_OID" ]; then
+  # The decision index can reserve a removed ID in its own row.
+  gg_read_blob "$GG_INDEX_DECISION_INDEX_OID" "$DEC_DIR/INDEX.md" "decision index"
+  mv -- "$GG_TMP/blob" "$GG_TMP/dec-index" \
+    || gg_fail index-copy "$DEC_DIR/INDEX.md" "The decision index could not be kept for the resolver."
+  DEC_INDEX="$GG_TMP/dec-index"
 fi
 
 # A construct md-blocks cannot end leaves the rest of the file unread. That
@@ -368,39 +369,13 @@ the reader's: report it with kendex report."
 gg_md_load_paths md-refs COMMIT_GUARDS_MD_REFS_SOURCE_PATHS "$SOURCE_PATHS_DEFAULT" COMMIT_GUARDS_MD_REFS_SOURCE_PATHS_EXTRA
 SRC_GLOBS_SHOWN="$GG_PATH_GLOBS_SHOWN"
 
-# One index-wide search names every file that could carry a citation at all,
-# so the walk below reads a blob only for those rather than for every tracked
-# source file — the difference between a handful of reads and thousands on
-# each commit. A file whose bytes do not hold the section sign holds no
-# citation this grammar reads, which is a complete answer for it, so it is
-# counted and never opened; this is where the lane parts company with the
-# blob-by-blob walk the other lanes take. The search runs WITHOUT `-I`,
-# which would drop a file the attributes mark undiffable and a blob holding
-# a NUL, leaving a citation inside one silently unjudged; a carrier whose
-# content really is binary is counted below instead.
-sig_status=0
-git grep -l -z --cached -F -e "$SECTION_SIGN" >"$GG_TMP/sig.z" || sig_status=$?
-[ "$sig_status" -le 1 ] || gg_fail citation-search "$sig_status" "Git could not search the index for citations."
-CARRIERS=$'\n'
-while IFS= read -r -d '' sig_path; do
-  CARRIERS="$CARRIERS$sig_path"$'\n'
-done <"$GG_TMP/sig.z"
-
-gg_require_merged_index
-git ls-files -sz >"$GG_TMP/src-files.z" 2>"$GG_TMP/dependency.err" \
-  || gg_fail_cause index-read "$?" "$GG_TMP/dependency.err" "Git could not list tracked files."
 GG_WALK_SKIPPED=0
 : >"$GG_TMP/skipped.z"
-while IFS= read -r -d '' rec; do
-  # Record shape: "<mode> <sha> <stage>\t<path>", as gg_walk_configured_paths reads it.
-  f="${rec#*"$GG_TAB"}"
+while IFS= read -r -d '' f && IFS= read -r -d '' mode && IFS= read -r -d '' sha; do
   # Markdown uses the document pass, never the comment extractor.
   case "$f" in *.md) continue ;; esac
   gg_matches_path_glob "$f" || continue
   gg_is_excluded "$f" && continue
-  mode="${rec%% *}"
-  rest="${rec#* }"
-  sha="${rest%% *}"
   case "$mode" in
     120000)
       gg_note_skip "$f" symlink "tracked as a symlink, not source"
@@ -419,6 +394,40 @@ while IFS= read -r -d '' rec; do
       continue
       ;;
   esac
+  printf '%s\0%s\0' "$f" "$sha" >&3
+  if [ "$GG_INDEX_HAS_SKIP_WORKTREE" -eq 1 ]; then
+    printf '%s %s\t%s\0' "$mode" "$sha" "$f" >&4
+  fi
+done <"$GG_TMP/index-eligible.z" 3>"$GG_TMP/source-candidates.z" 4>"$GG_TMP/source-index-info.z"
+
+# Git grep --cached also searches skip-worktree blobs. In a sparse scan,
+# batch the search against a scratch index containing only eligible source
+# entries. -a searches the bytes without consulting attribute drivers. Only
+# the blobs whose bytes hold a section sign go to the comment extractor.
+source_grep=(git grep -l -z --cached -F -e "$SECTION_SIGN")
+if [ "$GG_INDEX_HAS_SKIP_WORKTREE" -eq 1 ]; then
+  # A scratch index write must not run the repository's file or configured hooks.
+  GIT_INDEX_FILE="$GG_TMP/source-index" git -c core.splitIndex=false -c core.hooksPath=/dev/null \
+    -c hook.post-index-change.enabled=false update-index -z --index-info \
+    <"$GG_TMP/source-index-info.z" 2>"$GG_TMP/dependency.err" \
+    || gg_fail_cause source-index "$?" "$GG_TMP/dependency.err" "Git could not build the source citation index."
+  source_grep=(env "GIT_INDEX_FILE=$GG_TMP/source-index" "${source_grep[@]}" -a)
+fi
+sig_status=0
+LC_ALL=C "${source_grep[@]}" >"$GG_TMP/sig.z" 2>"$GG_TMP/dependency.err" || sig_status=$?
+# Git may emit a missing-blob error even when it returns a match elsewhere.
+if [ "$GG_INDEX_HAS_SKIP_WORKTREE" -eq 1 ]; then
+  gg_grep_guard "$sig_status" "$GG_TMP/dependency.err" "scanning indexed source files for citations"
+else
+  [ "$sig_status" -le 1 ] || gg_fail_cause citation-search "$sig_status" "$GG_TMP/dependency.err" "Git could not search the index for citations."
+  [ ! -s "$GG_TMP/dependency.err" ] || cat -- "$GG_TMP/dependency.err" >&2
+fi
+CARRIERS=$'\n'
+while IFS= read -r -d '' sig_path; do
+  CARRIERS="$CARRIERS$sig_path"$'\n'
+done <"$GG_TMP/sig.z"
+
+while IFS= read -r -d '' f && IFS= read -r -d '' sha; do
   case "$CARRIERS" in
     *$'\n'"$f"$'\n'*)
       gg_read_blob "$sha" "$f" "source file"
@@ -426,7 +435,7 @@ while IFS= read -r -d '' rec; do
       ;;
   esac
   SRC_COUNT=$((SRC_COUNT + 1))
-done <"$GG_TMP/src-files.z"
+done <"$GG_TMP/source-candidates.z"
 SKIPPED=$((SKIPPED + GG_WALK_SKIPPED))
 
 # One pass over the run's skips: the per-reason tally every verdict line
@@ -455,8 +464,9 @@ if [ "$GG_MD_COUNT" -eq 0 ] && [ "$SRC_COUNT" -eq 0 ]; then
 fi
 
 # Pass two: the headings of every file a citation reaches into, read from
-# the index whether or not the file is in scope.
+# the index unless the index marks the path skip-worktree.
 LC_ALL=C awk -f "$SLUG_AWK" -f "$REFS_AWK" -v mode=resolve -v phase=targets -v tracked="$GG_TMP/tracked" \
+  -v sparse="$GG_TMP/sparse" \
   -v lock_paths="$LOCK_PATHS" -v dec_dir="$DEC_DIR" -v dec_judge="$DEC_JUDGE" -v dec_index="$DEC_INDEX" -v id_prefix="$ID_PREFIX" -- "$GG_TMP/refs.tsv" >"$GG_TMP/targets" \
   || gg_fail targets-exit "$?" "The reference target resolver failed."
 : >"$GG_TMP/headings.tsv"
@@ -482,6 +492,7 @@ strict_unjudged
 # The pairs are sorted so every phrase for one target is contiguous and the
 # blob behind them is read once.
 LC_ALL=C awk -f "$SLUG_AWK" -f "$REFS_AWK" -v mode=resolve -v phase=contents -v tracked="$GG_TMP/tracked" \
+  -v sparse="$GG_TMP/sparse" \
   -v lock_paths="$LOCK_PATHS" -v dec_dir="$DEC_DIR" -v dec_judge="$DEC_JUDGE" -v dec_index="$DEC_INDEX" -v id_prefix="$ID_PREFIX" -- "$GG_TMP/refs.tsv" >"$GG_TMP/wanted" \
   || gg_fail contents-exit "$?" "The citation content resolver failed."
 LC_ALL=C sort -- "$GG_TMP/wanted" >"$GG_TMP/wanted.sorted" \
@@ -510,7 +521,7 @@ done <"$GG_TMP/wanted.sorted"
 
 # Pass three: the verdict.
 LC_ALL=C awk -f "$SLUG_AWK" -f "$REFS_AWK" -v mode=resolve -v phase=verdict -v tracked="$GG_TMP/tracked" -v headings="$GG_TMP/headings.tsv" \
-  -v contents="$GG_TMP/contents.tsv" -v skips="$GG_TMP/skips.tsv" \
+  -v sparse="$GG_TMP/sparse" -v contents="$GG_TMP/contents.tsv" -v skips="$GG_TMP/skips.tsv" \
   -v lock_paths="$LOCK_PATHS" -v unread="$GG_TMP/unread" \
   -v dec_dir="$DEC_DIR" -v dec_judge="$DEC_JUDGE" -v dec_index="$DEC_INDEX" -v id_prefix="$ID_PREFIX" -- "$GG_TMP/refs.tsv" >"$GG_TMP/verdict" \
   || gg_fail references-exit "$?" "The reference resolver failed."

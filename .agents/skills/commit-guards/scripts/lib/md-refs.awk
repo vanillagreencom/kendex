@@ -342,6 +342,17 @@ function load_tracked(   line, d, rec, id) {
   close(tracked)
 }
 
+# A skip-worktree path can satisfy a reference by its path alone.
+function load_sparse(   line, status) {
+  if (sparse == "") return
+  while ((status = getline line < sparse) > 0) sparse_set[line] = 1
+  if (status < 0) {
+    printf "md-refs: sparse-read=%s\n", sparse > "/dev/stderr"
+    exit 2
+  }
+  close(sparse)
+}
+
 # The INDEX rows. A removed or retired record keeps its row and loses its
 # document, per the decider's schemas/decision-format.md. The ID in that
 # row reserves the number, but does not authorize citations elsewhere.
@@ -480,6 +491,7 @@ BEGIN {
       exit 2
     }
     load_tracked()
+    load_sparse()
     if (dec_judge) load_dec_index()
     if (phase == "verdict") { load_headings(); load_contents(); load_skips(); load_unread() }
     if (lock_paths != "") {
@@ -556,6 +568,7 @@ mode == "resolve" {
     judged++
     if (ESCAPED) { fail("link-escape", raw); next }
     if (!(target in tracked_set) && !(target in dirs)) { fail("link-target", raw ":" target); next }
+    if (target in sparse_set) next
     seen_target(target)
     if (anchor == "") next
     if (target !~ /\.md$/) { fail("anchor-type", raw ":" target); next }
@@ -583,6 +596,7 @@ mode == "resolve" {
     }
     if (into_render(target)) next
     judged++
+    if (target in sparse_set) next
     seen_target(target)
     if (ckind == "content") {
       want_content(target, value)
@@ -603,6 +617,7 @@ mode == "resolve" {
     judged++
     if (src_path == dec_dir "/INDEX.md" && f[5] == "" && ((line_no SUBSEP f[4]) in reserved_rows)) next
     if (!(f[4] in decisions)) { fail("decision-missing", f[4] ":" dec_dir "/" f[4] "-*.md"); next }
+    if ((f[4] in decfile) && (decfile[f[4]] in sparse_set)) next
     if (f[4] in decfile) seen_target(decfile[f[4]])
     if (f[5] == "") next
     if (!(f[4] in decfile)) {

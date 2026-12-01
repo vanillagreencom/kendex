@@ -4,6 +4,7 @@ What each check fails, its scopes and flags, the keys it reads, and the grammar 
 
 - Every check exits `0` clean, `1` violations, `2` usage, config or collection error. An unmerged scanned path is a collection error.
 - Scans read index content, and content decides what is read: an attributes rule cannot hide a path.
+- The configured-path walks for `md-refs`, `md-type --all`, `md-reflow --all`, `py-names --all` and `secrets --all` omit entries Git marks skip-worktree.
 - A symlink, a submodule gitlink, or a blob with a NUL in its leading bytes at a scanned path is counted as unmeasured, never folded into a clean count. The verdict line carries that count and names no path. md-refs alone names a path: the one a judged reference lands on, or every one under its `--verbose`.
 - Excludes lists and baselines take the formats in [hooks and settings § Exclusions and baselines](references/hooks-and-settings.md#exclusions-and-baselines).
 - A path-glob list replaces the default. The md-refs settings add each matching EXTRA list before validation.
@@ -125,7 +126,7 @@ The detectors are `unended` (a SKILL.md the block parser cannot end), `route-tab
 Scopes and modes:
 
 - md-type's scopes, from `scripts/lib/md-scope.sh`, are `--staged`, `--base REF`, `--against REF` and `--all` over `COMMIT_GUARDS_MD_PATHS` minus `COMMIT_GUARDS_MD_EXCLUDES`, renders excluded as [hooks and settings § Generated-file exclusions](references/hooks-and-settings.md#generated-file-exclusions) states. With no flag, `COMMIT_GUARDS_MD_SCOPE` decides.
-- Under `--staged`, `--base` and `--against`, md-type alone parses every moved file at its new path, an unchanged move included, so a file moved into `COMMIT_GUARDS_MD_PATHS` is parsed where it arrives. `--all` parses every matching tracked file.
+- Under `--staged`, `--base` and `--against`, md-type alone parses every moved file at its new path, an unchanged move included, so a file moved into `COMMIT_GUARDS_MD_PATHS` is parsed where it arrives. `--all` parses every matching tracked file the configured-path walk selects.
 - The batch hands it `--staged` at commit and the range a caller hands under either `COMMIT_GUARDS_MD_SCOPE`, or `--against` the ref a `--history REF` caller names. Push withholding is defined in [hooks and settings § Pre-push scope](references/hooks-and-settings.md#pre-push-scope).
 - `--route PATH` prints `type=`, `reference=` and `example=` lines, or `route=ignored`, `route=outside-repo`, or `route=unclassified` with `skill=`. It runs only `git rev-parse` and `git check-ignore` in the path's repository. A path under a `.git` entry that git cannot read, or where git cannot run, is exit 2 `route-repo=<dir>` with git's message.
 - `[--root REPO] --as PATH FILE` parses and sizes FILE, `-` for stdin, as PATH with docs-writing read from REPO's install first. Repeated pairs are read in order with the route table read once, each followed by `judged=<n>`.
@@ -153,7 +154,7 @@ The grammar is `scripts/lib/md-blocks.awk`'s, with the line-shape predicates in 
 
 - The lines of a paragraph, a list item and a blockquote paragraph join with single spaces, and a trailing-double-space break joins away.
 - A missing blank line goes before a heading, fence or list that follows a paragraph line, on both sides of a heading, and after a fence closer.
-- `--staged` holds renames to exact content, so an unchanged move is not taken; `--all` takes every matching tracked file, an unchanged move included.
+- `--staged` holds renames to exact content, so an unchanged move is not taken. `--all` takes each match the configured-path walk selects, including unchanged moves.
 - Skipped blocks and one-line definitions come out byte-identical, as does a clean file; a file with no trailing newline keeps none. A second rewrite changes nothing.
 - `--check` writes nothing and exits 1 naming each file a rewrite would change.
 - A CRLF file, a symlink and a file holding a NUL are refused at exit 2.
@@ -161,7 +162,7 @@ The grammar is `scripts/lib/md-blocks.awk`'s, with the line-shape predicates in 
 
 ## md-refs
 
-A dead reference in a scanned markdown file fails. A citing file at or below a path in the indexed `.kendex-lock.json` `emitted.paths` warns instead, with the citing file, target and `kendex report` command. A link or citation from any other file into a path at or below an emitted path is not judged, neither its path nor its heading. A citation between the repository's own files is judged in full. `--strict` reads no lock, so it judges every reference and makes rendered-file references fail too; the catalog install-layout test uses it. An absent lock lists no paths; a scan that reads an unreadable or malformed lock exits 2. Fenced code, indented code and front matter are never read. Forms:
+A dead reference in a scanned markdown file fails. When the indexed `.kendex-lock.json` is available, a citing file at or below a path in its `emitted.paths` warns, with the citing file, target and `kendex report` command. A link or citation from any other file into one of those paths is exempt from reference checks. If the lock is absent or Git marks it skip-worktree, ordinary reference judgments apply. `--strict` also applies ordinary reference judgments to rendered files. The catalog install-layout test uses it. A scan that encounters an unreadable or malformed in-cone lock exits 2. Fenced code, indented code and front matter are never read. Forms:
 
 - A link or reference definition whose destination is relative (no scheme, no leading `/`, not `mailto:`) must name a tracked file or directory, resolved against the citing file's directory; `..` above the repository root is dead. With `#anchor`, the target must be markdown and the anchor one of its heading slugs or an explicit `<a id="...">` or `<a name="...">`; a bare `#anchor` resolves in the citing file. A definition is read only where the line begins with its `[label]:`.
 - A code span holding `<path>.md § Heading` must name a tracked file with a heading equal to `Heading` case-insensitively after trimming; one holding `<path>.md#anchor` a tracked file with that slug or explicit anchor. The path resolves against the citing file's directory, then the repository root. A path alone in a code span is not judged.
@@ -176,12 +177,14 @@ A source file carries the same citations outside markdown, and they are judged t
 - The `<path>.md § Heading` form in the COMMENT TEXT of any tracked file named by `COMMIT_GUARDS_MD_REFS_SOURCE_PATHS`, and in the STRING LITERALS of a TOML file as well, a quoted key among them: a manifest's text is its content, where a program's string literals are its data. The default uses `GG_COMMENT_PATHS_DEFAULT` in `scripts/lib/comment-text.sh`. Set `COMMIT_GUARDS_MD_REFS_SOURCE_PATHS_EXTRA='*'` to include extensionless scripts. A selected extensionless script takes its comment grammar from its shebang. Remove an interim `COMMIT_GUARDS_MD_REFS_SOURCE_PATHS` override that only restored the extension-list default. Markdown files use the document pass. Comment text and string literals come from the extractor in `scripts/lib/comment-text.sh`, so the grammars and their limits are § comments'. A carrier with no comment grammar is counted as unmeasured.
 - A decision ID there, but only where it carries a `§` heading, on the same rules.
 - Nothing else. Outside markdown a link, a bare path and a bare decision ID are prose, and only `§` points a reader at a place in a file. The heading runs to the end of the line and the prefix rule judges it, so prose may follow it.
-- One `git grep` over the index names the files this pass opens: a file whose bytes do not hold the section sign holds none of these citations, so it is counted without being read. A carrier whose content is binary is counted as unmeasured, as the other lanes count theirs. md-refs breaks its count out by reason on the summary line (`skipped=503 symlink=503`) and names one skipped path anyway where a judged reference lands on it; `--verbose` names every one.
+- The source pass looks for section signs before it extracts citations. With skip-worktree entries present, it searches only the selected source blobs. A carrier whose content is binary is counted as unmeasured. md-refs breaks this count out by reason on the summary line (`skipped=503 symlink=503`) and names one unmeasured path where a judged reference lands on it. `--verbose` names every unmeasured path.
 - A carrier the extractor cannot read is named `extraction=<path>:<cause>` with the reader's `comment-reader:` cause and `citations=unjudged`, and counted on the summary line as `extraction`: no citation in that file was judged, so the citation is not what to edit. The run does not fail for it.
 
 A Markdown file the block parser cannot end, a fence, front matter or block left open, is named `unjudged=<rule>:<path>:<line>` and counted as `malformed`; md-type is the gate for that construct. A heading or anchor reference into a target the parser cannot end prints `unmeasured=<target>:unread` in place of a dead verdict. `--strict` refuses each of these as `incomplete=files=<n>`, exit 2: the catalog install check is where a package's author judges its own files.
 
-`--staged` and `--all` check every tracked file named by `COMMIT_GUARDS_MD_REFS_PATHS` or `COMMIT_GUARDS_MD_REFS_SOURCE_PATHS`, each with the globs its `_EXTRA` setting adds, minus `COMMIT_GUARDS_MD_EXCLUDES`. `--base REF` and `--against REF` check that same set when the commit range carries any change, including a deletion, and nothing when it carries none; the dots are byte-ceiling's. With no flag, `COMMIT_GUARDS_MD_SCOPE=touched` checks the set when any change is staged, including deletions; `all` checks it unconditionally, and a range-scoped batch hands the lane `--all` under that setting rather than a range. Every scope that checks anything checks the whole set, so this includes references in unchanged documents. Callers and targets resolve against the index; a tracked path holding a newline is no link target.
+`--staged` and `--all` check the tracked files the configured-path walks select. These match `COMMIT_GUARDS_MD_REFS_PATHS` or `COMMIT_GUARDS_MD_REFS_SOURCE_PATHS`, each with the globs its `_EXTRA` setting adds, minus `COMMIT_GUARDS_MD_EXCLUDES`. `--base REF` and `--against REF` check that same set when the commit range carries any change, including a deletion, and nothing when it carries none; the dots are byte-ceiling's. With no flag, `COMMIT_GUARDS_MD_SCOPE=touched` checks the set when any change is staged, including deletions; `all` checks it unconditionally, and a range-scoped batch hands the lane `--all` under that setting rather than a range. Every scope that checks anything checks the whole set, so this includes references in unchanged documents. Callers and targets resolve against the index; a tracked path holding a newline is no link target.
+
+A reference into a skip-worktree target checks only that its path is tracked. The resolver reads no heading, anchor or phrase from that target. If Git marks the indexed exclusions file skip-worktree, the check exits 2 with `exclusion-skip-worktree=<path>` and asks the caller to include it in the sparse checkout.
 
 ## py-names
 
@@ -197,7 +200,7 @@ An undefined name in a Python file fails as `py-names: undefined-name=<path>:<li
 - A tool exit past 1 after the probe, or output the lane cannot read, is exit 2.
 - Each blob is judged from a scratch copy under its own file name, so `__path__` stays defined in an `__init__.py`.
 
-The lane selects `*.py`, minus the render paths `.kendex-generated.json` lists. It reads the inventory at the first `*.py` path the scope selects; a scope that selects none prints `py-names: no-match=<scope>:*.py` and exits 0 without reading the inventory or looking for a tool. `--staged`, the default, judges every Python file the staged diff adds, modifies or type-changes, in full, from the index. `--base REF` and `--against REF` judge the same over a commit range, on byte-ceiling's dots. `--all` judges every tracked Python file. A symlink, a gitlink or a binary blob at a selected path is counted as unmeasured. The batch hands the lane the scope it hands byte-ceiling: `--all`, `--staged`, or the range under every setting.
+The lane selects `*.py`, minus the render paths `.kendex-generated.json` lists. It reads the inventory at the first `*.py` path the scope selects; a scope that selects none prints `py-names: no-match=<scope>:*.py` and exits 0 without reading the inventory or looking for a tool. `--staged`, the default, judges every Python file the staged diff adds, modifies or type-changes, in full, from the index. `--base REF` and `--against REF` judge the same over a commit range, on byte-ceiling's dots. `--all` judges every tracked Python file the configured-path walk selects. A symlink, a gitlink or a binary blob at a selected path is counted as unmeasured. The batch hands the lane the scope it hands byte-ceiling: `--all`, `--staged`, or the range under every setting.
 
 ## secrets
 
@@ -224,7 +227,7 @@ Scopes:
 - A commit whose parents a shallow clone never fetched refuses as `secrets: range-shallow=<commit>`, exit 2.
 - The summary's `files` counts the blobs scanned.
 - A range refusal names the commit; removing the line in a later commit leaves it in the pushed history.
-- `--all` selects every tracked file.
+- `--all` selects files through the configured-path walk.
 - A symlink, a gitlink or a binary blob is counted as unmeasured.
 - The batch hands the lane the scope it hands byte-ceiling, except that the pre-push hook withholds it under every scope. So `secrets` does not run at push.
 - A commit Git makes without running the pre-commit hook (a rebase, for one) gets no local scan: the CI range check judges it first, after the push has published it.

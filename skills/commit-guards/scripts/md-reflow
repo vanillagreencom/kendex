@@ -10,8 +10,8 @@
 #   md-reflow [--check] PATH...     these work-tree files
 #   md-reflow [--check] --staged    the work-tree copy of every markdown
 #                                   file the staged diff adds or changes
-#   md-reflow [--check] --all       every tracked markdown file the path
-#                                   globs name
+#   md-reflow [--check] --all       tracked Markdown matching the path globs
+#                                   and carrying no skip-worktree mark
 #
 # --check writes nothing and exits 1 naming each file a reflow would change.
 # A CRLF file is refused, not converted. Exit codes: 0 clean or rewritten;
@@ -52,9 +52,9 @@ PATH... names work-tree files. --staged and --all select from the index
 the markdown files COMMIT_GUARDS_MD_PATHS names minus
 COMMIT_GUARDS_MD_EXCLUDES and take their work-tree copies. --staged takes
 each one the staged diff adds or changes, renames held to exact content, so
-an unchanged move is not taken; --all takes every tracked one, an unchanged
-move included. --check writes nothing and exits 1 naming each file a reflow
-would change.
+an unchanged move is not taken. --all takes each matching tracked file
+that Git has not marked skip-worktree, including unchanged moves.
+--check writes nothing and exits 1 naming each file a reflow would change.
 
 Exit codes: 0 clean or rewritten; 1 --check found work; 2 usage, config or
 collection error.
