@@ -576,6 +576,14 @@ class Sources:
             raise Unavailable(PRESENTATION_HELD, dict(context, key=[operation, "unproved"],
                                                       inventory=inventory, causes=causes), held)
 
+    def reserve_original(self, target, root, ask_id):
+        try:
+            self.mailbox(target, root, "reserve", ["--id", ask_id])
+        except Unavailable as error:
+            if (error.diagnostic or {}).get("key") == ["mailbox/lane-mail", "refusal", "resolved-already"]:
+                raise Unavailable("The original owner ask is already closed.", error.diagnostic) from error
+            raise
+
     def present(self, destination, root, ask_id, reserved=False):
         """Claim the original ask and send one notice from the home relay."""
         target = self.target(destination)
@@ -586,6 +594,10 @@ class Sources:
         original = next((row for row in map(json.loads, filter(None, pending.split("\n")))
                          if row["id"] == ask_id), None)
         if original is None:
+            # Pending omits closed asks. The mailbox reserve operation can
+            # report whether this ask already closed or is unknown.
+            if reserved:
+                self.reserve_original(target, root, ask_id)
             raise Unavailable("The original owner ask is unavailable.")
         home, local = self.session.home, self.target("local")
         presenter = "jarvis-" + digest([original.get("origin") or [destination, root], ask_id, home])
@@ -597,9 +609,16 @@ class Sources:
         # A held ask goes to the owner as a copy in the home's own mailbox,
         # whose source_ref names this original's row, so the list shows one.
         held = {"sourceRef": encoded(ask_identity(destination, root, original))}
-        self.require_retention(target, root, held)
-        if target.host or root != home:
-            self.require_retention(local, home, held)
+        try:
+            self.require_retention(target, root, held)
+            if target.host or root != home:
+                self.require_retention(local, home, held)
+        except Unavailable:
+            # The mailbox checks closure when reserving, even if pending
+            # already showed a reservation. A manual copy needs an open ask.
+            if reserved:
+                self.reserve_original(target, root, ask_id)
+            raise
         if receipt is None:
             args = ["--id", ask_id, "--presenter", presenter]
             if reserved:
@@ -609,7 +628,7 @@ class Sources:
         if receipt["presenter"] != presenter or status["delivery"] == "confirmed":
             return {"v": 1, "kind": "already-presented", **status}
         if receipt.get("reserved") and not original.get("reserved"):
-            self.mailbox(target, root, "reserve", ["--id", ask_id])
+            self.reserve_original(target, root, ask_id)
             original["reserved"] = True
         route = {"destination": destination, "root": root, "ask": ask_id}
         if original.get("origin"):

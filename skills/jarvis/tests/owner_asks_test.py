@@ -1609,7 +1609,7 @@ sys.exit(result.returncode)
         # agent-runtime cache of its own; the caller's holds the built
         # runtime throughout. The checkout's own wrapper lies.
         ask = self.mail(origin, "ask", "Should this safe step go ahead?", "--to", "owner",
-                        "--options", "yes,no", "--recommend", "no", "--effect", "none")
+                        "--options", "yes,no", "--recommend", "no", "--effect", "none", "--wait", "0")
         original = self.box(origin, "to-overseer")
         source_ref = json.dumps(["mailbox", original[-1]["origin"], ask], separators=(",", ":"))
         args = ("--destination", "ssh:fixture", "--root", origin, "--id", ask)
@@ -1644,7 +1644,11 @@ sys.exit(result.returncode)
                                  (failure, "ssh:fixture", str(origin)))
                 if name == "incompatible cleanup":
                     self.assertEqual(record["causes"], [f"{cause} pid=42"])
-                self.assertEqual(self.box(origin, "to-overseer"), original)
+                pending = self.command([LANE_MAIL, "pending", "--item", "overseer", "--to", "owner"], origin)
+                pending.check_returncode()
+                standing = json.loads(pending.stdout)
+                self.assertEqual((standing["id"], standing.get("reserved"), standing.get("presentation")),
+                                 (ask, True, None))
                 self.assertEqual(self.box(self.home, "to-overseer"), [])
                 self.assertFalse(stamp.exists())
         # The account's cache holds the build of the caller's own sources.
@@ -1662,6 +1666,28 @@ sys.exit(result.returncode)
         self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
         self.assertIn("not registered", receipt["cause"])
         self.assertFalse(stamp.exists())
+
+    def test_closed_original_has_no_manual_presentation_route(self):
+        origin, _ = self.remote_origin("closing-overseer")
+        ask = self.mail(origin, "ask", "Should this safe step go ahead?", "--to", "owner",
+                        "--options", "yes,no", "--recommend", "no", "--effect", "none", "--wait", "0")
+        runtime = Path(self.env["REMOTE_CACHE"]) / "bin" / ("orch-runtime-" + self.orch_runtime_key())
+        runtime.parent.mkdir(parents=True)
+        # Close by the real deadline route after Jarvis has read pending.
+        close = [str(LANE_MAIL), "resolve", "--item", "overseer", "--id", ask, "--default"]
+        runtime.write_text(f"#!/bin/sh\nset -e\ncd {shlex.quote(str(origin))}\n{shlex.join(close)}\nexit 1\n")
+        runtime.chmod(0o755)
+        args = ("--destination", "ssh:fixture", "--root", origin, "--id", ask, "--reserved")
+        for phase in ("closes during retention", "closed at the initial read"):
+            with self.subTest(phase=phase):
+                result, receipt = self.run_cli("present", None, None, *args)
+                self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
+                self.assertNotIn("sourceRef", receipt)
+                records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                           if line.startswith("jarvis-session: owner-asks-failure=")]
+                self.assertEqual([record["key"] for record in records],
+                                 [["mailbox/lane-mail", "refusal", "resolved-already"]])
+                self.assertEqual(self.box(self.home, "to-overseer"), [])
 
     def test_a_held_asks_copy_is_its_one_owner_list_entry(self):
         origin, _ = self.remote_origin("held-overseer")
