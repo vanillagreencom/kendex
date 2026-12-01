@@ -240,8 +240,11 @@ class Unavailable(ValueError):
         self.fields = fields or {}
 
 
-def source_failure(operation, destination, error):
+def source_failure(operation, destination, error, *, mailbox_read=False):
     record = dict(watch.failure(operation, error).record, destination=destination)
+    if mailbox_read and record["key"][1:] == ["refusal", "lock-failed"]:
+        record["phase"] = "mailbox-lock-wait"
+        return Unavailable("The request could not acquire the mailbox lock at " + destination + ".", record)
     if record["key"][1] == "timeout":
         step = READ_PHASES.get(record.get("phase"), operation)
         return Unavailable("The request reached its deadline during " + step + " at " + destination + ".", record)
@@ -447,7 +450,7 @@ class Sources:
                 raise watch.child_failure(operation, result)
             return result
         except (OSError, watch.Failure) as error:
-            raise source_failure(operation, place, error) from error
+            raise source_failure(operation, place, error, mailbox_read=mailbox_read) from error
 
     def remaining(self):
         remaining = self.session.deadline - time.monotonic()

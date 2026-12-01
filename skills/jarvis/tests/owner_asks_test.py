@@ -656,6 +656,21 @@ class OwnerAsksContract(unittest.TestCase):
                 self.assertIn(label, str(raised.exception))
                 expected[phase] = 1.0
 
+    def test_mailbox_read_names_a_typed_lock_refusal(self):
+        session = self.owner.session
+        session.deadline = owner_asks.time.monotonic() + 10
+        sources = owner_asks.Sources(session, {})
+        target = owner_asks.watch.Destination("ssh:control", "control", "overseer")
+        for key, phase in [("lock-failed", "mailbox-lock-wait"), ("mailbox-unreadable", None)]:
+            with self.subTest(key=key):
+                result = subprocess.CompletedProcess([], 2, "", "lane-mail: " + key + "=/fixture\n")
+                with patch.object(owner_asks, "timed_mailbox_read", return_value=result), self.assertRaises(owner_asks.Unavailable) as raised:
+                    sources.mailboxes(target, [str(self.home)])
+                self.assertEqual(raised.exception.diagnostic["key"], ["mailbox/lane-mail", "refusal", key])
+                self.assertEqual(raised.exception.diagnostic.get("phase"), phase)
+                if phase:
+                    self.assertIn("mailbox lock", str(raised.exception))
+
     def test_reads_run_caller_code_as_the_destination_account(self):
         session = self.owner.session
         session.env["JARVIS_BASH"] = BASH
