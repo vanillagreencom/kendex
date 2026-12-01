@@ -43,6 +43,11 @@
    - Remove that entry once a retried capture reads back.
 4. Before treating an owner thread as handled, read every request in the thread.
    - For each distinct outcome the owner requested or a reply promised, answer it in full or write its own outcome line on its matter's item under [Retain the next action](#5-retain-the-next-action).
+   - For each continuing instruction in a message, answer one question: which future action does it govern, does it belong to one matter, and what ends it?
+   - The answer gives its record kind and so its home under [Homes](../references/long-session.md#homes).
+   - Count the message as handled only after the instruction is written to that home and read back, or held as an outcome line keyed to the message under [Retain the next action](#5-retain-the-next-action).
+   - While that tracker write fails, keep the outcome as a State entry under [State retention](../references/long-session.md#state-retention).
+   - A progress reply can go before that write.
 
 ## 3. Reconcile decisions and attempts
 

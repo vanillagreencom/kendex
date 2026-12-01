@@ -101,7 +101,6 @@ The handoff and its archive also follow these rules:
   - Keep completion evidence on its tracker item.
   - A `not-issue` ref binds no entry.
 - Remove a temporary instruction when its end event occurs.
-- Remove its copied text when the instruction's standing home now states it.
 - Apply [accounts-and-secrets.md:Secret transfer](accounts-and-secrets.md#secret-transfer) to handoff contents.
 
 ### State retention
