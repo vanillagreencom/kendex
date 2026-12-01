@@ -107,15 +107,63 @@ pub fn hosted_copilot(read: Read, home: &str, worktree: &str) -> Result<(), Stri
 }
 
 /// A hosted Pi lane's rules on its host's files once `create` made the
-/// worktree, each file read by `read` on the host: Pi's root the provider
-/// named, else its default under the host's home.
-pub fn hosted_pi(read: Read, pi_root: Option<&str>, worktree: &str) -> Result<(), String> {
-    pi(
-        read,
-        pi_root.unwrap_or(".pi/agent"),
-        worktree,
-        Location::Hosted,
-    )
+/// worktree, each file read by `read` on the host: under the roots the
+/// provider named, else under Pi's default root under the host's home.
+pub fn hosted_pi(read: Read, root: Option<&PiRoot>, worktree: &str) -> Result<(), String> {
+    let Some(root) = root else {
+        return pi(read, ".pi/agent", worktree, Location::Hosted);
+    };
+    // A failed read names the path the provider was asked for, which the
+    // refusal's `file=`, Pi's own path, does not.
+    let through = |path: &str| {
+        let held = root.readable(path);
+        read(&held).map_err(|cause| {
+            if held == path {
+                cause
+            } else {
+                format!("read={held} {cause}")
+            }
+        })
+    };
+    pi(&through, root.home, worktree, Location::Hosted)
+}
+
+/// The Pi roots a hosted lane's provider named on its `create` line
+/// (`schemas/lane-host.md`): `read`, the root Pi's files are read through,
+/// and the root Pi starts from. A confined provider names an in-root read
+/// path for a home it cannot serve. Package places and absolute selection
+/// patterns, a `pi config --local` override's among them, are matched
+/// against paths under the home, and only reads go to `read`.
+pub struct PiRoot<'a> {
+    pub read: &'a str,
+    home: &'a str,
+}
+
+impl<'a> PiRoot<'a> {
+    /// The roots from `pi-root` and `pi-home`, each absent one the other's;
+    /// `None` where the provider named neither.
+    pub fn hosted(pi_root: Option<&'a str>, pi_home: Option<&'a str>) -> Option<PiRoot<'a>> {
+        let home = pi_home.or(pi_root)?;
+        Some(PiRoot {
+            read: pi_root.unwrap_or(home),
+            home,
+        })
+    }
+
+    /// Where the file at `path` under Pi's home is read; a path outside
+    /// that home, the worktree's among them, is read where it names.
+    fn readable(&self, path: &str) -> String {
+        if self.read == self.home {
+            return path.to_owned();
+        }
+        let path = lexical(path);
+        match path.strip_prefix(&lexical(self.home)) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                format!("{}{rest}", self.read)
+            }
+            Some(_) | None => path,
+        }
+    }
 }
 
 fn read_local(path: &str) -> Result<Option<String>, String> {
@@ -941,13 +989,14 @@ mod tests {
         ];
         for (name, files, want) in rows {
             let files: BTreeMap<String, Result<&str, &str>> = files.into_iter().collect();
-            let read = |path: &str| match files.get(path) {
-                Some(Ok(text)) => Ok(Some((*text).to_owned())),
-                Some(Err(cause)) => Err((*cause).to_owned()),
-                None => Ok(None),
-            };
             assert_eq!(
-                pi(&read, "/root", "/wt", Location::Local).map_err(cause_free),
+                pi(
+                    &|path| planted(&files, path),
+                    "/root",
+                    "/wt",
+                    Location::Local
+                )
+                .map_err(cause_free),
                 want,
                 "{name}"
             );
@@ -965,15 +1014,101 @@ mod tests {
             ),
         ] {
             let files: BTreeMap<String, Result<&str, &str>> = files.into_iter().collect();
-            let read = |path: &str| match files.get(path) {
-                Some(Ok(text)) => Ok(Some((*text).to_owned())),
-                Some(Err(cause)) => Err((*cause).to_owned()),
-                None => Ok(None),
-            };
             assert_eq!(
-                pi(&read, "/root", "/wt", Location::Hosted).map_err(cause_free),
+                hosted_pi(
+                    &|path| planted(&files, path),
+                    PiRoot::hosted(Some("/root"), None).as_ref(),
+                    "/wt"
+                )
+                .map_err(cause_free),
                 Err(want.to_owned())
             );
+        }
+        // A confined provider's in-root read path for a Pi that runs from
+        // `/home/lane/.pi/agent`: every file under Pi's home is read under
+        // the read path and planted only there, so each refusal below is
+        // reached only through reads there; the worktree's settings are read
+        // where they stand. Every place and pattern is Pi's, under the home
+        // it runs from. The project entry is the one `pi config --local`
+        // writes over the user's path entry, its source relative to the
+        // worktree's `.pi`.
+        let read_root = "/fleet/pi-read";
+        let home = "/home/lane/.pi/agent";
+        let read_user = format!("{read_root}/settings.json");
+        let held = format!("{read_root}/packages/@vanillagreen/pi-hooks");
+        let split: Vec<Row> = vec![
+            (
+                "an-editor-override-of-the-home-s-carrier-turns-the-wake-off",
+                with(
+                    vec![
+                        f(&read_user, Ok(off)),
+                        f(
+                            project,
+                            Ok(packages(
+                                r#"[{"source": "../../home/lane/.pi/agent/packages/@vanillagreen/pi-hooks", "autoload": false, "extensions": ["-extensions/lane-mail-wake.ts"]}]"#,
+                            )),
+                        ),
+                    ],
+                    carrier(&held, WAKE, SENDS),
+                ),
+                Err(format!(
+                    "pi-mail-wake-off harness=pi entry=extensions/lane-mail-wake.ts file={project} scope=project location=hosted retry=launch-lane"
+                )),
+            ),
+            (
+                "an-absolute-exclusion-of-the-home-s-install-turns-the-wake-off",
+                with(
+                    vec![f(
+                        &read_user,
+                        Ok(selecting(
+                            r#"["-/home/lane/.pi/agent/packages/@vanillagreen/pi-hooks/extensions/lane-mail-wake.ts"]"#,
+                        )),
+                    )],
+                    carrier(&held, WAKE, SENDS),
+                ),
+                Err(format!(
+                    "pi-mail-wake-off harness=pi entry=extensions/lane-mail-wake.ts file={home}/settings.json scope=global location=hosted retry=launch-lane"
+                )),
+            ),
+            (
+                "an-unreadable-settings-file-names-the-path-read",
+                vec![f(&read_user, Err("denied"))],
+                Err(format!(
+                    "pi-settings-unreadable file={home}/settings.json cause=read={read_user} denied"
+                )),
+            ),
+            (
+                "a-missing-wake-names-the-home-pi-runs-from",
+                with(vec![f(&read_user, Ok(off))], carrier(&held, NO_WAKE, SENDS)),
+                Err(format!(
+                    "pi-mail-wake-missing harness=pi version=1.2.0 root={home} scope=global location=hosted update=kendex update-pi --scope global retry=launch-lane"
+                )),
+            ),
+        ];
+        for (name, files, want) in split {
+            let files: BTreeMap<String, Result<&str, &str>> = files.into_iter().collect();
+            assert_eq!(
+                hosted_pi(
+                    &|path| planted(&files, path),
+                    PiRoot::hosted(Some(read_root), Some(home)).as_ref(),
+                    "/wt"
+                ),
+                want,
+                "{name}"
+            );
+        }
+    }
+
+    /// A planted file's text, an `Err` text the read's failure, anything
+    /// else absent.
+    fn planted(
+        files: &BTreeMap<String, Result<&str, &str>>,
+        path: &str,
+    ) -> Result<Option<String>, String> {
+        match files.get(path) {
+            Some(Ok(text)) => Ok(Some((*text).to_owned())),
+            Some(Err(cause)) => Err((*cause).to_owned()),
+            None => Ok(None),
         }
     }
 }

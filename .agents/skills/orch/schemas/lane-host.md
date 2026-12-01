@@ -89,7 +89,8 @@ Each verb, its arguments, and its answer:
   - Required and non-empty: `ssh-target=TARGET`, `path=WORKTREE`, `remote-prefix=PREFIX`.
   - Optional: `state=preparing` where the create returns before its preparation ends.
   - On an `admission=verb` host the launcher passes `--admission`. On handover the provider makes admission mandatory for the returned prefix and adds `proof=SANDBOX_ID.GEN` to the create line. The proof identifies the instance and generation that supplied its target and prefix. An accepted preparation gets its proof from `wait`.
-  - Optional: `pi-root=DIR` where a Pi lane runs under a Pi root other than `.pi/agent` under the host home.
+  - `pi-root=DIR` for a Pi lane: the root the launch reads Pi's home files through (§ Launch on a provider). It is Pi's root, or the provider's in-root read path for that root. It is required on a provider that confines transfers and optional otherwise.
+  - Optional: `pi-home=DIR` for a Pi lane: the absolute Pi root Pi starts from, where it differs from `pi-root`. Without it, Pi starts from `pi-root`. With neither field, Pi starts from `.pi/agent` under the host home.
   - Optional: `copilot-home=DIR` where a Copilot lane runs under a Copilot home other than `.copilot` under the host home.
   - Optional: `read-prefix=PREFIX` for a Copilot lane: the `remote-prefix` environment, its account and credential, without the step that records the lane's process group. The launch reads the host's Copilot model list under it (§ Launch on a provider).
   - Optional: `tree=unrebased` where a reused worktree stands on the item's own head because its rebase onto the base was aborted.
@@ -280,8 +281,9 @@ After `create`, and after `wait` for an accepted create, the launch reads and wr
   - A recorded `false` refuses the launch.
   - On a confined provider, the operator's bypass posture supplies consent through Claude's per-launch `--settings` overlay and leaves the account settings untouched.
 - Pi:
-  - `settings.json` under the Pi root (`pi-root=`, else `.pi/agent`) and `.pi/settings.json` in the worktree, then the pi-hooks carrier they load ([pi-runtime.md](../references/pi-runtime.md)).
-  - A confined provider must supply an in-root `pi-root` for these checks.
+  - `settings.json` under the Pi root and `.pi/settings.json` in the worktree, then the pi-hooks carrier they load ([pi-runtime.md](../references/pi-runtime.md)).
+  - The launch reads each file under the Pi root through `pi-root`, else through the root Pi starts from.
+  - It matches package places and absolute selection patterns, those of a `pi config --local` override included, against paths under the root Pi starts from.
 - Copilot:
   - Under the Copilot home (`copilot-home=`, else `.copilot`): the context reader extension `extensions/kendex-lane-context/extension.mjs` and `enabledFeatureFlags.EXTENSIONS` in `settings.json`; then the lane-mail hooks registered in the worktree or the home.
   - A confined provider must supply an in-root `copilot-home` for these checks.

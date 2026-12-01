@@ -10091,6 +10091,71 @@ fn a_development_root_provider_keeps_hosted_launches_out_of_the_home() {
     }
 }
 
+/// A confined provider names an in-root read path as `pi-root` and the home
+/// Pi starts from, outside its development root, as `pi-home`. The launch
+/// reads every file under Pi's home through the read path and the
+/// worktree's settings where they stand, and matches the worktree's
+/// `pi config --local` override against the home it names: the override
+/// turns the lane mail wake off, so the launch fails before any window.
+#[test]
+fn a_hosted_pi_lane_reads_through_its_read_path_and_matches_overrides_against_its_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server = Server::start(&root, "fleet");
+    let world = HostedLaunch::new(&server, &root, json!({}));
+    let worktree = world.host();
+    let account = world.runner.state_dir().display().to_string();
+    let read_root = root.join("pi-read").display().to_string();
+    let home = "/home/lane/.pi/agent";
+    let carrier = format!("{read_root}/packages/@vanillagreen/pi-hooks");
+    // The source `pi config --local` writes: the home's carrier relative to
+    // the worktree's `.pi`.
+    let up = "../".repeat(Path::new(&worktree).join(".pi").components().count() - 1);
+    let source = format!("{up}home/lane/.pi/agent/packages/@vanillagreen/pi-hooks");
+    world.plant_detached("exec bash -c", json!({
+        format!("create --item KEN-H --repo o/r --harness pi --account {account}"):
+            {"stdout": format!("ssh-target=lane.example\tpath={worktree}\tremote-prefix=exec bash -c\tpi-root={read_root}\tpi-home={home}\n")},
+        format!("cat --item KEN-H {read_root}/."):
+            {"exit": 1, "stderr": "cat: Is a directory\n"},
+        format!("cat --item KEN-H {read_root}/settings.json"):
+            {"stdout": json!({"compaction": {"enabled": false}, "packages": ["./packages/@vanillagreen/pi-hooks"]}).to_string()},
+        format!("cat --item KEN-H {carrier}/package.json"):
+            {"stdout": json!({"version": "1.4.0", "pi": {"extensions": ["./extensions/hooks.ts", "./extensions/lane-mail-wake.ts"]}}).to_string()},
+        format!("cat --item KEN-H {carrier}/extensions/vocab.ts"):
+            {"stdout": "export const fields = { context_window: 0 };\n"},
+        format!("cat --item KEN-H {worktree}/.pi/settings.json"):
+            {"stdout": json!({"packages": [{"source": source, "autoload": false, "extensions": ["-extensions/lane-mail-wake.ts"]}]}).to_string()},
+    }));
+    std::fs::write(
+        world.scripts.join("development-root"),
+        format!("{}\n", root.display()),
+    )
+    .unwrap();
+    let mut request = world.request();
+    request["harness"] = json!("pi");
+    request["model"] = json!("github-copilot/gpt-6");
+    let panes_before = server.panes().len();
+    let report = effect_report(&world.runner.op_fleet(&request));
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["cause"],
+        format!(
+            "pi-mail-wake-off harness=pi entry=extensions/lane-mail-wake.ts file={worktree}/.pi/settings.json scope=project location=hosted retry=launch-lane"
+        ),
+        "{report}"
+    );
+    assert_eq!(server.panes().len(), panes_before, "no window");
+    let verbs = world.verbs();
+    assert!(
+        verbs.contains(&format!("cat --item KEN-H {carrier}/package.json")),
+        "the carrier read through the read path: {verbs:?}"
+    );
+    assert!(
+        !verbs.iter().any(|verb| verb.contains(home)),
+        "nothing read under the home: {verbs:?}"
+    );
+}
+
 #[test]
 fn a_hosted_launch_preserves_a_failed_boundary_probe_before_account_files() {
     for (harness, model) in [("claude", "claude-fable-5-1"), ("copilot", "gpt-6")] {

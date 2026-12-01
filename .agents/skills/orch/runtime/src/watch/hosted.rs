@@ -1339,9 +1339,12 @@ pub struct Created {
     pub prefix: String,
     pub preparing: bool,
     pub(crate) proof: Option<SandboxProof>,
-    /// The Pi root a Pi lane runs under on the host, where the provider
-    /// named one.
+    /// The root a Pi lane's files are read through on the host, where the
+    /// provider named one.
     pub pi_root: Option<String>,
+    /// The Pi root a Pi lane runs from on the host, where the provider named
+    /// one apart from `pi_root`.
+    pub pi_home: Option<String>,
     /// The Copilot home a Copilot lane runs under on the host, where the
     /// provider named one.
     pub copilot_home: Option<String>,
@@ -1406,6 +1409,7 @@ pub(crate) fn create(
             None
         },
         pi_root: None,
+        pi_home: None,
         copilot_home: None,
         read_prefix: None,
         unrebased: kept_unrebased(&line),
@@ -1414,6 +1418,7 @@ pub(crate) fn create(
     for field in line.split('\t') {
         match field.split_once('=') {
             Some(("pi-root", v)) if !v.is_empty() => created.pi_root = Some(v.to_owned()),
+            Some(("pi-home", v)) if !v.is_empty() => created.pi_home = Some(v.to_owned()),
             Some(("copilot-home", v)) if !v.is_empty() => created.copilot_home = Some(v.to_owned()),
             Some(("read-prefix", v)) if !v.is_empty() => created.read_prefix = Some(v.to_owned()),
             Some(("ssh-target", v)) => created.target = v.to_owned(),
