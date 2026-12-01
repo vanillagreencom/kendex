@@ -241,11 +241,20 @@ git_stored_history() {
 
 # Binds origin's one push destination, which every read of an origin item
 # branch and its deletion reach: ORIGIN_PUSH_URL is that destination after
-# Git's URL rewrites, and ORIGIN_PUSH_ENDPOINT an alias mapped to it. Fails
+# Git's URL rewrites, and ORIGIN_PUSH_ENDPOINT a temporary remote. Fails
 # where origin has no single push destination or the alias misses it.
 bind_push_endpoint() { # WT URL
   local wt="$1" resolved=""
   ORIGIN_PUSH_URL="$2"
+  ORIGIN_PUSH_REMOTE=""
+  if declare -F kendex_github_lane_auth >/dev/null 2>&1 && kendex_github_lane_auth; then
+    # The managed helper adapts SSH on a named remote.
+    ORIGIN_PUSH_REMOTE="kendex-worktree-prune-$$"
+    ORIGIN_PUSH_ENDPOINT="$ORIGIN_PUSH_REMOTE"
+    resolved="$(origin_push_git "$wt" ls-remote --get-url -- "$ORIGIN_PUSH_ENDPOINT")" &&
+      [[ "$resolved" == "$ORIGIN_PUSH_URL" ]]
+    return
+  fi
   # Keep the URL scheme and host visible to the existing GitHub credential
   # router even after the named remote points elsewhere. The longer alias
   # rule pins this lookup to the recorded effective endpoint.
@@ -272,7 +281,13 @@ origin_push_git() { # WT GIT-ARG...
   if declare -F kendex_github_run_bounded >/dev/null; then
     runner=git_with_bounded_github_https_auth
   fi
-  "$runner" -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" "$@"
+  if [[ -n "$ORIGIN_PUSH_REMOTE" ]]; then
+    git_with_bounded_github_https_auth -C "$wt" \
+      -c "remote.$ORIGIN_PUSH_ENDPOINT.url=$ORIGIN_PUSH_ENDPOINT:" \
+      -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT:" "$@"
+  else
+    "$runner" -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" "$@"
+  fi
 }
 
 # One exact ref at a previously resolved push URL. Empty stdout means absent.

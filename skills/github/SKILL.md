@@ -82,7 +82,7 @@ CI waiting is the orch skill's:
 
 Contracts: `git-https-auth --help`, `git-diff-summary --help`.
 
-Confined local lanes use the current Fleet App token for GitHub. Git's native HTTPS helper reads it when Git asks. The `gh` dispatcher passes it only to the native `gh` process for the current command. GitHub SSH remotes use HTTPS, and Git chooses the effective fetch or push URL from its configuration. Missing credentials and GitHub permission refusals stop the operation. Auth probes ask GitHub for the installation's repository scope.
+Confined local lanes use the current Fleet App token for GitHub. Public GitHub Git operations require Git 2.46 or newer for proactive authentication. Git chooses the effective fetch or push URL from its configuration. Standard GitHub SSH URLs use authenticated HTTPS. The `gh` dispatcher passes the current token to the native `gh` process for each command. Auth probes ask GitHub for the installation's repository scope.
 
 ### PR Merge Outcomes
 
@@ -203,6 +203,15 @@ Keep secrets in `.env.local`. Commit non-secret defaults to `kendex.settings.tom
 A [new required-workflow rule](https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/troubleshooting-rules#ruleset-workflows-for-open-pull-requests) does not automatically start its workflow for an open pull request. A new commit, a branch update or closing and reopening the pull request triggers it. Read the workflow run against the current rule before reporting that its requirement is met.
 
 If a GraphQL call fails with **`VAR_SIGN`**, use a multi-line GraphQL query with `-F` variables.
+
+### Confined local lanes
+
+- On a missing or rejected App token, check the host renewer's repository export at `$XDG_RUNTIME_DIR/fleet-worker/<owner>/<repo>/token`. Once the renewer replaces the token, retry the failed GitHub command.
+- On `git-proactive-auth-unavailable`, install Git 2.46 or newer on the host, then relaunch the lane so it selects that executable.
+- The launcher hides the owner's GitHub credentials, SSH agent and Git signing keys. Use the repository's lane-compatible signing policy for lane commits.
+- `gh-auth-ladder` checks the dispatcher and returns empty environment token assignments. Each later `gh` process reads the Fleet export.
+
+### Callers using environment or stored credentials
 
 On a **stale-token `HTTP 401`**, clear both environment tokens:
 

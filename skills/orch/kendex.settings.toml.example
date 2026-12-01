@@ -69,7 +69,8 @@
 # Local GitHub lanes read Fleet's one-repository token from
 # $XDG_RUNTIME_DIR/fleet-worker/<owner>/<repo>/token. The host renewer
 # replaces the file in place. The lane mounts its repository directory
-# read-only.
+# read-only. Public GitHub Git operations require Git 2.46 or newer.
+# See references/settings.md § Fleet lanes for prerequisites and recovery.
 
 # The permission posture every launched lane and overseer runs under.
 # "bypass" pre-records each harness's first-run and trust prompts and runs

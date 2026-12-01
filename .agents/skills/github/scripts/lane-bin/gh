@@ -90,7 +90,8 @@ guard_destinations() {
         auth:status) ;;
         auth:*) refuse interactive-auth ;;
         issue:create|issue:list|issue:status|pr:create|pr:list|pr:status) ;;
-        issue:*|pr:*|repo:archive|repo:clone|repo:delete|repo:edit|repo:fork|repo:set-default|repo:sync|repo:unarchive|repo:view)
+        issue:*|pr:*) selector=object ;;
+        repo:archive|repo:clone|repo:delete|repo:edit|repo:fork|repo:set-default|repo:sync|repo:unarchive|repo:view)
           selector=repo ;;
       esac
       continue
@@ -98,10 +99,12 @@ guard_destinations() {
     case "$selector:$arg" in
       api:https://api.github.com/*|api:https://github.com/*) ;;
       api:*://*|api://*) refuse credential-host ;;
+      object:https://*) public_repo "$arg" || refuse credential-host ;;
+      object:*://*|object://*) refuse credential-host ;;
       repo:*) public_repo "$arg" || refuse credential-host ;;
     esac
-    if [[ "$command:$verb:$selector" == issue:transfer:repo ]]; then
-      verb=transfer-target
+    if [[ "$command:$verb:$selector" == issue:transfer:object ]]; then
+      selector=repo
       continue
     fi
     selector=""
@@ -109,6 +112,12 @@ guard_destinations() {
 }
 
 kendex_github_lane_clear_auth
+if [[ "${1:-}" == --lane-probe ]]; then
+  export GH_HOST=github.com
+  unset GH_REPO GITHUB_REPOSITORY GH_FORCE_TTY
+  kendex_github_lane_probe_record "$entry" 2>/dev/null
+  exit
+fi
 [[ "${ORCH_LANE_NATIVE_GH:-}" == /* && -x "$ORCH_LANE_NATIVE_GH" ]] || refuse gh-binding-unavailable
 case "${1:-} ${2:-}" in
   ' '|--help\ *|-h\ *|--version\ *|version\ *|help\ *) exec "$ORCH_LANE_NATIVE_GH" "$@" ;;

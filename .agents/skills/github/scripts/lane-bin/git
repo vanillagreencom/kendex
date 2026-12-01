@@ -24,6 +24,17 @@ github_ssh_as_https() (
   printf 'https://github.com/%s.git\n' "$slug"
 )
 
+check_git_version() {
+  local version major minor
+  version="$("$ORCH_LANE_NATIVE_GIT" version 2>/dev/null)" || refuse git-version-unreadable
+  [[ "$version" =~ ^git\ version\ ([0-9]{1,6})\.([0-9]{1,6})([.[:space:]]|$) ]] || refuse git-version-unreadable
+  major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}"
+  if (( 10#$major < 2 || (10#$major == 2 && 10#$minor < 46) )); then
+    printf 'github-lane-auth: refused=git-proactive-auth-unavailable version=%s.%s\n' "$major" "$minor" >&2
+    return 1
+  fi
+}
+
 credential() {
   [[ "${1:-}" == get ]] || exit 0
   local line protocol="" host="" path="" token
@@ -76,12 +87,7 @@ remote_http() {
 
   local normalized
   if [[ "$url" == https://github.com/* ]]; then
-    local version
-    version="$("$ORCH_LANE_NATIVE_GIT" version)"
-    if ! [[ "$version" =~ ^git\ version\ ([0-9]+)\.([0-9]+) ]] ||
-      ! (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 46) )); then
-      refuse git-proactive-auth-unavailable
-    fi
+    check_git_version
     kendex_github_lane_token >/dev/null || return
     # Git's helper shell expands the protected dispatcher path.
     # shellcheck disable=SC2016
@@ -120,13 +126,17 @@ remote_http() {
   GIT_EXEC_PATH="$ORCH_LANE_NATIVE_GIT_EXEC_DIR" exec "$ORCH_LANE_NATIVE_GIT" "${config[@]}" "remote-$transport" "$remote" "$url"
 }
 
-adapt_named_push_helpers() {
+adapt_named_helpers() {
+  local verb="$1"
+  shift
   local remotes remote urls url needs_https eligible status
+  local -a selection=(ls-remote --get-url)
+  [[ "$verb" != push ]] || selection=(remote get-url --push --all)
   local -a lookup=("$ORCH_LANE_NATIVE_GIT" "${dispatch_config[@]}" "$@")
   remotes="$("${lookup[@]}" remote 2>/dev/null)" || return 0
   while IFS= read -r remote; do
     [[ -n "$remote" && "$remote" != *=* ]] || continue
-    urls="$("${lookup[@]}" remote get-url --push --all -- "$remote" 2>/dev/null)" || continue
+    urls="$("${lookup[@]}" "${selection[@]}" -- "$remote" 2>/dev/null)" || continue
     needs_https=0 eligible=1
     while IFS= read -r url; do
       case "$url" in
@@ -144,9 +154,9 @@ adapt_named_push_helpers() {
     status=0
     "${lookup[@]}" config --get "remote.$remote.vcs" >/dev/null || status=$?
     [[ "$status" == 1 ]] || continue
-    # pushInsteadOf produces push URLs independently of insteadOf. Git's
-    # named helper preserves that choice and the remote's tracking and hooks.
-    # It receives the actual selected URL again and checks it before auth.
+    # An effective SSH URL can appear after Git has applied its URL rules.
+    # The named helper keeps tracking and hooks, and checks the actual URL
+    # it receives before attaching App auth.
     dispatch_config+=(-c "remote.$remote.vcs=https")
   done <<<"$remotes"
 }
@@ -167,6 +177,10 @@ if [[ "${1:-}" == --lane-ssh ]]; then
   exec /usr/bin/ssh -F /dev/null -oBatchMode=yes -oIdentityAgent=none -oIdentityFile=none "$@"
 fi
 [[ "${ORCH_LANE_NATIVE_GIT:-}" == /* && -x "$ORCH_LANE_NATIVE_GIT" ]] || refuse git-binding-unavailable
+if [[ "${1:-}" == --lane-check-version ]]; then
+  check_git_version
+  exit
+fi
 [[ "${ORCH_LANE_NATIVE_GIT_EXEC_DIR:-}" == /* && -d "$ORCH_LANE_NATIVE_GIT_EXEC_DIR" ]] || refuse git-exec-binding-unavailable
 case "${0##*/}" in
   git-remote-http) remote_http http "$@"; exit ;;
@@ -200,7 +214,7 @@ dispatch_config=(
   -c url.https://github.com/.insteadOf=ssh://git@github.com:22/ \
   -c url.https://github.com/.insteadOf=ssh://git@ssh.github.com:443/
 )
-if [[ "${args[leading]:-}" == push ]]; then
-  adapt_named_push_helpers ${args[@]+"${args[@]:0:leading}"}
-fi
+case "${args[leading]:-}" in
+  fetch|ls-remote|pull|push) adapt_named_helpers "${args[leading]}" ${args[@]+"${args[@]:0:leading}"} ;;
+esac
 exec "$ORCH_LANE_NATIVE_GIT" "${dispatch_config[@]}" "$@"

@@ -33,7 +33,8 @@ config.
 
 Confined lanes use the current Fleet App token through Git's native HTTPS
 credential helper. Git resolves the remote and push URL as usual. Public
-GitHub SSH remotes use HTTPS on this route.
+GitHub SSH remotes use HTTPS on this route. Public GitHub operations require
+Git 2.46 or newer for proactive authentication.
 EOF
 }
 
