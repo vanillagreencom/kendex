@@ -674,8 +674,8 @@ publish_rows=0
 publish_row() { # STATES OWED
   publish_world "$1"
   push_select "publish$ROW_TAG" >/dev/null
-  check "runtime publication: $1" "shards=[] runtime_publish=$(owed_publish "$2")" \
-    "shards=$(field shards <"$TMP/push-out$ROW_TAG") runtime_publish=$(field runtime_publish <"$TMP/push-out$ROW_TAG")"
+  check "runtime publication: $1" "shards=[] runtime_handoff=[] runtime_publish=$(owed_publish "$2")" \
+    "shards=$(field shards <"$TMP/push-out$ROW_TAG") runtime_handoff=$(field runtime_handoff <"$TMP/push-out$ROW_TAG") runtime_publish=$(field runtime_publish <"$TMP/push-out$ROW_TAG")"
   check "runtime publication: $1 runs only the Linux producer among shell jobs and producers" "true false false false" \
     "$(in_list jobs package-runtimes-linux) $(in_list jobs package-runtimes-macos) $(in_list jobs skill-suites-shard) $(in_list jobs skill-suites-macos-queue)"
 }
@@ -976,6 +976,8 @@ while IFS='|' read -r row mutation expected; do
   # A night stood down runs no job; one owed runs the nightly macOS roster.
   night_jobs="$(sed -n 's/^jobs=//p' "$TMP/nightly-out" | jq -c 'if . == [] then "none" else index("skill-suites-macos") != null end')"
   check "nightly $row jobs" "$([ "$expected" = true ] && echo true || echo '"none"')" "$night_jobs"
+  check "nightly $row transfers the selected runtimes" "$([ "$expected" = true ] && echo '["Linux","macOS"]' || echo '[]')" \
+    "$(field runtime_handoff <"$TMP/nightly-out")"
   if [ "$row" = older-match-newest-different ]; then
     : >"$TMP/nightly-control-out"
     PATH="$TMP/gh-stub:$PATH" GH_WORLD="$TMP/push/no-run" EVENT=schedule GITHUB_RUN_ID=999 GITHUB_SHA="$PUSH_SHA" GITHUB_REPOSITORY=vanillagreencom/kendex GITHUB_OUTPUT="$TMP/nightly-control-out" "$TMP/trusting/tools/ci-job-set"

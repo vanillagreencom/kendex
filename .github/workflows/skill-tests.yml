@@ -193,6 +193,7 @@ jobs:
       runtime_publish: ${{ steps.select.outputs.runtime_publish }}
       runtime_shards_linux: ${{ steps.fallback.outputs.runtime_shards_linux }}
       runtime_shards_macos: ${{ steps.fallback.outputs.runtime_shards_macos }}
+      runtime_handoff: ${{ steps.select.outcome == 'success' && steps.select.outputs.runtime_handoff || steps.fallback.outputs.runtime_handoff }}
       # The jobs every gated job's `if:` reads its own id in: the selection
       # where it was made, else the event's whole job set the fallback step
       # wrote first. GitHub evaluates a job's outputs after its steps
@@ -579,7 +580,7 @@ jobs:
 
       - name: Archive the package runtimes for this run
         id: runtime-archive
-        if: contains(fromJSON(needs.changes.outputs.jobs || '[]'), runner.os == 'Linux' && 'skill-suites-shard' || (github.event_name == 'merge_group' || github.event_name == 'push') && 'skill-suites-macos-queue' || 'skill-suites-macos')
+        if: contains(fromJSON(needs.changes.outputs.runtime_handoff || '[]'), runner.os)
         run: |
           set -euo pipefail
           refuse() { printf 'package-runtimes: %s\n' "$*" >&2; exit 1; }

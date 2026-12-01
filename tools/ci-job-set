@@ -50,10 +50,10 @@
 #                   schedule has no class selection to compare, so their
 #                   routes ignore it.
 #   --runtime-publish
-#                   on a class selection, also publish runtime_publish and
-#                   add the leg that uploads it, so the merge group that
-#                   proves a head publishes its runtime builds before main
-#                   moves. The `changes` job passes it; the suites and
+#                   on a class selection, also emit runtime_handoff and
+#                   runtime_publish and select the producer for owed builds.
+#                   The merge group that proves a head publishes those
+#                   runtime builds before main moves. The `changes` job passes it; the suites and
 #                   tools/guard, which ask for many selections over
 #                   fixtures and have no GitHub to read, do not. A push
 #                   computes runtime_publish whatever, and a schedule
@@ -177,6 +177,10 @@
 #                       shell bit is false. Merge groups run these on macOS,
 #                       a main push the selected macOS shards its group left
 #                       unproved. A selected night uses its fixed full matrix.
+#   runtime_handoff     the runner OSes that need a same-run bundle. Full
+#                       fallback and selected nights name both OSes. A push
+#                       or class selection under --runtime-publish lists the
+#                       OSes with at least one selected runtime-consuming shard.
 #   runtime_publish     a push's, and a class selection's under
 #                       --runtime-publish: the JSON list of `{name, key}` for
 #                       each package runtime whose build at the head has no
@@ -449,6 +453,7 @@ fi
 # the workflow's build and install steps, including its classifier fallback.
 RUNTIME_SHARDS_MACOS='orch-state orch-rest guards-hooks guards-hooks-tail guards-tools rest slack worktree'
 RUNTIME_SHARDS_LINUX="$RUNTIME_SHARDS_MACOS jarvis mailbox worktree-restack node linear linear-controls"
+FULL_RUNTIME_HANDOFF='["Linux","macOS"]'
 
 if [ "${1-}" = --fallback ]; then
   [ "$#" -eq 1 ] || die "unexpected-argument mode=--fallback" "--fallback takes no argument"
@@ -458,7 +463,7 @@ if [ "${1-}" = --fallback ]; then
   rosters="$(jq -nr --arg linux "$RUNTIME_SHARDS_LINUX" --arg macos "$RUNTIME_SHARDS_MACOS" '
     "runtime_shards_linux=\($linux | split(" ") | tojson)",
     "runtime_shards_macos=\($macos | split(" ") | tojson)"')" || exit 2
-  printf '%s\n' "$fallback" "$rosters" >>"$GITHUB_OUTPUT"
+  printf '%s\n' "$fallback" "$rosters" "runtime_handoff=$FULL_RUNTIME_HANDOFF" >>"$GITHUB_OUTPUT"
   printf '%s\n' "$fallback" >&2
   exit 0
 fi
@@ -542,12 +547,20 @@ emit() { # SHARDS QUEUE SKIPPED SKIPPED_MACOS RUST [JOB=VALUE ...]
     *) die "lane-key-unread job=runtime-tests key=rust_targets value=$rust" \
       "the selection has no readable rust_targets line for runtime-tests" ;;
   esac
-  local package_runtimes_linux=false package_runtimes_macos=false
-  if [ "$RUNTIME_PUBLISH" != '[]' ] || includes_shard "$shards" "$RUNTIME_SHARDS_LINUX"; then
+  local package_runtimes_linux=false package_runtimes_macos=false handoff=""
+  if includes_shard "$shards" "$RUNTIME_SHARDS_LINUX"; then
     package_runtimes_linux=true
+    handoff='"Linux"'
   fi
   if includes_shard "$queue" "$RUNTIME_SHARDS_MACOS"; then
     package_runtimes_macos=true
+    handoff="${handoff:+$handoff,}\"macOS\""
+  fi
+  # Publication still needs the Linux build even when no shard needs to
+  # download it. The archive is owed only to the intersecting consumers.
+  [ "$RUNTIME_PUBLISH" = '[]' ] || package_runtimes_linux=true
+  if [ "$publish" = true ] || [ "$EVENT" = push ]; then
+    set -- "$@" "runtime_handoff=[$handoff]"
   fi
   set -- "$@" "rust_targets=$rust" "runtime_rust=$runtime_rust"
   jobs_line="$(lane_jobs "${EVENT:-}" "$(printf '%s\n' "$@" \
@@ -2009,7 +2022,9 @@ if [ "${EVENT:-}" = schedule ]; then
     fi
   fi
   night_jobs="$(lane_jobs schedule "nightly=$nightly")" || exit 2
-  printf 'nightly=%s\n%s\n' "$nightly" "$night_jobs" >>"$GITHUB_OUTPUT"
+  handoff='[]'
+  [ "$nightly" = false ] || handoff=$FULL_RUNTIME_HANDOFF
+  printf 'nightly=%s\n%s\nruntime_handoff=%s\n' "$nightly" "$night_jobs" "$handoff" >>"$GITHUB_OUTPUT"
   exit 0
 fi
 

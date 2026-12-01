@@ -47,12 +47,13 @@ WORKFLOW="$ROOT/.github/workflows/skill-tests.yml"
 AGGREGATE="$ROOT/tools/ci-aggregate"
 
 step_field() { # WORKFLOW JOB ID_OR_NAME FIELD: an env expression, step/checkout input or run body
-  awk -v job="$2:" -v id="$3" -v field="$4" '
-    /^  [A-Za-z0-9_-]+:/ { in_job = ($1 == job); in_step = 0; in_run = 0 }
-    in_job && id == "" && $0 ~ "^      " field ": " {
+  local section=steps
+  [ -n "$3" ] || section=env
+  job_section "$1" "$2" "$section" | awk -v id="$3" -v field="$4" '
+    id == "" && $0 ~ "^      " field ": " {
       sub(/^      [A-Z_]+: \$\{\{ /, ""); sub(/ \}\}$/, ""); print
     }
-    /^      - / { in_step = (in_job && ($0 == "      - id: " id || $0 == "      - name: " id)); in_run = 0 }
+    /^      - / { in_step = ($0 == "      - id: " id || $0 == "      - name: " id); in_run = 0 }
     !in_step { next }
     field ~ /^[A-Z_]+$/ && $0 ~ "^          " field ": " {
       sub(/^          [A-Z_]+: \$\{\{ /, ""); sub(/ \}\}$/, ""); print
@@ -70,7 +71,7 @@ step_field() { # WORKFLOW JOB ID_OR_NAME FIELD: an env expression, step/checkout
     }
     field == "run" && in_run && /^          / { sub(/^          /, ""); print; next }
     !/^          / { in_run = 0 }
-  ' "$1"
+  '
 }
 
 # Cargo's warning policy runs the workflow step bodies. Compiler errors and
@@ -315,6 +316,9 @@ event_jobs() { # WORKFLOW EVENT RESULT SELECTION — every job that runs, sorted
   done | gh_eval jobs "$c" | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'
 }
 group_selection() { SELECT_JOBS=true SELECT_EVENT=merge_group selection "$@"; }
+publishing_selection() {
+  PATH="$TMP/gh-down:$PATH" GITHUB_REPOSITORY=owner/repo SELECT_ARG=--runtime-publish group_selection "$@"
+}
 # Each selection reads the whole checkout on one core, so they are made side
 # by side, each into a file of its own, before any row reads one.
 prefetch() { # NAME COMMAND...
@@ -345,7 +349,11 @@ prefetch one_skill cargo_group_selection micro false 'skills/orch/SKILL.md
 prefetch standard_code cargo_group_selection standard false crates/core/src/lib.rs
 prefetch orch_script group_selection micro false skills/orch/scripts/orch-runtime
 prefetch jarvis_change group_selection micro false skills/jarvis/scripts/task
-prefetch slack group_selection micro false skills/slack/tests/commands.test.sh
+prefetch slack publishing_selection micro false skills/slack/tests/commands.test.sh
+# The path is a selection input. The fixture reads no bytes from that
+# document, and making it a reach input would select this runtime shard.
+handoff_doc='skills/review-gate/references/adoption'".md"
+prefetch handoff_docs publishing_selection trivial true "$handoff_doc"
 prefetch lane_source selection standard false .github/workflows/skill-tests.yml
 prefetch push_unread push_selection
 prefetch night_unread night_selection
@@ -358,6 +366,7 @@ standard_code="$(fetched standard_code)"
 orch_script="$(fetched orch_script)"
 jarvis_change="$(fetched jarvis_change)"
 slack="$(fetched slack)"
+handoff_docs="$(fetched handoff_docs)"
 push_unread="$(fetched push_unread)"
 night_unread="$(fetched night_unread)"
 lane_source="$(fetched lane_source)"
@@ -465,28 +474,6 @@ DOC_LIMITS=skills/doc-limits/scripts/doc-limits
 STEP_JOB=bot-instructions
 DOC_STEP='doc-limits (document byte ceilings)'
 SECRETS_STEP='secrets (credential scan of the change)'
-# `KEY<tab>IF<tab>RUN` per step of JOB: KEY its id, else its name, else `?`;
-# IF its condition (`${{ }}` stripped, or none); RUN yes where it has `run:`.
-job_steps() { # WORKFLOW JOB
-  JOB="$2" awk '
-    function flush() {
-      if (open) printf "%s\t%s\t%s\n", (id != "" ? id : (name != "" ? name : "?")), (cond == "" ? "none" : cond), (run ? "yes" : "no")
-      open = 0; id = ""; name = ""; cond = ""; run = 0
-    }
-    /^  [A-Za-z0-9_-]+:/ { flush(); job = $1; sub(/:$/, "", job); next }
-    job != ENVIRON["JOB"] { next }
-    /^      - / { flush(); open = 1; line = $0; sub(/^      - /, "        ", line); $0 = line }
-    !open { next }
-    /^        id: / { id = $0; sub(/^        id: */, "", id) }
-    /^        name: / { name = $0; sub(/^        name: */, "", name) }
-    /^        if: / {
-      cond = $0; sub(/^        if: */, "", cond)
-      if (substr(cond, 1, 3) == "${{") { cond = substr(cond, 4); sub(/}}[ ]*$/, "", cond) }
-    }
-    /^        run:/ { run = 1 }
-    END { flush() }
-  ' "$1"
-}
 step_runs() { # WORKFLOW KEY EVENT — yes, no, no-step, or the evaluator's refusal
   local expr out
   expr="$(job_steps "$1" "$STEP_JOB" | KEY="$2" awk -F '\t' '$1 == ENVIRON["KEY"] { print $2; exit }')"
@@ -612,8 +599,6 @@ ROWS
 
 # The archive travels through the producer's and consumer's real conditions
 # and artifact inputs. The local store stands in for GitHub's transport.
-producer_job=package-runtimes-linux
-shard_job=skill-suites-shard
 archive_step='Archive the package runtimes for this run'
 upload_step='Upload the package runtimes for this run'
 download_step='Download the package runtimes'
@@ -622,10 +607,17 @@ runtime_step_runs() { # JOB STEP CONTEXT
   local expr
   expr="$(job_steps "$WORKFLOW" "$1" | awk -F '\t' -v step="$2" '$1 == step {print $2}')" || return
   case "$expr" in
-    '') return 1 ;;
+    '') printf false ;;
     none) printf true ;;
     *) gh_eval value "$3" "$expr" ;;
   esac
+}
+runtime_producer_route() { # JOB CONTEXT
+  local archived with_outcome
+  archived="$(runtime_step_runs "$1" runtime-archive "$2")" || return
+  with_outcome="$(jq -c --arg archived "$archived" '
+    .steps["runtime-archive"].outcome = (if $archived == "true" then "success" else "skipped" end)' <<<"$2")" || return
+  printf '%s %s\n' "$archived" "$(runtime_step_runs "$1" "$upload_step" "$with_outcome")"
 }
 runtime_input() { # JOB STEP INPUT CONTEXT ; read a literal or interpolate one expression
   local raw expr value
@@ -650,11 +642,7 @@ runtime_names="$(
     printf '%s-runtime-%s\n' "${package%-runtime}" "$key"
   done
 )"
-bundle_body="$(step_field "$WORKFLOW" "$producer_job" "$archive_step" run)"
-install_body="$(step_field "$WORKFLOW" "$shard_job" "$install_step" run)"
-[ -n "$bundle_body" ] && [ -n "$install_body" ] || { echo "missing runtime artifact step body" >&2; exit 1; }
-
-while IFS='|' read -r event label os selection; do
+while IFS='|' read -r event label os producer_job shard_job selection; do
   bundle="$TMP/runtime-bundle-$event-$os"
   maker="$bundle/producer"
   taker="$bundle/consumer"
@@ -667,14 +655,13 @@ while IFS='|' read -r event label os selection; do
   shard_route="$(runtime_step_runs "$shard_job" "$download_step" "$leg") $(runtime_step_runs "$shard_job" "$install_step" "$leg")"
   check "$event $os Slack downloads and installs the bundle" 'true true' "$shard_route"
   [ "$shard_route" = 'true true' ] || continue
-  producer="$(jq -c --arg temp "$maker" '.runner.temp = $temp' <<<"$leg")"
-  archive_result="$(runtime_step_runs "$producer_job" runtime-archive "$producer")"
-  check "$event $os archives the shared runtimes" true "$archive_result"
-  producer="$(jq -c --arg archived "$archive_result" '
-    .steps["runtime-archive"].outcome = (if $archived == "true" then "success" else "skipped" end)' <<<"$producer")"
-  upload_result="$(runtime_step_runs "$producer_job" "$upload_step" "$producer")"
-  check "$event $os uploads its successful archive" true "$upload_result"
-  [ "$archive_result:$upload_result" = true:true ] || continue
+  producer="$(jq -c --arg temp "$maker" 'del(.matrix, .env) | .runner.temp = $temp' <<<"$leg")"
+  producer_route="$(runtime_producer_route "$producer_job" "$producer")"
+  check "$event $os archives and uploads the shared runtimes" 'true true' "$producer_route"
+  [ "$producer_route" = 'true true' ] && [ "$event" = merge_group ] || continue
+  bundle_body="$(step_field "$WORKFLOW" "$producer_job" "$archive_step" run)"
+  install_body="$(step_field "$WORKFLOW" "$shard_job" "$install_step" run)"
+  [ -n "$bundle_body" ] && [ -n "$install_body" ] || { echo "missing runtime artifact step body" >&2; exit 1; }
   while IFS= read -r binary; do
     printf '#!/bin/sh\nprintf "%%s\\n" "%s"\n' "$binary" >"$maker/bin/$binary"
     chmod +x "$maker/bin/$binary"
@@ -696,20 +683,42 @@ while IFS='|' read -r event label os selection; do
   )"
   check "$event $os consumer executes both keyed binaries from its own cache" "$runtime_names" "$executed"
 done <<ROWS
-merge_group|ubuntu-latest|Linux|$slack
-merge_group|macos-latest|macOS|$slack
-workflow_dispatch|ubuntu-latest|Linux|
-workflow_dispatch|macos-latest|macOS|
+merge_group|ubuntu-latest|Linux|package-runtimes-linux|skill-suites-shard|$slack
+merge_group|macos-latest|macOS|package-runtimes-macos|skill-suites-macos-queue|$slack
+push|ubuntu-latest|Linux|package-runtimes-linux|skill-suites-shard|$push_unread
+push|macos-latest|macOS|package-runtimes-macos|skill-suites-macos-queue|$push_unread
+workflow_dispatch|ubuntu-latest|Linux|package-runtimes-linux|skill-suites-shard|
+workflow_dispatch|macos-latest|macOS|package-runtimes-macos|skill-suites-macos|
+schedule|ubuntu-latest|Linux|package-runtimes-linux|skill-suites-shard|$night_unread
+schedule|macos-latest|macOS|package-runtimes-macos|skill-suites-macos|$night_unread
 ROWS
 
-# The events suite proves the publication-only job list. This fixture holds
-# what that selection asks the workflow to execute.
-publish_only="$(ctx merge_group success "$readme" | jq -c '
-  .needs.changes.outputs.jobs = "[\"package-runtimes-linux\"]"
-  | .needs.changes.outputs.runtime_publish = "[{\"name\":\"orch-runtime\",\"key\":\"k\"}]"
-  | .runner.os = "Linux" | .steps["runtime-archive"].outcome = "skipped"')"
-check "publication-only selection still stages the keyed runtime and skips the transfer" 'true false false' \
-  "$(runtime_step_runs "$producer_job" runtime-publish "$publish_only") $(runtime_step_runs "$producer_job" runtime-archive "$publish_only") $(runtime_step_runs "$producer_job" "$upload_step" "$publish_only")"
+# The docs selection owes a published build and runs Linux shell shards
+# that use no source runtime. That producer must stage the keyed build only.
+publish_only="$(ctx merge_group success "$handoff_docs" | jq -c '.runner.os = "Linux"')"
+check "the docs selection retains only non-runtime Linux shards alongside the publisher" true \
+  "$(jq -r '.needs.changes.outputs |
+    (.shards | fromjson) == ["review-gate","refresh"] and
+    (.jobs | fromjson | index("package-runtimes-linux")) != null' <<<"$publish_only")"
+check "publication with non-runtime shards stages the keyed runtime and skips the transfer" 'true false false' \
+  "$(runtime_step_runs package-runtimes-linux runtime-publish "$publish_only") $(runtime_producer_route package-runtimes-linux "$publish_only")"
+for os in Linux macOS; do
+  case "$os" in Linux) producer_job=package-runtimes-linux ;; macOS) producer_job=package-runtimes-macos ;; esac
+  fallback_leg="$(ctx merge_group failure '' | jq -c --arg os "$os" '.runner.os = $os')"
+  check "classifier fallback transfers the $os runtimes" 'true true' "$(runtime_producer_route "$producer_job" "$fallback_leg")"
+done
+
+# Override only the macOS producer's alias with its real steps minus upload.
+no_upload="$(job_section "$WORKFLOW" package-runtimes-macos steps | awk -v name="      - name: $upload_step" '
+  /^      - / { drop = ($0 == name); count += drop }
+  !drop { print }
+  END { exit count != 1 }
+')"
+plant "$WORKFLOW" '    steps: *package-runtime-steps' "$(printf '    steps:\n%s' "$no_upload")" \
+  "$TMP/runtime-no-mac-upload.yml" package-runtimes-macos line
+mac_producer="$(ctx merge_group success "$slack" | jq -c '.runner.os = "macOS"')"
+check "must-fail: the selected macOS producer without upload cannot supply the bundle" 'true false' \
+  "$(WORKFLOW="$TMP/runtime-no-mac-upload.yml" runtime_producer_route package-runtimes-macos "$mac_producer")"
 
 # The secrets scan in the content-scan job judges each group and pull
 # request commit against its own parents, which only the whole history

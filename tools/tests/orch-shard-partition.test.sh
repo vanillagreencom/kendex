@@ -1361,9 +1361,11 @@ step_if() { # WORKFLOW STEP [JOB] ; its condition, or success() when implicit
     END { finish() }' "$1"
 }
 RUNTIME_INSTALL="Install the package runtimes for the shard"
+RUNTIME_DOWNLOAD="Download the package runtimes"
 unbuilt_runtime_legs() { # WORKFLOW OS EVENT SUITES ; affected shard names
   local wf="$1" os="$2" event="$3" suites="$4" result=failure
-  local ctx env_expr label producer consumer need producer_job install shard values leg
+  local ctx env_expr label producer consumer need producer_job steps download install shard values leg
+  local download_row install_row slack_row
   case "$os:$event" in
     Linux:*) consumer=skill-suites-shard; producer=package-runtimes-linux; label=ubuntu-latest ;;
     macOS:schedule|macOS:workflow_dispatch)
@@ -1375,24 +1377,37 @@ unbuilt_runtime_legs() { # WORKFLOW OS EVENT SUITES ; affected shard names
   EVENT="$event" GITHUB_OUTPUT="$TMP/runtime-fallback" "$JOB_SET" --fallback 2>/dev/null || return
   published_map "$wf" >"$TMP/runtime-map" || return
   ctx="$(context_json "$event" "$result" "" "$TMP/runtime-map" refs/heads/main "$(cat "$TMP/runtime-fallback")")" || return
-  env_expr="$(awk '/^      RUNTIME_SHARD: \$\{\{ .* \}\}$/ {
+  env_expr="$(job_section "$wf" "$consumer" env | awk '/^      RUNTIME_SHARD: \$\{\{ .* \}\}$/ {
     name = $1; sub(/:$/, "", name)
     sub(/^      [A-Z_]+: \$\{\{ /, ""); sub(/ \}\}$/, "")
     print name "\t" $0
-  }' "$wf")" || return
+  }')" || return
   job_needs "$wf" >"$TMP/runtime-needs" || return
   need="$(awk -F '\t' -v job="$consumer" '$1 == job {print $2}' "$TMP/runtime-needs")" || return
   producer_job="$(job_ifs "$wf" | awk -F '\t' -v job="$producer" '
     NR == FNR {needs[$1] = $2; next}
     $1 == job {print $1 "\t" needs[$1] "\t" $2}
   ' "$TMP/runtime-needs" - | gh_eval jobs "$ctx")" || return
-  install="$(step_if "$wf" "$RUNTIME_INSTALL" skill-suites-shard)" || return
+  steps="$(job_steps "$wf" "$consumer")" || return
+  read -r download_row install_row slack_row < <(awk -F '\t' -v download="$RUNTIME_DOWNLOAD" -v install="$RUNTIME_INSTALL" '
+    $1 == download { d = NR }
+    $1 == install { i = NR }
+    $1 == "Slack suites" { s = NR }
+    END { print d+0, i+0, s+0 }
+  ' <<<"$steps")
+  download="$(awk -F '\t' -v row="$download_row" 'NR == row {print $2}' <<<"$steps")"
+  install="$(awk -F '\t' -v row="$install_row" 'NR == row {print $2}' <<<"$steps")"
+  [[ "$download" != none ]] || download=true
+  [[ "$install" != none ]] || install=true
   for shard in $(cut -f1 "$suites" | sort -u); do
     leg="$(jq -c --arg shard "$shard" --arg os "$os" --arg label "$label" '
       .matrix = {shard: $shard, os: $label} | .runner = {os: $os}' <<<"$ctx")" || return
     values="$(gh_eval outputs "$leg" <<<"$env_expr")" || return
     leg="$(jq -c --argjson vars "$values" '.env = $vars' <<<"$leg")" || return
-    if [[ ",$need," == *",$producer,"* && "$producer_job" == "$producer" && -n "$install" ]] &&
+    if [[ ",$need," == *",$producer,"* && "$producer_job" == "$producer" ]] &&
+      [[ "$download_row" -gt 0 && "$download_row" -lt "$install_row" ]] &&
+      [[ "$shard" != slack || "$install_row" -lt "$slack_row" ]] &&
+      [[ "$(gh_eval value "$leg" "$download")" == true ]] &&
       [[ "$(gh_eval value "$leg" "$install")" == true ]]; then continue; fi
     printf '%s %s\n' "$os" "$shard"
   done
@@ -1449,11 +1464,26 @@ for event in merge_group push schedule workflow_dispatch; do
 done
 plant "$WORKFLOW" "env.RUNTIME_SHARD == 'true'" \
   "env.RUNTIME_SHARD == 'true' && matrix.shard != 'guards-tools'" \
-  "$TMP/runtime-tools-unbuilt.yml" "skill-suites-shard/$RUNTIME_INSTALL"
+  "$TMP/runtime-tools-unbuilt.yml" "skill-suites-shard/$RUNTIME_DOWNLOAD"
 missing_runtimes="$(unbuilt_runtime_legs "$TMP/runtime-tools-unbuilt.yml" Linux merge_group "$TMP/runtime-suites" &&
   unbuilt_runtime_legs "$TMP/runtime-tools-unbuilt.yml" macOS merge_group "$TMP/runtime-suites-macos")" || exit 1
-check "must-fail: an install step dropping guards-tools names both legs whose suites would build in place" \
+check "must-fail: skipping the download names both guards-tools legs" \
   "$(printf '%s\n' 'Linux guards-tools' 'macOS guards-tools')" "$missing_runtimes"
+awk -v download="      - name: $RUNTIME_DOWNLOAD" -v install="      - name: $RUNTIME_INSTALL" '
+  /^      - / {
+    if (slack) { printf "%s", handoff; moved++ }
+    slack = ($0 == "      - name: Slack suites")
+    if ($0 == download) { capture = 1; downloads++ }
+    else if ($0 == install) { installs++ }
+    else capture = 0
+  }
+  capture { handoff = handoff $0 "\n"; next }
+  { print }
+  END { exit downloads != 1 || installs != 1 || moved != 1 }
+' "$WORKFLOW" >"$TMP/runtime-after-slack.yml"
+awk -F '\t' '$1 == "slack"' "$TMP/runtime-suites-macos" >"$TMP/runtime-slack-suites"
+missing_runtimes="$(unbuilt_runtime_legs "$TMP/runtime-after-slack.yml" macOS merge_group "$TMP/runtime-slack-suites")" || exit 1
+check "must-fail: a handoff after the Slack battery leaves macOS Slack unprepared" "macOS slack" "$missing_runtimes"
 printf '%s\t%s\n' review-gate skills/jarvis/tests/controls.test.sh guards-scans skills/jarvis/tests/succession-controls.test.sh \
   pi-claude-bridge skills/jarvis/tests/owner-note.test.sh > "$TMP/runtime-jarvis-owners"
 runtime_suites "$TMP/runtime-jarvis-owners" "$TMP/runtime-jarvis-suites"

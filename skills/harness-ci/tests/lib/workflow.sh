@@ -59,6 +59,68 @@ job_needs() { # WORKFLOW
   ' "$1"
 }
 
+# The children of a job's named block. Skill Tests uses inline blocks and
+# whole-block aliases. Resolve the anchor in the same key and preserve the
+# order and indentation of the children for step and environment readers.
+job_section() { # WORKFLOW JOB KEY
+  awk -v wanted="$2" -v key="$3:" '
+    /^jobs:/ { in_jobs = 1; next }
+    !in_jobs { next }
+    /^[^ ]/ && !/^#/ { in_jobs = 0; next }
+    /^  [A-Za-z0-9_-]+:/ { job = $1; sub(/:$/, "", job); active = 0 }
+    /^    [A-Za-z0-9_-]+:/ {
+      active = 0
+      if ($1 != key) next
+      seen[job]++
+      if (NF == 1 || (NF == 2 && $2 ~ /^&[A-Za-z0-9_-]+$/)) {
+        active = 1
+        if (NF == 2) {
+          anchor = substr($2, 2)
+          owners[anchor] = job
+          definitions[anchor]++
+        }
+      } else if (NF == 2 && $2 ~ /^\*[A-Za-z0-9_-]+$/) {
+        aliases[job] = substr($2, 2)
+      } else if (NF != 2 || $2 != "[]") {
+        unsupported[job] = 1
+      }
+      next
+    }
+    active && (/^      / || /^[[:space:]]*$/) { blocks[job] = blocks[job] $0 "\n" }
+    END {
+      if (seen[wanted] != 1 || unsupported[wanted]) exit 1
+      job = wanted
+      if (wanted in aliases) {
+        anchor = aliases[wanted]
+        job = owners[anchor]
+        if (definitions[anchor] != 1 || seen[job] != 1) exit 1
+      }
+      printf "%s", blocks[job]
+    }
+  ' "$1"
+}
+
+# `KEY<tab>IF<tab>RUN` per step of JOB: KEY its id, else its name, else `?`;
+# IF its condition (`${{ }}` stripped, or none); RUN yes where it has `run:`.
+job_steps() { # WORKFLOW JOB
+  job_section "$1" "$2" steps | awk '
+    function flush() {
+      if (open) printf "%s\t%s\t%s\n", (id != "" ? id : (name != "" ? name : "?")), (cond == "" ? "none" : cond), (run ? "yes" : "no")
+      open = 0; id = ""; name = ""; cond = ""; run = 0
+    }
+    /^      - / { flush(); open = 1; line = $0; sub(/^      - /, "        ", line); $0 = line }
+    !open { next }
+    /^        id: / { id = $0; sub(/^        id: */, "", id) }
+    /^        name: / { name = $0; sub(/^        name: */, "", name) }
+    /^        if: / {
+      cond = $0; sub(/^        if: */, "", cond)
+      if (substr(cond, 1, 3) == "${{") { cond = substr(cond, 4); sub(/}}[ ]*$/, "", cond) }
+    }
+    /^        run:/ { run = 1 }
+    END { flush() }
+  '
+}
+
 # A whole matrix or a matrix key's expression, the `${{ }}` stripped.
 matrix_expr() { # WORKFLOW KEY [JOB]
   local raw
