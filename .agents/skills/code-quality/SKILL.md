@@ -144,6 +144,7 @@ A must-fail control ([§ Tests](#tests)) proves that an instrument detects the d
 - Run only the rows under proof, by name, through the suite's case filter or a disposable wrapper.
 - Mutate a disposable copy of the source outside the worktree, never the tracked source.
 - Keep a compiled control's build output under that copy, set per command and never in the session's environment.
+- Before building a compiled control, read the copy volume's available space with `df -Pk` and estimate the space the build will write there. Refuse the build if the available space cannot be read or if less than 1 GiB would remain after the build, using the headroom from `reviewer/scripts/mutation-stability` (`DISK_MARGIN_KIB`).
 - Remove the copy when the control is done.
 - Keep the matched text when removing behavior: deleting the code under test only proves the assertion runs.
 - Reject an assertion that also matches a skip note.

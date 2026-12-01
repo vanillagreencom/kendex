@@ -48,6 +48,8 @@ Run the delegation's required verification commands and follow the Visual QA rul
 
 Run the must-fail controls [code-quality § Tests](../../code-quality/SKILL.md#tests) requires, each scoped as [§ Prove Your Guards](../../code-quality/SKILL.md#prove-your-guards) sets. A changed test file takes no run of its own: the runner's result covers it, locally or through required CI.
 
+At round close, check that each control copy used in the round is gone. If a copy remains, report its path and keep the round open until the copy is gone.
+
 ## Foreground route
 
 A project whose own policy forbids orch's validation runner and requires its validation entry point in the foreground runs that entry point in the foreground as the policy sets out, in place of the runner. It takes these steps:
