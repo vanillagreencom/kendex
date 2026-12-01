@@ -627,8 +627,12 @@ EOF
   chmod +x "$CMD/owner-bin/ssh"
   cat > "$fixture" <<EOF
 #!/usr/bin/env bash
-export JARVIS_TEST_BASH="$BASH" XDG_STATE_HOME="$CMD/owner-state" PATH="$CMD/owner-bin:\$PATH"
-exec python3 -B "$SK_ROOT/skills/jarvis/tests/owner_asks_test.py" --render-fixture "$ALPHA" "$CMD/owner-mode"
+# Use the relay fixture's launch directory and settings boundary for both
+# eager reads and the blocked read that the relay runs live.
+cd "${SK_RUN_FROM:-$SK_TMP/home}" || exit
+exec env -i HOME="$SK_TMP/home" LANG=C GIT_CEILING_DIRECTORIES="$GIT_CEILING_DIRECTORIES" \
+  PATH="$CMD/owner-bin:\$PATH" JARVIS_TEST_BASH="$BASH" XDG_STATE_HOME="$CMD/owner-state" \
+  python3 -B "$SK_ROOT/skills/jarvis/tests/owner_asks_test.py" --render-fixture "$ALPHA" "$CMD/owner-mode"
 EOF
   chmod +x "$fixture"
   # Prepare the real renderer's readings before the relay's command deadline

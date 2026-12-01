@@ -378,8 +378,8 @@ die() { # CAUSE MESSAGE
 LANES='ui-tests|UI (vitest, tsc, biome)|ui|-|nightly|on
 bot-instructions|Bot instructions|bot_instructions|-|-|-
 skill-suites-shard|Skill suites shard (*, ubuntu-latest)|shards|shards|nightly|on
-package-runtimes-linux|Package runtimes (Linux)|package_runtimes_linux|package_runtimes_linux|-|-
-package-runtimes-macos|Package runtimes (macOS)|package_runtimes_macos|package_runtimes_macos|-|-
+package-runtimes-linux|Package runtimes (Linux)|package_runtimes_linux|package_runtimes_linux|nightly|on
+package-runtimes-macos|Package runtimes (macOS)|package_runtimes_macos|package_runtimes_macos|nightly|on
 runtime-tests|Runtime Rust (*)|runtime_rust|runtime_rust|nightly|on
 skill-suites-macos|-|-|-|nightly|on
 skill-suites-macos-queue|Skill suites shard (*, macos-latest)|queue_macos_shards|queue_macos_shards|-|-
