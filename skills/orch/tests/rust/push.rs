@@ -1059,6 +1059,9 @@ mod push {
         )
         .unwrap();
         let dir = map.parent().unwrap().to_path_buf();
+        // Let the publisher take its lock before testing map removal.
+        let lock = agent_runtime::record::lock_path(&dir.join("kendex-push"));
+        fs::File::create_new(lock).unwrap();
         let mode = |m: u32| {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
