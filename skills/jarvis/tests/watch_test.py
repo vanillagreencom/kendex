@@ -17,11 +17,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from time import monotonic
 import unittest
 from unittest.mock import patch
 import uuid
 from fixtures.runtime_cache import AGENT_RUNTIME_CACHE
-from mail_world import KENDEX, control_account, entry, listing, make_project
+from mail_world import KENDEX, control_account, entry, listing, make_project, materialize_project
 
 REPO = Path(__file__).resolve().parents[3]
 SCRIPTS = REPO / "skills/jarvis/scripts"
@@ -36,6 +37,30 @@ def load(path=SCRIPTS / "lib/watch.py"):
 
 
 class Producer(unittest.TestCase):
+    def _callSetUp(self):
+        self._setup_started = monotonic()
+        try:
+            super()._callSetUp()
+        finally:
+            self._setup_finished = monotonic()
+
+    def doCleanups(self):
+        started = monotonic()
+        try:
+            return super().doCleanups()
+        finally:
+            if hasattr(self, "_setup_finished"):
+                print(f"case-timing suite=watch-loop case={self._testMethodName} "
+                      f"setup={self._setup_finished - self._setup_started:.3f} "
+                      f"test={started - self._setup_finished:.3f} cleanup={monotonic() - started:.3f}",
+                      file=sys.stderr, flush=True)
+
+    @classmethod
+    def setUpClass(cls):
+        seed = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(seed.cleanup)
+        cls.project_seed = make_project(Path(seed.name) / "project")
+
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
@@ -72,7 +97,7 @@ class Producer(unittest.TestCase):
                              JARVIS_WAKE_SETTLE_SECS="15", JARVIS_VOICE_REMIND_SECS="0")
 
     def project(self, name):
-        return make_project(self.root / name)
+        return materialize_project(self.project_seed, self.root / name)
 
     def executable(self, name, text):
         path = self.bin / name
@@ -342,7 +367,7 @@ class Producer(unittest.TestCase):
         # to, never the SSH user's clone of the same repository.
         clones = {}
         for name, base in (("ssh-user", self.root / "remote-home"), ("account", self.root / "overseer-account")):
-            clones[name] = make_project(base / "dev/app")
+            clones[name] = self.project(base.relative_to(self.root) / "dev/app")
             clones[name].joinpath("kendex.settings.toml").write_text('[env]\nSLACK_JARVIS_SESSION_FILE = "hold"\n')
             self.mail(clones[name], "notice", "reply in the " + name + " clone", "--to", "owner")
         remote_registry = self.root / "remote-registry"
@@ -805,7 +830,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.split("id=", 1)[1].split()[0]
 
-    def test_owner_unanswered_reminder(self):
+    def test_owner_unanswered_reminder(self, scenario=None):
         # A check runs from an owner row's delivery until a check finds it covered.
         reminder, failed = "EVENT owner-unanswered ", "EVENT owner-unanswered-failed "
         windows = self.root / "windows"
@@ -845,12 +870,27 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                 watch.next_presence["local"] = 10 ** 9
                 return watch
 
+            def check_unlisted(watch):
+                self.registry.write_text(listing(self.peer))
+                fourth = self.owner_note("fourth ask")
+                self.mail(self.home, "notice", "home mail while unlisted", "--to", "owner")
+                before = watch.log.read_text() if watch.log.exists() else ""
+                watch.accept(self.acquire_all(watch, 0))
+                text = watch.log.read_text() if watch.log.exists() else ""
+                self.assertNotIn("EVENT mail ", text[len(before):])
+                step(watch, 1, reminder, True, 0, [fourth])
+
             watch = started()
+            if scenario == "unlisted":
+                check_unlisted(watch)
+                return
             # Idle: a pass delivers no owner row, so no interval checks.
             watch.accept(self.acquire_all(watch, 0))
             for now in (0, 300, 600):
                 step(watch, now, reminder, False, 0, [])
             self.assertFalse(windows.exists())
+            if scenario == "idle":
+                return
             # Distinct stamps, first the older, so a window bound by any row but the oldest drops first.
             self.clock(-120)
             first = self.owner_note("first ask")
@@ -865,6 +905,8 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             third = self.owner_note("third ask")
             watch.accept(self.acquire_all(watch, 0))
             step(watch, 602, reminder, False, 0, both + [third])
+            if scenario == "in-flight delivery":
+                return
             at = {row["id"]: row["at"] for row in self.inbox()}
             self.assertLess(at[first], at[second])
             # Partial coverage: the covered rows leave, the other keeps the check alive.
@@ -874,6 +916,8 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                 step(watch, *row)
             # Each window starts at the oldest waiting row, never a default window.
             self.assertEqual(re.findall(r"--since (\S+) ", windows.read_text()), [at[first], at[first]])
+            if scenario == "window":
+                return
             # Ten minutes after delivery the row is reminded once, with its text and home origin.
             self.clock(11 * 60)
             for row in ((1201, late, True, 0, [second]), (1202, late, False, 1, [second]),
@@ -914,13 +958,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             step(watch, 0, reminder, False, 0, [])
             # A home the project list omits still waits on its owner rows; its
             # to-overseer mail stays out of the pass.
-            self.registry.write_text(listing(self.peer))
-            fourth = self.owner_note("fourth ask")
-            self.mail(self.home, "notice", "home mail while unlisted", "--to", "owner")
-            before = watch.log.read_text()
-            watch.accept(self.acquire_all(watch, 0))
-            self.assertNotIn("EVENT mail ", watch.log.read_text()[len(before):])
-            step(watch, 1, reminder, True, 0, [fourth])
+            check_unlisted(watch)
 
     def test_an_open_voice_request_is_reminded_each_period(self):
         # A voice request a progress notice leaves open is reminded each
@@ -2015,7 +2053,7 @@ with open(sys.argv[1], "ab") as out:
                                  [(saved["key"], saved["body"].rstrip("\n"))])
                 self.assertIsNone(watch.state["pending"])
 
-    def test_report_deadline_restart_and_receipt(self):
+    def test_report_deadline_restart_and_receipt(self, scenario=None):
         base = int(time.time())
         utc = lambda moment: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
         self.home.joinpath("kendex.settings.toml").write_text(
@@ -2046,6 +2084,8 @@ with open(sys.argv[1], "ab") as out:
                         self.assertEqual(self.inbox(), [])
             due = "EVENT report-due reason=minutes since=" + utc(base - 5400) + "\n"
             self.assertEqual([row["text"] for row in self.inbox()], [due.rstrip("\n")])
+            if scenario == "deadline":
+                return
             with patch.dict(os.environ, ORCH_REPORT="off"):
                 self.assertIsNone(watch.report())
             for minutes in ("0", ""):
@@ -2296,7 +2336,7 @@ with open(sys.argv[1], "ab") as out:
                 finally:
                     case.doCleanups()
 
-    def test_hold_paths_and_failed_renewal_reset(self):
+    def test_hold_paths_and_failed_renewal_reset(self, scenario=None):
         # The loop runs in its home and each settings reader in the root it
         # reads, so a module planted in either checkout must never start.
         marker = self.root / "executed-presence-checkout"
@@ -2310,6 +2350,8 @@ with open(sys.argv[1], "ab") as out:
                              [(str(root), "ok", None) for root in (self.home, self.peer)])
             self.assertTrue((self.home / "planted-hold").is_file())
             self.assertFalse(marker.exists())
+            if scenario == "isolated interpreter":
+                return
             cases = ((str(self.root / "absolute"), self.root / "absolute"),
                      ("~/user-hold", self.root / "user-hold"), ("relative", self.home / "relative"))
             for value, expected in cases:
@@ -3791,17 +3833,17 @@ with open(sys.argv[1], "ab") as out:
                 ("test_remote_identity_restart", None, 'self.cursors[self.destination_key(record["side"])] = record["roots"]',
                  'self.cursors["shared-remote" if record["side"].startswith("ssh:") else record["side"]] = record["roots"]'),
                 # The watch never pages a report the cursor has not seen.
-                ("test_report_deadline_restart_and_receipt", None, report, "if False and " + report[len("if "):]),
+                ("test_report_deadline_restart_and_receipt", "deadline", report, "if False and " + report[len("if "):]),
                 # An idle interval with no waiting owner row checks nothing.
-                ("test_owner_unanswered_reminder", None, gate, gate.replace(" waiting ", " (waiting or True) ")),
+                ("test_owner_unanswered_reminder", "idle", gate, gate.replace(" waiting ", " (waiting or True) ")),
                 # A row delivered during a check waits for the next one.
-                ("test_owner_unanswered_reminder", None, keep, 'if row["id"] in listed]'),
+                ("test_owner_unanswered_reminder", "in-flight delivery", keep, 'if row["id"] in listed]'),
                 # The window starts at the oldest waiting row.
-                ("test_owner_unanswered_reminder", None, window, window.replace("min(", "max(")),
+                ("test_owner_unanswered_reminder", "window", window, window.replace("min(", "max(")),
                 # A home the project list omits still delivers owner rows.
-                ("test_owner_unanswered_reminder", None, unlisted, "alone = False"),
+                ("test_owner_unanswered_reminder", "unlisted", unlisted, "alone = False"),
                 # That home's read takes its to-lane alone.
-                ("test_owner_unanswered_reminder", None, 'boxes = ("to-lane",) if', 'boxes = ("to-lane", "to-overseer") if'),
+                ("test_owner_unanswered_reminder", "unlisted", 'boxes = ("to-lane",) if', 'boxes = ("to-lane", "to-overseer") if'),
                 # The loop reads its controller's wall.
                 (walled, "auth",
                  'self.wall_pending = ("read", passes.submit(self.wall))', "self.wall_pending = None"),
@@ -3845,10 +3887,10 @@ with open(sys.argv[1], "ab") as out:
                 ("test_control_user_passes", None, 'subprocess.Popen(host_args(destination, "bash -s"),',
                  'subprocess.Popen(["ssh", destination.host, "bash -s"],'),
                 # The local hold's interpreter imports from the home it runs in.
-                ("test_hold_paths_and_failed_renewal_reset", None, '[sys.executable, "-I", "-B", "-c"',
+                ("test_hold_paths_and_failed_renewal_reset", "isolated interpreter", '[sys.executable, "-I", "-B", "-c"',
                  '[sys.executable, "-B", "-c"'),
                 # Each root's settings reader imports from the root it reads.
-                ("test_hold_paths_and_failed_renewal_reset", None, 'exec "$reader" -I -c', 'exec "$reader" -c',
+                ("test_hold_paths_and_failed_renewal_reset", "isolated interpreter", 'exec "$reader" -I -c', 'exec "$reader" -c',
                  "slack/scripts/lib/settings.py")):
             with self.subTest(test=name, row=scenario, planted=new):
                 case = Producer(methodName=name)

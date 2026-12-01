@@ -18,6 +18,7 @@ import sys
 import tempfile
 import tarfile
 import time
+from time import monotonic
 import unittest
 from unittest import mock
 
@@ -56,9 +57,29 @@ def plant_record(state_dir, text, item="TEST-1"):
 
 
 class SshHostTests(unittest.TestCase):
+    def _callSetUp(self):
+        self._setup_started = monotonic()
+        try:
+            super()._callSetUp()
+        finally:
+            self._setup_finished = monotonic()
+
+    def doCleanups(self):
+        started = monotonic()
+        try:
+            return super().doCleanups()
+        finally:
+            if hasattr(self, "_setup_finished"):
+                print(f"case-timing suite=lane-host-ssh case={self._testMethodName} "
+                      f"setup={self._setup_finished - self._setup_started:.3f} "
+                      f"test={started - self._setup_finished:.3f} cleanup={monotonic() - started:.3f}",
+                      file=sys.stderr, flush=True)
+
     @classmethod
     def setUpClass(cls):
-        cls._base_inputs = None
+        cls._transport_inputs = None
+        cls._source_inputs = None
+        cls._controller_inputs = None
         cls._tree_inputs = {}
         cls._file_inputs = {}
 
@@ -68,11 +89,13 @@ class SshHostTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.source = self.root / "source"
+        self._source = self.root / "source"
+        self._source_ready = False
+        self._provider_support = set()
         self.bin = self.root / "bin"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("LANE_HOST_", "SSH_TEST_", "WORKTREE_", "BOT_", "KENDEX_")) and k != "ORCH_ARCHIVE_ROOT"}
         self.env.update(REAL_GIT=shutil.which("git"), REAL_CHMOD=shutil.which("chmod"),
-                        REAL_PYTHON=sys.executable, SSH_TEST_SOURCE=str(self.source),
+                        REAL_PYTHON=sys.executable, SSH_TEST_SOURCE=str(self._source),
                         SSH_TEST_LOG=str(self.root / "calls"), ORCH_ARCHIVE_ROOT=str(self.root / "fleet/archive"),
                         HOME=str(self.root),
                         PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
@@ -81,19 +104,18 @@ class SshHostTests(unittest.TestCase):
         self.script = self.root / "orch/scripts/lane-host-ssh"
         # The neutral fixture is captured before any test changes it. Only bytes
         # and metadata are shared; writable files and Git objects belong to cases.
-        if type(self)._base_inputs is None:
-            self.prepare_inputs()
-            type(self)._base_inputs = self.capture_inputs(self.root)
+        if type(self)._transport_inputs is None:
+            self.prepare_transport()
+            type(self)._transport_inputs = self.capture_inputs(self.root)
         else:
-            self.install_inputs(self._base_inputs, self.root)
+            self.install_inputs(self._transport_inputs, self.root)
         self.row = dict(repo="owner/repo", item="TEST-1", target="lane.example",
                         clone=str(self.root / "remote clone's"), account=str(self.root / "remote account's"))
         self.inventory = self.root / "inventory.json"
         self.inventory.write_text(json.dumps([self.row]))
-        self.env.update(LANE_HOST_SSH_INVENTORY=str(self.inventory), LANE_HOST_SSH_SOURCE=str(self.source))
+        self.env.update(LANE_HOST_SSH_INVENTORY=str(self.inventory), LANE_HOST_SSH_SOURCE=str(self._source))
 
-    def prepare_inputs(self):
-        self.source.mkdir()
+    def prepare_transport(self):
         self.bin.mkdir()
         self.executable(self.bin / "ssh", '''#!/usr/bin/env bash
 set -euo pipefail
@@ -166,12 +188,46 @@ if [[ "$1" == repo && "$2" == view ]]; then
   if [[ "$3" == "$SSH_TEST_SOURCE" ]]; then printf '%s\\n' "${SSH_TEST_REPO_NAME:-owner/repo}"; else printf 'other/repo\\n'; fi
 fi
 ''')
+        self.account.mkdir()
+        (self.account / "setup-token").write_text("claude-secret-fixture")
+        (self.account / "auth.json").write_bytes(b'{"seed":"private"}\n')
+        self.copy_file(PACKAGE / "scripts/lane-host-ssh", self.script)
+
+    @property
+    def source(self):
+        self.prepare_checkout()
+        return self._source
+
+    def prepare_checkout(self):
+        if not self._source_ready:
+            if type(self)._source_inputs is None:
+                self.prepare_source(self._source)
+                type(self)._source_inputs = self.capture_inputs(self._source)
+            else:
+                self.install_inputs(self._source_inputs, self._source)
+            self._source_ready = True
+
+    def prepare_controller(self):
+        # Archive settings belong to this checkout even under the outer repo's tmp/.
+        git_dir = self.root / ".git"
+        if git_dir.exists():
+            return
+        if type(self)._controller_inputs is None:
+            for args in (("init", "-q"), ("config", "gc.auto", "0"), ("config", "maintenance.auto", "false")):
+                subprocess.run([self.env["REAL_GIT"], "-C", str(self.root), *args],
+                               env=self.git_env, check=True, capture_output=True)
+            type(self)._controller_inputs = self.capture_inputs(git_dir)
+        else:
+            self.install_inputs(self._controller_inputs, git_dir)
+
+    def prepare_source(self, source):
+        source.mkdir()
         # Every item's tree sits at the clone's one hosted path, as the real
         # command places it. Like the real command, exists answers for the
         # item the tree there was created for, recorded beside it, and a
         # reuse brings the tree to the base unless the row's tree holds work
         # of its own (SSH_TEST_TREE_KEEPS).
-        wt = self.source / ".agents/skills/worktree/scripts/worktree"
+        wt = source / ".agents/skills/worktree/scripts/worktree"
         self.executable(wt, '''#!/usr/bin/env bash
 set -euo pipefail
 printf 'worktree %s\\n' "$*" >> "$SSH_TEST_LOG"
@@ -219,7 +275,7 @@ esac
         (wt.parent / "lib").mkdir()
         for name in ("kendex-env.sh", "messages.sh", "links.sh"):
             self.copy_file(PACKAGE.parent / f"worktree/scripts/lib/{name}", wt.parent / "lib" / name)
-        scripts = self.source / ".agents/skills/orch/scripts"
+        scripts = source / ".agents/skills/orch/scripts"
         scripts.mkdir(parents=True)
         for name in ("resolve-base-branch", "sync-base", "lane-marker"):
             self.copy_file(PACKAGE / "scripts" / name, scripts / name)
@@ -234,42 +290,33 @@ printf 'orch-runtime-setup: key=fixture binary=/cache/bin/orch-runtime-fixture\n
         # setup built for these sources, and agent-runtime's setup naming its
         # own: the prefix's group leader.
         self.executable(scripts / "orch-runtime", f'#!/bin/sh\nexec {shlex.quote(str(self.runtime_binary()))} "$@"\n')
-        agent = self.source / ".agents/skills/agent-runtime/scripts"
+        agent = source / ".agents/skills/agent-runtime/scripts"
         lead = shlex.quote(str(self.agent_runtime_binary()))
         self.executable(agent / "setup", f"#!/usr/bin/env bash\nprintf 'agent-runtime-setup: key=fixture binary=%s\\n' {lead}\n")
         self.executable(agent / "agent-runtime", f'#!/bin/sh\nexec {lead} "$@"\n')
         # append takes its lock through the clone's own installed lock library.
         self.copy_tree(PACKAGE / "scripts/lib", scripts / "lib")
-        self.copy_tree(PACKAGE.parent / "mailbox/scripts", self.source / ".agents/skills/mailbox/scripts")
-        self.executable(self.source / ".agents/skills/github/scripts/git-https-auth", '''#!/usr/bin/env bash
+        self.copy_tree(PACKAGE.parent / "mailbox/scripts", source / ".agents/skills/mailbox/scripts")
+        self.executable(source / ".agents/skills/github/scripts/git-https-auth", '''#!/usr/bin/env bash
 exec git "$@"
 ''')
-        (self.source / ".kendex-generated.json").write_text('[\n  ".agents/skills/orch/scripts/lane-marker"\n]\n')
-        (self.source / ".gitignore").write_text(".env.local\n.cache/\ntmp/\n")
-        (self.source / "kendex.toml").write_text("")
-        # The controller's settings belong to its own checkout, not an enclosing
-        # repository when this fixture sits under that repository's tmp/.
-        for args in (("init", "-q"), ("config", "gc.auto", "0"), ("config", "maintenance.auto", "false")):
-            subprocess.run([self.env["REAL_GIT"], "-C", str(self.root), *args],
-                           env=self.git_env, check=True, capture_output=True)
+        (source / ".kendex-generated.json").write_text('[\n  ".agents/skills/orch/scripts/lane-marker"\n]\n')
+        (source / ".gitignore").write_text(".env.local\n.cache/\ntmp/\n")
+        (source / "kendex.toml").write_text("")
         # Local clones read loose objects while later rows commit to this source.
         # A detached repack can remove an object between the clone's stat and link.
         for args in (("init", "-q"), ("config", "gc.auto", "0"),
                      ("config", "maintenance.auto", "false"), ("add", "."),
                      ("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "seed")):
-            subprocess.run([self.env["REAL_GIT"], "-C", str(self.source), *args], check=True, capture_output=True)
-        (self.source / ".env.local").write_bytes(b"SECRET=private-fixture\n")
+            subprocess.run([self.env["REAL_GIT"], "-C", str(source), *args], check=True, capture_output=True)
+        (source / ".env.local").write_bytes(b"SECRET=private-fixture\n")
         # A source checkout can still hold the retired Linear store; a clone never receives it.
-        retired = self.source / ".cache/linear"
+        retired = source / ".cache/linear"
         retired.mkdir(parents=True)
         (retired / "issues.json").write_text('{"cached":true}')
-        machine_half = self.source / ".cache/kendex/lock-local.json"
+        machine_half = source / ".cache/kendex/lock-local.json"
         machine_half.parent.mkdir(parents=True)
         machine_half.write_text("this host's half of the install record")
-        self.account.mkdir()
-        (self.account / "setup-token").write_text("claude-secret-fixture")
-        (self.account / "auth.json").write_bytes(b'{"seed":"private"}\n')
-        self.executable(self.script, (PACKAGE / "scripts/lane-host-ssh").read_text())
 
     @staticmethod
     def read_input(path):
@@ -326,18 +373,29 @@ exec git "$@"
         path.write_text(text)
         path.chmod(0o755)
         if path.name == "lane-host-ssh":
-            library = path.parent / "lib"
-            self.copy_tree(PACKAGE / "scripts/lib", library, dirs_exist_ok=True)
-            self.copy_tree(PACKAGE.parent / "mailbox/scripts", path.parent.parent.parent / "mailbox/scripts", dirs_exist_ok=True)
-            for name in ("orch-env", "git-context"):
-                self.copy_file(PACKAGE / "scripts" / name, path.parent / name)
-            # The archive root is the runtime's answer: this entry runs the
-            # binary setup built for these sources.
-            entry = path.parent / "orch-runtime"
-            entry.write_text(f'#!/bin/sh\nexec {shlex.quote(str(self.runtime_binary()))} "$@"\n')
-            entry.chmod(0o755)
+            self.install_provider_support(path)
+
+    def install_provider_support(self, path):
+        if path in self._provider_support:
+            return
+        library = path.parent / "lib"
+        self.copy_tree(PACKAGE / "scripts/lib", library, dirs_exist_ok=True)
+        self.copy_tree(PACKAGE.parent / "mailbox/scripts", path.parent.parent.parent / "mailbox/scripts", dirs_exist_ok=True)
+        for name in ("orch-env", "git-context"):
+            self.copy_file(PACKAGE / "scripts" / name, path.parent / name)
+        # The archive root comes from the binary built for these sources.
+        entry = path.parent / "orch-runtime"
+        entry.write_text(f'#!/bin/sh\nexec {shlex.quote(str(self.runtime_binary()))} "$@"\n')
+        entry.chmod(0o755)
+        self._provider_support.add(path)
 
     def call(self, *args, data=b"", **env):
+        if args[0] == "create":
+            self.prepare_checkout()
+        if args[0] in ("create", "status", "stop", "close"):
+            self.install_provider_support(self.script)
+        if args[0] in ("create", "close"):
+            self.prepare_controller()
         return subprocess.run([str(self.script), *args], cwd=self.root, env={**self.env, **env}, input=data, capture_output=True)
 
     def create(self, *args, harness="claude", **env):
@@ -363,6 +421,9 @@ exec git "$@"
             return case
 
         peer = fresh_case()
+        for case in (self, peer):
+            case.prepare_controller()
+            case.install_provider_support(case.script)
         provider = self.script.read_text()
         peer_head = subprocess.check_output([self.env["REAL_GIT"], "-C", str(peer.source), "rev-parse", "HEAD"])
         self.seed_source("case-only", "private source change\n")
@@ -380,6 +441,8 @@ exec git "$@"
         (self.root / "calls").write_text("private command log\n")
         self.assertFalse((peer.root / "calls").exists())
         later = fresh_case()
+        later.prepare_controller()
+        later.install_provider_support(later.script)
         self.assertFalse((later.source / "case-only").exists())
         self.assertFalse((later.root / "calls").exists())
         self.assertEqual(json.loads(later.inventory.read_text()), [later.row])
@@ -1208,7 +1271,6 @@ rc=0
         self.assertIn("gh repo clone owner/repo " + self.row["clone"], (self.root / "calls").read_text())
 
     def test_put_uses_portable_private_permissions(self):
-        self.assertEqual(self.create(SSH_TEST_BSD_CHMOD="1").returncode, 0)
         for path in ("-private", str(self.root / "absolute private")):
             with self.subTest(path=path):
                 result = self.call("put", "--item", "TEST-1", "--", path,
@@ -1220,7 +1282,6 @@ rc=0
 
     def test_put_keeps_the_target_when_a_transfer_is_cut(self):
         """A put whose stream dies mid-feed leaves the previous bytes standing."""
-        self.assertEqual(self.create().returncode, 0)
         target = self.root / "mailbox-file"
         self.assertEqual(self.call("put", "--item", "TEST-1", "--", str(target),
                                    data=b"first answer\n").returncode, 0)
@@ -1241,9 +1302,15 @@ rc=0
         self.assertEqual(target.read_bytes(), b"a muc")
         self.script.write_text(original)
 
+    def install_append_library(self):
+        # Append reads the host's installed mailbox package. It needs no lane.
+        scripts = Path(self.row["clone"]) / ".agents/skills/mailbox/scripts"
+        self.copy_tree(PACKAGE.parent / "mailbox/scripts", scripts)
+        return scripts / "lib/mailbox-append.sh"
+
     def test_append_adds_whole_lines_and_nothing_else(self):
         """Each append adds its line; a fragment is closed and a cut adds nothing."""
-        self.assertEqual(self.create().returncode, 0)
+        self.install_append_library()
         target = self.root / "lane/tmp/lane-mail/TEST-1/to-lane.jsonl"
         target.parent.mkdir(parents=True)
         for line in (b'{"id":"one"}\n', b'{"id":"two"}\n'):
@@ -1424,8 +1491,7 @@ rc=0
 
     def test_append_waits_on_the_lock_the_mailbox_owns(self):
         """A second writer of one mailbox waits for it."""
-        self.assertEqual(self.create().returncode, 0)
-        library = Path(self.row["clone"]) / ".agents/skills/mailbox/scripts/lib"
+        library = self.install_append_library().parent
         target = self.root / "lane/tmp/lane-mail/TEST-1/to-lane.jsonl"
         target.parent.mkdir(parents=True)
         taken, release = self.root / "lock-taken", self.root / "lock-release"
@@ -1475,8 +1541,7 @@ rc=0
 
     def test_append_compares_sender_stamps_on_a_lagging_host(self):
         """Sequential UTC envelopes repeat even when the provider clock lags."""
-        self.assertEqual(self.create().returncode, 0)
-        library = Path(self.row["clone"]) / ".agents/skills/mailbox/scripts/lib/mailbox-append.sh"
+        library = self.install_append_library()
         original = library.read_text()
         self.addCleanup(library.write_text, original)
         rule = '| ($candidate.at | at_epoch) as $now'
@@ -1521,10 +1586,9 @@ rc=0
 
     def test_append_names_its_failure_in_a_word(self):
         """The library's number is decoded where it is printed, not passed on."""
-        self.assertEqual(self.create().returncode, 0)
+        library = self.install_append_library()
         target = self.root / "lane/tmp/lane-mail/TEST-1/to-lane.jsonl"
         target.parent.mkdir(parents=True)
-        library = Path(self.row["clone"]) / ".agents/skills/mailbox/scripts/lib/mailbox-append.sh"
         original = library.read_text()
         opened = 'exec 9>>"$1" || return 2'
         self.assertEqual(original.count(opened), 1)
@@ -1558,7 +1622,7 @@ rc=0
                          "needs /dev/full and /proc to aim one write at a full device")
     def test_a_full_disk_leaves_no_staged_file_and_names_the_cause(self):
         """A write refused for lack of space says so and leaves nothing staged."""
-        self.assertEqual(self.create().returncode, 0)
+        self.install_append_library()
         target = self.root / "lane/tmp/lane-mail/TEST-1/to-lane.jsonl"
         target.parent.mkdir(parents=True)
         # The real cat, its output sent to /dev/full when that output is a file
@@ -1595,8 +1659,7 @@ exec "$REAL_CAT" "$@"
 
     def test_append_names_a_clone_that_predates_the_verb(self):
         """The control machine and the host's clone update apart."""
-        self.assertEqual(self.create().returncode, 0)
-        library = Path(self.row["clone"]) / ".agents/skills/mailbox/scripts/lib/mailbox-append.sh"
+        library = self.install_append_library()
         target = self.root / "lane/tmp/lane-mail/TEST-1/to-lane.jsonl"
         target.parent.mkdir(parents=True)
         kept = library.read_bytes()
@@ -1610,8 +1673,7 @@ exec "$REAL_CAT" "$@"
 
     def test_append_delivers_to_an_old_but_present_library(self):
         """An existing host clone can retain append without the repeat guard."""
-        self.assertEqual(self.create().returncode, 0)
-        library = Path(self.row["clone"]) / ".agents/skills/mailbox/scripts/lib/mailbox-append.sh"
+        library = self.install_append_library()
         old = library.read_text()
         # Model an outdated library: it accepts surplus arguments without judging them.
         for rule, replacement in (("mailbox_duplicate_id()", "legacy_duplicate_id()"),
@@ -1717,7 +1779,6 @@ sys.exit(subprocess.run([os.environ["REAL_BASH"], "-c", words[-1]],
 
     def test_cat_tells_an_absent_path_from_one_it_cannot_read(self):
         """Exit 2 is "not there"; every other read failure keeps its own status."""
-        self.assertEqual(self.create().returncode, 0)
         absent = self.call("cat", "--item", "TEST-1", "--", str(self.root / "nothing-here"))
         self.assertEqual(absent.returncode, 2, absent.stderr)
         sealed = self.root / "sealed"
@@ -1870,7 +1931,7 @@ touch node_modules/dep
                 self.assert_dependency_entry("node_modules/", Path("."), True)
             self.assert_dependency_entry("mynode_modules/", Path("."), False)
 
-    def private_install_cases(self):
+    def private_install_cases(self, *, exposes=None):
         """Exercise files present in reused clones, including copies made by
         the first worktree setup pass before npm starts."""
         self.fake_npm()
@@ -1918,6 +1979,8 @@ touch node_modules/dep
             ("normalized copy declared only by the retained worktree", "worktree-copies", "alias-copy", 0, False, "alias/shared.env/"),
         )
         for index, (name, selector, provision, status, changes_selector, copy_declaration) in enumerate(rows):
+            if exposes is not None and name != exposes:
+                continue
             chosen_name = ".env.local" if provision == "relative" else relative
             if provision == "alias-copy":
                 chosen_name = "config/private.env"
@@ -2006,7 +2069,10 @@ touch node_modules/dep
                               for private_name in private_names if (clone / private_name).is_symlink()}
             mark = len(self.log_since(0))
             installed = self.create("--reuse", **env, SSH_TEST_NPM_FAIL=str(status))
-            self.last_private_install_result = installed
+            if exposes is not None:
+                # fake_npm returns 91 only when it can read a protected input.
+                self.assertEqual(installed.returncode, 91, (name, installed.stderr))
+                return
             self.assertEqual(installed.returncode, status, (name, installed.stderr))
             calls = [line for line in self.log_since(mark) if line.startswith("npm ")]
             self.assertEqual(calls, [f"npm ci --no-audit --no-fund in {clone / 'ui'}"])
@@ -2035,6 +2101,7 @@ touch node_modules/dep
                 self.assertEqual(copied.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(os.readlink(clone / "alias"), ".")
             self.assertEqual((clone / "ui/node_modules/.lane-host-install").exists(), status == 0)
+        self.assertIsNone(exposes, "no private-install row matched the control")
 
     def test_install_hides_selected_private_files_and_worktree_copies(self):
         self.private_install_cases()
@@ -2047,8 +2114,7 @@ touch node_modules/dep
             self.script = Path(control) / "orch/scripts/lane-host-ssh"
             self.executable(self.script, original.replace(fragment, '      return 0'))
             self.assertNotEqual(self.script.read_text(), original)
-            with self.assertRaises(AssertionError):
-                self.private_install_cases()
+            self.private_install_cases(exposes="named link with a different target")
 
     def test_control_install_leaving_directory_alias_copies_exposes_credentials(self):
         original = self.script.read_text()
@@ -2058,8 +2124,7 @@ touch node_modules/dep
             self.script = Path(control) / "orch/scripts/lane-host-ssh"
             self.executable(self.script, original.replace(fragment, 'if false; then'))
             self.assertNotEqual(self.script.read_text(), original)
-            with self.assertRaises(AssertionError):
-                self.private_install_cases()
+            self.private_install_cases(exposes="shipped copy through a directory alias")
 
     def test_control_install_using_raw_copy_declarations_exposes_credentials(self):
         original = self.script.read_text()
@@ -2069,9 +2134,7 @@ touch node_modules/dep
             self.script = Path(control) / "orch/scripts/lane-host-ssh"
             self.executable(self.script, original.replace(fragment, '    copy="$entry"'))
             self.assertNotEqual(self.script.read_text(), original)
-            with self.assertRaises(AssertionError):
-                self.private_install_cases()
-            self.assertEqual(self.last_private_install_result.returncode, 91)
+            self.private_install_cases(exposes="normalized directory-alias copy")
 
     def test_install_refuses_unavailable_copy_support_before_project_settings(self):
         support = ".agents/skills/worktree/scripts/lib"
@@ -2261,10 +2324,7 @@ touch node_modules/dep
             self.executable(self.script, original.replace(fragment,
                 'if [[ "$path" == */.env.local ]] && { test -e "$path" || test -L "$path"; }; then'))
             self.assertNotEqual(self.script.read_text(), original)
-            with self.assertRaises(AssertionError):
-                self.test_install_hides_selected_private_files_and_worktree_copies()
-            exposed = self.create("--reuse", SSH_TEST_PRIVATE_RELATIVE="config/private file.env")
-            self.assertEqual(exposed.returncode, 91, exposed.stderr)
+            self.private_install_cases(exposes="root settings")
 
     def test_control_install_hiding_only_clone_files_exposes_worktree_copies(self):
         original = self.script.read_text()
@@ -2274,11 +2334,7 @@ touch node_modules/dep
             self.script = Path(control) / "orch/scripts/lane-host-ssh"
             self.executable(self.script, original.replace(fragment, ': # ' + fragment.strip()))
             self.assertNotEqual(self.script.read_text(), original)
-            with self.assertRaises(AssertionError):
-                self.test_install_hides_selected_private_files_and_worktree_copies()
-            exposed = self.create("--reuse", SSH_TEST_PRIVATE_RELATIVE="config/private file.env",
-                                  SSH_TEST_PROVISION_PRIVATE="copy")
-            self.assertEqual(exposed.returncode, 91, exposed.stderr)
+            self.private_install_cases(exposes="nested settings with copies")
 
     def test_control_install_ignoring_one_selected_name_exposes_its_clone_copy(self):
         original = self.script.read_text()
@@ -2288,12 +2344,7 @@ touch node_modules/dep
             self.script = Path(control) / "orch/scripts/lane-host-ssh"
             self.executable(self.script, original.replace(fragment, ': # ' + fragment.strip()))
             self.assertNotEqual(self.script.read_text(), original)
-            with self.assertRaises(AssertionError):
-                self.private_install_cases()
-            exposed = self.create("--reuse", SSH_TEST_PRIVATE_RELATIVE="config/private file.env",
-                                  SSH_TEST_SECOND_PRIVATE_RELATIVE="config/worktree.env",
-                                  SSH_TEST_PROVISION_PRIVATE="copy")
-            self.assertEqual(exposed.returncode, 91, exposed.stderr)
+            self.private_install_cases(exposes="different clone and worktree selectors")
 
     def test_install_refuses_a_remote_loader_without_selected_path_output(self):
         loader = self.source / ".agents/skills/worktree/scripts/lib/kendex-env.sh"
@@ -3521,6 +3572,7 @@ WORKTREE_SETUP_CMD = 'mkdir -p tmp; SECRET=; if test -f .env.local; then . ./.en
         Every child has a parent deadline. The pipe releases create even when
         an assertion rejects the unlocked control, before scratch is removed.
         """
+        self.install_provider_support(self.script)
         self.fake_npm()
         if not (self.source / "ui/package-lock.json").exists():
             self.seed_source(".gitignore", (self.source / ".gitignore").read_text() + "ui/node_modules/\n")
@@ -3727,17 +3779,23 @@ fi'''))
             with self.subTest(verb=verb, ignore_term=ignore_term):
                 self.stalled_channel_shutdown(verb, ignore_term=ignore_term)
 
-    def test_control_unbounded_shutdown_exceeds_parent_deadline(self):
-        self.assertEqual(self.create().returncode, 0)
+    def test_control_unbounded_shutdown_omits_the_wait_deadline(self):
         original = self.script.read_text()
         rule = 'return self.process.wait(timeout=5)'
         self.assertEqual(original.count(rule), 1)
-        with tempfile.TemporaryDirectory() as control:
-            self.script = Path(control) / "orch/scripts/lane-host-ssh"
-            self.executable(self.script, original.replace(rule, 'return self.process.wait()'))
-            self.assertNotEqual(self.script.read_text(), original)
-            with self.assertRaises(subprocess.TimeoutExpired):
-                self.stalled_channel_shutdown("status", deadline=8)
+        for control in (False, True):
+            with self.subTest(control=control), tempfile.TemporaryFile() as errors:
+                self.script.write_text(original.replace(rule, 'return self.process.wait()') if control else original)
+                lifecycle = runpy.run_path(str(self.script))["LifecycleSession"]
+                session = lifecycle.__new__(lifecycle)
+                session.errors = errors
+                session.process = mock.Mock()
+                session.close()
+                if control:
+                    with self.assertRaises(AssertionError):
+                        session.process.wait.assert_called_once_with(timeout=5)
+                else:
+                    session.process.wait.assert_called_once_with(timeout=5)
 
     def test_truncated_lifecycle_request_performs_no_remote_effect(self):
         """A controller killed mid-write cannot execute a partial request."""
@@ -4015,6 +4073,7 @@ fi'''))
                 self.archive_root_read_refusal(setting)
 
     def test_close_refuses_archives_in_the_controller_linked_worktree(self):
+        self.prepare_controller()
         for args in (("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "controller", "--allow-empty"),
                      ("worktree", "add", "-q", "--detach", str(self.root / "controller-lane"))):
             subprocess.run([self.env["REAL_GIT"], "-C", str(self.root), *args],
