@@ -121,7 +121,9 @@ A joined item the holder has not started goes back to the launch queue with one 
 
 - `not-carried`, `lane-missing`, or `mixed-request` (a request naming anything beside `item`, `repo` and `unjoin`).
 - `paths-unattributed`, naming as `row` a carried row with no `paths`, the item's or another's. No unjoin runs on the holder while that row stands.
-- `blocks-carried`, naming as `blocked` the holder's own item or a carried item whose launch blockers name the item. Hand it back with that item, or wait for the holder to land both.
+- `blocks-carried`, naming as `blocked` the holder's own item or a carried item whose launch blockers name the item. Where `blocked` is a carried item, hand that item back first; where it is the holder's own, wait for the holder to land both.
+
+A staying item's blocker read that cannot finish refuses `launch-blocked-unread`, naming that item, and writes nothing. Retry the unjoin once the tracker read succeeds.
 
 ### A read-only launch
 

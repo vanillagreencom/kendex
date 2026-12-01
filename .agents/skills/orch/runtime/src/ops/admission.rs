@@ -4180,6 +4180,40 @@ mod tests {
             serde_json::from_value(json!({"item": "KEN-H", "remove_paths": ["ui"]})).unwrap();
         let refusal = admit_paths(&path, &mut doc, &release, &env(), &host()).unwrap_err();
         assert_eq!(refusal.key(), "admit-narrow-joined-paths");
+
+        // A release a row's join lifted that the lane's own addition covers,
+        // and an in-scope entry a row added that the lane names, are the
+        // lane's own too: they leave that row, and a row whose lists the
+        // addition does not reach keeps them.
+        let mut lifted = attributed();
+        lifted[0].exclusions = vec!["ui/x.rs".into()];
+        lifted[0].in_scope = vec!["docs/log.md".into()];
+        lifted[1].exclusions = vec!["notes/a.md".into()];
+        lifted[1].in_scope = vec!["docs/other.md".into()];
+        let mut doc = record(lifted);
+        let add = serde_json::from_value(
+            json!({"item": "KEN-H", "paths": ["ui/x.rs"], "in_scope": ["docs/log.md"]}),
+        )
+        .unwrap();
+        let lane = admit_paths(&path, &mut doc, &add, &env(), &host())
+            .unwrap()
+            .lane
+            .unwrap();
+        let lists: Vec<(&[String], &[String])> = lane
+            .carried
+            .iter()
+            .map(|c| (c.exclusions.as_slice(), c.in_scope.as_slice()))
+            .collect();
+        assert_eq!(
+            lists,
+            [
+                (&[][..], &[][..]),
+                (
+                    &["notes/a.md".to_owned()][..],
+                    &["docs/other.md".to_owned()][..]
+                )
+            ]
+        );
     }
 
     /// An unjoin judges every row and every item staying before it writes:
