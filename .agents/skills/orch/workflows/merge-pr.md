@@ -109,6 +109,8 @@ Write every stop comment, review request and notice of this workflow in `[ITEM_D
 
 **The merge's review call.** Every review call in this workflow is [the review call](../references/gates.md#the-review-call).
 
+A `pr-not-open` refusal with `state=CLOSED` on a review call takes [§ 7 Closed pull request](#closed-pull-request).
+
 - Bind `[REVIEW_BASE_CHECKOUT]` by [gates.md § Gate-mode routing](../references/gates.md#gate-mode-routing).
 - Run the call from `[MAIN_REPO_ROOT]`, with `[MARK_READY]` `false`, and its request file in `[ITEM_DIR]`.
 - `[OWNER/REPO]` is the answer of `env -u GH_REPO -u GITHUB_REPOSITORY gh repo view --json nameWithOwner --jq .nameWithOwner` there.
@@ -177,8 +179,7 @@ Where `CHECK.transient` is `true`, route each issue by its prefix before any use
 `CHECK.state` routes first:
 
 - `MERGED`: set `[ALREADY_MERGED]=true`. Run § 4 without § 4.1, then § 5 step 1, which goes straight to step 2.
-- `CLOSED` records `pr-closed-unmerged`.
-  - If this is the lane's final return, follow § 7's closed pull request route.
+- `CLOSED` takes [§ 7 Closed pull request](#closed-pull-request).
 
 `can_merge` routes next:
 
@@ -400,6 +401,12 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - A merge group that cannot pass because a CI input read from the default branch broke takes the recovery route in the review-gate skill's `SKILL.md` § 4. Operations.
 
    **The direct attempt.** Follow [merge-attempt.md § Direct attempt](../references/merge-attempt.md#direct-attempt) for the CI wait on the approved head, its pending bound, the exact-head attempt and its exit routing. Its exit `75` takes [merge-contracts.md § Queue wait](../references/merge-contracts.md#queue-wait).
+
+   Before taking a stop or hand-back from those references, route these closed pull request results to [§ 7 Closed pull request](#closed-pull-request):
+
+   - The direct attempt's readiness read returns `state: CLOSED`, or its CI wait refuses `pr-not-open` with `state=CLOSED`.
+   - The queue wait after either merge route returns `verdict: closed` with `cause: closed_without_merge`, including a repeat in the entry-ahead wait.
+   - The entry-ahead wait's read of this pull request after the entry ahead departs returns `state: CLOSED`.
 
    **Record the merge decision.** After each attempt here or in the arm of [submit-pr.md](submit-pr.md) § 2 step 5, apply [merge-attempt.md § Record the merge decision](../references/merge-attempt.md#record-the-merge-decision) before you route its exit.
 
@@ -726,6 +733,16 @@ Legend: ✅ merged  ⏭️ skipped (user)  ❌ skipped (error)
 - A confirmed merge takes § 5 through step 6 with the skips its route names. A quick change takes [micro.md § 5](micro.md#5-return) for close-out.
 - **Unfinished close-out.** Report the cause and the step left to resume. In a lane, follow [§ Lane mail](../references/skill-rules.md#lane-mail) to end the turn with close-out still owed.
 - When step 6 has confirmed close-out and this is the lane's final return, follow [§ Lane finish](../references/skill-rules.md#lane-finish).
-- A lane ending on `pr-closed-unmerged` follows [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement) before reporting the verdict. Use the lane's item and its own worktree from the managed context, since a closed pull request can reach this return before § 4 binds a merge worktree.
 - A run outside a lane whose issue worktree still stands, with no cause on § 6's worktree line, has not finished.
 - A run that handed back at a verdict other than a merge reports that verdict and ends. It does not resume.
+
+### Closed pull request
+
+Take [Stop routes](../references/merge-contracts.md#stop-routes) and record `pr-closed-unmerged`, gate `merge`, against `[STATE_KEY]` for this PR.
+
+Before a lane's final return for its own PR, bind the inputs to [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement):
+
+- From [start-worktree.md § 5.5](start-worktree.md#55-merge), use the caller's `[ISSUE_ID]` and original `[WORKTREE_PATH]`.
+- On a direct invocation in a lane, take the item from the status file name in the lane brief ([Lane Output](../references/skill-rules.md#lane-output)). Bind the worktree with `.agents/skills/orch/scripts/git-context repo-root .` from the lane's starting checkout.
+
+Require the lane's item to match `[STATE_KEY]`. Use the lane's own checkout even when § 4 did not run. If its path is unreadable, report the cause and leave the sandbox for the overseer's close. With both inputs bound, follow the preservation step before reporting `pr-closed-unmerged` and ending. A run outside the lane, or on a PR for another item, reports the verdict without retiring the lane.
