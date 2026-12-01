@@ -651,7 +651,7 @@ class Forwarder:
                 # held such reach, so it is dropped, never read.
                 with self.outbox.locked() as state:
                     state.pop("probe", None)
-                    state["collection"] = dict(self.reach, at=watch.epoch())
+                    state["collection"] = dict(self.reach, at=watch.epoch(), drain=True)
         return self.events()
 
     def forward(self, path, *, expected_destination=None, expected_mode=None):
@@ -744,6 +744,7 @@ class Forwarder:
                           if entry.get("answer") and kept(entry, watch.epoch())),
                          key=lambda answer: (answer["closed_at"], answer["key"]))
         return {"v": 1, "role": "satellite", "main": self.role.dest, "forward_confirm": self.forward_confirm,
+                "standing": {"forward": True, "drain": reach.get("drain")},
                 "reachable": reach.get("reachable"), "checked_at": iso(reach.get("at")),
                 "cause": "setting-invalid" if self.role.kind == "invalid" else reach.get("cause"),
                 "last_answer": state.get("last_answer"), "requests": requests, "answers": answers}

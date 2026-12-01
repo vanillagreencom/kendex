@@ -60,6 +60,9 @@ Read by section, only for the step that needs it: [Session command](#session-com
 - Use `jarvis-session forward-drain --home HOME` under [Agent reach: Status](agent-reach.md#status).
 - Wait for one forward's answer with `jarvis-session forward-wait --home HOME --key KEY` under [Agent reach: Forward](agent-reach.md#forward).
 - Read `jarvis-session status --home HOME --main` for forwarding status.
+  - The satellite's `standing.forward` reports whether this `jarvis-session` supports standing forward records. `standing.drain` reports support from the package copy that last ran `forward-drain --collection`.
+  - `standing.drain` reads `null` until a collection records support and whenever an older copy replaces that collection without the field. Ordinary `forward` and `forward-drain` calls leave the recorded capability as it is.
+  - Offer Always allow only when both fields are `true`.
 - See [Agent reach: Status](agent-reach.md#status) for the satellite's `forward_confirm` field and kept answers.
 - While the main session is unregistered, a request whose receipt was lost reads `queued` with `overseer-absent`, though the main already holds it. The next delivery or the answer settles it.
 - Stop through `.agents/skills/jarvis/scripts/jarvis-session stop --home HOME`.
