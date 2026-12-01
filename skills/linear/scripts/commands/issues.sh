@@ -1223,7 +1223,7 @@ get_issue_bundle() {
                 project { id name }
                 projectMilestone { id name }
                 cycle { id name number }
-                team { name }
+                team { id name }
                 labels { pageInfo { hasNextPage endCursor } nodes { name } }
                 priority
                 estimate

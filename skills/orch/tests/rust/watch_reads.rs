@@ -3974,7 +3974,8 @@ fn queued_world() -> World {
         "issues get",
         json!({"body": {"id": "KEN-Q", "uuid": "uuid-KEN-Q", "title": "KEN-Q", "state": "Todo", "state_type": "unstarted",
             "description": "Some text.\n**Location**: `src/a.sh`\n", "labels": [], "children": [],
-            "in_pr_bundle": false, "owner_ask": false, "parent_id": "", "blocked_by_launch": []}}),
+            "in_pr_bundle": false, "owner_ask": false, "parent_id": "", "blocked_by_launch": [],
+            "launch_policy": {"blocked_label": "blocked", "verifying": false}}}),
     );
     quiet_github(&mut world);
     world
@@ -4361,7 +4362,8 @@ exec "$here/linear" "$@"
     .unwrap();
     let second_issue = json!({"id": "KEN-A", "uuid": "uuid-KEN-A", "title": "KEN-A", "state": "Todo", "state_type": "unstarted",
         "description": "**Location**: `src/b.sh`\n", "labels": [], "children": [],
-        "in_pr_bundle": false, "owner_ask": false, "parent_id": "KEN-PARENT", "blocked_by_launch": []});
+        "in_pr_bundle": false, "owner_ask": false, "parent_id": "KEN-PARENT", "blocked_by_launch": [],
+        "launch_policy": {"blocked_label": "waiting-outside", "verifying": false}});
     std::fs::write(&second, second_issue.to_string()).unwrap();
     let mut pull = merged_pull(8, "unowned");
     pull["state"] = json!("open");
@@ -4590,6 +4592,24 @@ exec "$here/gh" "$@"
         ]
     );
     assert!(world.linear_calls().is_empty());
+    std::fs::write(
+        &issue,
+        r#"{"state":"OPEN","body":"**Location**: `src/b.sh`","labels":[{"name":"blocked"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1060),
+        [
+            "launch-queue KEN-Q verdict=tracker-quota-held read=team",
+            "launch-queue issue-7 verdict=item-ineligible cause=selection-blocked"
+        ]
+    );
+    assert!(world.linear_calls().is_empty());
+    std::fs::write(
+        &issue,
+        r#"{"state":"OPEN","body":"**Location**: `src/b.sh`","labels":[]}"#,
+    )
+    .unwrap();
     let active = Owned::sleep();
     let mut holder = queue_lane(&world, "KEN-H", "running", Some(&active), &[]);
     holder.as_object_mut().unwrap().remove("touched");
@@ -4738,6 +4758,117 @@ fn a_queued_relaunch_keeps_its_exclusions_until_the_lane_is_done() {
     );
 }
 
+#[test]
+fn queued_relaunch_uses_the_items_team_policy_and_typed_state() {
+    const CASE: &str = "queued_relaunch_uses_the_items_team_policy_and_typed_state";
+    if !isolated_row(CASE) {
+        return;
+    }
+    let mut world = queued_world();
+    std::fs::write(
+        world.dir.path().join("workflow-roles.env"),
+        "LINEAR_TEAM=kendex\nLINEAR_LABEL_BLOCKED=waiting-outside\nLINEAR_STATE_VERIFYING='Post-release check'\n",
+    )
+    .unwrap();
+    // A connected-team item may retain its old identifier after a move.
+    let stopped = queue_lane(&world, "KEN-Q", "stopped", None, &["src/a.sh"]);
+    world.write_fleet(
+        &json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": [stopped]}),
+    );
+    let clock = FakeClock::new();
+    let mut baseline = Baseline::default();
+    let mut body = queue_heartbeat(&world, &[]);
+    let mut issue = world.linear_replies["issues get"].clone();
+    let mut results = Vec::new();
+    for (pass, name, kind, labels, policy, verdict) in [
+        (
+            0,
+            "Todo",
+            "unstarted",
+            &["blocked"][..],
+            Some(json!({"blocked_label": "blocked", "verifying": false})),
+            "item-ineligible cause=selection-blocked",
+        ),
+        (
+            1,
+            "Verifying",
+            "started",
+            &[][..],
+            Some(json!({"blocked_label": "blocked", "verifying": true})),
+            "item-ineligible cause=selection-verifying",
+        ),
+        (
+            2,
+            "Verifying",
+            "unstarted",
+            &[][..],
+            Some(json!({"blocked_label": "blocked", "verifying": false})),
+            "ready",
+        ),
+        (
+            3,
+            "Post-release check",
+            "unstarted",
+            &[][..],
+            Some(json!({"blocked_label": "waiting-outside", "verifying": false})),
+            "ready",
+        ),
+        (
+            4,
+            "Canceled",
+            "canceled",
+            &[][..],
+            Some(Value::Null),
+            "item-ineligible cause=selection-terminal",
+        ),
+        (
+            5,
+            "Todo",
+            "unstarted",
+            &[][..],
+            Some(Value::Null),
+            "touched-unreadable read=item",
+        ),
+        (
+            6,
+            "Todo",
+            "unstarted",
+            &["waiting-outside"][..],
+            None,
+            "item-ineligible cause=selection-blocked",
+        ),
+        (7, "Post-release check", "unstarted", &[][..], None, "ready"),
+    ] {
+        issue["body"]["state"] = json!(name);
+        issue["body"]["state_type"] = json!(kind);
+        issue["body"]["labels"] = json!(labels);
+        match policy {
+            Some(policy) => issue["body"]["launch_policy"] = policy,
+            None => {
+                issue["body"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("launch_policy");
+            }
+        }
+        world.linear("issues get", issue.clone());
+        let actual = queue_lines(
+            &world,
+            &mut body,
+            &mut baseline,
+            &clock,
+            SINCE_EPOCH + 1000 + pass * 240,
+        );
+        let expected = [format!("launch-queue KEN-Q verdict={verdict}")];
+        if actual != expected {
+            results.push(format!(
+                "pass {pass}: {name}/{kind} expected {expected:?}, got {actual:?}"
+            ));
+        }
+    }
+    assert!(results.is_empty(), "{}", results.join("\n"));
+}
+
 /// Check the wider tier over a join's file set before the heartbeat
 /// says it can be joined. Neither verdict widens the holder or sends mail.
 #[test]
@@ -4761,7 +4892,8 @@ fn a_queued_join_checks_the_holders_tier_without_writing() {
         json!({"body": {"id": "KEN-Q", "uuid": "uuid-KEN-Q", "title": "KEN-Q",
             "state": "Todo", "state_type": "unstarted", "description": "Some text.",
             "labels": [], "children": [], "in_pr_bundle": false, "owner_ask": false,
-            "parent_id": "", "blocked_by_launch": []}}),
+            "parent_id": "", "blocked_by_launch": [],
+            "launch_policy": {"blocked_label": "blocked", "verifying": false}}}),
     );
     world.linear(
         "comments list",

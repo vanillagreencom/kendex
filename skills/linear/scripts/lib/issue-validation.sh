@@ -35,6 +35,12 @@ def record_workflow_roles:
 def state_matches_role($expected): .name == $expected.name and .type == $expected.type;
 def issue_matches_role($role):
     record_workflow_roles.states[$role] as $expected | .state | state_matches_role($expected);
+def issue_launch_policy:
+    if workflow_scope != "" and (.team.id // "") == "" then null
+    else record_workflow_roles as $roles |
+        {blocked_label: $roles.labels.blocked,
+         verifying: (.state | state_matches_role($roles.states.verifying))}
+    end;
 '
 
 # Config-only read, or the effective names for an issue from a live read.
