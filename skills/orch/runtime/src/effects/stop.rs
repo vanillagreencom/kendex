@@ -232,6 +232,12 @@ impl Close<'_> {
         matches!(self.ground, Some(CloseGround::NoLanding { .. }))
     }
 
+    fn current_attempt_landed(&self) -> bool {
+        self.cycle
+            .or_else(|| self.lane.extra.get("cycle"))
+            .is_some_and(|cycle| hosted_attempt_landed(self.lane, cycle))
+    }
+
     /// Whether the provider's close takes `--merged`, which lets it cut the
     /// item's archive: only for an item its tracker ended completed, where
     /// the record's cycle carries the merge or `worktree merged` shows the
@@ -248,10 +254,7 @@ impl Close<'_> {
             return false;
         }
         if self.lane.provider_hosted() {
-            return self
-                .cycle
-                .or_else(|| self.lane.extra.get("cycle"))
-                .is_some_and(|cycle| hosted_attempt_landed(self.lane, cycle));
+            return self.current_attempt_landed();
         }
         if record_merged(self.lane) || self.cycle.is_some_and(cycle_merged) {
             return true;
@@ -590,7 +593,17 @@ impl Close<'_> {
                 }
             }
             let merged = self.merged(&operation, &mut observation);
-            match operation.host_close(self.lane, merged)? {
+            let landed = match self.ground {
+                Some(CloseGround::Terminal {
+                    verdict: TerminalVerdict::Completed,
+                    ..
+                }) => self.current_attempt_landed(),
+                Some(CloseGround::Ended { source }) if source == "merged" => {
+                    self.current_attempt_landed()
+                }
+                _ => false,
+            };
+            match operation.host_close(self.lane, merged, landed)? {
                 // The provider's exit 0 is its word that the sandbox ends,
                 // `closed=absent` its word that none stood. A provider may
                 // answer before its teardown shows in its `list`, so no
@@ -899,8 +912,8 @@ fn cycle_merged(cycle: &Value) -> bool {
                 .is_some_and(|m| !m.is_empty()))
 }
 
-/// A hosted row keeps its previous cycle across launches. The archive hint
-/// applies only to a delivery at or after the current attempt began.
+/// A hosted row keeps its previous cycle across launches. A landing counts
+/// for the current attempt at or after that attempt began.
 fn hosted_attempt_landed(lane: &Lane, cycle: &Value) -> bool {
     let started = lane
         .session_since

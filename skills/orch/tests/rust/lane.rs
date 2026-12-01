@@ -3322,9 +3322,9 @@ fn a_stopped_or_parked_record_whose_sandbox_is_gone_closes_on_an_open_item() {
 
 #[test]
 fn a_legacy_close_requires_proof_of_sandbox_absence() {
-    for (list_status, cause) in [
-        ("0", "host-preserve-branch-unsupported"),
-        ("1", "host-preserve-branch-unread"),
+    for (tracker_status, list_status, cause) in [
+        ("completed", "0", "host-preserve-branch-unsupported"),
+        ("started", "1", "host-preserve-branch-unread"),
     ] {
         let mut fleet = Fleet::hosted(4);
         let mut lane = hosted_lane("KEN-1");
@@ -3332,7 +3332,7 @@ fn a_legacy_close_requires_proof_of_sandbox_absence() {
         lane["sandbox"] = json!("standing");
         lane["cycle"] = json!({"pr": 7, "stamps": {"merged": "2026-01-28T15:00:00Z"}});
         fleet.write_lanes(vec![lane]);
-        fleet.plant_tracker("KEN-1", "started");
+        fleet.plant_tracker("KEN-1", tracker_status);
         fleet.answer("LIST", "o/r/KEN-1\tstopped\t-\tlane.example");
         fleet.answer("LIST_STATUS", list_status);
         let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
@@ -4067,7 +4067,7 @@ fn a_merged_hosted_lane_in_verifying_closes_once_after_its_close_out() {
     assert_eq!(fleet.lane("KEN-1")["status"], "done");
     assert_eq!(
         fleet.provider_calls().last().map(String::as_str),
-        Some("close --item KEN-1 --preserve-branch")
+        Some("close --item KEN-1")
     );
 }
 
@@ -4225,8 +4225,16 @@ fn ssh_close_releases_a_landed_tip_without_pushing() {
     let branch = git(&tree, &["branch", "--show-current"]);
     let item_ref = format!("refs/heads/{branch}");
     let head = git(&tree, &["rev-parse", "HEAD"]);
+    git(
+        &host.source(),
+        &["commit", "--allow-empty", "-m", "Advance base"],
+    );
     let base = git(&host.source(), &["rev-parse", "refs/heads/main"]);
-    assert_eq!(head, base);
+    assert_ne!(head, base);
+    git(
+        &host.source(),
+        &["merge-base", "--is-ancestor", &head, &base],
+    );
     assert!(git(&host.source(), &["for-each-ref", &item_ref]).is_empty());
     write_executable(
         &host.source().join(".git/hooks/pre-receive"),

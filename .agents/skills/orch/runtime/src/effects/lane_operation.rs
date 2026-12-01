@@ -915,6 +915,7 @@ impl<'a> LaneOperation<'a> {
         &mut self,
         lane: &Lane,
         merged: bool,
+        landed: bool,
     ) -> Result<std::result::Result<crate::watch::hosted::HostClosed, crate::watch::hosted::Asked>>
     {
         use crate::watch::hosted;
@@ -922,9 +923,9 @@ impl<'a> LaneOperation<'a> {
         let host = hosted::host_of(lane);
         // The close effect reaches this point only after its harness-end
         // proof. A still-running fleet row can be the exit it just judged.
-        // A completed landing for this attempt takes ordinary removal.
+        // A landed close-out for this attempt takes ordinary removal.
         // Other closes check this checkout's tip under provider ownership.
-        let preserve = if !merged
+        let preserve = if !landed
             && !lane.read_only
             && matches!(
                 lane.status,
