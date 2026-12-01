@@ -80,7 +80,7 @@ Narrowing is available to a bounded mailbox lane running the `small` or `standar
 2. After the confirmation, the overseer writes `{"item": "[ITEM_KEY]", "remove_paths": ["[PATH]"]}` with the confirmed names and runs the same `admit` command. It writes the narrowed set under the launch lock. The reply's `result.admitted_paths` is the complete set, or its `refusal.key` names the refusal. Additions take a separate request.
 3. The overseer [sends the lane](oversee-lanes.md#talking-to-a-lane) `Admitted paths: [SET]` using the entire committed JSON object, or sends the refusal to keep the current set. A lane that needs a released path again takes the widening route and its overlap check.
 
-`admit-narrow-joined-paths` refuses a release that would change a carrier's admitted paths while it carries joined items. The record has no path ownership per joined item.
+While a lane carries joined items, a released name passes only where one joined item alone holds every entry it changes. Otherwise `admit-narrow-joined-paths` refuses, its `file` naming the first entry that fails: one the lane's own item holds, one two joined items share, one another joined item holds, such as a file under a folder entry, or any entry while a carried row has no `paths` ([lane-directive.md § A joined launch](lane-directive.md#a-joined-launch)). A released entry leaves its item's row.
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime admit --fleet --request [REQUEST_FILE]

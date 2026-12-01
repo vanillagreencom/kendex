@@ -107,6 +107,24 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
 
 A first launch can join a live lane of the same repository before that lane's review, through a shared path or the launch blockers that lane carries. Across worktrees the holder must be unconfined. The reply's `op` is `joined`. Nothing is launched and no slot is charged. The brief reaches the holder's mailbox, after the holder's widened `Admitted paths:` line where the holder's record renders one ([§ Brief file](#brief-file) item 1), and the holder ships both items. A holder that opened with no admitted set stays unbounded: its record keeps that fact (`unbounded`) through every later join, added path and relaunch, so neither a directive nor a relaunch brief carries the line.
 
+The holder's carried row names the `touched` entries the joined item holds and the holder's own item does not, as `paths`. It also names the holder's releases the item's entries lifted, as `exclusions`, and the `in_scope` entries the item added, as `in_scope`. A row has no `paths` where the join could not tell the holder's own entries from the item's: a row joined before rows named their entries, one joined to a holder whose record kept no `touched` set, or one joined beside such a row. What the running lane later adds through `admit-paths` becomes its own item's and leaves every row.
+
+A joined item the holder has not started goes back to the launch queue with one request:
+
+1. The lane confirms by [mailbox notice](skill-rules.md#lane-mail) that no commit, active dev round or pull request of its holds the item's work.
+2. After the confirmation, the overseer writes `{"item": "[HOLDER_KEY]", "unjoin": "[ITEM_KEY]"}` and runs `orch-runtime admit --fleet --request [REQUEST_FILE]` ([lane-launch.md § Shared files](lane-launch.md#shared-files)).
+3. The runtime removes the item's carried row from the holder's record under the launch lock. So do the entries and `in_scope` entries no other row names, and the lifted releases no other row holds lifted are put back. It tells the holder's mailbox `unjoined item=[ITEM_KEY] holder=[HOLDER_KEY]`, followed by the holder's narrowed `Admitted paths:` line where its record renders one. A send that does not land refuses `unjoin-unsent` and writes nothing.
+4. Where [lane-launch.md § Lane directive](lane-launch.md#lane-directive) step 4 created the item's worktree for the joined launch, remove it: `.agents/skills/worktree/scripts/worktree remove [ITEM_KEY]`. That claim is unused, and its next dispatch's `worktree create` would otherwise exit 75 and skip the item. A refused removal names what holds the worktree: report it.
+5. The queue's read no longer skips the item, so its next launch is judged as a first launch. An item still sharing a path with the holder joins it again.
+
+`admit-unjoin` refuses, writing nothing, with `cause`:
+
+- `not-carried`, `lane-missing`, or `mixed-request` (a request naming anything beside `item`, `repo` and `unjoin`).
+- `paths-unattributed`, naming as `row` a carried row with no `paths`, the item's or another's. No unjoin runs on the holder while that row stands.
+- `blocks-carried`, naming as `blocked` the holder's own item or a carried item whose launch blockers name the item. Where `blocked` is a carried item, hand that item back first; where it is the holder's own, wait for the holder to land both.
+
+A staying item's blocker read that cannot finish refuses `launch-blocked-unread`, naming that item, and writes nothing. Retry the unjoin once the tracker read succeeds.
+
 ### A read-only launch
 
 A request naming `read_only: true` launches a lane that ships no repository change. Name it for a lane whose brief changes no repository file, such as a plan or a tracker-comment lane.

@@ -362,7 +362,7 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `touched_excluded` | The optional array of releases after narrowing. |
 | `in_scope` | Append-only paths left out of the overlap judgement. |
 | `unbounded` | `true` where a widening kept the lane's original lack of a path bound. |
-| `carried` | `{item, tracker, repo, at}` per item the admission joined to this lane. |
+| `carried` | `{item, tracker, repo, at, paths, exclusions, in_scope}` per item the admission joined to this lane. `paths` names the `touched` entries that item holds and the lane's own item does not. A row has none where the join could not tell them apart: one joined before rows named them, to a lane whose record kept no `touched` set, or beside such a row. `exclusions` names the lane's releases its entries lifted, and `in_scope` the `in_scope` entries it added. |
 | `obligation` | `{repo, item, parent_repo, parent_item}`, the item's original lineage. |
 | `tier`, `tier_inputs` | The tier the first launch's brief states, and `{estimate, delta, paths}`. |
 | `refresh`, `desktop`, `read_only` | `refresh` is `true` on a refresh lane. `desktop` is `true` where the overseer granted the owner's live display. `read_only` is `true` on a lane that changes no repository file. |

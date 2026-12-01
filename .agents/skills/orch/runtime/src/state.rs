@@ -648,6 +648,34 @@ pub struct Carried {
     pub repo: Option<String>,
     /// When the join was recorded.
     pub at: String,
+    /// The entries of the lane's `touched` set this item holds and the
+    /// lane's own item does not: an entry no carried row names is the
+    /// lane's own. `None` where the join could not tell the lane's own
+    /// entries from the item's: a row joined before rows named their
+    /// entries, or one joined to a lane whose record kept no `touched` set.
+    /// Such a row leaves every entry's holder unknown ([`Carried::holds`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    /// The lane's releases (`touched_excluded`) this item's entries cover,
+    /// which its join lifted: an unjoin restores each one no other row and
+    /// not the lane's own item still needs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusions: Vec<String>,
+    /// The `in_scope` entries this join added that the lane's own item did
+    /// not name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_scope: Vec<String>,
+}
+
+impl Carried {
+    /// Whether the row holds `entry`, as the set records it: `None` where
+    /// the row names no entries, so its holding is unknown and every
+    /// judgement over the lane's holders refuses rather than reads it empty.
+    pub fn holds(&self, entry: &str) -> Option<bool> {
+        self.paths
+            .as_ref()
+            .map(|paths| paths.iter().any(|p| p == entry))
+    }
 }
 
 /// The bounded path set a narrowed lane forwards to its dev rounds.
