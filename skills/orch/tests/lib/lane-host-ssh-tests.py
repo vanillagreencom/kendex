@@ -77,6 +77,7 @@ class SshHostTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        cls._runtime_env = os.environ.copy()
         cls._transport_inputs = None
         cls._source_inputs = None
         cls._controller_inputs = None
@@ -308,7 +309,8 @@ exec git "$@"
         for args in (("init", "-q"), ("config", "gc.auto", "0"),
                      ("config", "maintenance.auto", "false"), ("add", "."),
                      ("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "seed")):
-            subprocess.run([self.env["REAL_GIT"], "-C", str(source), *args], check=True, capture_output=True)
+            subprocess.run([self.env["REAL_GIT"], "-C", str(source), *args],
+                           env=self.git_env, check=True, capture_output=True)
         (source / ".env.local").write_bytes(b"SECRET=private-fixture\n")
         # A source checkout can still hold the retired Linear store; a clone never receives it.
         retired = source / ".cache/linear"
@@ -982,7 +984,7 @@ signal.sigwait({signal.SIGTERM})
                 ["bash", "-c", 'refuse() { printf "%s\\n" "$*" >&2; exit 1; }; . "$1" && cache=$(agent_runtime_cache) '
                  '&& key=$(agent_runtime_key "$2") && printf "%s/bin/agent-runtime-%s" "$cache" "$key"',
                  "key", str(runtime / "scripts/lib/key.sh"), str(runtime / "runtime")],
-                capture_output=True, text=True, check=True)
+                env=cls._runtime_env, capture_output=True, text=True, check=True)
             cls._agent_runtime_binary = Path(found.stdout)
         return cls._agent_runtime_binary
 
@@ -995,7 +997,7 @@ signal.sigwait({signal.SIGTERM})
                 ["bash", "-c", 'refuse() { printf "%s\\n" "$*" >&2; exit 1; }; . "$1" && cache=$(agent_runtime_cache) '
                  '&& key=$(agent_runtime_key "$2") && printf "%s/bin/orch-runtime-%s" "$cache" "$key"',
                  "key", str(PACKAGE.parent / "agent-runtime/scripts/lib/key.sh"), str(PACKAGE / "runtime")],
-                capture_output=True, text=True, check=True)
+                env=cls._runtime_env, capture_output=True, text=True, check=True)
             cls._runtime_binary = Path(found.stdout)
         return cls._runtime_binary
 
