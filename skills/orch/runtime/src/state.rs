@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_runtime::controller::Overseer;
-use agent_runtime::intent::{Intent, LaunchIdentity, Notice};
+use agent_runtime::intent::{Intent, LaunchIdentity, Notice, Phase};
 use agent_runtime::record::{self, Document, FLEET_FILE_NAME, field};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1032,6 +1032,16 @@ pub const STANDING: &str = "standing";
 
 pub(crate) const HOST_START: &str = "host-start";
 pub(crate) const HOST_CREATE: &str = "host-create";
+pub(crate) const HOST_EXEC: &str = "host-exec";
+
+/// A hosted launch records these phases only after the provider handed off
+/// its sandbox. The phase survives even if reconciliation replaces the
+/// launcher's observation.
+pub(crate) fn hosted_handoff(phase: &Phase) -> bool {
+    phase.opened().is_some()
+        || matches!(phase, Phase::Opening { .. })
+        || matches!(phase, Phase::Preparing { step, .. } if step == HOST_EXEC)
+}
 
 /// The lane field `true` on a hosted record whose first launch's create the
 /// provider acknowledged, a launch that then failed before it asked for its

@@ -2798,17 +2798,20 @@ pub(super) fn record_launch_outcome(
                 .launch
                 .as_ref()
                 .is_some_and(|l| occupancy::identity_of(l).is_none());
-            // A create after a park may leave a replacement even when its
-            // reply refuses or never comes back. A superseded start may
-            // have brought the parked sandbox up. Charge either until close
-            // can judge it, so the previous park cannot authorize removal.
+            // A handoff phase, a create after a park, or a superseded
+            // start leaves a sandbox that close must judge anew. The
+            // phase survives both reconciliation and supersession.
             let post_park_sandbox = current.parked_last()
-                && matches!(&intent.phase, Some(Phase::Preparing { step, .. })
-                if step == state::HOST_CREATE
-                    || (step == state::HOST_START
-                        && r.observation.as_ref().is_some_and(|o| {
-                            o.get("preparing").is_some_and(Value::is_object)
-                        })));
+                && current.mail_host().is_some_and(|host| !host.is_empty())
+                && intent.phase.as_ref().is_some_and(|phase| {
+                    state::hosted_handoff(phase)
+                        || matches!(phase, Phase::Preparing { step, .. }
+                        if step == state::HOST_CREATE
+                            || (step == state::HOST_START
+                                && r.observation.as_ref().is_some_and(|o| {
+                                    o.get("preparing").is_some_and(Value::is_object)
+                                })))
+                });
             // The checkout a hosted launch's preparation wrote as its root
             // is a placeholder until the host confirms one. A first launch
             // whose create the provider acknowledged, failed before it

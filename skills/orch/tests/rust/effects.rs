@@ -9301,7 +9301,6 @@ fn a_parked_relaunch_cannot_use_the_old_mail_read_to_close_a_replacement() {
             None,
             Some("host-start-unknown"),
         ),
-        ("refused start", json!({"exit": 1}), None, None),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
@@ -9365,19 +9364,6 @@ fn a_parked_relaunch_cannot_use_the_old_mail_read_to_close_a_replacement() {
         let closed = reply(&world.runner.op_fleet(&request));
         let verbs = world.verbs();
         let after_close = &verbs[before_close..];
-        if case == "refused start" {
-            assert_eq!(closed["result"]["word"], "closed", "{case}: {closed}");
-            assert!(
-                !after_close.iter().any(|v| v.starts_with("ownership ")),
-                "{case}: {after_close:?}"
-            );
-            assert_eq!(
-                after_close.last().map(String::as_str),
-                Some(ordinary),
-                "{case}: {after_close:?}"
-            );
-            continue;
-        }
         assert_ne!(
             world.runner.fleet()["lanes"][0]["status"],
             "done",
@@ -9428,6 +9414,133 @@ fn a_parked_relaunch_cannot_use_the_old_mail_read_to_close_a_replacement() {
             .map(String::as_str)
             .collect();
         assert_eq!(teardown, [guarded], "{case}: {verbs:?}");
+    }
+}
+
+#[test]
+fn a_parked_detached_relaunch_keeps_ownership_evidence_after_dispatch() {
+    for start_refused in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let world = HostedLaunch::new(
+            &server,
+            dir.path(),
+            json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"}),
+        );
+        seed_parked_hosted_lane(&world);
+        let mut fleet = world.runner.fleet();
+        fleet["lanes"][0]["viewer"] = json!(true);
+        world.runner.write_fleet(&fleet);
+        let caps = DETACHED_CAPABILITIES
+            .trim_end()
+            .replace("park=none", "park=verb");
+        let start = if start_refused {
+            json!({"exit": 1, "stderr": "start-refused item=KEN-H\n"})
+        } else {
+            json!({"stdout": "sandbox-started item=KEN-H\n"})
+        };
+        let first_status = if start_refused {
+            "exited\n"
+        } else {
+            "running\n"
+        };
+        let account = world.runner.state_dir().display();
+        let create = format!(
+            "create --item KEN-H --repo o/r --harness claude --account {account} --relaunch --admission"
+        );
+        let admit = "admit --item KEN-H --proof sandbox-a.4";
+        let ordinary = "close --item KEN-H --preserve-branch";
+        world.plant_detached("exec true", json!({
+            "capabilities": {"stdout": format!("{caps}\tadmission=verb\tpreserve-branch=verb\n")},
+            "start --item KEN-H": start,
+            &create: {"stdout": format!(
+                "ssh-target=lane.example\tpath={}\tremote-prefix=exec true\tproof=sandbox-a.4\n",
+                world.host()
+            )},
+            admit: {"stdout": "admit item=KEN-H proof=sandbox-a.5\n"},
+            "status --item KEN-H --harness claude#1": {"stdout": first_status},
+            "status --item KEN-H --harness claude": {"stdout": "exited\n"},
+            "capture --item KEN-H": {"exit": 1},
+            "stop --item KEN-H --harness claude": {"exit": 255},
+            "list": {"stdout": "o/r/KEN-H\tstopped\t-\told-sandbox\n"},
+            "ownership --item KEN-H": {
+                "stdout": "ownership item=KEN-H repo=o/r proof=sandbox-a.5 handed=yes started=yes since=2026-12-01T11:00:00Z\n"
+            },
+            ordinary: {"stdout": "preserved=absent\nkept=none\n"},
+        }));
+        let launch = effect_report(&world.runner.op_fleet(&world.request()));
+        let before_close = world.verbs();
+        assert_eq!(before_close.contains(&create), !start_refused, "{launch}");
+        assert_eq!(
+            before_close.iter().any(|verb| verb == admit),
+            !start_refused,
+            "{launch}"
+        );
+        if start_refused {
+            assert_eq!(launch["intent"]["outcome"], "failed", "{launch}");
+        } else {
+            assert_eq!(launch["intent"]["outcome"], "unconfirmed", "{launch}");
+            let observed = &launch["intent"]["observation"];
+            assert_eq!(observed["note"], "host-exec-unknown", "{launch}");
+            let cause = observed["cause"].as_str().unwrap();
+            assert!(cause.starts_with("host-capture-failed "), "{launch}");
+            assert!(cause.contains("stop-unanswered"), "{launch}");
+            let ssh = std::fs::read_to_string(world.tools.join("ssh.log")).unwrap();
+            assert_eq!(
+                ssh.matches(" -- lane.example exec true ").count(),
+                1,
+                "{ssh}"
+            );
+            let reconciled = world.runner.reconcile_one();
+            assert_eq!(
+                reconciled["intent"]["phase"]["step"], "host-exec",
+                "{reconciled}"
+            );
+            assert_eq!(
+                reconciled["intent"]["outcome"], "unconfirmed",
+                "{reconciled}"
+            );
+        }
+        let close = reply(
+            &world
+                .runner
+                .op_fleet(&json!({"op": "close-lane", "item": "KEN-H"})),
+        );
+        let verbs = world.verbs();
+        let after_close = &verbs[before_close.len()..];
+        if start_refused {
+            assert_eq!(close["result"]["word"], "closed", "{close}");
+            assert!(
+                !after_close
+                    .iter()
+                    .any(|verb| verb.starts_with("ownership ")),
+                "{verbs:?}"
+            );
+            assert_eq!(
+                after_close.last().map(String::as_str),
+                Some(ordinary),
+                "{verbs:?}"
+            );
+        } else {
+            assert_eq!(close["result"]["word"], "unconfirmed", "{close}");
+            assert_eq!(close["result"]["observation"]["mail"], "unread", "{close}");
+            assert_eq!(
+                close["result"]["observation"]["cause"],
+                "mail-read-failed root-pending host-ownership-unproved",
+                "{close}"
+            );
+            assert_eq!(world.runner.fleet()["lanes"][0]["status"], "stopped");
+            assert!(
+                after_close
+                    .iter()
+                    .any(|verb| verb == "ownership --item KEN-H"),
+                "{verbs:?}"
+            );
+            assert!(
+                !after_close.iter().any(|verb| verb.starts_with("close ")),
+                "{verbs:?}"
+            );
+        }
     }
 }
 

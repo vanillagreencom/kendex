@@ -34,7 +34,8 @@ use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
 use crate::settings::{LaneOutput, Settings};
 use crate::state::{
-    self, HARNESS_UNSTARTED, HOST_CREATE, HOST_START, Lane, LaneMembers, SANDBOX, STANDING,
+    self, HARNESS_UNSTARTED, HOST_CREATE, HOST_EXEC, HOST_START, Lane, LaneMembers, SANDBOX,
+    STANDING,
 };
 use crate::watch::hosted::{self, Launch, PaneKind, ParkKind};
 use agent_runtime::effects::prepare::{
@@ -2406,7 +2407,6 @@ const CLOUD_CREATE_UNKNOWN: &str = "cloud-create-unknown";
 
 /// The preparation steps a launch records before asking, each read as
 /// `<step>-unknown` where its answer is lost.
-const HOST_EXEC: &str = "host-exec";
 const WORKTREE_CREATE: &str = "worktree-create";
 const WORKTREE_PUSH: &str = "worktree-push";
 
@@ -2669,14 +2669,12 @@ fn marker_reading(lane: &Lane) -> Option<Value> {
 /// supersede.
 ///
 /// A hosted lane's launch past its preparation had its sandbox created:
-/// whatever the reconcile reads of its window, the sandbox stands, which
-/// its outcome carries for the record.
+/// its sandbox stands at the detached exec or window phase, whatever the
+/// reconcile reads of the harness.
 pub(super) fn reconcile_launch(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
     let (lane, _) = lane_for_intent(run.engine.path, &intent.id)?;
     let created = matches!(surface_of(lane.host.as_deref()), Surface::Hosted(_))
-        && intent.phase.as_ref().is_some_and(|phase| {
-            phase.opened().is_some() || matches!(phase, Phase::Opening { .. })
-        });
+        && intent.phase.as_ref().is_some_and(state::hosted_handoff);
     let mut outcome = reconcile_window(run, intent)?;
     if created {
         outcome.annotate(SANDBOX, json!(STANDING));
