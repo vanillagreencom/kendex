@@ -113,7 +113,18 @@ pub fn hosted_pi(read: Read, root: Option<&PiRoot>, worktree: &str) -> Result<()
     let Some(root) = root else {
         return pi(read, ".pi/agent", worktree, Location::Hosted);
     };
-    let through = |path: &str| read(&root.readable(path));
+    // A failed read names the path the provider was asked for, which the
+    // refusal's `file=`, Pi's own path, does not.
+    let through = |path: &str| {
+        let held = root.readable(path);
+        read(&held).map_err(|cause| {
+            if held == path {
+                cause
+            } else {
+                format!("read={held} {cause}")
+            }
+        })
+    };
     pi(&through, root.home, worktree, Location::Hosted)
 }
 
@@ -1060,6 +1071,13 @@ mod tests {
                 )),
             ),
             (
+                "an-unreadable-settings-file-names-the-path-read",
+                vec![f(&read_user, Err("denied"))],
+                Err(format!(
+                    "pi-settings-unreadable file={home}/settings.json cause=read={read_user} denied"
+                )),
+            ),
+            (
                 "a-missing-wake-names-the-home-pi-runs-from",
                 with(vec![f(&read_user, Ok(off))], carrier(&held, NO_WAKE, SENDS)),
                 Err(format!(
@@ -1074,8 +1092,7 @@ mod tests {
                     &|path| planted(&files, path),
                     PiRoot::hosted(Some(read_root), Some(home)).as_ref(),
                     "/wt"
-                )
-                .map_err(cause_free),
+                ),
                 want,
                 "{name}"
             );
