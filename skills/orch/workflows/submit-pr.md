@@ -329,6 +329,17 @@ Record whether `autoMergeRequest` is set.
 
 3. **Build the PR body** by [publication.md § PR body](../references/publication.md#pr-body). Bind the file's path as `BODY_FILE`.
 
+   The agent running this workflow then checks `BODY_FILE` against the branch diff, on every body it builds here, before step 4 publishes it:
+
+   ```bash
+   .agents/skills/orch/scripts/resolve-base-branch "[WORKTREE_PATH]"
+   git -C "[WORKTREE_PATH]" diff "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]"...HEAD
+   ```
+
+   - Each behaviour change the body states, and each part it calls unchanged, matches that diff, under the claim rule of [reviewer SKILL.md § Ethos](../../reviewer/SKILL.md#ethos).
+   - Correct or remove each sentence that does not match, in `BODY_FILE`.
+   - A failed read stops this pass: never publish a body that went unchecked.
+
 4. **Create or update the pull request.**
 
    - Never defer, queue or gate CI behind bot review activity.
