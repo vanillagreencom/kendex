@@ -10,5 +10,8 @@
     "typebox": "*",
     "typescript": "^5.9.3",
     "youtube-transcript-plus": "^2.0.1"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.0"
   }
 }
