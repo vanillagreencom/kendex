@@ -25,8 +25,8 @@ RESOLVE='orch-runtime validate entry --resolve-mode --worktree [WT_PATH]'
 SKIP='orch-runtime validate entry --restack-check --worktree [WT_PATH] --base origin/[BASE_BRANCH]'
 RANGE='orch-runtime validate entry --worktree [WT_PATH] --validate-mode range --base origin/[BASE_BRANCH]'
 RECORD='orch-runtime validate entry --record --run-dir [RUN_DIR]'
-HEAD_READ='git -C [WT_PATH] rev-parse HEAD'
-LIVE='^[[:space:]]*(\\[MAIN_REPO_ROOT\\]/|git -C \\[WT_PATH\\] )'
+HEAD_READ='.result.attempt | select(.outcome'
+LIVE='^[[:space:]]*(\\[MAIN_REPO_ROOT\\]/|jq -er )'
 
 # command_at DOC NEEDLE — `LINE<tab>COMMAND` for the first live command line
 # holding NEEDLE, or nothing.
@@ -88,6 +88,7 @@ live() {
   line="${line//\[WT_PATH\]/$3}"
   line="${line//\[BASE_BRANCH\]/$4}"
   line="${line//\[RUN_DIR\]/$5}"
+  line="${line//\[PUSH_REPLY\]/$5}"
   line="${line//\[ISSUE\]/KEN-1}"
   [[ "$2" != "$RANGE" ]] || line="$line --poll 1"
   (cd "$3" && env -u DEV_VALIDATE_CMD -u DEV_VALIDATE_RANGE_CMD -u DEV_VALIDATE_BASE \
@@ -128,7 +129,39 @@ state_read() {
 fixture_failed() { echo "merge-pr-restack-wiring: fixture=failed step=$1" >&2; exit 1; }
 
 NETWORK_PUSH="$TMP_ROOT/network-push"
-printf '#!/bin/sh\nexit 0\n' > "$NETWORK_PUSH"
+cat > "$NETWORK_PUSH" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == push ]]
+wt="$2"
+shift 2
+receipt=
+while [[ $# -gt 0 ]]; do
+  [[ "$1" == --record-attempt && $# -ge 2 && -z "$receipt" ]] || exit 2
+  receipt="$2"
+  shift 2
+done
+[[ -n "$receipt" ]]
+if [[ "${NETWORK_PUSH_REWRITE:-}" == 1 ]]; then
+  printf 'push\n' >> "$wt/tmp/network-pushes"
+  old="$(git -C "$wt" rev-parse HEAD)"
+  git -C "$wt" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m push-rewrite
+  new="$(git -C "$wt" rev-parse HEAD)"
+  map="$(git -C "$wt" rev-parse --path-format=absolute --git-path kendex-rebase-map)"
+  printf 'rebase-hop:\nrebase-map: %s %s\n' "$old" "$new" > "$map"
+fi
+origin="$wt/tmp/fixture-origin.git"
+if [[ ! -d "$origin" ]]; then
+  git init -q --bare "$origin"
+  git -C "$origin" config gc.auto 0
+  git -C "$origin" config maintenance.auto false
+fi
+head="$(git -C "$wt" rev-parse HEAD)"
+ref="$(git -C "$wt" symbolic-ref HEAD)"
+jq -cn --arg head "$head" --arg ref "$ref" --arg origin "$origin" --argjson publisher "$$" \
+  '{version:1,phase:"sending",publisher:$publisher,repositories:[$origin],observations:[],ref:$ref,head:$head,lease:null,before:""}' > "$receipt"
+git -C "$wt" push -q "$origin" "$head:$ref"
+SH
 chmod +x "$NETWORK_PUSH"
 
 # Step 2's live-round request over a fix round whose record stands with no
@@ -170,33 +203,21 @@ op_live "$RESTACK_DOC" restack-push "$WT" "$RUN_DIR" > "$TMP_ROOT/push.out" || f
 assert_eq "$(state_read "$WT" /stages '.result.value | map({kind,reason,run_dir})')" \
   "[{\"kind\":\"validate\",\"reason\":\"restack\",\"run_dir\":\"$RUN_DIR\"}]" \
   'the document push records its actual range run as the restack stage'
-# head_check DOC — `same` when DOC's step-3 head read, run in the fixture,
+# head_check DOC REPLY — `same` when the document's publication reply reader
 # prints the head= of the range run's record; `differs` otherwise.
 head_check() {
   local now
-  now="$(live "$1" "$HEAD_READ" "$WT" - -)" || fixture_failed head-read
+  now="$(live "$1" "$HEAD_READ" "$WT" - "$2")" || fixture_failed head-read
   [[ -n "$RECORDED_HEAD" && "$now" == "$RECORDED_HEAD" ]] && echo same || echo differs
 }
 
-assert_eq "$(head_check "$RESTACK_DOC")" "same" \
-  "step 3's head read prints the head= the range run recorded"
+assert_eq "$(head_check "$RESTACK_DOC" "$TMP_ROOT/push.out")" "same" \
+  "step 3's publication reply names the head the range run recorded"
 echo '=== a push-time rewrite records both real range runs without another push ==='
-cat > "$NETWORK_PUSH" <<'SH'
-#!/usr/bin/env bash
-set -euo pipefail
-wt="$2"
-printf 'push\n' >> "$wt/tmp/network-pushes"
-old="$(git -C "$wt" rev-parse HEAD)"
-git -C "$wt" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m push-rewrite
-new="$(git -C "$wt" rev-parse HEAD)"
-map="$(git -C "$wt" rev-parse --git-path kendex-rebase-map)"
-[[ "$map" == /* ]] || map="$wt/$map"
-printf 'rebase-hop:\nrebase-map: %s %s\n' "$old" "$new" > "$map"
-SH
 "$RUNTIME" --state-dir "$WT/tmp" state set --item KEN-1 /stages '[]' /validate_rounds '[]' >/dev/null
 printf 'rebase-hop:\nrebase-map: %s %s\n' "$(git -C "$WT" rev-parse HEAD~1)" "$RECORDED_HEAD" > "$MAP_FILE"
-op_live "$RESTACK_DOC" restack-push "$WT" "$RUN_DIR" > "$TMP_ROOT/rewrite-push.out" || fixture_failed rewrite-push
-assert_eq "$(head_check "$RESTACK_DOC")" differs 'the document head check detects the head rewritten during the push'
+NETWORK_PUSH_REWRITE=1 op_live "$RESTACK_DOC" restack-push "$WT" "$RUN_DIR" > "$TMP_ROOT/rewrite-push.out" || fixture_failed rewrite-push
+assert_eq "$(head_check "$RESTACK_DOC" "$TMP_ROOT/rewrite-push.out")" differs 'the document head check detects the head rewritten during the push'
 assert_eq "$(state_read "$WT" /stages '.result.value | map(.run_dir)')" \
   "[\"$RUN_DIR\"]" 'the first run is recorded against its pre-push head'
 OUT="$(live "$RESTACK_DOC" "$RANGE" "$WT" "$BASE" -)" || true
@@ -204,7 +225,7 @@ assert_eq "$(sed -n 's/^state=done .*\(validate=[A-Za-z-]*\).*$/\1/p' <<<"$OUT")
 POST_RUN_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$OUT")"
 POST_LINE="$(live "$RESTACK_DOC" "$RECORD" "$WT" "$BASE" "$POST_RUN_DIR")" || fixture_failed post-record-read
 RECORDED_HEAD="$(sed -n 's/^.* head=\([^ ]*\) .*$/\1/p' <<<"$POST_LINE")"
-assert_eq "$(head_check "$RESTACK_DOC")" same 'the second record read binds the current pushed head'
+assert_eq "$(head_check "$RESTACK_DOC" "$TMP_ROOT/rewrite-push.out")" same 'the second record read binds the current pushed head'
 printf 'rebase-unmapped: %s\n' "$RECORDED_HEAD" > "$MAP_FILE"
 op_live "$RESTACK_DOC" restack-stage "$WT" "$POST_RUN_DIR" > "$TMP_ROOT/post-record.out" || fixture_failed post-record
 assert_eq "$(state_read "$WT" /stages '.result.value | map(.run_dir)')" \
@@ -429,12 +450,15 @@ echo '=== step 3 proof: the block prints the reader reply and holds a missing an
 # submission's steps the submit workflow names, which push first; prints the
 # block's output, then merge-admitted where it exits 0.
 merge_proof() {
-  local block doc="$1" wt="$2" first=0 last=9 range
+  local block doc="$1" wt="$2" first=0 last=9 range published
   if [[ "${3:-merge}" == submit ]]; then
     range="$(sed -n '/worktree-push-base-conflict/ {s/.*steps \([0-9]\)-\([0-9]\).*/\1 \2/p;}' "$SUBMIT_DOC" | head -n 1)"
     [[ "$range" =~ ^[0-9]\ [0-9]$ ]] || return 2
     read -r first last <<<"$range"
-    op_live "$doc" restack-push "$wt" - > /dev/null || return $?
+    op_live "$doc" restack-push "$wt" - > "$TMP_ROOT/submit-push.out" || return $?
+    published="$(live "$doc" "$HEAD_READ" "$wt" - "$TMP_ROOT/submit-push.out")" || return $?
+  else
+    published="$(git -C "$wt" rev-parse HEAD)" || return $?
   fi
   block="$(awk -v first="$first" -v last="$last" '
     /^[0-9]+\. / {step=$1+0}
@@ -445,7 +469,7 @@ merge_proof() {
   [[ -n "$block" ]] || return 2
   block="${block//.agents\/skills\/orch\/scripts\//$REPO_ROOT/skills/orch/scripts/}"
   block="${block//\[STATE_KEY\]/KEN-1}"
-  block="${block//\[PREPARED_HEAD\]/$(git -C "$wt" rev-parse HEAD)}"
+  block="${block//\[PREPARED_HEAD\]/$published}"
   block="${block//\[WORKTREE_PATH\]/$wt}"
   block="${block//\[BASE_BRANCH\]/main}"
   (cd "$wt" && env -u ORCH_STATE_DIR -u DEV_VALIDATE_CI_CONTEXT -u DEV_VALIDATE_SELECTION_CMD \
@@ -468,7 +492,6 @@ record_skip() {
     fixture_failed proof-skip-request
   "$RUNTIME" --state-dir "$1/tmp" op --item KEN-1 --request-json "$request" >/dev/null || fixture_failed proof-skip-write
 }
-printf '#!/bin/sh\nexit 0\n' > "$NETWORK_PUSH"
 PROOF_WT="$TMP_ROOT/proof"
 git init -q -b ken-1 "$PROOF_WT"
 git -C "$PROOF_WT" config gc.auto 0
