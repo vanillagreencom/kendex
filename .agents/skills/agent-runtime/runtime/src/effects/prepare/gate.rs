@@ -76,12 +76,18 @@ pub fn local(harness: Harness, home: Option<&Path>, worktree: &Path) -> Result<(
     };
     match harness {
         Harness::Claude | Harness::Codex => Ok(()),
-        Harness::Pi => pi(
-            &read_local,
-            &home.display().to_string(),
-            &worktree.display().to_string(),
-            Location::Local,
-        ),
+        Harness::Pi => {
+            let home = home.display().to_string();
+            pi(
+                &read_local,
+                &PiRoot {
+                    read: &home,
+                    home: &home,
+                },
+                &worktree.display().to_string(),
+                Location::Local,
+            )
+        }
         Harness::Copilot => copilot_hooks(home, worktree),
     }
 }
@@ -107,15 +113,53 @@ pub fn hosted_copilot(read: Read, home: &str, worktree: &str) -> Result<(), Stri
 }
 
 /// A hosted Pi lane's rules on its host's files once `create` made the
-/// worktree, each file read by `read` on the host: Pi's root the provider
-/// named, else its default under the host's home.
-pub fn hosted_pi(read: Read, pi_root: Option<&str>, worktree: &str) -> Result<(), String> {
+/// worktree, each file read by `read` on the host. `pi_root` is the root the
+/// provider names for reading Pi's files, `pi_home` the root Pi starts from;
+/// each absent one is the other, and with neither Pi runs from its default
+/// under the host's home (`schemas/lane-host.md`, `create`).
+pub fn hosted_pi(
+    read: Read,
+    pi_root: Option<&str>,
+    pi_home: Option<&str>,
+    worktree: &str,
+) -> Result<(), String> {
+    let home = pi_home.or(pi_root).unwrap_or(".pi/agent");
     pi(
         read,
-        pi_root.unwrap_or(".pi/agent"),
+        &PiRoot {
+            read: pi_root.unwrap_or(home),
+            home,
+        },
         worktree,
         Location::Hosted,
     )
+}
+
+/// Pi's root as the lane's Pi starts from it, and where its files are read.
+/// A confined provider names an in-root read path for a home it cannot
+/// serve. Pi resolves every package place and absolute selection pattern
+/// against the home it runs from, a `pi config --local` override among
+/// them, so those are matched against `home`, and only reads go to `read`.
+struct PiRoot<'a> {
+    read: &'a str,
+    home: &'a str,
+}
+
+impl PiRoot<'_> {
+    /// Where the file at `path` under Pi's home is read; a path outside
+    /// that home, the worktree's among them, is read where it names.
+    fn readable(&self, path: &str) -> String {
+        if self.read == self.home {
+            return path.to_owned();
+        }
+        let path = lexical(path);
+        match path.strip_prefix(&lexical(self.home)) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                format!("{}{rest}", self.read)
+            }
+            Some(_) | None => path,
+        }
+    }
 }
 
 fn read_local(path: &str) -> Result<Option<String>, String> {
@@ -134,8 +178,8 @@ fn read_local(path: &str) -> Result<Option<String>, String> {
 /// `context_window` on the hook payloads, its manifest lists the lane mail
 /// wake, and the entry's saved selection, as a project amendment of the
 /// user's entry leaves it, loads the wake.
-fn pi(read: Read, root: &str, worktree: &str, location: Location) -> Result<(), String> {
-    let user = format!("{root}/settings.json");
+fn pi(read: Read, root: &PiRoot, worktree: &str, location: Location) -> Result<(), String> {
+    let user = format!("{}/settings.json", root.home);
     let project = format!("{worktree}/.pi/settings.json");
     let parsed = |file: &str| -> Result<Option<Value>, String> {
         let unreadable =
@@ -147,7 +191,7 @@ fn pi(read: Read, root: &str, worktree: &str, location: Location) -> Result<(), 
             .map(Some)
             .map_err(|e| unreadable(e.to_string()))
     };
-    let user_doc = parsed(&user)?;
+    let user_doc = parsed(&root.readable(&user))?;
     let project_doc = parsed(&project)?;
     let enabled = |doc: &Option<Value>| {
         doc.as_ref()
@@ -181,10 +225,11 @@ fn pi(read: Read, root: &str, worktree: &str, location: Location) -> Result<(), 
         let fetch = |file: String| {
             read(&file).map_err(|cause| format!("pi-carrier-unreadable file={file} cause={cause}"))
         };
-        let Some(manifest) = fetch(format!("{}/package.json", install.path))? else {
+        let held = root.readable(&install.path);
+        let Some(manifest) = fetch(format!("{held}/package.json"))? else {
             continue;
         };
-        let sends = fetch(format!("{}/extensions/vocab.ts", install.path))?
+        let sends = fetch(format!("{held}/extensions/vocab.ts"))?
             .is_some_and(|text| text.contains("context_window"));
         if !sends {
             return Err(no_window);
@@ -941,13 +986,13 @@ mod tests {
         ];
         for (name, files, want) in rows {
             let files: BTreeMap<String, Result<&str, &str>> = files.into_iter().collect();
-            let read = |path: &str| match files.get(path) {
-                Some(Ok(text)) => Ok(Some((*text).to_owned())),
-                Some(Err(cause)) => Err((*cause).to_owned()),
-                None => Ok(None),
+            let root = PiRoot {
+                read: "/root",
+                home: "/root",
             };
             assert_eq!(
-                pi(&read, "/root", "/wt", Location::Local).map_err(cause_free),
+                pi(&|path| planted(&files, path), &root, "/wt", Location::Local)
+                    .map_err(cause_free),
                 want,
                 "{name}"
             );
@@ -965,15 +1010,95 @@ mod tests {
             ),
         ] {
             let files: BTreeMap<String, Result<&str, &str>> = files.into_iter().collect();
-            let read = |path: &str| match files.get(path) {
-                Some(Ok(text)) => Ok(Some((*text).to_owned())),
-                Some(Err(cause)) => Err((*cause).to_owned()),
-                None => Ok(None),
-            };
             assert_eq!(
-                pi(&read, "/root", "/wt", Location::Hosted).map_err(cause_free),
+                hosted_pi(&|path| planted(&files, path), Some("/root"), None, "/wt")
+                    .map_err(cause_free),
                 Err(want.to_owned())
             );
+        }
+        // A confined provider's in-root read path for a Pi that runs from
+        // `/home/lane/.pi/agent`: every file is read under the read path and
+        // planted only there, and every place and pattern is Pi's, under the
+        // home it runs from. The project entry is the one `pi config --local`
+        // writes over the user's path entry, its source relative to the
+        // worktree's `.pi`.
+        let read_root = "/fleet/pi-read";
+        let home = "/home/lane/.pi/agent";
+        let read_user = format!("{read_root}/settings.json");
+        let held = format!("{read_root}/packages/@vanillagreen/pi-hooks");
+        let split: Vec<Row> = vec![
+            (
+                "a-split-root-is-read-through-its-read-path",
+                with(vec![f(&read_user, Ok(off))], carrier(&held, WAKE, SENDS)),
+                Ok(()),
+            ),
+            (
+                "an-editor-override-of-the-home-s-carrier-turns-the-wake-off",
+                with(
+                    vec![
+                        f(&read_user, Ok(off)),
+                        f(
+                            project,
+                            Ok(packages(
+                                r#"[{"source": "../../home/lane/.pi/agent/packages/@vanillagreen/pi-hooks", "autoload": false, "extensions": ["-extensions/lane-mail-wake.ts"]}]"#,
+                            )),
+                        ),
+                    ],
+                    carrier(&held, WAKE, SENDS),
+                ),
+                Err(format!(
+                    "pi-mail-wake-off harness=pi entry=extensions/lane-mail-wake.ts file={project} scope=project location=hosted retry=launch-lane"
+                )),
+            ),
+            (
+                "an-absolute-exclusion-of-the-home-s-install-turns-the-wake-off",
+                with(
+                    vec![f(
+                        &read_user,
+                        Ok(selecting(
+                            r#"["-/home/lane/.pi/agent/packages/@vanillagreen/pi-hooks/extensions/lane-mail-wake.ts"]"#,
+                        )),
+                    )],
+                    carrier(&held, WAKE, SENDS),
+                ),
+                Err(format!(
+                    "pi-mail-wake-off harness=pi entry=extensions/lane-mail-wake.ts file={home}/settings.json scope=global location=hosted retry=launch-lane"
+                )),
+            ),
+            (
+                "a-missing-wake-names-the-home-pi-runs-from",
+                with(vec![f(&read_user, Ok(off))], carrier(&held, NO_WAKE, SENDS)),
+                Err(format!(
+                    "pi-mail-wake-missing harness=pi version=1.2.0 root={home} scope=global location=hosted update=kendex update-pi --scope global retry=launch-lane"
+                )),
+            ),
+        ];
+        for (name, files, want) in split {
+            let files: BTreeMap<String, Result<&str, &str>> = files.into_iter().collect();
+            assert_eq!(
+                hosted_pi(
+                    &|path| planted(&files, path),
+                    Some(read_root),
+                    Some(home),
+                    "/wt"
+                )
+                .map_err(cause_free),
+                want,
+                "{name}"
+            );
+        }
+    }
+
+    /// A planted file's text, an `Err` text the read's failure, anything
+    /// else absent.
+    fn planted(
+        files: &BTreeMap<String, Result<&str, &str>>,
+        path: &str,
+    ) -> Result<Option<String>, String> {
+        match files.get(path) {
+            Some(Ok(text)) => Ok(Some((*text).to_owned())),
+            Some(Err(cause)) => Err((*cause).to_owned()),
+            None => Ok(None),
         }
     }
 }
