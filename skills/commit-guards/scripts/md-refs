@@ -68,12 +68,11 @@ usage() {
   cat <<EOF
 usage: md-refs [--staged | --base REF | --against REF | --all] [--strict] [--verbose]
 
-A citing file listed under emitted.paths in the indexed .kendex-lock.json,
-including files below a listed directory, warns instead of blocking. A link
-or citation from any other file into a listed path is not judged, neither
-its path nor its heading, while the indexed lock lists it; a target the
-lock no longer lists is judged like any other. A citation between the
-repository's own files is judged in full. --strict
+A citing file listed under emitted.paths in an available indexed
+.kendex-lock.json, including files below a listed directory, warns instead
+of blocking. A link or citation from any other file into a listed path is
+exempt from reference checks. Ordinary reference judgments apply when Git
+marks the lock skip-worktree. --strict
 reads no lock, so it judges every reference and blocks for rendered files
 too, for the catalog install check.
 
@@ -104,7 +103,9 @@ including a deletion; all checks it unconditionally. Every scope that checks
 anything checks the whole set, because a removed target invalidates
 references in callers the change never touched. Callers and targets both
 resolve against the index. A reference into a skip-worktree target checks
-its tracked path alone. Exclusions apply to both sets.
+its tracked path alone. Exclusions apply to both sets. If Git marks the
+indexed exclusions file skip-worktree, the check exits 2 and asks the caller
+to include the file in the sparse checkout.
 
 A matched path this lane cannot read — a symlink, a submodule gitlink, a
 binary blob, a Markdown file with a construct left open, comment text the
@@ -240,28 +241,18 @@ gg_md_scope md-refs "$STAGED" "$ALL"
 GG_MD_MODE=all
 
 gg_tmpdir
-gg_list_index_entries "$GG_TMP/src-files.z"
-# Both in-cone and out-of-cone paths can satisfy a tracked path citation.
-# A skip-worktree path containing a newline cannot key a content exemption.
-: >"$GG_TMP/tracked"
-: >"$GG_TMP/sparse"
-HAS_SKIP_WORKTREE=0
-DEC_INDEX_AVAILABLE=0
-LOCK_SKIPPED=0
-while IFS= read -r -d '' rec; do
-  f="${rec#*"$GG_TAB"}"
-  if [ "${rec%% *}" = S ]; then
-    HAS_SKIP_WORKTREE=1
-    [ "$f" != .kendex-lock.json ] || LOCK_SKIPPED=1
-    case "$f" in *$'\n'*) ;; *) printf '%s\n' "$f" >>"$GG_TMP/sparse" ;; esac
-  elif [ "$f" = "$DEC_DIR/INDEX.md" ]; then
-    DEC_INDEX_AVAILABLE=1
-  fi
-  printf '%s\n' "$f" >>"$GG_TMP/tracked"
-done <"$GG_TMP/src-files.z"
+gg_collect_index refs
+
+index_path_is_skipped() { # PATH — the resolver's inventory also protects direct target reads
+  [ "$GG_INDEX_HAS_SKIP_WORKTREE" -eq 1 ] || return 1
+  local status=0
+  LC_ALL=C grep -qxF -e "$1" -- "$GG_TMP/sparse" || status=$?
+  [ "$status" -le 1 ] || gg_fail sparse-read "$GG_TMP/sparse" "The skip-worktree path list could not be read."
+  return "$status"
+}
 
 LOCK_PATHS=""
-if [ "$STRICT" -eq 0 ] && [ "$LOCK_SKIPPED" -eq 0 ]; then
+if [ "$STRICT" -eq 0 ] && ! index_path_is_skipped .kendex-lock.json; then
   gg_md_lock_paths "$GG_TMP/lock-paths"
   LOCK_PATHS="$GG_TMP/lock-paths"
 fi
@@ -276,7 +267,7 @@ if git ls-files --error-unmatch -- "$DEC_DIR" >/dev/null 2>&1; then
   # The INDEX reserves an ID whose document is gone (the decider's removal
   # rule), so its rows are read beside the tracked paths, from the index as
   # every target is.
-  if [ "$DEC_INDEX_AVAILABLE" -eq 1 ]; then
+  if ! index_path_is_skipped "$DEC_DIR/INDEX.md" && git ls-files --error-unmatch -- ":(literal)$DEC_DIR/INDEX.md" >/dev/null 2>&1; then
     gg_read_blob ":0:$DEC_DIR/INDEX.md" "$DEC_DIR/INDEX.md" "decision index"
     mv -- "$GG_TMP/blob" "$GG_TMP/dec-index" \
       || gg_fail index-copy "$DEC_DIR/INDEX.md" "The decision index could not be kept for the resolver."
@@ -383,56 +374,13 @@ the reader's: report it with kendex report."
 gg_md_load_paths md-refs COMMIT_GUARDS_MD_REFS_SOURCE_PATHS "$SOURCE_PATHS_DEFAULT" COMMIT_GUARDS_MD_REFS_SOURCE_PATHS_EXTRA
 SRC_GLOBS_SHOWN="$GG_PATH_GLOBS_SHOWN"
 
-# With no skip-worktree entries, one index-wide search names every file that could carry a citation,
-# so the walk below reads a blob only for those rather than for every tracked
-# source file — the difference between a handful of reads and thousands on
-# each commit. A file whose bytes do not hold the section sign holds no
-# citation this grammar reads, which is a complete answer for it, so it is
-# counted and never opened; this is where the lane parts company with the
-# blob-by-blob walk the other lanes take. The search runs WITHOUT `-I`,
-# which would drop a file the attributes mark undiffable and a blob holding
-# a NUL, leaving a citation inside one silently unjudged; a carrier whose
-# content really is binary is counted below instead. Git grep --cached also
-# reads skip-worktree blobs, so when the index has any, search only the blobs
-# this walk selects.
-CARRIERS=$'\n'
-if [ "$HAS_SKIP_WORKTREE" -eq 0 ]; then
-  sig_status=0
-  git grep -l -z --cached -F -e "$SECTION_SIGN" >"$GG_TMP/sig.z" || sig_status=$?
-  [ "$sig_status" -le 1 ] || gg_fail citation-search "$sig_status" "Git could not search the index for citations."
-  while IFS= read -r -d '' sig_path; do
-    CARRIERS="$CARRIERS$sig_path"$'\n'
-  done <"$GG_TMP/sig.z"
-fi
-
-read_source_carrier() { # PATH SHA — copy the blob into GG_TMP/blob if it carries a citation
-  local path="$1" sha="$2" status=0
-  if [ "$HAS_SKIP_WORKTREE" -eq 0 ]; then
-    case "$CARRIERS" in *$'\n'"$path"$'\n'*) ;; *) return 1 ;; esac
-    gg_read_blob "$sha" "$path" "source file"
-    return 0
-  fi
-  gg_read_blob "$sha" "$path" "source file"
-  LC_ALL=C grep -aFq -e "$SECTION_SIGN" -- "$GG_TMP/blob" || status=$?
-  case "$status" in
-    0 | 1) return "$status" ;;
-    *) gg_fail citation-search "$path:$status" "The indexed source file could not be searched for citations." ;;
-  esac
-}
-
 GG_WALK_SKIPPED=0
 : >"$GG_TMP/skipped.z"
-while IFS= read -r -d '' rec; do
-  [ "${rec%% *}" != S ] || continue
-  rec="${rec#* }"
-  f="${rec#*"$GG_TAB"}"
+while IFS= read -r -d '' f && IFS= read -r -d '' mode && IFS= read -r -d '' sha; do
   # Markdown uses the document pass, never the comment extractor.
   case "$f" in *.md) continue ;; esac
   gg_matches_path_glob "$f" || continue
   gg_is_excluded "$f" && continue
-  mode="${rec%% *}"
-  rest="${rec#* }"
-  sha="${rest%% *}"
   case "$mode" in
     120000)
       gg_note_skip "$f" symlink "tracked as a symlink, not source"
@@ -451,11 +399,46 @@ while IFS= read -r -d '' rec; do
       continue
       ;;
   esac
-  if read_source_carrier "$f" "$sha"; then
-    source_file "$f" "$GG_TMP/blob" || continue
+  printf '%s\0%s\0' "$f" "$sha" >&3
+  if [ "$GG_INDEX_HAS_SKIP_WORKTREE" -eq 1 ]; then
+    printf '%s %s\t%s\0' "$mode" "$sha" "$f" >&4
   fi
+done <"$GG_TMP/index-eligible.z" 3>"$GG_TMP/source-candidates.z" 4>"$GG_TMP/source-index-info.z"
+
+# Git grep --cached also searches skip-worktree blobs. In a sparse scan,
+# batch the search against a scratch index containing only eligible source
+# entries. -a searches the bytes without consulting attribute drivers. Only
+# the blobs whose bytes hold a section sign go to the comment extractor.
+source_grep=(git grep -l -z --cached -F -e "$SECTION_SIGN")
+if [ "$GG_INDEX_HAS_SKIP_WORKTREE" -eq 1 ]; then
+  GIT_INDEX_FILE="$GG_TMP/source-index" git -c core.splitIndex=false update-index -z --index-info \
+    <"$GG_TMP/source-index-info.z" 2>"$GG_TMP/dependency.err" \
+    || gg_fail_cause source-index "$?" "$GG_TMP/dependency.err" "Git could not build the source citation index."
+  source_grep=(env "GIT_INDEX_FILE=$GG_TMP/source-index" "${source_grep[@]}" -a)
+fi
+sig_status=0
+"${source_grep[@]}" >"$GG_TMP/sig.z" 2>"$GG_TMP/dependency.err" || sig_status=$?
+# Git may emit a missing-blob error even when it returns a match elsewhere.
+if [ "$GG_INDEX_HAS_SKIP_WORKTREE" -eq 1 ]; then
+  gg_grep_guard "$sig_status" "$GG_TMP/dependency.err" "scanning indexed source files for citations"
+else
+  [ "$sig_status" -le 1 ] || gg_fail_cause citation-search "$sig_status" "$GG_TMP/dependency.err" "Git could not search the index for citations."
+  [ ! -s "$GG_TMP/dependency.err" ] || cat -- "$GG_TMP/dependency.err" >&2
+fi
+CARRIERS=$'\n'
+while IFS= read -r -d '' sig_path; do
+  CARRIERS="$CARRIERS$sig_path"$'\n'
+done <"$GG_TMP/sig.z"
+
+while IFS= read -r -d '' f && IFS= read -r -d '' sha; do
+  case "$CARRIERS" in
+    *$'\n'"$f"$'\n'*)
+      gg_read_blob "$sha" "$f" "source file"
+      source_file "$f" "$GG_TMP/blob" || continue
+      ;;
+  esac
   SRC_COUNT=$((SRC_COUNT + 1))
-done <"$GG_TMP/src-files.z"
+done <"$GG_TMP/source-candidates.z"
 SKIPPED=$((SKIPPED + GG_WALK_SKIPPED))
 
 # One pass over the run's skips: the per-reason tally every verdict line

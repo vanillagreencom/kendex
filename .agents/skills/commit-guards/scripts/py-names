@@ -7,10 +7,11 @@
 #
 # Scopes, byte-ceiling's: --staged (default) judges every *.py file the staged
 # diff adds, changes or type-changes; --base REF and --against REF judge the
-# same over a commit range, three dots and two; --all judges every tracked
-# *.py file. Content comes from the index, or under a range from the blobs its
-# diff records, and each blob is judged from a scratch copy under its own file
-# name, since pyflakes defines `__path__` only in `__init__.py`.
+# same over a commit range, three dots and two. --all judges tracked *.py
+# files that Git has not marked skip-worktree. Content comes from the index,
+# or under a range from the blobs its diff records. Each blob is judged from
+# a scratch copy under its own file name, since pyflakes defines `__path__`
+# only in `__init__.py`.
 #
 # Exit codes: 0 clean, or a gap notice for a missing or unusable tool outside
 # CI; 1 violations; 2 usage/config/collection error, or a missing tool under a
@@ -37,8 +38,8 @@ name where ruff is absent), and so does a file that does not parse.
 
 --staged (default) judges the *.py files the staged diff adds or changes;
 --base REF judges the same since the merge-base with REF (three dots) and
---against REF between REF's own tree and HEAD (two dots); --all judges every
-tracked *.py file.
+--against REF between REF's own tree and HEAD (two dots). --all judges
+tracked *.py files that Git has not marked skip-worktree.
 
 With neither tool usable while a file is selected, the lane prints a gap
 notice naming the unjudged files and exits 0; under a non-empty CI or

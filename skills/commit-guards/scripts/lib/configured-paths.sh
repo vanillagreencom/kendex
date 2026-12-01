@@ -228,29 +228,50 @@ gg_read_blob() { # SHA PATH NOUN — the blob's bytes into $GG_TMP/blob
     || gg_fail_cause blob-read "$2:$1" "$GG_TMP/blob.err" "cannot read blob $1 for $(gg_shown "$2") — refusing to skip an unread $3"
 }
 
-gg_list_index_entries() { # OUTPUT — NUL-delimited "<tag> <mode> <sha> <stage>\t<path>"
-  # git ls-files would emit one record per stage for an unmerged path.
-  gg_require_merged_index
-  git ls-files -tsz >"$1" 2>"$GG_TMP/dependency.err" \
-    || gg_fail_cause index-read "$?" "$GG_TMP/dependency.err" "git ls-files failed"
+gg_index_entry_is_skipped() { # RECORD — git ls-files -t marks skip-worktree with S
+  [[ "$1" == 'S '* ]]
 }
 
-gg_walk_configured_paths() { # NOUN UNREAD-NOUN ON_FILE
-  local noun="$1" unread="$2" on_file="$3" rec f mode rest sha
-  GG_WALK_SKIPPED=0
-  GG_WALK_SRC=""
-  : >"$GG_TMP/skipped.z"
-  gg_list_index_entries "$GG_TMP/files.z"
+gg_collect_index() { # [refs] — collect eligible path/mode/sha tuples and, for md-refs, path inventories
+  # md-refs collects the inventories before selecting Markdown, then both
+  # citing-file walks consume this same view of the index.
+  [ ! -e "$GG_TMP/index-eligible.z" ] || return 0
+  local refs="${1:-}" rec f mode rest sha
+  # git ls-files would emit one record per stage for an unmerged path.
+  gg_require_merged_index
+  git ls-files -tsz >"$GG_TMP/index.z" 2>"$GG_TMP/dependency.err" \
+    || gg_fail_cause index-read "$?" "$GG_TMP/dependency.err" "git ls-files failed"
+  GG_INDEX_HAS_SKIP_WORKTREE=0
   while IFS= read -r -d '' rec; do
-    # git ls-files -t marks skip-worktree entries S, even in an expanded index.
-    [ "${rec%% *}" != S ] || continue
-    rec="${rec#* }"
+    # Record shape: "<tag> <mode> <sha> <stage>\t<path>".
     f="${rec#*"$GG_TAB"}"
-    gg_matches_path_glob "$f" || continue
-    gg_is_excluded "$f" && continue
+    if [ "$refs" = refs ]; then
+      printf '%s\n' "$f" >&3
+    fi
+    if gg_index_entry_is_skipped "$rec"; then
+      GG_INDEX_HAS_SKIP_WORKTREE=1
+      if [ "$refs" = refs ]; then
+        case "$f" in *$'\n'*) ;; *) printf '%s\n' "$f" >&4 ;; esac
+      fi
+      continue
+    fi
+    rec="${rec#* }"
     mode="${rec%% *}"
     rest="${rec#* }"
     sha="${rest%% *}"
+    printf '%s\0%s\0%s\0' "$f" "$mode" "$sha"
+  done <"$GG_TMP/index.z" >"$GG_TMP/index-eligible.z" 3>"$GG_TMP/tracked" 4>"$GG_TMP/sparse"
+}
+
+gg_walk_configured_paths() { # NOUN UNREAD-NOUN ON_FILE
+  local noun="$1" unread="$2" on_file="$3" f mode sha
+  GG_WALK_SKIPPED=0
+  GG_WALK_SRC=""
+  : >"$GG_TMP/skipped.z"
+  gg_collect_index
+  while IFS= read -r -d '' f && IFS= read -r -d '' mode && IFS= read -r -d '' sha; do
+    gg_matches_path_glob "$f" || continue
+    gg_is_excluded "$f" && continue
     case "$mode" in
       120000)
         gg_note_skip "$f" symlink "tracked as a symlink, not $noun"
@@ -267,7 +288,7 @@ gg_walk_configured_paths() { # NOUN UNREAD-NOUN ON_FILE
       continue
     fi
     "$on_file" "$f" "$GG_TMP/blob" "$sha"
-  done <"$GG_TMP/files.z"
+  done <"$GG_TMP/index-eligible.z"
 }
 
 # The diff walks share selection and blob classification across lanes.
@@ -433,13 +454,14 @@ source "${BASH_SOURCE[0]%/*}/generated-paths.sh"
 # every other status through gg_fail: a probe git could not answer must not be
 # read as "untracked", which would judge the commit against looser policy than
 # the index carries, and say nothing while doing it.
-gg_policy_content() { # FILE — content on stdout; 1 = the commit has no such file
-  local file="$1" status=0
+gg_policy_content() { # FILE [require-in-cone] — content on stdout; 1 = absent, 3 = skip-worktree when required
+  local file="$1" status=0 row
   # :(literal) — a path spelling a glob (`*`, `?`, `[`) must match itself in
   # the index, never whatever the glob happens to reach.
-  git ls-files --error-unmatch -- ":(literal)$file" >/dev/null 2>&1 || status=$?
+  row="$(git ls-files -t --error-unmatch -- ":(literal)$file" 2>/dev/null)" || status=$?
   case "$status" in
     0)
+      if [ "${2:-}" = require-in-cone ] && gg_index_entry_is_skipped "$row"; then return 3; fi
       # `:0:`, never a bare `:$file`: git reads a leading `0:` through `3:` in
       # the path as the stage selector, so a policy file named `0:excludes`
       # would resolve to whatever blob sits at `excludes`.
@@ -523,7 +545,7 @@ gg_inventory_verdict() { # VIOLATIONS — exits 0 under an unread inventory outs
 # order (../../SKILL.md § Configuration). A row naming a path that begins
 # with `!` escapes it as `\!foo`, which stays an exclusion.
 gg_load_excludes() { # FILE — fills GG_EXCLUDE_PATTERNS and GG_EXCLUDE_CARVES
-  local file="$1" line lineno pat reason carve content status=0
+  local file="$1" line lineno pat reason carve content status=0 availability=""
   GG_EXCLUDE_PATTERNS=()
   GG_EXCLUDE_CARVES=()
   # The read runs in a command substitution, so a gg_fail inside
@@ -531,10 +553,13 @@ gg_load_excludes() { # FILE — fills GG_EXCLUDE_PATTERNS and GG_EXCLUDE_CARVES
   # the answer "the commit has no such file" (an empty list); anything else
   # is the failed measurement that already named itself on stderr, and
   # reading it as an empty list would let the gate run on no policy at all.
-  content="$(gg_policy_content "$file")" || status=$?
+  # md-refs applies its sparse content boundary to its exclusion policy too.
+  [ "${GG_CHECK:-}" != md-refs ] || availability=require-in-cone
+  content="$(gg_policy_content "$file" "$availability")" || status=$?
   case "$status" in
     0) ;;
     1) return 0 ;;
+    3) gg_fail exclusion-skip-worktree "$file" "Include $(gg_shown "$file") in the sparse checkout so md-refs can read its exclusion policy." ;;
     *) gg_fail exclusion-read "$file:$status" "refusing to run on an unread exclusion list: $(gg_shown "$file") (exit $status, cause above)" ;;
   esac
   lineno=0

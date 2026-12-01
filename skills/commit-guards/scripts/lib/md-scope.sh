@@ -5,7 +5,7 @@
 # repository root, and calls gg_tmpdir before selecting.
 #
 # Each lane keeps its own rename policy, GG_MD_RENAMES below. The staged and
-# range scopes select by it; --all selects every matching tracked file under
+# range scopes select by it. The configured-path walk supplies --all under
 # either policy.
 #
 # Four scopes, one setting:
@@ -20,7 +20,8 @@
 #              own tree. byte-ceiling's conventions exactly (CHECKS.md
 #              § byte-ceiling states them apart), because a second spelling of
 #              a flag name is two answers behind one word
-#   --all      every tracked markdown file matching the lane's path globs
+#   --all      tracked markdown matching the lane's path globs and carrying
+#              no skip-worktree mark
 #   neither    COMMIT_GUARDS_MD_SCOPE decides: `touched` (the default) is
 #              --staged, and with no staged change under the lane's rename
 #              policy the lane judges nothing and says so; `all` is --all.

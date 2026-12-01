@@ -524,15 +524,16 @@ assert_eq "an unclosed quote's notice names the reader's cause and marks its cit
 
 echo "=== scopes: touched, --staged, --all ==="
 fx_sparse_scope() {
-  local path oid source_oid
+  local path oid source_oid policy_oid
   repo sparse-scope
   put records/AGENTS.md '# Private\n\n[broken](private-missing.md)\n'
   put records/guide.md '# Visible\n'
   put records/details.txt 'Private detail.\n'
+  put records/md-excludes 'scratch/*.md\tfixture policy\n'
   put records/private.sh '# AGENTS.md \302\247 Missing\n'
-  put visible/read.sh '# ../AGENTS.md \302\247 Top\n'
+  put visible/read.sh '# ../AGENTS.md \302\247 Missing\n'
   commit seed
-  put AGENTS.md '# Top\n\n[guide](records/guide.md#visible) [bad](records/guide.md#missing)\n\n`records/details.txt::missing`\n'
+  put AGENTS.md '# Top\n\n[guide](records/guide.md#visible) [bad](records/guide.md#missing) [local](#missing)\n\n`records/details.txt::missing`\n'
   commit cite
   run '' '--base HEAD^'
   printf '\n'
@@ -543,21 +544,31 @@ fx_sparse_scope() {
   # Keep each path indexed while making its blob unavailable, as in a
   # blobless clone. A bulk git grep read can print an object error and
   # still succeed, so run also retains diagnostics naming the source OID.
-  for path in records/AGENTS.md records/guide.md records/details.txt records/private.sh; do
+  for path in records/AGENTS.md records/guide.md records/details.txt records/md-excludes records/private.sh; do
     [ "$(git -C "$R" ls-files -t -- "$path")" = "S $path" ] || return 2
     oid="$(git -C "$R" rev-parse ":$path")"
     mv -- "$R/.git/objects/${oid:0:2}/${oid:2}" "$TMP/$oid"
     if git -C "$R" cat-file -e "$oid"; then return 2; fi
-    [ "$path" != records/private.sh ] || source_oid="$oid"
+    case "$path" in
+      records/md-excludes) policy_oid="$oid" ;;
+      records/private.sh) source_oid="$oid" ;;
+    esac
   done
   run '' '--base HEAD^' '' "$source_oid"
   printf '\n'
   run '' --staged '' "$source_oid"
+  printf '\n'
+  run COMMIT_GUARDS_MD_EXCLUDES=records/md-excludes '--base HEAD^' '' "$policy_oid"
+  printf '\n'
+  run COMMIT_GUARDS_MD_EXCLUDES=records/md-excludes --staged '' "$policy_oid"
 }
-full_scope="rc=1 $(dead AGENTS.md 3 "$(noslug '](records/guide.md#missing)' records/guide.md missing)");$(dead AGENTS.md 5 "$(nophrase records/details.txt::missing records/details.txt missing)");$(dead records/AGENTS.md 3 "$(untracked '](private-missing.md)' records/private-missing.md)");$(dead records/private.sh 1 "$(noprefix 'AGENTS.md § Missing' records/AGENTS.md Missing)");$(failed 4 6 2 2)"
-sparse_scope="rc=0 $(clean 4 1 1)"
-assert_eq "both scoped scans read no skip-worktree blobs and judge their targets by path" \
-  "$full_scope"$'\n'"$sparse_scope"$'\n'"$sparse_scope" "$(fx_sparse_scope)"
+local_anchor="$(dead AGENTS.md 3 "$(noslug '](#missing)' AGENTS.md missing)")"
+local_section="$(dead visible/read.sh 1 "$(noprefix '../AGENTS.md § Missing' AGENTS.md Missing)")"
+full_scope="rc=1 $(dead AGENTS.md 3 "$(noslug '](records/guide.md#missing)' records/guide.md missing)");$local_anchor;$(dead AGENTS.md 5 "$(nophrase records/details.txt::missing records/details.txt missing)");$(dead records/AGENTS.md 3 "$(untracked '](private-missing.md)' records/private-missing.md)");$(dead records/private.sh 1 "$(noprefix 'AGENTS.md § Missing' records/AGENTS.md Missing)");$local_section;$(failed 6 7 2 2)"
+sparse_scope="rc=1 $local_anchor;$local_section;$(failed 2 5 1 1)"
+sparse_policy="rc=2 md-refs: exclusion-skip-worktree=records/md-excludes"
+assert_eq "both scopes judge visible content, use tracked paths for skip-worktree targets and refuse skipped policy" \
+  "$(printf '%s\n' "$full_scope" "$sparse_scope" "$sparse_scope" "$sparse_policy" "$sparse_policy")" "$(fx_sparse_scope)"
 
 seeded() { repo "$1"; put ok.md '# OK\n'; put AGENTS.md '[dead](nope.md)\n'; commit seed; } # NAME — a committed dead link, nothing staged
 fx_staged_live() { seeded staged-live; put docs/architecture/overview.md '[live](../../ok.md)\n'; }

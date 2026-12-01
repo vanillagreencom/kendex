@@ -4,7 +4,7 @@ What each check fails, its scopes and flags, the keys it reads, and the grammar 
 
 - Every check exits `0` clean, `1` violations, `2` usage, config or collection error. An unmerged scanned path is a collection error.
 - Scans read index content, and content decides what is read: an attributes rule cannot hide a path.
-- The configured-path walks for `md-refs`, `md-type --all`, `py-names --all` and `secrets --all` omit entries Git marks skip-worktree.
+- The configured-path walks for `md-refs`, `md-type --all`, `md-reflow --all`, `py-names --all` and `secrets --all` omit entries Git marks skip-worktree.
 - A symlink, a submodule gitlink, or a blob with a NUL in its leading bytes at a scanned path is counted as unmeasured, never folded into a clean count. The verdict line carries that count and names no path. md-refs alone names a path: the one a judged reference lands on, or every one under its `--verbose`.
 - Excludes lists and baselines take the formats in [hooks and settings § Exclusions and baselines](references/hooks-and-settings.md#exclusions-and-baselines).
 - A path-glob list replaces the default. The md-refs settings add each matching EXTRA list before validation.
@@ -154,7 +154,7 @@ The grammar is `scripts/lib/md-blocks.awk`'s, with the line-shape predicates in 
 
 - The lines of a paragraph, a list item and a blockquote paragraph join with single spaces, and a trailing-double-space break joins away.
 - A missing blank line goes before a heading, fence or list that follows a paragraph line, on both sides of a heading, and after a fence closer.
-- `--staged` holds renames to exact content, so an unchanged move is not taken; `--all` takes every matching tracked file, an unchanged move included.
+- `--staged` holds renames to exact content, so an unchanged move is not taken. `--all` takes each match the configured-path walk selects, including unchanged moves.
 - Skipped blocks and one-line definitions come out byte-identical, as does a clean file; a file with no trailing newline keeps none. A second rewrite changes nothing.
 - `--check` writes nothing and exits 1 naming each file a rewrite would change.
 - A CRLF file, a symlink and a file holding a NUL are refused at exit 2.
@@ -162,7 +162,7 @@ The grammar is `scripts/lib/md-blocks.awk`'s, with the line-shape predicates in 
 
 ## md-refs
 
-A dead reference in a scanned markdown file fails. A citing file at or below a path in the indexed `.kendex-lock.json` `emitted.paths` warns instead, with the citing file, target and `kendex report` command. A link or citation from any other file into a path at or below an emitted path is not judged, neither its path nor its heading. A citation between the repository's own files is judged in full. `--strict` reads no lock, so it judges every reference and makes rendered-file references fail too; the catalog install-layout test uses it. An absent lock lists no paths; a scan that reads an unreadable or malformed lock exits 2. Fenced code, indented code and front matter are never read. Forms:
+A dead reference in a scanned markdown file fails. When the indexed `.kendex-lock.json` is available, a citing file at or below a path in its `emitted.paths` warns, with the citing file, target and `kendex report` command. A link or citation from any other file into one of those paths is exempt from reference checks. If the lock is absent or Git marks it skip-worktree, ordinary reference judgments apply. `--strict` also applies ordinary reference judgments to rendered files. The catalog install-layout test uses it. A scan that encounters an unreadable or malformed in-cone lock exits 2. Fenced code, indented code and front matter are never read. Forms:
 
 - A link or reference definition whose destination is relative (no scheme, no leading `/`, not `mailto:`) must name a tracked file or directory, resolved against the citing file's directory; `..` above the repository root is dead. With `#anchor`, the target must be markdown and the anchor one of its heading slugs or an explicit `<a id="...">` or `<a name="...">`; a bare `#anchor` resolves in the citing file. A definition is read only where the line begins with its `[label]:`.
 - A code span holding `<path>.md § Heading` must name a tracked file with a heading equal to `Heading` case-insensitively after trimming; one holding `<path>.md#anchor` a tracked file with that slug or explicit anchor. The path resolves against the citing file's directory, then the repository root. A path alone in a code span is not judged.
@@ -184,7 +184,7 @@ A Markdown file the block parser cannot end, a fence, front matter or block left
 
 `--staged` and `--all` check the tracked files the configured-path walks select. These match `COMMIT_GUARDS_MD_REFS_PATHS` or `COMMIT_GUARDS_MD_REFS_SOURCE_PATHS`, each with the globs its `_EXTRA` setting adds, minus `COMMIT_GUARDS_MD_EXCLUDES`. `--base REF` and `--against REF` check that same set when the commit range carries any change, including a deletion, and nothing when it carries none; the dots are byte-ceiling's. With no flag, `COMMIT_GUARDS_MD_SCOPE=touched` checks the set when any change is staged, including deletions; `all` checks it unconditionally, and a range-scoped batch hands the lane `--all` under that setting rather than a range. Every scope that checks anything checks the whole set, so this includes references in unchanged documents. Callers and targets resolve against the index; a tracked path holding a newline is no link target.
 
-A reference into a skip-worktree target checks only that its path is tracked. The resolver reads no heading, anchor or phrase from that target.
+A reference into a skip-worktree target checks only that its path is tracked. The resolver reads no heading, anchor or phrase from that target. If Git marks the indexed exclusions file skip-worktree, the check exits 2 with `exclusion-skip-worktree=<path>` and asks the caller to include it in the sparse checkout.
 
 ## py-names
 

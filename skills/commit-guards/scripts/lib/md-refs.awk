@@ -343,9 +343,13 @@ function load_tracked(   line, d, rec, id) {
 }
 
 # A skip-worktree path can satisfy a reference by its path alone.
-function load_sparse(   line) {
+function load_sparse(   line, status) {
   if (sparse == "") return
-  while ((getline line < sparse) > 0) sparse_set[line] = 1
+  while ((status = getline line < sparse) > 0) sparse_set[line] = 1
+  if (status < 0) {
+    printf "md-refs: sparse-read=%s\n", sparse > "/dev/stderr"
+    exit 2
+  }
   close(sparse)
 }
 
