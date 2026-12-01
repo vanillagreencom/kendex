@@ -10,8 +10,8 @@ suites read:
     bounds    region bounds<TAB>start<TAB>end   `region-bounds`, stdout, exit 0
     owned     {"version":1,"paths":[...]}   `check --json`, stdout, exit 0
 
-`kendex verify` reads the owned report after a successful comparison. It lists
-whole files from the render's existing file map and grants no region ownership.
+The standalone verifier protocol reads this report after a successful full
+comparison. It lists whole files from the render and grants no region ownership.
 
 kendex commit-offer discovery reads `render --discover` on stdout, exit 0:
 `would write PATH`, `would write region PATH<TAB>HEADING` and `would remove
@@ -41,7 +41,6 @@ contract. Exit codes: 0 clean, 1 findings, 2 could not complete.
 import argparse
 import json
 import os
-from pathlib import PurePath
 import sys
 import traceback
 
@@ -80,10 +79,8 @@ def parser():
         "--spec",
         default=None,
         help="a copy of this package to read doctrine and the routing table from. "
-             "Defaults to the running copy. In CI, point the trusted default-branch "
-             "checkout at the pull request's tree with this.",
+             "Defaults to the running copy.",
     )
-    p.add_argument("--spec-installation", type=PurePath, help=argparse.SUPPRESS)
     p.add_argument(
         "--staged",
         action="store_true",
@@ -167,11 +164,6 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.json and args.verb != "check":
         p.error("--json belongs to check")
-    if args.spec_installation is not None:
-        if args.verb != "check" or not args.spec or args.staged:
-            p.error("--spec-installation requires check --spec without --staged")
-        if args.spec_installation.anchor or not args.spec_installation.parts or os.pardir in args.spec_installation.parts:
-            p.error("--spec-installation must be a project-relative path")
     if args.verb == "region-bounds":
         if args.input is None:
             p.error("region-bounds requires --input")
@@ -210,14 +202,10 @@ def main(argv=None):
     try:
         work = tree.open_tree(repo, args.staged)
         spec_tree, spec_paths = _spec_source(repo, spec_root, work, args.staged)
+        installed_spec = _installed_spec(repo, args.spec, spec_root)
         launcher = os.path.join(package_root, "scripts", "bot-instructions")
-        if args.spec_installation is None:
-            installed_spec = _installed_spec(repo, args.spec, spec_root)
-            if args.output == "local" and installed_spec is not None:
-                launcher = os.path.join(installed_spec, "scripts", "bot-instructions")
-        else:
-            # kendex verify passes captured files and the link spelling separately.
-            installed_spec = os.path.join(repo, args.spec_installation)
+        if args.output == "local" and installed_spec is not None:
+            launcher = os.path.join(installed_spec, "scripts", "bot-instructions")
         ctx = run.Context(repo, work, spec_tree, spec_paths,
                           "render" if args.verb == "render" else "check",
                           spec_names=SPEC_FILES, launcher=launcher, output_mode=args.output,

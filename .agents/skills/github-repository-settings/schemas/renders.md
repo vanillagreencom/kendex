@@ -11,8 +11,9 @@ One section per output. Each names the exact path, what the generator owns insid
 
 Read when selecting `--output local` for `render`, `check` or `adopt`.
 
+- The installed wrapper reads `GITHUB_STANDARD_BOT_REVIEW`. `on` selects full mode and `off` selects local mode. An empty or absent setting makes `check` report not adopted without a comparison.
 - Local mode limits those commands to the `AGENTS.md` review region.
-- The default `--output full` keeps every enabled bot output.
+- A direct renderer call defaults to `--output full`, which keeps every enabled bot output.
 - The doctrine loader selects `SKILL.md` or `SKILL.md.disabled`.
 - The pointer uses that filename and the `#doctrine` anchor inside the selected checkout installation.
 - Checkout parent paths resolve through their symlinks.

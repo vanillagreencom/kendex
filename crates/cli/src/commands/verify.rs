@@ -5,7 +5,6 @@ use std::process::ExitCode;
 use kendex_core::attest::{
     self, Document, Floor, Foreign, Placed, Problem, Reading, Row, Stale, Standing, State,
 };
-use kendex_core::bot_instructions::Verification;
 use kendex_core::drift::report::Remedy;
 use kendex_core::engine::{
     DeclarationStatus, DriftState, EngineReport, Installation, KeptBundle, Owns, Pin, PlanOptions,
@@ -57,7 +56,7 @@ pub struct Output {
     /// A git revision of the project; with --json, each shared file kendex writes keys in under the project scope says whether the rest of it is as that revision held it, and base_owned lists the whole files and trees that revision's install record names
     #[arg(long, requires = "json", value_name = "REV")]
     pub base: Option<String>,
-    /// Run this trusted github-repository-settings package's checker once to compare whole bot files. DIR must be outside the checked project. The installed owner supplies doctrine data
+    /// Run this trusted bot-instructions package's checker once to compare whole bot files. DIR must be outside the checked project. The installed package supplies doctrine data only; no installed checker runs under this licence
     #[arg(long, value_name = "DIR")]
     pub bot_instructions_from: Option<PathBuf>,
 }
@@ -481,31 +480,19 @@ fn bot_instruction_rows(
     let Some(trusted) = output.bot_instructions_from.as_deref() else {
         return;
     };
-    let (state, detail, positions) =
-        match kendex_core::bot_instructions::verify(env, scope, trusted) {
-            Ok(Some(Verification::Compared(positions))) => (State::Ok, None, positions),
-            Ok(Some(Verification::Unadopted)) => {
-                let detail = "Set GITHUB_STANDARD_BOT_REVIEW to adopt review-file checks.";
-                ui::stderr(&style.report_row(
-                    Status::Notice,
-                    &[Span::Prose("bot-instructions: "), Span::Prose(detail)],
-                    "",
-                ));
-                (State::Notice, Some(detail.to_owned()), Vec::new())
-            }
-            Ok(None) => return,
-            Err(error) => (State::Failed, Some(error.to_string()), Vec::new()),
-        };
-    if state != State::Notice {
-        ui::stderr(&style.report_verdict("bot-instructions", detail.as_deref()));
-    }
-    tally.bots_failed += usize::from(state == State::Failed);
+    let (positions, problem) = match kendex_core::bot_instructions::verify(env, scope, trusted) {
+        Ok(Some(positions)) => (positions, None),
+        Ok(None) => return,
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
+    ui::stderr(&style.report_verdict("bot-instructions", problem.as_deref()));
+    tally.bots_failed += usize::from(problem.is_some());
     tally.rows.push(placer.row(
         "bot-instructions",
         "bot-instructions",
         None,
-        state,
-        detail,
+        State::of(problem.is_none()),
+        problem,
         &positions,
     ));
 }

@@ -186,9 +186,6 @@ hooks = ["claude-attention", "claude-question-attention"]
 # hooks, commands, mcp-servers, output-styles, pi-extensions), each name with
 # a migration line (empty for none). A consumer still declaring one keeps it
 # installed, with one notice carrying it, until `kendex refresh --prune`.
-[retired.skills]
-bot-instructions = 'Replace your skills.bot-instructions declaration with skills.github-repository-settings and set GITHUB_STANDARD_BOT_REVIEW = "on" under [env] in kendex.settings.toml if you have no mode set.'
-
 [retired.hooks]
 block-worktree-refresh = ""
 doc-drift-check = ""

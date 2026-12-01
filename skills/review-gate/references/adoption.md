@@ -351,7 +351,7 @@ The committed settings scan runs read-only from the kendex release tree's settin
 - A run that reports current or retains an unchanged head appends the same settings report to its run summary.
 - `refresh/tests/refresh-consumer.test.sh` in the kendex repository checks committed settings and no-change summaries.
 
-After the refresh, the run stages it and asks kendex to render the selected review-file owner once, wherever the install put it. The pull request then carries the render the consumer's check demands, and the render removes each file the refreshed package no longer produces.
+After the refresh, the run stages it and asks kendex to render the selected review-file owner once. The pull request carries the selected outputs. A full render removes retired marked whole files. Local mode updates the `AGENTS.md` region under the [review package's output modes](../../github-repository-settings/schemas/renders.md#local-output).
 
 - No setup record is read or written.
 - The render runs with only `PATH`, `HOME` and `KENDEX_UI` in its environment.

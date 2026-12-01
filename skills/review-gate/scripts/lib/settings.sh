@@ -288,14 +288,11 @@ rg_private_file() { # — path on stdout; 1 + the refusal when unreadable
   printf '%s' "${file:-.env.local}"
 }
 
-rg_setting() { # NAME DEFAULT [PRIVATE_FILE [ABSENT_STATUS [PUBLIC_ROOT]]] — value on stdout.
+rg_setting() { # NAME DEFAULT [PRIVATE_FILE [ABSENT_STATUS]] — resolved value on stdout.
                # Use ABSENT_STATUS=3 to distinguish absence from an empty value.
                # An unreadable or malformed value returns 1. An omitted
                # PRIVATE_FILE reads rg_private_file's; an empty one skips dotenv.
-               # PUBLIC_ROOT limits reads to the two public files below that
-               # physical checkout root, with no private or process overrides.
-  local name="$1" default="$2" private_file="${3-}" absent_status="${4-0}" public_root="${5-}"
-  local override="${REVIEW_GATE_SETTINGS_FILE:-}" line val file table status matches
+  local name="$1" default="$2" private_file="${3-}" absent_status="${4-0}" line val file table status matches
   # The name is interpolated into ERE patterns below; constrain it to the
   # identifier shape every real key has, so a metacharacter can neither
   # misgrep nor inject pattern syntax.
@@ -305,30 +302,17 @@ rg_setting() { # NAME DEFAULT [PRIVATE_FILE [ABSENT_STATUS [PUBLIC_ROOT]]] — v
       return 1
       ;;
   esac
-  if [ -n "$public_root" ]; then
-    private_file=''
-    override=''
-  elif [ "$#" -lt 3 ]; then
+  if [ "$#" -lt 3 ]; then
     private_file="$(rg_private_file)" || return 1
   fi
   # Validate every present source before a process value can answer.
-  if [ "$override" != "/dev/null" ]; then
-    if [ -n "$public_root" ]; then
-      set -- "$public_root/.kendex/settings.toml" "$public_root/kendex.settings.toml"
-      if [ -L "$public_root/.kendex" ]; then
-        rg_message error settings-containment "$public_root/.kendex" 'Trusted settings require a directory inside the checked repository.' >&2
-        return 1
-      fi
-    elif [ -n "$override" ]; then
-      set -- "$override"
+  if [ "${REVIEW_GATE_SETTINGS_FILE:-}" != "/dev/null" ]; then
+    if [ -n "${REVIEW_GATE_SETTINGS_FILE:-}" ]; then
+      set -- "$REVIEW_GATE_SETTINGS_FILE"
     else
       set -- "$rg_settings_nested_source" "$rg_settings_root_source"
     fi
     for file in "$@"; do
-      if [ -n "$public_root" ] && [ -L "$file" ]; then
-        rg_message error settings-containment "$file" 'Trusted settings require a regular file inside the checked repository.' >&2
-        return 1
-      fi
       rg_settings_usable "$file" || return 1
       if [ -f "$file" ]; then
         rg_env_table "$file" >/dev/null || return 1
@@ -345,7 +329,7 @@ rg_setting() { # NAME DEFAULT [PRIVATE_FILE [ABSENT_STATUS [PUBLIC_ROOT]]] — v
   fi
   # Indirect expansion, not eval: a non-literal NAME must never become code.
   # ${!name+x} tests set-ness of the variable NAMED by $name (Bash 3.2-safe).
-  if [ -z "$public_root" ] && [ -n "${!name+x}" ]; then
+  if [ -n "${!name+x}" ]; then
     printf '%s' "${!name}"
     return 0
   fi
@@ -353,7 +337,7 @@ rg_setting() { # NAME DEFAULT [PRIVATE_FILE [ABSENT_STATUS [PUBLIC_ROOT]]] — v
   # all, the dotenv layer included. Keeping that in one place — here, ahead
   # of every source — is what keeps this loader and the copies vendored from
   # it (doc-limits, commit-guards) answering the sentinel identically.
-  if [ "$override" = "/dev/null" ]; then
+  if [ "${REVIEW_GATE_SETTINGS_FILE:-}" = "/dev/null" ]; then
     printf '%s' "$default"
     return "$absent_status"
   fi

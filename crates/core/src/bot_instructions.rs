@@ -3,11 +3,10 @@
 //! package's reported output paths into the commit offer. Verification uses a
 //! caller-supplied trusted checker and reads the installed doctrine as data.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
-use crate::engine::{GeneratedPaths, InstalledDeclaration, Owns, Position, ProjectInstallations};
+use crate::engine::{GeneratedPaths, InstalledDeclaration, Owns, Position};
 use crate::env::Env;
 use crate::error::{CoreError, Result};
 use crate::model::Scope;
@@ -15,8 +14,6 @@ use crate::repo_effects::{ArmError, DeclaredEffects};
 
 const PACKAGE: &str = "bot-instructions";
 const CONFIGURATION_PACKAGE: &str = "github-repository-settings";
-const WRAPPER: &str = "scripts/github-repository-settings";
-const RENDERER: &str = "scripts/bot-instructions";
 
 /// The configuration packages in selection order, the successor first.
 const ORDER: [&str; 2] = [CONFIGURATION_PACKAGE, PACKAGE];
@@ -212,13 +209,6 @@ pub(crate) fn commit_owner(
     Ok(configuration_owner(env, scope)?.unwrap_or_else(|| declared.clone()))
 }
 
-/// The trusted check's answer for an installed configuration package.
-#[derive(Debug, PartialEq)]
-pub enum Verification {
-    Compared(Vec<Position>),
-    Unadopted,
-}
-
 /// Compare bot files through a trusted package supplied for this invocation.
 ///
 /// The installed package supplies doctrine as data through `--spec`. Its code
@@ -226,92 +216,34 @@ pub enum Verification {
 /// checker, which must sit outside the project under judgement. A clean check
 /// reports whole files from the package's own render; shared regions grant no
 /// whole-file ownership here.
-pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Verification>> {
-    let scope = scope.canonical();
-    let Scope::Project { root } = &scope else {
+pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Vec<Position>>> {
+    let Scope::Project { root } = scope.canonical() else {
         return Ok(None);
     };
-    let (trusted, merged) = trusted_checker(root, trusted)?;
-    let lock = crate::lock::load(&crate::lock::lock_path(env, &scope))?;
-    let project = ProjectInstallations::open(env, &scope, &lock)?;
-    let mut read = BTreeMap::new();
-    let mut read_declaration = |name: &'static str| {
-        let Some(installation) = project.read_for_verification(name)? else {
-            return Ok(None);
-        };
-        let declaration = installation.declared(name);
-        read.insert(name, installation);
-        Ok(declaration)
-    };
-    let owner = if merged {
-        select_installed(&scope, &lock, read_declaration)?.map(|selection| selection.owner)
-    } else {
-        // The standalone predecessor established a full check only for
-        // checkouts carrying its own installation.
-        read_declaration(PACKAGE)?
-    };
-    let Some(owner) = owner else {
+    let Some(installed) = crate::engine::installed_declaration(env, scope, PACKAGE)? else {
         return Ok(None);
     };
-    let owner = owner.into_declared()?;
-    let Some(mut installed) = read.remove(owner.name.as_str()) else {
-        return Err(verify_error(root, "selected installation was not read"));
-    };
-    let successor = owner.name == CONFIGURATION_PACKAGE;
-    let wrapper = merged && successor;
-    // A merged delivery supplies its own doctrine even if that doctrine
-    // is incomplete. Only a recorded split installation uses a sibling.
-    if successor
-        && !installed.directory.has_file(Path::new(RENDERER))?
-        && let Some(sibling) =
-            project.required_sibling(&installed, PACKAGE, read.remove(PACKAGE))?
-    {
-        installed = sibling;
-    }
-    let spec = captured_spec(&installed.directory, &installed.declaration)?;
-    let mut argv = vec![
-        "check".into(),
-        "--repo".into(),
-        root.as_os_str().to_owned(),
-        "--spec".into(),
-        spec.path().as_os_str().to_owned(),
-        "--json".into(),
-    ];
-    if wrapper {
-        let relative = installed
-            .launch
-            .strip_prefix(root)
-            .map_err(|_| verify_error(root, "doctrine installation is outside the project"))?;
-        argv.extend([
-            "--spec-installation".into(),
-            crate::paths::slashed(relative).into(),
-        ]);
+    let trusted =
+        crate::paths::canonical(trusted).map_err(|error| CoreError::io(trusted, error))?;
+    if trusted.starts_with(&root) || root.starts_with(&trusted) {
+        return Err(verify_error(
+            &root,
+            "the trusted package overlaps the checked project",
+        ));
     }
     let report = crate::repo_effects::run_trusted_script_program(
-        &scope,
+        scope,
         &trusted,
-        if wrapper { WRAPPER } else { RENDERER },
-        argv,
+        "scripts/bot-instructions",
+        vec![
+            "check".into(),
+            "--repo".into(),
+            root.as_os_str().to_owned(),
+            "--spec".into(),
+            installed.root.as_os_str().to_owned(),
+            "--json".into(),
+        ],
     )?;
-    verification_report(root, &installed.launch, wrapper, &report)
-}
-
-fn verification_report(
-    root: &Path,
-    installation: &Path,
-    wrapper: bool,
-    report: &crate::guard::GuardReport,
-) -> Result<Option<Verification>> {
-    if wrapper
-        && report.code == 0
-        && report.stdout.is_empty()
-        && report
-            .stderr
-            .first()
-            .is_some_and(|line| line == "github-repository-settings: not-adopted=unset")
-    {
-        return Ok(Some(Verification::Unadopted));
-    }
     if report.code == 2
         && report
             .stderr
@@ -321,90 +253,28 @@ fn verification_report(
         return Ok(None);
     }
     if report.code != 0 {
-        return Err(verify_error(
-            root,
-            format!(
-                "Installed doctrine at {}\n{}",
-                crate::paths::slashed(installation),
-                said(&report.stdout, &report.stderr)
-            ),
-        ));
+        return Err(verify_error(&root, said(&report.stdout, &report.stderr)));
     }
     let checked: Checked = serde_json::from_str(&report.stdout.join("\n"))
-        .map_err(|error| verify_error(root, format!("invalid check report: {error}")))?;
+        .map_err(|error| verify_error(&root, format!("invalid check report: {error}")))?;
     if checked.version != 1 {
-        return Err(verify_error(root, "unsupported check report version"));
+        return Err(verify_error(&root, "unsupported check report version"));
     }
     let positions = checked
         .paths
         .into_iter()
         .map(|relative| {
-            project_path(root, &relative)
+            project_path(&root, &relative)
                 .map(|path| Position {
                     path,
                     owns: Owns::File,
                 })
                 .ok_or_else(|| {
-                    verify_error(root, "the checker reported a path outside its project")
+                    verify_error(&root, "the checker reported a path outside its project")
                 })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(Some(Verification::Compared(positions)))
-}
-
-fn trusted_checker(root: &Path, trusted: &Path) -> Result<(PathBuf, bool)> {
-    let trusted =
-        crate::paths::canonical(trusted).map_err(|error| CoreError::io(trusted, error))?;
-    if trusted.starts_with(root) || root.starts_with(&trusted) {
-        return Err(verify_error(
-            root,
-            "the trusted package overlaps the checked project",
-        ));
-    }
-    // A present wrapper selects this contract even if its entry cannot run.
-    let merged = crate::fs::entry(&trusted.join(WRAPPER))?.is_some();
-    let checker = trusted.join(if merged { WRAPPER } else { RENDERER });
-    let resolved =
-        crate::paths::canonical(&checker).map_err(|error| CoreError::io(&checker, error))?;
-    if !resolved.starts_with(&trusted) || !crate::fs::is_executable(&resolved) {
-        return Err(verify_error(
-            root,
-            format!(
-                "{} is not an executable inside the trusted package",
-                checker.display()
-            ),
-        ));
-    }
-    Ok((trusted, merged))
-}
-
-fn captured_spec(
-    directory: &crate::source_read::HeldDirectory,
-    (declaration, bytes): &(PathBuf, Vec<u8>),
-) -> Result<tempfile::TempDir> {
-    let routing = Path::new("schemas/renders.md");
-    let table = directory.read(routing)?;
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("kendex-review-spec-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    let snapshot = builder
-        .tempdir()
-        .map_err(|error| CoreError::io(std::env::temp_dir(), error))?;
-    let write = |file: &Path, bytes: &[u8]| {
-        let file = snapshot.path().join(file);
-        fs::write(&file, bytes).map_err(|error| CoreError::io(&file, error))
-    };
-    write(declaration, bytes)?;
-    if let Some(table) = table {
-        let schemas = snapshot.path().join("schemas");
-        fs::create_dir(&schemas).map_err(|error| CoreError::io(&schemas, error))?;
-        write(routing, &table)?;
-    }
-    Ok(snapshot)
+    Ok(Some(positions))
 }
 
 #[derive(serde::Deserialize)]

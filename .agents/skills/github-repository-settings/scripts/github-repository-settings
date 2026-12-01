@@ -115,8 +115,6 @@ usage() {
 Usage: github-repository-settings <adopt|render|retire|setup-install|setup-retire|region-bounds|check [--staged]> [options]
 
 Options: --repo PATH, --dry-run, --discover, --json, --help
-check accepts --spec PATH to read doctrine and the routing table from a different package copy.
-kendex verify also supplies --spec-installation PATH for the project-relative doctrine link.
 region-bounds forwards --input PATH to the shared library without repository settings.
 The bot-instructions library owns render, preview and check semantics.
 Exit codes: 0 clean or review mode unset, 1 findings, 2 could not complete.
@@ -124,13 +122,6 @@ When review mode is unset, check exits 0 with empty stdout.
 Its first stderr line is github-repository-settings: not-adopted=unset.
 A completed check --json emits a report even when it verifies zero whole files.
 EOF
-}
-
-in_directory() {
-  case "$2" in
-    /*|[A-Za-z]:[\\/]*|\\\\*) printf '%s' "$2" ;;
-    *) printf '%s/%s' "$1" "$2" ;;
-  esac
 }
 
 case "${1:-}" in
@@ -149,7 +140,6 @@ fi
 repo=.
 preview=false
 staged=false
-spec=''
 args=("$verb")
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -170,28 +160,12 @@ while [ "$#" -gt 0 ]; do
     --json)
       [ "$verb" = check ] || fail usage --json 'Only check accepts --json.'
       args+=("$1"); shift ;;
-    --spec)
-      [ "$verb" = check ] || fail usage --spec 'Only check accepts --spec.'
-      [ "$#" -ge 2 ] && [ -n "$2" ] || fail usage --spec 'Supply a package path.'
-      spec="$(in_directory "$PWD" "$2")"
-      args+=("$1" "$spec"); shift 2 ;;
-    --spec-installation)
-      [ "$verb" = check ] || fail usage --spec-installation 'Only check accepts --spec-installation.'
-      [ "$#" -ge 2 ] && [ -n "$2" ] || fail usage --spec-installation 'Supply a project-relative installation path.'
-      args+=("$1" "$2"); shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *) fail usage "$1" 'Use --help for supported options.' ;;
   esac
 done
 
-# The trusted verifier uses check --spec without --staged. Keep its working
-# directory outside the checked project for descendant executable lookup.
-if [ -n "$spec" ] && [ "$staged" = false ]; then
-  repo="$(cd -- "$repo" && pwd -P)" || fail repository "$repo" 'Could not open the repository.'
-else
-  cd -- "$repo" || fail repository "$repo" 'Could not open the repository.'
-  repo=$PWD
-fi
+cd -- "$repo" || fail repository "$repo" 'Could not open the repository.'
 # Core owns consent and arming. Ordinary writes only read its existing record;
 # setup-install is the declared operation core licenses before recording setup.
 if [ "$preview" = false ] && { [ "$verb" = render ] || [ "$verb" = adopt ] || [ "$verb" = retire ]; }; then
@@ -214,13 +188,7 @@ if [ "$staged" = true ]; then
   trap 'rm -rf -- "$staged_settings"' EXIT
   rg_settings_index_sources "$staged_settings" || exit 2
 fi
-# A trusted check reads public settings from the checked checkout without
-# using it as the launch directory. Ordinary and staged reads keep their layers.
-if [ -n "$spec" ] && [ "$staged" = false ]; then
-  review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '' '' 0 "$repo")" || exit 2
-else
-  review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '')" || exit 2
-fi
+review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '')" || exit 2
 case "$verb:$review" in
   *:off) mode=(--output local) ;;
   *:on) mode=(--output full) ;;
@@ -241,5 +209,5 @@ if [ "$verb" = adopt ] && [ "$preview" = false ]; then
   [ "$status" -le 1 ] || exit "$status"
 fi
 status=0
-"$library" "${args[@]}" --repo "$repo" "${mode[@]}" || status=$?
+"$library" "${args[@]}" --repo "$PWD" "${mode[@]}" || status=$?
 exit "$status"

@@ -459,8 +459,8 @@ pub fn lapsed(env: &crate::env::Env, scope: &Scope) -> crate::error::Result<Vec<
     let Scope::Project { root } = scope else {
         return Ok(Vec::new());
     };
+    let installed = crate::engine::installed_declarations(env, scope)?;
     let lock = crate::lock::load(&crate::lock::lock_path(env, scope))?;
-    let installed = crate::engine::declarations_from_lock(env, scope, &lock)?;
     let configuration_owner = crate::bot_instructions::select_installed(scope, &lock, |name| {
         Ok(installed
             .iter()

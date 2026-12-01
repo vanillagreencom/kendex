@@ -4,10 +4,9 @@ The content refusals and the Qodo verb set are each stated once, in a table
 there, and arrive here as rows, so a row added to the table is the whole
 change (`validators.md` § Cross-file sets).
 
-Read from the running copy, never from `--spec`: both tables decide what this
-code accepts. `kendex verify` runs a trusted copy of this package from outside
-the project with `--spec` naming the copy installed inside it, so a spec-copy
-read would let the tree under judgment loosen the checker that judges it.
+Read both grammar tables from the running copy. A caller can use `--spec`
+to select doctrine and routing from another copy without changing this
+renderer's rules for inputs.
 """
 
 import functools

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Inputs: skills/bot-instructions/scripts/bot-instructions.
 # Which kendex the render proof runs. A diff whose only changed path is the
 # install record runs the executable HARNESS_CI_LOCK_KENDEX names; every other
 # diff, and that one with the variable unset, runs the `kendex` on PATH.
@@ -84,6 +85,10 @@ base="$(git -C "$repo" rev-parse HEAD)"
 # label | lock kendex (unset, lock, unversioned, not-executable) | changes
 # | class line | verifier calls | proof capability (legacy, bot, none) | layout
 plant_layout "$SANDBOX/standalone" >/dev/null
+plant_layout "$SANDBOX/checker" bot-instructions >/dev/null
+plant_layout "$SANDBOX/split" >/dev/null
+mkdir -p "$SANDBOX/split/github-repository-settings/scripts"
+: >"$SANDBOX/split/github-repository-settings/scripts/github-repository-settings"
 rows=0
 while IFS='|' read -r label lock changes want calls proof layout; do
   rows=$((rows + 1))
@@ -106,15 +111,14 @@ while IFS='|' read -r label lock changes want calls proof layout; do
     not-executable) lock_env=(env HARNESS_CI_LOCK_KENDEX="$not_executable") ;;
     *) echo "lock-verifier: unknown lock kendex $lock" >&2; exit 1 ;;
   esac
-  classifier=$CHANGE_SCOPE
-  [ "$layout" != standalone ] || classifier="$SANDBOX/standalone/change-scope/scripts/change-scope"
+  classifier="$SANDBOX/${layout:-checker}/change-scope/scripts/change-scope"
   err="$(PATH="$PINNED_PATH" "${lock_env[@]}" "$classifier" --repo "$repo" \
     --event pull_request --base "$base" --head HEAD 2>&1 >/dev/null)"
   assert_eq "$label" "$want" "$(printf '%s\n' "$err" | sed -n 's/^class: //p')"
   assert_eq "$label: verifiers run" "$calls" "$(paste -sd' ' - <"$VERIFIER_CALLS")"
   case "$proof" in
     legacy) want_args='verify --scope project --json' ;;
-    bot) want_args="verify --scope project --json --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../github-repository-settings" ;;
+    bot) want_args="verify --scope project --json --bot-instructions-from $(dirname "$classifier")/../../bot-instructions" ;;
     none) want_args='' ;;
     *) echo "lock-verifier: unknown proof capability $proof" >&2; exit 1 ;;
   esac
@@ -125,6 +129,7 @@ while IFS='|' read -r label lock changes want calls proof layout; do
 done <<'CASES'
 a record in a shape the pinned release does not know is a render under the lock kendex|lock|record|class=render measured=true cause=renders-match-their-sources|lock|bot
 a standalone classifier keeps non-bot render proof under a verifier that advertises bot checks|lock|record|class=render measured=true cause=renders-match-their-sources|lock|legacy|standalone
+a split wrapper does not enter the standalone checker protocol|lock|record|class=render measured=true cause=renders-match-their-sources|lock|legacy|split
 the same record is refused by the pinned release, named with its version|unset|record|class=standard measured=false cause=verify-refused verifier=path version=1.2.0|pinned|legacy
 a render beside the record runs the pinned release though the lock kendex is set|lock|record skill|class=standard measured=false cause=verify-refused verifier=path version=1.2.0|pinned|legacy
 a render with no record change runs the pinned release though the lock kendex is set|lock|skill|class=render measured=true cause=renders-match-their-sources|pinned|legacy

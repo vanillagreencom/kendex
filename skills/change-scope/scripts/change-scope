@@ -265,11 +265,9 @@ shopt -s extglob
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HARNESS_ONLY="$SCRIPT_DIR/harness-only"
-# The optional trusted sibling checker the render proof hands `kendex verify`.
-BOT_INSTRUCTIONS_DIR="$SCRIPT_DIR/../../github-repository-settings"
-if [ ! -e "$BOT_INSTRUCTIONS_DIR" ] && [ ! -L "$BOT_INSTRUCTIONS_DIR" ]; then
-  BOT_INSTRUCTIONS_DIR="$SCRIPT_DIR/../../bot-instructions"
-fi
+# The released verifier's optional standalone checker. A split-era settings
+# wrapper is a different interface and cannot supply this proof.
+BOT_INSTRUCTIONS_DIR="$SCRIPT_DIR/../../bot-instructions"
 NARROW_CONF="$SCRIPT_DIR/../references/narrow-change.conf"
 # shellcheck source=lib/change-scope.sh
 . "$SCRIPT_DIR/lib/change-scope.sh"
@@ -288,37 +286,34 @@ NARROW_CONF="$SCRIPT_DIR/../references/narrow-change.conf"
 # measures-with: skills/change-scope/scripts/lib/branch-growth.sh
 # measures-with: skills/change-scope/scripts/lib/kendex-env.sh
 # measures-with: skills/change-scope/references/narrow-change.conf
-# measures-with: skills/github-repository-settings/scripts/bot-instructions
-# measures-with: skills/github-repository-settings/scripts/github-repository-settings
-# measures-with: skills/review-gate/scripts/lib/settings.sh
-# measures-with: skills/review-gate/scripts/lib/diagnostics.sh
-# measures-with: skills/github-repository-settings/scripts/lib/__init__.py
-# measures-with: skills/github-repository-settings/scripts/lib/cli.py
-# measures-with: skills/github-repository-settings/scripts/lib/config.py
-# measures-with: skills/github-repository-settings/scripts/lib/constants.py
-# measures-with: skills/github-repository-settings/scripts/lib/errors.py
-# measures-with: skills/github-repository-settings/scripts/lib/fsutil.py
-# measures-with: skills/github-repository-settings/scripts/lib/globs.py
-# measures-with: skills/github-repository-settings/scripts/lib/jsonschema.py
-# measures-with: skills/github-repository-settings/scripts/lib/main.py
-# measures-with: skills/github-repository-settings/scripts/lib/manifest.py
-# measures-with: skills/github-repository-settings/scripts/lib/markdown.py
-# measures-with: skills/github-repository-settings/scripts/lib/marker.py
-# measures-with: skills/github-repository-settings/scripts/lib/model.py
-# measures-with: skills/github-repository-settings/scripts/lib/refusals.py
-# measures-with: skills/github-repository-settings/scripts/lib/render.py
-# measures-with: skills/github-repository-settings/scripts/lib/render_coderabbit.py
-# measures-with: skills/github-repository-settings/scripts/lib/render_markdown.py
-# measures-with: skills/github-repository-settings/scripts/lib/render_qodo.py
-# measures-with: skills/github-repository-settings/scripts/lib/repo_toml.py
-# measures-with: skills/github-repository-settings/scripts/lib/run.py
-# measures-with: skills/github-repository-settings/scripts/lib/spec.py
-# measures-with: skills/github-repository-settings/scripts/lib/tree.py
-# measures-with: skills/github-repository-settings/scripts/lib/validators_bytes.py
-# measures-with: skills/github-repository-settings/scripts/lib/validators_repo.py
-# measures-with: skills/github-repository-settings/scripts/lib/verbs.py
-# measures-with: skills/github-repository-settings/scripts/lib/writer.py
-# measures-with: skills/github-repository-settings/scripts/lib/yamlemit.py
+# measures-with: skills/bot-instructions/scripts/bot-instructions
+# measures-with: skills/bot-instructions/scripts/lib/__init__.py
+# measures-with: skills/bot-instructions/scripts/lib/cli.py
+# measures-with: skills/bot-instructions/scripts/lib/config.py
+# measures-with: skills/bot-instructions/scripts/lib/constants.py
+# measures-with: skills/bot-instructions/scripts/lib/errors.py
+# measures-with: skills/bot-instructions/scripts/lib/fsutil.py
+# measures-with: skills/bot-instructions/scripts/lib/globs.py
+# measures-with: skills/bot-instructions/scripts/lib/jsonschema.py
+# measures-with: skills/bot-instructions/scripts/lib/main.py
+# measures-with: skills/bot-instructions/scripts/lib/manifest.py
+# measures-with: skills/bot-instructions/scripts/lib/markdown.py
+# measures-with: skills/bot-instructions/scripts/lib/marker.py
+# measures-with: skills/bot-instructions/scripts/lib/model.py
+# measures-with: skills/bot-instructions/scripts/lib/refusals.py
+# measures-with: skills/bot-instructions/scripts/lib/render.py
+# measures-with: skills/bot-instructions/scripts/lib/render_coderabbit.py
+# measures-with: skills/bot-instructions/scripts/lib/render_markdown.py
+# measures-with: skills/bot-instructions/scripts/lib/render_qodo.py
+# measures-with: skills/bot-instructions/scripts/lib/repo_toml.py
+# measures-with: skills/bot-instructions/scripts/lib/run.py
+# measures-with: skills/bot-instructions/scripts/lib/spec.py
+# measures-with: skills/bot-instructions/scripts/lib/tree.py
+# measures-with: skills/bot-instructions/scripts/lib/validators_bytes.py
+# measures-with: skills/bot-instructions/scripts/lib/validators_repo.py
+# measures-with: skills/bot-instructions/scripts/lib/verbs.py
+# measures-with: skills/bot-instructions/scripts/lib/writer.py
+# measures-with: skills/bot-instructions/scripts/lib/yamlemit.py
 # The one version of `kendex verify --json` this script reads. The document
 # is the render proof's whole contract with kendex: a kendex printing another
 # version, or none, answers standard rather than being read by guesswork.
@@ -878,7 +873,8 @@ renders_match() { # [mixed]
   # Released kendex 1.12.1 lacks this option; post-tag builds can share its
   # version, so help decides support. Keep the legacy proof until the next
   # major release permits removing compatibility with 1.12.1.
-  if { [ -e "$BOT_INSTRUCTIONS_DIR" ] || [ -L "$BOT_INSTRUCTIONS_DIR" ]; } &&
+  if [ -f "$BOT_INSTRUCTIONS_DIR/scripts/bot-instructions" ] &&
+    [ -x "$BOT_INSTRUCTIONS_DIR/scripts/bot-instructions" ] &&
     verify_help="$("$verifier" verify --help 2>/dev/null </dev/null)" &&
     grep -Eq -- '(^|[[:space:]])--bot-instructions-from([[:space:]=]|$)' <<<"$verify_help"; then
     RENDER_BOT_INSTRUCTIONS=true
@@ -1157,6 +1153,28 @@ if [ "$harness_verdict" = "harness_only=true" ] || [ "$harness_note" = "cause=ge
     answer render "cause=renders-match-their-sources"
   answer standard "$RENDER_REFUSAL" "$RENDER_MEASURED"
 fi
+
+# The released verifier cannot vouch for the merged owner's generated files.
+# A marker at either endpoint only requires a full proof. Ownership still
+# comes from verify, and unmarked Markdown keeps the normal docs rule.
+while IFS= read -r bot_path; do
+  case "$bot_path" in
+    .github/copilot-instructions.md | .github/instructions/* | .coderabbit.yaml | .pr_agent.toml | \
+    best_practices.md | REVIEW.md | .macroscope/ignore.md | .macroscope/correctness/* | \
+    .macroscope/check-run-agents/* | .macroscope/approvability.md) ;;
+    *) continue ;;
+  esac
+  marker_status=0
+  GIT_NO_LAZY_FETCH=1 git -C "$repo" --literal-pathspecs grep -q -I -E -e '^(<!-- |# )generated by bot-instructions ' \
+    "$base_rev" "$head_rev" -- "$bot_path" || marker_status=$?
+  case "$marker_status" in
+    1) continue ;;
+    0) renders_match && render_paths_covered "$changed" narrow &&
+         answer render "cause=renders-match-their-sources"
+       answer standard "$RENDER_REFUSAL" "$RENDER_MEASURED" ;;
+    *) answer standard "cause=render-path-unreadable path=$bot_path" ;;
+  esac
+done <<<"$changed"
 
 ! path_class_matches registry standard ||
   answer standard "cause=$CHANGE_CLASS_PATH_CAUSE" measured

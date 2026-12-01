@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Inputs: skills/github-repository-settings/SKILL.md, skills/github-repository-settings/scripts/,
+# Inputs: skills/bot-instructions/, skills/github-repository-settings/SKILL.md, skills/github-repository-settings/scripts/,
 # skills/github-repository-settings/schemas/renders.md,
 # skills/review-gate/scripts/lib/settings.sh, skills/review-gate/scripts/lib/diagnostics.sh.
 # One class per diff, at every class and every boundary, and standard for
@@ -24,6 +24,8 @@
 set -euo pipefail
 # shellcheck source=lib/sandbox.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib/sandbox.sh"
+plant_layout "$SANDBOX/checker-layout" bot-instructions >/dev/null
+CHANGE_SCOPE="$SANDBOX/checker-layout/change-scope/scripts/change-scope"
 repo="$(new_repo change-scope)"
 commit_paths "$repo" baseline seed.txt
 base="$(git -C "$repo" rev-parse HEAD)"
@@ -540,7 +542,7 @@ while IFS='|' read -r label help_mode path expected flag; do
     --repo "$repo" --event pull_request --base "$base" --head HEAD
   assert_eq "$label reads help once" 'verify --help' "$(cat "$KENDEX_STUB_HELP_CALLS")"
   option=""
-  [ "$flag" = false ] || option=" --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../github-repository-settings"
+  [ "$flag" = false ] || option=" --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../bot-instructions"
   assert_eq "$label passes only supported options" \
     "verify --scope project --json$option --base $base --at-record" \
     "$(cat "$KENDEX_STUB_CALLS")"
@@ -729,7 +731,7 @@ assert_eq "and the refused run still says how many positions it weighed" \
   "render-coverage: named=7" \
   "$(printf '%s\n' "$unowned_err" | grep '^render-coverage: ')"
 assert_eq "the verifier is asked for its document against the range's base, at the record's commits" \
-  "verify --scope project --json --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../github-repository-settings --base $(git -C "$repo" merge-base "$base" HEAD) --at-record" \
+  "verify --scope project --json --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../bot-instructions --base $(git -C "$repo" merge-base "$base" HEAD) --at-record" \
   "$(cat "$KENDEX_STUB_CALLS")"
 
 # A registry file kendex writes keys in is owned only where the row that
@@ -1516,7 +1518,7 @@ assert_eq "and the verifier was not run" "0" \
 # same siblings the shipped one does. A case that needs a mutant writes its
 # own body over the path this prints.
 plant_package() { # ROOT -> prints the planted change-scope path
-  plant_layout "$1" github-repository-settings >/dev/null
+  plant_layout "$1" bot-instructions >/dev/null
   printf '%s' "$1/change-scope/scripts/change-scope"
 }
 
@@ -2118,22 +2120,10 @@ else
     mkdir -p "$catalog/skills/$package"
     printf -- '---\nname: %s\ndescription: Fixture dependency\n---\n' "$package" >"$catalog/skills/$package/SKILL.md"
   done
-  old_verifier=false
-  bot_owners=github-repository-settings
-  if [ "${KENDEX_RELEASE_TEST:-}" = 1 ] && [[ "$(kendex --version)" == 'kendex 1.25.0'* ]]; then
-    old_verifier=true
-    bot_owners="bot-instructions $bot_owners"
-    legacy="$catalog/skills/bot-instructions"
-    mkdir -p "$legacy/scripts"
-    cp -R "$bot_spec/scripts/lib" "$bot_spec/scripts/bot-instructions" "$legacy/scripts/"
-    cp -R "$bot_spec/schemas" "$legacy/schemas"
-    sed -e 's/^name: github-repository-settings$/name: bot-instructions/' \
-      -e 's/^  required: \[reviewer, review-gate\]$/  required: [reviewer]/' \
-      -e 's/scripts\/github-repository-settings setup-install/scripts\/bot-instructions render/' \
-      -e 's/scripts\/github-repository-settings setup-retire/scripts\/bot-instructions retire/' \
-      -e 's/scripts\/github-repository-settings check/scripts\/bot-instructions check/' \
-      "$bot_spec/SKILL.md" >"$legacy/SKILL.md"
-  fi
+  # The retained standalone package continues to supply full ownership proof.
+  bot_owners="bot-instructions github-repository-settings"
+  legacy="$catalog/skills/bot-instructions"
+  cp -R "$TEST_DIR/../../bot-instructions" "$legacy"
 
   # kendex reaches this sandbox alone: its home, its caches and its state are
   # all under SANDBOX, so the suite never writes the developer's own install.
@@ -2622,24 +2612,28 @@ TOML
       XDG_CACHE_HOME="$render_home/.cache" \
       XDG_DATA_HOME="$render_home/.local/share" \
       KENDEX_BACKGROUND_REFRESH=off kendex verify --scope project --json \
-        --bot-instructions-from "$bot_spec") \
+        --bot-instructions-from "$legacy") \
       >"$SANDBOX/bot-verify.json" 2>"$SANDBOX/bot-verify.stderr" || bot_verify_status=$?
     }
     edited="$(git -C "$bot_consumer" rev-parse HEAD)"
     git -C "$bot_consumer" checkout -q --detach "$bot_render_head"
     verify_bot
     assert_eq "trusted verify accepts the current render for $owner" 0 "$bot_verify_status"
-    if [ "$old_verifier:$owner" = true:github-repository-settings ]; then
-      assert_eq "the released verifier grants no ownership for the merged package" 0 \
+    if [ "$owner" = github-repository-settings ]; then
+      assert_eq "the standalone verifier grants no ownership for the merged package" 0 \
         "$(jq '[.rows[] | select(.kind == "bot-instructions")] | length' "$SANDBOX/bot-verify.json")"
       class="$(classify_stderr --repo "$bot_consumer" --event pull_request --base "$bot_base" --head "$bot_render_head")"
-      assert_eq "without whole-file proof the review output uses its ordinary class" \
-        "class=trivial measured=true cause=documentation-paths lines=2" \
+      assert_eq "without whole-file proof the marked review output requires standard CI" \
+        "class=standard measured=true cause=render-path-unowned path=.github/copilot-instructions.md" \
         "$(sed -n 's/^class: //p' <<<"$class")"
     else
       assert_eq "trusted verify owns the complete review file for $owner" true \
         "$(jq 'any(.rows[] | select(.kind == "bot-instructions") | .positions[];
           .path == ".github/copilot-instructions.md" and .owns == "file")' "$SANDBOX/bot-verify.json")"
+      class="$(classify_stderr --repo "$bot_consumer" --event pull_request --base "$bot_base" --head "$bot_render_head")"
+      assert_eq "the standalone checker still grants a current legacy render" \
+        "class=render measured=true cause=renders-match-their-sources" \
+        "$(sed -n 's/^class: //p' <<<"$class")"
       git -C "$bot_consumer" checkout -q --detach "$edited"
       verify_bot
       assert_eq "trusted verify exits nonzero for edited bot instructions" false \
@@ -2650,23 +2644,6 @@ TOML
         "$(jq '[.rows[] | select(.kind == "bot-instructions")] |
           length == 1 and .[0].state == "failed" and (.[0].positions | length) == 0' \
           "$SANDBOX/bot-verify.json")"
-      if [ "$owner" = github-repository-settings ]; then
-        printf '[env]\nGITHUB_STANDARD_BOT_REVIEW = ""\n' >"$bot_consumer/kendex.settings.toml"
-        verify_bot
-        assert_eq "trusted verify accepts unset review mode" 0 "$bot_verify_status"
-        assert_eq "trusted verify reports one notice with no ownership positions for unset review mode" true \
-          "$(jq '[.rows[] | select(.kind == "bot-instructions")] |
-            length == 1 and .[0].state == "notice" and (.[0].positions | length) == 0' \
-            "$SANDBOX/bot-verify.json")"
-
-        printf '[env]\nGITHUB_STANDARD_BOT_REVIEW = "off"\n' >"$bot_consumer/kendex.settings.toml"
-        kendex_here "$bot_consumer" bot-instructions-render
-        verify_bot
-        assert_eq "trusted verify reports a completed local comparison with no whole files" true \
-          "$(jq '[.rows[] | select(.kind == "bot-instructions")] |
-              length == 1 and .[0].state == "ok" and (.[0].positions | length) == 0' \
-              "$SANDBOX/bot-verify.json")"
-      fi
     fi
   done
 
@@ -2704,9 +2681,9 @@ a real ownership gain without a declaration remains render|consumer|consumer_bas
 an empty declaration leaves the real ownership gain render|consumer|consumer_base|render_policy_head||class=render measured=true cause=renders-match-their-sources
 a miss leaves the real ownership gain render|consumer|consumer_base|render_policy_head|runtime/*|class=render measured=true cause=renders-match-their-sources
 a declared real rendered skill always takes standard|consumer|consumer_base|render_policy_head|.agents/skills/demo/* .claude/skills/demo/*|class=standard measured=true cause=repository-standard-path path=.agents/skills/demo/SKILL.md glob=.agents/skills/demo/*
-a real bot refresh without a declaration is trivial|bot_consumer|bot_base|bot_render_head|undeclared|class=trivial measured=true cause=documentation-paths lines=2
-an empty declaration leaves the real bot refresh trivial|bot_consumer|bot_base|bot_render_head||class=trivial measured=true cause=documentation-paths lines=2
-a miss leaves the real bot refresh trivial|bot_consumer|bot_base|bot_render_head|runtime/*|class=trivial measured=true cause=documentation-paths lines=2
+a marked bot refresh without ownership proof stays standard|bot_consumer|bot_base|bot_render_head|undeclared|class=standard measured=true cause=render-path-unowned path=.github/copilot-instructions.md
+an empty declaration still requires proof for marked bot files|bot_consumer|bot_base|bot_render_head||class=standard measured=true cause=render-path-unowned path=.github/copilot-instructions.md
+a miss still requires proof for marked bot files|bot_consumer|bot_base|bot_render_head|runtime/*|class=standard measured=true cause=render-path-unowned path=.github/copilot-instructions.md
 a declared real bot output always takes standard|bot_consumer|bot_base|bot_render_head|.github/copilot-instructions.md|class=standard measured=true cause=repository-standard-path path=.github/copilot-instructions.md glob=.github/copilot-instructions.md
 POLICIES
   require_rows change-scope-render-policy "$render_policy_rows"
