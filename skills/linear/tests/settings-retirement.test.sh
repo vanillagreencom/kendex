@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # bash-runtime: 4
-# LINEAR_CACHE_ROOT named the local store's root. With the store gone, the
-# setting is refused wherever it is set, even empty: every command exits 1
-# before any request, its first stderr line `linear-setting:
-# retired=LINEAR_CACHE_ROOT`.
+# LINEAR_CACHE_ROOT named the local store's root. Shared project setup refuses
+# the retired setting even when empty. Exercise it through users me, which
+# exits 1 before any request and reports `linear-setting: retired=LINEAR_CACHE_ROOT`.
 # Inputs: skills/linear/scripts/linear.sh, skills/linear/scripts/commands/users.sh,
 # skills/linear/scripts/lib/
 set -euo pipefail

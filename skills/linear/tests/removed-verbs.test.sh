@@ -54,7 +54,7 @@ done <<'ROWS'
 sync|sync|linear: removed=sync replacement=none
 sync --reconcile|sync --reconcile|linear: removed=sync replacement=none
 sync --if-stale|sync --if-stale 15|linear: removed=sync replacement=none
-cache issues get|cache issues get KEN-1 --with-bundle|linear: removed=cache replacement=linear.sh issues get KEN-1 --with-bundle
+cache issues get|cache issues get KEN-1 --with-bundle|linear: removed=cache replacement=linear.sh issues get KEN-1
 cache comments bulk-list|cache comments bulk-list KEN-1 KEN-2|linear: removed=cache replacement=linear.sh comments bulk-list KEN-1 KEN-2
 cache status|cache status|linear: removed=cache replacement=linear.sh auth-check
 cache labels list|cache labels list --format=safe|linear: removed=cache replacement=linear.sh labels list --format=safe --max

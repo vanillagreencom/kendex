@@ -214,9 +214,18 @@ EOF
             # of projects, labels or initiatives held the whole set, so its
             # live read takes --max; the store's cycle types have live names.
             cache_args=("$@")
-            if [[ "$1:${2:-}" == issues:list-comments ]]; then
+            case "$1:${2:-}" in
+            issues:list-comments)
                 cache_args=(comments list "${@:3}")
-            fi
+                ;;
+            issues:get)
+                # The live get includes children by default.
+                cache_args=(issues get)
+                for cache_arg in "${@:3}"; do
+                    [[ "$cache_arg" == --with-bundle ]] || cache_args+=("$cache_arg")
+                done
+                ;;
+            esac
             if [[ "${2:-}" == list ]]; then
                 cache_bounded=false
                 for ((i = 2; i < ${#cache_args[@]}; i++)); do
