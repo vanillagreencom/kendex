@@ -375,6 +375,212 @@ fn an_overseer_past_a_mark_is_handed_the_runtime_succession() {
     assert_succession(&world, reason, None);
 }
 
+fn headroom_usage(now: u64, used: u32, reset: u64) -> Value {
+    json!({
+        "alias": "claude-overseer", "harness": "claude", "config_dir": "/overseer/.claude",
+        "status": "ok", "measured_through": "local", "session_5h_pct": used, "weekly_pct": 10,
+        "resets": {
+            "session": agent_runtime::clock::iso_utc(reset),
+            "weekly": agent_runtime::clock::iso_utc(now + 3600),
+        },
+    })
+}
+
+fn planter(world: &TurnWorld, rows: &[Value], now: u64) -> Planted {
+    plant_listing(
+        &world.root.join("overseer/claude"),
+        &world.account_state(),
+        rows,
+        now,
+    )
+}
+
+#[test]
+fn a_headroom_reset_hold_leaves_the_ordinary_stop_available() {
+    let now = now_ms() / 1000;
+    let world = TurnWorld::new();
+    let (mut env, home) = claude_on(&world, PANE);
+    env.push(("DISABLE_AUTO_COMPACT".to_owned(), "1".to_owned()));
+    world.plant_fleet(world.controller(PANE, "claude", &home, SESSION));
+    let transcript = transcript(
+        &home.join(format!("projects/p/{SESSION}.jsonl")),
+        &[claude_usage(50_000)],
+    );
+    let reset = now + 120;
+    planter(&world, &[headroom_usage(now, 96, reset)], now);
+
+    let first = stop(&world, &env, Some(&transcript));
+    assert_eq!(first.code, 2, "{}", first.stderr);
+    assert_eq!(first.keyed(), ["headroom=4"], "{}", first.stderr);
+    assert!(first.stderr.contains(&agent_runtime::clock::iso_utc(reset)));
+    assert_succession(&world, &first.stderr, Some("headroom"));
+    let repeated = stop(&world, &env, Some(&transcript));
+    assert_eq!(repeated.code, 0, "{}", repeated.stderr);
+    assert!(repeated.keyed().is_empty(), "{}", repeated.stderr);
+
+    planter(&world, &[headroom_usage(now, 96, now + 1800)], now);
+    let ordinary = stop(&world, &env, Some(&transcript));
+    assert_eq!(ordinary.code, 2, "{}", ordinary.stderr);
+    assert_eq!(ordinary.keyed(), ["headroom=4"], "{}", ordinary.stderr);
+    assert_succession(&world, &ordinary.stderr, Some("headroom"));
+    // The snapshot instruction is part of the model-facing Stop result.
+    let snapshot = ordinary
+        .stderr
+        .find("write the progress report and snapshot")
+        .unwrap();
+    let ledger = ordinary.stderr.find(" op --fleet --request-json ").unwrap();
+    assert!(snapshot < ledger, "{}", ordinary.stderr);
+}
+
+fn headroom_process(world: &TurnWorld, planted: &Planted) -> std::process::Command {
+    let mut command = isolated();
+    command
+        .current_dir(&world.checkout)
+        .env("XDG_STATE_HOME", world.root.join("state"))
+        .env("AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR", "0")
+        .env("AGENT_RUNTIME_CLAUDE_USAGE_URL", "http://127.0.0.1:1/usage")
+        .env(
+            "AGENT_RUNTIME_CONTROLLER_PREFERENCE",
+            "claude:standard:high",
+        )
+        .envs(planted.env.iter().cloned());
+    command
+}
+
+fn headroom_command(world: &TurnWorld, planted: &Planted, words: &[&str]) -> Value {
+    let output = headroom_process(world, planted)
+        .args(words)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn a_quiet_fleet_rechecks_the_same_account_and_can_take_an_ordinary_successor() {
+    let world = TurnWorld::new();
+    let (_, home) = claude_on(&world, PANE);
+    let mut controller = world.controller(PANE, "claude", &home, SESSION);
+    let rows_file = world.root.join("rows.jsonl");
+    controller["session_rows"] = json!(rows_file);
+    world.plant_fleet(controller.clone());
+    fs::create_dir_all(overseer_box(&world)).unwrap();
+    let now = now_ms() / 1000;
+    let context = overseer_box(&world).join("context.json");
+    let context_at = |at| {
+        json!({
+            "harness": "claude", "pane_key": caller_key(&world, PANE), "session_id": SESSION,
+            "tokens": 50_000, "window": 200_000, "at": agent_runtime::clock::iso_utc(at),
+        })
+    };
+    fs::write(&context, context_at(now - 3601).to_string()).unwrap();
+    fs::write(
+        &rows_file,
+        format!("{}\n", json!({"event":"Stop","at":now - 1})),
+    )
+    .unwrap();
+    let directory = world.checkout.to_str().unwrap();
+    let walk = [
+        "successor",
+        "--fleet",
+        "--cwd",
+        directory,
+        "--predecessor",
+        PANE,
+        "--mark",
+        "headroom",
+    ];
+    let mut original = headroom_usage(now, 96, now + 120);
+    let mut other = original.clone();
+    other["config_dir"] = json!("/overseer/.alternate-claude");
+    other["status"] = json!("unreachable");
+    let planted = planter(&world, &[original.clone()], now);
+    let stale = headroom_command(&world, &planted, &walk);
+    assert!(stale["result"]["headroom_reset"].is_null(), "{stale}");
+    fs::write(&context, context_at(now).to_string()).unwrap();
+    let planted = planter(&world, &[original.clone(), other.clone()], now);
+    let incomplete = headroom_command(&world, &planted, &walk);
+    assert_eq!(
+        incomplete["result"]["walk"]["answer"], "none",
+        "{incomplete}"
+    );
+    assert!(incomplete["result"]["walk"]["unmeasured"].as_u64().unwrap() > 0);
+    assert!(
+        incomplete["result"]["headroom_reset"].is_null(),
+        "{incomplete}"
+    );
+
+    // The timed command has its own result without a watch log or a line
+    // delivery. The short date exercises the real Monitor command wiring.
+    let now = now_ms() / 1000;
+    let reset = agent_runtime::clock::iso_utc(now + 5);
+    original["resets"]["session"] = json!(reset);
+    let planted = planter(&world, &[original.clone()], now);
+    let wait = headroom_command(&world, &planted, &walk);
+    assert_eq!(wait["result"]["headroom_reset"]["action"], "wait", "{wait}");
+    let choice_file = world.root.join("choice.json");
+    fs::write(&choice_file, wait.to_string()).unwrap();
+    let choice = choice_file.to_str().unwrap();
+    let check = ["headroom-reset", "--fleet", "--choice", choice];
+    let pending = headroom_command(&world, &planted, &check);
+    assert_eq!(pending["result"]["recheck_at"], reset, "{pending}");
+    let epoch = pending["result"]["recheck_epoch"].as_u64().unwrap();
+    let timer = program("sh")
+        .args([
+            "-c",
+            "delay=$(( $1 - $(date +%s) )); if [ \"$delay\" -gt 0 ]; then sleep \"$delay\" || exit; fi; printf 'headroom-reset-tick\\n'",
+            "headroom-reset-timer",
+            &epoch.to_string(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    other["status"] = json!("ok");
+    other["session_5h_pct"] = json!(10);
+    let planted = planter(&world, &[original.clone(), other], now);
+    let successor = headroom_command(&world, &planted, &walk);
+    assert_eq!(successor["result"]["walk"]["answer"], "lane", "{successor}");
+    assert_eq!(
+        headroom_command(&world, &planted, &check)["result"]["action"],
+        "pending"
+    );
+
+    original = headroom_usage(now, 10, now + 3600);
+    original["weekly_pct"] = json!(96);
+    let planted = planter(&world, &[original.clone()], now);
+    let changed_bucket = headroom_command(&world, &planted, &check);
+    assert_eq!(
+        changed_bucket["result"],
+        json!({"action":"stop","reason":"binding-reset-far"})
+    );
+    original["weekly_pct"] = json!(10);
+    let planted = planter(&world, &[original], now);
+
+    controller["harness"] = json!("codex");
+    world.plant_fleet(controller.clone());
+    let replaced = headroom_command(&world, &planted, &check);
+    assert_eq!(
+        replaced["result"],
+        json!({"action":"stop","reason":"launch-changed"})
+    );
+    controller["harness"] = json!("claude");
+    world.plant_fleet(controller);
+
+    let tick = timer.wait_with_output().unwrap();
+    assert!(tick.status.success(), "{}", stderr(&tick));
+    assert_eq!(tick.stdout, b"headroom-reset-tick\n");
+    assert!(now_ms() / 1000 >= epoch);
+    let output = headroom_process(&world, &planted)
+        .env("AGENT_RUNTIME_CONTROLLER_PREFERENCE", "invalid-preference")
+        .args(check)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let room: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(room["result"]["action"], "room", "{room}");
+}
+
 /// An overseer whose account nothing measures is told its marks are
 /// unmeasured, with the judge's own answer naming the missing figure, and
 /// its turn end passes: a reading nothing took is never read as room, and

@@ -410,6 +410,14 @@ enum Verb {
         #[arg(long, requires = "predecessor", conflicts_with = "mark")]
         recover: bool,
     },
+    /// Recheck the original Claude account of a saved headroom reset wait.
+    HeadroomReset {
+        #[command(flatten)]
+        target: Target,
+        /// The complete reply from the successor command that admitted the wait.
+        #[arg(long)]
+        choice: PathBuf,
+    },
     /// The overseer handoff: with `--body`, the snapshot written over the
     /// handoff, its `Start here` header naming the fleet record's
     /// generation and its State line every open lane ask the running lanes'
@@ -2331,6 +2339,15 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     now,
                 )?
             }
+        }
+        Verb::HeadroomReset { target, choice } => {
+            let settings = resolve_settings(&flags)?;
+            ops::successor::headroom_reset(
+                &settings,
+                &target_path(&target, &settings),
+                &choice,
+                Env::system()?.now_secs,
+            )?
         }
         Verb::Handoff {
             target,

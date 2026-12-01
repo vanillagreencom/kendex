@@ -67,6 +67,9 @@ pub const SUCCESSION_KEY: &str = "AGENT_RUNTIME_CONTROLLER_SUCCESSION";
 /// The `harness:model:effort` entries a succession walks for the
 /// successor; a controller's mark line names its value.
 pub const CONTROLLER_PREFERENCE_KEY: &str = "AGENT_RUNTIME_CONTROLLER_PREFERENCE";
+/// How near a binding reset must be to keep an overseer at its headroom mark.
+pub const CONTROLLER_RESET_WAIT_SECS_KEY: &str = "AGENT_RUNTIME_CONTROLLER_RESET_WAIT_SECS";
+pub const DEFAULT_CONTROLLER_RESET_WAIT_SECS: u64 = 600;
 /// The standard class on each harness.
 pub const DEFAULT_CONTROLLER_PREFERENCE: &str = "claude:standard:high,codex:standard:high";
 /// `<account dir>=<token file>` pairs separated by commas, both absolute:
@@ -90,6 +93,7 @@ pub const ENGINE_KEYS: &[&str] = &[
     HARNESS_BINARIES_KEY,
     SUCCESSION_KEY,
     CONTROLLER_PREFERENCE_KEY,
+    CONTROLLER_RESET_WAIT_SECS_KEY,
     ACCOUNT_TOKEN_FILES_KEY,
     ACCOUNT_STATE_DIR_KEY,
 ];
@@ -328,6 +332,7 @@ impl LaunchSettings {
 pub struct ControllerSettings {
     pub question_tool: Judged<QuestionToolSetting>,
     pub succession: Judged<Succession>,
+    pub reset_wait_secs: Judged<u64>,
     /// The succession's preference entries; an empty value reads as the
     /// default, as this reader takes every key.
     pub preference: String,
@@ -355,6 +360,10 @@ impl ControllerSettings {
                 SUCCESSION_KEY,
                 values.get(SUCCESSION_KEY),
                 &[("on", Succession::On), ("off", Succession::Off)],
+            ),
+            reset_wait_secs: values.whole(
+                CONTROLLER_RESET_WAIT_SECS_KEY,
+                DEFAULT_CONTROLLER_RESET_WAIT_SECS,
             ),
             // A preference set empty names no entry, which the controller
             // launch refuses; unset is the default.

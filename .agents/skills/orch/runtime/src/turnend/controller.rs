@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use agent_runtime::controller::successor::HeadroomReset;
 use agent_runtime::controller::views::MarkKind;
 use agent_runtime::settings::Succession;
 use agent_runtime::trust;
@@ -223,8 +224,7 @@ fn overseer(
         home: controller.home.clone(),
     };
     let judge = Judge::controller(lane, vars, payload, settings, file.into(), mailbox, seat);
-    let held = overseer_held(turn, &judge, payload, controller, &caller_key);
-    judge.told_once(turn, held)
+    overseer_held(turn, &judge, payload, controller, &caller_key)
 }
 
 /// The overseer's reading and marks, each hold given with the succession
@@ -236,13 +236,17 @@ fn overseer_held(
     controller: &Controller,
     key: &str,
 ) -> Flow {
-    let read = context_read(turn, judge, payload, &controller.home, key)?;
+    let read = match context_read(turn, judge, payload, &controller.home, key) {
+        Ok(read) => read,
+        Err(answer) => return judge.told_once(turn, Err(answer)),
+    };
     // The compaction backstop is a verdict, not a reading: no judge derives
     // it, and it is refused whatever the succession setting, as the context
     // mark is.
     if let Read::Compacted = read {
         let instruction = judge.instruction(turn, Value::Null, None)?;
-        return Err(turn.refuse(Said::Compacted { instruction }, ""));
+        let answer = turn.refuse(Said::Compacted { instruction }, "");
+        return judge.told_once(turn, Err(answer));
     }
     overseer_marks(turn, judge, controller, &read)
 }
@@ -266,13 +270,14 @@ fn overseer_marks(turn: &mut Turn, judge: &Judge, controller: &Controller, read:
         Read::Unbound(_) => Some(marks::harness_word(turn.harness)).filter(|word| !word.is_empty()),
         Read::Measured { .. } | Read::Unmeasured(_) | Read::Compacted => None,
     };
+    let now = marks::epoch_now();
     let judged = match controller_marks(
         &judge.settings,
         &controller.fleet,
         context.as_deref(),
         harness,
         None,
-        marks::epoch_now(),
+        now,
     ) {
         Ok(judged) => judged,
         Err(e) => {
@@ -291,6 +296,20 @@ fn overseer_marks(turn: &mut Turn, judge: &Judge, controller: &Controller, read:
     if judged.succession == Succession::Off && kind != MarkKind::Context {
         return Ok(());
     }
+    // The walk can do provider I/O. Leave it to the successor command
+    // after Stop rather than adding another account read to this hook.
+    let reset = if turn.harness == Harness::Claude {
+        match judged.headroom_reset(
+            agent_runtime::harness::Harness::Claude,
+            now,
+            judge.settings.controller.reset_wait_secs.get().unwrap_or(0),
+        ) {
+            Some(HeadroomReset::Near(at)) => Some(agent_runtime::clock::iso_utc(at)),
+            Some(HeadroomReset::Room) | None => None,
+        }
+    } else {
+        None
+    };
     let decision = judged.decision.unwrap_or(Value::Null);
     let cap = marks::decision_cap(&decision);
     let instruction = judge.instruction(turn, decision, Some(kind.word()))?;
@@ -304,15 +323,27 @@ fn overseer_marks(turn: &mut Turn, judge: &Judge, controller: &Controller, read:
         | Read::Unmeasured(_)
         | Read::Compacted => String::new(),
     };
-    let said = Said::ControllerMark(Box::new(Reached {
+    let reached = Box::new(Reached {
         kind,
         value: judged.value,
         mark: judged.mark,
         window,
         cap,
         instruction,
-    }));
-    Err(turn.refuse(said, ""))
+    });
+    if let Some(reset) = reset {
+        let answer = turn.refuse(
+            Said::ControllerHeadroomReset {
+                reached,
+                reset: reset.clone(),
+            },
+            "",
+        );
+        return judge.told_headroom_wait(turn, answer, &reset);
+    }
+    let said = Said::ControllerMark(reached);
+    let answer = turn.refuse(said, "");
+    judge.told_once(turn, Err(answer))
 }
 
 /// What the overseer's read hands its judge.

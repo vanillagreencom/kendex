@@ -198,7 +198,8 @@ fn lane_holds(turn: &mut Turn, judge: &Judge, lane: &Lane, vars: &Vars, payload:
 
 /// The record, in a judgement's mailbox directory, of the native sessions
 /// told at a handoff mark: one session id a line, `none` for a payload
-/// naming none.
+/// naming none. A headroom reset wait has its own line with the reset
+/// appended, so it cannot consume the session's handoff refusal.
 const TOLD_RECORD: &str = "handoff-told";
 
 /// `session` added to the told record at `path`.
@@ -610,6 +611,14 @@ impl<'a> Judge<'a> {
     /// told again. A record that cannot take the session still holds, and
     /// then only a continued turn (`stop_hook_active`) ends unheld.
     pub(super) fn told_once(&self, turn: &mut Turn, held: Flow) -> Flow {
+        self.told_once_for(turn, held, None)
+    }
+
+    pub(super) fn told_headroom_wait(&self, turn: &mut Turn, answer: Answer, reset: &str) -> Flow {
+        self.told_once_for(turn, Err(answer), Some(reset))
+    }
+
+    fn told_once_for(&self, turn: &mut Turn, held: Flow, reset: Option<&str>) -> Flow {
         let answer = match held {
             Err(answer) if answer.holds_stop() => answer,
             other => return other,
@@ -622,6 +631,8 @@ impl<'a> Judge<'a> {
             "" => "none",
             session => session,
         };
+        let wait_key = reset.map(|reset| format!("{session}\t{reset}"));
+        let session = wait_key.as_deref().unwrap_or(session);
         let told = std::fs::read_to_string(&path)
             .is_ok_and(|text| text.lines().any(|line| line == session));
         if !told {
@@ -640,6 +651,11 @@ impl<'a> Judge<'a> {
         }
         let notes = answer.stderr.get(..refused.notes).unwrap_or_default();
         turn.stderr.insert_str(0, notes);
+        if reset.is_some() {
+            let mut passed = turn.pass();
+            passed.ack = answer.ack;
+            return Err(passed);
+        }
         let key = refused
             .line
             .split_once('=')
@@ -1206,11 +1222,25 @@ impl<'a> Judge<'a> {
         let runtime = shell_quoted(&scripts_dir(&self.settings.roots.project).join("orch-runtime"));
         let root = shell_quoted(&self.lane.root);
         let predecessor = shell_quoted(Path::new(pane));
+        let headroom = mark == Some("headroom");
         let mark = mark
             .map(|kind| format!(" --mark {kind}"))
             .unwrap_or_default();
+        let (prepare, transfer, stop) = if headroom {
+            (
+                "choose the successor with",
+                "For a headroom_reset wait reply, save the reply and follow the headroom reset steps under Succession in the orch skill's workflows/oversee.md. The headroom-reset command checks the saved account and session during the wait. With no successor and a room reply, continue this session. When a successor is chosen for a fresh handoff, rewrite the overseer handoff file and ask",
+                "With no successor or reset action, or when an ordinary succession refuses or exits nonzero, write the progress report and snapshot through the existing Succession workflow before telling the user and recording the handoff below. Then",
+            )
+        } else {
+            (
+                "rewrite the overseer handoff file and succeed this session through the orch runtime: choose the successor with",
+                "then ask",
+                "Where either refuses or exits nonzero,",
+            )
+        };
         format!(
-            "{agent}\nReach a safe point first, with no merged event part-handled and no lane waiting on an answer only the root can give. There, rewrite the overseer handoff file and succeed this session through the orch runtime: choose the successor with\n  {runtime} successor --fleet --cwd {root} --predecessor {predecessor}{mark}\nthen ask for request-transfer with cause live, the reply's .result.successor as the successor and its .result.expected as the expected record, the call waiting for the transfer's own outcome:\n  {runtime} op --fleet --effect-exit --request [REQUEST FILE]\nWhere either refuses or exits nonzero, tell the user a fresh overseer session must be started by hand, then record the handoff and end this session:\n  {runtime} op --fleet --request-json {word}\nWrite the record as it stands above: the two names in it are what end this refusal for this session and for no other. It is given once in this session: a later turn end without the succession or that record ends the turn."
+            "{agent}\nReach a safe point first, with no merged event part-handled and no lane waiting on an answer only the root can give. There, {prepare}\n  {runtime} successor --fleet --cwd {root} --predecessor {predecessor}{mark}\n{transfer} for request-transfer with cause live, the reply's .result.successor as the successor and its .result.expected as the expected record, the call waiting for the transfer's own outcome:\n  {runtime} op --fleet --effect-exit --request [REQUEST FILE]\n{stop} tell the user a fresh overseer session must be started by hand, then record the handoff and end this session:\n  {runtime} op --fleet --request-json {word}\nWrite the record as it stands above: the two names in it are what end this refusal for this session and for no other. It is given once in this session: a later turn end without the succession or that record ends the turn."
         )
     }
 }

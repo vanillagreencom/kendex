@@ -5,14 +5,21 @@
 
 use std::path::Path;
 
-use agent_runtime::controller::successor::{self as choice, Choosing, Ground};
-use agent_runtime::controller::views::MarkKind;
+use agent_runtime::clock::{epoch_secs, iso_utc};
+use agent_runtime::controller::Overseer;
+use agent_runtime::controller::successor::{self as choice, Choosing, Ground, HeadroomReset};
+use agent_runtime::controller::transition::OverseerExpected;
+use agent_runtime::controller::views::{MarkKind, Record};
 use agent_runtime::harness::Harness;
 use agent_runtime::settings::{AccountSettings, Judged};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
+use crate::marker::CONTEXT_RECORD;
 use crate::ops::accounts;
+use crate::watch::overseer::ResetReading;
+use crate::watch::{context, mail, overseer};
 use agent_runtime::accounts::PickRequest;
 use agent_runtime::accounts::walk::WalkRequest;
 
@@ -177,9 +184,11 @@ pub fn successor(
     handoff: Option<&str>,
     now: u64,
 ) -> Result<Value> {
-    if predecessor.is_some() {
-        read_whole(path)?.transpose()?;
-    }
+    let fleet = if predecessor.is_some() {
+        read_whole(path)?.transpose()?
+    } else {
+        None
+    };
     let host = crate::ops::Host::kernel();
     let mut walk = |request: &WalkRequest| {
         accounts::walk(settings, path, &host, None, request, now)
@@ -191,7 +200,7 @@ pub fn successor(
     let accounts = Judged {
         read: Ok(settings.accounts_now()?.accounts),
     };
-    let reply = choice::successor(
+    let mut reply = choice::successor(
         &choosing(settings, &accounts),
         path,
         predecessor,
@@ -204,7 +213,238 @@ pub fn successor(
         },
         now,
     )?;
+    if mark == Some(MarkKind::Headroom)
+        && let Some(standing) = fleet.as_ref().and_then(|fleet| fleet.overseer.as_ref())
+        && let Some(record) = Record::read(Some(standing))
+        && Some(record.pane.as_str()) == predecessor
+        && record.harness == Some(Harness::Claude)
+        && serde_json::to_value(record.expected()).ok().as_ref() == Some(&reply["expected"])
+        && let Some(reading) = reset_context(settings, &record, standing, now)
+        && let Some(session) = reading.session_id.as_deref()
+        && let Some(context) = reading.context_arg()
+        && let Ok(marks) =
+            overseer::record_marks(settings, path, &record, Some(&context), None, None, now)
+        && let Some(reset) = marks.headroom_reset(
+            Harness::Claude,
+            now,
+            settings.controller.reset_wait_secs.get().unwrap_or(0),
+        )
+    {
+        reset.include_in(&mut reply);
+        if let Some(result) = reply.get_mut("headroom_reset") {
+            result["session_id"] = json!(session);
+            result["account"] = json!(record.account);
+        }
+    }
     Ok(with_overseer_brief(reply))
+}
+
+fn reset_context(
+    settings: &Settings,
+    record: &Record,
+    standing: &Overseer,
+    now: u64,
+) -> Option<context::ContextRecord> {
+    let path = mail::overseer_dir(&settings.roots.common).join(CONTEXT_RECORD);
+    let context::Owned::Own(reading) = context::own(
+        &path,
+        record.session_rows.as_deref(),
+        &record.pane_key(),
+        record.harness,
+    ) else {
+        return None;
+    };
+    let session = reading.session_id.as_deref().filter(|id| !id.is_empty())?;
+    (standing
+        .session_id
+        .as_deref()
+        .is_none_or(|id| id == session)
+        && overseer::reset_context_fresh(&reading, &path, record, now))
+    .then_some(reading)
+}
+
+#[derive(Deserialize)]
+struct ResetChoice {
+    expected: OverseerExpected,
+    headroom_reset: ResetIdentity,
+}
+
+#[derive(Deserialize)]
+struct ResetIdentity {
+    resets_at: String,
+    session_id: String,
+    account: String,
+}
+
+fn saved_wait(file: &Path) -> Result<ResetChoice> {
+    let bad = |cause: &str| Error::Request {
+        path: file.to_path_buf(),
+        cause: cause.to_owned(),
+    };
+    let text = std::fs::read_to_string(file).map_err(|error| bad(&error.to_string()))?;
+    let response: Value = serde_json::from_str(&text).map_err(|error| bad(&error.to_string()))?;
+    let result = &response["result"];
+    if response["protocol"] != "orch-runtime-v1"
+        || response["ok"] != true
+        || result["headroom_reset"]["action"] != "wait"
+        || !result["successor"].is_null()
+        || !HeadroomReset::complete_walk(result)
+    {
+        return Err(bad("expected a successful headroom wait choice"));
+    }
+    serde_json::from_value(result.clone()).map_err(|error| bad(&error.to_string()))
+}
+
+fn wait_reading(settings: &Settings, path: &Path, choice: &ResetChoice, now: u64) -> ResetReading {
+    let fleet = match read_whole(path).and_then(|fleet| fleet.transpose()) {
+        Ok(fleet) => fleet,
+        Err(_) => return ResetReading::Unavailable("record-unavailable"),
+    };
+    let Some(standing) = fleet.as_ref().and_then(|fleet| fleet.overseer.as_ref()) else {
+        return ResetReading::Stop("launch-changed");
+    };
+    let Some(record) = Record::read(Some(standing)) else {
+        return ResetReading::Unavailable("record-unavailable");
+    };
+    let expected = &choice.headroom_reset;
+    if record.harness != Some(Harness::Claude)
+        || record.expected() != choice.expected
+        || record.account.as_deref() != Some(&expected.account)
+        || standing
+            .session_id
+            .as_ref()
+            .is_some_and(|id| id != &expected.session_id)
+        || record.exit_status.is_some()
+    {
+        return ResetReading::Stop("launch-changed");
+    }
+    let Some(reading) = reset_context(settings, &record, standing, now) else {
+        return ResetReading::Unavailable("context-unavailable");
+    };
+    if reading.session_id.as_deref() != Some(&expected.session_id) {
+        return ResetReading::Stop("launch-changed");
+    }
+    let Some(context) = reading.context_arg() else {
+        return ResetReading::Unavailable("context-unavailable");
+    };
+    match overseer::record_marks(settings, path, &record, Some(&context), None, None, now) {
+        Ok(marks) => marks.reset_reading(),
+        Err(_) => ResetReading::Unavailable("marks-unavailable"),
+    }
+}
+
+fn stop_wait(reason: &str) -> Value {
+    json!({"action": "stop", "reason": reason})
+}
+
+fn check_wait(reading: ResetReading, now: u64, reset: u64, deadline: u64, interval: u64) -> Value {
+    let reason = match reading {
+        ResetReading::Room => return json!({"action": "room"}),
+        ResetReading::Stop(reason) => return stop_wait(reason),
+        ResetReading::AtMark(binding) if binding > deadline => {
+            return stop_wait("binding-reset-far");
+        }
+        ResetReading::AtMark(_) => "account-at-mark",
+        ResetReading::Unavailable(reason) => reason,
+    };
+    if now >= deadline {
+        return stop_wait("deadline");
+    }
+    let next = if now < reset {
+        reset
+    } else {
+        now.saturating_add(interval).min(deadline)
+    };
+    json!({
+        "action": "pending", "reason": reason,
+        "recheck_at": iso_utc(next), "recheck_epoch": next,
+    })
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+
+    #[test]
+    fn the_original_reset_bounds_every_recheck() {
+        let reset = 2_000;
+        let deadline = 2_600;
+        let cases = [
+            (
+                1_999,
+                ResetReading::AtMark(reset),
+                "pending",
+                "account-at-mark",
+                Some(reset),
+            ),
+            (
+                2_000,
+                ResetReading::Unavailable("account-unavailable"),
+                "pending",
+                "account-unavailable",
+                Some(2_020),
+            ),
+            (
+                2_590,
+                ResetReading::AtMark(reset),
+                "pending",
+                "account-at-mark",
+                Some(deadline),
+            ),
+            (2_600, ResetReading::AtMark(reset), "stop", "deadline", None),
+            (
+                2_600,
+                ResetReading::Unavailable("context-unavailable"),
+                "stop",
+                "deadline",
+                None,
+            ),
+            (
+                2_001,
+                ResetReading::AtMark(8_000),
+                "stop",
+                "binding-reset-far",
+                None,
+            ),
+            (
+                2_001,
+                ResetReading::Stop("context-due"),
+                "stop",
+                "context-due",
+                None,
+            ),
+            (2_600, ResetReading::Room, "room", "", None),
+        ];
+        for (now, reading, action, reason, next) in cases {
+            let reply = check_wait(reading, now, reset, deadline, 20);
+            assert_eq!(reply["action"], action, "{now}: {reading:?}");
+            assert_eq!(
+                reply["reason"].as_str().unwrap_or_default(),
+                reason,
+                "{now}: {reading:?}"
+            );
+            assert_eq!(reply["recheck_epoch"].as_u64(), next, "{now}: {reading:?}");
+        }
+    }
+}
+
+/// The original Claude account's reading, with the next instant a quiet
+/// fleet's Monitor needs to deliver.
+pub fn headroom_reset(settings: &Settings, path: &Path, file: &Path, now: u64) -> Result<Value> {
+    let choice = saved_wait(file)?;
+    let reset = epoch_secs(&choice.headroom_reset.resets_at)
+        .ok_or_else(|| refused("headroom-reset-unreadable", &[]))?;
+    let bound = settings.controller.reset_wait_secs.get()?;
+    if bound == 0 || reset.saturating_sub(now) > bound {
+        return Ok(stop_wait("reset-outside-bound"));
+    }
+    let deadline = reset.saturating_add(bound);
+    if now > deadline {
+        return Ok(stop_wait("deadline"));
+    }
+    let reading = wait_reading(settings, path, &choice, now);
+    let interval = settings.watch.get()?.mail_interval.as_secs().max(1);
+    Ok(check_wait(reading, now, reset, deadline, interval))
 }
 
 /// The successor a model recovery opens for the recorded controller whose

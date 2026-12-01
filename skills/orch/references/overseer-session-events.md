@@ -118,5 +118,5 @@ The watch tells the owner of each death once, through the overseer mailbox's own
 - A provider rejection reaches the headroom mark with `value=unreadable` when the usage reading supplies no percentage.
 - The line repeats every `ORCH_OVERSEER_MARK_REPEAT` passes while the mark stands.
 - The line under it names the step:
-  - `succession=on`: hand the session over at the next safe point through [oversee.md § Succession](../workflows/oversee.md#succession), with the line's `kind` as the successor choice's `--mark`.
+  - `succession=on`: follow [oversee.md § Succession](../workflows/oversee.md#succession), with the line's `kind` as the successor choice's `--mark`. At a headroom mark, use the line under the event to check the reset decision before a handoff. When the runtime directs a handoff, take it at the next safe point.
   - `succession=off`: no successor opens. Write the overseer handoff file and ask the owner to start a fresh overseer session.

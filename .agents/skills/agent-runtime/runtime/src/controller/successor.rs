@@ -373,6 +373,40 @@ fn reply(
     })
 }
 
+/// The live Claude overseer's own account at the succession decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadroomReset {
+    Near(u64),
+    Room,
+}
+
+impl HeadroomReset {
+    pub fn complete_walk(reply: &Value) -> bool {
+        let walk = &reply["walk"];
+        walk["answer"] == "none"
+            && walk["unread"].as_array().is_some_and(Vec::is_empty)
+            && walk["unmeasured"].as_u64() == Some(0)
+            // Model-class resolution can skip an entry before any account pick.
+            && walk["skipped"].as_array().is_some_and(|entries| {
+                entries.iter().all(|entry| entry["reason"] != "class-unverified")
+            })
+    }
+
+    /// Keep the old choice for callers that only read the walk. A near
+    /// reset can replace a manual stop only after a complete walk chose
+    /// none. A room read independently clears a wait already in progress.
+    pub fn include_in(self, reply: &mut Value) {
+        let result = match self {
+            Self::Near(reset) if Self::complete_walk(reply) => {
+                json!({"action": "wait", "resets_at": crate::clock::iso_utc(reset)})
+            }
+            Self::Near(_) => return,
+            Self::Room => json!({"action": "room"}),
+        };
+        reply["headroom_reset"] = result;
+    }
+}
+
 /// A stop of the recorded controller as its caller asks it: the stop's
 /// kind, and the episode the caller recorded from an earlier answer.
 #[derive(Debug)]
@@ -689,6 +723,42 @@ mod tests {
     use crate::accounts::{AccountRow, Judged};
     use crate::settings::{AccountSettings, Judged as Setting, QuestionToolSetting, Succession};
 
+    #[test]
+    fn only_a_complete_no_successor_choice_can_start_a_headroom_wait() {
+        let at = 1_796_101_200;
+        let near = HeadroomReset::Near(at);
+        for (answer, unread, unmeasured, skip, reset, expected) in [
+            ("none", vec![], 0, Some("no-candidate"), near, Some("wait")),
+            ("none", vec!["host-unread"], 0, None, near, None),
+            ("none", vec![], 2, None, near, None),
+            ("none", vec![], 0, Some("class-unverified"), near, None),
+            ("held", vec![], 0, None, near, None),
+            ("lane", vec![], 0, None, near, None),
+            ("none", vec![], 0, None, HeadroomReset::Room, Some("room")),
+            ("lane", vec![], 0, None, HeadroomReset::Room, Some("room")),
+        ] {
+            let skipped: Vec<_> = skip
+                .into_iter()
+                .map(|reason| json!({"reason": reason}))
+                .collect();
+            let mut choice = json!({
+                "walk": {"answer": answer, "unread": unread, "unmeasured": unmeasured, "skipped": skipped},
+                "successor": (answer == "lane").then(|| json!({"harness": "claude"})),
+                "expected": {"pane": "%3"}});
+            let ordinary = choice.clone();
+            reset.include_in(&mut choice);
+            assert_eq!(choice["headroom_reset"]["action"].as_str(), expected);
+            if expected == Some("wait") {
+                assert_eq!(
+                    choice["headroom_reset"]["resets_at"],
+                    "2026-12-01T05:00:00Z"
+                );
+            }
+            choice.as_object_mut().unwrap().remove("headroom_reset");
+            assert_eq!(choice, ordinary);
+        }
+    }
+
     fn account_settings() -> AccountSettings {
         AccountSettings {
             retire: Vec::new(),
@@ -750,6 +820,7 @@ mod tests {
         let controller = ControllerSettings {
             question_tool: Setting::of("question-tool", Ok(QuestionToolSetting::Off)),
             succession: Setting::of("succession", Ok(Succession::On)),
+            reset_wait_secs: Setting::of("reset-wait-secs", Ok(600)),
             preference: String::new(),
             preference_set: true,
             account_tokens: Setting::of("account-tokens", Ok(Vec::new())),
