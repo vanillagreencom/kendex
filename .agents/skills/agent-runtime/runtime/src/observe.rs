@@ -305,11 +305,10 @@ static CLAUDE_COMPOSER: LazyLock<Regex> = LazyLock::new(|| Regex::new("^❯\u{a0
 static CODEX_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^›(?: |$)").unwrap());
 /// Copilot's composer is the marker line with a rule drawn under it.
 static FRAME_RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[─━]{10,}\s*$").unwrap());
-/// Copilot CLI 1.0.117's other composer drawing, a half-block frame with no
-/// marker in it: a top row of `╻` then `▄`, input rows opening on `┃`, and
-/// a bottom row of `╹` then `▀`. Fleet's 120-column panes with a
-/// `statusLine` drew it on 2026-12-01; which setting selects it over the
-/// rule style is unread, so both are a composer.
+/// Copilot's other composer drawing, a half-block frame with no marker in
+/// it: a top row of `╻` then `▄`, input rows opening on `┃`, and a bottom
+/// row of `╹` then `▀`. The setting that selects it over the rule style is
+/// unread, so both drawings are a composer.
 static HALF_BLOCK_TOP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^╻▄{10,}").unwrap());
 static HALF_BLOCK_INPUT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^┃").unwrap());
 static HALF_BLOCK_BOTTOM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^╹▀{10,}").unwrap());
@@ -706,6 +705,14 @@ pub fn composer_drawn(slice: &str, harness: Harness) -> bool {
     match harness {
         Harness::Claude => lines.iter().any(|l| CLAUDE_COMPOSER.is_match(l)),
         Harness::Codex => lines.iter().any(|l| CODEX_MARKER.is_match(l)),
+        // Copilot's documented lifecycle interface is its hook events
+        // (https://docs.github.com/en/copilot/reference/hooks-reference):
+        // `sessionStart` when a session begins, `agentStop` when a turn
+        // ends, and `notification` types for background shells, subagents,
+        // permission and elicitation dialogs. No event or payload field says
+        // the interactive composer is drawn or which control in the pane
+        // takes the next keys, and a delivery pastes into this pane, so the
+        // drawn composer is read from the pane itself.
         Harness::Copilot => {
             lines
                 .windows(2)
@@ -1285,18 +1292,17 @@ Working (8s • esc to interrupt)
         }
     }
 
-    /// Copilot CLI 1.0.117 in Fleet's 120x40 panes with its `statusLine`,
-    /// 2026-12-01, under the table's trimming. `fleet-gen46` is the plain
-    /// capture recorded on KEN-6133 (a `❯` row between rules). `half-block`
-    /// has no verbatim capture: it is built from the rows recorded there from
-    /// vg-control's fleet and hyprtrade panes (`╻▄` top, `┃` input, `╹▀`
-    /// bottom, no marker row), with the gen46 `statusLine` row under it. A
-    /// top row whose bottom is not drawn yet is no composer.
+    /// 120x40 Copilot panes with a `statusLine`, under the table's trimming.
+    /// `rule-style` is a plain capture of an idle 1.0.117 pane. The
+    /// `half-block` rows above the footer are verbatim from a 1.0.118 capture
+    /// taken while a turn ran; the rule-style capture's idle footer stands in
+    /// place of that capture's working line. `half-block-top-only` has no
+    /// bottom row drawn yet.
     #[test]
-    fn copilot_1_0_117_composers_at_120_columns_read_idle() {
+    fn copilot_s_rule_style_and_half_block_composers_read_idle() {
         let cases = [
             (
-                "fleet-gen46",
+                "rule-style",
                 State::Idle,
                 r#" [Current]  Sessions   Issues   Pull requests   Gists
 
@@ -1322,10 +1328,12 @@ claude-opus-5.5 0% ctx 0.00 AIC
             (
                 "half-block",
                 State::Idle,
-                r#"╻▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+                r#" ~/dev/kendex [⎇ main]                              Plan: 20,000/1,000,000 (2% used) · Session: 1384.11 AIC used · YOLO
+╻▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
 ┃
 ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
-claude-opus-5.5 0% ctx 0.00 AIC
+ ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab           Claude Opus 5.5 · High · (18%)
+claude-opus-5.5 32% ctx 1384.11 AIC
 "#,
             ),
             (
@@ -1333,7 +1341,8 @@ claude-opus-5.5 0% ctx 0.00 AIC
                 State::Unjudged {
                     cause: "no-marker".to_owned(),
                 },
-                r#"╻▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+                r#" ~/dev/kendex [⎇ main]                              Plan: 20,000/1,000,000 (2% used) · Session: 1384.11 AIC used · YOLO
+╻▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
 ┃
 "#,
             ),

@@ -1294,7 +1294,7 @@ fn succeed(
         Polled::Pending {
             reading,
             state,
-            screen,
+            screen_tail,
             ..
         } => {
             let session = successor.session_now(&operation, &opened);
@@ -1311,7 +1311,7 @@ fn succeed(
                     outcome.annotate(&key, value);
                 }
             }
-            outcome.annotate("screen", json!(screen));
+            outcome.annotate("screen_tail", json!(screen_tail));
             if let Value::Object(fields) = session {
                 for (key, value) in fields {
                     outcome.annotate(&key, value);

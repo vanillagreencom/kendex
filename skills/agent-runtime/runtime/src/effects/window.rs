@@ -52,7 +52,7 @@ pub enum Polled {
         identity: Option<Recorded<Identity>>,
         reading: ProcessReading,
         state: State,
-        screen: Vec<String>,
+        screen_tail: Vec<String>,
     },
     /// The bound passed with the pane unreadable: the host did not answer
     /// for it, so nothing about it is settled.
@@ -615,7 +615,7 @@ impl Operation<'_> {
                         identity: harness,
                         reading,
                         state,
-                        screen: observe::screen_tail(&screen),
+                        screen_tail: observe::screen_tail(&screen),
                     },
                 },
                 Reading::Unreadable { cause } => Polled::Unobservable { cause },
