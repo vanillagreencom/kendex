@@ -29,6 +29,53 @@ _GH_AUTH_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$_GH_AUTH_LIB_DIR/bounded.sh"
 unset _GH_AUTH_LIB_DIR
 
+kendex_github_lane_auth() {
+  [[ "${AGENT_RUNTIME_CONFINED:-}" == 1 ]]
+}
+
+kendex_github_lane_refuse() {
+  printf 'github-lane-auth: refused=%s\n' "$1" >&2
+  return 1
+}
+
+kendex_github_lane_token() (
+  set +x
+  local file="${ORCH_LANE_GH_TOKEN_FILE:-}" token=""
+  [[ "$file" == /* ]] || { kendex_github_lane_refuse token-path-missing; return; }
+  [[ -f "$file" && ! -L "$file" && -r "$file" ]] || { kendex_github_lane_refuse token-unreadable; return; }
+  # A successful read finds a NUL. At EOF read retains all bytes, including
+  # an optional terminating LF, so malformed records cannot be truncated.
+  if { IFS= read -r -d '' token <"$file"; } 2>/dev/null || [[ ! "${token%$'\n'}" =~ ^ghs_[a-zA-Z0-9_.=-]+$ ]]; then
+    kendex_github_lane_refuse expected-installation-token
+    return
+  fi
+  printf '%s\n' "${token%$'\n'}"
+)
+
+kendex_github_lane_git_program() {
+  local program="${ORCH_LANE_GIT_DISPATCHER:-}"
+  [[ "$program" == /* && -x "$program" ]] || { kendex_github_lane_refuse git-dispatcher-unavailable; return; }
+  printf '%s\n' "$program"
+}
+
+kendex_github_lane_clear_auth() {
+  unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+  unset KENDEX_GITHUB_VALIDATED_TOKEN KENDEX_GITHUB_SELECTED_TOKEN_SOURCE GH_DEBUG DEBUG
+}
+
+kendex_github_lane_clear_proxy() {
+  unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+}
+
+kendex_github_lane_probe() {
+  local status=0
+  _kendex_github_api_probe "$1" "$2" "$3" installation/repositories '.total_count' || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    _kendex_github_record_auth_failure ORCH_LANE_GH_TOKEN_FILE "$status" "$_KENDEX_GITHUB_API_FAILURE"
+  fi
+  return "$status"
+}
+
 kendex_github_has_env_token() {
   [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]
 }
@@ -174,6 +221,11 @@ kendex_github_token_auth_status_capture() {
 kendex_github_auth_status() {
   local auth_timeout="${KENDEX_GITHUB_AUTH_TIMEOUT:-10}"
 
+  if kendex_github_lane_auth; then
+    kendex_github_run_bounded "$auth_timeout" gh api installation/repositories --silent
+    return
+  fi
+
   if kendex_github_has_env_token; then
     kendex_github_token_auth_status
     return $?
@@ -186,6 +238,11 @@ kendex_github_auth_status_capture() {
   local auth_timeout="$1"
   local stdout_file="$2"
   local stderr_file="$3"
+
+  if kendex_github_lane_auth; then
+    kendex_github_lane_probe "$auth_timeout" "$stdout_file" "$stderr_file"
+    return
+  fi
 
   if kendex_github_has_env_token; then
     kendex_github_token_auth_status_capture "$auth_timeout" "$stdout_file" "$stderr_file"
@@ -203,6 +260,10 @@ kendex_github_auth_status_capture() {
 }
 
 kendex_github_keyring_auth_status() {
+  if kendex_github_lane_auth; then
+    kendex_github_auth_status
+    return
+  fi
   local auth_timeout="${KENDEX_GITHUB_AUTH_TIMEOUT:-10}" output="" status=0
   output="$(kendex_github_run_bounded "$auth_timeout" env -u GH_TOKEN -u GITHUB_TOKEN gh auth status 2>&1)" || status=$?
   [[ "$status" -ne 0 ]] || return 0
@@ -279,6 +340,10 @@ kendex_github_resolve_op_reference_to_var() {
 }
 
 kendex_github_sanitize_gh_env() {
+  if kendex_github_lane_auth; then
+    kendex_github_lane_clear_auth
+    return
+  fi
   command -v gh >/dev/null 2>&1 || return 0
   [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] && return 0
   local auth_status=0
@@ -322,6 +387,10 @@ kendex_github_select_auth_token_source() { # MODE OUT_VAR
   local _select_out="${2:?kendex_github_select_auth_token_source: output var required}"
   local -a _select_order
   local _select_var _select_token
+
+  if kendex_github_lane_auth; then
+    return 1
+  fi
 
   case "$_select_mode" in
     bot) _select_order=(GH_BOT_TOKEN GH_TOKEN GITHUB_TOKEN) ;;
@@ -384,6 +453,10 @@ kendex_github_apply_selected_auth_token() {
 kendex_github_load_project_env_preserving_caller() {
   local project_root="$1"
   [[ -n "$project_root" ]] || return 0
+  if kendex_github_lane_auth; then
+    kendex_github_lane_clear_auth
+    return
+  fi
 
   local caller_gh_token_set="${GH_TOKEN+x}"
   local caller_gh_token="${GH_TOKEN:-}"
@@ -688,6 +761,12 @@ kendex_github_git_collect_https_rewrites() {
 }
 
 kendex_github_git() {
+  if kendex_github_lane_auth; then
+    local lane_git
+    lane_git="$(kendex_github_lane_git_program)" || return
+    "$lane_git" "$@"
+    return
+  fi
   local work_dir rewrite arg git_command="" skip_value=0 read_https=0 rewrite_ssh=0
   local -a git_args=()
   if kendex_github_git_should_use_read_token "$@"; then

@@ -4,13 +4,17 @@
 //! folder the launch hands it files through. The kernel holds them; the
 //! launch record names the answer, the seats and the token's handing.
 
+use std::ffi::OsStr;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
-use agent_runtime::confine::{self, Answer, Cause, Grants, Host, SeatMount};
+use agent_runtime::confine::{self, Answer, Cause, Grants, Host, OwnerPaths, SeatMount};
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
+use agent_runtime::host;
 use agent_runtime::session::{
     CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, COPILOT_SESSION_STATE, claude_owned_key, claude_slug,
 };
@@ -29,17 +33,6 @@ const GRANTS_FILE: &str = "grants.json";
 /// of the operator's `gh` login: no launch writes it now, and a launch and
 /// the close remove one an earlier launch left.
 pub(crate) const GH_TOKEN_FILE: &str = "gh-token";
-
-/// The folder under the runtime folder where Fleet's renewer keeps each
-/// enrolled repository's one-repository worker token, as
-/// `<owner>/<name>/token`: Fleet's documented local-worker interface (its
-/// accounts architecture page, on an enrolled host's local worker), whose
-/// `cmd_worker_token` in bin/fleet_cli/session.py writes the file at mode
-/// 600 and replaces it atomically at each renewal.
-const FLEET_TOKENS: &str = "fleet-worker";
-
-/// The token file's name in its repository's folder.
-const FLEET_TOKEN_FILE: &str = "token";
 
 /// The Pi session bridge's folder: the lane's own, so its socket is out of
 /// every other lane's reach and the overseer's `pi-bridge` names it.
@@ -85,6 +78,19 @@ const RUNTIME_CACHE_DEFAULT: &str = "agent-runtime";
 /// cargo target folder per key.
 const OWN_RUNTIME_CACHE: &str = "runtime-cache";
 const SEAT_VIEWS: &str = "seat-views";
+const SEAT_MOUNTS: &str = "kendex-seat-mounts";
+const EXPORTS: &str = "fleet-worker";
+const TOKEN: &str = "token";
+const APP_PROJECTION: &str = "kendex-lane-app";
+const GITHUB_PROJECTION: &str = "kendex-lane-github";
+const PROBE_BOUND: Duration = Duration::from_secs(30);
+
+fn grant_folder(launch: &str) -> Result<String> {
+    if launch.contains(['/', '\0']) {
+        return Err(refused("grant-launch-id", &[]));
+    }
+    Ok(format!("kendex-lane-grants-{launch}"))
+}
 
 /// The second-opinion roster where the setting names none: `DEFAULT_MODELS`
 /// in `skills/second-opinion/scripts/second-opinion`, copied because the
@@ -127,8 +133,8 @@ pub(super) struct Granted {
     /// The folders made where absent so their binds stand: the read-only
     /// ones a lane could otherwise plant (kendex's folder under the cache
     /// folder, the shared runtime cache, the launch records' under the
-    /// common git folder and a Codex seat's command rules), and session
-    /// folders that need their own mounts.
+    /// common git folder and a Codex seat's command rules), and a read-only
+    /// seat's session folders, which the harness could not make there.
     kept: Vec<PathBuf>,
     view_dirs: Vec<PathBuf>,
     view_links: Vec<(PathBuf, PathBuf)>,
@@ -146,6 +152,9 @@ pub(super) struct Granted {
     own_caches: Vec<(&'static str, PathBuf)>,
     /// The shared runtime cache whose binaries the own cache links.
     shared_cache: Option<PathBuf>,
+    private: Option<PathBuf>,
+    live_token: Option<PathBuf>,
+    github_env: Vec<(String, String)>,
     pi_bridge: Option<PathBuf>,
 }
 
@@ -216,6 +225,14 @@ fn resolved(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
+fn runtime_overlap(runtime: &Path, source: &Path) -> bool {
+    source.starts_with(runtime) || runtime.starts_with(source)
+}
+
+fn runtime_overlap_refusal() -> crate::error::Error {
+    refused("grant-runtime-overlap", &[("key", RUNTIME_DIR_VAR)])
+}
+
 /// Where a read-only grant binds. A path that stands as a link binds the
 /// file it leads to, read-only at that file's own path: bwrap mounts on no
 /// link, and the harness reads through the link to the bound file. A
@@ -282,11 +299,11 @@ fn hold_folder(
     Ok(())
 }
 
-/// Where a session folder binds: a link binds the folder it leads to at
-/// that folder's own path, since bwrap mounts on no link. One absent is
-/// made before the window. A link whose target does not stand refuses
-/// `grant-link-unreadable` naming the link, and one that cannot be read
-/// `grant-seats-unread`.
+/// Where a read-only seat's session folder binds writable: a link binds the
+/// folder it leads to, at that folder's own path, since bwrap mounts on no
+/// link; one absent is made before the window. A link whose target does
+/// not stand refuses `grant-link-unreadable` naming the link, and one that
+/// cannot be read `grant-seats-unread`.
 fn seat_folder(path: PathBuf, made: &mut Vec<PathBuf>) -> Result<PathBuf> {
     let failed = |key: &'static str, e: std::io::Error| {
         refused(
@@ -367,8 +384,9 @@ impl SeatViews {
                 // Host renewal renames a new file over the credential. A
                 // directory bind keeps that replacement visible without
                 // granting the lane a write to the account.
-                let account = backing.join("account");
-                self.directories.push(account.clone());
+                let account = view_root
+                    .with_file_name(SEAT_MOUNTS)
+                    .join(backing.file_name().expect("seat key"));
                 self.bind(seat.to_path_buf(), account.clone(), false);
                 self.links.push((
                     home.join(CLAUDE_CREDENTIALS_FILE),
@@ -555,15 +573,14 @@ fn check_copilot_stores(
 }
 
 /// Confined launches give the lane its checkout, item records, caches and
-/// seat views. Each view projects standing entries read-only. A Claude view
-/// shares the lane's project transcripts with the host. Pi workers take the
-/// ordinary seat grants.
+/// seat views. Each view projects standing entries read-only and binds the
+/// session data the host observes. Pi workers take the ordinary seat grants.
 ///
 /// The checkout's tmp must stay inside it so its own caches and views
 /// cannot write another lane's files. Read-only lanes write only their tmp.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the launch's reads of the paths it grants and of the lane's repository token, before the window; it writes nothing, and removes only the token copy an earlier launch left"
+    reason = "the launcher reads the paths and credential source before preparing any mounts"
 )]
 pub(super) fn of(
     operation: &Operation,
@@ -690,7 +707,6 @@ pub(super) fn of(
             seats.push((dir, kind));
         }
     }
-    let view_root = private.join(SEAT_VIEWS);
     let mut seat_paths = Vec::new();
     let seat_views = answer == Answer::Confined && harness != Harness::Pi;
     if seat_views {
@@ -808,15 +824,36 @@ pub(super) fn of(
     } else {
         answer
     };
+    let runtime_dir = env_dir(RUNTIME_DIR_VAR);
+    // The explicit desktop grant retains its legacy launch path. A desktop
+    // session does not receive the protected GitHub projection.
+    let protected_runtime = if answer == Answer::Confined && !desktop {
+        Some(
+            runtime_dir
+                .as_deref()
+                .and_then(resolved)
+                .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
+                .ok_or_else(|| refused("grant-runtime-dir", &[("key", RUNTIME_DIR_VAR)]))?,
+        )
+    } else {
+        None
+    };
+    let runtime_dir = protected_runtime.clone().or(runtime_dir);
     let mut views = SeatViews::default();
     let mut claude_key = None;
     let mut implicit_claude_home = None;
+    let grant_dir = protected_runtime
+        .as_ref()
+        .map(|dir| grant_folder(operation.intent_id()).map(|name| dir.join(name)))
+        .transpose()?;
+    let repository = if checkout.common != checkout.git_dir {
+        checkout.common.parent().unwrap_or(&root)
+    } else {
+        &root
+    };
+    let legacy_view_root = private.join(SEAT_VIEWS);
+    let view_root = grant_dir.as_deref().unwrap_or(&legacy_view_root);
     if answer == Answer::Confined && seat_views {
-        let repository = if checkout.common != checkout.git_dir {
-            checkout.common.parent().unwrap_or(&root)
-        } else {
-            &root
-        };
         let native_slug = claude_owned_key(mail_root);
         let project = ClaudeProject {
             cwd: mail_root,
@@ -843,7 +880,7 @@ pub(super) fn of(
                     .map(|root| root.join(CLAUDE_STATE_FILE));
                 views.add(
                     operation,
-                    &view_root,
+                    view_root,
                     seat,
                     *kind,
                     &project,
@@ -859,7 +896,7 @@ pub(super) fn of(
         }
     }
     if answer == Answer::Confined {
-        check_copilot_stores(&copilot_seats, &writable, &views, &view_root)?;
+        check_copilot_stores(&copilot_seats, &writable, &views, view_root)?;
     }
     // A seat's link may point into a writable checkout. Protect the same
     // contents at their original path as well as at the view's entry name.
@@ -877,9 +914,9 @@ pub(super) fn of(
             .filter(|path| writable.iter().any(|grant| path.starts_with(grant)))
             .cloned(),
     );
-    if !views.directories.is_empty() {
-        read_only.push(view_root);
-    }
+    let legacy_view =
+        (grant_dir.is_none() && !views.directories.is_empty()).then_some(legacy_view_root);
+    read_only.extend(legacy_view.iter().cloned());
     if lane.read_only
         && let Answer::Unconfined { cause } = answer
     {
@@ -903,17 +940,6 @@ pub(super) fn of(
             .collect(),
         Answer::Unconfined { .. } => Vec::new(),
     };
-    let runtime_dir = env_dir(RUNTIME_DIR_VAR);
-    let gh_token = match answer {
-        Answer::Confined => Some(fleet_token(
-            item,
-            lane,
-            settings,
-            &checkout.root,
-            runtime_dir.as_deref(),
-        )?),
-        Answer::Unconfined { .. } => None,
-    };
     let read_only = match answer {
         Answer::Confined => read_only
             .into_iter()
@@ -921,16 +947,69 @@ pub(super) fn of(
             .collect::<Result<Vec<_>>>()?,
         Answer::Unconfined { .. } => read_only,
     };
+    let mut protected = None;
+    let mut live_token = None;
+    let mut github_env = Vec::new();
+    if let Some(runtime) = protected_runtime.as_deref() {
+        // A work or seat bind must never disclose the runtime tree at another path.
+        if writable
+            .iter()
+            .chain(&read_only)
+            .chain(&seat_paths)
+            .any(|path| runtime_overlap(runtime, path))
+            || views.mounts.iter().any(|mount| {
+                runtime_overlap(runtime, &mount.source)
+                    && !views.directories.contains(&mount.source)
+            })
+        {
+            return Err(runtime_overlap_refusal());
+        }
+        let owner_paths = owner_paths(settings, home.as_deref(), &root, repository, runtime)?;
+        // Some seat entries are mounted at a second path. A mask on the
+        // original path cannot cover that alias.
+        if views.mounts.iter().any(|mount| {
+            mount.source != mount.destination
+                && owner_paths
+                    .files
+                    .iter()
+                    .chain(&owner_paths.directories)
+                    .any(|path| path.starts_with(&mount.source) || mount.source.starts_with(path))
+        }) {
+            return Err(refused("grant-owner-path-alias", &[]));
+        }
+        protected = Some(owner_paths);
+        let private_dir = grant_dir
+            .as_deref()
+            .expect("protected launch has a backing directory");
+        let repo = lane_repository(item, lane, settings, &checkout.root)?;
+        github_env.push((RUNTIME_DIR_VAR.to_owned(), runtime.display().to_string()));
+        let (export, token) = installation_token(runtime, &repo)?;
+        let alias = runtime.join(GITHUB_PROJECTION);
+        github_env.extend(github_dispatch(
+            operation,
+            settings,
+            private_dir,
+            &alias,
+            runtime,
+            &repo,
+            &token,
+            &mut views,
+        )?);
+        let destination = runtime.join(APP_PROJECTION);
+        live_token = Some(destination.join(TOKEN));
+        // A directory bind follows each atomic replacement by Fleet's renewer.
+        views.bind(export, destination, false);
+    }
     kept.extend(views.shared_dirs);
     let grants = Grants {
         writable,
         seats: seat_paths,
         seat_mounts: views.mounts,
         read_only,
+        protected,
         runtime_dir,
         sockets: Vec::new(),
         desktop,
-        gh_token,
         unconfined: linked.then_some(Cause::LinkedSeat),
         file: private.join(GRANTS_FILE),
     };
@@ -949,6 +1028,9 @@ pub(super) fn of(
         own_cache,
         own_caches,
         shared_cache,
+        private: grant_dir.or(legacy_view),
+        live_token,
+        github_env,
         pi_bridge: (harness == Harness::Pi).then(|| private.join(PI_BRIDGE_FOLDER)),
     })
 }
@@ -1140,33 +1222,12 @@ fn lane_writable(
     Ok(granted)
 }
 
-/// The file holding the one-repository token Fleet's renewer keeps for the
-/// lane's repository ([`crate::repo::of_lane`]) under the runtime folder.
-/// The repository is never read from the lane's checkout `checkout`, whose
-/// git configuration the lane can write. Where the record names none and
-/// that checkout's origin names another GitHub repository than the fleet's
-/// checkout's origin, the launch refuses `repo-unresolved` naming both, so
-/// the lane's own configuration can make its launch refuse but never pick a
-/// token. A recorded repository picks the token alone, compared with no
-/// origin: the record holds GitHub's name for it, which a clone's origin
-/// differs from after a rename or in a fork's clone. The line reads the
-/// file's text as `GH_TOKEN` when it runs, outside the wrapper; inside, the
-/// runtime folder is hidden whole, so the lane holds that one token and
-/// reaches no other repository's file.
-/// Where none stands the launch refuses `lane-gh-token-missing` with its
-/// `cause`, and the lane is never handed the operator's own login in its
-/// place.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the launch opens the lane's repository token file to prove it stands before the window; it reads none of its text"
-)]
-fn fleet_token(
+fn lane_repository(
     item: &str,
     lane: &Lane,
     settings: &Settings,
     checkout: &Path,
-    runtime_dir: Option<&Path>,
-) -> Result<PathBuf> {
+) -> Result<String> {
     let project = &settings.roots.project;
     let unresolved = |fields: &[(&str, &str)]| refused("repo-unresolved", fields);
     let recorded = lane.repo.as_deref().filter(|r| !r.is_empty());
@@ -1208,30 +1269,429 @@ fn fleet_token(
             Err(unread) => return Err(unread_at(checkout, unread)),
         }
     }
-    let missing = |fields: &[(&str, &str)]| refused("lane-gh-token-missing", fields);
-    let Some(dir) = runtime_dir else {
-        return Err(missing(&[("repo", &repo), ("cause", "no-runtime-dir")]));
-    };
-    let path = dir.join(FLEET_TOKENS).join(&repo).join(FLEET_TOKEN_FILE);
-    let shown = path.display().to_string();
-    let at = |cause: &str| missing(&[("repo", &repo), ("path", &shown), ("cause", cause)]);
-    match std::fs::File::open(&path).and_then(|file| file.metadata()) {
-        Ok(meta) if !meta.is_file() => Err(at("not-a-file")),
-        Ok(meta) if meta.len() == 0 => Err(at("empty")),
-        Ok(_) => Ok(path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(at("absent")),
-        Err(e) => Err(missing(&[
-            ("repo", &repo),
-            ("path", &shown),
-            ("cause", "unreadable"),
-            ("error", &e.to_string()),
-        ])),
+    Ok(repo)
+}
+
+/// Keep the stores and sockets used by gh, Git and the owner desktop out of
+/// the mount namespace, including configured paths and symlink targets.
+fn owner_paths(
+    settings: &Settings,
+    home: Option<&Path>,
+    checkout: &Path,
+    repository: &Path,
+    runtime: &Path,
+) -> Result<OwnerPaths> {
+    let mut candidates = vec![
+        PathBuf::from("/etc/gitconfig"),
+        PathBuf::from("/run/dbus/system_bus_socket"),
+    ];
+    for root in [checkout, repository, &settings.roots.project] {
+        candidates
+            .extend([".env.local", ".env", "kendex.settings.toml"].map(|path| root.join(path)));
     }
+    candidates.extend(settings.private_env_file.iter().cloned());
+    for name in [
+        "GH_CONFIG_DIR",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "SSH_AUTH_SOCK",
+        "XAUTHORITY",
+        "KENDEX_ENV_FILE",
+        "GNUPGHOME",
+        "NETRC",
+    ] {
+        candidates.extend(env_dir(name));
+    }
+    if let Ok(tmux) = std::env::var("TMUX")
+        && let Some((socket, _)) = tmux.split_once(',')
+        && Path::new(socket).is_absolute()
+    {
+        candidates.push(PathBuf::from(socket));
+    }
+    if let Ok(addresses) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        for address in addresses.split(';') {
+            if address.starts_with("unix:abstract=") || address.starts_with("tcp:") {
+                return Err(refused(
+                    "grant-owner-session-bus",
+                    &[("cause", "not-a-filesystem-socket")],
+                ));
+            }
+            if let Some(path) = address
+                .strip_prefix("unix:path=")
+                .and_then(|options| options.split(',').next())
+            {
+                let path = PathBuf::from(path);
+                if path.is_absolute() {
+                    candidates.push(path);
+                }
+            }
+        }
+    }
+    if let Some(home) = home {
+        candidates.extend(
+            [
+                ".ssh",
+                ".git-credentials",
+                ".gitconfig",
+                ".netrc",
+                ".gnupg",
+                ".Xauthority",
+            ]
+            .map(|path| home.join(path)),
+        );
+        for (variable, default, stores) in [
+            (
+                "XDG_CONFIG_HOME",
+                ".config",
+                ["gh", "git", "GitHub Desktop"],
+            ),
+            (
+                "XDG_DATA_HOME",
+                ".local/share",
+                ["keyrings", "kwalletd", "git"],
+            ),
+            (CACHE_HOME_VAR, ".cache", ["gh", "keyring", "git"]),
+        ] {
+            for root in std::iter::once(home.join(default)).chain(env_dir(variable)) {
+                candidates.extend(stores.map(|path| root.join(path)));
+            }
+        }
+    }
+
+    let mut paths = OwnerPaths::default();
+    for candidate in candidates {
+        let failed = |e: std::io::Error| {
+            refused(
+                "grant-owner-path",
+                &[
+                    ("path", &candidate.display().to_string()),
+                    ("cause", &e.to_string()),
+                ],
+            )
+        };
+        let physical = match std::fs::canonicalize(&candidate) {
+            Ok(path) => path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(failed(e)),
+        };
+        // /tmp and the runtime tree are already replaced wholesale. Resolve
+        // before this check so a link out of them does not evade masking.
+        if physical.starts_with(runtime)
+            || physical.starts_with("/dev")
+            || physical.starts_with("/tmp")
+                && ![checkout, repository, &settings.roots.project]
+                    .iter()
+                    .any(|root| physical.starts_with(root))
+        {
+            continue;
+        }
+        let meta = std::fs::metadata(&physical).map_err(failed)?;
+        let list = if meta.is_dir() {
+            &mut paths.directories
+        } else {
+            &mut paths.files
+        };
+        if !list.contains(&physical) {
+            list.push(physical);
+        }
+    }
+    paths.directories.sort();
+    let mut parents = Vec::new();
+    for path in paths.directories {
+        if !parents
+            .iter()
+            .any(|parent: &PathBuf| path.starts_with(parent))
+        {
+            parents.push(path);
+        }
+    }
+    paths
+        .files
+        .retain(|path| !parents.iter().any(|dir| path.starts_with(dir)));
+    paths.directories = parents;
+    Ok(paths)
+}
+
+fn token_failure(cause: &str) -> crate::error::Error {
+    refused("grant-github-token", &[("cause", cause)])
+}
+
+fn token_io_failure(e: std::io::Error) -> crate::error::Error {
+    token_failure(if e.kind() == std::io::ErrorKind::NotFound {
+        "missing"
+    } else {
+        "unreadable"
+    })
+}
+
+fn installation_token(runtime: &Path, repo: &str) -> Result<(PathBuf, String)> {
+    let runtime_meta = std::fs::symlink_metadata(runtime).map_err(token_io_failure)?;
+    let worker_uid = std::fs::metadata("/proc/self")
+        .map_err(token_io_failure)?
+        .uid();
+    if runtime_meta.uid() != worker_uid || runtime_meta.mode() & 0o7777 != 0o700 {
+        return Err(token_failure("unprotected-runtime-directory"));
+    }
+    // The host renewer writes the worker's private runtime directory.
+    // Validate each component before binding the repository directory.
+    crate::verify::validate_repo(repo).map_err(|_| token_failure("invalid-repository"))?;
+    let (owner, name) = repo.split_once('/').expect("validated repository");
+    let base = runtime.join(EXPORTS);
+    let owner = base.join(owner.to_ascii_lowercase());
+    let export = owner.join(name.to_ascii_lowercase());
+    for dir in [&base, &owner, &export] {
+        let meta = std::fs::symlink_metadata(dir).map_err(token_io_failure)?;
+        if !meta.is_dir()
+            || meta.uid() != worker_uid
+            || meta.mode() & 0o022 != 0
+            || (dir == &export && meta.mode() & 0o7777 != 0o700)
+        {
+            return Err(token_failure("unprotected-export-directory"));
+        }
+    }
+    let token = read_export(&export, worker_uid)?;
+    Ok((export, token))
+}
+
+fn read_export(export: &Path, worker_uid: u32) -> Result<String> {
+    use std::io::Read as _;
+
+    let file = export.join(TOKEN);
+    for entry in std::fs::read_dir(export).map_err(token_io_failure)? {
+        if entry.map_err(token_io_failure)?.file_name() != TOKEN {
+            return Err(token_failure("unexpected-export-entry"));
+        }
+    }
+    let check = |meta: std::fs::Metadata| {
+        if !meta.is_file() || meta.uid() != worker_uid || meta.mode() & 0o7777 != 0o600 {
+            return Err(token_failure("invalid-file-owner-or-mode"));
+        }
+        Ok(())
+    };
+    check(std::fs::symlink_metadata(&file).map_err(token_io_failure)?)?;
+    let opened = std::fs::File::open(&file).map_err(token_io_failure)?;
+    check(opened.metadata().map_err(token_io_failure)?)?;
+    let mut raw = String::new();
+    opened
+        .take(4096)
+        .read_to_string(&mut raw)
+        .map_err(token_io_failure)?;
+    let token = raw.strip_suffix('\n').unwrap_or(&raw);
+    if raw.len() == 4096
+        || !token.strip_prefix("ghs_").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-.=".contains(&byte))
+        })
+    {
+        return Err(token_failure("invalid-installation-token"));
+    }
+    Ok(token.to_owned())
+}
+
+/// GitHub's installation repositories endpoint exposes repository access.
+/// Fleet verifies the issuing app, permissions and expiry at mint time.
+/// See https://docs.github.com/en/rest/apps/installations .
+fn probe_token(operation: &Operation, gh: &Path, ca: &Path, repo: &str, token: &str) -> Result<()> {
+    let out = operation
+        .launch_probe(
+            "gh",
+            gh,
+            &[
+                "api",
+                "--hostname",
+                "github.com",
+                "--include",
+                "--method",
+                "GET",
+                "/installation/repositories?per_page=2",
+            ],
+            &[
+                ("GH_TOKEN", OsStr::new(token)),
+                ("GH_CONFIG_DIR", OsStr::new("/dev/null")),
+                ("GH_PROMPT_DISABLED", OsStr::new("1")),
+                ("SSL_CERT_DIR", OsStr::new("/dev/null")),
+                ("SSL_CERT_FILE", ca.as_os_str()),
+            ],
+            PROBE_BOUND,
+        )
+        .map_err(|_| token_failure("probe-unavailable"))?;
+    let status = out
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let status = std::str::from_utf8(status).unwrap_or("");
+    let mut fields = status.split_ascii_whitespace();
+    match (fields.next(), fields.next()) {
+        (Some(version), Some(code)) if version.starts_with("HTTP/") => match code {
+            "401" => return Err(token_failure("unauthorized-expired-or-revoked")),
+            "403" => return Err(token_failure("forbidden")),
+            "200" if out.status.success() => {}
+            _ => return Err(token_failure("probe-unavailable")),
+        },
+        _ => return Err(token_failure("probe-unavailable")),
+    }
+    let response = host::stdout_text(&out);
+    let (_, body) = response
+        .split_once("\r\n\r\n")
+        .or_else(|| response.split_once("\n\n"))
+        .ok_or_else(|| token_failure("invalid-probe-response"))?;
+    check_repository(body.as_bytes(), repo)
+}
+
+fn check_repository(body: &[u8], repo: &str) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Installation {
+        total_count: u64,
+        repositories: Vec<Repository>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Repository {
+        full_name: String,
+    }
+    let installation: Installation =
+        serde_json::from_slice(body).map_err(|_| token_failure("invalid-probe-response"))?;
+    if installation.total_count != 1
+        || !matches!(&installation.repositories[..],
+        [only] if only.full_name.eq_ignore_ascii_case(repo))
+    {
+        return Err(token_failure("repository-mismatch"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn github_dispatch(
+    operation: &Operation,
+    settings: &Settings,
+    private: &Path,
+    alias: &Path,
+    runtime: &Path,
+    repo: &str,
+    token: &str,
+    views: &mut SeatViews,
+) -> Result<Vec<(String, String)>> {
+    let fail = |name| refused("grant-github-dispatch", &[("program", name)]);
+    let disjoint = |source: &Path| {
+        if runtime_overlap(runtime, source) {
+            Err(runtime_overlap_refusal())
+        } else {
+            Ok(())
+        }
+    };
+    let installed = settings.roots.project.join(".agents/skills/github/scripts");
+    let scripts = resolved(&installed)
+        .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
+        .ok_or_else(|| fail("lane-bin"))?;
+    disjoint(&scripts)?;
+    let inherited = std::env::var_os("PATH").ok_or_else(|| fail("PATH"))?;
+    let native = |name| -> Result<PathBuf> {
+        if crate::ready::executable(&scripts.join("lane-bin").join(name)).is_some() {
+            return Err(fail(name));
+        }
+        let bin = crate::ready::on_path(name)
+            .and_then(|path| resolved(&path))
+            .ok_or_else(|| fail(name))?;
+        disjoint(&bin)?;
+        Ok(bin)
+    };
+    let gh = native("gh")?;
+    let git = native("git")?;
+    let exec_path = operation
+        .launch_probe(
+            "git",
+            &git,
+            &["--exec-path"],
+            &[("PATH", &inherited)],
+            Duration::from_secs(10),
+        )
+        .map_err(|_| fail("git-exec-path"))?;
+    let native = std::str::from_utf8(&exec_path.stdout).map_err(|_| fail("git-exec-path"))?;
+    let native = Path::new(native.trim_end_matches('\n'));
+    if !exec_path.status.success() || !native.is_absolute() {
+        return Err(fail("git-exec-path"));
+    }
+    let original = resolved(native).ok_or_else(|| fail("git-exec-path"))?;
+    disjoint(&original)?;
+    let ca = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+    ]
+    .into_iter()
+    .map(Path::new)
+    .find_map(|path| {
+        let path = resolved(path)?;
+        let meta = std::fs::metadata(&path).ok()?;
+        (meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0).then_some(path)
+    })
+    .ok_or_else(|| fail("tls-ca-bundle"))?;
+    disjoint(&ca)?;
+    probe_token(operation, &gh, &ca, repo, token)?;
+
+    let real = private.join("programs");
+    let programs = alias.join("programs");
+    let bin = alias.join("scripts/lane-bin");
+    let git_exec = real.join("git-exec");
+    views
+        .directories
+        .extend([real.clone(), real.join("gh-config"), git_exec.clone()]);
+    for (name, source) in [("gh", gh), ("git", git), ("tls-ca-bundle", ca)] {
+        views.links.push((real.join(name), source.clone()));
+        views.bind(source.clone(), source, false);
+    }
+    for entry in std::fs::read_dir(&original).map_err(|_| fail("git-exec-path"))? {
+        let entry = entry.map_err(|_| fail("git-exec-path"))?;
+        let name = entry.file_name();
+        if !["git", "gh", "git-remote-http", "git-remote-https"]
+            .iter()
+            .any(|special| name == *special)
+        {
+            views.links.push((git_exec.join(name), entry.path()));
+        }
+    }
+    for (name, dispatcher) in [
+        ("git", "git"),
+        ("gh", "gh"),
+        ("git-remote-http", "git"),
+        ("git-remote-https", "git"),
+    ] {
+        views
+            .links
+            .push((git_exec.join(name), bin.join(dispatcher)));
+    }
+    views.bind(original.clone(), original.clone(), false);
+    // The launcher install supplies the clients, even if a checkout has
+    // its own copy of GitHub scripts or settings.
+    views.bind(scripts.clone(), scripts.clone(), false);
+    views.bind(scripts, alias.join("scripts"), false);
+    views.bind(real, programs.clone(), false);
+    let path =
+        std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&inherited)))
+            .ok()
+            .and_then(|path| path.into_string().ok())
+            .ok_or_else(|| fail("PATH"))?;
+    let mut env = vec![("PATH".to_owned(), path)];
+    env.extend(
+        [
+            ("ORCH_LANE_GIT_DISPATCHER", bin.join("git")),
+            ("ORCH_LANE_NATIVE_GH", programs.join("gh")),
+            ("ORCH_LANE_NATIVE_GIT", programs.join("git")),
+            ("ORCH_LANE_NATIVE_GIT_EXEC_DIR", original),
+            ("ORCH_LANE_GIT_EXEC_DIR", programs.join("git-exec")),
+            ("ORCH_LANE_TLS_CA_FILE", programs.join("tls-ca-bundle")),
+            ("ORCH_LANE_GH_CONFIG_DIR", programs.join("gh-config")),
+        ]
+        .map(|(name, path)| (name.to_owned(), path.display().to_string())),
+    );
+    Ok(env)
 }
 
 impl Granted {
-    pub fn view_path(&self) -> Option<PathBuf> {
-        (!self.view_dirs.is_empty()).then(|| self.grants.file.with_file_name(SEAT_VIEWS))
+    pub fn private_path(&self) -> Option<&Path> {
+        self.private.as_deref()
     }
 
     /// The launch environment for the granted paths, including Claude's
@@ -1240,6 +1700,7 @@ impl Granted {
         let mut env: Vec<_> = [
             (PI_BRIDGE_VAR, self.pi_bridge.as_ref()),
             (RUNTIME_CACHE_VAR, self.own_cache.as_ref()),
+            ("ORCH_LANE_GH_TOKEN_FILE", self.live_token.as_ref()),
             (
                 Harness::Claude.home_var(),
                 self.implicit_claude_home.as_ref(),
@@ -1252,11 +1713,12 @@ impl Granted {
         if let Some(key) = &self.claude_key {
             env.push((CLAUDE_PROJECT_NAME_VAR.to_owned(), key.clone()));
         }
+        env.extend(self.github_env.iter().cloned());
         env
     }
 
     /// What the launch record says of the grants: the answer, the seats it
-    /// runs on, the display, whether a token was handed, and the Pi
+    /// runs on, the display, whether an App token is projected, and the Pi
     /// bridge's folder.
     pub fn record(&self) -> Value {
         let mut record = json!({
@@ -1264,8 +1726,8 @@ impl Granted {
             "seats": self.grants.seats,
             "desktop": self.grants.desktop,
         });
-        if self.grants.gh_token.is_some() {
-            record["gh_token"] = json!("handed");
+        if self.live_token.is_some() {
+            record["gh_token"] = json!("projected");
         }
         if let Some(dir) = &self.pi_bridge {
             record["pi_bridge_dir"] = json!(dir);
@@ -1279,10 +1741,10 @@ impl Granted {
     /// Write what the grants stand on before the window: the usage folder,
     /// the item's own folder, the read-only folders, each absent settings
     /// file, hook registration and per-worktree git configuration in its
-    /// empty form, and the lane's own runtime cache and tool caches.
+    /// empty form, the lane's caches and the pinned executable links.
     #[allow(
         clippy::disallowed_methods,
-        reason = "the launch writes the files its grants bind before the window opens"
+        reason = "the launch writes the backing files for its mounts and read-only carve-outs before opening the window"
     )]
     pub fn write(&self) -> Result<()> {
         use std::io::Write as _;
@@ -1302,11 +1764,11 @@ impl Granted {
             std::fs::create_dir_all(usage).map_err(|e| failed(usage, e))?;
         }
         std::fs::create_dir_all(&self.item_dir).map_err(|e| failed(&self.item_dir, e))?;
-        if !self.view_dirs.is_empty() {
-            own_folder(&self.grants.file.with_file_name(SEAT_VIEWS))?;
-            for dir in &self.view_dirs {
-                own_folder(dir)?;
-            }
+        if let Some(dir) = self.private_path() {
+            make_folder(dir, 0o700)?;
+        }
+        for dir in &self.view_dirs {
+            own_folder(dir)?;
         }
         for (link, target) in &self.view_links {
             match std::os::unix::fs::symlink(target, link) {
@@ -1345,18 +1807,19 @@ impl Granted {
 /// absent. One that stands as anything but a folder refuses
 /// `grant-write-failed` `not-a-folder`: the lane can plant a link in its
 /// tree, and the launcher writes through none.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the launcher makes the lane's own folders in its tree before the window"
-)]
 fn own_folder(dir: &Path) -> Result<()> {
+    make_folder(dir, 0o777)
+}
+
+fn make_folder(dir: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
     let failed = |cause: &str| {
         refused(
             "grant-write-failed",
             &[("path", &dir.display().to_string()), ("cause", cause)],
         )
     };
-    match std::fs::create_dir(dir) {
+    match std::fs::DirBuilder::new().mode(mode).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(failed(&e.to_string())),
@@ -1438,7 +1901,12 @@ pub(crate) fn remove_token(path: &Path) -> Result<()> {
     clippy::disallowed_methods,
     reason = "the close removes the lane's own backing directories after its processes stop"
 )]
-pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<()> {
+pub(crate) fn remove_views(
+    mail_root: Option<&Path>,
+    item: &str,
+    launch: &str,
+    path: &Path,
+) -> Result<()> {
     let failed = |cause: &str| {
         refused(
             "grant-view-remove-failed",
@@ -1451,13 +1919,21 @@ pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<
         Ok(meta) if !meta.is_dir() => return Err(failed("not-a-folder")),
         Ok(_) => {}
     }
-    let root = std::fs::canonicalize(mail_root).map_err(|e| failed(&e.to_string()))?;
-    let item = crate::marker::item_name(item)?;
-    let suffix = crate::marker::mailbox_path(Path::new(""), item).join(SEAT_VIEWS);
-    if !path.starts_with(&root)
-        || !path.ends_with(suffix.strip_prefix("tmp").expect("mailbox is under tmp"))
-    {
-        return Err(failed("outside-mailbox"));
+    if path.file_name() == Some(OsStr::new(&grant_folder(launch)?)) {
+        let runtime = env_dir(RUNTIME_DIR_VAR).and_then(|path| resolved(&path));
+        if path.parent() != runtime.as_deref() {
+            return Err(failed("outside-runtime-directory"));
+        }
+    } else {
+        let root = mail_root.ok_or_else(|| failed("mail-root-missing"))?;
+        let root = std::fs::canonicalize(root).map_err(|e| failed(&e.to_string()))?;
+        let suffix = crate::marker::mailbox_path(Path::new(""), crate::marker::item_name(item)?)
+            .join(SEAT_VIEWS);
+        if !path.starts_with(&root)
+            || !path.ends_with(suffix.strip_prefix("tmp").expect("mailbox is under tmp"))
+        {
+            return Err(failed("outside-lane-grants"));
+        }
     }
     let physical = std::fs::canonicalize(path).map_err(|e| failed(&e.to_string()))?;
     if physical != path {

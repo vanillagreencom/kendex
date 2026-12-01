@@ -392,16 +392,24 @@ pub fn isolated_runtime() -> PathBuf {
 
 /// Fleet's one-repository token for `repo` under the runtime folder
 /// `runtime`, where an enrolled host's renewer writes it
-/// (`fleet-worker/<owner>/<name>/token`), its text `fleet-<repo>` with the
-/// slash a hyphen; written whole ([`publish`]), as rows share the folder.
+/// (`fleet-worker/<owner>/<name>/token`). The fixture probe reads the
+/// repository from the token suffix.
 pub fn plant_fleet_token(runtime: &Path, repo: &str) -> PathBuf {
-    let dir = runtime.join("fleet-worker").join(repo);
-    std::fs::create_dir_all(&dir).expect("the token's folder");
-    publish(
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = runtime.join("fleet-worker").join(repo.to_ascii_lowercase());
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .expect("the token's folder");
+    std::fs::set_permissions(runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let token = publish(
         &dir,
         "token",
-        &format!("fleet-{}\n", repo.replace('/', "-")),
-    )
+        &format!("ghs_fixture-{}\n", repo.replace('/', ".")),
+    );
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    token
 }
 
 /// `dir` made a git checkout of its own: a configured archive root is judged

@@ -306,6 +306,8 @@
   ".agents/skills/github/scripts/git-diff-summary",
   ".agents/skills/github/scripts/git-https-auth",
   ".agents/skills/github/scripts/github.sh",
+  ".agents/skills/github/scripts/lane-bin/gh",
+  ".agents/skills/github/scripts/lane-bin/git",
   ".agents/skills/github/scripts/lib/bounded.sh",
   ".agents/skills/github/scripts/lib/ci-run-correlation.sh",
   ".agents/skills/github/scripts/lib/gh-auth.sh",

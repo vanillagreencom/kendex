@@ -83,11 +83,21 @@ run_safety_checks() {
     #    target: the REMOTE base. Counting against local $base inflates the
     #    number when local $base is stale (behind origin/$base), reporting
     #    already-merged commits as "ahead".
-    git fetch --quiet origin "$base" 2>/dev/null || true
-    local base_ref="$base" base_label="local $base (origin unreachable; count may be stale)"
+    local base_ref="$base" base_label="local $base (origin tracking ref unavailable; count may be stale)"
+    local fetch_status=0
+    if kendex_github_lane_auth; then
+        kendex_github_git fetch --quiet origin "$base" || return
+    else
+        git fetch --quiet origin "$base" 2>/dev/null || fetch_status=$?
+    fi
     if git rev-parse --verify --quiet "origin/$base" >/dev/null 2>&1; then
         base_ref="origin/$base"
         base_label="origin/$base"
+        if [ "$fetch_status" -ne 0 ]; then
+            base_label="cached origin/$base (fetch failed; count may be stale)"
+        fi
+    elif [ "$fetch_status" -ne 0 ]; then
+        base_label="local $base (fetch failed; count may be stale)"
     fi
     local ahead ahead_source=""
     ahead=$(git rev-list --count "$base_ref..$head" 2>/dev/null || echo "0")
@@ -104,9 +114,15 @@ run_safety_checks() {
     fi
 
     # 3. Check branch is pushed
-    local remote_ref
-    remote_ref=$(git ls-remote --heads origin "$head" 2>/dev/null | head -1)
-    if [ -z "$remote_ref" ]; then
+    local remote_ref remote_status=0
+    if kendex_github_lane_auth; then
+        remote_ref=$(kendex_github_git ls-remote --heads origin "$head") || return
+    else
+        remote_ref=$(git ls-remote --heads origin "$head" 2>/dev/null) || remote_status=$?
+    fi
+    if [ "$remote_status" -ne 0 ]; then
+        echo "  ⚠ WARNING: Could not check whether the branch is pushed to origin" >&2
+    elif [ -z "$remote_ref" ]; then
         echo "  ⚠ WARNING: Branch not pushed to origin" >&2
         echo "    Run: git push -u origin $head" >&2
         echo "    If GH_TOKEN/GITHUB_TOKEN is an unresolved op:// reference, run: env -u GH_TOKEN -u GITHUB_TOKEN git push -u origin $head" >&2
@@ -242,7 +258,9 @@ main() {
     [ "$draft" = true ] && cmd+=(--draft)
 
     # Execute with bot token if available
-    if [ -n "$token" ]; then
+    if kendex_github_lane_auth; then
+        "${cmd[@]}"
+    elif [ -n "$token" ]; then
         local identity
         identity=$(kendex_github_token_identity "$token")
         echo "Using $token_source as $identity" >&2

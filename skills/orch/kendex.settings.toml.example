@@ -66,6 +66,11 @@
 # § Host kinds); how the runtime resolves the value: schemas/lane-host.md.
 # ORCH_LANE_HOST = "local"
 
+# Local GitHub lanes read Fleet's one-repository token from
+# $XDG_RUNTIME_DIR/fleet-worker/<owner>/<repo>/token. The host renewer
+# replaces the file in place. The lane mounts its repository directory
+# read-only.
+
 # The permission posture every launched lane and overseer runs under.
 # "bypass" pre-records each harness's first-run and trust prompts and runs
 # the session without permission prompts. "native" keeps the harness's own

@@ -1398,6 +1398,54 @@ fn reconcile_close_marks_done_only_when_the_identity_is_confirmed_gone() {
 }
 
 #[test]
+fn reconcile_close_removes_the_recorded_private_grant_after_checkout_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = Runner::new(&server, "stub-confirm");
+    let runtime = dir.path().join("runtime");
+    std::fs::create_dir(&runtime).unwrap();
+    runner
+        .env
+        .push(("XDG_RUNTIME_DIR".to_owned(), runtime.display().to_string()));
+    runner.init_fleet();
+    let checkout = dir.path().join("removed-checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    let mut worker = lane(
+        "KEN-GONE",
+        "running",
+        &runner,
+        json!({"pane": "%99", "server": server.pid, "pid": GONE_PID, "start": "ticks:1"}),
+    );
+    worker["mail_root"] = json!(checkout);
+    let mut launch = lane_intent("launch-session", "KEN-GONE", "confirmed", None);
+    let private = runtime.join(format!(
+        "kendex-lane-grants-{}",
+        launch["id"].as_str().unwrap()
+    ));
+    std::fs::create_dir(&private).unwrap();
+    std::fs::write(private.join("seat-data"), "fixture seat data").unwrap();
+    let export = runtime.join("fleet-worker/o/repo");
+    std::fs::create_dir_all(&export).unwrap();
+    let token = export.join("token");
+    std::fs::write(&token, "fixture export").unwrap();
+    launch["seat_view"] = json!(private);
+    let mut fleet = runner.fleet();
+    fleet["lanes"] = json!([worker]);
+    fleet["intents"] = json!([
+        launch,
+        lane_intent("close-resources", "KEN-GONE", "unconfirmed", None)
+    ]);
+    runner.write_fleet(&fleet);
+    std::fs::remove_dir(checkout).unwrap();
+
+    let report = runner.reconcile_one();
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(runner.fleet()["lanes"][0]["status"], "done");
+    assert!(!private.exists());
+    assert_eq!(std::fs::read_to_string(token).unwrap(), "fixture export");
+}
+
+#[test]
 fn a_close_stops_the_detached_wake_turn_before_the_lane_reads_done() {
     // The lane's `wake` turn runs outside the pane's process tree, so the
     // close stops it by the identity the record names before the lane reads
@@ -14148,21 +14196,11 @@ fn a_copilot_lane_launches_only_where_its_lane_mail_hooks_run() {
                 assert_eq!(server.panes().len(), panes_before, "{item}: no window");
             }
             None => {
-                assert_ne!(report["intent"]["outcome"], "failed", "{item}: {report}");
-                // The harness started in its window, on the long tier.
-                let launched = launch_record_of(&worktree);
-                let argv = launched["argv"].as_array().unwrap();
-                assert!(
-                    argv.windows(2)
-                        .any(|w| w == [json!("--context"), json!("long_context")]),
-                    "{item}: {launched}"
-                );
-                assert!(
-                    report["intent"]["observation"]
-                        .get("copilot_model_list_unavailable")
-                        .is_none(),
-                    "{item}: {report}"
-                );
+                assert_eq!(report["intent"]["outcome"], "failed", "{item}: {report}");
+                let observation = &report["intent"]["observation"];
+                assert_eq!(observation["cause"], "grant-github-unconfined", "{report}");
+                assert_eq!(observation["detail"], "token-on-session-bus", "{report}");
+                assert_eq!(server.panes().len(), panes_before, "{item}: no window");
             }
         }
         match &scope {
@@ -16051,7 +16089,7 @@ fn the_launch_records_the_tier_its_brief_states_and_a_relaunch_keeps_it() {
 fn the_launch_binds_the_items_obligation_and_its_cycle_records_it() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
-    let runner = Runner::new(&server, "stub-confirm");
+    let mut runner = Runner::new(&server, "stub-confirm");
     runner.init_fleet();
     let obligation = json!({
         "repo": "o/r", "item": "KEN-2141", "parent_repo": "o/p", "parent_item": "KEN-2136",
@@ -16110,6 +16148,32 @@ fn the_launch_binds_the_items_obligation_and_its_cycle_records_it() {
     let answer = reply(&runner.op_fleet(&half));
     assert_eq!(answer["refusal"]["key"], "request-invalid", "{answer}");
     assert_eq!(runner.fleet(), before, "a half-named parent writes nothing");
+    // Explicit repository launches use an enrolled token even in this
+    // fixture. Only the installed-client response is a stand-in.
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let runtime = outside_tmp().0;
+    for path in ["fleet-worker", "fleet-worker/o", "fleet-worker/o/r"] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(runtime.path().join(path))
+            .unwrap();
+    }
+    let token = runtime.path().join("fleet-worker/o/r/token");
+    std::fs::write(&token, "ghs_fixture-lineage").unwrap();
+    std::fs::set_permissions(&token, PermissionsExt::from_mode(0o600)).unwrap();
+    let tools = outside_tmp().0;
+    write_executable(
+        &tools.path().join("gh"),
+        r#"#!/bin/sh
+[ "$1" = api ] && [ "$GH_TOKEN" = ghs_fixture-lineage ] || exit 1
+printf 'HTTP/2.0 200 OK\r\n\r\n{"total_count":1,"repositories":[{"full_name":"o/r"}]}'
+"#,
+    );
+    runner.tools = Some(tools.path().to_path_buf());
+    runner.env.push((
+        "XDG_RUNTIME_DIR".to_owned(),
+        runtime.path().display().to_string(),
+    ));
     let stop = |item: &str| {
         let mut fleet = runner.fleet();
         for lane in fleet["lanes"].as_array_mut().unwrap() {
@@ -16763,11 +16827,27 @@ fn launch_record_of(cwd: &Path) -> Value {
 const GH_REPO_VIEW: &str = "if [ \"$1 $2\" = 'repo view' ]; then\n  case \"$(git remote get-url origin 2>/dev/null)\" in https://github.com/*) exit 4 ;; esac\n  echo o/r; exit 0\nfi\n";
 
 /// The [`Confined`] world's `gh`, answering the resolver's `gh repo view`
-/// by `repo_view`: its token read takes `GH_TOKEN` first, else the login on
-/// the session bus.
+/// by `repo_view` and the launch probe from the fixture token suffix.
 fn confined_gh(repo_view: &str) -> String {
     format!(
-        "#!/bin/sh\nif [ \"$1 $2\" = \"auth token\" ]; then\n  if [ -n \"${{GH_TOKEN:-}}\" ]; then printf '%s\\n' \"$GH_TOKEN\"; exit 0; fi\n  if [ -S \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ]; then echo bus-login-token; exit 0; fi\n  echo 'no oauth token found for github.com' >&2; exit 1\nfi\n{repo_view}exit 4\n"
+        r#"#!/bin/sh
+if [ "$1 $2" = 'api --hostname' ]; then
+  [ "$*" = "api --hostname github.com --include --method GET /installation/repositories?per_page=2" ] || exit 4
+  case "${{GH_TOKEN:-}}" in
+    ghs_fixture-current|ghs_fixture-renewed) repo=o/r ;;
+    ghs_fixture-other) repo=o/other ;;
+    ghs_fixture-expired) printf 'HTTP/2.0 401 Unauthorized\r\n\r\n{{}}'; exit 1 ;;
+    ghs_fixture-*.*)
+      slug=${{GH_TOKEN#ghs_fixture-}}
+      repo=${{slug%%.*}}/${{slug#*.}}
+      ;;
+    *) printf 'HTTP/2.0 401 Unauthorized\r\n\r\n{{}}'; exit 1 ;;
+  esac
+  printf 'HTTP/2.0 200 OK\r\n\r\n{{"total_count":1,"repositories":[{{"full_name":"%s"}}]}}' "$repo"
+  exit 0
+fi
+{repo_view}exit 4
+"#
     )
 }
 
@@ -16776,10 +16856,11 @@ fn confined_gh(repo_view: &str) -> String {
 /// a file made in each of `PROBE_SEATS`' folders, an append to each of
 /// `PROBE_FILES`, the runtime cache it names, `PROBE_RUN` and `gh`'s token.
 #[cfg(target_os = "linux")]
-fn probe_script(harness: &Path) -> String {
+fn probe_script(harness: &Path, config: &Path) -> String {
     format!(
-        "#!/bin/bash\n[ \"${{1:-}}\" != --version ] || exec '{harness}' \"$@\"\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
-        harness = harness.display()
+        "#!/bin/bash\n[ \"${{1:-}}\" != --version ] || exec '{harness}' \"$@\"\n[ ! -f '{config}' ] || source '{config}'\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
+        harness = harness.display(),
+        config = config.display(),
     )
 }
 
@@ -16826,7 +16907,10 @@ impl Confined {
         write_executable(&tools.join("gh"), confined_gh(GH_REPO_VIEW));
         let probe = root.join("probe").join("claude");
         std::fs::create_dir_all(probe.parent().unwrap()).unwrap();
-        write_executable(&probe, probe_script(&stub("stub-confirm")));
+        write_executable(
+            &probe,
+            probe_script(&stub("stub-confirm"), &dir.path().join("probe.env")),
+        );
         runner.stub = probe;
         runner.tools = Some(tools.clone());
         runner
@@ -16912,8 +16996,19 @@ impl Confined {
     }
 
     fn probe_env(&self, name: &str, value: &str) {
-        let out = tmux(&self.server.socket, &["set-environment", "-g", name, value]);
-        assert!(out.status.success(), "{}", stderr(&out));
+        if name.starts_with("PROBE_") {
+            use std::io::Write as _;
+            let path = self.dir.path().join("probe.env");
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            writeln!(file, "{name}={}", agent_runtime::launch::shell_quote(value)).unwrap();
+        } else {
+            let out = tmux(&self.server.socket, &["set-environment", "-g", name, value]);
+            assert!(out.status.success(), "{}", stderr(&out));
+        }
     }
 
     /// A linked worktree of the state directory's checkout, as a fleet
@@ -16959,10 +17054,8 @@ impl Drop for Confined {
     }
 }
 
-/// The display is the record's: a lane launched with `desktop` reaches the
-/// window's display socket, a stopped lane whose record holds it is
-/// relaunched by a request naming none and still does, and a lane launched
-/// without it is refused the socket, its runtime folder hidden.
+/// An explicit desktop grant persists when the lane relaunches. A regular
+/// lane sees neither the owner's display nor the session bus.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_desktop_lane_reaches_the_display_its_relaunch_still_does_and_a_lane_without_it_is_refused() {
@@ -16970,11 +17063,8 @@ fn a_desktop_lane_reaches_the_display_its_relaunch_still_does_and_a_lane_without
     let mut request = launch_request("KEN-2133", world.runner.state_dir());
     request["desktop"] = json!(true);
     let report = world.launch(&request);
-    assert_eq!(report["intent"]["observation"]["desktop"], true, "{report}");
-    assert_eq!(
-        report["intent"]["observation"]["confinement"],
-        json!({"state": "confined"})
-    );
+    assert_eq!(report["intent"]["observation"]["desktop"], true);
+    assert!(report["intent"]["observation"]["gh_token"].is_null());
     assert_eq!(report["lane"]["desktop"], true, "{}", report["lane"]);
     let first = world.probe("KEN-2133", 1);
     assert!(first.contains("display=reached"), "{first}");
@@ -17235,17 +17325,15 @@ fn a_claude_lane_writes_its_own_snapshot_and_leaves_the_shared_snapshot_alone() 
     ));
     let mut request = launch_request("KEN-2186", world.runner.state_dir());
     request["account"] = json!(seat);
-    world.launch(&request);
+    let launch = world.launch(&request);
     let probe = world.probe("KEN-2186", 1);
     assert!(probe.contains("snapshot=written"), "{probe}");
     assert_eq!(
         std::fs::read_to_string(&host_snapshot).unwrap(),
         "host marker\n"
     );
-    let views = world
-        .runner
-        .state_dir()
-        .join("tmp/lane-mail/KEN-2186/seat-views");
+    let views = PathBuf::from(launch["intent"]["seat_view"].as_str().unwrap());
+    assert!(views.starts_with(world.dir.path().join("rt")));
     assert!(views.is_dir());
     let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-2186")));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
@@ -17676,7 +17764,10 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
     );
     let probe_pi = world.runner.state_dir().join("probe-pi").join("pi");
     std::fs::create_dir_all(probe_pi.parent().unwrap()).unwrap();
-    write_executable(&probe_pi, probe_script(&bin.join("pi")));
+    write_executable(
+        &probe_pi,
+        probe_script(&bin.join("pi"), &world.dir.path().join("probe.env")),
+    );
     world.runner.env.retain(|(name, _)| {
         name != "AGENT_RUNTIME_ACCOUNT_DIRS" && name != "SECOND_OPINION_MODELS"
     });
@@ -17900,7 +17991,10 @@ fn a_pi_lane_is_refused_the_kendex_hooks_of_its_root_and_writes_its_session_stat
     );
     let probe_pi = world.runner.state_dir().join("probe-pi").join("pi");
     std::fs::create_dir_all(probe_pi.parent().unwrap()).unwrap();
-    write_executable(&probe_pi, probe_script(&bin.join("pi")));
+    write_executable(
+        &probe_pi,
+        probe_script(&bin.join("pi"), &world.dir.path().join("probe.env")),
+    );
     world.runner.env.extend([
         (
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
@@ -18209,14 +18303,20 @@ fn a_lane_on_a_seat_whose_projects_is_a_link_writes_its_transcript_where_it_lead
 /// lane confined.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
+fn a_codex_lane_on_a_seat_linked_outside_its_grants_refuses_by_name() {
     use std::os::unix::fs::symlink;
     let mut world = Confined::new();
     world.runner.verify = Some(1);
     let (_outside, outside) = outside_tmp();
     let codex = world.runner.state_dir().join("probe-codex").join("codex");
     std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
-    write_executable(&codex, probe_script(&fixtures().join("stub-record/codex")));
+    write_executable(
+        &codex,
+        probe_script(
+            &fixtures().join("stub-record/codex"),
+            &world.dir.path().join("probe.env"),
+        ),
+    );
     world.runner.env.push((
         "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
         format!("codex={}", codex.display()),
@@ -18266,21 +18366,17 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
             &[]
         };
         let report = effect_report(&world.runner.op_fleet_env(&request, env));
-        assert_ne!(report["intent"]["outcome"], "failed", "{item}: {report}");
+        if seat == &linked {
+            assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+            let observation = &report["intent"]["observation"];
+            assert_eq!(observation["cause"], "grant-github-unconfined", "{report}");
+            assert_eq!(observation["detail"], "linked-seat", "{report}");
+            continue;
+        }
         assert_eq!(
             report["intent"]["observation"]["confinement"], confinement,
-            "{item}: {report}"
+            "{report}"
         );
-        if seat == &linked {
-            assert_eq!(report["intent"]["outcome"], "unconfirmed", "{report}");
-            let replay = world.runner.reconcile_one();
-            assert_eq!(replay["intent"]["id"], report["intent"]["id"], "{replay}");
-            assert_eq!(
-                world.runner.fleet()["intents"][0]["observation"]["confinement"],
-                confinement,
-                "{replay}"
-            );
-        }
         let probe = world.probe(item, 1);
         assert!(
             probe.contains("file=state_5.sqlite written"),
@@ -18288,7 +18384,7 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
         );
         assert!(probe.contains("folder=sessions written"), "{item}: {probe}");
     }
-    assert!(shared.join("sessions/probe").is_file());
+    assert!(!shared.join("sessions/probe").exists());
     // A read-only lane holds no path only while its grants hold it.
     let mut request = launch_request("KEN-2203", world.runner.state_dir());
     request["harness"] = json!("codex");
@@ -18360,17 +18456,18 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
     std::fs::write(mail.join("gh-token"), "bus-login-token\n").unwrap();
     world.probe_env(
         "PROBE_RUN",
-        "[ -e \"$XDG_RUNTIME_DIR/fleet-worker\" ] && echo tokens=visible || echo tokens=hidden",
+        r#"[ -e "$XDG_RUNTIME_DIR/fleet-worker" ] && echo tokens=visible || echo tokens=hidden
+printf 'token=%s\n' "$(cat "$ORCH_LANE_GH_TOKEN_FILE")""#,
     );
     let report = world.launch(&launch_request("KEN-2204", &lane));
     assert_eq!(
-        report["intent"]["observation"]["gh_token"], "handed",
+        report["intent"]["observation"]["gh_token"], "projected",
         "{report}"
     );
     let probe = world.probe_in(&lane, "KEN-2204", 1);
     assert!(probe.contains("bus=hidden"), "{probe}");
     assert!(probe.contains("tokens=hidden"), "{probe}");
-    assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
+    assert!(probe.contains("token=ghs_fixture-o.renamed\n"), "{probe}");
     assert!(!mail.join("gh-token").exists(), "the earlier copy is gone");
     for entry in std::fs::read_dir(&mail).unwrap() {
         let path = entry.unwrap().path();
@@ -18421,7 +18518,7 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
     );
     world.launch(&launch_request("KEN-2136", &wt));
     let probe = world.probe_in(&wt, "KEN-2136", 1);
-    assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
+    assert!(probe.contains("token=ghs_fixture-o.renamed\n"), "{probe}");
 
     // A recorded repository picks the token whatever the checkout's origin
     // names: a clone of the renamed repository keeps its old name.
@@ -18430,7 +18527,7 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
     request["repo"] = json!(RENAMED);
     world.launch(&request);
     let probe = world.probe_in(&wt, "KEN-2137", 1);
-    assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
+    assert!(probe.contains("token=ghs_fixture-o.renamed\n"), "{probe}");
 }
 
 /// A confined launch on a host that keeps no token for the lane's
@@ -18456,21 +18553,21 @@ fn a_confined_launch_with_no_repository_token_refuses_by_cause_and_opens_no_wind
         ("KEN-2143", "repo-unresolved", "unresolved", Value::Null),
         (
             "KEN-2148",
-            "lane-gh-token-missing",
-            "absent",
+            "grant-github-token",
+            "missing",
             json!(FIXTURE_REPO),
         ),
         (
             "KEN-2142",
-            "lane-gh-token-missing",
-            "empty",
+            "grant-github-token",
+            "invalid-installation-token",
             json!(FIXTURE_REPO),
         ),
         (
             "KEN-2138",
-            "lane-gh-token-missing",
+            "grant-runtime-dir",
             "no-runtime-dir",
-            json!(FIXTURE_REPO),
+            Value::Null,
         ),
     ] {
         let mail = runner.state_dir().join("tmp/lane-mail").join(item);
@@ -18481,8 +18578,11 @@ fn a_confined_launch_with_no_repository_token_refuses_by_cause_and_opens_no_wind
             "unresolved" => {
                 git(runner.state_dir(), &["remote", "remove", "origin"]);
             }
-            "absent" => std::fs::remove_file(&token).unwrap(),
-            "empty" => std::fs::write(&token, "").unwrap(),
+            "missing" => std::fs::remove_file(&token).unwrap(),
+            "invalid-installation-token" => {
+                plant_fleet_token(runtime.path(), FIXTURE_REPO);
+                std::fs::write(&token, "").unwrap();
+            }
             _ => runner
                 .env
                 .push(("XDG_RUNTIME_DIR".to_owned(), String::new())),
@@ -18491,11 +18591,137 @@ fn a_confined_launch_with_no_repository_token_refuses_by_cause_and_opens_no_wind
         let observation = &report["intent"]["observation"];
         assert_eq!(report["intent"]["outcome"], "failed", "{cause}: {report}");
         assert_eq!(observation["cause"], key, "{cause}: {report}");
-        assert_eq!(observation["detail"], cause, "{report}");
-        assert_eq!(observation["repo"], repo, "{cause}: {report}");
+        if cause != "no-runtime-dir" {
+            assert_eq!(observation["detail"], cause, "{report}");
+        }
+        if key == "repo-unresolved" {
+            assert_eq!(observation["repo"], repo, "{cause}: {report}");
+        }
         assert_eq!(server.panes().len(), 1, "{cause}: no window opened");
         assert!(!mail.join("gh-token").exists(), "{cause}: no token copy");
     }
+}
+
+/// The lane keeps the assigned export across a rename and sees neither the
+/// sibling export nor the owner process and credential stand-ins.
+#[test]
+#[cfg(target_os = "linux")]
+fn local_github_mount_masks_other_exports_and_tracks_atomic_renewal() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let mut world = Confined::new();
+    let state = world.runner.state_dir().to_path_buf();
+    let runtime = world.dir.path().join("rt");
+    std::fs::set_permissions(&runtime, PermissionsExt::from_mode(0o700)).unwrap();
+    let exports = runtime.join("fleet-worker");
+    let owner = exports.join("o");
+    let assigned = owner.join("r");
+    let sibling = owner.join("other");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&sibling)
+        .unwrap();
+    let token = assigned.join("token");
+    std::fs::remove_file(&token).unwrap();
+    let write = |path: &Path, value: &str| {
+        std::fs::write(path, value).unwrap();
+        std::fs::set_permissions(path, PermissionsExt::from_mode(0o600)).unwrap();
+    };
+    write(&sibling.join("token"), "ghs_fixture-sibling\n");
+    let hidden = world.dir.path().join("private-gh");
+    std::fs::create_dir(&hidden).unwrap();
+    write(&hidden.join("hosts.yml"), "fixture owner credential\n");
+    let hidden_word = hidden.display().to_string();
+    world
+        .runner
+        .env
+        .push(("GH_CONFIG_DIR".to_owned(), hidden_word));
+    let probe = format!(
+        r#"
+        test "$(cat "$ORCH_LANE_GH_TOKEN_FILE")" = ghs_fixture-current && echo app=first
+        if (echo writable > "$ORCH_LANE_GH_TOKEN_FILE") 2>/dev/null; then echo app=writable; else echo app=readonly; fi
+        [ ! -e '{sibling}/token' ] && echo sibling=hidden
+        [ ! -e '{owner}/r/token' ] && echo export=hidden
+        [ ! -e '{hidden}/hosts.yml' ] && echo credentials=hidden
+        [ ! -e /proc/{host_pid}/status ] && echo host-process=hidden
+        [ -z "${{GH_TOKEN-}}" ] && echo ambient-gh=empty
+        (
+            for attempt in $(seq 1 100); do
+                if [ "$(cat "$ORCH_LANE_GH_TOKEN_FILE")" = ghs_fixture-renewed ]; then
+                    touch "$PWD/renewed"
+                    exit
+                fi
+                sleep 0.05
+            done
+        ) </dev/null >/dev/null 2>&1 &
+        "#,
+        sibling = sibling.display(),
+        owner = owner.display(),
+        hidden = hidden.display(),
+        host_pid = std::process::id(),
+    );
+    world.probe_env("PROBE_RUN", &probe);
+    let mut request = launch_request("KEN-2210", &state);
+    request["repo"] = json!("o/r");
+    for (text, expected) in [
+        (None, "missing"),
+        (Some("fixture-not-an-app\n"), "invalid-installation-token"),
+        (Some("ghs_fixture-other\n"), "repository-mismatch"),
+        (
+            Some("ghs_fixture-expired\n"),
+            "unauthorized-expired-or-revoked",
+        ),
+    ] {
+        if let Some(text) = text {
+            write(&token, text);
+        }
+        let report = effect_report(&world.runner.op_fleet(&request));
+        let observation = &report["intent"]["observation"];
+        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+        assert_eq!(observation["cause"], "grant-github-token", "{report}");
+        assert_eq!(observation["detail"], expected, "{report}");
+        assert_eq!(world.server.panes().len(), 1);
+    }
+    write(&token, "ghs_fixture-current\n");
+    let report = world.launch(&request);
+    assert_eq!(report["intent"]["observation"]["gh_token"], "projected");
+    let probe = world.probe("KEN-2210", 1);
+    for expected in [
+        "app=first",
+        "app=readonly",
+        "sibling=hidden",
+        "export=hidden",
+        "credentials=hidden",
+        "host-process=hidden",
+        "ambient-gh=empty",
+        "bus=hidden",
+    ] {
+        assert!(
+            probe.lines().any(|line| line == expected),
+            "{expected}: {probe}"
+        );
+    }
+    let next = runtime.join("renewal");
+    write(&next, "ghs_fixture-renewed\n");
+    std::fs::rename(next, &token).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !state.join("renewed").is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "the lane did not observe the replacement"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let view = PathBuf::from(report["intent"]["seat_view"].as_str().unwrap());
+    assert!(view.starts_with(&runtime));
+    assert!(!state.join("tmp/lane-mail/KEN-2210/gh-token").exists());
+    let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-2210")));
+    assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+    assert!(!view.exists());
+    assert_eq!(
+        std::fs::read_to_string(token).unwrap(),
+        "ghs_fixture-renewed\n"
+    );
+    assert!(sibling.join("token").is_file());
 }
 
 /// A repository's own tool folder the overseer's `ORCH_LANE_WRITABLE`
@@ -18997,8 +19223,13 @@ fn a_lane_close_removes_its_view_through_an_in_tree_tmp_link() {
         Path::new("scratch-a")
     );
     let launch = world.launch(&launch_request("KEN-2208", &wt));
-    let views = physical.join("scratch-a/lane-mail/KEN-2208/seat-views");
-    assert_eq!(launch["intent"]["seat_view"], json!(views), "{launch}");
+    let views = PathBuf::from(launch["intent"]["seat_view"].as_str().unwrap());
+    assert!(views.starts_with(world.dir.path().join("rt")));
+    assert!(
+        !physical
+            .join("scratch-a/lane-mail/KEN-2208/seat-views")
+            .exists()
+    );
     assert!(views.is_dir());
 
     config("scratch-b");

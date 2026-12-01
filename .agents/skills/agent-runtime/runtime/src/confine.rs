@@ -111,11 +111,9 @@ pub struct Grants {
     /// bound back and the display names kept.
     #[serde(default)]
     pub desktop: bool,
-    /// A file whose text the line hands the harness as `GH_TOKEN`: `gh`
-    /// reads its login over the session bus, which the wrapper hides. The
-    /// text is read as the line runs, so no record holds it.
+    /// Owner paths a managed local lane must not see, even through its mounts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gh_token: Option<PathBuf>,
+    pub protected: Option<OwnerPaths>,
     /// The launcher found these grants cannot hold the harness: the launch
     /// runs unconfined under this cause where the harness's own answer
     /// would confine it.
@@ -133,8 +131,12 @@ pub struct SeatMount {
     pub writable: bool,
 }
 
-/// The variable `gh` takes its token from before any stored login.
-pub const GH_TOKEN_VAR: &str = "GH_TOKEN";
+/// Existing paths masked after all worktree, seat and runtime mounts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerPaths {
+    pub files: Vec<PathBuf>,
+    pub directories: Vec<PathBuf>,
+}
 
 /// Why a harness runs unconfined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,8 +207,6 @@ pub enum Word {
     /// `WAYLAND_DISPLAY` names, expanded by the pane's shell when the line
     /// runs: the display names a desktop grant keeps are the window's.
     Display(PathBuf),
-    /// This file's text, read by the pane's shell when the line runs.
-    Text(PathBuf),
 }
 
 impl Word {
@@ -217,10 +217,6 @@ impl Word {
                 "{}/\"${{WAYLAND_DISPLAY:-{NO_DISPLAY}}}\"",
                 crate::launch::shell_quote(&dir.display().to_string())
             ),
-            Word::Text(file) => format!(
-                "\"$(cat {})\"",
-                crate::launch::shell_quote(&file.display().to_string())
-            ),
         }
     }
 }
@@ -230,6 +226,8 @@ impl Word {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Wrapper {
     pub program: String,
+    #[serde(default)]
+    pub protected: bool,
     /// The variables the line exports for the wrapper, which hands its own
     /// environment to the harness; see [`linux_env`].
     pub env: Vec<(String, Word)>,
@@ -275,7 +273,12 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
         )
         .chain(&grants.runtime_dir)
         .chain(&grants.sockets)
-        .chain(&grants.gh_token)
+        .chain(
+            grants
+                .protected
+                .iter()
+                .flat_map(|paths| paths.files.iter().chain(&paths.directories)),
+        )
         .chain([&grants.file]);
     for path in paths {
         if !path.is_absolute() {
@@ -310,6 +313,7 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
         (Answer::Confined, None) => Confinement::Confined {
             wrapper: Wrapper {
                 program: WRAPPER.to_owned(),
+                protected: grants.protected.is_some(),
                 env: linux_env(grants),
                 words: linux_words_with_masks(grants, checked_credential_masks()?),
                 file: grants.file.clone(),
@@ -338,7 +342,12 @@ fn linux_words_with_masks(
     grants: &Grants,
     masks: impl IntoIterator<Item = CredentialMask>,
 ) -> Vec<Word> {
-    let mut words: Vec<Word> = BASE.iter().map(|w| plain(w)).collect();
+    let mut words = Vec::new();
+    if grants.protected.is_some() {
+        // A fresh proc mount must refer to the lane's PID namespace.
+        words.extend(["--unshare-pid", "--unshare-ipc"].map(plain));
+    }
+    words.extend(BASE.into_iter().map(plain));
     if let Some(dir) = &grants.runtime_dir {
         words.push(plain("--tmpfs"));
         words.push(plain(&dir.display().to_string()));
@@ -360,7 +369,7 @@ fn linux_words_with_masks(
     for path in &grants.sockets {
         pair(&mut words, "--bind-try", path);
     }
-    if grants.desktop {
+    if grants.desktop && grants.protected.is_none() {
         if let Some(dir) = &grants.runtime_dir {
             words.push(plain("--bind-try"));
             words.push(Word::Display(dir.clone()));
@@ -378,6 +387,15 @@ fn linux_words_with_masks(
         if mask.preserve_harness {
             // Bubblewrap takes the bind source from the host even after the parent is masked.
             pair(&mut words, "--ro-bind", &mask.directory.join("harness"));
+        }
+    }
+    if let Some(paths) = &grants.protected {
+        for dir in &paths.directories {
+            let dir = plain(&dir.display().to_string());
+            words.extend([plain("--tmpfs"), dir.clone(), plain("--remount-ro"), dir]);
+        }
+        for file in &paths.files {
+            bind(&mut words, "--ro-bind", Path::new("/dev/null"), file);
         }
     }
     for name in ["TMUX", "TMUX_PANE", "SSH_AUTH_SOCK"] {
@@ -437,10 +455,7 @@ fn credential_directory(path: &Path, metadata: std::io::Result<std::fs::Metadata
 }
 
 /// The variables the wrapper hands the harness for `grants`, each a shell
-/// name. They go in the wrapper's environment, which bwrap passes on,
-/// never as `--setenv` words: every local user reads a process's words
-/// through `/proc` for as long as it runs, and the lane's token is among
-/// the values.
+/// name. The wrapper passes these paths and status values to the harness.
 pub fn linux_env(grants: &Grants) -> Vec<(String, Word)> {
     let mut env = vec![
         (CONFINED_VAR.to_owned(), plain("1")),
@@ -450,9 +465,6 @@ pub fn linux_env(grants: &Grants) -> Vec<(String, Word)> {
         ),
     ];
     env.extend(TEMP_VARS.map(|name| (name.to_owned(), plain("/tmp"))));
-    if let Some(file) = &grants.gh_token {
-        env.push((GH_TOKEN_VAR.to_owned(), Word::Text(file.clone())));
-    }
     env
 }
 
@@ -541,7 +553,7 @@ mod tests {
             runtime_dir: None,
             sockets: Vec::new(),
             desktop: false,
-            gh_token: None,
+            protected: None,
             unconfined: None,
             file: PathBuf::from("/x/grants.json"),
         }

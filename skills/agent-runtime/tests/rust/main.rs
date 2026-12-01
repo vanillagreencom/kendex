@@ -3905,7 +3905,7 @@ fn plain_wrapper(grants: &agent_runtime::confine::Grants) -> (Vec<(String, Strin
     use agent_runtime::confine::{Word, linux_env, linux_words};
     let plain = |word| match word {
         Word::Plain(word) => word,
-        Word::Display(_) | Word::Text(_) => panic!("a shell word without its grant"),
+        Word::Display(_) => panic!("a shell word without its grant"),
     };
     let env = linux_env(grants)
         .into_iter()
@@ -3941,7 +3941,7 @@ fn a_program_under_the_words_writes_its_worktree_and_is_refused_its_home_and_the
         runtime_dir: Some(rt.clone()),
         sockets: vec![rt.join("agent.sock")],
         desktop: false,
-        gh_token: None,
+        protected: None,
         unconfined: None,
         file: root.join("grants.json"),
     };
@@ -4019,7 +4019,7 @@ fn a_program_under_the_words_whose_tmpdir_is_outside_the_grants_writes_its_scrat
         runtime_dir: None,
         sockets: Vec::new(),
         desktop: false,
-        gh_token: None,
+        protected: None,
         unconfined: None,
         file: root.join("grants.json"),
     };
@@ -4094,7 +4094,7 @@ fn a_confined_setup_whose_words_fail_names_the_wrapper_and_one_that_fails_itself
             runtime_dir: None,
             sockets: Vec::new(),
             desktop: false,
-            gh_token: None,
+            protected: None,
             unconfined: None,
             file: root.join("grants.json"),
         };
