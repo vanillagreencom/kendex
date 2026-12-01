@@ -770,6 +770,13 @@ A merge hold is a person who disabled a pull request's automatic merge, never a 
 
 `lane-mail --help` states the repeat refusals, `duplicate` and `owner-notice-repeated`. A second reply takes its own words.
 
+A note leaves the unread set in one of two ways:
+
+- A `--ref` reply takes it out at once, in every reader of the mailbox: `lane-mail inbox`, `lane-mail pending` and the watch's wake duty.
+- A note that takes no reply leaves at the next `lane-mail inbox --item overseer` read, which prints every note still unread.
+
+A note no session answered stays unread, so a successor's [takeover](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff) read still shows it.
+
 The watch prints each message line at least once. A stop between the print and its cursor commit prints it again, so an id already seen is a repeat.
 
 ### `data-note`
@@ -824,6 +831,8 @@ If you need a hand read before the watch recovers:
 - Record `kind=answer` against the ask its `re=` names.
 - `kind=directive` needs no reply.
 - Record the exchange in the fleet log.
+
+An answer to a `kind=ask` note, `lane-mail peer send --repo [REPOSITORY] --re [ID]`, takes the note out of the unread set as a `--ref` reply does (§ `owner-note`). A `kind=answer` or `kind=directive` note takes no reply, and leaves at the next `lane-mail inbox --item overseer` read.
 
 ### `idle-unread`
 
