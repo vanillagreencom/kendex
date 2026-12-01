@@ -12398,7 +12398,9 @@ fn a_predecessor_that_is_not_the_live_recorded_controller_is_refused_with_nothin
 
 /// The successor's harness never draws its composer within the launch's
 /// bound: the transfer fails before retirement, the runner's window is
-/// closed, the predecessor keeps running and the record is as it stood.
+/// closed, the predecessor keeps running and the record is as it stood. The
+/// outcome carries the unjudged screen it last read and the runner's session
+/// id, so a screen no rule knows arrives with its evidence.
 #[test]
 fn a_successor_that_never_comes_up_leaves_the_predecessor_running_and_its_record_put_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -12447,6 +12449,23 @@ fn a_successor_that_never_comes_up_leaves_the_predecessor_running_and_its_record
         "{intent}"
     );
     assert_eq!(intent["observation"]["retired"], false, "{intent}");
+    assert_eq!(
+        intent["observation"]["state"],
+        json!({"state": "unjudged", "cause": "no-marker"}),
+        "{intent}"
+    );
+    let screen = intent["observation"]["screen"]
+        .as_array()
+        .expect("the screen read");
+    assert_eq!(
+        screen.last().and_then(Value::as_str).map(str::trim_end),
+        Some("starting up, no composer yet"),
+        "the stub's last row: {intent}"
+    );
+    let launched = intent["phase"]["session_id"]
+        .as_str()
+        .expect("the fixed session id");
+    assert_eq!(intent["observation"]["session_id"], launched, "{intent}");
     assert!(live(running.pid()), "the predecessor keeps running");
     assert_eq!(server.panes().len(), 1, "the runner's window is closed");
     let mut record = runner.fleet()["controller"].clone();
