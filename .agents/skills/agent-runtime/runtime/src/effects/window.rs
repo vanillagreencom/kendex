@@ -46,11 +46,13 @@ pub enum Polled {
     /// The pane is gone: the exec'd harness exited.
     Gone,
     /// The bound passed; the last reading is carried for the record, with the
-    /// recorded harness identity where the reading named one.
+    /// recorded harness identity where the reading named one and the tail of
+    /// the screen judged ([`observe::screen_tail`]).
     Pending {
         identity: Option<Recorded<Identity>>,
         reading: ProcessReading,
         state: State,
+        screen_tail: Vec<String>,
     },
     /// The bound passed with the pane unreadable: the host did not answer
     /// for it, so nothing about it is settled.
@@ -605,14 +607,15 @@ impl Operation<'_> {
     ) -> Result<Polled> {
         let deadline = self.now() + self.run.settings.verify.get()?;
         loop {
-            let polled = match self.read_pane(pane, harness, owns, recorded)? {
+            let polled = match self.read_pane_screen(pane, harness, owns, recorded)? {
                 Reading::Gone => return Ok(Polled::Gone),
-                Reading::Live((Foreground { reading, harness }, state)) => match harness {
+                Reading::Live((Foreground { reading, harness }, state, screen)) => match harness {
                     Some(identity) if accept(&state) => return Ok(Polled::Ready { identity }),
                     harness => Polled::Pending {
                         identity: harness,
                         reading,
                         state,
+                        screen_tail: observe::screen_tail(&screen),
                     },
                 },
                 Reading::Unreadable { cause } => Polled::Unobservable { cause },

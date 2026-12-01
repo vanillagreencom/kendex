@@ -12398,7 +12398,9 @@ fn a_predecessor_that_is_not_the_live_recorded_controller_is_refused_with_nothin
 
 /// The successor's harness never draws its composer within the launch's
 /// bound: the transfer fails before retirement, the runner's window is
-/// closed, the predecessor keeps running and the record is as it stood.
+/// closed, the predecessor keeps running and the record is as it stood. The
+/// outcome carries the unjudged screen it last read and the runner's session
+/// id, so a screen no rule knows arrives with its evidence.
 #[test]
 fn a_successor_that_never_comes_up_leaves_the_predecessor_running_and_its_record_put_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -12447,6 +12449,23 @@ fn a_successor_that_never_comes_up_leaves_the_predecessor_running_and_its_record
         "{intent}"
     );
     assert_eq!(intent["observation"]["retired"], false, "{intent}");
+    assert_eq!(
+        intent["observation"]["state"],
+        json!({"state": "unjudged", "cause": "no-marker"}),
+        "{intent}"
+    );
+    let screen = intent["observation"]["screen_tail"]
+        .as_array()
+        .expect("the screen read");
+    assert_eq!(
+        screen.last().and_then(Value::as_str).map(str::trim_end),
+        Some("starting up, no composer yet"),
+        "the stub's last row: {intent}"
+    );
+    let launched = intent["phase"]["session_id"]
+        .as_str()
+        .expect("the fixed session id");
+    assert_eq!(intent["observation"]["session_id"], launched, "{intent}");
     assert!(live(running.pid()), "the predecessor keeps running");
     assert_eq!(server.panes().len(), 1, "the runner's window is closed");
     let mut record = runner.fleet()["controller"].clone();
@@ -12461,6 +12480,82 @@ fn a_successor_that_never_comes_up_leaves_the_predecessor_running_and_its_record
         }])),
         "the attempt's account unproved"
     );
+}
+
+/// A Copilot successor names no session id at launch: the session it opened
+/// is found by the workspace.yaml it wrote since its window opened. One that
+/// stays up on a screen no rule knows fails `successor-not-ready` with that
+/// session's id and the screen it last drew in its outcome.
+#[test]
+fn a_copilot_successor_not_ready_records_the_session_it_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = suite_runner(&server, "stub-record");
+    runner.verify = Some(1);
+    runner.init_fleet();
+    let seat = dir.path().join("copilot-home");
+    std::fs::create_dir_all(&seat).unwrap();
+    copilot_gate_passed(&mut runner, &seat);
+    // Opens its session as Copilot CLI does, a workspace.yaml under the
+    // home's session-state, then stands on a screen with no composer.
+    let copilot_bin = dir.path().join("stub-bin").join("copilot");
+    std::fs::create_dir_all(copilot_bin.parent().unwrap()).unwrap();
+    std::fs::write(
+        &copilot_bin,
+        "#!/bin/bash\n\
+         [ \"$1\" = --headless ] && exit 1\n\
+         s=\"$COPILOT_HOME/session-state/copilot-stub-session\"\n\
+         mkdir -p \"$s\"\n\
+         printf 'id: copilot-stub-session\\ncwd: %s\\n' \"$PWD\" > \"$s/workspace.yaml\"\n\
+         printf 'copilot starting, no composer\\n'\n\
+         while IFS= read -r _line; do :; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&copilot_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let predecessor = Owned::sleep();
+    plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+    let mut copilot = pending(runner.state_dir());
+    copilot["harness"] = json!("copilot");
+    copilot["account"] = json!(seat.display().to_string());
+    copilot["home"] = json!(seat.display().to_string());
+    copilot["model"] = json!("claude-opus-5.5");
+    copilot["permission"] = json!("bypass");
+    copilot["extra_args"] = json!([]);
+    let mut fleet = runner.fleet();
+    fleet["controller"]["pending"] = copilot.clone();
+    runner.write_fleet(&fleet);
+    let mut request = transfer_request(&server, runner.state_dir());
+    request["expected"]["pending"] = copilot.clone();
+    request["successor"] = copilot;
+    let binaries = format!(
+        "claude={},copilot={}",
+        stub("stub-record").display(),
+        copilot_bin.display()
+    );
+    runner.transfer_started_env(&request, &[("AGENT_RUNTIME_HARNESS_BINARIES", &binaries)]);
+    let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
+    assert_eq!(intent["outcome"], "failed", "{intent}");
+    let observation = &intent["observation"];
+    assert_eq!(observation["note"], "successor-not-ready", "{intent}");
+    assert_eq!(
+        observation["state"],
+        json!({"state": "unjudged", "cause": "no-marker"}),
+        "{intent}"
+    );
+    assert_eq!(
+        observation["session_id"], "copilot-stub-session",
+        "{intent}"
+    );
+    let screen = observation["screen_tail"]
+        .as_array()
+        .expect("the screen read");
+    assert_eq!(
+        screen.last().and_then(Value::as_str).map(str::trim_end),
+        Some("copilot starting, no composer"),
+        "the stub's last row: {intent}"
+    );
+    assert!(live(predecessor.pid()), "abandoned before retirement");
 }
 
 /// A successor whose harness stands on a dialog at the end of the launch's

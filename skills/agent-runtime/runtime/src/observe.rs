@@ -305,6 +305,13 @@ static CLAUDE_COMPOSER: LazyLock<Regex> = LazyLock::new(|| Regex::new("^❯\u{a0
 static CODEX_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^›(?: |$)").unwrap());
 /// Copilot's composer is the marker line with a rule drawn under it.
 static FRAME_RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[─━]{10,}\s*$").unwrap());
+/// Copilot's other composer drawing, a half-block frame with no marker in
+/// it: a top row of `╻` then `▄`, input rows opening on `┃`, and a bottom
+/// row of `╹` then `▀`. The setting that selects it over the rule style is
+/// unread, so both drawings are a composer.
+static HALF_BLOCK_TOP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^╻▄{10,}").unwrap());
+static HALF_BLOCK_INPUT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^┃").unwrap());
+static HALF_BLOCK_BOTTOM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^╹▀{10,}").unwrap());
 /// Pi's editor border while a turn runs: an indicator frame and the word, or
 /// the word alone where pi-tool-renderer's hidden mode sets no frame
 /// (`installWorkingIndicator`, pi-tui `components/loader.js`).
@@ -685,11 +692,11 @@ pub fn pi_composer_drawn(slice: &str) -> bool {
 }
 
 /// At rest the composers draw Claude's marker padded with U+00A0, Codex's
-/// `› ` line, Copilot's marker with a rule below it, and Pi's rule, prompt
-/// and footer, or under pi-qol its status line over its `π` composer. A
-/// shell prompt
-/// that happens to start with the marker, `❯ cd … && exec claude …` as the
-/// pane's shell echoes the launch line, matches none of them. Each rule
+/// `› ` line, Copilot's marker with a rule below it or its half-block
+/// frame, and Pi's rule, prompt and footer, or under pi-qol its status line
+/// over its `π` composer. A shell prompt that happens to start with the
+/// marker, `❯ cd … && exec claude …` as the pane's shell echoes the launch
+/// line, matches none of them. Each rule
 /// reads a drawn row: the screen arrives row by row (`host::capture`),
 /// so an echo that fills its last row exactly stays apart from the composer
 /// drawn after it.
@@ -698,11 +705,40 @@ pub fn composer_drawn(slice: &str, harness: Harness) -> bool {
     match harness {
         Harness::Claude => lines.iter().any(|l| CLAUDE_COMPOSER.is_match(l)),
         Harness::Codex => lines.iter().any(|l| CODEX_MARKER.is_match(l)),
-        Harness::Copilot => lines
-            .windows(2)
-            .any(|w| MARKER.is_match(w[0]) && FRAME_RULE.is_match(w[1])),
+        // Copilot's documented lifecycle interface is its hook events
+        // (https://docs.github.com/en/copilot/reference/hooks-reference):
+        // `sessionStart` when a session begins, `agentStop` when a turn
+        // ends, and `notification` types for background shells, subagents,
+        // permission and elicitation dialogs. No event or payload field says
+        // the interactive composer is drawn or which control in the pane
+        // takes the next keys, and a delivery pastes into this pane, so the
+        // drawn composer is read from the pane itself.
+        Harness::Copilot => {
+            lines
+                .windows(2)
+                .any(|w| MARKER.is_match(w[0]) && FRAME_RULE.is_match(w[1]))
+                || copilot_half_block_drawn(&lines)
+        }
         Harness::Pi => pi_composer_drawn(slice),
     }
+}
+
+/// Whether the last half-block top row is closed by a bottom row with only
+/// input rows, at least one, between them. A top row the bottom has not yet
+/// been drawn under is no composer.
+fn copilot_half_block_drawn(lines: &[&str]) -> bool {
+    let Some(top) = lines.iter().rposition(|l| HALF_BLOCK_TOP.is_match(l)) else {
+        return false;
+    };
+    let below = &lines[top + 1..];
+    let inputs = below
+        .iter()
+        .take_while(|l| HALF_BLOCK_INPUT.is_match(l))
+        .count();
+    inputs > 0
+        && below
+            .get(inputs)
+            .is_some_and(|l| HALF_BLOCK_BOTTOM.is_match(l))
 }
 
 /// A provider error message can carry a usage limit even without a pane.
@@ -1252,6 +1288,67 @@ Working (8s • esc to interrupt)
         ];
         for (name, harness, expected, screen) in cases {
             let observed = observe_pane(screen, harness, &ProcessReading::HarnessUp, None);
+            assert_eq!(observed.state, expected, "{name}");
+        }
+    }
+
+    /// 120x40 Copilot panes with a `statusLine`, under the table's trimming.
+    /// `rule-style` is a plain capture of an idle 1.0.117 pane. The
+    /// `half-block` rows above the footer are verbatim from a 1.0.118 capture
+    /// taken while a turn ran; the rule-style capture's idle footer stands in
+    /// place of that capture's working line. `half-block-top-only` has no
+    /// bottom row drawn yet.
+    #[test]
+    fn copilot_s_rule_style_and_half_block_composers_read_idle() {
+        let cases = [
+            (
+                "rule-style",
+                State::Idle,
+                r#" [Current]  Sessions   Issues   Pull requests   Gists
+
+╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                    │
+│  ╭─╮╭─╮                             │  Getting started                                                             │
+│  ╰─╯╰─╯  Copilot v1.0.117 uses AI.  │  Use the tabs above to explore your sessions and pull requests               │
+│  █ ▘▝ █  Check for mistakes.        │  /model — Switch models across providers, or use Copilot Fusion              │
+│   ▔▔▔▔                              │                                                                              │
+│                                                                                                                    │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ ! Connected Connectors could not be loaded; existing local and self-hosted MCP servers remain available.
+
+ ~/dev/fleet [⎇ main]          Plan: 4,000/1,000,000 (0% used) · Run on: This computer ctrl+e change environment · YOLO
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab           Claude Opus 5.5 · High · (18%)
+claude-opus-5.5 0% ctx 0.00 AIC
+"#,
+            ),
+            (
+                "half-block",
+                State::Idle,
+                r#" ~/dev/kendex [⎇ main]                              Plan: 20,000/1,000,000 (2% used) · Session: 1384.11 AIC used · YOLO
+╻▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+┃
+╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+ ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab           Claude Opus 5.5 · High · (18%)
+claude-opus-5.5 32% ctx 1384.11 AIC
+"#,
+            ),
+            (
+                "half-block-top-only",
+                State::Unjudged {
+                    cause: "no-marker".to_owned(),
+                },
+                r#" ~/dev/kendex [⎇ main]                              Plan: 20,000/1,000,000 (2% used) · Session: 1384.11 AIC used · YOLO
+╻▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+┃
+"#,
+            ),
+        ];
+        for (name, expected, screen) in cases {
+            let observed = observe_pane(screen, Harness::Copilot, &ProcessReading::HarnessUp, None);
             assert_eq!(observed.state, expected, "{name}");
         }
     }

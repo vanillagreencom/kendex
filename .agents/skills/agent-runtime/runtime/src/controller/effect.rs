@@ -724,6 +724,22 @@ impl Successor {
         operation.appeared_session(self.harness, &self.home, &self.cwd, opened)
     }
 
+    /// The runner's harness session id as one read finds it, with no wait:
+    /// the id the launch fixed, else the one lead session that appeared since
+    /// its window opened. Where neither names one, `session_unread` says why.
+    fn session_now(&self, operation: &Operation, opened: &OpenedPane) -> Value {
+        let unread = |why: Value| json!({"session_id": null, "session_unread": why});
+        if let Some(id) = &opened.session_id {
+            return json!({"session_id": id});
+        }
+        match operation.appeared_now(self.harness, &self.home, &self.cwd, opened) {
+            Binding::Bound(bound) => json!({"session_id": bound.session_id}),
+            Binding::Absent => unread(json!("absent")),
+            Binding::Ambiguous(ids) => unread(json!({"ambiguous": ids})),
+            Binding::Unreadable { cause } => unread(json!(cause)),
+        }
+    }
+
     /// The variable that carries the account this launch bills, and the
     /// directory the launch names in it: the home where the account's
     /// variable is the home's, else the billed account; none where the
@@ -1272,8 +1288,16 @@ fn succeed(
         }
         // Any other screen, a dialog no drawing names among them, is the
         // launch's failure: the account is marked unproved, and the screen
-        // read is carried for the owner.
-        Polled::Pending { reading, state, .. } => {
+        // read, its tail and the runner's session are carried for the owner,
+        // so a screen no rule knows arrives with its evidence. The session
+        // is read once, before the runner is stopped.
+        Polled::Pending {
+            reading,
+            state,
+            screen_tail,
+            ..
+        } => {
+            let session = successor.session_now(&operation, &opened);
             let mut outcome = abandoned_before_retirement(
                 operation,
                 &opened,
@@ -1283,6 +1307,12 @@ fn succeed(
                 "successor-not-ready",
             )?;
             if let Value::Object(fields) = pending_observation(&reading, &state) {
+                for (key, value) in fields {
+                    outcome.annotate(&key, value);
+                }
+            }
+            outcome.annotate("screen_tail", json!(screen_tail));
+            if let Value::Object(fields) = session {
                 for (key, value) in fields {
                     outcome.annotate(&key, value);
                 }

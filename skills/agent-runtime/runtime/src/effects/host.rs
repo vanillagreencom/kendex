@@ -1205,6 +1205,20 @@ impl Operation<'_> {
         owns: &dyn Fn(&str) -> bool,
         recorded: Option<&Identity>,
     ) -> Result<Reading<(Foreground, State)>> {
+        Ok(self
+            .read_pane_screen(pane, harness, owns, recorded)?
+            .map(|(foreground, state, _)| (foreground, state)))
+    }
+
+    /// [`Operation::read_pane`] with the screen it judged, for a caller that
+    /// records the screen beside a verdict it cannot act on.
+    pub fn read_pane_screen(
+        &mut self,
+        pane: &Pane,
+        harness: Harness,
+        owns: &dyn Fn(&str) -> bool,
+        recorded: Option<&Identity>,
+    ) -> Result<Reading<(Foreground, State, String)>> {
         let pid = match self.pane_pid(pane)? {
             Reading::Live(pid) => pid,
             Reading::Gone => return Ok(Reading::Gone),
@@ -1248,7 +1262,7 @@ impl Operation<'_> {
             }
         };
         let state = observe::judge(&screen, harness, &foreground.reading, None);
-        Ok(Reading::Live((foreground, state)))
+        Ok(Reading::Live((foreground, state, screen)))
     }
 
     /// Close the window the standing pane is in, `signalled` written before
@@ -1611,17 +1625,32 @@ impl Operation<'_> {
         cwd: &Path,
         opened: &OpenedPane,
     ) -> Result<Binding> {
-        let since = std::time::UNIX_EPOCH + Duration::from_millis(opened.since_ms);
         let deadline = self.now() + self.run.settings.verify.get()?;
-        let mut found = loop {
-            match session::new_leads(harness, home, cwd, since, &opened.baseline) {
-                Reading::Live(found) if !found.is_empty() => break found,
-                Reading::Live(_) | Reading::Gone if self.now() < deadline => self.sleep(POLL),
-                Reading::Live(_) | Reading::Gone => break Vec::new(),
-                Reading::Unreadable { cause } => return Ok(Binding::Unreadable { cause }),
+        loop {
+            match self.appeared_now(harness, home, cwd, opened) {
+                Binding::Absent if self.now() < deadline => self.sleep(POLL),
+                binding => return Ok(binding),
             }
+        }
+    }
+
+    /// One read of [`Operation::appeared_session`]'s leads, with no wait: the
+    /// one bound, none yet, two or more that nothing tells apart, or a set
+    /// not read whole.
+    pub fn appeared_now(
+        &self,
+        harness: Harness,
+        home: &Path,
+        cwd: &Path,
+        opened: &OpenedPane,
+    ) -> Binding {
+        let since = std::time::UNIX_EPOCH + Duration::from_millis(opened.since_ms);
+        let mut found = match session::new_leads(harness, home, cwd, since, &opened.baseline) {
+            Reading::Live(found) => found,
+            Reading::Gone => Vec::new(),
+            Reading::Unreadable { cause } => return Binding::Unreadable { cause },
         };
-        Ok(match found.len() {
+        match found.len() {
             0 => Binding::Absent,
             1 => {
                 let lead = found.remove(0);
@@ -1631,7 +1660,7 @@ impl Operation<'_> {
                 })
             }
             _ => Binding::Ambiguous(found.into_iter().map(|s| s.id).collect()),
-        })
+        }
     }
 
     /// Type `text` and Enter into the standing pane: the held brief delivered
