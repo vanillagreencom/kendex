@@ -939,6 +939,17 @@ impl Lane {
         self.status == LaneStatus::Stopped
             && self.extra.get(UNSTARTED).and_then(Value::as_bool) == Some(true)
     }
+
+    /// The launch's own record can identify a pending mail root, but only
+    /// the provider can tell what its sandbox was used for.
+    pub(crate) fn pending_host_ownership(&self) -> bool {
+        self.mail_host().is_some_and(|host| !host.is_empty())
+            && matches!(self.status, LaneStatus::Preparing | LaneStatus::Stopped)
+            && !self.park_unresumed()
+            && !self.mail_root_confirmed
+            && (crate::watch::hosted::root_pending(self)
+                || (self.mail_root.is_none() && self.launch_unstarted()))
+    }
 }
 
 /// What a close reads of a hosted lane's box before the provider's close

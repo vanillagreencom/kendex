@@ -22,7 +22,7 @@ use agent_runtime::controller::Overseer;
 use agent_runtime::harness::Harness;
 use serde_json::{Value, json};
 
-use super::close::{StopRead, read_stop};
+use super::close::{FailedLaunchClose, StopRead, read_stop};
 use super::grants;
 use super::lane_operation::{BranchKept, KeptBranch, LaneOperation, Unread, WorktreeRelease};
 use super::{Run, Target, fleet, lane_for_intent, launch_intent_of, pane_harness, read_intent};
@@ -583,38 +583,53 @@ impl Close<'_> {
             return Ok(self.hold(operation, observation));
         }
         if provider_closes(self.ground, self.lane) {
-            match self.last_mail(&operation) {
-                Ok(None) => {}
-                Ok(Some(mail)) => observation["mail"] = json!(mail),
+            let read = operation.failed_launch_close(self.lane).and_then(|asked| {
+                let mail = match asked {
+                    FailedLaunchClose::Ordinary => self.last_mail(&operation)?,
+                    FailedLaunchClose::Absent | FailedLaunchClose::Unstarted(_) => None,
+                };
+                Ok((asked, mail))
+            });
+            let (asked, mail) = match read {
+                Ok(read) => read,
                 Err(unread) => {
                     observation["mail"] = json!("unread");
                     observation["cause"] = json!(unread.to_string());
                     return Ok(self.hold(operation, observation));
                 }
+            };
+            if let Some(mail) = mail {
+                observation["mail"] = json!(mail);
             }
-            let merged = self.merged(&operation, &mut observation);
-            let landed = self.current_attempt_landed();
-            match operation.host_close(self.lane, merged, landed)? {
-                // The provider's exit 0 is its word that the sandbox ends,
-                // `closed=absent` its word that none stood. A provider may
-                // answer before its teardown shows in its `list`, so no
-                // list read after the close judges it.
-                Ok(HostClosed::Closed { line }) => observation["host_close"] = json!(line),
-                Ok(HostClosed::Refused { path, cause }) => {
-                    observation["host_close"] = json!("refused");
-                    observation["path"] = json!(path);
-                    observation["cause"] = json!(cause);
-                    return Ok(self.hold(operation, observation));
-                }
-                Err(Asked::Failed(cause)) => {
-                    observation["host_close"] = json!("failed");
-                    observation["cause"] = json!(cause);
-                    return Ok(self.hold(operation, observation));
-                }
-                Err(Asked::Unknown(cause)) => {
-                    observation["host_close"] = json!("unanswered");
-                    observation["cause"] = json!(cause);
-                    return Ok(self.hold(operation, observation));
+            if matches!(asked, FailedLaunchClose::Absent) {
+                // The ownership read found no sandbox. An unguarded close
+                // could remove a replacement allocated since that read.
+                observation["host_close"] = json!(format!("closed=absent item={}", self.item));
+            } else {
+                let proof = match &asked {
+                    FailedLaunchClose::Unstarted(proof) => Some(proof),
+                    FailedLaunchClose::Ordinary | FailedLaunchClose::Absent => None,
+                };
+                let merged = self.merged(&operation, &mut observation);
+                let landed = self.current_attempt_landed();
+                match operation.host_close(self.lane, merged, landed, proof)? {
+                    Ok(HostClosed::Closed { line }) => observation["host_close"] = json!(line),
+                    Ok(HostClosed::Refused { path, cause }) => {
+                        observation["host_close"] = json!("refused");
+                        observation["path"] = json!(path);
+                        observation["cause"] = json!(cause);
+                        return Ok(self.hold(operation, observation));
+                    }
+                    Err(Asked::Failed(cause)) => {
+                        observation["host_close"] = json!("failed");
+                        observation["cause"] = json!(cause);
+                        return Ok(self.hold(operation, observation));
+                    }
+                    Err(Asked::Unknown(cause)) => {
+                        observation["host_close"] = json!("unanswered");
+                        observation["cause"] = json!(cause);
+                        return Ok(self.hold(operation, observation));
+                    }
                 }
             }
         }
