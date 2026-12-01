@@ -2954,6 +2954,17 @@ impl Fleet {
         self.env
             .push((format!("LANE_HOST_STUB_{name}"), value.to_owned()));
     }
+
+    fn can_preserve_branch(&mut self) {
+        self.answer("CAPABILITIES", concat!(
+            "kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\t",
+            "relaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=local\tpreserve-branch=verb"
+        ));
+        self.answer(
+            "CLOSE_LINE",
+            &format!("preserved={MERGE_SHA}\nkept=/srv/archive/KEN-1"),
+        );
+    }
     /// The tracker's answer for `item`: its state type, and an item with no
     /// open Done-when box past the lane's own completion, so a close owes
     /// its boxes nothing.
@@ -3037,15 +3048,16 @@ fn hosted_lane(item: &str) -> Value {
         "item": item, "window": format!("fleet:{item}"), "harness": "claude",
         "host": provider(), "kind": "ssh", "mail_root": REMOTE_ROOT, "status": "running",
         "launched_at": "2026-01-29T15:00:00Z", "session_since": "2026-01-29T15:00:00Z",
-        "cycle": {"pr": 7}, "repo": "o/r",
+        "cycle": {"pr": 7, "stamps": {"merged": "2026-01-29T15:10:00Z"}}, "repo": "o/r",
     })
 }
 
 /// The provider calls a close of a running KEN-1 no pane carries makes on
 /// its item's terminal verdict, the provider's close last.
-const RUNNING_CLOSE: [&str; 3] = [
+const RUNNING_CLOSE: [&str; 4] = [
     "status --item KEN-1 --harness claude",
     "stop --item KEN-1 --harness claude",
+    "list",
     "close --item KEN-1 --merged",
 ];
 
@@ -3145,6 +3157,10 @@ fn a_hosted_close_stops_through_its_provider_and_closes_its_sandbox_after_the_it
     ];
     for (case, answers, word, host_close, status) in rows {
         let mut fleet = Fleet::hosted(4);
+        let preserving = answers.iter().any(|(name, _)| *name == "LIST");
+        if preserving {
+            fleet.can_preserve_branch();
+        }
         for (name, value) in answers {
             fleet.answer(name, value);
         }
@@ -3184,7 +3200,20 @@ fn a_hosted_close_stops_through_its_provider_and_closes_its_sandbox_after_the_it
             std::fs::symlink_metadata(&item_state).is_err(),
             "{case}: the item's files left before the provider's close"
         );
-        assert_eq!(fleet.provider_calls(), RUNNING_CLOSE, "{case}");
+        let calls = fleet.provider_calls();
+        if preserving {
+            assert_eq!(
+                calls,
+                [
+                    "status --item KEN-1 --harness claude",
+                    "stop --item KEN-1 --harness claude",
+                    "close --item KEN-1 --merged --preserve-branch",
+                ],
+                "{case}"
+            );
+        } else {
+            assert_eq!(calls, RUNNING_CLOSE, "{case}");
+        }
         let mail = fleet.mail_log();
         assert!(
             mail.iter()
@@ -3319,7 +3348,7 @@ fn a_legacy_close_requires_proof_of_sandbox_absence() {
         let mut lane = hosted_lane("KEN-1");
         lane["status"] = json!("stopped");
         lane["sandbox"] = json!("standing");
-        lane.as_object_mut().unwrap().remove("cycle");
+        lane["cycle"] = json!({"pr": 7, "stamps": {"merged": "2026-01-28T15:00:00Z"}});
         fleet.write_lanes(vec![lane]);
         fleet.plant_tracker("KEN-1", "started");
         fleet.answer("LIST", "o/r/KEN-1\tstopped\t-\tlane.example");
@@ -3362,6 +3391,7 @@ fn a_relaunch_from_a_park_that_brought_no_sandbox_back_closes_through_its_provid
         ("failed, item open", "started"),
     ] {
         let mut fleet = Fleet::hosted(4);
+        fleet.can_preserve_branch();
         for (name, value) in MAIL_UNREACHABLE {
             fleet.answer(name, value);
         }
@@ -3381,9 +3411,9 @@ fn a_relaunch_from_a_park_that_brought_no_sandbox_back_closes_through_its_provid
             "{case}: {result}"
         );
         let close = if tracker == "completed" {
-            "close --item KEN-1 --merged"
+            "close --item KEN-1 --merged --preserve-branch"
         } else {
-            "close --item KEN-1"
+            "close --item KEN-1 --preserve-branch"
         };
         assert!(
             fleet.provider_calls().iter().any(|c| c == close),
@@ -3554,6 +3584,7 @@ fn a_merged_hosted_close_ends_the_mail_duty_failures_of_a_gone_sandbox() {
         return;
     }
     let mut fleet = Fleet::hosted(4);
+    fleet.can_preserve_branch();
     let dir = fleet.state_dir().to_path_buf();
     git_checkout(&dir);
     // The provider's batched read fails, as a gone sandbox's does; its
@@ -3758,7 +3789,7 @@ fn a_hosted_close_over_a_gone_clone_ends_done_with_the_items_files_archived_and_
             ),
             "touch --item KEN-1".to_owned(),
             "stop --item KEN-1 --harness claude".to_owned(),
-            "close --item KEN-1 --merged".to_owned(),
+            "close --item KEN-1 --merged --preserve-branch".to_owned(),
         ]
     );
 }
@@ -4011,6 +4042,7 @@ fn a_merged_hosted_lane_whose_worktree_stands_is_done_once_its_items_record_left
 fn a_merged_hosted_lane_in_verifying_closes_once_after_its_close_out() {
     let archive_root = tempfile::tempdir().unwrap();
     let mut fleet = Fleet::hosted(4);
+    fleet.can_preserve_branch();
     fleet.env.push((
         "ORCH_ARCHIVE_ROOT".to_owned(),
         archive_root.path().display().to_string(),
@@ -4053,7 +4085,7 @@ fn a_merged_hosted_lane_in_verifying_closes_once_after_its_close_out() {
     assert_eq!(fleet.lane("KEN-1")["status"], "done");
     assert_eq!(
         fleet.provider_calls().last().map(String::as_str),
-        Some("close --item KEN-1")
+        Some("close --item KEN-1 --preserve-branch")
     );
 }
 
@@ -4116,7 +4148,7 @@ fn a_kept_sandbox_retires_the_attempt_and_asks_the_provider_for_no_stop_or_close
     assert_eq!(result["word"], "stopped", "{answer}");
     let lane = fleet.lane("KEN-1");
     assert_eq!(lane["status"], "stopped");
-    assert_eq!(lane["cycle"], json!({"pr": 7}));
+    assert_eq!(lane["cycle"], hosted_lane("KEN-1")["cycle"]);
     assert_eq!(lane["sandbox"], "standing", "{lane}");
     assert!(lane.get("park_owed").is_none(), "{lane}");
     assert_eq!(
@@ -4160,7 +4192,7 @@ fn a_stopped_disk_is_preserved_before_release(status: &str) {
     stopped["status"] = json!(status);
     stopped["sandbox"] = json!("standing");
     stopped["touched"] = json!(["shared.txt"]);
-    stopped.as_object_mut().unwrap().remove("cycle");
+    stopped["cycle"] = json!({"pr": 7, "stamps": {"merged": "2026-01-28T15:00:00Z"}});
     let holder = Owned::sleep();
     let mut running = record("KEN-2", "running", Some(&holder), fleet.state_dir());
     running["repo"] = json!("o/r");
@@ -4195,6 +4227,137 @@ fn a_stopped_disk_is_preserved_before_release(status: &str) {
         admitted["result"]["persisted"]["report"]["admission"]["occupancy"], 1,
         "{admitted}"
     );
+}
+
+#[test]
+fn ssh_close_retries_the_mailbox_join_after_the_worktree_is_removed() {
+    let fleet = Fleet::ssh(1);
+    let host = fleet.host();
+    drop(host.lead("KEN-1", "claude"));
+    let worktree = host.worktree();
+    let source = worktree.join("tmp/lane-mail/KEN-1");
+    let target = host.clone().join("tmp/lane-mail/KEN-1");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(target.join("to-overseer.jsonl")).unwrap();
+    let ask = "{\"kind\":\"ask\",\"id\":\"a-held\",\"text\":\"Question\"}\n";
+    let reply = "{\"kind\":\"reply\",\"id\":\"r-held\",\"re\":\"a-held\"}\n";
+    std::fs::write(source.join("to-overseer.jsonl"), ask).unwrap();
+    std::fs::write(source.join("to-lane.jsonl"), reply).unwrap();
+    let close = || {
+        program(host.provider())
+            .args(["close", "--item", "KEN-1", "--preserve-branch"])
+            .output()
+            .unwrap()
+    };
+    let first = close();
+    assert!(!first.status.success());
+    assert!(
+        stderr(&first).contains("worktree-lane-mail-kept:"),
+        "{}",
+        stderr(&first)
+    );
+    assert!(!worktree.exists());
+    assert!(host.clone().join(".git/lane-host-item").exists());
+    assert_eq!(
+        std::fs::read_to_string(target.join("to-lane.jsonl")).unwrap(),
+        reply
+    );
+
+    let still_held = close();
+    assert!(!still_held.status.success());
+    assert!(
+        stderr(&still_held).contains("worktree-lane-mail-kept:"),
+        "{}",
+        stderr(&still_held)
+    );
+    assert!(host.clone().join(".git/lane-host-item").exists());
+
+    std::fs::remove_dir(target.join("to-overseer.jsonl")).unwrap();
+    let recovered = close();
+    assert!(recovered.status.success(), "{}", stderr(&recovered));
+    assert!(!host.clone().join(".git/lane-host-item").exists());
+    assert_eq!(
+        std::fs::read_to_string(target.join("to-overseer.jsonl")).unwrap(),
+        ask
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("to-lane.jsonl")).unwrap(),
+        reply
+    );
+}
+
+#[test]
+fn preservation_recovers_the_recorded_rewrite_lease_after_the_base_moves() {
+    let fleet = Fleet::ssh(1);
+    let host = fleet.host();
+    drop(host.lead("KEN-1", "claude"));
+    let worktree = host.worktree();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = program("git").current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let branch = git(&worktree, &["branch", "--show-current"]);
+    let reference = format!("refs/heads/{branch}");
+    git(
+        &worktree,
+        &["commit", "--allow-empty", "-m", "fix(ken-1): lane work"],
+    );
+    git(&worktree, &["push", "-u", "origin", &reference]);
+    let original = git(&worktree, &["rev-parse", "HEAD"]);
+    let advance_base = |file: &str| {
+        std::fs::write(host.source().join(file), "base work\n").unwrap();
+        git(&host.source(), &["add", file]);
+        git(&host.source(), &["commit", "-m", "base advances"]);
+    };
+    advance_base("first-base.txt");
+    let pre_push = host.clone().join(".git/hooks/pre-push");
+    write_executable(&pre_push, "#!/bin/sh\nexit 1\n");
+    let ordinary = program(
+        host.clone()
+            .join(".agents/skills/worktree/scripts/worktree"),
+    )
+    .current_dir(host.clone())
+    .arg("push")
+    .arg(&worktree)
+    .output()
+    .unwrap();
+    assert!(!ordinary.status.success());
+    let authorized = git(&worktree, &["rev-parse", "HEAD"]);
+    assert_ne!(authorized, original);
+    assert_eq!(
+        git(
+            &worktree,
+            &[
+                "config",
+                "--worktree",
+                "--get",
+                "kendex-restack.authorizedHead"
+            ]
+        ),
+        authorized
+    );
+    assert_eq!(git(&host.source(), &["rev-parse", &reference]), original);
+    std::fs::remove_file(pre_push).unwrap();
+    advance_base("second-base.txt");
+    let item_state = isolated()
+        .current_dir(&worktree)
+        .arg("--state-dir")
+        .arg(worktree.join("tmp"))
+        .args(["state", "init", "--item", "KEN-1"])
+        .output()
+        .unwrap();
+    assert!(item_state.status.success(), "{}", stderr(&item_state));
+
+    let mut stopped = fleet.ssh_lane("KEN-1");
+    stopped["status"] = json!("stopped");
+    stopped.as_object_mut().unwrap().remove("cycle");
+    fleet.write_lanes(vec![stopped]);
+    fleet.plant_tracker("KEN-1", "started");
+    let result = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
+    assert_eq!(result["result"]["word"], "closed", "{result}");
+    assert_eq!(git(&host.source(), &["rev-parse", &reference]), authorized);
+    assert_eq!(git(&host.clone(), &["rev-parse", &reference]), authorized);
 }
 
 /// A Claude cloud session, which nothing here stops: on its tracker's
@@ -5033,13 +5196,13 @@ fn a_close_answers_a_record_by_what_it_already_is() {
             CloseCase2::new("stopped", vec![with("status", json!("stopped"))]),
             "closed",
             "done",
-            vec!["close --item KEN-1 --merged"],
+            vec!["list", "close --item KEN-1 --merged"],
         ),
         (
             CloseCase2::new("stopped, park owed", vec![owes_park]),
             "closed",
             "done",
-            vec!["close --item KEN-1 --merged"],
+            vec!["list", "close --item KEN-1 --merged"],
         ),
         (
             CloseCase2::new("parked", vec![parked_lane.clone()]),
@@ -5072,6 +5235,7 @@ fn a_close_answers_a_record_by_what_it_already_is() {
             "done",
             vec![
                 "status --item KEN-1 --harness claude",
+                "list",
                 "close --item KEN-1 --merged",
             ],
         ),
@@ -6421,7 +6585,7 @@ fn a_windowed_copilot_lane_is_typed_exit_before_its_provider_stop() {
     );
     let close = logged_at(
         &fleet,
-        &format!("ORCH_LANE_HOST={SSH_PROVIDER} close --item KEN-1 --merged"),
+        &format!("ORCH_LANE_HOST={SSH_PROVIDER} close --item KEN-1 --merged --preserve-branch"),
     );
     assert!(exit < stop && stop < close, "{:?}", fleet.host().calls());
     assert_eq!(
@@ -8438,7 +8602,8 @@ fn a_landing_the_close_cannot_record_holds_the_lane_until_a_disposal_gives_it_up
     let lane = fleet.lane("KEN-1");
     assert_eq!(lane["status"], "done");
     assert!(
-        lane.get("cycle").is_none_or(|c| c == &json!({"pr": 7})),
+        lane.get("cycle")
+            .is_none_or(|c| c == &hosted_lane("KEN-1")["cycle"]),
         "{lane}"
     );
     let log = fleet.fleet()["fleet_log"].as_array().unwrap().clone();

@@ -1592,7 +1592,7 @@ pub fn run(
     let published = match r {
         RecordPush::Branch { args: given, .. } | RecordPush::Checkpoint { args: given, .. } => {
             if preserve {
-                args.extend(["--no-rebase".to_owned(), "--set-upstream".to_owned()]);
+                args.push("--preserve-head".to_owned());
             } else {
                 args.clone_from(given);
             }

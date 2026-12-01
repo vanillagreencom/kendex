@@ -522,8 +522,6 @@ pub(super) struct LaneOperation<'a> {
     /// The lane's stamp the intent was written at: the keys' stamp for the
     /// moved-lane judgement.
     lane_since: Option<String>,
-    /// The current close has a delivery to record on confirmation.
-    close_has_delivery: bool,
     /// The owner every lane write is made under, as the engine's are.
     while_owner: Option<Owner>,
 }
@@ -550,7 +548,6 @@ impl<'a> LaneOperation<'a> {
             engine,
             lane: LaneObligations::of(recorded.unwrap_or_default()),
             lane_since: members.lane_since,
-            close_has_delivery: members.cycle.is_some(),
             while_owner: intent.owner.clone(),
         };
         if owed {
@@ -925,9 +922,9 @@ impl<'a> LaneOperation<'a> {
         let host = hosted::host_of(lane);
         // The close effect reaches this point only after its harness-end
         // proof. A still-running fleet row can be the exit it just judged.
-        let has_landing = merged || self.close_has_delivery || super::stop::record_merged(lane);
-        let preserve = if !has_landing
-            && !lane.read_only
+        // The provider checks this checkout's tip under its ownership.
+        // A cycle on the lane may describe an earlier attempt or tip.
+        let preserve = if !lane.read_only
             && matches!(
                 lane.status,
                 crate::state::LaneStatus::Running | crate::state::LaneStatus::Stopped

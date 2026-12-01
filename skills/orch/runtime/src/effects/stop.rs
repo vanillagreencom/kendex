@@ -247,6 +247,12 @@ impl Close<'_> {
         ) {
             return false;
         }
+        if self.lane.provider_hosted() {
+            return self
+                .cycle
+                .or_else(|| self.lane.extra.get("cycle"))
+                .is_some_and(|cycle| hosted_attempt_landed(self.lane, cycle));
+        }
         if record_merged(self.lane) || self.cycle.is_some_and(cycle_merged) {
             return true;
         }
@@ -891,6 +897,24 @@ fn cycle_merged(cycle: &Value) -> bool {
                 .pointer("/stamps/merged")
                 .and_then(Value::as_str)
                 .is_some_and(|m| !m.is_empty()))
+}
+
+/// A hosted row keeps its previous cycle across launches. The archive hint
+/// applies only to a delivery at or after the current attempt began.
+fn hosted_attempt_landed(lane: &Lane, cycle: &Value) -> bool {
+    let started = lane
+        .session_since
+        .as_deref()
+        .or(lane.launched_at.as_deref())
+        .and_then(agent_runtime::clock::epoch_secs);
+    let delivered = cycle
+        .pointer("/stamps/merged")
+        .and_then(Value::as_str)
+        .and_then(agent_runtime::clock::epoch_secs);
+    cycle_merged(cycle)
+        && started
+            .zip(delivered)
+            .is_some_and(|(start, end)| end >= start)
 }
 
 /// `observation` with the pane the set records under the harness role.
