@@ -13,11 +13,17 @@ import time
 # Orch's `ready` bound under AGENT_RUNTIME_TMUX_VERIFY_SECS=2, well inside
 # the fetch's six-second budget.
 CALLER_SECONDS = 2
+# How long the case waits for the fake build's start signal, and again for
+# its end. A setup that exits closes the pipe and ends the wait at once, so
+# the bound only ends a setup that hangs holding it. macos-latest runners
+# have taken more than ten seconds from the caller's deadline to the build's
+# start; this leaves several times that.
+BUILD_SECONDS = 60
 
 
-def read_builder(fd):
-    if not select.select([fd], [], [], 10)[0]:
-        raise TimeoutError("waiting for the fake build to start or finish")
+def read_builder(fd, signal_name):
+    if not select.select([fd], [], [], BUILD_SECONDS)[0]:
+        raise TimeoutError(f"no fake build {signal_name} within {BUILD_SECONDS}s")
     return os.read(fd, 1)
 
 
@@ -92,13 +98,13 @@ with subprocess.Popen(
         caller.stderr.close()
     # Setup starts only once the stalled listing gives up, after the caller.
     try:
-        if read_builder(ready) != b"B":
+        if read_builder(ready, "start") != b"B":
             sys.exit("setup ended without reaching the fake build")
     finally:
         os.close(release)
         # The started pipe closes when all descendants leave. It has no
         # reader for the wrapper's stderr and cannot keep that pipe alive.
-        while read_builder(ready):
+        while read_builder(ready, "end"):
             pass
         os.close(ready)
 
