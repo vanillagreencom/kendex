@@ -140,16 +140,18 @@ case "${1:-}" in
   *) fail usage "${1:-missing}" 'Choose adopt, render, retire or check; Set up runs setup-install.' ;;
 esac
 library="$script_dir/bot-instructions"
-[ -x "$library" ] || fail dependency bot-instructions 'The renderer is missing from this package.'
 # OwnedRegion replaces the declared installer's arguments with this protocol.
 # Its input is a host-supplied snapshot, independent of settings and arming.
 if [ "$verb" = region-bounds ]; then
+  [ -x "$library" ] || fail dependency bot-instructions 'The renderer is missing from this package.'
   exec "$library" "$@"
 fi
 repo=.
 preview=false
 staged=false
 spec=''
+trusted_libraries=false
+settings="$script_dir/../../review-gate/scripts/lib/settings.sh"
 args=("$verb")
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -179,10 +181,23 @@ while [ "$#" -gt 0 ]; do
       [ "$verb" = check ] || fail usage --spec-installation 'Only check accepts --spec-installation.'
       [ "$#" -ge 2 ] && [ -n "$2" ] || fail usage --spec-installation 'Supply a project-relative installation path.'
       args+=("$1" "$2"); shift 2 ;;
+    --trusted-libraries)
+      [ "$verb" = check ] || fail usage --trusted-libraries 'Only check accepts --trusted-libraries.'
+      [ "$#" -ge 4 ] && [ -n "$2" ] && [ -n "$3" ] && [ -n "$4" ] \
+        || fail usage --trusted-libraries 'Supply the renderer, settings and diagnostics paths.'
+      library=$2
+      settings=$3
+      diagnostics=$4
+      trusted_libraries=true
+      shift 4 ;;
     --help|-h) usage; exit 0 ;;
     *) fail usage "$1" 'Use --help for supported options.' ;;
   esac
 done
+[ -x "$library" ] || fail dependency bot-instructions 'The renderer is missing or is not executable.'
+if [ "$trusted_libraries" = true ] && { [ -z "$spec" ] || [ "$staged" = true ]; }; then
+  fail usage --trusted-libraries 'Use the trusted libraries with check --spec without --staged.'
+fi
 
 # The trusted verifier uses check --spec without --staged. Keep its working
 # directory outside the checked project for descendant executable lookup.
@@ -205,10 +220,13 @@ if [ "$verb" = retire ] || [ "$verb" = setup-retire ]; then
   effects "$operation" "$PWD" "$script_dir"
   exit $?
 fi
-review_gate_lib="$script_dir/../../review-gate/scripts/lib"
-[ -r "$review_gate_lib/settings.sh" ] || fail dependency review-gate 'Install the required review-gate package beside this package.'
+[ -r "$settings" ] || fail dependency review-gate 'Install the required review-gate package beside this package.'
 # shellcheck source=../../review-gate/scripts/lib/settings.sh
-source "$review_gate_lib/settings.sh" || exit 2
+if [ "$trusted_libraries" = true ]; then
+  source "$settings" --trusted-diagnostics "$diagnostics" || exit 2
+else
+  source "$settings" || exit 2
+fi
 if [ "$staged" = true ]; then
   staged_settings="$(mktemp -d)" || fail scratch settings 'Could not create the staged settings copies.'
   trap 'rm -rf -- "$staged_settings"' EXIT
@@ -217,7 +235,9 @@ fi
 # A trusted check reads public settings from the checked checkout without
 # using it as the launch directory. Ordinary and staged reads keep their layers.
 if [ -n "$spec" ] && [ "$staged" = false ]; then
-  review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '' '' 0 "$repo")" || exit 2
+  declare -F rg_setting_public >/dev/null \
+    || fail dependency review-gate 'Upgrade the trusted review-gate package to support public settings lookup.'
+  review="$(rg_setting_public "$repo" GITHUB_STANDARD_BOT_REVIEW '')" || exit 2
 else
   review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '')" || exit 2
 fi

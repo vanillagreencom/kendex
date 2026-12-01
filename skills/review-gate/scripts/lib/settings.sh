@@ -30,16 +30,22 @@
 
 # Refusals start with the stable diagnostics protocol; source values remain
 # the resolver's stdout protocol and never include diagnostic text.
-rg_settings_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return 1
-if [ ! -r "$rg_settings_script_dir/diagnostics.sh" ]; then
-  printf 'review-gate-error=diagnostics-load value=%q\n%s\n' "$rg_settings_script_dir/diagnostics.sh" 'Could not load the diagnostics library.' >&2
+if [ "$#" -eq 2 ] && [ "$1" = --trusted-diagnostics ]; then
+  rg_diagnostics_source=$2
+else
+  rg_settings_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return 1
+  rg_diagnostics_source="$rg_settings_script_dir/diagnostics.sh"
+  unset rg_settings_script_dir
+fi
+if [ ! -r "$rg_diagnostics_source" ]; then
+  printf 'review-gate-error=diagnostics-load value=%q\n%s\n' "$rg_diagnostics_source" 'Could not load the diagnostics library.' >&2
   return 1
 fi
-. "$rg_settings_script_dir/diagnostics.sh" 2>/dev/null || {
-  printf 'review-gate-error=diagnostics-load value=%q\n%s\n' "$rg_settings_script_dir/diagnostics.sh" 'Could not load the diagnostics library.' >&2
+. "$rg_diagnostics_source" 2>/dev/null || {
+  printf 'review-gate-error=diagnostics-load value=%q\n%s\n' "$rg_diagnostics_source" 'Could not load the diagnostics library.' >&2
   return 1
 }
-unset rg_settings_script_dir
+unset rg_diagnostics_source
 
 rg_settings_nested_source=.kendex/settings.toml
 rg_settings_root_source=kendex.settings.toml
@@ -288,12 +294,28 @@ rg_private_file() { # — path on stdout; 1 + the refusal when unreadable
   printf '%s' "${file:-.env.local}"
 }
 
-rg_setting() { # NAME DEFAULT [PRIVATE_FILE [ABSENT_STATUS [PUBLIC_ROOT]]] — value on stdout.
+rg_setting_public() { # ROOT NAME DEFAULT — read only the checkout's public settings.
+  local root="$1" nested="$1/.kendex"
+  if [ ! -d "$root" ] || [ ! -r "$root" ] || [ ! -x "$root" ]; then
+    rg_message error settings-directory "$root" 'Could not read and traverse the public settings root.' >&2
+    return 1
+  fi
+  if [ -L "$nested" ]; then
+    rg_message error settings-containment "$nested" 'Trusted settings require a directory inside the checked repository.' >&2
+    return 1
+  fi
+  if [ -e "$nested" ] && { [ ! -d "$nested" ] || [ ! -r "$nested" ] || [ ! -x "$nested" ]; }; then
+    rg_message error settings-directory "$nested" 'Could not read and traverse the nested public settings directory.' >&2
+    return 1
+  fi
+  rg_setting "$2" "$3" '' 0 "$root"
+}
+
+rg_setting() { # NAME DEFAULT [PRIVATE_FILE [ABSENT_STATUS]] — value on stdout.
                # Use ABSENT_STATUS=3 to distinguish absence from an empty value.
                # An unreadable or malformed value returns 1. An omitted
                # PRIVATE_FILE reads rg_private_file's; an empty one skips dotenv.
-               # PUBLIC_ROOT limits reads to the two public files below that
-               # physical checkout root, with no private or process overrides.
+               # rg_setting_public supplies its validated ROOT as argument 5.
   local name="$1" default="$2" private_file="${3-}" absent_status="${4-0}" public_root="${5-}"
   local override="${REVIEW_GATE_SETTINGS_FILE:-}" line val file table status matches
   # The name is interpolated into ERE patterns below; constrain it to the
@@ -315,10 +337,6 @@ rg_setting() { # NAME DEFAULT [PRIVATE_FILE [ABSENT_STATUS [PUBLIC_ROOT]]] — v
   if [ "$override" != "/dev/null" ]; then
     if [ -n "$public_root" ]; then
       set -- "$public_root/.kendex/settings.toml" "$public_root/kendex.settings.toml"
-      if [ -L "$public_root/.kendex" ]; then
-        rg_message error settings-containment "$public_root/.kendex" 'Trusted settings require a directory inside the checked repository.' >&2
-        return 1
-      fi
     elif [ -n "$override" ]; then
       set -- "$override"
     else

@@ -159,10 +159,13 @@ _UNREADABLE = object()
 def _drift_finding(ctx, message, path):
     """One drift finding followed immediately by its repair."""
     where = f" [{path}]" if path else ""
-    relative = os.path.relpath(ctx.launcher, ctx.root)
-    launcher = relative if relative.split(os.sep)[0] != os.pardir else ctx.launcher
-    command = shlex.quote(launcher.replace(os.sep, "/"))
-    remedy = f"\n  remedy: run `{command} {ctx.build.command('render')}`, then stage every file it changes"
+    if ctx.launcher is None:
+        command = "kendex bot-instructions-render"
+    else:
+        relative = os.path.relpath(ctx.launcher, ctx.root)
+        launcher = relative if relative.split(os.sep)[0] != os.pardir else ctx.launcher
+        command = f"{shlex.quote(launcher.replace(os.sep, '/'))} {ctx.build.command('render')}"
+    remedy = f"\n  remedy: run `{command}`, then stage every file it changes"
     return Finding("drift", message + where + remedy)
 
 

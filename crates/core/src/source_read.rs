@@ -33,27 +33,13 @@ pub(crate) struct HeldDirectory {
 
 impl HeldDirectory {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let Some(volume) = path.ancestors().last().filter(|root| root.is_absolute()) else {
-            return Err(CoreError::SourceEscape {
-                path: path.to_owned(),
-                reason: "expected an absolute project directory".to_owned(),
-            });
-        };
-        let root = Self {
-            file: open_directory(None, volume).map_err(|error| CoreError::io(volume, error))?,
-            path: volume.to_owned(),
-        };
-        let relative = path
-            .strip_prefix(volume)
-            .map_err(|error| CoreError::SourceEscape {
-                path: path.to_owned(),
-                reason: error.to_string(),
-            })?;
-        if relative.as_os_str().is_empty() {
-            return Ok(root);
-        }
-        root.directory(relative)?
-            .ok_or_else(|| CoreError::io(path, io::ErrorKind::NotFound.into()))
+        // The caller has settled the project root. Resolving the path to it
+        // only requires search access on the ancestors above the boundary.
+        let file = open_directory(None, path).map_err(|error| CoreError::io(path, error))?;
+        Ok(Self {
+            file,
+            path: path.to_owned(),
+        })
     }
 
     pub(crate) fn directory(&self, path: &Path) -> Result<Option<Self>> {
@@ -401,6 +387,36 @@ impl SealedSource {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Imported modules may be found anywhere below the renderer's script
+    /// directory. Check their types without opening their contents.
+    pub(crate) fn require_unlinked_tree(&self) -> Result<()> {
+        let mut pending = vec![(self.root.clone(), 0)];
+        let mut count = 0;
+        while let Some((path, depth)) = pending.pop() {
+            count += 1;
+            let metadata =
+                fs::symlink_metadata(&path).map_err(|error| CoreError::io(&path, error))?;
+            let reason = if is_link(&metadata) {
+                "trusted renderer inputs may not be links"
+            } else if depth > MAX_TREE_DEPTH || count > TREE_BOUND.files {
+                "trusted renderer tree exceeds the catalog bounds"
+            } else if metadata.is_dir() {
+                let entries = self.entries(&path)?;
+                pending.extend(entries.into_iter().map(|entry| (entry, depth + 1)));
+                continue;
+            } else if metadata.is_file() {
+                continue;
+            } else {
+                "trusted renderer inputs must be regular files or directories"
+            };
+            return Err(CoreError::SourceEscape {
+                path,
+                reason: reason.to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// `path` as it sits under the root, whichever spelling of the root

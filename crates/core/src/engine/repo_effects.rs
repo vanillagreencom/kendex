@@ -322,18 +322,20 @@ pub fn installed_declarations(env: &Env, scope: &Scope) -> Result<Vec<InstalledD
     declarations_from_lock(env, scope, &lock)
 }
 
-pub(crate) fn declarations_from_lock(
+fn declarations_from_lock(
     env: &Env,
     scope: &Scope,
     lock: &Lock,
 ) -> Result<Vec<InstalledDeclaration>> {
     let mut found = Vec::new();
     if let Scope::Project { .. } = scope {
-        let project = ProjectInstallations::open(env, scope, lock)?;
+        let Some(project) = ProjectInstallations::open(env, scope, lock)? else {
+            return Ok(found);
+        };
         for name in crate::lock::skill_names(lock) {
             found.extend(
                 project
-                    .read(&name)?
+                    .read(&name, false)?
                     .and_then(|installed| installed.declared(&name)),
             );
         }
@@ -343,6 +345,39 @@ pub(crate) fn declarations_from_lock(
         }
     }
     Ok(found)
+}
+
+pub(crate) fn lapse_declarations(
+    env: &Env,
+    scope: &Scope,
+    lock: &Lock,
+) -> Result<Vec<InstalledDeclaration>> {
+    let Some(project) = ProjectInstallations::open(env, scope, lock)? else {
+        return Ok(Vec::new());
+    };
+    let names = crate::lock::skill_names(lock);
+    let read = |name: &str| {
+        Ok(project
+            .read(name, false)?
+            .and_then(|installed| installed.declared(name)))
+    };
+    let selected = crate::bot_instructions::select_installed(scope, lock, |name| {
+        if names.contains(name) {
+            read(name)
+        } else {
+            Ok(None)
+        }
+    })?;
+    let mut owner = selected.map(|selection| selection.owner);
+    let mut declarations = Vec::new();
+    for name in names {
+        if crate::bot_instructions::is_configuration_package(&name) {
+            declarations.extend(owner.take_if(|candidate| candidate.name() == name));
+        } else {
+            declarations.extend(read(&name)?);
+        }
+    }
+    Ok(declarations)
 }
 
 /// One name's member of [`installed_declarations`], read against a lock the
@@ -426,146 +461,144 @@ impl Installed {
 pub(crate) struct ProjectInstallation<'a> {
     pub(crate) launch: PathBuf,
     pub(crate) directory: HeldDirectory,
-    pub(crate) declaration: (PathBuf, Vec<u8>),
-    physical: PathBuf,
+    declaration: Option<(PathBuf, Vec<u8>)>,
     rows: Vec<&'a LockEntry>,
 }
 
 impl ProjectInstallation<'_> {
     pub(crate) fn declared(&self, name: &str) -> Option<InstalledDeclaration> {
-        self.effect_input().declared(name)
+        match self.effect_input() {
+            Some(installed) => installed.declared(name),
+            None => Some(InstalledDeclaration::Unreadable {
+                name: name.to_owned(),
+                at: self.launch.join("SKILL.md"),
+            }),
+        }
     }
 
-    fn effect_input(&self) -> Installed {
-        Installed {
-            root: self.launch.clone(),
-            declaration: self.launch.join(&self.declaration.0),
-            text: String::from_utf8_lossy(&self.declaration.1).into_owned(),
+    pub(crate) fn require_recorded(&self) -> Result<()> {
+        if self.rows.is_empty() {
+            return Err(installation_refused(
+                &self.launch,
+                "no record for the named installation",
+            ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn doctrine(&self) -> Result<&(PathBuf, Vec<u8>)> {
+        self.declaration.as_ref().ok_or_else(|| {
+            installation_refused(&self.launch, "installed package is missing its declaration")
+        })
+    }
+
+    fn effect_input(&self) -> Option<Installed> {
+        let (declaration, bytes) = self.declaration.as_ref()?;
+        Some(Installed {
+            root: self.launch.clone(),
+            declaration: self.launch.join(declaration),
+            text: String::from_utf8_lossy(bytes).into_owned(),
+        })
     }
 }
 
-/// Installed project skill locations from one scope record. The authored
-/// root is a location even though it is deliberately absent from emitted paths.
+/// Resolve the adapter's logical installations beneath the held physical
+/// project. Lock positions can confirm one of these names for verification.
 pub(crate) struct ProjectInstallations<'a> {
     env: &'a Env,
     scope: &'a Scope,
     lock: &'a Lock,
-    root: &'a Path,
+    root: PathBuf,
     directory: HeldDirectory,
 }
 
-struct Location<'a> {
-    launch: PathBuf,
-    physical: PathBuf,
-    row: &'a LockEntry,
-}
-
 impl<'a> ProjectInstallations<'a> {
-    pub(crate) fn open(env: &'a Env, scope: &'a Scope, lock: &'a Lock) -> Result<Self> {
+    pub(crate) fn open(env: &'a Env, scope: &'a Scope, lock: &'a Lock) -> Result<Option<Self>> {
         let Scope::Project { root } = scope else {
-            return Err(crate::repo_effects::err(
-                "installed project skills require a project",
-            ));
+            return Ok(None);
         };
-        Ok(Self {
+        let root = match crate::paths::canonical(root) {
+            Ok(root) => root,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(CoreError::io(root, error)),
+        };
+        let directory = match HeldDirectory::open(&root) {
+            Ok(directory) => directory,
+            Err(CoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Some(Self {
             env,
             scope,
             lock,
             root,
-            directory: HeldDirectory::open(root)?,
-        })
+            directory,
+        }))
     }
 
     pub(crate) fn read_for_verification(
         &self,
         name: &str,
     ) -> Result<Option<ProjectInstallation<'a>>> {
-        self.read_declaration(name, true)
+        self.read(name, true)
     }
 
-    fn read(&self, name: &str) -> Result<Option<ProjectInstallation<'a>>> {
-        self.read_declaration(name, false)
-    }
-
-    fn read_declaration(
-        &self,
-        name: &str,
-        required: bool,
-    ) -> Result<Option<ProjectInstallation<'a>>> {
-        let shared = skill_canonical(self.env, self.scope, name);
-        let mut locations = self.locations(name).collect::<Vec<_>>();
-        // The shared tree has first choice. All other positions retain the
-        // lock's per-harness order, with each physical tree before its aliases.
-        locations.sort_by_key(|location| location.launch != shared);
-        let mut roots = BTreeSet::new();
-        for location in &locations {
-            if !roots.insert(&location.launch) {
+    fn read(&self, name: &str, keep_incomplete: bool) -> Result<Option<ProjectInstallation<'a>>> {
+        let mut seen = BTreeSet::new();
+        for launch in candidate_roots(self.env, self.scope, self.lock, name) {
+            if !seen.insert(launch.clone()) {
                 continue;
             }
-            let rows = locations
-                .iter()
-                .filter(|other| {
-                    other.physical == location.physical
-                        && other.row.source == location.row.source
-                        && other.row.source_repo == location.row.source_repo
-                })
-                .map(|other| other.row)
+            let rows = self
+                .rows(name)
+                .filter(|row| self.records(row, &launch))
                 .collect();
-            if let Some(installed) = self.read_location(location, rows, required)? {
+            if let Some(installed) = self.read_at(name, launch, rows)?
+                && (installed.declaration.is_some()
+                    || (keep_incomplete && !installed.rows.is_empty()))
+            {
                 return Ok(Some(installed));
             }
         }
         Ok(None)
     }
 
-    /// A split launcher dispatches to its sibling by spelling. Match the
-    /// RequiredBy edge to the selected owner rows before accepting that sibling.
+    /// A split launcher dispatches to its sibling by spelling. Its dependency
+    /// must have a row for that adapter location and name the selected owner.
     pub(crate) fn required_sibling(
         &self,
         owner: &ProjectInstallation<'a>,
         name: &str,
-        previously_read: Option<ProjectInstallation<'a>>,
     ) -> Result<Option<ProjectInstallation<'a>>> {
-        let Some(parent) = owner.launch.parent() else {
-            return Err(installation_refused(
-                &owner.launch,
-                "installation has no skills directory",
-            ));
-        };
-        let sibling = parent.join(name);
-        let required_by_owner = |row: &LockEntry| {
-            row.reasons.iter().any(|reason| match reason {
-                Reason::RequiredBy { by } => {
-                    owner.rows.iter().any(|row| names_installation(by, row))
-                }
-                Reason::Requested | Reason::MemberOf { .. } => false,
+        let sibling = owner.launch.with_file_name(name);
+        let mut required = self
+            .rows(name)
+            .filter(|row| {
+                row.reasons.iter().any(|reason| match reason {
+                    Reason::RequiredBy { by } => {
+                        owner.rows.iter().any(|row| names_installation(by, row))
+                    }
+                    Reason::Requested | Reason::MemberOf { .. } => false,
+                })
             })
-        };
-        if !self.rows(name).any(required_by_owner) {
+            .peekable();
+        if required.peek().is_none() {
             return Ok(None);
         }
-        let Some(location) = self
-            .locations(name)
-            .find(|location| location.launch == sibling && required_by_owner(location.row))
-        else {
+        let rows: Vec<_> = required.filter(|row| self.records(row, &sibling)).collect();
+        if rows.is_empty() {
             return Err(installation_refused(
                 &sibling,
                 "required sibling does not match its recorded delivery",
             ));
-        };
-        if let Some(mut installed) = previously_read
-            && installed.physical == location.physical
-        {
-            self.validate_launch(&location)?;
-            installed.launch = location.launch;
-            return Ok(Some(installed));
         }
-        self.read_location(&location, vec![location.row], true)?
-            .map(Some)
-            .ok_or_else(|| {
-                installation_refused(&sibling, "required sibling has no installed declaration")
-            })
+        let installed = self.read_at(name, sibling.clone(), rows)?.ok_or_else(|| {
+            installation_refused(&sibling, "required sibling has no installed declaration")
+        })?;
+        installed.doctrine()?;
+        Ok(Some(installed))
     }
 
     fn rows<'s>(&'s self, name: &'s str) -> impl Iterator<Item = &'a LockEntry> + 's {
@@ -575,115 +608,101 @@ impl<'a> ProjectInstallations<'a> {
             .filter(move |row| row.kind == ItemKind::Skill && row.name == name)
     }
 
-    fn locations<'s>(&'s self, name: &'s str) -> impl Iterator<Item = Location<'a>> + 's {
-        self.rows(name).flat_map(move |row| {
-            let source = in_place_source(self.env, self.scope, (row.kind, &row.source, name));
-            let mut paths = match &row.emitted {
-                Some(emitted) if emitted.kind == ItemKind::Skill => emitted.paths.clone(),
-                Some(_) => Vec::new(),
-                None => {
-                    let rendered = crate::harness::rendered_name(row.harness, name);
-                    let mut paths = vec![skill_canonical(self.env, self.scope, name)];
-                    paths.extend(
-                        read_dirs(self.env, self.scope, row.harness, row.kind)
-                            .into_iter()
-                            .map(|dir| dir.join(&rendered)),
-                    );
-                    // Records without emitted paths predate the physical/link
-                    // ordering. Each known surface must itself be a tree.
-                    return paths
-                        .into_iter()
-                        .map(|path| Location {
-                            launch: path.clone(),
-                            physical: path,
-                            row,
-                        })
-                        .collect::<Vec<_>>();
-                }
-            };
-            let mut authored = None;
-            if let Some(source) = source {
-                if row.rendered_hash.is_none() {
-                    paths.insert(0, source);
-                } else {
-                    authored = Some(Location {
-                        launch: source.clone(),
-                        physical: source,
-                        row,
-                    });
-                }
-            }
-            let physical = paths.first().cloned().unwrap_or_default();
-            authored
-                .into_iter()
-                .chain(paths.into_iter().map(|launch| Location {
-                    launch,
-                    physical: physical.clone(),
-                    row,
-                }))
-                .collect()
+    fn records(&self, row: &LockEntry, launch: &Path) -> bool {
+        if !named_installation(self.env, self.scope, row, launch) {
+            return false;
+        }
+        if in_place_source(self.env, self.scope, (row.kind, &row.source, &row.name)).as_deref()
+            == Some(launch)
+        {
+            return true;
+        }
+        row.emitted.as_ref().is_none_or(|emitted| {
+            emitted.kind == ItemKind::Skill && emitted.paths.iter().any(|path| path == launch)
         })
     }
 
-    fn read_location(
+    fn read_at(
         &self,
-        location: &Location<'a>,
+        name: &str,
+        launch: PathBuf,
         rows: Vec<&'a LockEntry>,
-        required: bool,
     ) -> Result<Option<ProjectInstallation<'a>>> {
-        let Some(directory) = self
-            .directory
-            .directory(self.relative(&location.physical)?)?
-        else {
+        let physical = self.physical(name, &launch)?;
+        let Some(directory) = self.directory.directory(self.relative(&physical)?)? else {
             return Ok(None);
         };
-        self.validate_launch(location)?;
+        let mut declaration = None;
         for name in crate::render::skill::NAME_FILES {
             let path = Path::new(name);
             if let Some(bytes) = directory.read(path)? {
-                return Ok(Some(ProjectInstallation {
-                    launch: location.launch.clone(),
-                    directory,
-                    declaration: (path.to_owned(), bytes),
-                    physical: location.physical.clone(),
-                    rows,
-                }));
+                declaration = Some((path.to_owned(), bytes));
+                break;
             }
         }
-        if required {
-            return Err(installation_refused(
-                &location.launch,
-                "installed package is missing its declaration",
-            ));
-        }
-        Ok(None)
+        Ok(Some(ProjectInstallation {
+            launch,
+            directory,
+            declaration,
+            rows,
+        }))
     }
 
-    fn validate_launch(&self, location: &Location<'a>) -> Result<()> {
-        if location.launch != location.physical {
-            let launch = self.relative(&location.launch)?;
-            let Some(target) = self.directory.link(launch)? else {
-                return Err(installation_refused(
-                    &location.launch,
-                    "recorded delivery link is missing or replaced",
-                ));
-            };
-            let expected =
-                crate::fs::spelling(Some(self.root), &location.physical, &location.launch);
-            if target != expected && crate::paths::reduced(&target) != location.physical {
-                return Err(installation_refused(
-                    &location.launch,
-                    "delivery link does not point to the recorded tree",
-                ));
-            }
+    fn physical(&self, name: &str, launch: &Path) -> Result<PathBuf> {
+        use crate::apply::landing::{Outside, landed_within};
+
+        // The planner allows harness-directory links within the project. Its
+        // landing rule resolves those directories but leaves a package link
+        // visible so it can be checked against the adapter's shared tree.
+        let landed = landed_within(Some(&self.root), Outside::Refused, launch)?;
+        let Some(target) = self.directory.link(self.relative(&landed)?)? else {
+            return Ok(landed);
+        };
+        let shared = skill_canonical(self.env, self.scope, name);
+        let shared_physical = landed_within(Some(&self.root), Outside::Refused, &shared)?;
+        let target = crate::paths::reduced(&target);
+        if landed != shared_physical
+            && [&shared, &shared_physical].into_iter().any(|expected| {
+                target == *expected
+                    || target == crate::fs::spelling(Some(&self.root), expected, &landed)
+            })
+        {
+            return Ok(shared_physical);
         }
-        Ok(())
+        Err(installation_refused(
+            launch,
+            "delivery link does not point to the named shared installation",
+        ))
     }
 
     fn relative<'p>(&self, path: &'p Path) -> Result<&'p Path> {
-        path.strip_prefix(self.root)
+        path.strip_prefix(&self.root)
             .map_err(|_| installation_refused(path, "installation is outside the project"))
     }
+}
+
+fn candidate_roots(env: &Env, scope: &Scope, lock: &Lock, name: &str) -> Vec<PathBuf> {
+    let mut candidates = vec![skill_canonical(env, scope, name)];
+    for row in lock
+        .entries
+        .values()
+        .filter(|row| row.kind == ItemKind::Skill && row.name == name)
+    {
+        candidates.extend(harness_roots(env, scope, row));
+    }
+    candidates
+}
+
+fn harness_roots(env: &Env, scope: &Scope, row: &LockEntry) -> impl Iterator<Item = PathBuf> {
+    let name = crate::harness::rendered_name(row.harness, &row.name);
+    read_dirs(env, scope, row.harness, row.kind)
+        .into_iter()
+        .map(move |dir| dir.join(&name))
+}
+
+fn named_installation(env: &Env, scope: &Scope, row: &LockEntry, path: &Path) -> bool {
+    path == skill_canonical(env, scope, &row.name)
+        || harness_roots(env, scope, row).any(|candidate| candidate == path)
 }
 
 fn names_installation(by: &InstallRef, row: &LockEntry) -> bool {
@@ -742,27 +761,15 @@ fn installed_tree(
     before: &crate::lock::Lock,
     name: &str,
 ) -> Result<Option<Installed>> {
-    if let Scope::Project { .. } = scope {
-        return Ok(ProjectInstallations::open(env, scope, before)?
-            .read(name)?
-            .map(|installed| installed.effect_input()));
+    if matches!(scope, Scope::Project { .. }) {
+        let Some(project) = ProjectInstallations::open(env, scope, before)? else {
+            return Ok(None);
+        };
+        return Ok(project
+            .read(name, false)?
+            .and_then(|installed| installed.effect_input()));
     }
-    let mut candidates = vec![skill_canonical(env, scope, name)];
-    for entry in before
-        .entries
-        .values()
-        .filter(|entry| entry.kind == ItemKind::Skill && entry.name == name)
-    {
-        // The name a harness's own directory holds is that harness's, not
-        // the shared tree's: `rendered_name` joins a namespaced name with
-        // the separator this tool will load, which is a hyphen wherever
-        // names must be lower-kebab. Probing every directory under the
-        // canonical spelling found nothing for exactly those installs.
-        let rendered = crate::harness::rendered_name(entry.harness, name);
-        for dir in read_dirs(env, scope, entry.harness, ItemKind::Skill) {
-            candidates.push(dir.join(&rendered));
-        }
-    }
+    let candidates = candidate_roots(env, scope, before, name);
     for root in candidates {
         for file in crate::render::skill::NAME_FILES {
             let declaration = root.join(file);

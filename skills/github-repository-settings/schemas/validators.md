@@ -280,14 +280,15 @@ A byte validator: both inputs belong to the render, from the one copy `--spec` n
 **Silent failure.**
 
 - A `[[bot-instructions.surface]]` is removed from the TOML, or a bot capability is switched off.
-- Until a render runs, the file it wrote is still there and the bot still loads it.
+- A bot keeps loading a marked whole file until a full render removes it.
 
-**Rejects.** Anything carrying this package's marker that the current TOML does not produce. That covers:
+**Rejects in full mode.** Marked whole files that the current TOML does not produce. That covers:
 
 - A retired surface's `.instructions.md` and `correctness/*.md`.
 - The root-level files of a bot whose flag went false (`.coderabbit.yaml`, `.pr_agent.toml`, `best_practices.md`, `REVIEW.md`, `.github/copilot-instructions.md`, the `.macroscope/` tree).
 - The pointed `code-review.md` at whatever path `[bot-instructions.repo] code_review_path` names.
-- Each `## Code Review Rules` section of `AGENTS.md` that opens with the marker, however many such headings there are, when `[bot-instructions.bots] codex` goes false.
+
+Both full and local mode reject each marked `## Code Review Rules` section of `AGENTS.md` when `[bot-instructions.bots] codex` goes false. See [output modes](renders.md#local-output).
 
 **The scan is recursive, over what each bot reads rather than what the generator writes.**
 
@@ -302,16 +303,16 @@ A byte validator: both inputs belong to the render, from the one copy `--spec` n
 
 **Retiring one is a render.**
 
-- With the `[bot-instructions]` table in place, `render` removes every marked file this rule names after its writes and the region splice succeed.
+- With the `[bot-instructions]` table in place, a full render removes the marked whole files this rule names after its writes and the region splice succeed.
 - It rereads the marker at the moment of removal, so a write that fails leaves each orphan for the next render.
 - It prints `removed PATH` for each, and `would remove PATH` under `--dry-run` and `--discover`.
-- A package version that retires a default surface therefore needs no hand step in any repo that renders.
-- `check` reports the files, because it writes nothing.
+- A full render cleans up a default surface the package retires.
+- A full check reports the retired marked whole files.
 
 **A manifest with no `[bot-instructions]` table** produces nothing.
 
-- On `render`, `check` and `adopt`, each marked file the judged tree holds at a path this rule scans is an `orphan` finding.
-- Each marked `## Code Review Rules` section of `AGENTS.md` is also an `orphan` finding, however many such headings there are.
+- In full mode, `render`, `check` and `adopt` report each marked whole file the judged tree holds at a path this rule scans as an `orphan` finding.
+- Both full and local mode report each marked `## Code Review Rules` section of `AGENTS.md`, however many such headings there are.
 - No render removes these outputs without the table.
 - If the scan finds none, `render` and `check` exit 0 and write nothing. This includes `render --dry-run`, `render --discover` and `check --staged`.
 - Plain output starts with `bot-instructions: unconfigured=MANIFEST` and `bot-instructions: renders=none`. The second line attests that the orphan scan ran and found nothing.
@@ -367,13 +368,13 @@ A repo that has not run `adopt` reds on every hand-written file at a path its TO
 | Validator or clause | `render` | `check` |
 |---------------------|----------|---------|
 | `orphan`, the region clause | the repo, before the write | the repo |
-| `orphan`, the file clause | skipped | the repo |
+| `orphan`, the file clause | skipped | the repo in full mode |
 | `agents-section`, every clause | the repo, before the write | the repo |
 | `drift`, the `AGENTS.md` owned region included | skipped | the repo |
 | `exclusion-consistency`, dead-exclusion clause | the repo, before the write | the repo |
 
 - A skipped row is named as skipped.
-- On `render`, `orphan`'s files are removed after the write.
+- A full render removes the marked orphan files after the write.
 - These rows hold while the manifest declares a `[bot-instructions]` table. With none, no validator runs: § `orphan` says what `render`, `check` and `adopt` report instead, and `render` writes and removes nothing.
 - `orphan`'s region clause runs before the write because that render is what creates the orphan: it refuses on a marked region before it writes and removes the files after.
 - `agents-section` runs before the write so the write-phase splice cannot fail after other outputs were replaced.

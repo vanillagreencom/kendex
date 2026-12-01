@@ -308,8 +308,7 @@ fn trusted_verify_uses_the_installed_doctrine_and_selected_mode() {
             assert_eq!(
                 row.state,
                 State::Ok,
-                "layout={layout:?}, disabled={disabled}: {:?}",
-                row.detail
+                "layout={layout:?}, disabled={disabled}"
             );
             assert!(row.positions.is_empty());
         }

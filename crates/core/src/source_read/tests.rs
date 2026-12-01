@@ -3,6 +3,24 @@
 
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn a_project_below_a_search_only_ancestor_can_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = crate::paths::canonical(tmp.path()).unwrap();
+    let ancestor = root.join("ancestor");
+    let project = ancestor.join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("SKILL.md"), b"installed").unwrap();
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o100)).unwrap();
+    let captured =
+        HeldDirectory::open(&project).and_then(|directory| directory.read(Path::new("SKILL.md")));
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(captured.unwrap().unwrap(), b"installed");
+}
+
 #[test]
 fn a_replaced_package_path_cannot_redirect_a_held_read() {
     let tmp = tempfile::tempdir().expect("tempdir");

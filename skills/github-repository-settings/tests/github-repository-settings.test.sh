@@ -212,6 +212,56 @@ def adoption(root):
     assert result.stderr.startswith("review-gate-error=settings-containment "), result
 
 
+def trusted_inputs(root):
+    rendered(root)
+    review = root / "kendex.settings.toml"
+    review.write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = "off"\n')
+    installed = launcher(root).parent.parent
+    trusted = root / "trusted"
+    trusted.mkdir()
+    settings = trusted / "settings.sh"
+    shutil.copyfile(root / "catalog/review-gate/scripts/lib/settings.sh", settings)
+    diagnostics = root / "catalog/review-gate/scripts/lib/diagnostics.sh"
+    renderer = trusted / "renderer"
+    renderer.write_text('#!/usr/bin/env bash\nprintf \'{"version":1,"paths":[]}\\n\'\n')
+    renderer.chmod(0o755)
+    call = ("--spec", str(installed), "--spec-installation", "catalog/github-repository-settings",
+            "--json", "--trusted-libraries", str(renderer), str(settings), str(diagnostics))
+    (root / "AGENTS.md").write_bytes(agents_bytes)
+    result = invoke(root, "check", *call, setting=None)
+    assert result.returncode == 0 and json.loads(result.stdout) == {"version": 1, "paths": []}, result
+
+    actual_renderer = installed / "scripts/bot-instructions"
+    real_call = (*call[:-3], str(actual_renderer), str(settings), str(diagnostics))
+    result = invoke(root, "check", *real_call, setting=None)
+    assert result.returncode == 1 and "drift:" in result.stderr, result
+    assert "`kendex bot-instructions-render`" in result.stderr, result
+
+    nested = root / ".kendex"
+    nested.write_text("A non-directory cannot be used as a settings directory.\n")
+    result = invoke(root, "check", *real_call, setting=None)
+    assert result.returncode == 2 and result.stdout == "", result
+    assert result.stderr.startswith("review-gate-error=settings-directory "), result
+    nested.unlink()
+    nested.mkdir()
+    (nested / "settings.toml").write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\n')
+    nested.chmod(0o600)
+    try:
+        if os.name == "posix" and os.geteuid() != 0:
+            result = invoke(root, "check", *real_call, setting=None)
+            assert result.returncode == 2 and result.stdout == "", result
+            assert result.stderr.startswith("review-gate-error=settings-directory "), result
+    finally:
+        nested.chmod(0o700)
+
+    # Historical rg_setting ignores the extra public-root argument and
+    # returns an empty default in the launch directory. Require its successor.
+    settings.write_text("rg_setting() { printf '%s' \"$2\"; }\n")
+    result = invoke(root, "check", *real_call, setting=None)
+    assert result.returncode == 2 and result.stdout == "", result
+    assert result.stderr.startswith("github-repository-settings: dependency=review-gate"), result
+
+
 def staged(root):
     # Expected output and exit classes are independent of the wrapper's selection.
     for name, status, review, private, process, output, nested in (
@@ -713,6 +763,7 @@ contracts = {"arming-states": arming_states,
              "automatic-render": automatic_render, "region-bounds": region_bounds,
              "core-cleanup": core_cleanup, "write-boundary": write_boundary, "retirement": retirement, "preview": preview, "symlink": symlink, "selection": selection,
              "equality": equality, "checking": checking, "adoption": adoption,
+             "trusted-inputs": trusted_inputs,
              "staged": staged, "settings": settings}
 completed = 0
 for name, contract in contracts.items():

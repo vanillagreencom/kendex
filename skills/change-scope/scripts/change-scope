@@ -266,8 +266,14 @@ shopt -s extglob
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HARNESS_ONLY="$SCRIPT_DIR/harness-only"
 # The optional trusted sibling checker the render proof hands `kendex verify`.
+checker_entry_present() { [ -e "$1" ] || [ -L "$1" ]; }
 BOT_INSTRUCTIONS_DIR="$SCRIPT_DIR/../../github-repository-settings"
-if [ ! -e "$BOT_INSTRUCTIONS_DIR" ] && [ ! -L "$BOT_INSTRUCTIONS_DIR" ]; then
+# The split-era wrapper loads its standalone sibling and cannot take --spec.
+# Either bundled input identifies the merged route even if the other is missing.
+if ! { checker_entry_present "$BOT_INSTRUCTIONS_DIR/scripts/github-repository-settings" ||
+       checker_entry_present "$BOT_INSTRUCTIONS_DIR/standard.json"; } ||
+   ! { checker_entry_present "$BOT_INSTRUCTIONS_DIR/scripts/bot-instructions" ||
+       checker_entry_present "$BOT_INSTRUCTIONS_DIR/schemas/renders.md"; }; then
   BOT_INSTRUCTIONS_DIR="$SCRIPT_DIR/../../bot-instructions"
 fi
 NARROW_CONF="$SCRIPT_DIR/../references/narrow-change.conf"
@@ -878,7 +884,7 @@ renders_match() { # [mixed]
   # Released kendex 1.12.1 lacks this option; post-tag builds can share its
   # version, so help decides support. Keep the legacy proof until the next
   # major release permits removing compatibility with 1.12.1.
-  if { [ -e "$BOT_INSTRUCTIONS_DIR" ] || [ -L "$BOT_INSTRUCTIONS_DIR" ]; } &&
+  if checker_entry_present "$BOT_INSTRUCTIONS_DIR" &&
     verify_help="$("$verifier" verify --help 2>/dev/null </dev/null)" &&
     grep -Eq -- '(^|[[:space:]])--bot-instructions-from([[:space:]=]|$)' <<<"$verify_help"; then
     RENDER_BOT_INSTRUCTIONS=true

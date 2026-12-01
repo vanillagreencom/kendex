@@ -51,23 +51,27 @@ pub(crate) fn select_installed(
     lock: &crate::lock::Lock,
     mut read: impl FnMut(&'static str) -> Result<Option<InstalledDeclaration>>,
 ) -> Result<Option<Selection<InstalledDeclaration>>> {
-    let mut present = Vec::new();
-    for name in ORDER {
-        present.extend(read(name)?);
-    }
-    let mut pending = None;
-    let mut rest = present.into_iter().peekable();
-    while let Some(candidate) = rest.next() {
-        if rest.peek().is_some() && yields(scope, lock, &candidate)? {
-            pending.get_or_insert(candidate);
-            continue;
-        }
+    let [successor, predecessor] = ORDER;
+    let Some(successor) = read(successor)? else {
+        return Ok(read(predecessor)?.map(|owner| Selection {
+            owner,
+            pending: None,
+        }));
+    };
+    let choice = yields(scope, lock, &successor);
+    if !matches!(choice, Ok(false))
+        && let Some(owner) = read(predecessor)?
+        && choice?
+    {
         return Ok(Some(Selection {
-            owner: candidate,
-            pending,
+            owner,
+            pending: Some(successor),
         }));
     }
-    Ok(None)
+    Ok(Some(Selection {
+        owner: successor,
+        pending: None,
+    }))
 }
 
 fn yields(
@@ -231,9 +235,11 @@ pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Verific
     let Scope::Project { root } = &scope else {
         return Ok(None);
     };
-    let (trusted, merged) = trusted_checker(root, trusted)?;
     let lock = crate::lock::load(&crate::lock::lock_path(env, &scope))?;
-    let project = ProjectInstallations::open(env, &scope, &lock)?;
+    let Some(project) = ProjectInstallations::open(env, &scope, &lock)? else {
+        return Ok(None);
+    };
+    let layout = trusted_layout(trusted);
     let mut read = BTreeMap::new();
     let mut read_declaration = |name: &'static str| {
         let Some(installation) = project.read_for_verification(name)? else {
@@ -243,12 +249,12 @@ pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Verific
         read.insert(name, installation);
         Ok(declaration)
     };
-    let owner = if merged {
-        select_installed(&scope, &lock, read_declaration)?.map(|selection| selection.owner)
-    } else {
+    let owner = if matches!(layout, Ok(TrustedLayout::Standalone)) {
         // The standalone predecessor established a full check only for
         // checkouts carrying its own installation.
         read_declaration(PACKAGE)?
+    } else {
+        select_installed(&scope, &lock, read_declaration)?.map(|selection| selection.owner)
     };
     let Some(owner) = owner else {
         return Ok(None);
@@ -257,18 +263,29 @@ pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Verific
     let Some(mut installed) = read.remove(owner.name.as_str()) else {
         return Err(verify_error(root, "selected installation was not read"));
     };
+    installed.require_recorded()?;
     let successor = owner.name == CONFIGURATION_PACKAGE;
-    let wrapper = merged && successor;
+    let wrapper = matches!(layout?, TrustedLayout::Merged) && successor;
+    let checker = trusted_checker(root, trusted, wrapper)?;
     // A merged delivery supplies its own doctrine even if that doctrine
     // is incomplete. Only a recorded split installation uses a sibling.
     if successor
         && !installed.directory.has_file(Path::new(RENDERER))?
-        && let Some(sibling) =
-            project.required_sibling(&installed, PACKAGE, read.remove(PACKAGE))?
+        && let Some(sibling) = project.required_sibling(&installed, PACKAGE)?
     {
         installed = sibling;
     }
-    let spec = captured_spec(&installed.directory, &installed.declaration)?;
+    run_trusted_comparison(&scope, root, checker, installed)
+}
+
+fn run_trusted_comparison(
+    scope: &Scope,
+    root: &Path,
+    checker: TrustedChecker,
+    installed: crate::engine::ProjectInstallation<'_>,
+) -> Result<Option<Verification>> {
+    let wrapper = checker.libraries.is_some();
+    let spec = captured_spec(root, !wrapper, &installed.directory, installed.doctrine()?)?;
     let mut argv = vec![
         "check".into(),
         "--repo".into(),
@@ -277,7 +294,7 @@ pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Verific
         spec.path().as_os_str().to_owned(),
         "--json".into(),
     ];
-    if wrapper {
+    if let Some(libraries) = checker.libraries {
         let relative = installed
             .launch
             .strip_prefix(root)
@@ -286,10 +303,12 @@ pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Verific
             "--spec-installation".into(),
             crate::paths::slashed(relative).into(),
         ]);
+        argv.push("--trusted-libraries".into());
+        argv.extend(libraries.into_iter().map(PathBuf::into_os_string));
     }
     let report = crate::repo_effects::run_trusted_script_program(
-        &scope,
-        &trusted,
+        scope,
+        &checker.root,
         if wrapper { WRAPPER } else { RENDERER },
         argv,
     )?;
@@ -352,33 +371,114 @@ fn verification_report(
     Ok(Some(Verification::Compared(positions)))
 }
 
-fn trusted_checker(root: &Path, trusted: &Path) -> Result<(PathBuf, bool)> {
-    let trusted =
-        crate::paths::canonical(trusted).map_err(|error| CoreError::io(trusted, error))?;
-    if trusted.starts_with(root) || root.starts_with(&trusted) {
+enum TrustedLayout {
+    Merged,
+    Standalone,
+    Unavailable,
+}
+
+fn trusted_layout(package: &Path) -> Result<TrustedLayout> {
+    // The historical split wrapper ships neither the renderer nor its
+    // routing schema. The schema identifies a merged package with a
+    // missing renderer, which must fail on that route.
+    let renderer = crate::fs::entry(&package.join(RENDERER))?.is_some();
+    let settings_package = crate::fs::entry(&package.join(WRAPPER))?.is_some()
+        || crate::fs::entry(&package.join("standard.json"))?.is_some();
+    Ok(
+        if settings_package
+            && (renderer || crate::fs::entry(&package.join("schemas/renders.md"))?.is_some())
+        {
+            TrustedLayout::Merged
+        } else if renderer {
+            TrustedLayout::Standalone
+        } else {
+            TrustedLayout::Unavailable
+        },
+    )
+}
+
+struct TrustedChecker {
+    root: PathBuf,
+    libraries: Option<[PathBuf; 3]>,
+}
+
+fn trusted_checker(root: &Path, trusted: &Path, wrapper: bool) -> Result<TrustedChecker> {
+    let boundary = crate::guard::Repo::execution_boundary(root)?;
+    let trusted = fs::canonicalize(trusted).map_err(|error| CoreError::io(trusted, error))?;
+    if trusted.starts_with(&boundary) || boundary.starts_with(&trusted) {
         return Err(verify_error(
             root,
             "the trusted package overlaps the checked project",
         ));
     }
-    // A present wrapper selects this contract even if its entry cannot run.
-    let merged = crate::fs::entry(&trusted.join(WRAPPER))?.is_some();
-    let checker = trusted.join(if merged { WRAPPER } else { RENDERER });
-    let resolved =
-        crate::paths::canonical(&checker).map_err(|error| CoreError::io(&checker, error))?;
-    if !resolved.starts_with(&trusted) || !crate::fs::is_executable(&resolved) {
+    let bundled = |program| {
+        let checker = trusted.join(program);
+        let resolved = trusted_dependency(&boundary, &checker)?;
+        if !resolved.starts_with(&trusted) || !crate::fs::is_executable(&resolved) {
+            return Err(verify_error(
+                root,
+                format!(
+                    "{} is not an executable inside the trusted package",
+                    checker.display()
+                ),
+            ));
+        }
+        Ok(resolved)
+    };
+    let renderer = bundled(RENDERER);
+    let libraries = if wrapper {
+        let entry = bundled(WRAPPER)?;
+        let renderer = renderer?;
+        let skills = entry
+            .ancestors()
+            .nth(3)
+            .ok_or_else(|| verify_error(root, "trusted checker has no skills directory"))?;
+        let settings = ["review-gate", "scripts", "lib", "settings.sh"]
+            .iter()
+            .fold(skills.to_owned(), |path, segment| path.join(segment));
+        let settings = trusted_dependency(&boundary, &settings)?;
+        let diagnostics =
+            trusted_dependency(&boundary, &settings.with_file_name("diagnostics.sh"))?;
+        check_renderer_modules(&renderer)?;
+        Some([renderer, settings, diagnostics].map(|path| crate::paths::reduced(&path)))
+    } else {
+        check_renderer_modules(&renderer?)?;
+        None
+    };
+    Ok(TrustedChecker {
+        root: crate::paths::reduced(&trusted),
+        libraries,
+    })
+}
+
+fn trusted_dependency(boundary: &Path, path: &Path) -> Result<PathBuf> {
+    let resolved = fs::canonicalize(path).map_err(|error| CoreError::io(path, error))?;
+    if resolved.starts_with(boundary) || !resolved.is_file() {
         return Err(verify_error(
-            root,
+            boundary,
             format!(
-                "{} is not an executable inside the trusted package",
-                checker.display()
+                "{} is not a trusted file outside the checked worktree",
+                path.display()
             ),
         ));
     }
-    Ok((trusted, merged))
+    Ok(resolved)
+}
+
+fn check_renderer_modules(renderer: &Path) -> Result<()> {
+    let modules = renderer.with_file_name("lib");
+    if crate::fs::entry(&modules)?.is_some() {
+        let parent = renderer
+            .parent()
+            .ok_or_else(|| verify_error(renderer, "renderer has no package directory"))?;
+        crate::source_read::SealedSource::open(parent)?.require_unlinked_tree()?;
+    }
+    Ok(())
 }
 
 fn captured_spec(
+    project: &Path,
+    standalone: bool,
     directory: &crate::source_read::HeldDirectory,
     (declaration, bytes): &(PathBuf, Vec<u8>),
 ) -> Result<tempfile::TempDir> {
@@ -391,12 +491,14 @@ fn captured_spec(
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
+    let temp = std::env::temp_dir();
+    let parent = snapshot_parent(project, standalone, &temp);
     let snapshot = builder
-        .tempdir()
-        .map_err(|error| CoreError::io(std::env::temp_dir(), error))?;
+        .tempdir_in(parent)
+        .map_err(|error| CoreError::io(parent, error))?;
     let write = |file: &Path, bytes: &[u8]| {
         let file = snapshot.path().join(file);
-        fs::write(&file, bytes).map_err(|error| CoreError::io(&file, error))
+        crate::fs::write_private(&file, bytes)
     };
     write(declaration, bytes)?;
     if let Some(table) = table {
@@ -405,6 +507,49 @@ fn captured_spec(
         write(routing, &table)?;
     }
     Ok(snapshot)
+}
+
+#[cfg(not(windows))]
+fn snapshot_parent<'p>(_project: &Path, _standalone: bool, temp: &'p Path) -> &'p Path {
+    temp
+}
+
+#[cfg(windows)]
+fn snapshot_parent<'p>(project: &'p Path, standalone: bool, temp: &'p Path) -> &'p Path {
+    // Released Python checkers use relpath even for a full, unstaged
+    // check. Windows cannot express a relative path between volumes.
+    let physical_temp = crate::paths::canonical(temp).unwrap_or_else(|_| temp.to_owned());
+    if standalone && !same_windows_root(project, &physical_temp) {
+        return project;
+    }
+    temp
+}
+
+#[cfg(windows)]
+fn same_windows_root(left: &Path, right: &Path) -> bool {
+    let volume = |path: &Path| {
+        path.ancestors()
+            .last()
+            .filter(|root| root.is_absolute())
+            .map(crate::paths::reduced)
+    };
+    match (volume(left), volume(right)) {
+        (Some(left), Some(right)) => left
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy()),
+        _ => false,
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn standalone_doctrine_capture_stays_on_the_checked_volume() {
+    let project = Path::new(r"Q:\checked-project");
+    let same = Path::new(r"Q:\absent-temp-fixture");
+    let other = Path::new(r"Z:\absent-temp-fixture");
+    assert_eq!(snapshot_parent(project, true, same), same);
+    assert_eq!(snapshot_parent(project, true, other), project);
+    assert_eq!(snapshot_parent(project, false, other), other);
 }
 
 #[derive(serde::Deserialize)]

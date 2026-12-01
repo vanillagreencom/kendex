@@ -460,23 +460,11 @@ pub fn lapsed(env: &crate::env::Env, scope: &Scope) -> crate::error::Result<Vec<
         return Ok(Vec::new());
     };
     let lock = crate::lock::load(&crate::lock::lock_path(env, scope))?;
-    let installed = crate::engine::declarations_from_lock(env, scope, &lock)?;
-    let configuration_owner = crate::bot_instructions::select_installed(scope, &lock, |name| {
-        Ok(installed
-            .iter()
-            .find(|installed| installed.name() == name)
-            .cloned())
-    })?
-    .map(|selection| selection.owner.name().to_owned());
+    let installed = crate::engine::lapse_declarations(env, scope, &lock)?;
     let mut lapsed = Vec::new();
     for installed in &installed {
         let (name, lapse, said) = match installed {
             crate::engine::InstalledDeclaration::Declared(declared) => {
-                if crate::bot_instructions::is_configuration_package(&declared.name)
-                    && configuration_owner.as_deref() != Some(declared.name.as_str())
-                {
-                    continue;
-                }
                 let status = status(scope, declared, Ask::Surface);
                 let lapse = match status.state {
                     SetupState::NeedsRepair => Lapse::NotInForce,

@@ -353,8 +353,10 @@ fn trusted_verification_confines_the_installed_inputs_for_both_checker_routes() 
     let standalone = rooted(&standalone);
     copy_tree(&checkout, &standalone);
     fs::remove_file(standalone.join("scripts/github-repository-settings")).unwrap();
+    fs::remove_file(standalone.join("standard.json")).unwrap();
     for (trusted, name) in [(&checkout, PACKAGE), (&standalone, "bot-instructions")] {
         for (relative, disabled) in [
+            ("", false),
             ("SKILL.md", false),
             ("SKILL.md.disabled", true),
             ("schemas", false),
@@ -371,6 +373,18 @@ fn trusted_verification_confines_the_installed_inputs_for_both_checker_routes() 
                     name,
                     package.clone(),
                 );
+            }
+            if relative.is_empty() {
+                let Some(Verification::Compared(positions)) =
+                    bot_instructions::verify(&fixture.env, &fixture.scope, trusted).unwrap()
+                else {
+                    panic!("full comparison did not run");
+                };
+                assert!(positions.iter().any(|position| {
+                    position.path == fixture.root.join(".github/copilot-instructions.md")
+                        && position.owns == kendex_core::engine::Owns::File
+                }));
+                continue;
             }
             if disabled {
                 fs::rename(package.join("SKILL.md"), package.join(relative)).unwrap();
@@ -586,9 +600,8 @@ fn trusted_verification_rejects_unusable_reports() {
     use std::os::unix::fs::PermissionsExt;
 
     let fixture = fixture_with_arming("schema = 8\n", false);
-    let trusted = fixture.root.parent().unwrap().join("trusted");
+    let trusted = trusted_fixture(&fixture);
     let launcher = trusted.join("scripts/github-repository-settings");
-    fs::create_dir_all(launcher.parent().unwrap()).unwrap();
     for report in [
         "check clean",
         r#"{"version":2,"paths":[".github/copilot-instructions.md"]}"#,
@@ -605,26 +618,110 @@ fn trusted_verification_rejects_unusable_reports() {
     }
 }
 
+#[allow(clippy::unwrap_used)]
+fn trusted_fixture(fixture: &Fixture) -> PathBuf {
+    let parent = fixture.root.parent().unwrap();
+    let trusted = parent.join("trusted");
+    let skills = test_util::checkout_root().join("skills");
+    copy_tree(&skills.join("github-repository-settings"), &trusted);
+    copy_tree(
+        &skills.join("review-gate/scripts/lib"),
+        &parent.join("review-gate/scripts/lib"),
+    );
+    trusted
+}
+
 #[test]
 #[allow(clippy::unwrap_used)]
-fn trusted_verification_refuses_a_launcher_link_into_the_checked_project() {
+fn trusted_verification_refuses_checker_inputs_linked_into_the_checked_project() {
+    use kendex_core::error::CoreError;
+
+    for (package, relative) in [
+        ("trusted", "scripts/github-repository-settings"),
+        ("trusted", "scripts/bot-instructions"),
+        ("trusted", "scripts/lib/cli.py"),
+        ("review-gate", "scripts/lib/settings.sh"),
+        ("review-gate", "scripts/lib/diagnostics.sh"),
+    ] {
+        let fixture = enabled_fixture_with_arming(false);
+        let trusted = trusted_fixture(&fixture);
+        let link = fixture.root.parent().unwrap().join(package).join(relative);
+        let target = fixture.root.join("checked-input");
+        fs::rename(&link, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let verified = bot_instructions::verify(&fixture.env, &fixture.scope, &trusted);
+        assert!(
+            matches!(
+                &verified,
+                Err(CoreError::Guard { check, message }) if check == "bot-instructions"
+                    && message.contains(link.to_str().unwrap())
+            ) || matches!(&verified, Err(CoreError::SourceEscape { path, .. }) if path == &link)
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn trusted_verification_keeps_the_named_delivery_when_a_harness_directory_is_linked() {
     let fixture = enabled_fixture_with_arming(false);
-    let trusted = fixture.root.parent().unwrap().join("trusted");
-    let launcher = trusted.join("scripts/github-repository-settings");
-    fs::create_dir_all(launcher.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink(
-        fixture
-            .root
-            .join(CODEX_PACKAGE)
-            .join("scripts/github-repository-settings"),
-        &launcher,
-    )
-    .unwrap();
-    let verified = bot_instructions::verify(&fixture.env, &fixture.scope, &trusted);
+    let named = fixture.root.join(CODEX_PACKAGE);
+    let predecessor = fixture.root.join(".agents/skills/bot-instructions");
+    fs::create_dir_all(&predecessor).unwrap();
+    record_named_install(
+        &fixture.env,
+        &fixture.root,
+        HarnessId::Codex,
+        "bot-instructions",
+        predecessor,
+    );
+    fs::rename(fixture.root.join(".agents"), fixture.root.join("shared")).unwrap();
+    std::os::unix::fs::symlink("shared", fixture.root.join(".agents")).unwrap();
+
+    let installed =
+        kendex_core::engine::installed_declaration(&fixture.env, &fixture.scope, PACKAGE)
+            .unwrap()
+            .unwrap();
+    assert_eq!(installed.root, named);
+    let trusted = test_util::checkout_root().join("skills/github-repository-settings");
+    let Some(Verification::Compared(positions)) =
+        bot_instructions::verify(&fixture.env, &fixture.scope, &trusted).unwrap()
+    else {
+        panic!("merged comparison did not run");
+    };
+    assert!(
+        positions
+            .iter()
+            .any(|position| position.path == fixture.root.join(".github/copilot-instructions.md"))
+    );
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn an_emitted_path_cannot_substitute_another_packages_declaration() {
+    let fixture = enabled_fixture_with_arming(false);
+    let installed = fixture.root.join(CODEX_PACKAGE);
+    let foreign = fixture.root.join(".agents/skills/other");
+    copy_tree(&installed, &foreign);
+    record_install(&fixture.env, &fixture.root, HarnessId::Codex, foreign);
+
+    let declared =
+        kendex_core::engine::installed_declaration(&fixture.env, &fixture.scope, PACKAGE)
+            .unwrap()
+            .unwrap();
+    assert_eq!(declared.root, installed);
+    let trusted = test_util::checkout_root().join("skills/github-repository-settings");
     assert!(matches!(
-        verified,
-        Err(kendex_core::error::CoreError::Guard { check, message })
-            if check == "bot-instructions" && message.contains("inside the trusted package")
+        bot_instructions::verify(&fixture.env, &fixture.scope, &trusted),
+        Err(kendex_core::error::CoreError::SourceEscape { path, .. }) if path == installed
+    ));
+}
+
+#[test]
+fn ownerless_verification_skips_a_missing_checker() {
+    let fixture = blank_fixture("schema = 8\n");
+    assert!(matches!(
+        bot_instructions::verify(&fixture.env, &fixture.scope, &fixture.root.join("absent")),
+        Ok(None)
     ));
 }
 

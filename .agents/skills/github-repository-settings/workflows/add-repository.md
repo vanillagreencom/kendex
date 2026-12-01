@@ -13,7 +13,9 @@ Run when configuring a repository's review files. Before the first pass, read [r
 3. Set `GITHUB_STANDARD_BOT_REVIEW` in `kendex.settings.toml`. Choose `on` to provision GitHub bot files or `off` for local review only.
 4. Use **Set up** on the github-repository-settings package page while every capability is off. Setup records consent to write. The existing bot files still belong to the repository at this point.
 
-**Pass two, per capability.** Enable `codex` first if this repo wants `copilot` or `coderabbit`, and `qodo` before its two sub-flags.
+**Pass two in local mode.** Add the `## Code Review Rules` heading to `AGENTS.md` and enable `codex`. Run the installed package's `adopt`, `render`, then `check`. Review the region diff and check that its link names the installed doctrine. [Output modes](../schemas/renders.md#local-output) defines the region's scope.
+
+**Pass two in full mode, per capability.** Enable `codex` first if this repo wants `copilot` or `coderabbit`, and `qodo` before its two sub-flags.
 
 One capability at a time, finishing each before starting the next so a failure names the bot that caused it:
 
@@ -35,7 +37,7 @@ One capability at a time, finishing each before starting the next so a failure n
    - A repo-specific claim disappearing means it never made it into the TOML.
 10. Run `check`. Then repeat from step 5 for the next capability.
 
-## After the checklist
+## After the full-mode checklist
 
 - Open one pull request that touches a file each bot should comment on, and confirm each enabled bot posts.
 - A bot that stays silent on a deliberately imperfect diff has a settings problem, not an instructions problem.

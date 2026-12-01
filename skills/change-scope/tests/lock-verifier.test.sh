@@ -84,6 +84,15 @@ base="$(git -C "$repo" rev-parse HEAD)"
 # label | lock kendex (unset, lock, unversioned, not-executable) | changes
 # | class line | verifier calls | proof capability (legacy, bot, none) | layout
 plant_layout "$SANDBOX/standalone" >/dev/null
+plant_layout "$SANDBOX/split" >/dev/null
+plant_layout "$SANDBOX/incomplete" >/dev/null
+for layout in split incomplete; do
+  mkdir -p "$SANDBOX/$layout/github-repository-settings/scripts" "$SANDBOX/$layout/bot-instructions/scripts"
+  : >"$SANDBOX/$layout/github-repository-settings/scripts/github-repository-settings"
+  : >"$SANDBOX/$layout/bot-instructions/scripts/bot-instructions"
+done
+mkdir -p "$SANDBOX/incomplete/github-repository-settings/schemas"
+: >"$SANDBOX/incomplete/github-repository-settings/schemas/renders.md"
 rows=0
 while IFS='|' read -r label lock changes want calls proof layout; do
   rows=$((rows + 1))
@@ -107,7 +116,7 @@ while IFS='|' read -r label lock changes want calls proof layout; do
     *) echo "lock-verifier: unknown lock kendex $lock" >&2; exit 1 ;;
   esac
   classifier=$CHANGE_SCOPE
-  [ "$layout" != standalone ] || classifier="$SANDBOX/standalone/change-scope/scripts/change-scope"
+  [ -z "$layout" ] || classifier="$SANDBOX/$layout/change-scope/scripts/change-scope"
   err="$(PATH="$PINNED_PATH" "${lock_env[@]}" "$classifier" --repo "$repo" \
     --event pull_request --base "$base" --head HEAD 2>&1 >/dev/null)"
   assert_eq "$label" "$want" "$(printf '%s\n' "$err" | sed -n 's/^class: //p')"
@@ -115,6 +124,8 @@ while IFS='|' read -r label lock changes want calls proof layout; do
   case "$proof" in
     legacy) want_args='verify --scope project --json' ;;
     bot) want_args="verify --scope project --json --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../github-repository-settings" ;;
+    split) want_args="verify --scope project --json --bot-instructions-from $(dirname "$classifier")/../../bot-instructions" ;;
+    incomplete) want_args="verify --scope project --json --bot-instructions-from $(dirname "$classifier")/../../github-repository-settings" ;;
     none) want_args='' ;;
     *) echo "lock-verifier: unknown proof capability $proof" >&2; exit 1 ;;
   esac
@@ -125,6 +136,8 @@ while IFS='|' read -r label lock changes want calls proof layout; do
 done <<'CASES'
 a record in a shape the pinned release does not know is a render under the lock kendex|lock|record|class=render measured=true cause=renders-match-their-sources|lock|bot
 a standalone classifier keeps non-bot render proof under a verifier that advertises bot checks|lock|record|class=render measured=true cause=renders-match-their-sources|lock|legacy|standalone
+a split wrapper leaves trusted verification to its standalone sibling|lock|record|class=render measured=true cause=renders-match-their-sources|lock|split|split
+an incomplete merged package stays selected for verifier refusal|lock|record|class=render measured=true cause=renders-match-their-sources|lock|incomplete|incomplete
 the same record is refused by the pinned release, named with its version|unset|record|class=standard measured=false cause=verify-refused verifier=path version=1.2.0|pinned|legacy
 a render beside the record runs the pinned release though the lock kendex is set|lock|record skill|class=standard measured=false cause=verify-refused verifier=path version=1.2.0|pinned|legacy
 a render with no record change runs the pinned release though the lock kendex is set|lock|skill|class=render measured=true cause=renders-match-their-sources|pinned|legacy

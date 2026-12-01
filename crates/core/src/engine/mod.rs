@@ -138,7 +138,9 @@ pub use compared::Comparison;
 pub(crate) use compared::digest as position_digest;
 mod repo_effects;
 pub use repo_effects::{InstalledDeclaration, installed_declaration, installed_declarations};
-pub(crate) use repo_effects::{ProjectInstallations, declarations_from_lock, installed_entry};
+pub(crate) use repo_effects::{
+    ProjectInstallation, ProjectInstallations, installed_entry, lapse_declarations,
+};
 mod report_types;
 pub use report_types::{
     Asked, DeclarationStatus, Disowned, DriftCause, DriftRow, DriftState, DroppedDeclaration,

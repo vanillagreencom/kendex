@@ -93,7 +93,7 @@ Render and check review files using the shared doctrine below and the repository
 - The renderer reads the manifest and doctrine, validates the output and replaces only marked files or regions. Run `adopt` to take over hand-written content.
 - Output behavior and ownership markers are in [schemas/renders.md](schemas/renders.md). Exit codes and refusal records are in [schemas/validators.md](schemas/validators.md).
 - In the source catalog, compare the canonical full render with `scripts/bot-instructions check --repo <checkout> --spec <package>`. For an installed project, the wrapper's `check` selects the configured output mode.
-- Trusted `kendex verify` captures the selected installation's doctrine and routing table in a private directory. It passes that directory as `--spec` and keeps the installation's project-relative path in `--spec-installation` for the local `AGENTS.md` pointer. A successful full comparison can report whole-file positions. An unset mode produces a notice with zero positions.
+- Trusted `kendex verify` captures the selected installation's doctrine and routing table in a private directory. It passes that directory as `--spec` and keeps the installation's project-relative path in `--spec-installation` for the local `AGENTS.md` pointer. It supplies the validated renderer and review-gate libraries separately. The wrapper reads the checked repository's public settings and uses the same [output modes](schemas/renders.md#local-output).
 
 ## What reads what
 

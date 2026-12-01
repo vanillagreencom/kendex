@@ -218,6 +218,7 @@ def main(argv=None):
         else:
             # kendex verify passes captured files and the link spelling separately.
             installed_spec = os.path.join(repo, args.spec_installation)
+            launcher = None  # the repair command resolves the installed owner
         ctx = run.Context(repo, work, spec_tree, spec_paths,
                           "render" if args.verb == "render" else "check",
                           spec_names=SPEC_FILES, launcher=launcher, output_mode=args.output,

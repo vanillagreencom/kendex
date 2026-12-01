@@ -129,10 +129,8 @@ const SELECTIONS: &[Selection] = &[
 fn trusted_verification_reads_the_selected_owner_and_keeps_the_legacy_route() {
     for row in SELECTIONS {
         let fixture = selected_fixture(*row);
-        let trusted = fixture.root.parent().unwrap().join("trusted");
+        let trusted = trusted_fixture(&fixture);
         let scripts = trusted.join("scripts");
-        fs::create_dir(&trusted).unwrap();
-        fs::create_dir(&scripts).unwrap();
         let raw = scripts.join("bot-instructions");
         let wrapper = scripts.join("github-repository-settings");
         for (path, route) in [(&raw, "raw"), (&wrapper, "wrapper")] {
@@ -164,6 +162,7 @@ fn trusted_verification_reads_the_selected_owner_and_keeps_the_legacy_route() {
         );
 
         fs::remove_file(wrapper).unwrap();
+        fs::remove_file(trusted.join("standard.json")).unwrap();
         let positions = bot_instructions::verify(&fixture.env, &fixture.scope, &trusted).unwrap();
         if row.old {
             let Some(Verification::Compared(positions)) = positions else {
