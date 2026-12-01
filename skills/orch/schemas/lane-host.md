@@ -283,7 +283,7 @@ After `create`, and after `wait` for an accepted create, the launch reads and wr
 - Pi:
   - `settings.json` under the Pi root and `.pi/settings.json` in the worktree, then the pi-hooks carrier they load ([pi-runtime.md](../references/pi-runtime.md)).
   - The launch reads each file under the Pi root through `pi-root`, else through the root Pi starts from.
-  - It resolves package sources and absolute selection patterns against the root Pi starts from, those of a `pi config --local` override included.
+  - It matches package places and absolute selection patterns, those of a `pi config --local` override included, against paths under the root Pi starts from, never under `pi-root`.
 - Copilot:
   - Under the Copilot home (`copilot-home=`, else `.copilot`): the context reader extension `extensions/kendex-lane-context/extension.mjs` and `enabledFeatureFlags.EXTENSIONS` in `settings.json`; then the lane-mail hooks registered in the worktree or the home.
   - A confined provider must supply an in-root `copilot-home` for these checks.

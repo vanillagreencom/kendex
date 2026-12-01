@@ -10093,7 +10093,8 @@ fn a_development_root_provider_keeps_hosted_launches_out_of_the_home() {
 
 /// A confined provider names an in-root read path as `pi-root` and the home
 /// Pi starts from, outside its development root, as `pi-home`. The launch
-/// reads every Pi file through the read path, and matches the worktree's
+/// reads every file under Pi's home through the read path and the
+/// worktree's settings where they stand, and matches the worktree's
 /// `pi config --local` override against the home it names: the override
 /// turns the lane mail wake off, so the launch fails before any window.
 #[test]

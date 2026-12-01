@@ -76,18 +76,12 @@ pub fn local(harness: Harness, home: Option<&Path>, worktree: &Path) -> Result<(
     };
     match harness {
         Harness::Claude | Harness::Codex => Ok(()),
-        Harness::Pi => {
-            let home = home.display().to_string();
-            pi(
-                &read_local,
-                &PiRoot {
-                    read: &home,
-                    home: &home,
-                },
-                &worktree.display().to_string(),
-                Location::Local,
-            )
-        }
+        Harness::Pi => pi(
+            &read_local,
+            &home.display().to_string(),
+            &worktree.display().to_string(),
+            Location::Local,
+        ),
         Harness::Copilot => copilot_hooks(home, worktree),
     }
 }
@@ -113,39 +107,38 @@ pub fn hosted_copilot(read: Read, home: &str, worktree: &str) -> Result<(), Stri
 }
 
 /// A hosted Pi lane's rules on its host's files once `create` made the
-/// worktree, each file read by `read` on the host. `pi_root` is the root the
-/// provider names for reading Pi's files, `pi_home` the root Pi starts from;
-/// each absent one is the other, and with neither Pi runs from its default
-/// under the host's home (`schemas/lane-host.md`, `create`).
-pub fn hosted_pi(
-    read: Read,
-    pi_root: Option<&str>,
-    pi_home: Option<&str>,
-    worktree: &str,
-) -> Result<(), String> {
-    let home = pi_home.or(pi_root).unwrap_or(".pi/agent");
-    pi(
-        read,
-        &PiRoot {
-            read: pi_root.unwrap_or(home),
-            home,
-        },
-        worktree,
-        Location::Hosted,
-    )
+/// worktree, each file read by `read` on the host: under the roots the
+/// provider named, else under Pi's default root under the host's home.
+pub fn hosted_pi(read: Read, root: Option<&PiRoot>, worktree: &str) -> Result<(), String> {
+    let Some(root) = root else {
+        return pi(read, ".pi/agent", worktree, Location::Hosted);
+    };
+    let through = |path: &str| read(&root.readable(path));
+    pi(&through, root.home, worktree, Location::Hosted)
 }
 
-/// Pi's root as the lane's Pi starts from it, and where its files are read.
-/// A confined provider names an in-root read path for a home it cannot
-/// serve. Pi resolves every package place and absolute selection pattern
-/// against the home it runs from, a `pi config --local` override among
-/// them, so those are matched against `home`, and only reads go to `read`.
-struct PiRoot<'a> {
-    read: &'a str,
+/// The Pi roots a hosted lane's provider named on its `create` line
+/// (`schemas/lane-host.md`): `read`, the root Pi's files are read through,
+/// and the root Pi starts from. A confined provider names an in-root read
+/// path for a home it cannot serve. Package places and absolute selection
+/// patterns, a `pi config --local` override's among them, are matched
+/// against paths under the home, and only reads go to `read`.
+pub struct PiRoot<'a> {
+    pub read: &'a str,
     home: &'a str,
 }
 
-impl PiRoot<'_> {
+impl<'a> PiRoot<'a> {
+    /// The roots from `pi-root` and `pi-home`, each absent one the other's;
+    /// `None` where the provider named neither.
+    pub fn hosted(pi_root: Option<&'a str>, pi_home: Option<&'a str>) -> Option<PiRoot<'a>> {
+        let home = pi_home.or(pi_root)?;
+        Some(PiRoot {
+            read: pi_root.unwrap_or(home),
+            home,
+        })
+    }
+
     /// Where the file at `path` under Pi's home is read; a path outside
     /// that home, the worktree's among them, is read where it names.
     fn readable(&self, path: &str) -> String {
@@ -178,8 +171,8 @@ fn read_local(path: &str) -> Result<Option<String>, String> {
 /// `context_window` on the hook payloads, its manifest lists the lane mail
 /// wake, and the entry's saved selection, as a project amendment of the
 /// user's entry leaves it, loads the wake.
-fn pi(read: Read, root: &PiRoot, worktree: &str, location: Location) -> Result<(), String> {
-    let user = format!("{}/settings.json", root.home);
+fn pi(read: Read, root: &str, worktree: &str, location: Location) -> Result<(), String> {
+    let user = format!("{root}/settings.json");
     let project = format!("{worktree}/.pi/settings.json");
     let parsed = |file: &str| -> Result<Option<Value>, String> {
         let unreadable =
@@ -191,7 +184,7 @@ fn pi(read: Read, root: &PiRoot, worktree: &str, location: Location) -> Result<(
             .map(Some)
             .map_err(|e| unreadable(e.to_string()))
     };
-    let user_doc = parsed(&root.readable(&user))?;
+    let user_doc = parsed(&user)?;
     let project_doc = parsed(&project)?;
     let enabled = |doc: &Option<Value>| {
         doc.as_ref()
@@ -225,11 +218,10 @@ fn pi(read: Read, root: &PiRoot, worktree: &str, location: Location) -> Result<(
         let fetch = |file: String| {
             read(&file).map_err(|cause| format!("pi-carrier-unreadable file={file} cause={cause}"))
         };
-        let held = root.readable(&install.path);
-        let Some(manifest) = fetch(format!("{held}/package.json"))? else {
+        let Some(manifest) = fetch(format!("{}/package.json", install.path))? else {
             continue;
         };
-        let sends = fetch(format!("{held}/extensions/vocab.ts"))?
+        let sends = fetch(format!("{}/extensions/vocab.ts", install.path))?
             .is_some_and(|text| text.contains("context_window"));
         if !sends {
             return Err(no_window);
@@ -986,13 +978,14 @@ mod tests {
         ];
         for (name, files, want) in rows {
             let files: BTreeMap<String, Result<&str, &str>> = files.into_iter().collect();
-            let root = PiRoot {
-                read: "/root",
-                home: "/root",
-            };
             assert_eq!(
-                pi(&|path| planted(&files, path), &root, "/wt", Location::Local)
-                    .map_err(cause_free),
+                pi(
+                    &|path| planted(&files, path),
+                    "/root",
+                    "/wt",
+                    Location::Local
+                )
+                .map_err(cause_free),
                 want,
                 "{name}"
             );
@@ -1011,15 +1004,21 @@ mod tests {
         ] {
             let files: BTreeMap<String, Result<&str, &str>> = files.into_iter().collect();
             assert_eq!(
-                hosted_pi(&|path| planted(&files, path), Some("/root"), None, "/wt")
-                    .map_err(cause_free),
+                hosted_pi(
+                    &|path| planted(&files, path),
+                    PiRoot::hosted(Some("/root"), None).as_ref(),
+                    "/wt"
+                )
+                .map_err(cause_free),
                 Err(want.to_owned())
             );
         }
         // A confined provider's in-root read path for a Pi that runs from
-        // `/home/lane/.pi/agent`: every file is read under the read path and
-        // planted only there, and every place and pattern is Pi's, under the
-        // home it runs from. The project entry is the one `pi config --local`
+        // `/home/lane/.pi/agent`: every file under Pi's home is read under
+        // the read path and planted only there, so each refusal below is
+        // reached only through reads there; the worktree's settings are read
+        // where they stand. Every place and pattern is Pi's, under the home
+        // it runs from. The project entry is the one `pi config --local`
         // writes over the user's path entry, its source relative to the
         // worktree's `.pi`.
         let read_root = "/fleet/pi-read";
@@ -1027,11 +1026,6 @@ mod tests {
         let read_user = format!("{read_root}/settings.json");
         let held = format!("{read_root}/packages/@vanillagreen/pi-hooks");
         let split: Vec<Row> = vec![
-            (
-                "a-split-root-is-read-through-its-read-path",
-                with(vec![f(&read_user, Ok(off))], carrier(&held, WAKE, SENDS)),
-                Ok(()),
-            ),
             (
                 "an-editor-override-of-the-home-s-carrier-turns-the-wake-off",
                 with(
@@ -1078,8 +1072,7 @@ mod tests {
             assert_eq!(
                 hosted_pi(
                     &|path| planted(&files, path),
-                    Some(read_root),
-                    Some(home),
+                    PiRoot::hosted(Some(read_root), Some(home)).as_ref(),
                     "/wt"
                 )
                 .map_err(cause_free),

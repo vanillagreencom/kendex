@@ -1455,13 +1455,11 @@ fn hosted_launch(
     if caps.admission && created.proof.is_none() {
         return failed(operation, "host-admission-proof-unread");
     }
+    let pi_root = gate::PiRoot::hosted(created.pi_root.as_deref(), created.pi_home.as_deref());
     let home_field = match harness {
         // The root Pi's files are read through, the one a confined provider
         // must name in its development root.
-        Harness::Pi => Some((
-            "pi-root",
-            created.pi_root.as_deref().or(created.pi_home.as_deref()),
-        )),
+        Harness::Pi => Some(("pi-root", pi_root.as_ref().map(|root| root.read))),
         Harness::Copilot => Some(("copilot-home", created.copilot_home.as_deref())),
         Harness::Claude | Harness::Codex => None,
     };
@@ -1496,12 +1494,7 @@ fn hosted_launch(
     let write =
         |path: &str, text: &str| hosted::put(&scripts, provider, &r.item, path, text.as_bytes());
     let prepared = match harness {
-        Harness::Pi => gate::hosted_pi(
-            &read,
-            created.pi_root.as_deref(),
-            created.pi_home.as_deref(),
-            &created.path,
-        ),
+        Harness::Pi => gate::hosted_pi(&read, pi_root.as_ref(), &created.path),
         Harness::Claude if bypass && !claude_launch_consent => {
             trust::hosted_claude_consent(&read, &write)
                 .map_err(|cause| format!("{cause} host={provider}"))
