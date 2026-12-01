@@ -232,6 +232,12 @@ impl Close<'_> {
         matches!(self.ground, Some(CloseGround::NoLanding { .. }))
     }
 
+    fn current_attempt_landed(&self) -> bool {
+        self.cycle
+            .or_else(|| self.lane.extra.get("cycle"))
+            .is_some_and(|cycle| hosted_attempt_landed(self.lane, cycle))
+    }
+
     /// Whether the provider's close takes `--merged`, which lets it cut the
     /// item's archive: only for an item its tracker ended completed, where
     /// the record's cycle carries the merge or `worktree merged` shows the
@@ -246,6 +252,9 @@ impl Close<'_> {
             })
         ) {
             return false;
+        }
+        if self.lane.provider_hosted() {
+            return self.current_attempt_landed();
         }
         if record_merged(self.lane) || self.cycle.is_some_and(cycle_merged) {
             return true;
@@ -584,7 +593,8 @@ impl Close<'_> {
                 }
             }
             let merged = self.merged(&operation, &mut observation);
-            match operation.host_close(self.lane, merged)? {
+            let landed = self.current_attempt_landed();
+            match operation.host_close(self.lane, merged, landed)? {
                 // The provider's exit 0 is its word that the sandbox ends,
                 // `closed=absent` its word that none stood. A provider may
                 // answer before its teardown shows in its `list`, so no
@@ -891,6 +901,24 @@ fn cycle_merged(cycle: &Value) -> bool {
                 .pointer("/stamps/merged")
                 .and_then(Value::as_str)
                 .is_some_and(|m| !m.is_empty()))
+}
+
+/// A hosted row keeps its previous cycle across launches. A landing counts
+/// for the current attempt at or after that attempt began.
+fn hosted_attempt_landed(lane: &Lane, cycle: &Value) -> bool {
+    let started = lane
+        .session_since
+        .as_deref()
+        .or(lane.launched_at.as_deref())
+        .and_then(agent_runtime::clock::epoch_secs);
+    let delivered = cycle
+        .pointer("/stamps/merged")
+        .and_then(Value::as_str)
+        .and_then(agent_runtime::clock::epoch_secs);
+    cycle_merged(cycle)
+        && started
+            .zip(delivered)
+            .is_some_and(|(start, end)| end >= start)
 }
 
 /// `observation` with the pane the set records under the harness role.

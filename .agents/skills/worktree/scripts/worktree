@@ -726,7 +726,7 @@ restack_original_head_authorized() {
 }
 
 restack_push_authorization_matches() {
-  local wt="$1" remote="$2" branch="$3" expected_oid="$4"
+  local wt="$1" remote="$2" branch="$3" expected_oid="$4" head="${5:-HEAD}"
   local stored_remote="" stored_branch="" stored_expected="" authorized_head=""
 
   stored_remote="$(restack_state_get "$wt" remote)"
@@ -738,7 +738,7 @@ restack_push_authorization_matches() {
   [[ "$stored_remote" == "$remote" && "$stored_branch" == "$branch" ]] || return 1
   [[ "$stored_expected" == "$expected_oid" ]] || return 1
   git -C "$wt" cat-file -e "${authorized_head}^{commit}" 2>/dev/null || return 1
-  git -C "$wt" merge-base --is-ancestor "$authorized_head" HEAD
+  git -C "$wt" merge-base --is-ancestor "$authorized_head" "$head"
 }
 
 finalize_pending_restack_authorization() {
@@ -1379,6 +1379,7 @@ parse_push_args() {
   PUSH_ARG=""
   PUSH_SET_UPSTREAM=""
   PUSH_AUTO_REBASE=true
+  PUSH_PRESERVE_HEAD=false
   PUSH_PREPARE_BASE=false
   PUSH_MESSAGE_FILE=""
   PUSH_TO_BASE=""
@@ -1389,6 +1390,7 @@ parse_push_args() {
     case "$1" in
       -u|--set-upstream) PUSH_SET_UPSTREAM="-u"; shift ;;
       --no-rebase) PUSH_AUTO_REBASE=false; shift ;;
+      --preserve-head) PUSH_PRESERVE_HEAD=true; shift ;;
       --prepare-base) PUSH_PREPARE_BASE=true; shift ;;
       --publish-candidate)
         if [[ -n "$PUSH_CANDIDATE_HEAD" || $# -lt 3 || ! "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ || ! "$3" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
@@ -1439,6 +1441,14 @@ parse_push_args() {
         ;;
     esac
   done
+  if [[ "$PUSH_PRESERVE_HEAD" == true ]]; then
+    if [[ "$PUSH_AUTO_REBASE" != true || -n "$PUSH_SET_UPSTREAM" || -n "$PUSH_CANDIDATE_HEAD" ||
+          "$PUSH_PREPARE_BASE" == true || -n "$PUSH_TO_BASE" ]]; then
+      worktree_message push-preserve-options "$PUSH_ARG" "Preservation takes an item checkout without other push options." >&2
+      return 1
+    fi
+    PUSH_AUTO_REBASE=false
+  fi
   if [[ -n "$PUSH_CANDIDATE_HEAD" && ( "$PUSH_AUTO_REBASE" != true || "$PUSH_PREPARE_BASE" == true || -n "$PUSH_TO_BASE" ) ]]; then
     worktree_message push-candidate-options "$PUSH_ARG" "Candidate publication cannot combine with no-rebase or base delivery." >&2
     return 1
@@ -3555,7 +3565,7 @@ source "$SCRIPT_DIR/lib/output-prune.sh"
 # it moved into that place itself.
 LANE_MAIL_HELD=()
 lane_mail_move_out() { # WT
-  local from="$1/tmp/lane-mail" to="$PROJECT_ROOT/tmp/lane-mail" box name dest into
+  local from="$1/tmp/lane-mail" to="$PROJECT_ROOT/tmp/lane-mail" owner="${REMOVE_RECOVER_MAIL:-}" box name dest into prefix
   LANE_MAIL_HELD=()
   [[ -d "$from" && ! -L "$from" ]] || return 0
   # A worktree whose tmp links to the main checkout's already writes there.
@@ -3568,7 +3578,9 @@ lane_mail_move_out() { # WT
     into=""
     if [[ -e "$dest" || -L "$dest" ]]; then
       into="$dest"
-      dest="$(mktemp -d "$to/.$name.XXXXXX")" || return 1
+      prefix=".$name"
+      [[ -z "$owner" ]] || prefix=".remove-$owner"
+      dest="$(mktemp -d "$to/$prefix.XXXXXX")" || return 1
       dest="$dest/$name"
     fi
     if ! mv -- "$box" "$dest"; then
@@ -3602,6 +3614,44 @@ lane_mail_settle() { # DEST INTO
   rm -rf -- "${1%/*}"
 }
 
+# A hosted removal can lose its reply after Git drops the worktree. Its
+# held boxes are still in the owner-specific scratch directories.
+lane_mail_recover() { # ITEM
+  local root="$PROJECT_ROOT/tmp/lane-mail" owner="$1" stage box
+  local -a boxes
+  if [[ -L "$root" || ( -e "$root" && ( ! -d "$root" || ! -r "$root" || ! -x "$root" ) ) ]]; then
+    worktree_message lane-mail-kept "$root" "Error: The mailbox recovery directory is not readable." >&2
+    return 1
+  fi
+  for stage in "$root/.remove-$owner".?????? "$root/.$owner".??????; do
+    [[ -e "$stage" || -L "$stage" ]] || continue
+    if [[ ! -d "$stage" || -L "$stage" ]]; then
+      worktree_message lane-mail-kept "$stage" "Error: The held mailbox directory is not readable." >&2
+      return 1
+    fi
+    boxes=("$stage"/*)
+    box="${boxes[0]:-}"
+    if [[ ! -e "$box" && ! -L "$box" ]]; then
+      rmdir -- "$stage" || return 1
+      continue
+    fi
+    if [[ "${#boxes[@]}" -ne 1 || ! -d "$box" || -L "$box" ]] ||
+       ! is_path_segment "${box##*/}"; then
+      worktree_message lane-mail-kept "$stage" "Error: The held mailbox cannot be identified safely." >&2
+      return 1
+    fi
+    lane_mail_settle "$box" "$root/${box##*/}" || return 1
+  done
+}
+
+# A retry after one append completed only carries the lines still missing.
+lane_mail_unseen() { # DEST; source lines on stdin
+  local dest="$1"
+  [[ ! -L "$dest" && ( ! -e "$dest" || -f "$dest" ) ]] || return 1
+  [[ -e "$dest" ]] || dest=/dev/null
+  awk 'FILENAME == ARGV[1] { seen[$0] = 1; next } !($0 in seen)' "$dest" -
+}
+
 # The replies go first, so a watch reading between the two appends finds no
 # ask without its answer. Where the main mailbox's to-lane.cursor stood at the
 # end of its to-lane.jsonl, it moves past the replies, so no later inbox reads
@@ -3612,7 +3662,7 @@ lane_mail_settle() { # DEST INTO
 # a lane's to-lane.jsonl, so a send made during the removal lands beside these
 # lines.
 lane_mail_join() { # FROM INTO
-  local from="$1" into="$2" ids replies="" count=0 cursor=0 scratch
+  local from="$1" into="$2" ids replies="" notices count=0 cursor=0 scratch
   [[ -d "$into" && ! -L "$into" && ! -L "$into/to-overseer.jsonl" ]] || return 1
   [[ -f "$from/to-overseer.jsonl" ]] || return 0
   if [[ -f "$from/to-lane.jsonl" ]]; then
@@ -3622,6 +3672,9 @@ lane_mail_join() { # FROM INTO
   fi
   if [[ -n "$replies" ]]; then
     [[ ! -L "$into/to-lane.jsonl" && ! -L "$into/to-lane.cursor" ]] || return 1
+    replies="$(printf '%s\n' "$replies" | lane_mail_unseen "$into/to-lane.jsonl")" || return 1
+  fi
+  if [[ -n "$replies" ]]; then
     if [[ -f "$into/to-lane.jsonl" ]]; then
       count="$(wc -l <"$into/to-lane.jsonl")" || return 1
       count=$((count))
@@ -3640,7 +3693,10 @@ lane_mail_join() { # FROM INTO
       fi
     fi
   fi
-  cat -- "$from/to-overseer.jsonl" >>"$into/to-overseer.jsonl"
+  notices="$(lane_mail_unseen "$into/to-overseer.jsonl" <"$from/to-overseer.jsonl")" || return 1
+  if [[ -n "$notices" ]]; then
+    printf '%s\n' "$notices" >>"$into/to-overseer.jsonl"
+  fi
 }
 
 # Git refused the removal: each mailbox goes back where the lane reads it, or,
@@ -4620,9 +4676,19 @@ case "${1:-}" in
 
   remove)
     ARG=""
+    REMOVE_KEEP_BRANCH=false
+    REMOVE_RECOVER_MAIL=""
     shift || true
     while [[ $# -gt 0 ]]; do
       case "$1" in
+        --keep-branch) REMOVE_KEEP_BRANCH=true; shift ;;
+        --recover-mail)
+          if [[ -n "$REMOVE_RECOVER_MAIL" || $# -lt 2 ]] || ! is_path_segment "$2"; then
+            worktree_message remove-mail-owner "${2:-missing}" "Pass one item key for mailbox recovery." >&2
+            exit 1
+          fi
+          REMOVE_RECOVER_MAIL="$2"
+          shift 2 ;;
         # Reject stray option-looking arguments before they are treated as an
         # identifier and turned into a trees/<id> path. Otherwise any typo'd
         # flag would compute trees/<flag> and falsely report a removal, risking
@@ -4705,7 +4771,7 @@ case "${1:-}" in
     fi
     # The branch's deletion proof reads the default branch; resolve it before
     # anything is released or removed. A detached worktree needs none.
-    [[ -z "$BRANCH" ]] || resolve_default_branch || exit 1
+    [[ -z "$BRANCH" || "$REMOVE_KEEP_BRANCH" == true ]] || resolve_default_branch || exit 1
     if [[ -d "$WT_PATH" ]]; then
       # Only a worktree registered to this repository (compared canonically,
       # so a symlinked spelling still matches its physical form) may
@@ -4741,6 +4807,9 @@ case "${1:-}" in
       if ! refuse_locked_worktree "$WT_PATH" "remove it"; then
         exit 1
       fi
+    fi
+    if [[ -n "$REMOVE_RECOVER_MAIL" ]]; then
+      lane_mail_recover "$REMOVE_RECOVER_MAIL" || exit 1
     fi
     if [[ -d "$WT_PATH" ]]; then
       BRANCH=$(git -C "$WT_PATH" branch --show-current 2>/dev/null)
@@ -4813,7 +4882,8 @@ case "${1:-}" in
     # If the worktree was removed but neither proof holds, report exactly what
     # remains instead of letting set -e exit silently after partial cleanup.
     BRANCH_DELETE_FAILED=false
-    if [[ -n "$BRANCH" ]] && git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+    if [[ "$REMOVE_KEEP_BRANCH" != true && -n "$BRANCH" ]] &&
+       git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
       REMOVE_MERGE_TARGET="origin/$DEFAULT_BRANCH"
       if ! git -C "$PROJECT_ROOT" rev-parse --verify "$REMOVE_MERGE_TARGET" >/dev/null 2>&1; then
         REMOVE_MERGE_TARGET="$DEFAULT_BRANCH"
@@ -5050,6 +5120,20 @@ case "${1:-}" in
     ;;
 
   merged)
+    if [[ "${2:-}" == --checkout ]]; then
+      if [[ $# -ne 3 ]] || ! require_non_main_project_worktree "${3:-}" "check its landing"; then
+        exit 2
+      fi
+      resolve_default_branch || exit 2
+      MERGED_TIP="$(git -C "$3" rev-parse --verify HEAD)" || exit 2
+      if git_with_github_https_auth -C "$PROJECT_ROOT" fetch --quiet --no-tags origin \
+           "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH" &&
+         git -C "$3" merge-base --is-ancestor "$MERGED_TIP" "refs/remotes/origin/$DEFAULT_BRANCH"; then
+        printf '%s\n' "$MERGED_TIP"
+        exit 0
+      fi
+      exit 1
+    fi
     # The read-only half of the reuse refusal, for a caller that must decide
     # before it asks for a tree: a relaunch skips `create --reuse` entirely on
     # a merged item rather than reaching a rebase that cannot run. This caller
@@ -5185,6 +5269,7 @@ case "${1:-}" in
 
     REMOTE="${BOT_REMOTE_NAME:-origin}"
     [[ "$BASE_DELIVERY" != true ]] || REMOTE=origin
+    [[ "$PUSH_PRESERVE_HEAD" != true ]] || REMOTE=origin
     if ! git -C "$WT_PATH" remote get-url "$REMOTE" >/dev/null 2>&1; then
       worktree_message push-remote-fallback "$REMOTE" "Warning: Remote '$REMOTE' not found, falling back to origin" >&2
       REMOTE="origin"
@@ -5231,6 +5316,21 @@ case "${1:-}" in
     PUSH_LEASE=()
     LEASE_EXPECTED_OID=""
     REPUBLISH_REWRITE=false
+    if [[ "$PUSH_PRESERVE_HEAD" == true ]]; then
+      resolve_default_branch || exit 1
+      if [[ -z "$CURRENT_BRANCH" || "$CURRENT_BRANCH" == "$DEFAULT_BRANCH" ]]; then
+        worktree_message push-preserve-branch "$WT_PATH" "Preservation requires a checked-out item branch." >&2
+        exit 1
+      fi
+      PRESERVED_HEAD="$(git -C "$WT_PATH" rev-parse --verify HEAD)" || exit 1
+      # The remote enforces the exact saved expectation. A checkout with
+      # no valid authorization may advance its branch only by fast-forward.
+      if LEASE_EXPECTED_OID="$(restack_state_get "$WT_PATH" expectedRemoteOid)" &&
+         [[ -n "$LEASE_EXPECTED_OID" ]] &&
+         restack_push_authorization_matches "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" "$LEASE_EXPECTED_OID" "$PRESERVED_HEAD"; then
+        PUSH_LEASE=("--force-with-lease=refs/heads/$CURRENT_BRANCH:$LEASE_EXPECTED_OID")
+      fi
+    fi
     if [[ "$AUTO_REBASE" == true && -n "$CURRENT_BRANCH" && "$CURRENT_BRANCH" != "$DEFAULT_BRANCH" &&
           ( "$BASE_DELIVERY" != true || "$PUSH_PREPARE_BASE" == true ) ]]; then
       if [[ "$PUSH_PREPARE_BASE" == true ]]; then
@@ -5443,11 +5543,12 @@ case "${1:-}" in
         worktree_message push-candidate-conflict "$CURRENT_BRANCH" "The candidate checkout changed before transport. Review and validate again before publication." >&2
         exit 1
       fi
-    elif ! CURRENT_BRANCH=$(git -C "$WT_PATH" branch --show-current 2>/dev/null); then
+    elif [[ "$PUSH_PRESERVE_HEAD" != true ]] &&
+         ! CURRENT_BRANCH=$(git -C "$WT_PATH" branch --show-current 2>/dev/null); then
       worktree_message push-branch-read-failed "$WT_PATH" "Error: could not read the current branch of $WT_PATH; refusing to push." >&2
       exit 1
     fi
-    if [[ -z "$SET_UPSTREAM" && -n "$CURRENT_BRANCH" ]]; then
+    if [[ "$PUSH_PRESERVE_HEAD" != true && -z "$SET_UPSTREAM" && -n "$CURRENT_BRANCH" ]]; then
       UPSTREAM=$(git -C "$WT_PATH" config "branch.${CURRENT_BRANCH}.remote" 2>/dev/null || true)
       [[ -z "$UPSTREAM" ]] && SET_UPSTREAM="-u"
     fi
@@ -5463,6 +5564,9 @@ case "${1:-}" in
       # This local Git integration choice needs no architectural decision.
       PUSH_UPSTREAM_ARGS=()
       PUSH_REF="$PUSH_CANDIDATE_HEAD:refs/heads/$CURRENT_BRANCH"
+    fi
+    if [[ "$PUSH_PRESERVE_HEAD" == true ]]; then
+      PUSH_REF="$PRESERVED_HEAD:refs/heads/$CURRENT_BRANCH"
     fi
     if [[ -n "$PUSH_TO_BASE" ]]; then
       PUSH_UPSTREAM_ARGS=()

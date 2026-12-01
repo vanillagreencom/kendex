@@ -63,6 +63,10 @@ pub enum RecordPush {
         worktree: PathBuf,
         #[serde(default)]
         args: Vec<String>,
+        /// Save the current item branch to origin without rewriting it.
+        /// A lane retiring its attempt or closing its stopped disk uses this.
+        #[serde(default)]
+        preserve: bool,
     },
     Checkpoint {
         worktree: PathBuf,
@@ -167,6 +171,8 @@ pub struct Receipt {
 pub struct Pushed {
     pub mode: &'static str,
     pub exit: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_round: Option<String>,
     /// A push an earlier call left `attempted`, settled from the remote.
@@ -921,14 +927,28 @@ fn pending_run(pending: &Path, item: &str, head: &str) -> Option<PathBuf> {
     clippy::disallowed_methods,
     reason = "the item's one push through the worktree skill, in its own group, its attempt written first"
 )]
-fn push_once(cli: &Path, worktree: &Path, args: &[String]) -> Result<PushRun> {
+fn push_once(
+    settings: &Settings,
+    worktree: &Path,
+    args: &[String],
+    preserve: bool,
+) -> Result<PushRun> {
     let wt = worktree.display().to_string();
     let mut argv = vec!["push", wt.as_str()];
     argv.extend(args.iter().map(String::as_str));
+    let mut env = settings::worktree_env().to_vec();
+    if preserve {
+        env.push(("BOT_REMOTE_NAME", std::ffi::OsStr::new("origin")));
+    }
     let place = Place {
-        cwd: Some(worktree),
-        env: settings::worktree_env(),
+        cwd: Some(if preserve {
+            &settings.roots.common
+        } else {
+            worktree
+        }),
+        env: &env,
     };
+    let cli = &settings.worktree_cli;
     match host::run_tagged_in_own_group(TAG, "worktree", cli, "push", &argv, place, BOUND) {
         Ok(out) => Ok(PushRun {
             status: match out.status.code() {
@@ -1018,7 +1038,7 @@ fn fold_message(worktree: &Path, item: &str) -> Result<Option<String>> {
     clippy::disallowed_methods,
     reason = "the fold's private message file beside the map, written whole before the fold and removed after it"
 )]
-fn prepare_once(cli: &Path, worktree: &Path, item: &str, file: &Path) -> Result<PushRun> {
+fn prepare_once(settings: &Settings, worktree: &Path, item: &str, file: &Path) -> Result<PushRun> {
     let mut args = vec!["--prepare-base".to_owned()];
     if let Some(message) = fold_message(worktree, item)? {
         fs::write(file, message).map_err(|e| {
@@ -1033,7 +1053,7 @@ fn prepare_once(cli: &Path, worktree: &Path, item: &str, file: &Path) -> Result<
         })?;
         args.extend(["--message-file".to_owned(), file.display().to_string()]);
     }
-    let push = push_once(cli, worktree, &args);
+    let push = push_once(settings, worktree, &args, false);
     // Every fold that reads the file has it written whole first, so one left
     // behind is never read.
     let _ = fs::remove_file(file);
@@ -1350,12 +1370,27 @@ pub fn run(
         return Err(refuse("invalid-issue", &[("issue", &item)]));
     }
     let (worktree, git_dir) = resolve(r.worktree())?;
+    let preserve = matches!(r, RecordPush::Branch { preserve: true, .. });
+    let bound_worktree = if preserve {
+        let at_worktree = crate::validate::entry::resolve_at(&worktree, flags)?;
+        if at_worktree.roots.common != settings.roots.common || worktree == at_worktree.roots.common
+        {
+            return Err(refuse(
+                "preserve-worktree-unowned",
+                &[("worktree", &worktree.display().to_string())],
+            ));
+        }
+        Some(at_worktree)
+    } else {
+        None
+    };
     if r.publishes() {
         not_read_only(&item, &git_dir)?;
     }
     let mut reply = Pushed {
         mode: r.word(),
         exit: 0,
+        head: None,
         live_round: None,
         previous: None,
         reconciled: Vec::new(),
@@ -1368,7 +1403,8 @@ pub fn run(
     let record = state::load(path)?.map(|s| s.doc);
     if let Some(doc) = &record {
         bind(doc, &item, &worktree)?;
-        if let Some(round) = live_round(path, doc, &item, &worktree)? {
+        // Preservation leaves the stopped round's commit identities intact.
+        if !preserve && let Some(round) = live_round(path, doc, &item, &worktree)? {
             if let RecordPush::CheckLiveRound { .. } = r {
                 reply.exit = LIVE_EXIT;
                 reply.live_round = Some(round);
@@ -1381,6 +1417,36 @@ pub fn run(
                     ("worktree", &worktree.display().to_string()),
                 ],
             ));
+        }
+    }
+    if let RecordPush::Branch {
+        args,
+        preserve: true,
+        ..
+    } = r
+    {
+        if !args.is_empty() {
+            return Err(refuse("preserve-branch-options", &[("issue", &item)]));
+        }
+        let branch = git(&worktree, "current-branch", &["branch", "--show-current"])
+            .map_err(|cause| refuse("preserve-branch-unread", &[("cause", &cause)]))?;
+        let expected = record
+            .as_ref()
+            .and_then(|doc| doc.get("branch"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty());
+        if branch.is_empty()
+            || !expected.map_or_else(|| branch.eq_ignore_ascii_case(&item), |name| branch == name)
+        {
+            return Err(refuse(
+                "preserve-branch-mismatch",
+                &[("issue", &item), ("branch", &branch)],
+            ));
+        }
+        let base = crate::repo::publication_base(&settings.roots.project, &worktree)
+            .map_err(|cause| refuse("preserve-base-unread", &[("cause", &cause.to_string())]))?;
+        if base == format!("refs/remotes/origin/{branch}") {
+            return Err(refuse("preserve-branch-base", &[("branch", &branch)]));
         }
     }
     match r {
@@ -1469,10 +1535,13 @@ pub fn run(
     if let Some(dir) = pending_run(&pending, &item, &current) {
         bound = Some((current.clone(), Some(dir)));
     }
-    let at_worktree = crate::validate::entry::resolve_at(&worktree, flags)?;
+    let at_worktree = match bound_worktree {
+        Some(settings) => settings,
+        None => crate::validate::entry::resolve_at(&worktree, flags)?,
+    };
     let base_delivery = at_worktree.validate.delivery()? == crate::settings::Delivery::PushBase;
     match r {
-        RecordPush::Branch { .. } if base_delivery => {
+        RecordPush::Branch { .. } if base_delivery && !preserve => {
             return Err(refuse("delivery-phase", &[("phase", "missing")]));
         }
         RecordPush::Prepare { .. } | RecordPush::Publish { .. } if !base_delivery => {
@@ -1480,9 +1549,13 @@ pub fn run(
         }
         _ => {}
     }
-    let cli = &settings.worktree_cli;
     if let RecordPush::Prepare { .. } = r {
-        let push = prepare_once(cli, &worktree, &item, &map.with_file_name(FOLD_MESSAGE))?;
+        let push = prepare_once(
+            settings,
+            &worktree,
+            &item,
+            &map.with_file_name(FOLD_MESSAGE),
+        )?;
         let integrated = push.status == PushStatus::Failed
             && push
                 .stderr
@@ -1518,7 +1591,11 @@ pub fn run(
     let mut args: Vec<String> = Vec::new();
     let published = match r {
         RecordPush::Branch { args: given, .. } | RecordPush::Checkpoint { args: given, .. } => {
-            args.clone_from(given);
+            if preserve {
+                args.push("--preserve-head".to_owned());
+            } else {
+                args.clone_from(given);
+            }
             current.clone()
         }
         RecordPush::Publish {
@@ -1586,7 +1663,7 @@ pub fn run(
         None,
         locking,
     )?;
-    let push = match push_once(cli, &worktree, &args) {
+    let push = match push_once(settings, &worktree, &args, preserve) {
         Ok(push) => push,
         Err(e) => {
             mark_attempt(path, None, None, locking)?;
@@ -1606,6 +1683,15 @@ pub fn run(
         PushStatus::Unknown => {}
         PushStatus::Confirmed => {
             let confirmed = head(&worktree)?;
+            if preserve && confirmed != current {
+                return Err(after_push(
+                    refuse(
+                        "preserve-head-moved",
+                        &[("before", &current), ("head", &confirmed)],
+                    ),
+                    &push,
+                ));
+            }
             mark_attempt(
                 path,
                 Some(
@@ -1614,6 +1700,7 @@ pub fn run(
                 Some(&confirmed),
                 locking,
             )?;
+            reply.head = preserve.then_some(confirmed);
         }
         PushStatus::Failed => mark_attempt(
             path,

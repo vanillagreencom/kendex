@@ -178,6 +178,8 @@ pub struct Capabilities {
     pub session_rows: bool,
     /// The provider can prove a running worker's worktree on `status`.
     pub worktree_status: bool,
+    /// The provider can preserve the item branch in a full close.
+    pub preserve_branch: bool,
 }
 
 /// Whether a kind's provider runs a validation unit on its host
@@ -271,7 +273,8 @@ impl Capabilities {
         for field in line.split('\t') {
             let (key, value) = field.split_once('=').unwrap_or((field, ""));
             let allowed = match key {
-                "peer-mail" | "validate" | "session-rows" | "worktree-status" => value == "verb",
+                "peer-mail" | "validate" | "session-rows" | "worktree-status"
+                | "preserve-branch" => value == "verb",
                 _ => CAPABILITY_SETS
                     .iter()
                     .find(|(k, _)| *k == key)
@@ -332,6 +335,7 @@ impl Capabilities {
             },
             session_rows: of("session-rows") == "verb",
             worktree_status: of("worktree-status") == "verb",
+            preserve_branch: of("preserve-branch") == "verb",
         })
     }
 }
@@ -867,10 +871,19 @@ fn close_refusal_cause(stderr: &str) -> String {
 /// `call`'s three values: a close that never started or answered a status is
 /// `Asked::Failed` with the cause (leading with [`BUSY`] at the bound),
 /// one with no answer `Asked::Unknown`, which its caller never asks again.
-pub fn close(scripts: &Path, host: &str, item: &str, merged: bool) -> Result<HostClosed, Asked> {
+pub fn close(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    merged: bool,
+    preserve_branch: bool,
+) -> Result<HostClosed, Asked> {
     let mut args = vec!["close", "--item", item];
     if merged {
         args.push("--merged");
+    }
+    if preserve_branch {
+        args.push("--preserve-branch");
     }
     let out = call(scripts, host, "close", &args, CLOSE_BOUND, "host-close")?;
     let text = host::stdout_text(&out);
@@ -878,6 +891,20 @@ pub fn close(scripts: &Path, host: &str, item: &str, merged: bool) -> Result<Hos
     match exit_code(&out) {
         0 => {
             let absent = format!("closed=absent item={item}");
+            if preserve_branch
+                && !text.lines().any(|line| {
+                    line == absent
+                        || line.strip_prefix("preserved=").is_some_and(|head| {
+                            head == "absent"
+                                || (matches!(head.len(), 40 | 64)
+                                    && head.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                        })
+                })
+            {
+                return Err(Asked::Unknown(
+                    "host-close-preservation-unanswered".to_owned(),
+                ));
+            }
             let line = text
                 .lines()
                 .find(|l| l.starts_with("kept=") || *l == absent)
@@ -3358,6 +3385,7 @@ mod tests {
                 validate: UnitKind::None,
                 session_rows: false,
                 worktree_status: false,
+                preserve_branch: false,
             })
         );
         assert_eq!(

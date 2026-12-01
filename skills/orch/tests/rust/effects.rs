@@ -7806,8 +7806,12 @@ fn a_lane_with_no_local_worktree_acquires_no_worktree_obligation() {
             .unwrap();
             std::fs::write(
                 scripts.join("lane-host.json"),
-                json!({"close --item KEN-N": {"stdout": "kept=none\n"}, "list": {"stdout": ""}})
-                    .to_string(),
+                json!({
+                    "capabilities": {"stdout": "kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tpane=local\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\n"},
+                    "close --item KEN-N": {"stdout": "closed=absent item=KEN-N\n"},
+                    "list": {"stdout": ""},
+                })
+                .to_string(),
             )
             .unwrap();
         }
@@ -8731,17 +8735,22 @@ fn hosted_mail_root_reaches_close_ask_and_last_mail() {
 }
 
 /// The watch renews on a refused terminal read and then closes the hosted
-/// lane. With no recorded merge, that close must give `worktree merged`
-/// both renewed variables along with the runtime path it already passes.
+/// lane. The close passes both renewed variables and the runtime path to
+/// the child that releases the ended item's origin branches.
 #[test]
-fn a_watch_terminal_close_passes_its_renewed_sign_in_to_worktree_merged() {
+fn a_watch_terminal_close_passes_its_renewed_sign_in_to_branch_release() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let runner = Runner::new(&server, "stub-confirm");
     runner.init_fleet();
     let repo = repository_fixture(dir.path());
     let scripts = repo.join(".agents/skills/github/scripts");
-    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::create_dir_all(scripts.join("lib")).unwrap();
+    std::fs::write(
+        scripts.join("lib/gh-repo.sh"),
+        "kendex_github_origin_slug() { printf '%s\\n' o/r; }\n",
+    )
+    .unwrap();
     write_executable(
         &scripts.join("gh-auth-ladder"),
         r#"#!/bin/sh
@@ -8775,12 +8784,12 @@ esac
     write_executable(
         &worktree,
         r#"#!/bin/sh
-[ "$*" = 'merged issue-1' ] || exit 2
+[ "$*" = 'release-branches issue-1' ] || exit 2
 if [ "$GH_TOKEN" = renewed-fixture ] && [ "$GITHUB_TOKEN" = renewed-secondary ] &&
    [ -x "$ORCH_RUNTIME_BINARY" ]; then
-  echo received > merged-child
+  echo received > release-child
 else
-  echo wrong-env > merged-child
+  echo wrong-env > release-child
   exit 2
 fi
 "#,
@@ -8789,10 +8798,9 @@ fi
     std::fs::write(
         bin.join("lane-host.json"),
         json!({
-            "capabilities": {"stdout": "kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tpane=local\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\n"},
+            "capabilities": {"stdout": "kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tpane=local\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpreserve-branch=verb\n"},
             "list": {"stdout": ""},
-            "close --item issue-1": {"stdout": "kept=full\n"},
-            "close --item issue-1 --merged": {"stdout": "kept=none\n"},
+            "close --item issue-1 --preserve-branch": {"stdout": "preserved=absent\nkept=full\n"},
         })
         .to_string(),
     )
@@ -8836,13 +8844,14 @@ fi
     assert!(watch.0.wait().unwrap().success());
     let log = std::fs::read_to_string(log).unwrap();
     assert_eq!(close["outcome"], "confirmed", "{close}\n{log}");
+    assert_eq!(close["observation"]["host_close"], "kept=full", "{close}");
     assert!(log.contains("github-sign-in-renewed generation=1"), "{log}");
     assert_eq!(
-        std::fs::read_to_string(repo.join("merged-child"))
+        std::fs::read_to_string(repo.join("release-child"))
             .as_deref()
             .ok(),
         Some("received\n"),
-        "the existing merged child did not receive the renewed pair: {log}"
+        "the branch release did not receive the renewed pair: {log}"
     );
 }
 
@@ -9633,7 +9642,9 @@ fn a_hosted_create_whose_answer_is_lost_holds_its_launch_until_a_close_confirms_
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
     assert_eq!(lane()["status"], "done");
     let after = calls();
-    let close = after.iter().position(|l| l == "close --item KEN-H");
+    let close = after
+        .iter()
+        .position(|l| l == "close --item KEN-H --preserve-branch");
     let absent = closed["intent"]["observation"]["host_close"]
         .as_str()
         .is_some_and(|line| line.starts_with("closed=absent "));
@@ -11274,7 +11285,14 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
         answer(&|answers| {
             answers["wait --item KEN-H"] =
                 json!({"exit": 1, "stderr": "lane-host-ssh: wait-failed item=KEN-H\n"});
-            answers["close --item KEN-H"] = json!({"stdout": "kept=none\n"});
+            let capabilities = answers["capabilities"]["stdout"]
+                .as_str()
+                .unwrap()
+                .trim_end();
+            answers["capabilities"]["stdout"] =
+                json!(format!("{capabilities}\tpreserve-branch=verb\n"));
+            answers["close --item KEN-H --preserve-branch"] =
+                json!({"stdout": "preserved=absent\nkept=none\n"});
             answers["list"] = json!({ "stdout": list });
         });
         for (n, (on, with_account, create)) in launches.iter().enumerate() {
@@ -11316,14 +11334,20 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
                 .runner
                 .op_fleet(&json!({"op": "close-lane", "item": "KEN-H"})),
         );
-        let provider_closed = world.calls()[calls..]
+        let provider_calls = world.calls();
+        let provider_closes: Vec<_> = provider_calls[calls..]
             .iter()
-            .any(|c| c.ends_with(" close --item KEN-H"));
+            .filter(|c| c.contains(" close --item KEN-H"))
+            .collect();
         match ends {
             Ends::Unread | Ends::ReadGone => {
                 assert_eq!(closed["result"]["word"], "closed", "{case}: {closed}");
                 assert_eq!(world.runner.fleet()["lanes"][0]["status"], "done", "{case}");
-                assert!(provider_closed, "{case}: {:?}", world.calls());
+                assert_eq!(provider_closes.len(), 1, "{case}: {provider_calls:?}");
+                assert!(
+                    provider_closes[0].ends_with(" close --item KEN-H --preserve-branch"),
+                    "{case}: {provider_calls:?}"
+                );
             }
             Ends::Refused => {
                 assert_eq!(
@@ -11335,7 +11359,7 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
                     "stopped",
                     "{case}"
                 );
-                assert!(!provider_closed, "{case}: {:?}", world.calls());
+                assert!(provider_closes.is_empty(), "{case}: {provider_calls:?}");
             }
         }
     }

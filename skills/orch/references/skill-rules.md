@@ -408,6 +408,16 @@ The overseer's side:
 
 After the workflow confirms successful item close-out and sends any final notice, the lane follows [watch-delivery.md § Lane mailbox monitor](watch-delivery.md#lane-mailbox-monitor) before its final return. A turn ending to wait for more item work still follows [§ Lane mail](#lane-mail).
 
+### Preserve the branch before retirement
+
+When a ruling ends the lane's work without a landing, bind `[ITEM_KEY]` and `[WORKTREE_PATH]` to the lane's item and own worktree. From that worktree, preserve the item branch:
+
+```bash
+.agents/skills/orch/scripts/orch-runtime op --item [ITEM_KEY] --request-json '{"op":"record-push","mode":"branch","preserve":true,"worktree":"[WORKTREE_PATH]"}'
+```
+
+On success the item's `push_attempt` records the confirmed origin head. On refusal, report the cause and leave the sandbox for the overseer's close. A lane turning back to wait for a ruling follows [§ Lane mail](#lane-mail).
+
 ### Question tools
 
 Every lane command the runtime's launch builds carries the words below for its harness. They take the question tool away (agent-runtime's `Harness::question_off_words`).

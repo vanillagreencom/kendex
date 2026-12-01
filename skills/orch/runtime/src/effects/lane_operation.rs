@@ -542,11 +542,12 @@ impl<'a> LaneOperation<'a> {
             && intent.observation.as_ref().is_some_and(|prior| {
                 prior.get("validate").and_then(Value::as_str) == Some("stop-failed")
             });
+        let members = LaneMembers::of(run.engine.path, intent)?;
         let mut operation = LaneOperation {
             run,
             engine,
             lane: LaneObligations::of(recorded.unwrap_or_default()),
-            lane_since: LaneMembers::of(run.engine.path, intent)?.lane_since,
+            lane_since: members.lane_since,
             while_owner: intent.owner.clone(),
         };
         if owed {
@@ -914,16 +915,31 @@ impl<'a> LaneOperation<'a> {
         &mut self,
         lane: &Lane,
         merged: bool,
+        landed: bool,
     ) -> Result<std::result::Result<crate::watch::hosted::HostClosed, crate::watch::hosted::Asked>>
     {
-        let _signalled = self.engine.signal()?;
+        use crate::watch::hosted;
         let scripts = crate::watch::overseer::scripts_dir(&self.run.settings.roots.project);
-        Ok(crate::watch::hosted::close(
-            &scripts,
-            crate::watch::hosted::host_of(lane),
-            &lane.item,
-            merged,
-        ))
+        let host = hosted::host_of(lane);
+        // The close effect reaches this point only after its harness-end
+        // proof. A still-running fleet row can be the exit it just judged.
+        // A landed close-out for this attempt takes ordinary removal.
+        // Other closes check this checkout's tip under provider ownership.
+        let preserve = if !landed
+            && !lane.read_only
+            && matches!(
+                lane.status,
+                crate::state::LaneStatus::Running | crate::state::LaneStatus::Stopped
+            ) {
+            match super::close::preserve_host_branch(&scripts, host, lane) {
+                Ok(preserve) => preserve,
+                Err(cause) => return Ok(Err(hosted::Asked::Failed(cause))),
+            }
+        } else {
+            false
+        };
+        let _signalled = self.engine.signal()?;
+        Ok(hosted::close(&scripts, host, &lane.item, merged, preserve))
     }
 
     /// The provider's stop of a hosted lane's harness (its `stop --item

@@ -29,7 +29,8 @@ LANE_MAIL = "/.agents/skills/mailbox/scripts/lane-mail"
 # `capabilities` verb; the runtime guesses no line for a provider that fails it.
 CAPABILITIES = "\t".join(("kind=ssh", "launch=ssh", "channel=mailbox", "files=verb", "status=verb", "stop=verb",
                           "relaunch=resume", "park=none", "accounts=none", "pool=plan", "land=lane", "pane=local",
-                          "peer-mail=verb", "validate=verb", "session-rows=verb", "worktree-status=verb"))
+                          "peer-mail=verb", "validate=verb", "session-rows=verb", "worktree-status=verb",
+                          "preserve-branch=verb"))
 
 
 def notice(key, **values):
@@ -571,13 +572,14 @@ def claude_state(current, snapshot):
     return {**current, **snapshot, "projects": projects}
 
 
-def worktree(row, *args, preliminary=False):
+def worktree(row, *args, preliminary=False, accept=(), capture_error=False):
     """Keep path resolution and ownership in the installed worktree command."""
     command = 'cd -- "$1"; shift; exec .agents/skills/worktree/scripts/worktree "$@"'
     if preliminary:
         command = 'export WORKTREE_SETUP_CMD=\n' + command
-    return remote(row, command,
-                  row["clone"], *args, accept=(75, REUSE_UNREBASED) if args[0] == "create" else ())
+    return remote(row, command, row["clone"], *args,
+                  accept=(75, REUSE_UNREBASED) if args[0] == "create" else accept,
+                  capture_error=capture_error)
 
 
 # The worktree command's exit for a reuse that handed the tree back, set up, on
@@ -1672,6 +1674,11 @@ and no workflow state outside it means no archive and no kept line. Archives con
 follow symlinks, so linked records remain in the archive after their target is gone.
 close --merged, the caller's word that the item's pull request merged, is
 accepted and changes nothing: a static host keeps the whole archive.
+close --preserve-branch proves the retained checkout's tip reaches the origin
+default branch or publishes its item branch before removal. It emits
+preserved=SHA, preserved=absent, or the close's closed=absent answer. A retry
+settles any held mailbox before the item marker leaves, including after
+checkout removal.
 Each remote step's stderr arrives whole when the step ends. A step that fails
 ends the call's stderr with remote-failed target=TARGET exit=N cause=REFUSAL
 fix=REPAIR below the step's report, so the runtime, which records the last line
@@ -1745,6 +1752,7 @@ capabilities prints the static ssh host kind's one capability line
             action.add_argument("--session-rows", action="store_true")
         if verb == "close":
             action.add_argument("--merged", action="store_true")
+            action.add_argument("--preserve-branch", action="store_true")
     for verb in ("stop", "status"):
         stopping = sub.add_parser(verb)
         stopping.add_argument("--item", required=True)
@@ -1932,9 +1940,32 @@ exec "$1/.agents/skills/orch/scripts/sync-base" "$1" >&2''', row["clone"], path,
         # The archive asks the clone's orch runtime for the item's state.
         runtimes(row)
         result = remote(row, 'if test -e "$1" || test -L "$1"; then printf present; else printf absent; fi', path)
+        keep_branch = args.preserve_branch
+        if args.preserve_branch:
+            if result.stdout == b"present":
+                preserved = worktree(row, "merged", "--checkout", path, accept=(1, 2), capture_error=True)
+                if preserved.returncode == 0:
+                    keep_branch = False
+                else:
+                    preserved = remote(row, '''cd -- "$1"
+request=$(jq -cn --arg worktree "$2" '{op:"record-push",mode:"branch",preserve:true,worktree:$worktree}')
+if answer=$(ORCH_STATE_DIR="$2/tmp" "$1$4" op --item "$3" --request-json "$request"); then
+  printf '%s\\n' "$answer" | jq -er '.result.head | strings | select(test("^([0-9a-f]{40}|[0-9a-f]{64})$"))'
+else
+  printf '%s\\n' "$answer" >&2
+  exit 1
+fi''', row["clone"], path, args.item, ORCH_RUNTIME, accept=None, capture_error=True)
+                if preserved.returncode:
+                    step_failed("close-preserve-branch-failed", preserved.stderr,
+                                "repair the branch push on the host and retry close", item=args.item)
+                    notice("close-refused", path=path)
+                    raise SystemExit(3)
+                print("preserved=" + preserved.stdout.decode().strip())
+            else:
+                print("preserved=absent")
         archive_tmp(row, args.item, path)
-        if result.stdout == b"present":
-            worktree(row, "remove", args.item)
+        keep = ["--keep-branch"] if keep_branch else []
+        worktree(row, "remove", "--recover-mail", args.item, *keep, path)
         remote(row, 'rm -f -- "$1/.git/lane-host-item" "$1$2"', row["clone"], IDENTITY_FILE)
 
 

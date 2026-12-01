@@ -55,6 +55,7 @@ Each key, its values, and what the runtime does with it:
 - `land`: `lane`, `handoff`. The `pr-watch` `disarmed` rule in [oversee-events.md](../references/oversee-events.md).
 - `peer-mail`: optional, `verb` only. It selects `peer-append` for a hosted peer send or ask. A valid line with `files=verb` and no `peer-mail` selects legacy `append`.
 - `validate`: optional, `verb` only. `verb`: the provider serves `validate`. `validate entry --host` refuses `host-validate-undeclared` for a host whose line names no `validate`.
+- `preserve-branch`: optional, `verb` only. Its `close` accepts `--preserve-branch` for writing lanes whose harness ended.
 - `session-rows`: optional, `verb` only. It selects `cat --session-rows` when the runtime reads a lane's session rows.
 - `worktree-status`: optional, `verb` only. It selects `status --worktree` when the runtime needs to prove the root of a running lane.
 
@@ -139,7 +140,7 @@ Each verb, its arguments, and its answer:
   - Exit `4` with `stop-worktree-removed item=ID` on stderr is an item whose own close-out removed its worktree.
   - Exit `75` with `stop-unowned item=ID` is an item whose sandbox the host does not hold for the lane.
   - Never type a shell command into the lane's session.
-- `close --item ID [--merged]`.
+- `close --item ID [--merged] [--preserve-branch]`.
   - Ends the item's sandbox and removes its worktree.
   - Exit `0` is the provider's word that the sandbox ends, even where its teardown has yet to show in `list`. The close asks no `list` after it.
   - Exit `0` with `kept=PATH` on stdout names the archive of the lane's records the provider kept; no `kept=` line reads as `kept=none`.
@@ -147,6 +148,9 @@ Each verb, its arguments, and its answer:
   - Exit `3` with `close-refused path=PATH` on stderr or stdout refuses and keeps the checkout at `PATH`.
   - On exit `3`, the close record and reply carry `host_close: refused`, the `path` from the first `close-refused path=` line (stderr before stdout, `unknown` without one), and the bounded stderr `cause` described above. The close stays unconfirmed.
   - `--merged` is the caller's word that the item's pull request merged; a provider may then keep less of the archive, and every provider accepts the flag.
+  - `--preserve-branch` asks the provider to prove the retained checkout's exact current tip reaches the origin default branch, or publish the item branch to origin with `record-push` in branch preservation mode. This proof and teardown use the same ownership lock. The shipped SSH provider declares this capability.
+  - On a preservation request, exit `0` confirms closure only with one of these stdout lines: `preserved=SHA` with a 40- or 64-digit hexadecimal object ID, `preserved=absent` if the worktree was already absent, or `closed=absent item=ID` if the provider held no sandbox for the item. An exit `0` without that receipt leaves the close unconfirmed.
+  - On a preservation refusal, exit `3` before removing the worktree or releasing its disk. If mailbox settlement fails after Git removes the worktree, the SSH provider keeps its item marker, reports the held mailbox, and retries settlement on the next close before reporting success.
 - `stop-sandbox --item ID` or `stop-sandbox --check --item ID`.
   - Stops the sandbox's compute and keeps its disk whole: worktree, harness session store, mailbox and `tmp`.
   - Print exactly `sandbox-stopped item=ID`.

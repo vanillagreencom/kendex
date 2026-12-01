@@ -94,6 +94,30 @@ fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
     agent_runtime::Error::refused(key, fields).into()
 }
 
+/// Require the provider to preserve under its disk lock. Its sandbox list
+/// is the only legacy proof of absence. Cached Git refs prove no current
+/// publication, and a failed read proves no absence.
+pub(super) fn preserve_host_branch(
+    scripts: &Path,
+    host: &str,
+    lane: &Lane,
+) -> std::result::Result<bool, String> {
+    if hosted::capabilities(scripts, host)?.preserve_branch {
+        return Ok(true);
+    }
+    match hosted::lists_item(scripts, host, &lane.item) {
+        Ok(None) => Ok(false),
+        Ok(Some(state)) => Err(format!(
+            "host-preserve-branch-unsupported item={} sandbox={state}",
+            lane.item
+        )),
+        Err(cause) => Err(format!(
+            "host-preserve-branch-unread item={} cause={cause}",
+            lane.item
+        )),
+    }
+}
+
 /// What a close reads in its provider's stop answer: the count of processes
 /// signalled; a stop skipped with its cause; or the refusal's key and
 /// fields, which a close before its transition refuses with and a close's

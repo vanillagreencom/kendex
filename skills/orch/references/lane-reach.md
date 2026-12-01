@@ -167,6 +167,14 @@ The close stops a hosted lane's harness through its provider. An exited lane nee
 
 The close ends the harness, the detached turn its `wake` names and, on every mode but `keep-sandbox`, the validation runs of its local worktree. On the tracker's terminal verdict it archives and removes the item's files. It closes a hosted lane's sandbox, releases the window, releases or keeps the worktree, and moves the record. Nothing else is typed into the pane.
 
+A hosted full close with a landing recorded for the current attempt takes the provider's ordinary removal, including when the watch closes an exited lane. The provider's merged archive flag still requires the tracker to complete the item. A cycle from an earlier attempt cannot qualify that close.
+
+For other full closes of writing lanes recorded as `running` or `stopped` whose harness ended, a provider that declares `preserve-branch` proves the retained tip reaches the origin default branch or publishes its item branch before releasing the disk. A push refusal keeps the disk and lane place. For those same lane states, a provider without the capability must confirm absence through its sandbox list. Retry after the provider can preserve the branch or confirm absence. This close does not require relaunch admission.
+
+A `parked` lane takes the provider's normal close. The park transition checks publication before recording that state.
+
+An SSH close also waits for the worktree owner to settle its mailbox. If Git removed the checkout and the mailbox join failed, the provider keeps the ownership marker and reports the held mailbox. Repair the mailbox as the refusal names, then retry close to settle the held entries.
+
 A full close of an ended item also releases the item's origin branches. The item ended where its tracker's verdict is terminal, or where the record or the close's `delivery` names its landing.
 
 - An item's branch carries its key, in any case, bounded by `/`, `-` or the name's ends.

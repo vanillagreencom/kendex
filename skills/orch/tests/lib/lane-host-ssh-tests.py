@@ -258,7 +258,7 @@ remove)
   if [[ -n "${SSH_TEST_CLOSE_STDOUT:-}" ]]; then
     printf 'before-delete:%s\\n' "$(cat -- "$SSH_TEST_CLOSE_STDOUT")" >> "$SSH_TEST_LOG"
   fi
-  git worktree remove --force "$path"
+  if [[ -d "$path" ]]; then git worktree remove --force "$path"; fi
   rm -f -- "$path.item"
   # SSH_TEST_WORKTREE_MAIL_KEPT=DIR answers as the real remove does when a
   # lane mailbox cannot join the main checkout's: the tree removed, the
@@ -1767,7 +1767,8 @@ sys.exit(subprocess.run([os.environ["REAL_BASH"], "-c", words[-1]],
             ('groups.setdefault(row["target"], []).append(request)',
              'groups.setdefault(str(len(groups)), []).append(request)', "", 0),
             ('remote(inventory[group[0]["item"]], script,', 'remote(rows[0], script,', "", 0),
-            ('accept=None, capture_error=True)', 'accept=(), capture_error=True)', "lane.example", 255),
+            ('*(r["path"] for r in group),\n                        accept=None',
+             '*(r["path"] for r in group),\n                        accept=()', "lane.example", 255),
         )
         for rule, replacement, target, failure in controls:
             with self.subTest(control=rule), tempfile.TemporaryDirectory() as control:
@@ -3468,14 +3469,36 @@ WORKTREE_SETUP_CMD = 'mkdir -p tmp; SECRET=; if test -f .env.local; then . ./.en
         self.assertEqual((Path(self.row["clone"]) / ".env.local").read_bytes(), before)
 
     def test_close_after_lane_removes_worktree(self):
-        self.assertEqual(self.create().returncode, 0)
-        subprocess.run([self.env["REAL_GIT"], "-C", self.row["clone"], "worktree", "remove", self.row["clone"] + "-worktree"], check=True)
-        dirty = Path(self.row["clone"]) / "untracked"
+        self.real_worktree_source(".env.local .agents")
+        self.row["clone"] = str(self.root / "production")
+        self.inventory.write_text(json.dumps([self.row]))
+        made = self.create()
+        self.assertEqual(made.returncode, 0, made.stderr)
+        clone = Path(self.row["clone"])
+        self.git(clone, "worktree", "remove", self.fields(made.stdout)["path"])
+        dirty = clone / "untracked"
         dirty.write_text("keep")
         self.assertEqual(self.call("close", "--item", "TEST-1").returncode, 3)
         self.assertEqual(dirty.read_text(), "keep")
         dirty.unlink()
-        self.assertEqual(self.call("close", "--item", "TEST-1").returncode, 0)
+
+        # An older remove could drop the checkout before joining its held
+        # mailbox. An ordinary close still settles that item's legacy hold.
+        mail = clone / "tmp/lane-mail"
+        held = mail / ".TEST-1.ABCDEF" / "TEST-1"
+        other = mail / ".OTHER-1.ABCDEF" / "OTHER-1"
+        notice = b'{"kind":"notice","text":"held during removal"}\n'
+        for box in (held, other):
+            box.mkdir(parents=True)
+            (box / "to-overseer.jsonl").write_bytes(notice)
+        destination = mail / "TEST-1"
+        destination.mkdir()
+
+        closed = self.call("close", "--item", "TEST-1")
+        self.assertEqual(closed.returncode, 0, closed.stderr)
+        self.assertEqual((destination / "to-overseer.jsonl").read_bytes(), notice)
+        self.assertFalse(held.parent.exists())
+        self.assertEqual((other / "to-overseer.jsonl").read_bytes(), notice)
         self.assertEqual(self.call("list").stdout, b"owner/repo/TEST-1\tavailable\t-\tlane.example\n")
 
     def test_a_clone_holding_nothing_of_the_item_answers_each_verb_empty(self):

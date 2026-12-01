@@ -459,11 +459,12 @@ EOF
 print_remove_help() {
   worktree_message help remove
   cat <<'EOF'
-Usage: worktree remove [ID|/path]
+Usage: worktree remove [ID|/path] [--keep-branch] [--recover-mail ITEM]
 
 Remove a worktree and delete its local branch when it is safely merged.
 Accepts an issue ID (resolved under the configured worktree base dir, falling
 back to the worktree registered for the issue branch) or a direct path.
+--keep-branch removes the checkout while retaining its local branch.
 
 Failure semantics:
   remove deletes the worktree before deleting the local branch. Configured
@@ -519,6 +520,11 @@ Lane mailboxes:
   worktree-lane-mail-move-failed with nothing removed;
   one that cannot join the main checkout's is kept beside it, named by
   worktree-lane-mail-kept, and the exit is non-zero. cleanup does the same.
+  --recover-mail ITEM binds held mailboxes to the stopped item's removal.
+  Run the same command under the provider's ownership lock after fixing the
+  mailbox named in the refusal. It retries the join even after the checkout is
+  gone and leaves already joined lines in place. An unsettled mailbox still
+  exits non-zero with its location.
 EOF
   print_squash_follow_up_help
 }
@@ -668,9 +674,16 @@ print_push_help() {
   worktree_message help push
   cat <<'EOF'
 Usage: worktree push [ID|/path] [--set-upstream|-u] [--no-rebase]
+       worktree push [ID|/path] --preserve-head
        worktree push [ID|/path] --publish-candidate HEAD_OID BASE_OID [-u]
        worktree push [ID|/path] --prepare-base [--message-file FILE]
        worktree push [ID|/path] --to-base BASE_OID
+
+Branch preservation: --preserve-head publishes the exact checked-out item
+commit to the same branch on origin without rebasing or changing tracking.
+An existing rewrite authorization permits a non-fast-forward update only
+under its exact saved remote lease. Without that authorization Git requires
+a fast-forward or an absent branch. This form takes no other push options.
 
 Candidate publication: --publish-candidate takes complete commit identities.
 HEAD_OID must be the current head of a materialized non-default item branch.
@@ -858,6 +871,7 @@ to a new variable in .env.local stays shell-local unless exported.
 Options:
   -u, --set-upstream    Set upstream tracking branch
   --no-rebase           Skip auto-rebase
+  --preserve-head       Publish the existing item head with its recorded lease
 
 Any other flag is a usage error (exit 1), so a typo cannot quietly become a
 default-behavior push. The ID or path may appear before or after the flags,
@@ -1061,6 +1075,7 @@ Usage: worktree path <ID>
        worktree path --checkout-fallback <ID>
        worktree exists <ID>
        worktree merged <ID>
+       worktree merged --checkout <path>
 
 path prints the worktree path derived for an issue ID (the configured base
 dir, falling back to the worktree registered for the issue branch). exists
@@ -1087,6 +1102,12 @@ name their reason on stderr as worktree-unmerged or
 worktree-merge-unverified. merged keeps an unanswerable lookup as its own
 exit 2 rather than folding it into exit 1, so a caller that must decide
 before it asks for a tree can tell the two apart.
+
+merged --checkout verifies the exact tip of a registered item checkout
+against the freshly fetched origin default branch. It writes the verified
+checkout tip on success. A lookup without positive ancestry proof exits 1.
+An unread or unowned checkout exits 2. The SSH provider runs this check
+under its ownership lock before removing the checkout.
 
 create --reuse asks the same question before its rebase and skips the rebase
 on a merged branch; create --restack and create --replay refuse there

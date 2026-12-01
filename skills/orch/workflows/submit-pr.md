@@ -572,7 +572,7 @@ The gate reads only GitHub-native review state, from any reviewer, human or bot.
    .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/post-pr-stop-[ISSUE_ID].md
    ```
 
-   The cap is the overseer's ruling point.
+   The cap is the overseer's ruling point. Follow § 7's retirement route only once the ruling ends the lane's work.
 
    - No wait restarts past it until the overseer has appended one `ruling` row for the item through `orch-runtime state log append --fleet [RULING_FILE]` ([oversee-events.md § Judgement rules](../references/oversee-events.md#judgement-rules)).
    - The overseer judges with the reply's `attempts` and `limit`. When the ruling authorizes another wait, the overseer runs `orch-runtime state head-budget reset --item [ISSUE_ID] --kind review-wait` before the next take.
@@ -861,3 +861,5 @@ On a pull request § 2 step 5 armed, [merge-pr.md](merge-pr.md) keeps only the q
 ## 7. Return
 
 **Managed**: return to the parent workflow's next section with the § 6.1 gate results: `MERGE_READY`, the § 4 gate mode and status, the unresolved thread count and the § 5 CI verdict. **Standalone**: return `.post_pr_stop` where one stands; otherwise the session is complete.
+
+A managed lane's caller owns retirement after a review cap. A standalone lane that the review-cap ruling retires follows [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement) with `[ISSUE_ID]` and `[WORKTREE_PATH]` before its final return.
