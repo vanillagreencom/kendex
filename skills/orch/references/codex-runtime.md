@@ -75,7 +75,7 @@ Where an execpolicy rule refuses top-level `git rebase`, no user authorization o
 
 ## Confinement
 
-On Linux a local Codex lane runs inside agent-runtime's `bwrap` wrapper, except on a seat whose links lead outside its grants (`linked-seat`); on any other host it runs unconfined ([agent-runtime SKILL.md § Confinement](../../agent-runtime/SKILL.md#confinement)).
+On Linux a local Codex lane runs inside agent-runtime's `bwrap` wrapper. A seat whose links lead outside its grants reports `linked-seat`. [Fleet lanes](settings.md#fleet-lanes) describes which local launches refuse.
 
 A confined lane's `$CODEX_HOME/rules/` is read-only (agent-runtime `harness.rs` `Harness::home_writes`). An approval answer that saves a rule makes Codex append to `rules/default.rules`, and the read-only folder refuses that save. The warning and its result depend on the prompt.
 

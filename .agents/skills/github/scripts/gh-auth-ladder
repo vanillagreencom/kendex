@@ -19,6 +19,8 @@
 #       [keyring=CLASS] bot-token=CLASS`, each source tried with the class
 #       of its failure: absent, expired, refused or unreadable, keyring only
 #       where it was asked; 3 usage.
+#       Confined local lanes probe the managed dispatcher and print empty
+#       token assignments. Later gh calls read the current Fleet export.
 #   gh-auth-ladder --help
 set -euo pipefail
 

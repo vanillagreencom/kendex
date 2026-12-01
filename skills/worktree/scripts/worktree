@@ -241,16 +241,16 @@ git_stored_history() {
 
 # Binds origin's one push destination, which every read of an origin item
 # branch and its deletion reach: ORIGIN_PUSH_URL is that destination after
-# Git's URL rewrites, and ORIGIN_PUSH_ENDPOINT an alias mapped to it. Fails
+# Git's URL rewrites, and ORIGIN_PUSH_ENDPOINT a temporary remote. Fails
 # where origin has no single push destination or the alias misses it.
 bind_origin_push() { # WT
   local wt="$1" resolved=""
-  ORIGIN_PUSH_ENDPOINT="kendex-worktree-prune:$$"
-  # get-url returns the destination after Git's URL rewrites. Map an alias
-  # for discovery so Git never applies a second rewrite to that destination.
+  ORIGIN_PUSH_ENDPOINT="kendex-worktree-prune-$$"
+  # Keep the endpoint named so the managed Git helper can select its
+  # transport. The URL alias prevents a second rewrite of the destination.
   ORIGIN_PUSH_URL="$(git_with_bounded_github_https_auth -C "$wt" remote get-url --push --all origin)" &&
     [[ -n "$ORIGIN_PUSH_URL" && "$ORIGIN_PUSH_URL" != *$'\n'* ]] &&
-    resolved="$(git -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" ls-remote --get-url -- "$ORIGIN_PUSH_ENDPOINT")" &&
+    resolved="$(origin_push_git "$wt" ls-remote --get-url -- "$ORIGIN_PUSH_ENDPOINT")" &&
     [[ "$resolved" == "$ORIGIN_PUSH_URL" ]]
 }
 
@@ -259,7 +259,9 @@ bind_origin_push() { # WT
 origin_push_git() { # WT GIT-ARG...
   local wt="$1"
   shift
-  git_with_bounded_github_https_auth -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" "$@"
+  git_with_bounded_github_https_auth -C "$wt" \
+    -c "remote.$ORIGIN_PUSH_ENDPOINT.url=$ORIGIN_PUSH_ENDPOINT:" \
+    -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT:" "$@"
 }
 
 # The refs the bound push destination advertises for PATTERN...: one

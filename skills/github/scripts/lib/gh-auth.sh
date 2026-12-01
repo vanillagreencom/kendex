@@ -124,6 +124,8 @@ _kendex_github_validate_token() { # SECONDS STDOUT_FILE STDERR_FILE
 # any other failure takes CATEGORY. pr-view reports both.
 _kendex_github_record_auth_failure() { # SOURCE STATUS CATEGORY
   local failure="$3"
+  # Keep the existing auth error categories read by the GitHub commands.
+  [[ "$failure" != rate_limited ]] || failure=unknown
   [[ "$2" -ne 124 ]] || failure=timeout
   KENDEX_GITHUB_AUTH_SOURCE="$1"
   KENDEX_GITHUB_AUTH_FAILURE="$failure"
@@ -138,15 +140,16 @@ _kendex_github_record_auth_failure() { # SOURCE STATUS CATEGORY
 #
 # _KENDEX_GITHUB_API_FAILURE takes the category of the status: 401
 # rejected_credential, 403 permission_refusal, 5xx server_failure, anything
-# else, no status line included, unknown. A rate-limited 403 is unknown: the
-# credential is valid and only throttled. GitHub's rate-limit documentation
+# else, no status line included, unknown. A throttle has its own category
+# because it does not judge the credential. GitHub's rate-limit documentation
 # marks the primary limit by `x-ratelimit-remaining: 0`, and a secondary limit
 # by a `retry-after` header when present, else by an error message naming it.
-_kendex_github_api_probe() { # SECONDS STDOUT_FILE STDERR_FILE ENDPOINT QUERY
+_kendex_github_api_probe() { # SECONDS STDOUT_FILE STDERR_FILE ENDPOINT QUERY [CLIENT]
   local raw status=0 line head_bytes=0 code="" limited=0
   _KENDEX_GITHUB_API_FAILURE=unknown
+  _KENDEX_GITHUB_API_HTTP_STATUS=""
   raw="$(mktemp)" || return 1
-  kendex_github_run_bounded_capture "$1" "$raw" "$3" gh api "$4" --include --jq "$5" || status=$?
+  kendex_github_run_bounded_capture "$1" "$raw" "$3" "${6:-gh}" api "$4" --include --jq "$5" || status=$?
   # ${#line} counts bytes for the body's offset only in the C locale; set
   # after gh runs, so gh keeps the caller's locale.
   local LC_ALL=C
@@ -172,13 +175,61 @@ _kendex_github_api_probe() { # SECONDS STDOUT_FILE STDERR_FILE ENDPOINT QUERY
     limited=1
   fi
   rm -f -- "$raw"
+  _KENDEX_GITHUB_API_HTTP_STATUS="$code"
   case "$code" in
     401) _KENDEX_GITHUB_API_FAILURE=rejected_credential ;;
-    403) [[ "$limited" -eq 1 ]] || _KENDEX_GITHUB_API_FAILURE=permission_refusal ;;
+    403)
+      if [[ "$limited" -eq 1 ]]; then
+        _KENDEX_GITHUB_API_FAILURE=rate_limited
+      else
+        _KENDEX_GITHUB_API_FAILURE=permission_refusal
+      fi ;;
+    429) _KENDEX_GITHUB_API_FAILURE=rate_limited ;;
     5[0-9][0-9]) _KENDEX_GITHUB_API_FAILURE=server_failure ;;
   esac
+  [[ "$status" != 124 ]] || _KENDEX_GITHUB_API_FAILURE=timeout
   return "$status"
 }
+
+# orch's protected launcher consumes this record and compares the assignment.
+# Project no response text besides the typed fields in a successful list.
+kendex_github_lane_probe_record() ( # DISPATCHER
+  local scratch category=probe_unavailable diagnostic
+  if scratch="$(mktemp -d)"; then
+    trap 'rm -rf -- "$scratch"' EXIT
+    # Launch probes can run before the lane has any owned config backing.
+    if ! command -v jq >/dev/null || ! mkdir "$scratch/config"; then
+      printf '{"status":"probe_unavailable"}\n'
+      return 1
+    fi
+    export ORCH_LANE_GH_CONFIG_DIR="$scratch/config"
+    if _kendex_github_api_probe 10 "$scratch/body" "$scratch/diagnostic" 'installation/repositories?per_page=2' '.' "$1"; then
+      if [[ "$_KENDEX_GITHUB_API_HTTP_STATUS" == 200 ]] && jq -ecs '
+        select(length == 1) | .[0]
+        | select((.total_count | type) == "number" and (.repositories | type) == "array")
+        | select(.total_count >= 0 and .total_count == (.total_count | floor))
+        | {status:"ok", total_count, repositories: [.repositories[].full_name]}
+        | select(all(.repositories[]; type == "string" and test("^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")))
+      ' "$scratch/body" 2>/dev/null; then
+        return 0
+      fi
+      category=malformed_response
+    else
+      category="$_KENDEX_GITHUB_API_FAILURE"
+      if [[ "$category" == unknown && -z "$_KENDEX_GITHUB_API_HTTP_STATUS" && -f "$scratch/diagnostic" ]]; then
+        diagnostic="$(<"$scratch/diagnostic")"
+        case "$diagnostic" in
+          'github-lane-auth: refused=token-path-missing'|'github-lane-auth: refused=token-unreadable') category=token_unreadable ;;
+          'github-lane-auth: refused=expected-installation-token') category=malformed_token ;;
+          'github-lane-auth: refused='*) category=probe_unavailable ;;
+          *) category=transport_failure ;;
+        esac
+      fi
+    fi
+  fi
+  printf '{"status":"%s"}\n' "$category"
+  return 1
+)
 
 # gh's answer to an installation token on an endpoint only a user reaches.
 _kendex_github_is_integration_refusal() { # GH_OUTPUT

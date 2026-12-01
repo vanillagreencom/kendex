@@ -227,7 +227,11 @@ The keys' rules, in the table's order:
 - `SECOND_OPINION_MODELS`: a confined lane's grants bind each listed harness's accounts.
 - `ORCH_MODEL_RECOVERY_LIMIT`: the recovery that would reach it is refused and logged.
 
-A local lane on Linux runs confined, except a Copilot CLI lane and a Codex lane whose home holds a link leading outside its grants, named `linked-seat` in its launch record and in `orch-runtime ready`. Every lane on macOS runs unconfined.
+Local lanes require Linux confinement. Launch refuses an unconfined route, including local Copilot CLI, a Codex seat whose links lead outside its grants (`linked-seat`), and local macOS. Use an enrolled confined Linux lane or a hosted lane for the item.
+
+For a local GitHub lane, the host renewer publishes the assigned repository's Fleet App token at `$XDG_RUNTIME_DIR/fleet-worker/<owner>/<repo>/token`. The launcher mounts that repository's directory read-only. The host needs Git 2.46 or newer for public GitHub operations. Recovery reads [GitHub troubleshooting](../../github/SKILL.md#confined-local-lanes).
+
+After refreshing kendex, close and relaunch existing local lanes to replace their launch credentials and grants. A routine Fleet token rotation reaches an already confined lane through its mounted directory.
 
 ## Accounts
 
