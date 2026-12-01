@@ -620,6 +620,42 @@ class OwnerAsksContract(unittest.TestCase):
                 self.assertEqual(record["key"], key)
                 self.assertNotIn(secret, lines[0])
 
+    def test_mailbox_deadline_names_the_last_complete_phase(self):
+        session = self.owner.session
+        session.deadline = 114.0
+        sources = owner_asks.Sources(session, {})
+        target = owner_asks.watch.Destination("ssh:control", "control", "overseer")
+        marker = b"owner-asks: phase="
+        observed = b""
+        expected = {}
+        caller = threading.get_ident()
+        for phase, label in [("ssh-start", "SSH session startup"), ("login-shell", "sudo and the login shell"),
+                             ("package-start", "mailbox reader startup"), ("mailbox-read", "mailbox read")]:
+            with self.subTest(phase=phase):
+                if phase != "ssh-start":
+                    observed += marker + phase.encode() + b"\n"
+                # A deadline can cut stderr off before the next marker's LF.
+                partial = observed + marker + b"mailbox-read"
+                def expire(argv, *, input, text, stdout, stderr, timeout):
+                    stderr.write(partial.decode())
+                    stderr.flush()
+                    raise subprocess.TimeoutExpired(argv, timeout)
+
+                # Both threads read one monotonic clock. Give the launcher
+                # and observer their readings independently of scheduling.
+                launch_times = iter((100.0, 100.0, 100.0, 104.0))
+                marker_times = iter((101.0, 102.0, 103.0))
+                with patch.object(owner_asks, "time") as clock:
+                    clock.monotonic.side_effect = lambda: next(launch_times if threading.get_ident() == caller else marker_times)
+                    with patch.object(owner_asks.subprocess, "run", side_effect=expire), self.assertRaises(owner_asks.Unavailable) as raised:
+                        sources.mailboxes(target, [str(self.home)])
+                failure = raised.exception.diagnostic
+                self.assertEqual(failure["phase"], phase)
+                self.assertEqual(failure["elapsed_seconds"], {**expected, phase: 4.0 - len(expected)})
+                # The VGS page displays the unavailable cause returned by the CLI.
+                self.assertIn(label, str(raised.exception))
+                expected[phase] = 1.0
+
     def test_reads_run_caller_code_as_the_destination_account(self):
         session = self.owner.session
         session.env["JARVIS_BASH"] = BASH
@@ -643,7 +679,8 @@ class OwnerAsksContract(unittest.TestCase):
                 sources = owner_asks.Sources(session, dict(settings, JARVIS_MAIN_HOST=""))
                 target = next(target for target in owner_asks.watch.destinations(sources.settings)
                               if target.key == destination)
-                with patch.object(owner_asks.watch, "run", side_effect=answer) as transport:
+                module, method = (owner_asks, "timed_mailbox_read") if host else (owner_asks.watch, "run")
+                with patch.object(module, method, side_effect=answer) as transport:
                     self.assertEqual([record["root"] for record in sources.mailboxes(target, [root])], [root])
                 # The read reaches one account in one call and runs the
                 # caller's lane-mail, never the one installed in the checkout.
@@ -652,7 +689,7 @@ class OwnerAsksContract(unittest.TestCase):
                 self.assertNotIn(str(installed), " ".join(argv))
                 if host:
                     self.assertEqual(argv[:2], ["ssh", host])
-                    self.assertEqual(argv[2].startswith("sudo -n -H -u overseer -- bash -l -c "), control)
+                    self.assertEqual("sudo -n -H -u overseer -- bash -l -c " in argv[2], control)
                     # The closure is the stream's last line, after the command's.
                     payload = call.kwargs["data"].rsplit("\n", 1)[1]
                     self.assertEqual(json.loads(payload)["files"]["mailbox/scripts/lane-mail"], caller)
@@ -706,15 +743,17 @@ class OwnerAsksContract(unittest.TestCase):
                 # A plain ssh login, the account a control host's reads took
                 # before they went through watch.host_args.
                 ("jarvis/scripts/lib/owner_asks.py",
-                 'result = watch.run(watch.host_args(target, "bash -s"), data=command + "\\n" + payload,',
-                 'result = watch.run(["ssh", target.host, "bash -s"], data=command + "\\n" + payload,',
+                 'argv = watch.host_args(target, read_marker("package-start") + "exec bash -s")',
+                 'argv = ["ssh", target.host, "bash -s"]',
                  "OwnerAsksContract.test_reads_run_caller_code_as_the_destination_account", "(destination='ssh:control')"),
                 # The command quoted through the host's login shell, the
                 # route a host read took before it went to bash -s.
                 ("jarvis/scripts/lib/owner_asks.py",
-                 'watch.host_args(target, "bash -s"), data=command + "\\n" + payload,',
-                 'watch.host_args(target, "bash -c " + shlex.quote(command)), data=payload,',
+                 'result = execute(argv, data=command + "\\n" + payload,',
+                 'result = execute(watch.host_args(target, "bash -c " + shlex.quote(command)), data=payload,',
                  "PublicOwnerAsks.test_remote_read_answers_alike_under_each_login_shell", "(login='fish')"),
+                ("jarvis/scripts/lib/owner_asks.py", 'phases.setdefault(phase, time.monotonic())', 'phases.setdefault("ssh-start", time.monotonic())',
+                 "OwnerAsksContract.test_mailbox_deadline_names_the_last_complete_phase", "(phase='mailbox-read')"),
                 # The checkout's installed lane-mail, the route a read took
                 # before Sources carried its own.
                 ("jarvis/scripts/lib/owner_asks.py", '"$BASH" "$mail" pending --item overseer',

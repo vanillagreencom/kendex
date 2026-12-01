@@ -10,8 +10,10 @@ import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from urllib.parse import urlsplit
@@ -41,6 +43,10 @@ PAGE_BYTES = 16 * 1024
 # Home. Leave room under the relay's configured-command capture bound.
 RENDER_BYTES = 48 * 1024
 RENDER_HEADER = "kendex-owner-asks-v1\n"
+# Stderr carries the phase boundaries so stdout remains the mailbox record stream.
+READ_PHASES = {"ssh-start": "the SSH session startup", "login-shell": "sudo and the login shell",
+               "package-start": "the mailbox reader startup", "mailbox-read": "the mailbox read"}
+READ_PHASE_PREFIX = "owner-asks: phase="
 VIEWS = ("active", "snoozed")
 PAGE_READING = ("revision", "observedAt", "activeCount", "snoozedCount")
 # A first page reuses the last complete collection younger than this, so
@@ -236,7 +242,67 @@ class Unavailable(ValueError):
 
 def source_failure(operation, destination, error):
     record = dict(watch.failure(operation, error).record, destination=destination)
+    if record["key"][1] == "timeout":
+        step = READ_PHASES.get(record.get("phase"), operation)
+        return Unavailable("The request reached its deadline during " + step + " at " + destination + ".", record)
     return Unavailable("The required " + operation + " evidence at " + destination + " could not be read.", record)
+
+
+def read_marker(phase):
+    return "echo " + shlex.quote(READ_PHASE_PREFIX + phase) + " >&2\n"
+
+
+def read_phase(line):
+    phase = line[len(READ_PHASE_PREFIX):]
+    return phase if line.startswith(READ_PHASE_PREFIX) and phase in READ_PHASES else None
+
+
+def timed_mailbox_read(argv, data, operation, timeout):
+    start = time.monotonic()
+    phases = {"ssh-start": start}
+    stopped = threading.Event()
+    with tempfile.TemporaryFile(mode="w+") as stderr:
+        # The regular file lets the observer finish even if an SSH helper still holds stderr.
+        def observe():
+            offset = 0
+            partial = b""
+            size = None
+            while True:
+                if size is None and stopped.wait(0.01):
+                    size = os.fstat(stderr.fileno()).st_size
+                if size is not None and offset == size:
+                    return
+                count = min(65536, size - offset) if size is not None else 65536
+                chunk = os.pread(stderr.fileno(), count, offset)
+                offset += len(chunk)
+                *lines, partial = (partial + chunk).split(b"\n")
+                for line in lines:
+                    phase = read_phase(line.decode(errors="replace"))
+                    if phase is not None and "mailbox-read" not in phases:
+                        phases.setdefault(phase, time.monotonic())
+
+        with ThreadPoolExecutor(max_workers=1) as observer:
+            watching = observer.submit(observe)
+            try:
+                result = subprocess.run(argv, input=data, text=True, stdout=subprocess.PIPE, stderr=stderr,
+                                        timeout=max(0, start + timeout - time.monotonic()))
+            except subprocess.TimeoutExpired as error:
+                end = min(time.monotonic(), start + timeout)
+                stopped.set()
+                watching.result()
+                failure = watch.failure(operation, error)
+                ends = [*phases.values(), end][1:]
+                failure.record.update(phase=next(reversed(phases)), elapsed_seconds={
+                    step: round(min(finish, end) - min(begin, end), 3)
+                    for (step, begin), finish in zip(phases.items(), ends)
+                })
+                raise failure from error
+            finally:
+                stopped.set()
+            watching.result()
+        stderr.seek(0)
+        result.stderr = "\n".join(line for line in stderr.read().split("\n") if read_phase(line) is None)
+        return result
 
 
 def diagnostic(error, operation):
@@ -342,7 +408,7 @@ class Sources:
         self.closures = {}
 
     def call(self, target, root, package, script, args=(), shell_args=(), data=None, check=True,
-             files=watch.MAILBOX_FILES):
+             files=watch.MAILBOX_FILES, mailbox_read=False):
         """The command's result; DATA is its stdin, after a host's command and FILES' closure."""
         operation = package + "/" + script
         place = target.key + (":" + str(root) if root is not None else "")
@@ -361,8 +427,15 @@ class Sources:
                 # follows it, the command's own stdin.
                 if data is None:
                     command, payload = watch.remote_command(closure, name, args, stdin=True, shell_args=shell_args)
-                    result = watch.run(watch.host_args(target, "bash -s"), data=command + "\n" + payload,
-                                       operation=operation, timeout=self.remaining())
+                    argv = watch.host_args(target, "bash -s")
+                    if mailbox_read and target.user:
+                        argv = watch.host_args(target, read_marker("package-start") + "exec bash -s")
+                        argv[-1] = read_marker("login-shell") + argv[-1]
+                    elif mailbox_read:
+                        command = read_marker("package-start") + command
+                    execute = timed_mailbox_read if mailbox_read else watch.run
+                    result = execute(argv, data=command + "\n" + payload,
+                                     operation=operation, timeout=self.remaining())
                 else:
                     command, _ = watch.remote_command(closure, name, args, shell_args=shell_args)
                     result = watch.run(watch.host_args(target, "bash -s"), data=command + data,
@@ -407,7 +480,9 @@ class Sources:
         """Owner-ask evidence from each distinct overseer mailbox, in one call per destination."""
         if not roots:
             return []
-        result = self.call(target, None, "mailbox", "lane-mail", roots, shell_args=["-c", MAILBOX_READS, "owner-asks"])
+        script = read_marker("mailbox-read") + MAILBOX_READS if target.host else MAILBOX_READS
+        result = self.call(target, None, "mailbox", "lane-mail", roots,
+                           shell_args=["-c", script, "owner-asks"], mailbox_read=True)
         try:
             records = [json.loads(line) for line in result.stdout.split("\n") if line]
             answers = [record for record in records if "registered" in record]
