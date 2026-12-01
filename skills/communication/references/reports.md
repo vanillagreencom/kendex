@@ -146,8 +146,6 @@ Completed
 ```
 
 - *<https://linear.app/your-workspace/issue/VGS-0004|[VGS-0004]>* Test windows leave your idle timer alone _(the change has been integrated)_.
-- *<https://linear.app/your-workspace/issue/KEN-0005|[KEN-0005]>* Workers warn before prepaid usage runs out _(the change has been integrated)_.
-- *<https://linear.app/your-workspace/issue/HT-0006|[HT-0006]>* Changing only tests runs just those tests _(the change has been integrated)_.
 
 ```
 In progress
