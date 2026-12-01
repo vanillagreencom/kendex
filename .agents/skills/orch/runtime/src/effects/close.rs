@@ -29,8 +29,8 @@ use crate::state::{self, CloseKind, CloseMail, FleetState, Lane, LaneStatus};
 use crate::verify::Answer;
 use crate::verify::wire::{Nullable, ParkPull, ParkPullAnswer};
 use crate::watch::hosted::{
-    self, Answer as HostAnswer, Asked, Capabilities, HostStopped, PaneKind, Status, StopKind,
-    WorktreeHead,
+    self, Answer as HostAnswer, Asked, Capabilities, HostOwnership, HostStopped, PaneKind,
+    SandboxProof, Status, StopKind, WorktreeHead,
 };
 use crate::watch::lanes::{self, LaneState};
 use crate::watch::tracker::{self, CloseRead, TerminalState, VerdictUnread};
@@ -92,6 +92,45 @@ pub struct Closed {
 
 fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
     agent_runtime::Error::refused(key, fields).into()
+}
+
+pub(super) enum FailedLaunchClose {
+    Ordinary,
+    Absent,
+    Unstarted(SandboxProof),
+}
+
+pub(super) fn root_pending(detail: &str) -> Unread {
+    Unread::Failed {
+        cause: format!("root-pending {detail}"),
+    }
+}
+
+/// The preflight and effect read independently. Only the effect's proof
+/// goes to the provider, which checks it again under its teardown lock.
+pub(super) fn failed_launch_close(
+    scripts: &Path,
+    host: &str,
+    lane: &Lane,
+    caps: Capabilities,
+) -> std::result::Result<FailedLaunchClose, Unread> {
+    if !lane.pending_host_ownership() || !caps.admission {
+        return Ok(FailedLaunchClose::Ordinary);
+    }
+    if !caps.preserve_branch {
+        return Err(root_pending("host-preserve-branch-unsupported"));
+    }
+    let repo = lane
+        .repo
+        .as_deref()
+        .filter(|repo| !repo.is_empty())
+        .ok_or_else(|| root_pending("repo-unrecorded"))?;
+    match hosted::ownership(scripts, host, &lane.item, repo) {
+        Ok(HostOwnership::Unstarted(proof)) => Ok(FailedLaunchClose::Unstarted(proof)),
+        Ok(HostOwnership::Absent) => Ok(FailedLaunchClose::Absent),
+        Ok(HostOwnership::Refused) => Err(root_pending("host-ownership-unproved")),
+        Ok(HostOwnership::Foreign(cause)) | Err(cause) => Err(root_pending(&cause)),
+    }
 }
 
 /// Require the provider to preserve under its disk lock. Its sandbox list
@@ -692,8 +731,16 @@ impl Close<'_> {
             CloseMail::Read | CloseMail::AsksOnly => true,
             CloseMail::Unread => false,
         };
-        if !matches!(ground, Ground::Terminal(_)) && asks_read {
-            self.refuse_ask_unless_gone(&mut notes)?;
+        if !matches!(ground, Ground::Terminal(_)) {
+            let mail = if self.keep() {
+                FailedLaunchClose::Ordinary
+            } else {
+                failed_launch_close(self.scripts, self.host, self.lane, self.caps)
+                    .map_err(|unread| self.unread(unread))?
+            };
+            if matches!(mail, FailedLaunchClose::Ordinary) && asks_read {
+                self.refuse_ask_unless_gone(&mut notes)?;
+            }
         }
         if self.keep() {
             return Ok(self.word(Word::Stopped, Some(LaneStatus::Stopped)));

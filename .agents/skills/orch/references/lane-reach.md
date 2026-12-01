@@ -121,20 +121,22 @@ A kept branch holds no other part of the close. `result.observation.branches_com
 
 A hosted lane's box is read from its host before the provider's close takes its sandbox:
 
-- A park reads no box, and neither does a close of a parked record, of one that owes a park, or of a relaunch from a park that failed before its sandbox came back.
-- A close reads no box for a `stopped` record whose first launch failed before it asked for its harness's start, after the provider answered its `create` or accepted its preparation ([workflow-state.md](../schemas/workflow-state.md) `unstarted`). The provider's close ends that sandbox.
-- Every other close reads the box, including a relaunch's, whose `create --relaunch` reuses the worktree the host holds, and one whose create was refused or never asked.
+- A park reads no box, and neither does a close of a parked record, of one that owes a park, or of a failed relaunch where the previously parked sandbox is still known to be stopped.
+- A full close of a failed launch with a pending mail root uses the provider's [ownership read](../schemas/lane-host.md#provider-protocol) when the host declares both `admission=verb` and `preserve-branch=verb`. This also applies to a stopped first launch marked `unstarted` with a null mail root. A relaunch that may have started or replaced a parked sandbox needs the same proof.
+- For a sandbox that stands, the close skips the box read only when the provider proves the sandbox belongs to the lane's repository and item and has never admitted a harness start. It passes that proof to the provider's guarded close. A listed sandbox without proof leaves the close held at `root-pending`. A changed proof holds the close without teardown.
+- A host without `admission` keeps its legacy mailbox route. A stopped record marked `unstarted` by its first launch reads no box on that route ([workflow-state.md](../schemas/workflow-state.md)).
+- Other closes read the box.
 - `result.observation.mail` holds what the watch had not yet announced: `envelopes`, each with its `id`, `kind`, `text` and `options`, and the box's `count` and `first` id, which the watch's cursor moves to.
 - Handle each envelope as its `lane-notice` or `lane-question` line ([oversee-events.md § Event kinds](oversee-events.md#event-kinds)).
 - The watch says the mail of the closes it makes as those lines and moves its cursor past them. A close you ask moves no cursor, so asking it again can show the same envelopes.
-- A sandbox the provider no longer lists has no box left to read.
+- A sandbox the provider reports absent has no box left to read. An `ownership-none` answer lets the close settle without asking for teardown.
 
 A close held before the provider's close because the box did not read answers `unconfirmed` with `mail: "unread"` and the cause in `result.observation.cause`:
 
 - `host-busy step=[STEP]`, which a retry clears.
 - `mail-read-failed` with the read's cause.
 
-A relaunch from a park held at its `start` over a sandbox still stopped holds its close this way until it is relaunched. A park or a close whose read of the lane's unanswered asks fails refuses with the same keys.
+A full close supersedes a parked relaunch held at an unanswered `start`. A host with both capabilities takes the ownership read described above. If the close stays held, resolve its recorded cause and retry the same close. A park or a close whose read of the lane's unanswered asks fails refuses with the same keys.
 
 ### How a running lane is judged
 

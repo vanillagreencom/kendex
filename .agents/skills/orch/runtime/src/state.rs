@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_runtime::controller::Overseer;
-use agent_runtime::intent::{Intent, LaunchIdentity, Notice};
+use agent_runtime::intent::{Intent, LaunchIdentity, Notice, Phase};
 use agent_runtime::record::{self, Document, FLEET_FILE_NAME, field};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -904,11 +904,9 @@ impl Lane {
             == Some("parked")
     }
 
-    /// Whether the lane is a relaunch from its last park that failed
-    /// (`stopped`) and names no sandbox standing ([`SANDBOX`]): its provider
-    /// answered no start or create, so its sandbox is still stopped and no
-    /// session has run there since the park read its mailbox. A relaunch
-    /// still `preparing` is not one: its sandbox may have come back.
+    /// Whether a failed relaunch left the previous park's mailbox reading
+    /// valid. A launch that may have started or replaced that sandbox
+    /// keeps the sandbox charge and needs a new close reading.
     pub fn park_unresumed(&self) -> bool {
         self.status == LaneStatus::Stopped
             && self.parked_last()
@@ -930,14 +928,23 @@ impl Lane {
 
     /// Whether the lane is a `stopped` record whose first launch's create
     /// the provider acknowledged and which failed before it asked for its
-    /// harness's start ([`UNSTARTED`]). No session wrote a box, so a close
-    /// reads none and the provider's close settles the sandbox. The mark,
-    /// not the record's `mail_root` or `running_at`, says so: a confirmed
-    /// launch whose host named no root also leaves `mail_root` null, and
-    /// every launch's preparation empties `running_at`.
+    /// harness's start ([`UNSTARTED`]). A legacy provider's close skips the
+    /// mailbox. A provider with admission must prove the sandbox's ownership
+    /// and start history, including where this mark cleared the pending root.
     pub fn launch_unstarted(&self) -> bool {
         self.status == LaneStatus::Stopped
             && self.extra.get(UNSTARTED).and_then(Value::as_bool) == Some(true)
+    }
+
+    /// The launch's own record can identify a pending mail root, but only
+    /// the provider can tell what its sandbox was used for.
+    pub(crate) fn pending_host_ownership(&self) -> bool {
+        self.mail_host().is_some_and(|host| !host.is_empty())
+            && matches!(self.status, LaneStatus::Preparing | LaneStatus::Stopped)
+            && !self.park_unresumed()
+            && !self.mail_root_confirmed
+            && (crate::watch::hosted::root_pending(self)
+                || (self.mail_root.is_none() && self.launch_unstarted()))
     }
 }
 
@@ -1017,13 +1024,24 @@ pub enum CloseGround {
 /// lists no sandbox for the item.
 pub const HOST_ABSENT: &str = "host-absent";
 
-/// The lane field, and the failed launch's observation member it is
-/// written from, that names a sandbox its provider answered as started or
-/// created, or that a no-landing close kept, and no close or park has
-/// confirmed gone (`standing`): the lane keeps its slot until a confirmed
-/// close, park or launch.
+/// A sandbox charge that a failed launch or no-landing close leaves.
+/// After a park an unresolved provider call can leave a replacement disk
+/// standing. The charge stays until a confirmed close, park or launch.
 pub const SANDBOX: &str = "sandbox";
 pub const STANDING: &str = "standing";
+
+pub(crate) const HOST_START: &str = "host-start";
+pub(crate) const HOST_CREATE: &str = "host-create";
+pub(crate) const HOST_EXEC: &str = "host-exec";
+
+/// A hosted launch records these phases only after the provider handed off
+/// its sandbox. The phase survives even if reconciliation replaces the
+/// launcher's observation.
+pub(crate) fn hosted_handoff(phase: &Phase) -> bool {
+    phase.opened().is_some()
+        || matches!(phase, Phase::Opening { .. })
+        || matches!(phase, Phase::Preparing { step, .. } if step == HOST_EXEC)
+}
 
 /// The lane field `true` on a hosted record whose first launch's create the
 /// provider acknowledged, a launch that then failed before it asked for its

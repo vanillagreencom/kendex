@@ -180,6 +180,8 @@ pub struct Capabilities {
     pub worktree_status: bool,
     /// The provider can preserve the item branch in a full close.
     pub preserve_branch: bool,
+    /// The provider binds a harness start and guarded close to a sandbox generation.
+    pub admission: bool,
 }
 
 /// Whether a kind's provider runs a validation unit on its host
@@ -274,7 +276,7 @@ impl Capabilities {
             let (key, value) = field.split_once('=').unwrap_or((field, ""));
             let allowed = match key {
                 "peer-mail" | "validate" | "session-rows" | "worktree-status"
-                | "preserve-branch" => value == "verb",
+                | "preserve-branch" | "admission" => value == "verb",
                 _ => CAPABILITY_SETS
                     .iter()
                     .find(|(k, _)| *k == key)
@@ -336,6 +338,7 @@ impl Capabilities {
             session_rows: of("session-rows") == "verb",
             worktree_status: of("worktree-status") == "verb",
             preserve_branch: of("preserve-branch") == "verb",
+            admission: of("admission") == "verb",
         })
     }
 }
@@ -440,6 +443,138 @@ fn status_cause(out: &std::process::Output) -> String {
 pub fn capabilities(_scripts: &Path, host: &str) -> Result<Capabilities, String> {
     crate::provider::capabilities(host, READ_BOUND, TAG)
         .map_err(|cause| format!("host-capabilities-unread host={host} cause={cause}"))
+}
+
+/// The provider's sandbox instance and generation, as one wire value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SandboxProof(String);
+
+impl SandboxProof {
+    fn parse(value: &str) -> Option<Self> {
+        let (sandbox, generation) = value.rsplit_once('.')?;
+        (!sandbox.is_empty()
+            && !sandbox.starts_with('-')
+            && sandbox.bytes().all(|byte| byte.is_ascii_graphic())
+            && !generation.is_empty()
+            && generation.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| Self(value.to_owned()))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Only the proof from the create handoff can admit its saved launch command.
+pub(crate) fn admit(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    proof: &SandboxProof,
+) -> Result<(), String> {
+    let out = lane_host(
+        scripts,
+        host,
+        &["admit", "--item", item, "--proof", proof.as_str()],
+    )?;
+    if !out.status.success() {
+        return Err(cause_of("admit", &out));
+    }
+    let stdout = host::stdout_text(&out);
+    let mut words = stdout.split_ascii_whitespace();
+    let named = format!("item={item}");
+    if words.next() == Some("admit")
+        && words.next() == Some(named.as_str())
+        && words
+            .next()
+            .and_then(|word| word.strip_prefix("proof="))
+            .and_then(SandboxProof::parse)
+            .is_some()
+        && words.next().is_none()
+        && stdout.lines().count() == 1
+    {
+        Ok(())
+    } else {
+        Err("host-admit-answer-unparsed".to_owned())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HostOwnership {
+    Unstarted(SandboxProof),
+    Absent,
+    Refused,
+    Foreign(String),
+}
+
+/// Read the provider's managed sandbox identity and start history.
+pub(crate) fn ownership(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    repo: &str,
+) -> Result<HostOwnership, String> {
+    let out = lane_host(scripts, host, &["ownership", "--item", item])?;
+    let text = host::stdout_text(&out);
+    match exit_code(&out) {
+        0 => parse_ownership(&text, item, repo)
+            .ok_or_else(|| "host-ownership-answer-unparsed".to_owned()),
+        status => {
+            let stderr = host::stderr_text(&out);
+            let foreign = status == UNOWNED
+                && (names(&text, "ownership-foreign", item)
+                    || names(&stderr, "ownership-foreign", item));
+            let detail = if foreign && stderr.trim().is_empty() {
+                &text
+            } else {
+                &stderr
+            };
+            let cause = format!(
+                "ownership exit={status} {}",
+                crate::provider::cause_line(detail)
+            );
+            if foreign {
+                Ok(HostOwnership::Foreign(cause))
+            } else {
+                Err(cause)
+            }
+        }
+    }
+}
+
+fn parse_ownership(text: &str, item: &str, repo: &str) -> Option<HostOwnership> {
+    let mut lines = text.lines();
+    let mut words = lines.next()?.split_ascii_whitespace();
+    if lines.next().is_some() {
+        return None;
+    }
+    let kind = words.next()?;
+    let mut fields = BTreeMap::new();
+    for word in words {
+        let (key, value) = word.split_once('=')?;
+        if key.is_empty() || value.is_empty() || fields.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    if fields.get("item") != Some(&item) {
+        return Some(HostOwnership::Refused);
+    }
+    match kind {
+        "ownership-none" if fields.len() == 1 => Some(HostOwnership::Absent),
+        "ownership" => {
+            if !fields.get("repo")?.eq_ignore_ascii_case(repo) {
+                return Some(HostOwnership::Refused);
+            }
+            match (*fields.get("handed")?, *fields.get("started")?) {
+                ("yes", "no") => {}
+                ("no", "no") if fields.contains_key("since") => {}
+                ("yes", "yes" | "unknown") => return Some(HostOwnership::Refused),
+                _ => return None,
+            }
+            SandboxProof::parse(fields.get("proof")?).map(HostOwnership::Unstarted)
+        }
+        _ => None,
+    }
 }
 
 /// `cat --item ITEM PATH`; a `2` is a missing file only once
@@ -867,28 +1002,58 @@ fn close_refusal_cause(stderr: &str) -> String {
     format!("{}{ELISION}{}", &line[..head], &line[tail..])
 }
 
-/// `close --item ITEM [--merged]` under the close's bound, read by
+/// `close --item ITEM [--merged] [--if-unstarted PROOF]` under the close's bound, read by
 /// `call`'s three values: a close that never started or answered a status is
 /// `Asked::Failed` with the cause (leading with [`BUSY`] at the bound),
 /// one with no answer `Asked::Unknown`, which its caller never asks again.
-pub fn close(
+pub(crate) fn close(
     scripts: &Path,
     host: &str,
     item: &str,
     merged: bool,
     preserve_branch: bool,
+    proof: Option<&SandboxProof>,
 ) -> Result<HostClosed, Asked> {
+    let args = close_args(item, merged, preserve_branch, proof);
+    let out = call(scripts, host, "close", &args, CLOSE_BOUND, "host-close")?;
+    close_answer(
+        item,
+        preserve_branch,
+        proof.is_some(),
+        exit_code(&out),
+        &host::stdout_text(&out),
+        &host::stderr_text(&out),
+    )
+}
+
+fn close_args<'a>(
+    item: &'a str,
+    merged: bool,
+    preserve_branch: bool,
+    proof: Option<&'a SandboxProof>,
+) -> Vec<&'a str> {
     let mut args = vec!["close", "--item", item];
     if merged {
         args.push("--merged");
     }
+    if let Some(proof) = proof {
+        args.extend(["--if-unstarted", proof.as_str()]);
+    }
     if preserve_branch {
         args.push("--preserve-branch");
     }
-    let out = call(scripts, host, "close", &args, CLOSE_BOUND, "host-close")?;
-    let text = host::stdout_text(&out);
-    let stderr = host::stderr_text(&out);
-    match exit_code(&out) {
+    args
+}
+
+fn close_answer(
+    item: &str,
+    preserve_branch: bool,
+    guarded: bool,
+    status: i32,
+    text: &str,
+    stderr: &str,
+) -> Result<HostClosed, Asked> {
+    match status {
         0 => {
             let absent = format!("closed=absent item={item}");
             if preserve_branch
@@ -920,11 +1085,19 @@ pub fn close(
                         .map(|(_, p)| p.to_owned())
                 })
                 .unwrap_or_else(|| "unknown".to_owned()),
-            cause: close_refusal_cause(&stderr),
+            cause: close_refusal_cause(stderr),
         }),
+        75 if (guarded && names(stderr, "close-proof-changed", item))
+            || (preserve_branch && names(stderr, "close-preserve-failed", item)) =>
+        {
+            Ok(HostClosed::Refused {
+                path: "unknown".to_owned(),
+                cause: close_refusal_cause(stderr),
+            })
+        }
         _ => Err(Asked::Failed(format!(
-            "host-close-failed {}",
-            cause_of("close", &out)
+            "host-close-failed close exit={status} {}",
+            crate::provider::cause_line(stderr)
         ))),
     }
 }
@@ -1165,6 +1338,7 @@ pub struct Created {
     pub path: String,
     pub prefix: String,
     pub preparing: bool,
+    pub(crate) proof: Option<SandboxProof>,
     /// The Pi root a Pi lane runs under on the host, where the provider
     /// named one.
     pub pi_root: Option<String>,
@@ -1184,18 +1358,23 @@ pub struct Created {
     pub notices: crate::provider::Notices,
 }
 
+pub(crate) struct CreateOptions {
+    pub relaunch: bool,
+    pub admission: bool,
+}
+
 /// The provider's `create` line parsed, or the cause. A `75` is an item
 /// another session owns, named `item-owned`; a `75` whose line carries
 /// `state=preparing` is an accepted preparation; a create that never
 /// answered is `Asked::Unknown`.
-pub fn create(
+pub(crate) fn create(
     scripts: &Path,
     host: &str,
     item: &str,
     repo: &str,
     harness: &str,
     account: &str,
-    relaunch: bool,
+    options: CreateOptions,
 ) -> Result<Created, Asked> {
     let mut args = vec![
         "create",
@@ -1208,8 +1387,11 @@ pub fn create(
         "--account",
         account,
     ];
-    if relaunch {
+    if options.relaunch {
         args.push("--relaunch");
+    }
+    if options.admission {
+        args.push("--admission");
     }
     let out = call(scripts, host, "create", &args, PREPARE_BOUND, "host-create")?;
     let line = host::stdout_text(&out);
@@ -1218,6 +1400,11 @@ pub fn create(
         path: String::new(),
         prefix: String::new(),
         preparing: false,
+        proof: if options.admission {
+            handoff_proof(&line)
+        } else {
+            None
+        },
         pi_root: None,
         copilot_home: None,
         read_prefix: None,
@@ -1270,11 +1457,28 @@ fn kept_unrebased(line: &str) -> bool {
     line.split('\t').any(|field| field == "tree=unrebased")
 }
 
+/// Read only the unique proof printed with this handoff.
+fn handoff_proof(line: &str) -> Option<SandboxProof> {
+    if line.contains('\n') {
+        return None;
+    }
+    let mut proofs = line
+        .split('\t')
+        .filter_map(|field| field.strip_prefix("proof="));
+    let proof = SandboxProof::parse(proofs.next()?)?;
+    proofs.next().is_none().then_some(proof)
+}
+
 /// After an accepted preparation: ready, with whether its answer carries
 /// `tree=unrebased` (a preparing create learns the kept tree only here),
 /// the cause the provider gave, or `Asked::Unknown` for a wait that never
 /// answered.
-pub fn wait(scripts: &Path, host: &str, item: &str) -> Result<bool, Asked> {
+pub(crate) fn wait(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    admission: bool,
+) -> Result<(bool, Option<SandboxProof>), Asked> {
     let out = call(
         scripts,
         host,
@@ -1284,7 +1488,13 @@ pub fn wait(scripts: &Path, host: &str, item: &str) -> Result<bool, Asked> {
         "host-wait",
     )?;
     if out.status.success() {
-        Ok(kept_unrebased(&host::stdout_text(&out)))
+        let line = host::stdout_text(&out);
+        let proof = if admission {
+            handoff_proof(&line)
+        } else {
+            None
+        };
+        Ok((kept_unrebased(&line), proof))
     } else {
         Err(Asked::Failed(format!(
             "host-wait-failed {}",
@@ -3258,6 +3468,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ownership_proof_binds_the_item_repo_and_unstarted_generation() {
+        let proof = || Some(HostOwnership::Unstarted(SandboxProof("sandbox-a.4".into())));
+        for (line, expected) in [
+            (
+                "ownership item=KEN-H repo=o/r proof=sandbox-a.4 handed=no started=no since=2026-12-01T11:00:00Z",
+                proof(),
+            ),
+            (
+                "ownership item=KEN-H repo=O/R proof=sandbox-a.4 handed=yes started=no",
+                proof(),
+            ),
+            (
+                "ownership item=KEN-H repo=other/r proof=sandbox-a.4 handed=yes started=no",
+                Some(HostOwnership::Refused),
+            ),
+            (
+                "ownership item=KEN-G repo=o/r proof=sandbox-a.4 handed=yes started=no",
+                Some(HostOwnership::Refused),
+            ),
+            (
+                "ownership item=KEN-H repo=o/r proof=sandbox-a.4 handed=yes started=yes since=2026-12-01T11:00:00Z",
+                Some(HostOwnership::Refused),
+            ),
+            (
+                "ownership item=KEN-H repo=o/r proof=sandbox-a.4 handed=yes started=unknown",
+                Some(HostOwnership::Refused),
+            ),
+            (
+                "ownership item=KEN-H repo=o/r proof=sandbox-a.bad handed=yes started=no",
+                None,
+            ),
+            (
+                "ownership item=KEN-H repo=o/r proof=sandbox-a.4 proof=sandbox-b.3 handed=yes started=no",
+                None,
+            ),
+            ("ownership item=KEN-H repo=o/r handed=yes started=no", None),
+            ("ownership-none item=KEN-H", Some(HostOwnership::Absent)),
+        ] {
+            assert_eq!(parse_ownership(line, "KEN-H", "o/r"), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn guarded_close_carries_the_proof_and_reports_a_changed_generation() {
+        let proof = SandboxProof("sandbox-a.4".into());
+        assert_eq!(
+            close_args("KEN-H", false, true, Some(&proof)),
+            [
+                "close",
+                "--item",
+                "KEN-H",
+                "--if-unstarted",
+                "sandbox-a.4",
+                "--preserve-branch"
+            ]
+        );
+        let changed = "close-proof-changed item=KEN-H expected=sandbox-a.4 found=sandbox-a.5 started=yes fix=lane-host-daytona ownership --item KEN-H";
+        assert_eq!(
+            close_answer("KEN-H", false, true, 75, "", changed),
+            Ok(HostClosed::Refused {
+                path: "unknown".into(),
+                cause: changed.into(),
+            }),
+        );
+        assert!(matches!(
+            close_answer("KEN-H", true, true, 0, "kept=none\n", ""),
+            Err(Asked::Unknown(_))
+        ));
+    }
+
+    #[test]
     fn a_provider_row_window_preserves_absolute_floor_and_cursor() {
         let tail = concat!(
             "{\"event\":\"UserPromptSubmit\",\"digest\":123}\n",
@@ -3386,6 +3667,7 @@ mod tests {
                 session_rows: false,
                 worktree_status: false,
                 preserve_branch: false,
+                admission: false,
             })
         );
         assert_eq!(

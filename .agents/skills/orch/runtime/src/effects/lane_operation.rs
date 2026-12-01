@@ -725,6 +725,21 @@ impl<'a> LaneOperation<'a> {
         )
     }
 
+    pub(super) fn failed_launch_close(
+        &self,
+        lane: &Lane,
+    ) -> std::result::Result<super::close::FailedLaunchClose, Unread> {
+        use crate::watch::hosted;
+        if !lane.pending_host_ownership() {
+            return Ok(super::close::FailedLaunchClose::Ordinary);
+        }
+        let scripts = crate::watch::overseer::scripts_dir(&self.run.settings.roots.project);
+        let host = hosted::host_of(lane);
+        let caps = hosted::capabilities(&scripts, host)
+            .map_err(|cause| super::close::root_pending(&cause))?;
+        super::close::failed_launch_close(&scripts, host, lane, caps)
+    }
+
     /// End every validation run in a local lane's worktree before the
     /// window closes, by the validation runner's own worktree stop, and
     /// discharge the validation obligation by its answer. A hosted lane's
@@ -916,6 +931,7 @@ impl<'a> LaneOperation<'a> {
         lane: &Lane,
         merged: bool,
         landed: bool,
+        proof: Option<&crate::watch::hosted::SandboxProof>,
     ) -> Result<std::result::Result<crate::watch::hosted::HostClosed, crate::watch::hosted::Asked>>
     {
         use crate::watch::hosted;
@@ -931,15 +947,20 @@ impl<'a> LaneOperation<'a> {
                 lane.status,
                 crate::state::LaneStatus::Running | crate::state::LaneStatus::Stopped
             ) {
-            match super::close::preserve_host_branch(&scripts, host, lane) {
-                Ok(preserve) => preserve,
-                Err(cause) => return Ok(Err(hosted::Asked::Failed(cause))),
+            match proof {
+                Some(_) => true,
+                None => match super::close::preserve_host_branch(&scripts, host, lane) {
+                    Ok(preserve) => preserve,
+                    Err(cause) => return Ok(Err(hosted::Asked::Failed(cause))),
+                },
             }
         } else {
             false
         };
         let _signalled = self.engine.signal()?;
-        Ok(hosted::close(&scripts, host, &lane.item, merged, preserve))
+        Ok(hosted::close(
+            &scripts, host, &lane.item, merged, preserve, proof,
+        ))
     }
 
     /// The provider's stop of a hosted lane's harness (its `stop --item

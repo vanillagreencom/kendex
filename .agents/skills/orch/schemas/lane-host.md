@@ -56,6 +56,7 @@ Each key, its values, and what the runtime does with it:
 - `peer-mail`: optional, `verb` only. It selects `peer-append` for a hosted peer send or ask. A valid line with `files=verb` and no `peer-mail` selects legacy `append`.
 - `validate`: optional, `verb` only. `verb`: the provider serves `validate`. `validate entry --host` refuses `host-validate-undeclared` for a host whose line names no `validate`.
 - `preserve-branch`: optional, `verb` only. Its `close` accepts `--preserve-branch` for writing lanes whose harness ended.
+- `admission`: optional, `verb` only. Its `create` accepts `--admission`, its `admit` binds a harness start to that handoff, and its `ownership` and `close --if-unstarted` use the same sandbox generation. The provider also declares `preserve-branch=verb`. Upgrade each Kendex consumer before its provider advertises `admission=verb`. Older consumers refuse capability keys they do not recognize.
 - `session-rows`: optional, `verb` only. It selects `cat --session-rows` when the runtime reads a lane's session rows.
 - `worktree-status`: optional, `verb` only. It selects `status --worktree` when the runtime needs to prove the root of a running lane.
 
@@ -69,9 +70,10 @@ Exit statuses:
 
 The recorded cause:
 
-- A failed `capabilities`, `create`, `wait`, `start`, `cat`, `touch`, `put`, `status`, `capture`, `send`, `list`, `close`, `stop`, `stop-sandbox`, `validate` or `viewer-prefix` records one stderr line as its cause: the last line carrying a `fix=` field, else the first non-blank line, else `stderr=empty`.
+- A failed `capabilities`, `create`, `wait`, `start`, `admit`, `cat`, `touch`, `put`, `status`, `ownership`, `capture`, `send`, `list`, `close`, `stop`, `stop-sandbox`, `validate` or `viewer-prefix` records one stderr line as its cause: the last line carrying a `fix=` field, else the first non-blank line, else `stderr=empty`.
 - A `create` that exits `75` without `state=preparing` records `item-owned exit=75` and no stderr line, unless its stderr holds `lane-host-ssh: ownership-busy`, the ssh provider's lock: that create records `host-create-busy create exit=75` and its cause line.
-- A `close` that exits `3` uses the same stderr selection for its `cause`. The cause keeps at most 2048 UTF-8 bytes. A longer line keeps its beginning and end with ` … ` between them.
+- An `ownership` refusal records the verb, exit status and the selected stderr line. A named foreign reply uses its answer line when stderr is empty. Exit `2` and an exit `75` without the named foreign answer are unread results.
+- A `close` that exits `3` or returns one of the named Fleet exit-`75` refusals uses the same stderr selection for its `cause`. The cause keeps at most 2048 UTF-8 bytes. A longer line keeps its beginning and end with ` … ` between them.
 - Print any notice before a `fix=` refusal; a refusal without `fix=` that follows other stderr output is not recorded.
 - A `create` that answers, exit `0` or an accepted preparation, keeps its stderr in the launch observation's `create_stderr`, whatever later step of the launch fails. Each line is trimmed and blank lines are dropped, with no line parsed. Over 20 lines, it keeps the first 10 and the last 10, and `create_stderr_elided` counts the lines between.
 
@@ -82,10 +84,11 @@ Each verb, its arguments, and its answer:
 - `capabilities`, no arguments.
   - The host kind's capability line on stdout, exit `0`.
   - It reads no host state.
-- `create --item ID --repo OWNER/REPO --harness claude|codex|pi|copilot --account CONFIG_DIR [--relaunch]`.
+- `create --item ID --repo OWNER/REPO --harness claude|codex|pi|copilot --account CONFIG_DIR [--relaunch] [--admission]`.
   - One stdout line of tab-separated fields.
   - Required and non-empty: `ssh-target=TARGET`, `path=WORKTREE`, `remote-prefix=PREFIX`.
   - Optional: `state=preparing` where the create returns before its preparation ends.
+  - On an `admission=verb` host the launcher passes `--admission`. On handover the provider makes admission mandatory for the returned prefix and adds `proof=SANDBOX_ID.GEN` to the create line. The proof identifies the instance and generation that supplied its target and prefix. An accepted preparation gets its proof from `wait`.
   - Optional: `pi-root=DIR` where a Pi lane runs under a Pi root other than `.pi/agent` under the host home.
   - Optional: `copilot-home=DIR` where a Copilot lane runs under a Copilot home other than `.copilot` under the host home.
   - Optional: `read-prefix=PREFIX` for a Copilot lane: the `remote-prefix` environment, its account and credential, without the step that records the lane's process group. The launch reads the host's Copilot model list under it (§ Launch on a provider).
@@ -96,6 +99,7 @@ Each verb, its arguments, and its answer:
 - `wait --item ID`.
   - Blocks until the preparation of an accepted `create` ends.
   - Exit `0` when the item is ready, with `tree=unrebased` on stdout where the reused tree was kept unrebased.
+  - For a create that opted into admission, exit `0` also returns `proof=SANDBOX_ID.GEN` for that handoff. The fields on the line are tab-separated.
   - Any other status is a failed preparation, its cause on stderr.
 - `cat --item ID PATH`.
   - The file's exact bytes on stdout, exit `0`.
@@ -140,7 +144,7 @@ Each verb, its arguments, and its answer:
   - Exit `4` with `stop-worktree-removed item=ID` on stderr is an item whose own close-out removed its worktree.
   - Exit `75` with `stop-unowned item=ID` is an item whose sandbox the host does not hold for the lane.
   - Never type a shell command into the lane's session.
-- `close --item ID [--merged] [--preserve-branch]`.
+- `close --item ID [--merged] [--preserve-branch] [--if-unstarted PROOF]`.
   - Ends the item's sandbox and removes its worktree.
   - Exit `0` is the provider's word that the sandbox ends, even where its teardown has yet to show in `list`. The close asks no `list` after it.
   - Exit `0` with `kept=PATH` on stdout names the archive of the lane's records the provider kept; no `kept=` line reads as `kept=none`.
@@ -150,7 +154,8 @@ Each verb, its arguments, and its answer:
   - `--merged` is the caller's word that the item's pull request merged; a provider may then keep less of the archive, and every provider accepts the flag.
   - `--preserve-branch` asks the provider to prove the retained checkout's exact current tip reaches the origin default branch, or publish the item branch to origin with `record-push` in branch preservation mode. This proof and teardown use the same ownership lock. The shipped SSH provider declares this capability.
   - On a preservation request, exit `0` confirms closure only with one of these stdout lines: `preserved=SHA` with a 40- or 64-digit hexadecimal object ID, `preserved=absent` if the worktree was already absent, or `closed=absent item=ID` if the provider held no sandbox for the item. An exit `0` without that receipt leaves the close unconfirmed.
-  - On a preservation refusal, exit `3` before removing the worktree or releasing its disk. If mailbox settlement fails after Git removes the worktree, the SSH provider keeps its item marker, reports the held mailbox, and retries settlement on the next close before reporting success.
+  - A preservation refusal keeps the worktree and disk. The SSH provider answers exit `3`. If mailbox settlement fails after Git removes the worktree, the SSH provider keeps its item marker, reports the held mailbox, and retries settlement on the next close before reporting success.
+  - `--if-unstarted` requires the instance and generation from `ownership` and no admitted start. Under the same teardown lock the provider checks the proof, runs any requested preservation check, and releases the sandbox. On a changed proof it exits `75` with `close-proof-changed item=ID expected=P found=P2|none started=yes|no|unknown fix=lane-host-daytona ownership --item ID`. On a Fleet preservation refusal it exits `75` with `close-preserve-failed item=ID cause=C fix=REPAIR`. Either refusal keeps the sandbox.
 - `stop-sandbox --item ID` or `stop-sandbox --check --item ID`.
   - Stops the sandbox's compute and keeps its disk whole: worktree, harness session store, mailbox and `tmp`.
   - Print exactly `sandbox-stopped item=ID`.
@@ -160,6 +165,15 @@ Each verb, its arguments, and its answer:
   - Brings a sandbox `stop-sandbox` stopped back up on the same disk and prints `sandbox-started item=ID`, also for a sandbox already up, as a relaunch asks of one a close kept up.
   - It starts no harness: the relaunch's `create --relaunch` follows.
   - An item the host holds no sandbox for exits non-zero with `item-unknown item=ID` on stderr, after any provider prefix. The relaunch then asks `create` without `--relaunch` for a fresh sandbox.
+- `admit --item ID --proof PROOF`.
+  - Immediately before starting the harness, the launcher submits the proof from its own create or wait. The provider checks it under the teardown lock, records that the instance admitted a start, and returns exit `0` with `admit item=ID proof=P2` for the new generation.
+  - A changed proof exits `75` with `admit-proof-changed item=ID expected=P found=P2|none fix=lane-host-daytona ownership --item ID`.
+  - The opted-in prefix starts the harness only if `/home/dev/.fleet/admitted` holds the instance's current proof. A missing or stale marker exits `75` with `admission-missing item=ID proof=P`.
+- `ownership --item ID`.
+  - Reads the managed sandbox for the item through the provider's ownership checks, including the calling overseer's ownership. It changes nothing.
+  - An owned sandbox answers exit `0` with an `ownership` line carrying `item=ID`, the labelled `repo=OWNER/REPO`, `proof=SANDBOX_ID.GEN`, `handed=yes|no`, and `started=no|yes|unknown`. A sandbox still awaiting handover or one that admitted a start also carries `since=UTC`. The runtime compares the item and repository with the lane record.
+  - `started=no` proves that the sandbox never admitted a harness start. For a handed-over sandbox this requires `create --admission`. Any admitted start, including a session that has since exited, answers `started=yes`. A handover without admission answers `started=unknown`.
+  - An absent sandbox answers exit `0` with `ownership-none item=ID`. A foreign sandbox answers exit `75` with `ownership-foreign item=ID`.
 - `list`, no arguments.
   - One tab-separated row per host of this repository: `OWNER/REPO/ITEM`, state, age, name.
   - State `available` marks a host holding no item.
@@ -214,6 +228,7 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
 
 - The launch (`launch-lane` request):
   - It asks `capabilities`; on a relaunch, `start` for a parked lane, and for any other one on a `park=verb` host `list`, then `start` where the list names the item's sandbox; then `create`, and `wait` after an accepted create.
+  - An `admission=verb` host must admit the proof from that launch's create or wait before the window types the launch line or the detached launch runs the prefix. A refused or unread admission starts no harness.
   - It asks `cat` and `put` for the host files of § Launch on a provider and § Launch record.
   - On a `pane=verb` host it asks `status`, `capture`, `viewer-prefix` and, after a failure, `stop`.
 - The watch asks only of lanes in flight, apart from the heartbeat's list read below.
@@ -229,6 +244,7 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
   - A failure of the selected verb, an exit `2` included, is reported on that route and never retried through the other verb.
 - The close (`close-lane` request), whose procedure is [lane-reach.md § Lane close](../references/lane-reach.md#lane-close):
   - It asks `stop`, `cat`, `list` and `close`; a park asks `stop-sandbox --check`, then `stop-sandbox`.
+  - [Lane reach § The answer](../references/lane-reach.md#the-answer) defines the failed launches whose full close asks `ownership` before it can skip the mailbox read.
   - A Copilot lane on a `pane=verb` host is first sent `C-c` and `/exit` through `send`.
   - A Copilot lane on a `pane=local` host gets them in its window after the close transition, then is asked `stop` and `status`.
 - The account listing asks `accounts`.

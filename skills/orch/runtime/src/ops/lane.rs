@@ -2822,10 +2822,25 @@ pub(super) fn record_launch_outcome(
                 .as_ref()
                 .and_then(|o| o.get("observed"))
                 .is_some_and(|o| o == "gone");
-            let pane_only = lane_at(path, doc, index)?
+            let current = lane_at(path, doc, index)?;
+            let pane_only = current
                 .launch
                 .as_ref()
                 .is_some_and(|l| occupancy::identity_of(l).is_none());
+            // A handoff phase, a create after a park, or a superseded
+            // start leaves a sandbox that close must judge anew. The
+            // phase survives both reconciliation and supersession.
+            let post_park_sandbox = current.parked_last()
+                && current.mail_host().is_some_and(|host| !host.is_empty())
+                && intent.phase.as_ref().is_some_and(|phase| {
+                    state::hosted_handoff(phase)
+                        || matches!(phase, Phase::Preparing { step, .. }
+                        if step == state::HOST_CREATE
+                            || (step == state::HOST_START
+                                && r.observation.as_ref().is_some_and(|o| {
+                                    o.get("preparing").is_some_and(Value::is_object)
+                                })))
+                });
             // The checkout a hosted launch's preparation wrote as its root
             // is a placeholder until the host confirms one. A first launch
             // whose create the provider acknowledged, failed before it
@@ -2848,10 +2863,11 @@ pub(super) fn record_launch_outcome(
                 record::set(lane, "mail_root", Value::Null);
                 record::set(lane, state::UNSTARTED, true);
             }
-            if r.observation
-                .as_ref()
-                .and_then(|o| o.get(state::SANDBOX))
-                .is_some_and(|s| s == state::STANDING)
+            if post_park_sandbox
+                || r.observation
+                    .as_ref()
+                    .and_then(|o| o.get(state::SANDBOX))
+                    .is_some_and(|s| s == state::STANDING)
             {
                 record::set(lane, state::SANDBOX, state::STANDING);
             }

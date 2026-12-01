@@ -33,7 +33,10 @@ use crate::marker;
 use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
 use crate::settings::{LaneOutput, Settings};
-use crate::state::{self, HARNESS_UNSTARTED, Lane, LaneMembers, SANDBOX, STANDING};
+use crate::state::{
+    self, HARNESS_UNSTARTED, HOST_CREATE, HOST_EXEC, HOST_START, Lane, LaneMembers, SANDBOX,
+    STANDING,
+};
 use crate::watch::hosted::{self, Launch, PaneKind, ParkKind};
 use agent_runtime::effects::prepare::{
     Kept, Spec, Unready, accountless_kept, build_launch, build_runtimes, check_directory,
@@ -1411,7 +1414,16 @@ fn hosted_launch(
         at: provider.to_owned(),
     })?;
     let mut created = hosted::create(
-        &scripts, provider, &r.item, repo, &r.harness, account, relaunch,
+        &scripts,
+        provider,
+        &r.item,
+        repo,
+        &r.harness,
+        account,
+        hosted::CreateOptions {
+            relaunch,
+            admission: caps.admission,
+        },
     );
     // Neither a start nor `--relaunch` was asked only on a first launch.
     sandbox.created = !starts && !relaunch && created.is_ok();
@@ -1422,8 +1434,11 @@ fn hosted_launch(
     if let Ok(made) = &mut created
         && made.preparing
     {
-        match hosted::wait(&scripts, provider, &r.item) {
-            Ok(unrebased) => made.unrebased |= unrebased,
+        match hosted::wait(&scripts, provider, &r.item, caps.admission) {
+            Ok((unrebased, proof)) => {
+                made.unrebased |= unrebased;
+                made.proof = proof;
+            }
             Err(asked) => created = Err(asked),
         }
     }
@@ -1437,6 +1452,9 @@ fn hosted_launch(
             return Ok(preparing_held(operation, HOST_CREATE, provider, &cause));
         }
     };
+    if caps.admission && created.proof.is_none() {
+        return failed(operation, "host-admission-proof-unread");
+    }
     let home_field = match harness {
         Harness::Pi => Some(("pi-root", created.pi_root.as_deref())),
         Harness::Copilot => Some(("copilot-home", created.copilot_home.as_deref())),
@@ -1560,7 +1578,17 @@ fn hosted_launch(
                     mail_root: Some(created.path.clone()),
                     session_rows_at_launch,
                 },
-                |_| Ok(()),
+                |_| match &created.proof {
+                    Some(proof) => {
+                        hosted::admit(&scripts, provider, &r.item, proof).map_err(|cause| {
+                            agent_runtime::Error::refused(
+                                "host-admit-failed",
+                                &[("item", &r.item), ("cause", &cause)],
+                            )
+                        })
+                    }
+                    None => Ok(()),
+                },
             )?
         }
         Client::Detached => detached_launch(
@@ -1902,6 +1930,14 @@ fn detached_launch(
         step: HOST_EXEC.to_owned(),
         at: provider.to_owned(),
     })?;
+    if let Some(proof) = &created.proof
+        && let Err(cause) = hosted::admit(scripts, provider, item, proof)
+    {
+        return Ok(operation.settle(
+            Word::Failed,
+            json!({"cause": "host-admit-failed", "detail": cause}),
+        ));
+    }
     let confirmed = match hosted::run_prefix(Path::new(&command.program), &command.args) {
         Ok(()) => detached_confirm(run, &operation, scripts, provider, item, harness)?,
         Err(hosted::Asked::Failed(cause) | hosted::Asked::Unknown(cause)) => Err(cause),
@@ -2371,9 +2407,6 @@ const CLOUD_CREATE_UNKNOWN: &str = "cloud-create-unknown";
 
 /// The preparation steps a launch records before asking, each read as
 /// `<step>-unknown` where its answer is lost.
-const HOST_START: &str = "host-start";
-const HOST_CREATE: &str = "host-create";
-const HOST_EXEC: &str = "host-exec";
 const WORKTREE_CREATE: &str = "worktree-create";
 const WORKTREE_PUSH: &str = "worktree-push";
 
@@ -2636,14 +2669,12 @@ fn marker_reading(lane: &Lane) -> Option<Value> {
 /// supersede.
 ///
 /// A hosted lane's launch past its preparation had its sandbox created:
-/// whatever the reconcile reads of its window, the sandbox stands, which
-/// its outcome carries for the record.
+/// its sandbox stands at the detached exec or window phase, whatever the
+/// reconcile reads of the harness.
 pub(super) fn reconcile_launch(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
     let (lane, _) = lane_for_intent(run.engine.path, &intent.id)?;
     let created = matches!(surface_of(lane.host.as_deref()), Surface::Hosted(_))
-        && intent.phase.as_ref().is_some_and(|phase| {
-            phase.opened().is_some() || matches!(phase, Phase::Opening { .. })
-        });
+        && intent.phase.as_ref().is_some_and(state::hosted_handoff);
     let mut outcome = reconcile_window(run, intent)?;
     if created {
         outcome.annotate(SANDBOX, json!(STANDING));
@@ -3575,6 +3606,7 @@ mod tests {
                 path: dir.path().display().to_string(),
                 prefix: "exit 9 #".to_owned(),
                 preparing: false,
+                proof: None,
                 pi_root: None,
                 copilot_home: None,
                 read_prefix: read_prefix.map(str::to_owned),
