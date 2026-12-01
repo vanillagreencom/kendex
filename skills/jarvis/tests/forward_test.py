@@ -27,7 +27,7 @@ ORCH_RUNTIME = REPO / "skills/orch/scripts/orch-runtime"
 
 # Independent of the producer: the status --main shape a consumer validates.
 SATELLITE_KEYS = {"v", "role", "main", "reachable", "checked_at", "cause", "last_answer", "requests", "answers",
-                  "forward_confirm"}
+                  "forward_confirm", "standing"}
 REQUEST_KEYS = {"request", "key", "state", "cause", "forwarded", "queued_at", "attempts"}
 STATES = {"queued", "delivered", "read"}
 SSH = r'''#!/bin/sh
@@ -146,6 +146,32 @@ class Forward(MailWorld):
                 (self.satellite / "kendex.settings.toml").write_text(settings)
                 (self.satellite / ".env.local").write_text(private)
                 self.assertEqual(self.status()["forward_confirm"], expected)
+
+    def test_standing_drain_support_tracks_the_last_collection(self):
+        self.assertEqual(self.status()["standing"], {"forward": True, "drain": None})
+        _, _, collect = self.loop()
+        self.mode.write_text("down")
+        collect()
+        status = self.status()
+        self.assertIs(status["reachable"], False)
+        self.assertEqual(status["standing"], {"forward": True, "drain": True})
+
+        self.mode.write_text("up")
+        for capability in (True, None):
+            with self.subTest(drain=capability):
+                state = self.outbox()
+                if capability is None:
+                    # The older collector replaces the entire collection with reach alone.
+                    state["collection"] = {"at": state["collection"]["at"], "reachable": True,
+                                           "cause": None, "detail": None}
+                    self.outbox_path().write_text(json.dumps(state))
+                self.assertEqual(self.status()["standing"], {"forward": True, "drain": capability})
+                self.delivered(self.record())
+                self.assertEqual(self.outbox()["collection"], state["collection"])
+                drain = self.jarvis("forward-drain")
+                self.assertEqual(drain.returncode, 0, drain.stderr)
+                self.assertEqual(self.outbox()["collection"], state["collection"])
+                self.assertEqual(self.status()["standing"], {"forward": True, "drain": capability})
 
     def test_idle_collection_checks_main_once(self):
         drain = self.jarvis("forward-drain")
@@ -1493,7 +1519,7 @@ esac
              '            state["collection"] = dict(self.reach, at=watch.epoch())\n'),
             # The collection records no reach.
             ("test_collection_reports_its_own_reach", "lib/forward.py",
-             'state["collection"] = dict(self.reach, at=watch.epoch())', 'pass'),
+             'state["collection"] = dict(self.reach, at=watch.epoch(), drain=True)', 'pass'),
             # A session's own drain records reach.
             ("test_collection_reports_its_own_reach", "lib/forward.py",
              '            if collection:\n', '            if collection or self.reach is not None:\n'),
