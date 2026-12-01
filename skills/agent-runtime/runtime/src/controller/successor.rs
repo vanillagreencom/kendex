@@ -382,11 +382,14 @@ pub enum HeadroomReset {
 
 impl HeadroomReset {
     pub fn complete_walk(reply: &Value) -> bool {
-        reply["walk"]["answer"] == "none"
-            && reply["walk"]["unread"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
-            && reply["walk"]["unmeasured"].as_u64() == Some(0)
+        let walk = &reply["walk"];
+        walk["answer"] == "none"
+            && walk["unread"].as_array().is_some_and(Vec::is_empty)
+            && walk["unmeasured"].as_u64() == Some(0)
+            // Model-class resolution can skip an entry before any account pick.
+            && walk["skipped"].as_array().is_some_and(|entries| {
+                entries.iter().all(|entry| entry["reason"] != "class-unverified")
+            })
     }
 
     /// Keep the old choice for callers that only read the walk. A near
@@ -723,22 +726,23 @@ mod tests {
     #[test]
     fn only_a_complete_no_successor_choice_can_start_a_headroom_wait() {
         let at = 1_796_101_200;
-        for (answer, unread, unmeasured, reset, expected) in [
-            ("none", vec![], 0, HeadroomReset::Near(at), Some("wait")),
-            (
-                "none",
-                vec!["host-unread"],
-                0,
-                HeadroomReset::Near(at),
-                None,
-            ),
-            ("none", vec![], 2, HeadroomReset::Near(at), None),
-            ("held", vec![], 0, HeadroomReset::Near(at), None),
-            ("lane", vec![], 0, HeadroomReset::Near(at), None),
-            ("none", vec![], 0, HeadroomReset::Room, Some("room")),
-            ("lane", vec![], 0, HeadroomReset::Room, Some("room")),
+        let near = HeadroomReset::Near(at);
+        for (answer, unread, unmeasured, skip, reset, expected) in [
+            ("none", vec![], 0, Some("no-candidate"), near, Some("wait")),
+            ("none", vec!["host-unread"], 0, None, near, None),
+            ("none", vec![], 2, None, near, None),
+            ("none", vec![], 0, Some("class-unverified"), near, None),
+            ("held", vec![], 0, None, near, None),
+            ("lane", vec![], 0, None, near, None),
+            ("none", vec![], 0, None, HeadroomReset::Room, Some("room")),
+            ("lane", vec![], 0, None, HeadroomReset::Room, Some("room")),
         ] {
-            let mut choice = json!({"walk": {"answer": answer, "unread": unread, "unmeasured":unmeasured},
+            let skipped: Vec<_> = skip
+                .into_iter()
+                .map(|reason| json!({"reason": reason}))
+                .collect();
+            let mut choice = json!({
+                "walk": {"answer": answer, "unread": unread, "unmeasured": unmeasured, "skipped": skipped},
                 "successor": (answer == "lane").then(|| json!({"harness": "claude"})),
                 "expected": {"pane": "%3"}});
             let ordinary = choice.clone();
