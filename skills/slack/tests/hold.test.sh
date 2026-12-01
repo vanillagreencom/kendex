@@ -987,27 +987,28 @@ fixture("fault", method="auth.test", status=429, times=1, retry_after=60)
 listener = Relay([root], settings, api, clock=lambda: now)
 relay = listener.roots[0]
 startup_held = RelayLock(root, JARVIS_LOCK).held()
-# Leave a real delivered message without its courtesy mark for the next poll.
-fixture("message", channel=channel, user="U001", text="Hold retry directive.")
-fixture("fault", method="reactions.add", error="not_in_channel", times=1)
+def wait_on_inbound_post():
+    # A reconnect catch-up posts a non-owner refusal before the outbound pass.
+    fixture("message", channel=channel, user="U999", text="Hold retry non-owner.")
+    fixture("fault", method="chat.postMessage", status=429, times=1, retry_after=60)
+    relay.due = set()
+    assert listener.poll_once()
+
 now -= 60
 assert listener.poll_once()
 setting(new)
 phase = "rename"
-fixture("fault", method="reactions.add", status=429, times=1, retry_after=60)
-assert listener.poll_once()
+wait_on_inbound_post()
 assert relay.state.held and old.exists() and not new.exists()
-# Release both files, then a new fresh file must publish before mark_seen waits.
+# Release both files. The next fresh file must publish before the inbound post waits.
 presence(old, False); presence(new, False)
 assert listener.poll_once()
 assert not RelayLock(root, JARVIS_LOCK).held()
 presence(new, True)
-relay.state.marks.clear()
 phase = "new-hold"
 now -= 60
 relay.record_status(True, "", listener.code, "disconnected", listener.since, "")
-fixture("fault", method="reactions.add", status=429, times=1, retry_after=60)
-assert listener.poll_once()
+wait_on_inbound_post()
 # The final hold survives until this owner exits. Age the current file so the
 # The next shell post can only regain mentions through OS release at exit.
 presence(new, False)

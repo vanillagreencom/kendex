@@ -565,10 +565,10 @@ for row in rate none control; do
   sk_bin_reset
 done
 
-# Settled eyes failures retain a retry and print the actual Slack cause.
+# Eyes failures print the Slack cause. A missing target retires its receipt.
 for failure in no_reaction message_not_found internal_error mutant; do
   if [ "$failure" = mutant ]; then
-    sk_mutant eyes-cause relay.py 'if method == "reactions.add" and name == SEEN and err.error != "already_reacted" or err.error not in MARK_SETTLED:' 'if err.error not in MARK_SETTLED:'
+    sk_mutant eyes-cause relay.py 'if err.error != MARK_SETTLED\.get\(method\):' 'if err.error not in MARK_SETTLED.values():'
     failure=no_reaction
     CONTROL=yes
   else
@@ -584,8 +584,14 @@ for failure in no_reaction message_not_found internal_error mutant; do
     sk_assert_red "$(grep -c '^slack: slack-api-failed=reactions.add error=no_reaction' "$SK_TMP/eyes.err")" 1 'control: settled eyes failure becomes silent'
   else
     assert_has "$(cat "$SK_TMP/eyes.err")" "slack: slack-api-failed=reactions.add error=$failure" 'refused eyes prints a keyed cause'
+    sk_ctl /_test/calls-reset >/dev/null
     sk_poll "$ER"
-    assert_eq "$(sk_reactions "$EC2" "$ET")" eyes 'refused eyes retries on the next poll'
+    if [ "$failure" = message_not_found ]; then
+      assert_eq "$(jq -r --arg ts "$ET" 'select(.t == "mark" and .ts == $ts) | .name' "$(sk_journal "$ER")")|$(sk_state '[.calls[] | select(. == "reactions.add")] | length')" \
+        "given_up|0" 'a missing target gives up its eyes receipt across restart'
+    else
+      assert_eq "$(sk_reactions "$EC2" "$ET")" eyes 'refused eyes retries on the next poll'
+    fi
   fi
   sk_bin_reset
 done
