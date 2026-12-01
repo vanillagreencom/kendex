@@ -504,7 +504,7 @@ pub(crate) enum HostOwnership {
     Unstarted(SandboxProof),
     Absent,
     Refused,
-    Unsupported,
+    Foreign(String),
 }
 
 /// Read the provider's managed sandbox identity and start history.
@@ -519,9 +519,26 @@ pub(crate) fn ownership(
     match exit_code(&out) {
         0 => parse_ownership(&text, item, repo)
             .ok_or_else(|| "host-ownership-answer-unparsed".to_owned()),
-        2 => Ok(HostOwnership::Unsupported),
-        75 => Ok(HostOwnership::Refused),
-        _ => Err(cause_of("ownership", &out)),
+        status => {
+            let stderr = host::stderr_text(&out);
+            let foreign = status == UNOWNED
+                && (names(&text, "ownership-foreign", item)
+                    || names(&stderr, "ownership-foreign", item));
+            let detail = if foreign && stderr.trim().is_empty() {
+                &text
+            } else {
+                &stderr
+            };
+            let cause = format!(
+                "ownership exit={status} {}",
+                crate::provider::cause_line(detail)
+            );
+            if foreign {
+                Ok(HostOwnership::Foreign(cause))
+            } else {
+                Err(cause)
+            }
+        }
     }
 }
 

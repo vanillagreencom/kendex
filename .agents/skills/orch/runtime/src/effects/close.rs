@@ -129,8 +129,7 @@ pub(super) fn failed_launch_close(
         Ok(HostOwnership::Unstarted(proof)) => Ok(FailedLaunchClose::Unstarted(proof)),
         Ok(HostOwnership::Absent) => Ok(FailedLaunchClose::Absent),
         Ok(HostOwnership::Refused) => Err(root_pending("host-ownership-unproved")),
-        Ok(HostOwnership::Unsupported) => Err(root_pending("host-ownership-unsupported")),
-        Err(cause) => Err(root_pending(&cause)),
+        Ok(HostOwnership::Foreign(cause)) | Err(cause) => Err(root_pending(&cause)),
     }
 }
 

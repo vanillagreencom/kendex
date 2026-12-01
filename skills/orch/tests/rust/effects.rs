@@ -8921,6 +8921,22 @@ enum HostedCloseFailure {
     WindowHook,
 }
 
+fn seed_parked_hosted_lane(world: &HostedLaunch) {
+    let mut prior = lane("KEN-H", "parked", &world.runner, Value::Null);
+    prior["host"] = json!(world.provider());
+    prior["kind"] = json!("ssh");
+    prior["repo"] = json!("o/r");
+    prior["mail_root"] = json!("/old/sandbox/worktree");
+    prior["mail_root_confirmed"] = json!(true);
+    prior["launched_at"] = json!("2026-01-29T15:20:00Z");
+    prior["parked"] = json!({
+        "repo": "o/r", "pr": 7, "head": "h2", "at": "2026-01-29T15:40:00Z"
+    });
+    let mut fleet = world.runner.fleet();
+    fleet["lanes"] = json!([prior]);
+    world.runner.write_fleet(&fleet);
+}
+
 impl HostedCloseFailure {
     const CASES: [Self; 5] = [
         Self::CreateRefused,
@@ -8996,20 +9012,7 @@ impl HostedCloseFailure {
             Self::FreshRelaunch => {
                 // The prior lane belongs to an old sandbox. Start names it
                 // unknown, then create returns success for a fresh disk.
-                let mut prior = lane("KEN-H", "parked", &world.runner, Value::Null);
-                prior["host"] = json!(world.provider());
-                prior["kind"] = json!("ssh");
-                prior["repo"] = json!("o/r");
-                prior["mail_root"] = json!("/old/sandbox/worktree");
-                prior["mail_root_confirmed"] = json!(true);
-                prior["launched_at"] = json!("2026-01-29T15:20:00Z");
-                prior["parked"] = json!({
-                    "repo": "o/r", "pr": 7, "head": "h2", "at": "2026-01-29T15:40:00Z"
-                });
-                prior["pauses"] = json!([{"cause": "parked"}]);
-                let mut fleet = world.runner.fleet();
-                fleet["lanes"] = json!([prior]);
-                world.runner.write_fleet(&fleet);
+                seed_parked_hosted_lane(world);
                 let caps = answers["capabilities"]["stdout"].as_str().unwrap();
                 answers["capabilities"]["stdout"] = json!(caps.replace("park=none", "park=verb"));
                 answers["start --item KEN-H"] = json!({
@@ -9280,6 +9283,186 @@ fn a_hosted_failed_launch_closes_only_with_provider_proof() {
 }
 
 #[test]
+fn a_parked_relaunch_cannot_use_the_old_mail_read_to_close_a_replacement() {
+    let start_absent = json!({
+        "exit": 1, "stderr": "lane-host-fixture: item-unknown item=KEN-H\n"
+    });
+    for (case, start, create_exit, held_step) in [
+        ("refused replacement", start_absent.clone(), Some(1), None),
+        (
+            "unanswered replacement",
+            start_absent,
+            Some(255),
+            Some("host-create-unknown"),
+        ),
+        (
+            "unanswered start",
+            json!({"exit": 255}),
+            None,
+            Some("host-start-unknown"),
+        ),
+        ("refused start", json!({"exit": 1}), None, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let world = HostedLaunch::new(&server, dir.path(), json!({}));
+        seed_parked_hosted_lane(&world);
+        let path = world.scripts.join("lane-host.json");
+        let mut answers: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let caps = answers["capabilities"]["stdout"]
+            .as_str()
+            .unwrap()
+            .trim_end();
+        let caps = caps.replace("park=none", "park=verb");
+        answers["capabilities"]["stdout"] =
+            json!(format!("{caps}\tadmission=verb\tpreserve-branch=verb\n"));
+        answers["start --item KEN-H"] = start;
+        let account = world.runner.state_dir().display();
+        let fresh = format!(
+            "create --item KEN-H --repo o/r --harness claude --account {account} --admission"
+        );
+        if let Some(exit) = create_exit {
+            answers[fresh.as_str()] = json!({"exit": exit});
+            answers["list"] = json!({
+                "after": &fresh,
+                "unmet": {"stdout": "o/r/KEN-H\tstopped\t-\told-sandbox\n"},
+                "stdout": "o/r/KEN-H\trunning\t-\treplacement\n"
+            });
+        } else {
+            answers["list"] = json!({"stdout": "o/r/KEN-H\tstopped\t-\told-sandbox\n"});
+        }
+        answers["ownership --item KEN-H"] = json!({
+            "exit": 75,
+            "stderr": "ownership-foreign item=KEN-H fix=inspect-owner\n",
+        });
+        let ordinary = "close --item KEN-H --preserve-branch";
+        let guarded = "close --item KEN-H --if-unstarted replacement.1 --preserve-branch";
+        answers[ordinary] = json!({"stdout": "preserved=absent\nkept=none\n"});
+        answers[guarded] = answers[ordinary].clone();
+        std::fs::write(&path, answers.to_string()).unwrap();
+        let launch = effect_report(&world.runner.op_fleet(&world.request()));
+        if let Some(step) = held_step {
+            assert_eq!(
+                launch["intent"]["outcome"], "unconfirmed",
+                "{case}: {launch}"
+            );
+            let reconciled = world.runner.reconcile_one();
+            assert_eq!(
+                reconciled["intent"]["observation"]["note"], step,
+                "{case}: {reconciled}"
+            );
+        } else {
+            assert_eq!(launch["intent"]["outcome"], "failed", "{case}: {launch}");
+        }
+        let launch_calls = world.verbs();
+        assert_eq!(
+            launch_calls.contains(&fresh),
+            create_exit.is_some(),
+            "{case}: {launch_calls:?}"
+        );
+        let before_close = launch_calls.len();
+        let request = json!({"op": "close-lane", "item": "KEN-H"});
+        let closed = reply(&world.runner.op_fleet(&request));
+        let verbs = world.verbs();
+        let after_close = &verbs[before_close..];
+        if case == "refused start" {
+            assert_eq!(closed["result"]["word"], "closed", "{case}: {closed}");
+            assert!(
+                !after_close.iter().any(|v| v.starts_with("ownership ")),
+                "{case}: {after_close:?}"
+            );
+            assert_eq!(
+                after_close.last().map(String::as_str),
+                Some(ordinary),
+                "{case}: {after_close:?}"
+            );
+            continue;
+        }
+        assert_ne!(
+            world.runner.fleet()["lanes"][0]["status"],
+            "done",
+            "{case}: {closed}"
+        );
+        assert!(
+            after_close.iter().any(|v| v == "ownership --item KEN-H"),
+            "{case}: {after_close:?}"
+        );
+        assert!(
+            !after_close.iter().any(|v| v.starts_with("close ")),
+            "{case}: {after_close:?}"
+        );
+        let cause = if held_step.is_some() {
+            assert_eq!(closed["result"]["word"], "unconfirmed", "{case}: {closed}");
+            closed["result"]["observation"]["cause"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("mail-read-failed ")
+                .unwrap()
+                .to_owned()
+        } else {
+            assert_eq!(
+                closed["refusal"]["key"], "mail-read-failed",
+                "{case}: {closed}"
+            );
+            refusal_field(&closed, "cause").unwrap()
+        };
+        assert_eq!(
+            cause, "root-pending ownership exit=75 ownership-foreign item=KEN-H fix=inspect-owner",
+            "{case}"
+        );
+        if create_exit.is_none() {
+            continue;
+        }
+        answers["ownership --item KEN-H"] = json!({
+            "stdout": "ownership item=KEN-H repo=o/r proof=replacement.1 handed=no started=no since=2026-12-01T11:00:00Z\n"
+        });
+        std::fs::write(&path, answers.to_string()).unwrap();
+        let before_retry = verbs.len();
+        let settled = reply(&world.runner.op_fleet(&request));
+        assert_eq!(settled["result"]["word"], "closed", "{case}: {settled}");
+        assert_eq!(world.runner.fleet()["lanes"][0]["status"], "done", "{case}");
+        let verbs = world.verbs();
+        let teardown: Vec<_> = verbs[before_retry..]
+            .iter()
+            .filter(|v| v.starts_with("close "))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(teardown, [guarded], "{case}: {verbs:?}");
+    }
+}
+
+#[test]
+fn a_refused_ownership_read_preserves_the_provider_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let world = HostedLaunch::new(&server, dir.path(), json!({}));
+    HostedCloseFailure::CreateRefused.launch(&world, &server, true);
+    let path = world.scripts.join("lane-host.json");
+    let mut answers: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for status in [2, 75] {
+        answers["ownership --item KEN-H"] = json!({
+            "exit": status,
+            "stderr": "provider-notice\nprovider-refused item=KEN-H fix=retry-ownership\n",
+        });
+        std::fs::write(&path, answers.to_string()).unwrap();
+        let close = reply(
+            &world
+                .runner
+                .op_fleet(&json!({"op": "close-lane", "item": "KEN-H"})),
+        );
+        assert_eq!(close["refusal"]["key"], "mail-read-failed", "{close}");
+        assert_eq!(
+            refusal_field(&close, "cause").unwrap(),
+            format!(
+                "root-pending ownership exit={status} provider-refused item=KEN-H fix=retry-ownership"
+            ),
+        );
+    }
+    assert_eq!(world.runner.fleet()["lanes"][0]["status"], "stopped");
+    assert!(!world.verbs().iter().any(|verb| verb.starts_with("close ")));
+}
+
+#[test]
 fn a_guarded_close_settles_only_the_provider_owned_instance() {
     for cause in [
         Some(
@@ -9419,6 +9602,17 @@ fn hosted_start_admission_uses_the_handoff_proof_and_refuses_before_execution() 
             );
         } else {
             assert_eq!(launch["intent"]["outcome"], "confirmed", "{launch}");
+            if detached {
+                let ssh = std::fs::read_to_string(world.tools.join("ssh.log"))
+                    .expect("admitted detached launch invoked the handed-off prefix");
+                assert_eq!(ssh.matches(" -- lane.example ").count(), 1, "{ssh}");
+                assert!(
+                    ssh.starts_with(
+                        "-T -o BatchMode=yes -o ConnectTimeout=5 -- lane.example exec true "
+                    ),
+                    "{ssh}"
+                );
+            }
         }
     }
 }

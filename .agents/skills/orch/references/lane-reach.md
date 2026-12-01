@@ -121,8 +121,9 @@ A kept branch holds no other part of the close. `result.observation.branches_com
 
 A hosted lane's box is read from its host before the provider's close takes its sandbox:
 
-- A park reads no box, and neither does a close of a parked record, of one that owes a park, or of a relaunch from a park that failed before its sandbox came back.
-- A full close of a failed launch with a pending mail root on an `admission=verb` host asks the provider's [ownership read](../schemas/lane-host.md#provider-protocol). For a sandbox that stands, the close skips the box read only when the provider proves the sandbox belongs to the lane's repository and item and has never admitted a harness start. It passes that proof to the provider's guarded close. A listed sandbox without proof leaves the close held at `root-pending`. A changed proof holds the close without teardown.
+- A park reads no box, and neither does a close of a parked record, of one that owes a park, or of a failed relaunch where the previously parked sandbox is still known to be stopped.
+- A full close of a failed launch with a pending mail root uses the provider's [ownership read](../schemas/lane-host.md#provider-protocol) when the host declares both `admission=verb` and `preserve-branch=verb`. This also applies to a stopped first launch marked `unstarted` with a null mail root. A relaunch that may have started or replaced a parked sandbox needs the same proof.
+- For a sandbox that stands, the close skips the box read only when the provider proves the sandbox belongs to the lane's repository and item and has never admitted a harness start. It passes that proof to the provider's guarded close. A listed sandbox without proof leaves the close held at `root-pending`. A changed proof holds the close without teardown.
 - A host without `admission` keeps its legacy mailbox route. A stopped record marked `unstarted` by its first launch reads no box on that route ([workflow-state.md](../schemas/workflow-state.md)).
 - Other closes read the box.
 - `result.observation.mail` holds what the watch had not yet announced: `envelopes`, each with its `id`, `kind`, `text` and `options`, and the box's `count` and `first` id, which the watch's cursor moves to.

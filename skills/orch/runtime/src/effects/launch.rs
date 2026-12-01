@@ -33,7 +33,9 @@ use crate::marker;
 use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
 use crate::settings::{LaneOutput, Settings};
-use crate::state::{self, HARNESS_UNSTARTED, Lane, LaneMembers, SANDBOX, STANDING};
+use crate::state::{
+    self, HARNESS_UNSTARTED, HOST_CREATE, HOST_START, Lane, LaneMembers, SANDBOX, STANDING,
+};
 use crate::watch::hosted::{self, Launch, PaneKind, ParkKind};
 use agent_runtime::effects::prepare::{
     Kept, Spec, Unready, accountless_kept, build_launch, build_runtimes, check_directory,
@@ -2404,8 +2406,6 @@ const CLOUD_CREATE_UNKNOWN: &str = "cloud-create-unknown";
 
 /// The preparation steps a launch records before asking, each read as
 /// `<step>-unknown` where its answer is lost.
-const HOST_START: &str = "host-start";
-const HOST_CREATE: &str = "host-create";
 const HOST_EXEC: &str = "host-exec";
 const WORKTREE_CREATE: &str = "worktree-create";
 const WORKTREE_PUSH: &str = "worktree-push";
