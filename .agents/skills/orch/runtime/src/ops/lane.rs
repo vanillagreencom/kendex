@@ -1343,6 +1343,22 @@ fn launch_cap(path: &Path, host: &Host, cloud: bool) -> Result<(u32, &'static st
     Ok((cap, setting))
 }
 
+pub(crate) fn queued_launch_candidates(fleet: &FleetState) -> impl Iterator<Item = &str> {
+    fleet.launch_queue.iter().filter_map(|item| {
+        let available = fleet
+            .lanes
+            .iter()
+            .rfind(|lane| lane.carries(item))
+            .is_none_or(|lane| !lane.status.in_flight() && lane.status != LaneStatus::Parked);
+        available.then_some(item.as_str())
+    })
+}
+
+pub(crate) enum QueuedLaunchChecks<'a> {
+    AtCapacity,
+    Judged(Vec<(&'a str, Result<()>)>),
+}
+
 /// The overseer's heartbeat rechecks the queue in order against the
 /// current holders when the ordinary cap has room. Each row uses the
 /// admission inputs known before a complete launch request is prepared.
@@ -1353,33 +1369,27 @@ pub(crate) fn queued_launch_checks<'a>(
     repo: Option<&str>,
     host: &Host,
     reads: &admission::HeartbeatReads,
-) -> Result<Vec<(&'a str, Result<()>)>> {
-    let mut candidates = fleet
-        .launch_queue
-        .iter()
-        .filter(|item| {
-            fleet
-                .lanes
-                .iter()
-                .rfind(|lane| lane.carries(item))
-                .is_none_or(|lane| !lane.status.in_flight() && lane.status != LaneStatus::Parked)
-        })
-        .peekable();
+) -> Result<QueuedLaunchChecks<'a>> {
+    let mut candidates = queued_launch_candidates(fleet).peekable();
     if candidates.peek().is_none() {
-        return Ok(Vec::new());
+        return Ok(QueuedLaunchChecks::Judged(Vec::new()));
     }
     let (cap, _) = launch_cap(path, host, false)?;
     let occupied =
         occupancy::occupancy(&fleet.lanes, &fleet.intents, None, env.now_secs, host, cap);
     if occupied.occupancy >= cap {
-        return Ok(Vec::new());
+        return Ok(QueuedLaunchChecks::AtCapacity);
     }
-    Ok(candidates
-        .map(|item| {
-            let verdict = queued_launch_check(path, fleet, item, repo, env, host, reads);
-            (item.as_str(), verdict)
-        })
-        .collect())
+    Ok(QueuedLaunchChecks::Judged(
+        candidates
+            .map(|item| {
+                (
+                    item,
+                    queued_launch_check(path, fleet, item, repo, env, host, reads),
+                )
+            })
+            .collect(),
+    ))
 }
 
 fn queued_launch_check(

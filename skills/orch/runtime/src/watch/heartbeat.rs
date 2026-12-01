@@ -493,7 +493,7 @@ pub(super) fn queued_unread(error: &Error) -> bool {
     }
 }
 
-fn queued_file(error: &Error) -> Option<(String, String)> {
+pub(super) fn queued_file(error: &Error) -> Option<(String, String)> {
     if !matches!(error.key(), "launch-overlap" | "join-unreachable") {
         return None;
     }
@@ -773,6 +773,10 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
             &reads,
         ) {
             Ok(checks) => {
+                let checks = match checks {
+                    lane::QueuedLaunchChecks::AtCapacity => Vec::new(),
+                    lane::QueuedLaunchChecks::Judged(checks) => checks,
+                };
                 let waits = queue_file_waits(tick, &fleet.launch_queue, &checks, &mut changes);
                 for (item, verdict) in checks {
                     if let Err(error) = &verdict

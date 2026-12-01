@@ -644,22 +644,29 @@ fn parse(
 }
 
 pub(super) enum ReportCheck {
+    Clear,
     Pending(&'static str),
     Invalid,
     Unread(String),
 }
 
-pub(super) fn report_check(settings: &Settings, item: &VerifyingItem, now: u64) -> ReportCheck {
-    let parsed = match parse(settings, &item.description, &[]) {
+pub(super) fn report_check(
+    settings: &Settings,
+    description: &str,
+    container: bool,
+    merge_proves_branch: bool,
+    now: u64,
+) -> ReportCheck {
+    let parsed = match parse(settings, description, &[]) {
         Ok(Ok((parsed, _))) => parsed,
         Ok(Err(cause)) => return ReportCheck::Unread(cause),
         Err(cause) => return ReportCheck::Unread(cause.to_string()),
     };
-    let Some(boxes) = judged_boxes(&parsed, item.container, false) else {
+    let Some(boxes) = judged_boxes(&parsed, container, merge_proves_branch) else {
         return ReportCheck::Invalid;
     };
     let Some(first) = boxes.first() else {
-        return ReportCheck::Pending("the checklist has no remaining final checks");
+        return ReportCheck::Clear;
     };
     if boxes
         .iter()

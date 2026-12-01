@@ -5335,7 +5335,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
             ("KEN-21".to_owned(), OpenHold::Relation),
             ("KEN-22".to_owned(), OpenHold::Label),
         ]);
-    set_report(&mut ctx, report::UPCOMING_KEY, "7");
+    set_report(&mut ctx, report::UPCOMING_KEY, "9");
     let since = "2026-10-01T06:00:00Z";
     let host = named_host(world.path(), "report-provider");
     let active_lane = |item| {
@@ -5344,10 +5344,21 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     };
     let mut active_with_pull = active_lane("old-1");
     active_with_pull["pending_pr"] = json!({"repo": "owner/repo", "pr": 41});
-    let running_github = json!({"item":"issue-44", "status":"running", "harness":"codex",
-        "mail_root":world.path(), "repo":"owner/repo"});
+    let mut running_github = active_lane("issue-44");
+    running_github["status"] = json!("running");
+    running_github["mail_root"] = json!(world.path());
+    // The hosted worker's empty mailbox is a separate reader from status.
+    let mail = world.path().join("report-mail");
+    write_executable(
+        &mail,
+        format!(
+            "#!/bin/sh\n[ \"$1 $2 $3\" = 'pending --item issue-44' ] && exit 0\nexec '{}' \"$@\"\n",
+            ctx.settings.lane_mail_cli.display()
+        ),
+    );
+    ctx.settings.lane_mail_cli = mail;
     world.plant("lane-host.json", &json!({
-        "capabilities":{"stdout":"kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb"},
+        "capabilities":{"stdout":"kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=none\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb"},
         "status --item old-1 --harness codex":{"stdout":"running"},
         "capture --item old-1":{"stdout":"› Continue the task.\n\nWorking (7s • esc to interrupt)"},
         "status --item verify-KEN-3-box-1 --harness codex":{"stdout":"running"},
@@ -5357,21 +5368,27 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "status --item KEN-8 --harness codex":{"stdout":"running"},
         "capture --item KEN-8":{"stdout":"› Continue the task.\n\n▲ Selected model is at capacity. Try again later.\n\n› Ask Codex to do anything"},
         "status --item KEN-16 --harness codex":{"stdout":"running"},
-        "capture --item KEN-16":{"stdout":"■ {\"detail\":\"Bad Request\"}\n› Ask Codex to do anything"}
+        "capture --item KEN-16":{"stdout":"■ {\"detail\":\"Bad Request\"}\n› Ask Codex to do anything"},
+        "status --item issue-44 --harness codex":{"stdout":"running"},
+        "capture --item issue-44":{"stdout":"› Continue the task.\n\nWorking (7s • esc to interrupt)"}
     }));
     world.write_fleet(&json!({
-        "issue_id": "oversee", "launch_queue": ["KEN-4", "KEN-5", "KEN-17", "KEN-18", "KEN-21", "KEN-22", "issue-43"],
+        "issue_id": "oversee", "launch_queue": ["KEN-4", "KEN-5", "KEN-17", "KEN-18", "KEN-21", "KEN-22", "issue-43", "KEN-2", "KEN-28"],
         "lanes": [
             active_with_pull, active_lane("verify-KEN-3-box-1"),
             active_lane("verify-gh-abc-42-box-1"), active_lane("KEN-8"), active_lane("KEN-16"),
             running_github,
+            {"item":"issue-45", "status":"running", "harness":"codex", "mail_root":world.path(), "repo":"owner/repo"},
             {"item": "KEN-2", "status": "done", "launched_at": since},
             {"item": "KEN-7", "status": "parked", "parked": {"hold": true}},
             {"item": "KEN-9", "status": "done", "cycle": {"pr": 61, "repo":"dependency/repo"}},
             {"item": "KEN-10", "status": "parked", "parked": {"until_pr": 61, "until_repo":"dependency/repo"}},
             {"item": "KEN-12", "status": "parked", "parked": {"pr": 61, "repo":"owner/repo"}},
             {"item": "KEN-13", "status": "stopped"},
-            {"item": "issue-42", "tracker": "github", "repo": "owner/repo", "status": "parked", "parked": {"ask": "owner-question"}}
+            {"item": "KEN-28", "status": "stopped"},
+            {"item": "issue-42", "tracker": "github", "repo": "owner/repo", "status": "parked", "parked": {"ask": "owner-question"}},
+            {"item": "issue-46", "tracker": "github", "repo": "owner/repo", "status": "parked", "parked": {"until_pr": 61,"until_repo":"dependency/repo"}},
+            {"item": "issue-47", "tracker": "github", "repo": "owner/repo", "status": "parked", "parked": {"until_pr": 61,"until_repo":"dependency/repo"}}
         ],
         "standing": [{"id":"hold","holds_launches":true,"end":"until lifted",
             "text":"Waiting on /private/settings.toml."}],
@@ -5479,13 +5496,20 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         (report_closed_page("dependency/repo", 1)): {"body": []},
         "graphql": {"body": {"data": {"repository(owner:\"owner\", name:\"repo\")": {"issue(number:42)": {
             "url": "https://github.com/owner/repo/issues/42",
-            "body": "> **Story:** The app keeps a user's saved choices."
+            "body": "> **Story:** The app keeps a user's saved choices.", "labels(first:100)": null
         }, "issue(number:43)": {
             "url": "https://github.com/owner/repo/issues/43",
-            "body": "> **Story:** Readers can export their saved choices."
+            "body": "> **Story:** Readers can export their saved choices.", "labels(first:100)": null
         }, "issue(number:44)": {
             "url": "https://github.com/owner/repo/issues/44",
-            "body": "> **Story:** Readers can reorder saved choices."
+            "body": "> **Story:** Readers can reorder saved choices.", "labels(first:100)": null
+        }, "issue(number:45)": null, "issue(number:46)": {
+            "url": "https://github.com/owner/repo/issues/46",
+            "body": "> **Story:** Readers can group their saved choices.",
+            "labels(first:100)": {"nodes": [{"name": "blocked"}], "pageInfo": {"hasNextPage": false}}
+        }, "issue(number:47)": {
+            "url": "https://github.com/owner/repo/issues/47",
+            "body": "> **Story:** Readers can archive their saved choices.", "labels(first:100)": null
         }}}}}
     }));
     let plain = report::render(&ctx, now).unwrap();
@@ -5544,17 +5568,19 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     );
     check_line(
         progress,
-        "Readers can find their saved settings _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started”)_",
+        "Readers can find their saved settings _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” and waiting for a worker slot to open)_",
     );
     check_line(
         progress,
-        "The expected benefit is unavailable _(waiting to start)_",
+        "The expected benefit is unavailable _(waiting for a worker slot to open)_",
     );
     check_line(
         progress,
-        "People can reuse saved filters _(waiting to start)_",
+        "People can reuse saved filters _(waiting for a worker slot to open)_",
     );
-    assert!(!blocked.contains("KEN-18"), "{blocked}");
+    for id in ["KEN-2", "KEN-28"] {
+        assert!(progress.lines().any(|line| line.contains(id) && line.contains("waiting for a worker slot to open")), "{progress}");
+    }
     for (id, benefit) in [
         (
             "KEN-23",
@@ -5574,7 +5600,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         ),
         (
             "KEN-27",
-            "The settings carry only the values that differ from today's package defaults",
+            "kendex-web's settings carry only the values that differ from today's package defaults",
         ),
     ] {
         check_line(
@@ -5583,14 +5609,16 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         );
     }
     for text in [
-        "Readers can save search results _(the issue was marked blocked and the reason is unavailable)_",
-        "[KEN-21](https://linear.app/test/issue/KEN-21) Readers can search past answers _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started”)_",
-        "[issue-43](https://github.com/owner/repo/issues/43) Readers can export their saved choices _(whether the work can start could not be read)_",
+        "Readers can save search results _(the issue was marked blocked and the reason is unavailable and waiting for a worker slot to open)_",
+        "[KEN-21](https://linear.app/test/issue/KEN-21) Readers can search past answers _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” and waiting for a worker slot to open)_",
+        "[issue-43](https://github.com/owner/repo/issues/43) Readers can export their saved choices _(waiting for a worker slot to open)_",
+        "Readers can group their saved choices _(the issue was marked blocked and the reason is unavailable)_",
+        "Readers can archive their saved choices _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” to be integrated and the current tracker hold could not be checked)_",
         "The app keeps a user's saved choices _(waiting for the owner's answer before work can continue)_",
         "Saved choices persist _(on hold until the overseer restarts the work)_",
         "Sign-in stays active _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” to be integrated)_",
         "Readers can open their subscriptions _(paused because closing the finished work failed)_",
-        "The app restores the last view _(last seen waiting for shared files and the current wait is unknown)_",
+        "The app restores the last view _(waiting for a worker slot to open)_",
         "Readers can see recent activity _(paused because the provider has no capacity)_",
         "Messages appear in order _(paused because the provider did not complete the request)_",
     ] {
@@ -5602,6 +5630,10 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "[issue-44](https://github.com/owner/repo/issues/44) Readers can reorder saved choices _(whether another change is blocking the work could not be read)_",
     );
     assert!(!blocked.contains("issue-44"), "{blocked}");
+    check_line(
+        blocked,
+        "issue-45 The issue details could not be read _(whether work is blocked is unavailable)_",
+    );
     for item_section in [progress, blocked] {
         check_line(
             item_section,
@@ -5669,7 +5701,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     assert_eq!(
         batches,
         [
-            "issues bulk-get KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-27 KEN-3 KEN-5 KEN-6 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
+            "issues bulk-get KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-27 KEN-28 KEN-3 KEN-5 KEN-6 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
         ]
     );
 
@@ -5752,6 +5784,15 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         !section(&no_parser, "Completed").contains("KEN-11"),
         "{no_parser}"
     );
+    ctx.shared = Default::default();
+    ctx.settings.linear_team = Some("KEN".to_owned());
+    let no_inventory = report::render(&ctx, now).unwrap();
+    let completed = section(&no_inventory, "Completed");
+    assert!(!completed.contains("KEN-11"), "{completed}");
+    check_line(
+        completed,
+        "The list of completed Linear items could not be checked.",
+    );
 }
 
 #[test]
@@ -5773,7 +5814,15 @@ fn report_uses_live_admission_for_queued_waits() {
     .unwrap();
     set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "off");
     ctx.shared = shared_with(Vec::new());
-    world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": ["KEN-1", "KEN-2"]}));
+    ctx.shared
+        .lock()
+        .unwrap()
+        .tracker
+        .as_mut()
+        .unwrap()
+        .open
+        .insert("KEN-2".to_owned(), tracker::OpenHold::Relation);
+    world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": ["KEN-1", "KEN-2", "KEN-8"]}));
     let tracker = world.path().join("queue-linear");
     write_executable(
         &tracker,
@@ -5785,6 +5834,8 @@ case "$*" in
   'issues get KEN-3 '*)
     printf '%s\n' '{"id":"KEN-3","parent_id":"","blocked_by_launch":["KEN-4"]}' ;;
   'issues get KEN-2 '*) echo "tracker unavailable" >&2; exit 1 ;;
+  'issues get KEN-8 '*)
+    printf '%s\n' '{"id":"KEN-8","state":"Done","state_type":"completed","blocked_by_launch":[]}' ;;
   *) exec "$here/linear" "$@" ;;
 esac
 "#,
@@ -5808,8 +5859,15 @@ esac
     let body = report::render(&ctx, epoch("2026-10-01T14:00:00Z")).unwrap();
     for section in [section(&body, "In progress"), section(&body, "Blocked")] {
         assert!(section.contains("KEN-1 The issue details could not be read _(waiting for the change that delivers “Readers keep their saved filters”)_"), "{section}");
-        assert!(section.contains("KEN-2 The issue details could not be read _(whether the work can start could not be read)_"), "{section}");
+        assert!(section.contains("KEN-2 The issue details could not be read _(waiting for a change it depends on and whether the work can start could not be read)_"), "{section}");
     }
+    assert!(section(&body, "In progress").contains("KEN-8 The issue details could not be read _(the issue has ended and can no longer start)_"), "{body}");
+    assert!(!section(&body, "Blocked").contains("KEN-8"), "{body}");
+    ctx.settings.lane_cap = world
+        .settings_with(&[("ORCH_OVERSEER_LANES".to_owned(), "invalid".to_owned())])
+        .lane_cap;
+    let unread = report::render(&ctx, epoch("2026-10-01T14:00:00Z")).unwrap();
+    assert!(section(&unread, "Blocked").contains("KEN-2 The issue details could not be read _(waiting for a change it depends on and the current queue admission could not be read)_"), "{unread}");
 }
 
 /// Blocked reads none only when every active lane's status was judged and
@@ -6671,6 +6729,71 @@ fn report_completed_reads_the_lanes_own_repository() {
     assert!(
         !completed.contains("None recorded in the window"),
         "{completed}"
+    );
+}
+
+#[test]
+fn report_keeps_github_final_checks_outside_completed() {
+    if !isolated_row("report_keeps_github_final_checks_outside_completed") {
+        return;
+    }
+    let world = World::new();
+    let mut ctx = world.report_context();
+    let now = epoch("2026-10-01T14:00:00Z");
+    ctx.shared = shared_with(Vec::new());
+    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "off");
+    world.write_fleet(&json!({"issue_id":"oversee","lanes":[
+        {"item":"issue-7", "tracker":"github", "status":"done", "repo":"other/repo",
+         "launched_at":"2026-10-01T06:00:00Z"},
+        {"item":"issue-8", "tracker":"github", "status":"done", "repo":"other/repo",
+         "launched_at":"2026-10-01T06:00:00Z"}
+    ]}));
+    let pulls: Vec<_> = [7, 8].into_iter().map(|number| json!({
+        "number":number,"state":"closed","title":"Merged work","body":"",
+        "merged_at":"2026-10-01T07:00:00Z","merge_commit_sha":null,"author_association":"NONE",
+        "base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,
+        "head":{"sha":"0000000000000000000000000000000000000000","ref":format!("issue-{number}"),
+            "repo":{"full_name":"other/repo","owner":{"login":"other","type":"User"}}}
+    })).collect();
+    world.plant("gh.json", &json!({
+        (report_closed_page("owner/repo", 1)): {"body":[]},
+        (report_closed_page("other/repo", 1)): {"body":pulls},
+        "graphql": {"body":{"data":{"repository(owner:\"other\", name:\"repo\")": {
+            "issue(number:7)":{"url":"https://github.com/other/repo/issues/7","labels(first:100)":null,
+            "body":"> **Story:** Readers can export their reports.\n\n## Done when\n- [ ] Branch work lands\n- [ ] Post-merge: Read release; Where: feed; Why after merge: publish; Trigger: release other/repo v*; Deadline: +24h\n"},
+            "issue(number:8)":{"url":"https://github.com/other/repo/issues/8","labels(first:100)":null,
+            "body":"> **Story:** Readers keep their filters.\n\n## Done when\n- [ ] Branch work lands\n"}
+        }}}}
+    }));
+    let body = report::render(&ctx, now).unwrap();
+    let pending =
+        "[issue-7](https://github.com/other/repo/issues/7) Readers can export their reports";
+    assert!(
+        body.contains(&format!(
+            "{pending} _(the final checks follow the release)_"
+        )),
+        "{body}"
+    );
+    let completed = section(&body, "Completed");
+    assert!(!completed.contains("issue-7"), "{completed}");
+    assert!(
+        completed.contains(
+            "[issue-8](https://github.com/other/repo/issues/8) Readers keep their filters"
+        ),
+        "{completed}"
+    );
+
+    ctx.settings.reads.tracker_cli = world.path().join("missing-tracker");
+    let unread = report::render(&ctx, now).unwrap();
+    assert!(
+        unread.contains(&format!(
+            "{pending} _(the final checklist could not be read)_"
+        )),
+        "{unread}"
+    );
+    assert!(
+        !section(&unread, "Completed").contains("issue-7"),
+        "{unread}"
     );
 }
 

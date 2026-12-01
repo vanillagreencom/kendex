@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
 use crate::mailbox::{Mailbox, Refusal};
+use crate::ops::lane::{self, QueuedLaunchChecks};
 use crate::settings::{LINEAR_TEAM_KEY, Settings};
 use crate::state::{self, FleetState, Lane, LaneStatus, Record};
 use crate::watch::tracker::{Answered, TrackerInventory};
@@ -845,9 +846,10 @@ fn story(description: &str) -> Option<StoryOutcome> {
         {
             text = format!("The readings are taken {rest}");
         } else if let Some((subject, rest)) = candidate.split_once(" carry only ")
-            && subject.contains(".toml`")
+            && let Some((owner, files)) = subject.split_once(" `")
+            && files.contains(".toml`")
         {
-            text = format!("The settings carry only {rest}");
+            text = format!("{owner} settings carry only {rest}");
         }
         match story_phrase(text.trim_end_matches('.')) {
             StoryOutcome::Plain(text) => return Some(StoryOutcome::Plain(text)),
@@ -906,7 +908,9 @@ impl IssueRef {
         if is_reading_lane(item) {
             return match reading_item(lane?).ok()?.0 {
                 ReadingItem::Linear(item) => Some(Self::Linear(item.to_owned())),
-                ReadingItem::GitHub(repo, number) => Some(Self::GitHub(repo.to_owned(), number)),
+                ReadingItem::GitHub(repo, number) => {
+                    Some(Self::GitHub(repo.to_ascii_lowercase(), number))
+                }
             };
         }
         if super::tracker::tracker_of(lane.and_then(|lane| lane.tracker.as_deref()), item)
@@ -920,7 +924,7 @@ impl IssueRef {
             .then(|| Self::Linear(item.to_owned()))
         } else {
             Some(Self::GitHub(
-                repo?.to_owned(),
+                repo?.to_ascii_lowercase(),
                 item.strip_prefix("issue-")?.parse().ok()?,
             ))
         }
@@ -939,6 +943,7 @@ struct ReportIssue {
     url: Option<String>,
     outcome: Option<StoryOutcome>,
     launch: Option<LaunchHold>,
+    github_body: Option<String>,
 }
 
 #[derive(Clone)]
@@ -956,6 +961,19 @@ fn dependency_reason(outcome: Option<&str>) -> String {
 }
 
 impl LaunchHold {
+    fn github(issue: &Value) -> Option<Self> {
+        let nodes = issue.pointer("/labels/nodes")?.as_array()?;
+        if nodes
+            .iter()
+            .any(|label| field(label, "name") == Some("blocked"))
+        {
+            return Some(Self::Other);
+        }
+        let complete = issue.pointer("/labels/pageInfo/hasNextPage")?.as_bool() == Some(false)
+            && nodes.iter().all(|label| field(label, "name").is_some());
+        complete.then_some(Self::Clear)
+    }
+
     fn reason(&self) -> Option<String> {
         match self {
             Self::Clear => None,
@@ -1018,6 +1036,7 @@ fn report_issues(
                         .filter(|blockers| !blockers.is_empty())
                         .map(|_| LaunchHold::Prerequisite(None)),
                 ),
+                github_body: None,
             },
         );
     }
@@ -1127,7 +1146,7 @@ fn report_issues(
         .collect();
     if !github.is_empty() {
         let query: String = github.iter().enumerate().map(|(i, (_, owner, name, number))| {
-            format!("i{i}: repository(owner:{}, name:{}) {{ issue(number:{number}) {{ body url }} }} ",
+            format!("i{i}: repository(owner:{}, name:{}) {{ issue(number:{number}) {{ body url labels(first:100) {{ nodes {{ name }} pageInfo {{ hasNextPage }} }} }} }} ",
                 json!(owner), json!(name))
         }).collect();
         let query = format!("query=query ReportIssueStories {{ {query} }}");
@@ -1156,20 +1175,20 @@ fn report_issues(
             Ok(reply) => {
                 for (i, (key, ..)) in github.iter().enumerate() {
                     let issue = reply.pointer(&format!("/data/i{i}/issue"));
-                    if let Some((body, url)) =
-                        issue.and_then(|issue| field(issue, "body").zip(field(issue, "url")))
-                    {
-                        issues.insert(
-                            (*key).clone(),
-                            ReportIssue {
-                                url: Some(url.to_owned()),
-                                outcome: story(body),
-                                launch: None,
-                            },
-                        );
-                    } else {
+                    let Some(issue) = issue.filter(|issue| issue.is_object()) else {
                         note_issue_read("GitHub", Some(&key.label()), "missing-row");
-                    }
+                        continue;
+                    };
+                    let body = field(issue, "body");
+                    issues.insert(
+                        (*key).clone(),
+                        ReportIssue {
+                            url: field(issue, "url").map(str::to_owned),
+                            outcome: body.and_then(story),
+                            launch: LaunchHold::github(issue),
+                            github_body: body.map(str::to_owned),
+                        },
+                    );
                 }
             }
             Err(cause) => note_issue_read("GitHub", None, &cause),
@@ -1209,8 +1228,11 @@ fn verifying_read(ctx: &Context, now: u64) -> std::result::Result<TrackerInvento
     }
 }
 
-fn queue_checks(ctx: &Context, doc: &Document, now: u64) -> Result<BTreeMap<String, Result<()>>> {
-    let fleet = FleetState::view(&ctx.fleet, doc)?;
+fn queue_checks<'a>(
+    ctx: &Context,
+    fleet: &'a FleetState,
+    now: u64,
+) -> Result<QueuedLaunchChecks<'a>> {
     let host = super::heartbeat::admission_host(&ctx.settings, &ctx.gh);
     let quota_held = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -1224,17 +1246,49 @@ fn queue_checks(ctx: &Context, doc: &Document, now: u64) -> Result<BTreeMap<Stri
         owner: None,
     };
     let repo = (ctx.repos.len() == 1).then(|| ctx.repos[0].as_str());
-    let checks =
-        crate::ops::lane::queued_launch_checks(&ctx.fleet, &fleet, &env, repo, &host, &reads)?;
-    Ok(checks
-        .into_iter()
-        .map(|(id, verdict)| (id.to_owned(), verdict))
-        .collect())
+    lane::queued_launch_checks(&ctx.fleet, fleet, &env, repo, &host, &reads)
 }
 
-fn queue_wait_is_unread(error: &Error) -> bool {
-    super::heartbeat::queued_unread(error)
-        || matches!(error.key(), "tracker-quota-held" | "queue-repo-unresolved")
+enum QueueWait {
+    Ready,
+    Blockers(Vec<String>),
+    Files,
+    MarkedBlocked,
+    Terminal,
+    Unread,
+    Other,
+}
+
+impl QueueWait {
+    fn from_verdict(verdict: Result<()>) -> Self {
+        match verdict {
+            Ok(()) => Self::Ready,
+            Err(Error::LaunchBlocked { blockers, .. }) => Self::Blockers(blockers),
+            Err(Error::ItemIneligible {
+                cause: "selection-blocked",
+                ..
+            }) => Self::MarkedBlocked,
+            Err(Error::ItemIneligible {
+                cause: "selection-terminal",
+                ..
+            }) => Self::Terminal,
+            Err(error) if super::heartbeat::queued_file(&error).is_some() => Self::Files,
+            Err(error) if error.key() == "join-unreachable" => error
+                .fields()
+                .into_iter()
+                .find(|(field, _)| field == "blockers")
+                .map_or(Self::Other, |(_, blockers)| {
+                    Self::Blockers(blockers.split(',').map(str::to_owned).collect())
+                }),
+            Err(error)
+                if super::heartbeat::queued_unread(&error)
+                    || matches!(error.key(), "tracker-quota-held" | "queue-repo-unresolved") =>
+            {
+                Self::Unread
+            }
+            Err(_) => Self::Other,
+        }
+    }
 }
 
 /// The members of a lane's post-PR stop its Blocked line names; the store
@@ -1402,21 +1456,36 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         .flatten()
         .filter_map(|issue| linked(issue, &launched).map(|line| (issue, line)))
         .collect();
-    let queue: Vec<_> = doc
-        .get("launch_queue")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|key| !launched.contains(key))
-        .take(usize::try_from(policy.upcoming).unwrap_or(usize::MAX))
-        .collect();
-    let baseline = super::Baseline::load(&super::Paths::of(&ctx.fleet)?.baseline)?;
-    let queue_checks = if technical || queue.is_empty() {
-        Ok(BTreeMap::new())
+    let fleet = (!technical).then(|| FleetState::view(&ctx.fleet, &doc));
+    let limit = usize::try_from(policy.upcoming).unwrap_or(usize::MAX);
+    let queue: Vec<_> = if let Some(Ok(fleet)) = &fleet {
+        lane::queued_launch_candidates(fleet).take(limit).collect()
     } else {
-        queue_checks(ctx, &doc, now)
+        doc.get("launch_queue")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|key| !launched.contains(key))
+            .take(limit)
+            .collect()
     };
+    let admission = match &fleet {
+        Some(Ok(fleet)) if !queue.is_empty() => queue_checks(ctx, fleet, now).ok(),
+        _ => None,
+    };
+    let (at_capacity, queue_checks) = match admission {
+        Some(QueuedLaunchChecks::AtCapacity) => (true, BTreeMap::new()),
+        Some(QueuedLaunchChecks::Judged(checks)) => (
+            false,
+            checks
+                .into_iter()
+                .map(|(id, verdict)| (id, QueueWait::from_verdict(verdict)))
+                .collect(),
+        ),
+        None => (false, BTreeMap::new()),
+    };
+    let baseline = super::Baseline::load(&super::Paths::of(&ctx.fleet)?.baseline)?;
     let idle = baseline
         .get(super::heartbeat::OPEN_ROW, "fleet")
         .map(serde_json::from_str::<(u64, Vec<String>)>)
@@ -1459,22 +1528,28 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             ctx.repos.first().map(String::as_str),
         )
     };
+    let completion_ref = |row: &super::github::Completion| match issue_ref(&row.item) {
+        Some(IssueRef::GitHub(_, number)) if !row.repo.is_empty() => {
+            Some(IssueRef::GitHub(row.repo.to_ascii_lowercase(), number))
+        }
+        key @ Some(_) => key,
+        None => IssueRef::for_item(&row.item, None, Some(&row.repo)),
+    };
     let issues = if technical {
         BTreeMap::new()
     } else {
-        let blocked_by = queue_checks
+        let blocked_by = queue
             .iter()
-            .flat_map(|checks| checks.values())
-            .flat_map(|verdict| match verdict {
-                Err(Error::LaunchBlocked { blockers, .. }) => blockers.as_slice(),
-                _ => &[],
-            });
+            .filter_map(|id| match queue_checks.get(id) {
+                Some(QueueWait::Blockers(blockers)) => Some(blockers),
+                _ => None,
+            })
+            .flatten();
         let items = lanes
             .iter()
             .filter(|lane| lane.status != LaneStatus::Done)
             .map(|lane| lane.item.as_str())
             .chain(verifying.iter().map(String::as_str))
-            .chain(merged.iter().flatten().map(|row| row.item.as_str()))
             .chain(queue.iter().copied())
             .chain(blocked_by.map(String::as_str))
             .chain(dependencies.values().copied())
@@ -1486,13 +1561,15 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                 }
             }))
             .filter_map(issue_ref)
+            .chain(merged.iter().flatten().filter_map(completion_ref))
             .collect();
         report_issues(ctx, items, created.as_deref(), tracker.as_ref().ok(), now)
     };
     let facts = |item: &str| issue_ref(item).and_then(|key| issues.get(&key));
+    let plain_key = |key: &IssueRef, status: &str| item_line(&key.label(), issues.get(key), status);
     let plain = |item: &str, status: &str| {
         if let Some(key) = issue_ref(item) {
-            item_line(&key.label(), issues.get(&key), status)
+            plain_key(&key, status)
         } else {
             let label = if super::verifying::is_reading_lane(item) {
                 "Verification worker"
@@ -1514,9 +1591,44 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             facts(id).and_then(|issue| issue.launch.clone()),
         )
     };
+    use super::verifying::ReportCheck;
+    let check_status = |key: &IssueRef, result: ReportCheck| match result {
+        ReportCheck::Clear => "the checklist has no remaining final checks",
+        ReportCheck::Pending(status) => status,
+        ReportCheck::Invalid => "the final checklist needs correction before it can be checked",
+        ReportCheck::Unread(cause) => {
+            let source = if matches!(key, IssueRef::Linear(_)) {
+                "Linear"
+            } else {
+                "GitHub"
+            };
+            note_issue_read(source, Some(&key.label()), &cause);
+            "the final checklist could not be read"
+        }
+    };
+    let mut github_checks = BTreeMap::new();
+    for row in merged.iter().flatten().filter(|_| !technical) {
+        let Some(key @ IssueRef::GitHub(..)) = completion_ref(row) else {
+            continue;
+        };
+        github_checks.entry(key.clone()).or_insert_with(|| {
+            let check = issues
+                .get(&key)
+                .and_then(|issue| issue.github_body.as_deref())
+                .map_or_else(
+                    || ReportCheck::Unread("issue body unavailable".to_owned()),
+                    |body| super::verifying::report_check(&ctx.settings, body, false, true, now),
+                );
+            (!matches!(check, ReportCheck::Clear)).then(|| check_status(&key, check))
+        });
+    }
+    let github_pending = github_checks
+        .values()
+        .filter(|status| status.is_some())
+        .count();
     match &tracker {
         Ok(inventory) => {
-            let count = inventory.verifying.iter().filter(|i| !i.container).count();
+            let count = inventory.verifying.iter().filter(|i| !i.container).count() + github_pending;
             out.push_str(&if technical { format!(
                 "\nPost-merge items waiting: {}; source: tracker duty; read at {}.\n",
                 count,
@@ -1529,15 +1641,9 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                     clock::iso_utc(now),
                     cell(&item.created_at)
                 ) } else {
-                    use super::verifying::ReportCheck;
-                    let status = match super::verifying::report_check(&ctx.settings, item, now) {
-                        ReportCheck::Pending(status) => status,
-                        ReportCheck::Invalid => "the final checklist needs correction before it can be checked",
-                        ReportCheck::Unread(cause) => {
-                            note_issue_read("Linear", Some(&item.id), &cause);
-                            "the final checklist could not be read"
-                        }
-                    };
+                    let key = IssueRef::Linear(item.id.clone());
+                    let status = check_status(&key, super::verifying::report_check(
+                        &ctx.settings, &item.description, item.container, false, now));
                     let status = match item.blocked_by_open.first() {
                         Some(id) => format!("{} and {status}", dependency_reason(benefit(id))),
                         None => status.to_owned(),
@@ -1546,11 +1652,18 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                 });
             }
         }
-        Err(_) if !technical => out.push_str("\nPost-merge items waiting: The list is unavailable.\n"),
+        Err(_) if !technical => {
+            out.push_str("\nPost-merge items waiting: The Linear list is unavailable.\n");
+        }
         Err(cause) => out.push_str(&format!(
             "\nPost-merge checks waiting: unread ({cause}); source: the tracker duty's verifying read; as of {}.\n",
             clock::iso_utc(now)
         )),
+    }
+    for (key, status) in &github_checks {
+        if let Some(status) = status {
+            out.push_str(&plain_key(key, status));
+        }
     }
     out.push_str("\nActive workers:\n");
     let scripts = ctx
@@ -1565,6 +1678,10 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
     if !technical {
         for lane in lanes.iter().filter(|lane| lane.status != LaneStatus::Done) {
             let item = lane.item.as_str();
+            let github = matches!(
+                IssueRef::for_item(item, Some(lane), Some("")),
+                Some(IssueRef::GitHub(..))
+            );
             let launch = launch(item);
             let current_hold = launch.as_ref().and_then(LaunchHold::reason);
             let hold = hold(&baseline, &intents, item);
@@ -1576,11 +1693,14 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                         Some(("waiting for its change to be integrated".to_owned(), false))
                     }
                     Some(RecordedWait::MergeAfterDependency(_) | RecordedWait::Dependency(_)) => {
-                        let status = dependencies.get(item).and_then(|target| benefit(target))
+                        let mut status = dependencies.get(item).and_then(|target| benefit(target))
                             .map_or_else(
                                 || "waiting for a related change to be integrated".to_owned(),
                                 |outcome| format!("waiting for the change that delivers “{outcome}” to be integrated"),
                             );
+                        if launch.is_none() && github {
+                            status.push_str(" and the current tracker hold could not be checked");
+                        }
                         Some((current_hold.unwrap_or(status), true))
                     }
                     Some(RecordedWait::Owner) => Some((
@@ -1608,48 +1728,53 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                     item,
                     (
                         "whether another change is blocking the work could not be read".to_owned(),
-                        !matches!(issue_ref(item), Some(IssueRef::GitHub(..))),
+                        !github,
                     ),
                 );
             }
         }
         for &item in &queue {
             let file_wait = super::heartbeat::queued_file_wait(&baseline, item);
-            let unread = || {
-                if file_wait {
-                    "last seen waiting for shared files and the current wait is unknown".to_owned()
-                } else {
-                    "whether the work can start could not be read".to_owned()
-                }
+            let with_hold = |status: &str| {
+                launch(item)
+                    .and_then(|hold| hold.reason())
+                    .map_or_else(|| status.to_owned(), |hold| format!("{hold} and {status}"))
             };
-            let reason = match queue_checks.as_ref().map(|checks| checks.get(item)) {
-                Ok(Some(Ok(()))) => None,
-                Ok(Some(Err(Error::LaunchBlocked { blockers, .. }))) => {
+            let unread = || {
+                with_hold(if file_wait {
+                    "last seen waiting for shared files and the current start check could not be read"
+                } else {
+                    "whether the work can start could not be read"
+                })
+            };
+            let verdict = queue_checks.get(item);
+            let reason = match verdict {
+                Some(QueueWait::Ready) => None,
+                Some(QueueWait::Blockers(blockers)) => {
                     Some(dependency_reason(match blockers.as_slice() {
                         [id] => benefit(id),
                         _ => None,
                     }))
                 }
-                Ok(Some(Err(Error::ItemIneligible {
-                    cause: "selection-blocked",
-                    ..
-                }))) => LaunchHold::Other.reason(),
-                Ok(Some(Err(Error::LaunchOverlap { .. }))) => {
+                Some(QueueWait::MarkedBlocked) => LaunchHold::Other.reason(),
+                Some(QueueWait::Files) => {
                     Some("waiting for another change that needs the same files".to_owned())
                 }
-                Ok(Some(Err(error))) if queue_wait_is_unread(error) => Some(unread()),
-                Ok(Some(Err(_))) => {
+                Some(QueueWait::Terminal) => {
+                    Some("the issue has ended and can no longer start".to_owned())
+                }
+                Some(QueueWait::Other) => {
                     Some("waiting for the overseer to clear a start requirement".to_owned())
                 }
-                Ok(None) => match launch(item) {
-                    Some(LaunchHold::Clear) if !file_wait => None,
-                    Some(LaunchHold::Clear) | None => Some(unread()),
-                    Some(hold) => hold.reason(),
-                },
-                Err(_) => Some(unread()),
+                None if at_capacity => Some(with_hold("waiting for a worker slot to open")),
+                Some(QueueWait::Unread) => Some(unread()),
+                None => Some(with_hold("the current queue admission could not be read")),
             };
             if let Some(reason) = reason {
-                reasons.insert(item, (reason, true));
+                reasons.insert(
+                    item,
+                    (reason, !matches!(verdict, Some(QueueWait::Terminal))),
+                );
             }
         }
         for item in
@@ -1929,25 +2054,32 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             }
             let mut shown = BTreeSet::new();
             let mut unchecked = false;
-            for super::github::Completion {
-                item,
-                repo,
-                number,
-                title,
-                ..
-            } in rows
-            {
+            for row in rows {
                 if !technical {
-                    if verifying.contains(&item) || !shown.insert(item.clone()) {
+                    let key = completion_ref(&row);
+                    if verifying.contains(&row.item)
+                        || !shown.insert((key.clone(), row.item.clone()))
+                    {
                         continue;
                     }
-                    if tracker.is_err() && matches!(issue_ref(&item), Some(IssueRef::Linear(_))) {
-                        unchecked = true;
-                        continue;
+                    match key {
+                        Some(IssueRef::Linear(_)) if tracker.is_err() => unchecked = true,
+                        Some(key @ IssueRef::GitHub(..))
+                            if !matches!(github_checks.get(&key), Some(None)) => {}
+                        Some(key) => {
+                            out.push_str(&plain_key(&key, "the change has been integrated"))
+                        }
+                        None => out.push_str(&plain(&row.item, "the change has been integrated")),
                     }
-                    out.push_str(&plain(&item, "the change has been integrated"));
                     continue;
                 }
+                let super::github::Completion {
+                    item,
+                    repo,
+                    number,
+                    title,
+                    ..
+                } = row;
                 let state = if verifying.contains(&item) {
                     "; Verifying"
                 } else {
@@ -1986,6 +2118,9 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
     out.push_str("\n```\nIn progress\n```\n\n");
     let mut listed = Vec::new();
     for lane in lanes.iter().filter(|l| l.status != LaneStatus::Done) {
+        if !technical && queue.contains(&lane.item.as_str()) {
+            continue;
+        }
         // A lane out of flight is listed only while the watch holds its
         // close.
         let held = hold(&baseline, &intents, &lane.item);
@@ -2110,9 +2245,10 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                 cell(cause),
                 clock::iso_utc(now)
             )
-        } else if reasons.get(item.as_str()).is_some_and(|(_, blocked)| {
-            *blocked || matches!(issue_ref(item), Some(IssueRef::GitHub(..)))
-        }) {
+        } else if reasons
+            .get(item.as_str())
+            .is_some_and(|(_, blocked)| *blocked)
+        {
             continue;
         } else {
             plain(item, "whether work is blocked is unavailable")
