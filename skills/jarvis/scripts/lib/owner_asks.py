@@ -57,6 +57,7 @@ COLLECTION_SECONDS = 60
 DONE_CLAIM = "Done claim; delegate verification is still required."
 DELIVERY_UNCONFIRMED = "Delivery is not confirmed; retry with the same request identity and text."
 PRESENTATION_HELD = "Mailbox retention is unproved. Use the manual owner-ask route."
+LOCK_REFUSAL = '{"mailbox-refusal":"lock-failed"}'
 # The caller's mailbox code over each root's data. Each registered root
 # answers one record and each distinct mailbox one read, so the caller can
 # prove the read complete. jq carries every path and payload as a JSON
@@ -70,7 +71,7 @@ PRESENTATION_HELD = "Mailbox retention is unproved. Use the manual owner-ask rou
 # Each read is three lane-mail starts whatever the mailbox's size, so the
 # mailboxes are read side by side and joined in root order; one failed read
 # fails the whole pass with that read's own status and stderr.
-MAILBOX_READS = r"""set -euo pipefail
+MAILBOX_READS = "lock_refusal=" + shlex.quote(LOCK_REFUSAL) + "\n" + r"""set -euo pipefail
 mail=$1
 shift
 . "${mail%/*}/lib/common-root.sh"
@@ -121,9 +122,24 @@ join_next() {
   local status=0
   wait "${pids[$joined]}" || status=$?
   cat -- "$work/$joined.err" >&2
-  [ "$status" = 0 ] || exit "$status"
+  if [ "$status" != 0 ]; then
+    [ ! -f "$work/$joined.refusal" ] || cat -- "$work/$joined.refusal"
+    exit "$status"
+  fi
   cat -- "$work/$joined.out"
   joined=$((joined + 1))
+}
+# Only the failed lane-mail child can supply a lock refusal. Frame it
+# separately from inherited stderr such as git tracing and SSH warnings.
+read_mail() {
+  local status=0
+  # Other programs resolve PATH from the caller's working directory.
+  (cd -- "$common" && "$BASH" "$mail" "$@") 2>"$job.read.err" || status=$?
+  [ ! -s "$job.read.err" ] || cat -- "$job.read.err" >&2
+  if [ "$status" = 2 ] && grep -q '^lane-mail: lock-failed=' "$job.read.err"; then
+    printf '%s\n' "$lock_refusal" >"$job.refusal"
+  fi
+  return "$status"
 }
 started=0
 for common in ${seen[@]+"${seen[@]}"}; do
@@ -132,14 +148,9 @@ for common in ${seen[@]+"${seen[@]}"}; do
   fi
   job="$work/$started"
   (
-    # Only lane-mail runs inside the checkout: a bare name resolved there
-    # could meet a PATH entry relative to that folder.
-    (
-      cd -- "$common"
-      "$BASH" "$mail" pending --item overseer --root "$common" --to owner >"$job.pending"
-      "$BASH" "$mail" events --item overseer --root "$common" --box to-overseer >"$job.outward"
-      "$BASH" "$mail" events --item overseer --root "$common" --box to-lane >"$job.inward"
-    )
+    read_mail pending --item overseer --root "$common" --to owner >"$job.pending"
+    read_mail events --item overseer --root "$common" --box to-overseer >"$job.outward"
+    read_mail events --item overseer --root "$common" --box to-lane >"$job.inward"
     jq -cn --arg root "$common" --rawfile pending "$job.pending" --rawfile outward "$job.outward" --rawfile inward "$job.inward" \
       '{root: $root, pending: $pending,
         answered: [$inward | split("\n") | .[1:][] | select(length > 0) | fromjson
@@ -245,14 +256,14 @@ def source_failure(operation, destination, error, *, mailbox_read=False):
     if mailbox_read and record["key"][1:] == ["refusal", "lock-failed"]:
         record["phase"] = "mailbox-lock-wait"
         return Unavailable("The request could not acquire the mailbox lock at " + destination + ".", record)
-    if record["key"][1] == "timeout":
+    if mailbox_read and record["key"][1] == "timeout":
         step = READ_PHASES.get(record.get("phase"), operation)
         return Unavailable("The request reached its deadline during " + step + " at " + destination + ".", record)
     return Unavailable("The required " + operation + " evidence at " + destination + " could not be read.", record)
 
 
 def read_marker(phase):
-    return "echo " + shlex.quote(READ_PHASE_PREFIX + phase) + " >&2\n"
+    return "echo " + shlex.quote(READ_PHASE_PREFIX + phase) + " >&2"
 
 
 def read_phase(line):
@@ -421,21 +432,19 @@ class Sources:
                 if files not in self.closures:
                     self.closures[files] = watch.package_files(files)
                 closure = self.closures[files]
-                # The login shell parses only "bash -s": fish turns \\ inside
-                # single quotes into \, so a quoted command reaches bash
-                # changed. POSIX sh's INPUT FILES leaves a shell reading stdin
-                # directly after its command, so the closure after the
-                # command's line reaches the bootstrap unread by bash. With
+                # Keep the closure out of the login shell's quoting: fish
+                # turns \\ inside single quotes into \. Bash leaves the
+                # stream after the bootstrap command's line for that command. With
                 # DATA, the closure rides fd 3 inside the command and DATA
                 # follows it, the command's own stdin.
                 if data is None:
                     command, payload = watch.remote_command(closure, name, args, stdin=True, shell_args=shell_args)
-                    argv = watch.host_args(target, "bash -s")
-                    if mailbox_read and target.user:
-                        argv = watch.host_args(target, read_marker("package-start") + "exec bash -s")
-                        argv[-1] = read_marker("login-shell") + argv[-1]
-                    elif mailbox_read:
-                        command = read_marker("package-start") + command
+                    shell = read_marker("package-start") + " && exec bash -s" if mailbox_read else "bash -s"
+                    argv = watch.host_args(target, shell)
+                    if mailbox_read:
+                        if target.user:
+                            argv[-1] = read_marker("login-shell") + " && " + argv[-1]
+                        argv[-1] = "sh -c " + shlex.quote(argv[-1])
                     execute = timed_mailbox_read if mailbox_read else watch.run
                     result = execute(argv, data=command + "\n" + payload,
                                      operation=operation, timeout=self.remaining())
@@ -447,6 +456,8 @@ class Sources:
                 result = watch.run([self.session.env["JARVIS_BASH"], *shell_args, watch.LIB.parents[2] / name, *args],
                                    self.session.home, data, operation=operation, timeout=self.remaining())
             if check and result.returncode:
+                if mailbox_read and result.returncode == 2 and result.stdout.rsplit("\n", 2)[-2:] == [LOCK_REFUSAL, ""]:
+                    raise watch.Failure(operation, "refusal", "lock-failed", result.stderr.strip())
                 raise watch.child_failure(operation, result)
             return result
         except (OSError, watch.Failure) as error:
@@ -483,7 +494,7 @@ class Sources:
         """Owner-ask evidence from each distinct overseer mailbox, in one call per destination."""
         if not roots:
             return []
-        script = read_marker("mailbox-read") + MAILBOX_READS if target.host else MAILBOX_READS
+        script = read_marker("mailbox-read") + "\n" + MAILBOX_READS if target.host else MAILBOX_READS
         result = self.call(target, None, "mailbox", "lane-mail", roots,
                            shell_args=["-c", script, "owner-asks"], mailbox_read=True)
         try:

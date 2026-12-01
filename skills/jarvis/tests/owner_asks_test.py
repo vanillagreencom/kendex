@@ -656,21 +656,6 @@ class OwnerAsksContract(unittest.TestCase):
                 self.assertIn(label, str(raised.exception))
                 expected[phase] = 1.0
 
-    def test_mailbox_read_names_a_typed_lock_refusal(self):
-        session = self.owner.session
-        session.deadline = owner_asks.time.monotonic() + 10
-        sources = owner_asks.Sources(session, {})
-        target = owner_asks.watch.Destination("ssh:control", "control", "overseer")
-        for key, phase in [("lock-failed", "mailbox-lock-wait"), ("mailbox-unreadable", None)]:
-            with self.subTest(key=key):
-                result = subprocess.CompletedProcess([], 2, "", "lane-mail: " + key + "=/fixture\n")
-                with patch.object(owner_asks, "timed_mailbox_read", return_value=result), self.assertRaises(owner_asks.Unavailable) as raised:
-                    sources.mailboxes(target, [str(self.home)])
-                self.assertEqual(raised.exception.diagnostic["key"], ["mailbox/lane-mail", "refusal", key])
-                self.assertEqual(raised.exception.diagnostic.get("phase"), phase)
-                if phase:
-                    self.assertIn("mailbox lock", str(raised.exception))
-
     def test_reads_run_caller_code_as_the_destination_account(self):
         session = self.owner.session
         session.env["JARVIS_BASH"] = BASH
@@ -758,7 +743,7 @@ class OwnerAsksContract(unittest.TestCase):
                 # A plain ssh login, the account a control host's reads took
                 # before they went through watch.host_args.
                 ("jarvis/scripts/lib/owner_asks.py",
-                 'argv = watch.host_args(target, read_marker("package-start") + "exec bash -s")',
+                 'argv = watch.host_args(target, shell)',
                  'argv = ["ssh", target.host, "bash -s"]',
                  "OwnerAsksContract.test_reads_run_caller_code_as_the_destination_account", "(destination='ssh:control')"),
                 # The command quoted through the host's login shell, the
@@ -769,10 +754,13 @@ class OwnerAsksContract(unittest.TestCase):
                  "PublicOwnerAsks.test_remote_read_answers_alike_under_each_login_shell", "(login='fish')"),
                 ("jarvis/scripts/lib/owner_asks.py", 'phases.setdefault(phase, time.monotonic())', 'phases.setdefault("ssh-start", time.monotonic())',
                  "OwnerAsksContract.test_mailbox_deadline_names_the_last_complete_phase", "(phase='mailbox-read')"),
+                ("jarvis/scripts/lib/owner_asks.py", 'result.stderr = "\\n".join(line for line in stderr.read().split("\\n") if read_phase(line) is None)',
+                 'result.stderr = stderr.read()',
+                 "PublicOwnerAsks.test_mailbox_read_names_a_typed_lock_refusal_after_trace_output", None),
                 # The checkout's installed lane-mail, the route a read took
                 # before Sources carried its own.
-                ("jarvis/scripts/lib/owner_asks.py", '"$BASH" "$mail" pending --item overseer',
-                 '"$BASH" .agents/skills/mailbox/scripts/lane-mail pending --item overseer',
+                ("jarvis/scripts/lib/owner_asks.py", '"$BASH" "$mail" "$@") 2>"$job.read.err"',
+                 '"$BASH" .agents/skills/mailbox/scripts/lane-mail "$@") 2>"$job.read.err"',
                  "PublicOwnerAsks.test_remote_list_runs_caller_code_on_checkout_data", "(checkout_code=True)"),
                 ("jarvis/scripts/lib/owner_asks.py", "    0:false:* | '128::fatal: not a git repository (or any '*)",
                  "    '128::fatal: not a git repository (or any '*)",
@@ -1213,6 +1201,61 @@ os.execvp(argv[0], argv)
                 rows[login] = page["rows"]
                 self.assertEqual([row["what"] for row in rows[login]], ["Remote original"])
                 self.assertEqual(rows[login], rows["sh"])
+
+    def test_mailbox_read_names_a_typed_lock_refusal_after_trace_output(self):
+        remote = make_project(self.root / "remote")
+        registry = self.root / "remote-registry"
+        self.register(registry, remote)
+        self.mail(remote, "ask", "Remote original", "--to", "owner", "--options", "a,b", "--reserved")
+        self.env.update(REMOTE_REGISTRY=str(registry), GIT_TRACE="1", LOGIN_SHELL="sh")
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
+        self.ssh("#!" + sys.executable + "\n" + self.LOGIN_SSH.replace(
+            "os.execvp(argv[0], argv)", 'print("SSH startup warning", file=sys.stderr, flush=True)\nos.execvp(argv[0], argv)'))
+        # pending uses fcntl in its Python helper. The events read uses
+        # flock(1), so a failing acquisition returns the real lock refusal.
+        self.executable("flock", "#!/bin/sh\nexit 1\n")
+        result, page = self.run_cli()
+        self.assertEqual((result.returncode, page["kind"]), (1, "unavailable"))
+        self.assertIn("mailbox lock", page["cause"])
+        record = json.loads(next(line.split("=", 1)[1] for line in result.stderr.splitlines()
+                                 if line.startswith("jarvis-session: owner-asks-failure=")))
+        self.assertEqual(record["key"], ["mailbox/lane-mail", "refusal", "lock-failed"])
+        self.assertEqual(record["phase"], "mailbox-lock-wait")
+        self.assertIn("SSH startup warning", record["detail"])
+        self.assertIn("trace: built-in: git", record["detail"])
+        self.assertNotIn("owner-asks: phase=", record["detail"])
+
+    def test_plain_ssh_marks_package_start_before_bash_initializes(self):
+        startup = self.root / "bash-env"
+        startup.write_text("exit 87\n")
+        self.ssh("#!" + sys.executable + "\n" + self.LOGIN_SSH)
+        run = subprocess.run
+        target = owner_asks.watch.Destination("ssh:fixture", "fixture", None)
+
+        def expire(argv, **kwargs):
+            result = run(argv, **kwargs)
+            self.assertEqual(result.returncode, 87)
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+        for login in ("sh", "fish"):
+            with self.subTest(login=login), patch.dict(os.environ, dict(self.env, JARVIS_BASH=BASH,
+                                                                       BASH_ENV=str(startup), LOGIN_SHELL=login), clear=True):
+                reader = owner_asks.Sources(Session(str(self.home)), {})
+                with patch.object(owner_asks.subprocess, "run", side_effect=expire), self.assertRaises(owner_asks.Unavailable) as raised:
+                    reader.mailboxes(target, [str(self.home)])
+                self.assertEqual(raised.exception.diagnostic["phase"], "package-start")
+
+    def test_control_ssh_stops_when_the_account_home_is_unreadable(self):
+        self.ssh("#!/bin/sh\nexec sh -c \"$2\"\n")
+        # The sudo shim preserves the -c payload. Skip the machine's login
+        # profile so only the test account's deliberately absent HOME matters.
+        self.executable("sudo", '#!/bin/sh\nshift 5\nHOME="$MISSING_HOME" exec "$1" -c "$4"\n')
+        target = owner_asks.watch.Destination("ssh:fixture", "fixture", "overseer")
+        with patch.dict(os.environ, dict(self.env, JARVIS_BASH=BASH, MISSING_HOME=str(self.root / "absent")), clear=True):
+            reader = owner_asks.Sources(Session(str(self.home)), {})
+            with self.assertRaises(owner_asks.Unavailable) as raised:
+                reader.mailboxes(target, [str(self.home)])
+        self.assertEqual(raised.exception.diagnostic["key"], ["mailbox/lane-mail", "exit", "1"])
 
     def test_mailbox_frames_keep_owner_evidence_without_outward_bodies(self):
         active = self.mail(self.home, "ask", "Question still open", "--to", "owner", "--options", "a,b", "--reserved")
