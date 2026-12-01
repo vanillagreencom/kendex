@@ -1888,9 +1888,10 @@ fn the_billed_verb_names_the_account_a_pi_lane_spends_by_its_models_provider() {
 /// read of its key: a key read ready is the lane, its record `scope:
 /// unmeasured` and its claims the fleet's; a key Pi refuses is
 /// `unmeasured` with Pi's status and reason as the `provider-key` refusal;
-/// the owner's exclusion, the request's and a stated end refuse the root
-/// by their words whatever Pi read; and with no key read the launch is
-/// refused unread, as before any admission.
+/// the request's exclusion and a stated end refuse the root by their words
+/// whatever Pi read, while the owner's exclusion, which governs choices
+/// among accounts alone, leaves the named root to Pi's read; and with no
+/// key read the launch is refused unread, as before any admission.
 #[test]
 fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key() {
     use accounts::ProviderKey;
@@ -1944,7 +1945,7 @@ fn a_named_pi_root_on_a_provider_nothing_bills_is_judged_on_pis_read_of_its_key(
             ".pi-owned-out",
             Some(ProviderKey::Ready),
             false,
-            ("excluded", 3, Value::Null, Value::Null, json!(2)),
+            ("lane", 0, json!("unmeasured"), Value::Null, json!(2)),
         ),
         (
             "request's exclusion",
@@ -4212,11 +4213,15 @@ fn a_pi_roots_copilot_login_is_measured_first_and_the_statement_stands_in_where_
     assert_eq!(chosen(&reply), Some(world.dir("mpi")), "{reply}");
 }
 
+/// The owner's exclusion keeps an account from every choice among
+/// accounts, a lane's and an overseer's, whatever its room; a pick that
+/// names it judges its room as any named pick does. A stated end that has
+/// come refuses the account by name too.
 #[test]
-fn an_excluded_account_is_measured_and_refused_for_lanes_and_a_retired_one_refused_by_name() {
+fn an_excluded_account_is_skipped_by_every_choice_and_judged_on_its_room_by_name() {
     let today = accounts::today(now());
     let mut world = World::new(&[
-        ("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "xclaude"),
+        ("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "xclaude,wclaude"),
         ("AGENT_RUNTIME_ACCOUNT_RETIRE", &format!("rclaude={today}")),
     ]);
     world.write_fleet(Vec::new(), None);
@@ -4224,6 +4229,7 @@ fn an_excluded_account_is_measured_and_refused_for_lanes_and_a_retired_one_refus
         measured("xclaude", 0, 0),
         measured("rclaude", 10, 5),
         measured("aclaude", 60, 5),
+        measured("wclaude", 98, 5),
     ]);
     let roster = world.roster();
     let lines = roster["lines"].as_array().unwrap();
@@ -4258,22 +4264,40 @@ fn an_excluded_account_is_measured_and_refused_for_lanes_and_a_retired_one_refus
         Some(world.dir("aclaude").as_str()),
         "neither the excluded nor the retired account, whatever their room: {chosen_row}"
     );
-    let excluded = world.pick(&named(&world.dir("xclaude"), claude(None)));
-    assert_eq!(excluded["answer"], json!("excluded"), "{excluded}");
-    assert_eq!(excluded["exit"], json!(3));
-    assert_eq!(excluded["record"]["excluded"], json!(true));
-    assert_eq!(excluded["record"]["word"], json!("reserve"));
-    // An overseer on the excluded home reads its figures: its own pick, the
-    // one its marks ask, judges the account and refuses nothing by the
-    // owner's lane exclusion.
-    let own = world.pick(&PickRequest {
-        lane: Some(world.dir("xclaude")),
+    let overseer = PickRequest {
         for_overseer: true,
         ..claude(None)
+    };
+    let successor = world.pick(&overseer);
+    assert_eq!(
+        chosen(&successor).as_deref(),
+        Some(world.dir("aclaude").as_str()),
+        "{successor}"
+    );
+    // With the one account it could take left out by the request, the
+    // overseer's choice names each owner-excluded account it skipped.
+    let none = world.pick(&PickRequest {
+        exclude: vec![world.dir("aclaude")],
+        ..overseer
     });
-    assert_eq!(own["answer"], json!("lane"), "{own}");
-    assert_eq!(own["record"]["headroom_pct"], json!(100), "{own}");
-    assert_eq!(own["record"]["excluded"], json!(true), "{own}");
+    assert_eq!(none["answer"], json!("none"), "{none}");
+    for alias in ["xclaude", "wclaude"] {
+        assert!(
+            none["record"]["exclusions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"config_dir": world.dir(alias), "reason": "excluded"})),
+            "{alias}: {none}"
+        );
+    }
+    let room = world.pick(&named(&world.dir("xclaude"), claude(None)));
+    assert_eq!(room["answer"], json!("lane"), "{room}");
+    assert_eq!(room["exit"], json!(0));
+    assert_eq!(room["record"]["headroom_pct"], json!(100), "{room}");
+    assert_eq!(room["record"]["excluded"], json!(true), "{room}");
+    let wall = world.pick(&named(&world.dir("wclaude"), claude(None)));
+    assert_eq!(wall["answer"], json!("walled"), "{wall}");
+    assert_eq!(wall["exit"], json!(3));
     let retired = world.pick(&named(&world.dir("rclaude"), claude(None)));
     assert_eq!(retired["answer"], json!("retired"), "{retired}");
     assert_eq!(retired["record"]["retired"], json!(true));
@@ -4283,8 +4307,7 @@ fn an_excluded_account_is_measured_and_refused_for_lanes_and_a_retired_one_refus
 /// A Codex home whose login is gone keeps its `config.toml` and no
 /// `auth.json`: the listing names it Codex with no credentials, beside the
 /// Claude and Copilot homes it names as before, and a Codex pick naming it
-/// answers that account's state, `excluded` for an excluded one, never
-/// `no-record`.
+/// answers that account's state, an excluded one's too, never `no-record`.
 #[test]
 fn a_signed_out_codex_home_lists_as_codex_and_a_codex_pick_finds_it() {
     let mut world = World::new(&[("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "xcodex")]);
@@ -4325,16 +4348,15 @@ fn a_signed_out_codex_home_lists_as_codex_and_a_codex_pick_finds_it() {
             "a signed-out Codex home lists as Codex: {lines:?}"
         );
     }
-    let codex = || PickRequest::new(Harness::Codex);
-    let excluded = world.pick(&named(&world.dir("xcodex"), codex()));
-    assert_eq!(excluded["answer"], json!("excluded"), "{excluded}");
-    let signed_out = world.pick(&named(&world.dir("scodex"), codex()));
-    assert_ne!(signed_out["answer"], json!("no-record"), "{signed_out}");
-    assert_eq!(
-        signed_out["record"]["status"],
-        json!("no_credentials"),
-        "{signed_out}"
-    );
+    for alias in ["xcodex", "scodex"] {
+        let signed_out = world.pick(&named(&world.dir(alias), PickRequest::new(Harness::Codex)));
+        assert_ne!(signed_out["answer"], json!("no-record"), "{signed_out}");
+        assert_eq!(
+            signed_out["record"]["status"],
+            json!("no_credentials"),
+            "{alias}: {signed_out}"
+        );
+    }
 }
 
 /// One Codex row's credit facts as the provider line states them.

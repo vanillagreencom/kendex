@@ -1156,6 +1156,32 @@ fn the_controller_walk_chooses_no_account_the_owner_excluded() {
     }
 }
 
+/// A lane's preference walk takes the account with room the owner left in,
+/// never one the owner excluded, though that one has the most room.
+#[test]
+fn the_preference_walk_chooses_no_account_the_owner_excluded() {
+    let mut world = World::new(&[
+        (PREFERENCE, "claude:fable:high"),
+        ("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "xclaude,wclaude"),
+    ]);
+    world.plant_listing(&[
+        measured("xclaude", 0, 0),
+        measured("aclaude", 60, 5),
+        measured("wclaude", 98, 5),
+    ]);
+    let result = world.answered(&["--source-harness", "claude", "--source-flags", BYPASS]);
+    assert_eq!(
+        result["chosen"]["entry"],
+        json!("claude:fable:high"),
+        "{result}"
+    );
+    assert_eq!(
+        result["chosen"]["account"],
+        json!(world.dir("aclaude")),
+        "{result}"
+    );
+}
+
 #[test]
 fn an_entry_of_another_harness_needs_the_sources_full_bypass_to_cross() {
     let mut world = World::new(&[
