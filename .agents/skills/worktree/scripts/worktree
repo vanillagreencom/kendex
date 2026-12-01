@@ -238,15 +238,24 @@ git_stored_history() {
 # branch and its deletion reach: ORIGIN_PUSH_URL is that destination after
 # Git's URL rewrites, and ORIGIN_PUSH_ENDPOINT an alias mapped to it. Fails
 # where origin has no single push destination or the alias misses it.
-bind_origin_push() { # WT
+bind_push_endpoint() { # WT URL
   local wt="$1" resolved=""
-  ORIGIN_PUSH_ENDPOINT="kendex-worktree-prune:$$"
+  ORIGIN_PUSH_URL="$2"
+  # Keep the URL scheme and host visible to the existing GitHub credential
+  # router even after the named remote points elsewhere. The longer alias
+  # rule pins this lookup to the recorded effective endpoint.
+  ORIGIN_PUSH_ENDPOINT="$ORIGIN_PUSH_URL/kendex-worktree-push-$$"
+  resolved="$(git -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" ls-remote --get-url -- "$ORIGIN_PUSH_ENDPOINT")" &&
+    [[ "$resolved" == "$ORIGIN_PUSH_URL" ]]
+}
+
+bind_origin_push() { # WT
+  local wt="$1" url=""
   # get-url returns the destination after Git's URL rewrites. Map an alias
   # for discovery so Git never applies a second rewrite to that destination.
-  ORIGIN_PUSH_URL="$(git_with_bounded_github_https_auth -C "$wt" remote get-url --push --all origin)" &&
-    [[ -n "$ORIGIN_PUSH_URL" && "$ORIGIN_PUSH_URL" != *$'\n'* ]] &&
-    resolved="$(git -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" ls-remote --get-url -- "$ORIGIN_PUSH_ENDPOINT")" &&
-    [[ "$resolved" == "$ORIGIN_PUSH_URL" ]]
+  url="$(git_with_bounded_github_https_auth -C "$wt" remote get-url --push --all origin)" &&
+    [[ -n "$url" && "$url" != *$'\n'* ]] &&
+    bind_push_endpoint "$wt" "$url"
 }
 
 # Bounded git from WT with ORIGIN_PUSH_ENDPOINT mapped to the destination
@@ -254,8 +263,23 @@ bind_origin_push() { # WT
 origin_push_git() { # WT GIT-ARG...
   local wt="$1"
   shift
-  git_with_bounded_github_https_auth -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" "$@"
+  local runner=git_with_github_https_auth
+  if declare -F kendex_github_run_bounded >/dev/null; then
+    runner=git_with_bounded_github_https_auth
+  fi
+  "$runner" -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" "$@"
 }
+
+# One exact ref at a previously resolved push URL. Empty stdout means absent.
+push_endpoint_oid() ( # WT URL REF
+  local rows="" oid=""
+  bind_push_endpoint "$1" "$2" || return 1
+  rows="$(origin_push_git "$1" ls-remote --refs -- "$ORIGIN_PUSH_ENDPOINT" "$3")" || return 1
+  [[ -n "$rows" ]] || return 0
+  oid="${rows%%$'\t'*}"
+  [[ "$rows" == "$oid"$'\t'"$3" && "$oid" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+  printf '%s\n' "$oid"
+)
 
 # The refs the bound push destination advertises for PATTERN...: one
 # `<oid>\t<ref>` row each, after a `ref: <target>\t<ref>` row for a symbolic
@@ -971,6 +995,77 @@ push_output_lease_rejected() { # OUTPUT [base] -> rejected lease or base update
   return 1
 }
 
+# Managed pushes use Git's documented porcelain rows to distinguish a
+# ref rejection from a remote failure. Match the full ref that was sent.
+# https://git-scm.com/docs/git-push#_output
+push_ref_rejected() { # OUTPUT REF
+  local row ref summary
+  while IFS= read -r row; do
+    [[ "$row" == $'!\t'*$'\t'* ]] || continue
+    row="${row#*$'\t'}"
+    ref="${row%%$'\t'*}"
+    summary="${row#*$'\t'}"
+    [[ "${ref#*:}" == "$2" ]] || continue
+    case "$summary" in
+      '[rejected]'*|'[remote rejected]'*) return 0 ;;
+    esac
+  done <<<"$1"
+  return 1
+}
+
+# Git's Trace2 child exit is the native hook's answer even when the hook
+# prints nothing. Use only the push process's events, excluding child Git
+# commands. The pre-push child runs before the transport updates the ref.
+# https://git-scm.com/docs/api-trace2
+# https://github.com/git/git/blob/v2.43.0/transport.c#L1309-L1315
+push_trace_hook_rejected() { # TRACE_FILE
+  [[ -n "$1" ]] || return 1
+  jq -es '
+    . as $events
+    | [$events[] | select(.event == "cmd_name" and .hierarchy == "push") | .sid] as $push
+    | ($push | length) == 1 and any($events[];
+        . as $start
+        | .sid == $push[0] and .event == "child_start" and .child_class == "hook"
+          and .hook_name == "pre-push" and any($events[];
+            .sid == $start.sid and .event == "child_exit"
+            and .child_id == $start.child_id and (.code | type == "number") and .code != 0))
+  ' "$1" >/dev/null 2>&1
+}
+
+# Keep the optional trace outside the returned Git transcript. Only
+# managed callers consume the new classification.
+send_push_transport() (
+  local output="" trace="" status=0
+  local -a machine=()
+  if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
+    machine=(--porcelain)
+    trace="$(mktemp "$PUSH_ATTEMPT_FILE.trace.XXXXXX")" || trace=""
+    if [[ -n "$trace" ]]; then
+      trap 'rm -f -- "$trace"' EXIT
+      export GIT_TRACE2_EVENT="$trace"
+    fi
+  fi
+  output="$(
+    LC_ALL=C without_committed_settings git_with_github_https_auth -C "$WT_PATH" push \
+      ${machine[@]+"${machine[@]}"} ${PUSH_UPSTREAM_ARGS[@]+"${PUSH_UPSTREAM_ARGS[@]}"} \
+      ${PUSH_LEASE[@]+"${PUSH_LEASE[@]}"} "$REMOTE" "$PUSH_REF" 2>&1
+  )" || status=$?
+  [[ "$status" != 0 ]] || return 0
+  if [[ -n "$PUSH_TO_BASE" ]] && push_output_lease_rejected "$output" base; then
+    worktree_message push-base-rejected "origin/$DEFAULT_BRANCH" "The remote base advanced. Restack, prepare and validate again. No force push is permitted." >&2
+  elif push_output_refused_by_hook "$output" || push_trace_hook_rejected "$trace"; then
+    worktree_message push-hook-rejected "$REMOTE/$PUSH_TARGET" "A pre-push hook refused the push. Check the hook and its output below." >&2
+  elif push_output_lease_rejected "$output"; then
+    worktree_message push-rejected "$REMOTE/$CURRENT_BRANCH" "Git reports a stale force-with-lease expectation. Fetch and integrate the remote branch before retrying." >&2
+  elif [[ -n "$PUSH_ATTEMPT_FILE" ]] && push_ref_rejected "$output" "$SEND_REF"; then
+    worktree_message push-ref-rejected "$REMOTE/$PUSH_TARGET" "Git reports that the destination ref rejected the update." >&2
+  else
+    worktree_message push-failed "$REMOTE/$PUSH_TARGET" "Error: Push to '$REMOTE/$PUSH_TARGET' failed; git's own output below states the cause." >&2
+  fi
+  [[ -n "$output" ]] && sed 's/^/  git: /' <<<"$output" >&2
+  return 1
+)
+
 # Sets REBASE_SUBJECT_COUNT to how many entries of a
 # `git log --format='%H %s'` list carry exactly this subject. The subject is
 # everything past the first space, the same way the pairing below reads it.
@@ -1385,6 +1480,7 @@ parse_push_args() {
   PUSH_TO_BASE=""
   PUSH_CANDIDATE_HEAD=""
   PUSH_CANDIDATE_BASE=""
+  PUSH_ATTEMPT_FILE=""
   local arg_seen=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1392,6 +1488,12 @@ parse_push_args() {
       --no-rebase) PUSH_AUTO_REBASE=false; shift ;;
       --preserve-head) PUSH_PRESERVE_HEAD=true; shift ;;
       --prepare-base) PUSH_PREPARE_BASE=true; shift ;;
+      --record-attempt)
+        if [[ $# -lt 2 || "$2" != /* || -n "$PUSH_ATTEMPT_FILE" ]]; then
+          worktree_message push-attempt-path "${2:-missing}" "Pass one absolute path for the push attempt." >&2
+          return 1
+        fi
+        PUSH_ATTEMPT_FILE="$2"; shift 2 ;;
       --publish-candidate)
         if [[ -n "$PUSH_CANDIDATE_HEAD" || $# -lt 3 || ! "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ || ! "$3" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
           worktree_message push-candidate-identities "${2:-missing}" "Pass complete head and base commit identities once for candidate publication." >&2
@@ -1462,6 +1564,76 @@ parse_push_args() {
       worktree_message push-base-options "$PUSH_ARG" "Base preparation and transport cannot combine with upstream, no-rebase or each other." >&2
       return 1
     fi
+  fi
+}
+
+# The caller owns the attempt path. Replace each phase whole so a failed
+# write leaves the earlier phase standing.
+write_push_attempt() ( # FILE JQ-ARG...
+  local file="$1" scratch=""
+  shift
+  scratch="$(mktemp "$file.XXXXXX")" || return 1
+  trap 'rm -f -- "$scratch"' EXIT
+  jq -cn "$@" >"$scratch" && mv -f -- "$scratch" "$file"
+)
+
+push_urls() ( # WT REMOTE
+  local urls="" url="" authority=""
+  urls="$(without_committed_settings git_with_github_https_auth -C "$1" remote get-url --push --all "$2" 2>/dev/null)" &&
+    [[ -n "$urls" ]] || return 1
+  while IFS= read -r url; do
+    if [[ "$url" == *://* ]]; then
+      authority="${url#*://}"
+      authority="${authority%%/*}"
+      if [[ "$authority" == *@* && ( "$url" != ssh://* || "${authority%@*}" == *:* ) ]]; then
+        # The repository identity needs the host and path, not URL credentials.
+        url="${url%%://*}://${authority##*@}${url#*://"$authority"}"
+      fi
+    fi
+    case "$url" in
+      /*|*://*|*:*) ;;
+      *) url="$1/$url" ;;
+    esac
+    printf '%s\n' "$url"
+  done <<<"$urls"
+)
+
+push_remote() { # WT PREFERRED
+  if git -C "$1" remote get-url "$2" >/dev/null 2>&1; then
+    printf '%s\n' "$2"
+  else
+    worktree_message push-remote-fallback "$2" "Remote '$2' not found, falling back to origin." >&2
+    printf '%s\n' origin
+  fi
+}
+
+# A plain send keeps its transport behavior even when a read is unavailable.
+# Record null for that observation and an empty string for an absent ref.
+record_push_attempt() ( # FILE WT REMOTE REF HEAD LEASE BEFORE
+  local repositories="" observations="" url="" oid="" lease=null
+  repositories="$(push_urls "$2" "$3")" || return 1
+  if [[ -n "$6" ]]; then
+    lease="$(jq -cn --arg value "${6#--force-with-lease="$4":}" '$value')" || return 1
+  elif [[ -z "$7" ]]; then
+    while IFS= read -r url; do
+      if oid="$(push_endpoint_oid "$2" "$url" "$4" 2>/dev/null)"; then
+        observations+="$(jq -cn --arg oid "$oid" '$oid')"$'\n'
+      else
+        observations+=$'null\n'
+      fi
+    done <<<"$repositories"
+  fi
+  write_push_attempt "$1" --arg repositories "$repositories" --argjson observations "$(jq -cs . <<<"$observations")" \
+    --arg ref "$4" --arg head "$5" --argjson lease "$lease" --arg before "$7" --argjson publisher "$$" \
+    '{version:1, phase:"sending", publisher:$publisher, repositories:($repositories | split("\n")),
+      observations:$observations, ref:$ref, head:$head, lease:$lease, before:$before}'
+)
+
+install_push_tracking() { # WT REMOTE BRANCH
+  if ! git -C "$1" config "branch.$3.remote" "$2" ||
+     ! git -C "$1" config "branch.$3.merge" "refs/heads/$3"; then
+    worktree_message push-candidate-tracking-failed "$2/$3" "The commit was published, but Git tracking setup failed. Repair the branch tracking configuration." >&2
+    return 1
   fi
 }
 
@@ -5221,12 +5393,67 @@ case "${1:-}" in
     echo "{\"uncommitted\": $UNCOMMITTED, \"unpushed\": $UNPUSHED, \"unpushed_commits\": ${UNPUSHED_LIST:-[]}}"
     ;;
 
+  push-read|push-read-base|push-read-trusted)
+    [[ $# -ge 4 ]] || exit 1
+    READ_MODE="$1"
+    WT_PATH="$2"
+    SEND_REF="$3"
+    shift 3
+    require_registered_project_worktree "$WT_PATH" "read its push endpoints" || exit 1
+    [[ "$SEND_REF" == refs/heads/* ]] && git check-ref-format "$SEND_REF" || exit 1
+    read_committed_unexport || exit 1
+    READ_ROOT="$CALLER_ROOT"
+    if [[ "$READ_MODE" != push-read ]]; then
+      # The attempt is lane-writable. Resolve URLs from common configuration
+      # before any transport and use only those values on a matching read.
+      READ_ROOT="$PROJECT_ROOT"
+      TRUSTED_REMOTE=origin
+      if [[ "$READ_MODE" == push-read-base ]]; then
+        resolve_default_branch || exit 1
+        if [[ "$SEND_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+          worktree_message push-target-mismatch "$SEND_REF" "The attempt does not name the trusted default ref." >&2
+          exit 1
+        fi
+      else
+        case "${1:-}" in
+          auto) TRUSTED_REMOTE="$(push_remote "$PROJECT_ROOT" "${BOT_REMOTE_NAME:-origin}")" ;;
+          origin) ;;
+          *) exit 1 ;;
+        esac
+        shift
+      fi
+      TRUSTED_URLS="$(push_urls "$PROJECT_ROOT" "$TRUSTED_REMOTE")" || exit 1
+      if [[ "$TRUSTED_URLS" != "$(printf '%s\n' "$@")" ]]; then
+        worktree_message push-target-mismatch "$SEND_REF" "The attempt does not name the trusted push destination." >&2
+        exit 1
+      fi
+      set --
+      while IFS= read -r SEND_URL; do
+        set -- ${1+"$@"} "$SEND_URL"
+      done <<<"$TRUSTED_URLS"
+    fi
+    {
+      for SEND_URL in "$@"; do
+        # The receipt selects an endpoint, never a Git remote helper.
+        SEND_OID="$(GIT_ALLOW_PROTOCOL=file:git:http:https:ssh push_endpoint_oid "$READ_ROOT" "$SEND_URL" "$SEND_REF")" || exit 1
+        jq -cn --arg oid "$SEND_OID" '$oid' || exit 1
+      done
+    } | jq -cs '{version:1, oids:.}'
+    ;;
+
   push)
     shift || true
     # ${1+"$@"}: under Bash 3.2 with set -u, "$@" with no positional
     # parameters left is an unbound-variable error, and `push` with no
     # arguments at all is the ordinary current-checkout call.
     parse_push_args ${1+"$@"} || exit 1
+    if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
+      if ! write_push_attempt "$PUSH_ATTEMPT_FILE" --argjson publisher "$$" \
+          '{version:1, phase:"preparing", publisher:$publisher}'; then
+        worktree_message push-attempt-unrecorded "$PUSH_ATTEMPT_FILE" "Could not record the publisher before preparation." >&2
+        exit 1
+      fi
+    fi
     ARG="$PUSH_ARG"
     SET_UPSTREAM="$PUSH_SET_UPSTREAM"
     AUTO_REBASE="$PUSH_AUTO_REBASE"
@@ -5270,10 +5497,7 @@ case "${1:-}" in
     REMOTE="${BOT_REMOTE_NAME:-origin}"
     [[ "$BASE_DELIVERY" != true ]] || REMOTE=origin
     [[ "$PUSH_PRESERVE_HEAD" != true ]] || REMOTE=origin
-    if ! git -C "$WT_PATH" remote get-url "$REMOTE" >/dev/null 2>&1; then
-      worktree_message push-remote-fallback "$REMOTE" "Warning: Remote '$REMOTE' not found, falling back to origin" >&2
-      REMOTE="origin"
-    fi
+    REMOTE="$(push_remote "$WT_PATH" "$REMOTE")"
 
     # An earlier rewrite of this branch may have gone without a derivable map
     # and refused. That rewrite stands, and this run would find the base already
@@ -5573,38 +5797,28 @@ case "${1:-}" in
       PUSH_LEASE=()
       PUSH_REF="$BASE_PUSH_HEAD:refs/heads/$DEFAULT_BRANCH"
     fi
-    PUSH_OUTPUT=""
     PUSH_TARGET="${CURRENT_BRANCH:-HEAD}"
     [[ -z "$PUSH_TO_BASE" ]] || PUSH_TARGET="$DEFAULT_BRANCH"
-    # Capture Git's vendor text so a failed push can emit its stable record
-    # first. A successful push is defined by its exit status and stays quiet.
-    if ! PUSH_OUTPUT="$(
-      LC_ALL=C without_committed_settings git_with_github_https_auth -C "$WT_PATH" push ${PUSH_UPSTREAM_ARGS[@]+"${PUSH_UPSTREAM_ARGS[@]}"} ${PUSH_LEASE[@]+"${PUSH_LEASE[@]}"} "$REMOTE" "$PUSH_REF" 2>&1
-    )"; then
-      if [[ -n "$PUSH_TO_BASE" ]] && push_output_lease_rejected "$PUSH_OUTPUT" base; then
-        worktree_message push-base-rejected "origin/$DEFAULT_BRANCH" "The remote base advanced. Restack, prepare and validate again. No force push is permitted." >&2
-      elif push_output_refused_by_hook "$PUSH_OUTPUT"; then
-        worktree_message push-hook-rejected "$REMOTE/$PUSH_TARGET" "Error: A pre-push hook refused the push. The hook's own keyed lines are in the git output below. Fix what they name." >&2
-      elif push_output_lease_rejected "$PUSH_OUTPUT"; then
-        worktree_message push-rejected "$REMOTE/$CURRENT_BRANCH" "Error: Push rejected. Git reports the force-with-lease expectation for '$REMOTE/$CURRENT_BRANCH' stale; fetch and rebase/merge before retrying." >&2
-      else
-        worktree_message push-failed "$REMOTE/$PUSH_TARGET" "Error: Push to '$REMOTE/$PUSH_TARGET' failed; git's own output below states the cause." >&2
+    if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
+      SEND_HEAD="$(git -C "$WT_PATH" rev-parse --verify "${PUSH_REF%%:*}")" || exit 1
+      SEND_REF="refs/heads/$PUSH_TARGET"
+      if [[ -z "$CURRENT_BRANCH" ]] || ! record_push_attempt "$PUSH_ATTEMPT_FILE" "$WT_PATH" "$REMOTE" "$SEND_REF" \
+          "$SEND_HEAD" "${PUSH_LEASE[0]-}" "$PUSH_TO_BASE"; then
+        worktree_message push-attempt-unrecorded "$PUSH_TARGET" "Could not record the push attempt before transport." >&2
+        exit 1
       fi
-      [[ -n "$PUSH_OUTPUT" ]] && sed 's/^/  git: /' <<<"$PUSH_OUTPUT" >&2
-      exit 1
+      PUSH_REF="$SEND_HEAD:$SEND_REF"
+      PUSH_UPSTREAM_ARGS=()
     fi
+    send_push_transport || exit 1
     if [[ "$REPUBLISH_REWRITE" == true ]]; then
       worktree_message republished-after-rewrite "remote_oid=$LEASE_EXPECTED_OID"
     fi
     if [[ "$(restack_state_get "$WT_PATH" branch)" == "$CURRENT_BRANCH" ]]; then
       clear_restack_push_authorization "$WT_PATH"
     fi
-    if [[ -n "$PUSH_CANDIDATE_HEAD" && -n "$SET_UPSTREAM" ]]; then
-      if ! git -C "$WT_PATH" config "branch.$CURRENT_BRANCH.remote" "$REMOTE" ||
-         ! git -C "$WT_PATH" config "branch.$CURRENT_BRANCH.merge" "refs/heads/$CURRENT_BRANCH"; then
-        worktree_message push-candidate-tracking-failed "$REMOTE/$CURRENT_BRANCH" "The candidate was published, but Git tracking setup failed. Repair the branch tracking configuration." >&2
-        exit 1
-      fi
+    if [[ ( -n "$PUSH_CANDIDATE_HEAD" || -n "$PUSH_ATTEMPT_FILE" ) && -n "$SET_UPSTREAM" && -z "$PUSH_TO_BASE" ]]; then
+      install_push_tracking "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" || exit 1
     fi
     if [[ -n "$PUSH_TO_BASE" ]]; then
       BASE_PUSH_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || exit 1

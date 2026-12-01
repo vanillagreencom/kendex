@@ -77,7 +77,8 @@ The Owner column names the writer. An `op` request is `orch-runtime op --item [I
 | `rebase_map` | object | `record-push` | Pre-rebase SHA to post-rebase SHA, or `dropped`, read from the worktree's `kendex-rebase-map`. |
 | `restacks` | number | `record-push` | Restack hops reconciled. |
 | `restack_landing` | object | `record-push` | The guarded restack's starting commit, round and time. The push consumes it with the rebase map. |
-| `push_attempt` | object | `record-push` | The push, written `attempted` before it starts. |
+| `push_attempt` | object | `record-push` | The latest push attempt, written with its ID before the sender starts. |
+| `push_attempt_history` | object | `record-push` | Prior attempts keyed by ID, available for explicit retry. |
 | `restack_skips` | object[] | `record-pr-progress` step `restack-skip` | `{head, condition, validated_head, paths}` per restack whose re-test was skipped. |
 | `pr_order` | string | `record-pr-progress` step `order` | When the lane opens its pull request: `review-first`, `open-first`, `open-first-returned`, `open-first-pushed`, `push-first`, `push-first-returned` or `push-first-pushed`. |
 | `pr_approval` | object | `record-pr-progress` steps `forced`, `reviewer-down` | `forced` and `reviewer_down`. |
@@ -141,7 +142,11 @@ The members' rules, in the table's order:
 - `rebase_map`: the same write rewrites `fixed_items[].commit` and `pr_comment_review.fixes[].commit`.
 - `rebase_map`: resolve an artifact's SHA through the map until no key matches.
 - `restacks`: a hop the map already holds adds none. Absent reads 0.
-- `push_attempt`: a push whose answer was lost is settled from the remote before the next push.
+- `push_attempt`: records the attempt ID, mode and preparation receipt name. Before transport the receipt records the publisher, effective repositories, destination ref, post-rebase commit and lease or observed prior tips. An ambiguous latest attempt holds a fresh push.
+- An explicit retry takes `attempt_id` and returns `result.attempt` with its original `id`, live `outcome` and saved `commit` when available. It reads the recorded refs on every retry of a recorded send, including after an earlier confirmation. A stopped publisher that never reached transport or a definitive single-destination rejection can return `not-landed`. For a send with no definitive answer, a moved, absent, partially published or unreadable ref leaves the outcome unresolved. A held result names the attempt ID and its `overseer` route. The route names the `item-overseer`, the item and its common checkout.
+- A fresh push addresses the current checkout and uses its own attempt ID. Workflow callers advance only on a confirmed result matching their commit, destination ref and repositories.
+- Outside the bound lane, branch retry uses the common checkout's known destination and the workflow's full `ref`. Omit `ref` only for a branch whose name is the lowercased item key. Where no workflow item record exists, the worktree Git directory holds the same attempt fields, keyed by item.
+- A prepared base retry also takes the original prepared `base` and `head`. It reads the trusted origin base and stays held when a matching commit has no proven publication time. A legacy attempt with incomplete send evidence requires manual verification by the item's overseer.
 - `restack_skips`: a new entry replaces one of the same `head`.
 - `restack_skips`: `condition` is `no-conflict` or `version-only`.
 - `pr_order`: absent, the item runs review-first.

@@ -464,14 +464,14 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
 
 **Push.** Push a fix round only once every configured reviewer has reported on the current head. A pass with nothing to push skips this step.
 
-1. Read the pull request, and record whether `autoMergeRequest` is armed:
+1. Read the pull request, bind its `url` and `headRefName`, and record whether `autoMergeRequest` is armed:
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime pr view [WORKTREE_PATH] [PR_NUMBER] --json number,state,autoMergeRequest
+   .agents/skills/orch/scripts/orch-runtime pr view [WORKTREE_PATH] [PR_NUMBER] --json number,url,headRefName,state,autoMergeRequest
    ```
 
 2. With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, publish through the branch-publication owner.
-   - Write `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]"}` and run it. Route its exit and reply as [merge-pr-restack.md](merge-pr-restack.md) step 3 does.
+   - Write `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]"}` and run it. Apply the exit and recovery routes in [merge-pr-restack.md](merge-pr-restack.md) step 3. Match the confirmed commit, branch ref and destination before replying about the fix.
    - [submit-pr.md](submit-pr.md) § 2 step 1 pushes next, so GitHub receives one combined head:
 
    ```bash
@@ -483,11 +483,14 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    - Before § 6.3's `Fixed in` reply or § 8's `fix` entry uses one, resolve it through workflow state's `rebase_map`. Follow the chain until no key matches.
    - A chain that ends in `dropped` puts no SHA in the reply, and puts `dropped:[COMMIT_SHA]` in the entry.
 
-3. With any other `pr_order`, push directly:
+3. With any other `pr_order`, bind the fix commit as `[FIX_HEAD]` and the pull request's head branch as `[PR_BRANCH]`. Push that commit to origin, then read the named pull request again.
 
    ```bash
-   git -C "[WORKTREE_PATH]" push origin HEAD
+   git -C "[WORKTREE_PATH]" push origin "[FIX_HEAD]:refs/heads/[PR_BRANCH]"
+   .agents/skills/orch/scripts/orch-runtime pr view [WORKTREE_PATH] [PR_NUMBER] --json number,url,headRefName,headRefOid
    ```
+
+   Continue when Git confirms the push, the PR number, URL and head branch match step 1 and its live `headRefOid` equals `[FIX_HEAD]`. Hand back a failed or mismatching read before any `Fixed in` reply.
 
 4. After § 6.3 finds no new thread and §§ 7-8 finish:
    - an armed standalone triage enters [merge-pr.md](merge-pr.md) at its entry point;

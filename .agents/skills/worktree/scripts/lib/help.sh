@@ -685,6 +685,18 @@ An existing rewrite authorization permits a non-fast-forward update only
 under its exact saved remote lease. Without that authorization Git requires
 a fast-forward or an absent branch. This form takes no other push options.
 
+Managed publication can pass --record-attempt FILE with an absolute path.
+Worktree writes a versioned JSON record with the publisher PID before preparation.
+Before transport it adds the effective push URLs without credentials, destination
+ref, source commit, Git lease or prepared base, and any plain-push ref observations.
+A failed record write prevents the send. Git still runs its pre-push hook.
+Managed retry uses push-read /path REF URL... to read the recorded ref at each
+effective URL inside a bound lane. Outside that lane, push-read-trusted /path
+REF auto|origin URL... requires the common checkout's effective destinations.
+For a prepared base, push-read-base /path REF URL... also requires its default
+ref. The common checkout's Git configuration owns both trusted reads. The orch
+record-push operation binds the branch ref and owns attempt IDs and results.
+
 Candidate publication: --publish-candidate takes complete commit identities.
 HEAD_OID must be the current head of a materialized non-default item branch.
 BASE_OID must equal the freshly fetched origin/<default> commit and already

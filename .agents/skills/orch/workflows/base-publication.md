@@ -61,7 +61,7 @@ Keep the tier's local validation.
 
    The request runs the worktree skill's preparation, its normal commit hooks and SHA reconciliation. It returns before validation and transport.
 
-3. Bind `[BASE]`, `[PREPARED_BASE]` and `[PREPARED_HEAD]` from the reply's `prepared` receipt: its `base`, `before` and `commit`.
+3. Route exit 75 with a recorded attempt through [Held publication](#held-publication). On exit 0, bind `[BASE]`, `[PREPARED_BASE]` and `[PREPARED_HEAD]` from the reply's `prepared` receipt: its `base`, `before` and `commit`. Hand back other failures before binding these values.
 4. Apply **Rules reload after a rebase** ([SKILL.md § The Cycle](../SKILL.md#the-cycle)) at once, against `[BOUND_HEAD]`.
 5. If the new rules require edits or review, complete that work and restart base publication from its entry, § 1.
 6. Keep the receipt's values across this pause.
@@ -82,12 +82,23 @@ The request validates the prepared head locally over the range from the prepared
 
 Route the reply:
 
-- On exit 0, read the reply's `delivery` receipt. Its `commit` is `[PUSHED_SHA]` and its `at` is `[PUSHED_AT]`.
+- On exit 0, require the `delivery` receipt to name `[BASE]`, `[PREPARED_BASE]` and `[PREPARED_HEAD]`. Bind its `commit` as `[PUSHED_SHA]` and its publication time `at` as `[PUSHED_AT]`.
+- On exit 75 with a recorded attempt, follow [Held publication](#held-publication).
 - A refusal exits 1 with its key. A failed push exits with its status.
 - A `delivery-validate cause=confined route=overseer-run-validation` refusal means the base checkout's slot queue exists and the lane cannot write it. Hand the prepared receipt to the overseer to run publication outside confinement with access to the queue.
 - A `delivery-validate` refusal with `cause=wait-expired` ends the publication attempt. Use `orch-runtime validate entry --wait --run-dir [RUN_DIR]` to read the existing run's verdict, or `orch-runtime validate entry --stop --worktree [WORKTREE_PATH]` to end the run if abandoning it. Stop this workflow without a delivery receipt. A later attempt goes through the publication request's validation entry and needs a successful publish to obtain its delivery receipt.
 - A `worktree-push-base-conflict`, `worktree-push-base-rejected` or `worktree-push-rebase-failed` refusal in the reply's `push` output returns to [merge-pr-restack.md](merge-pr-restack.md). After its guarded restack and rules reload, that route returns to base publication from its entry.
 - A red validation publishes nothing. A failed push sends no completion notice.
+
+### Held publication
+
+Retain `result.attempt.id` as `[ATTEMPT_ID]` and keep the original prepared receipt. Give the attempt ID and cause to the owning repository's overseer through the item's [lane route](../references/skill-rules.md#lane-mail). If a post-send refusal reports `attempt-id`, retain that ID with the underlying refusal. The overseer verifies the attempt manually from the trusted common checkout through the existing publication credential route. When the original prepared values stand, write this retry request:
+
+```json
+{"op":"record-push","mode":"retry","worktree":"[WORKTREE_PATH]","attempt_id":"[ATTEMPT_ID]","base":"[PREPARED_BASE]","head":"[PREPARED_HEAD]"}
+```
+
+A matching trusted origin base ref with no proven publication time returns `held` with the attempt ID, commit and `overseer` route. Stop before verification and tracker completion.
 
 ## 5. Verify The Published Head
 

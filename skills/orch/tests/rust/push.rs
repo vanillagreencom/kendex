@@ -224,6 +224,10 @@ impl Repo {
     }
 
     fn op_env(&self, item: &str, request: &Value, env: &[(&str, &str)]) -> Output {
+        self.op_env_at(&self.main, item, request, env)
+    }
+
+    fn op_env_at(&self, cwd: &Path, item: &str, request: &Value, env: &[(&str, &str)]) -> Output {
         let file = self.root.join("request.json");
         fs::write(&file, request.to_string()).unwrap();
         let mut command = isolated();
@@ -232,7 +236,7 @@ impl Repo {
             .args(["op", "--item", item, "--request", file.to_str().unwrap()])
             .env("WORKTREE_CLI", worktree_cli())
             .env("PATH", tool_path(&[&self.root.join("bin")]))
-            .current_dir(&self.main);
+            .current_dir(cwd);
         for (k, v) in &self.env {
             command.env(k, v);
         }
@@ -250,9 +254,37 @@ impl Repo {
         self.op(json!({"op": "record-push", "mode": mode, "worktree": self.wt}))
     }
 
+    fn retry(&self, id: &Value, env: &[(&str, &str)]) -> Output {
+        self.op_env(
+            &self.item,
+            &json!({
+                "op": "record-push", "mode": "retry", "worktree": self.wt, "attempt_id": id,
+            }),
+            env,
+        )
+    }
+
+    fn retry_in_lane(&self, id: &Value, env: &[(&str, &str)]) -> Output {
+        let mut env = env.to_vec();
+        env.extend([
+            (agent_runtime::confine::CONFINED_VAR, "1"),
+            ("KENDEX_LANE_ORIGIN", self.wt.to_str().unwrap()),
+        ]);
+        self.op_env_at(
+            &self.wt,
+            &self.item,
+            &json!({
+                "op":"record-push", "mode":"retry", "worktree":self.wt, "attempt_id":id,
+            }),
+            &env,
+        )
+    }
+
     /// A `git` ahead of the real one whose `push` the row decides: `fail`
     /// refuses the transport as an unreachable remote does, `kill` ends the
     /// worktree skill's process with a signal so the push's answer is lost.
+    /// `land-and-kill` and `land-and-fail` first let Git publish. The latter
+    /// exits numerically and leaves the remote unreadable until the retry.
     fn planted_git(&self, behaviour: &str) -> String {
         let bin = self.root.join(format!("bin-{behaviour}"));
         fs::create_dir_all(&bin).unwrap();
@@ -265,17 +297,32 @@ impl Repo {
         )
         .trim()
         .to_owned();
+        // No `--`: dash's `kill` reads it as a process number and refuses.
+        let kill = "pg=$(ps -o pgid= -p $$ | tr -d ' '); kill -KILL -$pg; exit 128";
         let act = match behaviour {
-            "fail" => "printf 'fatal: fixture transport down\\n' >&2; exit 128",
-            // No `--`: dash's `kill` reads it as a process number and refuses.
-            "kill" => "pg=$(ps -o pgid= -p $$ | tr -d ' '); kill -KILL -$pg; exit 128",
+            "fail" => "printf 'fatal: fixture transport down\\n' >&2; exit 128".to_owned(),
+            "kill" | "kill-preparing" => kill.to_owned(),
+            "land-and-kill" => format!("'{real}' \"$@\" || exit $?; {kill}"),
+            "land-and-fail" => format!("'{real}' \"$@\" || exit $?; exit 128"),
+            "read-fail" => "exit 128".to_owned(),
             _ => unreachable!(),
+        };
+        let unread = if matches!(behaviour, "land-and-fail" | "read-fail") {
+            "[ \"$a\" != ls-remote ] || exit 128;"
+        } else {
+            ""
+        };
+        let operation = if behaviour == "kill-preparing" {
+            "fetch"
+        } else {
+            "push"
         };
         write_executable(
             &bin.join("git"),
             format!(
-                "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = push ] && [ -e '{flag}' ]; then {act}; fi; done\nexec '{real}' \"$@\"\n",
-                flag = self.root.join(format!("{behaviour}.on")).display()
+                "#!/bin/sh\nif [ -e '{flag}' ]; then\nfor a in \"$@\"; do {unread} if [ \"$a\" = push ]; then echo push >> '{calls}'; fi; if [ \"$a\" = {operation} ]; then {act}; fi; done\nfi\nexec '{real}' \"$@\"\n",
+                flag = self.root.join(format!("{behaviour}.on")).display(),
+                calls = self.root.join("push.calls").display(),
             ),
         );
         fs::write(self.root.join(format!("{behaviour}.on")), "").unwrap();
@@ -433,18 +480,41 @@ mod push {
         )
         .unwrap();
         let before = fs::read_to_string(repo.record_path("issue-7")).unwrap();
-        repo.advance("moved");
-        let out = repo.op_env(
+        let send = || {
+            repo.op_env(
+                "7",
+                &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+                &[],
+            )
+        };
+        let retry = |id: &str| {
+            repo.op_env(
             "7",
-            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+            &json!({"op":"record-push","mode":"retry","worktree":repo.wt,"attempt_id":id,"ref":"refs/heads/ken-1"}),
             &[],
-        );
+        )
+        };
+        let first = result(&send());
+        let first_id = first["attempt"]["id"].as_str().unwrap();
+        assert_eq!(result(&retry(first_id))["attempt"]["commit"], old);
+        repo.advance("moved");
+        let out = send();
         let line = refusal(&out);
         assert!(
             line.starts_with("orch-runtime: restack-map-nostate issue=7"),
             "{line}"
         );
         assert!(line.contains("push-exit=0"), "the push itself ran: {line}");
+        assert!(line.contains("attempt-outcome=confirmed"), "{line}");
+        let id = line
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("attempt-id="))
+            .unwrap();
+        assert_ne!(id, first_id);
+        let read = result(&retry(id));
+        assert_eq!(read["attempt"]["outcome"], "confirmed");
+        assert_eq!(read["attempt"]["id"], id);
+        assert_eq!(read["attempt"]["commit"], repo.remote("ken-1"));
         assert_eq!(
             fs::read_to_string(repo.record_path("issue-7")).unwrap(),
             before
@@ -673,10 +743,8 @@ mod push {
             "{}",
             stderr(&out)
         );
-        assert!(
-            repo.read().get("push_attempt").is_none(),
-            "a push that never started left no attempt"
-        );
+        assert_eq!(repo.read()["push_attempt"]["state"], "failed");
+        assert_eq!(repo.remote("ken-1"), "");
     }
 
     #[test]
@@ -707,7 +775,7 @@ mod push {
     }
 
     #[test]
-    fn a_failed_push_keeps_its_status_and_still_reconciles() {
+    fn an_unanswered_push_keeps_its_identity_and_still_reconciles() {
         let repo = Repo::new("KEN-1", "");
         let old = repo.head();
         record_with_fixes(&repo, &old);
@@ -720,12 +788,14 @@ mod push {
         );
         assert_eq!(
             exit(&out),
-            Some(1),
+            Some(75),
             "the push's own status: {}",
             stderr(&out)
         );
         let reply = result(&out);
-        assert_eq!(reply["push"]["status"], "failed");
+        assert_eq!(reply["push"]["exit"], 1);
+        assert_eq!(reply["push"]["status"], "unknown");
+        assert_eq!(reply["attempt"]["outcome"], "unresolved");
         let new = repo.head();
         assert_ne!(new, old, "the push rebased before its transport failed");
         let record = repo.read();
@@ -735,7 +805,8 @@ mod push {
             "the map is applied whatever the push answered"
         );
         assert_eq!(record["rebase_map"][&old], new);
-        assert_eq!(record["push_attempt"]["state"], "failed");
+        assert_eq!(record["push_attempt"]["state"], "attempted");
+        assert_eq!(reply["attempt"]["commit"], new);
         assert!(
             record.get("stages").is_none(),
             "a failed push records no restack stage"
@@ -988,6 +1059,9 @@ mod push {
         )
         .unwrap();
         let dir = map.parent().unwrap().to_path_buf();
+        // Let the publisher take its lock before testing map removal.
+        let lock = agent_runtime::record::lock_path(&dir.join("kendex-push"));
+        fs::File::create_new(lock).unwrap();
         let mode = |m: u32| {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
@@ -1286,30 +1360,48 @@ mod push {
         repo.record(json!({}));
         restacked(&repo);
         let run = range_run(&repo, "origin/main");
-        let path = repo.planted_git("fail");
+        let path = repo.planted_git("land-and-kill");
         let out = repo.op_env(
             "KEN-1",
             &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
             &[("PATH", &path)],
         );
-        assert_eq!(exit(&out), Some(1), "{}", stderr(&out));
+        assert_eq!(exit(&out), Some(75), "{}", stderr(&out));
+        let id = result(&out)["attempt"]["id"].clone();
+        assert_eq!(repo.remote("ken-1"), repo.head());
         assert!(
             fs::metadata(repo.map()).is_err(),
             "the map was reconciled before the transport"
         );
         assert!(repo.read().get("stages").is_none());
-        repo.lift("fail");
-        let out = repo.op_env(
-            "KEN-1",
-            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
-            &[("PATH", &path)],
-        );
-        assert_eq!(result(&out)["stage"], run, "{}", stderr(&out));
         let pending = repo.map().with_file_name("kendex-restack-validation");
+        assert!(pending.is_file());
+        repo.lift("land-and-kill");
+        let reject_send = repo.planted_git("fail");
+        let out = repo.retry(&id, &[("PATH", &reject_send)]);
+        assert_eq!(result(&out)["stage"], run, "{}", stderr(&out));
         assert!(
-            fs::metadata(pending).is_err(),
+            fs::metadata(&pending).is_err(),
             "the identity goes once the stage is written"
         );
+        assert_eq!(
+            result(&repo.retry(&id, &[]))["attempt"]["outcome"],
+            "confirmed"
+        );
+        assert_eq!(repo.read()["stages"].as_array().unwrap().len(), 1);
+        assert_eq!(repo.read()["validate_rounds"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            fs::read_to_string(repo.root.join("push.calls")).unwrap(),
+            "push\n"
+        );
+        let next = commit(&repo.wt, "next", "next", "next");
+        let marker = json!({"issue":repo.item,"head":next,"run_dir":run}).to_string();
+        fs::write(&pending, &marker).unwrap();
+        assert_eq!(
+            result(&repo.retry(&id, &[]))["attempt"]["outcome"],
+            "confirmed"
+        );
+        assert_eq!(fs::read_to_string(pending).unwrap(), marker);
     }
 
     #[test]
@@ -1535,9 +1627,73 @@ mod push {
             "base": base, "head": receipt["commit"],
         })));
         assert_eq!(reply["delivery"]["commit"], receipt["commit"]);
+        assert!(reply["delivery"]["at"].is_string());
         let runs = orch_runtime::validate::files::runs(&repo.wt).unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].dir, Path::new(&run));
+    }
+
+    #[test]
+    fn a_lost_base_reply_cannot_supply_a_publication_time() {
+        let repo = Repo::new("KEN-1", &format!("{BASE}{RANGE}"));
+        repo.link_agents();
+        repo.record(json!({}));
+        let receipt = prepared(&repo);
+        let base = receipt["before"].as_str().unwrap();
+        range_run(&repo, base);
+        let request = json!({
+            "op": "record-push", "mode": "publish", "worktree": repo.wt,
+            "base": base, "head": receipt["commit"],
+        });
+        let path = repo.planted_git("land-and-fail");
+        let lost = repo.op_env("KEN-1", &request, &[("PATH", &path)]);
+        assert_eq!(exit(&lost), Some(75), "{}", stderr(&lost));
+        assert!(result(&lost).get("delivery").is_none());
+        assert_eq!(repo.remote("main"), receipt["commit"]);
+        let id = result(&lost)["attempt"]["id"].clone();
+        assert!(id.is_string());
+        repo.lift("land-and-fail");
+        let retry = json!({
+            "op": "record-push", "mode": "retry", "worktree": repo.wt, "attempt_id": id,
+            "base": base, "head": receipt["commit"],
+        });
+        let no_send = repo.planted_git("fail");
+        let proof = repo.op_env("KEN-1", &retry, &[("PATH", &no_send)]);
+        assert_eq!(exit(&proof), Some(75), "{}", stderr(&proof));
+        let proof = result(&proof);
+        assert_eq!(proof["attempt"]["id"], id);
+        assert_eq!(proof["attempt"]["commit"], receipt["commit"]);
+        assert_eq!(proof["attempt"]["outcome"], "held");
+        assert_eq!(proof["attempt"]["cause"], "publication-time-unproved");
+        assert_eq!(proof["attempt"]["overseer"]["role"], "item-overseer");
+        assert_eq!(proof["attempt"]["overseer"]["item"], repo.item);
+        assert_eq!(proof["attempt"]["overseer"]["checkout"], json!(repo.main));
+        assert!(proof.get("delivery").is_none());
+
+        let attempt = repo.read()["push_attempt"].clone();
+        let mut tampered = attempt.clone();
+        tampered["send"]["repositories"] = json!([repo.root.join("untrusted")]);
+        repo.record(json!({"push_attempt": tampered}));
+        let refusal = result(&repo.op_env("KEN-1", &retry, &[("PATH", &no_send)]));
+        assert_eq!(refusal["attempt"]["cause"], "base-destination-mismatch");
+        assert_eq!(refusal["attempt"]["outcome"], "unresolved");
+        repo.record(json!({"push_attempt": attempt}));
+        git(&repo.main, &["pull", "--ff-only"]);
+        let later = repo.advance("later");
+        assert_ne!(later, receipt["commit"]);
+        let moved = result(&repo.op_env("KEN-1", &retry, &[("PATH", &no_send)]));
+        assert_eq!(moved["attempt"]["outcome"], "unresolved");
+        assert_eq!(moved["attempt"]["cause"], "remote-moved");
+        assert!(moved.get("delivery").is_none());
+        for out in [repo.push("prepare"), repo.op(request)] {
+            assert_eq!(exit(&out), Some(75));
+            assert_eq!(result(&out)["attempt"]["id"], id);
+            assert_eq!(result(&out)["attempt"]["cause"], "retry-required");
+        }
+        assert_eq!(
+            fs::read_to_string(repo.root.join("push.calls")).unwrap(),
+            "push\n"
+        );
     }
 
     #[test]
@@ -1955,18 +2111,12 @@ mod push {
             .unwrap();
         assert!(restack.status.success(), "{}", stderr(&restack));
         assert_eq!(repo.head(), base);
-        let push = |path: &str| {
-            repo.op_env(
-                "KEN-1",
-                &json!({"op":"record-push","mode":"branch","worktree":repo.wt}),
-                &[("PATH", path)],
-            )
-        };
-        let lost = push(&repo.planted_git("kill"));
-        assert_eq!(result(&lost)["push"]["status"], "unknown");
-        let path = repo.planted_git("fail");
-        let refused = result(&push(&path));
-        assert_eq!(refused["previous"], "confirmed");
+        let hook = repo.main.join(".git/hooks/pre-push");
+        write_executable(
+            &hook,
+            "#!/bin/sh\nprintf 'pre-push: result=1\\n' >&2\nexit 1\n",
+        );
+        let refused = result(&repo.push("branch"));
         assert_eq!(refused["push"]["status"], "failed");
         assert_eq!(repo.remote("ken-1"), original);
         assert_eq!(
@@ -1974,8 +2124,8 @@ mod push {
             base,
             "the base's ref must not spend the landing owed to the topic ref"
         );
-        repo.lift("fail");
-        let confirmed = result(&push(&path));
+        fs::remove_file(hook).unwrap();
+        let confirmed = result(&repo.push("branch"));
         assert_eq!(confirmed["push"]["status"], "confirmed");
         assert_eq!(repo.remote("ken-1"), base);
         assert!(repo.read().get("restack_landing").is_none());
@@ -2005,19 +2155,542 @@ mod push {
             &repo.head()[..7],
             "the rewrite's map is reconciled"
         );
-        repo.lift("kill");
-        let out = repo.op_env(
-            "KEN-1",
-            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
-            &[("PATH", &path)],
+        let id = &record["push_attempt"]["id"];
+        let base = repo.remote("main");
+        git(
+            &repo.main,
+            &["push", "origin", &format!("{base}:refs/heads/ken-1")],
         );
-        let reply = result(&out);
+        let fresh = repo.push("branch");
+        assert_eq!(exit(&fresh), Some(75));
+        assert_eq!(result(&fresh)["attempt"]["cause"], "retry-required");
+        assert_eq!(result(&fresh)["attempt"]["id"], *id);
+        let ambiguous = repo.retry(id, &[]);
+        assert_eq!(exit(&ambiguous), Some(75));
+        assert_eq!(result(&ambiguous)["attempt"]["cause"], "remote-moved");
+        assert_eq!(repo.read()["push_attempt"], record["push_attempt"]);
+        git(&repo.main, &["push", "origin", ":refs/heads/ken-1"]);
+        let absent = result(&repo.retry(id, &[]));
+        assert_eq!(absent["attempt"]["cause"], "remote-ref-absent");
+        assert_eq!(absent["attempt"]["id"], *id);
+    }
+
+    #[test]
+    fn retry_settles_the_recorded_send_after_the_checkout_rebases_again() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        let lease = repo.head();
+        assert_eq!(exit(&repo.push("branch")), Some(0));
+        repo.advance("moved");
+        let origin = repo.root.join("origin.git");
+        let alternate = repo.root.join("alternate.git");
+        let fetch = repo.root.join("fetch.git");
+        git(&repo.root, &["init", "--bare", alternate.to_str().unwrap()]);
+        let base = repo.advance("moved-again");
+        git(
+            &repo.root,
+            &[
+                "clone",
+                "--bare",
+                repo.main.to_str().unwrap(),
+                fetch.to_str().unwrap(),
+            ],
+        );
+        git(
+            &repo.wt,
+            &["remote", "set-url", "origin", fetch.to_str().unwrap()],
+        );
+        git(
+            &repo.wt,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "item-fixture:origin",
+            ],
+        );
+        git(
+            &repo.wt,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", origin.display()),
+                "item-fixture:origin",
+            ],
+        );
+        git(
+            &repo.wt,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", alternate.display()),
+                origin.to_str().unwrap(),
+            ],
+        );
+        let origin_tip = || git(&origin, &["rev-parse", "refs/heads/ken-1"]);
+        let request = json!({"op": "record-push", "mode": "branch", "worktree": repo.wt});
+        let path = repo.planted_git("land-and-kill");
+        let lost = result(&repo.op_env("KEN-1", &request, &[("PATH", &path)]));
+        assert_eq!(lost["push"]["status"], "unknown");
+        let sent = repo.head();
+        assert_ne!(sent, lease);
+        assert_eq!(origin_tip(), sent);
+        let next = commit(&repo.main, "next-base", "next\n", "advance the base");
+        assert_ne!(base, next);
+        git(&repo.wt, &["rebase", &next]);
+        assert_ne!(repo.head(), sent);
+        let other = repo.root.join("other.git");
+        git(&repo.root, &["init", "--bare", other.to_str().unwrap()]);
+        git(
+            &repo.wt,
+            &["remote", "set-url", "origin", other.to_str().unwrap()],
+        );
+        git(
+            &repo.wt,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                other.to_str().unwrap(),
+            ],
+        );
+        repo.lift("land-and-kill");
+        let fail = repo.planted_git("fail");
+        let record = repo.read();
+        let attempt = &record["push_attempt"];
+        let id = &attempt["id"];
+        let retry = result(&repo.retry_in_lane(id, &[("PATH", &fail)]));
+        assert_eq!(retry["attempt"]["outcome"], "confirmed");
+        assert_eq!(retry["attempt"]["id"], *id);
+        assert_eq!(retry["attempt"]["commit"], sent);
+        assert_eq!(retry["attempt"]["ref"], "refs/heads/ken-1");
+        assert_eq!(retry["attempt"]["repositories"], json!([origin]));
+        assert!(retry.get("push").is_none());
+        assert_eq!(attempt["send"]["lease"], lease);
+        assert_eq!(attempt["send"]["head"], sent);
+        assert_eq!(origin_tip(), sent);
         assert_eq!(
-            reply["previous"], "not-landed",
-            "settled from the remote before the second push"
+            fs::read_to_string(repo.root.join("push.calls")).unwrap(),
+            "push\n",
+            "explicit retry never sends",
         );
-        assert_eq!(repo.read()["push_attempt"]["state"], "confirmed");
+        repo.lift("fail");
+        let head = repo.head();
+        let fresh = result(&repo.op(json!({
+            "op": "record-push", "mode": "branch", "worktree": repo.wt,
+            "args": ["--no-rebase"],
+        })));
+        assert_eq!(fresh["attempt"]["outcome"], "confirmed");
+        assert_ne!(fresh["attempt"]["id"], *id);
+        assert_eq!(fresh["attempt"]["commit"], head);
+        assert_eq!(fresh["attempt"]["repositories"], json!([other]));
+        assert_eq!(git(&other, &["rev-parse", "refs/heads/ken-1"]), head);
+        let earlier = result(&repo.retry_in_lane(id, &[]));
+        assert_eq!(earlier["attempt"]["commit"], sent);
+        assert_eq!(earlier["attempt"]["outcome"], "confirmed");
+        assert_eq!(repo.read()["push_attempt"]["id"], fresh["attempt"]["id"]);
+    }
+
+    #[test]
+    fn a_numeric_transport_failure_with_no_remote_read_stays_attempted() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        let path = repo.planted_git("land-and-fail");
+        let request = json!({"op": "record-push", "mode": "branch", "worktree": repo.wt});
+        let lost = repo.op_env("KEN-1", &request, &[("PATH", &path)]);
+        assert_eq!(exit(&lost), Some(75));
+        assert_eq!(result(&lost)["push"]["status"], "unknown");
+        assert_eq!(repo.read()["push_attempt"]["state"], "attempted");
         assert_eq!(repo.remote("ken-1"), repo.head());
+        let sent = repo.head();
+        let id = result(&lost)["attempt"]["id"].clone();
+        repo.lift("land-and-fail");
+        let origin = repo.root.join("origin.git");
+        let confirm = || {
+            let out = repo.retry(&id, &[]);
+            assert_eq!(exit(&out), Some(0), "{}", stderr(&out));
+            assert_eq!(result(&out)["attempt"]["outcome"], "confirmed");
+        };
+        confirm();
+        git(&origin, &["update-ref", "refs/heads/competing", &sent]);
+        let other = repo.remote("main");
+        git(&origin, &["update-ref", "refs/heads/ken-1", &other]);
+        let moved = repo.retry(&id, &[]);
+        assert_eq!(exit(&moved), Some(75));
+        let gone = result(&moved);
+        assert_eq!(gone["attempt"]["outcome"], "unresolved");
+        assert_eq!(gone["attempt"]["cause"], "remote-moved");
+        assert_eq!(gone["attempt"]["id"], id);
+        assert_eq!(gone["attempt"]["commit"], sent);
+        git(&origin, &["update-ref", "-d", "refs/heads/ken-1"]);
+        let deleted = repo.retry(&id, &[]);
+        assert_eq!(exit(&deleted), Some(75));
+        let deleted = result(&deleted);
+        assert_eq!(deleted["attempt"]["outcome"], "unresolved");
+        assert_eq!(deleted["attempt"]["cause"], "remote-ref-absent");
+        assert_eq!(deleted["attempt"]["id"], id);
+        assert_eq!(deleted["attempt"]["commit"], sent);
+        let unreadable = repo.planted_git("read-fail");
+        let reply = result(&repo.retry(&id, &[("PATH", &unreadable)]));
+        assert_eq!(reply["attempt"]["outcome"], "unresolved");
+        assert_eq!(reply["attempt"]["cause"], "remote-unreadable");
+        assert_eq!(reply["attempt"]["overseer"]["role"], "item-overseer");
+        assert_eq!(reply["attempt"]["id"], id);
+        assert_eq!(reply["attempt"]["commit"], sent);
+        git(&origin, &["update-ref", "refs/heads/ken-1", &sent]);
+        confirm();
+    }
+
+    #[test]
+    fn a_plain_push_records_the_previous_tip_independent_of_a_lease() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        let before = repo.head();
+        assert_eq!(exit(&repo.push("branch")), Some(0));
+        let head = commit(&repo.wt, "next", "next\n", "next");
+        let request = json!({"op":"record-push","mode":"checkpoint","worktree":repo.wt,"args":["--no-rebase"]});
+        let path = repo.planted_git("kill");
+        let lost = repo.op_env("KEN-1", &request, &[("PATH", &path)]);
+        assert_eq!(exit(&lost), Some(75), "{}", stderr(&lost));
+        let attempt = repo.read()["push_attempt"].clone();
+        assert_eq!(attempt["send"]["lease"], Value::Null);
+        assert_eq!(attempt["send"]["observations"], json!([before]));
+        repo.lift("kill");
+        let id = &attempt["id"];
+        let retry = repo.retry(id, &[]);
+        assert_eq!(exit(&retry), Some(75), "{}", stderr(&retry));
+        let reply = result(&retry);
+        assert_eq!(reply["attempt"]["outcome"], "unresolved");
+        assert_eq!(reply["attempt"]["cause"], "remote-moved");
+        assert_eq!(reply["attempt"]["commit"], head);
+        assert_eq!(repo.remote("ken-1"), before);
+        let origin = repo.root.join("origin.git");
+        git(&repo.wt, &["push", "origin", "HEAD:refs/heads/ken-1"]);
+        assert_eq!(
+            result(&repo.retry(id, &[]))["attempt"]["outcome"],
+            "confirmed"
+        );
+        git(&origin, &["update-ref", "refs/heads/ken-1", &before]);
+        let reverted = result(&repo.retry(id, &[]));
+        assert_eq!(reverted["attempt"]["outcome"], "unresolved");
+        assert_eq!(reverted["attempt"]["cause"], "remote-moved");
+    }
+
+    #[test]
+    fn a_silent_native_hook_refusal_allows_a_corrected_fresh_send() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        let hook = repo.main.join(".git/hooks/pre-push");
+        write_executable(&hook, "#!/bin/sh\nexit 1\n");
+        let rejected = repo.push("branch");
+        assert_eq!(exit(&rejected), Some(1), "{}", stderr(&rejected));
+        let rejected = result(&rejected);
+        assert_eq!(rejected["attempt"]["outcome"], "not-landed");
+        assert!(
+            rejected["push"]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("worktree-push-hook-rejected:")
+        );
+        assert_eq!(repo.remote("ken-1"), "");
+        fs::remove_file(hook).unwrap();
+        let fresh = result(&repo.push("branch"));
+        assert_eq!(fresh["attempt"]["outcome"], "confirmed");
+        assert_ne!(fresh["attempt"]["id"], rejected["attempt"]["id"]);
+        assert_eq!(repo.remote("ken-1"), repo.head());
+    }
+
+    #[test]
+    fn preserving_a_branch_returns_its_exact_origin_head_without_tracking() {
+        let repo = Repo::new("KEN-1", "");
+        repo.link_agents();
+        repo.record(json!({}));
+        repo.advance("moved");
+        let head = repo.head();
+        let other = repo.root.join("alternate.git");
+        git(&repo.root, &["init", "--bare", other.to_str().unwrap()]);
+        git(
+            &repo.wt,
+            &["remote", "add", "alternate", other.to_str().unwrap()],
+        );
+        let out = repo.op_env(
+            &repo.item,
+            &json!({"op":"record-push","mode":"branch","worktree":repo.wt,"preserve":true}),
+            &[("BOT_REMOTE_NAME", "alternate")],
+        );
+        assert_eq!(exit(&out), Some(0), "{}", stderr(&out));
+        let reply = result(&out);
+        assert_eq!(reply["head"], head);
+        assert_eq!(reply["attempt"]["commit"], head);
+        assert_eq!(repo.head(), head);
+        assert_eq!(repo.remote("ken-1"), head);
+        assert_eq!(repo.read()["push_attempt"]["head"], head);
+        let tracking = program("git")
+            .current_dir(&repo.wt)
+            .args(["config", "branch.ken-1.remote"])
+            .output()
+            .unwrap();
+        assert_eq!(tracking.status.code(), Some(1));
+        assert_eq!(git(&other, &["for-each-ref", "--format=%(refname)"]), "");
+
+        let diverged = repo.remote("main");
+        let origin = repo.root.join("origin.git");
+        git(&origin, &["update-ref", "refs/heads/ken-1", &diverged]);
+        let preserve = || {
+            repo.op(json!({
+                "op":"record-push","mode":"branch","worktree":repo.wt,"preserve":true,
+            }))
+        };
+        let rejected = preserve();
+        assert_eq!(exit(&rejected), Some(1));
+        let rejected = result(&rejected);
+        assert_eq!(rejected["attempt"]["outcome"], "not-landed");
+        assert!(
+            rejected["push"]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("worktree-push-ref-rejected:")
+        );
+        assert_eq!(repo.remote("ken-1"), diverged);
+        git(&repo.wt, &["merge", "--no-edit", &diverged]);
+        let corrected = result(&preserve());
+        assert_eq!(corrected["head"], repo.head());
+        assert_eq!(repo.remote("ken-1"), repo.head());
+    }
+
+    #[test]
+    fn a_lane_can_send_and_recover_while_the_common_package_is_older() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        let common = repo.main.join(".agents/skills/worktree/scripts/worktree");
+        fs::create_dir_all(common.parent().unwrap()).unwrap();
+        write_executable(
+            &common,
+            "#!/bin/sh\nprintf 'worktree-command-unknown: %s\\n' \"$1\" >&2\nexit 1\n",
+        );
+        let install = repo.wt.join(".agents/skills");
+        fs::create_dir_all(&install).unwrap();
+        std::os::unix::fs::symlink(skills().join("worktree"), install.join("worktree")).unwrap();
+        let request = repo.root.join("request.json");
+        fs::write(
+            &request,
+            json!({"op":"record-push","mode":"branch","worktree":repo.wt}).to_string(),
+        )
+        .unwrap();
+        let invoke = |cwd: &Path, path: &str, confined: bool| {
+            isolated()
+                .args(["--state-dir", repo.state.to_str().unwrap()])
+                .args([
+                    "op",
+                    "--item",
+                    "KEN-1",
+                    "--request",
+                    request.to_str().unwrap(),
+                ])
+                .env("PATH", path)
+                .env("KENDEX_LANE_ORIGIN", &repo.wt)
+                .env(
+                    agent_runtime::confine::CONFINED_VAR,
+                    if confined { "1" } else { "0" },
+                )
+                .current_dir(cwd)
+                .output()
+                .unwrap()
+        };
+        let lost = invoke(&repo.wt, &repo.planted_git("land-and-fail"), true);
+        assert_eq!(exit(&lost), Some(75), "{}", stderr(&lost));
+        assert_eq!(repo.remote("ken-1"), repo.head());
+        let attempt = repo.read()["push_attempt"].clone();
+
+        let fail = repo.planted_git("fail");
+        fs::write(
+            &request,
+            json!({
+                "op":"record-push","mode":"retry","worktree":repo.wt,"attempt_id":attempt["id"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let outside = result(&invoke(&repo.wt, &fail, false));
+        assert_eq!(outside["attempt"]["cause"], "recovery-cli-incompatible");
+        assert_eq!(outside["attempt"]["id"], attempt["id"]);
+        assert_eq!(repo.read()["push_attempt"], attempt);
+        let retry = invoke(&repo.wt, &fail, true);
+        assert_eq!(exit(&retry), Some(0), "{}", stderr(&retry));
+        assert_eq!(result(&retry)["attempt"]["outcome"], "confirmed");
+    }
+
+    #[test]
+    fn a_trusted_retry_holds_a_mismatched_destination_before_transport() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        let id = result(&repo.push("branch"))["attempt"]["id"].clone();
+        let original = repo.read()["push_attempt"].clone();
+        let bin = repo.root.join("retry-bin");
+        fs::create_dir(&bin).unwrap();
+        let real = program("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let real = std::str::from_utf8(&real.stdout).unwrap().trim();
+        let calls = repo.root.join("retry-contacts");
+        write_executable(
+            &bin.join("git"),
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do if [ \"$arg\" = --refs ]; then echo read >> '{}'; fi; done\nexec '{}' \"$@\"\n",
+                calls.display(),
+                real,
+            ),
+        );
+        let path = tool_path(&[&bin, &repo.root.join("bin")]);
+        let env = &[("PATH", path.as_str())];
+        let mut changed = original.clone();
+        changed["send"]["repositories"] = json!([repo.root.join("other.git")]);
+        repo.record(json!({"push_attempt": changed}));
+        let outside = repo.retry(&id, env);
+        assert_eq!(exit(&outside), Some(75));
+        assert_eq!(
+            result(&outside)["attempt"]["cause"],
+            "branch-destination-mismatch"
+        );
+        let mut changed = original.clone();
+        changed["send"]["ref"] = json!("refs/heads/other");
+        repo.record(json!({"push_attempt": changed}));
+        let outside = repo.retry(&id, env);
+        assert_eq!(exit(&outside), Some(75));
+        assert_eq!(result(&outside)["attempt"]["cause"], "branch-ref-mismatch");
+        assert!(!calls.exists());
+        repo.record(json!({"push_attempt": original}));
+        assert_eq!(
+            result(&repo.retry(&id, env))["attempt"]["outcome"],
+            "confirmed"
+        );
+        assert_eq!(fs::read_to_string(calls).unwrap(), "read\n");
+    }
+
+    #[test]
+    fn a_shipped_legacy_attempt_has_an_explicit_resolution() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({
+            "push_attempt":{"state":"attempted","mode":"branch","head":repo.head(),"at":100}
+        }));
+        let first = result(&repo.push("branch"));
+        assert_eq!(first["attempt"]["cause"], "legacy-attempt");
+        let id = &first["attempt"]["id"];
+        assert!(id.is_string());
+        let retry = result(&repo.retry(id, &[]));
+        assert_eq!(retry["attempt"]["id"], *id);
+        assert_eq!(retry["attempt"]["cause"], "legacy-attempt");
+        assert_eq!(retry["attempt"]["overseer"]["item"], repo.item);
+        assert_eq!(retry["attempt"]["commit"], repo.head());
+        let resolved = isolated()
+            .args([
+                "--state-dir",
+                repo.state.to_str().unwrap(),
+                "state",
+                "set",
+                "--item",
+                "KEN-1",
+                "/push_attempt",
+                "null",
+            ])
+            .current_dir(&repo.main)
+            .output()
+            .unwrap();
+        assert!(resolved.status.success(), "{}", stderr(&resolved));
+        assert_eq!(exit(&repo.push("branch")), Some(0));
+    }
+
+    #[test]
+    fn an_interrupted_preparation_without_a_send_can_retry() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        let request = json!({"op":"record-push","mode":"branch","worktree":repo.wt});
+        let path = repo.planted_git("kill-preparing");
+        let lost = repo.op_env("KEN-1", &request, &[("PATH", &path)]);
+        assert_eq!(exit(&lost), Some(75), "{}", stderr(&lost));
+        let attempt = repo.read()["push_attempt"].clone();
+        let file = repo
+            .record_path("KEN-1")
+            .with_file_name(attempt["receipt"].as_str().unwrap());
+        let provisional: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(provisional["phase"], "preparing");
+        assert_eq!(repo.remote("ken-1"), "");
+        repo.lift("kill-preparing");
+        let retry = repo.retry(&attempt["id"], &[]);
+        assert_eq!(exit(&retry), Some(1), "{}", stderr(&retry));
+        assert_eq!(result(&retry)["attempt"]["outcome"], "not-landed");
+        assert_eq!(repo.remote("ken-1"), "");
+        let fresh = result(&repo.op(request));
+        assert_eq!(fresh["attempt"]["outcome"], "confirmed");
+        assert_ne!(fresh["attempt"]["id"], attempt["id"]);
+        assert_eq!(repo.remote("ken-1"), repo.head());
+    }
+
+    #[test]
+    fn a_rejection_after_one_destination_accepts_keeps_the_attempt() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        assert_eq!(exit(&repo.push("branch")), Some(0));
+        let origin = repo.root.join("origin.git");
+        let second = repo.root.join("second.git");
+        let base = repo.remote("main");
+        git(&repo.root, &["init", "--bare", second.to_str().unwrap()]);
+        git(
+            &repo.main,
+            &[
+                "push",
+                second.to_str().unwrap(),
+                &format!("{base}:refs/heads/ken-1"),
+            ],
+        );
+        for url in [&origin, &second] {
+            git(
+                &repo.main,
+                &[
+                    "remote",
+                    "set-url",
+                    "--add",
+                    "--push",
+                    "origin",
+                    url.to_str().unwrap(),
+                ],
+            );
+        }
+        let head = commit(&repo.wt, "next", "next\n", "next");
+        let rejected = repo.push("branch");
+        assert_eq!(exit(&rejected), Some(75), "{}", stderr(&rejected));
+        assert!(
+            result(&rejected)["push"]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("worktree-push-rejected")
+        );
+        assert_eq!(repo.remote("ken-1"), head);
+        assert_eq!(git(&second, &["rev-parse", "refs/heads/ken-1"]), base);
+        let attempt = repo.read()["push_attempt"].clone();
+        assert_eq!(attempt["state"], "attempted");
+        let id = &attempt["id"];
+        let held = result(&repo.retry(id, &[]));
+        assert_eq!(held["attempt"]["cause"], "partial-publication");
+        assert_eq!(repo.read()["push_attempt"], attempt);
+        git(
+            &repo.main,
+            &[
+                "push",
+                "--force",
+                second.to_str().unwrap(),
+                &format!("{head}:refs/heads/ken-1"),
+            ],
+        );
+        assert_eq!(
+            result(&repo.retry(id, &[]))["attempt"]["outcome"],
+            "confirmed"
+        );
+        git(&second, &["update-ref", "-d", "refs/heads/ken-1"]);
+        let partial = result(&repo.retry(id, &[]));
+        assert_eq!(partial["attempt"]["outcome"], "unresolved");
+        assert_eq!(partial["attempt"]["cause"], "partial-publication");
     }
 }
 

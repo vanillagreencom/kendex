@@ -185,12 +185,12 @@ Read when an admission answers `due`. It does so when the session is past its pl
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/checkpoint-push-[ISSUE_ID].json
    ```
 
-   Route its exit and reply as [merge-pr-restack.md](../workflows/merge-pr-restack.md) step 3 routes the branch push.
+   Route the reply as [merge-pr-restack.md](../workflows/merge-pr-restack.md) step 3 does. Before handing off the review, require a confirmed result for the checkpoint's commit, branch ref and destination.
 
 4. Compare HEAD with `[BOUND_HEAD]`. If it moved, apply [Rules reload after a rebase](../SKILL.md#the-cycle) at once, after a failed transport too.
 5. A failed checkpoint starts no panel and records no publication.
 6. Copy the batch's assignment facts into the handoff by § Original-batch continuation step 1.
-7. Record the published head in the handoff under [oversee-events.md § Hand off a lane before it runs out](oversee-events.md#hand-off-a-lane-before-it-runs-out).
+7. Record the matching result's `commit` as the published head in the handoff under [oversee-events.md § Hand off a lane before it runs out](oversee-events.md#hand-off-a-lane-before-it-runs-out).
 8. Before retirement, collect the attached and external returns already available through review-pr.md § 3's checks.
    - Record every other return as unread, with only its known assignment, job, output path, wake, deadline and survival facts.
    - An unknown external outcome or liveness stays unread. Invent no wait target or result, and launch no duplicate job.
