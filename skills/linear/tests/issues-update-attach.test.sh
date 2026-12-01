@@ -414,11 +414,13 @@ while IFS='|' read -r name action issue file expected; do
   run_linear issues "$action" "$issue" --attach "$TMP_ROOT/$file"
   if [[ "$expected" == valid ]]; then
     assert_eq "$name: attachment succeeds" "$RC" 0
-    if [[ "$action" == bulk-update && "$file" == shot.png ]]; then
+    if [[ "$action" == bulk-update ]]; then
+      expected_write=attachmentCreate
+      [[ "$file" != shot.png ]] || expected_write=issueUpdate
       assert_log "$name: live lookup precedes upload" \
         'length == 5 and all(.[0:2][]; .query | contains("query GetIssue("))
           and (.[2].query | contains("fileUpload(")) and .[3].put != null
-          and (.[4].query | contains("issueUpdate("))'
+          and (.[4].query | contains("'"$expected_write"'("))'
     else
     assert_log "$name: live lookup precedes upload" \
       'length == 4 and (.[0].query | contains("query GetIssue("))

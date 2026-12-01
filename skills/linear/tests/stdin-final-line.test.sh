@@ -50,7 +50,7 @@ assert_jq "comments bulk-list --stdin keeps the last identifier" "$comments_out"
 # fixture root and with the child's whole environment named here, so the
 # developer checkout's settings and env file are never read.
 run_live() {
-  (cd "$TMP_ROOT" && env -i HOME="$TMP_ROOT" PATH="$PATH" \
+  (cd "$TMP_ROOT" && env -i HOME="$TMP_ROOT" PATH="$TMP_ROOT/bin:$PATH" \
     LINEAR_API_KEY_OVERRIDE=test-token \
     "$BASH" -euo pipefail -c "$1" _ "$ISSUES_SH")
 }
@@ -73,6 +73,9 @@ update_rc=0
 update_out="$(printf 'SF-1\nSF-2' | run_live '
     # shellcheck disable=SC1090
     source "$1"
+    get_issue() {
+        printf "{\"issue\":{\"id\":\"uuid-%s\",\"identifier\":\"%s\",\"state\":{\"name\":\"Todo\",\"type\":\"unstarted\"},\"description\":null}}\n" "$1" "$1"
+    }
     update_issue() { printf "{\"success\":true,\"identifier\":\"%s\"}\n" "$1"; }
     bulk_update_issues --stdin --title Updated
 ')" || update_rc=$?

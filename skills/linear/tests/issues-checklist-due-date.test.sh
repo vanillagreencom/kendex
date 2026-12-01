@@ -36,15 +36,24 @@ reply=$(jq -j '
     ((if ($query | contains("teams(filter:")) then {teams:connection([$team])}
       elif ($query | contains("workflowStates(filter:")) then
         {workflowStates:connection([{id:$v.name,type:(if $v.name == "Done" then "completed" else (env.TARGET_STATE_TYPE // "started") end)}])}
-      elif ($query | contains("issue(id:")) then {issue:($issue |
-        if $query | test("\\bdueDate\\b") then .dueDate = "2026-12-31" else . end)}
+      elif ($query | contains("issue(id:")) then
+        if $id == "CC-404" or $id == "CC-409" then {issue:null}
+        elif $id == "CC-405" then {}
+        elif $id == "CC-406" then {issue:($issue | del(.id))}
+        elif $id == "CC-407" then {issue:($issue | del(.state))}
+        elif $id == "CC-408" then {issue:($issue | .description = false)}
+        else {issue:($issue | if $query | test("\\bdueDate\\b") then .dueDate = "2026-12-31" else . end)}
+        end
       elif ($query | contains("issueCreate(input:")) then {issueCreate:{success:true,issue:$issue}}
       elif ($query | contains("issueUpdate(id:")) then {issueUpdate:{success:true,issue:($issue |
         if $id == "CC-3" then .title = $v.input.title | .description = ("x" * 180000) else . end)}}
       elif ($query | contains("fileUpload(")) then {fileUpload:{success:true,
         uploadFile:{uploadUrl:"https://uploads.linear.app/put",assetUrl:"https://uploads.linear.app/shot.png",headers:[]}}}
       elif ($query | contains("commentCreate(input:")) then {commentCreate:{success:true,comment:{id:"comment-uuid",issue:{identifier:$id}}}}
-      else error("unexpected operation: " + $query) end) | {data:.} | tojson), "___HTTP_CODE___200"
+      else error("unexpected operation: " + $query) end)
+      | {data:.}
+      | if $id == "CC-409" then .errors = [{message:"Entity not found: WorkflowState"}] else . end
+      | tojson), "___HTTP_CODE___200"
 ' <<<"${data%%$'\n'*}")
 if [[ "$reply" == *$'\n'* ]]; then
   printf '%s\n' "${reply%%$'\n'*}" >>"${LOG:?}"
@@ -66,6 +75,7 @@ final_relative="$prefix"$'\n'"- [ ] $check; Trigger: merge; Deadline: +2h"
 relative="$final_relative"$'\n'"- [ ] $check; Deadline: +1h"
 merge_box="- [ ] $check; Trigger: merge; Deadline: +72h"
 merge_relative="$prefix"$'\n'"$merge_box"
+merge_relative_crlf="${merge_relative//$'\n'/$'\r\n'}"$'\r\n'
 checked_branch_then_merge="$prefix"$'\n- [x] Read the branch output.\n  Evidence: observed result\n'"$merge_box"
 merge_materialized="$prefix"$'\n'"- [ ] $check; Trigger: merge; Deadline: 2026-10-04T23:30:00Z"
 merge_ticked="${merge_relative/\[ \]/[x]}"$'\n  Evidence: observed result'
@@ -183,8 +193,8 @@ update-fields|update|mixed|omitted|omitted||omitted
 refuse-verifying-body|update|ordinary|merge_relative|omitted||omitted
 refuse-verifying-entry|update|merge_relative|omitted|omitted||omitted
 refuse-verifying-field|update|checked_branch_then_merge|omitted|omitted||omitted
-refuse-verifying-bulk-entry|bulk-update|merge_relative|omitted|omitted||omitted
-refuse-verifying-bulk-retained|bulk-update|merge_relative|omitted|omitted||omitted
+refuse-verifying-bulk-entry|bulk-update|merge_relative_crlf|omitted|omitted||omitted
+refuse-verifying-bulk-retained|bulk-update|merge_relative_crlf|omitted|omitted||omitted
 refuse-verifying-upload|update|merge_relative|image|omitted||omitted
 refuse-verifying-custom|update|merge_relative|omitted|omitted||omitted
 update-verifying-body-merged|update|ordinary|merge_relative|merge_materialized||2026-10-04
@@ -211,6 +221,42 @@ tick-earliest|complete|mixed|omitted|ticked_mixed|Verifying|2026-10-03
 tick-final-relative|complete|final_relative|omitted|ticked_relative|Done|null
 waive-final|complete|absolute|omitted|waived|Done|null
 synced-materialization|complete|relative|omitted|omitted||omitted
+ROWS
+
+# The deadline-only preflight distinguishes a confirmed absent target from
+# an unreadable one. Put the writable issue first to detect any early write.
+while IFS='|' read -r name target diagnostic; do
+  args=(issues bulk-update CC-2 "$target" --title changed)
+  case "$name" in
+    absent-before-deadline) args+=(CC-1) ;;
+    absent-with-state) args+=(--state Verifying) ;;
+  esac
+  : >"$log"
+  rc=0
+  (cd "$TMP_ROOT" && PATH="$TMP_ROOT/bin:$PATH" LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM= \
+    LOG="$log" STORED_BODY="$merge_relative_crlf" SYNCED=no \
+    "$BASH" "$TMP_ROOT/.agents/skills/linear/scripts/linear.sh" "${args[@]}") >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+  assert_ne "$name reports failure" "$rc" 0
+  if [[ "$name" == confirmed-absent ]]; then
+    assert "$name retains the ordered partial result" jq -e '
+      .success == false and .partial == true and .updated == 1 and .failed == 1
+      and .results == [{identifier:"CC-2",success:true},
+        {identifier:"CC-404",success:false,exit_code:1,error:("{\"error\":\"Issue not found: CC-404\"}")}]' "$TMP_ROOT/out"
+    assert "$name writes only the present issue" jq -se '
+      length == 1 and .[0].variables.id == "CC-2" and (.[0].query | contains("issueUpdate("))' "$log"
+  else
+    assert_file_contains "$name names the failed preflight" "$TMP_ROOT/err" "$diagnostic"
+    assert_not "$name sends no mutation" test -s "$log"
+  fi
+done <<'ROWS'
+confirmed-absent|CC-404|
+absent-with-state|CC-404|Issue not found: CC-404
+unknown-issue-field|CC-405|bulk-issue-unreadable
+missing-issue-id|CC-406|bulk-issue-unreadable
+missing-retained-state|CC-407|bulk-deadline-input-unreadable
+malformed-description|CC-408|bulk-deadline-input-unreadable
+graphql-not-found|CC-409|Entity not found: WorkflowState
+absent-before-deadline|CC-404|post-merge-timestamp-required
 ROWS
 
 while IFS='|' read -r verb id format filter; do
