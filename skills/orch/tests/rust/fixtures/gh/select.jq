@@ -120,6 +120,7 @@ def SCHEMA: {
   "Repository": {
     "nameWithOwner": ["S", false], "url": ["S", false],
     "defaultBranchRef": ["Ref", false], "object": ["GitObject", false, {"expression": "String"}],
+    "issue": ["Issue", false, {"number": "Int!"}],
     "pullRequest": ["PullRequest", false, {"number": "Int!"}],
     "pullRequests": [
       "PullRequestConnection", false,
@@ -128,6 +129,7 @@ def SCHEMA: {
     "mergeQueue": ["MergeQueue", false],
     "vulnerabilityAlerts": ["RepositoryVulnerabilityAlertConnection", false, PAGE]
   },
+  "Issue": {"body": ["S", false], "url": ["S", false]},
   "Ref": {"name": ["S", false]},
   "GitObject": {},
   "Blob": {"text": ["S", false], "isBinary": ["S", false], "isTruncated": ["S", false]},

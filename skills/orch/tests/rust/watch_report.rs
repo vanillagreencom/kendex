@@ -282,14 +282,16 @@ impl World {
         }
         let mut settings = self.settings.clone();
         settings.lane_mail_cli = self.real_report_mail();
-        report::Context {
+        let mut ctx = report::Context {
             fleet: self.fleet_path(),
             settings,
             github: real_github_script(&self.path().join("real-github"), "github.sh"),
             gh: self.path().join("gh"),
             repos: vec!["owner/repo".to_owned()],
             shared: Default::default(),
-        }
+        };
+        set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "on");
+        ctx
     }
 }
 
@@ -4686,6 +4688,7 @@ esac
             .env("PATH", tool_path(&[world.path()]))
             .env("HOME", world.path().join("home"))
             .env("LINEAR_TEAM", "kendex")
+            .env("COMMUNICATION_TECHNICAL", "on")
             .env("GH_FAKE_REPLIES", world.path().join("gh.json"))
             .env("GH_FAKE_LOG", world.path().join("gh.args"))
             .env("OVERSEE_WATCH_TRACKER", &linear)
@@ -4973,6 +4976,7 @@ fn render_body(world: &World, tracker: &Path, extra: &[(&str, String)]) -> Strin
         .env("PATH", tool_path(&[world.path()]))
         .env("HOME", world.path().join("home"))
         .env("LINEAR_TEAM", "kendex")
+        .env("COMMUNICATION_TECHNICAL", "on")
         .env("GH_FAKE_REPLIES", world.path().join("gh.json"))
         .env("GH_FAKE_LOG", world.path().join("gh.args"))
         .env("OVERSEE_WATCH_TRACKER", tracker)
@@ -5232,6 +5236,155 @@ fn report_render_lists_the_verifying_items_its_own_tracker_read_finds() {
         lines(&world.path().join("linear.log"))
             .contains(&"statuses list --team kendex --format=safe".to_owned())
     );
+}
+
+#[test]
+fn report_applies_reader_mode_to_item_lines_and_account_room() {
+    if !isolated_row("report_applies_reader_mode_to_item_lines_and_account_room") {
+        return;
+    }
+    let world = World::new();
+    let mut ctx = world.report_context();
+    let now = epoch("2026-10-01T14:00:00Z");
+    let reads = world.plant_accounts(
+        None,
+        &[account_record(
+            "claude",
+            "local",
+            "ok room 60 2026-10-05T00:00:00Z",
+        )],
+        now,
+    );
+    ctx.settings = world.settings_with(&reads);
+    ctx.settings.lane_mail_cli = world.real_report_mail();
+    ctx.shared = shared_with(vec![verifying_item("KEN-3", "2", "", false)]);
+    let since = "2026-10-01T06:00:00Z";
+    world.write_fleet(&json!({
+        "issue_id": "oversee", "launch_queue": ["KEN-4", "KEN-5"],
+        "lanes": [
+            {"item": "KEN-1", "status": "preparing", "launched_at": since},
+            {"item": "KEN-2", "status": "done", "launched_at": since},
+            {"item": "issue-42", "tracker": "github", "repo": "owner/repo", "status": "parked"}
+        ],
+        "fleet_log": [
+            {"item": "KEN-2", "at": "2026-10-01T07:00:00Z", "kind": "cycle",
+             "text": "cycle item=KEN-2 commit=abcdef1"}
+        ]
+    }));
+    completed_empty_heartbeat(&world);
+    let issue = |id, story, blocked: &[&str]| {
+        json!({
+            "id": id, "url": format!("https://linear.app/test/issue/{id}"),
+            "title": "Synthetic engineering title",
+            "description": story,
+            "blocked_by_open": blocked
+        })
+    };
+    world.plant("linear.json", &json!({"issues bulk-get": {"body": [
+        issue("KEN-1", "> **Story:** Icons were fuzzy. After this change, Icons look sharp at every screen scale.\n\n> **Why this matters:** Some readers use small screens.", &[]),
+        issue("KEN-2", "> **Story:** Readers can find their saved reports.", &[]),
+        issue("KEN-3", "> **Story:** A notice gives readers the date of the next update.", &[]),
+        issue("KEN-4", "> **Story:** Readers can find their saved settings.", &["KEN-9"]),
+        issue("KEN-5", "No Story has been written.", &[])
+    ]}}));
+    world.plant(
+        "gh.json",
+        &json!({
+            (report_closed_page("owner/repo", 1)): {"body": []},
+            "graphql": {"body": {"data": {"repository": {"issue": {
+                "url": "https://github.com/owner/repo/issues/42",
+                "body": "> **Story:** The app keeps a user's saved choices."
+            }}}}}
+        }),
+    );
+    let plain = report::render(&ctx, now).unwrap();
+    let (_, workers) = plain.split_once("\nActive workers:\n").unwrap();
+    let (active, rest) = workers.split_once("\nWorkers past 3.5 hours:\n").unwrap();
+    let (past, _) = rest.split_once("```\nCompleted").unwrap();
+    for worker_lines in [active, past, section(&plain, "In progress")] {
+        assert!(
+            worker_lines.contains("Icons look sharp at every screen scale"),
+            "{worker_lines}"
+        );
+    }
+    assert!(
+        plain.contains("[KEN-1](https://linear.app/test/issue/KEN-1) Icons look sharp"),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("A notice gives readers the date of the next update _(waiting to confirm"),
+        "{plain}"
+    );
+    assert!(
+        section(&plain, "Completed")
+            .contains("Readers can find their saved reports _(the change has been integrated)_"),
+        "{plain}"
+    );
+    assert!(
+        section(&plain, "Blocked").contains(
+            "Readers can find their saved settings _(waiting for another change to finish first)_"
+        ),
+        "{plain}"
+    );
+    assert!(section(&plain, "In progress").contains("[issue-42](https://github.com/owner/repo/issues/42) The app keeps a user's saved choices"), "{plain}");
+    assert!(
+        plain.contains("KEN-5) The expected benefit is unavailable _(waiting to start)_"),
+        "{plain}"
+    );
+    assert!(
+        section(&plain, "Headroom remaining").contains("60% of usage remains"),
+        "{plain}"
+    );
+    for engineering in [
+        "Synthetic engineering title",
+        "config_dir=",
+        "review_rounds=",
+        "stage age=",
+        "Icons were fuzzy",
+    ] {
+        assert!(!plain.contains(engineering), "{engineering}: {plain}");
+    }
+    assert_eq!(
+        lines(&world.path().join("linear.log"))
+            .iter()
+            .filter(|line| line.starts_with("issues bulk-get --format=safe "))
+            .count(),
+        1
+    );
+
+    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "off");
+    assert_eq!(report::render(&ctx, now).unwrap(), plain);
+    set_report(&mut ctx, report::QUIET_HOURS_KEY, "0-23");
+    set_report(&mut ctx, report::ZONE_KEY, "UTC");
+    std::fs::create_dir_all(&ctx.settings.store.progress_report_dir).unwrap();
+    let summary = world.path().join("summary.md");
+    std::fs::write(
+        &summary,
+        "> **What's going well:** Readers have their saved reports.\n",
+    )
+    .unwrap();
+    let written = report::write(&ctx, now, &summary, true).unwrap();
+    let path = Path::new(written["path"].as_str().unwrap());
+    assert!(
+        path.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-succession.md")
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), plain);
+    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "on");
+    let technical = report::render(&ctx, now).unwrap();
+    assert!(technical.contains("issue stage age=unread"), "{technical}");
+    assert!(technical.contains("Rounds: review_rounds="), "{technical}");
+    assert!(
+        section(&technical, "Completed").contains("- KEN-2: direct push."),
+        "{technical}"
+    );
+    assert!(
+        section(&technical, "Headroom remaining").contains("config_dir="),
+        "{technical}"
+    );
+    assert!(!technical.contains("Icons look sharp"), "{technical}");
 }
 
 /// Blocked reads none only when every active lane's status was judged and
@@ -6444,6 +6597,7 @@ fn report_render_reads_github_under_the_credential_ladder() {
             .env("PATH", tool_path(&[bin.as_path()]))
             .env("HOME", world.path().join("home"))
             .env("GH_TOKEN", "revoked")
+            .env("COMMUNICATION_TECHNICAL", "on")
             .env("GH_FAKE_REPLIES", world.path().join("gh.json"))
             .env("GH_FAKE_LOG", world.path().join("gh.args"))
             .env("LANE_MAIL_CLI", world.real_report_mail());
