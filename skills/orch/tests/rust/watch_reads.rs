@@ -58,7 +58,12 @@ struct World {
 
 impl World {
     fn new() -> World {
-        let dir = tempfile::tempdir().unwrap();
+        // Alert passes require a token parent that the group cannot write,
+        // even when the test runner's umask permits group writes by default.
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let world = World {
             dir,
             linear_replies: BTreeMap::new(),

@@ -910,7 +910,11 @@ mod tests {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
         use std::path::PathBuf;
         const TOKEN: &str = "ghs_fixtureToken";
-        let dir = tempfile::tempdir().unwrap();
+        // The reader checks the token's parent as well as the file.
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let root = std::fs::metadata(dir.path()).unwrap().uid() == 0;
         let at = |name: &str| dir.path().join(name);
         let plant = |name: &str, bytes: &[u8], mode: u32| {
