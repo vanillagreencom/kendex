@@ -509,6 +509,60 @@ pub struct AdmitPaths {
     pub in_scope: Vec<String>,
 }
 
+/// What one `admit-paths` request asks, decided once from the fields it
+/// names: a hand-back (`unjoin`), a release (`remove_paths`), else an
+/// addition.
+enum AdmitMode<'r> {
+    Add,
+    Narrow(&'r [String]),
+    Unjoin(&'r str),
+}
+
+impl AdmitPaths {
+    /// The request's mode. A release or a hand-back names nothing beside
+    /// its own field, `item` and `repo`; any other field refuses its mode's
+    /// key with `mixed-request`. A request naming both takes the hand-back.
+    fn mode(&self) -> Result<AdmitMode<'_>> {
+        let named = [
+            ("paths", !self.paths.is_empty()),
+            ("remove_paths", self.remove_paths.is_some()),
+            ("unjoin", self.unjoin.is_some()),
+            ("tracker", self.tracker.is_some()),
+            ("brief_file", self.brief_file.is_some()),
+            ("repo_dir", self.repo_dir.is_some()),
+            ("scope_range", self.scope_range.is_some()),
+            ("in_scope", !self.in_scope.is_empty()),
+        ];
+        let (mode, own, refusal) = match (&self.unjoin, &self.remove_paths) {
+            (Some(carried), _) => (
+                AdmitMode::Unjoin(carried),
+                "unjoin",
+                agent_runtime::Error::refused(
+                    "admit-unjoin",
+                    &[
+                        ("item", &self.item),
+                        ("carried", carried),
+                        ("cause", "mixed-request"),
+                    ],
+                ),
+            ),
+            (None, Some(removed)) => (
+                AdmitMode::Narrow(removed),
+                "remove_paths",
+                agent_runtime::Error::refused(
+                    "admit-narrow",
+                    &[("item", &self.item), ("cause", "mixed-request")],
+                ),
+            ),
+            (None, None) => return Ok(AdmitMode::Add),
+        };
+        if named.iter().any(|(field, set)| *set && *field != own) {
+            return Err(Error::from(refusal));
+        }
+        Ok(mode)
+    }
+}
+
 /// The judgement, and the lane record as written where one stands.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PathsAdmitted {
@@ -2192,6 +2246,8 @@ pub(super) struct CheckedJoin<'a> {
     /// The candidate's own judged entries, which its carried row names
     /// where the holder's own item does not hold them.
     candidate: Vec<String>,
+    /// The candidate's own `in_scope` entries.
+    candidate_scope: Vec<String>,
 }
 
 pub(super) enum LaunchJudgement<'a> {
@@ -2278,6 +2334,7 @@ fn check_join<'a>(
         excluded,
         in_scope,
         candidate: judged.touched.clone(),
+        candidate_scope: judged.in_scope.clone(),
     })
 }
 
@@ -2298,23 +2355,53 @@ pub(super) fn join(
         excluded,
         in_scope,
         candidate,
+        candidate_scope,
     } = checked;
-    // A holder whose record keeps no set was judged on its item's Location,
-    // which the record does not keep: no entry of the widened set can be
-    // told its own item's, so the row names none.
-    let brought = holder.touched_paths().map(|held| {
-        candidate
-            .iter()
-            .filter(|entry| !held.contains(entry) || holder.carried.iter().any(|c| c.names(entry)))
-            .cloned()
-            .collect::<Vec<_>>()
-    });
-    let mut carried = holder.carried.clone();
+    let rows = &holder.carried;
+    // The holder's own entries are those no row names. A holder whose record
+    // keeps no set was judged on its item's Location, which the record does
+    // not keep, and a row with no `paths` hides which entries are its own:
+    // either way no entry can be told the holder's, so the row names none.
+    let brought = match holder.touched_paths() {
+        Some(held) if rows.iter().all(|c| c.paths.is_some()) => Some(
+            candidate
+                .iter()
+                .filter(|entry| {
+                    !held.contains(entry) || rows.iter().any(|c| c.holds(entry) == Some(true))
+                })
+                .cloned()
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    };
+    // The releases the candidate's entries cover: the holder's own, which
+    // the widening lifts, and those another row already holds lifted.
+    let lifted: Vec<String> = holder
+        .touched_excluded()
+        .unwrap_or_default()
+        .iter()
+        .chain(rows.iter().flat_map(|c| &c.exclusions))
+        .filter(|file| candidate.iter().any(|entry| covers(entry, file)))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let own_scope = holder.in_scope.as_deref().unwrap_or_default();
+    let scope: Vec<String> = candidate_scope
+        .iter()
+        .filter(|entry| {
+            !own_scope.contains(entry) || rows.iter().any(|c| c.in_scope.contains(entry))
+        })
+        .cloned()
+        .collect();
+    let mut carried = rows.clone();
     let at = match carried.iter_mut().find(|c| c.item == a.item) {
         Some(row) => {
             if let (Some(paths), Some(brought)) = (row.paths.as_mut(), brought) {
                 *paths = union(paths, &brought);
             }
+            row.exclusions = union(&row.exclusions, &lifted);
+            row.in_scope = union(&row.in_scope, &scope);
             row.at.clone()
         }
         None => {
@@ -2325,6 +2412,8 @@ pub(super) fn join(
                 repo: a.repo.map(str::to_owned),
                 at: at.clone(),
                 paths: brought,
+                exclusions: lifted,
+                in_scope: scope,
             });
             at
         }
@@ -2357,11 +2446,16 @@ pub(super) fn join(
 }
 
 /// Hand the carried `item` back to the launch queue, once its lane has
-/// confirmed it never started the item: the row leaves the record with
-/// the entries no other carried row names, and an exclusion no entry left
-/// covers goes with them. The queue's read skips an item an in-flight lane
-/// carries, so the item is a launch candidate again. A send to the lane
-/// that does not land writes nothing.
+/// confirmed it never started the item. The row leaves the record, and so
+/// does what its join added that no other row and not the lane's own item
+/// still needs: its entries, its `in_scope` entries, and the lane's
+/// releases its join lifted, restored where an entry left covers them.
+/// The queue's read skips an item an in-flight lane carries, so the item is
+/// a launch candidate again. A row with no `paths`, the unjoined one or one
+/// staying, leaves the attribution unknown and refuses `paths-unattributed`;
+/// an item staying on the lane whose launch blockers name the unjoined item
+/// refuses `blocks-carried`, since it joined, or would join, only through
+/// that item. A send to the lane that does not land writes nothing.
 fn unjoin(
     path: &Path,
     doc: &mut Document,
@@ -2371,39 +2465,43 @@ fn unjoin(
     env: &Env,
     host: &Host,
 ) -> Result<PathsAdmitted> {
-    let refused = |cause: &str| {
-        Error::from(agent_runtime::Error::refused(
-            "admit-unjoin",
-            &[("item", &request.item), ("carried", item), ("cause", cause)],
-        ))
+    let refused = |cause: &str, extra: &[(&str, &str)]| {
+        let mut fields = vec![("item", request.item.as_str()), ("carried", item)];
+        fields.push(("cause", cause));
+        fields.extend_from_slice(extra);
+        Error::from(agent_runtime::Error::refused("admit-unjoin", &fields))
     };
-    if !request.paths.is_empty()
-        || request.remove_paths.is_some()
-        || request.tracker.is_some()
-        || request.brief_file.is_some()
-        || request.repo_dir.is_some()
-        || request.scope_range.is_some()
-        || !request.in_scope.is_empty()
-    {
-        return Err(refused("mixed-request"));
-    }
-    let (index, lane) = standing.ok_or_else(|| refused("lane-missing"))?;
+    let (index, lane) = standing.ok_or_else(|| refused("lane-missing", &[]))?;
     let row = lane
         .carried
         .iter()
         .find(|c| c.item == item)
-        .ok_or_else(|| refused("not-carried"))?;
+        .ok_or_else(|| refused("not-carried", &[]))?;
     let rest: Vec<Carried> = lane
         .carried
         .iter()
         .filter(|c| c.item != item)
         .cloned()
         .collect();
+    if let Some(unknown) = lane.carried.iter().find(|c| c.paths.is_none()) {
+        return Err(refused("paths-unattributed", &[("row", &unknown.item)]));
+    }
+    let staying = std::iter::once((&lane.item, lane.tracker.as_deref(), lane.repo.as_deref()))
+        .chain(
+            rest.iter()
+                .map(|c| (&c.item, c.tracker.as_deref(), c.repo.as_deref())),
+        );
+    for (staying, tracker, repo) in staying {
+        if blocked_by(staying, tracker, repo, item, host)? {
+            return Err(refused("blocks-carried", &[("blocked", staying)]));
+        }
+    }
+    let holds = |entry: &str| rest.iter().any(|c| c.holds(entry) == Some(true));
     let released: Vec<&String> = row
         .paths
         .iter()
         .flatten()
-        .filter(|entry| !rest.iter().any(|c| c.names(entry)))
+        .filter(|entry| !holds(entry))
         .collect();
     let set = PathSet::from(lane);
     let include: Vec<String> = set
@@ -2412,16 +2510,35 @@ fn unjoin(
         .filter(|entry| !released.contains(entry))
         .cloned()
         .collect();
+    let restored = row
+        .exclusions
+        .iter()
+        .filter(|file| !rest.iter().any(|c| c.exclusions.contains(file)));
     let exclude = lane.touched_excluded().map(|excluded| {
         excluded
             .iter()
+            .chain(restored)
             .filter(|file| include.iter().any(|entry| covers(entry, file)))
             .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect::<Vec<_>>()
     });
+    let in_scope: Vec<String> = lane
+        .in_scope
+        .iter()
+        .flatten()
+        .filter(|entry| {
+            !row.in_scope.contains(entry) || rest.iter().any(|c| c.in_scope.contains(entry))
+        })
+        .cloned()
+        .collect();
     let lane_doc = lane_doc_mut(path, doc, index)?;
     if lane.touched_paths().is_some() {
         set_paths(lane_doc, &include, exclude.as_deref())?;
+    }
+    if lane.in_scope.is_some() {
+        record::set(lane_doc, "in_scope", serde_json::to_value(&in_scope)?);
     }
     if rest.is_empty() {
         record::delete(lane_doc, "carried");
@@ -2442,6 +2559,38 @@ fn unjoin(
         host,
     )?;
     recorded_paths(path, doc, index)
+}
+
+/// Whether `staying`'s launch blockers, read whole up its container chain
+/// as a launch reads them, name `item`. Only a `linear` item has launch
+/// blockers; a read that cannot finish refuses as the launch does.
+fn blocked_by(
+    staying: &str,
+    tracker: Option<&str>,
+    repo: Option<&str>,
+    item: &str,
+    host: &Host,
+) -> Result<bool> {
+    let Some(tracker @ "linear") = tracker else {
+        return Ok(false);
+    };
+    let unread = |cause: String| Error::LaunchBlockedUnread {
+        item: staying.to_owned(),
+        read: staying.to_owned(),
+        cause,
+    };
+    let reads = host
+        .admission
+        .as_ref()
+        .ok_or_else(|| unread("admission-reads-unavailable".to_owned()))?;
+    let read = item_observation(reads, None, tracker, staying, repo).map_err(unread)?;
+    match launch_blockers(staying, &read.item, |parent| {
+        item_observation(reads, None, tracker, parent, repo)
+    }) {
+        Ok(()) => Ok(false),
+        Err(Error::LaunchBlocked { blockers, .. }) => Ok(blockers.iter().any(|b| b == item)),
+        Err(other) => Err(other),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2573,16 +2722,6 @@ fn narrow(
             &[("item", &request.item), ("cause", cause)],
         ))
     };
-    if !request.paths.is_empty()
-        || request.unjoin.is_some()
-        || request.tracker.is_some()
-        || request.brief_file.is_some()
-        || request.repo_dir.is_some()
-        || request.scope_range.is_some()
-        || !request.in_scope.is_empty()
-    {
-        return Err(refused("mixed-request"));
-    }
     if removed.is_empty() {
         return Err(refused("paths-empty"));
     }
@@ -2653,28 +2792,30 @@ fn narrow(
         .collect::<Vec<_>>();
     let lane_doc = lane_doc_mut(path, doc, index)?;
     set_paths(lane_doc, &include, Some(&exclude))?;
+    // A released entry leaves its row, and a release the narrowing makes
+    // again is no longer one the row's join holds lifted.
     if !lane.carried.is_empty() {
-        let carried = carried_within(&lane.carried, |entry| include.iter().any(|e| e == entry));
+        let mut carried = lane.carried.clone();
+        for row in &mut carried {
+            if let Some(paths) = row.paths.as_mut() {
+                paths.retain(|entry| include.contains(entry));
+            }
+            row.exclusions.retain(|file| {
+                !exclude.contains(file) && include.iter().any(|entry| covers(entry, file))
+            });
+        }
         record::set(lane_doc, "carried", serde_json::to_value(&carried)?);
     }
     recorded_paths(path, doc, index)
 }
 
-/// Whether exactly one carried row names `entry`, each row naming its own.
+/// Whether exactly one carried row holds `entry`, every row's holding known.
 fn held_by_one_carried(carried: &[Carried], entry: &str) -> bool {
-    carried.iter().all(|c| c.paths.is_some())
-        && carried.iter().filter(|c| c.names(entry)).count() == 1
-}
-
-/// The carried rows each naming only the entries `keep` admits.
-fn carried_within(carried: &[Carried], keep: impl Fn(&str) -> bool) -> Vec<Carried> {
-    let mut carried = carried.to_vec();
-    for row in &mut carried {
-        if let Some(paths) = row.paths.as_mut() {
-            paths.retain(|entry| keep(entry));
-        }
-    }
     carried
+        .iter()
+        .map(|c| c.holds(entry))
+        .collect::<Option<Vec<bool>>>()
+        .is_some_and(|held| held.iter().filter(|h| **h).count() == 1)
 }
 
 fn recorded_paths(path: &Path, doc: &Document, index: usize) -> Result<PathsAdmitted> {
@@ -2729,12 +2870,11 @@ pub(super) fn admit_paths(
             }
         },
     };
-    if let Some(item) = &r.unjoin {
-        let standing = position.map(|i| (i, &lanes[i]));
-        return unjoin(path, doc, standing, r, item, env, host);
-    }
-    if let Some(removed) = &r.remove_paths {
-        return narrow(path, doc, position.map(|i| (i, &lanes[i])), r, removed);
+    let standing = position.map(|i| (i, &lanes[i]));
+    match r.mode()? {
+        AdmitMode::Unjoin(item) => return unjoin(path, doc, standing, r, item, env, host),
+        AdmitMode::Narrow(removed) => return narrow(path, doc, standing, r, removed),
+        AdmitMode::Add => {}
     }
     let intents = intents(path, doc)?;
     let standing_scope = position
@@ -2785,15 +2925,20 @@ pub(super) fn admit_paths(
         excluded.as_deref(),
         &judged.in_scope,
     )?;
-    // The running lane asks for its own item, so an entry it adds that a
-    // carried row named is its own item's too: no unjoin or release of
-    // that row takes it.
-    if standing
-        .carried
-        .iter()
-        .any(|c| added.iter().any(|e| c.names(e)))
-    {
-        let carried = carried_within(&standing.carried, |entry| !added.iter().any(|e| e == entry));
+    // The running lane asks for its own item, so what it adds is its own
+    // item's too: no unjoin or release of a row takes an entry it adds,
+    // restores a release one of them covers, or drops an in-scope entry it
+    // names.
+    let mut carried = standing.carried.clone();
+    for row in &mut carried {
+        if let Some(paths) = row.paths.as_mut() {
+            paths.retain(|entry| !added.contains(entry));
+        }
+        row.exclusions
+            .retain(|file| !added.iter().any(|entry| covers(entry, file)));
+        row.in_scope.retain(|entry| !r.in_scope.contains(entry));
+    }
+    if carried != standing.carried {
         let lane = lane_doc_mut(path, doc, index)?;
         record::set(lane, "carried", serde_json::to_value(&carried)?);
     }
@@ -3905,6 +4050,8 @@ mod tests {
             repo: None,
             at: env().iso(),
             paths: None,
+            exclusions: Vec::new(),
+            in_scope: Vec::new(),
         };
         holder.carried.push(carried);
         let mut holder = serde_json::to_value(holder).unwrap();
@@ -3943,6 +4090,8 @@ mod tests {
             repo: None,
             at: env().iso(),
             paths: paths.map(|p| p.iter().map(|e| (*e).to_owned()).collect()),
+            exclusions: Vec::new(),
+            in_scope: Vec::new(),
         };
         let record = |carried: Vec<Carried>| {
             let mut lane = delegating_holder("running", vec!["notes/", "src/own.rs", "ui/"]);
@@ -4031,6 +4180,164 @@ mod tests {
             serde_json::from_value(json!({"item": "KEN-H", "remove_paths": ["ui"]})).unwrap();
         let refusal = admit_paths(&path, &mut doc, &release, &env(), &host()).unwrap_err();
         assert_eq!(refusal.key(), "admit-narrow-joined-paths");
+    }
+
+    /// An unjoin judges every row and every item staying before it writes:
+    /// a row with no `paths`, the unjoined one or one staying, refuses
+    /// `paths-unattributed`; an item staying whose launch blockers name the
+    /// unjoined item, the lane's own or a carried one, refuses
+    /// `blocks-carried`; a blocker read that cannot finish refuses as the
+    /// launch does. With none of these the lane is told, and a send that
+    /// cannot land (this host has no mailbox settings) writes nothing.
+    #[test]
+    fn an_unjoin_refuses_an_unknown_holder_or_an_item_its_return_would_unblock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let row = |item: &str, paths: Option<&[&str]>| Carried {
+            item: item.into(),
+            tracker: Some("linear".into()),
+            repo: None,
+            at: env().iso(),
+            paths: paths.map(|p| p.iter().map(|e| (*e).to_owned()).collect()),
+            exclusions: Vec::new(),
+            in_scope: Vec::new(),
+        };
+        let blocked_by = |blockers: &[&str]| {
+            Ok(ItemRead {
+                blocked_by_launch: Some(blockers.iter().map(|b| (*b).to_owned()).collect()),
+                ..ItemRead::default()
+            })
+        };
+        let open = || blocked_by(&[]);
+        // The carried rows, the planted item reads, and the refusal's key
+        // with the field it names.
+        type Row = (
+            Vec<Carried>,
+            Vec<(&'static str, std::result::Result<ItemRead, ReadFailure>)>,
+            (&'static str, (&'static str, &'static str)),
+        );
+        let rows: Vec<Row> = vec![
+            (
+                vec![row("KEN-L", None)],
+                vec![],
+                ("admit-unjoin", ("row", "KEN-L")),
+            ),
+            (
+                vec![row("KEN-L", Some(&["ui/"])), row("KEN-K", None)],
+                vec![],
+                ("admit-unjoin", ("row", "KEN-K")),
+            ),
+            (
+                vec![row("KEN-L", Some(&["ui/"])), row("KEN-B", Some(&[]))],
+                vec![("KEN-H", open()), ("KEN-B", blocked_by(&["KEN-L"]))],
+                ("admit-unjoin", ("blocked", "KEN-B")),
+            ),
+            (
+                vec![row("KEN-L", Some(&["ui/"]))],
+                vec![("KEN-H", blocked_by(&["KEN-L"]))],
+                ("admit-unjoin", ("blocked", "KEN-H")),
+            ),
+            (
+                vec![row("KEN-L", Some(&["ui/"])), row("KEN-B", Some(&[]))],
+                vec![("KEN-H", open())],
+                ("launch-blocked-unread", ("item", "KEN-B")),
+            ),
+            (
+                vec![row("KEN-L", Some(&["ui/"])), row("KEN-B", Some(&[]))],
+                vec![("KEN-H", open()), ("KEN-B", blocked_by(&["KEN-X"]))],
+                ("unjoin-unsent", ("cause", "settings-unavailable")),
+            ),
+        ];
+        for (carried, items, (key, (field, value))) in rows {
+            let planted = Planted {
+                items: items
+                    .into_iter()
+                    .map(|(item, read)| (item.to_owned(), read))
+                    .collect(),
+                readings: BTreeMap::new(),
+                ranges: Vec::new(),
+                reads: RefCell::new(Vec::new()),
+            };
+            let still_runs = planted.still_runs();
+            let host = planted.host(&still_runs);
+            let mut lane = delegating_holder("running", vec!["src/a.rs", "ui/"]);
+            lane.mail_root = Some("/nowhere/h".into());
+            lane.carried = carried;
+            let mut record = object(&path);
+            record["lanes"] = json!([lane]);
+            std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+            let request =
+                serde_json::from_value(json!({"item": "KEN-H", "unjoin": "KEN-L"})).unwrap();
+            let request = super::super::Request::AdmitPaths(Box::new(request));
+            let refusal = super::super::apply_on(&path, &request, &env(), LOCK, &host).unwrap_err();
+            assert_eq!(refusal.key(), key, "{value}: {refusal:?}");
+            assert!(
+                refusal
+                    .fields()
+                    .iter()
+                    .any(|(k, v)| k == field && v == value),
+                "{value}: {refusal:?}"
+            );
+            assert_eq!(object(&path), record, "{value}");
+        }
+    }
+
+    /// The mode a request names is decided once: a release or a hand-back
+    /// that also names another mode's field refuses its own key with
+    /// `mixed-request`, a hand-back taking a request that names both.
+    #[test]
+    fn an_admit_request_names_one_mode() {
+        let rows = [
+            (
+                json!({"unjoin": "KEN-L", "paths": ["a"]}),
+                Err("admit-unjoin"),
+            ),
+            (
+                json!({"unjoin": "KEN-L", "remove_paths": ["a"]}),
+                Err("admit-unjoin"),
+            ),
+            (
+                json!({"unjoin": "KEN-L", "tracker": "linear"}),
+                Err("admit-unjoin"),
+            ),
+            (
+                json!({"remove_paths": ["a"], "in_scope": ["b"]}),
+                Err("admit-narrow"),
+            ),
+            (
+                json!({"remove_paths": ["a"], "brief_file": "/b.md"}),
+                Err("admit-narrow"),
+            ),
+            (json!({"unjoin": "KEN-L", "repo": "o/r"}), Ok("unjoin")),
+            (json!({"remove_paths": ["a"], "repo": "o/r"}), Ok("narrow")),
+            (
+                json!({"paths": ["a"], "in_scope": ["b"], "tracker": "linear"}),
+                Ok("add"),
+            ),
+        ];
+        for (mut fields, expected) in rows {
+            fields["item"] = json!("KEN-H");
+            let request: AdmitPaths = serde_json::from_value(fields.clone()).unwrap();
+            let answer = request.mode().map(|mode| match mode {
+                AdmitMode::Add => "add",
+                AdmitMode::Narrow(_) => "narrow",
+                AdmitMode::Unjoin(_) => "unjoin",
+            });
+            match (answer, expected) {
+                (Ok(mode), Ok(expected)) => assert_eq!(mode, expected, "{fields}"),
+                (Err(refusal), Err(key)) => {
+                    assert_eq!(refusal.key(), key, "{fields}");
+                    assert!(
+                        refusal
+                            .fields()
+                            .iter()
+                            .any(|(k, v)| k == "cause" && v == "mixed-request"),
+                        "{fields}"
+                    );
+                }
+                (answer, _) => panic!("{fields}: {:?}", answer.map_err(|e| e.key())),
+            }
+        }
     }
 
     #[test]
