@@ -109,8 +109,6 @@ Write every stop comment, review request and notice of this workflow in `[ITEM_D
 
 **The merge's review call.** Every review call in this workflow is [the review call](../references/gates.md#the-review-call).
 
-A `pr-not-open` refusal with `state=CLOSED` on a review call takes [§ 7 Closed pull request](#closed-pull-request).
-
 - Bind `[REVIEW_BASE_CHECKOUT]` by [gates.md § Gate-mode routing](../references/gates.md#gate-mode-routing).
 - Run the call from `[MAIN_REPO_ROOT]`, with `[MARK_READY]` `false`, and its request file in `[ITEM_DIR]`.
 - `[OWNER/REPO]` is the answer of `env -u GH_REPO -u GITHUB_REPOSITORY gh repo view --json nameWithOwner --jq .nameWithOwner` there.
@@ -179,7 +177,7 @@ Where `CHECK.transient` is `true`, route each issue by its prefix before any use
 `CHECK.state` routes first:
 
 - `MERGED`: set `[ALREADY_MERGED]=true`. Run § 4 without § 4.1, then § 5 step 1, which goes straight to step 2.
-- `CLOSED` takes [§ 7 Closed pull request](#closed-pull-request).
+- `CLOSED` records `pr-closed-unmerged`.
 
 `can_merge` routes next:
 
@@ -401,12 +399,6 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - A merge group that cannot pass because a CI input read from the default branch broke takes the recovery route in the review-gate skill's `SKILL.md` § 4. Operations.
 
    **The direct attempt.** Follow [merge-attempt.md § Direct attempt](../references/merge-attempt.md#direct-attempt) for the CI wait on the approved head, its pending bound, the exact-head attempt and its exit routing. Its exit `75` takes [merge-contracts.md § Queue wait](../references/merge-contracts.md#queue-wait).
-
-   Before taking a stop or hand-back from those references, route these closed pull request results to [§ 7 Closed pull request](#closed-pull-request):
-
-   - The direct attempt's readiness read returns `state: CLOSED`, or its CI wait refuses `pr-not-open` with `state=CLOSED`.
-   - The queue wait after either merge route returns `verdict: closed` with `cause: closed_without_merge`, including a repeat in the entry-ahead wait.
-   - The entry-ahead wait's read of this pull request after the entry ahead departs returns `state: CLOSED`.
 
    **Record the merge decision.** After each attempt here or in the arm of [submit-pr.md](submit-pr.md) § 2 step 5, apply [merge-attempt.md § Record the merge decision](../references/merge-attempt.md#record-the-merge-decision) before you route its exit.
 
@@ -735,20 +727,3 @@ Legend: ✅ merged  ⏭️ skipped (user)  ❌ skipped (error)
 - When step 6 has confirmed close-out and this is the lane's final return, follow [§ Lane finish](../references/skill-rules.md#lane-finish).
 - A run outside a lane whose issue worktree still stands, with no cause on § 6's worktree line, has not finished.
 - A run that handed back at a verdict other than a merge reports that verdict and ends. It does not resume.
-
-### Closed pull request
-
-Outside a lane, take [Stop routes](../references/merge-contracts.md#stop-routes), record `pr-closed-unmerged` with gate `merge` and report the verdict.
-
-For a lane's final return, bind the lane's item, own worktree and the PR number from this attempt's submission:
-
-- From [start-worktree.md § 5.5](start-worktree.md#55-merge), use the caller's `[ISSUE_ID]`, original `[WORKTREE_PATH]` and submitted PR number.
-- On a direct invocation in a lane, take the item from the status file name in the lane brief ([Lane Output](../references/skill-rules.md#lane-output)). Bind the worktree with `.agents/skills/orch/scripts/git-context repo-root .` from the lane's starting checkout. Take the submitted PR number from this attempt's [submission output](submit-pr.md#62-standalone-summary). The requested PR number and a branch name containing the item key are insufficient evidence of submission.
-
-Require the lane's item to match `[STATE_KEY]` and the submitted number to match `[PR_NUMBER]`. In the lane's worktree, read the full branch name with `git-context branch`. Bind `[ORIGIN_URL]` with `git remote get-url --push origin`. Resolve the URL to `[LANE_REPO]` with `gh repo view "[ORIGIN_URL]" --json nameWithOwner --jq .nameWithOwner`. Clear `GH_REPO` and `GITHUB_REPOSITORY` on the forge reads. Read the pull request in that repository:
-
-```bash
-env -u GH_REPO -u GITHUB_REPOSITORY gh api "repos/[LANE_REPO]/pulls/[PR_NUMBER]" --jq '{number, state, merged_at, head_repo: .head.repo.full_name, head_ref: .head.ref}'
-```
-
-Require the submitted number, `state: closed`, `merged_at: null`, the same repository in `head_repo` and the full lane branch name in `head_ref`. On missing or mismatched evidence, report the closed PR and the binding failure. Keep the lane available. With the binding proved, take [Stop routes](../references/merge-contracts.md#stop-routes), record `pr-closed-unmerged` with gate `merge` and follow [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement) from the lane's worktree before reporting the verdict and ending.

@@ -922,9 +922,10 @@ impl<'a> LaneOperation<'a> {
         let host = hosted::host_of(lane);
         // The close effect reaches this point only after its harness-end
         // proof. A still-running fleet row can be the exit it just judged.
-        // The provider checks this checkout's tip under its ownership.
-        // A cycle on the lane may describe an earlier attempt or tip.
-        let preserve = if !lane.read_only
+        // A completed landing for this attempt takes ordinary removal.
+        // Other closes check this checkout's tip under provider ownership.
+        let preserve = if !merged
+            && !lane.read_only
             && matches!(
                 lane.status,
                 crate::state::LaneStatus::Running | crate::state::LaneStatus::Stopped

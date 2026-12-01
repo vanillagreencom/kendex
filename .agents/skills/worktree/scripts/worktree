@@ -5132,12 +5132,6 @@ case "${1:-}" in
         printf '%s\n' "$MERGED_TIP"
         exit 0
       fi
-      MERGED_BRANCH="$(git -C "$3" branch --show-current)" || exit 2
-      if [[ -n "$MERGED_BRANCH" ]] && merged_pr_for_branch "$MERGED_BRANCH" &&
-         [[ "$(git -C "$3" rev-parse --verify HEAD)" == "$MERGED_TIP" ]]; then
-        printf '%s\n' "$MERGED_TIP"
-        exit 0
-      fi
       exit 1
     fi
     # The read-only half of the reuse refusal, for a caller that must decide

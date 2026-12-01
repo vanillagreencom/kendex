@@ -167,7 +167,9 @@ The close stops a hosted lane's harness through its provider. An exited lane nee
 
 The close ends the harness, the detached turn its `wake` names and, on every mode but `keep-sandbox`, the validation runs of its local worktree. On the tracker's terminal verdict it archives and removes the item's files. It closes a hosted lane's sandbox, releases the window, releases or keeps the worktree, and moves the record. Nothing else is typed into the pane.
 
-On a full close of a writing lane recorded as `running` or `stopped` whose harness ended, a provider that declares `preserve-branch` proves the retained checkout's exact tip landed or publishes its item branch before it releases the disk. A cycle from an earlier attempt cannot establish the current checkout's landing. A push refusal keeps the disk and lane place. For those same lane states, a provider without the capability must confirm absence through its sandbox list. Retry after the provider can preserve the branch or confirm absence. This close does not require relaunch admission.
+An item that the tracker completed with a landing recorded for the current attempt takes the provider's ordinary close. A cycle from an earlier attempt cannot qualify that close.
+
+For other full closes of writing lanes recorded as `running` or `stopped` whose harness ended, a provider that declares `preserve-branch` proves the retained tip reaches the origin default branch or publishes its item branch before releasing the disk. A push refusal keeps the disk and lane place. For those same lane states, a provider without the capability must confirm absence through its sandbox list. Retry after the provider can preserve the branch or confirm absence. This close does not require relaunch admission.
 
 A `parked` lane takes the provider's normal close. The park transition checks publication before recording that state.
 

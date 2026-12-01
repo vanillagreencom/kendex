@@ -1104,11 +1104,10 @@ exit 2 rather than folding it into exit 1, so a caller that must decide
 before it asks for a tree can tell the two apart.
 
 merged --checkout verifies the exact tip of a registered item checkout
-against the freshly fetched origin default branch or an exact merged pull
-request head. It writes the verified checkout tip on success. A lookup
-without positive landing proof exits 1. An unread or unowned checkout
-exits 2. The SSH provider runs this check under its ownership lock before
-removing the checkout.
+against the freshly fetched origin default branch. It writes the verified
+checkout tip on success. A lookup without positive ancestry proof exits 1.
+An unread or unowned checkout exits 2. The SSH provider runs this check
+under its ownership lock before removing the checkout.
 
 create --reuse asks the same question before its rebase and skips the rebase
 on a merged branch; create --restack and create --replay refuse there

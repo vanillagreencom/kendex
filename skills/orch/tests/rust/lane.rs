@@ -3054,10 +3054,9 @@ fn hosted_lane(item: &str) -> Value {
 
 /// The provider calls a close of a running KEN-1 no pane carries makes on
 /// its item's terminal verdict, the provider's close last.
-const RUNNING_CLOSE: [&str; 4] = [
+const RUNNING_CLOSE: [&str; 3] = [
     "status --item KEN-1 --harness claude",
     "stop --item KEN-1 --harness claude",
-    "list",
     "close --item KEN-1 --merged",
 ];
 
@@ -3157,10 +3156,6 @@ fn a_hosted_close_stops_through_its_provider_and_closes_its_sandbox_after_the_it
     ];
     for (case, answers, word, host_close, status) in rows {
         let mut fleet = Fleet::hosted(4);
-        let preserving = answers.iter().any(|(name, _)| *name == "LIST");
-        if preserving {
-            fleet.can_preserve_branch();
-        }
         for (name, value) in answers {
             fleet.answer(name, value);
         }
@@ -3200,20 +3195,7 @@ fn a_hosted_close_stops_through_its_provider_and_closes_its_sandbox_after_the_it
             std::fs::symlink_metadata(&item_state).is_err(),
             "{case}: the item's files left before the provider's close"
         );
-        let calls = fleet.provider_calls();
-        if preserving {
-            assert_eq!(
-                calls,
-                [
-                    "status --item KEN-1 --harness claude",
-                    "stop --item KEN-1 --harness claude",
-                    "close --item KEN-1 --merged --preserve-branch",
-                ],
-                "{case}"
-            );
-        } else {
-            assert_eq!(calls, RUNNING_CLOSE, "{case}");
-        }
+        assert_eq!(fleet.provider_calls(), RUNNING_CLOSE, "{case}");
         let mail = fleet.mail_log();
         assert!(
             mail.iter()
@@ -3411,7 +3393,7 @@ fn a_relaunch_from_a_park_that_brought_no_sandbox_back_closes_through_its_provid
             "{case}: {result}"
         );
         let close = if tracker == "completed" {
-            "close --item KEN-1 --merged --preserve-branch"
+            "close --item KEN-1 --merged"
         } else {
             "close --item KEN-1 --preserve-branch"
         };
@@ -3789,7 +3771,7 @@ fn a_hosted_close_over_a_gone_clone_ends_done_with_the_items_files_archived_and_
             ),
             "touch --item KEN-1".to_owned(),
             "stop --item KEN-1 --harness claude".to_owned(),
-            "close --item KEN-1 --merged --preserve-branch".to_owned(),
+            "close --item KEN-1 --merged".to_owned(),
         ]
     );
 }
@@ -4231,59 +4213,36 @@ fn a_stopped_disk_is_preserved_before_release(status: &str) {
 
 #[test]
 fn ssh_close_releases_a_landed_tip_without_pushing() {
-    for squash in [false, true] {
-        let fleet = Fleet::ssh(1);
-        let host = fleet.host();
-        drop(host.lead("KEN-1", "claude"));
-        let tree = host.worktree();
-        let git = |dir: &Path, args: &[&str]| {
-            let out = program("git").current_dir(dir).args(args).output().unwrap();
-            assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
-            String::from_utf8(out.stdout).unwrap().trim().to_owned()
-        };
-        let branch = git(&tree, &["branch", "--show-current"]);
-        let item_ref = format!("refs/heads/{branch}");
-        if squash {
-            for (checkout, message) in [(tree.as_path(), "lane work"), (&host.source(), "squash")] {
-                std::fs::write(checkout.join("landed.txt"), "landed\n").unwrap();
-                git(checkout, &["add", "landed.txt"]);
-                git(checkout, &["commit", "-m", message]);
-            }
-            let source_url = format!("url.{}.insteadOf", host.source().display());
-            let forge_url = "https://github.com/o/r.git";
-            git(&tree, &["config", "remote.origin.url", forge_url]);
-            git(&tree, &["config", &source_url, forge_url]);
-        }
-        let head = git(&tree, &["rev-parse", "HEAD"]);
-        let base = git(&host.source(), &["rev-parse", "refs/heads/main"]);
-        assert_eq!(head == base, !squash);
-        if squash {
-            write_executable(
-                &host.tools.join("gh"),
-                format!(
-                    "#!/bin/sh\ncase \"$*\" in\n'repo view '*) echo o/r ;;\n'pr list --state merged '*) echo '{head} 17' ;;\n'pr list '*) ;;\n*) exit 64 ;;\nesac\n"
-                ),
-            );
-        }
-        assert!(git(&host.source(), &["for-each-ref", &item_ref]).is_empty());
-        write_executable(
-            &host.source().join(".git/hooks/pre-receive"),
-            "#!/bin/sh\necho 'unexpected provider push' >&2\nexit 1\n",
-        );
-        let closed = program(host.provider())
-            .args(["close", "--item", "KEN-1", "--preserve-branch"])
-            .output()
-            .unwrap();
-        assert!(closed.status.success(), "{}", stderr(&closed));
-        let stdout = String::from_utf8(closed.stdout).unwrap();
-        let preserved = format!("preserved={head}");
-        assert!(stdout.lines().any(|line| line == preserved), "{stdout}");
-        assert!(!tree.exists());
-        assert!(git(&host.source(), &["for-each-ref", &item_ref]).is_empty());
-        assert!(git(&host.clone(), &["for-each-ref", &item_ref]).is_empty());
-        drop(host.lead("KEN-1", "claude"));
-        assert!(tree.is_dir());
-    }
+    let fleet = Fleet::ssh(1);
+    let host = fleet.host();
+    drop(host.lead("KEN-1", "claude"));
+    let tree = host.worktree();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = program("git").current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let branch = git(&tree, &["branch", "--show-current"]);
+    let item_ref = format!("refs/heads/{branch}");
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    let base = git(&host.source(), &["rev-parse", "refs/heads/main"]);
+    assert_eq!(head, base);
+    assert!(git(&host.source(), &["for-each-ref", &item_ref]).is_empty());
+    write_executable(
+        &host.source().join(".git/hooks/pre-receive"),
+        "#!/bin/sh\necho 'unexpected provider push' >&2\nexit 1\n",
+    );
+    let closed = program(host.provider())
+        .args(["close", "--item", "KEN-1", "--preserve-branch"])
+        .output()
+        .unwrap();
+    assert!(closed.status.success(), "{}", stderr(&closed));
+    let stdout = String::from_utf8(closed.stdout).unwrap();
+    let preserved = format!("preserved={head}");
+    assert!(stdout.lines().any(|line| line == preserved), "{stdout}");
+    assert!(!tree.exists());
+    assert!(git(&host.source(), &["for-each-ref", &item_ref]).is_empty());
+    assert!(git(&host.clone(), &["for-each-ref", &item_ref]).is_empty());
 }
 
 #[test]
@@ -5253,13 +5212,13 @@ fn a_close_answers_a_record_by_what_it_already_is() {
             CloseCase2::new("stopped", vec![with("status", json!("stopped"))]),
             "closed",
             "done",
-            vec!["list", "close --item KEN-1 --merged"],
+            vec!["close --item KEN-1 --merged"],
         ),
         (
             CloseCase2::new("stopped, park owed", vec![owes_park]),
             "closed",
             "done",
-            vec!["list", "close --item KEN-1 --merged"],
+            vec!["close --item KEN-1 --merged"],
         ),
         (
             CloseCase2::new("parked", vec![parked_lane.clone()]),
@@ -5292,7 +5251,6 @@ fn a_close_answers_a_record_by_what_it_already_is() {
             "done",
             vec![
                 "status --item KEN-1 --harness claude",
-                "list",
                 "close --item KEN-1 --merged",
             ],
         ),
@@ -6642,7 +6600,7 @@ fn a_windowed_copilot_lane_is_typed_exit_before_its_provider_stop() {
     );
     let close = logged_at(
         &fleet,
-        &format!("ORCH_LANE_HOST={SSH_PROVIDER} close --item KEN-1 --merged --preserve-branch"),
+        &format!("ORCH_LANE_HOST={SSH_PROVIDER} close --item KEN-1 --merged"),
     );
     assert!(exit < stop && stop < close, "{:?}", fleet.host().calls());
     assert_eq!(
