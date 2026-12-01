@@ -997,27 +997,27 @@ bulk_update_issues() {
     fi
     linear_guard_issue_team bulk-update "${identifiers[@]}" || return 1
 
-    # The state check and the project check run here, before any write, so
-    # neither refusal leaves an issue Done, moved or with uploaded assets.
-    # update_issue still refuses per issue in the write loop below (a
-    # --milestone missing from that issue's project, a label for that issue's
-    # team), after earlier issues are written. This loop reads each issue at
-    # most once when the state, description write or project lookup needs it:
-    # the bound guard pins every issue to LINEAR_TEAM when one is set. The
-    # project resolves in each issue's own team; issue_project_id keeps each
-    # team's result for the update_issue subshells below.
-    local own_team_id=""
+    # Preflight state, merge deadlines and projects before the first write.
+    # A milestone or label lookup can still fail in the per-issue write loop.
+    # The bound guard pins every issue to LINEAR_TEAM when one is set, and
+    # issue_project_id keeps each team's result for the update_issue subshells.
+    local own_team_id="" check_merge_stamp=false
+    if [[ -z "$merge_at" ]]; then
+        check_merge_stamp=true
+        linear_scope_workflow_roles || return 1
+    fi
     if [[ -n "$project" && -n "$DEFAULT_TEAM" && "${LINEAR_ISSUE_TEAM_POLICY:-bound}" == bound ]]; then
         linear_own_team || return 1
         own_team_id=$(jq -r '.id' <<<"$LINEAR_OWN_TEAM") || return 1
     fi
     # A merge time writes a stored body whose deadline it resolves, so it
     # takes the synced-description check below for each issue it changes.
-    if [[ -n "$state" || -n "$project" || ( ( "$description_write" == true || -n "$merge_at" ) && "$synced_description" == false ) ]]; then
+    if [[ "$check_merge_stamp" == true || -n "$state" || -n "$project" || ( ( "$description_write" == true || -n "$merge_at" ) && "$synced_description" == false ) ]]; then
         local preflight_failed=0 issue_result effective_description team_id issue_write stored_body materialized
         for id in "${identifiers[@]}"; do
             issue_result=""
-            if [[ -n "$state" || -z "$own_team_id" || "$description_write" == true || -n "$merge_at" ]] && ! issue_result=$(get_issue "$id" --format=raw); then
+            if [[ "$check_merge_stamp" == true || -n "$state" || -z "$own_team_id" || "$description_write" == true || -n "$merge_at" ]] &&
+                ! issue_result=$(get_issue "$id" --format=raw); then
                 preflight_failed=1
                 continue
             fi
@@ -1028,12 +1028,16 @@ bulk_update_issues() {
                 [ -z "$materialized" ] || issue_write=true
             fi
             require_unsynced_description "$id" "$issue_result" "$issue_write" "$synced_description" || preflight_failed=1
-            if [ -n "$state" ]; then
+            if [[ -n "$state" || "$check_merge_stamp" == true ]]; then
                 effective_description="$description"
-                if [ "$description_set" != true ]; then
+                if [[ "$description_set" != true ]]; then
                     effective_description=$(jq -r '.issue.description // ""' <<<"$issue_result") || return 1
                 fi
-                resolve_issue_update_state "$issue_result" "$state" "$effective_description" >/dev/null || preflight_failed=1
+                if [[ -n "$state" ]]; then
+                    resolve_issue_update_state "$issue_result" "$state" "$effective_description" "" "$check_merge_stamp" >/dev/null || preflight_failed=1
+                else
+                    require_verifying_merge_stamp "$issue_result" "$effective_description" || preflight_failed=1
+                fi
             fi
             if [ -n "$project" ]; then
                 team_id="$own_team_id"

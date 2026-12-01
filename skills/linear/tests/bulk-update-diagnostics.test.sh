@@ -10,8 +10,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/assert.sh"
 ISSUES_SH="$SCRIPT_DIR/../scripts/commands/issues.sh"
 
-# The guard reads each issue's team and LINEAR_TEAM before bulk updates.
-# The request stub answers both reads so the cases reach result aggregation.
+# Bulk preflight reads each issue's team and resulting workflow state.
+# The stub supplies these reads so the cases reach result aggregation.
 
 rc=0
 out="$(
@@ -21,7 +21,9 @@ out="$(
         source "$issues_sh"
         graphql_request() {
             if [[ "$1" == *"issue(id:"* ]]; then
-                printf "%s" "{\"issue\":{\"team\":{\"key\":\"CC\"}}}"
+                local id
+                id=$(jq -er ".id" <<<"$2") || return 1
+                printf "{\"issue\":{\"id\":\"%s\",\"identifier\":\"%s\",\"team\":{\"id\":\"team-uuid\",\"key\":\"CC\"},\"state\":{\"name\":\"In Progress\",\"type\":\"started\"},\"description\":\"\"}}\n" "$id" "$id"
                 return 0
             fi
             [[ "$1" == *"teams(filter:"* ]] || return 1; printf "%s" "{\"teams\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"id\":\"team-uuid\",\"key\":\"CC\",\"name\":\"Claude\"}]}}"; }
@@ -74,7 +76,9 @@ warn_out="$(
         source "$issues_sh"
         graphql_request() {
             if [[ "$1" == *"issue(id:"* ]]; then
-                printf "%s" "{\"issue\":{\"team\":{\"key\":\"CC\"}}}"
+                local id
+                id=$(jq -er ".id" <<<"$2") || return 1
+                printf "{\"issue\":{\"id\":\"%s\",\"identifier\":\"%s\",\"team\":{\"id\":\"team-uuid\",\"key\":\"CC\"},\"state\":{\"name\":\"In Progress\",\"type\":\"started\"},\"description\":\"\"}}\n" "$id" "$id"
                 return 0
             fi
             [[ "$1" == *"teams(filter:"* ]] || return 1; printf "%s" "{\"teams\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"id\":\"team-uuid\",\"key\":\"CC\",\"name\":\"Claude\"}]}}"; }
@@ -96,7 +100,9 @@ warn_err="$(
         source "$issues_sh"
         graphql_request() {
             if [[ "$1" == *"issue(id:"* ]]; then
-                printf "%s" "{\"issue\":{\"team\":{\"key\":\"CC\"}}}"
+                local id
+                id=$(jq -er ".id" <<<"$2") || return 1
+                printf "{\"issue\":{\"id\":\"%s\",\"identifier\":\"%s\",\"team\":{\"id\":\"team-uuid\",\"key\":\"CC\"},\"state\":{\"name\":\"In Progress\",\"type\":\"started\"},\"description\":\"\"}}\n" "$id" "$id"
                 return 0
             fi
             [[ "$1" == *"teams(filter:"* ]] || return 1; printf "%s" "{\"teams\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"id\":\"team-uuid\",\"key\":\"CC\",\"name\":\"Claude\"}]}}"; }

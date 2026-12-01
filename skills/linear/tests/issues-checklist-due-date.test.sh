@@ -64,7 +64,9 @@ release_image="$release"$'\n\n![shot.png](https://uploads.linear.app/shot.png)'
 release_owner=$'**Owner, what you do:** Review the change.\n\n'"$release"
 final_relative="$prefix"$'\n'"- [ ] $check; Trigger: merge; Deadline: +2h"
 relative="$final_relative"$'\n'"- [ ] $check; Deadline: +1h"
-merge_relative="$prefix"$'\n'"- [ ] $check; Trigger: merge; Deadline: +72h"
+merge_box="- [ ] $check; Trigger: merge; Deadline: +72h"
+merge_relative="$prefix"$'\n'"$merge_box"
+checked_branch_then_merge="$prefix"$'\n- [x] Read the branch output.\n  Evidence: observed result\n'"$merge_box"
 merge_materialized="$prefix"$'\n'"- [ ] $check; Trigger: merge; Deadline: 2026-10-04T23:30:00Z"
 merge_ticked="${merge_relative/\[ \]/[x]}"$'\n  Evidence: observed result'
 merge_waived="${merge_relative/\[ \]/Waived:}"$'\n  Reason: observed result'
@@ -88,25 +90,31 @@ while IFS='|' read -r name verb stored body after state date other_date; do
   : >"$log"
   args=(issues "$verb")
   # The stub reports a GitHub sync for every synced- row; a synced-ok- row writes no description, so the guard lets it through.
-  synced=no refusal= initial_state=Verifying target_type=started verifying_state=
+  synced=no refusal= initial_state=Verifying target_type=started verifying_state= expected_box=1
   case "$name" in
     synced-ok-*) synced=yes ;;
     synced-*) synced=yes refusal=synced-description ;;
     refuse-verifying-*) refusal=post-merge-timestamp-required ;;
   esac
   case "$name" in
-    update-unanchored|refuse-verifying-entry|update-verifying-entry-merged|update-nonstarted-verifying)
+    update-unanchored|refuse-verifying-entry|refuse-verifying-bulk-entry|update-verifying-entry-merged|update-nonstarted-verifying)
       initial_state="In Progress" ;;
+    refuse-verifying-field) expected_box=2 ;;
     refuse-verifying-custom) initial_state="Checking Live" verifying_state="Checking Live" ;;
   esac
   [[ "$name" != update-nonstarted-verifying ]] || target_type=unstarted
   case "$verb" in
     create) args+=(--title item --no-agent-label) ;;
-    bulk-update) args+=(CC-1 CC-2) ;;
+    bulk-update)
+      if [[ "$name" == refuse-verifying-bulk-* ]]; then
+        args+=(CC-2 CC-1)
+      else
+        args+=(CC-1 CC-2)
+      fi ;;
     *) args+=(CC-1) ;;
   esac
   case "$name" in
-    refuse-verifying-entry|update-verifying-entry-merged|update-nonstarted-verifying)
+    refuse-verifying-entry|refuse-verifying-bulk-entry|update-verifying-entry-merged|update-nonstarted-verifying)
       args+=(--state Verifying) ;;
   esac
   # A -merged row writes with the merge time complete is given below.
@@ -122,7 +130,7 @@ while IFS='|' read -r name verb stored body after state date other_date; do
   elif [[ "$body" == image ]]; then
     args+=(--attach "$TMP_ROOT/shot.png")
   elif [[ "$body" == omitted ]]; then
-    [[ "$name" == *verifying-entry* || "$name" == update-nonstarted-verifying ]] || args+=(--title changed)
+    [[ "$name" == *-entry || "$name" == *-entry-merged || "$name" == update-nonstarted-verifying ]] || args+=(--title changed)
   elif [[ "$name" == *verifying-body* ]]; then
     printf '%s' "${!body}" >"$TMP_ROOT/description"
     args+=(--description-file "$TMP_ROOT/description")
@@ -138,9 +146,9 @@ while IFS='|' read -r name verb stored body after state date other_date; do
     if [[ "$refusal" == synced-description ]]; then
       assert_file_contains "$name names the description guard" "$TMP_ROOT/err" 'linear: refused=synced-description'
     else
-      assert "$name gives the timestamp remedy" jq -es '
+      assert "$name gives the timestamp remedy" jq -es --argjson box "$expected_box" '
         any(.[]; .error == "post-merge-timestamp-required" and .issue == "CC-1"
-          and .boxes == [1] and (.fix | contains("--post-merge-at")))' "$TMP_ROOT/err"
+          and .boxes == [$box] and (.fix | contains("--post-merge-at")))' "$TMP_ROOT/err"
     fi
     assert_not "$name sends no mutation" test -s "$log"
     continue
@@ -174,7 +182,9 @@ update-release-owner|update|release|release_owner|release_owner||omitted
 update-fields|update|mixed|omitted|omitted||omitted
 refuse-verifying-body|update|ordinary|merge_relative|omitted||omitted
 refuse-verifying-entry|update|merge_relative|omitted|omitted||omitted
-refuse-verifying-field|update|merge_relative|omitted|omitted||omitted
+refuse-verifying-field|update|checked_branch_then_merge|omitted|omitted||omitted
+refuse-verifying-bulk-entry|bulk-update|merge_relative|omitted|omitted||omitted
+refuse-verifying-bulk-retained|bulk-update|merge_relative|omitted|omitted||omitted
 refuse-verifying-upload|update|merge_relative|image|omitted||omitted
 refuse-verifying-custom|update|merge_relative|omitted|omitted||omitted
 update-verifying-body-merged|update|ordinary|merge_relative|merge_materialized||2026-10-04
