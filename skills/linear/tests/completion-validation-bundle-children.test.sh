@@ -313,8 +313,9 @@ assert_jq "F: the in-PR refusal is the container fail-closed error" "$(cat "$TMP
 
 # A template-produced child can finish its branch work before its shared PR
 # merges. The parent accepts only qualified started children at that phase.
-# Expansion above covers the command wiring. The state matrix calls its real
-# result builder directly to avoid fetching the same parent for every row.
+# The state matrix calls the result builder directly. One qualified started
+# child also goes through the CLI to verify that --container gives its
+# children the container-child role, which requires Done.
 # Compact rows retain the CLI read, which must request the safe issue format.
 # shellcheck source=../scripts/lib/issue-validation.sh
 source "$SKILL_DIR/scripts/lib/issue-validation.sh"
@@ -334,6 +335,11 @@ while IFS='|' read -r name format state description expected; do
   if [[ "$state" != Done ]]; then
     result="$(build_completion_validation_result CC-942 "$state" CC-940 true container-child started "$(cat "$CHILD_CHECKLIST_FILE")")"
     check "$name started child keeps container open" "$result" '.state_ok == false and .ok == false'
+  fi
+  if [[ "$name" == qualified ]]; then
+    out="$(CHILD_STATE="$state" run_validate CC-940 --include-children-of CC-940 --container)"
+    check "qualified started child keeps container open through the CLI" "$out" \
+      '.all_ok == false and (.results[] | select(.id == "CC-942") | .state == "In Progress" and .has_summary == true and .state_ok == false and .ok == false)'
   fi
 done <<'ROWS'
 qualified|safe|In Progress|## Done when\n- [x] branch proof\n  Evidence: branch test passed\n- [ ] Post-merge: Read health; Where: service; Why after merge: deployed release; Trigger: release owner/repo v*; Deadline: +24h|true
