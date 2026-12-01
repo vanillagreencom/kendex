@@ -864,8 +864,7 @@ def source_rows(source):
 
     presented_threads = presentation_links(source["mailboxes"])
     # An open copy in the home's own mailbox replaces the original its
-    # source_ref names; the original stays open until it is answered. Another
-    # mailbox's asks hide nothing from the owner.
+    # source_ref names. Another mailbox's asks hide nothing from the owner.
     copied = {ask["source_ref"] for mailbox in source["mailboxes"] if mailbox.get("own")
               for ask in mailbox["asks"] if isinstance(ask.get("source_ref"), str)}
     for mailbox in source["mailboxes"]:

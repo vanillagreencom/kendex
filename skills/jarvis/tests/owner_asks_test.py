@@ -7,6 +7,7 @@ import io
 import itertools
 import json
 import os
+import shlex
 import shutil
 from pathlib import Path
 import subprocess
@@ -796,8 +797,17 @@ class PublicOwnerAsks(MailWorld):
             directory = self.home / ".agents/skills" / package
             directory.symlink_to(REPO / "skills" / package, target_is_directory=True)
         self.register(self.registry, self.home)
-        self.env.update(XDG_STATE_HOME=str(self.root / "runtime"))
+        self.env.update(XDG_STATE_HOME=str(self.root / "runtime"), REMOTE_CACHE=str(self.root / "account-cache"))
         self.env.pop("PYTHONPATH", None)
+
+    def ssh(self, text):
+        """The ssh client, whose destination side TEXT runs as another account:
+        with that account's agent-runtime cache, REMOTE_CACHE, never the caller's."""
+        destination = self.root / "ssh-destination"
+        destination.write_text(text)
+        destination.chmod(0o755)
+        return self.executable("ssh", '#!/bin/sh\nexport AGENT_RUNTIME_CACHE="${REMOTE_CACHE:?}"\n'
+                               'exec ' + shlex.quote(str(destination)) + ' "$@"\n')
 
     @staticmethod
     def register(registry, *folders, state="ok", main=None):
@@ -1036,7 +1046,7 @@ class PublicOwnerAsks(MailWorld):
         self.env.update(REMOTE_REGISTRY=str(remote_registry), SSH_LOG=str(log))
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
         # ssh HOST COMMAND, as watch.host_args spells it; each call is logged.
-        self.executable("ssh", '#!' + BASH + '\nset -euo pipefail\n[ "$#" = 2 ] && [ "$1" = fixture ] || exit 96\n' +
+        self.ssh('#!' + BASH + '\nset -euo pipefail\n[ "$#" = 2 ] && [ "$1" = fixture ] || exit 96\n' +
                         'printf "%s\\n" "${2:0:40}" >>"$SSH_LOG"\n' +
                         'if [ "$2" = "kendex project list --json" ]; then cat "$REMOTE_REGISTRY"; exit; fi\n' +
                         'exec ' + BASH + ' -c "$2"\n')
@@ -1136,7 +1146,7 @@ os.execvp(argv[0], argv)
         self.register(remote_registry, remote)
         self.env.update(REMOTE_REGISTRY=str(remote_registry))
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
-        self.executable("ssh", "#!" + sys.executable + "\n" + self.LOGIN_SSH)
+        self.ssh("#!" + sys.executable + "\n" + self.LOGIN_SSH)
         ask = self.mail(remote, "ask", "Remote original", "--to", "owner", "--options", "a,b", "--reserved")
         self.direct_presentation(remote, ask)
         self.tracker_api([])
@@ -1239,7 +1249,7 @@ exit 9
         registry = self.root / "presence-registry"
         registry.write_text(listing(remote))
         self.env.update(REMOTE_ROOT=str(remote), REMOTE_REGISTRY=str(registry))
-        self.executable("ssh", '#!' + BASH + '\nset -euo pipefail\ncd -- "$REMOTE_ROOT"\n' +
+        self.ssh('#!' + BASH + '\nset -euo pipefail\ncd -- "$REMOTE_ROOT"\n' +
                         'export REGISTRY="$REMOTE_REGISTRY"\nexec ' + BASH + ' -s\n')
         # The production owner keeps the fd3 payload separate from this
         # permission dialogue. Only the local live-session answer is injected.
@@ -1322,7 +1332,7 @@ sys.exit(result.returncode)
         (clone / ".env.local").write_text('LINEAR_API_KEY="destination-linear-key"\nSLACK_BOT_TOKEN="destination-slack"\n')
         stream, drop = self.root / "ssh-stream", self.root / "ssh-drop"
         self.env.update(ACCOUNT=str(account), SSH_STREAM=str(stream), SSH_DROP=str(drop), SSH_BASH=BASH)
-        self.executable("ssh", "#!" + sys.executable + "\n" + self.DROPPING_SSH)
+        self.ssh("#!" + sys.executable + "\n" + self.DROPPING_SSH)
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_CONTROL_HOST="fixture"\nJARVIS_CONTROL_USER="overseer"\n')
         writes = self.tracker_api([]).with_suffix(".writes")
         self.env["LINEAR_API_KEY_OVERRIDE"] = "main-linear-key"
@@ -1398,7 +1408,7 @@ sys.exit(result.returncode)
         # no folder, and answers nothing while HOST_DOWN exists.
         host_down = self.root / "host-down"
         self.env.update(HOST_DOWN=str(host_down))
-        self.executable("ssh", '#!' + BASH + '\n[ "$#" = 2 ] && [ "$1" = fixture ] && [ ! -e "$HOST_DOWN" ] || exit 255\n'
+        self.ssh('#!' + BASH + '\n[ "$#" = 2 ] && [ "$1" = fixture ] && [ ! -e "$HOST_DOWN" ] || exit 255\n'
                         '[ "$2" = "kendex project list --json" ] || exit 96\nprintf "[]\\n"\n')
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
 
@@ -1477,7 +1487,7 @@ sys.exit(result.returncode)
         broken.mkdir()
         self.env.update(REMOTE_REGISTRY=str(remote_registry), SSH_STREAM=str(self.root / "ssh-stream"),
                         SSH_DROP=str(self.root / "ssh-drop"), SSH_BREAK=str(broken), SSH_BASH=BASH)
-        self.executable("ssh", "#!" + sys.executable + "\n" + 'import os, sys\n'
+        self.ssh("#!" + sys.executable + "\n" + 'import os, sys\n'
                         'if sys.argv[2:] == ["kendex project list --json"]:\n'
                         '    sys.stdout.write(open(os.environ["REMOTE_REGISTRY"]).read())\n    sys.exit()\n' + self.DROPPING_SSH)
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
@@ -1500,7 +1510,7 @@ sys.exit(result.returncode)
         drop, broken = self.root / "drop", self.root / "broken"
         self.env.update(SSH_STREAM=str(self.root / "stream"), SSH_DROP=str(drop), SSH_BREAK=str(broken), SSH_BASH=BASH,
                         REMOTE_REGISTRY=str(registry))
-        self.executable("ssh", "#!" + sys.executable + "\n" + 'import os, sys\n'
+        self.ssh("#!" + sys.executable + "\n" + 'import os, sys\n'
                         'if sys.argv[2:] == ["kendex project list --json"]:\n'
                         '    sys.stdout.write(open(os.environ["REMOTE_REGISTRY"]).read())\n    sys.exit()\n' + self.DROPPING_SSH)
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
@@ -1571,19 +1581,16 @@ sys.exit(result.returncode)
         return stamp
 
     def remote_origin(self, name):
-        """An overseer checkout registered at the ssh:fixture destination,
-        whose account keeps its agent-runtime cache at REMOTE_CACHE, apart
-        from the caller's."""
+        """An overseer checkout registered at the ssh:fixture destination."""
         origin = make_project(self.root / name)
         registry = self.root / "remote-registry"
         self.register(registry, origin)
         self.env["REMOTE_REGISTRY"] = str(registry)
-        self.env["REMOTE_CACHE"] = str(self.root / "account-cache")
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
-        self.executable("ssh", '#!' + BASH + '\nset -euo pipefail\n'
+        self.ssh('#!' + BASH + '\nset -euo pipefail\n'
                         '[ "$1" = fixture ] || exit 96\n'
                         'if [ "$2" = "kendex project list --json" ]; then cat "$REMOTE_REGISTRY"; exit; fi\n'
-                        'exec env AGENT_RUNTIME_CACHE="$REMOTE_CACHE" "$BASH" -c "$2"\n')
+                        'exec "$BASH" -c "$2"\n')
         return origin, registry
 
     @staticmethod
@@ -1747,7 +1754,7 @@ sys.exit(result.returncode)
         self.register(moved_registry, origin)
         self.env["REMOTE_REGISTRY"] = str(moved_registry)
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
-        self.executable("ssh", '#!' + BASH + '\nset -euo pipefail\n'
+        self.ssh('#!' + BASH + '\nset -euo pipefail\n'
                         '[ "$1" = fixture ] || exit 96\n'
                         'if [ "$2" = "kendex project list --json" ]; then cat "$REMOTE_REGISTRY"; exit; fi\n'
                         'exec "$BASH" -c "$2"\n')
@@ -1860,7 +1867,7 @@ sys.exit(result.returncode)
         # time decides only which deadline comes first: the main's is three
         # seconds short of the satellite's.
         self.executable("kendex", "#!/bin/sh\nexec sleep 10\n")
-        self.executable("ssh", self.SSH)
+        self.ssh(self.SSH)
         with patch.object(owner_asks, "TRANSPORT_SECONDS", 3):
             code, answer, records = self.satellite_list(self.home, 5)
         self.assertEqual((code, answer["kind"]), (1, "unavailable"))
@@ -1877,7 +1884,7 @@ sys.exit(result.returncode)
                 ("unreached", "#!/bin/sh\nexec sleep 10\n", "main-unreachable")]
         for name, ssh, cause in rows:
             with self.subTest(main=name):
-                self.executable("ssh", ssh)
+                self.ssh(ssh)
                 code, answer, records = self.satellite_list(slow, 3)
                 self.assertEqual((code, answer["kind"]), (1, "unavailable"))
                 self.assertEqual([record["key"] for record in records], [["main-home", "transport", cause]])
@@ -1885,7 +1892,7 @@ sys.exit(result.returncode)
     def test_satellite_uses_the_same_main_receipt_without_local_state(self):
         satellite = make_project(self.root / "satellite", overseer=False)
         (satellite / "kendex.settings.toml").write_text('[env]\nJARVIS_MAIN_HOST="main:' + str(self.home) + '"\n')
-        self.executable("ssh", self.SSH)
+        self.ssh(self.SSH)
         result, main = self.run_cli()
         result, remote = self.run_cli(home=satellite)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -1901,7 +1908,7 @@ sys.exit(result.returncode)
         control_account(self.executable, self.bin, account, [origin])
         hops = self.root / "ssh-hops"
         self.env.update(ACCOUNT=str(account), SSH_HOPS=str(hops))
-        self.executable("ssh", '#!' + BASH + '''
+        self.ssh('#!' + BASH + '''
 set -euo pipefail
 if [ "$1" = -o ]; then shift 4; fi
 case "$1" in main | vg-control) ;; *) exit 96 ;; esac
