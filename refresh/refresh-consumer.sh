@@ -382,13 +382,13 @@ if [ "$apply_status" -ne 0 ]; then
   printf 'refresh-error=apply value=%s\n' "$apply_status" >&2
   exit 1
 fi
-# The refresh above skips the bot-instructions render: the arming record that
+# The refresh above skips the review-file render: the arming record that
 # licenses it lives in a git directory, and this fresh checkout's has none.
 # The consumer's check judges the pull request with the refreshed package, so
 # this run asks kendex to render once, which locates the package wherever the
 # install put it and writes no record. The invocation is the licence, spent
 # in a checkout this run discards, and it runs with no credential. The
-# package's unconfigured refusal, which bot-instructions' validators.md
+# package's unconfigured refusal, which github-repository-settings' validators.md
 # § orphan defines, leaves that consumer unrendered. The refresh is staged
 # first because the render reads the index for the tree's subtrees; the
 # later git add -A takes what it writes and removes.

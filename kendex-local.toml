@@ -367,11 +367,6 @@ harnesses = [
 ]
 enabled = true
 
-[skills.bot-instructions]
-source = "."
-harnesses = ["claude", "codex", "pi", "copilot"]
-enabled = true
-
 [skills.github-repository-settings]
 source = "."
 harnesses = ["claude", "codex", "pi", "copilot"]

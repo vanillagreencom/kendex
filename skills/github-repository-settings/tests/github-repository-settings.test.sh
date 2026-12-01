@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # bash-runtime: 3.2
-# Inputs: SKILL.md, scripts/, ../../tools/ci-job-set, ../bot-instructions/, ../review-gate/scripts/lib/settings.sh,
-# ../review-gate/scripts/lib/diagnostics.sh, ../review-gate/SKILL.md,
-# ../review-gate/scripts/validate-standard.sh. Exercises the package's library calls and install dependencies.
+# Inputs: skills/github-repository-settings/SKILL.md, skills/github-repository-settings/scripts/,
+# skills/github-repository-settings/schemas/renders.md, tools/ci-job-set,
+# skills/review-gate/scripts/lib/settings.sh, skills/review-gate/scripts/lib/diagnostics.sh,
+# skills/review-gate/SKILL.md, skills/review-gate/scripts/validate-standard.sh.
 set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export MSYS=winsymlinks:nativestrict
@@ -32,7 +33,7 @@ agents_bytes = b"# Local rules\n\nKeep this prefix.\n\n## Code Review Rules\n\nH
 def fixture(name):
     root = scratch / name
     installed = root / "catalog"
-    for package in ("github-repository-settings", "bot-instructions", "review-gate"):
+    for package in ("github-repository-settings", "review-gate"):
         shutil.copytree(skills / package, installed / package,
                         ignore=shutil.ignore_patterns("tests", "__pycache__"))
     (root / "kendex.toml").write_text('''[bot-instructions]
@@ -55,7 +56,7 @@ macroscope = false
                       ("config", "maintenance.auto", "false"), ("add", "-A")):
         subprocess.run(["git", "-C", str(root), *arguments], env=environment,
                        check=True, capture_output=True)
-    result = subprocess.run([str(installed / "bot-instructions/scripts/bot-instructions"),
+    result = subprocess.run([str(installed / "github-repository-settings/scripts/bot-instructions"),
                              "adopt", "--repo", str(root), "--output", "local"],
                             env=environment, capture_output=True, text=True)
     assert result.returncode == 1 and "agents-region:" in result.stderr, result
@@ -75,7 +76,7 @@ def invoke(root, verb, *args, setting="off", library=False, extra_env=None):
     if setting is not None:
         env["GITHUB_STANDARD_BOT_REVIEW"] = setting
     env.update(extra_env or {})
-    command = ([str(root / "catalog/bot-instructions/scripts/bot-instructions")]
+    command = ([str(root / "catalog/github-repository-settings/scripts/bot-instructions")]
                if library else [bash, str(launcher(root))])
     return subprocess.run([*command, verb, "--repo", str(root), *args],
                           cwd=scratch, env=env, text=True, capture_output=True)
@@ -124,7 +125,7 @@ def selection(root):
     current = (root / "AGENTS.md").read_bytes()
     assert current.split(b"## Code Review Rules")[0] == original.split(b"## Code Review Rules")[0]
     assert current.split(b"## Other rules")[1] == original.split(b"## Other rules")[1]
-    assert b"catalog/bot-instructions/SKILL.md#doctrine" in current
+    assert b"catalog/github-repository-settings/SKILL.md#doctrine" in current
     rendered(root, "on")
     assert (root / ".github/copilot-instructions.md").is_file()
     assert (root / ".github/instructions/code-review.md").is_file()
@@ -164,7 +165,8 @@ def checking(root):
 
 
 def assert_not_adopted(result):
-    assert result.returncode == 0 and result.stdout == "", result
+    assert result.returncode == 0, result
+    assert result.stdout == "", result
     # Command callers consume these diagnostic records, not the English line.
     assert result.stderr.splitlines()[0] == "github-repository-settings: not-adopted=unset", result
     assert "bot-instructions:" not in result.stderr, result
@@ -191,6 +193,23 @@ def adoption(root):
             else:
                 assert result.returncode == status, (review, result)
             assert snapshot(root) == before
+
+    # The supplied spec uses the checked project's public settings. Private
+    # and explicit-source values in the fixture cannot choose its mode.
+    (root / "kendex.settings.toml").write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\n'
+                                               'KENDEX_ENV_FILE = "private.env"\n')
+    (root / "private.env").write_text("GITHUB_STANDARD_BOT_REVIEW=\n")
+    (root / "override.toml").write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = ""\n')
+    spec = str(launcher(root).parent.parent)
+    result = invoke(root, "check", "--spec", spec, "--json", setting=None,
+                    extra_env={"REVIEW_GATE_SETTINGS_FILE": "override.toml"})
+    assert result.returncode == 1 and "drift:" in result.stderr, result
+    nested = root / ".kendex"
+    nested.mkdir(exist_ok=True)
+    (nested / "settings.toml").symlink_to("../override.toml")
+    result = invoke(root, "check", "--spec", spec, "--json", setting=None)
+    assert result.returncode == 2 and result.stdout == "", result
+    assert result.stderr.startswith("review-gate-error=settings-containment "), result
 
 
 def staged(root):
@@ -255,7 +274,7 @@ def staged(root):
                                      'KENDEX_ENV_FILE = "tree.env"\n')
         if name == "incomplete":
             # A staged package deletion leaves the doctrine unavailable.
-            subprocess.run(["git", "-C", str(root), "rm", "--cached", "catalog/bot-instructions/SKILL.md"],
+            subprocess.run(["git", "-C", str(root), "rm", "--cached", "catalog/github-repository-settings/SKILL.md"],
                            env=environment, check=True, capture_output=True)
         config.write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\nKENDEX_ENV_FILE = "tree.env"\n')
         before = snapshot(root)
@@ -318,7 +337,7 @@ def settings(root):
         elif failure == "unreadable":
             (broken / "kendex.settings.toml").symlink_to("missing-settings.toml")
         elif failure == "bot-instructions":
-            (broken / "catalog/bot-instructions/scripts/bot-instructions").unlink()
+            (broken / "catalog/github-repository-settings/scripts/bot-instructions").unlink()
         else:
             (broken / "catalog/review-gate/scripts/lib/settings.sh").unlink()
         subprocess.run(["git", "-C", str(broken), "add", "-A"], env=environment, check=True)
@@ -501,7 +520,7 @@ def lifecycle_engine():
 def lifecycle_catalog(root):
     catalog = root / "catalog/skills"
     root.mkdir(parents=True)
-    for package in ("github-repository-settings", "bot-instructions", "review-gate"):
+    for package in ("github-repository-settings", "review-gate"):
         shutil.copytree(skills / package, catalog / package,
                         ignore=shutil.ignore_patterns("tests", "__pycache__"))
     for package in ("reviewer", "harness-ci"):
@@ -581,7 +600,22 @@ def core_recovery(binary, name, break_cleanup=False):
         target.write_text(changed, newline="")
     # Record the actual old render exit, including core's recovery invocation.
     # The original renderer still executes; this is not a simulated transfer.
-    old = catalog / "bot-instructions/scripts/bot-instructions"
+    legacy = catalog / "bot-instructions"
+    shutil.copytree(catalog / "github-repository-settings", legacy)
+    declaration = legacy / "SKILL.md"
+    text = declaration.read_text()
+    for before, after in (
+        ("name: github-repository-settings", "name: bot-instructions"),
+        ("  required: [reviewer, review-gate]", "  required: [reviewer]"),
+        ("scripts/github-repository-settings setup-install", "scripts/bot-instructions render"),
+        ("scripts/github-repository-settings setup-retire", "scripts/bot-instructions retire"),
+        ("scripts/github-repository-settings check", "scripts/bot-instructions check"),
+    ):
+        assert before in text, before
+        text = text.replace(before, after)
+    declaration.write_text(text)
+    (legacy / "scripts/github-repository-settings").unlink()
+    old = legacy / "scripts/bot-instructions"
     source = old.read_text()
     original = 'exec python3 -B "$here/lib/main.py" "$@"'
     assert source.count(original) == 1
@@ -690,7 +724,7 @@ root = fixture("linked-installation")
 store = scratch / "package-store"
 shutil.move(str(root / "catalog"), store)
 (root / "catalog").mkdir()
-for package in ("github-repository-settings", "bot-instructions", "review-gate"):
+for package in ("github-repository-settings", "review-gate"):
     (root / "catalog" / package).symlink_to(store / package, target_is_directory=True)
     assert (root / "catalog" / package).is_symlink()
 selection(root)
@@ -700,7 +734,7 @@ print("pass: linked installation")
 # One control proves the contracts go red: a preview that writes.
 old, new = '    if dry_run:\n        return True', '    if False:\n        return True'
 root = fixture("control-preview-write")
-target = root / "catalog" / "bot-instructions/scripts/lib/writer.py"
+target = root / "catalog" / "github-repository-settings/scripts/lib/writer.py"
 assert not target.is_symlink()
 text = target.read_text()
 assert text.count(old) == 1, old
@@ -720,7 +754,7 @@ else:
 root = fixture("control-unarmed-write")
 target = launcher(root)
 text = target.read_text()
-old = 'effects armed "$PWD" "$skills_dir"'
+old = 'effects armed "$PWD" "$script_dir"'
 assert text.count(old) == 1
 changed = text.replace(old, 'true')
 assert changed != text

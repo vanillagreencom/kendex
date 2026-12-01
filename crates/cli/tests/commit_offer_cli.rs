@@ -129,7 +129,7 @@ pub(crate) fn origin(project: &Path, name: &str) -> PathBuf {
 /// fixture carries a second copy of the bounds rule.
 const PACKAGE_LAUNCHER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../skills/bot-instructions/scripts/bot-instructions"
+    "/../../skills/github-repository-settings/scripts/bot-instructions"
 );
 
 #[allow(clippy::unwrap_used)]

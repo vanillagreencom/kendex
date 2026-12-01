@@ -351,11 +351,11 @@ The committed settings scan runs read-only from the kendex release tree's settin
 - A run that reports current or retains an unchanged head appends the same settings report to its run summary.
 - `refresh/tests/refresh-consumer.test.sh` in the kendex repository checks committed settings and no-change summaries.
 
-After the refresh, the run stages it and asks kendex to render `bot-instructions` once, wherever the install put it. The pull request then carries the render the consumer's check demands, and the render removes each file the refreshed package no longer produces.
+After the refresh, the run stages it and asks kendex to render the selected review-file owner once, wherever the install put it. The pull request then carries the render the consumer's check demands, and the render removes each file the refreshed package no longer produces.
 
 - No setup record is read or written.
 - The render runs with only `PATH`, `HOME` and `KENDEX_UI` in its environment.
-- Where it renders nothing, the run prints the render's own output, then a summary line: `refresh-render=skipped package=bot-instructions cause=absent` where the package is not installed, or `refresh-render=skipped package=bot-instructions cause=unconfigured` where the package reports `unconfigured`, which bot-instructions' `schemas/validators.md` § `orphan` defines.
+- Where it renders nothing, the run prints the render's own output, then a summary line: `refresh-render=skipped package=bot-instructions cause=absent` where the package is not installed, or `refresh-render=skipped package=bot-instructions cause=unconfigured` where the package reports `unconfigured`, which github-repository-settings' `schemas/validators.md` § `orphan` defines.
 - Any other failure prints `refresh-error=bot-instructions-render value=STATUS`, and stops publication and auto-merge.
 
 The refresh pull request also carries the one-line `schema` edit when the engine's schema is one above the committed value. Any other mismatch stops the run at refresh with `refresh-error=refresh`.

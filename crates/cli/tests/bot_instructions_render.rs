@@ -11,9 +11,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use kendex_core::attest::{Document, Row, State};
 use kendex_core::process::Hardened;
 
-const DECLARATION: &str = "---\nname: bot-instructions\ndescription: fixture review rules\nrepo-effects:\n  configured-by: bot-instructions\n  summary: \"Renders the fixture review file in this repository.\"\n  writes:\n    - \".github/copilot-instructions.md\"\n  installer: \"scripts/bot-instructions render\"\n  checker: \"scripts/bot-instructions check\"\n---\nFixture.\n";
+const DECLARATION: &str = "---\nname: github-repository-settings\ndescription: fixture review rules\nrepo-effects:\n  configured-by: bot-instructions\n  summary: \"Renders the fixture review file in this repository.\"\n  writes:\n    - \".github/copilot-instructions.md\"\n  installer: \"scripts/github-repository-settings setup-install\"\n  checker: \"scripts/github-repository-settings check\"\n---\nFixture.\n";
 
 /// Writes the review file and says so on stdout, as the package's render does.
 const RENDERS: &str = "#!/bin/sh\nmkdir -p .github\necho rules >.github/copilot-instructions.md\necho 'wrote .github/copilot-instructions.md'\n";
@@ -59,11 +60,11 @@ fn installed(home: &Path, launcher: &str) -> PathBuf {
     let project = home.join("dev/app");
     write(
         &project.join("kendex.toml"),
-        "schema = 8\n\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n\n[sources.cat]\npath = \"catalog\"\n\n[skills.bot-instructions]\nsource = \"cat\"\n",
+        "schema = 8\n\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n\n[sources.cat]\npath = \"catalog\"\n\n[skills.github-repository-settings]\nsource = \"cat\"\n",
     );
-    let package = project.join("catalog/skills/bot-instructions");
+    let package = project.join("catalog/skills/github-repository-settings");
     write(&package.join("SKILL.md"), DECLARATION);
-    let script = package.join("scripts/bot-instructions");
+    let script = package.join("scripts/github-repository-settings");
     write(&script, launcher);
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     git(&project, &["init", "-q", "-b", "main"]);
@@ -79,12 +80,298 @@ fn installed(home: &Path, launcher: &str) -> PathBuf {
     project
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Merged,
+    SplitCopy,
+    SplitMixed,
+    SplitAdopted,
+}
+
+#[allow(clippy::unwrap_used)]
+fn installed_for_verification(home: &Path, trusted: &Path, layout: Layout) -> PathBuf {
+    let project = home.join("dev/app");
+    let placement = match layout {
+        Layout::Merged | Layout::SplitCopy => String::new(),
+        Layout::SplitMixed => {
+            String::from("\n[skills.bot-instructions]\nsource = \"cat\"\nmethod = \"symlink\"\n")
+        }
+        Layout::SplitAdopted => String::from(
+            "\n[skills.github-repository-settings]\nsource = \"in-place\"\nmethod = \"symlink\"\n\n[skills.bot-instructions]\nsource = \"in-place\"\nmethod = \"symlink\"\n",
+        ),
+    };
+    write(
+        &project.join("kendex.toml"),
+        &format!(
+            "schema = 8\n\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n\n[sources.cat]\npath = \"catalog\"\n\n[bot-instructions]\nschema = 1\n\n[bot-instructions.repo]\nname = \"fixture\"\nsummary = \"Trusted verification with installed doctrine.\"\n\n[bot-instructions.bots]\ncodex = true\ncopilot = true\n{placement}"
+        ),
+    );
+    let catalog = project.join("catalog/skills");
+    fs::create_dir_all(&catalog).unwrap();
+    let successor = if layout == Layout::SplitAdopted {
+        project.join(".agents/skills/github-repository-settings")
+    } else {
+        catalog.join("github-repository-settings")
+    };
+    let predecessor = if layout == Layout::SplitAdopted {
+        project.join(".agents/skills/bot-instructions")
+    } else {
+        catalog.join("bot-instructions")
+    };
+    let doctrine = fs::read_to_string(trusted.join("SKILL.md")).unwrap();
+    let routing = fs::read_to_string(trusted.join("schemas/renders.md")).unwrap();
+    write(
+        &project.join("AGENTS.md"),
+        "# Fixture\n\n## Code Review Rules\n",
+    );
+    write(
+        &predecessor.join("SKILL.md"),
+        &doctrine
+            .replace("name: github-repository-settings", "name: bot-instructions")
+            .replace("dependencies:\n  required: [reviewer, review-gate]\n", ""),
+    );
+    write(&predecessor.join("schemas/renders.md"), &routing);
+    if layout != Layout::Merged {
+        write(
+            &successor.join("SKILL.md"),
+            &DECLARATION.replace(
+                "repo-effects:",
+                "dependencies:\n  required: [bot-instructions]\nrepo-effects:",
+            ),
+        );
+    } else {
+        write(
+            &successor.join("SKILL.md"),
+            &doctrine.replace("dependencies:\n  required: [reviewer, review-gate]\n", ""),
+        );
+        write(&successor.join("schemas/renders.md"), &routing);
+        fs::create_dir_all(successor.join("scripts")).unwrap();
+        fs::copy(
+            trusted.join("scripts/bot-instructions"),
+            successor.join("scripts/bot-instructions"),
+        )
+        .unwrap();
+    }
+    git(&project, &["init", "-q", "-b", "main"]);
+    git(&project, &["config", "gc.auto", "0"]);
+    git(&project, &["config", "maintenance.auto", "false"]);
+    let add = [
+        "add",
+        "cat",
+        "--skill",
+        "github-repository-settings,bot-instructions",
+        "--yes",
+        "--leave",
+    ];
+    let applied = kendex(
+        home,
+        &project,
+        match layout {
+            Layout::Merged | Layout::SplitCopy => &add,
+            Layout::SplitMixed => &[
+                "add",
+                "cat",
+                "--skill",
+                "github-repository-settings",
+                "--yes",
+                "--leave",
+            ],
+            Layout::SplitAdopted => &["apply", "--yes", "--leave"],
+        },
+    );
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    project
+}
+
+#[allow(clippy::unwrap_used)]
+fn trusted_row(home: &Path, project: &Path, trusted: &Path) -> (Output, Row) {
+    let verified = kendex(
+        home,
+        project,
+        &[
+            "verify",
+            "--scope",
+            "project",
+            "--strict",
+            "--json",
+            "--bot-instructions-from",
+            trusted.to_str().unwrap(),
+        ],
+    );
+    let document: Document = serde_json::from_slice(&verified.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&verified.stderr)));
+    let row = document
+        .rows
+        .into_iter()
+        .find(|row| row.kind == "bot-instructions")
+        .unwrap_or_else(|| panic!("trusted verification must report its row"));
+    (verified, row)
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn trusted_verify_uses_the_installed_doctrine_and_selected_mode() {
+    let trusted = test_util::checkout_root().join("skills/github-repository-settings");
+    for layout in [
+        Layout::Merged,
+        Layout::SplitCopy,
+        Layout::SplitMixed,
+        Layout::SplitAdopted,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = rooted(&tmp).join("home");
+        let project = installed_for_verification(&home, &trusted, layout);
+        let launch = if layout == Layout::SplitAdopted {
+            ".agents/skills"
+        } else {
+            ".claude/skills"
+        };
+        let skills = project.join(launch);
+        let successor = skills.join("github-repository-settings");
+        let spec = if layout != Layout::Merged {
+            skills.join("bot-instructions")
+        } else {
+            successor.clone()
+        };
+        write(
+            &project.join("kendex.settings.toml"),
+            "[env]\nGITHUB_STANDARD_BOT_REVIEW = \"off\"\n",
+        );
+        let package = |verb| {
+            Command::new(trusted.join("scripts/bot-instructions"))
+                .args([
+                    verb,
+                    "--repo",
+                    project.to_str().unwrap(),
+                    "--spec",
+                    spec.to_str().unwrap(),
+                    "--output",
+                    "local",
+                ])
+                .current_dir(&project)
+                .env_clear()
+                .envs(test_util::fixture_env(&home))
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .output()
+                .unwrap()
+        };
+        let adopted = package("adopt");
+        let findings = String::from_utf8_lossy(&adopted.stderr);
+        assert!(
+            adopted.status.success()
+                || (adopted.status.code() == Some(1) && findings.contains("agents-region:")),
+            "{findings}"
+        );
+        for disabled in [false, true]
+            .into_iter()
+            .filter(|disabled| !disabled || layout != Layout::SplitAdopted)
+        {
+            if disabled {
+                let disabled = kendex(
+                    &home,
+                    &project,
+                    &["disable", "github-repository-settings", "--yes", "--leave"],
+                );
+                assert!(
+                    disabled.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&disabled.stderr)
+                );
+                assert!(successor.join("SKILL.md.disabled").is_file());
+            }
+            let rendered = package("render");
+            assert!(
+                rendered.status.success(),
+                "{}",
+                String::from_utf8_lossy(&rendered.stderr)
+            );
+            assert!(!project.join(".github/copilot-instructions.md").exists());
+            let pointer = format!(
+                "{launch}/{}/SKILL.md{}#doctrine",
+                spec.file_name().unwrap().to_str().unwrap(),
+                if disabled && layout == Layout::Merged {
+                    ".disabled"
+                } else {
+                    ""
+                }
+            );
+            assert!(
+                fs::read_to_string(project.join("AGENTS.md"))
+                    .unwrap()
+                    .contains(&pointer)
+            );
+            let (_, row) = trusted_row(&home, &project, &trusted);
+            assert_eq!(
+                row.state,
+                State::Ok,
+                "layout={layout:?}, disabled={disabled}: {:?}",
+                row.detail
+            );
+            assert!(row.positions.is_empty());
+        }
+        if layout == Layout::Merged {
+            fs::remove_file(successor.join("schemas/renders.md")).unwrap();
+            let (_, row) = trusted_row(&home, &project, &trusted);
+            assert_eq!(row.state, State::Failed);
+            assert!(row.positions.is_empty());
+        }
+        if layout == Layout::SplitMixed {
+            assert!(spec.is_symlink());
+            fs::remove_file(&spec).unwrap();
+            std::os::unix::fs::symlink(&successor, &spec).unwrap();
+            let (_, row) = trusted_row(&home, &project, &trusted);
+            assert_eq!(row.state, State::Failed);
+            assert!(row.positions.is_empty());
+            assert!(
+                row.detail
+                    .unwrap()
+                    .contains(".claude/skills/bot-instructions")
+            );
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn trusted_verify_reports_an_unset_mode_as_uncompared() {
+    let trusted = test_util::checkout_root().join("skills/github-repository-settings");
+    let tmp = tempfile::tempdir().unwrap();
+    let home = rooted(&tmp).join("home");
+    let project = installed_for_verification(&home, &trusted, Layout::Merged);
+    for disabled in [false, true] {
+        if disabled {
+            let changed = kendex(
+                &home,
+                &project,
+                &["disable", "github-repository-settings", "--yes", "--leave"],
+            );
+            assert!(
+                changed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&changed.stderr)
+            );
+        }
+        let (verified, row) = trusted_row(&home, &project, &trusted);
+        assert!(
+            verified.status.success(),
+            "disabled={disabled}: {}",
+            String::from_utf8_lossy(&verified.stderr)
+        );
+        assert_eq!(row.state, State::Notice);
+        assert!(row.positions.is_empty());
+    }
+}
+
 #[allow(clippy::unwrap_used)]
 fn armed(project: &Path) -> bool {
     let repo = kendex_core::guard::Repo::at(project).unwrap();
     kendex_core::repo_effects::armed::recorded(
         kendex_core::repo_effects::armed::record_dir(&repo, false),
-        "bot-instructions",
+        "github-repository-settings",
     )
     .unwrap()
 }
@@ -101,9 +388,9 @@ fn add_reports_only_repository_setup_that_is_still_needed() {
             &project.join("kendex.toml"),
             "schema = 8\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n[sources.cat]\npath = \"catalog\"\n",
         );
-        let package = project.join("catalog/skills/bot-instructions");
+        let package = project.join("catalog/skills/github-repository-settings");
         write(&package.join("SKILL.md"), DECLARATION);
-        let script = package.join("scripts/bot-instructions");
+        let script = package.join("scripts/github-repository-settings");
         write(&script, RENDERS);
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         git(&project, &["init", "-q", "-b", "main"]);
@@ -111,7 +398,7 @@ fn add_reports_only_repository_setup_that_is_still_needed() {
             "add",
             "cat",
             "--skill",
-            "bot-instructions",
+            "github-repository-settings",
             "--yes",
             "--leave",
         ];
@@ -122,7 +409,7 @@ fn add_reports_only_repository_setup_that_is_still_needed() {
         let said = String::from_utf8_lossy(&ran.stderr);
         assert!(ran.status.success(), "{said}");
         assert_eq!(
-            said.contains("bot-instructions: render skipped"),
+            said.contains("github-repository-settings: render skipped"),
             !allowed,
             "{said}"
         );
@@ -141,7 +428,9 @@ fn the_render_runs_where_nobody_set_the_package_up_and_records_nothing() {
     let home = rooted(&tmp).join("home");
     let project = installed(&home, RENDERS);
     assert!(
-        !project.join(".agents/skills/bot-instructions").exists(),
+        !project
+            .join(".agents/skills/github-repository-settings")
+            .exists(),
         "the fixture meant a copy in the harness directory"
     );
 
@@ -206,7 +495,7 @@ fn refresh_commits_package_changes_only_when_the_candidate_is_unconfigured() {
         let tmp = tempfile::tempdir().unwrap();
         let home = rooted(&tmp).join("home");
         let project = installed(&home, "#!/bin/sh\ntouch package-code-ran\nexit 1\n");
-        let source = project.join("catalog/skills/bot-instructions/SKILL.md");
+        let source = project.join("catalog/skills/github-repository-settings/SKILL.md");
         let declared = fs::read_to_string(&source).unwrap();
         let manifest = project.join("kendex.toml");
         let original = fs::read_to_string(&manifest).unwrap();
@@ -243,7 +532,10 @@ fn refresh_commits_package_changes_only_when_the_candidate_is_unconfigured() {
             String::from_utf8_lossy(&ran.stderr)
         );
         let committed = Hardened::git(
-            &["show", "HEAD:.claude/skills/bot-instructions/SKILL.md"],
+            &[
+                "show",
+                "HEAD:.claude/skills/github-repository-settings/SKILL.md",
+            ],
             Some(&project),
         )
         .run()
@@ -298,10 +590,10 @@ fn a_render_that_fails_after_the_refresh_wrote_still_commits_the_write() {
     let repo = kendex_core::guard::Repo::at(&project).unwrap();
     kendex_core::repo_effects::armed::arm(
         kendex_core::repo_effects::armed::record_dir(&repo, false),
-        "bot-instructions",
+        "github-repository-settings",
     )
     .unwrap();
-    let source = project.join("catalog/skills/bot-instructions/SKILL.md");
+    let source = project.join("catalog/skills/github-repository-settings/SKILL.md");
     let updated = format!("{DECLARATION}\nUpdated package documentation.\n");
     write(&source, &updated);
     git(&project, &["add", "catalog"]);
@@ -320,7 +612,7 @@ fn a_render_that_fails_after_the_refresh_wrote_still_commits_the_write() {
     .unwrap();
     let files = String::from_utf8(files.stdout).unwrap();
     for path in [
-        ".claude/skills/bot-instructions/SKILL.md",
+        ".claude/skills/github-repository-settings/SKILL.md",
         ".kendex-lock.json",
         ".gitignore",
     ] {
@@ -359,7 +651,7 @@ fn a_render_that_fails_after_a_subscription_edit_keeps_the_edit_said() {
         (
             &["marketplace", "unsubscribe", "cat", "--keep-packages"],
             "unsubscribed from 'cat', 1 kept",
-            "[skills.bot-instructions]\nsource = \"local\"",
+            "[skills.github-repository-settings]\nsource = \"local\"",
         ),
     ];
     let mut missed = Vec::new();
@@ -374,7 +666,7 @@ fn a_render_that_fails_after_a_subscription_edit_keeps_the_edit_said() {
         let repo = kendex_core::guard::Repo::at(&project).unwrap();
         kendex_core::repo_effects::armed::arm(
             kendex_core::repo_effects::armed::record_dir(&repo, false),
-            "bot-instructions",
+            "github-repository-settings",
         )
         .unwrap();
 

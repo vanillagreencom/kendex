@@ -79,4 +79,3 @@ No lane runs a raw `--admin` merge. The repair gives no app token a merge path.
 - When a fix cannot wait for the schedule: [references/adoption.md § Immediate refresh](references/adoption.md#immediate-refresh).
 - When a pull request got no automatic Copilot request: [references/adoption.md § Central Copilot request workflow](references/adoption.md#central-copilot-request-workflow).
 - Before changing an organization's rulesets or its central Copilot request workflow: [references/adoption.md § Repo-side wiring](references/adoption.md#repo-side-wiring) and § Central Copilot request workflow.
-- Before wiring reviewer instructions for a vendored tree or a committed `kendex refresh` render: [references/vendored-paths.md](references/vendored-paths.md).

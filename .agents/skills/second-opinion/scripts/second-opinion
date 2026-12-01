@@ -2125,7 +2125,7 @@ derive_review_scope() {
 # structurally impossible. Globs resolve inside the reviewed repo ($CWD). A
 # set-but-empty SECOND_OPINION_REVIEW_INSTRUCTIONS disables the block; unset
 # uses the defaults, which include .github/instructions/code-review.md, the
-# file the bot-instructions skill renders. Each file is capped so one oversized
+# file github-repository-settings renders. Each file is capped so one oversized
 # instruction file cannot drown the diff in the prompt. A pattern matching no
 # file is reported on stderr, and so is a prompt left with no instruction file,
 # but neither stops the review: the rules inform the prompt, they gate nothing.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Inputs: tools/guard, tools/ci-job-set, tools/macos-test-contracts, tools/macos-test-contracts.json,
 # skills/orch/*, skills/commit-guards/*,
-# skills/github/*, skills/deep-research/*, skills/slack/*, skills/bot-instructions/*,
+# skills/github/*, skills/deep-research/*, skills/slack/*, skills/github-repository-settings/*,
 # skills/jarvis/scripts/lib/session-backend.sh, skills/jarvis/scripts/lib/watch.py,
 # skills/change-scope/tests/change-scope.test.sh
 # Package selection and PATH are exercised through the production guard and
@@ -17,7 +17,7 @@ mkdir -p "$TMP/released" "$TMP/main" "$R/skills/quiet/tests" "$R/skills/nonconsu
 # The leg asks the real CI owner which suites a Linux shard gives a kendex;
 # guard-world's neutral stub answers none for every suite.
 cp "$REPO/tools/ci-job-set" "$REPO/tools/macos-test-contracts" "$REPO/tools/macos-test-contracts.json" "$R/tools/"
-for package in deep-research github commit-guards slack bot-instructions; do
+for package in deep-research github commit-guards slack github-repository-settings; do
   cp -R "$REPO/skills/$package" "$R/skills/$package"
 done
 printf '#!/bin/sh\nkendex --version >/dev/null\n' > "$R/skills/demo/scripts/demo.sh"
@@ -170,9 +170,9 @@ package|deep-research|0:
 package|github|0:
 package|commit-guards|0:
 package|slack|0:
-package|bot-instructions|0:
+package|github-repository-settings|0:
 empty|skills/slack/scripts/lib/__init__.py|0:
-empty|skills/bot-instructions/scripts/lib/__init__.py|0:
+empty|skills/github-repository-settings/scripts/lib/__init__.py|0:
 prose||0:
 prose|https://github.com/vanillagreencom/kendex/blob/main/skills/commit-guards/DEVELOPMENT.md#the-pre-push-lane|0:
 prose|echo "a title (kendex#537)"|0:

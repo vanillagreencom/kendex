@@ -23,7 +23,6 @@ repo-effects:
   companions:
     - "doc-limits"
     - "preflight"
-    - "bot-instructions"
     - "github-repository-settings"
   notes:
     - "Pre-commit skips a missing companion silently. Preflight is skipped on a first commit. A companion installed with its script missing or not executable is named unrun and blocks nothing, except the selected github-repository-settings owner, which blocks with exit 2. The selected review-file check's `unconfigured` record with its `renders=none` attestation at exit 0 or the older exit 2 is named not adopted and blocks nothing; every other companion or guard failure blocks the commit, a stale review-file render included."

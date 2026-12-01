@@ -1595,7 +1595,7 @@ mod tests {
     #[cfg(unix)]
     const PACKAGE_LAUNCHER: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../skills/bot-instructions/scripts/bot-instructions"
+        "/../../skills/github-repository-settings/scripts/bot-instructions"
     );
 
     /// A bot-instructions package whose render owns the Copilot file while

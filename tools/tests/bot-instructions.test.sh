@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Inputs: skills/github-repository-settings/scripts/, skills/github-repository-settings/SKILL.md,
+# skills/github-repository-settings/schemas/renders.md, skills/github-repository-settings/schemas/repo-toml.md,
+# skills/github-repository-settings/tests/lib/, skills/github-repository-settings/tests/fixtures/,
+# .github/workflows/skill-tests.yml.
 # The CI command runs the CANDIDATE's checker on the candidate spec and
 # rejects stale generated files. This repository is the package's source, so
 # a change to the renderer or the derivation is judged by itself; the trusted
@@ -6,13 +10,13 @@
 # construction on every such change.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-source "$REPO/skills/bot-instructions/tests/lib/harness.sh"
+source "$REPO/skills/github-repository-settings/tests/lib/harness.sh"
 
 candidate="$(bi_new_repo candidate)" || exit 1
-spec="$candidate/skills/bot-instructions"
+spec="$candidate/skills/github-repository-settings"
 mkdir -p "$spec/schemas" || exit 1
-cp "$BI_ROOT/skills/bot-instructions/SKILL.md" "$spec/SKILL.md" || exit 1
-cp "$BI_ROOT/skills/bot-instructions/schemas/renders.md" "$spec/schemas/renders.md" || exit 1
+cp "$BI_ROOT/skills/github-repository-settings/SKILL.md" "$spec/SKILL.md" || exit 1
+cp "$BI_ROOT/skills/github-repository-settings/schemas/renders.md" "$spec/schemas/renders.md" || exit 1
 bi_must_adopt --repo "$candidate" --spec "$spec" || exit 1
 bi_must render --repo "$candidate" --spec "$spec" || exit 1
 bi_commit "$candidate"
@@ -40,7 +44,7 @@ output="$(cd "$runner" && bash -c "$command" 2>&1)" && status=0 || status=$?
 # stale one is refused, so the wiring judges what it reads. The whole package,
 # as an install copies it, since the running copy reads its own schemas.
 rm -rf -- "${spec:?}/scripts"
-python3 - "$BI_ROOT/skills/bot-instructions" "$spec" <<'PY' || exit 1
+python3 - "$BI_ROOT/skills/github-repository-settings" "$spec" <<'PY' || exit 1
 import shutil, sys
 shutil.copytree(sys.argv[1], sys.argv[2], dirs_exist_ok=True,
                 ignore=shutil.ignore_patterns('tests', '__pycache__', '*.pyc'))

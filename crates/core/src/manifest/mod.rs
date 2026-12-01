@@ -403,8 +403,8 @@ pub struct Manifest {
     /// updates. Keyed like `[skill-instructions]`, `all` and `*` included.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub command_instructions: BTreeMap<String, String>,
-    /// Review-bot configuration. The bot-instructions package owns its schema;
-    /// core retains TOML types through manifest and app reads and writes.
+    /// Review-bot configuration owned by github-repository-settings. Core retains
+    /// the TOML types used by the manifest and app.
     #[serde(default, skip_serializing_if = "file::is_default")]
     pub bot_instructions: BotInstructions,
     /// `[agent-frontmatter.<harness>.<agent>]`.

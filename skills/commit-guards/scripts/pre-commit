@@ -38,7 +38,7 @@ usage() {
 usage: pre-commit
 
 Runs the staged-scope guard chain: doc-limits, preflight and one review-file
-check (github-repository-settings when installed, except bot-instructions
+check (github-repository-settings when installed, except legacy bot-instructions
 where kendex set bot-instructions up here or in the main checkout and not
 github-repository-settings; otherwise bot-instructions;
 each resolved from the committing work tree first, then from the

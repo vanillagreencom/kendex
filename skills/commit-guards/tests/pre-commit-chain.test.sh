@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Inputs: skills/github-repository-settings/scripts/, skills/github-repository-settings/SKILL.md,
+# skills/github-repository-settings/schemas/renders.md.
 # Pins for scripts/pre-commit, the chain as the installed shim runs it:
 # which copy of each sibling gate runs (the committing work tree's first,
 # then the install's own, which may sit in another checkout since linked
@@ -269,7 +271,7 @@ echo "=== a bot-instructions install the manifest never configured blocks nothin
 # test stages AGENTS.md and the manifest.
 bot_real() { # MANIFEST
   mkdir -p "$R/.agents/skills"
-  cp -R "$SKILL_DIR/../bot-instructions" "$R/.agents/skills/bot-instructions"
+  cp -R "$SKILL_DIR/../github-repository-settings" "$R/.agents/skills/bot-instructions"
   rm -rf -- "${R:?}/.agents/skills/bot-instructions/tests"
   git -C "$R" add -A && git -C "$R" commit -qm 'chore: install bot-instructions'
   printf '# fixture\n\n## Code Review Rules\n\nx\n' >"$R/AGENTS.md"

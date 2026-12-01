@@ -149,7 +149,7 @@ YAML
           REPOSITORY: ${{ github.repository }}
         run: gh repo clone "$REPOSITORY" "$RUNNER_TEMP/bot-policy" -- --depth 1 --single-branch --branch "$DEFAULT_BRANCH"
       - env:
-          PACKAGE: .agents/skills/bot-instructions
+          PACKAGE: .agents/skills/github-repository-settings
         run: |
           if diff -r "$RUNNER_TEMP/bot-policy/$PACKAGE" "$PACKAGE" > /dev/null; then
             checker="$RUNNER_TEMP/bot-policy/$PACKAGE"

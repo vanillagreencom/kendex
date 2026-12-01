@@ -124,13 +124,73 @@ const SELECTIONS: &[Selection] = &[
     },
 ];
 
+#[test]
+#[allow(clippy::unwrap_used)]
+fn trusted_verification_reads_the_selected_owner_and_keeps_the_legacy_route() {
+    for row in SELECTIONS {
+        let fixture = selected_fixture(*row);
+        let trusted = fixture.root.parent().unwrap().join("trusted");
+        let scripts = trusted.join("scripts");
+        fs::create_dir(&trusted).unwrap();
+        fs::create_dir(&scripts).unwrap();
+        let raw = scripts.join("bot-instructions");
+        let wrapper = scripts.join("github-repository-settings");
+        for (path, route) in [(&raw, "raw"), (&wrapper, "wrapper")] {
+            // Use the captured declaration to identify the compared owner.
+            fs::write(
+                path,
+                format!(
+                    "#!/bin/sh\n[ \"$4\" = --spec ] || exit 2\ncase \"$5\" in \"$3\"/*) exit 2;; esac\n[ ! -e \"$5/scripts\" ] || exit 2\nname=$(sed -n 's/^name: //p' \"$5/SKILL.md\") || exit 2\nprintf '{{\"version\":1,\"paths\":[\"%s-{route}.md\"]}}\\n' \"$name\"\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let Some(Verification::Compared(positions)) =
+            bot_instructions::verify(&fixture.env, &fixture.scope, &trusted).unwrap()
+        else {
+            panic!("the selected owner was not compared");
+        };
+        let route = if row.selected == OLD {
+            "raw"
+        } else {
+            "wrapper"
+        };
+        assert_eq!(positions.len(), 1);
+        assert_eq!(
+            positions[0].path,
+            fixture.root.join(format!("{}-{route}.md", row.selected))
+        );
+
+        fs::remove_file(wrapper).unwrap();
+        let positions = bot_instructions::verify(&fixture.env, &fixture.scope, &trusted).unwrap();
+        if row.old {
+            let Some(Verification::Compared(positions)) = positions else {
+                panic!("the legacy owner was not compared");
+            };
+            assert_eq!(positions.len(), 1);
+            assert_eq!(
+                positions[0].path,
+                fixture.root.join(format!("{OLD}-raw.md"))
+            );
+        } else {
+            assert_eq!(positions, None);
+        }
+        fs::remove_file(&raw).unwrap();
+        assert!(matches!(
+            bot_instructions::verify(&fixture.env, &fixture.scope, &trusted),
+            Err(kendex_core::error::CoreError::Io { path, .. }) if path == raw
+        ));
+        assert!(!fixture.root.join("calls").exists());
+    }
+}
+
 #[allow(clippy::unwrap_used)]
 fn selected_fixture(row: Selection) -> Fixture {
-    let fixture = fixture_with_arming("[install]\nharnesses = [\"codex\"]\n", false);
+    let fixture = blank_fixture("[install]\nharnesses = [\"codex\"]\n");
     if row.old {
         install(&fixture, OLD, true);
-    } else {
-        fs::remove_dir_all(fixture.root.join(CODEX_PACKAGE)).unwrap();
     }
     if row.new {
         let reason = match row.dependency_only {
