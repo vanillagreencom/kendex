@@ -384,7 +384,9 @@ The members' rules, in the table's order:
 - `mail_root`: the lane's worktree as its host sees it.
 - A launch over an existing record clears `mail_root_confirmed` and sets `mail_root` to the request's checkout during preparation.
 - A confirmed launch with a provider-backed mailbox sets `mail_root_confirmed` to `true` when its outcome names a root. Without confirmation, a root matching `checkout` is pending.
-- A failed launch sets `mail_root` to `null` only where it writes `unstarted`. Every other failed launch keeps the pending root.
+- A failed launch sets `mail_root` to `null` only where it writes `unstarted`.
+- A failed relaunch on the host that confirmed the record's root gives back that root and `mail_root_confirmed`, unless its start answered `item-unknown` or a close settled it after a held step.
+- Every other failed launch keeps the pending root.
 - `checkout`: the checkout a hosted lane launched from.
 - `checkout_common`: the canonical common git folder admission read from the checkout at `mail_root`.
 - `checkout_common`: a launch writes it on a new record or a changed `mail_root`; a relaunch over the same `mail_root` keeps it.
