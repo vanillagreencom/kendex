@@ -191,6 +191,9 @@ jobs:
       skipped_suites_macos: ${{ steps.select.outputs.skipped_suites_macos }}
       rust_targets: ${{ steps.select.outputs.rust_targets }}
       runtime_publish: ${{ steps.select.outputs.runtime_publish }}
+      runtime_shards_linux: ${{ steps.fallback.outputs.runtime_shards_linux }}
+      runtime_shards_macos: ${{ steps.fallback.outputs.runtime_shards_macos }}
+      runtime_handoff: ${{ steps.select.outcome == 'success' && steps.select.outputs.runtime_handoff || steps.fallback.outputs.runtime_handoff }}
       # The jobs every gated job's `if:` reads its own id in: the selection
       # where it was made, else the event's whole job set the fallback step
       # wrote first. GitHub evaluates a job's outputs after its steps
@@ -466,6 +469,150 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: skills/commit-guards/scripts/changelog-entries --base "$BASE"
 
+  # Each shell matrix waits on its own OS producer. D026 permits the
+  # build-only macOS job for the existing native roster. rust-cache keys its
+  # entries on build inputs and the Rust toolchain and host. On Linux a
+  # cache miss can reuse a published executable with the matching source
+  # key, verified provenance and checksum, and a successful version probe.
+  package-runtimes-linux:
+    name: Package runtimes (Linux)
+    needs: changes
+    if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'package-runtimes-linux') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: &package-runtime-permissions
+      contents: read
+      actions: read
+    steps: &package-runtime-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            skills/agent-runtime/runtime
+            skills/orch/runtime
+          cache-targets: false
+          cache-directories: ${{ runner.temp }}/agent-runtime/bin
+          shared-key: package-runtimes-${{ runner.os }}-${{ hashFiles('skills/agent-runtime/runtime/Cargo.toml', 'skills/agent-runtime/runtime/Cargo.lock', 'skills/agent-runtime/runtime/src/**', 'skills/orch/runtime/Cargo.toml', 'skills/orch/runtime/Cargo.lock', 'skills/orch/runtime/src/**', 'skills/agent-runtime/scripts/setup', 'skills/agent-runtime/scripts/lib/key.sh', 'skills/orch/scripts/setup') }}
+          save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+      - name: Restore published package runtimes
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: &runtime-fetch |
+          set -euo pipefail
+          . skills/agent-runtime/scripts/lib/key.sh
+          for package in agent-runtime orch; do
+            key="$(agent_runtime_key "skills/$package/runtime")"
+            name="${package%-runtime}-runtime"
+            binary="$RUNNER_TEMP/agent-runtime/bin/$name-$key"
+            [ -x "$binary" ] || agent_runtime_fetch "$binary" || :
+          done
+      - name: the package runtimes, built
+        run: &runtime-setup |
+          set -euo pipefail
+          cache="$RUNNER_TEMP/agent-runtime"
+          echo "AGENT_RUNTIME_CACHE=$cache" >>"$GITHUB_ENV"
+          AGENT_RUNTIME_CACHE="$cache" skills/orch/scripts/setup
+
+      # A merge group publishes each package runtime build its head has no
+      # artifact for, tools/ci-job-set's runtime_publish, from the Linux producer,
+      # so every key is published before main moves to the head. The leg is
+      # one `CI` holds: a missing binary or a failed upload fails it and
+      # ejects the group. A main push publishes a key still owed: a commit
+      # that reached main without a merge group, such as an owner repair
+      # under D029, an artifact that expired after the group read it, or a
+      # listing or run record the push could not read. `<name>-<key>` holds
+      # the binary under that name and its sha256 beside it as
+      # `<name>-<key>.sha256`, the key lib/key.sh gives. A lane-host
+      # provider in another repository of this organization (Fleet) fetches
+      # these by name to fill a shared runtime cache. It counts only an
+      # unexpired artifact whose run record, read at actions/runs/<id>, has
+      # head_repository.id equal to repository.id, path
+      # .github/workflows/skill-tests.yml, and event push with head_branch
+      # main or event merge_group with a head_branch under
+      # gh-readonly-queue/main/, the filter runtime_publish applies as
+      # PUBLISHED_RUN: a pull-request run whose head branch is named main
+      # runs code no review accepted, a fork's pull-request run can upload
+      # any name, and the bundled sha256 checks the transfer, not who made
+      # the artifact. A change to the name, the files, the filter or the
+      # leg's events is told to its overseer before it lands.
+      # They publish before the suites, so a suite's failure keeps no build
+      # from the machines that run main.
+      - name: the runtime builds main has no artifact for, staged
+        id: runtime-publish
+        if: runner.os == 'Linux' && (github.event_name == 'merge_group' || github.event_name == 'push') && needs.changes.result == 'success' && needs.changes.outputs.runtime_publish != '[]'
+        env:
+          PUBLISH: ${{ needs.changes.outputs.runtime_publish }}
+        run: |
+          set -euo pipefail
+          rows="$(jq -er '.[] | "\(.name) \(.key)"' <<<"$PUBLISH")"
+          while read -r name key; do
+            binary="$AGENT_RUNTIME_CACHE/bin/$name-$key"
+            [ -x "$binary" ] || { echo "runtime-publish: binary-missing name=$name key=$key path=$binary" >&2; exit 1; }
+            out="$RUNNER_TEMP/runtime-publish/$name"
+            mkdir -p "$out"
+            cp "$binary" "$out/$name-$key"
+            (cd "$out" && sha256sum "$name-$key" >"$name-$key.sha256")
+            echo "$name=$key" >>"$GITHUB_OUTPUT"
+            echo "runtime-publish: name=$name key=$key sha256=$(cut -d' ' -f1 "$out/$name-$key.sha256")"
+          done <<<"$rows"
+      - name: agent-runtime, published under its key
+        if: steps.runtime-publish.outputs.agent-runtime != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-runtime-${{ steps.runtime-publish.outputs.agent-runtime }}
+          path: ${{ runner.temp }}/runtime-publish/agent-runtime
+          if-no-files-found: error
+          overwrite: true
+      - name: orch-runtime, published under its key
+        if: steps.runtime-publish.outputs.orch-runtime != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: orch-runtime-${{ steps.runtime-publish.outputs.orch-runtime }}
+          path: ${{ runner.temp }}/runtime-publish/orch-runtime
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Archive the package runtimes for this run
+        id: runtime-archive
+        if: contains(fromJSON(needs.changes.outputs.runtime_handoff || '[]'), runner.os)
+        run: |
+          set -euo pipefail
+          refuse() { printf 'package-runtimes: %s\n' "$*" >&2; exit 1; }
+          . skills/agent-runtime/scripts/lib/key.sh
+          binaries=()
+          for package in agent-runtime orch; do
+            key="$(agent_runtime_key "skills/$package/runtime")"
+            name="${package%-runtime}-runtime"
+            binaries+=("$name-$key")
+          done
+          tar -czf "$RUNNER_TEMP/shell-package-runtimes.tar.gz" -C "$AGENT_RUNTIME_CACHE/bin" "${binaries[@]}"
+      # A consumer-only rerun keeps the producer's artifact. Rerunning the
+      # producer replaces the same name so the dependents see its new upload.
+      - name: Upload the package runtimes for this run
+        if: steps.runtime-archive.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shell-package-runtimes-${{ runner.os }}
+          path: ${{ runner.temp }}/shell-package-runtimes.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  package-runtimes-macos:
+    name: Package runtimes (macOS)
+    needs: changes
+    if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'package-runtimes-macos') }}
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions: *package-runtime-permissions
+    steps: *package-runtime-steps
+
   # SHARDED: the shards bound wall time at the slowest shard and give
   # suite growth per-shard headroom instead of a shared cliff. `orch` and
   # `rest` were one `shell` shard whose halves ran serially and bounded every
@@ -530,7 +677,7 @@ jobs:
   # reds on a host without it rather than skipping into a green.
   skill-suites-shard:
     name: Skill suites shard (${{ matrix.shard }}, ${{ matrix.os }})
-    needs: changes
+    needs: [changes, package-runtimes-linux]
     permissions:
       contents: read
       actions: read
@@ -572,9 +719,9 @@ jobs:
     # seam splits one suite.
     # Slack retains the budget of the rest shard it splits from on both OSes.
     # Jarvis keeps the ceiling and run-all deadline its suites had in `rest`.
-    # `orch-rest` builds kendex and the two package runtimes: it takes the 30-minute ceiling until the first
-    # merge group that runs the orch legs records each leg's per-suite seconds and
-    # step times here, the measurement every orch budget is owed.
+    # `orch-rest` builds kendex on Linux and installs the shared runtimes
+    # on each OS. Keep its 30-minute Linux ceiling until a merge group
+    # records each orch leg's per-suite seconds and step times.
     # The longest macOS leg took 948 s in dispatch run 45537351959. The
     # historical high of 1,679 s in merge-group run 44718539691 sets the
     # ceiling with 25% headroom, rounded up to a minute.
@@ -588,6 +735,7 @@ jobs:
     # ORCH_REQUIRE_KENDEX does the same for tier-model-fixture.sh, whose rows
     # ask a real kendex tier-model and which the `orch-rest` shard runs.
     env: &skill-suite-env
+      RUNTIME_SHARD: ${{ contains(fromJSON((matrix.os == 'macos-latest' && needs.changes.outputs.runtime_shards_macos || needs.changes.outputs.runtime_shards_linux) || '[]'), matrix.shard) }}
       # REVISIT(D026): one profile serves every real macOS battery invocation.
       RUN_ALL_NATIVE_CONTRACTS: ${{ matrix.os == 'macos-latest' && format('{0}/tools/macos-test-contracts', github.workspace) || '' }}
       RUN_ALL_REVIEW_SECS: ${{ matrix.os == 'macos-latest' && '600' || '300' }}
@@ -622,13 +770,13 @@ jobs:
 
       # What this runner image gives a lane's confinement, `bwrap` on Linux
       # and `sandbox-exec` on macOS, one `confine-read: key=value` line per
-      # fact, on the legs whose suites run the package runtimes: the build
-      # step's own `if:`. The trial is the lane line's head with no grant. It
+      # fact, on the legs whose suites exercise confinement. The trial is
+      # the lane line's head with no grant. It
       # installs nothing, changes no setting and never fails the leg.
       # cargo-linux runs the same name and text, through the anchors; its
       # matrix has no `shard`, so the `if:` stays here.
       - name: &confine-read-name Read what the runner gives the lane confinement
-        if: matrix.shard == 'orch-state' || matrix.shard == 'orch-rest' || matrix.shard == 'guards-hooks' || matrix.shard == 'guards-hooks-tail' || matrix.shard == 'guards-tools' || matrix.shard == 'rest' || matrix.shard == 'jarvis' || (matrix.shard == 'mailbox' && runner.os == 'Linux') || matrix.shard == 'slack' || matrix.shard == 'worktree' || matrix.shard == 'worktree-restack'
+        if: env.RUNTIME_SHARD == 'true' && matrix.shard != 'node' && matrix.shard != 'linear' && matrix.shard != 'linear-controls'
         continue-on-error: true
         timeout-minutes: 1
         run: &confine-read |
@@ -808,17 +956,12 @@ jobs:
           diff <(printf '%s\n' "$declared") <(printf '%s\n' "$used") || { echo "shard names disagree: '<' the matrix declares and no step names; '>' a step names and the matrix does not run"; exit 1; }
           printf '%s\n' "$declared" | grep -qxF "$SHARD" || { echo "this leg's shard '$SHARD' is not in the matrix"; exit 1; }
 
-      # The rest, refresh, jarvis and orch-rest consumers need this
-      # checkout's kendex: tools/ci-job-set's CHECKOUT_KENDEX_SHARDS. macOS
-      # retains the binary-dependent skips. The orch-state, orch-rest,
-      # guards-hooks, guards-hooks-tail, guards-tools, rest, jarvis, slack,
-      # worktree, worktree-restack and node legs build the package runtimes
-      # on both runners. Mailbox, linear and linear-controls build them on
-      # Linux.
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable; upstream has no vX.Y.Z release
+      # Checkout-build legs need a compiler even when their package
+      # runtimes already come from the producer.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
         with:
           toolchain: stable
-        if: ((matrix.shard == 'rest' || matrix.shard == 'refresh' || matrix.shard == 'orch-rest' || matrix.shard == 'mailbox') && runner.os == 'Linux') || matrix.shard == 'orch-state' || matrix.shard == 'orch-rest' || matrix.shard == 'guards-hooks' || matrix.shard == 'guards-hooks-tail' || matrix.shard == 'guards-tools' || matrix.shard == 'rest' || matrix.shard == 'jarvis' || matrix.shard == 'slack' || matrix.shard == 'worktree' || matrix.shard == 'worktree-restack' || matrix.shard == 'node' || (matrix.shard == 'linear' && runner.os == 'Linux') || matrix.shard == 'linear-controls'
+        if: (matrix.shard == 'rest' || matrix.shard == 'refresh' || matrix.shard == 'orch-rest' || matrix.shard == 'jarvis') && runner.os == 'Linux'
       # The keychain store links dbus, as every cargo job below installs.
       # Cache the whole apt download set for the runner image, including
       # libsystemd-dev where the image's libdbus development package needs it.
@@ -884,135 +1027,29 @@ jobs:
           installed="$(PATH="$HOME/.local/bin:$PATH" kendex --version)"
           echo "installed: $installed"
 
-      # The orch suites and the hook's run orch-runtime, whose wrapper
-      # builds at its first call where no build matches the checkout's
-      # sources, and so do the Linux-only lane-mail.sh, lane-mail-compact.sh
-      # and lane-mail-session.sh of `mailbox`, room-check.test.sh of `rest`'s
-      # second-opinion battery, and Jarvis's presence (the hook's world),
-      # forward, owner-unanswered and watch-loop (`lane-mail compact`) suites:
-      # in `jarvis` on Linux and in `rest` on macOS, save watch-loop, which
-      # the macOS `orch-state` leg runs. Slack's mailbox-read and
-      # notice suites run `lane-mail compact` too. `guards-tools` runs
-      # tools/tests/guard-selection.test.sh and validation-routing.test.sh
-      # (`orch-runtime validate entry`) on both runners and, on macOS,
-      # Jarvis's succession suite, whose `SessionContract` rows run it too.
-      # The worktree suites' reuse and restack rows read `orch-runtime
-      # validate entry --live`, in `worktree` and `worktree-restack`. The
-      # pi-hooks lane wake suite of `node` runs the lane-mail hooks kendex
-      # renders for Pi, whose judge is `orch-runtime turn-end`. Linear's
-      # Linux-only issues-create-launch-read suite creates through
-      # `orch-runtime tier --filing`, in `linear`, and so does that suite's
-      # must-fail control in `linear-controls`, through the orch the staged
-      # copy links beside it.
-      # These legs build both package runtimes ahead of their suites into one
-      # cache that every later step reads through AGENT_RUNTIME_CACHE,
-      # whatever HOME a suite sets: without it each suite's first call would
-      # build in the foreground, inside the suite's own time and cache.
-      # scripts/setup places each binary at bin/<name>-<key> there, its key
-      # the runtime trees' Cargo.toml, Cargo.lock and src/ (lib/key.sh), and
-      # builds nothing where that binary stands. One entry per runner holds
-      # bin/, keyed on those inputs and the set-up scripts: a leg whose inputs
-      # match a saved entry restores the placed binaries and compiles nothing,
-      # and one whose inputs changed finds no entry and builds as before. The
-      # keyed build folders are left out: a changed key builds in a new empty
-      # folder, and a placed binary is never rebuilt. The cold build measured
-      # 46 s for agent-runtime on macOS (run 43100964025); orch-runtime's is
-      # unmeasured.
-      # The input hash sits in `shared-key`, with no `key`: rust-cache reads
-      # `key` only where `shared-key` is unset (src/config.ts at the pinned
-      # commit), so a `key` beside it would leave one entry that a changed
-      # input still hits exactly and never replaces.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: matrix.shard == 'orch-state' || matrix.shard == 'orch-rest' || matrix.shard == 'guards-hooks' || matrix.shard == 'guards-hooks-tail' || matrix.shard == 'guards-tools' || matrix.shard == 'rest' || matrix.shard == 'jarvis' || (matrix.shard == 'mailbox' && runner.os == 'Linux') || matrix.shard == 'slack' || matrix.shard == 'worktree' || matrix.shard == 'worktree-restack' || matrix.shard == 'node' || (matrix.shard == 'linear' && runner.os == 'Linux') || matrix.shard == 'linear-controls'
+      # Shell legs use the same-run build. An archive preserves
+      # executable permissions that the artifact ZIP does not preserve.
+      - name: Download the package runtimes
+        if: env.RUNTIME_SHARD == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          workspaces: |
-            skills/agent-runtime/runtime
-            skills/orch/runtime
-          cache-targets: false
-          cache-directories: ${{ runner.temp }}/agent-runtime/bin
-          shared-key: package-runtimes-${{ runner.os }}-${{ hashFiles('skills/agent-runtime/runtime/Cargo.toml', 'skills/agent-runtime/runtime/Cargo.lock', 'skills/agent-runtime/runtime/src/**', 'skills/orch/runtime/Cargo.toml', 'skills/orch/runtime/Cargo.lock', 'skills/orch/runtime/src/**', 'skills/agent-runtime/scripts/setup', 'skills/agent-runtime/scripts/lib/key.sh', 'skills/orch/scripts/setup') }}
-          save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
-      # Try verified published builds before setup to avoid compiling on a
-      # bin-cache miss. Scope the Actions token to the fetch step.
-      - name: Restore published package runtimes
-        if: (matrix.shard == 'orch-rest' || matrix.shard == 'linear-controls') && runner.os == 'Linux'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: &runtime-fetch |
+          name: shell-package-runtimes-${{ runner.os }}
+          path: ${{ runner.temp }}
+      - name: Install the package runtimes for the shard
+        if: env.RUNTIME_SHARD == 'true'
+        run: |
           set -euo pipefail
+          cache="$RUNNER_TEMP/agent-runtime"
+          mkdir -p "$cache/bin"
+          tar -xzf "$RUNNER_TEMP/shell-package-runtimes.tar.gz" -C "$cache/bin"
+          refuse() { printf 'package-runtimes: %s\n' "$*" >&2; exit 1; }
           . skills/agent-runtime/scripts/lib/key.sh
           for package in agent-runtime orch; do
             key="$(agent_runtime_key "skills/$package/runtime")"
             name="${package%-runtime}-runtime"
-            binary="$RUNNER_TEMP/agent-runtime/bin/$name-$key"
-            [ -x "$binary" ] || agent_runtime_fetch "$binary" || :
+            [ -x "$cache/bin/$name-$key" ] || refuse "binary-missing name=$name key=$key"
           done
-      - name: the package runtimes, built
-        if: matrix.shard == 'orch-state' || matrix.shard == 'orch-rest' || matrix.shard == 'guards-hooks' || matrix.shard == 'guards-hooks-tail' || matrix.shard == 'guards-tools' || matrix.shard == 'rest' || matrix.shard == 'jarvis' || (matrix.shard == 'mailbox' && runner.os == 'Linux') || matrix.shard == 'slack' || matrix.shard == 'worktree' || matrix.shard == 'worktree-restack' || matrix.shard == 'node' || (matrix.shard == 'linear' && runner.os == 'Linux') || matrix.shard == 'linear-controls'
-        run: &runtime-setup |
-          set -euo pipefail
-          cache="$RUNNER_TEMP/agent-runtime"
           echo "AGENT_RUNTIME_CACHE=$cache" >>"$GITHUB_ENV"
-          AGENT_RUNTIME_CACHE="$cache" skills/orch/scripts/setup
-
-      # A merge group publishes each package runtime build its head has no
-      # artifact for, tools/ci-job-set's runtime_publish, from this one leg,
-      # so every key is published before main moves to the head. The leg is
-      # one `CI` holds: a missing binary or a failed upload fails it and
-      # ejects the group. A main push publishes a key still owed: a commit
-      # that reached main without a merge group, such as an owner repair
-      # under D029, an artifact that expired after the group read it, or a
-      # listing or run record the push could not read. `<name>-<key>` holds
-      # the binary under that name and its sha256 beside it as
-      # `<name>-<key>.sha256`, the key lib/key.sh gives. A lane-host
-      # provider in another repository of this organization (Fleet) fetches
-      # these by name to fill a shared runtime cache. It counts only an
-      # unexpired artifact whose run record, read at actions/runs/<id>, has
-      # head_repository.id equal to repository.id, path
-      # .github/workflows/skill-tests.yml, and event push with head_branch
-      # main or event merge_group with a head_branch under
-      # gh-readonly-queue/main/, the filter runtime_publish applies as
-      # PUBLISHED_RUN: a pull-request run whose head branch is named main
-      # runs code no review accepted, a fork's pull-request run can upload
-      # any name, and the bundled sha256 checks the transfer, not who made
-      # the artifact. A change to the name, the files, the filter or the
-      # leg's events is told to its overseer before it lands.
-      # They publish before the suites, so a suite's failure keeps no build
-      # from the machines that run main.
-      - name: the runtime builds main has no artifact for, staged
-        id: runtime-publish
-        if: matrix.shard == 'orch-state' && runner.os == 'Linux' && (github.event_name == 'merge_group' || github.event_name == 'push') && needs.changes.result == 'success' && needs.changes.outputs.runtime_publish != '[]'
-        env:
-          PUBLISH: ${{ needs.changes.outputs.runtime_publish }}
-        run: |
-          set -euo pipefail
-          rows="$(jq -er '.[] | "\(.name) \(.key)"' <<<"$PUBLISH")"
-          while read -r name key; do
-            binary="$AGENT_RUNTIME_CACHE/bin/$name-$key"
-            [ -x "$binary" ] || { echo "runtime-publish: binary-missing name=$name key=$key path=$binary" >&2; exit 1; }
-            out="$RUNNER_TEMP/runtime-publish/$name"
-            mkdir -p "$out"
-            cp "$binary" "$out/$name-$key"
-            (cd "$out" && sha256sum "$name-$key" >"$name-$key.sha256")
-            echo "$name=$key" >>"$GITHUB_OUTPUT"
-            echo "runtime-publish: name=$name key=$key sha256=$(cut -d' ' -f1 "$out/$name-$key.sha256")"
-          done <<<"$rows"
-      - name: agent-runtime, published under its key
-        if: steps.runtime-publish.outputs.agent-runtime != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: agent-runtime-${{ steps.runtime-publish.outputs.agent-runtime }}
-          path: ${{ runner.temp }}/runtime-publish/agent-runtime
-          if-no-files-found: error
-          overwrite: true
-      - name: orch-runtime, published under its key
-        if: steps.runtime-publish.outputs.orch-runtime != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: orch-runtime-${{ steps.runtime-publish.outputs.orch-runtime }}
-          path: ${{ runner.temp }}/runtime-publish/orch-runtime
-          if-no-files-found: error
-          overwrite: true
 
       # ---- shard: review-gate — the heavyweight review-gate suites alone ----
       - name: review-gate suites
@@ -2280,7 +2317,7 @@ jobs:
 
   skill-suites-macos:
     name: Skill suites shard (${{ matrix.shard }}, ${{ matrix.os }})
-    needs: changes
+    needs: [changes, package-runtimes-macos]
     if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'skill-suites-macos') }}
     strategy:
       fail-fast: false
@@ -2321,7 +2358,7 @@ jobs:
   # ejects the entry and an unselected one does not.
   skill-suites-macos-queue:
     name: Skill suites shard (${{ matrix.shard }}, ${{ matrix.os }})
-    needs: changes
+    needs: [changes, package-runtimes-macos]
     if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'skill-suites-macos-queue') }}
     strategy:
       fail-fast: false
@@ -2975,7 +3012,7 @@ jobs:
   # judges nothing.
   night-faults:
     name: Selector faults (night)
-    needs: [changes, skill-suites-shard, skill-suites-macos, runtime-tests, ui-tests, cargo-linux, cargo-macos, cargo-lint, cargo-check-windows, cargo-tests-windows, catalog, smoke]
+    needs: [changes, package-runtimes-linux, package-runtimes-macos, skill-suites-shard, skill-suites-macos, runtime-tests, ui-tests, cargo-linux, cargo-macos, cargo-lint, cargo-check-windows, cargo-tests-windows, catalog, smoke]
     if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'night-faults') }}
     runs-on: ubuntu-latest
     permissions:
@@ -2999,7 +3036,7 @@ jobs:
     name: CI
     # GitHub reads needs before any job runs, so no output can supply them;
     # tools/ci-aggregate refuses a run whose needs lack a LANES job.
-    needs: [changes, bot-instructions, skill-suites-shard, skill-suites-macos-queue, runtime-tests, ui-tests, preflight, markdown, cargo-linux, cargo-macos, cargo-lint, cargo-check-windows, cargo-tests-windows, catalog, smoke]
+    needs: [changes, bot-instructions, package-runtimes-linux, package-runtimes-macos, skill-suites-shard, skill-suites-macos-queue, runtime-tests, ui-tests, preflight, markdown, cargo-linux, cargo-macos, cargo-lint, cargo-check-windows, cargo-tests-windows, catalog, smoke]
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     timeout-minutes: 5

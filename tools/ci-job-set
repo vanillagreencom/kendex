@@ -50,10 +50,10 @@
 #                   schedule has no class selection to compare, so their
 #                   routes ignore it.
 #   --runtime-publish
-#                   on a class selection, also publish runtime_publish and
-#                   add the leg that uploads it, so the merge group that
-#                   proves a head publishes its runtime builds before main
-#                   moves. The `changes` job passes it; the suites and
+#                   on a class selection, also emit runtime_handoff and
+#                   runtime_publish and select the producer for owed builds.
+#                   The merge group that proves a head publishes those
+#                   runtime builds before main moves. The `changes` job passes it; the suites and
 #                   tools/guard, which ask for many selections over
 #                   fixtures and have no GitHub to read, do not. A push
 #                   computes runtime_publish whatever, and a schedule
@@ -177,6 +177,10 @@
 #                       shell bit is false. Merge groups run these on macOS,
 #                       a main push the selected macOS shards its group left
 #                       unproved. A selected night uses its fixed full matrix.
+#   runtime_handoff     the runner OSes that need a same-run bundle. Full
+#                       fallback and selected nights name both OSes. A push
+#                       or class selection under --runtime-publish lists the
+#                       OSes with at least one selected runtime-consuming shard.
 #   runtime_publish     a push's, and a class selection's under
 #                       --runtime-publish: the JSON list of `{name, key}` for
 #                       each package runtime whose build at the head has no
@@ -184,9 +188,8 @@
 #                       PUBLISHED_RUN admits, the key skills/agent-runtime's
 #                       lib/key.sh gives. A listing or run record that cannot
 #                       be read proves no publication. Where the list is not
-#                       empty, the `shards=` list holds PUBLISH_SHARD, whose
-#                       Linux leg builds the runtimes and publishes each
-#                       listed build.
+#                       empty, the Linux runtime producer also runs to
+#                       publish the listed builds.
 #   jobs                every route's: the JSON list of the LANES jobs the
 #                       route's lines run at EVENT, in table order. The
 #                       night route derives it from `nightly`.
@@ -375,10 +378,12 @@ die() { # CAUSE MESSAGE
 # night cell. night-faults judges the night's failed checks, under THE
 # NIGHT'S FAULT REPORT below.
 # select_row writes the class's boolean cells in order, except for
-# runtime_rust, which emit derives from the final target list.
+# the runtime jobs, which emit derives from the final targets and shards.
 LANES='ui-tests|UI (vitest, tsc, biome)|ui|-|nightly|on
 bot-instructions|Bot instructions|bot_instructions|-|-|-
 skill-suites-shard|Skill suites shard (*, ubuntu-latest)|shards|shards|nightly|on
+package-runtimes-linux|Package runtimes (Linux)|package_runtimes_linux|package_runtimes_linux|nightly|on
+package-runtimes-macos|Package runtimes (macOS)|package_runtimes_macos|package_runtimes_macos|nightly|on
 runtime-tests|Runtime Rust (*)|runtime_rust|runtime_rust|nightly|on
 skill-suites-macos|-|-|-|nightly|on
 skill-suites-macos-queue|Skill suites shard (*, macos-latest)|queue_macos_shards|queue_macos_shards|-|-
@@ -443,12 +448,22 @@ if [ "${1-}" = --lanes ]; then
   printf '%s\n' "$LANES"
   exit 0
 fi
+
+# Shell shards that use the source runtimes. Export these same rosters for
+# the workflow's build and install steps, including its classifier fallback.
+RUNTIME_SHARDS_MACOS='orch-state orch-rest guards-hooks guards-hooks-tail guards-tools rest slack worktree'
+RUNTIME_SHARDS_LINUX="$RUNTIME_SHARDS_MACOS jarvis mailbox worktree-restack node linear linear-controls"
+FULL_RUNTIME_HANDOFF='["Linux","macOS"]'
+
 if [ "${1-}" = --fallback ]; then
   [ "$#" -eq 1 ] || die "unexpected-argument mode=--fallback" "--fallback takes no argument"
   [ -n "${GITHUB_OUTPUT:-}" ] || die missing-output-file \
     "GITHUB_OUTPUT is unset, so no lane could read the selection"
   fallback="$(lane_jobs "${EVENT:-}" '*')" || exit 2
-  printf '%s\n' "$fallback" >>"$GITHUB_OUTPUT"
+  rosters="$(jq -nr --arg linux "$RUNTIME_SHARDS_LINUX" --arg macos "$RUNTIME_SHARDS_MACOS" '
+    "runtime_shards_linux=\($linux | split(" ") | tojson)",
+    "runtime_shards_macos=\($macos | split(" ") | tojson)"')" || exit 2
+  printf '%s\n' "$fallback" "$rosters" "runtime_handoff=$FULL_RUNTIME_HANDOFF" >>"$GITHUB_OUTPUT"
   printf '%s\n' "$fallback" >&2
   exit 0
 fi
@@ -456,7 +471,7 @@ fi
 # select_row prints a class selection as one `name=value` word per lane: the
 # macOS shell bit, `macos`, then one per boolean lane, JOBS, then `shards=`.
 # emit() writes the step output derived from it.
-JOBS="$(printf '%s\n' "$LANES" | awk -F '|' '$3 != "-" && $3 != "on" && $3 != "shards" && $3 != "queue_macos_shards" && $3 != "runtime_rust" { print $3 }' | paste -sd ' ' -)" &&
+JOBS="$(printf '%s\n' "$LANES" | awk -F '|' '$3 !~ /^(-|on|shards|queue_macos_shards|runtime_rust|package_runtimes_linux|package_runtimes_macos)$/ { print $3 }' | paste -sd ' ' -)" &&
   [ -n "$JOBS" ] || die lanes-unread "LANES names no boolean lane"
 # The events a selection is made for; each selects the same lanes.
 EVENTS="pull_request merge_group"
@@ -509,6 +524,15 @@ fi
 # the push route's alone: a class row passes it empty and every leg reads
 # SKIPPED. The `jobs=` line LANES derives from these lines at EVENT closes
 # the selection.
+# Whether the JSON list selects any member of the space-separated roster.
+includes_shard() { # SHARDS ROSTER
+  local shard
+  for shard in $2; do
+    case "$1" in *"\"$shard\""*) return 0 ;; esac
+  done
+  return 1
+}
+
 emit() { # SHARDS QUEUE SKIPPED SKIPPED_MACOS RUST [JOB=VALUE ...]
   local shards="$1" queue="$2" skipped="$3" skipped_macos="$4" rust="$5" legs="" shell=false runtime_rust jobs_line
   shift 5
@@ -523,8 +547,24 @@ emit() { # SHARDS QUEUE SKIPPED SKIPPED_MACOS RUST [JOB=VALUE ...]
     *) die "lane-key-unread job=runtime-tests key=rust_targets value=$rust" \
       "the selection has no readable rust_targets line for runtime-tests" ;;
   esac
+  local package_runtimes_linux=false package_runtimes_macos=false handoff=""
+  if includes_shard "$shards" "$RUNTIME_SHARDS_LINUX"; then
+    package_runtimes_linux=true
+    handoff='"Linux"'
+  fi
+  if includes_shard "$queue" "$RUNTIME_SHARDS_MACOS"; then
+    package_runtimes_macos=true
+    handoff="${handoff:+$handoff,}\"macOS\""
+  fi
+  # Publication still needs the Linux build even when no shard needs to
+  # download it. The archive is owed only to the intersecting consumers.
+  [ "$RUNTIME_PUBLISH" = '[]' ] || package_runtimes_linux=true
+  if [ "$publish" = true ] || [ "$EVENT" = push ]; then
+    set -- "$@" "runtime_handoff=[$handoff]"
+  fi
   set -- "$@" "rust_targets=$rust" "runtime_rust=$runtime_rust"
-  jobs_line="$(lane_jobs "${EVENT:-}" "$(printf '%s\n' "$@")")" || exit 2
+  jobs_line="$(lane_jobs "${EVENT:-}" "$(printf '%s\n' "$@" \
+    "package_runtimes_linux=$package_runtimes_linux" "package_runtimes_macos=$package_runtimes_macos")")" || exit 2
   set -- "$@" "$jobs_line"
   printf '%s\n' "$@" >>"$GITHUB_OUTPUT"
   printf '%s\n' "$@" >&2
@@ -543,10 +583,6 @@ LISTLESS_SHARDS="guards-scans node pi-claude-bridge"
 # skills/orch/scripts/setup builds them. skill-tests.yml uploads each name
 # in a step of its own, so a runtime added here adds its step there.
 RUNTIMES="agent-runtime:skills/agent-runtime/runtime orch-runtime:skills/orch/runtime"
-# The one leg that publishes: both orch shards build the same keys, and two
-# uploads of one name in a run collide.
-PUBLISH_SHARD="orch-state"
-
 # The one test of a workflow run record whose artifacts count as main's
 # publication, with $path the workflow's path: a run of this workflow on this
 # repository's main, a push or a merge group on one of main's queue branches,
@@ -607,14 +643,6 @@ runtime_publish() {
     [ "$published" = true ] || owed="$owed,{\"name\":\"$name\",\"key\":\"$key\"}"
   done
   printf '[%s]' "${owed#,}"
-}
-
-# The Linux shard list LIST, with PUBLISH_SHARD in its roster place where a
-# runtime build is owed.
-with_publisher() { # LIST
-  [ "$RUNTIME_PUBLISH" != '[]' ] || { printf '%s' "$1"; return 0; }
-  jq -c --arg add "$PUBLISH_SHARD" --arg roster "$SHARDS" '
-    . as $list | [$roster | split(" ")[] | select(. as $s | $s == $add or ($list | index($s)))]' <<<"$1"
 }
 
 # Every universe suite with each shard whose steps run it on each runner, one
@@ -831,7 +859,6 @@ main_proof() {
       | owed("macos-latest"; $macos; $pm) as $om
       | "\($ol | tojson) \($om | tojson) \(($pl + $selected_skip | unique) | tojson) \(($pm + $selected_skip | unique) | tojson) \($rust | tojson) \($pl | length) \($pm | length) \($done | length)"')" &&
       read -r linux macos skipped skipped_macos rust linux_n macos_n targets_n <<<"$owed" && [ -n "$targets_n" ]; then
-      linux="$(with_publisher "$linux")" || die publisher-unadded "jq could not add the publishing leg"
       # The group's catalog, smoke and Windows check jobs prove this head's.
       # Smoke and the Windows check also save a compile cache no merge group
       # saves, keyed on the build inputs, so a push that moved them still
@@ -856,7 +883,6 @@ main_proof() {
   fi
   rm -rf -- "$work"
   if [ "$state" != read ]; then
-    main_linux="$(with_publisher "$main_linux")" || die publisher-unadded "jq could not add the publishing leg"
     emit "$main_linux" "$main_macos" "$main_skipped" "$main_skipped" "$main_targets" \
       "cache_compile=$main_build" "runtime_publish=$RUNTIME_PUBLISH" \
       catalog=true smoke=true cargo_windows_check=true
@@ -1892,15 +1918,6 @@ choose_shards() { # REACH CHECKOUT DOCS — set SHELL_SHARDS, SHELL_SKIPPED and 
   return 0
 }
 
-# Whether one shard of the JSON list SHARDS is one the matrix runs on macOS.
-macos_shard() { # SHARDS
-  local shard
-  for shard in $MACOS_SHARDS; do
-    case "$1" in *"\"$shard\""*) return 0 ;; esac
-  done
-  return 1
-}
-
 # One selection, printed as a word list: the lanes and shards DOCS and PATHS
 # select at EVENT. The class route refused an invalid class, DOCS_ONLY or
 # EVENT before the reads. No rule here reads EVENT, since both events select
@@ -1942,7 +1959,7 @@ select_row() { # DOCS PATHS EVENT
   choose_shards "$REACH_READ" "$checkout" "$docs" || exit 2
   shards=$SHELL_SHARDS
   skipped=$SHELL_SKIPPED
-  any_outside "$PROSE" && macos_shard "$shards" && macos=true
+  any_outside "$PROSE" && includes_shard "$shards" "$MACOS_SHARDS" && macos=true
   [ "$SHELL_FULL" = false ] || macos=true
   rust=$FULL_RUNTIME_TARGETS
   if [ "$REACH_READ" = true ] && ! any "$LANE_SOURCES"; then
@@ -2005,7 +2022,9 @@ if [ "${EVENT:-}" = schedule ]; then
     fi
   fi
   night_jobs="$(lane_jobs schedule "nightly=$nightly")" || exit 2
-  printf 'nightly=%s\n%s\n' "$nightly" "$night_jobs" >>"$GITHUB_OUTPUT"
+  handoff='[]'
+  [ "$nightly" = false ] || handoff=$FULL_RUNTIME_HANDOFF
+  printf 'nightly=%s\n%s\nruntime_handoff=%s\n' "$nightly" "$night_jobs" "$handoff" >>"$GITHUB_OUTPUT"
   exit 0
 fi
 
@@ -2018,6 +2037,7 @@ if [ "${EVENT:-}" = push ] || [ -n "$paths" ]; then
   FULL_RUNTIME_TARGETS="$(all_targets)" || die runtime-inventory-unread "the full skill-runtime roster could not be read"
 fi
 
+RUNTIME_PUBLISH='[]'
 if [ "${EVENT:-}" = push ]; then
   [[ ${PUSH_BEFORE:-} =~ ^[0-9a-f]{40}$ && ${PUSH_AFTER:-} =~ ^[0-9a-f]{40}$ ]] ||
     die push-range-unread "the push event endpoints are missing or invalid"
@@ -2128,12 +2148,11 @@ if [ "$macos_on" = true ]; then
   done
 fi
 
-# The runtime builds this head owes, and the Linux leg that publishes them,
-# added after the macOS list so no macOS leg is added with it.
+# Runtime builds this head owes select the Linux producer independently of
+# the selected shell shards.
 publish_line=""
 if [ "$publish" = true ]; then
   RUNTIME_PUBLISH="$(runtime_publish)" || exit 2
-  now_shards="$(with_publisher "$now_shards")" || die publisher-unadded "jq could not add the publishing leg"
   publish_line="runtime_publish=$RUNTIME_PUBLISH"
 fi
 

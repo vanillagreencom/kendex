@@ -615,8 +615,9 @@ sk_relay_stop
 sk_bin_reset
 
 owner_asks_rendering() {
-  local configured slash_text home_text surface rendered slash_rows home_rows reading
+  local configured fixture slash_text home_text surface rendered slash_rows home_rows reading
   configured="$CMD/owner-render"
+  fixture="$CMD/owner-fixture"
   mkdir -p "$CMD/owner-bin"
   cat > "$CMD/owner-bin/ssh" <<'EOF'
 #!/usr/bin/env bash
@@ -624,12 +625,32 @@ owner_asks_rendering() {
 exec sleep 60
 EOF
   chmod +x "$CMD/owner-bin/ssh"
+  cat > "$fixture" <<EOF
+#!/usr/bin/env bash
+# Use the relay fixture's launch directory and settings boundary for both
+# eager reads and the blocked read that the relay runs live.
+cd "${SK_RUN_FROM:-$SK_TMP/home}" || exit
+exec env -i HOME="$SK_TMP/home" LANG=C GIT_CEILING_DIRECTORIES="$GIT_CEILING_DIRECTORIES" \
+  PATH="$CMD/owner-bin:\$PATH" JARVIS_TEST_BASH="$BASH" XDG_STATE_HOME="$CMD/owner-state" \
+  python3 -B "$SK_ROOT/skills/jarvis/tests/owner_asks_test.py" --render-fixture "$ALPHA" "$CMD/owner-mode"
+EOF
+  chmod +x "$fixture"
+  # Prepare the real renderer's readings before the relay's command deadline
+  # starts. The blocked read below still runs the bounded source live.
+  "$fixture" >"$CMD/owner-default.json" || return $?
+  printf 'near-limit\n' >"$CMD/owner-mode"
+  "$fixture" >"$CMD/owner-near-limit.json" || return $?
   cat > "$configured" <<EOF
 #!/usr/bin/env bash
-export JARVIS_TEST_BASH="$BASH" XDG_STATE_HOME="$CMD/owner-state" PATH="$CMD/owner-bin:\$PATH"
-exec python3 -B "$SK_ROOT/skills/jarvis/tests/owner_asks_test.py" --render-fixture "$ALPHA" "$CMD/owner-mode"
+read -r mode < "$CMD/owner-mode" || exit 1
+case "\$mode" in
+  default|near-limit) exec cat "$CMD/owner-\$mode.json" ;;
+  blocked) exec "$fixture" ;;
+  *) exit 1 ;;
+esac
 EOF
   chmod +x "$configured"
+  printf 'default\n' >"$CMD/owner-mode"
   relay "$ALPHA" "SLACK_ASKS_COMMAND=$configured" "SLACK_HOME_COMMAND=$configured"
   slash_text="$(reply "$(slash /asks U001)")"
   slash_text="${slash_text#ephemeral|}"
@@ -698,6 +719,6 @@ EOF
   sk_relay_stop
   sk_bin_reset
 }
-owner_asks_rendering
+owner_asks_rendering || exit $?
 
 sk_summary
