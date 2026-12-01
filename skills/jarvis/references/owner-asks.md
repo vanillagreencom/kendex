@@ -62,7 +62,16 @@ A Slack reply in an already bound thread can arrive after closure. The mailbox i
 
 ## Presenting an overseer's ask
 
-Use the destination, repository root and ask ID from the original mailbox event. The command checks the destination's registry and reads any existing receipt. A new presentation requires proof that all live watches on the origin and relay home keep the reply binding. Jarvis uses the installed orch package beside it for local reads and the destination account's user-scope installation for remote reads. If either proof is unavailable, use the manual owner-ask route. An admitted presentation creates one notice for the home relay.
+Use the destination, repository root and ask ID from the original mailbox event. The command checks the destination's registry and reads any existing receipt. A new presentation requires proof that all live watches on the origin and relay home keep the reply binding. Jarvis uses the installed orch package beside it for local reads. For a remote read it runs `<cache>/bin/orch-runtime-<KEY>` in the destination account, where `<KEY>` is the build key of Jarvis's own orch runtime sources and `<cache>` is the account's agent-runtime cache. It runs no orch runtime from the inspected checkout. The runtime asks each live watch's own bound mailbox program, the program that compacts the mailbox, whether it keeps reply bindings. An admitted presentation creates one notice for the home relay.
+
+If either proof is unavailable, the result is `unavailable` and holds the presentation:
+
+- `sourceRef` names the original's row in the owner's list.
+- `missingRuntime` names the `orch-runtime-<KEY>` binary when the destination's cache lacks it. Fleet places it there.
+- Use the manual owner-ask route: send the question as an owner ask from the Jarvis home with `lane-mail ask --source-ref` set to `sourceRef`.
+- While that copy is open in the home's own mailbox, the owner's list shows the copy and leaves out the original.
+- When the owner answers the copy, record that answer on the original before resolving the copy. Run `lane-mail send --item overseer --re [ASK_ID] --sender owner --delivery-id copy:[ANSWER_ID] --file [PATH]` in the original's checkout as the destination's account, `[ANSWER_ID]` being the owner's answer on the copy. The original then leaves the owner's list as answered, and its asker closes it.
+- An unreserved original with a recommendation and a deadline does not wait for that answer: it closes on its recommendation at its deadline. KEN-6110 adds the step that reserves the original before the copy is sent.
 
 The presentation receipt carries a thread that the relay confirms or reports `delivery: unconfirmed` while the binding is unread. A second presenter sees the first presenter's receipt. Schedule `owner-asks deliver` in the consumer's home watch alongside `lane-mail owner-answers`. Replies go to the original mailbox with the Slack event's delivery ID. The pass follows a recorded origin identity across registered moves and keeps the same Slack thread. An original ask's issue link, outstanding clarification and resolution go to its bound home thread. Repeating the pass retries unconfirmed deliveries. The relay and the delivery command work with the interactive Jarvis session stopped.
 

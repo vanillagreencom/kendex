@@ -7,6 +7,7 @@ import io
 import itertools
 import json
 import os
+import shlex
 import shutil
 from pathlib import Path
 import subprocess
@@ -165,6 +166,44 @@ class OwnerAsksContract(unittest.TestCase):
                     continue
                 links = {row["what"]: row["link"] and row["link"]["url"] for row in self.page()["rows"]}
                 self.assertEqual(links, {"Mailbox question": expected, "Linked neighbour": issue})
+
+    def test_an_open_copy_in_the_home_mailbox_replaces_the_original_it_names(self):
+        def ref(*parts):
+            return json.dumps(["mailbox", *parts], separators=(",", ":"))
+
+        def ask(key, text, **fields):
+            return dict({"id": key, "text": text, "from": "overseer:kendex", "at": "2026-11-01T02:00:00Z",
+                         "projection": {"binding": {"url": "https://linear.app/example/issue/BRAD-1"}}}, **fields)
+
+        remote = "/home/overseer/dev/kendex"
+        # (original, the source_ref of a copy in the home's own mailbox or
+        # None, the same in another mailbox or None, whether the owner sees the original)
+        cases = (
+            (ask("placed", "Placed original"), ref("ssh:fixture", remote, "placed"), None, False),
+            (ask("origined", "Origined original", origin="origin-uuid"), ref("origin-uuid", "origined"), None, False),
+            (ask("inferred", "Inferred original", origin="inferred-uuid", origin_inferred=True),
+             ref("ssh:fixture", remote, "inferred"), None, False),
+            (ask("foreign", "Foreign-named original"), None, ref("ssh:fixture", remote, "foreign"), True),
+            (ask("other", "Other original"), ref("ssh:fixture", remote, "elsewhere"), None, True),
+        )
+        own, other, originals = [], [], []
+        for index, (original, home_ref, other_ref, _) in enumerate(cases):
+            originals.append(original)
+            if home_ref is not None:
+                own.append(ask(f"copy-{index}", f"Home copy {index}", source_ref=home_ref))
+            if other_ref is not None:
+                other.append(ask(f"other-{index}", f"Other copy {index}", source_ref=other_ref))
+        self.source.data = {"mailboxes": [
+            {"destination": "local", "root": str(self.home), "own": True, "asks": own, "outward": {"rows": []}},
+            {"destination": "ssh:fixture", "root": remote, "own": False, "asks": originals, "outward": {"rows": []}},
+            {"destination": "ssh:fixture", "root": "/home/overseer/dev/other", "own": False, "asks": other,
+             "outward": {"rows": []}},
+        ]}
+        shown = {row["what"] for row in self.page()["rows"]}
+        for original, home_ref, other_ref, expected in cases:
+            with self.subTest(original=original["id"]):
+                self.assertEqual(original["text"] in shown, expected)
+        self.assertLessEqual({row["text"] for row in own + other}, shown)
 
     def test_task_preview_and_identity_survive_an_origin_move(self):
         data = mailbox_projection(str(self.home))
@@ -758,8 +797,17 @@ class PublicOwnerAsks(MailWorld):
             directory = self.home / ".agents/skills" / package
             directory.symlink_to(REPO / "skills" / package, target_is_directory=True)
         self.register(self.registry, self.home)
-        self.env.update(XDG_STATE_HOME=str(self.root / "runtime"))
+        self.env.update(XDG_STATE_HOME=str(self.root / "runtime"), REMOTE_CACHE=str(self.root / "account-cache"))
         self.env.pop("PYTHONPATH", None)
+
+    def ssh(self, text):
+        """The ssh client, whose destination side TEXT runs as another account:
+        with that account's agent-runtime cache, REMOTE_CACHE, never the caller's."""
+        destination = self.root / "ssh-destination"
+        destination.write_text(text)
+        destination.chmod(0o755)
+        return self.executable("ssh", '#!/bin/sh\nexport AGENT_RUNTIME_CACHE="${REMOTE_CACHE:?}"\n'
+                               'exec ' + shlex.quote(str(destination)) + ' "$@"\n')
 
     @staticmethod
     def register(registry, *folders, state="ok", main=None):
@@ -998,7 +1046,7 @@ class PublicOwnerAsks(MailWorld):
         self.env.update(REMOTE_REGISTRY=str(remote_registry), SSH_LOG=str(log))
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
         # ssh HOST COMMAND, as watch.host_args spells it; each call is logged.
-        self.executable("ssh", '#!' + BASH + '\nset -euo pipefail\n[ "$#" = 2 ] && [ "$1" = fixture ] || exit 96\n' +
+        self.ssh('#!' + BASH + '\nset -euo pipefail\n[ "$#" = 2 ] && [ "$1" = fixture ] || exit 96\n' +
                         'printf "%s\\n" "${2:0:40}" >>"$SSH_LOG"\n' +
                         'if [ "$2" = "kendex project list --json" ]; then cat "$REMOTE_REGISTRY"; exit; fi\n' +
                         'exec ' + BASH + ' -c "$2"\n')
@@ -1098,7 +1146,7 @@ os.execvp(argv[0], argv)
         self.register(remote_registry, remote)
         self.env.update(REMOTE_REGISTRY=str(remote_registry))
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
-        self.executable("ssh", "#!" + sys.executable + "\n" + self.LOGIN_SSH)
+        self.ssh("#!" + sys.executable + "\n" + self.LOGIN_SSH)
         ask = self.mail(remote, "ask", "Remote original", "--to", "owner", "--options", "a,b", "--reserved")
         self.direct_presentation(remote, ask)
         self.tracker_api([])
@@ -1201,7 +1249,7 @@ exit 9
         registry = self.root / "presence-registry"
         registry.write_text(listing(remote))
         self.env.update(REMOTE_ROOT=str(remote), REMOTE_REGISTRY=str(registry))
-        self.executable("ssh", '#!' + BASH + '\nset -euo pipefail\ncd -- "$REMOTE_ROOT"\n' +
+        self.ssh('#!' + BASH + '\nset -euo pipefail\ncd -- "$REMOTE_ROOT"\n' +
                         'export REGISTRY="$REMOTE_REGISTRY"\nexec ' + BASH + ' -s\n')
         # The production owner keeps the fd3 payload separate from this
         # permission dialogue. Only the local live-session answer is injected.
@@ -1284,7 +1332,7 @@ sys.exit(result.returncode)
         (clone / ".env.local").write_text('LINEAR_API_KEY="destination-linear-key"\nSLACK_BOT_TOKEN="destination-slack"\n')
         stream, drop = self.root / "ssh-stream", self.root / "ssh-drop"
         self.env.update(ACCOUNT=str(account), SSH_STREAM=str(stream), SSH_DROP=str(drop), SSH_BASH=BASH)
-        self.executable("ssh", "#!" + sys.executable + "\n" + self.DROPPING_SSH)
+        self.ssh("#!" + sys.executable + "\n" + self.DROPPING_SSH)
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_CONTROL_HOST="fixture"\nJARVIS_CONTROL_USER="overseer"\n')
         writes = self.tracker_api([]).with_suffix(".writes")
         self.env["LINEAR_API_KEY_OVERRIDE"] = "main-linear-key"
@@ -1360,7 +1408,7 @@ sys.exit(result.returncode)
         # no folder, and answers nothing while HOST_DOWN exists.
         host_down = self.root / "host-down"
         self.env.update(HOST_DOWN=str(host_down))
-        self.executable("ssh", '#!' + BASH + '\n[ "$#" = 2 ] && [ "$1" = fixture ] && [ ! -e "$HOST_DOWN" ] || exit 255\n'
+        self.ssh('#!' + BASH + '\n[ "$#" = 2 ] && [ "$1" = fixture ] && [ ! -e "$HOST_DOWN" ] || exit 255\n'
                         '[ "$2" = "kendex project list --json" ] || exit 96\nprintf "[]\\n"\n')
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
 
@@ -1439,7 +1487,7 @@ sys.exit(result.returncode)
         broken.mkdir()
         self.env.update(REMOTE_REGISTRY=str(remote_registry), SSH_STREAM=str(self.root / "ssh-stream"),
                         SSH_DROP=str(self.root / "ssh-drop"), SSH_BREAK=str(broken), SSH_BASH=BASH)
-        self.executable("ssh", "#!" + sys.executable + "\n" + 'import os, sys\n'
+        self.ssh("#!" + sys.executable + "\n" + 'import os, sys\n'
                         'if sys.argv[2:] == ["kendex project list --json"]:\n'
                         '    sys.stdout.write(open(os.environ["REMOTE_REGISTRY"]).read())\n    sys.exit()\n' + self.DROPPING_SSH)
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
@@ -1462,7 +1510,7 @@ sys.exit(result.returncode)
         drop, broken = self.root / "drop", self.root / "broken"
         self.env.update(SSH_STREAM=str(self.root / "stream"), SSH_DROP=str(drop), SSH_BREAK=str(broken), SSH_BASH=BASH,
                         REMOTE_REGISTRY=str(registry))
-        self.executable("ssh", "#!" + sys.executable + "\n" + 'import os, sys\n'
+        self.ssh("#!" + sys.executable + "\n" + 'import os, sys\n'
                         'if sys.argv[2:] == ["kendex project list --json"]:\n'
                         '    sys.stdout.write(open(os.environ["REMOTE_REGISTRY"]).read())\n    sys.exit()\n' + self.DROPPING_SSH)
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
@@ -1532,34 +1580,53 @@ sys.exit(result.returncode)
         runtime.chmod(0o755)
         return stamp
 
-    def test_unproved_origin_retention_keeps_delegated_presentation_held(self):
-        origin = make_project(self.root / "remote-overseer")
-        stamp = self.untrusted_runtime(origin)
+    def remote_origin(self, name):
+        """An overseer checkout registered at the ssh:fixture destination."""
+        origin = make_project(self.root / name)
         registry = self.root / "remote-registry"
         self.register(registry, origin)
         self.env["REMOTE_REGISTRY"] = str(registry)
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
-        self.executable("ssh", '#!' + BASH + '\nset -euo pipefail\n'
+        self.ssh('#!' + BASH + '\nset -euo pipefail\n'
                         '[ "$1" = fixture ] || exit 96\n'
                         'if [ "$2" = "kendex project list --json" ]; then cat "$REMOTE_REGISTRY"; exit; fi\n'
                         'exec "$BASH" -c "$2"\n')
-        # The fixture SSH process uses the scratch account's HOME with no
-        # trusted global orch installation. The checkout's own wrapper lies.
+        return origin, registry
+
+    @staticmethod
+    def orch_runtime_key():
+        """The build key agent-runtime's key.sh gives the caller's own orch runtime sources."""
+        skills = LIB.parents[2]
+        result = subprocess.run(["bash", "-c", 'refuse() { exit 1; }; . "$1"; agent_runtime_key "$2"', "key",
+                                 str(skills / "agent-runtime/scripts/lib/key.sh"), str(skills / "orch/runtime")],
+                                capture_output=True, text=True, timeout=60, check=True)
+        return result.stdout.strip()
+
+    def test_unproved_origin_retention_keeps_delegated_presentation_held(self):
+        origin, registry = self.remote_origin("remote-overseer")
+        stamp = self.untrusted_runtime(origin)
+        # The fixture SSH process runs as the scratch account with an
+        # agent-runtime cache of its own; the caller's holds the built
+        # runtime throughout. The checkout's own wrapper lies.
         ask = self.mail(origin, "ask", "Should this safe step go ahead?", "--to", "owner",
                         "--options", "yes,no", "--recommend", "no", "--effect", "none")
         original = self.box(origin, "to-overseer")
+        source_ref = json.dumps(["mailbox", original[-1]["origin"], ask], separators=(",", ":"))
         args = ("--destination", "ssh:fixture", "--root", origin, "--id", ask)
-        runtime = self.root / ".agents/skills/orch/scripts/orch-runtime"
+        key = self.orch_runtime_key()
+        built = Path(self.env["AGENT_RUNTIME_CACHE"]) / "bin" / ("orch-runtime-" + key)
+        runtime = Path(self.env["REMOTE_CACHE"]) / "bin" / ("orch-runtime-" + key)
         runtime.parent.mkdir(parents=True)
         cause = "watch-cleanup-unproved cause=presentation-retention-incompatible"
         proof = {"ok": True, "result": {
             "inventory": "complete", "retention": "unproved",
             "watches": [{"pid": 42, "retention": "unproved", "cause": cause}],
             "causes": [f"{cause} pid=42"]}}
-        for name, output, key in (
-            ("missing install", None, ["owner-asks-retention", "exit", "127"]),
-            ("incompatible cleanup", json.dumps(proof), ["owner-asks-retention", "unproved"]),
-            ("invalid reply", "{", ["owner-asks-retention", "invalid-reply"]),
+        for name, output, failure, held in (
+            ("missing runtime", None, ["owner-asks-retention", "refusal", "runtime-absent"],
+             {"sourceRef": source_ref, "missingRuntime": "orch-runtime-" + key}),
+            ("incompatible cleanup", json.dumps(proof), ["owner-asks-retention", "unproved"], {"sourceRef": source_ref}),
+            ("invalid reply", "{", ["owner-asks-retention", "invalid-reply"], {"sourceRef": source_ref}),
         ):
             with self.subTest(name=name):
                 if output is not None:
@@ -1568,24 +1635,47 @@ sys.exit(result.returncode)
                     runtime.chmod(0o755)
                 result, receipt = self.run_cli("present", None, None, *args, "--reserved")
                 self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
-                self.assertIn("manual owner-ask route", receipt["cause"])
+                self.assertEqual({field: receipt.get(field) for field in ("sourceRef", "missingRuntime")},
+                                 dict({"missingRuntime": None}, **held))
                 records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
                            if line.startswith("jarvis-session: owner-asks-failure=")]
                 record, = records
                 self.assertEqual((record["key"], record["destination"], record["root"]),
-                                 (key, "ssh:fixture", str(origin)))
-                if output is None:
-                    self.assertIn(str(runtime), record["detail"])
+                                 (failure, "ssh:fixture", str(origin)))
                 if name == "incompatible cleanup":
                     self.assertEqual(record["causes"], [f"{cause} pid=42"])
                 self.assertEqual(self.box(origin, "to-overseer"), original)
                 self.assertEqual(self.box(self.home, "to-overseer"), [])
                 self.assertFalse(stamp.exists())
+        # The account's cache holds the build of the caller's own sources.
+        self.env["REMOTE_CACHE"] = str(self.root / "built-account-cache")
+        (self.root / "built-account-cache/bin").mkdir(parents=True)
+        (self.root / "built-account-cache/bin" / built.name).symlink_to(built)
+        result, receipt = self.run_cli("present", None, None, *args, "--reserved")
+        self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
+        notice, = self.box(self.home, "to-overseer")
+        self.assertEqual(notice["presentation"]["route"], {"destination": "ssh:fixture", "root": str(origin),
+                                                           "ask": ask, "origin": original[-1]["origin"]})
+        self.assertFalse(stamp.exists())
         self.register(registry)
         result, receipt = self.run_cli("present", None, None, *args)
         self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
         self.assertIn("not registered", receipt["cause"])
         self.assertFalse(stamp.exists())
+
+    def test_a_held_asks_copy_is_its_one_owner_list_entry(self):
+        origin, _ = self.remote_origin("held-overseer")
+        ask = self.mail(origin, "ask", "Which archive should we use?", "--to", "owner", "--options", "a,b", "--reserved")
+        result, held = self.run_cli("present", None, None, "--destination", "ssh:fixture", "--root", origin, "--id", ask)
+        self.assertEqual((result.returncode, held["kind"]), (1, "unavailable"), result.stderr)
+        result, page = self.run_cli()
+        self.assertEqual([row["what"] for row in page["rows"]], ["Which archive should we use?"], result.stderr)
+        self.mail(self.home, "ask", "Passed on: which archive should we use?", "--to", "owner",
+                  "--options", "a,b", "--reserved", "--source-ref", held["sourceRef"])
+        result, page = self.run_cli()
+        self.assertEqual([row["what"] for row in page["rows"]], ["Passed on: which archive should we use?"], result.stderr)
+        pending = self.command([LANE_MAIL, "pending", "--item", "overseer", "--to", "owner"], origin)
+        self.assertEqual((pending.returncode, json.loads(pending.stdout)["id"]), (0, ask), pending.stderr)
 
     def test_stopped_session_retains_delegated_ask_and_thread(self):
         origin = make_project(self.root / "origin")
@@ -1664,7 +1754,7 @@ sys.exit(result.returncode)
         self.register(moved_registry, origin)
         self.env["REMOTE_REGISTRY"] = str(moved_registry)
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
-        self.executable("ssh", '#!' + BASH + '\nset -euo pipefail\n'
+        self.ssh('#!' + BASH + '\nset -euo pipefail\n'
                         '[ "$1" = fixture ] || exit 96\n'
                         'if [ "$2" = "kendex project list --json" ]; then cat "$REMOTE_REGISTRY"; exit; fi\n'
                         'exec "$BASH" -c "$2"\n')
@@ -1777,7 +1867,7 @@ sys.exit(result.returncode)
         # time decides only which deadline comes first: the main's is three
         # seconds short of the satellite's.
         self.executable("kendex", "#!/bin/sh\nexec sleep 10\n")
-        self.executable("ssh", self.SSH)
+        self.ssh(self.SSH)
         with patch.object(owner_asks, "TRANSPORT_SECONDS", 3):
             code, answer, records = self.satellite_list(self.home, 5)
         self.assertEqual((code, answer["kind"]), (1, "unavailable"))
@@ -1794,7 +1884,7 @@ sys.exit(result.returncode)
                 ("unreached", "#!/bin/sh\nexec sleep 10\n", "main-unreachable")]
         for name, ssh, cause in rows:
             with self.subTest(main=name):
-                self.executable("ssh", ssh)
+                self.ssh(ssh)
                 code, answer, records = self.satellite_list(slow, 3)
                 self.assertEqual((code, answer["kind"]), (1, "unavailable"))
                 self.assertEqual([record["key"] for record in records], [["main-home", "transport", cause]])
@@ -1802,7 +1892,7 @@ sys.exit(result.returncode)
     def test_satellite_uses_the_same_main_receipt_without_local_state(self):
         satellite = make_project(self.root / "satellite", overseer=False)
         (satellite / "kendex.settings.toml").write_text('[env]\nJARVIS_MAIN_HOST="main:' + str(self.home) + '"\n')
-        self.executable("ssh", self.SSH)
+        self.ssh(self.SSH)
         result, main = self.run_cli()
         result, remote = self.run_cli(home=satellite)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -1818,7 +1908,7 @@ sys.exit(result.returncode)
         control_account(self.executable, self.bin, account, [origin])
         hops = self.root / "ssh-hops"
         self.env.update(ACCOUNT=str(account), SSH_HOPS=str(hops))
-        self.executable("ssh", '#!' + BASH + '''
+        self.ssh('#!' + BASH + '''
 set -euo pipefail
 if [ "$1" = -o ]; then shift 4; fi
 case "$1" in main | vg-control) ;; *) exit 96 ;; esac

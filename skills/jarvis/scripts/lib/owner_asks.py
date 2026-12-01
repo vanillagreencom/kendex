@@ -177,17 +177,35 @@ shift 3
 cd -- "$root"
 exec "$BASH" "$mail" "$verb" --item overseer "$@"
 """
-# The repo being inspected supplies a path alone. The caller's sibling
-# package or the destination account's user-scope installation owns the read.
+# The repo being inspected supplies no orch runtime. Locally the caller's
+# sibling orch package owns the read. At a host it is the destination
+# account's agent-runtime cache binary at the caller's own build key, $4: the
+# key digests the caller's runtime sources, so that binary is a build of the
+# caller's bytes, and the caller's key.sh names the cache. A host with no
+# binary at the key holds the presentation and names the binary to place.
+# The runtime asks each live watch's own bound mailbox program, the one that
+# compacts the mailbox, whether it keeps reply bindings.
 ORIGIN_RETENTION = r"""set -euo pipefail
 root=$2
 runtime=$3
 if [ -z "$runtime" ]; then
   case "${HOME:-}" in /*) ;; *) exit 2 ;; esac
   cd -- "$HOME"
-  runtime="$HOME/.agents/skills/orch/scripts/orch-runtime"
+  . "${1%/mailbox/scripts/lane-mail}/agent-runtime/scripts/lib/key.sh"
+  runtime="$(agent_runtime_cache)/bin/orch-runtime-$4"
+  if [ ! -f "$runtime" ] || [ ! -x "$runtime" ]; then
+    printf 'jarvis: runtime-absent=%s\n' "${runtime##*/}" >&2
+    exit 69
+  fi
 fi
 exec "$runtime" --no-private-env watch retention --mail-root "$root"
+"""
+RETENTION_FILES = (*watch.MAILBOX_FILES, "agent-runtime/scripts/lib/key.sh")
+# The caller's orch runtime build key, by agent-runtime's own key.sh.
+RUNTIME_KEY = r"""set -euo pipefail
+refuse() { printf 'jarvis: runtime-key=%s\n' "$*" >&2; exit 1; }
+. "$1"
+agent_runtime_key "$2"
 """
 # lane-mail's refusals of an answer to an ask closed, or compacted after closing.
 CLOSED = re.compile(r"lane-mail: (?:resolved-already|ask-unknown)=")
@@ -207,10 +225,13 @@ exec env JARVIS_OWNER_ASK_MAIN=1 JARVIS_OWNER_ASK_BUDGET="$budget" "$BASH" .agen
 
 
 class Unavailable(ValueError):
-    """The source or consistency evidence needed for an answer is unread."""
-    def __init__(self, cause, diagnostic=None):
+    """The source or consistency evidence needed for an answer is unread.
+
+    FIELDS join the public unavailable result, for the caller's next step."""
+    def __init__(self, cause, diagnostic=None, fields=None):
         super().__init__(cause)
         self.diagnostic = diagnostic
+        self.fields = fields or {}
 
 
 def source_failure(operation, destination, error):
@@ -317,18 +338,20 @@ class Sources:
 
     def __init__(self, session, settings):
         self.session, self.settings = session, settings
-        # Encoded at the first host read; a host read sends it once per destination and collect.
-        self.closure = None
+        # Each file set is encoded at its first host read; a host read sends it once per destination and collect.
+        self.closures = {}
 
-    def call(self, target, root, package, script, args=(), shell_args=(), data=None, check=True):
-        """The command's result; DATA is its stdin, after a host's command and closure."""
+    def call(self, target, root, package, script, args=(), shell_args=(), data=None, check=True,
+             files=watch.MAILBOX_FILES):
+        """The command's result; DATA is its stdin, after a host's command and FILES' closure."""
         operation = package + "/" + script
         place = target.key + (":" + str(root) if root is not None else "")
         name = package + "/scripts/" + script
         try:
             if target.host:
-                if self.closure is None:
-                    self.closure = watch.package_files(watch.MAILBOX_FILES)
+                if files not in self.closures:
+                    self.closures[files] = watch.package_files(files)
+                closure = self.closures[files]
                 # The login shell parses only "bash -s": fish turns \\ inside
                 # single quotes into \, so a quoted command reaches bash
                 # changed. POSIX sh's INPUT FILES leaves a shell reading stdin
@@ -337,11 +360,11 @@ class Sources:
                 # DATA, the closure rides fd 3 inside the command and DATA
                 # follows it, the command's own stdin.
                 if data is None:
-                    command, payload = watch.remote_command(self.closure, name, args, stdin=True, shell_args=shell_args)
+                    command, payload = watch.remote_command(closure, name, args, stdin=True, shell_args=shell_args)
                     result = watch.run(watch.host_args(target, "bash -s"), data=command + "\n" + payload,
                                        operation=operation, timeout=self.remaining())
                 else:
-                    command, _ = watch.remote_command(self.closure, name, args, shell_args=shell_args)
+                    command, _ = watch.remote_command(closure, name, args, shell_args=shell_args)
                     result = watch.run(watch.host_args(target, "bash -s"), data=command + data,
                                        operation=operation, timeout=self.remaining())
             else:
@@ -508,18 +531,37 @@ class Sources:
         return self.call(target, root, "mailbox", "lane-mail", [root, verb, *args],
                          shell_args=["-c", script, "owner-asks"], data=data, check=check)
 
-    def require_retention(self, target, root):
-        runtime = "" if target.host else str(watch.LIB.parents[2] / "orch/scripts/orch-runtime")
+    def runtime_key(self):
+        packages = watch.LIB.parents[2]
+        key = watch.checked([self.session.env["JARVIS_BASH"], "-c", RUNTIME_KEY, "owner-asks",
+                             packages / "agent-runtime/scripts/lib/key.sh", packages / "orch/runtime"],
+                            self.session.home, operation="owner-asks-runtime-key", timeout=self.remaining()).strip()
+        if not re.fullmatch(r"[0-9a-f]{64}", key):
+            raise watch.Failure("owner-asks-runtime-key", "invalid-key", "", key)
+        return key
+
+    def require_retention(self, target, root, held):
+        """Prove ROOT's watches keep the reply binding, else raise the presentation
+        hold, its public result carrying HELD."""
         operation = "owner-asks-retention"
         context = {"destination": target.key, "root": root}
         try:
-            result = self.call(target, root, "mailbox", "lane-mail", [root, runtime],
-                               shell_args=["-c", ORIGIN_RETENTION, "owner-asks"], check=False)
+            if target.host:
+                runtime, key = "", self.runtime_key()
+            else:
+                runtime, key = str(watch.LIB.parents[2] / "orch/scripts/orch-runtime"), ""
+            result = self.call(target, root, "mailbox", "lane-mail", [root, runtime, key],
+                               shell_args=["-c", ORIGIN_RETENTION, "owner-asks"], check=False,
+                               files=RETENTION_FILES)
+        except watch.Failure as error:
+            raise Unavailable(PRESENTATION_HELD, dict(error.record, **context), held) from error
         except Unavailable as error:
-            raise Unavailable(PRESENTATION_HELD, error.diagnostic) from error
+            raise Unavailable(PRESENTATION_HELD, error.diagnostic, held) from error
         if result.returncode:
             record = watch.child_failure(operation, result).record
-            raise Unavailable(PRESENTATION_HELD, dict(record, **context))
+            if record["key"] == [operation, "refusal", "runtime-absent"]:
+                held = dict(held, missingRuntime="orch-runtime-" + key)
+            raise Unavailable(PRESENTATION_HELD, dict(record, **context), held)
         try:
             reply = json.loads(result.stdout)
             proof = reply["result"]
@@ -529,10 +571,10 @@ class Sources:
                     or not all(isinstance(cause, str) for cause in causes)):
                 raise ValueError("invalid retention proof")
         except (ValueError, TypeError, KeyError) as error:
-            raise Unavailable(PRESENTATION_HELD, dict(context, key=[operation, "invalid-reply"])) from error
+            raise Unavailable(PRESENTATION_HELD, dict(context, key=[operation, "invalid-reply"]), held) from error
         if inventory != "complete" or retention != "proved":
             raise Unavailable(PRESENTATION_HELD, dict(context, key=[operation, "unproved"],
-                                                      inventory=inventory, causes=causes))
+                                                      inventory=inventory, causes=causes), held)
 
     def present(self, destination, root, ask_id, reserved=False):
         """Claim the original ask and send one notice from the home relay."""
@@ -552,9 +594,12 @@ class Sources:
             status = self.presentation_status(target, root, ask_id, receipt, original.get("origin"))
             if receipt["presenter"] != presenter or status["delivery"] == "confirmed":
                 return {"v": 1, "kind": "already-presented", **status}
-        self.require_retention(target, root)
+        # A held ask goes to the owner as a copy in the home's own mailbox,
+        # whose source_ref names this original's row, so the list shows one.
+        held = {"sourceRef": encoded(ask_identity(destination, root, original))}
+        self.require_retention(target, root, held)
         if target.host or root != home:
-            self.require_retention(local, home)
+            self.require_retention(local, home, held)
         if receipt is None:
             args = ["--id", ask_id, "--presenter", presenter]
             if reserved:
@@ -796,6 +841,12 @@ def issue_preview(text, evidence):
     return fit(title, 160), fit(summary, 220)
 
 
+def ask_identity(destination, root, ask):
+    """The owner-list identity of mailbox ASK: its recorded origin and id, else its place and id."""
+    origin = ask.get("origin") if not ask.get("origin_inferred") else None
+    return ["mailbox", origin, ask["id"]] if origin else ["mailbox", destination, root, ask["id"]]
+
+
 def source_rows(source):
     """The rows by identity, and the conversation each one's answer goes to."""
     rows, routes = {}, {}
@@ -812,6 +863,10 @@ def source_rows(source):
         routes[key] = route
 
     presented_threads = presentation_links(source["mailboxes"])
+    # An open copy in the home's own mailbox replaces the original its
+    # source_ref names. Another mailbox's asks hide nothing from the owner.
+    copied = {ask["source_ref"] for mailbox in source["mailboxes"] if mailbox.get("own")
+              for ask in mailbox["asks"] if isinstance(ask.get("source_ref"), str)}
     for mailbox in source["mailboxes"]:
         destination, root = mailbox["destination"], mailbox["root"]
         for ask in mailbox["asks"]:
@@ -827,8 +882,9 @@ def source_rows(source):
             link = {"label": "Slack thread", "url": thread} if thread else None
             if not reserved and issue_url:
                 link = {"label": "Ask issue", "url": issue_url}
-            origin = ask.get("origin") if not ask.get("origin_inferred") else None
-            identity = ["mailbox", origin, ask["id"]] if origin else ["mailbox", destination, root, ask["id"]]
+            identity = ask_identity(destination, root, ask)
+            if encoded(identity) in copied:
+                continue
             route = {"source": "mailbox", "destination": destination, "root": root, "ask": ask["id"]}
             ask_type = ask.get("ask_type", "decision")
             title = (ask.get("do") or ask["text"]) if ask_type == "task" else ask["text"]
@@ -1190,5 +1246,6 @@ def main(args, session_type, refusal_type):
             # The adapter still needs to display the configured read's cause.
             print(RENDER_HEADER + encoded({"cause": cause}))
             return 0
-        print(encoded({"v": 1, "kind": "unavailable", "cause": cause}))
+        fields = error.fields if isinstance(error, Unavailable) else {}
+        print(encoded({**fields, "v": 1, "kind": "unavailable", "cause": cause}))
         return 1
