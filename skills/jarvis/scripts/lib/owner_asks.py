@@ -177,12 +177,14 @@ shift 3
 cd -- "$root"
 exec "$BASH" "$mail" "$verb" --item overseer "$@"
 """
-# The repo being inspected supplies a path alone. Locally the caller's
+# The repo being inspected supplies no orch runtime. Locally the caller's
 # sibling orch package owns the read. At a host it is the destination
 # account's agent-runtime cache binary at the caller's own build key, $4: the
 # key digests the caller's runtime sources, so that binary is a build of the
 # caller's bytes, and the caller's key.sh names the cache. A host with no
 # binary at the key holds the presentation and names the binary to place.
+# The runtime asks each live watch's own bound mailbox program, the one that
+# compacts the mailbox, whether it keeps reply bindings.
 ORIGIN_RETENTION = r"""set -euo pipefail
 root=$2
 runtime=$3

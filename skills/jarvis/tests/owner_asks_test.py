@@ -1571,16 +1571,19 @@ sys.exit(result.returncode)
         return stamp
 
     def remote_origin(self, name):
-        """An overseer checkout registered at the ssh:fixture destination."""
+        """An overseer checkout registered at the ssh:fixture destination,
+        whose account keeps its agent-runtime cache at REMOTE_CACHE, apart
+        from the caller's."""
         origin = make_project(self.root / name)
         registry = self.root / "remote-registry"
         self.register(registry, origin)
         self.env["REMOTE_REGISTRY"] = str(registry)
+        self.env["REMOTE_CACHE"] = str(self.root / "account-cache")
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
         self.executable("ssh", '#!' + BASH + '\nset -euo pipefail\n'
                         '[ "$1" = fixture ] || exit 96\n'
                         'if [ "$2" = "kendex project list --json" ]; then cat "$REMOTE_REGISTRY"; exit; fi\n'
-                        'exec "$BASH" -c "$2"\n')
+                        'exec env AGENT_RUNTIME_CACHE="$REMOTE_CACHE" "$BASH" -c "$2"\n')
         return origin, registry
 
     @staticmethod
@@ -1596,15 +1599,16 @@ sys.exit(result.returncode)
         origin, registry = self.remote_origin("remote-overseer")
         stamp = self.untrusted_runtime(origin)
         # The fixture SSH process runs as the scratch account with an
-        # agent-runtime cache of its own. The checkout's own wrapper lies.
+        # agent-runtime cache of its own; the caller's holds the built
+        # runtime throughout. The checkout's own wrapper lies.
         ask = self.mail(origin, "ask", "Should this safe step go ahead?", "--to", "owner",
                         "--options", "yes,no", "--recommend", "no", "--effect", "none")
         original = self.box(origin, "to-overseer")
         source_ref = json.dumps(["mailbox", original[-1]["origin"], ask], separators=(",", ":"))
         args = ("--destination", "ssh:fixture", "--root", origin, "--id", ask)
-        built_cache, key = self.env["AGENT_RUNTIME_CACHE"], self.orch_runtime_key()
-        self.env["AGENT_RUNTIME_CACHE"] = str(self.root / "account-cache")
-        runtime = self.root / "account-cache/bin" / ("orch-runtime-" + key)
+        key = self.orch_runtime_key()
+        built = Path(self.env["AGENT_RUNTIME_CACHE"]) / "bin" / ("orch-runtime-" + key)
+        runtime = Path(self.env["REMOTE_CACHE"]) / "bin" / ("orch-runtime-" + key)
         runtime.parent.mkdir(parents=True)
         cause = "watch-cleanup-unproved cause=presentation-retention-incompatible"
         proof = {"ok": True, "result": {
@@ -1637,7 +1641,9 @@ sys.exit(result.returncode)
                 self.assertEqual(self.box(self.home, "to-overseer"), [])
                 self.assertFalse(stamp.exists())
         # The account's cache holds the build of the caller's own sources.
-        self.env["AGENT_RUNTIME_CACHE"] = built_cache
+        self.env["REMOTE_CACHE"] = str(self.root / "built-account-cache")
+        (self.root / "built-account-cache/bin").mkdir(parents=True)
+        (self.root / "built-account-cache/bin" / built.name).symlink_to(built)
         result, receipt = self.run_cli("present", None, None, *args, "--reserved")
         self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
         notice, = self.box(self.home, "to-overseer")
@@ -1653,7 +1659,6 @@ sys.exit(result.returncode)
     def test_a_held_asks_copy_is_its_one_owner_list_entry(self):
         origin, _ = self.remote_origin("held-overseer")
         ask = self.mail(origin, "ask", "Which archive should we use?", "--to", "owner", "--options", "a,b", "--reserved")
-        self.env["AGENT_RUNTIME_CACHE"] = str(self.root / "empty-cache")
         result, held = self.run_cli("present", None, None, "--destination", "ssh:fixture", "--root", origin, "--id", ask)
         self.assertEqual((result.returncode, held["kind"]), (1, "unavailable"), result.stderr)
         result, page = self.run_cli()
