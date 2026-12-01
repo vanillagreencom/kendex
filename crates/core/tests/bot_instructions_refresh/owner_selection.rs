@@ -147,9 +147,11 @@ fn trusted_verification_reads_the_selected_owner_and_keeps_the_legacy_route() {
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        let positions = bot_instructions::verify(&fixture.env, &fixture.scope, &trusted)
-            .unwrap()
-            .unwrap();
+        let Some(Verification::Compared(positions)) =
+            bot_instructions::verify(&fixture.env, &fixture.scope, &trusted).unwrap()
+        else {
+            panic!("the selected owner was not compared");
+        };
         let route = if row.selected == OLD {
             "raw"
         } else {
@@ -161,44 +163,12 @@ fn trusted_verification_reads_the_selected_owner_and_keeps_the_legacy_route() {
             fixture.root.join(format!("{}-{route}.md", row.selected))
         );
 
-        if row.selected == NEW {
-            let skill = fixture
-                .root
-                .join(".agents/skills")
-                .join(NEW)
-                .join("SKILL.md");
-            let merged = fs::read_to_string(&skill).unwrap();
-            fs::write(
-                &skill,
-                merged.replacen(
-                    "repo-effects:",
-                    "dependencies:\n  required: [bot-instructions]\nrepo-effects:",
-                    1,
-                ),
-            )
-            .unwrap();
-            let split = bot_instructions::verify(&fixture.env, &fixture.scope, &trusted);
-            if row.old {
-                let positions = split.unwrap().unwrap();
-                assert_eq!(positions.len(), 1);
-                assert_eq!(
-                    positions[0].path,
-                    fixture.root.join(format!("{OLD}-wrapper.md"))
-                );
-            } else {
-                assert!(
-                    split
-                        .unwrap_err()
-                        .to_string()
-                        .contains("requires bot-instructions doctrine")
-                );
-            }
-        }
-
         fs::remove_file(wrapper).unwrap();
         let positions = bot_instructions::verify(&fixture.env, &fixture.scope, &trusted).unwrap();
         if row.old {
-            let positions = positions.unwrap();
+            let Some(Verification::Compared(positions)) = positions else {
+                panic!("the legacy owner was not compared");
+            };
             assert_eq!(positions.len(), 1);
             assert_eq!(
                 positions[0].path,

@@ -11,6 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use kendex_core::attest::{Document, Row, State};
 use kendex_core::process::Hardened;
 
 const DECLARATION: &str = "---\nname: github-repository-settings\ndescription: fixture review rules\nrepo-effects:\n  configured-by: bot-instructions\n  summary: \"Renders the fixture review file in this repository.\"\n  writes:\n    - \".github/copilot-instructions.md\"\n  installer: \"scripts/github-repository-settings setup-install\"\n  checker: \"scripts/github-repository-settings check\"\n---\nFixture.\n";
@@ -77,6 +78,206 @@ fn installed(home: &Path, launcher: &str) -> PathBuf {
     );
     fs::remove_file(project.join(".github/copilot-instructions.md")).ok();
     project
+}
+
+#[allow(clippy::unwrap_used)]
+fn installed_for_verification(home: &Path, trusted: &Path, split: bool) -> PathBuf {
+    let project = home.join("dev/app");
+    write(
+        &project.join("kendex.toml"),
+        "schema = 8\n\n[install]\nharnesses = [\"claude\"]\nmethod = \"copy\"\n\n[sources.cat]\npath = \"catalog\"\n\n[bot-instructions]\nschema = 1\n\n[bot-instructions.repo]\nname = \"fixture\"\nsummary = \"Trusted verification with installed doctrine.\"\n\n[bot-instructions.bots]\ncodex = true\ncopilot = true\n",
+    );
+    let catalog = project.join("catalog/skills");
+    let successor = catalog.join("github-repository-settings");
+    let predecessor = catalog.join("bot-instructions");
+    let doctrine = fs::read_to_string(trusted.join("SKILL.md")).unwrap();
+    let routing = fs::read_to_string(trusted.join("schemas/renders.md")).unwrap();
+    write(
+        &project.join("AGENTS.md"),
+        "# Fixture\n\n## Code Review Rules\n",
+    );
+    write(
+        &predecessor.join("SKILL.md"),
+        &doctrine
+            .replace("name: github-repository-settings", "name: bot-instructions")
+            .replace("dependencies:\n  required: [reviewer, review-gate]\n", ""),
+    );
+    write(&predecessor.join("schemas/renders.md"), &routing);
+    if split {
+        write(
+            &successor.join("SKILL.md"),
+            &DECLARATION.replace(
+                "repo-effects:",
+                "dependencies:\n  required: [bot-instructions]\nrepo-effects:",
+            ),
+        );
+    } else {
+        write(
+            &successor.join("SKILL.md"),
+            &doctrine.replace("dependencies:\n  required: [reviewer, review-gate]\n", ""),
+        );
+        write(&successor.join("schemas/renders.md"), &routing);
+        fs::create_dir_all(successor.join("scripts")).unwrap();
+        fs::copy(
+            trusted.join("scripts/bot-instructions"),
+            successor.join("scripts/bot-instructions"),
+        )
+        .unwrap();
+    }
+    git(&project, &["init", "-q", "-b", "main"]);
+    git(&project, &["config", "gc.auto", "0"]);
+    git(&project, &["config", "maintenance.auto", "false"]);
+    let applied = kendex(
+        home,
+        &project,
+        &[
+            "add",
+            "cat",
+            "--skill",
+            "github-repository-settings,bot-instructions",
+            "--yes",
+            "--leave",
+        ],
+    );
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    project
+}
+
+#[allow(clippy::unwrap_used)]
+fn trusted_row(home: &Path, project: &Path, trusted: &Path) -> Option<Row> {
+    let verified = kendex(
+        home,
+        project,
+        &[
+            "verify",
+            "--scope",
+            "project",
+            "--strict",
+            "--json",
+            "--bot-instructions-from",
+            trusted.to_str().unwrap(),
+        ],
+    );
+    let document: Document = serde_json::from_slice(&verified.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&verified.stderr)));
+    document
+        .rows
+        .into_iter()
+        .find(|row| row.kind == "bot-instructions")
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn trusted_verify_uses_the_installed_doctrine_and_selected_mode() {
+    let trusted = test_util::checkout_root().join("skills/github-repository-settings");
+    for split in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = rooted(&tmp).join("home");
+        let project = installed_for_verification(&home, &trusted, split);
+        let skills = project.join(".claude/skills");
+        let successor = skills.join("github-repository-settings");
+        let spec = if split {
+            skills.join("bot-instructions")
+        } else {
+            successor.clone()
+        };
+        write(
+            &project.join("kendex.settings.toml"),
+            "[env]\nGITHUB_STANDARD_BOT_REVIEW = \"off\"\n",
+        );
+        let package = |verb| {
+            Command::new(trusted.join("scripts/bot-instructions"))
+                .args([
+                    verb,
+                    "--repo",
+                    project.to_str().unwrap(),
+                    "--spec",
+                    spec.to_str().unwrap(),
+                    "--output",
+                    "local",
+                ])
+                .current_dir(&project)
+                .env_clear()
+                .envs(test_util::fixture_env(&home))
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .output()
+                .unwrap()
+        };
+        let adopted = package("adopt");
+        let findings = String::from_utf8_lossy(&adopted.stderr);
+        assert!(
+            adopted.status.success()
+                || (adopted.status.code() == Some(1) && findings.contains("agents-region:")),
+            "{findings}"
+        );
+        for disabled in [false, true] {
+            if disabled {
+                let disabled = kendex(
+                    &home,
+                    &project,
+                    &["disable", "github-repository-settings", "--yes", "--leave"],
+                );
+                assert!(
+                    disabled.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&disabled.stderr)
+                );
+                assert!(successor.join("SKILL.md.disabled").is_file());
+            }
+            let rendered = package("render");
+            assert!(
+                rendered.status.success(),
+                "{}",
+                String::from_utf8_lossy(&rendered.stderr)
+            );
+            assert!(!project.join(".github/copilot-instructions.md").exists());
+            let row = trusted_row(&home, &project, &trusted).unwrap();
+            assert_eq!(
+                row.state,
+                State::Ok,
+                "split={split}, disabled={disabled}: {:?}",
+                row.detail
+            );
+            assert!(row.positions.is_empty());
+        }
+        if !split {
+            fs::remove_file(successor.join("schemas/renders.md")).unwrap();
+            assert_eq!(
+                trusted_row(&home, &project, &trusted).unwrap().state,
+                State::Failed
+            );
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn trusted_verify_reports_an_unset_mode_as_uncompared() {
+    let trusted = test_util::checkout_root().join("skills/github-repository-settings");
+    let tmp = tempfile::tempdir().unwrap();
+    let home = rooted(&tmp).join("home");
+    let project = installed_for_verification(&home, &trusted, false);
+    for disabled in [false, true] {
+        if disabled {
+            let changed = kendex(
+                &home,
+                &project,
+                &["disable", "github-repository-settings", "--yes", "--leave"],
+            );
+            assert!(
+                changed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&changed.stderr)
+            );
+        }
+        let row = trusted_row(&home, &project, &trusted).unwrap();
+        assert_eq!(row.state, State::Notice);
+        assert!(row.positions.is_empty());
+    }
 }
 
 #[allow(clippy::unwrap_used)]

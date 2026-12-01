@@ -9,7 +9,8 @@ use std::path::{Component, Path, PathBuf};
 use crate::engine::{GeneratedPaths, InstalledDeclaration, Owns, Position};
 use crate::env::Env;
 use crate::error::{CoreError, Result};
-use crate::model::Scope;
+use crate::lock::{Reason, entry_key};
+use crate::model::{ItemKind, Scope};
 use crate::repo_effects::{ArmError, DeclaredEffects};
 
 const PACKAGE: &str = "bot-instructions";
@@ -211,6 +212,13 @@ pub(crate) fn commit_owner(
     Ok(configuration_owner(env, scope)?.unwrap_or_else(|| declared.clone()))
 }
 
+/// The trusted check's answer for an installed configuration package.
+#[derive(Debug, PartialEq)]
+pub enum Verification {
+    Compared(Vec<Position>),
+    Unadopted,
+}
+
 /// Compare bot files through a trusted package supplied for this invocation.
 ///
 /// The installed package supplies doctrine as data through `--spec`. Its code
@@ -218,7 +226,7 @@ pub(crate) fn commit_owner(
 /// checker, which must sit outside the project under judgement. A clean check
 /// reports whole files from the package's own render; shared regions grant no
 /// whole-file ownership here.
-pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Vec<Position>>> {
+pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Verification>> {
     let Scope::Project { root } = scope.canonical() else {
         return Ok(None);
     };
@@ -258,7 +266,7 @@ pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Vec<Pos
             .first()
             .is_some_and(|line| line == "github-repository-settings: not-adopted=unset")
     {
-        return Ok(None);
+        return Ok(Some(Verification::Unadopted));
     }
     if report.code == 2
         && report
@@ -290,7 +298,7 @@ pub fn verify(env: &Env, scope: &Scope, trusted: &Path) -> Result<Option<Vec<Pos
                 })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(Some(positions))
+    Ok(Some(Verification::Compared(positions)))
 }
 
 fn trusted_checker(root: &Path, trusted: &Path) -> Result<(PathBuf, bool)> {
@@ -320,16 +328,36 @@ fn trusted_checker(root: &Path, trusted: &Path) -> Result<(PathBuf, bool)> {
 }
 
 fn configuration_spec(env: &Env, scope: &Scope, owner_root: PathBuf) -> Result<PathBuf> {
-    let sealed = crate::source_read::SealedSource::open(&owner_root)?;
-    let declaration = owner_root.join("SKILL.md");
-    let text = sealed.read_to_string(&declaration)?;
-    let dependencies = crate::engine::deps::declared_in(&text).ok_or_else(|| {
-        verify_error(
-            &owner_root,
-            "the installed dependency declaration did not read",
-        )
-    })?;
-    if !dependencies.required.iter().any(|name| name == PACKAGE) {
+    // A merged delivery ships the renderer even if its doctrine is damaged.
+    // Check that doctrine in place, including after the declaration is disabled.
+    if crate::fs::entry(&owner_root.join(RENDERER))?.is_some() {
+        return Ok(owner_root);
+    }
+    // Delivery strips source dependencies from SKILL.md. A recorded edge from
+    // this installation is positive evidence for the older split delivery.
+    let lock = crate::lock::load(&crate::lock::lock_path(env, scope))?;
+    let split = lock
+        .entries
+        .values()
+        .filter(|entry| entry.kind == ItemKind::Skill && entry.name == PACKAGE)
+        .flat_map(|entry| &entry.reasons)
+        .any(|reason| match reason {
+            Reason::RequiredBy { by }
+                if by.kind == ItemKind::Skill && by.name == CONFIGURATION_PACKAGE =>
+            {
+                lock.entries
+                    .get(&entry_key(by.kind, &by.name, by.harness))
+                    .is_some_and(|entry| {
+                        entry.source == by.source
+                            && entry
+                                .emitted
+                                .as_ref()
+                                .is_some_and(|emitted| emitted.paths.contains(&owner_root))
+                    })
+            }
+            Reason::RequiredBy { .. } | Reason::Requested | Reason::MemberOf { .. } => false,
+        });
+    if !split {
         return Ok(owner_root);
     }
     // The split owner's wrapper used the required sibling's doctrine.

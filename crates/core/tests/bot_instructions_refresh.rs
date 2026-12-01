@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::test_util::rooted;
-use kendex_core::bot_instructions;
+use kendex_core::bot_instructions::{self, Verification};
 use kendex_core::commit_offer::{self, Before, Staleness};
 use kendex_core::engine::GeneratedPaths;
 use kendex_core::env::{Env, FakeOs};
@@ -313,7 +313,9 @@ fn trusted_verification_compares_whole_bot_files_without_running_installed_code(
                     if check == "bot-instructions"
             )),
             Change::None | Change::Launcher => {
-                let positions = positions.unwrap().unwrap();
+                let Some(Verification::Compared(positions)) = positions.unwrap() else {
+                    panic!("the installed files were not compared");
+                };
                 assert!(positions.iter().any(|position| position.path == copilot));
                 assert!(
                     positions
@@ -358,13 +360,14 @@ fn trusted_verification_excludes_caller_settings_and_interpreter_imports() {
         let root = PathBuf::from(root);
         let env = Env::fake(root.parent().unwrap().join("home"), FakeOs::Linux);
         let scope = Scope::Project { root: root.clone() };
-        let positions = bot_instructions::verify(
+        let Some(Verification::Compared(positions)) = bot_instructions::verify(
             &env,
             &scope,
             &test_util::checkout_root().join("skills/github-repository-settings"),
         )
-        .unwrap()
-        .unwrap();
+        .unwrap() else {
+            panic!("the installed files were not compared");
+        };
         assert!(positions.iter().any(|position| {
             position.path == root.join(".github/copilot-instructions.md")
                 && position.owns == kendex_core::engine::Owns::File
@@ -386,11 +389,13 @@ fn trusted_verification_excludes_caller_settings_and_interpreter_imports() {
         .unwrap();
     let python = std::path::absolute(python).unwrap();
     let selected_python = tools.join("python3");
-    std::os::unix::fs::symlink(python, tools.join("python-real")).unwrap();
+    let forward = tools.join("forward");
+    fs::create_dir(&forward).unwrap();
+    std::os::unix::fs::symlink(python, forward.join("python3")).unwrap();
     fs::write(
         &selected_python,
         format!(
-            "#!/bin/sh\n[ -z \"${{{CALLER_SETTING}+x}}\" ] || exit 1\npwd -P > \"${{0%/*}}/selected-tool-cwd\"\nexec \"${{0%/*}}/python-real\" \"$@\"\n",
+            "#!/bin/sh\n[ -z \"${{{CALLER_SETTING}+x}}\" ] || exit 1\npwd -P > \"${{0%/*}}/selected-tool-cwd\"\nexec \"${{0%/*}}/forward/python3\" \"$@\"\n",
         ),
     )
     .unwrap();
@@ -478,7 +483,7 @@ fn trusted_verification_without_configuration_grants_no_positions() {
         &test_util::checkout_root().join("skills/github-repository-settings"),
     )
     .unwrap();
-    assert!(verified.is_some_and(|positions| positions.is_empty()));
+    assert_eq!(verified, Some(Verification::Compared(Vec::new())));
 }
 
 #[test]
@@ -505,7 +510,7 @@ fn trusted_verification_uses_the_selected_owners_output_mode() {
         let trusted = test_util::checkout_root().join("skills/github-repository-settings");
         let checked = bot_instructions::verify(&fixture.env, &fixture.scope, &trusted).unwrap();
         if mode == "off" {
-            assert_eq!(checked, Some(Vec::new()));
+            assert_eq!(checked, Some(Verification::Compared(Vec::new())));
             let agents = fixture.root.join("AGENTS.md");
             let before = fs::read_to_string(&agents).unwrap();
             let after = before.replace("SKILL.md#doctrine", "SKILL.md#edited");
@@ -516,7 +521,7 @@ fn trusted_verification_uses_the_selected_owners_output_mode() {
                 Err(kendex_core::error::CoreError::Guard { check, .. }) if check == "bot-instructions"
             ));
         } else {
-            assert_eq!(checked, None);
+            assert_eq!(checked, Some(Verification::Unadopted));
         }
     }
 }

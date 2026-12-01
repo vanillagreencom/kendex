@@ -166,7 +166,7 @@ Three flag combinations, where something enabled reaches nothing, fail `toml-sch
 - `copilot` or `coderabbit` true with `codex` false. That flag writes the pointed file both of them read: CodeRabbit through `knowledge_base.code_guidelines.filePatterns`, Copilot by following the pointer in `.github/copilot-instructions.md`.
 - A non-empty `[[bot-instructions.surface]]` set with `copilot`, `coderabbit`, `macroscope` and `qodo_best_practices` all false. Those four are every route surface text has.
 
-Turning a capability off renders none of its files, and the next `render` removes the marked files this package wrote for it, after its writes.
+Turning a capability off renders none of its files. The next full-mode render removes the marked files this package wrote for it, after its writes.
 
 - `check` catches a retirement that skipped the render.
 - `codex` is the exception: the owned `AGENTS.md` region is no file to remove, and `render` refuses while it carries the marker. Turning `codex` off starts by deleting the region's body under its kept heading, then renders.
@@ -178,7 +178,7 @@ To disable every capability while keeping the package installed:
 1. Delete every `[[bot-instructions.surface]]` entry first, since a surface set with every route false is refused.
 2. Delete the region's body.
 3. Set every flag false.
-4. Render.
+4. Render with `GITHUB_STANDARD_BOT_REVIEW = "on"` if marked GitHub review files remain.
 
 Keep the table through the cleanup render. A render without it removes nothing. See [validators.md § `orphan`](validators.md#orphan) for what it reports, and [Takeover and removal](../SKILL.md#takeover-and-removal) for package removal and the armed predecessor exception.
 
