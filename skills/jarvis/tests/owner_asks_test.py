@@ -166,6 +166,44 @@ class OwnerAsksContract(unittest.TestCase):
                 links = {row["what"]: row["link"] and row["link"]["url"] for row in self.page()["rows"]}
                 self.assertEqual(links, {"Mailbox question": expected, "Linked neighbour": issue})
 
+    def test_an_open_copy_in_the_home_mailbox_replaces_the_original_it_names(self):
+        def ref(*parts):
+            return json.dumps(["mailbox", *parts], separators=(",", ":"))
+
+        def ask(key, text, **fields):
+            return dict({"id": key, "text": text, "from": "overseer:kendex", "at": "2026-11-01T02:00:00Z",
+                         "projection": {"binding": {"url": "https://linear.app/example/issue/BRAD-1"}}}, **fields)
+
+        remote = "/home/overseer/dev/kendex"
+        # (original, the source_ref of a copy in the home's own mailbox or
+        # None, the same in another mailbox or None, whether the owner sees the original)
+        cases = (
+            (ask("placed", "Placed original"), ref("ssh:fixture", remote, "placed"), None, False),
+            (ask("origined", "Origined original", origin="origin-uuid"), ref("origin-uuid", "origined"), None, False),
+            (ask("inferred", "Inferred original", origin="inferred-uuid", origin_inferred=True),
+             ref("ssh:fixture", remote, "inferred"), None, False),
+            (ask("foreign", "Foreign-named original"), None, ref("ssh:fixture", remote, "foreign"), True),
+            (ask("other", "Other original"), ref("ssh:fixture", remote, "elsewhere"), None, True),
+        )
+        own, other, originals = [], [], []
+        for index, (original, home_ref, other_ref, _) in enumerate(cases):
+            originals.append(original)
+            if home_ref is not None:
+                own.append(ask(f"copy-{index}", f"Home copy {index}", source_ref=home_ref))
+            if other_ref is not None:
+                other.append(ask(f"other-{index}", f"Other copy {index}", source_ref=other_ref))
+        self.source.data = {"mailboxes": [
+            {"destination": "local", "root": str(self.home), "own": True, "asks": own, "outward": {"rows": []}},
+            {"destination": "ssh:fixture", "root": remote, "own": False, "asks": originals, "outward": {"rows": []}},
+            {"destination": "ssh:fixture", "root": "/home/overseer/dev/other", "own": False, "asks": other,
+             "outward": {"rows": []}},
+        ]}
+        shown = {row["what"] for row in self.page()["rows"]}
+        for original, home_ref, other_ref, expected in cases:
+            with self.subTest(original=original["id"]):
+                self.assertEqual(original["text"] in shown, expected)
+        self.assertLessEqual({row["text"] for row in own + other}, shown)
+
     def test_task_preview_and_identity_survive_an_origin_move(self):
         data = mailbox_projection(str(self.home))
         mailbox, = data["mailboxes"]
@@ -1532,9 +1570,9 @@ sys.exit(result.returncode)
         runtime.chmod(0o755)
         return stamp
 
-    def test_unproved_origin_retention_keeps_delegated_presentation_held(self):
-        origin = make_project(self.root / "remote-overseer")
-        stamp = self.untrusted_runtime(origin)
+    def remote_origin(self, name):
+        """An overseer checkout registered at the ssh:fixture destination."""
+        origin = make_project(self.root / name)
         registry = self.root / "remote-registry"
         self.register(registry, origin)
         self.env["REMOTE_REGISTRY"] = str(registry)
@@ -1543,23 +1581,41 @@ sys.exit(result.returncode)
                         '[ "$1" = fixture ] || exit 96\n'
                         'if [ "$2" = "kendex project list --json" ]; then cat "$REMOTE_REGISTRY"; exit; fi\n'
                         'exec "$BASH" -c "$2"\n')
-        # The fixture SSH process uses the scratch account's HOME with no
-        # trusted global orch installation. The checkout's own wrapper lies.
+        return origin, registry
+
+    @staticmethod
+    def orch_runtime_key():
+        """The build key agent-runtime's key.sh gives the caller's own orch runtime sources."""
+        skills = LIB.parents[2]
+        result = subprocess.run(["bash", "-c", 'refuse() { exit 1; }; . "$1"; agent_runtime_key "$2"', "key",
+                                 str(skills / "agent-runtime/scripts/lib/key.sh"), str(skills / "orch/runtime")],
+                                capture_output=True, text=True, timeout=60, check=True)
+        return result.stdout.strip()
+
+    def test_unproved_origin_retention_keeps_delegated_presentation_held(self):
+        origin, registry = self.remote_origin("remote-overseer")
+        stamp = self.untrusted_runtime(origin)
+        # The fixture SSH process runs as the scratch account with an
+        # agent-runtime cache of its own. The checkout's own wrapper lies.
         ask = self.mail(origin, "ask", "Should this safe step go ahead?", "--to", "owner",
                         "--options", "yes,no", "--recommend", "no", "--effect", "none")
         original = self.box(origin, "to-overseer")
+        source_ref = json.dumps(["mailbox", original[-1]["origin"], ask], separators=(",", ":"))
         args = ("--destination", "ssh:fixture", "--root", origin, "--id", ask)
-        runtime = self.root / ".agents/skills/orch/scripts/orch-runtime"
+        built_cache, key = self.env["AGENT_RUNTIME_CACHE"], self.orch_runtime_key()
+        self.env["AGENT_RUNTIME_CACHE"] = str(self.root / "account-cache")
+        runtime = self.root / "account-cache/bin" / ("orch-runtime-" + key)
         runtime.parent.mkdir(parents=True)
         cause = "watch-cleanup-unproved cause=presentation-retention-incompatible"
         proof = {"ok": True, "result": {
             "inventory": "complete", "retention": "unproved",
             "watches": [{"pid": 42, "retention": "unproved", "cause": cause}],
             "causes": [f"{cause} pid=42"]}}
-        for name, output, key in (
-            ("missing install", None, ["owner-asks-retention", "exit", "127"]),
-            ("incompatible cleanup", json.dumps(proof), ["owner-asks-retention", "unproved"]),
-            ("invalid reply", "{", ["owner-asks-retention", "invalid-reply"]),
+        for name, output, failure, held in (
+            ("missing runtime", None, ["owner-asks-retention", "refusal", "runtime-absent"],
+             {"sourceRef": source_ref, "missingRuntime": "orch-runtime-" + key}),
+            ("incompatible cleanup", json.dumps(proof), ["owner-asks-retention", "unproved"], {"sourceRef": source_ref}),
+            ("invalid reply", "{", ["owner-asks-retention", "invalid-reply"], {"sourceRef": source_ref}),
         ):
             with self.subTest(name=name):
                 if output is not None:
@@ -1568,24 +1624,46 @@ sys.exit(result.returncode)
                     runtime.chmod(0o755)
                 result, receipt = self.run_cli("present", None, None, *args, "--reserved")
                 self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
-                self.assertIn("manual owner-ask route", receipt["cause"])
+                self.assertEqual({field: receipt.get(field) for field in ("sourceRef", "missingRuntime")},
+                                 dict({"missingRuntime": None}, **held))
                 records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
                            if line.startswith("jarvis-session: owner-asks-failure=")]
                 record, = records
                 self.assertEqual((record["key"], record["destination"], record["root"]),
-                                 (key, "ssh:fixture", str(origin)))
-                if output is None:
-                    self.assertIn(str(runtime), record["detail"])
+                                 (failure, "ssh:fixture", str(origin)))
                 if name == "incompatible cleanup":
                     self.assertEqual(record["causes"], [f"{cause} pid=42"])
                 self.assertEqual(self.box(origin, "to-overseer"), original)
                 self.assertEqual(self.box(self.home, "to-overseer"), [])
                 self.assertFalse(stamp.exists())
+        # The account's cache holds the build of the caller's own sources.
+        self.env["AGENT_RUNTIME_CACHE"] = built_cache
+        result, receipt = self.run_cli("present", None, None, *args, "--reserved")
+        self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
+        notice, = self.box(self.home, "to-overseer")
+        self.assertEqual(notice["presentation"]["route"], {"destination": "ssh:fixture", "root": str(origin),
+                                                           "ask": ask, "origin": original[-1]["origin"]})
+        self.assertFalse(stamp.exists())
         self.register(registry)
         result, receipt = self.run_cli("present", None, None, *args)
         self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
         self.assertIn("not registered", receipt["cause"])
         self.assertFalse(stamp.exists())
+
+    def test_a_held_asks_copy_is_its_one_owner_list_entry(self):
+        origin, _ = self.remote_origin("held-overseer")
+        ask = self.mail(origin, "ask", "Which archive should we use?", "--to", "owner", "--options", "a,b", "--reserved")
+        self.env["AGENT_RUNTIME_CACHE"] = str(self.root / "empty-cache")
+        result, held = self.run_cli("present", None, None, "--destination", "ssh:fixture", "--root", origin, "--id", ask)
+        self.assertEqual((result.returncode, held["kind"]), (1, "unavailable"), result.stderr)
+        result, page = self.run_cli()
+        self.assertEqual([row["what"] for row in page["rows"]], ["Which archive should we use?"], result.stderr)
+        self.mail(self.home, "ask", "Passed on: which archive should we use?", "--to", "owner",
+                  "--options", "a,b", "--reserved", "--source-ref", held["sourceRef"])
+        result, page = self.run_cli()
+        self.assertEqual([row["what"] for row in page["rows"]], ["Passed on: which archive should we use?"], result.stderr)
+        pending = self.command([LANE_MAIL, "pending", "--item", "overseer", "--to", "owner"], origin)
+        self.assertEqual((pending.returncode, json.loads(pending.stdout)["id"]), (0, ask), pending.stderr)
 
     def test_stopped_session_retains_delegated_ask_and_thread(self):
         origin = make_project(self.root / "origin")
