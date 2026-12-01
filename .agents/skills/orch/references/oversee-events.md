@@ -544,7 +544,7 @@ A note `stop-cause=allow-all-blocked-by-policy` is a Copilot lane launched with 
 
 `EVENT lane-prepare-failed [ITEM] reason=[REASON] [exit=[RC]] log=[PATH]`: a launch failed. `log=` holds its output.
 
-- `reason=relaunch-failed`: the watch's own wall relaunch failed. Its log holds the `op` replies, and `.result.effect.report.intent.observation` names the cause.
+- `reason=relaunch-failed`: the watch's recovery job failed. Read the transition's refusal in the job log if it opened no intent. For an intent that opened, read its outcome and observation.
   1. Keep any window that stands.
   2. Fix the cause.
   3. Then relaunch.
@@ -638,7 +638,7 @@ A marker beside a lane whose record still reads open is a close the watch cannot
 
 - `pick lane=[DIR] [harness=[HARNESS] model=[MODEL]]`, `pick none` or `pick unjudged [CAUSE]`: the lane walk's answer, excluding the spent account. `harness=` and `model=` appear where the walk chose another harness or model. The walk keeps only the entries it judges on the lane's own host ([lane-directive.md § Watch recovery](lane-directive.md#watch-recovery)), so the line names no host.
 - `recovery-stopped cause=no-room-no-reset` or `cause=no-other-account`: no account has room, and no reset or no other account can recover the lane. Tell the owner the recovery is blocked, once. The watch keeps walking.
-- `wall-relaunch-refused lane=[LANE] reason=[REASON]`: the step that refused to start the recovery job. For a close that fails or remains open inside the job, read the close intent's outcome and observation in the job log. The watch starts the replacement after confirmed close.
+- `wall-relaunch-refused lane=[LANE] reason=[REASON]`: the refusal that prevented the job from starting or returned inside the job. Read the job reply for the refusal. If the job opened a close intent, read its outcome and observation. The watch starts the replacement after confirmed close.
 - `account-wall: record-unwritten config_dir=[DIR] cause=[CAUSE]`: the wall's record for that account did not write. Until it writes, launch nothing on that account before the reset.
 
 1. Read the banner and the screen around it. Confirm the banner is the harness's own, not a limit phrase the lane printed. Leave a lane that is still working alone.
@@ -658,11 +658,9 @@ For manual recovery, use the close and launch requests in steps 2 and 3 of [Reco
 
 ### `lane-relaunched`
 
-`EVENT lane-relaunched [ITEM] lane=[DIR] from=[DIR]`, then `log=[PATH]` names the recovery job for the `lane=` account under `ORCH_WALL_RELAUNCH=auto`. The job records the close result before it asks for the replacement. `-` names no account. A move off a provider that stopped answering carries `provider-move cause=[CAUSE] since=[UTC]` under `log=`.
+`EVENT lane-relaunched [ITEM] lane=[DIR] from=[DIR]`, then `log=[PATH]` names the recovery job for the `lane=` account under `ORCH_WALL_RELAUNCH=auto`. The event follows a confirmed replacement. `-` names no account. A move off a provider that stopped answering carries `provider-move cause=[CAUSE] since=[UTC]` under `log=`.
 
-- Nothing is owed.
-- While that launch runs, inside `ORCH_WATCH_PREPARE_SECS`, its missing window is no `window-gone`.
-- Its failure is § `lane-prepare-failed`, and its overrun § `lane-prepare-stuck`.
+The watch waits while an intent named in the job receipt remains open. A failed recovery reports § `lane-prepare-failed`. A job still pending past its preparation bound reports § `lane-prepare-stuck`.
 
 ### `usage-limit-passed`
 

@@ -61,7 +61,15 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
     let intent = read_intent(run.engine.path, intent_id)?;
     let members = LaneMembers::of(run.engine.path, &intent)?;
     let fleet = fleet(run.engine.path)?;
-    let mut hosted = hosted_plan(run.engine.path, &lane, &fleet.intents, &members)?;
+    let writer_owed = crate::ops::admission::writer_claim(&lane, members.close_files.as_ref())
+        || crate::ops::admission::handoff(&lane, &fleet.intents).is_some();
+    let mut hosted = hosted_plan(
+        run.engine.path,
+        &lane,
+        &fleet.intents,
+        &members,
+        writer_owed,
+    )?;
     let overseer = fleet.overseer;
     let launch = launch_intent_of(run.engine.path, &item)?;
     let harness = pane_harness(run.engine.path, &lane, launch.as_ref())?;
@@ -105,8 +113,9 @@ pub(super) fn stop_effect(run: &Run, intent_id: &str, stale: &[Identity]) -> Res
         prior: intent.observation.as_ref(),
         hosted: hosted.as_ref(),
         host_observation: Value::Null,
+        writer_owed,
     };
-    if cloud_writer_owed(&lane) {
+    if crate::ops::lane::cloud_writer_owed(&lane, members.close_files.as_ref(), &fleet.intents) {
         return Ok(close.hold(operation, json!({"note": "cloud-observation-owed"})));
     }
     // The worktree's validation runs and the worktree itself are owed from
@@ -247,6 +256,7 @@ struct Close<'a> {
     prior: Option<&'a Value>,
     hosted: Option<&'a HostedClose>,
     host_observation: Value,
+    writer_owed: bool,
 }
 
 impl Close<'_> {
@@ -306,8 +316,8 @@ impl Close<'_> {
     fn observed(&self, observation: Value) -> Value {
         let mut observation = observation;
         observation["item"] = json!(self.item);
-        keep_receipts(&mut observation, self.prior);
         keep_receipts(&mut observation, Some(&self.host_observation));
+        keep_receipts(&mut observation, self.prior);
         observation
     }
 
@@ -506,23 +516,29 @@ impl Close<'_> {
         let Some(plan) = self.hosted else {
             return Ok(true);
         };
-        if plan.writer_exited {
-            observation["host_writer"] = json!("absent");
-            return Ok(true);
-        }
         if writer_absent(self.prior) || writer_absent(Some(&self.host_observation)) {
             return Ok(true);
         }
         let harness = plan.harness.as_str();
         let scripts = crate::watch::overseer::scripts_dir(&self.settings.roots.project);
-        match hosted::status(&scripts, &plan.provider, self.item, harness) {
-            Ok(hosted::HostStatus::Exited) => {
-                observation["host_writer"] = json!("absent");
+        if plan.writer_exited {
+            writer_exited(observation);
+            return Ok(true);
+        }
+        match super::lane_operation::hosted_writer_absent(
+            &scripts,
+            &plan.provider,
+            self.item,
+            harness,
+        ) {
+            Ok(true) => {
+                writer_exited(observation);
                 return Ok(true);
             }
-            Ok(hosted::HostStatus::Running) => {}
+            Ok(false) => {}
             Err(cause)
-                if !plan.unsettled
+                if !self.writer_owed
+                    && !plan.unsettled
                     && !self.no_landing()
                     && hosted::status_unowned(&cause, self.item) =>
             {
@@ -560,11 +576,14 @@ impl Close<'_> {
             && harness == "copilot"
             && operation.host_copilot_exit(self.lane, harness)?
         {
-            observation["host_writer"] = json!("absent");
+            writer_exited(observation);
             return Ok(true);
         }
         let answer = operation.host_stop(self.lane, harness)?;
-        let processes = match read_stop(answer, self.no_landing() || plan.unsettled) {
+        let processes = match read_stop(
+            answer,
+            self.no_landing() || plan.unsettled || self.writer_owed,
+        ) {
             StopRead::Stopped(processes) => processes,
             StopRead::Skipped(cause) => {
                 observation["host_stop"] = json!(format!(
@@ -642,6 +661,9 @@ impl Close<'_> {
         remove_local_grant_files(self.lane, self.seat_view)?;
         // The item's files leave before the provider's close, so a close
         // that stops past this point repeats whole, the removal included.
+        if self.hosted.is_some() && !self.host_stopped(&mut operation, &mut observation)? {
+            return Ok(self.hold(operation, observation));
+        }
         let ends_item = self.ground.is_some_and(CloseGround::ends_item);
         let delivered = self
             .cycle
@@ -664,9 +686,6 @@ impl Close<'_> {
                     return Ok(self.hold(operation, observation));
                 }
             }
-        }
-        if self.hosted.is_some() && !self.host_stopped(&mut operation, &mut observation)? {
-            return Ok(self.hold(operation, observation));
         }
         if provider_closes(self.ground, self.lane) {
             match self.last_mail(&operation) {
@@ -950,8 +969,9 @@ fn hosted_plan(
     lane: &Lane,
     intents: &[Intent],
     members: &LaneMembers,
+    writer_owed: bool,
 ) -> Result<Option<HostedClose>> {
-    if members.close.as_ref().is_some_and(CloseGround::host_absent) {
+    if !writer_owed && members.close.as_ref().is_some_and(CloseGround::host_absent) {
         return Ok(None);
     }
     match &members.hosted_close {
@@ -1050,12 +1070,9 @@ fn writer_absent(observation: Option<&Value>) -> bool {
         == Some("absent")
 }
 
-fn cloud_writer_owed(lane: &Lane) -> bool {
-    lane.kind.as_deref() == Some(crate::ops::CLOUD_KIND)
-        && (lane.extra.contains_key(crate::state::FILE_HANDOFF)
-            || (lane.status == crate::state::LaneStatus::Running
-                && lane.session_id.is_some()
-                && lane.extra.contains_key(crate::state::FILE_HOLD)))
+fn writer_exited(observation: &mut Value) {
+    observation["host_writer"] = json!("absent");
+    observation["host_stop"] = json!("writer-exited");
 }
 
 /// Whether the close's effect needs a hosted viewer's harness read gone
@@ -1158,8 +1175,24 @@ fn reconcile_observation(item: &str, observation: Value, prior: Option<&Value>) 
 /// The [`RECEIPTS`] `prior` recorded, on an observation that records none of
 /// its own.
 fn keep_receipts(observation: &mut Value, prior: Option<&Value>) {
+    let Some(prior) = prior else { return };
+    if observation.get("host_stop").is_none()
+        && prior.get("host_stop").is_some()
+        && !writer_absent(Some(prior))
+    {
+        if let Some(cause) = prior.get("host_stop_cause").or_else(|| prior.get("cause")) {
+            observation["host_stop_cause"] = cause.clone();
+        }
+        for key in ["detail", "status", "step", "processes"] {
+            if let Some(kept) = prior.get(key)
+                && observation.get(key).is_none_or(Value::is_null)
+            {
+                observation[key] = kept.clone();
+            }
+        }
+    }
     for key in RECEIPTS {
-        if let Some(kept) = prior.and_then(|p| p.get(key))
+        if let Some(kept) = prior.get(key)
             && observation.get(key).is_none()
         {
             observation[key] = kept.clone();
@@ -1183,7 +1216,15 @@ pub(super) fn reconcile_close(run: &Run, intent: &Intent) -> Result<EffectOutcom
     let (mut lane, item) = lane_for_intent(run.engine.path, &intent.id)?;
     let fleet = fleet(run.engine.path)?;
     let members = LaneMembers::of(run.engine.path, intent)?;
-    let mut hosted = hosted_plan(run.engine.path, &lane, &fleet.intents, &members)?;
+    let writer_owed = crate::ops::admission::writer_claim(&lane, members.close_files.as_ref())
+        || crate::ops::admission::handoff(&lane, &fleet.intents).is_some();
+    let mut hosted = hosted_plan(
+        run.engine.path,
+        &lane,
+        &fleet.intents,
+        &members,
+        writer_owed,
+    )?;
     let overseer = fleet.overseer;
     let overseer = overseer.as_ref();
     let mut operation = LaneOperation::open_close(run, intent, &lane)?;
@@ -1216,7 +1257,7 @@ pub(super) fn reconcile_close(run: &Run, intent: &Intent) -> Result<EffectOutcom
     )? {
         return Ok(hold(operation, observation));
     }
-    if cloud_writer_owed(&lane) {
+    if crate::ops::lane::cloud_writer_owed(&lane, members.close_files.as_ref(), &fleet.intents) {
         return Ok(hold(operation, json!({"note": "cloud-observation-owed"})));
     }
     // The set's recorded pane as it stands, written on the observation; a

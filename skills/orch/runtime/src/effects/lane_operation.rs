@@ -1174,6 +1174,18 @@ fn standing_value(obligation: &LaneObligation) -> Value {
     }
 }
 
+/// A local transport or sandbox can disappear while the provider still
+/// runs the writer. Only the provider's harness status can prove its exit.
+pub(super) fn hosted_writer_absent(
+    scripts: &Path,
+    provider: &str,
+    item: &str,
+    harness: &str,
+) -> std::result::Result<bool, String> {
+    crate::watch::hosted::status(scripts, provider, item, harness)
+        .map(|status| status == crate::watch::hosted::HostStatus::Exited)
+}
+
 /// Persist the close the dispatcher found over a superseded launch, once the
 /// launch intent is closed, judged against the host as the command's entry
 /// is. It takes the typed close alone, never a request.

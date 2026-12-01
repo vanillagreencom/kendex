@@ -17,7 +17,7 @@ Run a fleet: select unblocked items, launch one lane per item, and move each pul
 Once per session, take the first surface that applies:
 
 1. `$TMUX` is set: tmux lanes. Launch each item with a `launch-lane` request under [lane-launch.md § Lane directive](../references/lane-launch.md#lane-directive).
-2. The harness launches its own sessions or threads, such as Codex threads, Claude Code agent teams, or a desktop app's session tool or bundled skill: one managed session per item, carrying the brief [lane-launch.md § Lane directive](../references/lane-launch.md#lane-directive) builds.
+2. The harness launches its own sessions or threads, such as Codex threads, Claude Code agent teams, or a desktop app's session tool or bundled skill: one native session per item. Follow the surface-2 launch in § 3.
 3. Neither: no parallel surface.
    - Say so once.
    - Work the queue in this session, one item at a time, with the brief [lane-launch.md § Item Tier](../references/lane-launch.md#item-tier) assigns: `start [ISSUE_ID]`, `small [ISSUE_ID]`, or [micro.md](micro.md) for a `micro` item.
@@ -220,13 +220,17 @@ tmux set-environment ORCH_MERGE_AUTONOMY ask
 Launch each item through [lane-launch.md](../references/lane-launch.md), in this order:
 
 1. Assign its tier under [§ Item Tier](../references/lane-launch.md#item-tier).
-2. Launch it under [§ Lane directive](../references/lane-launch.md#lane-directive). A first launch judges the files the item touches under [§ Shared files](../references/lane-launch.md#shared-files).
-   - Carry the answer to question 3 under the project-management skill's `references/filing.md` § Judge the approach in the launch ruling. If the item lacks that line or carries a different answer, post the current answer on the item before launch.
-3. Record it under [§ Lane record](../references/lane-launch.md#lane-record).
+2. Carry the answer to question 3 under the project-management skill's `references/filing.md` § Judge the approach in the launch ruling. If the item lacks that line or carries a different answer, post the current answer on the item before launch.
+3. Dispatch by the surface in § 1.
+   - Surface 1 submits [Lane directive](../references/lane-launch.md#lane-directive) through `launch-lane`. The runtime writes the lane record.
+   - Surface 2 commits [Lane record](../references/lane-launch.md#lane-record) preparation and keeps the intent ID. Start the native session with the brief only after preparation succeeds. Merge the observed outcome against that intent.
+   - Surface 3 runs the item in this session as § 1 directs.
 
 ### Recovery relaunch
 
-Relaunch a dead or walled lane through the runtime, as [lane-directive.md § Recovery relaunch](../references/lane-directive.md#recovery-relaunch) states.
+- For a managed lane, follow [Recovery relaunch](../references/lane-directive.md#recovery-relaunch).
+- For a surface-2 lane, commit a [native recovery close](../references/lane-reach.md#native-close), ask the native launcher to close the session and merge its observation. After the close confirms, prepare the replacement as above.
+- For surface 3, continue the item in the overseer's session.
 
 ## 4. Watch And Advance
 

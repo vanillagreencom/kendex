@@ -215,7 +215,6 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
 - The watch asks only of lanes in flight, apart from the heartbeat's list read below.
   - Each pass reads each host's `capabilities` once and makes one `read-many` per host for the hosted lanes' mailbox files under `<lane root>/tmp/lane-mail/<item>/`.
   - Its lane duty asks `cat`, `touch`, `status` on a `status=verb` host and `capture` on a `pane=verb` host.
-  - Before a hosted relaunch it asks `stop`.
   - Each heartbeat asks `capabilities` of each provider host of an item's latest `running` or `stopped` record whose item no tracker read answered ended, and `list --json` of each such host that declares `park=verb`.
 - The wake:
   - It asks `status` of a lane on a `pane=local`, `status=verb` host, and sends a `pane=verb` lane its line through `send --file`.
@@ -224,7 +223,7 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
   - A hosted peer send or ask asks `capabilities` before it writes. The validated `peer-mail=verb` declaration selects `peer-append`; a line with `files=verb` and no `peer-mail` selects legacy `append`.
   - A failure of the selected verb, an exit `2` included, is reported on that route and never retried through the other verb.
 - The close (`close-lane` request), whose procedure is [lane-reach.md § Lane close](../references/lane-reach.md#lane-close):
-  - It asks `stop`, `cat`, `list` and `close`; a park asks `stop-sandbox --check`, then `stop-sandbox`.
+  - The close effect asks `stop` after the checked close intent commits, including during hosted recovery. It also asks `cat`, `list` and `close`. A park asks `stop-sandbox --check`, then `stop-sandbox`.
   - A Copilot lane on a `pane=verb` host is first sent `C-c` and `/exit` through `send`.
   - A Copilot lane on a `pane=local` host gets them in its window after the close transition, then is asked `stop` and `status`.
 - The account listing asks `accounts`.

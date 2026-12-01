@@ -86,14 +86,15 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
 - `item-foreign`: file it in its own tracker and follow `route` and [peer-mail.md](peer-mail.md#addressing).
 - `item-ineligible`: leave an issue bound to an owner ask for the owner (`cause=owner-ask`). For a container, select its eligible children.
 - `launch-overlap`: wait for the named holder to release the path under [lane-launch.md § Shared files](lane-launch.md#shared-files). A first launch may instead name the file in `in_scope` where the brief adds to it append-only. A relaunch keeps the record's scope (§ Recovery relaunch).
-- `join-unreachable`: the holder is hosted or a cloud session, which no join reaches. Launch once that lane stops.
+- `join-unreachable`: the holder is hosted or a cloud session, which no join reaches. Retry using the refusal's tie below.
   - A hosted lane that carries the launch's blockers refuses with no branch read, naming them as `blockers`.
   - A hosted lane that holds a shared path always refuses, naming the held path as `file`. The refusal says whether its head commit, read on its host and compared by GitHub with the repository's default branch, changes a shared path.
   - A head that changes a shared path refuses with `item`, `file`, `holder` and `route`.
   - Any other refusal adds `branch`, `unknown` where the head itself was unread, and `cause`. `worktree-unproved` is a head that changes none of the launch's paths. A cloud session's head is never read.
 - `read-only-unconfined`: nothing can hold the lane to changing no file, as `cause` names: a cloud session (`cloud`), or a harness this machine cannot confine. Launch it here on a harness the confinement holds, or on an ssh host. A first launch, or one over a `done` record, may instead leave out `read_only`; a relaunch keeps the record's (§ Recovery relaunch).
-- `join-confined`: the holder's confinement bars the join. For a shared-file tie, retry once the holder stops. For a launch-blocker tie, retry a standalone launch once Linear clears the launch blockers. Retry the join if the holder becomes eligible under [§ A joined launch](#a-joined-launch). For `confinement-unproved`, wait for the holder's launch to report its confinement before retrying the join.
-- `join-unsent`, `join-tier-narrower`: repair the mailbox, or launch once the holder stops.
+- `join-confined`: the holder's confinement bars the join. For a shared-file tie, retry after the holder releases the claim. For a launch-blocker tie, retry a standalone launch once Linear clears the launch blockers. Retry the join if the holder becomes eligible under [§ A joined launch](#a-joined-launch). For `confinement-unproved`, wait for the holder's launch to report its confinement before retrying the join.
+- `join-unsent`, `join-tier-narrower`: repair the mailbox or use a cycle the carrier can ship.
+- For a join refusal with `file`, wait for the holder's confirmed park or terminal close before retrying a standalone launch. With `blockers`, retry after the tracker clears them or join an eligible carrier. If the reply names a holder without a tie, read the item's launch blockers in the tracker to choose the route.
 - `tier-narrower`: brief the judged cycle.
 - `lane-repo-conflict`: leave `repo` out of the `admit-paths` request; the lane's own is judged.
 - `launch-class-missing`: name both `class` and `class_reason`, under [skill-rules.md § Model class](skill-rules.md#model-class). A relaunch naming neither keeps the record's.
@@ -294,11 +295,12 @@ Compose the steps below by hand to change the harness, account or brief, to supp
 - A request naming neither `host` nor `kind` opens a window on this machine and records a local lane.
 - A relaunch without `refresh` drops the record's `refresh`.
 - The confirmed launch writes `harness`, `account`, `model` and `effort` from the request, each null where the request names none: carry each one the replacement keeps.
-- Left out, `tracker`, `repo`, `over_cap` and `obligation` keep the record's value. If `permission` is left out, a confirmed launch keeps the record's word when the destination harness can carry it and clears it otherwise. A failed launch keeps the word.
+- Left out, `tracker`, `over_cap` and `obligation` keep the record's value. The checkout binds the recovery repository. On the same repository, an omitted `repo` keeps its recorded spelling. If `permission` is left out, a confirmed launch keeps the record's word when the destination harness can carry it and clears it otherwise. A failed launch keeps the word.
 - A recorded `desktop` stands whatever the request names, and so does the record's `read_only`, set or not.
 - A relaunch naming no `permission` runs the `AGENT_RUNTIME_LAUNCH_PERMISSION` posture. A confirmed launch clears the record's word if the destination harness cannot carry it. A failed launch keeps the word.
 - A relaunch keeps the record's touched set, scope, [Ancestor gate](skill-rules.md#ancestor-gate) and tier.
-- The set, or the item's Location paths where the record holds none, meets the holders standing now as a running lane's added path does. It is refused `launch-overlap`, `holder-unreadable` or `touched-unreadable`, before any close on a `restart-recovery`, `usage-limit`, `auth-wall` or `model-switch` reason. Under `ORCH_DELIVERY=push-base` it passes a local holder in its review.
+- The checked set meets the destination's holders before the replacement launches. A connected move protects its destination and any retained source claim until the launch settles. A proven failure restores the source binding for the next retry. An owed park refuses recovery until it settles.
+- Under `ORCH_DELIVERY=push-base`, a later writer admitted past a local holder in review yields its claim on confirmed stop. An earlier holder resuming its retained claim in the same repository keeps recovery precedence.
 - A record that reads `done` takes the request as the item's next phase, judged as a first launch, its tier read from the new brief.
 
 ### Watch recovery

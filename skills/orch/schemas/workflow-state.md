@@ -409,7 +409,7 @@ The members' rules, in the table's order:
 - `tier`: the brief states it by its workflow verb (`start` is `standard`) or by its one whole `item-tier` line.
 - `desktop`: every later launch keeps it.
 - `read_only`: [lane-directive.md § A read-only launch](../references/lane-directive.md#a-read-only-launch) states what it grants and which launches keep it.
-- `park_owed` and `sandbox: "standing"` mark a stopped lane whose park's sandbox stop has not confirmed.
+- `park_owed` and `sandbox: "standing"` mark a stopped lane whose park's sandbox stop has not confirmed. The stopped lane keeps its park snapshot and cannot relaunch until the park settles.
 - `pending_pr`: a relaunch moves `parked`'s pull request into `pending_pr`, and its span into `pauses` as `{from, to, cause: "parked"}`.
 - `capacity_wait`: it stands from a relaunch's first capacity refusal, then closes into `pauses` with `cause: "capacity"`.
 - `walled`: it stands while the watch sees a usage wall, then closes into `pauses` with `cause: "walled"`.
@@ -424,7 +424,7 @@ On surface 2, `record-surface-lane` step `create` takes a `preparing` lane and i
 
 Surface 3 uses the overseer's session. It has no separate native lane record. `record-surface-lane` step `merge` without `intent_id` and `orch-runtime state merge --fleet --lane [ITEM] [FILE]` update metadata and bind `obligation` as the launch does. Checked operations own the protected lifecycle and file claim fields.
 
-Lane intent members record the ownership while a transition is open. `close_files` carries `{files, retain, append_only?}`. Its `files` reading is either `paths` with `include` and `exclude`, or `unreadable` with a `cause`. `previous_files` carries a launch's `{binding, repo, claim}` so both repository claims stay visible until a connected move confirms or fails. `hosted_close` binds `{provider, harness, mail_root, unsettled, writer_exited?}` to the close. A legacy detached close records a provider-verified root in its `host-close-worktree` phase before it acts. A retry uses that root for the same attempt.
+Lane intent members record the ownership while a transition is open. `close_files` carries `{files, retain, append_only?}`. Its `files` reading is either `paths` with `include` and `exclude`, or `unreadable` with a `cause`. `previous_files` carries a launch's `{binding, repo, claim}` with the original retry binding and an optional retained source claim. A pending connected move protects the destination and any retained source claim until the launch confirms or fails. `hosted_close` binds `{provider, harness, mail_root, unsettled, writer_exited?}` to the close. A legacy detached close records a provider-verified root in its `host-close-worktree` phase before it acts. A retry uses that root for the same attempt.
 
 A cloud launch's confirmed outcome carries `cloud_repo_access`, `{repositories, url}`: the repositories to check by hand, and the session URL where the overseer answers repository-access cards.
 

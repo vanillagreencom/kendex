@@ -8319,7 +8319,6 @@ fn a_walled_hosted_pane_local_lane_is_stopped_through_the_provider_before_its_re
             Some(4),
         ),
         (json!({"exit":0,"stdout":"stopped item=KEN-4\n"}), Some(0)),
-        (json!({"exit":137}), Some(137)),
         (json!({"exit":255}), Some(255)),
     ] {
         checked_hosted_recovery("claude", SSH_LINE, stop, code, true);
@@ -8331,6 +8330,59 @@ fn a_walled_hosted_pane_local_lane_is_stopped_through_the_provider_before_its_re
         None,
         false,
     );
+}
+
+/// A legacy or checked cloud writer still owns its files until the operator
+/// confirms provider absence on the same close intent.
+#[test]
+fn a_cloud_writers_claim_survives_close_and_reconcile_until_provider_absence() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    let close = json!({"op":"close-owned-resources", "item":"CC-1",
+        "ended":{"source":"fixture"}});
+    let probe = json!({"op":"admit-paths", "item":"CC-2", "repo":"o/r",
+        "paths":["src/shared.rs"]});
+    let empty = fleet.runner.fleet();
+    for checked in [false, true] {
+        let mut lane = cloud_lane("CC-1", "/a", 1_800_000_000);
+        lane["session_id"] = json!("cloud-session");
+        lane["touched"] = json!(["src/shared.rs"]);
+        if checked {
+            lane["file_hold"] = json!("admitted");
+        }
+        let mut state = empty.clone();
+        state["lanes"] = json!([lane]);
+        fleet.runner.write_fleet(&state);
+        let pending = effect_report(&fleet.runner.op_fleet(&close));
+        let intent = &pending["intent"];
+        assert_eq!(intent["outcome"], "unconfirmed", "{intent}");
+        assert_eq!(intent["observation"]["note"], "cloud-observation-owed");
+        assert_eq!(
+            intent["close_files"]["files"]["include"],
+            json!(["src/shared.rs"])
+        );
+        let replay = fleet.runner.reconcile_one();
+        assert_eq!(
+            replay["intent"]["observation"]["note"],
+            "cloud-observation-owed"
+        );
+        assert_eq!(
+            reply(&fleet.runner.op_fleet(&probe))["refusal"]["key"],
+            "launch-overlap"
+        );
+
+        let mut verified = json!({"op":"record-outcome", "intent_id":intent["id"],
+            "outcome":"confirmed"});
+        assert_eq!(
+            reply(&fleet.runner.op_fleet(&verified))["refusal"]["key"],
+            "cloud-observation-owed"
+        );
+        verified["observation"] =
+            json!({"cloud_writer":"absent", "evidence":"provider session ended"});
+        assert_eq!(reply(&fleet.runner.op_fleet(&verified))["ok"], true);
+        assert_eq!(reply(&fleet.runner.op_fleet(&probe))["ok"], true);
+    }
 }
 
 /// The SSH kind's line of a provider that owns its harness's session.
@@ -8367,13 +8419,15 @@ fn a_legacy_detached_close_proves_the_remote_root_before_stopping_its_writer() {
     let host = root.join("provider");
     let proof = root.join("worktree-proof");
     let calls = root.join("provider-calls");
+    let unowned = root.join("provider-unowned");
     let stopped = root.join("before-stop.json");
     let fleet_path = fleet.runner.state_dir().join("workflow-state-oversee.json");
     write_executable(
         &host,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\ncase \"$*\" in\ncapabilities) printf '%s\\n' '{VERB_LINE}\tworktree-status=verb' ;;\n'status --item KEN-4 --harness pi') if [ -f '{stopped}' ]; then echo exited; else echo running; fi ;;\n'status --item KEN-4 --harness pi --worktree') cat '{proof}' ;;\n'stop --item KEN-4 --harness pi') cp -- '{fleet_path}' '{stopped}'; echo 'stopped item=KEN-4 processes=1' ;;\n*) exit 64 ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\ncase \"$*\" in\ncapabilities) printf '%s\\n' '{VERB_LINE}\tworktree-status=verb' ;;\n'status --item KEN-4 --harness pi') if [ -f '{unowned}' ]; then echo 'lane-host: status-unowned item=KEN-4' >&2; exit 75; elif [ -f '{stopped}' ]; then echo exited; else echo running; fi ;;\n'status --item KEN-4 --harness pi --worktree') cat '{proof}' ;;\n'stop --item KEN-4 --harness pi') cp -- '{fleet_path}' '{stopped}'; echo 'stopped item=KEN-4 processes=1' ;;\n*) exit 64 ;;\nesac\n",
             calls = calls.display(),
+            unowned = unowned.display(),
             stopped = stopped.display(),
             proof = proof.display(),
             fleet_path = fleet_path.display(),
@@ -8486,6 +8540,51 @@ fn a_legacy_detached_close_proves_the_remote_root_before_stopping_its_writer() {
     );
     assert_eq!(before["lanes"][0]["mail_root"], json!(checkout));
     assert_eq!(root_reads(), 2);
+    assert_eq!(contender()["ok"], true);
+
+    // A full close can learn that the sandbox is missing while its
+    // confirmed writer's exit remains unread. Keep that cause on replay.
+    let mut running = state;
+    running["intents"] = json!([]);
+    running["lanes"][0]["status"] = json!("running");
+    running["lanes"][0]["mail_root"] = json!(remote);
+    running["lanes"][0]["mail_root_confirmed"] = json!(true);
+    fleet.runner.write_fleet(&running);
+    std::fs::write(&unowned, "").unwrap();
+    let full = json!({"op":"close-owned-resources", "item":"KEN-4",
+        "ended":{"source":"host-absent"}});
+    let held = effect_report(&fleet.runner.op_fleet(&full));
+    let diagnostic = &held["intent"]["observation"];
+    assert_eq!(held["intent"]["outcome"], "unconfirmed", "{held}");
+    assert_eq!(diagnostic["host_stop"], "pane-read-failed");
+    assert!(
+        diagnostic["cause"]
+            .as_str()
+            .unwrap()
+            .contains("status-unowned")
+    );
+    assert_eq!(contender()["refusal"]["key"], "launch-overlap");
+    let replayed = fleet.runner.reconcile_one();
+    assert_eq!(replayed["intent"]["outcome"], "unconfirmed", "{replayed}");
+    assert_eq!(
+        replayed["intent"]["observation"]["host_stop"],
+        diagnostic["host_stop"]
+    );
+    assert_eq!(
+        replayed["intent"]["observation"]["host_stop_cause"],
+        diagnostic["cause"]
+    );
+    std::fs::remove_file(unowned).unwrap();
+    let finished = effect_report(&fleet.runner.op_fleet(&full));
+    assert_eq!(finished["intent"]["outcome"], "confirmed", "{finished}");
+    let observation = &finished["intent"]["observation"];
+    assert_eq!(observation["host_stop"], "writer-exited");
+    assert!(observation.get("host_stop_cause").is_none());
+    assert!(
+        observation["cause"]
+            .as_str()
+            .is_none_or(|cause| !cause.contains("status-unowned"))
+    );
     assert_eq!(contender()["ok"], true);
 }
 

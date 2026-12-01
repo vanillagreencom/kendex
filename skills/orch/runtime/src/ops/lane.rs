@@ -1459,6 +1459,7 @@ fn queued_launch_check(
 }
 
 fn launch_idle(lane: &Lane, ids: &Identities) -> Result<()> {
+    admission::refuse_owed_park(lane)?;
     if lane.status.in_flight() {
         return Err(Error::LaneLive {
             item: lane.item.clone(),
@@ -1523,10 +1524,10 @@ pub(super) fn launch_lane(
         managed_only(standing)?;
     }
     if let Some(lane) = record
-        && let Some(id) = record::field::<String>(path, &lane.extra, state::FILE_HANDOFF)?
+        && let Some(attempt) = admission::handoff(lane, &intents)
     {
         return Err(agent_runtime::Error::IntentOpen {
-            intent: id,
+            intent: attempt.id.clone(),
             op: EffectOp::LaunchSession.word(),
             target: r.item.clone(),
         }
@@ -1737,7 +1738,16 @@ pub(super) fn launch_lane(
     }
     let at = env.iso();
     let previous_files = relaunch
-        .map(|index| previous_files(path, lane_doc_mut(path, doc, index)?, &lanes[index]))
+        .map(|index| {
+            previous_files(
+                path,
+                lane_doc_mut(path, doc, index)?,
+                &lanes[index],
+                &intents,
+                env,
+                host,
+            )
+        })
         .transpose()?;
     let index = match position {
         Some(index) => {
@@ -1912,26 +1922,17 @@ const RETRY_BINDING: &[&str] = &[
     state::UNSTARTED,
 ];
 
-fn previous_files(path: &Path, row: &Document, lane: &Lane) -> Result<state::PreviousFiles> {
-    let claim = if lane.file_hold(path)? == Some(state::FileHold::Retained) {
-        let include = lane
-            .touched_paths()
-            .ok_or_else(|| Error::TouchedUnreadable {
-                item: lane.item.clone(),
-                read: "touched",
-                cause: "retained-set-unnamed".into(),
-            })?;
-        Some(state::CloseFiles {
-            files: state::CheckedFiles::Paths {
-                include: include.to_vec(),
-                exclude: lane.touched_excluded().unwrap_or_default().to_vec(),
-            },
-            retain: true,
-            append_only: lane.in_scope.clone().unwrap_or_default(),
-        })
-    } else {
-        None
-    };
+fn previous_files(
+    path: &Path,
+    row: &Document,
+    lane: &Lane,
+    intents: &[Intent],
+    env: &Env,
+    host: &Host,
+) -> Result<state::PreviousFiles> {
+    // A retry needs its original binding even after a confirmed park
+    // released its source claim.
+    let claim = admission::retained_files(path, lane, intents, env, host)?;
     Ok(state::PreviousFiles {
         binding: RETRY_BINDING
             .iter()
@@ -2280,7 +2281,8 @@ pub(super) fn close_owned_resources(
         None => lane,
     };
     let ground = close_ground(&lane, r, host)?;
-    let close_files = admission::close_files(path, &lanes, &open, &lane, &ground, env, host)?;
+    let close_files =
+        admission::close_files(path, &lanes, &all_intents, &lane, &ground, env, host)?;
     let mut hosted_close = hosted_close(path, &lane, &all_intents)?;
     if let Some(plan) = &mut hosted_close {
         plan.writer_exited |= !plan.unsettled
@@ -2326,16 +2328,16 @@ pub(crate) fn hosted_close(
     let Some(provider) = lane.mail_host().filter(|_| lane.provider_hosted()) else {
         return Ok(None);
     };
-    let handoff = record::field::<String>(path, &lane.extra, state::FILE_HANDOFF)?;
+    let handoff = admission::handoff(lane, intents);
     if !lane.status.in_flight() && handoff.is_none() && !lane.exits_in_window() {
         return Ok(None);
     }
-    let launch = intents.iter().rev().find(|intent| {
-        intent.target == lane.item
-            && intent.op == EffectOp::LaunchSession
-            && (handoff.as_deref() == Some(intent.id.as_str())
-                || (handoff.is_none()
-                    && lane.session_since.as_deref() == Some(intent.created_at.as_str())))
+    let launch = handoff.or_else(|| {
+        intents.iter().rev().find(|intent| {
+            intent.target == lane.item
+                && intent.op == EffectOp::LaunchSession
+                && lane.session_since.as_deref() == Some(intent.created_at.as_str())
+        })
     });
     let selection = launch
         .map(|intent| LaneMembers::of(path, intent))
@@ -3160,6 +3162,7 @@ fn cloud_close_logged(doc: &Document, item: &str, lane: &Document) -> bool {
 fn sandbox_ended(lane: &mut Document) {
     record::delete(lane, state::SANDBOX);
     record::delete(lane, state::PARK_OWED);
+    record::delete(lane, state::PARK_FILES);
 }
 
 /// Recovery close reasons retire an attempt without judging its outcome.
@@ -3189,6 +3192,19 @@ impl RecoveryReason {
             Self::RestartRecovery => json!({"reason": self, "source": "overseer"}),
         }
     }
+}
+
+pub(crate) fn cloud_writer_owed(
+    lane: &Lane,
+    files: Option<&state::CloseFiles>,
+    intents: &[Intent],
+) -> bool {
+    lane.kind.as_deref() == Some(CLOUD_KIND)
+        && !lane.read_only
+        && (admission::handoff(lane, intents).is_some()
+            || (lane.status.in_flight()
+                && lane.session_id.is_some()
+                && admission::writer_claim(lane, files)))
 }
 
 /// The close arms of `record-outcome` on the lane at `index`, judged
@@ -3241,10 +3257,30 @@ pub(super) fn record_close_outcome(
                 "item": intent.target,
             });
             let standing = lanes(path, doc)?.swap_remove(index);
+            let all_intents = if standing.status == LaneStatus::Stopped
+                || standing.extra.contains_key(state::FILE_HANDOFF)
+            {
+                intents(path, doc)?
+            } else {
+                Vec::new()
+            };
+            if cloud_writer_owed(&standing, members.close_files.as_ref(), &all_intents)
+                && r.observation
+                    .as_ref()
+                    .and_then(|value| value.get("cloud_writer"))
+                    .and_then(Value::as_str)
+                    != Some("absent")
+            {
+                return Err(agent_runtime::Error::refused(
+                    "cloud-observation-owed",
+                    &[("item", &standing.item)],
+                )
+                .into());
+            }
             let hosted = standing.provider_hosted();
-            let handed_off = standing.extra.contains_key(state::FILE_HANDOFF);
+            let handed_off = admission::handoff(&standing, &all_intents).is_some();
             let previous = if handed_off {
-                admission::previous_files(path, &standing, &intents(path, doc)?)?
+                admission::previous_files(path, &standing, &all_intents)?
             } else {
                 None
             };
@@ -3616,7 +3652,8 @@ fn prepare_native(
     if let Some(index) = original {
         let standing = &lanes[index];
         tmux_refused(item, &serde_json::to_value(standing)?)?;
-        if standing.status.in_flight() || standing.extra.contains_key(state::FILE_HANDOFF) {
+        admission::refuse_owed_park(standing)?;
+        if standing.status.in_flight() || admission::handoff(standing, &intents).is_some() {
             return Err(surface_refused("lane-standing", &[("item", item)]));
         }
         if let Some(obligation) = row.get("obligation").filter(|v| !v.is_null())
@@ -3671,7 +3708,16 @@ fn prepare_native(
     }
     let prior_files = previous
         .zip(original)
-        .map(|(standing, index)| previous_files(path, lane_doc_mut(path, doc, index)?, standing))
+        .map(|(standing, index)| {
+            previous_files(
+                path,
+                lane_doc_mut(path, doc, index)?,
+                standing,
+                &intents,
+                env,
+                host,
+            )
+        })
         .transpose()?;
     let at = env.iso();
     let mut clean = row
@@ -3700,20 +3746,23 @@ fn prepare_native(
             .or(previous.and_then(|l| l.tracker.as_deref()))
             .map_or(Value::Null, Value::from),
     );
-    if let Some(standing) = previous {
-        record::set(
-            &mut clean,
+    if let Some(index) = original {
+        let standing = lane_doc_mut(path, doc, index)?;
+        for key in [
             "launched_at",
-            string_or_null(&standing.launched_at),
-        );
-        if let Some(lineage) = standing.extra.get("obligation").filter(|v| !v.is_null()) {
+            "carried",
+            "cycle",
+            "class_missed",
+            "kept",
+            "kept_mail",
+        ] {
+            if let Some(value) = standing.get(key) {
+                record::set(&mut clean, key, value.clone());
+            }
+        }
+        if let Some(lineage) = standing.get("obligation").filter(|v| !v.is_null()) {
             record::set(&mut clean, "obligation", lineage.clone());
         }
-        record::set(
-            &mut clean,
-            "carried",
-            serde_json::to_value(&standing.carried)?,
-        );
     }
     let rows = record::array_mut(path, doc, "lanes")?;
     let index = original.unwrap_or(rows.len());

@@ -23,12 +23,14 @@ const ITEM: &str = "KEN-4687";
 /// it with the suites' isolation from that root.
 struct Store {
     dir: tempfile::TempDir,
+    project: Option<PathBuf>,
 }
 
 impl Store {
     fn new() -> Store {
         Store {
             dir: tempfile::tempdir().unwrap(),
+            project: None,
         }
     }
 
@@ -47,7 +49,9 @@ impl Store {
     fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut command = support::isolated();
         command.arg("--state-dir").arg(self.state_dir());
-        command.args(args).current_dir(self.dir.path());
+        command
+            .args(args)
+            .current_dir(self.project.as_deref().unwrap_or_else(|| self.dir.path()));
         for (name, value) in env {
             command.env(name, value);
         }
@@ -3934,16 +3938,82 @@ const SURFACE_LANE: &str = r#"{"item":"KEN-4500","tracker":null,"repo":null,"har
 /// record into one.
 #[test]
 fn a_surface_lane_is_created_whole_and_a_tmux_lane_is_refused() {
-    let store = Store::new();
+    let mut store = Store::new();
+    let project = store.dir.path().join("fleet-project");
+    let checkout = store.dir.path().join("saved-project");
+    let worktree = store.dir.path().join("future-worktree");
+    for (repo, origin) in [
+        (&project, "https://github.com/o/fleet.git"),
+        (&checkout, "https://github.com/o/r.git"),
+    ] {
+        support::git_checkout(repo);
+        for args in [
+            ["gc.auto", "0"],
+            ["maintenance.auto", "false"],
+            ["remote.origin.url", origin],
+        ] {
+            let output = support::program("git")
+                .current_dir(repo)
+                .arg("config")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", support::stderr(&output));
+        }
+    }
+    support::github_skill_under(&project);
+    store.project = Some(project);
     store.init_fleet();
-    let lane: Value = serde_json::from_str(SURFACE_LANE).unwrap();
-    let create = |lane: &Value| json!({"op": "record-surface-lane", "step": "create", "lane": lane, "checkout": store.dir.path()});
-    let created = store.fleet_op_ok(&create(&lane));
+    let mut lane: Value = serde_json::from_str(SURFACE_LANE).unwrap();
+    let parent = json!({"repo":"o/r", "item":"KEN-4500",
+        "parent_repo":"o/r", "parent_item":"KEN-4499"});
+    lane["obligation"] = parent.clone();
+    let create = |lane: &Value| json!({"op": "record-surface-lane", "step": "create", "lane": lane, "checkout": checkout});
+    let mut holder = lane.clone();
+    holder["item"] = json!("KEN-4501");
+    holder["repo"] = json!("o/r");
+    holder["obligation"] = Value::Null;
+    holder["status"] = json!("running");
+    let mut planted = store.doc(&store.fleet_path());
+    planted["lanes"] = json!([holder]);
+    fs::write(store.fleet_path(), planted.to_string()).unwrap();
+    assert_eq!(store.fleet_op_refused(&create(&lane)).0, "overseer-foreign");
+
+    let tools = store.dir.path().join("tools");
+    fs::create_dir(&tools).unwrap();
+    support::write_executable(&tools.join("gh"), "#!/bin/sh\nprintf '[]\n'\n");
+    let tool_path = support::tool_path(&[&tools]);
+    let connected = [
+        ("PATH", tool_path.as_str()),
+        ("ORCH_CONNECTED_REPOS", "o/r"),
+    ];
+    let fleet_op = |request: &Value| {
+        store.ok_env(
+            &["op", "--fleet", "--request-json", &request.to_string()],
+            &connected,
+        )
+    };
+    let fleet_refused = |request: &Value| {
+        refused_env(
+            &store,
+            &["op", "--fleet", "--request-json", &request.to_string()],
+            &connected,
+        )
+    };
+    assert_eq!(fleet_refused(&create(&lane)).0, "launch-overlap");
+    let mut doc = store.doc(&store.fleet_path());
+    doc["lanes"] = json!([]);
+    fs::write(store.fleet_path(), doc.to_string()).unwrap();
+
+    assert!(!worktree.exists());
+    let created = fleet_op(&create(&lane));
+    assert_eq!(created["value"]["checkout"], json!(checkout));
     assert_eq!(created["pointer"], "/lanes/0");
     assert_eq!(created["value"]["status"], "preparing");
     assert_eq!(created["value"]["touched"], json!(["src/native.rs"]));
     let launch_id = created["intent"]["id"].as_str().unwrap();
-    let contender = json!({"op": "admit-paths", "item": "KEN-4501", "paths": ["src/native.rs"]});
+    let contender =
+        json!({"op": "admit-paths", "item": "KEN-4501", "repo": "o/r", "paths": ["src/native.rs"]});
     assert_eq!(store.fleet_op_refused(&contender).0, "launch-overlap");
     let variant = |key: &str, value: Value| {
         let mut other = lane.clone();
@@ -3967,7 +4037,7 @@ fn a_surface_lane_is_created_whole_and_a_tmux_lane_is_refused() {
         ),
     ];
     for (lane, want) in rows {
-        let (key, _) = store.fleet_op_refused(&create(&lane));
+        let (key, _) = fleet_refused(&create(&lane));
         assert_eq!(key, want, "{lane}");
     }
 
@@ -3999,14 +4069,18 @@ fn a_surface_lane_is_created_whole_and_a_tmux_lane_is_refused() {
         "field-owned"
     );
     let observe = |id: &str, outcome: &str, session_id: Option<&str>| {
+        let root = session_id.map(|_| &worktree);
         merge(
             "KEN-4500",
-            &json!({"intent_id": id, "outcome": outcome,
+            &json!({"intent_id": id, "outcome": outcome, "mail_root": root,
             "session_id": session_id, "evidence": "fixture launcher observation"})
             .to_string(),
         )
     };
-    store.fleet_op_ok(&observe(launch_id, "confirmed", Some("native-thread")));
+    fs::create_dir(&worktree).unwrap();
+    let running = store.fleet_op_ok(&observe(launch_id, "confirmed", Some("native-thread")));
+    assert_eq!(running["value"]["mail_root"], json!(worktree));
+    assert_eq!(running["value"]["checkout"], json!(checkout));
     let close =
         store.fleet_op_ok(&json!({"op":"record-surface-lane", "step":"close", "item":"KEN-4500"}));
     let close_id = close["intent"]["id"].as_str().unwrap();
@@ -4015,6 +4089,38 @@ fn a_surface_lane_is_created_whole_and_a_tmux_lane_is_refused() {
     store.fleet_op_ok(&observe(close_id, "confirmed", None));
     assert_eq!(store.doc(&store.fleet_path())["lanes"][0]["status"], "done");
     store.fleet_op_ok(&contender);
+
+    let mut done = store.doc(&store.fleet_path());
+    let history = json!({
+        "cycle":{"pr":7, "obligation":parent},
+        "carried":[{"item":"KEN-4503", "at":"2026-10-24T19:00:00Z"}],
+        "class_missed":{"class":"light", "cause":"native-close", "at":"2026-10-24T19:00:00Z"},
+        "kept":"unmerged"
+    });
+    for (key, value) in history.as_object().unwrap() {
+        done["lanes"][0][key] = value.clone();
+    }
+    fs::write(store.fleet_path(), done.to_string()).unwrap();
+    let mut next = lane.clone();
+    next["obligation"] = Value::Null;
+    next["launched_at"] = json!("2026-10-25T19:00:00Z");
+    let prepared = fleet_op(&create(&next));
+    let renewed = &prepared["value"];
+    for key in [
+        "obligation",
+        "launched_at",
+        "cycle",
+        "carried",
+        "class_missed",
+        "kept",
+    ] {
+        assert_eq!(renewed[key], done["lanes"][0][key], "{key}");
+    }
+    assert!(prepared["intent"].get("previous_files").is_none());
+    let mut different = parent;
+    different["parent_item"] = json!("KEN-4498");
+    let changed = merge("KEN-4500", &json!({"obligation":different}).to_string());
+    assert_eq!(store.fleet_op_refused(&changed).0, "obligation-conflict");
     store.init(ITEM);
     let (key, _) = store.op_refused(&create(&lane));
     assert_eq!(key, "op-kind", "a lane is the fleet record's");

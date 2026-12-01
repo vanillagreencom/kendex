@@ -72,7 +72,7 @@ Stop a lane for mail that cannot wait only where [lane-directive.md § Recovery 
 
 For a surface-2 lane use [Native close](#native-close).
 
-A close held with `cloud-observation-owed` keeps its paths while the cloud session may still publish. Verify the source session and any pending create through the cloud service. Once the writer is absent or cannot publish, record the close intent's `confirmed` outcome through `record-outcome`, with the verified observation.
+A close held with `cloud-observation-owed` keeps its paths while the cloud session may still publish. Verify the source session and any pending create through the cloud service. Once the writer is absent or cannot publish, record the close intent's `confirmed` outcome through `record-outcome`. Set `observation.cloud_writer` to `"absent"` and include the provider evidence in `observation.evidence`.
 
 The runtime's close is the `close-lane` request. Write it with the harness file tool, then run it:
 
@@ -214,13 +214,13 @@ On the surfaces of [oversee.md § 1](../workflows/oversee.md#1-resolve-the-launc
 
 ### Native close
 
-Before asking the native launcher to stop or archive a lane, submit `record-surface-lane` with `step: close` and the `item`. Use `keep: true` to hold its checked paths for recovery, or `park: true` to release them after confirmed park. A full close releases them after confirmed absence.
+Before asking the native launcher to stop or archive a lane, submit `record-surface-lane` with `step: close` and the `item`. Use `keep: true` to hold its checked paths for recovery, or `park: true` to release them after confirmed park. A full close releases them after confirmed absence. Use a full native close for a stopped native lane whose tracker item ends.
 
 Use the returned `intent.id` to merge the observation through [Lane record](lane-launch.md#lane-record). Include `intent_id`, `outcome` and `evidence`. A live or unreadable session leaves an `unconfirmed` outcome and keeps the claim. A refused stop leaves the prior claim standing.
 
 ## Per harness
 
-Launching, resuming and the harness's own dialogs stay per harness. Every lane launches through the runtime's `launch-lane` into a tmux window ([oversee.md § 3](../workflows/oversee.md#3-launch)), and [oversee-reads.md § Bounded lane reads](oversee-reads.md#bounded-lane-reads) reads its state. The keys the launch and dialog answers below name reach a dialog one key per call:
+Launching, resuming and the harness's own dialogs stay per harness. A managed tmux lane launches through the runtime's `launch-lane` ([oversee.md § 3](../workflows/oversee.md#3-launch)), and [oversee-reads.md § Bounded lane reads](oversee-reads.md#bounded-lane-reads) reads its state. The keys the launch and dialog answers below name reach a dialog one key per call:
 
 - A hosted lane whose host declares `pane=verb` takes each key through its provider:
 

@@ -591,11 +591,12 @@ pub(crate) fn apply_observed_close(
     })
 }
 
+/// The settings-backed readers and policy shared by checked fleet transitions.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the lane operation's settings-backed host hands the kernel's readers to the close transition"
+    reason = "the settings-backed host supplies the kernel's readers to the fleet transitions"
 )]
-pub(crate) fn admission_host(settings: &Settings) -> Host<'_> {
+pub fn admission_host(settings: &Settings) -> Host<'_> {
     Host::kernel()
         .caps(settings)
         .admitting(Clis {

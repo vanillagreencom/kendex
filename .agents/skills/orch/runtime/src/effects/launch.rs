@@ -885,9 +885,9 @@ fn remote_writer_unproved(
     item: &str,
     harness: Harness,
 ) -> Option<String> {
-    match hosted::status(scripts, provider, item, harness.name()) {
-        Ok(hosted::HostStatus::Exited) => None,
-        Ok(hosted::HostStatus::Running) => Some("provider-writer-running".into()),
+    match super::lane_operation::hosted_writer_absent(scripts, provider, item, harness.name()) {
+        Ok(true) => None,
+        Ok(false) => Some("provider-writer-running".into()),
         Err(detail) => Some(detail),
     }
 }

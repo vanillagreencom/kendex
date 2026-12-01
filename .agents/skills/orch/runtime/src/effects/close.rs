@@ -782,8 +782,8 @@ impl Close<'_> {
             {
                 self.by_verdict(Ground::Ended("merged"), &mut notes)?
             }
-            // A host that holds no lane of the item runs nothing to protect:
-            // the lane ends as an exited one does.
+            // Missing sandbox state allows a close intent. Its effect still
+            // requires proof for any recorded writer.
             LaneState::Unjudged { cause } if hosted::status_unowned(cause, self.item()) => {
                 self.by_verdict(Ground::Exited, &mut notes)?
             }
@@ -815,8 +815,7 @@ impl Close<'_> {
         } else {
             ground
         };
-        let exited = (self.hosted() && (host_absent || matches!(judged, LaneState::Exited)))
-            .then_some(self.lane);
+        let exited = (self.hosted() && matches!(judged, LaneState::Exited)).then_some(self.lane);
         let mut closed = self.persist_after_read(ground, landing, exited)?;
         closed.notes.splice(0..0, notes);
         Ok(closed)
