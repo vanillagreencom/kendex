@@ -916,14 +916,19 @@ impl<'a> LaneOperation<'a> {
         merged: bool,
     ) -> Result<std::result::Result<crate::watch::hosted::HostClosed, crate::watch::hosted::Asked>>
     {
-        let _signalled = self.engine.signal()?;
+        use crate::watch::hosted;
         let scripts = crate::watch::overseer::scripts_dir(&self.run.settings.roots.project);
-        Ok(crate::watch::hosted::close(
-            &scripts,
-            crate::watch::hosted::host_of(lane),
-            &lane.item,
-            merged,
-        ))
+        let host = hosted::host_of(lane);
+        let preserve = if lane.status == crate::state::LaneStatus::Stopped && !lane.read_only {
+            match super::close::preserve_host_branch(&scripts, host, lane) {
+                Ok(preserve) => preserve,
+                Err(cause) => return Ok(Err(hosted::Asked::Failed(cause))),
+            }
+        } else {
+            false
+        };
+        let _signalled = self.engine.signal()?;
+        Ok(hosted::close(&scripts, host, &lane.item, merged, preserve))
     }
 
     /// The provider's stop of a hosted lane's harness (its `stop --item

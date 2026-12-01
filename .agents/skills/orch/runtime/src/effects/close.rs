@@ -94,6 +94,28 @@ fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
     agent_runtime::Error::refused(key, fields).into()
 }
 
+/// A provider that can preserve the branch must do so under its own disk
+/// ownership. Hold a legacy provider's close if its disk shows local work.
+pub(super) fn preserve_host_branch(
+    scripts: &Path,
+    host: &str,
+    lane: &Lane,
+) -> std::result::Result<bool, String> {
+    if hosted::capabilities(scripts, host)?.preserve_branch {
+        return Ok(true);
+    }
+    if let Some(root) = lane.mail_root.as_deref()
+        && let Ok(read) = hosted::worktree_head(scripts, host, &lane.item, root)
+        && !read.pushed()
+    {
+        return Err(format!(
+            "host-preserve-branch-unsupported head={}",
+            read.head
+        ));
+    }
+    Ok(false)
+}
+
 /// What a close reads in its provider's stop answer: the count of processes
 /// signalled; a stop skipped with its cause; or the refusal's key and
 /// fields, which a close before its transition refuses with and a close's

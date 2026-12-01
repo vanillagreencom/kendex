@@ -4092,6 +4092,55 @@ fn a_kept_sandbox_retires_the_attempt_and_asks_the_provider_for_no_stop_or_close
     assert!(std::fs::symlink_metadata(&item_state).is_ok());
 }
 
+#[test]
+fn closing_a_stopped_lane_preserves_its_head_and_frees_its_place_despite_overlap() {
+    let fleet = Fleet::ssh(2);
+    let host = fleet.host();
+    drop(host.lead("KEN-1", "claude"));
+    let worktree = host.worktree();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = program("git").current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    std::fs::write(worktree.join("shared.txt"), "stopped lane's only copy\n").unwrap();
+    git(&worktree, &["add", "shared.txt"]);
+    git(
+        &worktree,
+        &["commit", "-m", "fix(ken-1): save the shared change"],
+    );
+    let head = git(&worktree, &["rev-parse", "HEAD"]);
+    let branch = git(&worktree, &["branch", "--show-current"]);
+    let reference = format!("refs/heads/{branch}");
+    assert!(git(&host.source(), &["for-each-ref", &reference]).is_empty());
+
+    let mut stopped = fleet.ssh_lane("KEN-1");
+    stopped["status"] = json!("stopped");
+    stopped["sandbox"] = json!("standing");
+    stopped["touched"] = json!(["shared.txt"]);
+    stopped.as_object_mut().unwrap().remove("cycle");
+    let holder = Owned::sleep();
+    let mut running = record("KEN-2", "running", Some(&holder), fleet.state_dir());
+    running["repo"] = json!("o/r");
+    running["touched"] = json!(["shared.txt"]);
+    fleet.write_lanes(vec![stopped, running]);
+    fleet.plant_tracker("KEN-1", "started");
+    let next = launch("KEN-3", fleet.state_dir());
+    assert_eq!(reply(&fleet.op(&next))["refusal"]["key"], "cap-reached");
+
+    let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
+    assert_eq!(answer["result"]["word"], "closed", "{answer}");
+    assert_eq!(git(&host.source(), &["rev-parse", &reference]), head);
+    assert!(!worktree.exists());
+    assert_eq!(fleet.lane("KEN-1")["status"], "done");
+    assert_eq!(fleet.lane("KEN-2")["touched"], json!(["shared.txt"]));
+    let admitted = reply(&fleet.op(&next));
+    assert_eq!(
+        admitted["result"]["persisted"]["report"]["admission"]["occupancy"], 1,
+        "{admitted}"
+    );
+}
+
 /// A Claude cloud session, which nothing here stops: on its tracker's
 /// terminal verdict the close ends the record and the item's files, asks
 /// no provider (the dispatcher answers the cloud kind's line itself), says
@@ -4928,13 +4977,20 @@ fn a_close_answers_a_record_by_what_it_already_is() {
             CloseCase2::new("stopped", vec![with("status", json!("stopped"))]),
             "closed",
             "done",
-            vec!["close --item KEN-1 --merged"],
+            vec![
+                "cat --item KEN-1 /w/ken-1/.git",
+                "touch --item KEN-1",
+                "close --item KEN-1 --merged",
+            ],
         ),
         (
             CloseCase2::new("stopped, park owed", vec![owes_park]),
             "closed",
             "done",
-            vec!["close --item KEN-1 --merged"],
+            vec![
+                "cat --item KEN-1 /w/ken-1/.git",
+                "close --item KEN-1 --merged",
+            ],
         ),
         (
             CloseCase2::new("parked", vec![parked_lane.clone()]),

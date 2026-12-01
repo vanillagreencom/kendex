@@ -55,6 +55,7 @@ Each key, its values, and what the runtime does with it:
 - `land`: `lane`, `handoff`. The `pr-watch` `disarmed` rule in [oversee-events.md](../references/oversee-events.md).
 - `peer-mail`: optional, `verb` only. It selects `peer-append` for a hosted peer send or ask. A valid line with `files=verb` and no `peer-mail` selects legacy `append`.
 - `validate`: optional, `verb` only. `verb`: the provider serves `validate`. `validate entry --host` refuses `host-validate-undeclared` for a host whose line names no `validate`.
+- `preserve-branch`: optional, `verb` only. Its `close` accepts `--preserve-branch` for stopped writing lanes.
 - `session-rows`: optional, `verb` only. It selects `cat --session-rows` when the runtime reads a lane's session rows.
 - `worktree-status`: optional, `verb` only. It selects `status --worktree` when the runtime needs to prove the root of a running lane.
 
@@ -147,6 +148,7 @@ Each verb, its arguments, and its answer:
   - Exit `3` with `close-refused path=PATH` on stderr or stdout refuses and keeps the checkout at `PATH`.
   - On exit `3`, the close record and reply carry `host_close: refused`, the `path` from the first `close-refused path=` line (stderr before stdout, `unknown` without one), and the bounded stderr `cause` described above. The close stays unconfirmed.
   - `--merged` is the caller's word that the item's pull request merged; a provider may then keep less of the archive, and every provider accepts the flag.
+  - `--preserve-branch` asks the provider to publish the kept worktree's item branch to origin with `record-push` in branch preservation mode, under the same ownership lock as teardown. On success, print `preserved=SHA`, or `preserved=absent` if the worktree was already absent. On refusal, exit `3` before removing the worktree or releasing its disk.
 - `stop-sandbox --item ID` or `stop-sandbox --check --item ID`.
   - Stops the sandbox's compute and keeps its disk whole: worktree, harness session store, mailbox and `tmp`.
   - Print exactly `sandbox-stopped item=ID`.
