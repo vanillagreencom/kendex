@@ -347,6 +347,8 @@ When the recorded controller cannot sign in or exits before answering its first 
 
 At an overseer trigger under [oversee-events.md § The overseer's own marks](../references/oversee-events.md#the-overseers-own-marks), take these steps:
 
+At a headroom mark, hold new work and run the successor command in step 4 with `--mark headroom` before writing a handoff. Apply its headroom reset result in step 4. When the choice supplies a successor, save the choice for the steps below.
+
 1. Wait for a safe point: finish any `merged` event, answer each lane waiting on a root answer, and collect every attached child's return.
    - Wait for each inside the current turn.
    - Claude Code uses its task list, or the measured id and status fallback, and its wait or result tools.
@@ -359,6 +361,7 @@ At an overseer trigger under [oversee-events.md § The overseer's own marks](../
 4. Save the successor's choice.
    - Name this controller's pane, and add `--mark [KIND]` (`context`, `headroom`, `rate` or `memory`) at a reported mark.
    - Read `.result.walk.answer` as § Controller start and adoption step 4 says.
+   - At a headroom mark with no successor, follow [Headroom reset](#headroom-reset) for `.result.headroom_reset.action = "wait"`. For `"room"`, continue the same session and handle any other current mark. For a reply with no reset action, take the refusal path in step 7.
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime successor --fleet --cwd [DIR] --predecessor [PANE] > [CHOICE_FILE]
@@ -388,9 +391,17 @@ At an overseer trigger under [oversee-events.md § The overseer's own marks](../
    - A `successor-not-signed-in`: sign in the account it names, or exclude it, then request the transfer again.
    - A `successor-asking`: its `step` names the first-run question on the successor's screen, `folder-trust` or `bypass-consent`. Answer that step in the account's config dir before requesting the transfer again; each request before then opens the same question. A dialog no step names fails `successor-not-ready` with the screen it read.
    - The successor follows the watch under [takeover § 2](oversee-takeover.md#watch-reader) and starts no second watch.
+
 7. Handle a refusal by its key:
    - `succession-off`, under `AGENT_RUNTIME_CONTROLLER_SUCCESSION=off`: tell the user, under [communication-modes.md § Status report](../references/communication-modes.md#status-report), that the handoff is written and a fresh overseer session must start. At an account trigger, keep running ([oversee-events.md § Hand off a lane before it runs out](../references/oversee-events.md#hand-off-a-lane-before-it-runs-out)). At the context mark, record the handoff as the next item says.
    - A walk that answers `none`, or another refused succession: tell the user the snapshot is installed and a fresh overseer must start.
      - Record the handoff with the command the context turn-end refusal prints: a `record-overseer-ledger` `handoff` entry keeping its `handoff_file`, `session_id` and `pane_key`.
      - That record ends the context turn-end refusal for this session.
      - Read an unresolved intent before retrying.
+
+### Headroom reset
+
+1. Keep the standing watch follow. Hold new work and answer waiting lane questions while the account allows a turn.
+2. Save the headroom choice with its original UTC reset, `.result.expected`, `.result.headroom_reset.session_id` and `.result.headroom_reset.account`. Record the wait in the fleet log through [the ruling record](../references/oversee-events.md), with the pane and reset time.
+3. At or after the reset, run the same `successor --fleet --cwd [DIR] --predecessor [PANE] --mark headroom` command again after watch deliveries or the follow's expiry. Keep following while the account still reads at its mark or a reading is unavailable.
+4. End the wait when the reply gives `.result.headroom_reset.action = "room"` for the saved launch, session and account. Record the continuation in the fleet log with the same pane and reset time, then continue watching in this session. Apply any other current mark through its own succession route.

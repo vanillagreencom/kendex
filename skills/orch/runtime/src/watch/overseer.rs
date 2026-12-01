@@ -38,7 +38,7 @@
 // Every reading is matched variant by variant.
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use agent_runtime::controller::successor::{self as choice, Leaving};
+use agent_runtime::controller::successor::{self as choice, HeadroomReset, Leaving};
 use agent_runtime::controller::{Pending, TransferCause};
 use agent_runtime::effects::job::Launch as JobLaunch;
 use std::path::{Path, PathBuf};
@@ -70,9 +70,13 @@ use agent_runtime::accounts::PickRequest;
 use agent_runtime::accounts::walk::{self, WalkRequest};
 use agent_runtime::accounts::wall::canon;
 use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
-use agent_runtime::controller::views::{AccountState, Caller, MarkKind, Record, Seat, text};
+use agent_runtime::controller::views::{
+    AccountState, Caller, MarkKind, Record, Seat, near_binding_reset, text,
+};
 use agent_runtime::effects::overseer_socket;
-use agent_runtime::settings::{DEFAULT_CONTROLLER_PREFERENCE, Succession};
+use agent_runtime::settings::{
+    DEFAULT_CONTROLLER_PREFERENCE, DEFAULT_CONTROLLER_RESET_WAIT_SECS, Succession,
+};
 
 use crate::settings::{Settings, WatchSettings};
 use crate::state::{FleetState, LaneStatus};
@@ -249,6 +253,38 @@ impl Marks {
     /// one reading that lifts a usage wall, whatever mark it answers.
     fn reads_room(&self) -> bool {
         matches!(self.own, Some((AccountState::HasRoom, _)))
+    }
+
+    /// The headroom wait requires a live usage reading and context room.
+    /// The watch handles an actual wall and a leaving account separately.
+    pub(crate) fn headroom_reset(
+        &self,
+        harness: Harness,
+        now: u64,
+        bound: u64,
+    ) -> Option<HeadroomReset> {
+        if harness != Harness::Claude
+            || self.succession != Succession::On
+            || bound == 0
+            || !matches!(self.context, ContextRead::Room { .. })
+        {
+            return None;
+        }
+        if self.own == Some((AccountState::HasRoom, Seat::Room)) {
+            return Some(HeadroomReset::Room);
+        }
+        let room = self.value.parse::<u32>().ok()?;
+        let mark = self.mark.parse::<u32>().ok()?;
+        if self.own != Some((AccountState::AtTrigger, Seat::NoRoom))
+            || self.key != MarkKey::Reached(MarkKind::Headroom)
+            || !self.status.is_empty()
+            || self.reserve_only
+            || room == 0
+            || room > mark
+        {
+            return None;
+        }
+        near_binding_reset(&self.resets, now, bound).map(HeadroomReset::Near)
     }
 
     /// The cause where this answer left the caller's own account unread:
@@ -1360,13 +1396,17 @@ const TRANSFER_ROW: &str = "overseer-transfer";
 /// The duty's pass: the one verdict, stored in `slot`, then the count, the
 /// line and the request.
 pub fn observe(pass: &Pass, slot: &Slot) -> Produced {
+    observe_with_reset_bound(pass, slot, DEFAULT_CONTROLLER_RESET_WAIT_SECS)
+}
+
+fn observe_with_reset_bound(pass: &Pass, slot: &Slot, reset_wait_secs: u64) -> Produced {
     let mut out = Produced::default();
-    let judged = pass_verdict(pass, &mut out);
+    let judged = pass_verdict(pass, &mut out, reset_wait_secs);
     slot.store(judged);
     out
 }
 
-fn pass_verdict(pass: &Pass, out: &mut Produced) -> Judged {
+fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged {
     let at = pass.now;
     let judged = |verdict: Verdict, pane_key: Option<String>| Judged {
         verdict,
@@ -1650,7 +1690,14 @@ fn pass_verdict(pass: &Pass, out: &mut Produced) -> Judged {
             if !held {
                 end_wall(&key, marks_now.as_ref(), pass, out);
             }
-            mark_check(&record, &key, marks_now.as_ref(), pass, out);
+            mark_check(
+                &record,
+                &key,
+                marks_now.as_ref(),
+                pass,
+                out,
+                reset_wait_secs,
+            );
             context_check(&record, &key, context.as_ref(), pass, out);
             if let Some(pid) = pane_pid {
                 oom_baseline(&key, pid, pass, out);
@@ -3397,7 +3444,14 @@ fn parse_relaunch_receipt(text: &str) -> Result<RelaunchReceipt, String> {
 /// The marks of a working overseer: the first crossing is a line, then one
 /// every `mark_repeat` passes while it stands; a below-mark answer clears
 /// the row; an unmeasured or failed judgement leaves it as it was.
-fn mark_check(record: &Record, key: &str, marks: Option<&Marks>, pass: &Pass, out: &mut Produced) {
+fn mark_check(
+    record: &Record,
+    key: &str,
+    marks: Option<&Marks>,
+    pass: &Pass,
+    out: &mut Produced,
+    reset_wait_secs: u64,
+) {
     let Some(marks) = marks else {
         return;
     };
@@ -3446,6 +3500,16 @@ fn mark_check(record: &Record, key: &str, marks: Option<&Marks>, pass: &Pass, ou
         };
         let sentence = match marks.succession {
             Succession::Off => "AGENT_RUNTIME_CONTROLLER_SUCCESSION is off, so no successor opens: rewrite the overseer handoff file and ask the user to start a fresh overseer session.".to_owned(),
+            Succession::On if record.harness.is_some_and(|harness| {
+                matches!(
+                    marks.headroom_reset(harness, pass.now, reset_wait_secs),
+                    Some(HeadroomReset::Near(_))
+                )
+            }) => format!(
+                "Hold new work. Check the successor with orch-runtime successor --fleet --cwd {} --predecessor {} --mark headroom. Follow the headroom reset decision under Succession in the orch skill's workflows/oversee.md.",
+                text(record.raw.get("cwd")).unwrap_or_else(|| "[CHECKOUT]".to_owned()),
+                record.pane,
+            ),
             Succession::On => format!(
                 "Hand this session over at the next safe point: write the overseer handoff file, choose the successor with orch-runtime successor --fleet --cwd {} --predecessor {} --mark {kind} (it walks {walks}) and ask orch-runtime op --fleet --effect-exit for request-transfer with cause live, its .result.successor as the successor and its .result.expected as the expected record, which answers the transfer's own outcome.",
                 text(record.raw.get("cwd")).unwrap_or_else(|| "[CHECKOUT]".to_owned()),
@@ -3495,7 +3559,24 @@ pub fn controller_marks(
                 &[("path", &path.display().to_string())],
             ))
         })?;
-    let mut caller = Caller::of(&record);
+    record_marks(settings, path, &record, context, harness, account, now)
+}
+
+/// The marks for the same recorded launch that a caller has already read.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the kernel host for the judge's occupancy read, which acts on nothing"
+)]
+pub(crate) fn record_marks(
+    settings: &Settings,
+    path: &Path,
+    record: &Record,
+    context: Option<&str>,
+    harness: Option<Harness>,
+    account: Option<&str>,
+    now: u64,
+) -> crate::error::Result<Marks> {
+    let mut caller = Caller::of(record);
     caller.harness = caller.harness.or(harness);
     caller.account = caller.account.or_else(|| account.map(str::to_owned));
     let host = crate::ops::Host::kernel();
@@ -3718,7 +3799,7 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
             )
             .map_err(|e| e.to_string())
         };
-        let mut produced = observe(
+        let mut produced = observe_with_reset_bound(
             &Pass {
                 fleet: &fleet,
                 readers: &readers,
@@ -3738,6 +3819,7 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
                 server: reach.socket.as_deref(),
             },
             &ctx.slot,
+            ctx.settings.controller.reset_wait_secs.get().unwrap_or(0),
         );
         let mailbox = crate::mailbox::Mailbox::new(reach.mail_program);
         let halted = |lane: &crate::state::Lane| mailbox.lane_halted(lane);
@@ -3842,6 +3924,89 @@ fn absorb(into: &mut Produced, from: Produced) {
 mod tests {
     use super::*;
     use crate::state::Record;
+
+    #[test]
+    fn a_claude_headroom_reset_needs_readable_context_and_the_own_account() {
+        use agent_runtime::clock::{epoch_secs, iso_utc};
+
+        let now = epoch_secs("2026-12-01T04:52:00Z").unwrap();
+        let room = ContextRead::Room {
+            tokens: 50_000,
+            window: 200_000,
+        };
+        let due = ContextRead::Due {
+            tokens: 200_000,
+            window: Some(200_000),
+        };
+        let at_mark = Some((AccountState::AtTrigger, Seat::NoRoom));
+        let has_room = Some((AccountState::HasRoom, Seat::Room));
+        let unread = Some((AccountState::Unreadable, Seat::Unread));
+        let leaving = Some((AccountState::AtTrigger, Seat::Leaving("excluded")));
+        let rows = [
+            (
+                Harness::Claude,
+                room.clone(),
+                at_mark,
+                600,
+                Some(600),
+                Some(HeadroomReset::Near(now + 600)),
+            ),
+            (
+                Harness::Claude,
+                room.clone(),
+                at_mark,
+                600,
+                Some(-60),
+                Some(HeadroomReset::Near(now - 60)),
+            ),
+            (Harness::Claude, room.clone(), at_mark, 600, Some(601), None),
+            (
+                Harness::Claude,
+                room.clone(),
+                at_mark,
+                600,
+                Some(-601),
+                None,
+            ),
+            (Harness::Claude, room.clone(), at_mark, 600, None, None),
+            (Harness::Claude, room.clone(), at_mark, 0, Some(30), None),
+            (Harness::Claude, room.clone(), leaving, 600, Some(30), None),
+            (Harness::Claude, room.clone(), unread, 600, Some(30), None),
+            (
+                Harness::Claude,
+                room.clone(),
+                has_room,
+                600,
+                None,
+                Some(HeadroomReset::Room),
+            ),
+            (
+                Harness::Claude,
+                ContextRead::Unmeasured,
+                at_mark,
+                600,
+                Some(30),
+                None,
+            ),
+            (Harness::Claude, due, at_mark, 600, Some(30), None),
+            (Harness::Codex, room, at_mark, 600, Some(30), None),
+        ];
+        for (harness, context, own, bound, reset_offset, expected) in rows {
+            let mut marks = Marks::new(MarkKey::Reached(MarkKind::Headroom), Succession::On);
+            marks.context = context;
+            marks.own = own;
+            marks.value = "5".to_owned();
+            marks.mark = "5".to_owned();
+            marks.resets = reset_offset
+                .map(|offset| iso_utc(now.checked_add_signed(offset).unwrap()))
+                .unwrap_or_else(|| "unread".to_owned());
+            assert_eq!(
+                marks.headroom_reset(harness, now, bound),
+                expected,
+                "{marks:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_continuation_reports_its_start_cause_and_only_a_refusal_settles_it() {

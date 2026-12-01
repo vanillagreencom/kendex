@@ -6,13 +6,15 @@
 use std::path::Path;
 
 use agent_runtime::controller::successor::{self as choice, Choosing, Ground};
-use agent_runtime::controller::views::MarkKind;
+use agent_runtime::controller::views::{MarkKind, Record};
 use agent_runtime::harness::Harness;
 use agent_runtime::settings::{AccountSettings, Judged};
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
+use crate::marker::CONTEXT_RECORD;
 use crate::ops::accounts;
+use crate::watch::{context, mail, overseer};
 use agent_runtime::accounts::PickRequest;
 use agent_runtime::accounts::walk::WalkRequest;
 
@@ -177,9 +179,11 @@ pub fn successor(
     handoff: Option<&str>,
     now: u64,
 ) -> Result<Value> {
-    if predecessor.is_some() {
-        read_whole(path)?.transpose()?;
-    }
+    let fleet = if predecessor.is_some() {
+        read_whole(path)?.transpose()?
+    } else {
+        None
+    };
     let host = crate::ops::Host::kernel();
     let mut walk = |request: &WalkRequest| {
         accounts::walk(settings, path, &host, None, request, now)
@@ -191,7 +195,7 @@ pub fn successor(
     let accounts = Judged {
         read: Ok(settings.accounts_now()?.accounts),
     };
-    let reply = choice::successor(
+    let mut reply = choice::successor(
         &choosing(settings, &accounts),
         path,
         predecessor,
@@ -204,6 +208,38 @@ pub fn successor(
         },
         now,
     )?;
+    if mark == Some(MarkKind::Headroom)
+        && let Some(standing) = fleet.as_ref().and_then(|fleet| fleet.overseer.as_ref())
+        && let Some(record) = Record::read(Some(standing))
+        && Some(record.pane.as_str()) == predecessor
+        && record.harness == Some(Harness::Claude)
+        && serde_json::to_value(record.expected()).ok().as_ref() == Some(&reply["expected"])
+        && let context::Owned::Own(reading) = context::own(
+            &mail::overseer_dir(&settings.roots.common).join(CONTEXT_RECORD),
+            record.session_rows.as_deref(),
+            &record.pane_key(),
+            record.harness,
+        )
+        && let Some(session) = reading.session_id.as_deref().filter(|id| !id.is_empty())
+        && standing
+            .session_id
+            .as_deref()
+            .is_none_or(|id| id == session)
+        && let Some(context) = reading.context_arg()
+        && let Ok(marks) =
+            overseer::record_marks(settings, path, &record, Some(&context), None, None, now)
+        && let Some(reset) = marks.headroom_reset(
+            Harness::Claude,
+            now,
+            settings.controller.reset_wait_secs.get().unwrap_or(0),
+        )
+    {
+        reset.include_in(&mut reply);
+        if let Some(result) = reply.get_mut("headroom_reset") {
+            result["session_id"] = json!(session);
+            result["account"] = json!(record.account);
+        }
+    }
     Ok(with_overseer_brief(reply))
 }
 

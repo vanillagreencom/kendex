@@ -152,6 +152,11 @@ pub enum Said {
     ContextReaderMissing(String),
     /// A controller mark reached.
     ControllerMark(Box<Reached>),
+    /// The account mark's binding reset, to judge after the successor walk.
+    ControllerHeadroomReset {
+        reached: Box<Reached>,
+        reset: String,
+    },
     /// The marks judge gave no answer a refusal can stand on: `unmeasured`
     /// where it could not take a figure and no mark fired, `unjudged` where
     /// it refused or named a mark without what it read.
@@ -501,6 +506,7 @@ impl Said {
                 ),
             ),
             Said::ControllerMark(reached) => (reached.kind.word(), reached.value.clone()),
+            Said::ControllerHeadroomReset { reached, .. } => ("headroom", reached.value.clone()),
             Said::Marks(word) => ("marks", (*word).to_owned()),
             Said::TranscriptUnowned(transcript) => ("transcript-unowned", transcript.clone()),
             Said::PaneUnrecorded(key) => ("pane-unrecorded", key.clone()),
@@ -708,6 +714,10 @@ impl Said {
             Said::ContextReaderMissing(_) => "This Copilot overseer starts without a context reader, so its context mark is never judged. Register its Copilot home with orch-runtime register --fleet, then start a new session so the reader loads. What the status line fallback lacks is below:".to_owned(),
             Said::Marks("unmeasured") => "the orch runtime's marks could not take one reading this session's triggers use, and no other mark fired; the gap is reported rather than held, and a reading nothing took is never read as room. Its own answer, naming the figure that was missing, is below:".to_owned(),
             Said::Marks(_) => "the orch runtime's marks, the one judge of this session's own marks, gave an answer this hook cannot act on: a refusal, or one naming a mark without the figure it read or a kind this hook does not know. No trigger is judged; the gap is reported rather than held, because a session told to run a judge that cannot answer could never end a turn. What it answered is below:".to_owned(),
+            Said::ControllerHeadroomReset { reached, reset } => format!(
+                "The overseer's account has {} percent headroom and its binding reset is at {reset}. Hold new work. Use the successor command to decide whether this session can wait for the reset.\n{}",
+                reached.value, reached.instruction
+            ),
             Said::ControllerMark(reached) => {
                 let Reached {
                     kind,

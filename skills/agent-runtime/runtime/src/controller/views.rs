@@ -242,6 +242,13 @@ pub enum Seat {
     Unread,
 }
 
+/// A reset just passed can still bind the provider's latest usage reading.
+/// Only a subsequent account read with room clears a wait.
+pub fn near_binding_reset(stamp: &str, now: u64, bound: u64) -> Option<u64> {
+    let reset = crate::clock::epoch_secs(stamp)?;
+    (bound > 0 && reset.abs_diff(now) <= bound).then_some(reset)
+}
+
 /// A session's own account as the judge read it at the trigger.
 pub struct AccountRead {
     pub state: AccountState,
