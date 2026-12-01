@@ -2761,21 +2761,33 @@ fn narrow(
         .admitted_paths()
         .ok_or_else(|| refused("lane-unbounded"))?;
     let set = PathSet::from(lane);
-    // An entry the release changes is held by one carried item alone, or
-    // the release could take a path the lane's own item or another carried
-    // item still needs. A row naming no entries leaves every entry's
-    // holder unknown.
-    if let Some(entry) = include.iter().find(|entry| {
-        !lane.carried.is_empty()
-            && removed
-                .iter()
-                .any(|name| shared_name(entry, name).is_some_and(|name| !set.excludes(entry, name)))
-            && !held_by_one_carried(&lane.carried, entry)
-    }) {
-        return Err(Error::from(agent_runtime::Error::refused(
-            "admit-narrow-joined-paths",
-            &[("item", &request.item), ("file", entry)],
-        )));
+    // Every entry one released name changes is held by one and the same
+    // carried item, or the release could take a path the lane's own item
+    // or another carried item still needs: entries nest, so two rows can
+    // admit one file through different entries.
+    if !lane.carried.is_empty() {
+        for name in removed {
+            let mut sole = None;
+            let changed = include.iter().filter(|entry| {
+                shared_name(entry, name).is_some_and(|file| !set.excludes(entry, file))
+            });
+            for entry in changed {
+                let alone = match (holder(&lane.carried, entry), sole) {
+                    (Holder::Row(row), None) => {
+                        sole = Some(row);
+                        true
+                    }
+                    (Holder::Row(row), Some(first)) => row == first,
+                    (Holder::Own | Holder::Unclear, _) => false,
+                };
+                if !alone {
+                    return Err(Error::from(agent_runtime::Error::refused(
+                        "admit-narrow-joined-paths",
+                        &[("item", &request.item), ("file", entry)],
+                    )));
+                }
+            }
+        }
     }
     let include = include
         .iter()
@@ -2809,13 +2821,26 @@ fn narrow(
     recorded_paths(path, doc, index)
 }
 
-/// Whether exactly one carried row holds `entry`, every row's holding known.
-fn held_by_one_carried(carried: &[Carried], entry: &str) -> bool {
-    carried
-        .iter()
-        .map(|c| c.holds(entry))
-        .collect::<Option<Vec<bool>>>()
-        .is_some_and(|held| held.iter().filter(|h| **h).count() == 1)
+/// Who holds one entry of a lane's set: its own item where no carried row
+/// names it, the one row naming it, or no single holder where two rows
+/// name it or a row's holdings are unknown.
+#[derive(Clone, Copy)]
+enum Holder {
+    Own,
+    Row(usize),
+    Unclear,
+}
+
+fn holder(carried: &[Carried], entry: &str) -> Holder {
+    let mut held = None;
+    for (index, row) in carried.iter().enumerate() {
+        match (row.holds(entry), held) {
+            (None, _) | (Some(true), Some(_)) => return Holder::Unclear,
+            (Some(true), None) => held = Some(index),
+            (Some(false), _) => {}
+        }
+    }
+    held.map_or(Holder::Own, Holder::Row)
 }
 
 fn recorded_paths(path: &Path, doc: &Document, index: usize) -> Result<PathsAdmitted> {
@@ -4094,7 +4119,14 @@ mod tests {
             in_scope: Vec::new(),
         };
         let record = |carried: Vec<Carried>| {
-            let mut lane = delegating_holder("running", vec!["notes/", "src/own.rs", "ui/"]);
+            let mut include = vec!["notes/", "src/own.rs", "ui/"];
+            for entry in carried.iter().flat_map(|c| c.paths.iter().flatten()) {
+                if !include.contains(&entry.as_str()) {
+                    include.push(entry);
+                }
+            }
+            include.sort_unstable();
+            let mut lane = delegating_holder("running", include);
             lane.carried = carried;
             json!({"lanes": [lane]}).as_object().unwrap().clone()
         };
@@ -4135,6 +4167,31 @@ mod tests {
                 vec![row("KEN-L", Some(&["ui/"])), row("KEN-K", None)],
                 "ui",
                 Err("ui/"),
+            ),
+            // Nested entries of two rows: each admitted the released file.
+            (
+                vec![
+                    row("KEN-L", Some(&["ui/"])),
+                    row("KEN-M", Some(&["ui/b.rs"])),
+                ],
+                "ui/b.rs",
+                Err("ui/b.rs"),
+            ),
+            (
+                vec![
+                    row("KEN-L", Some(&["ui/b.rs"])),
+                    row("KEN-M", Some(&["ui/"])),
+                ],
+                "ui",
+                Err("ui/b.rs"),
+            ),
+            (
+                vec![
+                    row("KEN-L", Some(&["ui/", "ui/b.rs"])),
+                    row("KEN-M", Some(&["notes/"])),
+                ],
+                "ui",
+                Ok((vec!["notes/", "src/own.rs"], vec![vec![], vec!["notes/"]])),
             ),
         ];
         for (carried, remove, expected) in rows {
