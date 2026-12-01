@@ -36,6 +36,7 @@ use orch_runtime::schedule::Duty;
 use orch_runtime::settings::{self, Flags as SettingsFlags, Settings};
 use orch_runtime::watch::github;
 use orch_runtime::watch::heartbeat;
+use orch_runtime::watch::report;
 use orch_runtime::watch::tracker::{self, Context, OpenHold, OwedState, Shared, TerminalState};
 use orch_runtime::watch::verifying;
 use orch_runtime::watch::{
@@ -4027,6 +4028,21 @@ fn queue_context(world: &World, extra: &[(&str, &str)]) -> heartbeat::Context {
     }
 }
 
+fn queue_report(context: &heartbeat::Context) -> report::Context {
+    let mut report = report::Context::new(
+        context.path.clone(),
+        &context.settings,
+        context.repos.clone(),
+        context.shared.clone(),
+    );
+    report.gh.clone_from(&context.gh);
+    report.github = real_github_script(
+        &context.settings.roots.project.join("report-github"),
+        "github.sh",
+    );
+    report
+}
+
 /// The records and mailboxes of `world`, by path: the fleet record, the
 /// item states, the fleet mailbox and the lanes' mail roots.
 fn held_bytes(world: &World) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -4255,10 +4271,12 @@ fn a_heartbeat_names_new_contention_and_a_twelve_hour_single_file_wait() {
         "launch_queue": ["KEN-Q"], "lanes": [holder]});
     let clock = FakeClock::new();
     let mut baseline = Baseline::default();
-    let mut body = queue_heartbeat(
+    let context = queue_context(
         &world,
         &[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())],
     );
+    let report = queue_report(&context);
+    let mut body = heartbeat::body(context);
     for (elapsed, queue, expected) in [
         (0, &["KEN-Q"][..], &[][..]),
         (10, &["KEN-Q", "KEN-B"][..], &[][..]),
@@ -4322,6 +4340,28 @@ fn a_heartbeat_names_new_contention_and_a_twelve_hour_single_file_wait() {
             .filter(|line| line.starts_with("launch-contention "))
             .collect();
         assert_eq!(contention, expected, "at {elapsed}s");
+        if elapsed == 60 {
+            let report = report::render(&report, SINCE_EPOCH + elapsed).unwrap();
+            for section in ["In progress", "Blocked"] {
+                let text = report
+                    .split_once(&format!("```\n{section}\n```\n\n"))
+                    .unwrap()
+                    .1
+                    .split_once("\n```\n")
+                    .unwrap()
+                    .0;
+                assert!(
+                    text.lines().any(|line| line.contains("KEN-Q")
+                        && line.contains("waiting for another change that needs the same files")),
+                    "{text}"
+                );
+                assert!(
+                    text.lines().any(|line| line.contains("KEN-C")
+                        && line.contains("waiting for a change it depends on")),
+                    "{text}"
+                );
+            }
+        }
     }
 }
 
@@ -4655,11 +4695,20 @@ fn a_queue_without_repository_hints_does_not_take_the_first_watched_repo() {
     }
     let mut world = queued_world();
     quiet_audits(&mut world, "other/repo");
+    world.gh(
+        "graphql",
+        json!({"body":{"data":{"repository(owner:\"owner\", name:\"repo\")":{
+            "issue(number:7)":{"url":"https://github.com/owner/repo/issues/7",
+            "body":"> **Story:** The unrelated repo keeps its settings.",
+            "labels(first:100)":{"nodes":[{"name":"blocked"}],"pageInfo":{"hasNextPage":false}}}
+        }}}}),
+    );
     world.write_fleet(
         &json!({"issue_id": "oversee", "launch_queue": ["KEN-Q", "issue-7"], "lanes": []}),
     );
     let mut context = queue_context(&world, &[]);
     context.repos.push("other/repo".to_owned());
+    let report = queue_report(&context);
     let clock = FakeClock::new();
     let mut baseline = Baseline::default();
     let mut body = heartbeat::body(context);
@@ -4676,6 +4725,12 @@ fn a_queue_without_repository_hints_does_not_take_the_first_watched_repo() {
             .gh_calls()
             .iter()
             .all(|call| !call.starts_with("issue view"))
+    );
+    let text = report::render(&report, SINCE_EPOCH + 1000).unwrap();
+    assert!(text.contains("issue-7 The issue details could not be read _(whether the work can start could not be read)_"), "{text}");
+    assert!(
+        !text.contains("https://github.com/owner/repo/issues/7"),
+        "{text}"
     );
 }
 

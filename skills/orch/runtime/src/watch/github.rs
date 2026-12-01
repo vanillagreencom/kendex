@@ -860,7 +860,7 @@ impl ClosedPages {
 /// One paged closed list per repository per pass. An older floor can
 /// extend a proved prefix. A stopped read retains its pages and cause.
 #[derive(Default)]
-struct ClosedPulls(BTreeMap<String, ClosedPages>);
+pub(super) struct ClosedPulls(BTreeMap<String, ClosedPages>);
 
 impl ClosedPulls {
     fn get(&mut self, gh: &Gh, repo: &str, floor: Option<u64>) -> Result<&mut ClosedPages> {
@@ -1346,7 +1346,13 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
         tick.baseline,
         &mut read.produced,
     )?;
-    issue_items(&gh, &audits, tick.baseline, &mut read)?;
+    issue_items(
+        &gh,
+        &audits,
+        &mut read.inventory,
+        &mut read.closed,
+        Some((tick.baseline, &mut read.produced)),
+    )?;
     ctx.shared.lock().unwrap_or_else(|p| p.into_inner()).github = Some(read.inventory);
     Ok(read.produced)
 }
@@ -1954,6 +1960,28 @@ fn merged(
 /// `done_when_parse`).
 const POST_MERGE: &str = "Post-merge:";
 
+pub(super) fn has_post_merge_box(body: &str) -> bool {
+    body.contains(POST_MERGE)
+}
+
+/// The report reads the same candidates without a watch event or change sink.
+pub(super) fn report_verifying(
+    gh: &Gh,
+    repos: &[String],
+    closed: &mut ClosedPulls,
+) -> (Inventory, BTreeMap<String, Error>) {
+    let mut inventory = Inventory::default();
+    let mut refused = BTreeMap::new();
+    for repo in repos {
+        if let Err(error) =
+            issue_items(gh, std::slice::from_ref(repo), &mut inventory, closed, None)
+        {
+            refused.insert(repo.clone(), error);
+        }
+    }
+    (inventory, refused)
+}
+
 /// Baseline row kind of each GitHub item an outside author wrote, reported
 /// once while it stays open ([`issue_items`]).
 pub const UNJUDGED_ROW: &str = "verifying-unjudged";
@@ -1969,13 +1997,13 @@ pub const UNJUDGED_ROW: &str = "verifying-unjudged";
 /// reported once, `verifying-unjudged`, for the overseer to read by hand.
 /// The body text only narrows the issues the box parser reads: it is in
 /// every box, and the parser judges what it opens.
-fn issue_items(gh: &Gh, repos: &[String], baseline: &Baseline, read: &mut Read) -> Result<()> {
-    let Read {
-        produced,
-        inventory,
-        closed,
-        ..
-    } = read;
+fn issue_items(
+    gh: &Gh,
+    repos: &[String],
+    inventory: &mut Inventory,
+    closed: &mut ClosedPulls,
+    mut watch: Option<(&Baseline, &mut Produced)>,
+) -> Result<()> {
     let mut verdicts = BTreeMap::new();
     let mut unjudged = BTreeSet::new();
     for repo in repos {
@@ -1993,7 +2021,7 @@ fn issue_items(gh: &Gh, repos: &[String], baseline: &Baseline, read: &mut Read) 
         let mut open: Vec<(String, bool, IssueText)> = Vec::new();
         for issue in issues {
             if issue.pull_request.present().is_some()
-                || !matches!(&issue.body, Nullable::Present(body) if body.contains(POST_MERGE))
+                || !matches!(&issue.body, Nullable::Present(body) if has_post_merge_box(body))
             {
                 continue;
             }
@@ -2019,7 +2047,7 @@ fn issue_items(gh: &Gh, repos: &[String], baseline: &Baseline, read: &mut Read) 
             std::slice::from_ref(repo),
             &candidates,
             closed,
-            Some(produced),
+            watch.as_mut().map(|(_, produced)| &mut **produced),
         )?;
         for (key, fleet, issue) in open {
             let id = format!("{repo}#{}", issue.number);
@@ -2037,7 +2065,9 @@ fn issue_items(gh: &Gh, repos: &[String], baseline: &Baseline, read: &mut Read) 
                 continue;
             };
             if !fleet {
-                if baseline.get(UNJUDGED_ROW, &id).is_none() {
+                if let Some((baseline, produced)) = watch.as_mut()
+                    && baseline.get(UNJUDGED_ROW, &id).is_none()
+                {
                     produced
                         .events
                         .push(Event::VerifyingUnjudged { id: id.clone() });
@@ -2065,12 +2095,14 @@ fn issue_items(gh: &Gh, repos: &[String], baseline: &Baseline, read: &mut Read) 
             });
         }
     }
-    for identity in baseline.identities(UNJUDGED_ROW) {
-        if !unjudged.contains(&identity) {
-            produced.changes.push(Change::Clear {
-                kind: UNJUDGED_ROW.to_owned(),
-                identity,
-            });
+    if let Some((baseline, produced)) = watch {
+        for identity in baseline.identities(UNJUDGED_ROW) {
+            if !unjudged.contains(&identity) {
+                produced.changes.push(Change::Clear {
+                    kind: UNJUDGED_ROW.to_owned(),
+                    identity,
+                });
+            }
         }
     }
     Ok(())
@@ -2185,8 +2217,8 @@ pub(super) fn report_merges(
     lanes: &[Lane],
     since: u64,
     until: u64,
+    closed: &mut ClosedPulls,
 ) -> Result<Vec<Completion>> {
-    let mut closed = ClosedPulls::default();
     let mut rows = Vec::new();
     for repo in repos {
         let owner = repo.split('/').next().unwrap_or(repo);

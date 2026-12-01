@@ -5329,6 +5329,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         .open
         .extend([
             ("KEN-1".to_owned(), OpenHold::Unblocked),
+            ("KEN-2".to_owned(), OpenHold::Unblocked),
             ("KEN-5".to_owned(), OpenHold::Unblocked),
             ("KEN-9".to_owned(), OpenHold::Unblocked),
             ("KEN-18".to_owned(), OpenHold::Unblocked),
@@ -5393,6 +5394,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "standing": [{"id":"hold","holds_launches":true,"end":"until lifted",
             "text":"Waiting on /private/settings.toml."}],
         "fleet_log": [
+            {"item":"CC-3","at":"2026-10-01T07:00:00Z","kind":"cycle","text":"cycle item=CC-3 commit=abcdef4"},
             {"item":"KEN-11","at":"2026-10-01T07:00:00Z","kind":"cycle","text":"cycle item=KEN-11 commit=abcdef3"},
             {"item":"KEN-2","at":"2026-10-01T07:00:00Z","kind":"cycle","text":"cycle item=KEN-2 commit=abcdef1"},
             {"item":"KEN-2","at":"2026-10-01T08:00:00Z","kind":"cycle","text":"cycle item=KEN-2 commit=abcdef2"}
@@ -5470,7 +5472,10 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     );
     let mut outside_window = issue("KEN-21", "> **Story:** Readers can search past answers.");
     outside_window["inverseRelations"] = json!({"nodes":[{"type":"blocks","issue":prerequisite}]});
-    world.plant("linear.json", &json!({"issues list": {"body": created}, "issues bulk-get": {"body": {
+    world.plant("linear.json", &json!({"issues list": {"body": created},
+    "issues get": {"body": {"id":"CC-3", "state_type":"started", "launch_policy":{"verifying":true},
+        "description":"## Done when\n- [x] Branch work\n  Evidence: merged\n- [ ] Post-merge: Check the published feed; Where: feed; Why after merge: needs deployment; Trigger: merge; Deadline: +24h"}},
+    "issues bulk-get": {"body": {
         "refs": {"OLD-1": "KEN-1", "KEN-2":"KEN-2","KEN-3":"KEN-3","KEN-5":"KEN-5","KEN-6":"KEN-6","KEN-7":"KEN-7","KEN-8":"KEN-8","KEN-9":"KEN-9","KEN-10":"KEN-10","KEN-11":"KEN-11","KEN-12":"KEN-12","KEN-13":"KEN-13","KEN-16":"KEN-16","KEN-17":"KEN-17","KEN-21":"KEN-21","KEN-23":"KEN-23","KEN-24":"KEN-24","KEN-25":"KEN-25","KEN-26":"KEN-26","KEN-27":"KEN-27"},
         "issues": {"nodes": [
             issue("KEN-1", "**Brad, what you do:** Answer on this item.\n\n> **Story:** Icons were fuzzy. After this\n> change the icons look sharp at every screen scale."),
@@ -5652,6 +5657,11 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     );
     let completed = section(&plain, "Completed");
     assert!(!completed.contains("KEN-11"), "{completed}");
+    assert!(!completed.contains("CC-3"), "{completed}");
+    check_line(
+        verifying,
+        "CC-3 The issue details could not be read _(the change has been integrated and final checks are pending)_",
+    );
     check_line(
         completed,
         "Readers can find their saved reports _(the change has been integrated)_",
@@ -5701,7 +5711,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     assert_eq!(
         batches,
         [
-            "issues bulk-get KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-27 KEN-28 KEN-3 KEN-5 KEN-6 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
+            "issues bulk-get CC-3 KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-27 KEN-3 KEN-5 KEN-6 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
         ]
     );
 
@@ -6755,21 +6765,36 @@ fn report_keeps_github_final_checks_outside_completed() {
         "head":{"sha":"0000000000000000000000000000000000000000","ref":format!("issue-{number}"),
             "repo":{"full_name":"other/repo","owner":{"login":"other","type":"User"}}}
     })).collect();
-    world.plant("gh.json", &json!({
+    let checklist = "> **Story:** Readers can export their reports.\n\n## Done when\n- [ ] Branch work lands\n- [ ] Post-merge: Read release; Where: feed; Why after merge: publish; Trigger: release other/repo v*; Deadline: +24h\n";
+    let mut github = json!({
         (report_closed_page("owner/repo", 1)): {"body":[]},
         (report_closed_page("other/repo", 1)): {"body":pulls},
+        "repos/owner/repo/issues?state=open&per_page=100&page=1": {"exit":1,"stderr":"upstream verification unavailable"},
+        "repos/other/repo/issues?state=open&per_page=100&page=1": {"body":[
+            {"number":7,"state":"open","created_at":"2026-10-01T06:00:00Z","author_association":"OWNER","user":null,"body":checklist}
+        ]},
         "graphql": {"body":{"data":{"repository(owner:\"other\", name:\"repo\")": {
             "issue(number:7)":{"url":"https://github.com/other/repo/issues/7","labels(first:100)":null,
-            "body":"> **Story:** Readers can export their reports.\n\n## Done when\n- [ ] Branch work lands\n- [ ] Post-merge: Read release; Where: feed; Why after merge: publish; Trigger: release other/repo v*; Deadline: +24h\n"},
+            "body":checklist},
             "issue(number:8)":{"url":"https://github.com/other/repo/issues/8","labels(first:100)":null,
             "body":"> **Story:** Readers keep their filters.\n\n## Done when\n- [ ] Branch work lands\n"}
         }}}}
-    }));
+    });
+    world.plant("gh.json", &github);
+    let waiting = |body: &str| {
+        body.split_once("\nPost-merge items waiting:")
+            .unwrap()
+            .1
+            .split_once("\nActive workers:")
+            .unwrap()
+            .0
+            .to_owned()
+    };
     let body = report::render(&ctx, now).unwrap();
     let pending =
         "[issue-7](https://github.com/other/repo/issues/7) Readers can export their reports";
     assert!(
-        body.contains(&format!(
+        waiting(&body).contains(&format!(
             "{pending} _(the final checks follow the release)_"
         )),
         "{body}"
@@ -6782,11 +6807,23 @@ fn report_keeps_github_final_checks_outside_completed() {
         ),
         "{completed}"
     );
+    let later = report::render(&ctx, now + 7 * 24 * 60 * 60).unwrap();
+    assert!(
+        waiting(&later).contains(&format!(
+            "{pending} _(the final checks follow the release)_"
+        )),
+        "{later}"
+    );
+    assert!(!section(&later, "Completed").contains("issue-7"), "{later}");
+    assert!(
+        waiting(&later).contains("Some GitHub final checks could not be read."),
+        "{later}"
+    );
 
     ctx.settings.reads.tracker_cli = world.path().join("missing-tracker");
     let unread = report::render(&ctx, now).unwrap();
     assert!(
-        unread.contains(&format!(
+        waiting(&unread).contains(&format!(
             "{pending} _(the final checklist could not be read)_"
         )),
         "{unread}"
@@ -6794,6 +6831,26 @@ fn report_keeps_github_final_checks_outside_completed() {
     assert!(
         !section(&unread, "Completed").contains("issue-7"),
         "{unread}"
+    );
+    assert!(
+        section(&unread, "Completed").contains("issue-8"),
+        "{unread}"
+    );
+
+    ctx.settings.reads.tracker_cli = world.path().join("linear");
+    github["repos/other/repo/issues?state=open&per_page=100&page=1"]["body"][0]["body"] =
+        json!(checklist.replace("release other/repo", "release foreign/repo"));
+    world.plant("gh.json", &github);
+    let invalid = report::render(&ctx, now).unwrap();
+    assert!(
+        waiting(&invalid).contains(&format!(
+            "{pending} _(the final checklist needs correction before it can be checked)_"
+        )),
+        "{invalid}"
+    );
+    assert!(
+        !section(&invalid, "Completed").contains("issue-7"),
+        "{invalid}"
     );
 }
 

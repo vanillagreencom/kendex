@@ -654,7 +654,7 @@ pub(super) fn report_check(
     settings: &Settings,
     description: &str,
     container: bool,
-    merge_proves_branch: bool,
+    issue_repo: Option<&str>,
     now: u64,
 ) -> ReportCheck {
     let parsed = match parse(settings, description, &[]) {
@@ -662,9 +662,12 @@ pub(super) fn report_check(
         Ok(Err(cause)) => return ReportCheck::Unread(cause),
         Err(cause) => return ReportCheck::Unread(cause.to_string()),
     };
-    let Some(boxes) = judged_boxes(&parsed, container, merge_proves_branch) else {
+    let Some(mut boxes) = judged_boxes(&parsed, container, issue_repo.is_some()) else {
         return ReportCheck::Invalid;
     };
+    if own_repository_only(&mut boxes, issue_repo).is_err() {
+        return ReportCheck::Invalid;
+    }
     let Some(first) = boxes.first() else {
         return ReportCheck::Clear;
     };

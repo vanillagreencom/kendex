@@ -1343,14 +1343,38 @@ fn launch_cap(path: &Path, host: &Host, cloud: bool) -> Result<(u32, &'static st
     Ok((cap, setting))
 }
 
-pub(crate) fn queued_launch_candidates(fleet: &FleetState) -> impl Iterator<Item = &str> {
-    fleet.launch_queue.iter().filter_map(|item| {
+pub(crate) struct QueuedLaunchCandidate<'a> {
+    pub(crate) item: &'a str,
+    pub(crate) tracker: Option<&'a str>,
+    pub(crate) repo: Option<&'a str>,
+    record: Option<&'a Lane>,
+}
+
+pub(crate) fn queued_launch_candidates<'a>(
+    fleet: &'a FleetState,
+    repo: Option<&'a str>,
+) -> impl Iterator<Item = QueuedLaunchCandidate<'a>> {
+    fleet.launch_queue.iter().filter_map(move |item| {
         let available = fleet
             .lanes
             .iter()
             .rfind(|lane| lane.carries(item))
             .is_none_or(|lane| !lane.status.in_flight() && lane.status != LaneStatus::Parked);
-        available.then_some(item.as_str())
+        if !available {
+            return None;
+        }
+        let record = fleet.lanes.iter().rfind(|lane| lane.item == *item);
+        let (tracker, repo) = match record.filter(|lane| lane.status == LaneStatus::Stopped) {
+            Some(lane) => (lane.tracker.as_deref(), lane.repo.as_deref()),
+            None if super::accept::issue_number(item).is_some() => (Some("github"), repo),
+            None => (Some("linear"), repo),
+        };
+        Some(QueuedLaunchCandidate {
+            item,
+            tracker,
+            repo,
+            record,
+        })
     })
 }
 
@@ -1366,11 +1390,11 @@ pub(crate) fn queued_launch_checks<'a>(
     path: &Path,
     fleet: &'a FleetState,
     env: &Env,
-    repo: Option<&str>,
+    repo: Option<&'a str>,
     host: &Host,
     reads: &admission::HeartbeatReads,
 ) -> Result<QueuedLaunchChecks<'a>> {
-    let mut candidates = queued_launch_candidates(fleet).peekable();
+    let mut candidates = queued_launch_candidates(fleet, repo).peekable();
     if candidates.peek().is_none() {
         return Ok(QueuedLaunchChecks::Judged(Vec::new()));
     }
@@ -1382,10 +1406,10 @@ pub(crate) fn queued_launch_checks<'a>(
     }
     Ok(QueuedLaunchChecks::Judged(
         candidates
-            .map(|item| {
+            .map(|candidate| {
                 (
-                    item,
-                    queued_launch_check(path, fleet, item, repo, env, host, reads),
+                    candidate.item,
+                    queued_launch_check(path, fleet, candidate, env, host, reads),
                 )
             })
             .collect(),
@@ -1395,8 +1419,7 @@ pub(crate) fn queued_launch_checks<'a>(
 fn queued_launch_check(
     path: &Path,
     fleet: &FleetState,
-    item: &str,
-    repo: Option<&str>,
+    candidate: QueuedLaunchCandidate<'_>,
     env: &Env,
     host: &Host,
     reads: &admission::HeartbeatReads,
@@ -1407,12 +1430,15 @@ fn queued_launch_check(
         .roots
         .project
         .as_path();
-    let record = fleet.lanes.iter().rfind(|lane| lane.item == item);
+    let QueuedLaunchCandidate {
+        item,
+        tracker,
+        repo,
+        record,
+    } = candidate;
     let relaunch = record.filter(|lane| lane.status == LaneStatus::Stopped);
-    let (tracker, repo, checkout, read_only) = match relaunch {
+    let (checkout, read_only) = match relaunch {
         Some(lane) => (
-            lane.tracker.as_deref(),
-            lane.repo.as_deref(),
             lane.extra
                 .get("checkout")
                 .and_then(Value::as_str)
@@ -1421,14 +1447,7 @@ fn queued_launch_check(
                 .map_or(project, Path::new),
             lane.read_only,
         ),
-        None => {
-            let tracker = if super::accept::issue_number(item).is_some() {
-                "github"
-            } else {
-                "linear"
-            };
-            (Some(tracker), repo, project, false)
-        }
+        None => (project, false),
     };
     let repo = repo.ok_or_else(|| {
         Error::from(agent_runtime::Error::refused(

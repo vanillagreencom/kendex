@@ -365,6 +365,37 @@ impl Linear<'_> {
         }
         .json("report-issues", &args)
     }
+
+    /// The safe item read applies the workflow roles of the item's own team.
+    pub(super) fn report_verification(
+        settings: &Settings,
+        id: &str,
+    ) -> Result<Answered<Option<String>>> {
+        #[derive(Deserialize)]
+        struct Policy {
+            verifying: bool,
+        }
+        #[derive(Deserialize)]
+        struct Item {
+            id: String,
+            state_type: String,
+            description: String,
+            launch_policy: Policy,
+        }
+        let linear = Linear {
+            cli: &settings.reads.tracker_cli,
+        };
+        let item: Item = quota!(linear.json(
+            "report-verification",
+            &["issues", "get", id, "--format=safe"]
+        )?);
+        if !item.id.eq_ignore_ascii_case(id) || item.state_type.is_empty() {
+            return Err(invalid("report-verification", "item", id));
+        }
+        Ok(Answered::Value(
+            item.launch_policy.verifying.then_some(item.description),
+        ))
+    }
     pub(super) fn comment_bodies(cli: &Path, item: &str) -> Result<Answered<Vec<String>>> {
         #[derive(Deserialize)]
         struct Comment {
@@ -574,6 +605,10 @@ struct BulkRelation {
 }
 
 impl BulkNode {
+    pub(super) fn finished(&self) -> bool {
+        finished(&self.state.kind)
+    }
+
     pub(super) fn open_report_blockers(&self) -> Option<Vec<BulkNode>> {
         let blockers: BulkBlockers = serde_json::from_value(self.blockers.clone()?).ok()?;
         blockers
