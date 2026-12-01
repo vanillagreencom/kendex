@@ -368,11 +368,11 @@ At a headroom mark, hold new work and run the successor command in step 4 with `
    ```
 
 5. Run `sync-base`.
-   - Compose the transfer from the reply's compare set and successor, and submit it.
+   - For `[TRANSFER_CHOICE_FILE]`, use `[CHOICE_FILE]` for ordinary succession or `[ALT_CHOICE_FILE]` for a successor selected during a headroom wait. Compose and submit the transfer with the compare set and successor from that reply.
    - A successor that keeps the predecessor's harness keeps the recorded permission words, so the transfer adds none.
 
    ```bash
-   jq -n --slurpfile choice [CHOICE_FILE] '{op:"request-transfer",cause:"live",expected:$choice[0].result.expected,successor:$choice[0].result.successor}' > [REQUEST_FILE]
+   jq -n --slurpfile choice [TRANSFER_CHOICE_FILE] '{op:"request-transfer",cause:"live",expected:$choice[0].result.expected,successor:$choice[0].result.successor}' > [REQUEST_FILE]
    ```
 
    ```bash
@@ -418,6 +418,6 @@ At a headroom mark, hold new work and run the successor command in step 4 with `
    ```
 
 4. On a timer tick, timer exit, or watch delivery, run the immediate recheck. Keep one reset timer at the next recheck time while the result is pending. If the timer fails, report its error and re-arm it once. If it fails again or the recheck command refuses, close the wait through step 5.
-   - On watch deliveries or rechecks at or after the original reset, run the `successor` command shown in Succession step 4 with `--mark headroom` to look for an alternate. Save this reply separately from the original `[CHOICE_FILE]`.
-   - While the independent recheck reads pending, keep the saved choice and scheduled recheck after a refused lookup or a reply with no successor. Ignore any reset action from this lookup. If the walk answers `"lane"` with a successor, recheck the original account once more. If it still reads pending, complete Succession steps 1–3 and submit that successor in Succession step 5. Handle `"room"`, `"stop"` or a recheck refusal through the next step.
+   - On watch deliveries or rechecks at or after the original reset, run the `successor` command shown in Succession step 4 with `--mark headroom` to look for an alternate. Redirect the lookup to `[ALT_CHOICE_FILE]`. Keep the original `[CHOICE_FILE]` for `headroom-reset`.
+   - While the independent recheck reads pending, keep the saved choice and scheduled recheck after a refused lookup or a reply with no successor. Ignore any reset action from this lookup. If the walk answers `"lane"` with a successor, recheck the original account once more. If it still reads pending, complete Succession steps 1–3, then compose the transfer in Succession step 5 with `--slurpfile choice [ALT_CHOICE_FILE]` and submit it. Handle `"room"`, `"stop"` or a recheck refusal through the next step.
 5. End the reset timer when the wait ends. For `"room"`, record continuation with the same pane and reset time, then continue in this session and apply any other current mark through its own route. For `"stop"` or a failed command, use ordinary Succession without reopening this wait. Use `--mark context` for `context-due`. For `launch-changed`, read the current controller and follow its existing recovery or takeover. A clock tick alone proves no room.
