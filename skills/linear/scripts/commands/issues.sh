@@ -1136,17 +1136,31 @@ issue_not_found() {
     jq -cn --arg id "$1" '{error: ("Issue not found: " + $id)}'
 }
 
-# An internal bulk read may retain a successful, explicit null issue.
-# A malformed result or a GraphQL error never establishes absence.
+# A full issue read can fail on a nested entity. Only a not-found Issue
+# on the identity-only query confirms absence of the requested issue.
+confirm_issue_absence() {
+    local answer status=0
+    answer=$(graphql_query 'query IssueIdentity($id: String!) { issue(id: $id) { id } }' "$1" 2>&1) || status=$?
+    [[ "$status" == 2 ]] || return 1
+    jq -es 'length == 1 and .[0].error == "Entity not found: Issue"' <<<"$answer" >/dev/null
+}
+
+# An internal bulk read marks confirmed absence with a null issue.
 issue_read() {
-    local variables result allow_absent="${3:-false}"
+    local variables result status=0 allow_absent="${3:-false}"
     variables=$(jq -cn --arg id "$2" '{id: $id}') || return 1
-    result=$(graphql_query "$1" "$variables") || return 1
-    if ! jq -e --argjson allow_absent "$allow_absent" '
-        if type != "object" or (has("issue") | not) then false
-        elif .issue == null then $allow_absent
-        elif (.issue | type) != "object" then false
-        else .issue.id | type == "string" and length > 0 end' <<<"$result" >/dev/null; then
+    result=$(graphql_query "$1" "$variables") || status=$?
+    if [[ "$status" != 0 ]]; then
+        if [[ "$allow_absent" == true && "$status" == 2 ]] && confirm_issue_absence "$variables"; then
+            printf '%s\n' '{"issue":null}'
+            return 0
+        fi
+        return 1
+    fi
+    if ! jq -e '
+        if type == "object" and (.issue | type) == "object"
+        then .issue.id | type == "string" and length > 0
+        else false end' <<<"$result" >/dev/null; then
         if [[ "$allow_absent" == true ]]; then
             jq -cn --arg issue "$2" '{error: "bulk-issue-unreadable", issue: $issue}' >&2
         else

@@ -24,20 +24,26 @@ fi
 data="${config#*$'\n'data = }"
 reply=$(jq -j '
   def connection($items): {nodes:$items, pageInfo:{hasNextPage:false,endCursor:null}};
+  # Root absence matches the live response recorded by issues-bulk-get.test.sh.
+  def not_found($entity; $path): {errors:[{message:("Entity not found: " + $entity),
+    path:$path, extensions:{type:"invalid input", code:"INPUT_ERROR", statusCode:400,
+      userError:true, userPresentableMessage:("Could not find referenced " + $entity + ".")}}], data:null};
   {id:"team-uuid", key:"CC", name:"Claude"} as $team
   | . as $sent | fromjson | .query as $query | .variables as $v
   | ($v.id // "CC-1") as $id
+  | ($query | contains("query IssueIdentity(")) as $identity
   | {id:$id, identifier:$id, title:"item", team:$team,
      description:(if $id == "CC-1" then env.STORED_BODY else "No checklist." end),
      state:{name:(env.STORED_STATE // "Verifying"),type:"started"}, labels:connection([]), children:connection([]),
      relations:connection([]), inverseRelations:connection([]),
      syncedWith:(if env.SYNCED == "yes" then [{metadata:{owner:"Test",repo:"Test",number:1}}] else [] end)} as $issue
-  | (if ($query | test("^\\s*mutation")) then $sent + "\n" else empty end),
+  | (if ($query | test("^\\s*mutation")) or $identity then $sent + "\n" else empty end),
     ((if ($query | contains("teams(filter:")) then {teams:connection([$team])}
       elif ($query | contains("workflowStates(filter:")) then
         {workflowStates:connection([{id:$v.name,type:(if $v.name == "Done" then "completed" else (env.TARGET_STATE_TYPE // "started") end)}])}
       elif ($query | contains("issue(id:")) then
-        if $id == "CC-404" or $id == "CC-409" then {issue:null}
+        if $identity then {issue:{id:$id}}
+        elif $id == "CC-413" then {issue:null}
         elif $id == "CC-405" then {}
         elif $id == "CC-406" then {issue:($issue | del(.id))}
         elif $id == "CC-407" then {issue:($issue | del(.state))}
@@ -52,7 +58,13 @@ reply=$(jq -j '
       elif ($query | contains("commentCreate(input:")) then {commentCreate:{success:true,comment:{id:"comment-uuid",issue:{identifier:$id}}}}
       else error("unexpected operation: " + $query) end)
       | {data:.}
-      | if $id == "CC-409" then .errors = [{message:"Entity not found: WorkflowState"}] else . end
+      | if $id == "CC-404" then not_found("Issue"; ["issue"])
+        elif $id == "CC-409" and ($identity | not) then not_found("WorkflowState"; ["issue", "state"])
+        elif $id == "CC-410" and ($identity | not) then not_found("Issue"; ["issue", "parent"])
+        elif $id == "CC-411" and $identity then {errors:[{message:"fixture identity unavailable"}],data:null}
+        elif $id == "CC-412" and $identity then not_found("WorkflowState"; ["issue"])
+        elif $id == "CC-411" or $id == "CC-412" then not_found("Issue"; ["issue"])
+        else . end
       | tojson), "___HTTP_CODE___200"
 ' <<<"${data%%$'\n'*}")
 if [[ "$reply" == *$'\n'* ]]; then
@@ -225,7 +237,7 @@ ROWS
 
 # The deadline-only preflight distinguishes a confirmed absent target from
 # an unreadable one. Put the writable issue first to detect any early write.
-while IFS='|' read -r name target diagnostic; do
+while IFS='|' read -r name target identity_reads diagnostic; do
   args=(issues bulk-update CC-2 "$target" --title changed)
   case "$name" in
     absent-before-deadline) args+=(CC-1) ;;
@@ -237,26 +249,36 @@ while IFS='|' read -r name target diagnostic; do
     LOG="$log" STORED_BODY="$merge_relative_crlf" SYNCED=no \
     "$BASH" "$TMP_ROOT/.agents/skills/linear/scripts/linear.sh" "${args[@]}") >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
   assert_ne "$name reports failure" "$rc" 0
+  assert "$name uses only the root identity for confirmation" jq -se \
+    --arg id "$target" --argjson reads "$identity_reads" '
+      [.[] | select(.query | contains("query IssueIdentity("))]
+      | length == $reads and all(.[]; .variables == {id:$id}
+          and (.query | gsub("\\s"; "") | . == "queryIssueIdentity($id:String!){issue(id:$id){id}}"))' "$log"
   if [[ "$name" == confirmed-absent ]]; then
     assert "$name retains the ordered partial result" jq -e '
       .success == false and .partial == true and .updated == 1 and .failed == 1
       and .results == [{identifier:"CC-2",success:true},
         {identifier:"CC-404",success:false,exit_code:1,error:("{\"error\":\"Issue not found: CC-404\"}")}]' "$TMP_ROOT/out"
     assert "$name writes only the present issue" jq -se '
-      length == 1 and .[0].variables.id == "CC-2" and (.[0].query | contains("issueUpdate("))' "$log"
+      [.[] | select(.query | test("^\\s*mutation"))]
+      | length == 1 and .[0].variables.id == "CC-2" and (.[0].query | contains("issueUpdate("))' "$log"
   else
     assert_file_contains "$name names the failed preflight" "$TMP_ROOT/err" "$diagnostic"
-    assert_not "$name sends no mutation" test -s "$log"
+    assert "$name sends no mutation" jq -se 'all(.[]; .query | test("^\\s*mutation") | not)' "$log"
   fi
 done <<'ROWS'
-confirmed-absent|CC-404|
-absent-with-state|CC-404|Issue not found: CC-404
-unknown-issue-field|CC-405|bulk-issue-unreadable
-missing-issue-id|CC-406|bulk-issue-unreadable
-missing-retained-state|CC-407|bulk-deadline-input-unreadable
-malformed-description|CC-408|bulk-deadline-input-unreadable
-graphql-not-found|CC-409|Entity not found: WorkflowState
-absent-before-deadline|CC-404|post-merge-timestamp-required
+confirmed-absent|CC-404|1|
+absent-with-state|CC-404|0|Entity not found: Issue
+unknown-issue-field|CC-405|0|bulk-issue-unreadable
+missing-issue-id|CC-406|0|bulk-issue-unreadable
+missing-retained-state|CC-407|0|bulk-deadline-input-unreadable
+malformed-description|CC-408|0|bulk-deadline-input-unreadable
+graphql-other-entity|CC-409|1|Entity not found: WorkflowState
+graphql-nested-issue|CC-410|1|Entity not found: Issue
+unreadable-identity|CC-411|1|Entity not found: Issue
+other-entity-identity|CC-412|1|Entity not found: Issue
+unconfirmed-null|CC-413|0|bulk-issue-unreadable
+absent-before-deadline|CC-404|1|post-merge-timestamp-required
 ROWS
 
 while IFS='|' read -r verb id format filter; do
