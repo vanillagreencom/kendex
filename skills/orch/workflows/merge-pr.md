@@ -738,11 +738,17 @@ Legend: ✅ merged  ⏭️ skipped (user)  ❌ skipped (error)
 
 ### Closed pull request
 
-Take [Stop routes](../references/merge-contracts.md#stop-routes) and record `pr-closed-unmerged`, gate `merge`, against `[STATE_KEY]` for this PR.
+Outside a lane, take [Stop routes](../references/merge-contracts.md#stop-routes), record `pr-closed-unmerged` with gate `merge` and report the verdict.
 
-Before a lane's final return for its own PR, bind the inputs to [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement):
+For a lane's final return, bind the lane's item, own worktree and the PR number from this attempt's submission:
 
-- From [start-worktree.md § 5.5](start-worktree.md#55-merge), use the caller's `[ISSUE_ID]` and original `[WORKTREE_PATH]`.
-- On a direct invocation in a lane, take the item from the status file name in the lane brief ([Lane Output](../references/skill-rules.md#lane-output)). Bind the worktree with `.agents/skills/orch/scripts/git-context repo-root .` from the lane's starting checkout.
+- From [start-worktree.md § 5.5](start-worktree.md#55-merge), use the caller's `[ISSUE_ID]`, original `[WORKTREE_PATH]` and submitted PR number.
+- On a direct invocation in a lane, take the item from the status file name in the lane brief ([Lane Output](../references/skill-rules.md#lane-output)). Bind the worktree with `.agents/skills/orch/scripts/git-context repo-root .` from the lane's starting checkout. Take the submitted PR number from this attempt's [submission output](submit-pr.md#62-standalone-summary). The requested PR number and a branch name containing the item key are insufficient evidence of submission.
 
-Require the lane's item to match `[STATE_KEY]`. Use the lane's own checkout even when § 4 did not run. If its path is unreadable, report the cause and leave the sandbox for the overseer's close. With both inputs bound, follow the preservation step before reporting `pr-closed-unmerged` and ending. A run outside the lane, or on a PR for another item, reports the verdict without retiring the lane.
+Require the lane's item to match `[STATE_KEY]` and the submitted number to match `[PR_NUMBER]`. In the lane's worktree, read the full branch name with `git-context branch`. Bind `[ORIGIN_URL]` with `git remote get-url --push origin`. Resolve the URL to `[LANE_REPO]` with `gh repo view "[ORIGIN_URL]" --json nameWithOwner --jq .nameWithOwner`. Clear `GH_REPO` and `GITHUB_REPOSITORY` on the forge reads. Read the pull request in that repository:
+
+```bash
+env -u GH_REPO -u GITHUB_REPOSITORY gh api "repos/[LANE_REPO]/pulls/[PR_NUMBER]" --jq '{number, state, merged_at, head_repo: .head.repo.full_name, head_ref: .head.ref}'
+```
+
+Require the submitted number, `state: closed`, `merged_at: null`, the same repository in `head_repo` and the full lane branch name in `head_ref`. On missing or mismatched evidence, report the closed PR and the binding failure. Keep the lane available. With the binding proved, take [Stop routes](../references/merge-contracts.md#stop-routes), record `pr-closed-unmerged` with gate `merge` and follow [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement) from the lane's worktree before reporting the verdict and ending.

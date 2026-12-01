@@ -4230,6 +4230,63 @@ fn a_stopped_disk_is_preserved_before_release(status: &str) {
 }
 
 #[test]
+fn ssh_close_releases_a_landed_tip_without_pushing() {
+    for squash in [false, true] {
+        let fleet = Fleet::ssh(1);
+        let host = fleet.host();
+        drop(host.lead("KEN-1", "claude"));
+        let tree = host.worktree();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = program("git").current_dir(dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let branch = git(&tree, &["branch", "--show-current"]);
+        let item_ref = format!("refs/heads/{branch}");
+        if squash {
+            for (checkout, message) in [(tree.as_path(), "lane work"), (&host.source(), "squash")] {
+                std::fs::write(checkout.join("landed.txt"), "landed\n").unwrap();
+                git(checkout, &["add", "landed.txt"]);
+                git(checkout, &["commit", "-m", message]);
+            }
+            let source_url = format!("url.{}.insteadOf", host.source().display());
+            let forge_url = "https://github.com/o/r.git";
+            git(&tree, &["config", "remote.origin.url", forge_url]);
+            git(&tree, &["config", &source_url, forge_url]);
+        }
+        let head = git(&tree, &["rev-parse", "HEAD"]);
+        let base = git(&host.source(), &["rev-parse", "refs/heads/main"]);
+        assert_eq!(head == base, !squash);
+        if squash {
+            write_executable(
+                &host.tools.join("gh"),
+                format!(
+                    "#!/bin/sh\ncase \"$*\" in\n'repo view '*) echo o/r ;;\n'pr list --state merged '*) echo '{head} 17' ;;\n'pr list '*) ;;\n*) exit 64 ;;\nesac\n"
+                ),
+            );
+        }
+        assert!(git(&host.source(), &["for-each-ref", &item_ref]).is_empty());
+        write_executable(
+            &host.source().join(".git/hooks/pre-receive"),
+            "#!/bin/sh\necho 'unexpected provider push' >&2\nexit 1\n",
+        );
+        let closed = program(host.provider())
+            .args(["close", "--item", "KEN-1", "--preserve-branch"])
+            .output()
+            .unwrap();
+        assert!(closed.status.success(), "{}", stderr(&closed));
+        let stdout = String::from_utf8(closed.stdout).unwrap();
+        let preserved = format!("preserved={head}");
+        assert!(stdout.lines().any(|line| line == preserved), "{stdout}");
+        assert!(!tree.exists());
+        assert!(git(&host.source(), &["for-each-ref", &item_ref]).is_empty());
+        assert!(git(&host.clone(), &["for-each-ref", &item_ref]).is_empty());
+        drop(host.lead("KEN-1", "claude"));
+        assert!(tree.is_dir());
+    }
+}
+
+#[test]
 fn ssh_close_retries_the_mailbox_join_after_the_worktree_is_removed() {
     let fleet = Fleet::ssh(1);
     let host = fleet.host();

@@ -1939,10 +1939,13 @@ exec "$1/.agents/skills/orch/scripts/sync-base" "$1" >&2''', row["clone"], path,
         # The archive asks the clone's orch runtime for the item's state.
         runtimes(row)
         result = remote(row, 'if test -e "$1" || test -L "$1"; then printf present; else printf absent; fi', path)
+        keep_branch = args.preserve_branch
         if args.preserve_branch:
             if result.stdout == b"present":
                 preserved = worktree(row, "merged", "--checkout", path, accept=(1, 2), capture_error=True)
-                if preserved.returncode:
+                if preserved.returncode == 0:
+                    keep_branch = False
+                else:
                     preserved = remote(row, '''cd -- "$1"
 request=$(jq -cn --arg worktree "$2" '{op:"record-push",mode:"branch",preserve:true,worktree:$worktree}')
 if answer=$(ORCH_STATE_DIR="$2/tmp" "$1$4" op --item "$3" --request-json "$request"); then
@@ -1960,7 +1963,7 @@ fi''', row["clone"], path, args.item, ORCH_RUNTIME, accept=None, capture_error=T
             else:
                 print("preserved=absent")
         archive_tmp(row, args.item, path)
-        keep = ["--keep-branch"] if args.preserve_branch else []
+        keep = ["--keep-branch"] if keep_branch else []
         worktree(row, "remove", "--recover-mail", args.item, *keep, path)
         remote(row, 'rm -f -- "$1/.git/lane-host-item" "$1$2"', row["clone"], IDENTITY_FILE)
 
