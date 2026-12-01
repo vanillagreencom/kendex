@@ -5258,6 +5258,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "AGENT_RUNTIME_ACCOUNT_ALIASES".to_owned(),
         "claude=shared,claude2=shared".to_owned(),
     ));
+    reads.push(("ORCH_OVERSEER_LANES".to_owned(), "1".to_owned()));
     ctx.settings = world.settings_with(&reads);
     ctx.settings.lane_mail_cli = world.real_report_mail();
     let check = |id, summary, trigger| {
@@ -5294,19 +5295,27 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
             "> **Story:** Readers can reopen their work.\n\n## Done when\n\n- [ ] Finish the branch work.",
             false,
         ),
+        // Story from KEN-5331.
         check(
             "KEN-24",
-            "> **Story:** Every hosted Pi lane on the Copilot pool. Today its launch puts credentials named in `models.json` on a command line. After the change, the value reaches tmux through no command line. A process-list reader never sees it.",
+            "> **Story:** Every hosted Pi lane on the Copilot pool. Today its launch puts each Copilot credential that models.json names into the lane's tmux session by running `tmux set-environment -t PANE NAME VALUE`, so the token's value sits in that command's argv while it runs. After the change, the value reaches tmux through no command line. A process-list reader or a command-line collector on the host never sees it.",
             "merge",
         ),
+        // Story from KEN-5284.
         check(
             "KEN-25",
-            "> **Story:** Checks from October and November that need the rebuild failed or could not be read. This item holds those readings. They are taken after the rebuild lands, so their old items can close.",
+            "> **Story:** Checks from October and November that need the orch rebuild failed or could not be read, because their fix moved into the rebuild. This item holds those readings: six on the control VM's load and process rate, one on the UI review signal for vg pull requests (from KEN-4228), one on test cost in lane reviews (from KEN-4048), and the CI goal's validation-time reading (from KEN-5064). They are taken after the rebuild lands, so their old items can close.",
             "merge",
         ),
         check(
             "KEN-26",
             "> **Story:** The orch rebuild merged on 2026-11-20 (kendex#6614). It moved decisions behind explicit owners. What remains is acceptance: readings, boxes and handoffs.",
+            "merge",
+        ),
+        // Settings defaults Story from KEN-5899.
+        check(
+            "KEN-27",
+            "> **Story:** The settings audit of 2026-11-18 compared every repository's committed TOML with the package defaults. Nine repositories and the Jarvis home have landed their sections. kendex-web has applied two findings through KEN-5262 and still holds the rest, listed below. After this change, kendex-web's `kendex.settings.toml` and `kendex.toml` carry only the values that differ from today's package defaults, and each remaining finding is applied or rejected with its reason.",
             "merge",
         ),
     ]);
@@ -5335,6 +5344,8 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     };
     let mut active_with_pull = active_lane("old-1");
     active_with_pull["pending_pr"] = json!({"repo": "owner/repo", "pr": 41});
+    let running_github = json!({"item":"issue-44", "status":"running", "harness":"codex",
+        "mail_root":world.path(), "repo":"owner/repo"});
     world.plant("lane-host.json", &json!({
         "capabilities":{"stdout":"kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb"},
         "status --item old-1 --harness codex":{"stdout":"running"},
@@ -5353,10 +5364,11 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "lanes": [
             active_with_pull, active_lane("verify-KEN-3-box-1"),
             active_lane("verify-gh-abc-42-box-1"), active_lane("KEN-8"), active_lane("KEN-16"),
+            running_github,
             {"item": "KEN-2", "status": "done", "launched_at": since},
             {"item": "KEN-7", "status": "parked", "parked": {"hold": true}},
             {"item": "KEN-9", "status": "done", "cycle": {"pr": 61, "repo":"dependency/repo"}},
-            {"item": "KEN-10", "status": "parked", "parked": {"pr":62, "repo":"owner/repo", "until_pr": 61, "until_repo":"dependency/repo"}},
+            {"item": "KEN-10", "status": "parked", "parked": {"until_pr": 61, "until_repo":"dependency/repo"}},
             {"item": "KEN-12", "status": "parked", "parked": {"pr": 61, "repo":"owner/repo"}},
             {"item": "KEN-13", "status": "stopped"},
             {"item": "issue-42", "tracker": "github", "repo": "owner/repo", "status": "parked", "parked": {"ask": "owner-question"}}
@@ -5364,6 +5376,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "standing": [{"id":"hold","holds_launches":true,"end":"until lifted",
             "text":"Waiting on /private/settings.toml."}],
         "fleet_log": [
+            {"item":"KEN-11","at":"2026-10-01T07:00:00Z","kind":"cycle","text":"cycle item=KEN-11 commit=abcdef3"},
             {"item":"KEN-2","at":"2026-10-01T07:00:00Z","kind":"cycle","text":"cycle item=KEN-2 commit=abcdef1"},
             {"item":"KEN-2","at":"2026-10-01T08:00:00Z","kind":"cycle","text":"cycle item=KEN-2 commit=abcdef2"}
         ]
@@ -5441,7 +5454,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     let mut outside_window = issue("KEN-21", "> **Story:** Readers can search past answers.");
     outside_window["inverseRelations"] = json!({"nodes":[{"type":"blocks","issue":prerequisite}]});
     world.plant("linear.json", &json!({"issues list": {"body": created}, "issues bulk-get": {"body": {
-        "refs": {"OLD-1": "KEN-1", "KEN-2":"KEN-2","KEN-3":"KEN-3","KEN-5":"KEN-5","KEN-6":"KEN-6","KEN-7":"KEN-7","KEN-8":"KEN-8","KEN-9":"KEN-9","KEN-10":"KEN-10","KEN-11":"KEN-11","KEN-12":"KEN-12","KEN-13":"KEN-13","KEN-16":"KEN-16","KEN-17":"KEN-17","KEN-21":"KEN-21","KEN-23":"KEN-23","KEN-24":"KEN-24","KEN-25":"KEN-25","KEN-26":"KEN-26"},
+        "refs": {"OLD-1": "KEN-1", "KEN-2":"KEN-2","KEN-3":"KEN-3","KEN-5":"KEN-5","KEN-6":"KEN-6","KEN-7":"KEN-7","KEN-8":"KEN-8","KEN-9":"KEN-9","KEN-10":"KEN-10","KEN-11":"KEN-11","KEN-12":"KEN-12","KEN-13":"KEN-13","KEN-16":"KEN-16","KEN-17":"KEN-17","KEN-21":"KEN-21","KEN-23":"KEN-23","KEN-24":"KEN-24","KEN-25":"KEN-25","KEN-26":"KEN-26","KEN-27":"KEN-27"},
         "issues": {"nodes": [
             issue("KEN-1", "**Brad, what you do:** Answer on this item.\n\n> **Story:** Icons were fuzzy. After this\n> change the icons look sharp at every screen scale."),
             issue("KEN-2", "> **Story:** Readers can find their saved reports. Only a checklist and handoffs remain."),
@@ -5458,7 +5471,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
             issue("KEN-16", "> **Story:** Messages appear in order."),
             issue("KEN-17", "> **Story:** The app restores the last view."),
             outside_window,
-            issue("KEN-23", ""), issue("KEN-24", ""), issue("KEN-25", ""), issue("KEN-26", "")
+            issue("KEN-23", ""), issue("KEN-24", ""), issue("KEN-25", ""), issue("KEN-26", ""), issue("KEN-27", "")
         ]}
     }}}));
     world.plant("gh.json", &json!({
@@ -5470,6 +5483,9 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         }, "issue(number:43)": {
             "url": "https://github.com/owner/repo/issues/43",
             "body": "> **Story:** Readers can export their saved choices."
+        }, "issue(number:44)": {
+            "url": "https://github.com/owner/repo/issues/44",
+            "body": "> **Story:** Readers can reorder saved choices."
         }}}}}
     }));
     let plain = report::render(&ctx, now).unwrap();
@@ -5524,7 +5540,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     );
     check_line(
         verifying,
-        "Questions look the same in Slack and in Jarvis _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started”)_",
+        "Questions look the same in Slack and in Jarvis _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” and the change has been integrated and final checks are pending)_",
     );
     check_line(
         progress,
@@ -5544,11 +5560,21 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
             "KEN-23",
             "Readers can reopen their work _(the final checklist needs correction",
         ),
-        ("KEN-24", "the value reaches tmux through no command line"),
-        ("KEN-25", "The old items can close"),
+        (
+            "KEN-24",
+            "The credential value reaches tmux through no command line",
+        ),
+        (
+            "KEN-25",
+            "The readings are taken after the rebuild lands, so their old items can close",
+        ),
         (
             "KEN-26",
             "The Story is too technical to give a plain outcome",
+        ),
+        (
+            "KEN-27",
+            "The settings carry only the values that differ from today's package defaults",
         ),
     ] {
         check_line(
@@ -5571,6 +5597,11 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         check_line(progress, text);
         check_line(blocked, text);
     }
+    check_line(
+        progress,
+        "[issue-44](https://github.com/owner/repo/issues/44) Readers can reorder saved choices _(whether another change is blocking the work could not be read)_",
+    );
+    assert!(!blocked.contains("issue-44"), "{blocked}");
     for item_section in [progress, blocked] {
         check_line(
             item_section,
@@ -5588,6 +5619,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "New work is on hold and a plain reason is unavailable.",
     );
     let completed = section(&plain, "Completed");
+    assert!(!completed.contains("KEN-11"), "{completed}");
     check_line(
         completed,
         "Readers can find their saved reports _(the change has been integrated)_",
@@ -5637,7 +5669,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     assert_eq!(
         batches,
         [
-            "issues bulk-get KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-3 KEN-5 KEN-6 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
+            "issues bulk-get KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-27 KEN-3 KEN-5 KEN-6 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
         ]
     );
 
@@ -5697,9 +5729,87 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         unread.contains("A notice gives readers the date of the next update"),
         "{unread}"
     );
+    ctx.shared
+        .lock()
+        .unwrap()
+        .tracker
+        .as_mut()
+        .unwrap()
+        .open
+        .insert("KEN-10".to_owned(), OpenHold::Label);
     ctx.settings.reads.tracker_cli = world.path().join("missing-tracker");
     let no_parser = report::render(&ctx, now).unwrap();
     assert!(no_parser.contains("A notice gives readers the date of the next update _(the final checklist could not be read)_"), "{no_parser}");
+    check_line(
+        section(&no_parser, "Blocked"),
+        "KEN-10 The issue details could not be read _(the issue was marked blocked and the reason is unavailable)_",
+    );
+    check_line(
+        &no_parser,
+        "Questions look the same in Slack and in Jarvis _(waiting for a change it depends on and the final checklist could not be read)_",
+    );
+    assert!(
+        !section(&no_parser, "Completed").contains("KEN-11"),
+        "{no_parser}"
+    );
+}
+
+#[test]
+fn report_uses_live_admission_for_queued_waits() {
+    if !isolated_row("report_uses_live_admission_for_queued_waits") {
+        return;
+    }
+    let world = World::new();
+    let mut ctx = world.report_context();
+    let packages = world.path().join(".agents/skills");
+    std::fs::create_dir_all(&packages).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../github")
+            .canonicalize()
+            .unwrap(),
+        packages.join("github"),
+    )
+    .unwrap();
+    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "off");
+    ctx.shared = shared_with(Vec::new());
+    world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": ["KEN-1", "KEN-2"]}));
+    let tracker = world.path().join("queue-linear");
+    write_executable(
+        &tracker,
+        r#"#!/bin/bash
+here="$(dirname "$0")"
+case "$*" in
+  'issues get KEN-1 '*)
+    printf '%s\n' '{"id":"KEN-1","state":"Todo","state_type":"unstarted","parent_id":"KEN-3","blocked_by_launch":[],"launch_policy":{"blocked_label":"blocked","verifying":false}}' ;;
+  'issues get KEN-3 '*)
+    printf '%s\n' '{"id":"KEN-3","parent_id":"","blocked_by_launch":["KEN-4"]}' ;;
+  'issues get KEN-2 '*) echo "tracker unavailable" >&2; exit 1 ;;
+  *) exec "$here/linear" "$@" ;;
+esac
+"#,
+    );
+    ctx.settings.reads.tracker_cli = tracker;
+    world.plant(
+        "linear.json",
+        &json!({
+            "teams get":{"body":{"key":"KEN"}},
+            "issues list":{"body":[]},
+            "issues bulk-get":{"body":{"issues":{"nodes":[{
+                "identifier":"KEN-4", "state":{"type":"unstarted"},
+                "description":"> **Story:** Readers keep their saved filters."
+            }]}}}
+        }),
+    );
+    world.plant(
+        "gh.json",
+        &json!({(report_closed_page("owner/repo", 1)): {"body": []}}),
+    );
+    let body = report::render(&ctx, epoch("2026-10-01T14:00:00Z")).unwrap();
+    for section in [section(&body, "In progress"), section(&body, "Blocked")] {
+        assert!(section.contains("KEN-1 The issue details could not be read _(waiting for the change that delivers “Readers keep their saved filters”)_"), "{section}");
+        assert!(section.contains("KEN-2 The issue details could not be read _(whether the work can start could not be read)_"), "{section}");
+    }
 }
 
 /// Blocked reads none only when every active lane's status was judged and

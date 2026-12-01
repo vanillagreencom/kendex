@@ -606,6 +606,7 @@ fn gh_json(
 /// The linear CLI's parser on `description`, `tick` its `--met` options
 /// where a box is ticked: the parse with the parser's own words, or the
 /// call's failure. A parser that never starts refuses `missing-linear`.
+/// The owner report also uses this parse to describe pending final checks.
 #[allow(
     clippy::disallowed_methods,
     reason = "the verification duty's calls of the linear CLI's own Done-when parser through the one runner under its tag, one per item and one per GitHub item's box it ticks; it reads nothing"
