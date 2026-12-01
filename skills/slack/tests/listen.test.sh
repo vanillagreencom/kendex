@@ -15,8 +15,9 @@
 # id, a whole chunked body with no Content-Length saved, a directive's eyes
 # mark and an ask answer's swapped for a check once the cursor passes it,
 # a bounded receipt backlog behind delivery and posting, a permanent
-# refusal or deleted target journaled once, transient and capacity refusals
-# retried, cooldown shared by roots, a post failure with a read swap, a stop after the delivery
+# refusal or deleted target journaled once, temporary Slack states retried,
+# cooldown shared by roots, a deferred post failure with a read swap, fatal
+# permalink authentication before marking, a stop after the delivery
 # or after its mark landed marked and swapped after the restart, a refused
 # swap completed on the next poll, each
 # Slack answer a swap counts as settled, a receipts read lane-mail refuses
@@ -926,16 +927,16 @@ assert_eq "$RC|$ERR1|$(sk_reactions "$IOTA_CH" "$RATE_MARK")|$(calls_of reaction
   "0|slack: slack-rate-limited=reactions.add||1" "a rate-limited receipt makes one wire request and remains unmarked"
 sk_poll "$IOTA"
 assert_eq "$RC $(sk_reactions "$IOTA_CH" "$RATE_MARK")" "0 eyes" "the next poll makes the rate-limited mark"
-CAPACITY="$(sk_new_root receipt-capacity)"
-sk_bind "$CAPACITY"
-CAPACITY_CH="$(sk_channel "$CAPACITY")"
-for capacity in too_many_emoji too_many_reactions; do
-  LIMIT_MARK="$(sk_inject "$CAPACITY_CH" U001 "Slack reaction capacity $capacity")"
-  sk_ctl /_test/fault "{\"method\":\"reactions.add\",\"error\":\"$capacity\"}" >/dev/null
-  sk_poll "$CAPACITY"
-  assert_eq "$RC|$(sk_reactions "$CAPACITY_CH" "$LIMIT_MARK")" "0|" "$capacity leaves eyes pending"
-  sk_poll "$CAPACITY"
-  assert_eq "$RC|$(sk_reactions "$CAPACITY_CH" "$LIMIT_MARK")" "0|eyes" "$capacity retries once Slack has room"
+TEMPORARY="$(sk_new_root temporary-receipts)"
+sk_bind "$TEMPORARY"
+TEMPORARY_CH="$(sk_channel "$TEMPORARY")"
+for refusal in too_many_emoji too_many_reactions is_archived thread_locked channel_not_found access_denied not_reactable; do
+  PENDING_MARK="$(sk_inject "$TEMPORARY_CH" U001 "Temporary Slack refusal $refusal")"
+  sk_ctl /_test/fault "{\"method\":\"reactions.add\",\"error\":\"$refusal\"}" >/dev/null
+  sk_poll "$TEMPORARY"
+  assert_eq "$RC|$(sk_reactions "$TEMPORARY_CH" "$PENDING_MARK")" "0|" "$refusal leaves eyes pending"
+  sk_poll "$TEMPORARY"
+  assert_eq "$RC|$(sk_reactions "$TEMPORARY_CH" "$PENDING_MARK")" "0|eyes" "$refusal is retried when Slack accepts the same request"
 done
 sk_lm "$IOTA" inbox --item overseer >/dev/null
 M4="$(sk_inject "$IOTA_CH" U001 'fourth note')"
@@ -1078,6 +1079,21 @@ assert_eq "$RC|$ERR1|$(sk_reactions "$FAILED_CH" "$READ_DUE")" \
 sk_poll "$FAILED_POST"
 assert_eq "$RC|$ERR1" "1|slack: slack-api-failed=chat.postMessage error=not_in_channel id=$FAILED_ID root=$FAILED_POST" \
   "a later poll still reports the outstanding post refusal"
+
+AUTH_POST="$(sk_new_root permalink-auth)"
+sk_bind "$AUTH_POST"
+AUTH_CH="$(sk_channel "$AUTH_POST")"
+sk_inject "$AUTH_CH" U001 'Receipt pending before token revocation.' >/dev/null
+sk_ctl /_test/fault '{"method":"reactions.add","error":"internal_error"}' >/dev/null
+sk_poll "$AUTH_POST"
+AUTH_ID="$(sk_lm "$AUTH_POST" ask --item overseer --to owner --file "$(sk_text auth-post 'Confirm this question?')" --options a,b --recommend a --effect none | sed -n 's/^id=//p')"
+sk_ctl /_test/calls-reset >/dev/null
+sk_ctl /_test/fault '{"method":"chat.getPermalink","error":"token_revoked"}' >/dev/null
+sk_ctl /_test/fault '{"method":"reactions.add","error":"invalid_auth"}' >/dev/null
+sk_poll "$AUTH_POST"
+assert_eq "$RC|$(field "$ERR1" slack-auth-failed)|$(field "$ERR1" id)|$(calls_of reactions.add)" \
+  "2|token_revoked|$AUTH_ID|0" "fatal permalink authentication keeps its envelope and stops before receipt requests"
+sk_ctl /_test/faults-reset >/dev/null
 
 # --- the receipt backlog follows owner delivery and posting ---
 # Seed the incident's 143 older deliveries by replaying their journal form.

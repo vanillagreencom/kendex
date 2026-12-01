@@ -249,17 +249,14 @@ MARK_SETTLED = {"reactions.add": "already_reacted", "reactions.remove": "no_reac
 # https://docs.slack.dev/reference/methods/reactions.add/ (Tier 3, 50+/min)
 MARK_CALLS_PER_POLL = 5
 
-# Slack's reaction method references above list these request, permission
-# and target refusals. Retrying the same reaction cannot fix them.
+# Slack's reaction method references above identify malformed requests,
+# missing scope and deleted messages. Mutable channel, thread and item
+# states and ambiguous access or target refusals stay eligible for retry.
 MARK_PERMANENT = {
-    "access_denied", "accesslimited", "bad_timestamp", "channel_not_found",
-    "deprecated_endpoint", "ekm_access_denied", "enterprise_is_restricted",
+    "bad_timestamp",
     "invalid_arg_name", "invalid_arguments", "invalid_array_arg", "invalid_charset",
-    "invalid_form_data", "invalid_name", "invalid_post_type", "is_archived",
-    "message_not_found", "method_deprecated", "missing_argument", "missing_post_type",
-    "missing_scope", "no_access", "no_item_specified", "no_permission",
-    "not_reactable", "team_access_not_granted",
-    "thread_locked", "two_factor_setup_required",
+    "invalid_form_data", "invalid_name", "invalid_post_type", "message_not_found",
+    "missing_argument", "missing_post_type", "missing_scope", "no_item_specified",
 }
 
 # A thread read: the `oldest` it was read from, None for the whole thread,
@@ -725,15 +722,16 @@ class RootRelay:
             self.mark_calls_left = MARK_CALLS_PER_POLL
             self.unmarked_before_poll = self.state.delivered.keys() - self.state.marks.keys()
 
-    def poll(self, bot_user: str, today: Optional[str] = None) -> None:
+    def end_poll(self) -> None:
+        self.mark_calls_left = None
+        self.unmarked_before_poll.clear()
+
+    def poll(self, bot_user: str) -> None:
         self.begin_poll()
         try:
-            if today is not None:
-                self.compact_daily(today)
             self._poll(bot_user)
         finally:
-            self.mark_calls_left = None
-            self.unmarked_before_poll.clear()
+            self.end_poll()
 
     def _poll(self, bot_user: str) -> None:
         self.post_failed = None
@@ -764,6 +762,8 @@ class RootRelay:
                 if err.key == "slack-auth-failed":
                     raise
                 self.post_failed = err
+        if self.post_failed is not None and self.post_failed.key == "slack-auth-failed":
+            raise self.post_failed
         try:
             self.mark_seen(self.unmarked_before_poll)
             self.mark_read()
@@ -1160,6 +1160,8 @@ class RootRelay:
                 try:
                     landed = self._send(page, "notice", text, None, admission=admit)
                 except Refusal as err:
+                    if err.key == "slack-auth-failed":
+                        raise
                     self.post_failed = err
                     continue
                 if landed is not None:
@@ -1456,10 +1458,15 @@ class RootRelay:
             print_refusal(err)
             return
         self._out(envelope, kind, "retry", reason=err.key)
+        self.fail_post(err, envelope)
+
+    def fail_post(self, err: Refusal, envelope: Dict) -> None:
+        failure = Refusal(err.key, f"{err.value} id={envelope['id']}", *err.extra_keyed,
+                          error=err.error, retry_after=err.retry_after)
         if err.key == "slack-auth-failed":
-            raise err
+            raise failure from err
         if self.post_failed is None:
-            self.post_failed = Refusal(err.key, f"{err.value} id={envelope['id']}")
+            self.post_failed = failure
 
     def _send(self, envelope: Dict, kind: str, text: Union[str, List[Union[str, Verbatim]]], thread_ts: Optional[str],
               attach: str = "", admission: Optional[Callable[[], bool]] = None,
@@ -1636,8 +1643,7 @@ class RootRelay:
                 self.mail.present(str(envelope["id"]), presentation["presenter"], bound.permalink, thread)
             except Refusal as err:
                 # Confirming an existing post must never make it postable again.
-                if self.post_failed is None:
-                    self.post_failed = Refusal(err.key, f"{err.value} id={envelope['id']}")
+                self.fail_post(err, envelope)
 
     def ask_pieces(self, envelope: Dict, header: str) -> List[Union[str, Verbatim]]:
         options = ", ".join(envelope.get("options") or [])
@@ -1966,10 +1972,12 @@ class Relay:
                 clean = False
         for root in self.roots:
             try:
-                root.poll(self.bot_user, today)
+                root.compact_daily(today)
+                root.poll(self.bot_user)
                 root.record_status(code_error == "", code_error, self.code, self.connection, self.since, self.connection_error)
                 self.root_errors.pop(root.path, None)
             except Exception as err:
+                root.end_poll()
                 self.root_failed(root, err)
                 clean = False
         return clean
