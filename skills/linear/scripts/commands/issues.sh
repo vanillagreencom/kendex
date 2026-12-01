@@ -278,6 +278,8 @@ Update Options:
                         writes none, is written as its end time, as complete
                         writes it, and the native due date counts from that
                         end. Writing the stored body is a description write.
+                        Required when an update sets or keeps Verifying with
+                        an open merge-relative deadline.
   --format <fmt>        Output format for the updated issue: safe | compact | ids |
                         raw. When omitted, emits the mutation summary
                         ({success, identifier, url, data}) as before. An
@@ -1958,12 +1960,37 @@ pending_issue_descendants() {
     jq -r "$STATE_TYPE_CLOSED_JQ"'.[] | select(.state_type | state_type_closed | not) | .id' <<<"$descendants"
 }
 
+# Judge an update's resulting state and body before it can write or upload.
+# A relative deadline on an open merge-triggered box needs the caller's merge time.
+require_verifying_merge_stamp() {
+    local issue_result="$1" description="$2" parsed="${3-}" state="${4-}" state_type="${5-}"
+    local verifying
+    verifying=$(jq -r --arg name "$state" --arg type "$state_type" "$LINEAR_WORKFLOW_ROLES_JQ"'
+        .issue | if $name != "" then .state = {$name, $type} else . end
+        | issue_matches_role("verifying")' <<<"$issue_result") || return 1
+    [[ "$verifying" == true ]] || return 0
+    if [[ -z "$parsed" ]]; then
+        parsed=$(done_when_parse "$description" '[]') || return 1
+    fi
+
+    local boxes
+    boxes=$(jq -c '[.errors[].box] as $invalid
+        | [.boxes[] | select(.post_merge and (.checked | not) and .retired == null
+            and .trigger_kind == "merge" and .deadline_hours != null and .deadline_end == null)
+          | .number | select(. as $number | ($invalid | index($number)) == null)]' <<<"$parsed") || return 1
+    [[ "$boxes" != '[]' ]] || return 0
+    jq -c --argjson boxes "$boxes" \
+        '{error: "post-merge-timestamp-required", issue: .issue.identifier, boxes: $boxes,
+          fix: "Pass --post-merge-at with the UTC merge or push timestamp."}' <<<"$issue_result" >&2
+    return 1
+}
+
 # Both update routes use the description that will be written. Completion can
 # therefore tick verified boxes and set Done in one mutation, without a bypass.
 # FLT-1168 reached update from Verifying with an open post-merge box.
 resolve_issue_update_state() {
     local issue_result="$1" state="$2" description="$3" state_role="${4:-}"
-    local expected_type="" expected
+    local check_merge_stamp="${5:-false}" expected_type="" expected
     if [[ -n "$state_role" ]]; then
         expected=$(jq -ce --arg role "$state_role" "$LINEAR_WORKFLOW_ROLES_JQ"'
             .issue | record_workflow_roles.states[$role]' <<<"$issue_result") || return 1
@@ -2006,6 +2033,9 @@ resolve_issue_update_state() {
         fi
     fi
     parsed=$(done_when_parse "$description" '[]') || return 1
+    if [[ "$check_merge_stamp" == true ]]; then
+        require_verifying_merge_stamp "$issue_result" "$description" "$parsed" "$state" "$state_type" || return 1
+    fi
     # The completion answer `issues complete` reads decides; the keys below
     # only name its cause.
     if ! jq -e '.completion_state == "Done"' <<<"$parsed" >/dev/null; then
@@ -2360,7 +2390,11 @@ write_issue_update() {
         attach_preflight_files "${attach_paths[@]}" || return 1
     fi
     linear_guard_issue_team update "$issue_id" || return 1
-    if [[ "$output_format" == safe || "$output_format" == compact ]]; then
+    local check_merge_stamp=false
+    if [[ "$completing" == false && -z "$state_id" && -z "$merge_at" ]]; then
+        check_merge_stamp=true
+    fi
+    if [[ "$check_merge_stamp" == true || "$output_format" == safe || "$output_format" == compact ]]; then
         linear_scope_workflow_roles || return 1
     fi
 
@@ -2372,7 +2406,7 @@ write_issue_update() {
     local description_write
     description_write=$(issue_description_write "$description_set" ${attach_paths[@]+"${attach_paths[@]}"}) || return 1
     local stored_description=""
-    if [[ "$description_write" == true || "$completing" == true || -n "$state" || -n "$merge_at" ]]; then
+    if [[ "$check_merge_stamp" == true || "$description_write" == true || "$completing" == true || -n "$state" || -n "$merge_at" ]]; then
         stored_description=$(jq -r '(.issue.description // "") + "."' <<<"$issue_result") || return 1
         stored_description="${stored_description%.}"
     fi
@@ -2404,12 +2438,12 @@ write_issue_update() {
     local issue_project_id
     issue_project_id=$(echo "$issue_result" | jq -r '.issue.project.id // empty')
 
-    local effective_description="$description"
-    if [ -n "$state" ]; then
-        if [ "$description_set" != true ]; then
-            effective_description="$stored_description"
-        fi
-        state_id=$(resolve_issue_update_state "$issue_result" "$state" "$effective_description") || return 1
+    local effective_description="$stored_description"
+    [[ "$description_set" != true ]] || effective_description="$description"
+    if [[ -n "$state" ]]; then
+        state_id=$(resolve_issue_update_state "$issue_result" "$state" "$effective_description" "" "$check_merge_stamp") || return 1
+    elif [[ "$check_merge_stamp" == true ]]; then
+        require_verifying_merge_stamp "$issue_result" "$effective_description" || return 1
     fi
     [[ -z "$state_id" ]] || input_parts+=("\"stateId\": \"$state_id\"")
 

@@ -29,13 +29,13 @@ reply=$(jq -j '
   | ($v.id // "CC-1") as $id
   | {id:$id, identifier:$id, title:"item", team:$team,
      description:(if $id == "CC-1" then env.STORED_BODY else "No checklist." end),
-     state:{name:"Verifying",type:"started"}, labels:connection([]), children:connection([]),
+     state:{name:(env.STORED_STATE // "Verifying"),type:"started"}, labels:connection([]), children:connection([]),
      relations:connection([]), inverseRelations:connection([]),
      syncedWith:(if env.SYNCED == "yes" then [{metadata:{owner:"Test",repo:"Test",number:1}}] else [] end)} as $issue
   | (if ($query | test("^\\s*mutation")) then $sent + "\n" else empty end),
     ((if ($query | contains("teams(filter:")) then {teams:connection([$team])}
       elif ($query | contains("workflowStates(filter:")) then
-        {workflowStates:connection([{id:$v.name,type:(if $v.name == "Done" then "completed" else "started" end)}])}
+        {workflowStates:connection([{id:$v.name,type:(if $v.name == "Done" then "completed" else (env.TARGET_STATE_TYPE // "started") end)}])}
       elif ($query | contains("issue(id:")) then {issue:($issue |
         if $query | test("\\bdueDate\\b") then .dueDate = "2026-12-31" else . end)}
       elif ($query | contains("issueCreate(input:")) then {issueCreate:{success:true,issue:$issue}}
@@ -67,6 +67,8 @@ relative="$final_relative"$'\n'"- [ ] $check; Deadline: +1h"
 merge_relative="$prefix"$'\n'"- [ ] $check; Trigger: merge; Deadline: +72h"
 merge_materialized="$prefix"$'\n'"- [ ] $check; Trigger: merge; Deadline: 2026-10-04T23:30:00Z"
 merge_ticked="${merge_relative/\[ \]/[x]}"$'\n  Evidence: observed result'
+merge_waived="${merge_relative/\[ \]/Waived:}"$'\n  Reason: observed result'
+invalid_relative="${merge_relative/+72h/+73h}"
 materialized="$prefix"$'\n'"- [ ] $check; Trigger: merge; Deadline: 2026-10-02T01:30:00Z"$'\n'"- [ ] $check; Deadline: 2026-10-02T00:30:00Z"
 earliest="- [ ] $check; Deadline: 2026-10-02T02:00:00Z"
 checked_earlier="- [x] $check; Deadline: 2026-10-02T00:30:00Z"$'\n  Evidence: already read'
@@ -86,15 +88,26 @@ while IFS='|' read -r name verb stored body after state date other_date; do
   : >"$log"
   args=(issues "$verb")
   # The stub reports a GitHub sync for every synced- row; a synced-ok- row writes no description, so the guard lets it through.
-  synced=no refuses=no
+  synced=no refusal= initial_state=Verifying target_type=started verifying_state=
   case "$name" in
     synced-ok-*) synced=yes ;;
-    synced-*) synced=yes refuses=yes ;;
+    synced-*) synced=yes refusal=synced-description ;;
+    refuse-verifying-*) refusal=post-merge-timestamp-required ;;
   esac
+  case "$name" in
+    update-unanchored|refuse-verifying-entry|update-verifying-entry-merged|update-nonstarted-verifying)
+      initial_state="In Progress" ;;
+    refuse-verifying-custom) initial_state="Checking Live" verifying_state="Checking Live" ;;
+  esac
+  [[ "$name" != update-nonstarted-verifying ]] || target_type=unstarted
   case "$verb" in
     create) args+=(--title item --no-agent-label) ;;
     bulk-update) args+=(CC-1 CC-2) ;;
     *) args+=(CC-1) ;;
+  esac
+  case "$name" in
+    refuse-verifying-entry|update-verifying-entry-merged|update-nonstarted-verifying)
+      args+=(--state Verifying) ;;
   esac
   # A -merged row writes with the merge time complete is given below.
   [[ "$name" != *-merged ]] || args+=(--post-merge-at 2026-10-01T23:30:00Z)
@@ -109,18 +122,27 @@ while IFS='|' read -r name verb stored body after state date other_date; do
   elif [[ "$body" == image ]]; then
     args+=(--attach "$TMP_ROOT/shot.png")
   elif [[ "$body" == omitted ]]; then
-    args+=(--title changed)
+    [[ "$name" == *verifying-entry* || "$name" == update-nonstarted-verifying ]] || args+=(--title changed)
+  elif [[ "$name" == *verifying-body* ]]; then
+    printf '%s' "${!body}" >"$TMP_ROOT/description"
+    args+=(--description-file "$TMP_ROOT/description")
   else
     args+=(--description "${!body}")
   fi
   rc=0
   (cd "$TMP_ROOT" && PATH="$TMP_ROOT/bin:$PATH" LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=CC LINEAR_REQUIRE_REACH= \
-    LOG="$log" STORED_BODY="${!stored}" SYNCED="$synced" \
-    "$BASH" "$TMP_ROOT/.agents/skills/linear/scripts/linear.sh" "${args[@]}") >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
-  if [[ "$refuses" == yes ]]; then
+    LOG="$log" STORED_BODY="${!stored}" SYNCED="$synced" STORED_STATE="$initial_state" \
+    TARGET_STATE_TYPE="$target_type" LINEAR_STATE_VERIFYING="$verifying_state" "$BASH" "$TMP_ROOT/.agents/skills/linear/scripts/linear.sh" "${args[@]}") >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+  if [[ -n "$refusal" ]]; then
     assert_ne "$name refuses" "$rc" 0
-    assert_file_contains "$name names the description guard" "$TMP_ROOT/err" 'linear: refused=synced-description'
-    assert_not "$name writes neither summary nor update" test -s "$log"
+    if [[ "$refusal" == synced-description ]]; then
+      assert_file_contains "$name names the description guard" "$TMP_ROOT/err" 'linear: refused=synced-description'
+    else
+      assert "$name gives the timestamp remedy" jq -es '
+        any(.[]; .error == "post-merge-timestamp-required" and .issue == "CC-1"
+          and .boxes == [1] and (.fix | contains("--post-merge-at")))' "$TMP_ROOT/err"
+    fi
+    assert_not "$name sends no mutation" test -s "$log"
     continue
   fi
   assert_eq "$name succeeds" "$rc" 0
@@ -150,6 +172,17 @@ update-independent|update|ordinary|ordinary|ordinary||omitted
 update-release-attachment|update|release|image|release_image||omitted
 update-release-owner|update|release|release_owner|release_owner||omitted
 update-fields|update|mixed|omitted|omitted||omitted
+refuse-verifying-body|update|ordinary|merge_relative|omitted||omitted
+refuse-verifying-entry|update|merge_relative|omitted|omitted||omitted
+refuse-verifying-field|update|merge_relative|omitted|omitted||omitted
+refuse-verifying-upload|update|merge_relative|image|omitted||omitted
+refuse-verifying-custom|update|merge_relative|omitted|omitted||omitted
+update-verifying-body-merged|update|ordinary|merge_relative|merge_materialized||2026-10-04
+update-verifying-entry-merged|update|merge_relative|omitted|merge_materialized|Verifying|2026-10-04
+update-nonstarted-verifying|update|merge_relative|omitted|omitted|Verifying|omitted
+update-verifying-ticked|update|merge_relative|merge_ticked|merge_ticked||omitted
+update-verifying-waived|update|merge_relative|merge_waived|merge_waived||omitted
+update-verifying-invalid-relative-field|update|invalid_relative|omitted|omitted||omitted
 update-relative-merged|update|ordinary|merge_relative|merge_materialized||2026-10-04
 update-stored-relative-merged|update|merge_relative|omitted|merge_materialized||2026-10-04
 update-ticked-relative-merged|update|merge_relative|merge_ticked|merge_ticked||null
