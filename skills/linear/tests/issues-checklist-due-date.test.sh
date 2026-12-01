@@ -33,7 +33,8 @@ reply=$(jq -j '
   | ($v.id // "CC-1") as $id
   | ($query | contains("query IssueIdentity(")) as $identity
   | {id:$id, identifier:$id, title:"item", team:$team,
-     description:(if $id == "CC-1" then env.STORED_BODY else "No checklist." end),
+     description:(if $id == "CC-1" then env.STORED_BODY
+       elif $id == "CC-3" then ("x" * 180000) else "No checklist." end),
      state:{name:(env.STORED_STATE // "Verifying"),type:"started"}, labels:connection([]), children:connection([]),
      relations:connection([]), inverseRelations:connection([]),
      syncedWith:(if env.SYNCED == "yes" then [{metadata:{owner:"Test",repo:"Test",number:1}}] else [] end)} as $issue
@@ -52,7 +53,7 @@ reply=$(jq -j '
         end
       elif ($query | contains("issueCreate(input:")) then {issueCreate:{success:true,issue:$issue}}
       elif ($query | contains("issueUpdate(id:")) then {issueUpdate:{success:true,issue:($issue |
-        if $id == "CC-3" then .title = $v.input.title | .description = ("x" * 180000) else . end)}}
+        if $id == "CC-3" then .title = $v.input.title else . end)}}
       elif ($query | contains("fileUpload(")) then {fileUpload:{success:true,
         uploadFile:{uploadUrl:"https://uploads.linear.app/put",assetUrl:"https://uploads.linear.app/shot.png",headers:[]}}}
       elif ($query | contains("commentCreate(input:")) then {commentCreate:{success:true,comment:{id:"comment-uuid",issue:{identifier:$id}}}}
@@ -282,6 +283,7 @@ absent-before-deadline|CC-404|1|post-merge-timestamp-required
 ROWS
 
 while IFS='|' read -r verb id format filter; do
+  : >"$log"
   args=(issues "$verb" "$id" --format "$format")
   [[ "$verb" != update ]] || args+=(--title changed)
   rc=0
@@ -291,6 +293,11 @@ while IFS='|' read -r verb id format filter; do
   assert_eq "$verb $format succeeds" "$rc" 0
   if [[ "$rc" != 0 ]]; then cat "$TMP_ROOT/err"; fi
   assert "$verb $format prints the expected result" jq -es "length == 1 and (.[0] | $filter)" "$TMP_ROOT/out"
+  if [[ "$verb" == update ]]; then
+    assert "the large stored issue writes only the title" jq -se '
+      length == 1 and (.[0].query | contains("issueUpdate("))
+      and .[0].variables == {id:"CC-3",input:{title:"changed"}}' "$log"
+  fi
 done <<'ROWS'
 update|CC-3|safe|.id == "CC-3" and .title == "changed" and (.description | length) == 180000
 get|CC-1|safe|.due_date == "2026-12-31"

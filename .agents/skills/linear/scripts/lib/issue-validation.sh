@@ -577,7 +577,8 @@ done_when_parse() {
     local evidence='{}' retire='{}'
     [[ $# -lt 4 ]] || evidence="$4"
     [[ $# -lt 5 ]] || retire="$5"
-    jq -cn --arg desc "$1" --argjson met "$2" --arg merged "${3:-}" --argjson evidence "$evidence" --argjson retire "$retire" '
+    # A stored issue body can exceed the size of a single argument.
+    printf '%s' "$1" | jq -Rsc --argjson met "$2" --arg merged "${3:-}" --argjson evidence "$evidence" --argjson retire "$retire" '
         def fence_run: (try capture("^[ \\t]*(?<run>`{3,}|~{3,})").run catch null) // null;
         def retirement_labels: {Waived: "Reason", Superseded: "Replacement", Failed: "Repair"};
         def issue_id_pattern: "[A-Z][A-Z0-9]*-[1-9][0-9]*";
@@ -587,7 +588,7 @@ done_when_parse() {
                 (try (fromdateiso8601 | select((todateiso8601) == $stamp)) catch null) // null
               else null end;
         ($merged | if . == "" then null else utc_epoch end) as $merge_epoch
-        | ($desc | gsub("\r\n"; "\n") | split("\n")) as $lines
+        | (gsub("\r\n"; "\n") | split("\n")) as $lines
         | ("^(?<indent>[ \t]*)[-*] (?<kind>" + (retirement_labels | keys | join("|")) + "): \\S") as $slot_pattern
         | reduce range(0; $lines | length) as $i
             ({out: [], section: false, boxes: [], slots: 0, retired: [], outside: [], fence: null, ticked: 0, changed: false, skip: -1};
