@@ -241,9 +241,9 @@ gg_md_scope md-refs "$STAGED" "$ALL"
 GG_MD_MODE=all
 
 gg_tmpdir
-gg_collect_index refs
+gg_collect_index "$DEC_DIR"
 
-index_path_is_skipped() { # PATH — the resolver's inventory also protects direct target reads
+index_path_is_skipped() { # PATH — the resolver's inventory also protects the lock read
   [ "$GG_INDEX_HAS_SKIP_WORKTREE" -eq 1 ] || return 1
   local status=0
   LC_ALL=C grep -qxF -e "$1" -- "$GG_TMP/sparse" || status=$?
@@ -260,19 +260,14 @@ gg_md_select markdown
 
 MD_GLOBS_SHOWN="$GG_PATH_GLOBS_SHOWN"
 
-DEC_JUDGE=0
+DEC_JUDGE="$GG_INDEX_DECISION_DIR_TRACKED"
 DEC_INDEX=""
-if git ls-files --error-unmatch -- "$DEC_DIR" >/dev/null 2>&1; then
-  DEC_JUDGE=1
-  # The INDEX reserves an ID whose document is gone (the decider's removal
-  # rule), so its rows are read beside the tracked paths, from the index as
-  # every target is.
-  if ! index_path_is_skipped "$DEC_DIR/INDEX.md" && git ls-files --error-unmatch -- ":(literal)$DEC_DIR/INDEX.md" >/dev/null 2>&1; then
-    gg_read_blob ":0:$DEC_DIR/INDEX.md" "$DEC_DIR/INDEX.md" "decision index"
-    mv -- "$GG_TMP/blob" "$GG_TMP/dec-index" \
-      || gg_fail index-copy "$DEC_DIR/INDEX.md" "The decision index could not be kept for the resolver."
-    DEC_INDEX="$GG_TMP/dec-index"
-  fi
+if [ -n "$GG_INDEX_DECISION_INDEX_OID" ]; then
+  # The decision index can reserve a removed ID in its own row.
+  gg_read_blob "$GG_INDEX_DECISION_INDEX_OID" "$DEC_DIR/INDEX.md" "decision index"
+  mv -- "$GG_TMP/blob" "$GG_TMP/dec-index" \
+    || gg_fail index-copy "$DEC_DIR/INDEX.md" "The decision index could not be kept for the resolver."
+  DEC_INDEX="$GG_TMP/dec-index"
 fi
 
 # A construct md-blocks cannot end leaves the rest of the file unread. That
@@ -411,13 +406,15 @@ done <"$GG_TMP/index-eligible.z" 3>"$GG_TMP/source-candidates.z" 4>"$GG_TMP/sour
 # the blobs whose bytes hold a section sign go to the comment extractor.
 source_grep=(git grep -l -z --cached -F -e "$SECTION_SIGN")
 if [ "$GG_INDEX_HAS_SKIP_WORKTREE" -eq 1 ]; then
-  GIT_INDEX_FILE="$GG_TMP/source-index" git -c core.splitIndex=false update-index -z --index-info \
+  # A scratch index write must not run the repository's file or configured hooks.
+  GIT_INDEX_FILE="$GG_TMP/source-index" git -c core.splitIndex=false -c core.hooksPath=/dev/null \
+    -c hook.post-index-change.enabled=false update-index -z --index-info \
     <"$GG_TMP/source-index-info.z" 2>"$GG_TMP/dependency.err" \
     || gg_fail_cause source-index "$?" "$GG_TMP/dependency.err" "Git could not build the source citation index."
   source_grep=(env "GIT_INDEX_FILE=$GG_TMP/source-index" "${source_grep[@]}" -a)
 fi
 sig_status=0
-"${source_grep[@]}" >"$GG_TMP/sig.z" 2>"$GG_TMP/dependency.err" || sig_status=$?
+LC_ALL=C "${source_grep[@]}" >"$GG_TMP/sig.z" 2>"$GG_TMP/dependency.err" || sig_status=$?
 # Git may emit a missing-blob error even when it returns a match elsewhere.
 if [ "$GG_INDEX_HAS_SKIP_WORKTREE" -eq 1 ]; then
   gg_grep_guard "$sig_status" "$GG_TMP/dependency.err" "scanning indexed source files for citations"

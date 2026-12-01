@@ -232,25 +232,30 @@ gg_index_entry_is_skipped() { # RECORD — git ls-files -t marks skip-worktree w
   [[ "$1" == 'S '* ]]
 }
 
-gg_collect_index() { # [refs] — collect eligible path/mode/sha tuples and, for md-refs, path inventories
+gg_collect_index() { # [DECISION_DIR] — collect eligible tuples and, for md-refs, the resolver inventories
   # md-refs collects the inventories before selecting Markdown, then both
   # citing-file walks consume this same view of the index.
   [ ! -e "$GG_TMP/index-eligible.z" ] || return 0
-  local refs="${1:-}" rec f mode rest sha
+  local decision_dir="${1:-}" rec f mode rest sha
   # git ls-files would emit one record per stage for an unmerged path.
   gg_require_merged_index
   git ls-files -tsz >"$GG_TMP/index.z" 2>"$GG_TMP/dependency.err" \
     || gg_fail_cause index-read "$?" "$GG_TMP/dependency.err" "git ls-files failed"
   GG_INDEX_HAS_SKIP_WORKTREE=0
+  GG_INDEX_DECISION_DIR_TRACKED=0
+  GG_INDEX_DECISION_INDEX_OID=""
   while IFS= read -r -d '' rec; do
     # Record shape: "<tag> <mode> <sha> <stage>\t<path>".
     f="${rec#*"$GG_TAB"}"
-    if [ "$refs" = refs ]; then
+    if [ -n "$decision_dir" ]; then
       printf '%s\n' "$f" >&3
+      case "$f" in
+        "$decision_dir" | "$decision_dir"/*) GG_INDEX_DECISION_DIR_TRACKED=1 ;;
+      esac
     fi
     if gg_index_entry_is_skipped "$rec"; then
       GG_INDEX_HAS_SKIP_WORKTREE=1
-      if [ "$refs" = refs ]; then
+      if [ -n "$decision_dir" ]; then
         case "$f" in *$'\n'*) ;; *) printf '%s\n' "$f" >&4 ;; esac
       fi
       continue
@@ -259,6 +264,9 @@ gg_collect_index() { # [refs] — collect eligible path/mode/sha tuples and, for
     mode="${rec%% *}"
     rest="${rec#* }"
     sha="${rest%% *}"
+    if [ -n "$decision_dir" ] && [ "$f" = "$decision_dir/INDEX.md" ]; then
+      GG_INDEX_DECISION_INDEX_OID="$sha"
+    fi
     printf '%s\0%s\0%s\0' "$f" "$mode" "$sha"
   done <"$GG_TMP/index.z" >"$GG_TMP/index-eligible.z" 3>"$GG_TMP/tracked" 4>"$GG_TMP/sparse"
 }
