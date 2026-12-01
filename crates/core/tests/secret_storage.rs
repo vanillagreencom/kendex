@@ -285,6 +285,36 @@ fn a_first_save_makes_the_private_file_git_ignores_and_stores_the_value() {
     assert_eq!(state_of(&f, "LINEAR_API_KEY"), SecretState::Set);
 }
 
+#[test]
+#[allow(clippy::unwrap_used)]
+fn owner_secret_saves_refuse_a_linked_checkout_and_projects_inside_it() {
+    use kendex_core::settings_secret::SecretRefusal;
+
+    let mut f = fixture(TEMPLATE);
+    git(&f.project, &["add", "kendex.toml"]);
+    git(&f.project, &["commit", "-qm", "fixture base"]);
+    let linked = rooted(&f._tmp).join("dev/lane");
+    git(
+        &f.project,
+        &["worktree", "add", "-qb", "lane", linked.to_str().unwrap()],
+    );
+    let nested = linked.join("packages/app");
+    fs::create_dir_all(&nested).unwrap();
+    fs::copy(linked.join("kendex.toml"), nested.join("kendex.toml")).unwrap();
+    for project in [linked, nested] {
+        f.scope = Scope::Project {
+            root: project.clone(),
+        };
+        f.project = project;
+        let result = store(&f, vec![set("LINEAR_API_KEY", DUMMY)]);
+        assert!(matches!(result,
+            Err(CoreError::SecretRefused(SecretRefusal::Unavailable { file, problem }))
+            if file == ".env.local" && problem.starts_with("owner-secret-worktree:")
+        ));
+        assert!(!f.private(".env.local").exists());
+    }
+}
+
 /// The entry that keeps git off the private file is written BEFORE the
 /// credential goes into it, not merely in the same transaction.
 ///

@@ -1755,7 +1755,7 @@ cat > /dev/null
         crate::host::write_executable(
             &bin.join(crate::confine::WRAPPER),
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{root}/argv'\nenv > '{root}/env'\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{root}/argv'\nenv > '{root}/env'\nif [ -e /proc/self/fd/9 ]; then echo inherited; else echo closed; fi > '{root}/fd'\n",
                 root = root.display()
             ),
         );
@@ -1794,6 +1794,10 @@ cat > /dev/null
             String::from_utf8_lossy(&out.stderr)
         );
         let argv = fs::read_to_string(root.join("argv")).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("fd")).unwrap().trim(),
+            "closed"
+        );
         assert!(!argv.contains(CANARY));
         let env: BTreeMap<String, String> = fs::read_to_string(root.join("env"))
             .unwrap()

@@ -734,6 +734,7 @@ fn prepare_launch(
         r.account.as_deref().map(Path::new),
         &homes,
         lane,
+        &fleet.server.socket,
     )?;
     for (name, value) in granted.env() {
         intent.env.insert(name, value);

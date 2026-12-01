@@ -131,9 +131,14 @@ pub struct SeatMount {
     pub writable: bool,
 }
 
-/// Existing paths masked after all worktree, seat and runtime mounts.
+/// Owner directories replaced before projecting approved mounts and
+/// individual paths hidden after projecting them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerPaths {
+    #[serde(default)]
+    pub roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub empty_file: Option<PathBuf>,
     pub files: Vec<PathBuf>,
     pub directories: Vec<PathBuf>,
 }
@@ -273,12 +278,14 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
         )
         .chain(&grants.runtime_dir)
         .chain(&grants.sockets)
-        .chain(
-            grants
-                .protected
+        .chain(grants.protected.iter().flat_map(|paths| {
+            paths
+                .files
                 .iter()
-                .flat_map(|paths| paths.files.iter().chain(&paths.directories)),
-        )
+                .chain(&paths.directories)
+                .chain(&paths.roots)
+                .chain(&paths.empty_file)
+        }))
         .chain([&grants.file]);
     for path in paths {
         if !path.is_absolute() {
@@ -305,6 +312,13 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
                 ],
             ));
         }
+    }
+    if grants
+        .protected
+        .as_ref()
+        .is_some_and(|paths| !paths.files.is_empty() && paths.empty_file.is_none())
+    {
+        return Err(Error::refused("grant-mask-source-missing", &[]));
     }
     Ok(match (answer(host, harness), grants.unconfined) {
         (Answer::Unconfined { cause }, _) | (Answer::Confined, Some(cause)) => {
@@ -352,6 +366,11 @@ fn linux_words_with_masks(
         words.push(plain("--tmpfs"));
         words.push(plain(&dir.display().to_string()));
     }
+    if let Some(paths) = &grants.protected {
+        for root in &paths.roots {
+            words.extend([plain("--tmpfs"), plain(&root.display().to_string())]);
+        }
+    }
     for path in &grants.writable {
         pair(&mut words, "--bind", path);
     }
@@ -394,8 +413,13 @@ fn linux_words_with_masks(
             let dir = plain(&dir.display().to_string());
             words.extend([plain("--tmpfs"), dir.clone(), plain("--remount-ro"), dir]);
         }
-        for file in &paths.files {
-            bind(&mut words, "--ro-bind", Path::new("/dev/null"), file);
+        if let Some(empty) = &paths.empty_file {
+            for file in &paths.files {
+                bind(&mut words, "--ro-bind", empty, file);
+            }
+        }
+        for root in &paths.roots {
+            words.extend([plain("--remount-ro"), plain(&root.display().to_string())]);
         }
     }
     for name in ["TMUX", "TMUX_PANE", "SSH_AUTH_SOCK"] {
