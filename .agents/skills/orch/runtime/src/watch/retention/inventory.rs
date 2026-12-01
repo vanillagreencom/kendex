@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use agent_runtime::clock::{Clock, SystemClock};
 use agent_runtime::host;
 use agent_runtime::process::{self, CommandLine};
 use agent_runtime::reading::{Reading, Unreadable};
@@ -84,6 +86,14 @@ enum CommandProblem {
     Empty,
     Unreadable(io::Error),
 }
+
+/// How long a candidate that reads live with no command line is reread
+/// before it counts as unreadable. A process clears its command line when it
+/// releases its memory at exit and reads live until the kernel marks it a
+/// zombie; the release takes time in proportion to its resident memory, and
+/// a loaded host stretches it.
+const EXIT_BOUND: Duration = Duration::from_secs(1);
+const EXIT_POLL: Duration = Duration::from_millis(10);
 
 fn runtime_pids(rows: Vec<process::Row>) -> BTreeMap<u32, CommandProblem> {
     rows.into_iter()
@@ -188,6 +198,7 @@ pub fn read(root: &Path, parse_launch: impl Fn(&[String]) -> Option<Launch>) -> 
         process::table,
         process::command_line_readings,
         process::identity,
+        &SystemClock,
     )
 }
 
@@ -195,8 +206,9 @@ fn read_with(
     root: &Path,
     parse_launch: impl Fn(&[String]) -> Option<Launch>,
     read_table: impl FnOnce() -> Result<Vec<process::Row>, Unreadable>,
-    read_commands: impl FnOnce() -> Result<Vec<(u32, CommandLine)>, Unreadable>,
+    read_commands: impl Fn() -> Result<Vec<(u32, CommandLine)>, Unreadable>,
     read_identity: impl Fn(u32) -> Reading<process::Identity>,
+    clock: &dyn Clock,
 ) -> Proof {
     let mut proof = Proof {
         retention: Retention::Proved,
@@ -230,6 +242,20 @@ fn read_with(
     };
     let own = std::process::id();
     let uid = OnceCell::new();
+    let examine = |proof: &mut Proof, pid: u32, words: &[String]| {
+        if !watch_run(words) {
+            return;
+        }
+        // A lossy argument cannot prove the watch reaches a different mailbox.
+        let launch = if words.iter().any(|word| word.contains('\u{fffd}')) {
+            Some(Launch::default())
+        } else {
+            parse_launch(words)
+        };
+        if let Some(launch) = launch {
+            inspect(proof, &requested, &uid, pid, launch);
+        }
+    };
     runtime_pids.remove(&own);
     for (pid, command) in commands {
         if pid == own {
@@ -238,16 +264,8 @@ fn read_with(
         let problem = match command {
             CommandLine::Arguments(words) => {
                 let listed = runtime_pids.remove(&pid).is_some();
-                if (listed || runtime_argv(&words)) && watch_run(&words) {
-                    // A lossy argument cannot prove the watch reaches a different mailbox.
-                    let launch = if words.iter().any(|word| word.contains('\u{fffd}')) {
-                        Some(Launch::default())
-                    } else {
-                        parse_launch(&words)
-                    };
-                    if let Some(launch) = launch {
-                        inspect(&mut proof, &requested, &uid, pid, launch);
-                    }
+                if listed || runtime_argv(&words) {
+                    examine(&mut proof, pid, &words);
                 }
                 continue;
             }
@@ -259,24 +277,92 @@ fn read_with(
         }
     }
     // Inspect readable launches before rechecking whether any remaining candidate has exited.
-    for (pid, problem) in runtime_pids {
-        incomplete_command(&mut proof, pid, read_identity(pid), problem);
-    }
+    recheck(
+        &mut proof,
+        runtime_pids,
+        read_commands,
+        read_identity,
+        clock,
+        examine,
+    );
     proof.watches.sort_by_key(|watch| watch.pid);
     proof
 }
 
-fn incomplete_command(
+/// Rereads each candidate whose command line could not be read until it is
+/// gone, its command line reads, or [`EXIT_BOUND`] passes. A zombie reads
+/// gone. A candidate still live at the bound, or whose identity cannot be
+/// read, leaves the inventory incomplete.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the retention proof waits on the one injected clock for an exiting candidate to be reaped"
+)]
+fn recheck(
     proof: &mut Proof,
-    pid: u32,
-    identity: Reading<process::Identity>,
-    problem: CommandProblem,
+    mut pending: BTreeMap<u32, CommandProblem>,
+    read_commands: impl Fn() -> Result<Vec<(u32, CommandLine)>, Unreadable>,
+    read_identity: impl Fn(u32) -> Reading<process::Identity>,
+    clock: &dyn Clock,
+    examine: impl Fn(&mut Proof, u32, &[String]),
 ) {
-    let identity = match identity {
-        Reading::Gone => return,
-        Reading::Live(identity) => format!("Live start={}", identity.start),
-        Reading::Unreadable { cause } => format!("Unreadable identity-cause={cause}"),
-    };
+    let deadline = clock.now() + EXIT_BOUND;
+    loop {
+        let mut live = BTreeMap::new();
+        for (pid, problem) in pending {
+            match read_identity(pid) {
+                Reading::Gone => {}
+                Reading::Live(identity) => {
+                    live.insert(pid, (problem, identity.start));
+                }
+                Reading::Unreadable { cause } => incomplete_command(
+                    proof,
+                    pid,
+                    &format!("Unreadable identity-cause={cause}"),
+                    problem,
+                ),
+            }
+        }
+        if live.is_empty() {
+            return;
+        }
+        if clock.now() >= deadline {
+            return still_live(proof, live);
+        }
+        clock.sleep(EXIT_POLL);
+        let commands = match read_commands() {
+            Ok(commands) => commands,
+            Err(error) => {
+                proof.incomplete(format!("process-commands-unreadable cause={}", error.cause));
+                return still_live(proof, live);
+            }
+        };
+        pending = live
+            .keys()
+            .map(|pid| (*pid, CommandProblem::MissingRow))
+            .collect();
+        for (pid, command) in commands {
+            let Some(problem) = pending.get_mut(&pid) else {
+                continue;
+            };
+            match command {
+                CommandLine::Arguments(words) => {
+                    pending.remove(&pid);
+                    examine(proof, pid, &words);
+                }
+                CommandLine::Empty => *problem = CommandProblem::Empty,
+                CommandLine::Unreadable(error) => *problem = CommandProblem::Unreadable(error),
+            }
+        }
+    }
+}
+
+fn still_live(proof: &mut Proof, live: BTreeMap<u32, (CommandProblem, String)>) {
+    for (pid, (problem, start)) in live {
+        incomplete_command(proof, pid, &format!("Live start={start}"), problem);
+    }
+}
+
+fn incomplete_command(proof: &mut Proof, pid: u32, identity: &str, problem: CommandProblem) {
     let command = match problem {
         CommandProblem::MissingRow => "missing-row".to_owned(),
         CommandProblem::Empty => "empty".to_owned(),
