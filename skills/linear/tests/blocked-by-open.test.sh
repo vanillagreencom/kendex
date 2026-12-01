@@ -66,7 +66,8 @@ case "$query" in
   response="$(jq -cn --argjson issue "$FIXTURE_MAIN" '{data:{issues:{nodes:[$issue],pageInfo:{hasNextPage:false,endCursor:null}}}}')"
   ;;
 *"GetIssueWithBundle"*)
-  response="$(jq -cn --argjson issue "$FIXTURE_BUNDLE" '{data:{issue:$issue}}')"
+  response="$(jq -cn --argjson issue "$FIXTURE_BUNDLE" --arg query "$compact" '
+    {data:{issue:($issue | if $query | contains("team{idname}") then . else del(.team.id) end)}}')"
   ;;
 *"GetRelations"*|*"GetIssue"*|*"issue(id:"*)
   response="$(jq -cn --argjson issue "$FIXTURE_MAIN" '{data:{issue:$issue}}')"
@@ -164,6 +165,25 @@ unstarted|["KEN-2"]
 ROWS
 }
 typed_launch_blockers
+
+queued_issue_policy() {
+  local bundle team type expected live
+  while IFS='|' read -r team type expected; do
+    bundle="$(jq -c --arg team "$team" --arg type "$type" '
+      .team = (if $team == "" then {name: "Unread"} else {id: $team} end)
+      | .state = {name: "Verifying", type: $type}' <<<"$main")"
+    live="$(LINEAR_TEAM=KEN LINEAR_LABEL_BLOCKED=waiting-outside LINEAR_STATE_VERIFYING='Post-release check' \
+      run_live issues get KEN-1 --format=safe)"
+    assert_jq "queued issue policy for $team/$type" "$live" \
+      "has(\"launch_policy\") and .launch_policy == $expected"
+  done <<'ROWS'
+team-ken|started|{"blocked_label":"waiting-outside","verifying":false}
+team-other|started|{"blocked_label":"blocked","verifying":true}
+team-other|unstarted|{"blocked_label":"blocked","verifying":false}
+|started|null
+ROWS
+}
+queued_issue_policy
 
 inventory_team=23f33690-7d09-4054-b00a-8d6a2f933845
 inventory="$TMP_ROOT/retained.json"

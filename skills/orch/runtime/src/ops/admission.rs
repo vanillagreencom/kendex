@@ -120,7 +120,11 @@ struct TrackerItem {
 }
 
 enum TrackerState {
-    Linear { name: String, kind: String },
+    Linear {
+        name: String,
+        kind: String,
+        policy: Option<LinearLaunchPolicy>,
+    },
     Github(String),
 }
 
@@ -219,7 +223,6 @@ pub(crate) struct HeartbeatReads {
     checkouts: Cache<PathBuf, Option<Repository>>,
     repos: Cache<PathBuf, String>,
     teams: Cache<String, String>,
-    roles: Cache<(), crate::watch::tracker::WorkflowRoles>,
     asks: Cache<(), Vec<crate::mailbox::Envelope>>,
     items: Cache<TrackerItemKey, TrackerItem>,
     branches: Cache<HostedBranchKey, BranchChange, BranchUnread>,
@@ -833,12 +836,11 @@ fn eligibility(item: &ItemRead) -> std::result::Result<(), &'static str> {
 fn queued_eligibility(
     key: &str,
     item: &TrackerItem,
-    reads: &AdmissionReads,
     heartbeat: Option<&HeartbeatReads>,
 ) -> Result<()> {
-    let Some(heartbeat) = heartbeat else {
+    if heartbeat.is_none() {
         return Ok(());
-    };
+    }
     let unread = |read, cause| Error::TouchedUnreadable {
         item: key.to_owned(),
         read,
@@ -846,35 +848,25 @@ fn queued_eligibility(
     };
     let labels = &item.item.labels;
     let reason = match &item.state {
-        Some(TrackerState::Linear { name, kind }) if !name.is_empty() && !kind.is_empty() => {
+        Some(TrackerState::Linear { name, kind, policy })
+            if !name.is_empty() && !kind.is_empty() =>
+        {
             if crate::watch::tracker::finished(kind) {
                 Some("selection-terminal")
             } else if kind == "triage" {
                 Some("selection-triage")
             } else {
-                let roles = observe(
-                    Some(&heartbeat.roles),
-                    || (),
-                    || {
-                        let bytes = read_stdout(
-                            "linear",
-                            &reads.clis.tracker,
-                            "workflow-roles",
-                            &crate::watch::tracker::WORKFLOW_ROLES,
-                        )?;
-                        serde_json::from_slice(&bytes)
-                            .map_err(|error| format!("workflow-roles: {error}"))
-                    },
-                )
-                .map_err(|cause| unread("workflow-roles", cause))?;
-                if *name == roles.states.verifying {
+                let policy = policy
+                    .as_ref()
+                    .ok_or_else(|| unread("item", "linear-launch-policy-unread".to_owned()))?;
+                if policy.verifying {
                     Some("selection-verifying")
                 } else if item
                     .item
                     .blocked_by_launch
                     .as_ref()
                     .is_some_and(Vec::is_empty)
-                    && labels.contains(&roles.labels.blocked)
+                    && labels.contains(&policy.blocked_label)
                 {
                     Some("selection-blocked")
                 } else {
@@ -1643,7 +1635,7 @@ pub(super) fn relaunch_held(
                 .map_err(|c| unreadable("item", c))?;
             // A tracker issue may have become an owner ask since admission.
             refuse_owner_ask(&record.item, &observed.item)?;
-            queued_eligibility(&record.item, &observed, reads, heartbeat)?;
+            queued_eligibility(&record.item, &observed, heartbeat)?;
             if tracker == "linear" && !record.read_only {
                 owner_ask_blockers(host.accounts, &record.item, &observed.item, &[], heartbeat)?;
             }
@@ -1718,7 +1710,7 @@ pub(super) fn judge(
                 cause,
             });
         }
-        queued_eligibility(a.item, &observed, reads, a.heartbeat)?;
+        queued_eligibility(a.item, &observed, a.heartbeat)?;
         // A read-only lane, a plan or a tracker-comment lane, ships nothing
         // the blockers' work must precede, so it starts beside them and
         // never joins their carrier, which would run its brief outside the
@@ -2593,6 +2585,15 @@ struct LinearIssue {
     state: String,
     #[serde(default)]
     state_type: String,
+    launch_policy: Option<LinearLaunchPolicy>,
+}
+
+/// The safe issue read binds these roles to the issue's team. The
+/// Verifying role requires both its configured name and its state type.
+#[derive(Deserialize)]
+struct LinearLaunchPolicy {
+    blocked_label: String,
+    verifying: bool,
 }
 
 /// `gh issue view N --repo R --json body,labels`: the body and the labels
@@ -2706,6 +2707,7 @@ fn read_tracker_item(
             let state = dispatch.then_some(TrackerState::Linear {
                 name: issue.state,
                 kind: issue.state_type,
+                policy: issue.launch_policy,
             });
             let item = ItemRead {
                 body: issue.description,

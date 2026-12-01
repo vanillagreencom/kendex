@@ -281,6 +281,7 @@ format_issue_with_bundle() {
             blocked_by_launch: issue_blocked_by_launch_ids(.issue.inverseRelations.nodes),
             related: issue_related_ids(.issue.relations.nodes; .issue.inverseRelations.nodes),
             url: (.issue.url // ""),
+            launch_policy: (.issue | issue_launch_policy),
             children: $children,
             pending_count: ([$children[] | select(.state_type | IN("completed", "canceled") | not)] | length)
         }
