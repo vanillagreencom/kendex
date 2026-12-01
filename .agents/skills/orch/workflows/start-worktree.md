@@ -307,7 +307,7 @@ End every agent still active in `child_sessions`, then close their records:
 
 On the confirmed merge returned directly from § 4, run § 5.4 to retire the agents. Then enter [merge-pr.md](merge-pr.md) with `[PR_NUMBER]` by [publication.md § Arm auto-merge](../references/publication.md#arm-auto-merge)'s already-merged route and end through [merge-pr.md § 7](merge-pr.md#7-return).
 
-For other returns from § 4, skip the merge if no pull request was created. When CI is not passing, or submit-pr's § 6.1 reported `MERGE_READY = false`, return the stop § 5.1 recorded and stop.
+For other returns from § 4, skip the merge if no pull request was created. When CI is not passing, or submit-pr reported `MERGE_READY = false`, return the recorded stop. When the overseer's review-cap ruling retires this lane, first follow [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement) with `[ISSUE_ID]` and `[WORKTREE_PATH]`. While the ruling is pending, follow [Lane mail](../references/skill-rules.md#lane-mail) and wait.
 
 On either merge route below, run [merge-pr.md § 5 step 6](merge-pr.md#5-execute-the-merge) after a confirmed merge, including from a hosted lane. Follow [merge-pr.md § 7](merge-pr.md#7-return) to return.
 

@@ -522,6 +522,8 @@ pub(super) struct LaneOperation<'a> {
     /// The lane's stamp the intent was written at: the keys' stamp for the
     /// moved-lane judgement.
     lane_since: Option<String>,
+    /// The current close has a delivery to record on confirmation.
+    close_has_delivery: bool,
     /// The owner every lane write is made under, as the engine's are.
     while_owner: Option<Owner>,
 }
@@ -542,11 +544,13 @@ impl<'a> LaneOperation<'a> {
             && intent.observation.as_ref().is_some_and(|prior| {
                 prior.get("validate").and_then(Value::as_str) == Some("stop-failed")
             });
+        let members = LaneMembers::of(run.engine.path, intent)?;
         let mut operation = LaneOperation {
             run,
             engine,
             lane: LaneObligations::of(recorded.unwrap_or_default()),
-            lane_since: LaneMembers::of(run.engine.path, intent)?.lane_since,
+            lane_since: members.lane_since,
+            close_has_delivery: members.cycle.is_some(),
             while_owner: intent.owner.clone(),
         };
         if owed {
@@ -919,7 +923,15 @@ impl<'a> LaneOperation<'a> {
         use crate::watch::hosted;
         let scripts = crate::watch::overseer::scripts_dir(&self.run.settings.roots.project);
         let host = hosted::host_of(lane);
-        let preserve = if lane.status == crate::state::LaneStatus::Stopped && !lane.read_only {
+        // The close effect reaches this point only after its harness-end
+        // proof. A still-running fleet row can be the exit it just judged.
+        let has_landing = merged || self.close_has_delivery || super::stop::record_merged(lane);
+        let preserve = if !has_landing
+            && !lane.read_only
+            && matches!(
+                lane.status,
+                crate::state::LaneStatus::Running | crate::state::LaneStatus::Stopped
+            ) {
             match super::close::preserve_host_branch(&scripts, host, lane) {
                 Ok(preserve) => preserve,
                 Err(cause) => return Ok(Err(hosted::Asked::Failed(cause))),

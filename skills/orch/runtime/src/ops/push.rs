@@ -927,7 +927,12 @@ fn pending_run(pending: &Path, item: &str, head: &str) -> Option<PathBuf> {
     clippy::disallowed_methods,
     reason = "the item's one push through the worktree skill, in its own group, its attempt written first"
 )]
-fn push_once(cli: &Path, worktree: &Path, args: &[String], preserve: bool) -> Result<PushRun> {
+fn push_once(
+    settings: &Settings,
+    worktree: &Path,
+    args: &[String],
+    preserve: bool,
+) -> Result<PushRun> {
     let wt = worktree.display().to_string();
     let mut argv = vec!["push", wt.as_str()];
     argv.extend(args.iter().map(String::as_str));
@@ -936,9 +941,14 @@ fn push_once(cli: &Path, worktree: &Path, args: &[String], preserve: bool) -> Re
         env.push(("BOT_REMOTE_NAME", std::ffi::OsStr::new("origin")));
     }
     let place = Place {
-        cwd: Some(worktree),
+        cwd: Some(if preserve {
+            &settings.roots.common
+        } else {
+            worktree
+        }),
         env: &env,
     };
+    let cli = &settings.worktree_cli;
     match host::run_tagged_in_own_group(TAG, "worktree", cli, "push", &argv, place, BOUND) {
         Ok(out) => Ok(PushRun {
             status: match out.status.code() {
@@ -1028,7 +1038,7 @@ fn fold_message(worktree: &Path, item: &str) -> Result<Option<String>> {
     clippy::disallowed_methods,
     reason = "the fold's private message file beside the map, written whole before the fold and removed after it"
 )]
-fn prepare_once(cli: &Path, worktree: &Path, item: &str, file: &Path) -> Result<PushRun> {
+fn prepare_once(settings: &Settings, worktree: &Path, item: &str, file: &Path) -> Result<PushRun> {
     let mut args = vec!["--prepare-base".to_owned()];
     if let Some(message) = fold_message(worktree, item)? {
         fs::write(file, message).map_err(|e| {
@@ -1043,7 +1053,7 @@ fn prepare_once(cli: &Path, worktree: &Path, item: &str, file: &Path) -> Result<
         })?;
         args.extend(["--message-file".to_owned(), file.display().to_string()]);
     }
-    let push = push_once(cli, worktree, &args, false);
+    let push = push_once(settings, worktree, &args, false);
     // Every fold that reads the file has it written whole first, so one left
     // behind is never read.
     let _ = fs::remove_file(file);
@@ -1361,6 +1371,19 @@ pub fn run(
     }
     let (worktree, git_dir) = resolve(r.worktree())?;
     let preserve = matches!(r, RecordPush::Branch { preserve: true, .. });
+    let bound_worktree = if preserve {
+        let at_worktree = crate::validate::entry::resolve_at(&worktree, flags)?;
+        if at_worktree.roots.common != settings.roots.common || worktree == at_worktree.roots.common
+        {
+            return Err(refuse(
+                "preserve-worktree-unowned",
+                &[("worktree", &worktree.display().to_string())],
+            ));
+        }
+        Some(at_worktree)
+    } else {
+        None
+    };
     if r.publishes() {
         not_read_only(&item, &git_dir)?;
     }
@@ -1512,7 +1535,10 @@ pub fn run(
     if let Some(dir) = pending_run(&pending, &item, &current) {
         bound = Some((current.clone(), Some(dir)));
     }
-    let at_worktree = crate::validate::entry::resolve_at(&worktree, flags)?;
+    let at_worktree = match bound_worktree {
+        Some(settings) => settings,
+        None => crate::validate::entry::resolve_at(&worktree, flags)?,
+    };
     let base_delivery = at_worktree.validate.delivery()? == crate::settings::Delivery::PushBase;
     match r {
         RecordPush::Branch { .. } if base_delivery && !preserve => {
@@ -1523,9 +1549,13 @@ pub fn run(
         }
         _ => {}
     }
-    let cli = &settings.worktree_cli;
     if let RecordPush::Prepare { .. } = r {
-        let push = prepare_once(cli, &worktree, &item, &map.with_file_name(FOLD_MESSAGE))?;
+        let push = prepare_once(
+            settings,
+            &worktree,
+            &item,
+            &map.with_file_name(FOLD_MESSAGE),
+        )?;
         let integrated = push.status == PushStatus::Failed
             && push
                 .stderr
@@ -1633,7 +1663,7 @@ pub fn run(
         None,
         locking,
     )?;
-    let push = match push_once(cli, &worktree, &args, preserve) {
+    let push = match push_once(settings, &worktree, &args, preserve) {
         Ok(push) => push,
         Err(e) => {
             mark_attempt(path, None, None, locking)?;

@@ -3309,6 +3309,40 @@ fn a_stopped_or_parked_record_whose_sandbox_is_gone_closes_on_an_open_item() {
     }
 }
 
+#[test]
+fn a_legacy_close_requires_proof_of_sandbox_absence() {
+    for (list_status, cause) in [
+        ("0", "host-preserve-branch-unsupported"),
+        ("1", "host-preserve-branch-unread"),
+    ] {
+        let mut fleet = Fleet::hosted(4);
+        let mut lane = hosted_lane("KEN-1");
+        lane["status"] = json!("stopped");
+        lane["sandbox"] = json!("standing");
+        lane.as_object_mut().unwrap().remove("cycle");
+        fleet.write_lanes(vec![lane]);
+        fleet.plant_tracker("KEN-1", "started");
+        fleet.answer("LIST", "o/r/KEN-1\tstopped\t-\tlane.example");
+        fleet.answer("LIST_STATUS", list_status);
+        let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
+        assert_eq!(answer["result"]["word"], "unconfirmed", "{answer}");
+        assert!(
+            answer["result"]["observation"]["cause"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with(cause),
+            "{answer}"
+        );
+        assert!(
+            !fleet
+                .provider_calls()
+                .iter()
+                .any(|call| call.starts_with("close "))
+        );
+        assert_eq!(fleet.lane("KEN-1")["status"], "stopped");
+    }
+}
+
 /// The pause a relaunch's admission closes a park into.
 fn park_pause() -> Value {
     json!({"from": "2026-01-29T15:10:00Z", "to": "2026-01-29T15:20:00Z", "cause": "parked"})
@@ -3765,7 +3799,7 @@ fn an_unmerged_hosted_close_over_a_gone_clone_ends_done_with_the_items_files_rem
         [
             "status --item KEN-1 --harness claude",
             "stop --item KEN-1 --harness claude",
-            "close --item KEN-1",
+            "close --item KEN-1 --preserve-branch",
         ]
     );
 }
@@ -4094,6 +4128,14 @@ fn a_kept_sandbox_retires_the_attempt_and_asks_the_provider_for_no_stop_or_close
 
 #[test]
 fn closing_a_stopped_lane_preserves_its_head_and_frees_its_place_despite_overlap() {
+    for status in ["stopped", "running"] {
+        a_stopped_disk_is_preserved_before_release(status);
+    }
+}
+
+// The provider's recorded process group ended in both cases. The watcher
+// can route the close before the fleet row changes from Running.
+fn a_stopped_disk_is_preserved_before_release(status: &str) {
     let fleet = Fleet::ssh(2);
     let host = fleet.host();
     drop(host.lead("KEN-1", "claude"));
@@ -4115,7 +4157,7 @@ fn closing_a_stopped_lane_preserves_its_head_and_frees_its_place_despite_overlap
     assert!(git(&host.source(), &["for-each-ref", &reference]).is_empty());
 
     let mut stopped = fleet.ssh_lane("KEN-1");
-    stopped["status"] = json!("stopped");
+    stopped["status"] = json!(status);
     stopped["sandbox"] = json!("standing");
     stopped["touched"] = json!(["shared.txt"]);
     stopped.as_object_mut().unwrap().remove("cycle");
@@ -4128,7 +4170,21 @@ fn closing_a_stopped_lane_preserves_its_head_and_frees_its_place_despite_overlap
     let next = launch("KEN-3", fleet.state_dir());
     assert_eq!(reply(&fleet.op(&next))["refusal"]["key"], "cap-reached");
 
-    let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
+    let deny_receive = host.source().join(".git/hooks/pre-receive");
+    write_executable(&deny_receive, "#!/bin/sh\nexit 1\n");
+    let request = json!({"op": "close-lane", "item": "KEN-1"});
+    let refused = fleet.close(request.clone());
+    assert_eq!(refused["result"]["word"], "unconfirmed", "{refused}");
+    assert_eq!(
+        refused["result"]["observation"]["host_close"], "refused",
+        "{refused}"
+    );
+    assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
+    assert!(git(&host.source(), &["for-each-ref", &reference]).is_empty());
+    assert_eq!(reply(&fleet.op(&next))["refusal"]["key"], "cap-reached");
+    std::fs::remove_file(deny_receive).unwrap();
+
+    let answer = fleet.close(request);
     assert_eq!(answer["result"]["word"], "closed", "{answer}");
     assert_eq!(git(&host.source(), &["rev-parse", &reference]), head);
     assert!(!worktree.exists());
@@ -4977,20 +5033,13 @@ fn a_close_answers_a_record_by_what_it_already_is() {
             CloseCase2::new("stopped", vec![with("status", json!("stopped"))]),
             "closed",
             "done",
-            vec![
-                "cat --item KEN-1 /w/ken-1/.git",
-                "touch --item KEN-1",
-                "close --item KEN-1 --merged",
-            ],
+            vec!["close --item KEN-1 --merged"],
         ),
         (
             CloseCase2::new("stopped, park owed", vec![owes_park]),
             "closed",
             "done",
-            vec![
-                "cat --item KEN-1 /w/ken-1/.git",
-                "close --item KEN-1 --merged",
-            ],
+            vec!["close --item KEN-1 --merged"],
         ),
         (
             CloseCase2::new("parked", vec![parked_lane.clone()]),

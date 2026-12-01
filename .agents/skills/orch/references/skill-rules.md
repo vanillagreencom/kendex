@@ -406,9 +406,17 @@ The overseer's side:
 
 ### Lane finish
 
-Before an orderly stop that leaves the item without a landing, run `record-push` on the item's own worktree with `{"op":"record-push","mode":"branch","preserve":true,"worktree":"[WORKTREE_PATH]"}`. A final-round ruling that closes its pull request and a retirement at the review cap both take this step. The push preserves the item's commits on origin and writes the confirmed head in the item's `push_attempt` record. On a refusal report the cause and leave the sandbox for the close to recover.
-
 After the workflow confirms successful item close-out and sends any final notice, the lane follows [watch-delivery.md § Lane mailbox monitor](watch-delivery.md#lane-mailbox-monitor) before its final return. A turn ending to wait for more item work still follows [§ Lane mail](#lane-mail).
+
+### Preserve the branch before retirement
+
+When a ruling ends the lane's work without a landing, bind `[ITEM_KEY]` and `[WORKTREE_PATH]` to the lane's item and own worktree. From that worktree, preserve the item branch:
+
+```bash
+.agents/skills/orch/scripts/orch-runtime op --item [ITEM_KEY] --request-json '{"op":"record-push","mode":"branch","preserve":true,"worktree":"[WORKTREE_PATH]"}'
+```
+
+On success the item's `push_attempt` records the confirmed origin head. On refusal, report the cause and leave the sandbox for the overseer's close. A lane turning back to wait for a ruling follows [§ Lane mail](#lane-mail).
 
 ### Question tools
 

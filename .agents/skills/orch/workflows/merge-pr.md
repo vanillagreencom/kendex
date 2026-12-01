@@ -178,6 +178,7 @@ Where `CHECK.transient` is `true`, route each issue by its prefix before any use
 
 - `MERGED`: set `[ALREADY_MERGED]=true`. Run § 4 without § 4.1, then § 5 step 1, which goes straight to step 2.
 - `CLOSED` records `pr-closed-unmerged`.
+  - If this is the lane's final return, follow § 7's closed pull request route.
 
 `can_merge` routes next:
 
@@ -725,5 +726,6 @@ Legend: ✅ merged  ⏭️ skipped (user)  ❌ skipped (error)
 - A confirmed merge takes § 5 through step 6 with the skips its route names. A quick change takes [micro.md § 5](micro.md#5-return) for close-out.
 - **Unfinished close-out.** Report the cause and the step left to resume. In a lane, follow [§ Lane mail](../references/skill-rules.md#lane-mail) to end the turn with close-out still owed.
 - When step 6 has confirmed close-out and this is the lane's final return, follow [§ Lane finish](../references/skill-rules.md#lane-finish).
+- A lane ending on `pr-closed-unmerged` follows [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement) before reporting the verdict. Use the lane's item and its own worktree from the managed context, since a closed pull request can reach this return before § 4 binds a merge worktree.
 - A run outside a lane whose issue worktree still stands, with no cause on § 6's worktree line, has not finished.
 - A run that handed back at a verdict other than a merge reports that verdict and ends. It does not resume.
