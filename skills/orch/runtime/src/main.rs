@@ -501,6 +501,8 @@ enum Verb {
         /// paths to add or their sources, such as the brief and checkout
         /// range. For narrowing, send the item and `remove_paths`. A named
         /// file under an admitted directory is released from that directory.
+        /// To hand an item the lane carries back to the launch queue, send
+        /// the item and `unjoin` naming the carried item.
         #[arg(long)]
         request: PathBuf,
     },

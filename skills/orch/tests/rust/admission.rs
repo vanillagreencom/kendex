@@ -1936,6 +1936,84 @@ fn a_join_to_a_fresh_record_at_a_root_whose_row_retention_dropped_delivers_its_b
     );
 }
 
+/// A join names on its carried row the entries it brought that the
+/// holder's own item does not hold. Handing that item back takes the row
+/// and those entries off the holder and tells its lane with the narrowed
+/// set; an item the lane does not carry is refused, nothing written. Once
+/// the holder releases the path the two shared, the item launches on its
+/// own lane beside the still running holder.
+#[test]
+fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    let root = fleet.checkout("h", None);
+    let mut harness = Owned::sleep();
+    let mut held = holder("KEN-H", "running", Some(&harness), Some(&["src/a.sh"]));
+    held["mail_root"] = json!(root.display().to_string());
+    held["tier"] = json!("standard");
+    held["surface"] = json!("tmux");
+    fleet.write_lanes(vec![held]);
+    fleet.item("KEN-L", "`src/a.sh`", 0, &[]);
+    let brief = fleet.dir.path().join("brief.md");
+    std::fs::write(&brief, "Change `src/a.sh` and `ui/b.sh` for KEN-L.\n").unwrap();
+    let mut request = launch("KEN-L", &fleet.checkout("l", None));
+    request["brief_file"] = json!(brief.display().to_string());
+
+    let out = fleet.op(&request);
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{}", stderr(&out));
+    assert_eq!(joined_or_launched(&answer)["op"], "joined");
+    let lane = fleet.lane("KEN-H");
+    assert_eq!(lane["touched"], json!(["src/a.sh", "ui/b.sh"]));
+    assert_eq!(lane["carried"][0]["paths"], json!(["ui/b.sh"]), "{lane}");
+
+    let before = fleet.fleet();
+    let (key, fields) = refusal(&fleet.admit(&json!({"item": "KEN-H", "unjoin": "KEN-Z"})));
+    assert_eq!(key, "admit-unjoin");
+    assert_eq!(
+        fields,
+        pairs(&[
+            ("item", "KEN-H"),
+            ("carried", "KEN-Z"),
+            ("cause", "not-carried")
+        ])
+    );
+    assert_eq!(fleet.fleet(), before, "a refused unjoin writes nothing");
+
+    let out = fleet.admit(&json!({"item": "KEN-H", "unjoin": "KEN-L"}));
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{}", stderr(&out));
+    let lane = fleet.lane("KEN-H");
+    assert_eq!(lane["touched"], json!(["src/a.sh"]));
+    assert!(lane.get("carried").is_none(), "{lane}");
+    let told = inbox(&root, "KEN-H");
+    assert_eq!(told.len(), 2, "{told:?}");
+    let text = told[1]["text"].as_str().unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[..2],
+        [
+            "unjoined item=KEN-L holder=KEN-H",
+            r#"Admitted paths: ["src/a.sh"]"#,
+        ],
+        "{text}"
+    );
+
+    let out = fleet.admit(&json!({"item": "KEN-H", "remove_paths": ["src/a.sh"]}));
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    let out = fleet.op(&request);
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{}", stderr(&out));
+    assert_ne!(joined_or_launched(&answer)["op"], "joined", "{answer}");
+    assert_eq!(fleet.lane_count(), 2);
+    assert_eq!(
+        fleet.lane("KEN-L")["touched"],
+        json!(["src/a.sh", "ui/b.sh"])
+    );
+    assert_eq!(fleet.lane("KEN-H")["status"], "running");
+    end(&mut harness);
+}
+
 /// A holder the join cannot judge or reach keeps the candidate out by
 /// name, nothing written: a local holder whose item state is no object
 /// refuses `holder-unreadable read=stage`; a hosted holder in flight whose

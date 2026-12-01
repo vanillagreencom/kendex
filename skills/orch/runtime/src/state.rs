@@ -648,6 +648,21 @@ pub struct Carried {
     pub repo: Option<String>,
     /// When the join was recorded.
     pub at: String,
+    /// The entries of the lane's `touched` set this item holds and the
+    /// lane's own item does not: an entry no carried row names is the
+    /// lane's own. `None` on a row joined before rows named their entries,
+    /// which leaves every entry's holder unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+}
+
+impl Carried {
+    /// Whether the row names `entry`, as the set records it, among its own.
+    pub fn names(&self, entry: &str) -> bool {
+        self.paths
+            .as_ref()
+            .is_some_and(|paths| paths.iter().any(|p| p == entry))
+    }
 }
 
 /// The bounded path set a narrowed lane forwards to its dev rounds.
