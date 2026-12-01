@@ -4786,7 +4786,7 @@ fn queued_relaunch_uses_the_items_team_policy_and_typed_state() {
             "Todo",
             "unstarted",
             &["blocked"][..],
-            json!({"blocked_label": "blocked", "verifying": false}),
+            Some(json!({"blocked_label": "blocked", "verifying": false})),
             "item-ineligible cause=selection-blocked",
         ),
         (
@@ -4794,7 +4794,7 @@ fn queued_relaunch_uses_the_items_team_policy_and_typed_state() {
             "Verifying",
             "started",
             &[][..],
-            json!({"blocked_label": "blocked", "verifying": true}),
+            Some(json!({"blocked_label": "blocked", "verifying": true})),
             "item-ineligible cause=selection-verifying",
         ),
         (
@@ -4802,7 +4802,7 @@ fn queued_relaunch_uses_the_items_team_policy_and_typed_state() {
             "Verifying",
             "unstarted",
             &[][..],
-            json!({"blocked_label": "blocked", "verifying": false}),
+            Some(json!({"blocked_label": "blocked", "verifying": false})),
             "ready",
         ),
         (
@@ -4810,7 +4810,7 @@ fn queued_relaunch_uses_the_items_team_policy_and_typed_state() {
             "Post-release check",
             "unstarted",
             &[][..],
-            json!({"blocked_label": "waiting-outside", "verifying": false}),
+            Some(json!({"blocked_label": "waiting-outside", "verifying": false})),
             "ready",
         ),
         (
@@ -4818,7 +4818,7 @@ fn queued_relaunch_uses_the_items_team_policy_and_typed_state() {
             "Canceled",
             "canceled",
             &[][..],
-            Value::Null,
+            Some(Value::Null),
             "item-ineligible cause=selection-terminal",
         ),
         (
@@ -4826,14 +4826,31 @@ fn queued_relaunch_uses_the_items_team_policy_and_typed_state() {
             "Todo",
             "unstarted",
             &[][..],
-            Value::Null,
+            Some(Value::Null),
             "touched-unreadable read=item",
         ),
+        (
+            6,
+            "Todo",
+            "unstarted",
+            &["waiting-outside"][..],
+            None,
+            "item-ineligible cause=selection-blocked",
+        ),
+        (7, "Post-release check", "unstarted", &[][..], None, "ready"),
     ] {
         issue["body"]["state"] = json!(name);
         issue["body"]["state_type"] = json!(kind);
         issue["body"]["labels"] = json!(labels);
-        issue["body"]["launch_policy"] = policy;
+        match policy {
+            Some(policy) => issue["body"]["launch_policy"] = policy,
+            None => {
+                issue["body"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("launch_policy");
+            }
+        }
         world.linear("issues get", issue.clone());
         let actual = queue_lines(
             &world,

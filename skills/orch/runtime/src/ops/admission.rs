@@ -123,7 +123,7 @@ enum TrackerState {
     Linear {
         name: String,
         kind: String,
-        policy: Option<LinearLaunchPolicy>,
+        policy: Nullable<LinearLaunchPolicy>,
     },
     Github(String),
 }
@@ -223,6 +223,7 @@ pub(crate) struct HeartbeatReads {
     checkouts: Cache<PathBuf, Option<Repository>>,
     repos: Cache<PathBuf, String>,
     teams: Cache<String, String>,
+    legacy_roles: Cache<(), crate::watch::tracker::WorkflowRoles>,
     asks: Cache<(), Vec<crate::mailbox::Envelope>>,
     items: Cache<TrackerItemKey, TrackerItem>,
     branches: Cache<HostedBranchKey, BranchChange, BranchUnread>,
@@ -836,11 +837,12 @@ fn eligibility(item: &ItemRead) -> std::result::Result<(), &'static str> {
 fn queued_eligibility(
     key: &str,
     item: &TrackerItem,
+    reads: &AdmissionReads,
     heartbeat: Option<&HeartbeatReads>,
 ) -> Result<()> {
-    if heartbeat.is_none() {
+    let Some(heartbeat) = heartbeat else {
         return Ok(());
-    }
+    };
     let unread = |read, cause| Error::TouchedUnreadable {
         item: key.to_owned(),
         read,
@@ -856,17 +858,50 @@ fn queued_eligibility(
             } else if kind == "triage" {
                 Some("selection-triage")
             } else {
-                let policy = policy
-                    .as_ref()
-                    .ok_or_else(|| unread("item", "linear-launch-policy-unread".to_owned()))?;
-                if policy.verifying {
+                let legacy_roles;
+                let (blocked_label, verifying) = match policy {
+                    Nullable::Present(policy) => (policy.blocked_label.as_str(), policy.verifying),
+                    Nullable::Null => {
+                        return Err(unread("item", "linear-launch-policy-unread".to_owned()));
+                    }
+                    Nullable::Absent => {
+                        // Keep providers that omit launch_policy working until the next kendex major.
+                        static WARN: std::sync::Once = std::sync::Once::new();
+                        WARN.call_once(|| {
+                            let _ = std::io::Write::write_all(
+                                &mut std::io::stderr(),
+                                b"orch-runtime: legacy-linear-launch-policy: update the Linear CLI used by OVERSEE_WATCH_TRACKER to one that reports launch_policy\n",
+                            );
+                        });
+                        legacy_roles = observe(
+                            Some(&heartbeat.legacy_roles),
+                            || (),
+                            || {
+                                let bytes = read_stdout(
+                                    "linear",
+                                    &reads.clis.tracker,
+                                    "workflow-roles",
+                                    &crate::watch::tracker::WORKFLOW_ROLES,
+                                )?;
+                                serde_json::from_slice(&bytes)
+                                    .map_err(|error| format!("workflow-roles: {error}"))
+                            },
+                        )
+                        .map_err(|cause| unread("workflow-roles", cause))?;
+                        (
+                            legacy_roles.labels.blocked.as_str(),
+                            kind == "started" && *name == legacy_roles.states.verifying,
+                        )
+                    }
+                };
+                if verifying {
                     Some("selection-verifying")
                 } else if item
                     .item
                     .blocked_by_launch
                     .as_ref()
                     .is_some_and(Vec::is_empty)
-                    && labels.contains(&policy.blocked_label)
+                    && labels.iter().any(|label| label == blocked_label)
                 {
                     Some("selection-blocked")
                 } else {
@@ -1635,7 +1670,7 @@ pub(super) fn relaunch_held(
                 .map_err(|c| unreadable("item", c))?;
             // A tracker issue may have become an owner ask since admission.
             refuse_owner_ask(&record.item, &observed.item)?;
-            queued_eligibility(&record.item, &observed, heartbeat)?;
+            queued_eligibility(&record.item, &observed, reads, heartbeat)?;
             if tracker == "linear" && !record.read_only {
                 owner_ask_blockers(host.accounts, &record.item, &observed.item, &[], heartbeat)?;
             }
@@ -1710,7 +1745,7 @@ pub(super) fn judge(
                 cause,
             });
         }
-        queued_eligibility(a.item, &observed, a.heartbeat)?;
+        queued_eligibility(a.item, &observed, reads, a.heartbeat)?;
         // A read-only lane, a plan or a tracker-comment lane, ships nothing
         // the blockers' work must precede, so it starts beside them and
         // never joins their carrier, which would run its brief outside the
@@ -2585,7 +2620,8 @@ struct LinearIssue {
     state: String,
     #[serde(default)]
     state_type: String,
-    launch_policy: Option<LinearLaunchPolicy>,
+    #[serde(default)]
+    launch_policy: Nullable<LinearLaunchPolicy>,
 }
 
 /// The safe issue read binds these roles to the issue's team. The
