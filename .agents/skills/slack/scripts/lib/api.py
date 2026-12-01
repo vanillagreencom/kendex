@@ -144,12 +144,12 @@ class Slack:
         req.add_header("Authorization", f"Bearer {self.token}")
         return self._request(req, method, retries)
 
-    def post(self, method: str, **body: object) -> Dict:
+    def post(self, method: str, *, retries: int = RETRIES, **body: object) -> Dict:
         data = json.dumps({k: v for k, v in body.items() if v is not None}).encode()
         req = urllib.request.Request(f"{self.base_url}/{method}", data=data, method="POST")
         req.add_header("Authorization", f"Bearer {self.token}")
         req.add_header("Content-Type", "application/json; charset=utf-8")
-        return self._request(req, method, RETRIES)
+        return self._request(req, method, retries)
 
     def respond(self, url: str, body: Dict) -> None:
         """One reply to a slash command's `response_url`, the temporary
