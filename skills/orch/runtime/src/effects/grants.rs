@@ -14,7 +14,6 @@ use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
 use agent_runtime::confine::{self, Answer, Cause, Grants, Host, OwnerPaths, SeatMount};
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
-use agent_runtime::host;
 use agent_runtime::session::{
     CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, COPILOT_SESSION_STATE, claude_owned_key, claude_slug,
 };
@@ -123,6 +122,7 @@ pub(super) struct Granted {
     /// there lets the lane write settings, hooks or git configuration that
     /// run in the operator's next session.
     missing: Vec<(PathBuf, &'static str)>,
+    mask_file: PathBuf,
     usage: Option<PathBuf>,
     /// The item's own folder of the state directory, made before the window
     /// so its bind stands.
@@ -151,7 +151,7 @@ pub(super) struct Granted {
     shared_cache: Option<PathBuf>,
     private: Option<PathBuf>,
     live_token: Option<PathBuf>,
-    github_env: Vec<(String, String)>,
+    protected_env: Vec<(String, String)>,
     pi_bridge: Option<PathBuf>,
 }
 
@@ -579,6 +579,7 @@ fn check_copilot_stores(
     clippy::disallowed_methods,
     reason = "the launcher reads the paths and credential source before preparing any mounts"
 )]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn of(
     operation: &Operation,
     settings: &Settings,
@@ -587,6 +588,7 @@ pub(super) fn of(
     account: Option<&Path>,
     homes: &LaunchHome,
     lane: &Lane,
+    fleet_socket: &Path,
 ) -> Result<Granted> {
     let item = crate::marker::item_name(&lane.item)?;
     // The display and the read-only checkout are the record's: a relaunch
@@ -922,7 +924,7 @@ pub(super) fn of(
             .collect(),
         Answer::Unconfined { .. } => Vec::new(),
     };
-    let read_only = match answer {
+    let mut read_only = match answer {
         Answer::Confined => read_only
             .into_iter()
             .map(read_only_bind)
@@ -945,22 +947,6 @@ pub(super) fn of(
     if desktop {
         return Err(refused("grant-desktop-unconfined", &[("item", item)]));
     }
-    let protected = owner_paths(settings, home.as_deref(), &root, repository, runtime)?;
-    // Some seat entries are mounted at a second path. A mask on the
-    // original path cannot cover that alias.
-    if views.mounts.iter().any(|mount| {
-        mount.source != mount.destination
-            && protected
-                .files
-                .iter()
-                .chain(&protected.directories)
-                .any(|path| path.starts_with(&mount.source) || mount.source.starts_with(path))
-    }) {
-        return Err(refused("grant-owner-path-alias", &[]));
-    }
-    let private_dir = grant_dir
-        .as_deref()
-        .expect("confined launch has a backing directory");
     let github = match lane.repo.as_deref() {
         Some(repo) => Some(repo.to_owned()),
         None => match crate::repo::origin(
@@ -977,19 +963,103 @@ pub(super) fn of(
             }
         },
     };
+    let private_dir = grant_dir
+        .as_deref()
+        .expect("confined launch has a backing directory");
+    let project =
+        resolved(&settings.roots.project).unwrap_or_else(|| settings.roots.project.clone());
+    let base = if github.is_some() {
+        let base = if checkout.common == checkout.git_dir {
+            root.clone()
+        } else if project != root
+            && crate::marker::checkout(&project).is_ok_and(|base| base.git_dir == checkout.common)
+        {
+            project.clone()
+        } else {
+            repository.to_path_buf()
+        };
+        if base == root || writable.iter().any(|grant| base.starts_with(grant)) {
+            return Err(refused(
+                "grant-owner-base-writable",
+                &[("path", &base.display().to_string())],
+            ));
+        }
+        Some(base)
+    } else {
+        None
+    };
+    let masked_file = private_dir.join("empty");
+    let mut protected = owner_paths(
+        settings,
+        home.as_deref(),
+        &root,
+        repository,
+        runtime,
+        fleet_socket,
+    )?;
+    protected.empty_file = Some(masked_file.clone());
+    for path in private_env_paths(operation, settings, &root, base.as_deref())? {
+        if base.as_ref().is_some_and(|base| path.starts_with(base)) {
+            // The base's replacement directory can create this mountpoint
+            // without touching the owner's filesystem.
+            protected.files.push(path.clone());
+        }
+        match std::fs::canonicalize(&path) {
+            Ok(physical) => protected.files.push(physical),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(
+                    agent_runtime::Error::io("resolve private env path", &path, error).into(),
+                );
+            }
+        }
+    }
+    add_legacy_mail_masks(operation, &root, &project, &mut protected)?;
+    if let Some(base) = base {
+        protected.roots.push(base.clone());
+        for name in [
+            "kendex.toml",
+            "kendex.settings.toml",
+            ".kendex/settings.toml",
+            ".agents/skills",
+        ] {
+            let destination = base.join(name);
+            if let Some(source) = resolved(&destination) {
+                views.bind(source, destination, false);
+            }
+        }
+        if lane.read_only {
+            // The linked worktree's .git file still addresses common data
+            // in the base's hidden directory.
+            read_only.insert(0, checkout.common.clone());
+        }
+    }
+    protected.files.sort();
+    protected.files.dedup();
+    // A second spelling must not reopen a masked path.
+    if views.mounts.iter().any(|mount| {
+        mount.source != mount.destination
+            && protected
+                .files
+                .iter()
+                .chain(&protected.directories)
+                .any(|path| path.starts_with(&mount.source) || mount.source.starts_with(path))
+    }) {
+        return Err(refused("grant-owner-path-alias", &[]));
+    }
     let mut live_token = None;
-    let mut github_env = vec![(RUNTIME_DIR_VAR.to_owned(), runtime.display().to_string())];
+    let mut protected_env = vec![(RUNTIME_DIR_VAR.to_owned(), runtime.display().to_string())];
     if let Some(repo) = github {
-        let (export, token) = installation_token(runtime, &repo)?;
+        let export = installation_token(runtime, &repo)?;
         let alias = runtime.join(GITHUB_PROJECTION);
-        github_env.extend(github_dispatch(
+        protected_env.extend(github_dispatch(
             operation,
             settings,
             private_dir,
             &alias,
             runtime,
             &repo,
-            &token,
+            &export.join(TOKEN),
             &mut views,
         )?);
         let destination = runtime.join(APP_PROJECTION);
@@ -997,7 +1067,12 @@ pub(super) fn of(
         // A directory bind follows each atomic replacement by Fleet's renewer.
         views.bind(export, destination, false);
     } else if let Ok(path) = std::env::var("PATH") {
-        github_env.push(("PATH".to_owned(), path));
+        protected_env.push(("PATH".to_owned(), path));
+    }
+    if let Some(path) = std::env::var_os("PATH")
+        && let Some(git) = crate::ready::on_path("git").and_then(|path| resolved(&path))
+    {
+        protected_env.extend(git_identity(operation, &git, &root, &path)?);
     }
     kept.extend(views.shared_dirs);
     let grants = Grants {
@@ -1016,6 +1091,7 @@ pub(super) fn of(
         grants,
         answer,
         missing,
+        mask_file: masked_file,
         usage: Some(usage),
         item_dir,
         view_dirs: views.directories,
@@ -1029,7 +1105,7 @@ pub(super) fn of(
         shared_cache,
         private: grant_dir,
         live_token,
-        github_env,
+        protected_env,
         pi_bridge: (harness == Harness::Pi).then(|| private.join(PI_BRIDGE_FOLDER)),
     })
 }
@@ -1229,14 +1305,15 @@ fn owner_paths(
     checkout: &Path,
     repository: &Path,
     runtime: &Path,
+    fleet_socket: &Path,
 ) -> Result<OwnerPaths> {
     let mut candidates = vec![
         PathBuf::from("/etc/gitconfig"),
         PathBuf::from("/run/dbus/system_bus_socket"),
+        fleet_socket.to_path_buf(),
     ];
     for root in [checkout, repository, &settings.roots.project] {
-        candidates
-            .extend([".env.local", ".env", "kendex.settings.toml"].map(|path| root.join(path)));
+        candidates.extend([".env.local", ".env"].map(|path| root.join(path)));
     }
     candidates.extend(settings.private_env_file.iter().cloned());
     for name in [
@@ -1361,6 +1438,196 @@ fn owner_paths(
     Ok(paths)
 }
 
+fn private_env_paths(
+    operation: &Operation,
+    settings: &Settings,
+    checkout: &Path,
+    base: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let selector = crate::repo::resolver(&settings.roots.project).with_file_name("kendex-env.sh");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let named = std::env::var_os("KENDEX_ENV_FILE").unwrap_or_default();
+    std::iter::once(checkout)
+        .chain(base.filter(|base| *base != checkout))
+        .map(|root| {
+            let result = operation.launch_probe(
+                "bash",
+                Path::new("/bin/bash"),
+                &[
+                    "-c",
+                    r#"source "$1" || exit 1
+                       configured=$KENDEX_ENV_FILE
+                       unset KENDEX_ENV_FILE
+                       kendex_load_settings_file "$2/kendex.settings.toml" -- KENDEX_ENV_FILE || exit 1
+                       kendex_load_settings_file "$2/.kendex/settings.toml" -- KENDEX_ENV_FILE || exit 1
+                       KENDEX_ENV_FILE=${configured:-${KENDEX_ENV_FILE:-}}
+                       kendex_private_env_file selected "$2" || exit 1
+                       printf '%s' "$selected""#,
+                    "private-env-path",
+                    &selector.display().to_string(),
+                    &root.display().to_string(),
+                ],
+                &[("PATH", &path), ("KENDEX_ENV_FILE", &named)],
+                PROBE_BOUND,
+            ).map_err(|error| refused("grant-private-env-path", &[("cause", probe_runner_cause(&error))]))?;
+            let location = std::str::from_utf8(&result.stdout).ok().filter(|v| !v.is_empty());
+            match (result.status.success(), location) {
+                (true, Some(location)) if !Path::new(location).is_absolute() => Ok(root.join(location)),
+                _ => Err(refused("grant-private-env-path", &[("path", &root.display().to_string())])),
+            }
+        })
+        .collect()
+}
+
+fn add_legacy_mail_masks(
+    operation: &Operation,
+    checkout: &Path,
+    project: &Path,
+    protected: &mut OwnerPaths,
+) -> Result<()> {
+    let mut roots = vec![checkout.to_path_buf(), project.to_path_buf()];
+    roots.extend(
+        crate::archive::linked_worktrees(project)?
+            .into_iter()
+            .map(|tree| tree.path),
+    );
+    roots.extend(
+        super::fleet(operation.record_path())?
+            .lanes
+            .into_iter()
+            .filter_map(|lane| {
+                if crate::watch::hosted::host_of(&lane) == "local" {
+                    lane.mail_root.map(PathBuf::from)
+                } else {
+                    None
+                }
+            }),
+    );
+    roots.sort();
+    roots.dedup();
+    for root in roots {
+        let mail = crate::marker::mailbox_path(&root, "");
+        for lane in crate::archive::read_dir(&mail)? {
+            let path = lane.join(GH_TOKEN_FILE);
+            match std::fs::canonicalize(&path) {
+                Ok(physical) => protected.files.push(physical),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(
+                        agent_runtime::Error::io("resolve legacy grant", &path, error).into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_git_version(
+    operation: &Operation,
+    dispatcher: &Path,
+    git: &Path,
+    path: &OsStr,
+) -> Result<()> {
+    let fail = |cause: &str, version: &str| {
+        refused(
+            "grant-git-version",
+            &[
+                ("program", &git.display().to_string()),
+                ("cause", cause),
+                ("version", version),
+            ],
+        )
+    };
+    let out = operation
+        .launch_probe(
+            "git",
+            dispatcher,
+            &["--lane-check-version"],
+            &[("PATH", path), ("ORCH_LANE_NATIVE_GIT", git.as_os_str())],
+            PROBE_BOUND,
+        )
+        .map_err(|error| fail(probe_runner_cause(&error), ""))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = std::str::from_utf8(&out.stderr).unwrap_or_default().trim();
+    let version = text
+        .split_once(" version=")
+        .map(|(_, version)| version)
+        .filter(|version| {
+            version.len() <= 12
+                && version.split_once('.').is_some_and(|(major, minor)| {
+                    [major, minor].iter().all(|digits| {
+                        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                })
+        })
+        .unwrap_or("");
+    let cause = if text.starts_with("github-lane-auth: refused=git-proactive-auth-unavailable") {
+        "git-proactive-auth-unavailable"
+    } else {
+        "git-version-unreadable"
+    };
+    Err(fail(cause, version))
+}
+
+fn git_identity(
+    operation: &Operation,
+    git: &Path,
+    checkout: &Path,
+    path: &OsStr,
+) -> Result<Vec<(String, String)>> {
+    const NAMES: &[&str] = &[
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ];
+    let inputs: Vec<_> = NAMES
+        .iter()
+        .filter_map(|name| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(|value| (*name, value))
+        })
+        .collect();
+    let env: Vec<_> = std::iter::once(("PATH", path))
+        .chain(inputs.iter().map(|(key, value)| (*key, value.as_os_str())))
+        .collect();
+    let dir = checkout.display().to_string();
+    let mut result = Vec::new();
+    for (var, name, email) in [
+        ("GIT_AUTHOR_IDENT", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"),
+        (
+            "GIT_COMMITTER_IDENT",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+        ),
+    ] {
+        let fail =
+            |cause: &str| refused("grant-git-identity", &[("variable", var), ("cause", cause)]);
+        let out = operation
+            .launch_probe("git", git, &["-C", &dir, "var", var], &env, PROBE_BOUND)
+            .map_err(|error| fail(probe_runner_cause(&error)))?;
+        let ident = std::str::from_utf8(&out.stdout)
+            .ok()
+            .filter(|_| out.status.success())
+            .and_then(|value| value.trim().rsplit_once(" <"))
+            .and_then(|(name, tail)| tail.split_once('>').map(|(email, _)| (name, email)))
+            .filter(|(name, email)| !name.is_empty() && !email.is_empty());
+        if let Some((name_value, email_value)) = ident {
+            result.push((name.to_owned(), name_value.to_owned()));
+            result.push((email.to_owned(), email_value.to_owned()));
+        }
+    }
+    Ok(result)
+}
+
 fn token_failure(cause: &str) -> crate::error::Error {
     refused("grant-github-token", &[("cause", cause)])
 }
@@ -1373,7 +1640,7 @@ fn token_io_failure(e: std::io::Error) -> crate::error::Error {
     })
 }
 
-fn installation_token(runtime: &Path, repo: &str) -> Result<(PathBuf, String)> {
+fn installation_token(runtime: &Path, repo: &str) -> Result<PathBuf> {
     let runtime_meta = std::fs::symlink_metadata(runtime).map_err(token_io_failure)?;
     let worker_uid = std::fs::metadata("/proc/self")
         .map_err(token_io_failure)?
@@ -1398,19 +1665,17 @@ fn installation_token(runtime: &Path, repo: &str) -> Result<(PathBuf, String)> {
             return Err(token_failure("unprotected-export-directory"));
         }
     }
-    let token = read_export(&export, worker_uid)?;
-    Ok((export, token))
+    check_export(&export, worker_uid)?;
+    Ok(export)
 }
 
-fn read_export(export: &Path, worker_uid: u32) -> Result<String> {
-    use std::io::Read as _;
-
-    let file = export.join(TOKEN);
+fn check_export(export: &Path, worker_uid: u32) -> Result<()> {
     for entry in std::fs::read_dir(export).map_err(token_io_failure)? {
         if entry.map_err(token_io_failure)?.file_name() != TOKEN {
             return Err(token_failure("unexpected-export-entry"));
         }
     }
+    let file = export.join(TOKEN);
     let check = |meta: std::fs::Metadata| {
         if !meta.is_file() || meta.uid() != worker_uid || meta.mode() & 0o7777 != 0o600 {
             return Err(token_failure("invalid-file-owner-or-mode"));
@@ -1418,97 +1683,98 @@ fn read_export(export: &Path, worker_uid: u32) -> Result<String> {
         Ok(())
     };
     check(std::fs::symlink_metadata(&file).map_err(token_io_failure)?)?;
-    let opened = std::fs::File::open(&file).map_err(token_io_failure)?;
-    check(opened.metadata().map_err(token_io_failure)?)?;
-    let mut raw = String::new();
-    opened
-        .take(4096)
-        .read_to_string(&mut raw)
-        .map_err(token_io_failure)?;
-    let token = raw.strip_suffix('\n').unwrap_or(&raw);
-    if raw.len() == 4096
-        || !token.strip_prefix("ghs_").is_some_and(|suffix| {
-            !suffix.is_empty()
-                && suffix
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-.=".contains(&byte))
-        })
-    {
-        return Err(token_failure("invalid-installation-token"));
-    }
-    Ok(token.to_owned())
+    check(
+        std::fs::File::open(file)
+            .map_err(token_io_failure)?
+            .metadata()
+            .map_err(token_io_failure)?,
+    )
 }
 
-/// GitHub's installation repositories endpoint exposes repository access.
-/// Fleet verifies the issuing app, permissions and expiry at mint time.
-/// See https://docs.github.com/en/rest/apps/installations .
-fn probe_token(operation: &Operation, gh: &Path, ca: &Path, repo: &str, token: &str) -> Result<()> {
+fn probe_token(
+    operation: &Operation,
+    dispatcher: &Path,
+    gh: &Path,
+    ca: &Path,
+    path: &OsStr,
+    repo: &str,
+    file: &Path,
+) -> Result<()> {
     let out = operation
         .launch_probe(
             "gh",
-            gh,
+            dispatcher,
+            &["--lane-probe"],
             &[
-                "api",
-                "--hostname",
-                "github.com",
-                "--include",
-                "--method",
-                "GET",
-                "/installation/repositories?per_page=2",
-            ],
-            &[
-                ("GH_TOKEN", OsStr::new(token)),
-                ("GH_CONFIG_DIR", OsStr::new("/dev/null")),
-                ("GH_PROMPT_DISABLED", OsStr::new("1")),
-                ("SSL_CERT_DIR", OsStr::new("/dev/null")),
-                ("SSL_CERT_FILE", ca.as_os_str()),
+                ("PATH", path),
+                ("ORCH_LANE_NATIVE_GH", gh.as_os_str()),
+                ("ORCH_LANE_TLS_CA_FILE", ca.as_os_str()),
+                ("ORCH_LANE_GH_TOKEN_FILE", file.as_os_str()),
             ],
             PROBE_BOUND,
         )
-        .map_err(|_| token_failure("probe-unavailable"))?;
-    let status = out
-        .stdout
-        .split(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
-    let status = std::str::from_utf8(status).unwrap_or("");
-    let mut fields = status.split_ascii_whitespace();
-    match (fields.next(), fields.next()) {
-        (Some(version), Some(code)) if version.starts_with("HTTP/") => match code {
-            "401" => return Err(token_failure("unauthorized-expired-or-revoked")),
-            "403" => return Err(token_failure("forbidden")),
-            "200" if out.status.success() => {}
-            _ => return Err(token_failure("probe-unavailable")),
-        },
-        _ => return Err(token_failure("probe-unavailable")),
-    }
-    let response = host::stdout_text(&out);
-    let (_, body) = response
-        .split_once("\r\n\r\n")
-        .or_else(|| response.split_once("\n\n"))
-        .ok_or_else(|| token_failure("invalid-probe-response"))?;
-    check_repository(body.as_bytes(), repo)
+        .map_err(|error| token_failure(probe_runner_cause(&error)))?;
+    check_repository(&out.stdout, out.status.success(), repo)
 }
 
-fn check_repository(body: &[u8], repo: &str) -> Result<()> {
-    #[derive(serde::Deserialize)]
-    struct Installation {
-        total_count: u64,
-        repositories: Vec<Repository>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Repository {
-        full_name: String,
-    }
-    let installation: Installation =
-        serde_json::from_slice(body).map_err(|_| token_failure("invalid-probe-response"))?;
-    if installation.total_count != 1
-        || !matches!(&installation.repositories[..],
-        [only] if only.full_name.eq_ignore_ascii_case(repo))
+fn probe_runner_cause(error: &agent_runtime::Error) -> &'static str {
+    if let agent_runtime::Error::External { cause, .. } = error
+        && cause.starts_with("no answer within ")
     {
-        return Err(token_failure("repository-mismatch"));
+        "timeout"
+    } else {
+        error.key()
     }
-    Ok(())
+}
+
+fn check_repository(body: &[u8], succeeded: bool, repo: &str) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "status", rename_all = "snake_case")]
+    enum AppReply {
+        Ok {
+            total_count: u64,
+            repositories: Vec<String>,
+        },
+        RejectedCredential,
+        PermissionRefusal,
+        RateLimited,
+        ServerFailure,
+        Timeout,
+        TokenUnreadable,
+        MalformedToken,
+        MalformedResponse,
+        TransportFailure,
+        ProbeUnavailable,
+        Unknown,
+    }
+    let probe: AppReply =
+        serde_json::from_slice(body).map_err(|_| token_failure("invalid-probe-response"))?;
+    let cause = match probe {
+        AppReply::Ok {
+            total_count,
+            repositories,
+        } if succeeded => {
+            if total_count == 1
+                && matches!(&repositories[..], [name] if name.eq_ignore_ascii_case(repo))
+            {
+                return Ok(());
+            }
+            "repository-mismatch"
+        }
+        AppReply::Ok { .. } => "invalid-probe-response",
+        AppReply::RejectedCredential => "unauthorized-expired-or-revoked",
+        AppReply::PermissionRefusal => "forbidden",
+        AppReply::RateLimited => "rate-limited",
+        AppReply::ServerFailure => "server-failure",
+        AppReply::Timeout => "timeout",
+        AppReply::TokenUnreadable => "unreadable",
+        AppReply::MalformedToken => "invalid-installation-token",
+        AppReply::MalformedResponse => "invalid-probe-response",
+        AppReply::TransportFailure => "transport-failure",
+        AppReply::ProbeUnavailable => "probe-unavailable",
+        AppReply::Unknown => "unclassified-response",
+    };
+    Err(token_failure(cause))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1519,7 +1785,7 @@ fn github_dispatch(
     alias: &Path,
     runtime: &Path,
     repo: &str,
-    token: &str,
+    token: &Path,
     views: &mut SeatViews,
 ) -> Result<Vec<(String, String)>> {
     let fail = |name| refused("grant-github-dispatch", &[("program", name)]);
@@ -1548,6 +1814,7 @@ fn github_dispatch(
     };
     let gh = native("gh")?;
     let git = native("git")?;
+    check_git_version(operation, &scripts.join("lane-bin/git"), &git, &inherited)?;
     let exec_path = operation
         .launch_probe(
             "git",
@@ -1556,10 +1823,27 @@ fn github_dispatch(
             &[("PATH", &inherited)],
             Duration::from_secs(10),
         )
-        .map_err(|_| fail("git-exec-path"))?;
+        .map_err(|error| {
+            refused(
+                "grant-git-exec-path",
+                &[
+                    ("program", &git.display().to_string()),
+                    ("cause", probe_runner_cause(&error)),
+                ],
+            )
+        })?;
+    if !exec_path.status.success() {
+        return Err(refused(
+            "grant-git-exec-path",
+            &[
+                ("program", &git.display().to_string()),
+                ("status", &exec_path.status.to_string()),
+            ],
+        ));
+    }
     let native = std::str::from_utf8(&exec_path.stdout).map_err(|_| fail("git-exec-path"))?;
     let native = Path::new(native.trim_end_matches('\n'));
-    if !exec_path.status.success() || !native.is_absolute() {
+    if !native.is_absolute() {
         return Err(fail("git-exec-path"));
     }
     let original = resolved(native).ok_or_else(|| fail("git-exec-path"))?;
@@ -1578,7 +1862,15 @@ fn github_dispatch(
     })
     .ok_or_else(|| fail("tls-ca-bundle"))?;
     disjoint(&ca)?;
-    probe_token(operation, &gh, &ca, repo, token)?;
+    probe_token(
+        operation,
+        &scripts.join("lane-bin/gh"),
+        &gh,
+        &ca,
+        &inherited,
+        repo,
+        token,
+    )?;
 
     let real = private.join("programs");
     let programs = alias.join("programs");
@@ -1662,7 +1954,7 @@ impl Granted {
         if let Some(key) = &self.claude_key {
             env.push((CLAUDE_PROJECT_NAME_VAR.to_owned(), key.clone()));
         }
-        env.extend(self.github_env.iter().cloned());
+        env.extend(self.protected_env.iter().cloned());
         env
     }
 
@@ -1715,6 +2007,18 @@ impl Granted {
         std::fs::create_dir_all(&self.item_dir).map_err(|e| failed(&self.item_dir, e))?;
         if let Some(dir) = self.private_path() {
             make_folder(dir, 0o700)?;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.mask_file)
+        {
+            Ok(_) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && std::fs::symlink_metadata(&self.mask_file)
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == 0) => {}
+            Err(error) => return Err(failed(&self.mask_file, error)),
         }
         for dir in &self.view_dirs {
             own_folder(dir)?;

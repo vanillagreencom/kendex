@@ -103,6 +103,16 @@ pub(super) fn target(
     if draft.edits.is_empty() && !draft.choose {
         return Ok(None);
     }
+    if let Some(repo) = crate::guard::Repo::enclosing_linked(root)? {
+        return Err(SecretRefusal::Unavailable {
+            file: draft.file.clone(),
+            problem: format!(
+                "owner-secret-worktree: save project credentials from the base checkout at {}",
+                repo.main_checkout()?.display()
+            ),
+        }
+        .into());
+    }
     let settings = crate::fs::read_if_exists(&crate::settings_seed::settings_file_path(root))?;
     let want = draft.choose.then_some(draft.file.as_str());
     // Every layer the shell loaders read, in their order: a file named in

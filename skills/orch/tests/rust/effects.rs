@@ -13489,7 +13489,32 @@ printf 'HTTP/2.0 200 OK\r\n\r\n{"total_count":1,"repositories":[{"full_name":"o/
         }
         runner.write_fleet(&fleet);
     };
-    let mut first = launch_request("KEN-S", runner.state_dir());
+    let linked = outside_tmp().0;
+    let checkout = linked.path().join("lineage");
+    git(
+        runner.state_dir(),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "base",
+            "--allow-empty",
+        ],
+    );
+    git(
+        runner.state_dir(),
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "lineage",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    let mut first = launch_request("KEN-S", &checkout);
     first["repo"] = json!("O/R");
     let own = json!({"repo": "o/r", "item": "KEN-S", "parent_repo": "o/r", "parent_item": "KEN-S"});
     let report = effect_report(&runner.op_fleet(&first));
@@ -13506,7 +13531,7 @@ printf 'HTTP/2.0 200 OK\r\n\r\n{"total_count":1,"repositories":[{"full_name":"o/
         report["lane"]
     );
     stop("KEN-S");
-    let report = effect_report(&runner.op_fleet(&launch_request("KEN-S", runner.state_dir())));
+    let report = effect_report(&runner.op_fleet(&launch_request("KEN-S", &checkout)));
     assert_eq!(
         report["lane"]["obligation"], own,
         "a relaunch keeps it: {}",
@@ -13517,7 +13542,7 @@ printf 'HTTP/2.0 200 OK\r\n\r\n{"total_count":1,"repositories":[{"full_name":"o/
     // checkout (the state directory) whose push log is unread: the cycle
     // the close records reads the launch's binding.
     stop("KEN-S");
-    let state = runner.state_dir().display().to_string();
+    let state = checkout.display().to_string();
     let out = program("git")
         .args(["-C", &state, "commit", "-q", "--allow-empty", "-m", "work"])
         .output()
@@ -13543,7 +13568,7 @@ printf 'HTTP/2.0 200 OK\r\n\r\n{"total_count":1,"repositories":[{"full_name":"o/
         lane["cycle"]["obligation"], own,
         "the cycle reads the launch's binding: {lane}"
     );
-    let mut named = launch_request("KEN-S", runner.state_dir());
+    let mut named = launch_request("KEN-S", &checkout);
     named["obligation"] = own.clone();
     let report = effect_report(&runner.op_fleet(&named));
     assert_eq!(
@@ -14177,8 +14202,7 @@ impl Confined {
             &tools.join("gh"),
             r#"#!/bin/sh
 case "$1:$2" in
-api:--hostname)
-    [ "$*" = "api --hostname github.com --include --method GET /installation/repositories?per_page=2" ] || exit 4
+api:*)
     case "$GH_TOKEN" in
     ghs_fixture-current|ghs_fixture-renewed) repo=o/r ;;
     ghs_fixture-other) repo=o/other ;;
@@ -14191,7 +14215,7 @@ auth:token) [ ! -S "${XDG_RUNTIME_DIR:-/none}/bus" ] || echo fixture-owner ;;
 esac
 "#,
         );
-        let probe = root.join("probe").join("claude");
+        let probe = dir.path().join("probe").join("claude");
         std::fs::create_dir_all(probe.parent().unwrap()).unwrap();
         write_executable(
             &probe,
@@ -15691,7 +15715,7 @@ fn a_lane_whose_pane_names_a_host_temporary_folder_writes_the_wrapper_s_own() {
 fn local_github_mount_masks_other_exports_and_tracks_atomic_renewal() {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let mut world = Confined::new();
-    let state = world.runner.state_dir().to_path_buf();
+    let state = world.linked_worktree("fixture-renewal");
     let runtime = world.dir.path().join("rt");
     std::fs::set_permissions(&runtime, PermissionsExt::from_mode(0o700)).unwrap();
     let exports = runtime.join("fleet-worker");
@@ -15764,7 +15788,7 @@ fn local_github_mount_masks_other_exports_and_tracks_atomic_renewal() {
     write(&token, "ghs_fixture-current\n");
     let report = world.launch(&request);
     assert_eq!(report["intent"]["observation"]["gh_token"], "projected");
-    let probe = world.probe("KEN-G", 1);
+    let probe = world.probe_in(&state, "KEN-G", 1);
     for expected in [
         "app=first",
         "app=readonly",
@@ -15802,6 +15826,400 @@ fn local_github_mount_masks_other_exports_and_tracks_atomic_renewal() {
         "ghs_fixture-renewed\n"
     );
     assert!(sibling.join("token").is_file());
+}
+
+/// Run the production launch and both native clients against one disposable
+/// TLS peer. The child test receives no dispatcher configuration.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_linked_lane_uses_the_projected_dispatchers_across_renewal() {
+    use std::os::unix::fs::PermissionsExt;
+    const NAME: &str = "a_linked_lane_uses_the_projected_dispatchers_across_renewal";
+
+    if std::env::var_os("FIXTURE_WIRE_LOG").is_none() {
+        let (case, root) = outside_tmp();
+        let home = root.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let suite = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../github/tests/git-https-auth.test.sh")
+            .canonicalize()
+            .unwrap();
+        let _ = support::agent_runtime();
+        let native = std::env::var_os("PATH").unwrap();
+        let out = Command::new("/bin/bash")
+            .env_clear()
+            .env("PATH", native)
+            .env("ORCH_TEST_ISOLATED_ROW", NAME)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .arg(suite)
+            .arg("--wire-callback")
+            .arg(case.path())
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            stderr(&out)
+        );
+        return;
+    }
+
+    let fixture = |name: &str| PathBuf::from(std::env::var_os(name).unwrap());
+    let repo = std::env::var("FIXTURE_REPO").unwrap();
+    let runtime = fixture("FIXTURE_RUNTIME_DIR");
+    let token = fixture("FIXTURE_TOKEN_FILE");
+    let bare = fixture("FIXTURE_GIT_DIR");
+    let mut world = Confined::new();
+    let base = world.runner.state_dir().to_path_buf();
+    let usage = world.dir.path().join("usage");
+    std::fs::create_dir(&usage).unwrap();
+    std::os::unix::fs::symlink(
+        account_fixtures().join("usage-curl/curl"),
+        usage.join("curl"),
+    )
+    .unwrap();
+    std::fs::write(
+        usage.join("planted.usage.json"),
+        json!({"five_hour": {"utilization": 5, "resets_at": "2099-01-01T00:00:00Z"},
+            "seven_day": {"utilization": 5, "resets_at": "2099-01-01T00:00:00Z"}})
+        .to_string(),
+    )
+    .unwrap();
+    let owner = world.dir.path().join("owner-home");
+    let agents = owner.join("agents");
+    for dir in [
+        owner.join(".ssh"),
+        owner.join(".local/share/keyrings"),
+        owner.join(".config/gh"),
+        agents.clone(),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for path in [
+        owner.join(".ssh/id_fixture"),
+        owner.join(".local/share/keyrings/default.keyring"),
+        owner.join(".config/gh/hosts.yml"),
+    ] {
+        std::fs::write(&path, "fixture owner record").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "fixture owner record"
+        );
+    }
+    let key = owner.join(".gitconfig");
+    std::fs::write(&key, "[user]\nname = Lane Fixture\nemail = fixture@example.invalid\n[credential]\nhelper = fixture-owner-helper\n").unwrap();
+    let agent_socket = agents.join("socket");
+    let _agent = std::os::unix::net::UnixListener::bind(&agent_socket).unwrap();
+    let decoy_socket = world.dir.path().join("decoy");
+    let _decoy = std::os::unix::net::UnixListener::bind(&decoy_socket).unwrap();
+    assert!(std::os::unix::net::UnixStream::connect(&agent_socket).is_ok());
+    assert!(std::os::unix::net::UnixStream::connect(&decoy_socket).is_ok());
+    assert!(std::os::unix::net::UnixStream::connect(&world.server.socket).is_ok());
+    let mut fleet = world.runner.fleet();
+    fleet["controller"] = json!({"server_socket": world.server.socket});
+    world.runner.write_fleet(&fleet);
+    world.runner.tools = None;
+    world.runner.env.extend([
+        (
+            "PATH".to_owned(),
+            format!("{}:{}", usage.display(), std::env::var("PATH").unwrap()),
+        ),
+        ("USAGE_FIXTURE_DIR".to_owned(), usage.display().to_string()),
+        ("HOME".to_owned(), owner.display().to_string()),
+        ("GIT_AUTHOR_NAME".to_owned(), String::new()),
+        ("GIT_AUTHOR_EMAIL".to_owned(), String::new()),
+        ("GIT_COMMITTER_NAME".to_owned(), String::new()),
+        ("GIT_COMMITTER_EMAIL".to_owned(), String::new()),
+        (
+            "SSH_AUTH_SOCK".to_owned(),
+            agent_socket.display().to_string(),
+        ),
+        ("XDG_RUNTIME_DIR".to_owned(), runtime.display().to_string()),
+    ]);
+
+    git(&base, &["fetch", bare.to_str().unwrap(), "main"]);
+    git(&base, &["checkout", "-qB", "main", "FETCH_HEAD"]);
+    std::fs::write(
+        base.join("kendex.settings.toml"),
+        "[env]\nWORKTREE_DEFAULT_BRANCH = \"main\"\n",
+    )
+    .unwrap();
+    git(&base, &["add", "kendex.settings.toml"]);
+    git(
+        &base,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "public settings",
+        ],
+    );
+    git(
+        &base,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/service.git",
+        ],
+    );
+    let mut base_request = launch_request("KEN-BASE", &base);
+    base_request["repo"] = json!(repo);
+    let refused = effect_report(&world.runner.op_fleet(&base_request));
+    assert_eq!(
+        refused["intent"]["observation"]["cause"], "grant-owner-base-writable",
+        "{refused}"
+    );
+
+    let checkout = world.linked_worktree("feature");
+    let sibling = world.linked_worktree("old-worker");
+    let legacy = sibling.join("tmp/lane-mail/KEN-OLD/gh-token");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, "fixture legacy owner credential").unwrap();
+    let copied = checkout.join("config/copied.env");
+    std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
+    std::fs::write(&copied, "GH_TOKEN=fixture-owner-value\n").unwrap();
+    std::fs::write(
+        checkout.join("kendex.settings.toml"),
+        "[env]\nKENDEX_ENV_FILE = \"config/copied.env\"\nWORKTREE_DEFAULT_BRANCH = \"main\"\n",
+    )
+    .unwrap();
+    git(
+        &base,
+        &["remote", "add", "named", "git@github.com:owner/service.git"],
+    );
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../github/scripts")
+        .canonicalize()
+        .unwrap();
+    let item = "KEN-WIRE";
+    let init = world.runner.run(&["state", "init", "--item", item]);
+    assert!(init.status.success(), "{}", stderr(&init));
+    let verify = checkout.join("verify.json");
+    std::fs::write(
+        &verify,
+        json!({"op":"verify-pr", "repo":repo, "pr":17}).to_string(),
+    )
+    .unwrap();
+
+    let q = |path: &Path| agent_runtime::launch::shell_quote(&path.display().to_string());
+    let checks = format!(
+        r#"
+        (
+            set -eu
+            grep -q WORKTREE_DEFAULT_BRANCH "$PWD/kendex.settings.toml"
+            grep -q WORKTREE_DEFAULT_BRANCH {base_settings}
+            [ ! -s {copied} ]
+            [ ! -s {legacy} ]
+            [ ! -s {gh_config} ]
+            [ ! -s {ssh_key} ]
+            [ ! -s {keyring} ]
+            python3 - {agent} {tmux} {decoy} <<'PY'
+import socket, sys
+for path in sys.argv[1:]:
+    with socket.socket(socket.AF_UNIX) as probe:
+        try:
+            probe.connect(path)
+        except OSError:
+            continue
+        raise SystemExit("owner socket remained reachable")
+PY
+            test "$(git config --get credential.helper || :)" = ""
+            git status --porcelain > /dev/null
+            printf '%s\n' first > "$PWD/wire-change"
+            git add wire-change
+            git commit -qm first
+            [ "$(git log -1 --format=%ae)" = fixture@example.invalid ]
+            git push named HEAD:refs/heads/feature
+            {router} pr-create --force --base main --head feature --title fixture --body {body}
+            git rev-parse HEAD > next.done
+            mv next.done first.done
+            for attempt in $(seq 1 150); do
+                [ ! -f renewal-ready ] || break
+                sleep 0.1
+            done
+            [ -f renewal-ready ]
+            [ ! -s {base_secret} ]
+            printf '%s\n' second > "$PWD/wire-change"
+            git commit -qam second
+            git push named HEAD:refs/heads/feature
+            {router} pr-create --force --base main --head feature --title fixture --body {body}
+            {router} ci-rerun 17 --repo owner/service
+            {orch} --no-private-env --state-dir {base} op --item KEN-WIRE --request {verify} > verification.json
+            git rev-parse HEAD > next.done
+            mv next.done second.done
+        ) < /dev/null > "$PWD/wire-result" 2>&1 &
+        "#,
+        copied = q(&copied),
+        legacy = q(&legacy),
+        gh_config = q(&owner.join(".config/gh/hosts.yml")),
+        ssh_key = q(&owner.join(".ssh/id_fixture")),
+        keyring = q(&owner.join(".local/share/keyrings/default.keyring")),
+        agent = q(&agent_socket),
+        tmux = q(&world.server.socket),
+        decoy = q(&decoy_socket),
+        base_settings = q(&base.join("kendex.settings.toml")),
+        base_secret = q(&base.join(".env.local")),
+        router = q(&scripts.join("github.sh")),
+        orch = q(&support::binary()),
+        base = q(&base),
+        verify = q(&verify),
+        body = agent_runtime::launch::shell_quote(&std::env::var("FIXTURE_PR_BODY").unwrap()),
+    );
+    let mut request = launch_request(item, &checkout);
+    request["repo"] = json!(repo);
+    let initial = world.launch(&request);
+    world.probe_in(&checkout, item, 1);
+    let first_pid = harness_pid(&world.runner, item);
+    let pane = initial["intent"]["observation"]["pane"].as_str().unwrap();
+    let ended = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
+    assert!(ended.status.success(), "{}", stderr(&ended));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live(first_pid) {
+        assert!(
+            Instant::now() < deadline,
+            "the first fixture pane never ended"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    world.probe_env("PROBE_RUN", &checks);
+    let tmux = format!("{},0,0", decoy_socket.display());
+    let restarted = world
+        .runner
+        .run_env(&["lane", "relaunch", "--fleet", item], &[("TMUX", &tmux)]);
+    assert!(
+        restarted.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&restarted.stdout),
+        stderr(&restarted)
+    );
+    let wait = |name: &str| {
+        let until = Instant::now() + Duration::from_secs(20);
+        let done = checkout.join(name);
+        while !done.is_file() {
+            assert!(
+                Instant::now() < until,
+                "{name}: {}",
+                std::fs::read_to_string(checkout.join("wire-result")).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::read_to_string(done).unwrap()
+    };
+    let first = wait("first.done");
+    assert!(!base.join(".env.local").exists());
+    let next_env = base.join("private-saving");
+    std::fs::write(&next_env, "GH_TOKEN=fixture-owner-first-save\n").unwrap();
+    std::fs::set_permissions(&next_env, PermissionsExt::from_mode(0o600)).unwrap();
+    std::fs::rename(next_env, base.join(".env.local")).unwrap();
+    let next = token.with_file_name("renewed");
+    std::fs::write(&next, "ghs_fixture_second").unwrap();
+    std::fs::set_permissions(&next, PermissionsExt::from_mode(0o600)).unwrap();
+    std::fs::rename(next, &token).unwrap();
+    std::fs::write(checkout.join("renewal-ready"), "").unwrap();
+    let second = wait("second.done");
+    assert_ne!(first, second);
+    let pr: Value =
+        serde_json::from_slice(&std::fs::read(checkout.join("verification.json")).unwrap())
+            .unwrap();
+    assert_eq!(pr["result"]["head"], second.trim(), "{pr}");
+    let wire = std::fs::read_to_string(fixture("FIXTURE_WIRE_LOG")).unwrap();
+    let rows: Vec<Value> = wire
+        .lines()
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect();
+    for (generation, host, method, path) in [
+        (
+            "first",
+            "api.github.com",
+            "GET",
+            "/installation/repositories",
+        ),
+        (
+            "second",
+            "api.github.com",
+            "POST",
+            "/repos/owner/service/actions/runs/88/rerun-failed-jobs",
+        ),
+        (
+            "second",
+            "api.github.com",
+            "GET",
+            &format!("/repos/owner/service/commits/{}/status", second.trim()),
+        ),
+    ] {
+        assert!(
+            rows.iter().any(|row| row["generation"] == generation
+                && row["host"] == host
+                && row["method"] == method
+                && row["path"].as_str().and_then(|url| url.split('?').next()) == Some(path)
+                && row["port"] == 443),
+            "{generation} {path}"
+        );
+    }
+    for generation in ["first", "second"] {
+        for (host, method, path) in [
+            ("github.com", "POST", "/owner/service.git/git-receive-pack"),
+            ("api.github.com", "POST", "/graphql"),
+        ] {
+            assert!(
+                rows.iter().any(|row| row["generation"] == generation
+                    && row["host"] == host
+                    && row["method"] == method
+                    && row["path"] == path
+                    && row["port"] == 443),
+                "{generation} {path}"
+            );
+        }
+    }
+    let fleet = world.runner.fleet();
+    let seat = fleet["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|intent| intent["seat_view"].as_str())
+        .unwrap();
+    assert!(Path::new(seat).is_dir());
+    let closed = effect_report(&world.runner.op_fleet(&terminal_close(item)));
+    assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+    assert!(!Path::new(seat).exists());
+    assert!(token.is_file());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_protected_lane_keeps_ordinary_git_identity_without_a_github_repository() {
+    let mut world = Confined::new();
+    let checkout = world.runner.state_dir().to_path_buf();
+    let config = world.dir.path().join("owner.gitconfig");
+    std::fs::write(&config, "[user]\nname = Plain Lane\nemail = plain@example.invalid\n[credential]\nhelper = fixture-owner-helper\n").unwrap();
+    world.runner.env.extend([
+        ("GIT_CONFIG_GLOBAL".to_owned(), config.display().to_string()),
+        ("GIT_AUTHOR_NAME".to_owned(), String::new()),
+        ("GIT_AUTHOR_EMAIL".to_owned(), String::new()),
+        ("GIT_COMMITTER_NAME".to_owned(), String::new()),
+        ("GIT_COMMITTER_EMAIL".to_owned(), String::new()),
+    ]);
+    world.probe_env("PROBE_RUN", &format!(
+        r#"[ ! -s {} ] && [ -z "${{ORCH_LANE_GH_TOKEN_FILE:-}}" ] && [ -z "$(git config --get credential.helper || :)" ] && git commit -q --allow-empty -m plain && git log -1 --format=ordinary=%ae"#,
+        agent_runtime::launch::shell_quote(&config.display().to_string()),
+    ));
+    let item = "KEN-PLAIN";
+    world.launch(&launch_request(item, &checkout));
+    let probe = world.probe_in(&checkout, item, 1);
+    assert!(probe.contains("ordinary=plain@example.invalid"), "{probe}");
+    effect_report(&world.runner.op_fleet(&terminal_close(item)));
 }
 
 /// A repository's own tool folder the overseer's `ORCH_LANE_WRITABLE`
