@@ -33,54 +33,76 @@ pub(super) fn is_reading_lane(item: &str) -> bool {
     item.starts_with("verify-")
 }
 
+pub(super) enum ReadingItem<'a> {
+    Linear(&'a str),
+    GitHub(&'a str, u64),
+}
+
+pub(super) fn reading_item(
+    lane: &Lane,
+) -> std::result::Result<(ReadingItem<'_>, u64), &'static str> {
+    let (item, number) = lane
+        .item
+        .strip_prefix("verify-")
+        .and_then(|key| key.rsplit_once("-box-"))
+        .ok_or("reading lane key has no box")?;
+    let number = number.parse().map_err(|_| "invalid reading lane box")?;
+    let item = if let Some(github) = item.strip_prefix("gh-") {
+        let repo = lane
+            .repo
+            .as_deref()
+            .ok_or("reading lane has no GitHub repository")?;
+        ReadingItem::GitHub(
+            repo,
+            github
+                .rsplit_once('-')
+                .ok_or("reading lane key has no GitHub issue")?
+                .1
+                .parse()
+                .map_err(|_| "invalid reading lane GitHub issue")?,
+        )
+    } else {
+        ReadingItem::Linear(item)
+    };
+    Ok((item, number))
+}
+
 /// Read the original item's comments before a failed reader is woken.
 /// The verification workflow owns the comment format and all completion.
 pub(super) fn reading_lane_has_result(
     settings: &Settings,
     lane: &Lane,
 ) -> std::result::Result<bool, String> {
-    let (item, number) = lane
-        .item
-        .strip_prefix("verify-")
-        .and_then(|key| key.rsplit_once("-box-"))
-        .ok_or("reading lane key has no box")?;
-    let number: u64 = number.parse().map_err(|_| "invalid reading lane box")?;
-    let bodies = if let Some(github) = item.strip_prefix("gh-") {
-        let repo = lane
-            .repo
-            .as_deref()
-            .ok_or("reading lane has no GitHub repository")?;
-        let issue: u64 = github
-            .rsplit_once('-')
-            .ok_or("reading lane key has no GitHub issue")?
-            .1
-            .parse()
-            .map_err(|_| "invalid reading lane GitHub issue")?;
-        let endpoint = format!("repos/{repo}/issues/{issue}/comments");
-        let app_login = super::github::fleet_app_login(&settings.roots.project)?;
-        let comments = super::github::handle(Path::new("gh"))
-            .tagged(TAG)
-            .bounded(BOUND)
-            .list::<IssueComment>("verification-comments", &endpoint)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("gh api {endpoint}: comments unavailable"))?;
-        comments
-            .into_iter()
-            .filter(|comment| {
-                matches!(&comment.user, Nullable::Present(user)
+    let (item, number) = reading_item(lane)?;
+    let bodies = match item {
+        ReadingItem::GitHub(repo, issue) => {
+            let endpoint = format!("repos/{repo}/issues/{issue}/comments");
+            let app_login = super::github::fleet_app_login(&settings.roots.project)?;
+            let comments = super::github::handle(Path::new("gh"))
+                .tagged(TAG)
+                .bounded(BOUND)
+                .list::<IssueComment>("verification-comments", &endpoint)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("gh api {endpoint}: comments unavailable"))?;
+            comments
+                .into_iter()
+                .filter(|comment| {
+                    matches!(&comment.user, Nullable::Present(user)
                     if user.kind == "Bot" && user.login == app_login)
-            })
-            .filter_map(|comment| match comment.body {
-                crate::verify::wire::Optional::Present(body) => Some(body),
-                crate::verify::wire::Optional::Absent => None,
-            })
-            .collect()
-    } else {
-        match super::tracker::Linear::comment_bodies(&settings.reads.tracker_cli, item)
-            .map_err(|error| error.to_string())?
-        {
-            super::tracker::Answered::Value(bodies) => bodies,
-            super::tracker::Answered::Quota(_) => return Err("tracker-quota".to_owned()),
+                })
+                .filter_map(|comment| match comment.body {
+                    crate::verify::wire::Optional::Present(body) => Some(body),
+                    crate::verify::wire::Optional::Absent => None,
+                })
+                .collect()
+        }
+        ReadingItem::Linear(item) => {
+            match super::tracker::Linear::comment_bodies(&settings.reads.tracker_cli, item)
+                .map_err(|error| error.to_string())?
+            {
+                super::tracker::Answered::Value(bodies) => bodies,
+                super::tracker::Answered::Quota(_) => return Err("tracker-quota".to_owned()),
+            }
         }
     };
     let box_heading = format!("### Box {number}");
@@ -618,6 +640,44 @@ fn parse(
     Ok(serde_json::from_str::<Parsed>(&text)
         .map(|parsed| (parsed, text))
         .map_err(|e| format!("done-when parse: {e}")))
+}
+
+pub(super) enum ReportCheck {
+    Pending(&'static str),
+    Invalid,
+    Unread(String),
+}
+
+pub(super) fn report_check(settings: &Settings, item: &VerifyingItem, now: u64) -> ReportCheck {
+    let parsed = match parse(settings, &item.description, &[]) {
+        Ok(Ok((parsed, _))) => parsed,
+        Ok(Err(cause)) => return ReportCheck::Unread(cause),
+        Err(cause) => return ReportCheck::Unread(cause.to_string()),
+    };
+    let Some(boxes) = judged_boxes(&parsed, item.container, false) else {
+        return ReportCheck::Invalid;
+    };
+    let Some(first) = boxes.first() else {
+        return ReportCheck::Pending("the checklist has no remaining final checks");
+    };
+    if boxes
+        .iter()
+        .any(|check| check.trigger_kind != first.trigger_kind)
+    {
+        return ReportCheck::Pending("waiting to finish the final checks");
+    }
+    ReportCheck::Pending(match first.trigger_kind.as_str() {
+        "release" => "the final checks follow the release",
+        "merge" => "the change has been integrated and final checks are pending",
+        "time"
+            if boxes
+                .iter()
+                .all(|check| check.trigger_epoch.is_some_and(|at| at > now)) =>
+        {
+            "waiting for the scheduled time to check the change"
+        }
+        _ => "waiting to finish the final checks",
+    })
 }
 
 /// The boxes of `description`'s checklist the completion command refuses

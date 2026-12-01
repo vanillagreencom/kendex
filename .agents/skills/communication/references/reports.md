@@ -89,6 +89,8 @@ Jarvis and overseer reports follow the [summary template](#summary-template). Ke
 - Overall uses one or two sentences.
 - The prose lines of the first three sections have no 20-word limit.
 - Put one item and one sentence per bullet line, at most 20 words.
+- In plain reports, say what the item does for a user or for the work, and where it stands. Give the cause of a delay in one plain clause.
+- Leave out engineering titles used as the outcome, file names, line counts, review details and an item ID used as the sole reason for a delay.
 - Use indented sub-bullets and third-tier bullets for detail, with each figure on its own sub-bullet.
 - Italicize parenthetical text, including its parentheses.
 - Keep top-level bullet lines within the caller's line cap. Prose, headers, blank lines, sub-bullets, third-tier bullets and the Next report line do not count.
@@ -104,6 +106,7 @@ Use this mrkdwn template for the report file's comment. For a post without a fil
 - Give Overall, What's going well and What's not going well separate quote blocks, with an unquoted blank line between them in both forms.
 - Apply the [work story](#work-story) to each What's not going well problem: state the action taken, or that nothing is being done and why.
 - Apply [Evidence and costs](messages.md#evidence-and-costs) to each Readings line: state its meaning and the action taken.
+- Use the plain item-line rule in [Summary shape](#summary-shape) for the report body as well. For example, change “Every icon draws on whole device pixels: built except for three app files that HT-2607 still holds” to “Icons look sharp at every screen scale: finished, and it merges after the Settings change it shares files with.”
 
 For standard Markdown, use this opening and convert the remaining mrkdwn example under [References and markup](messages.md#references-and-markup):
 
@@ -158,9 +161,7 @@ In progress
 Blocked
 ```
 
-- *<https://linear.app/your-workspace/issue/FLT-0009|[FLT-0009]>* Waits for its prerequisite
-
-_It launches when *<https://linear.app/your-workspace/issue/KEN-0008|[KEN-0008]>* merges._
+- *<https://linear.app/your-workspace/issue/FLT-0009|[FLT-0009]>* Work resumes automatically once overseers can restart after their plans end.
 
 ```
 Waiting on you

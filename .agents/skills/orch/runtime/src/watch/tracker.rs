@@ -42,6 +42,7 @@ use agent_runtime::clock;
 use agent_runtime::host;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::mailbox::{Mailbox, OwnerImportRead, OwnerImportReceipt, Resolved};
@@ -352,6 +353,18 @@ pub(super) struct Linear<'a> {
 }
 
 impl Linear<'_> {
+    pub(super) fn report_issues(
+        settings: &Settings,
+        items: &[&str],
+    ) -> Result<Answered<BulkReply>> {
+        let mut args = vec!["issues", "bulk-get"];
+        args.extend_from_slice(items);
+        args.push("--format=raw");
+        Linear {
+            cli: &settings.reads.tracker_cli,
+        }
+        .json("report-issues", &args)
+    }
     pub(super) fn comment_bodies(cli: &Path, item: &str) -> Result<Answered<Vec<String>>> {
         #[derive(Deserialize)]
         struct Comment {
@@ -509,13 +522,13 @@ impl OpenItem {
 /// `issues bulk-get --format=raw`: requested refs and their distinct
 /// issue nodes with state type, description and children.
 #[derive(Debug, Deserialize)]
-struct BulkReply {
+pub(super) struct BulkReply {
     issues: BulkNodes,
     refs: Option<BTreeMap<String, String>>,
 }
 
 impl BulkReply {
-    fn node(&self, requested: &str) -> Option<&BulkNode> {
+    pub(super) fn node(&self, requested: &str) -> Option<&BulkNode> {
         let key = match &self.refs {
             // Linear normalizes issue identifiers to uppercase and leaves
             // UUIDs unchanged.
@@ -536,16 +549,47 @@ struct BulkNodes {
 }
 
 #[derive(Debug, Deserialize)]
-struct BulkNode {
-    identifier: String,
+pub(super) struct BulkNode {
+    pub(super) identifier: String,
+    pub(super) url: Option<String>,
     #[serde(default)]
-    description: Nullable<String>,
+    pub(super) description: Nullable<String>,
     state: StateType,
     #[serde(default)]
     children: Nullable<ChildNodes>,
+    #[serde(rename = "inverseRelations", default)]
+    blockers: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BulkBlockers {
+    nodes: Vec<BulkRelation>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BulkRelation {
+    #[serde(rename = "type")]
+    kind: String,
+    issue: Option<BulkNode>,
 }
 
 impl BulkNode {
+    pub(super) fn open_report_blockers(&self) -> Option<Vec<BulkNode>> {
+        let blockers: BulkBlockers = serde_json::from_value(self.blockers.clone()?).ok()?;
+        blockers
+            .nodes
+            .into_iter()
+            .filter(|r| r.kind == "blocks")
+            .map(|r| r.issue)
+            .collect::<Option<Vec<_>>>()
+            .map(|issues| {
+                issues
+                    .into_iter()
+                    .filter(|issue| issue.state.kind != "completed" && !dropped(&issue.state.kind))
+                    .collect()
+            })
+    }
+
     fn may_owe_supersession(&self) -> bool {
         self.state.kind == "completed"
             && matches!(&self.description, Nullable::Present(d) if d.lines().any(|line| line == "**Supersedes**:"))

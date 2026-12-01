@@ -390,6 +390,29 @@ fn this_session(lane: &Lane, stop: &Stop) -> bool {
 /// The wait the record names, the pull request before the ask before the
 /// hold; `None` where it names none.
 fn recorded_wait(lane: &Lane) -> Option<Wait> {
+    report_wait(lane).map(|wait| match wait {
+        RecordedWait::Merge | RecordedWait::MergeAfterDependency(_) => Wait::Merge,
+        RecordedWait::Dependency(_) | RecordedWait::Hold => Wait::Blocker,
+        RecordedWait::Owner => Wait::Owner,
+        RecordedWait::Unread => Wait::Unread,
+    })
+}
+
+pub(super) enum RecordedWait {
+    Merge,
+    MergeAfterDependency(PullDependency),
+    Dependency(PullDependency),
+    Owner,
+    Hold,
+    Unread,
+}
+
+pub(super) struct PullDependency {
+    pub(super) repo: Option<String>,
+    pub(super) number: u64,
+}
+
+pub(super) fn report_wait(lane: &Lane) -> Option<RecordedWait> {
     let record = match lane.status {
         LaneStatus::Parked => lane.extra.get("parked"),
         LaneStatus::Preparing | LaneStatus::Running | LaneStatus::Stopped | LaneStatus::Done => {
@@ -400,23 +423,37 @@ fn recorded_wait(lane: &Lane) -> Option<Wait> {
     };
     let wait = match record.filter(|v| !v.is_null()) {
         // A park is its record: a parked lane naming none has no wait read.
-        None if lane.status == LaneStatus::Parked => return Some(Wait::Unread),
+        None if lane.status == LaneStatus::Parked => return Some(RecordedWait::Unread),
         None => return None,
         Some(value) => match serde_json::from_value::<ParkWait>(Value::clone(value)) {
             Ok(wait) => wait,
-            Err(_) => return Some(Wait::Unread),
+            Err(_) => return Some(RecordedWait::Unread),
         },
     };
     // A dependency wait, `until_pr` with no pull request of the lane's own,
     // waits on another item's merge: a blocker, relaunched once it ends.
-    if wait.pr.is_some() {
-        Some(Wait::Merge)
-    } else if wait.until_pr.is_some() {
-        Some(Wait::Blocker)
+    if let Some(number) = wait.until_pr {
+        let repo = wait
+            .until_repo
+            .or_else(|| {
+                record
+                    .and_then(|record| record.get("repo"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| lane.repo.clone());
+        let dependency = PullDependency { repo, number };
+        if wait.pr.is_some() {
+            Some(RecordedWait::MergeAfterDependency(dependency))
+        } else {
+            Some(RecordedWait::Dependency(dependency))
+        }
+    } else if wait.pr.is_some() {
+        Some(RecordedWait::Merge)
     } else if wait.ask.as_deref().is_some_and(|a| !a.is_empty()) {
-        Some(Wait::Owner)
+        Some(RecordedWait::Owner)
     } else if wait.hold {
-        Some(Wait::Blocker)
+        Some(RecordedWait::Hold)
     } else {
         None
     }
