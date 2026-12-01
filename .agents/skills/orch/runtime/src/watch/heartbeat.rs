@@ -480,7 +480,7 @@ fn queued_line(item: &str, verdict: crate::error::Result<()>) -> String {
     line
 }
 
-fn queued_unread(error: &Error) -> bool {
+pub(super) fn queued_unread(error: &Error) -> bool {
     match error {
         Error::TouchedUnreadable { read, .. } => *read != "location",
         Error::LaunchBlockedUnread { .. }
@@ -493,7 +493,7 @@ fn queued_unread(error: &Error) -> bool {
     }
 }
 
-fn queued_file(error: &Error) -> Option<(String, String)> {
+pub(super) fn queued_file(error: &Error) -> Option<(String, String)> {
     if !matches!(error.key(), "launch-overlap" | "join-unreachable") {
         return None;
     }
@@ -579,23 +579,24 @@ fn queue_file_waits(
 
 #[allow(
     clippy::disallowed_methods,
-    reason = "the heartbeat's one construction of the kernel host for the owed and queue verdicts; the reads act on nothing"
+    reason = "the heartbeat and report use the same read-only admission host for queue verdicts"
 )]
-fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
-    // The occupancy reader the owed verdicts' judge charges live lanes
-    // through, as the overseer duty's walk and the `lane pick` verb
-    // build it.
-    let project = &ctx.settings.roots.project;
-    let host = Host::kernel()
-        .caps(&ctx.settings)
+pub(super) fn admission_host<'a>(settings: &'a Settings, gh: &Path) -> Host<'a> {
+    let project = &settings.roots.project;
+    Host::kernel()
+        .caps(settings)
         .admitting(Clis {
-            tracker: ctx.settings.reads.tracker_cli.clone(),
-            gh: ctx.gh.clone(),
-            scope_paths: ctx.settings.scope_paths_cli.clone(),
+            tracker: settings.reads.tracker_cli.clone(),
+            gh: gh.to_path_buf(),
+            scope_paths: settings.scope_paths_cli.clone(),
             resolver: crate::repo::resolver(project),
             scripts: crate::watch::overseer::scripts_dir(project),
         })
-        .judging(&ctx.settings);
+        .judging(settings)
+}
+
+fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
+    let host = admission_host(&ctx.settings, &ctx.gh);
     let (owed, quota, open, github, (open_items, terminal)) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         (
@@ -772,6 +773,10 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
             &reads,
         ) {
             Ok(checks) => {
+                let checks = match checks {
+                    lane::QueuedLaunchChecks::AtCapacity => Vec::new(),
+                    lane::QueuedLaunchChecks::Judged(checks) => checks,
+                };
                 let waits = queue_file_waits(tick, &fleet.launch_queue, &checks, &mut changes);
                 for (item, verdict) in checks {
                     if let Err(error) = &verdict

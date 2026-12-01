@@ -145,9 +145,7 @@ _*<https://linear.app/your-workspace/issue/KEN-0001|[KEN-0001]>* cuts the check 
 Completed
 ```
 
-- *<https://linear.app/your-workspace/issue/VGS-0004|[VGS-0004]>* Test windows no longer reset your idle timer
-- *<https://linear.app/your-workspace/issue/KEN-0005|[KEN-0005]>* Lanes warn before a prepaid grant runs out
-- *<https://linear.app/your-workspace/issue/HT-0006|[HT-0006]>* A file only tests read runs only those tests
+- *<https://linear.app/your-workspace/issue/VGS-0004|[VGS-0004]>* Test windows leave your idle timer alone _(the change has been integrated)_.
 
 ```
 In progress

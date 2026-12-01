@@ -129,7 +129,9 @@ def SCHEMA: {
     "mergeQueue": ["MergeQueue", false],
     "vulnerabilityAlerts": ["RepositoryVulnerabilityAlertConnection", false, PAGE]
   },
-  "Issue": {"body": ["S", false], "url": ["S", false]},
+  "Issue": {"body": ["S", false], "url": ["S", false], "labels": ["LabelConnection", false, PAGE]},
+  "LabelConnection": {"nodes": ["Label", true], "pageInfo": ["PageInfo", false]},
+  "Label": {"name": ["S", false]},
   "Ref": {"name": ["S", false]},
   "GitObject": {},
   "Blob": {"text": ["S", false], "isBinary": ["S", false], "isTruncated": ["S", false]},

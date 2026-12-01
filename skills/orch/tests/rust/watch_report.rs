@@ -5258,6 +5258,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "AGENT_RUNTIME_ACCOUNT_ALIASES".to_owned(),
         "claude=shared,claude2=shared".to_owned(),
     ));
+    reads.push(("ORCH_OVERSEER_LANES".to_owned(), "1".to_owned()));
     ctx.settings = world.settings_with(&reads);
     ctx.settings.lane_mail_cli = world.real_report_mail();
     let check = |id, summary, trigger| {
@@ -5294,19 +5295,27 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
             "> **Story:** Readers can reopen their work.\n\n## Done when\n\n- [ ] Finish the branch work.",
             false,
         ),
+        // Story from KEN-5331.
         check(
             "KEN-24",
-            "> **Story:** Every hosted Pi lane on the Copilot pool. Today its launch puts credentials named in `models.json` on a command line. After the change, the value reaches tmux through no command line. A process-list reader never sees it.",
+            "> **Story:** Every hosted Pi lane on the Copilot pool. Today its launch puts each Copilot credential that models.json names into the lane's tmux session by running `tmux set-environment -t PANE NAME VALUE`, so the token's value sits in that command's argv while it runs. After the change, the value reaches tmux through no command line. A process-list reader or a command-line collector on the host never sees it.",
             "merge",
         ),
+        // Story from KEN-5284.
         check(
             "KEN-25",
-            "> **Story:** Checks from October and November that need the rebuild failed or could not be read. This item holds those readings. They are taken after the rebuild lands, so their old items can close.",
+            "> **Story:** Checks from October and November that need the orch rebuild failed or could not be read, because their fix moved into the rebuild. This item holds those readings: six on the control VM's load and process rate, one on the UI review signal for vg pull requests (from KEN-4228), one on test cost in lane reviews (from KEN-4048), and the CI goal's validation-time reading (from KEN-5064). They are taken after the rebuild lands, so their old items can close.",
             "merge",
         ),
         check(
             "KEN-26",
             "> **Story:** The orch rebuild merged on 2026-11-20 (kendex#6614). It moved decisions behind explicit owners. What remains is acceptance: readings, boxes and handoffs.",
+            "merge",
+        ),
+        // Settings defaults Story from KEN-5899.
+        check(
+            "KEN-27",
+            "> **Story:** The settings audit of 2026-11-18 compared every repository's committed TOML with the package defaults. Nine repositories and the Jarvis home have landed their sections. kendex-web has applied two findings through KEN-5262 and still holds the rest, listed below. After this change, kendex-web's `kendex.settings.toml` and `kendex.toml` carry only the values that differ from today's package defaults, and each remaining finding is applied or rejected with its reason.",
             "merge",
         ),
     ]);
@@ -5320,13 +5329,14 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         .open
         .extend([
             ("KEN-1".to_owned(), OpenHold::Unblocked),
+            ("KEN-2".to_owned(), OpenHold::Unblocked),
             ("KEN-5".to_owned(), OpenHold::Unblocked),
             ("KEN-9".to_owned(), OpenHold::Unblocked),
             ("KEN-18".to_owned(), OpenHold::Unblocked),
             ("KEN-21".to_owned(), OpenHold::Relation),
             ("KEN-22".to_owned(), OpenHold::Label),
         ]);
-    set_report(&mut ctx, report::UPCOMING_KEY, "7");
+    set_report(&mut ctx, report::UPCOMING_KEY, "9");
     let since = "2026-10-01T06:00:00Z";
     let host = named_host(world.path(), "report-provider");
     let active_lane = |item| {
@@ -5335,8 +5345,21 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     };
     let mut active_with_pull = active_lane("old-1");
     active_with_pull["pending_pr"] = json!({"repo": "owner/repo", "pr": 41});
+    let mut running_github = active_lane("issue-44");
+    running_github["status"] = json!("running");
+    running_github["mail_root"] = json!(world.path());
+    // The hosted worker's empty mailbox is a separate reader from status.
+    let mail = world.path().join("report-mail");
+    write_executable(
+        &mail,
+        format!(
+            "#!/bin/sh\n[ \"$1 $2 $3\" = 'pending --item issue-44' ] && exit 0\nexec '{}' \"$@\"\n",
+            ctx.settings.lane_mail_cli.display()
+        ),
+    );
+    ctx.settings.lane_mail_cli = mail;
     world.plant("lane-host.json", &json!({
-        "capabilities":{"stdout":"kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb"},
+        "capabilities":{"stdout":"kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=none\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb"},
         "status --item old-1 --harness codex":{"stdout":"running"},
         "capture --item old-1":{"stdout":"› Continue the task.\n\nWorking (7s • esc to interrupt)"},
         "status --item verify-KEN-3-box-1 --harness codex":{"stdout":"running"},
@@ -5346,24 +5369,33 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "status --item KEN-8 --harness codex":{"stdout":"running"},
         "capture --item KEN-8":{"stdout":"› Continue the task.\n\n▲ Selected model is at capacity. Try again later.\n\n› Ask Codex to do anything"},
         "status --item KEN-16 --harness codex":{"stdout":"running"},
-        "capture --item KEN-16":{"stdout":"■ {\"detail\":\"Bad Request\"}\n› Ask Codex to do anything"}
+        "capture --item KEN-16":{"stdout":"■ {\"detail\":\"Bad Request\"}\n› Ask Codex to do anything"},
+        "status --item issue-44 --harness codex":{"stdout":"running"},
+        "capture --item issue-44":{"stdout":"› Continue the task.\n\nWorking (7s • esc to interrupt)"}
     }));
     world.write_fleet(&json!({
-        "issue_id": "oversee", "launch_queue": ["KEN-4", "KEN-5", "KEN-17", "KEN-18", "KEN-21", "KEN-22", "issue-43"],
+        "issue_id": "oversee", "launch_queue": ["KEN-4", "KEN-5", "KEN-17", "KEN-18", "KEN-21", "KEN-22", "issue-43", "KEN-2", "KEN-28"],
         "lanes": [
             active_with_pull, active_lane("verify-KEN-3-box-1"),
             active_lane("verify-gh-abc-42-box-1"), active_lane("KEN-8"), active_lane("KEN-16"),
+            running_github,
+            {"item":"issue-45", "status":"running", "harness":"codex", "mail_root":world.path(), "repo":"owner/repo"},
             {"item": "KEN-2", "status": "done", "launched_at": since},
             {"item": "KEN-7", "status": "parked", "parked": {"hold": true}},
             {"item": "KEN-9", "status": "done", "cycle": {"pr": 61, "repo":"dependency/repo"}},
-            {"item": "KEN-10", "status": "parked", "parked": {"pr":62, "repo":"owner/repo", "until_pr": 61, "until_repo":"dependency/repo"}},
+            {"item": "KEN-10", "status": "parked", "parked": {"until_pr": 61, "until_repo":"dependency/repo"}},
             {"item": "KEN-12", "status": "parked", "parked": {"pr": 61, "repo":"owner/repo"}},
             {"item": "KEN-13", "status": "stopped"},
-            {"item": "issue-42", "tracker": "github", "repo": "owner/repo", "status": "parked", "parked": {"ask": "owner-question"}}
+            {"item": "KEN-28", "status": "stopped"},
+            {"item": "issue-42", "tracker": "github", "repo": "owner/repo", "status": "parked", "parked": {"ask": "owner-question"}},
+            {"item": "issue-46", "tracker": "github", "repo": "owner/repo", "status": "parked", "parked": {"until_pr": 61,"until_repo":"dependency/repo"}},
+            {"item": "issue-47", "tracker": "github", "repo": "owner/repo", "status": "parked", "parked": {"until_pr": 61,"until_repo":"dependency/repo"}}
         ],
         "standing": [{"id":"hold","holds_launches":true,"end":"until lifted",
             "text":"Waiting on /private/settings.toml."}],
         "fleet_log": [
+            {"item":"CC-3","at":"2026-10-01T07:00:00Z","kind":"cycle","text":"cycle item=CC-3 commit=abcdef4"},
+            {"item":"KEN-11","at":"2026-10-01T07:00:00Z","kind":"cycle","text":"cycle item=KEN-11 commit=abcdef3"},
             {"item":"KEN-2","at":"2026-10-01T07:00:00Z","kind":"cycle","text":"cycle item=KEN-2 commit=abcdef1"},
             {"item":"KEN-2","at":"2026-10-01T08:00:00Z","kind":"cycle","text":"cycle item=KEN-2 commit=abcdef2"}
         ]
@@ -5440,8 +5472,11 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     );
     let mut outside_window = issue("KEN-21", "> **Story:** Readers can search past answers.");
     outside_window["inverseRelations"] = json!({"nodes":[{"type":"blocks","issue":prerequisite}]});
-    world.plant("linear.json", &json!({"issues list": {"body": created}, "issues bulk-get": {"body": {
-        "refs": {"OLD-1": "KEN-1", "KEN-2":"KEN-2","KEN-3":"KEN-3","KEN-5":"KEN-5","KEN-6":"KEN-6","KEN-7":"KEN-7","KEN-8":"KEN-8","KEN-9":"KEN-9","KEN-10":"KEN-10","KEN-11":"KEN-11","KEN-12":"KEN-12","KEN-13":"KEN-13","KEN-16":"KEN-16","KEN-17":"KEN-17","KEN-21":"KEN-21","KEN-23":"KEN-23","KEN-24":"KEN-24","KEN-25":"KEN-25","KEN-26":"KEN-26"},
+    world.plant("linear.json", &json!({"issues list": {"body": created},
+    "issues get": {"body": {"id":"CC-3", "state_type":"started", "launch_policy":{"verifying":true},
+        "description":"## Done when\n- [x] Branch work\n  Evidence: merged\n- [ ] Post-merge: Check the published feed; Where: feed; Why after merge: needs deployment; Trigger: merge; Deadline: +24h"}},
+    "issues bulk-get": {"body": {
+        "refs": {"OLD-1": "KEN-1", "KEN-2":"KEN-2","KEN-3":"KEN-3","KEN-5":"KEN-5","KEN-6":"KEN-6","KEN-7":"KEN-7","KEN-8":"KEN-8","KEN-9":"KEN-9","KEN-10":"KEN-10","KEN-11":"KEN-11","KEN-12":"KEN-12","KEN-13":"KEN-13","KEN-16":"KEN-16","KEN-17":"KEN-17","KEN-21":"KEN-21","KEN-23":"KEN-23","KEN-24":"KEN-24","KEN-25":"KEN-25","KEN-26":"KEN-26","KEN-27":"KEN-27"},
         "issues": {"nodes": [
             issue("KEN-1", "**Brad, what you do:** Answer on this item.\n\n> **Story:** Icons were fuzzy. After this\n> change the icons look sharp at every screen scale."),
             issue("KEN-2", "> **Story:** Readers can find their saved reports. Only a checklist and handoffs remain."),
@@ -5458,7 +5493,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
             issue("KEN-16", "> **Story:** Messages appear in order."),
             issue("KEN-17", "> **Story:** The app restores the last view."),
             outside_window,
-            issue("KEN-23", ""), issue("KEN-24", ""), issue("KEN-25", ""), issue("KEN-26", "")
+            issue("KEN-23", ""), issue("KEN-24", ""), issue("KEN-25", ""), issue("KEN-26", ""), issue("KEN-27", "")
         ]}
     }}}));
     world.plant("gh.json", &json!({
@@ -5466,10 +5501,20 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         (report_closed_page("dependency/repo", 1)): {"body": []},
         "graphql": {"body": {"data": {"repository(owner:\"owner\", name:\"repo\")": {"issue(number:42)": {
             "url": "https://github.com/owner/repo/issues/42",
-            "body": "> **Story:** The app keeps a user's saved choices."
+            "body": "> **Story:** The app keeps a user's saved choices.", "labels(first:100)": null
         }, "issue(number:43)": {
             "url": "https://github.com/owner/repo/issues/43",
-            "body": "> **Story:** Readers can export their saved choices."
+            "body": "> **Story:** Readers can export their saved choices.", "labels(first:100)": null
+        }, "issue(number:44)": {
+            "url": "https://github.com/owner/repo/issues/44",
+            "body": "> **Story:** Readers can reorder saved choices.", "labels(first:100)": null
+        }, "issue(number:45)": null, "issue(number:46)": {
+            "url": "https://github.com/owner/repo/issues/46",
+            "body": "> **Story:** Readers can group their saved choices.",
+            "labels(first:100)": {"nodes": [{"name": "blocked"}], "pageInfo": {"hasNextPage": false}}
+        }, "issue(number:47)": {
+            "url": "https://github.com/owner/repo/issues/47",
+            "body": "> **Story:** Readers can archive their saved choices.", "labels(first:100)": null
         }}}}}
     }));
     let plain = report::render(&ctx, now).unwrap();
@@ -5524,31 +5569,43 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     );
     check_line(
         verifying,
-        "Questions look the same in Slack and in Jarvis _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started”)_",
+        "Questions look the same in Slack and in Jarvis _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” and the change has been integrated and final checks are pending)_",
     );
     check_line(
         progress,
-        "Readers can find their saved settings _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started”)_",
+        "Readers can find their saved settings _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” and waiting for a worker slot to open)_",
     );
     check_line(
         progress,
-        "The expected benefit is unavailable _(waiting to start)_",
+        "The expected benefit is unavailable _(waiting for a worker slot to open)_",
     );
     check_line(
         progress,
-        "People can reuse saved filters _(waiting to start)_",
+        "People can reuse saved filters _(waiting for a worker slot to open)_",
     );
-    assert!(!blocked.contains("KEN-18"), "{blocked}");
+    for id in ["KEN-2", "KEN-28"] {
+        assert!(progress.lines().any(|line| line.contains(id) && line.contains("waiting for a worker slot to open")), "{progress}");
+    }
     for (id, benefit) in [
         (
             "KEN-23",
             "Readers can reopen their work _(the final checklist needs correction",
         ),
-        ("KEN-24", "the value reaches tmux through no command line"),
-        ("KEN-25", "The old items can close"),
+        (
+            "KEN-24",
+            "The credential value reaches tmux through no command line",
+        ),
+        (
+            "KEN-25",
+            "The readings are taken after the rebuild lands, so their old items can close",
+        ),
         (
             "KEN-26",
             "The Story is too technical to give a plain outcome",
+        ),
+        (
+            "KEN-27",
+            "kendex-web's settings carry only the values that differ from today's package defaults",
         ),
     ] {
         check_line(
@@ -5557,20 +5614,31 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         );
     }
     for text in [
-        "Readers can save search results _(the issue was marked blocked and the reason is unavailable)_",
-        "[KEN-21](https://linear.app/test/issue/KEN-21) Readers can search past answers _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started”)_",
-        "[issue-43](https://github.com/owner/repo/issues/43) Readers can export their saved choices _(whether the work can start could not be read)_",
+        "Readers can save search results _(the issue was marked blocked and the reason is unavailable and waiting for a worker slot to open)_",
+        "[KEN-21](https://linear.app/test/issue/KEN-21) Readers can search past answers _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” and waiting for a worker slot to open)_",
+        "[issue-43](https://github.com/owner/repo/issues/43) Readers can export their saved choices _(waiting for a worker slot to open)_",
+        "Readers can group their saved choices _(the issue was marked blocked and the reason is unavailable)_",
+        "Readers can archive their saved choices _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” to be integrated and the current tracker hold could not be checked)_",
         "The app keeps a user's saved choices _(waiting for the owner's answer before work can continue)_",
         "Saved choices persist _(on hold until the overseer restarts the work)_",
         "Sign-in stays active _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” to be integrated)_",
         "Readers can open their subscriptions _(paused because closing the finished work failed)_",
-        "The app restores the last view _(last seen waiting for shared files and the current wait is unknown)_",
+        "The app restores the last view _(waiting for a worker slot to open)_",
         "Readers can see recent activity _(paused because the provider has no capacity)_",
         "Messages appear in order _(paused because the provider did not complete the request)_",
     ] {
         check_line(progress, text);
         check_line(blocked, text);
     }
+    check_line(
+        progress,
+        "[issue-44](https://github.com/owner/repo/issues/44) Readers can reorder saved choices _(whether another change is blocking the work could not be read)_",
+    );
+    assert!(!blocked.contains("issue-44"), "{blocked}");
+    check_line(
+        blocked,
+        "issue-45 The issue details could not be read _(whether work is blocked is unavailable)_",
+    );
     for item_section in [progress, blocked] {
         check_line(
             item_section,
@@ -5588,6 +5656,12 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "New work is on hold and a plain reason is unavailable.",
     );
     let completed = section(&plain, "Completed");
+    assert!(!completed.contains("KEN-11"), "{completed}");
+    assert!(!completed.contains("CC-3"), "{completed}");
+    check_line(
+        verifying,
+        "CC-3 The issue details could not be read _(the change has been integrated and final checks are pending)_",
+    );
     check_line(
         completed,
         "Readers can find their saved reports _(the change has been integrated)_",
@@ -5637,7 +5711,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     assert_eq!(
         batches,
         [
-            "issues bulk-get KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-3 KEN-5 KEN-6 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
+            "issues bulk-get CC-3 KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-27 KEN-3 KEN-5 KEN-6 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
         ]
     );
 
@@ -5697,9 +5771,113 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         unread.contains("A notice gives readers the date of the next update"),
         "{unread}"
     );
+    ctx.shared
+        .lock()
+        .unwrap()
+        .tracker
+        .as_mut()
+        .unwrap()
+        .open
+        .insert("KEN-10".to_owned(), OpenHold::Label);
     ctx.settings.reads.tracker_cli = world.path().join("missing-tracker");
     let no_parser = report::render(&ctx, now).unwrap();
     assert!(no_parser.contains("A notice gives readers the date of the next update _(the final checklist could not be read)_"), "{no_parser}");
+    check_line(
+        section(&no_parser, "Blocked"),
+        "KEN-10 The issue details could not be read _(the issue was marked blocked and the reason is unavailable)_",
+    );
+    check_line(
+        &no_parser,
+        "Questions look the same in Slack and in Jarvis _(waiting for a change it depends on and the final checklist could not be read)_",
+    );
+    assert!(
+        !section(&no_parser, "Completed").contains("KEN-11"),
+        "{no_parser}"
+    );
+    ctx.shared = Default::default();
+    ctx.settings.linear_team = Some("KEN".to_owned());
+    let no_inventory = report::render(&ctx, now).unwrap();
+    let completed = section(&no_inventory, "Completed");
+    assert!(!completed.contains("KEN-11"), "{completed}");
+    check_line(
+        completed,
+        "The list of completed Linear items could not be checked.",
+    );
+}
+
+#[test]
+fn report_uses_live_admission_for_queued_waits() {
+    if !isolated_row("report_uses_live_admission_for_queued_waits") {
+        return;
+    }
+    let world = World::new();
+    let mut ctx = world.report_context();
+    let packages = world.path().join(".agents/skills");
+    std::fs::create_dir_all(&packages).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../github")
+            .canonicalize()
+            .unwrap(),
+        packages.join("github"),
+    )
+    .unwrap();
+    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "off");
+    ctx.shared = shared_with(Vec::new());
+    ctx.shared
+        .lock()
+        .unwrap()
+        .tracker
+        .as_mut()
+        .unwrap()
+        .open
+        .insert("KEN-2".to_owned(), tracker::OpenHold::Relation);
+    world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": ["KEN-1", "KEN-2", "KEN-8"]}));
+    let tracker = world.path().join("queue-linear");
+    write_executable(
+        &tracker,
+        r#"#!/bin/bash
+here="$(dirname "$0")"
+case "$*" in
+  'issues get KEN-1 '*)
+    printf '%s\n' '{"id":"KEN-1","state":"Todo","state_type":"unstarted","parent_id":"KEN-3","blocked_by_launch":[],"launch_policy":{"blocked_label":"blocked","verifying":false}}' ;;
+  'issues get KEN-3 '*)
+    printf '%s\n' '{"id":"KEN-3","parent_id":"","blocked_by_launch":["KEN-4"]}' ;;
+  'issues get KEN-2 '*) echo "tracker unavailable" >&2; exit 1 ;;
+  'issues get KEN-8 '*)
+    printf '%s\n' '{"id":"KEN-8","state":"Done","state_type":"completed","blocked_by_launch":[]}' ;;
+  *) exec "$here/linear" "$@" ;;
+esac
+"#,
+    );
+    ctx.settings.reads.tracker_cli = tracker;
+    world.plant(
+        "linear.json",
+        &json!({
+            "teams get":{"body":{"key":"KEN"}},
+            "issues list":{"body":[]},
+            "issues bulk-get":{"body":{"issues":{"nodes":[{
+                "identifier":"KEN-4", "state":{"type":"unstarted"},
+                "description":"> **Story:** Readers keep their saved filters."
+            }]}}}
+        }),
+    );
+    world.plant(
+        "gh.json",
+        &json!({(report_closed_page("owner/repo", 1)): {"body": []}}),
+    );
+    let body = report::render(&ctx, epoch("2026-10-01T14:00:00Z")).unwrap();
+    for section in [section(&body, "In progress"), section(&body, "Blocked")] {
+        assert!(section.contains("KEN-1 The issue details could not be read _(waiting for the change that delivers “Readers keep their saved filters”)_"), "{section}");
+        assert!(section.contains("KEN-2 The issue details could not be read _(waiting for a change it depends on and whether the work can start could not be read)_"), "{section}");
+    }
+    assert!(section(&body, "In progress").contains("KEN-8 The issue details could not be read _(the issue has ended and can no longer start)_"), "{body}");
+    assert!(!section(&body, "Blocked").contains("KEN-8"), "{body}");
+    ctx.settings.lane_cap = world
+        .settings_with(&[("ORCH_OVERSEER_LANES".to_owned(), "invalid".to_owned())])
+        .lane_cap;
+    let unread = report::render(&ctx, epoch("2026-10-01T14:00:00Z")).unwrap();
+    assert!(section(&unread, "Blocked").contains("KEN-2 The issue details could not be read _(waiting for a change it depends on and the current queue admission could not be read)_"), "{unread}");
 }
 
 /// Blocked reads none only when every active lane's status was judged and
@@ -6562,6 +6740,267 @@ fn report_completed_reads_the_lanes_own_repository() {
         !completed.contains("None recorded in the window"),
         "{completed}"
     );
+}
+
+#[test]
+fn report_keeps_github_final_checks_outside_completed() {
+    if !isolated_row("report_keeps_github_final_checks_outside_completed") {
+        return;
+    }
+    let world = World::new();
+    let mut ctx = world.report_context();
+    let now = epoch("2026-10-01T14:00:00Z");
+    ctx.shared = shared_with(Vec::new());
+    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "off");
+    world.write_fleet(&json!({"issue_id":"oversee","lanes":[
+        {"item":"issue-7", "tracker":"github", "status":"done", "repo":"other/repo",
+         "launched_at":"2026-10-01T06:00:00Z"},
+        {"item":"issue-8", "tracker":"github", "status":"done", "repo":"other/repo",
+         "launched_at":"2026-10-01T06:00:00Z"}
+    ]}));
+    let pulls: Vec<_> = [7, 8].into_iter().map(|number| json!({
+        "number":number,"state":"closed","title":"Merged work","body":"",
+        "merged_at":"2026-10-01T07:00:00Z","merge_commit_sha":null,"author_association":"NONE",
+        "base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,
+        "head":{"sha":"0000000000000000000000000000000000000000","ref":format!("issue-{number}"),
+            "repo":{"full_name":"other/repo","owner":{"login":"other","type":"User"}}}
+    })).collect();
+    let checklist = "> **Story:** Readers can export their reports.\n\n## Done when\n- [ ] Branch work lands\n- [ ] Post-merge: Read release; Where: feed; Why after merge: publish; Trigger: release other/repo v*; Deadline: +24h\n";
+    let inventory = "repos/other/repo/issues?state=open&per_page=100&page=1";
+    let mut newer = json!({"number":7,"state":"open","created_at":"2026-10-01T06:00:00Z",
+        "author_association":"OWNER","user":null,"body":checklist});
+    let mut github = json!({
+        (report_closed_page("owner/repo", 1)): {"body":[]},
+        (report_closed_page("other/repo", 1)): {"body":pulls},
+        "repos/owner/repo/issues?state=open&per_page=100&page=1": {"exit":1,"stderr":"upstream verification unavailable"},
+        (inventory): {"body":[newer]},
+        "graphql": {"body":{"data":{"repository(owner:\"other\", name:\"repo\")": {
+            "issue(number:7)":{"url":"https://github.com/other/repo/issues/7","labels(first:100)":null,
+            "body":checklist},
+            "issue(number:8)":{"url":"https://github.com/other/repo/issues/8","labels(first:100)":null,
+            "body":"> **Story:** Readers keep their filters.\n\n## Done when\n- [ ] Branch work lands\n"}
+        }}}}
+    });
+    world.plant("gh.json", &github);
+    let waiting = |body: &str| {
+        body.split_once("\nPost-merge items waiting:")
+            .unwrap()
+            .1
+            .split_once("\nActive workers:")
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    let body = report::render(&ctx, now).unwrap();
+    let pending =
+        "[issue-7](https://github.com/other/repo/issues/7) Readers can export their reports";
+    assert!(
+        waiting(&body).contains(&format!(
+            "{pending} _(the final checks follow the release)_"
+        )),
+        "{body}"
+    );
+    let completed = section(&body, "Completed");
+    assert!(!completed.contains("issue-7"), "{completed}");
+    assert!(
+        completed.contains(
+            "[issue-8](https://github.com/other/repo/issues/8) Readers keep their filters"
+        ),
+        "{completed}"
+    );
+    let later = report::render(&ctx, now + 7 * 24 * 60 * 60).unwrap();
+    assert!(
+        waiting(&later).contains(&format!(
+            "{pending} _(the final checks follow the release)_"
+        )),
+        "{later}"
+    );
+    assert!(!section(&later, "Completed").contains("issue-7"), "{later}");
+    assert!(
+        waiting(&later).contains("Some GitHub final checks could not be read."),
+        "{later}"
+    );
+
+    let mut partial = github.clone();
+    let first_page = report_closed_page("other/repo", 1);
+    let mut covered = pulls[0].clone();
+    covered["updated_at"] = json!("2026-10-01T10:00:00Z");
+    let mut visible = vec![covered.clone()];
+    for number in 100..199 {
+        covered["number"] = json!(number);
+        covered["head"]["ref"] = json!("unrelated");
+        covered["merged_at"] = json!("2026-10-01T03:00:00Z");
+        covered["updated_at"] = json!("2026-10-01T04:00:00Z");
+        visible.push(covered.clone());
+    }
+    partial[&first_page] = json!({"body":visible});
+    let older_page = report_closed_page("other/repo", 2);
+    partial[&older_page] = json!({"exit":1,"stderr":"gh: HTTP 502"});
+    let mut older = newer.clone();
+    older["number"] = json!(9);
+    older["created_at"] = json!("2026-10-01T02:00:00Z");
+    partial[inventory] = json!({"body":[newer, older]});
+    partial["graphql"]["body"]["data"]["repository(owner:\"other\", name:\"repo\")"]["issue(number:9)"] =
+        Value::Null;
+    world.plant("gh.json", &partial);
+    let partial = report::render(&ctx, now + 7 * 24 * 60 * 60).unwrap();
+
+    let mut clear = github.clone();
+    newer["body"] = json!(
+        checklist
+            .replace(
+                "[ ] Branch work lands",
+                "[x] Branch work lands\n  Evidence: the change landed"
+            )
+            .replace("[ ] Post-merge:", "[x] Post-merge:")
+            + "  Evidence: release v1.0 contains the change\n"
+    );
+    clear[inventory] = json!({"body":[newer]});
+    world.plant("gh.json", &clear);
+    let clear = report::render(&ctx, now).unwrap();
+    let partial_wait = waiting(&partial);
+    let after_clear = waiting(&clear);
+    let expected = [
+        ("proved newer wait", partial_wait.contains(&format!("{pending} _(the final checks follow the release)_"))),
+        ("older item unread", partial_wait.contains("issue-9 The issue details could not be read _(the final checklist could not be read)_")),
+        ("checked item no longer waiting", !after_clear.contains("issue-7")),
+        ("checked item counted zero", after_clear.starts_with(" 0.\n")),
+        ("checked item completed", section(&clear, "Completed").contains(&format!("{pending} _(the change has been integrated)_"))),
+    ];
+    let missing: Vec<_> = expected
+        .into_iter()
+        .filter_map(|(name, ok)| (!ok).then_some(name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{missing:?}\nPartial history:\n{partial}\nClear checklist:\n{clear}"
+    );
+    world.plant("gh.json", &github);
+
+    ctx.settings.reads.tracker_cli = world.path().join("missing-tracker");
+    let unread = report::render(&ctx, now).unwrap();
+    assert!(
+        waiting(&unread).contains(&format!(
+            "{pending} _(the final checklist could not be read)_"
+        )),
+        "{unread}"
+    );
+    assert!(
+        !section(&unread, "Completed").contains("issue-7"),
+        "{unread}"
+    );
+    assert!(
+        section(&unread, "Completed").contains("issue-8"),
+        "{unread}"
+    );
+
+    ctx.settings.reads.tracker_cli = world.path().join("linear");
+    github[inventory]["body"][0]["body"] =
+        json!(checklist.replace("release other/repo", "release foreign/repo"));
+    world.plant("gh.json", &github);
+    let invalid = report::render(&ctx, now).unwrap();
+    assert!(
+        waiting(&invalid).contains(&format!(
+            "{pending} _(the final checklist needs correction before it can be checked)_"
+        )),
+        "{invalid}"
+    );
+    assert!(
+        !section(&invalid, "Completed").contains("issue-7"),
+        "{invalid}"
+    );
+}
+
+#[test]
+fn report_places_done_linear_items_from_the_checklist() {
+    if !isolated_row("report_places_done_linear_items_from_the_checklist") {
+        return;
+    }
+    let world = World::new();
+    let mut ctx = world.report_context();
+    ctx.shared = shared_with(Vec::new());
+    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "off");
+    let since = "2026-10-01T06:00:00Z";
+    let merged = "2026-10-01T07:00:00Z";
+    let now = epoch("2026-10-01T14:00:00Z");
+    let items = ["KEN-7", "CC-8"];
+    let lanes: Vec<_> = items.iter().map(|id| json!({
+        "item": id, "tracker": "linear", "status": "done", "repo": "owner/repo", "launched_at": since,
+    })).collect();
+    let pulls: Vec<_> = items.iter().enumerate().map(|(index, id)| json!({
+        "number": index + 1, "state":"closed", "title":"Merged work", "body":"",
+        "merged_at": merged,"merge_commit_sha":null,"author_association":"NONE",
+        "base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,
+        "head":{"sha":"0000000000000000000000000000000000000000","ref":id.to_ascii_lowercase(),
+            "repo":{"full_name":"owner/repo","owner":{"login":"owner","type":"User"}}}
+    })).collect();
+    world.write_fleet(&json!({"issue_id":"oversee","lanes":lanes}));
+    world.plant(
+        "gh.json",
+        &json!({
+            (report_closed_page("owner/repo", 1)): {"body":pulls},
+            "repos/owner/repo/issues?state=open&per_page=100&page=1": {"body":[]},
+        }),
+    );
+    let parser_unread = world.path().join("unread-checklist");
+    write_executable(
+        &parser_unread,
+        r#"#!/bin/bash
+if [ "$1" = done-when ]; then echo 'checklist parser unavailable' >&2; exit 1; fi
+exec "$(dirname "$0")/linear" "$@"
+"#,
+    );
+    let pending = "## Done when\n- [x] Branch work\n  Evidence: merged\n- [ ] Post-merge: Read release; Where: feed; Why after merge: publish; Trigger: release owner/repo v*; Deadline: +24h\n";
+    let clear = pending.replace("[ ] Post-merge:", "[x] Post-merge:")
+        + "  Evidence: release v1.0 contains the change\n";
+    let mut failures = Vec::new();
+    for (label, contents, parser, wait) in [
+        (
+            "pending",
+            pending,
+            world.path().join("linear"),
+            Some("the final checks follow the release"),
+        ),
+        ("clear", &clear, world.path().join("linear"), None),
+        (
+            "unread",
+            pending,
+            parser_unread,
+            Some("the final checklist could not be read"),
+        ),
+    ] {
+        world.plant(
+            "linear.json",
+            &json!({
+                "issues list":{"body":[]},
+                "issues bulk-get":{"body":{"issues":{"nodes":[{
+                    "identifier":"KEN-7", "state":{"type":"completed"}, "description":contents,
+                }]}}},
+                "issues get":{"body":{"id":"CC-8", "state_type":"completed",
+                    "launch_policy":{"verifying":false}, "description":contents}},
+            }),
+        );
+        ctx.settings.reads.tracker_cli = parser;
+        let body = report::render(&ctx, now).unwrap();
+        let waiting = body
+            .split_once("\nPost-merge items waiting:")
+            .unwrap()
+            .1
+            .split_once("\nActive workers:")
+            .unwrap()
+            .0;
+        let completed = section(&body, "Completed");
+        for id in items {
+            let line = waiting.lines().find(|line| line.contains(id));
+            if completed.contains(id) != wait.is_none()
+                || line.is_some() != wait.is_some()
+                || wait.is_some_and(|reason| !line.is_some_and(|line| line.contains(reason)))
+            {
+                failures.push(format!("{label} {id}\n{waiting}\n{completed}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

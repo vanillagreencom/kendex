@@ -337,6 +337,28 @@ pub(super) enum Answered<T> {
     Quota(Quota),
 }
 
+pub(super) enum ReportVerification {
+    Clear,
+    Checklist(String),
+    ReadIssue,
+}
+
+impl ReportVerification {
+    fn of(state_type: &str, verifying: bool, body: Option<&str>) -> Option<Self> {
+        if dropped(state_type) {
+            return Some(Self::Clear);
+        }
+        // The merge integration can move an issue to Done before the
+        // owner has settled its final checks.
+        if state_type == "completed" || verifying {
+            return Some(body.map_or(Self::ReadIssue, |description| {
+                Self::Checklist(description.to_owned())
+            }));
+        }
+        None
+    }
+}
+
 macro_rules! quota {
     ($answered:expr) => {
         match $answered {
@@ -364,6 +386,42 @@ impl Linear<'_> {
             cli: &settings.reads.tracker_cli,
         }
         .json("report-issues", &args)
+    }
+
+    /// The safe item read applies the workflow roles of the item's own team.
+    pub(super) fn report_verification(
+        settings: &Settings,
+        id: &str,
+    ) -> Result<Answered<ReportVerification>> {
+        #[derive(Deserialize)]
+        struct Policy {
+            verifying: bool,
+        }
+        #[derive(Deserialize)]
+        struct Item {
+            id: String,
+            state_type: String,
+            description: String,
+            launch_policy: Policy,
+        }
+        let linear = Linear {
+            cli: &settings.reads.tracker_cli,
+        };
+        let item: Item = quota!(linear.json(
+            "report-verification",
+            &["issues", "get", id, "--format=safe"]
+        )?);
+        if !item.id.eq_ignore_ascii_case(id) || item.state_type.is_empty() {
+            return Err(invalid("report-verification", "item", id));
+        }
+        Ok(Answered::Value(
+            ReportVerification::of(
+                &item.state_type,
+                item.launch_policy.verifying,
+                Some(&item.description),
+            )
+            .unwrap_or(ReportVerification::Clear),
+        ))
     }
     pub(super) fn comment_bodies(cli: &Path, item: &str) -> Result<Answered<Vec<String>>> {
         #[derive(Deserialize)]
@@ -574,6 +632,15 @@ struct BulkRelation {
 }
 
 impl BulkNode {
+    pub(super) fn report_verification(&self) -> Option<ReportVerification> {
+        let body = match &self.description {
+            Nullable::Present(body) => Some(body.as_str()),
+            Nullable::Null => Some(""),
+            Nullable::Absent => None,
+        };
+        ReportVerification::of(&self.state.kind, false, body)
+    }
+
     pub(super) fn open_report_blockers(&self) -> Option<Vec<BulkNode>> {
         let blockers: BulkBlockers = serde_json::from_value(self.blockers.clone()?).ok()?;
         blockers

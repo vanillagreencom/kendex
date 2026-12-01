@@ -832,6 +832,11 @@ fn eligibility(item: &ItemRead) -> std::result::Result<(), &'static str> {
     container_cause(item.in_pr_bundle, item.children > 0, &item.labels)
 }
 
+/// The GitHub label both admission and the owner report recognize as a hold.
+pub(crate) fn is_github_blocked_label(label: &str) -> bool {
+    label == "blocked"
+}
+
 /// The queue's live tracker eligibility, shared by its first-launch and
 /// relaunch reads. Full requests retain their callers' selection contract.
 fn queued_eligibility(
@@ -914,7 +919,7 @@ fn queued_eligibility(
         }
         Some(TrackerState::Github(state)) if state == "OPEN" => labels
             .iter()
-            .any(|label| label == "blocked")
+            .any(|label| is_github_blocked_label(label))
             .then_some("selection-blocked"),
         _ => return Err(unread("item", "tracker-state-unread".to_owned())),
     };

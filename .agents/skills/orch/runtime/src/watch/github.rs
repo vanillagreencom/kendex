@@ -860,7 +860,7 @@ impl ClosedPages {
 /// One paged closed list per repository per pass. An older floor can
 /// extend a proved prefix. A stopped read retains its pages and cause.
 #[derive(Default)]
-struct ClosedPulls(BTreeMap<String, ClosedPages>);
+pub(super) struct ClosedPulls(BTreeMap<String, ClosedPages>);
 
 impl ClosedPulls {
     fn get(&mut self, gh: &Gh, repo: &str, floor: Option<u64>) -> Result<&mut ClosedPages> {
@@ -955,13 +955,16 @@ impl OpenPulls {
 }
 
 fn note_merge_failure(produced: &mut Produced, cause: &Error) {
-    let cause = cause.to_string();
+    note_merge_failure_text(produced, &cause.to_string());
+}
+
+fn note_merge_failure_text(produced: &mut Produced, cause: &str) {
     let failed = produced.failed.get_or_insert_default();
     if !failed.lines().any(|line| line == cause) {
         if !failed.is_empty() {
             failed.push('\n');
         }
-        failed.push_str(&cause);
+        failed.push_str(cause);
     }
 }
 
@@ -978,13 +981,14 @@ pub(crate) fn landings(
     repos: &[String],
     items: &[Landing],
 ) -> Result<BTreeMap<String, Vec<String>>> {
-    Ok(indexed_landings(gh, repos, items, &mut ClosedPulls::default(), None)?.hits)
+    Ok(indexed_landings(gh, repos, items, &mut ClosedPulls::default(), true)?.hits)
 }
 
 #[derive(Default)]
 struct LandingRead {
     hits: BTreeMap<String, Vec<String>>,
-    unread: BTreeSet<String>,
+    unread: BTreeMap<String, String>,
+    failures: Vec<String>,
 }
 
 impl LandingRead {
@@ -995,6 +999,12 @@ impl LandingRead {
             hits.push(key);
         }
     }
+
+    fn note_failures(&self, produced: &mut Produced) {
+        for cause in &self.failures {
+            note_merge_failure_text(produced, cause);
+        }
+    }
 }
 
 fn indexed_landings(
@@ -1002,7 +1012,7 @@ fn indexed_landings(
     repos: &[String],
     items: &[Landing],
     closed: &mut ClosedPulls,
-    mut partial: Option<&mut Produced>,
+    require_complete: bool,
 ) -> Result<LandingRead> {
     let mut out = LandingRead::default();
     let unrecorded: Vec<_> = items
@@ -1015,19 +1025,22 @@ fn indexed_landings(
             let owner = repo.split('/').next().unwrap_or(repo);
             let pages = closed.get(gh, repo, floor)?;
             if !pages.covers(floor) {
-                if let Some(produced) = partial.as_deref_mut() {
-                    note_merge_failure(
-                        produced,
-                        pages.failure.as_ref().expect("uncovered read has a cause"),
-                    );
-                    for (landing, _) in &unrecorded {
-                        if !pages.covers(landing.floor) {
-                            out.unread.insert(landing.item.to_owned());
-                        }
-                    }
-                } else {
+                if require_complete {
                     return Err(pages.failure.take().expect("uncovered read has a cause"));
                 }
+                let cause = pages
+                    .failure
+                    .as_ref()
+                    .expect("uncovered read has a cause")
+                    .to_string();
+                for (landing, _) in &unrecorded {
+                    if !pages.covers(landing.floor) {
+                        out.unread
+                            .entry(landing.item.to_owned())
+                            .or_insert_with(|| cause.clone());
+                    }
+                }
+                out.failures.push(cause);
             }
             for (landing, key) in &unrecorded {
                 for pull in &pages.pulls {
@@ -1073,15 +1086,14 @@ fn indexed_landings(
                     }
                 }
                 Err(error) => {
-                    if let Some(produced) = partial
-                        .as_deref_mut()
-                        .filter(|_| sign_in_cause(&error).is_none())
-                    {
-                        note_merge_failure(produced, &error);
-                        out.unread.insert(landing.item.to_owned());
-                    } else {
+                    if require_complete || sign_in_cause(&error).is_some() {
                         return Err(error);
                     }
+                    let cause = error.to_string();
+                    out.unread
+                        .entry(landing.item.to_owned())
+                        .or_insert_with(|| cause.clone());
+                    out.failures.push(cause);
                 }
             }
         }
@@ -1346,7 +1358,13 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
         tick.baseline,
         &mut read.produced,
     )?;
-    issue_items(&gh, &audits, tick.baseline, &mut read)?;
+    issue_items(
+        &gh,
+        &audits,
+        &mut read.inventory,
+        &mut read.closed,
+        Some((tick.baseline, &mut read.produced)),
+    )?;
     ctx.shared.lock().unwrap_or_else(|p| p.into_inner()).github = Some(read.inventory);
     Ok(read.produced)
 }
@@ -1927,9 +1945,10 @@ fn merged(
                 .and_then(recorded),
         })
         .collect();
-    let landed = indexed_landings(gh, repos, &uncarried, closed, Some(produced))?;
+    let landed = indexed_landings(gh, repos, &uncarried, closed, false)?;
+    landed.note_failures(produced);
     inventory.merged.extend(landed.hits);
-    inventory.merge_unread.extend(landed.unread);
+    inventory.merge_unread.extend(landed.unread.into_keys());
     // The rows pruned to the items carried and the refresh row.
     for identity in baseline.identities(MERGED_ROW) {
         if !carried.contains(identity.as_str()) && identity != REFRESH_ITEM {
@@ -1954,6 +1973,37 @@ fn merged(
 /// `done_when_parse`).
 const POST_MERGE: &str = "Post-merge:";
 
+pub(super) fn has_post_merge_box(body: &str) -> bool {
+    body.contains(POST_MERGE)
+}
+
+/// The report reads the same candidates without a watch event or change sink.
+#[derive(Default)]
+pub(super) struct VerificationRead {
+    pub items: Vec<IssueItem>,
+    pub unread: BTreeMap<String, String>,
+    pub refused: BTreeMap<String, Error>,
+}
+
+pub(super) fn report_verifying(
+    gh: &Gh,
+    repos: &[String],
+    closed: &mut ClosedPulls,
+) -> VerificationRead {
+    let mut inventory = Inventory::default();
+    let mut read = VerificationRead::default();
+    for repo in repos {
+        match issue_items(gh, std::slice::from_ref(repo), &mut inventory, closed, None) {
+            Ok(unread) => read.unread.extend(unread),
+            Err(error) => {
+                read.refused.insert(repo.clone(), error);
+            }
+        }
+    }
+    read.items = inventory.verifying;
+    read
+}
+
 /// Baseline row kind of each GitHub item an outside author wrote, reported
 /// once while it stays open ([`issue_items`]).
 pub const UNJUDGED_ROW: &str = "verifying-unjudged";
@@ -1969,15 +2019,16 @@ pub const UNJUDGED_ROW: &str = "verifying-unjudged";
 /// reported once, `verifying-unjudged`, for the overseer to read by hand.
 /// The body text only narrows the issues the box parser reads: it is in
 /// every box, and the parser judges what it opens.
-fn issue_items(gh: &Gh, repos: &[String], baseline: &Baseline, read: &mut Read) -> Result<()> {
-    let Read {
-        produced,
-        inventory,
-        closed,
-        ..
-    } = read;
+fn issue_items(
+    gh: &Gh,
+    repos: &[String],
+    inventory: &mut Inventory,
+    closed: &mut ClosedPulls,
+    mut watch: Option<(&Baseline, &mut Produced)>,
+) -> Result<BTreeMap<String, String>> {
     let mut verdicts = BTreeMap::new();
     let mut unjudged = BTreeSet::new();
+    let mut unread = BTreeMap::new();
     for repo in repos {
         let path = format!("repos/{repo}/issues?state=open");
         let Some(issues) = gh.list::<IssueText>("verifying-issues", &path)? else {
@@ -1993,7 +2044,7 @@ fn issue_items(gh: &Gh, repos: &[String], baseline: &Baseline, read: &mut Read) 
         let mut open: Vec<(String, bool, IssueText)> = Vec::new();
         for issue in issues {
             if issue.pull_request.present().is_some()
-                || !matches!(&issue.body, Nullable::Present(body) if body.contains(POST_MERGE))
+                || !matches!(&issue.body, Nullable::Present(body) if has_post_merge_box(body))
             {
                 continue;
             }
@@ -2014,30 +2065,31 @@ fn issue_items(gh: &Gh, repos: &[String], baseline: &Baseline, read: &mut Read) 
                 recorded: None,
             })
             .collect();
-        let mut landed = indexed_landings(
-            gh,
-            std::slice::from_ref(repo),
-            &candidates,
-            closed,
-            Some(produced),
-        )?;
+        let mut landed =
+            indexed_landings(gh, std::slice::from_ref(repo), &candidates, closed, false)?;
+        if let Some((_, produced)) = watch.as_mut() {
+            landed.note_failures(produced);
+        }
         for (key, fleet, issue) in open {
             let id = format!("{repo}#{}", issue.number);
-            let merge_unread = landed.unread.contains(&key);
-            if fleet && merge_unread {
+            let cause = landed.unread.remove(&key);
+            if fleet && let Some(cause) = &cause {
                 inventory.merge_unread.insert(id.clone());
+                unread.insert(id.clone(), cause.clone());
             }
             let (Some(merged), Nullable::Present(description)) =
                 (landed.hits.remove(&key), issue.body)
             else {
                 // Keep the standing notice when the history could not settle it.
-                if !fleet && merge_unread {
+                if !fleet && cause.is_some() {
                     unjudged.insert(id);
                 }
                 continue;
             };
             if !fleet {
-                if baseline.get(UNJUDGED_ROW, &id).is_none() {
+                if let Some((baseline, produced)) = watch.as_mut()
+                    && baseline.get(UNJUDGED_ROW, &id).is_none()
+                {
                     produced
                         .events
                         .push(Event::VerifyingUnjudged { id: id.clone() });
@@ -2065,15 +2117,17 @@ fn issue_items(gh: &Gh, repos: &[String], baseline: &Baseline, read: &mut Read) 
             });
         }
     }
-    for identity in baseline.identities(UNJUDGED_ROW) {
-        if !unjudged.contains(&identity) {
-            produced.changes.push(Change::Clear {
-                kind: UNJUDGED_ROW.to_owned(),
-                identity,
-            });
+    if let Some((baseline, produced)) = watch {
+        for identity in baseline.identities(UNJUDGED_ROW) {
+            if !unjudged.contains(&identity) {
+                produced.changes.push(Change::Clear {
+                    kind: UNJUDGED_ROW.to_owned(),
+                    identity,
+                });
+            }
         }
     }
-    Ok(())
+    Ok(unread)
 }
 
 /// The search endpoint read whole: the first page judged against the
@@ -2185,8 +2239,8 @@ pub(super) fn report_merges(
     lanes: &[Lane],
     since: u64,
     until: u64,
+    closed: &mut ClosedPulls,
 ) -> Result<Vec<Completion>> {
-    let mut closed = ClosedPulls::default();
     let mut rows = Vec::new();
     for repo in repos {
         let owner = repo.split('/').next().unwrap_or(repo);
