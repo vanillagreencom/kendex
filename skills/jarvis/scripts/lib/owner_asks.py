@@ -10,8 +10,10 @@ import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from urllib.parse import urlsplit
@@ -41,6 +43,10 @@ PAGE_BYTES = 16 * 1024
 # Home. Leave room under the relay's configured-command capture bound.
 RENDER_BYTES = 48 * 1024
 RENDER_HEADER = "kendex-owner-asks-v1\n"
+# Stderr carries the phase boundaries so stdout remains the mailbox record stream.
+READ_PHASES = {"ssh-start": "the SSH session startup", "login-shell": "sudo and the login shell",
+               "package-start": "the mailbox reader startup", "mailbox-read": "the mailbox read"}
+READ_PHASE_PREFIX = "owner-asks: phase="
 VIEWS = ("active", "snoozed")
 PAGE_READING = ("revision", "observedAt", "activeCount", "snoozedCount")
 # A first page reuses the last complete collection younger than this, so
@@ -51,6 +57,7 @@ COLLECTION_SECONDS = 60
 DONE_CLAIM = "Done claim; delegate verification is still required."
 DELIVERY_UNCONFIRMED = "Delivery is not confirmed; retry with the same request identity and text."
 PRESENTATION_HELD = "Mailbox retention is unproved. Use the manual owner-ask route."
+LOCK_REFUSAL = '{"mailbox-refusal":"lock-failed"}'
 # The caller's mailbox code over each root's data. Each registered root
 # answers one record and each distinct mailbox one read, so the caller can
 # prove the read complete. jq carries every path and payload as a JSON
@@ -64,7 +71,7 @@ PRESENTATION_HELD = "Mailbox retention is unproved. Use the manual owner-ask rou
 # Each read is three lane-mail starts whatever the mailbox's size, so the
 # mailboxes are read side by side and joined in root order; one failed read
 # fails the whole pass with that read's own status and stderr.
-MAILBOX_READS = r"""set -euo pipefail
+MAILBOX_READS = "lock_refusal=" + shlex.quote(LOCK_REFUSAL) + "\n" + r"""set -euo pipefail
 mail=$1
 shift
 . "${mail%/*}/lib/common-root.sh"
@@ -115,9 +122,24 @@ join_next() {
   local status=0
   wait "${pids[$joined]}" || status=$?
   cat -- "$work/$joined.err" >&2
-  [ "$status" = 0 ] || exit "$status"
+  if [ "$status" != 0 ]; then
+    [ ! -f "$work/$joined.refusal" ] || cat -- "$work/$joined.refusal"
+    exit "$status"
+  fi
   cat -- "$work/$joined.out"
   joined=$((joined + 1))
+}
+# Only the failed lane-mail child can supply a lock refusal. Frame it
+# separately from inherited stderr such as git tracing and SSH warnings.
+read_mail() {
+  local status=0
+  # Other programs resolve PATH from the caller's working directory.
+  (cd -- "$common" && "$BASH" "$mail" "$@") 2>"$job.read.err" || status=$?
+  [ ! -s "$job.read.err" ] || cat -- "$job.read.err" >&2
+  if [ "$status" = 2 ] && grep -q '^lane-mail: lock-failed=' "$job.read.err"; then
+    printf '%s\n' "$lock_refusal" >"$job.refusal"
+  fi
+  return "$status"
 }
 started=0
 for common in ${seen[@]+"${seen[@]}"}; do
@@ -126,14 +148,9 @@ for common in ${seen[@]+"${seen[@]}"}; do
   fi
   job="$work/$started"
   (
-    # Only lane-mail runs inside the checkout: a bare name resolved there
-    # could meet a PATH entry relative to that folder.
-    (
-      cd -- "$common"
-      "$BASH" "$mail" pending --item overseer --root "$common" --to owner >"$job.pending"
-      "$BASH" "$mail" events --item overseer --root "$common" --box to-overseer >"$job.outward"
-      "$BASH" "$mail" events --item overseer --root "$common" --box to-lane >"$job.inward"
-    )
+    read_mail pending --item overseer --root "$common" --to owner >"$job.pending"
+    read_mail events --item overseer --root "$common" --box to-overseer >"$job.outward"
+    read_mail events --item overseer --root "$common" --box to-lane >"$job.inward"
     jq -cn --arg root "$common" --rawfile pending "$job.pending" --rawfile outward "$job.outward" --rawfile inward "$job.inward" \
       '{root: $root, pending: $pending,
         answered: [$inward | split("\n") | .[1:][] | select(length > 0) | fromjson
@@ -234,9 +251,72 @@ class Unavailable(ValueError):
         self.fields = fields or {}
 
 
-def source_failure(operation, destination, error):
+def source_failure(operation, destination, error, *, mailbox_read=False):
     record = dict(watch.failure(operation, error).record, destination=destination)
+    if mailbox_read and record["key"][1:] == ["refusal", "lock-failed"]:
+        record["phase"] = "mailbox-lock-wait"
+        return Unavailable("The request could not acquire the mailbox lock at " + destination + ".", record)
+    if mailbox_read and record["key"][1] == "timeout":
+        step = READ_PHASES.get(record.get("phase"), operation)
+        return Unavailable("The request reached its deadline during " + step + " at " + destination + ".", record)
     return Unavailable("The required " + operation + " evidence at " + destination + " could not be read.", record)
+
+
+def read_marker(phase):
+    return "echo " + shlex.quote(READ_PHASE_PREFIX + phase) + " >&2"
+
+
+def read_phase(line):
+    phase = line[len(READ_PHASE_PREFIX):]
+    return phase if line.startswith(READ_PHASE_PREFIX) and phase in READ_PHASES else None
+
+
+def timed_mailbox_read(argv, data, operation, timeout):
+    start = time.monotonic()
+    phases = {"ssh-start": start}
+    stopped = threading.Event()
+    with tempfile.TemporaryFile(mode="w+") as stderr:
+        # The regular file lets the observer finish even if an SSH helper still holds stderr.
+        def observe():
+            offset = 0
+            partial = b""
+            size = None
+            while True:
+                if size is None and stopped.wait(0.01):
+                    size = os.fstat(stderr.fileno()).st_size
+                if size is not None and offset == size:
+                    return
+                count = min(65536, size - offset) if size is not None else 65536
+                chunk = os.pread(stderr.fileno(), count, offset)
+                offset += len(chunk)
+                *lines, partial = (partial + chunk).split(b"\n")
+                for line in lines:
+                    phase = read_phase(line.decode(errors="replace"))
+                    if phase is not None and "mailbox-read" not in phases:
+                        phases.setdefault(phase, time.monotonic())
+
+        with ThreadPoolExecutor(max_workers=1) as observer:
+            watching = observer.submit(observe)
+            try:
+                result = subprocess.run(argv, input=data, text=True, stdout=subprocess.PIPE, stderr=stderr,
+                                        timeout=max(0, start + timeout - time.monotonic()))
+            except subprocess.TimeoutExpired as error:
+                end = min(time.monotonic(), start + timeout)
+                stopped.set()
+                watching.result()
+                failure = watch.failure(operation, error)
+                ends = [*phases.values(), end][1:]
+                failure.record.update(phase=next(reversed(phases)), elapsed_seconds={
+                    step: round(min(finish, end) - min(begin, end), 3)
+                    for (step, begin), finish in zip(phases.items(), ends)
+                })
+                raise failure from error
+            finally:
+                stopped.set()
+            watching.result()
+        stderr.seek(0)
+        result.stderr = "\n".join(line for line in stderr.read().split("\n") if read_phase(line) is None)
+        return result
 
 
 def diagnostic(error, operation):
@@ -342,7 +422,7 @@ class Sources:
         self.closures = {}
 
     def call(self, target, root, package, script, args=(), shell_args=(), data=None, check=True,
-             files=watch.MAILBOX_FILES):
+             files=watch.MAILBOX_FILES, mailbox_read=False):
         """The command's result; DATA is its stdin, after a host's command and FILES' closure."""
         operation = package + "/" + script
         place = target.key + (":" + str(root) if root is not None else "")
@@ -352,17 +432,22 @@ class Sources:
                 if files not in self.closures:
                     self.closures[files] = watch.package_files(files)
                 closure = self.closures[files]
-                # The login shell parses only "bash -s": fish turns \\ inside
-                # single quotes into \, so a quoted command reaches bash
-                # changed. POSIX sh's INPUT FILES leaves a shell reading stdin
-                # directly after its command, so the closure after the
-                # command's line reaches the bootstrap unread by bash. With
+                # Keep the closure out of the login shell's quoting: fish
+                # turns \\ inside single quotes into \. Bash leaves the
+                # stream after the bootstrap command's line for that command. With
                 # DATA, the closure rides fd 3 inside the command and DATA
                 # follows it, the command's own stdin.
                 if data is None:
                     command, payload = watch.remote_command(closure, name, args, stdin=True, shell_args=shell_args)
-                    result = watch.run(watch.host_args(target, "bash -s"), data=command + "\n" + payload,
-                                       operation=operation, timeout=self.remaining())
+                    shell = read_marker("package-start") + " && exec bash -s" if mailbox_read else "bash -s"
+                    argv = watch.host_args(target, shell)
+                    if mailbox_read:
+                        if target.user:
+                            argv[-1] = read_marker("login-shell") + " && " + argv[-1]
+                        argv[-1] = "sh -c " + shlex.quote(argv[-1])
+                    execute = timed_mailbox_read if mailbox_read else watch.run
+                    result = execute(argv, data=command + "\n" + payload,
+                                     operation=operation, timeout=self.remaining())
                 else:
                     command, _ = watch.remote_command(closure, name, args, shell_args=shell_args)
                     result = watch.run(watch.host_args(target, "bash -s"), data=command + data,
@@ -371,10 +456,12 @@ class Sources:
                 result = watch.run([self.session.env["JARVIS_BASH"], *shell_args, watch.LIB.parents[2] / name, *args],
                                    self.session.home, data, operation=operation, timeout=self.remaining())
             if check and result.returncode:
+                if mailbox_read and result.returncode == 2 and result.stdout.rsplit("\n", 2)[-2:] == [LOCK_REFUSAL, ""]:
+                    raise watch.Failure(operation, "refusal", "lock-failed", result.stderr.strip())
                 raise watch.child_failure(operation, result)
             return result
         except (OSError, watch.Failure) as error:
-            raise source_failure(operation, place, error) from error
+            raise source_failure(operation, place, error, mailbox_read=mailbox_read) from error
 
     def remaining(self):
         remaining = self.session.deadline - time.monotonic()
@@ -407,7 +494,9 @@ class Sources:
         """Owner-ask evidence from each distinct overseer mailbox, in one call per destination."""
         if not roots:
             return []
-        result = self.call(target, None, "mailbox", "lane-mail", roots, shell_args=["-c", MAILBOX_READS, "owner-asks"])
+        script = read_marker("mailbox-read") + "\n" + MAILBOX_READS if target.host else MAILBOX_READS
+        result = self.call(target, None, "mailbox", "lane-mail", roots,
+                           shell_args=["-c", script, "owner-asks"], mailbox_read=True)
         try:
             records = [json.loads(line) for line in result.stdout.split("\n") if line]
             answers = [record for record in records if "registered" in record]
