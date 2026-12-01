@@ -167,7 +167,7 @@ The close stops a hosted lane's harness through its provider. An exited lane nee
 
 The close ends the harness, the detached turn its `wake` names and, on every mode but `keep-sandbox`, the validation runs of its local worktree. On the tracker's terminal verdict it archives and removes the item's files. It closes a hosted lane's sandbox, releases the window, releases or keeps the worktree, and moves the record. Nothing else is typed into the pane.
 
-An item with a landing recorded for the current attempt takes the provider's ordinary close when the tracker completed it or when its merge close-out finished while the item stays open in Verifying. The provider's merged archive flag still requires the tracker to complete the item. A cycle from an earlier attempt cannot qualify that close.
+A hosted full close with a landing recorded for the current attempt takes the provider's ordinary removal, including when the watch closes an exited lane. The provider's merged archive flag still requires the tracker to complete the item. A cycle from an earlier attempt cannot qualify that close.
 
 For other full closes of writing lanes recorded as `running` or `stopped` whose harness ended, a provider that declares `preserve-branch` proves the retained tip reaches the origin default branch or publishes its item branch before releasing the disk. A push refusal keeps the disk and lane place. For those same lane states, a provider without the capability must confirm absence through its sandbox list. Retry after the provider can preserve the branch or confirm absence. This close does not require relaunch admission.
 

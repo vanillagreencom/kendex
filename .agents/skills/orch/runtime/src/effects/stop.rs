@@ -593,16 +593,7 @@ impl Close<'_> {
                 }
             }
             let merged = self.merged(&operation, &mut observation);
-            let landed = match self.ground {
-                Some(CloseGround::Terminal {
-                    verdict: TerminalVerdict::Completed,
-                    ..
-                }) => self.current_attempt_landed(),
-                Some(CloseGround::Ended { source }) if source == "merged" => {
-                    self.current_attempt_landed()
-                }
-                _ => false,
-            };
+            let landed = self.current_attempt_landed();
             match operation.host_close(self.lane, merged, landed)? {
                 // The provider's exit 0 is its word that the sandbox ends,
                 // `closed=absent` its word that none stood. A provider may

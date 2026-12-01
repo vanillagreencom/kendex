@@ -3395,7 +3395,7 @@ fn a_relaunch_from_a_park_that_brought_no_sandbox_back_closes_through_its_provid
         let close = if tracker == "completed" {
             "close --item KEN-1 --merged"
         } else {
-            "close --item KEN-1 --preserve-branch"
+            "close --item KEN-1"
         };
         assert!(
             fleet.provider_calls().iter().any(|c| c == close),
