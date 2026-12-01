@@ -82,7 +82,14 @@ The request validates the prepared head locally over the range from the prepared
 
 Route the reply:
 
-- On exit 0, read the reply's `delivery` receipt. Its `commit` is `[PUSHED_SHA]` and its `at` is `[PUSHED_AT]`.
+- On exit 0, require the `delivery` receipt to name `[BASE]`, `[PREPARED_BASE]` and `[PREPARED_HEAD]`. Bind its `commit` as `[PUSHED_SHA]` and its publication time `at` as `[PUSHED_AT]`.
+- On exit 75, retain `result.attempt.id` as `[ATTEMPT_ID]` and keep the prepared receipt. Give the attempt ID and cause to the owning repository's overseer through the item's [lane route](../references/skill-rules.md#lane-mail). The overseer can write the request below to `[WORKTREE_PATH]/tmp/base-retry-[ISSUE_ID].json` and run it from the trusted common checkout with the existing publication credential route.
+
+  ```json
+  {"op":"record-push","mode":"retry","worktree":"[WORKTREE_PATH]","attempt_id":"[ATTEMPT_ID]","base":"[PREPARED_BASE]","head":"[PREPARED_HEAD]"}
+  ```
+
+  The retry reads the trusted origin base ref. A matching commit with no proven publication time returns `held` with the attempt ID, commit and `overseer` route. Stop before verification and tracker completion. The overseer verifies the attempt manually. If a live run loses GitHub's answer, record that affected run on KEN-6097 or its successor before designing automatic resumption.
 - A refusal exits 1 with its key. A failed push exits with its status.
 - A `delivery-validate cause=confined route=overseer-run-validation` refusal means the base checkout's slot queue exists and the lane cannot write it. Hand the prepared receipt to the overseer to run publication outside confinement with access to the queue.
 - A `delivery-validate` refusal with `cause=wait-expired` ends the publication attempt. Use `orch-runtime validate entry --wait --run-dir [RUN_DIR]` to read the existing run's verdict, or `orch-runtime validate entry --stop --worktree [WORKTREE_PATH]` to end the run if abandoning it. Stop this workflow without a delivery receipt. A later attempt goes through the publication request's validation entry and needs a successful publish to obtain its delivery receipt.

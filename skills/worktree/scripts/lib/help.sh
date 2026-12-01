@@ -691,9 +691,10 @@ Before transport it adds the effective push URLs without credentials, destinatio
 ref, source commit, Git lease or prepared base, and any plain-push ref observations.
 A failed record write prevents the send. Git still runs its pre-push hook.
 Managed retry uses push-read /path REF URL... to read the recorded ref at each
-effective URL. With --recover-target JSON, push matches the current destination
-against an already confirmed send and restores its requested tracking without
-sending again.
+effective URL. For a prepared base, push-read-base /path REF URL... first checks
+the supplied ref and URLs against the common checkout's origin base and reads
+with that checkout's Git configuration. These commands read live refs.
+The orch record-push operation owns attempt IDs and retry results.
 
 Candidate publication: --publish-candidate takes complete commit identities.
 HEAD_OID must be the current head of a materialized non-default item branch.

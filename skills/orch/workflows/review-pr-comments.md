@@ -471,7 +471,7 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    ```
 
 2. With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, publish through the branch-publication owner.
-   - Write `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]"}` and run it. Route its exit and reply as [merge-pr-restack.md](merge-pr-restack.md) step 3 does.
+   - Write `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]"}` and run it. Match the confirmed commit, branch ref and destination as [merge-pr-restack.md](merge-pr-restack.md) step 3 does before replying about the fix.
    - [submit-pr.md](submit-pr.md) § 2 step 1 pushes next, so GitHub receives one combined head:
 
    ```bash
@@ -483,10 +483,10 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    - Before § 6.3's `Fixed in` reply or § 8's `fix` entry uses one, resolve it through workflow state's `rebase_map`. Follow the chain until no key matches.
    - A chain that ends in `dropped` puts no SHA in the reply, and puts `dropped:[COMMIT_SHA]` in the entry.
 
-3. With any other `pr_order`, push directly:
+3. With any other `pr_order`, bind the fix commit as `[FIX_HEAD]` and the pull request's head branch as `[PR_BRANCH]`. Push that commit to origin and read back the exact branch at its effective push destination. Continue when Git confirms the push and the published ref holds `[FIX_HEAD]`.
 
    ```bash
-   git -C "[WORKTREE_PATH]" push origin HEAD
+   git -C "[WORKTREE_PATH]" push origin "[FIX_HEAD]:refs/heads/[PR_BRANCH]"
    ```
 
 4. After § 6.3 finds no new thread and §§ 7-8 finish:

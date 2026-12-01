@@ -241,7 +241,10 @@ git_stored_history() {
 bind_push_endpoint() { # WT URL
   local wt="$1" resolved=""
   ORIGIN_PUSH_URL="$2"
-  ORIGIN_PUSH_ENDPOINT="kendex-worktree-push:$$"
+  # Keep the URL scheme and host visible to the existing GitHub credential
+  # router even after the named remote points elsewhere. The longer alias
+  # rule pins this lookup to the recorded effective endpoint.
+  ORIGIN_PUSH_ENDPOINT="$ORIGIN_PUSH_URL/kendex-worktree-push-$$"
   resolved="$(git -C "$wt" -c "url.$ORIGIN_PUSH_URL.insteadOf=$ORIGIN_PUSH_ENDPOINT" ls-remote --get-url -- "$ORIGIN_PUSH_ENDPOINT")" &&
     [[ "$resolved" == "$ORIGIN_PUSH_URL" ]]
 }
@@ -1407,7 +1410,6 @@ parse_push_args() {
   PUSH_CANDIDATE_HEAD=""
   PUSH_CANDIDATE_BASE=""
   PUSH_ATTEMPT_FILE=""
-  PUSH_RECOVER_TARGET=""
   local arg_seen=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1415,9 +1417,6 @@ parse_push_args() {
       --no-rebase) PUSH_AUTO_REBASE=false; shift ;;
       --preserve-head) PUSH_PRESERVE_HEAD=true; shift ;;
       --prepare-base) PUSH_PREPARE_BASE=true; shift ;;
-      --recover-target)
-        [[ $# -ge 2 && -z "$PUSH_RECOVER_TARGET" && -n "$2" ]] || return 1
-        PUSH_RECOVER_TARGET="$2"; shift 2 ;;
       --record-attempt)
         if [[ $# -lt 2 || "$2" != /* || -n "$PUSH_ATTEMPT_FILE" ]]; then
           worktree_message push-attempt-path "${2:-missing}" "Pass one absolute path for the push attempt." >&2
@@ -1520,6 +1519,10 @@ push_urls() ( # WT REMOTE
         url="${url%%://*}://${authority##*@}${url#*://"$authority"}"
       fi
     fi
+    case "$url" in
+      /*|*://*|*:*) ;;
+      *) url="$1/$url" ;;
+    esac
     printf '%s\n' "$url"
   done <<<"$urls"
 )
@@ -5310,16 +5313,32 @@ case "${1:-}" in
     echo "{\"uncommitted\": $UNCOMMITTED, \"unpushed\": $UNPUSHED, \"unpushed_commits\": ${UNPUSHED_LIST:-[]}}"
     ;;
 
-  push-read)
+  push-read|push-read-base)
     [[ $# -ge 4 ]] || exit 1
+    READ_MODE="$1"
     WT_PATH="$2"
     SEND_REF="$3"
     shift 3
     require_registered_project_worktree "$WT_PATH" "read its push endpoints" || exit 1
+    [[ "$SEND_REF" == refs/heads/* ]] && git check-ref-format "$SEND_REF" || exit 1
     read_committed_unexport || exit 1
+    READ_ROOT="$CALLER_ROOT"
+    if [[ "$READ_MODE" == push-read-base ]]; then
+      # The caller's attempt is lane-writable. Resolve the target from the
+      # common checkout before any network read and compare the saved identity.
+      READ_ROOT="$PROJECT_ROOT"
+      resolve_default_branch || exit 1
+      TRUSTED_URLS="$(push_urls "$PROJECT_ROOT" origin)" || exit 1
+      if [[ "$SEND_REF" != "refs/heads/$DEFAULT_BRANCH" ||
+            "$TRUSTED_URLS" != "$(printf '%s\n' "$@")" ]]; then
+        worktree_message push-target-mismatch "$SEND_REF" "The attempt does not name the trusted origin base." >&2
+        exit 1
+      fi
+    fi
     {
       for SEND_URL in "$@"; do
-        SEND_OID="$(push_endpoint_oid "$WT_PATH" "$SEND_URL" "$SEND_REF")" || exit 1
+        # The receipt selects an endpoint, never a Git remote helper.
+        SEND_OID="$(GIT_ALLOW_PROTOCOL=file:git:http:https:ssh push_endpoint_oid "$READ_ROOT" "$SEND_URL" "$SEND_REF")" || exit 1
         jq -cn --arg oid "$SEND_OID" '$oid' || exit 1
       done
     } | jq -cs '{version:1, oids:.}'
@@ -5332,7 +5351,6 @@ case "${1:-}" in
     # arguments at all is the ordinary current-checkout call.
     parse_push_args ${1+"$@"} || exit 1
     if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
-      [[ -z "$PUSH_RECOVER_TARGET" ]] || exit 1
       if ! write_push_attempt "$PUSH_ATTEMPT_FILE" --argjson publisher "$$" \
           '{version:1, phase:"preparing", publisher:$publisher}'; then
         worktree_message push-attempt-unrecorded "$PUSH_ATTEMPT_FILE" "Could not record the publisher before preparation." >&2
@@ -5385,23 +5403,6 @@ case "${1:-}" in
     if ! git -C "$WT_PATH" remote get-url "$REMOTE" >/dev/null 2>&1; then
       worktree_message push-remote-fallback "$REMOTE" "Warning: Remote '$REMOTE' not found, falling back to origin" >&2
       REMOTE="origin"
-    fi
-
-    if [[ -n "$PUSH_RECOVER_TARGET" ]]; then
-      [[ "$BASE_DELIVERY" != true ]] || exit 1
-      SEND_BRANCH="$(git -C "$WT_PATH" branch --show-current)" || exit 1
-      [[ -n "$SEND_BRANCH" ]] || exit 1
-      SEND_HEAD="$(git -C "$WT_PATH" rev-parse --verify HEAD)" || exit 1
-      read_committed_unexport || exit 1
-      SEND_URLS="$(push_urls "$WT_PATH" "$REMOTE")" || exit 1
-      jq -e --arg head "$SEND_HEAD" --arg ref "refs/heads/$SEND_BRANCH" --arg urls "$SEND_URLS" \
-        '.version == 1 and .head == $head and .ref == $ref and .repositories == ($urls | split("\n"))' \
-        <<<"$PUSH_RECOVER_TARGET" >/dev/null || exit 1
-      if [[ -n "$SET_UPSTREAM" ]] || ! git -C "$WT_PATH" config "branch.$SEND_BRANCH.remote" >/dev/null; then
-        install_push_tracking "$WT_PATH" "$REMOTE" "$SEND_BRANCH" || true
-      fi
-      jq -cn '{version:1, matched:true}'
-      exit
     fi
 
     # An earlier rewrite of this branch may have gone without a derivable map

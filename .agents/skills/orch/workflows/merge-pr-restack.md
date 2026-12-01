@@ -114,13 +114,17 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    ```
 
    - Never skip this step, and never replace it with another push: this request alone reconciles the SHAs the item recorded before the restack, and records the run as the item's restack `validate` stage.
-   - Exit 0 is a confirmed push. Every non-zero exit hands back.
+   - A fresh branch or checkpoint push is a request to publish the current checkout. Bind the intended branch ref and the selected remote's effective push URLs for this workflow. On exit 0, read `result.attempt`. Require `outcome: confirmed` and require its `commit`, `ref` and `repositories` to match the head, branch ref and destination this step needs. After a push-time rebase use the reconciled checkout head for the match.
+   - On exit 75, save `result.attempt.id` and hand back the result with its cause and `overseer` route. An explicit retry uses the request below. It reads the recorded destination again even after a prior confirmation. It returns the original attempt ID, its live outcome and the saved commit. It sends nothing.
+   - Advance on a confirmed result that matches this workflow's publication. A confirmed older head or other destination settles that attempt. Publishing the current checkout takes a separate fresh request once the older attempt is resolved. On an unresolved result give the attempt ID to the owning repository's overseer through the item's [lane route](../references/skill-rules.md#lane-mail). Every other failure hands back.
 
-   A `ci` record needs no head comparison after the push. After a local run, `range` or `docs`, compare the pushed head with the `head=` value of that run's record. After a skip, compare it with the `head=` value of the skip line:
+   To look up a saved attempt, write `{"op":"record-push","mode":"retry","worktree":"[WT_PATH]","attempt_id":"[ATTEMPT_ID]"}` to `[WT_PATH]/tmp/restack-push-retry-[ISSUE].json` and run:
 
    ```bash
-   git -C [WT_PATH] rev-parse HEAD
+   [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-push-retry-[ISSUE].json
    ```
+
+   A `ci` record needs no comparison to a local run. For a `range` or `docs` run, compare the confirmed publication's `commit` with the run record's `head=`. After a skip, compare it with the skip line's `head=`.
 
    A different head means the push rebased the branch again onto a moved base, and pushed a head no run validated:
 

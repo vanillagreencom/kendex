@@ -81,6 +81,12 @@ pub enum RecordPush {
         base: String,
         head: String,
     },
+    Retry {
+        worktree: PathBuf,
+        attempt_id: String,
+        base: Option<String>,
+        head: Option<String>,
+    },
     CheckLiveRound {
         worktree: PathBuf,
         #[serde(default)]
@@ -99,6 +105,7 @@ impl RecordPush {
             | RecordPush::Checkpoint { worktree, .. }
             | RecordPush::Prepare { worktree }
             | RecordPush::Publish { worktree, .. }
+            | RecordPush::Retry { worktree, .. }
             | RecordPush::CheckLiveRound { worktree, .. }
             | RecordPush::RecordRestackValidation { worktree, .. } => worktree,
         }
@@ -110,6 +117,7 @@ impl RecordPush {
             RecordPush::Checkpoint { .. } => "checkpoint",
             RecordPush::Prepare { .. } => "prepare",
             RecordPush::Publish { .. } => "publish",
+            RecordPush::Retry { .. } => "retry",
             RecordPush::CheckLiveRound { .. } => "check-live-round",
             RecordPush::RecordRestackValidation { .. } => "record-restack-validation",
         }
@@ -123,7 +131,9 @@ impl RecordPush {
             | RecordPush::Checkpoint { .. }
             | RecordPush::Prepare { .. }
             | RecordPush::Publish { .. } => true,
-            RecordPush::CheckLiveRound { .. } | RecordPush::RecordRestackValidation { .. } => false,
+            RecordPush::Retry { .. }
+            | RecordPush::CheckLiveRound { .. }
+            | RecordPush::RecordRestackValidation { .. } => false,
         }
     }
 }
@@ -166,6 +176,38 @@ pub struct Receipt {
     pub at: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum AttemptOutcome {
+    Confirmed,
+    NotLanded,
+    Unresolved,
+    Held,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct AttemptOverseer {
+    role: &'static str,
+    item: String,
+    checkout: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct AttemptResult {
+    id: String,
+    outcome: AttemptOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    repositories: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overseer: Option<AttemptOverseer>,
+}
+
 /// The reply: what each step did, and the exit the command answers with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Pushed {
@@ -175,9 +217,8 @@ pub struct Pushed {
     pub head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_round: Option<String>,
-    /// An earlier attempt's settled status.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub previous: Option<String>,
+    attempt: Option<AttemptResult>,
     pub reconciled: Vec<Reconciled>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub push: Option<PushRun>,
@@ -1056,16 +1097,16 @@ fn prepare_once(settings: &Settings, worktree: &Path, item: &str, file: &Path) -
     push
 }
 
-/// Write the item's `push_attempt` in one transition, or remove it where
-/// `value` is `None`. An item with no record has nothing to hold it.
+/// Keep the latest attempt at its existing state path and retain prior IDs.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the push's attempt record committed under the item's write check, before the push and after its answer"
+    reason = "the push's attempt record committed under the item's write check"
 )]
 fn mark_attempt(
     path: &Path,
-    value: Option<Value>,
-    published_landing: Option<&str>,
+    previous_id: Option<&str>,
+    value: Value,
+    landing: Option<&str>,
     locking: Locking,
 ) -> Result<()> {
     if state::load(path)?.is_none() {
@@ -1075,13 +1116,26 @@ fn mark_attempt(
         || {
             let snapshot = loaded(path)?;
             let mut doc = snapshot.doc.clone();
-            match &value {
-                Some(v) => record::set(&mut doc, "push_attempt", v.clone()),
-                None => {
-                    record::delete(&mut doc, "push_attempt");
-                }
+            if doc.get("push_attempt").and_then(attempt_id) != previous_id {
+                return Err(refuse(
+                    "push-attempt-changed",
+                    &[("attempt-id", previous_id.unwrap_or_default())],
+                ));
             }
-            if let Some(head) = published_landing
+            if let Some(previous) = doc.get("push_attempt")
+                && let Some(id) = attempt_id(previous)
+                && Some(id) != attempt_id(&value)
+            {
+                let mut history = doc
+                    .get("push_attempt_history")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                history.insert(id.to_owned(), previous.clone());
+                record::set(&mut doc, "push_attempt_history", Value::Object(history));
+            }
+            record::set(&mut doc, "push_attempt", value.clone());
+            if let Some(head) = landing
                 && doc.get(LANDING).and_then(|value| value["head"].as_str()) == Some(head)
             {
                 record::delete(&mut doc, LANDING);
@@ -1090,6 +1144,13 @@ fn mark_attempt(
         },
         Error::key,
     )
+}
+
+fn attempt_id(value: &Value) -> Option<&str> {
+    value["id"]
+        .as_str()
+        .or_else(|| value["receipt"].as_str())
+        .or_else(|| (value["state"] == "attempted").then_some("legacy"))
 }
 
 const ATTEMPT_VERSION: u32 = 1;
@@ -1153,12 +1214,6 @@ fn publisher_stopped(publisher: u32) -> Result<()> {
 }
 
 #[derive(Deserialize)]
-struct RecoveredTarget {
-    version: u32,
-    matched: bool,
-}
-
-#[derive(Deserialize)]
 struct PushRefs {
     version: u32,
     oids: Vec<String>,
@@ -1166,36 +1221,48 @@ struct PushRefs {
 
 #[allow(
     clippy::disallowed_methods,
-    reason = "read the recorded endpoints through the trusted worktree package"
+    reason = "read the recorded endpoints through the worktree package"
 )]
 fn observed_refs(
     cli: &Path,
-    common: &Path,
+    cwd: &Path,
     worktree: &Path,
     send: &SendIdentity,
 ) -> Result<Vec<String>> {
     let worktree = worktree.display().to_string();
-    let mut args = vec!["push-read", &worktree, &send.reference];
+    let command = if send.before.is_empty() {
+        "push-read"
+    } else {
+        "push-read-base"
+    };
+    let mut args: Vec<&str> = vec![command, &worktree, &send.reference];
     args.extend(send.repositories.iter().map(String::as_str));
     let out = host::run_tagged_in_own_group(
         TAG,
         "worktree",
         cli,
-        "push-read",
+        command,
         &args,
         Place {
-            cwd: Some(common),
+            cwd: Some(cwd),
             env: settings::worktree_env(),
         },
         READ,
     )
     .map_err(|_| unsettled("remote-unreadable"))?;
     if !out.status.success() {
-        if host::stderr_text(&out)
+        let stderr = host::stderr_text(&out);
+        if stderr
             .lines()
             .any(|line| line.starts_with("worktree-command-unknown: "))
         {
             return Err(unsettled("recovery-cli-incompatible"));
+        }
+        if stderr
+            .lines()
+            .any(|line| line.starts_with("worktree-push-target-mismatch: "))
+        {
+            return Err(unsettled("base-destination-mismatch"));
         }
         return Err(unsettled("remote-unreadable"));
     }
@@ -1208,61 +1275,21 @@ fn observed_refs(
 }
 
 impl SendIdentity {
-    /// A third OID leaves open whether the push landed and was then replaced.
-    fn landed(&self, worktree: &Path, common: &Path, cli: &Path) -> Result<bool> {
-        check_attempt_version(self.version, self.publisher)?;
-        publisher_stopped(self.publisher)?;
+    fn confirm_live(&self, worktree: &Path, cwd: &Path, cli: &Path) -> Result<()> {
         if self.repositories.is_empty() {
             return Err(unsettled("missing-repository"));
         }
-        let mut status = None;
-        for (i, oid) in observed_refs(cli, common, worktree, self)?
-            .iter()
-            .enumerate()
-        {
-            let expected = self
-                .lease
-                .as_deref()
-                .or_else(|| (!self.before.is_empty()).then_some(self.before.as_str()))
-                .or_else(|| self.observations.get(i).and_then(Option::as_deref));
-            let landed = oid == &self.head;
-            if !landed && Some(oid.as_str()) != expected {
-                return Err(unsettled(if expected.is_some() {
-                    "remote-moved"
-                } else {
-                    "prior-ref-unreadable"
-                }));
-            }
-            if status
-                .replace(landed)
-                .is_some_and(|previous| previous != landed)
-            {
-                return Err(unsettled("partial-publication"));
-            }
+        let oids = observed_refs(cli, cwd, worktree, self)?;
+        let matching = oids.iter().filter(|oid| oid.as_str() == self.head).count();
+        if matching == oids.len() {
+            Ok(())
+        } else if matching > 0 {
+            Err(unsettled("partial-publication"))
+        } else if oids.iter().any(String::is_empty) {
+            Err(unsettled("remote-ref-absent"))
+        } else {
+            Err(unsettled("remote-moved"))
         }
-        status.ok_or_else(|| unsettled("missing-repository"))
-    }
-
-    fn recover_target(
-        &self,
-        cli: &Path,
-        common: &Path,
-        worktree: &Path,
-        args: &[String],
-        head: &str,
-    ) -> Option<PushRun> {
-        if self.head != head {
-            return None;
-        }
-        let mut probe = args.to_vec();
-        probe.extend(["--recover-target".into(), serde_json::to_string(self).ok()?]);
-        let mut push = push_once(cli, common, worktree, &probe, false).ok()?;
-        if push.status != PushStatus::Confirmed {
-            return None;
-        }
-        let target: RecoveredTarget = serde_json::from_str(&push.stdout).ok()?;
-        push.stdout.clear();
-        (target.version == ATTEMPT_VERSION && target.matched).then_some(push)
     }
 }
 
@@ -1285,117 +1312,144 @@ fn definitive_rejection(push: &PushRun, send: &SendIdentity) -> bool {
         })
 }
 
-fn operator_recovery(path: &Path, cause: &str, warning: Option<&str>) -> Error {
-    let item = state::item_of(path).unwrap_or_default();
-    let inspect = format!("orch-runtime state get --item {item} /push_attempt");
-    let resolve = format!("orch-runtime state set --item {item} /push_attempt null");
-    let mut fields = vec![
-        ("cause", cause),
-        ("route", "owner-verify-remote"),
-        ("inspect", inspect.as_str()),
-        (
-            "resolve-after-verifying-sender-stopped-and-outcome",
-            resolve.as_str(),
-        ),
-    ];
-    if let Some(warning) = warning {
-        fields.push(("warning", warning));
+impl AttemptResult {
+    fn from_record(id: &str, attempt: &Value) -> Self {
+        Self {
+            id: id.to_owned(),
+            outcome: AttemptOutcome::Unresolved,
+            commit: attempt["head"].as_str().map(str::to_owned),
+            reference: None,
+            repositories: Vec::new(),
+            cause: None,
+            overseer: None,
+        }
     }
-    refuse("push-attempt-unsettled", &fields)
+
+    fn bind(&mut self, send: &SendIdentity) {
+        self.commit = Some(send.head.clone());
+        self.reference = Some(send.reference.clone());
+        self.repositories.clone_from(&send.repositories);
+    }
+
+    fn hold(&mut self, cause: impl Into<String>, path: &Path, common: &Path) {
+        self.cause = Some(cause.into());
+        self.overseer = Some(AttemptOverseer {
+            role: "item-overseer",
+            item: state::item_of(path).unwrap_or_default().to_owned(),
+            checkout: common.to_path_buf(),
+        });
+    }
 }
 
-struct Settled {
-    word: &'static str,
-    send: Option<SendIdentity>,
-    attempt: Value,
+fn attempt_receipt(path: &Path, attempt: &Value) -> Result<AttemptReceipt> {
+    if let Some(send) = attempt.get("send") {
+        let send: SendIdentity =
+            serde_json::from_value(send.clone()).map_err(|_| unsettled("invalid-record"))?;
+        check_attempt_version(send.version, send.publisher)?;
+        publisher_stopped(send.publisher)?;
+        return Ok(AttemptReceipt::Sending(send));
+    }
+    let name = attempt["receipt"]
+        .as_str()
+        .filter(|name| valid_item(name))
+        .ok_or_else(|| unsettled("legacy-attempt"))?;
+    let receipt_path = path.with_file_name(name);
+    let receipt =
+        AttemptReceipt::read(&receipt_path)?.ok_or_else(|| unsettled("missing-receipt"))?;
+    let publisher = match receipt {
+        AttemptReceipt::Preparing { publisher, .. } => publisher,
+        AttemptReceipt::Sending(ref send) => send.publisher,
+    };
+    publisher_stopped(publisher)?;
+    // The publisher may record a send between the first read and the
+    // check that its process group stopped.
+    AttemptReceipt::read(&receipt_path)?.ok_or_else(|| unsettled("missing-receipt"))
 }
 
-fn settle(
+fn full_base_oid(oid: &str) -> bool {
+    oid.len() == 40
+        && oid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "retry binds the requested identity and its Git execution context"
+)]
+fn retry_attempt(
+    id: &str,
+    prepared: Option<(&str, &str)>,
+    attempt: &Value,
     path: &Path,
-    attempt: Value,
     worktree: &Path,
-    common: &Path,
-    cli: &Path,
-    locking: Locking,
-    base_request: bool,
-) -> Result<Option<Settled>> {
-    if attempt["state"] == "confirmed" && attempt["settled_from"] == "remote" && !base_request {
-        let send = serde_json::from_value(attempt["send"].clone())
-            .map_err(|_| unsettled("invalid-record"))?;
-        return Ok(Some(Settled {
-            word: "confirmed",
-            send: Some(send),
-            attempt,
-        }));
-    }
-    if attempt["state"] != "attempted" {
-        return Ok(None);
-    }
-    let mut attempt = attempt;
-    if attempt.get("send").is_none() && attempt.get("receipt").is_none() {
-        let first_read = attempt["legacy_warned"] != true;
-        if first_read {
-            attempt["legacy_warned"] = json!(true);
-            mark_attempt(path, Some(attempt), None, locking)?;
+    settings: &Settings,
+    flags: &settings::Flags,
+) -> AttemptResult {
+    let mut result = AttemptResult::from_record(id, attempt);
+    let outcome = (|| {
+        let base_attempt = attempt["mode"] == "publish";
+        if base_attempt != prepared.is_some() {
+            return Err(unsettled("prepared-identity-required"));
         }
-        return Err(operator_recovery(
+        if attempt.get("send").is_none()
+            && matches!(attempt["state"].as_str(), Some("failed" | "not-landed"))
+        {
+            return Ok(AttemptOutcome::NotLanded);
+        }
+        let AttemptReceipt::Sending(send) = attempt_receipt(path, attempt)? else {
+            return Ok(AttemptOutcome::NotLanded);
+        };
+        result.bind(&send);
+        if let Some((base, head)) = prepared {
+            if send.before != base || send.head != head {
+                return Err(unsettled("prepared-identity-mismatch"));
+            }
+        } else if !send.before.is_empty() {
+            return Err(unsettled("prepared-identity-required"));
+        }
+        let common = &settings.roots.common;
+        let common_settings;
+        let (cli, cwd) = if !base_attempt && settings.roots.project == worktree {
+            (&settings.worktree_cli, worktree)
+        } else if &settings.roots.project == common {
+            (&settings.worktree_cli, common.as_path())
+        } else {
+            common_settings = crate::validate::entry::resolve_at(common, flags)?;
+            (&common_settings.worktree_cli, common.as_path())
+        };
+        match send.confirm_live(worktree, cwd, cli) {
+            Ok(()) if base_attempt => Ok(AttemptOutcome::Held),
+            Ok(()) => Ok(AttemptOutcome::Confirmed),
+            Err(error)
+                if attempt["state"] == "failed"
+                    && error.fields().iter().any(|(key, value)| {
+                        key == "cause"
+                            && matches!(value.as_str(), "remote-moved" | "remote-ref-absent")
+                    }) =>
+            {
+                Ok(AttemptOutcome::NotLanded)
+            }
+            Err(error) => Err(error),
+        }
+    })();
+    match outcome {
+        Ok(AttemptOutcome::Held) => {
+            result.outcome = AttemptOutcome::Held;
+            result.hold("publication-time-unproved", path, &settings.roots.common);
+        }
+        Ok(outcome) => result.outcome = outcome,
+        Err(error) => result.hold(
+            error
+                .fields()
+                .into_iter()
+                .find(|(key, _)| key == "cause")
+                .map_or_else(|| error.key().to_owned(), |(_, cause)| cause),
             path,
-            "legacy-attempt",
-            first_read.then_some("push-attempt-legacy"),
-        ));
+            &settings.roots.common,
+        ),
     }
-    // A base request can run outside lane confinement. The item and its
-    // sidecar are lane-writable, so they cannot prove delivery or supply URLs
-    // for a privileged lookup. Even a ref at the sent OID supplies no time.
-    let base_attempt = base_request || attempt["mode"] == "publish";
-    if base_attempt && attempt.get("send").is_some() {
-        return Err(operator_recovery(path, "base-delivery-unproved", None));
-    }
-    let receipt = if let Some(send) = attempt.get("send") {
-        AttemptReceipt::Sending(
-            serde_json::from_value(send.clone()).map_err(|_| unsettled("invalid-record"))?,
-        )
-    } else {
-        let name = attempt["receipt"]
-            .as_str()
-            .filter(|s| valid_item(s))
-            .ok_or_else(|| unsettled("invalid-receipt-path"))?;
-        AttemptReceipt::read(&path.with_file_name(name))?
-            .ok_or_else(|| operator_recovery(path, "missing-receipt", None))?
-    };
-    let (word, send, source) = match receipt {
-        AttemptReceipt::Preparing { publisher, .. } => {
-            publisher_stopped(publisher)?;
-            ("not-landed", None, "preparation")
-        }
-        AttemptReceipt::Sending(_) if base_attempt => {
-            return Err(operator_recovery(path, "base-delivery-unproved", None));
-        }
-        AttemptReceipt::Sending(send) => {
-            let word = if send.landed(worktree, common, cli)? {
-                "confirmed"
-            } else {
-                "not-landed"
-            };
-            attempt["send"] = serde_json::to_value(&send)?;
-            (word, Some(send), "remote")
-        }
-    };
-    attempt["state"] = json!(word);
-    attempt["settled_from"] = json!(source);
-    mark_attempt(
-        path,
-        Some(attempt.clone()),
-        send.as_ref()
-            .filter(|_| word == "confirmed")
-            .map(|send| send.head.as_str()),
-        locking,
-    )?;
-    Ok(Some(Settled {
-        word,
-        send,
-        attempt,
-    }))
+    result
 }
 
 /// The `prefix` receipt line of `stdout`, as `base= before= commit= [at=]`.
@@ -1631,6 +1685,8 @@ pub fn run(
     let run = || run_resolved(path, r, settings, flags, env, locking, confined, worktree);
     if r.publishes() {
         not_read_only(state::item_of(path).unwrap_or_default(), &git_dir)?;
+    }
+    if r.publishes() || matches!(r, RecordPush::Retry { .. }) {
         return record::locked(&git_dir.join("kendex-push"), Locking::FLOCK, run);
     }
     run()
@@ -1677,7 +1733,7 @@ fn run_resolved(
         exit: 0,
         head: None,
         live_round: None,
-        previous: None,
+        attempt: None,
         reconciled: Vec::new(),
         push: None,
         stage: None,
@@ -1688,6 +1744,76 @@ fn run_resolved(
     let record = state::load(path)?.map(|s| s.doc);
     if let Some(doc) = &record {
         bind(doc, &item, &worktree)?;
+    }
+    let latest = record.as_ref().and_then(|doc| doc.get("push_attempt"));
+    if let RecordPush::Retry {
+        attempt_id: id,
+        base,
+        head,
+        ..
+    } = r
+    {
+        let prepared = match (base.as_deref(), head.as_deref()) {
+            (None, None) => None,
+            (Some(base), Some(head)) if full_base_oid(base) && full_base_oid(head) => {
+                Some((base, head))
+            }
+            _ => {
+                return Err(refuse(
+                    "push-retry-prepared-identity",
+                    &[("attempt-id", id)],
+                ));
+            }
+        };
+        let current = latest.filter(|row| attempt_id(row) == Some(id));
+        let attempt = current
+            .or_else(|| record.as_ref()?.get("push_attempt_history")?.get(id))
+            .ok_or_else(|| refuse("push-attempt-unknown", &[("attempt-id", id)]))?;
+        let result = retry_attempt(id, prepared, attempt, path, &worktree, settings, flags);
+        let state = match result.outcome {
+            AttemptOutcome::Confirmed => Some("confirmed"),
+            AttemptOutcome::NotLanded => {
+                reply.exit = 1;
+                Some("not-landed")
+            }
+            AttemptOutcome::Unresolved | AttemptOutcome::Held => {
+                reply.exit = UNKNOWN_EXIT;
+                None
+            }
+        };
+        if current.is_some()
+            && attempt["state"] == "attempted"
+            && let Some(state) = state
+        {
+            let mut updated = attempt.clone();
+            updated["state"] = json!(state);
+            let landing = if state == "confirmed" {
+                result.commit.as_deref()
+            } else {
+                None
+            };
+            mark_attempt(path, Some(id), updated, landing, locking)?;
+        }
+        reply.attempt = Some(result);
+        return Ok(reply);
+    }
+    if r.publishes()
+        && let Some(attempt) = latest
+        && attempt["state"] == "attempted"
+        && let Some(id) = attempt_id(attempt)
+    {
+        let mut held = AttemptResult::from_record(id, attempt);
+        let cause = if id == "legacy" {
+            "legacy-attempt"
+        } else {
+            "retry-required"
+        };
+        held.hold(cause, path, &settings.roots.common);
+        reply.exit = UNKNOWN_EXIT;
+        reply.attempt = Some(held);
+        return Ok(reply);
+    }
+    if let Some(doc) = &record {
         // Preservation leaves the stopped round's commit identities intact.
         if !preserve && let Some(round) = live_round(path, doc, &item, &worktree)? {
             if let RecordPush::CheckLiveRound { .. } = r {
@@ -1779,15 +1905,10 @@ fn run_resolved(
         }
         _ => {}
     }
-    if let RecordPush::Publish { base, head, .. } = r {
-        let full = |s: &str| {
-            s.len() == 40
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        };
-        if !full(base) || !full(head) {
-            return Err(refuse("delivery-phase", &[("mode", "publish")]));
-        }
+    if let RecordPush::Publish { base, head, .. } = r
+        && (!full_base_oid(base) || !full_base_oid(head))
+    {
+        return Err(refuse("delivery-phase", &[("mode", "publish")]));
     }
     let map = map_file(&worktree)?;
     let pending = map.with_file_name(PENDING);
@@ -1836,44 +1957,6 @@ fn run_resolved(
     }
     let common = &settings.roots.common;
     let cli = &settings.worktree_cli;
-    // A lane uses its installed package for its own sends and recovery.
-    // A caller outside the candidate uses its trusted common package for
-    // recovery, with the candidate as input to the executable.
-    let common_settings;
-    let recovery_cli = if settings.roots.project == worktree || &settings.roots.project == common {
-        cli
-    } else {
-        common_settings = crate::validate::entry::resolve_at(common, flags)?;
-        &common_settings.worktree_cli
-    };
-    let attempt = record
-        .as_ref()
-        .and_then(|doc| doc.get("push_attempt"))
-        .cloned()
-        .unwrap_or_default();
-    let base_request = matches!(r, RecordPush::Prepare { .. } | RecordPush::Publish { .. });
-    let matches_completed_base = attempt["state"] == "confirmed"
-        && attempt["mode"] == "publish"
-        && match r {
-            RecordPush::Prepare { .. } => attempt["send"]["head"] == current,
-            RecordPush::Publish { base, head, .. } => {
-                attempt["send"]["head"] == *head && attempt["send"]["before"] == *base
-            }
-            _ => false,
-        };
-    if matches_completed_base {
-        return Err(operator_recovery(path, "base-delivery-unproved", None));
-    }
-    let settled = settle(
-        path,
-        attempt,
-        &worktree,
-        common,
-        recovery_cli,
-        locking,
-        base_request,
-    )?;
-    reply.previous = settled.as_ref().map(|s| s.word.to_owned());
     if let RecordPush::Prepare { .. } = r {
         let push = prepare_once(
             settings,
@@ -1971,77 +2054,81 @@ fn run_resolved(
         }
         _ => unreachable!("the read-only modes answered above"),
     };
-    let cached = settled.and_then(|settled| {
-        // Preservation must leave tracking untouched.
-        if preserve
-            || settled.word != "confirmed"
-            || settled.attempt["mode"] != r.word()
-            || settled.attempt["args"] != json!(args)
-        {
-            return None;
-        }
-        let push = settled.send.as_ref()?.recover_target(
-            recovery_cli,
-            common,
-            &worktree,
-            &args,
-            &current,
-        )?;
-        Some((settled, push))
-    });
-    let (push, mut attempt, send, sidecar) = if let Some((settled, push)) = cached {
-        (push, settled.attempt, settled.send, None)
+    let name = format!("push-attempt-{}", env.round_id());
+    let attempt_path = if record.is_some() {
+        path.with_file_name(&name)
     } else {
-        let name = format!("push-attempt-{}", env.round_id());
-        let attempt_path = path.with_file_name(&name);
-        let mut attempt = json!({
-            "state": "attempted", "mode": r.word(), "args": args, "receipt": name, "at": env.now_secs
-        });
-        if record.is_some() {
-            args.extend([
-                "--record-attempt".into(),
-                attempt_path.display().to_string(),
-            ]);
-            mark_attempt(path, Some(attempt.clone()), None, locking)?;
-        }
-        let cwd = if preserve { common } else { &worktree };
-        let mut push = match push_once(cli, cwd, &worktree, &args, preserve) {
-            Ok(push) => push,
-            Err(e) => {
-                mark_attempt(path, None, None, locking)?;
-                return Err(e);
-            }
-        };
-        let receipt = AttemptReceipt::read(&attempt_path)?;
-        let (send, sidecar) = match receipt {
-            Some(AttemptReceipt::Sending(send)) => {
-                attempt["head"] = json!(send.head);
-                attempt["send"] = serde_json::to_value(&send)?;
-                if push.status == PushStatus::Failed && !definitive_rejection(&push, &send) {
-                    if base_request {
-                        push.status = PushStatus::Unknown;
-                    } else {
-                        match send.landed(&worktree, common, recovery_cli) {
-                            Ok(true) => {
-                                push.status = PushStatus::Confirmed;
-                                attempt["settled_from"] = json!("remote");
-                            }
-                            Ok(false) => attempt["settled_from"] = json!("remote"),
-                            Err(_) => push.status = PushStatus::Unknown,
-                        }
-                    }
-                }
-                (Some(send), Some(attempt_path))
-            }
-            Some(AttemptReceipt::Preparing { .. }) if push.status != PushStatus::Unknown => {
-                (None, Some(attempt_path))
-            }
-            _ => (None, None),
-        };
-        (push, attempt, send, sidecar)
+        map.with_file_name(&name)
     };
-    // The push rebases before it publishes, so its own hop is in the map
-    // whatever its answer.
+    let mut attempt = json!({
+        "id": name, "state": "attempted", "mode": r.word(), "receipt": name, "at": env.now_secs
+    });
+    args.extend([
+        "--record-attempt".into(),
+        attempt_path.display().to_string(),
+    ]);
+    mark_attempt(
+        path,
+        latest.and_then(attempt_id),
+        attempt.clone(),
+        None,
+        locking,
+    )?;
+    let cwd = if preserve { common } else { &worktree };
+    let mut push = match push_once(cli, cwd, &worktree, &args, preserve) {
+        Ok(push) => push,
+        Err(e) => {
+            attempt["state"] = json!("failed");
+            mark_attempt(path, Some(&name), attempt, None, locking)?;
+            return Err(e);
+        }
+    };
+    let sidecar = AttemptReceipt::read(&attempt_path)?;
+    let send = match &sidecar {
+        Some(AttemptReceipt::Sending(send)) => {
+            attempt["head"] = json!(send.head);
+            attempt["send"] = serde_json::to_value(send)?;
+            if push.status == PushStatus::Failed && !definitive_rejection(&push, send) {
+                push.status = PushStatus::Unknown;
+            }
+            Some(send)
+        }
+        _ => {
+            if push.status == PushStatus::Confirmed {
+                push.status = PushStatus::Unknown;
+            }
+            None
+        }
+    };
+    if push.status == PushStatus::Confirmed
+        && let RecordPush::Publish { base, head, .. } = r
+    {
+        if let Some(delivery) = receipt(&push.stdout, "pushed-base: ")
+            .filter(|d| d.at.is_some() && d.before == *base && d.commit == *head)
+        {
+            attempt["delivery"] = serde_json::to_value(&delivery)?;
+            reply.delivery = Some(delivery);
+        } else {
+            push.status = PushStatus::Unknown;
+        }
+    }
+    attempt["state"] = json!(match push.status {
+        PushStatus::Confirmed => "confirmed",
+        PushStatus::Unknown => "attempted",
+        PushStatus::Failed => "failed",
+    });
+    attempt["exit"] = json!(push.exit);
+    let mut answer = AttemptResult::from_record(&name, &attempt);
+    if let Some(send) = send {
+        answer.bind(send);
+    }
+    match push.status {
+        PushStatus::Confirmed => answer.outcome = AttemptOutcome::Confirmed,
+        PushStatus::Failed => answer.outcome = AttemptOutcome::NotLanded,
+        PushStatus::Unknown => answer.hold("retry-required", path, common),
+    }
+    // Keep the durable sidecar until the push's hop has moved its landing
+    // to the exact head the attempt can clear.
     remember_landing(path, &item, &worktree, &map, locking, false)
         .map_err(|e| after_push(e, &push))?;
     if let Some(reports) = consume(path, &item, &map, PUSHED, locking, None, &mut || {})
@@ -2049,9 +2136,22 @@ fn run_resolved(
     {
         reply.reconciled.extend(reports);
     }
+    mark_attempt(
+        path,
+        Some(&name),
+        attempt,
+        send.filter(|_| push.status == PushStatus::Confirmed)
+            .map(|send| send.head.as_str()),
+        locking,
+    )?;
+    if send.is_some() || (sidecar.is_some() && push.status != PushStatus::Unknown) {
+        fs::remove_file(&attempt_path)
+            .map_err(|e| agent_runtime::Error::io("push-attempt-remove", &attempt_path, e))?;
+    }
+    reply.attempt = Some(answer);
     if preserve && push.status == PushStatus::Confirmed {
         let confirmed = head(&worktree)?;
-        if confirmed != current {
+        if confirmed != current || send.is_none_or(|send| send.head != current) {
             return Err(after_push(
                 refuse(
                     "preserve-head-moved",
@@ -2061,34 +2161,6 @@ fn run_resolved(
             ));
         }
         reply.head = Some(confirmed);
-    }
-    if push.status == PushStatus::Confirmed
-        && let RecordPush::Publish { base, head, .. } = r
-    {
-        let delivery = receipt(&push.stdout, "pushed-base: ")
-            .filter(|d| d.at.is_some() && d.before == *base && d.commit == *head)
-            .ok_or_else(|| after_push(refuse("delivery-read", &[]), &push))?;
-        attempt["delivery"] = serde_json::to_value(&delivery)?;
-        reply.delivery = Some(delivery);
-    }
-    attempt["state"] = json!(match push.status {
-        PushStatus::Confirmed => "confirmed",
-        PushStatus::Unknown => "attempted",
-        PushStatus::Failed => "failed",
-    });
-    attempt["exit"] = json!(push.exit);
-    let landing = send
-        .as_ref()
-        .filter(|_| push.status == PushStatus::Confirmed);
-    mark_attempt(
-        path,
-        Some(attempt),
-        landing.map(|send| send.head.as_str()),
-        locking,
-    )?;
-    if let Some(attempt_path) = sidecar {
-        fs::remove_file(&attempt_path)
-            .map_err(|e| agent_runtime::Error::io("push-attempt-remove", &attempt_path, e))?;
     }
     reply.exit = match push.status {
         PushStatus::Confirmed => 0,
