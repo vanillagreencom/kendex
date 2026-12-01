@@ -955,13 +955,16 @@ impl OpenPulls {
 }
 
 fn note_merge_failure(produced: &mut Produced, cause: &Error) {
-    let cause = cause.to_string();
+    note_merge_failure_text(produced, &cause.to_string());
+}
+
+fn note_merge_failure_text(produced: &mut Produced, cause: &str) {
     let failed = produced.failed.get_or_insert_default();
     if !failed.lines().any(|line| line == cause) {
         if !failed.is_empty() {
             failed.push('\n');
         }
-        failed.push_str(&cause);
+        failed.push_str(cause);
     }
 }
 
@@ -978,13 +981,14 @@ pub(crate) fn landings(
     repos: &[String],
     items: &[Landing],
 ) -> Result<BTreeMap<String, Vec<String>>> {
-    Ok(indexed_landings(gh, repos, items, &mut ClosedPulls::default(), None)?.hits)
+    Ok(indexed_landings(gh, repos, items, &mut ClosedPulls::default(), true)?.hits)
 }
 
 #[derive(Default)]
 struct LandingRead {
     hits: BTreeMap<String, Vec<String>>,
-    unread: BTreeSet<String>,
+    unread: BTreeMap<String, String>,
+    failures: Vec<String>,
 }
 
 impl LandingRead {
@@ -995,6 +999,12 @@ impl LandingRead {
             hits.push(key);
         }
     }
+
+    fn note_failures(&self, produced: &mut Produced) {
+        for cause in &self.failures {
+            note_merge_failure_text(produced, cause);
+        }
+    }
 }
 
 fn indexed_landings(
@@ -1002,7 +1012,7 @@ fn indexed_landings(
     repos: &[String],
     items: &[Landing],
     closed: &mut ClosedPulls,
-    mut partial: Option<&mut Produced>,
+    require_complete: bool,
 ) -> Result<LandingRead> {
     let mut out = LandingRead::default();
     let unrecorded: Vec<_> = items
@@ -1015,19 +1025,22 @@ fn indexed_landings(
             let owner = repo.split('/').next().unwrap_or(repo);
             let pages = closed.get(gh, repo, floor)?;
             if !pages.covers(floor) {
-                if let Some(produced) = partial.as_deref_mut() {
-                    note_merge_failure(
-                        produced,
-                        pages.failure.as_ref().expect("uncovered read has a cause"),
-                    );
-                    for (landing, _) in &unrecorded {
-                        if !pages.covers(landing.floor) {
-                            out.unread.insert(landing.item.to_owned());
-                        }
-                    }
-                } else {
+                if require_complete {
                     return Err(pages.failure.take().expect("uncovered read has a cause"));
                 }
+                let cause = pages
+                    .failure
+                    .as_ref()
+                    .expect("uncovered read has a cause")
+                    .to_string();
+                for (landing, _) in &unrecorded {
+                    if !pages.covers(landing.floor) {
+                        out.unread
+                            .entry(landing.item.to_owned())
+                            .or_insert_with(|| cause.clone());
+                    }
+                }
+                out.failures.push(cause);
             }
             for (landing, key) in &unrecorded {
                 for pull in &pages.pulls {
@@ -1073,15 +1086,14 @@ fn indexed_landings(
                     }
                 }
                 Err(error) => {
-                    if let Some(produced) = partial
-                        .as_deref_mut()
-                        .filter(|_| sign_in_cause(&error).is_none())
-                    {
-                        note_merge_failure(produced, &error);
-                        out.unread.insert(landing.item.to_owned());
-                    } else {
+                    if require_complete || sign_in_cause(&error).is_some() {
                         return Err(error);
                     }
+                    let cause = error.to_string();
+                    out.unread
+                        .entry(landing.item.to_owned())
+                        .or_insert_with(|| cause.clone());
+                    out.failures.push(cause);
                 }
             }
         }
@@ -1933,9 +1945,10 @@ fn merged(
                 .and_then(recorded),
         })
         .collect();
-    let landed = indexed_landings(gh, repos, &uncarried, closed, Some(produced))?;
+    let landed = indexed_landings(gh, repos, &uncarried, closed, false)?;
+    landed.note_failures(produced);
     inventory.merged.extend(landed.hits);
-    inventory.merge_unread.extend(landed.unread);
+    inventory.merge_unread.extend(landed.unread.into_keys());
     // The rows pruned to the items carried and the refresh row.
     for identity in baseline.identities(MERGED_ROW) {
         if !carried.contains(identity.as_str()) && identity != REFRESH_ITEM {
@@ -1965,21 +1978,30 @@ pub(super) fn has_post_merge_box(body: &str) -> bool {
 }
 
 /// The report reads the same candidates without a watch event or change sink.
+#[derive(Default)]
+pub(super) struct VerificationRead {
+    pub items: Vec<IssueItem>,
+    pub unread: BTreeMap<String, String>,
+    pub refused: BTreeMap<String, Error>,
+}
+
 pub(super) fn report_verifying(
     gh: &Gh,
     repos: &[String],
     closed: &mut ClosedPulls,
-) -> (Inventory, BTreeMap<String, Error>) {
+) -> VerificationRead {
     let mut inventory = Inventory::default();
-    let mut refused = BTreeMap::new();
+    let mut read = VerificationRead::default();
     for repo in repos {
-        if let Err(error) =
-            issue_items(gh, std::slice::from_ref(repo), &mut inventory, closed, None)
-        {
-            refused.insert(repo.clone(), error);
+        match issue_items(gh, std::slice::from_ref(repo), &mut inventory, closed, None) {
+            Ok(unread) => read.unread.extend(unread),
+            Err(error) => {
+                read.refused.insert(repo.clone(), error);
+            }
         }
     }
-    (inventory, refused)
+    read.items = inventory.verifying;
+    read
 }
 
 /// Baseline row kind of each GitHub item an outside author wrote, reported
@@ -2003,9 +2025,10 @@ fn issue_items(
     inventory: &mut Inventory,
     closed: &mut ClosedPulls,
     mut watch: Option<(&Baseline, &mut Produced)>,
-) -> Result<()> {
+) -> Result<BTreeMap<String, String>> {
     let mut verdicts = BTreeMap::new();
     let mut unjudged = BTreeSet::new();
+    let mut unread = BTreeMap::new();
     for repo in repos {
         let path = format!("repos/{repo}/issues?state=open");
         let Some(issues) = gh.list::<IssueText>("verifying-issues", &path)? else {
@@ -2042,24 +2065,23 @@ fn issue_items(
                 recorded: None,
             })
             .collect();
-        let mut landed = indexed_landings(
-            gh,
-            std::slice::from_ref(repo),
-            &candidates,
-            closed,
-            watch.as_mut().map(|(_, produced)| &mut **produced),
-        )?;
+        let mut landed =
+            indexed_landings(gh, std::slice::from_ref(repo), &candidates, closed, false)?;
+        if let Some((_, produced)) = watch.as_mut() {
+            landed.note_failures(produced);
+        }
         for (key, fleet, issue) in open {
             let id = format!("{repo}#{}", issue.number);
-            let merge_unread = landed.unread.contains(&key);
-            if fleet && merge_unread {
+            let cause = landed.unread.remove(&key);
+            if fleet && let Some(cause) = &cause {
                 inventory.merge_unread.insert(id.clone());
+                unread.insert(id.clone(), cause.clone());
             }
             let (Some(merged), Nullable::Present(description)) =
                 (landed.hits.remove(&key), issue.body)
             else {
                 // Keep the standing notice when the history could not settle it.
-                if !fleet && merge_unread {
+                if !fleet && cause.is_some() {
                     unjudged.insert(id);
                 }
                 continue;
@@ -2105,7 +2127,7 @@ fn issue_items(
             }
         }
     }
-    Ok(())
+    Ok(unread)
 }
 
 /// The search endpoint read whole: the first page judged against the

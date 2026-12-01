@@ -337,6 +337,28 @@ pub(super) enum Answered<T> {
     Quota(Quota),
 }
 
+pub(super) enum ReportVerification {
+    Clear,
+    Checklist(String),
+    ReadIssue,
+}
+
+impl ReportVerification {
+    fn of(state_type: &str, verifying: bool, body: Option<&str>) -> Option<Self> {
+        if dropped(state_type) {
+            return Some(Self::Clear);
+        }
+        // The merge integration can move an issue to Done before the
+        // owner has settled its final checks.
+        if state_type == "completed" || verifying {
+            return Some(body.map_or(Self::ReadIssue, |description| {
+                Self::Checklist(description.to_owned())
+            }));
+        }
+        None
+    }
+}
+
 macro_rules! quota {
     ($answered:expr) => {
         match $answered {
@@ -370,7 +392,7 @@ impl Linear<'_> {
     pub(super) fn report_verification(
         settings: &Settings,
         id: &str,
-    ) -> Result<Answered<Option<String>>> {
+    ) -> Result<Answered<ReportVerification>> {
         #[derive(Deserialize)]
         struct Policy {
             verifying: bool,
@@ -393,7 +415,12 @@ impl Linear<'_> {
             return Err(invalid("report-verification", "item", id));
         }
         Ok(Answered::Value(
-            item.launch_policy.verifying.then_some(item.description),
+            ReportVerification::of(
+                &item.state_type,
+                item.launch_policy.verifying,
+                Some(&item.description),
+            )
+            .unwrap_or(ReportVerification::Clear),
         ))
     }
     pub(super) fn comment_bodies(cli: &Path, item: &str) -> Result<Answered<Vec<String>>> {
@@ -605,8 +632,13 @@ struct BulkRelation {
 }
 
 impl BulkNode {
-    pub(super) fn finished(&self) -> bool {
-        finished(&self.state.kind)
+    pub(super) fn report_verification(&self) -> Option<ReportVerification> {
+        let body = match &self.description {
+            Nullable::Present(body) => Some(body.as_str()),
+            Nullable::Null => Some(""),
+            Nullable::Absent => None,
+        };
+        ReportVerification::of(&self.state.kind, false, body)
     }
 
     pub(super) fn open_report_blockers(&self) -> Option<Vec<BulkNode>> {

@@ -6766,13 +6766,14 @@ fn report_keeps_github_final_checks_outside_completed() {
             "repo":{"full_name":"other/repo","owner":{"login":"other","type":"User"}}}
     })).collect();
     let checklist = "> **Story:** Readers can export their reports.\n\n## Done when\n- [ ] Branch work lands\n- [ ] Post-merge: Read release; Where: feed; Why after merge: publish; Trigger: release other/repo v*; Deadline: +24h\n";
+    let inventory = "repos/other/repo/issues?state=open&per_page=100&page=1";
+    let mut newer = json!({"number":7,"state":"open","created_at":"2026-10-01T06:00:00Z",
+        "author_association":"OWNER","user":null,"body":checklist});
     let mut github = json!({
         (report_closed_page("owner/repo", 1)): {"body":[]},
         (report_closed_page("other/repo", 1)): {"body":pulls},
         "repos/owner/repo/issues?state=open&per_page=100&page=1": {"exit":1,"stderr":"upstream verification unavailable"},
-        "repos/other/repo/issues?state=open&per_page=100&page=1": {"body":[
-            {"number":7,"state":"open","created_at":"2026-10-01T06:00:00Z","author_association":"OWNER","user":null,"body":checklist}
-        ]},
+        (inventory): {"body":[newer]},
         "graphql": {"body":{"data":{"repository(owner:\"other\", name:\"repo\")": {
             "issue(number:7)":{"url":"https://github.com/other/repo/issues/7","labels(first:100)":null,
             "body":checklist},
@@ -6820,6 +6821,62 @@ fn report_keeps_github_final_checks_outside_completed() {
         "{later}"
     );
 
+    let mut partial = github.clone();
+    let first_page = report_closed_page("other/repo", 1);
+    let mut covered = pulls[0].clone();
+    covered["updated_at"] = json!("2026-10-01T10:00:00Z");
+    let mut visible = vec![covered.clone()];
+    for number in 100..199 {
+        covered["number"] = json!(number);
+        covered["head"]["ref"] = json!("unrelated");
+        covered["merged_at"] = json!("2026-10-01T03:00:00Z");
+        covered["updated_at"] = json!("2026-10-01T04:00:00Z");
+        visible.push(covered.clone());
+    }
+    partial[&first_page] = json!({"body":visible});
+    let older_page = report_closed_page("other/repo", 2);
+    partial[&older_page] = json!({"exit":1,"stderr":"gh: HTTP 502"});
+    let mut older = newer.clone();
+    older["number"] = json!(9);
+    older["created_at"] = json!("2026-10-01T02:00:00Z");
+    partial[inventory] = json!({"body":[newer, older]});
+    partial["graphql"]["body"]["data"]["repository(owner:\"other\", name:\"repo\")"]["issue(number:9)"] =
+        Value::Null;
+    world.plant("gh.json", &partial);
+    let partial = report::render(&ctx, now + 7 * 24 * 60 * 60).unwrap();
+
+    let mut clear = github.clone();
+    newer["body"] = json!(
+        checklist
+            .replace(
+                "[ ] Branch work lands",
+                "[x] Branch work lands\n  Evidence: the change landed"
+            )
+            .replace("[ ] Post-merge:", "[x] Post-merge:")
+            + "  Evidence: release v1.0 contains the change\n"
+    );
+    clear[inventory] = json!({"body":[newer]});
+    world.plant("gh.json", &clear);
+    let clear = report::render(&ctx, now).unwrap();
+    let partial_wait = waiting(&partial);
+    let after_clear = waiting(&clear);
+    let expected = [
+        ("proved newer wait", partial_wait.contains(&format!("{pending} _(the final checks follow the release)_"))),
+        ("older item unread", partial_wait.contains("issue-9 The issue details could not be read _(the final checklist could not be read)_")),
+        ("checked item no longer waiting", !after_clear.contains("issue-7")),
+        ("checked item counted zero", after_clear.starts_with(" 0.\n")),
+        ("checked item completed", section(&clear, "Completed").contains(&format!("{pending} _(the change has been integrated)_"))),
+    ];
+    let missing: Vec<_> = expected
+        .into_iter()
+        .filter_map(|(name, ok)| (!ok).then_some(name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{missing:?}\nPartial history:\n{partial}\nClear checklist:\n{clear}"
+    );
+    world.plant("gh.json", &github);
+
     ctx.settings.reads.tracker_cli = world.path().join("missing-tracker");
     let unread = report::render(&ctx, now).unwrap();
     assert!(
@@ -6838,7 +6895,7 @@ fn report_keeps_github_final_checks_outside_completed() {
     );
 
     ctx.settings.reads.tracker_cli = world.path().join("linear");
-    github["repos/other/repo/issues?state=open&per_page=100&page=1"]["body"][0]["body"] =
+    github[inventory]["body"][0]["body"] =
         json!(checklist.replace("release other/repo", "release foreign/repo"));
     world.plant("gh.json", &github);
     let invalid = report::render(&ctx, now).unwrap();
@@ -6852,6 +6909,98 @@ fn report_keeps_github_final_checks_outside_completed() {
         !section(&invalid, "Completed").contains("issue-7"),
         "{invalid}"
     );
+}
+
+#[test]
+fn report_places_done_linear_items_from_the_checklist() {
+    if !isolated_row("report_places_done_linear_items_from_the_checklist") {
+        return;
+    }
+    let world = World::new();
+    let mut ctx = world.report_context();
+    ctx.shared = shared_with(Vec::new());
+    set_report(&mut ctx, "COMMUNICATION_TECHNICAL", "off");
+    let since = "2026-10-01T06:00:00Z";
+    let merged = "2026-10-01T07:00:00Z";
+    let now = epoch("2026-10-01T14:00:00Z");
+    let items = ["KEN-7", "CC-8"];
+    let lanes: Vec<_> = items.iter().map(|id| json!({
+        "item": id, "tracker": "linear", "status": "done", "repo": "owner/repo", "launched_at": since,
+    })).collect();
+    let pulls: Vec<_> = items.iter().enumerate().map(|(index, id)| json!({
+        "number": index + 1, "state":"closed", "title":"Merged work", "body":"",
+        "merged_at": merged,"merge_commit_sha":null,"author_association":"NONE",
+        "base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"},"user":null,
+        "head":{"sha":"0000000000000000000000000000000000000000","ref":id.to_ascii_lowercase(),
+            "repo":{"full_name":"owner/repo","owner":{"login":"owner","type":"User"}}}
+    })).collect();
+    world.write_fleet(&json!({"issue_id":"oversee","lanes":lanes}));
+    world.plant(
+        "gh.json",
+        &json!({
+            (report_closed_page("owner/repo", 1)): {"body":pulls},
+            "repos/owner/repo/issues?state=open&per_page=100&page=1": {"body":[]},
+        }),
+    );
+    let parser_unread = world.path().join("unread-checklist");
+    write_executable(
+        &parser_unread,
+        r#"#!/bin/bash
+if [ "$1" = done-when ]; then echo 'checklist parser unavailable' >&2; exit 1; fi
+exec "$(dirname "$0")/linear" "$@"
+"#,
+    );
+    let pending = "## Done when\n- [x] Branch work\n  Evidence: merged\n- [ ] Post-merge: Read release; Where: feed; Why after merge: publish; Trigger: release owner/repo v*; Deadline: +24h\n";
+    let clear = pending.replace("[ ] Post-merge:", "[x] Post-merge:")
+        + "  Evidence: release v1.0 contains the change\n";
+    let mut failures = Vec::new();
+    for (label, contents, parser, wait) in [
+        (
+            "pending",
+            pending,
+            world.path().join("linear"),
+            Some("the final checks follow the release"),
+        ),
+        ("clear", &clear, world.path().join("linear"), None),
+        (
+            "unread",
+            pending,
+            parser_unread,
+            Some("the final checklist could not be read"),
+        ),
+    ] {
+        world.plant(
+            "linear.json",
+            &json!({
+                "issues list":{"body":[]},
+                "issues bulk-get":{"body":{"issues":{"nodes":[{
+                    "identifier":"KEN-7", "state":{"type":"completed"}, "description":contents,
+                }]}}},
+                "issues get":{"body":{"id":"CC-8", "state_type":"completed",
+                    "launch_policy":{"verifying":false}, "description":contents}},
+            }),
+        );
+        ctx.settings.reads.tracker_cli = parser;
+        let body = report::render(&ctx, now).unwrap();
+        let waiting = body
+            .split_once("\nPost-merge items waiting:")
+            .unwrap()
+            .1
+            .split_once("\nActive workers:")
+            .unwrap()
+            .0;
+        let completed = section(&body, "Completed");
+        for id in items {
+            let line = waiting.lines().find(|line| line.contains(id));
+            if completed.contains(id) != wait.is_none()
+                || line.is_some() != wait.is_some()
+                || wait.is_some_and(|reason| !line.is_some_and(|line| line.contains(reason)))
+            {
+                failures.push(format!("{label} {id}\n{waiting}\n{completed}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

@@ -909,6 +909,14 @@ enum IssueRef {
 }
 
 impl IssueRef {
+    fn for_github_key(key: &str) -> Option<Self> {
+        let (repo, number) = key.rsplit_once('#')?;
+        Some(Self::GitHub(
+            repo.to_ascii_lowercase(),
+            number.parse().ok()?,
+        ))
+    }
+
     fn for_item(item: &str, lane: Option<&Lane>, primary: Option<&str>) -> Option<Self> {
         use super::verifying::{ReadingItem, is_reading_lane, reading_item};
         let repo = lane.and_then(|lane| lane.repo.as_deref()).or(primary);
@@ -957,7 +965,7 @@ struct ReportIssue {
     outcome: Option<StoryOutcome>,
     launch: Option<LaunchHold>,
     github_body: Option<String>,
-    linear_finished: bool,
+    linear_verification: Option<super::tracker::ReportVerification>,
 }
 
 #[derive(Clone)]
@@ -1050,7 +1058,7 @@ fn report_issues(
                         .map(|_| LaunchHold::Prerequisite(None)),
                 ),
                 github_body: None,
-                linear_finished: false,
+                linear_verification: None,
             },
         );
     }
@@ -1125,7 +1133,7 @@ fn report_issues(
                             ..ReportIssue::default()
                         });
                     facts.url.clone_from(&node.url);
-                    facts.linear_finished = node.finished();
+                    facts.linear_verification = node.report_verification();
                     if facts.launch.is_none() {
                         facts.launch = launch;
                     }
@@ -1202,7 +1210,7 @@ fn report_issues(
                             outcome: body.and_then(story),
                             launch: LaunchHold::github(issue),
                             github_body: body.map(str::to_owned),
-                            linear_finished: false,
+                            linear_verification: None,
                         },
                     );
                 }
@@ -1499,7 +1507,6 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         .flat_map(|inventory| inventory.verifying.iter().map(|item| item.id.clone()))
         .collect();
     let mut closed = super::github::ClosedPulls::default();
-    let merged = completions(ctx, &doc, floor, now, &mut closed);
     let mut verification_repos = if technical {
         Vec::new()
     } else {
@@ -1509,14 +1516,30 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         let audited = super::github::audit_repositories(&ctx.repos, &ctx.settings);
         verification_repos.retain(|repo| !audited.contains(repo));
     }
-    let (read, github_refused) = super::github::report_verifying(
+    let super::github::VerificationRead {
+        items,
+        unread,
+        refused: github_refused,
+    } = super::github::report_verifying(
         &super::github::handle(&ctx.gh).tagged(TAG),
         &verification_repos,
         &mut closed,
     );
-    let (mut github_items, mut github_unread) = github_slot.unwrap_or_default();
-    github_items.extend(read.verifying);
-    github_unread.extend(read.merge_unread);
+    let (mut github_items, old_unread) = github_slot.unwrap_or_default();
+    github_items.extend(items);
+    let mut github_unread: BTreeMap<_, _> = unread
+        .into_iter()
+        .filter_map(|(id, cause)| Some((IssueRef::for_github_key(&id)?, cause)))
+        .collect();
+    for key in old_unread
+        .iter()
+        .filter_map(|id| IssueRef::for_github_key(id))
+    {
+        github_unread
+            .entry(key)
+            .or_insert_with(|| "latest merge history is incomplete".to_owned());
+    }
+    let merged = completions(ctx, &doc, floor, now, &mut closed);
     let launched: BTreeSet<_> = lanes.iter().map(|lane| lane.item.as_str()).collect();
     let linked_created: Vec<_> = created
         .iter()
@@ -1658,6 +1681,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             }))
             .filter_map(issue_ref)
             .chain(merged.iter().flatten().filter_map(completion_ref))
+            .chain(github_unread.keys().cloned())
             .chain(
                 github_items
                     .iter()
@@ -1693,47 +1717,39 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         )
     };
     use super::verifying::ReportCheck;
-    let check_status = |key: &IssueRef, result: ReportCheck| match result {
-        ReportCheck::Clear => "the checklist has no remaining final checks",
-        ReportCheck::Pending(status) => status,
-        ReportCheck::Invalid => "the final checklist needs correction before it can be checked",
-        ReportCheck::Unread(cause) => {
-            let source = if matches!(key, IssueRef::Linear(_)) {
-                "Linear"
-            } else {
-                "GitHub"
-            };
-            note_issue_read(source, Some(&key.label()), &cause);
-            "the final checklist could not be read"
+    let check_status = |key: &IssueRef, result: &ReportCheck| -> &'static str {
+        match result {
+            ReportCheck::Clear => "the checklist has no remaining final checks",
+            ReportCheck::Pending(status) => status,
+            ReportCheck::Invalid => "the final checklist needs correction before it can be checked",
+            ReportCheck::Unread(cause) => {
+                let source = if matches!(key, IssueRef::Linear(_)) {
+                    "Linear"
+                } else {
+                    "GitHub"
+                };
+                note_issue_read(source, Some(&key.label()), cause);
+                "the final checklist could not be read"
+            }
         }
     };
-    let mut extra_checks = BTreeMap::new();
-    for id in github_unread {
-        if let Some((repo, number)) = id.rsplit_once('#')
-            && let Ok(number) = number.parse()
-        {
-            let key = IssueRef::GitHub(repo.to_ascii_lowercase(), number);
-            let check = ReportCheck::Unread("latest merge history is incomplete".to_owned());
-            extra_checks.insert(key.clone(), check_status(&key, check));
-        }
-    }
+    let mut extra_checks: BTreeMap<_, _> = github_unread
+        .into_iter()
+        .map(|(key, cause)| (key, ReportCheck::Unread(cause)))
+        .collect();
     for item in github_items {
         let key = IssueRef::GitHub(item.repo.to_ascii_lowercase(), item.number);
-        extra_checks.entry(key.clone()).or_insert_with(|| {
-            check_status(
-                &key,
-                super::verifying::report_check(
-                    &ctx.settings,
-                    &item.item.description,
-                    false,
-                    Some(&item.repo),
-                    now,
-                ),
+        extra_checks.entry(key).or_insert_with(|| {
+            super::verifying::report_check(
+                &ctx.settings,
+                &item.item.description,
+                false,
+                Some(&item.repo),
+                now,
             )
         });
     }
     let mut reviewed = BTreeSet::new();
-    let mut linear_unread = false;
     for key in merged
         .iter()
         .flatten()
@@ -1760,32 +1776,48 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                 }
             }
             IssueRef::Linear(id) => {
-                if verifying.contains(id)
-                    || tracker
-                        .as_ref()
-                        .is_ok_and(|inventory| inventory.open.contains_key(id))
-                    || issues.get(&key).is_some_and(|issue| issue.linear_finished)
-                {
+                use super::tracker::ReportVerification;
+                if verifying.contains(id) {
                     continue;
                 }
-                match super::tracker::Linear::report_verification(&ctx.settings, id) {
-                    Ok(Answered::Value(None)) => continue,
-                    Ok(Answered::Value(Some(body))) => {
-                        let check =
-                            super::verifying::report_check(&ctx.settings, &body, false, None, now);
-                        extra_checks.insert(key.clone(), check_status(&key, check));
+                let classify = |evidence: &ReportVerification| match evidence {
+                    ReportVerification::Clear => ReportCheck::Clear,
+                    ReportVerification::Checklist(body) => {
+                        super::verifying::report_check(&ctx.settings, body, false, None, now)
+                    }
+                    ReportVerification::ReadIssue => {
+                        ReportCheck::Unread("issue body unavailable".to_owned())
+                    }
+                };
+                match issues
+                    .get(&key)
+                    .and_then(|issue| issue.linear_verification.as_ref())
+                {
+                    Some(
+                        evidence @ (ReportVerification::Clear | ReportVerification::Checklist(_)),
+                    ) => classify(evidence),
+                    None if tracker
+                        .as_ref()
+                        .is_ok_and(|inventory| inventory.open.contains_key(id)) =>
+                    {
                         continue;
                     }
-                    Ok(Answered::Quota(quota)) => ReportCheck::Unread(quota.line(now)),
-                    Err(error) => ReportCheck::Unread(error.to_string()),
+                    Some(ReportVerification::ReadIssue) | None => {
+                        match super::tracker::Linear::report_verification(&ctx.settings, id) {
+                            Ok(Answered::Value(evidence)) => classify(&evidence),
+                            Ok(Answered::Quota(quota)) => ReportCheck::Unread(quota.line(now)),
+                            Err(error) => ReportCheck::Unread(error.to_string()),
+                        }
+                    }
                 }
             }
         };
-        if !matches!(check, ReportCheck::Clear) {
-            linear_unread |= matches!(&key, IssueRef::Linear(_));
-            extra_checks.insert(key.clone(), check_status(&key, check));
-        }
+        extra_checks.insert(key, check);
     }
+    extra_checks.retain(|_, check| !matches!(check, ReportCheck::Clear));
+    let linear_unread = extra_checks.iter().any(|(key, check)| {
+        matches!(key, IssueRef::Linear(_)) && matches!(check, ReportCheck::Unread(_))
+    });
     match &tracker {
         Ok(inventory) => {
             let count = inventory.verifying.iter().filter(|i| !i.container).count() + extra_checks.len();
@@ -1802,7 +1834,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                     cell(&item.created_at)
                 ) } else {
                     let key = IssueRef::Linear(item.id.clone());
-                    let status = check_status(&key, super::verifying::report_check(
+                    let status = check_status(&key, &super::verifying::report_check(
                         &ctx.settings, &item.description, item.container, None, now));
                     let status = match item.blocked_by_open.first() {
                         Some(id) => format!("{} and {status}", dependency_reason(benefit(id))),
@@ -1826,8 +1858,8 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         }
         out.push_str("- Some GitHub final checks could not be read.\n");
     }
-    for (key, status) in &extra_checks {
-        out.push_str(&plain_key(key, status));
+    for (key, check) in &extra_checks {
+        out.push_str(&plain_key(key, check_status(key, check)));
     }
     out.push_str("\nActive workers:\n");
     let scripts = ctx
