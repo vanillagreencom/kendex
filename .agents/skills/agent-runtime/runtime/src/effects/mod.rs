@@ -371,6 +371,27 @@ pub struct Operation<'a> {
 }
 
 impl<'a> Operation<'a> {
+    /// Read an installed launch dependency without inheriting the
+    /// launcher's own configuration or credentials.
+    pub fn launch_probe(
+        &self,
+        program: &'static str,
+        executable: &Path,
+        args: &[&str],
+        env: &[(&str, &std::ffi::OsStr)],
+        bound: Duration,
+    ) -> Result<std::process::Output> {
+        crate::host::run_tagged_alone(
+            "launch",
+            program,
+            executable,
+            "grant-probe",
+            args,
+            crate::host::Place { cwd: None, env },
+            bound,
+        )
+    }
+
     /// Open the handle on `intent`: the recorded set where one stands, else
     /// the set `bootstrap` names, written at once.
     pub fn open(

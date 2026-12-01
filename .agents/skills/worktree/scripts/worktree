@@ -218,6 +218,11 @@ git_with_github_https_auth() (
 
 git_with_bounded_github_https_auth() (
   local git_program=""
+  if declare -F kendex_github_lane_auth >/dev/null 2>&1 && kendex_github_lane_auth; then
+    git_program="$(kendex_github_lane_git_program)" || return
+    without_committed_settings kendex_github_run_bounded 10 "$git_program" "$@"
+    return
+  fi
   git_program="$(type -P git)" || return 127
   # Reuse the original shell's credential selection and bound its Git calls.
   git() { kendex_github_run_bounded 10 "$git_program" "$@"; }

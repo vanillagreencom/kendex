@@ -82,6 +82,8 @@ CI waiting is the orch skill's:
 
 Contracts: `git-https-auth --help`, `git-diff-summary --help`.
 
+Confined local lanes use the current Fleet App token for GitHub. Git's native HTTPS helper reads it when Git asks. The `gh` dispatcher passes it only to the native `gh` process for the current command. GitHub SSH remotes use HTTPS, and Git chooses the effective fetch or push URL from its configuration. Missing credentials and GitHub permission refusals stop the operation. Auth probes ask GitHub for the installation's repository scope.
+
 ### PR Merge Outcomes
 
 `pr-merge --check` reports readiness as JSON on stdout. On stderr it prints a one-word verdict and `head-run: <ids>`, the run scope of the CI classification.

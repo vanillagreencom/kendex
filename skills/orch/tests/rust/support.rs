@@ -360,7 +360,13 @@ pub fn isolated() -> Command {
     let cwd = std::env::temp_dir().join("isolated-cwd");
     std::fs::create_dir_all(&cwd).expect("the isolated working directory");
     let mut command = program(binary());
-    command.arg("--no-private-env").current_dir(cwd);
+    static RUNTIME: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let runtime =
+        RUNTIME.get_or_init(|| tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap());
+    command
+        .arg("--no-private-env")
+        .current_dir(cwd)
+        .env("XDG_RUNTIME_DIR", runtime.path());
     command
 }
 

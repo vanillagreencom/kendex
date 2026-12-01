@@ -1185,16 +1185,20 @@ fn local_launch(
         Ok(context) => context,
         Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&e))),
     };
-    let view = prep.granted.view_path();
-    if let Some(path) = &view {
-        operation.record_seat_view(path.clone())?;
+    // The seat_view slot also holds the executable metadata on launches
+    // without a projected seat.
+    let view = prep.granted.private_path();
+    let launch_id = operation.intent_id().to_owned();
+    if let Some(path) = view {
+        operation.record_seat_view(path.to_path_buf())?;
     }
     if let Err(e) = prep.granted.write() {
         return Ok(rollback_local_views(
             operation.settle(Word::Failed, refusal_observation(&e)),
             Some(&cwd),
             &r.item,
-            view.as_deref(),
+            &launch_id,
+            view,
         ));
     }
     // The tree's setups run once what the grants bind stands: a confined
@@ -1204,7 +1208,8 @@ fn local_launch(
             operation.settle(Word::Failed, refusal_observation(&Error::from(e))),
             Some(&cwd),
             &r.item,
-            view.as_deref(),
+            &launch_id,
+            view,
         ));
     }
     let target = prep.target.clone();
@@ -1245,7 +1250,8 @@ fn local_launch(
         outcome,
         Some(&cwd),
         &r.item,
-        view.as_deref(),
+        &launch_id,
+        view,
     ))
 }
 
@@ -1253,14 +1259,13 @@ fn rollback_local_views(
     mut outcome: EffectOutcome,
     mail_root: Option<&Path>,
     item: &str,
+    launch_id: &str,
     view: Option<&Path>,
 ) -> EffectOutcome {
     if outcome.failed()
         && let Some(view) = view
     {
-        let removed = mail_root
-            .ok_or_else(|| refused("grant-view-root-missing", &[("item", item)]))
-            .and_then(|root| super::grants::remove_views(root, item, view));
+        let removed = super::grants::remove_views(mail_root, item, launch_id, view);
         if let Err(e) = removed {
             outcome.annotate("seat_view_cleanup", refusal_observation(&e));
         }
@@ -2654,6 +2659,7 @@ pub(super) fn reconcile_launch(run: &Run, intent: &Intent) -> Result<EffectOutco
             outcome,
             lane.mail_root.as_deref().map(Path::new),
             &lane.item,
+            &intent.id,
             intent.seat_view.as_deref(),
         );
     }

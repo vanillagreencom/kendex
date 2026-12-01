@@ -801,10 +801,8 @@ impl LaunchCommand {
     /// process, and runs the wrapper as the program, the harness its
     /// command: the wrapper's process holds the pane, the harness below it.
     /// A launch variable of a name the wrapper sets is left out, so the
-    /// wrapper's value stands. A variable read from a file is exported the
-    /// same way, as `NAME="$(cat FILE)"`, so its value reaches `env` and the
-    /// harness through the environment alone; a name it sets is left out of
-    /// the `env` words, since `env -u` would clear what the export set.
+    /// wrapper's value stands. A protected launch passes only explicit
+    /// launch values and the allowlisted terminal environment.
     pub fn shell_line(&self) -> String {
         let mut line = String::new();
         line.push_str("cd ");
@@ -814,6 +812,7 @@ impl LaunchCommand {
             Some(Confinement::Confined { wrapper }) => Some(wrapper),
             Some(Confinement::Unconfined { .. }) | None => None,
         };
+        let protected = wrapper.is_some_and(|w| w.protected);
         if let Some(wrapper) = wrapper {
             line.push_str(&format!(
                 "printf '%s\\n' {} > {} && ",
@@ -844,7 +843,38 @@ impl LaunchCommand {
         };
         let env_remove: Vec<&String> = self.env_remove.iter().filter(|n| !set(n)).collect();
         let env: Vec<(&String, &String)> = self.env.iter().filter(|(n, _)| !set(n)).collect();
-        if !env_remove.is_empty() || !env.is_empty() {
+        if protected {
+            // Bubblewrap 0.9 passes extra inherited descriptors to the
+            // final command. Close them while preserving the pane's stdio.
+            const CLEAN_EXEC: &str = r#"keep=" $1 "
+            shift
+            while IFS= read -r name; do
+                case "$keep" in *" $name "*) ;; *) unset "$name" || exit ;; esac
+            done < <(compgen -e)
+            for entry in /proc/self/fd/[0-9]*; do
+                fd=${entry##*/}
+                case $fd in 0|1|2|*[!0-9]*) continue ;; esac
+                eval "exec $fd>&-" || exit
+            done
+            exec "$@""#;
+            let mut keep = vec![
+                "HOME", "USER", "LOGNAME", "TERM", "LANG", "LC_ALL", "LC_CTYPE",
+            ];
+            if let Some(wrapper) = wrapper {
+                keep.extend(wrapper.env.iter().map(|(name, _)| name.as_str()));
+            }
+            keep.extend(self.env_files.keys().map(String::as_str));
+            line.push_str("BASH_ENV=/dev/null exec /bin/bash --noprofile --norc -p -c ");
+            line.push_str(&shell_quote(CLEAN_EXEC));
+            line.push_str(" lane-fds ");
+            line.push_str(&shell_quote(&keep.join(" ")));
+            line.push_str(" /usr/bin/env");
+            for (name, value) in env {
+                line.push(' ');
+                line.push_str(&env_word(name, value));
+            }
+            line.push(' ');
+        } else if !env_remove.is_empty() || !env.is_empty() {
             line.push_str("exec env");
             for name in env_remove {
                 line.push_str(" -u ");
@@ -1633,8 +1663,8 @@ cat > /dev/null
     /// displace the wrapper's value. A stub wrapper records both.
     #[test]
     #[cfg(target_os = "linux")]
-    fn a_confined_line_hands_the_wrapper_its_token_in_its_environment_never_its_words() {
-        const TOKEN: &str = "ghs_tokenargv_fixture";
+    fn a_protected_line_drops_ambient_credentials_and_file_descriptors() {
+        const CANARY: &str = "fixture-ambient-credential";
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let bin = root.join("bin");
@@ -1646,13 +1676,15 @@ cat > /dev/null
                 root = root.display()
             ),
         );
-        let token = root.join("gh-token");
-        fs::write(&token, TOKEN).unwrap();
         let file = root.join("grants.json");
         let mut i = bare(Harness::Pi);
         i.cwd = root.to_path_buf();
         i.program = Some(root.join("harness"));
         i.env.insert("TMPDIR".to_owned(), "/host".to_owned());
+        i.env.insert(
+            "PATH".to_owned(),
+            format!("{}:/usr/bin:/bin", bin.display()),
+        );
         i.grants = Some(Grants {
             writable: vec![root.to_path_buf()],
             seats: Vec::new(),
@@ -1661,15 +1693,16 @@ cat > /dev/null
             runtime_dir: None,
             sockets: Vec::new(),
             desktop: false,
-            gh_token: Some(token),
+            protected: Some(crate::confine::OwnerPaths::default()),
             unconfined: None,
             file: file.clone(),
         });
         let line = build(&i).unwrap().shell_line();
         let out = Command::new("sh")
-            .args(["-c", &line])
+            .args(["-c", &format!("exec 9</dev/null; {line}")])
             .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("GH_TOKEN", CANARY)
+            .env("SSH_AUTH_SOCK", "/outside/ssh-agent")
             .output()
             .unwrap();
         assert!(
@@ -1678,15 +1711,17 @@ cat > /dev/null
             String::from_utf8_lossy(&out.stderr)
         );
         let argv = fs::read_to_string(root.join("argv")).unwrap();
-        assert!(!argv.contains(TOKEN), "the token is on the wrapper's words");
+        assert!(!argv.contains(CANARY));
         let env: BTreeMap<String, String> = fs::read_to_string(root.join("env"))
             .unwrap()
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
             .collect();
+        assert!(!env.contains_key("GH_TOKEN"));
+        assert!(!env.contains_key("SSH_AUTH_SOCK"));
         let grants = file.display().to_string();
         for (name, value) in [
-            ("GH_TOKEN", TOKEN),
+            ("PATH", i.env["PATH"].as_str()),
             ("AGENT_RUNTIME_CONFINED", "1"),
             ("AGENT_RUNTIME_GRANTS", &grants),
             ("TMPDIR", "/tmp"),

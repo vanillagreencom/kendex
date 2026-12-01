@@ -139,6 +139,10 @@ filter_prs_to_default_scope() {
 
 # Check gh CLI authentication
 check_gh_auth() {
+    if kendex_github_lane_auth; then
+        kendex_github_auth_status
+        return
+    fi
     if kendex_github_has_env_token; then
         return 0
     fi
@@ -361,6 +365,14 @@ is_resolved_github_token() {
 # Outputs: diagnostic messages to stderr
 load_bot_token() {
     local token="" token_source="" caller_source="" token_home="the environment"
+
+    if kendex_github_lane_auth; then
+        kendex_github_auth_status || return
+        # Callers use the nonempty selection to report the managed identity.
+        # The lane's gh dispatcher replaces it with the current App token.
+        printf 'ORCH_LANE_GH_TOKEN_FILE=lane-dispatch\n'
+        return
+    fi
 
     kendex_github_select_auth_token_source bot token_source || token_source=""
     if [[ -z "$token_source" || "${!token_source}" == op://* ]]; then

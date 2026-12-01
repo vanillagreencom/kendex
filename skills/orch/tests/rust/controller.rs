@@ -5386,14 +5386,13 @@ exec '{orch}' --no-private-env launch-job --name confined-row --run '{wt}/job' -
         runtime_dir: None,
         sockets: Vec::new(),
         desktop: false,
-        gh_token: None,
+        protected: None,
         unconfined: None,
         file: root.join("grants.json"),
     };
     let plain = |word| match word {
         Word::Plain(word) => word,
         Word::Display(_) => panic!("a display word without a desktop grant"),
-        Word::Text(_) => panic!("a text word without a token grant"),
     };
     let env: Vec<(String, String)> = linux_env(&grants)
         .into_iter()
