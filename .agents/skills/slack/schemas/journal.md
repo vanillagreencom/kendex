@@ -83,6 +83,7 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 | `parent` | `ts`, `parent` | A retained parent |
 | `thread` | `ts`, `seen` | The thread under `ts` is read past the reply stamp `seen` |
 | `mark` | `ts`, `name` | The owner message at `ts` carries the reaction `name` |
+| `mark` | `ts`, `name` = `given_up`, `method`, `error` | Slack permanently refused a receipt reaction |
 | `connect` | `at` | The relay's first Socket Mode connection since it started is open |
 | `disconnect` | `at`, `reason` | The connection closed at `at` |
 | `reconnect` | `at` | A later connection is open |
@@ -200,9 +201,11 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 **`mark`**
 
 - `name` is `eyes` once an answer or directive lands, and `white_check_mark` once the overseer's `to-lane.cursor` passes the answer or directive.
-- Each delivery and each poll marks `eyes` an `in` line for an answer or directive with no `mark` line.
-- An `eyes` line with no later `white_check_mark` line is checked every poll.
-- `compact` keeps the `in` and `mark` lines for unread deliveries and for each generation's latest directive mark and individually delivered answers beyond it. Other read deliveries and marks expire after `SLACK_THREAD_DAYS`.
+- A delivery tries `eyes` once when the reaction method and poll budget allow.
+- Queue drains share the receipt budget of the poll that follows them.
+- After delivery and attempted posting, each poll spends its remaining reaction calls on earlier deliveries without a mark and on `eyes` marks due for a swap.
+- A rate limit or transient error leaves the mark pending. A permanent refusal records `given_up` once, so later polls skip that receipt.
+- `compact` keeps pending marks and their deliveries. It keeps a `given_up` mark for as long as its delivery remains in the journal.
 
 **`connect`**
 

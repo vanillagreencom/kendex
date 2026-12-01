@@ -93,19 +93,25 @@ for subtype in message_changed message_deleted; do
 done
 
 # A recent reply keeps the old root and directive mapping during pruning.
+# Give the old directive its own root so earlier receipts cannot delay its swap.
+OLD_ROOT="$(sk_new_root live-root-retention)"
+sk_bind "$OLD_ROOT"
+OLD_CH="$(sk_channel "$OLD_ROOT")"
+sk_poll "$OLD_ROOT"
 OLD_TS="$(python3 -c 'import time; print("%.6f" % (time.time() - 9 * 86400))')"
-OLD="$(sk_inject "$CH" U001 'An old topic.' '' "\"ts\": \"$OLD_TS\"")"
-sk_event "$ROOT" "$CH" "$OLD"
-OLD_ID="$(jq -r --arg d "$CH:$OLD" 'select(.delivery_id == $d) | .id' "$(sk_box "$ROOT")/to-lane.jsonl")"
-sk_lm "$ROOT" inbox --item overseer >/dev/null
-sk_poll "$ROOT"
-LATE="$(sk_inject "$CH" U001 'Continue here.' "$OLD")"
-sk_event "$ROOT" "$CH" "$LATE"
-assert_eq "$(jq -r --arg d "$CH:$LATE" 'select(.delivery_id == $d) | .parent.author' "$(sk_box "$ROOT")/to-lane.jsonl")" "owner" "an any-age reply carries an owner parent"
-sk_run -- compact --root "$ROOT"
-sk_lm "$ROOT" notice --item overseer --to owner --ref "$OLD_ID" --file "$(sk_text old-answer 'Continuing.')" >/dev/null
-sk_poll "$ROOT"
-assert_eq "$(sk_state ".messages.${CH}[] | select(.text == \"Continuing.\") | [.thread_ts, .reply_broadcast] | @json")" "[\"$OLD\",false]" "after pruning, a ref notice stays in its live thread"
+OLD="$(sk_inject "$OLD_CH" U001 'An old topic.' '' "\"ts\": \"$OLD_TS\"")"
+sk_event "$OLD_ROOT" "$OLD_CH" "$OLD"
+OLD_ID="$(jq -r --arg d "$OLD_CH:$OLD" 'select(.delivery_id == $d) | .id' "$(sk_box "$OLD_ROOT")/to-lane.jsonl")"
+sk_lm "$OLD_ROOT" inbox --item overseer >/dev/null
+sk_poll "$OLD_ROOT"
+assert_eq "$RC=$(sk_reactions "$OLD_CH" "$OLD")" "0=white_check_mark" "the old directive has a read receipt before live-root retention is tested"
+LATE="$(sk_inject "$OLD_CH" U001 'Continue here.' "$OLD")"
+sk_event "$OLD_ROOT" "$OLD_CH" "$LATE"
+assert_eq "$(jq -r --arg d "$OLD_CH:$LATE" 'select(.delivery_id == $d) | .parent.author' "$(sk_box "$OLD_ROOT")/to-lane.jsonl")" "owner" "an any-age reply carries an owner parent"
+sk_run -- compact --root "$OLD_ROOT"
+sk_lm "$OLD_ROOT" notice --item overseer --to owner --ref "$OLD_ID" --file "$(sk_text old-answer 'Continuing.')" >/dev/null
+sk_poll "$OLD_ROOT"
+assert_eq "$(sk_state ".messages.${OLD_CH}[] | select(.text == \"Continuing.\") | [.thread_ts, .reply_broadcast] | @json")" "[\"$OLD\",false]" "after pruning, a ref notice stays in its live thread"
 
 # Controls plant defects in copies of the runtime, never in the checkout.
 sk_mutant broadcast-route relay.py 'ROUTED_SUBTYPES = \{None, "file_share", "thread_broadcast"\}' 'ROUTED_SUBTYPES = {None, "file_share"}'
@@ -114,9 +120,9 @@ sk_event "$ROOT" "$CH" "$DROP"
 assert_eq "$(jq -s --arg d "$CH:$DROP" '[.[] | select(.delivery_id == $d)] | length' "$(sk_box "$ROOT")/to-lane.jsonl")" "0" "control: rejecting broadcast events breaks owner routing"
 sk_bin_reset
 sk_mutant thread-only-notice relay.py 'thread_ts=root,' 'thread_ts=root, reply_broadcast=True,'
-sk_lm "$ROOT" notice --item overseer --to owner --ref "$OLD_ID" --file "$(sk_text thread-only 'Thread only.')" >/dev/null
-sk_poll "$ROOT"
-assert_eq "$(sk_state ".messages.${CH}[] | select(.text == \"Thread only.\") | .reply_broadcast")" "true" "control: broadcasting a ref notice breaks the thread-only assertion"
+sk_lm "$OLD_ROOT" notice --item overseer --to owner --ref "$OLD_ID" --file "$(sk_text thread-only 'Thread only.')" >/dev/null
+sk_poll "$OLD_ROOT"
+assert_eq "$(sk_state ".messages.${OLD_CH}[] | select(.text == \"Thread only.\") | .reply_broadcast")" "true" "control: broadcasting a ref notice breaks the thread-only assertion"
 sk_bin_reset
 sk_mutant pointer relay.py 'parent = self\.thread_context\(thread_ts, ts, generation, bot_user,\n *retries=0 if path == "catch-up" else RETRIES, page=page\)' 'parent = None'
 DROP="$(sk_inject "$CH" U001 'Lost context.' "$PARENT")"
@@ -141,9 +147,9 @@ assert_eq "$(sk_state '[.calls[] | select(. == "conversations.replies")] | lengt
 sk_bin_reset
 
 sk_mutant retain store.py 'str\(line.get\("thread", ""\)\) in live' 'False'
-sk_run -- compact --root "$ROOT"
-sk_poll "$ROOT"
-assert_eq "$(jq -s --arg ts "$OLD" '[.[] | select(.t == "in" and .ts == $ts)] | length' "$(sk_journal "$ROOT")")" "0" "control: dropping old directive mappings breaks live-root retention"
+sk_run -- compact --root "$OLD_ROOT"
+sk_poll "$OLD_ROOT"
+assert_eq "$(jq -s --arg ts "$OLD" '[.[] | select(.t == "in" and .ts == $ts)] | length' "$(sk_journal "$OLD_ROOT")")" "0" "control: dropping old directive mappings breaks live-root retention"
 sk_bin_reset
 
 sk_summary

@@ -41,17 +41,18 @@ them. A rate limit ends a catch-up, which the first poll past Slack's
 Retry-After resumes, newest thread first, past the threads it read.
 
 Each poll, every SLACK_POLL_SECONDS, per root: re-resolve the owners when
-the setting moved, retry previously unmarked deliveries, run the catch-up
-when one is due, swap the receipt mark of every directive and answer the
-overseer has read since, then read the mailbox's events and
-post every owner-bound envelope not yet carried.
+the setting moved, retry pending live deliveries and run the catch-up when
+due, then read the mailbox's events and post the owner-bound envelopes.
+Use any remaining reaction calls to mark earlier deliveries and swap the
+receipt marks of messages the overseer has read.
 
 An owner message delivered as a directive or an answer carries a receipt
 mark, a reaction and never a message: SEEN once it lands in the mailbox,
 READ once the overseer's to-lane.cursor passes it. The journal judges each
 mark on delivery and later polls, so a stop between the delivery and its
-mark leaves the mark to the next poll. Each delivery attempts eyes once,
-without retrying a new refusal later in the same poll.
+mark leaves the mark to a later poll. A delivery attempts eyes once when
+the method and budget allow. New refusals wait for a later poll, and
+permanent refusals are journaled and leave the backlog.
 
 A first start seeds Slack once, from the binding moment, before its first
 delivery, so a channel's earlier history is never delivered. It seeds the
@@ -133,6 +134,7 @@ from secret import check as secret_check
 from secret import checked_file
 from settings import CALLER_ENV, JARVIS_SESSION, RENAMED_SETTINGS, Presence, Settings, load_presence
 from store import (
+    MARK_GIVEN_UP,
     READ,
     SEEN,
     Binding,
@@ -239,9 +241,23 @@ FORWARD_LINE = re.compile(
 FORWARD_FRAMING = "forwarded-confirmation: caller=unproved"
 FORWARD_REQUEST = re.compile(r"request-text: (\".*\")")
 
-# Slack's answer when the reaction is already as the call would leave it, or
-# its message is gone: nothing is left to mark.
-MARK_SETTLED = {"already_reacted", "no_reaction", "message_not_found"}
+# Slack's answer when each method finds the reaction already in the desired state.
+MARK_SETTLED = {"reactions.add": "already_reacted", "reactions.remove": "no_reaction"}
+
+# Use the lower reactions tier at the default 15-second cadence:
+# https://docs.slack.dev/reference/methods/reactions.remove/ (Tier 2, 20+/min)
+# https://docs.slack.dev/reference/methods/reactions.add/ (Tier 3, 50+/min)
+MARK_CALLS_PER_POLL = 5
+
+# Slack's reaction method references above identify malformed requests,
+# missing scope and deleted messages. Mutable channel, thread and item
+# states and ambiguous access or target refusals stay eligible for retry.
+MARK_PERMANENT = {
+    "bad_timestamp",
+    "invalid_arg_name", "invalid_arguments", "invalid_array_arg", "invalid_charset",
+    "invalid_form_data", "invalid_name", "invalid_post_type", "message_not_found",
+    "missing_argument", "missing_post_type", "missing_scope", "no_item_specified",
+}
 
 # A thread read: the `oldest` it was read from, None for the whole thread,
 # and the messages it returned.
@@ -601,6 +617,8 @@ class RootRelay:
         # channel since the last connect or the last refused event delivery.
         self.due: Optional[Set[str]] = set() if settings.inbound == "socket" else None
         self.catch_up_at = 0.0  # Slack's Retry-After, waited across polls
+        self.mark_calls_left: Optional[int] = None
+        self.unmarked_before_poll: Set[str] = set()
         self.discovered = False
         self.inbound_seed_tried = False
         # The status record carries the compaction day across restarts; the
@@ -698,13 +716,29 @@ class RootRelay:
         if not self.state.seeded:
             self.seed_history()
 
+    def begin_poll(self) -> None:
+        """Share one receipt allowance and backlog snapshot across queue drains and the poll."""
+        if self.mark_calls_left is None:
+            self.mark_calls_left = MARK_CALLS_PER_POLL
+            self.unmarked_before_poll = self.state.delivered.keys() - self.state.marks.keys()
+
+    def end_poll(self) -> None:
+        self.mark_calls_left = None
+        self.unmarked_before_poll.clear()
+
     def poll(self, bot_user: str) -> None:
+        self.begin_poll()
+        try:
+            self._poll(bot_user)
+        finally:
+            self.end_poll()
+
+    def _poll(self, bot_user: str) -> None:
         self.post_failed = None
         self.prepare_hold()
         self.ready()
         if not self.state.seeded:
             self.seed_mailbox()
-        self.mark_seen(self.state.delivered)
         for message in list(self.pending_live.values()):
             try:
                 self.on_message(message, bot_user)
@@ -721,9 +755,27 @@ class RootRelay:
                     raise
                 print_refusal(err)
                 self.catch_up_at = self.clock() + err.retry_after
-        self.mark_read()
+        if self.post_failed is None:
+            try:
+                self.post_pending()
+            except Refusal as err:
+                if err.key == "slack-auth-failed":
+                    raise
+                self.post_failed = err
+        if self.post_failed is not None and self.post_failed.key == "slack-auth-failed":
+            raise self.post_failed
+        try:
+            self.mark_seen(self.unmarked_before_poll)
+            self.mark_read()
+        except OSError as err:
+            if self.post_failed is not None:
+                raise self.post_failed from err
+            raise
         if self.post_failed is not None:
             raise self.post_failed
+        self.last_ok = self.clock()
+
+    def post_pending(self) -> None:
         touched = self.refresh_hold()
         now = self.clock()
         if presence_fresh(touched, self.presence, now):
@@ -738,9 +790,6 @@ class RootRelay:
             else:
                 self.post_events(self.routes(events))
             self.post_owner_unread(events)
-        if self.post_failed is not None:
-            raise self.post_failed
-        self.last_ok = self.clock()
 
     def prepare_hold(self) -> None:
         # Presence failures stop outbound posts. Inbound owner messages still
@@ -1003,37 +1052,46 @@ class RootRelay:
         notice("delivered", f"ts={ts} id={envelope} path={path}")
         self.mark_seen([ts])
 
+    def can_react(self, method: str, calls: int = 1) -> bool:
+        return (self.mark_calls_left is None or self.mark_calls_left >= calls) and self.api.method_ready(method)
+
     def react(self, method: str, ts: str, name: str) -> bool:
-        """One reaction on the message at `ts`; False when Slack refused it,
-        the refusal printed and the mark left to the next poll. A mark is a
-        courtesy: its failure fails no poll and holds no delivery back, and a
-        dead token still stops the relay."""
+        """True when the reaction is settled. A permanent refusal records
+        a terminal mark. Other refusals leave the receipt pending, except
+        that a dead token still stops the relay."""
+        if self.mark_calls_left is not None:
+            self.mark_calls_left -= 1
         try:
-            self.api.post(method, channel=self.channel, timestamp=ts, name=name)
+            self.api.post(method, retries=0, channel=self.channel, timestamp=ts, name=name)
         except Refusal as err:
             if err.key == "slack-auth-failed":
                 raise
-            if method == "reactions.add" and name == SEEN and err.error != "already_reacted" or err.error not in MARK_SETTLED:
+            if err.error != MARK_SETTLED.get(method):
+                if err.error in MARK_PERMANENT:
+                    self.journal.append(t="mark", ts=ts, name=MARK_GIVEN_UP, method=method, error=err.error)
                 print_refusal(err)
                 return False
         return True
 
     def mark_seen(self, timestamps: Iterable[str]) -> None:
         """Attempt SEEN for these delivered messages without a journal mark.
-        Delivery supplies its own timestamp; poll retries the retained set
-        before new deliveries. Slack's already_reacted settles a stop after
-        the reaction but before its journal line."""
-        for ts in sorted(set(timestamps) & (self.state.delivered.keys() - self.state.marks.keys()), key=float):
+        Delivery supplies its own timestamp. The poll supplies the backlog
+        from before delivery, so it never retries a new refusal."""
+        for ts in sorted(timestamps, key=float):
+            if not self.can_react("reactions.add"):
+                break
+            if ts not in self.state.delivered or ts in self.state.marks:
+                continue
             if self.react("reactions.add", ts, SEEN):
                 self.journal.append(t="mark", ts=ts, name=SEEN)
 
     def mark_read(self) -> None:
         """Swap SEEN for READ on every directive and answer the overseer has
         read: its to-lane line at or below the cursor, or a directive the
-        receipts rows list as read. A swap Slack refused, or a receipts read
-        lane-mail refused, is made again on the next poll."""
+        receipts rows list as read. Reserve room for both calls before removing
+        eyes so the budget cannot leave the message halfway through a swap."""
         seen = [ts for ts, name in self.state.marks.items() if name == SEEN]
-        if not seen:
+        if not seen or not self.can_react("reactions.remove", 2) or not self.can_react("reactions.add"):
             return
         try:
             read = self.read_membership()
@@ -1041,6 +1099,8 @@ class RootRelay:
             print_refusal(err)
             return
         for ts in seen:
+            if not self.can_react("reactions.remove", 2) or not self.can_react("reactions.add"):
+                break
             if self.state.delivered.get(ts) not in read:
                 continue
             if self.react("reactions.remove", ts, SEEN) and self.react("reactions.add", ts, READ):
@@ -1100,6 +1160,8 @@ class RootRelay:
                 try:
                     landed = self._send(page, "notice", text, None, admission=admit)
                 except Refusal as err:
+                    if err.key == "slack-auth-failed":
+                        raise
                     self.post_failed = err
                     continue
                 if landed is not None:
@@ -1396,10 +1458,15 @@ class RootRelay:
             print_refusal(err)
             return
         self._out(envelope, kind, "retry", reason=err.key)
+        self.fail_post(err, envelope)
+
+    def fail_post(self, err: Refusal, envelope: Dict) -> None:
+        failure = Refusal(err.key, f"{err.value} id={envelope['id']}", *err.extra_keyed,
+                          error=err.error, retry_after=err.retry_after)
         if err.key == "slack-auth-failed":
-            raise err
+            raise failure from err
         if self.post_failed is None:
-            self.post_failed = Refusal(err.key, f"{err.value} id={envelope['id']}")
+            self.post_failed = failure
 
     def _send(self, envelope: Dict, kind: str, text: Union[str, List[Union[str, Verbatim]]], thread_ts: Optional[str],
               attach: str = "", admission: Optional[Callable[[], bool]] = None,
@@ -1576,8 +1643,7 @@ class RootRelay:
                 self.mail.present(str(envelope["id"]), presentation["presenter"], bound.permalink, thread)
             except Refusal as err:
                 # Confirming an existing post must never make it postable again.
-                if self.post_failed is None:
-                    self.post_failed = Refusal(err.key, f"{err.value} id={envelope['id']}")
+                self.fail_post(err, envelope)
 
     def ask_pieces(self, envelope: Dict, header: str) -> List[Union[str, Verbatim]]:
         options = ", ".join(envelope.get("options") or [])
@@ -1911,6 +1977,7 @@ class Relay:
                 root.record_status(code_error == "", code_error, self.code, self.connection, self.since, self.connection_error)
                 self.root_errors.pop(root.path, None)
             except Exception as err:
+                root.end_poll()
                 self.root_failed(root, err)
                 clean = False
         return clean
@@ -2004,6 +2071,7 @@ class Relay:
         clean = True
         for root in self.roots:
             try:
+                root.begin_poll()
                 root.seed_before_inbound()
                 drain(root, self.bot_user)
             except Exception as err:

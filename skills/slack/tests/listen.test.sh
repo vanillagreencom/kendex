@@ -13,8 +13,11 @@
 # file, a file with no download url and a
 # body cut short under its Content-Length or inside a chunk each named by file
 # id, a whole chunked body with no Content-Length saved, a directive's eyes
-# mark and an ask answer's swapped for a check once the cursor passes it, a refused mark printed
-# without failing the poll and made on the next, a stop after the delivery
+# mark and an ask answer's swapped for a check once the cursor passes it,
+# a bounded receipt backlog behind delivery and posting, a permanent
+# refusal or deleted target journaled once, temporary Slack states retried,
+# cooldown shared by roots, a deferred post failure with a read swap, fatal
+# permalink authentication before marking, a stop after the delivery
 # or after its mark landed marked and swapped after the restart, a refused
 # swap completed on the next poll, each
 # Slack answer a swap counts as settled, a receipts read lane-mail refuses
@@ -35,7 +38,8 @@
 # appended after, a damaged line, a refused position read and a timed-out
 # mailbox initialization each holding back no owner message, a live owner
 # message reading no position, a clock start from before positions kept, a
-# reply to a request the first queue pass accepted posted, daily compaction retaining aged posts in live
+# reply to a request the first queue pass accepted posted, queue intake and the
+# receipt sweep sharing the poll allowance, daily compaction retaining aged posts in live
 # threads and removing inactive ones, aged unposted envelopes skipped,
 # a legacy journal reset re-posting open asks alone,
 # owners re-resolved from the setting, a report whose file matches the pattern
@@ -682,9 +686,12 @@ QSEED="$(sk_new_root cutoff-queue)"
 sk_bind "$QSEED"
 QSEED_CH="$(sk_channel "$QSEED")"
 QSEED_TS="$(sk_inject "$QSEED_CH" U001 'A queued request.')"
-mkdir -p -m 700 "$QSEED/tmp/slack/inbox" || exit 1
-sk_ctl /_test/state | jq --arg c "$QSEED_CH" --arg ts "$QSEED_TS" '.messages[$c][] | select(.ts == $ts) | . + {channel: $c}' \
-  > "$QSEED/tmp/slack/inbox/request.json" || exit 1
+queue_event() { # ROOT CHANNEL TS NAME
+  mkdir -p -m 700 "$1/tmp/slack/inbox" || return 1
+  sk_ctl /_test/state | jq --arg c "$2" --arg ts "$3" '.messages[$c][] | select(.ts == $ts) | . + {channel: $c}' \
+    > "$1/tmp/slack/inbox/$4.json"
+}
+queue_event "$QSEED" "$QSEED_CH" "$QSEED_TS" request || exit 1
 PROBE_RC=0
 env -i PATH="$PATH" HOME="$SK_TMP/home" LANG=C PYTHONDONTWRITEBYTECODE=1 \
   GIT_CEILING_DIRECTORIES="$GIT_CEILING_DIRECTORIES" \
@@ -709,6 +716,27 @@ sk_lm "$QSEED" notice --item overseer --to owner --ref "$QSEED_ID" --file "$(sk_
 sk_poll "$QSEED" SLACK_INBOUND=queue
 assert_eq "$PROBE_RC|$RC|${QSEED_ID:+delivered}|$(asks "$QSEED_CH" 'Reply before the first poll.')" "0|0|delivered|1" \
   "a reply to a request the first queue pass accepted, written before the first poll, posts"
+
+QBOUND="$(sk_new_root receipt-queue)"
+sk_bind "$QBOUND"
+QBOUND_CH="$(sk_channel "$QBOUND")"
+for i in 1 2 3 4 5 6; do
+  QLAST="$(sk_inject "$QBOUND_CH" U001 "Queued request $i.")"
+  queue_event "$QBOUND" "$QBOUND_CH" "$QLAST" "$i" || exit 1
+done
+sk_ctl /_test/calls-reset >/dev/null
+sk_poll "$QBOUND" SLACK_INBOUND=queue
+assert_eq "$RC|$(jq -s 'length' "$(sk_box "$QBOUND")/to-lane.jsonl")|$(calls_of reactions.add)|$(sk_reactions "$QBOUND_CH" "$QLAST")" \
+  "0|6|5|" "one queue poll delivers every request and shares five reaction calls with its receipt sweep"
+QFAILED="$(sk_inject "$QBOUND_CH" U001 'Fresh queued receipt refusal.')"
+queue_event "$QBOUND" "$QBOUND_CH" "$QFAILED" refused || exit 1
+sk_ctl /_test/fault '{"method": "reactions.add", "error": "internal_error"}' >/dev/null
+sk_ctl /_test/calls-reset >/dev/null
+sk_poll "$QBOUND" SLACK_INBOUND=queue
+assert_eq "$RC|$(calls_of reactions.add)|$(sk_reactions "$QBOUND_CH" "$QLAST")|$(sk_reactions "$QBOUND_CH" "$QFAILED")" \
+  "0|2|eyes|" "the next poll marks the older queued delivery and attempts its fresh refusal only once"
+sk_poll "$QBOUND" SLACK_INBOUND=queue
+assert_eq "$RC|$(sk_reactions "$QBOUND_CH" "$QFAILED")" "0|eyes" "a later queue poll retries the fresh refusal"
 
 # --- an external parent missed during disconnect is discovered by catch-up ------
 for mode in production control; do
@@ -885,15 +913,31 @@ M3_NEXT="$(sk_inject "$IOTA_CH" U001 'after third note')"
 sk_ctl /_test/calls-reset >/dev/null
 sk_poll "$IOTA"
 assert_eq "$RC=$ERR1" "0=slack: slack-api-failed=reactions.add error=missing_scope" "a mark Slack refuses is printed and fails no poll"
-assert_eq "$(text_of "$IOTA" "$IOTA_CH:$M3")|$(sk_reactions "$IOTA_CH" "$M3")|$(jq -r "select(.t == \"mark\" and .ts == \"$M3\") | .name" "$(sk_journal "$IOTA")")" \
-  "third note||" "the directive lands unmarked and no mark is journaled"
+assert_eq "$(text_of "$IOTA" "$IOTA_CH:$M3")|$(sk_reactions "$IOTA_CH" "$M3")|$(jq -r --arg ts "$M3" 'select(.t == "mark" and .ts == $ts) | [.name, .method, .error] | join(" ")' "$(sk_journal "$IOTA")")" \
+  "third note||given_up reactions.add missing_scope" "the directive lands and the journal records the permanent refusal"
 assert_eq "$(sk_reactions "$IOTA_CH" "$M3_NEXT")|$(sk_state '[.calls[] | select(. == "reactions.add")] | length')" "eyes|2" "each new delivery attempts eyes once, even after a refusal"
 sk_ctl /_test/calls-reset >/dev/null
-sk_ctl /_test/fault '{"method": "reactions.add", "error": "missing_scope"}' >/dev/null
 sk_poll "$IOTA"
-assert_eq "$(sk_reactions "$IOTA_CH" "$M3")|$(sk_state '[.calls[] | select(. == "reactions.add")] | length')" "|1" "a previously refused delivery gets one retry in a later poll"
+assert_eq "$(sk_reactions "$IOTA_CH" "$M3")|$(sk_state '[.calls[] | select(. == "reactions.add")] | length')" "|0" "a permanent refusal is not retried after restart"
+sk_ctl /_test/fault '{"method": "reactions.add", "status": 429, "retry_after": 0}' >/dev/null
+RATE_MARK="$(sk_inject "$IOTA_CH" U001 'rate limited mark')"
+sk_ctl /_test/calls-reset >/dev/null
 sk_poll "$IOTA"
-assert_eq "$RC $(sk_reactions "$IOTA_CH" "$M3")" "0 eyes" "the next poll makes the mark Slack refused"
+assert_eq "$RC|$ERR1|$(sk_reactions "$IOTA_CH" "$RATE_MARK")|$(calls_of reactions.add)" \
+  "0|slack: slack-rate-limited=reactions.add||1" "a rate-limited receipt makes one wire request and remains unmarked"
+sk_poll "$IOTA"
+assert_eq "$RC $(sk_reactions "$IOTA_CH" "$RATE_MARK")" "0 eyes" "the next poll makes the rate-limited mark"
+TEMPORARY="$(sk_new_root temporary-receipts)"
+sk_bind "$TEMPORARY"
+TEMPORARY_CH="$(sk_channel "$TEMPORARY")"
+for refusal in too_many_emoji too_many_reactions is_archived thread_locked channel_not_found access_denied not_reactable; do
+  PENDING_MARK="$(sk_inject "$TEMPORARY_CH" U001 "Temporary Slack refusal $refusal")"
+  sk_ctl /_test/fault "{\"method\":\"reactions.add\",\"error\":\"$refusal\"}" >/dev/null
+  sk_poll "$TEMPORARY"
+  assert_eq "$RC|$(sk_reactions "$TEMPORARY_CH" "$PENDING_MARK")" "0|" "$refusal leaves eyes pending"
+  sk_poll "$TEMPORARY"
+  assert_eq "$RC|$(sk_reactions "$TEMPORARY_CH" "$PENDING_MARK")" "0|eyes" "$refusal is retried when Slack accepts the same request"
+done
 sk_lm "$IOTA" inbox --item overseer >/dev/null
 M4="$(sk_inject "$IOTA_CH" U001 'fourth note')"
 sk_poll "$IOTA"
@@ -924,11 +968,10 @@ answer_read() {
 answer_read "$IOTA" "$IOTA_CH" iota-answer
 assert_eq "$ANSWER_SEEN|$(sk_reactions "$IOTA_CH" "$ANSWER")" "answer eyes|white_check_mark" \
   "an owner reply in an ask's thread lands as an answer with eyes, and swaps it for a check once the overseer's inbox reads it"
-settle_rows() { # SLACK ERROR<TAB>THE REACTIONS METHODS THAT ANSWER IT, one line per MARK_SETTLED member
+settle_rows() { # SLACK ERROR<TAB>REACTION METHOD, one line per MARK_SETTLED member
   printf '%s\t%s\n' \
     no_reaction reactions.remove \
-    already_reacted reactions.add \
-    message_not_found 'reactions.remove reactions.add'
+    already_reacted reactions.add
 }
 swap_due() { # ROOT CHANNEL TEXT — a directive landed and read, its swap due on the next poll; prints its ts
   local ts
@@ -938,15 +981,23 @@ swap_due() { # ROOT CHANNEL TEXT — a directive landed and read, its swap due o
   printf '%s' "$ts"
 }
 mark_of() { jq -r --arg ts "$2" 'select(.t == "mark" and .ts == $ts) | .name' "$(sk_journal "$1")" | tail -n 1; } # ROOT TS — its last journaled mark
-while IFS=$'\t' read -r error methods <&3; do
+while IFS=$'\t' read -r error method <&3; do
   MS="$(swap_due "$IOTA" "$IOTA_CH" "settle $error")"
-  for method in $methods; do sk_ctl /_test/fault "{\"method\": \"$method\", \"error\": \"$error\"}" >/dev/null; done
+  sk_ctl /_test/fault "{\"method\": \"$method\", \"error\": \"$error\"}" >/dev/null
   sk_poll "$IOTA"
   assert_eq "$RC=$ERR|$(mark_of "$IOTA" "$MS")" "0=|white_check_mark" "a swap Slack answers $error on is settled: no line, the check journaled"
   sk_ctl /_test/calls-reset >/dev/null
   sk_poll "$IOTA"
   assert_eq "$(sk_state '[.calls[] | select(startswith("reactions."))] | length')" "0" "a swap settled by $error is not made again"
 done 3<<<"$(settle_rows)"
+GONE="$(swap_due "$IOTA" "$IOTA_CH" 'deleted before its read receipt')"
+sk_ctl /_test/delete "{\"channel\":\"$IOTA_CH\",\"ts\":\"$GONE\"}" >/dev/null
+sk_poll "$IOTA"
+assert_eq "$RC|$(jq -r --arg ts "$GONE" 'select(.t == "mark" and .ts == $ts) | [.name, .method, .error] | join(" ")' "$(sk_journal "$IOTA")" | tail -n 1)" \
+  "0|given_up reactions.remove message_not_found" "a deleted message's read receipt is given up"
+sk_ctl /_test/calls-reset >/dev/null
+sk_poll "$IOTA"
+assert_eq "$(sk_state '[.calls[] | select(startswith("reactions."))] | length')" "0" "a deleted message's receipt is not retried after restart"
 stop_rows() { # NAME<TAB>THE LINE A STOP FOLLOWS OR REPLACES<TAB>ITS REPLACEMENT<TAB>REACTIONS AT THE STOP, one line per point
   # KEN-3856 requires the generation on the directive delivery record.
   # The stop follows that complete append, before the receipt mark.
@@ -970,6 +1021,108 @@ while IFS=$'\t' read -r stop pattern repl before <&3; do
   assert_eq "$STOPPED/$(text_of "$IOTA" "$IOTA_CH:$MX")/$RESTARTED/$(sk_reactions "$IOTA_CH" "$MX")" \
     "9|$before|/stopped $stop/0|eyes|eyes/white_check_mark" "a stop $stop: the directive landed, the restart marks it, the read swaps it"
 done 3<<<"$(stop_rows)"
+
+# Both roots share the real client. Advance its clock through Slack's
+# Retry-After and count only reactions at the fake Slack boundary.
+COOL1="$(sk_new_root cooldown-first)"; COOL2="$(sk_new_root cooldown-second)"
+sk_bind "$COOL1"; sk_bind "$COOL2"
+for cool in "$COOL1" "$COOL2"; do sk_inject "$(sk_channel "$cool")" U001 'Shared cooldown' >/dev/null; done
+sk_ctl /_test/calls-reset >/dev/null
+sk_ctl /_test/fault '{"method": "reactions.add", "status": 429, "retry_after": 60}' >/dev/null
+COOL_RC=0
+COOL_OUT="$(env -i PATH="$PATH" HOME="$SK_TMP/home" LANG=C PYTHONDONTWRITEBYTECODE=1 \
+  GIT_CEILING_DIRECTORIES="$GIT_CEILING_DIRECTORIES" \
+  SLACK_ORCH_DIR="$SK_ROOT/skills/orch" SLACK_LINEAR_DIR="$SK_LINEAR_STUB" \
+  SLACK_BOT_TOKEN="$SK_TOKEN" SLACK_OWNERS="$OWNERS" SLACK_API_URL="$SK_URL" \
+  python3 - "${SK_BIN%/*}/lib" "$COOL1" "$COOL2" <<'PY'
+import json, sys, time, urllib.request
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from api import Slack
+from relay import Relay
+from settings import load
+
+settings = load()
+now = time.time()
+api = Slack(settings.token, settings.api_url, clock=lambda: now)
+relay = Relay([Path(root) for root in sys.argv[2:]], settings, api, clock=lambda: now)
+
+def add_calls():
+    with urllib.request.urlopen(settings.api_url + "/_test/state", timeout=5) as answer:
+        return json.load(answer)["calls"].count("reactions.add")
+
+assert relay.poll_once()
+first = [add_calls(), [len(root.state.delivered) for root in relay.roots]]
+assert api.get("auth.test")["user_id"] == "UBOT"
+now += 59
+assert relay.poll_once()
+second = add_calls()
+now += 1
+assert relay.poll_once()
+print(json.dumps([first, second, add_calls(), [list(root.state.marks.values()) for root in relay.roots]]))
+PY
+)" || COOL_RC=$?
+assert_eq "$COOL_RC|$(printf '%s' "$COOL_OUT" | tail -n 1 | jq -c .)" '0|[[1,[1,1]],1,3,[["eyes"],["eyes"]]]' \
+  "a reaction rate limit holds the same method across roots until its cooldown ends"
+
+FAILED_POST="$(sk_new_root receipt-post-refused)"
+sk_bind "$FAILED_POST"
+FAILED_CH="$(sk_channel "$FAILED_POST")"
+READ_DUE="$(swap_due "$FAILED_POST" "$FAILED_CH" 'Read before a post refuses.')"
+sk_lm "$FAILED_POST" notice --item overseer --to owner --file "$(sk_text receipt-post 'Refused while read.')" >/dev/null
+FAILED_ID="$(jq -er 'select(.kind == "notice") | .id' "$(sk_box "$FAILED_POST")/to-overseer.jsonl")" || exit 1
+sk_ctl /_test/fault '{"method":"chat.postMessage","error":"not_in_channel","times":2}' >/dev/null
+sk_poll "$FAILED_POST"
+assert_eq "$RC|$ERR1|$(sk_reactions "$FAILED_CH" "$READ_DUE")" \
+  "1|slack: slack-api-failed=chat.postMessage error=not_in_channel id=$FAILED_ID root=$FAILED_POST|white_check_mark" \
+  "a read receipt swaps after posting refuses and the poll reports the original refusal"
+sk_poll "$FAILED_POST"
+assert_eq "$RC|$ERR1" "1|slack: slack-api-failed=chat.postMessage error=not_in_channel id=$FAILED_ID root=$FAILED_POST" \
+  "a later poll still reports the outstanding post refusal"
+
+AUTH_POST="$(sk_new_root permalink-auth)"
+sk_bind "$AUTH_POST"
+AUTH_CH="$(sk_channel "$AUTH_POST")"
+sk_inject "$AUTH_CH" U001 'Receipt pending before token revocation.' >/dev/null
+sk_ctl /_test/fault '{"method":"reactions.add","error":"internal_error"}' >/dev/null
+sk_poll "$AUTH_POST"
+AUTH_ID="$(sk_lm "$AUTH_POST" ask --item overseer --to owner --file "$(sk_text auth-post 'Confirm this question?')" --options a,b --recommend a --effect none | sed -n 's/^id=//p')"
+sk_ctl /_test/calls-reset >/dev/null
+sk_ctl /_test/fault '{"method":"chat.getPermalink","error":"token_revoked"}' >/dev/null
+sk_ctl /_test/fault '{"method":"reactions.add","error":"invalid_auth"}' >/dev/null
+sk_poll "$AUTH_POST"
+assert_eq "$RC|$(field "$ERR1" slack-auth-failed)|$(field "$ERR1" id)|$(calls_of reactions.add)" \
+  "2|token_revoked|$AUTH_ID|0" "fatal permalink authentication keeps its envelope and stops before receipt requests"
+sk_ctl /_test/faults-reset >/dev/null
+
+# --- the receipt backlog follows owner delivery and posting ---
+# Seed the incident's 143 older deliveries by replaying their journal form.
+# Their Slack timestamps fall outside catch-up, so only the receipt sweep
+# can reach them. The first poll has one fresh eyes mark and four old marks.
+BACKLOG="$(sk_new_root mark-backlog)"
+sk_bind "$BACKLOG"
+BACKLOG_CH="$(sk_channel "$BACKLOG")"
+BACKLOG_PARENT="$(sk_inject "$BACKLOG_CH" U001 'First request')"
+sk_poll "$BACKLOG"
+BACKLOG_REF="$(jq -r --arg ts "$BACKLOG_PARENT" 'select(.t == "in" and .ts == $ts) | .id' "$(sk_journal "$BACKLOG")")"
+for ((i = 1; i <= 143; i++)); do
+  printf -v OLD_MARK_TS '1000000000.%06d' "$i"
+  sk_ctl /_test/message "{\"channel\":\"$BACKLOG_CH\",\"user\":\"U001\",\"ts\":\"$OLD_MARK_TS\",\"text\":\"Earlier delivery\"}" >/dev/null
+  printf '{"t":"in","channel":"%s","ts":"%s","kind":"directive","id":"old-%s","thread":"%s","generation":1}\n' \
+    "$BACKLOG_CH" "$OLD_MARK_TS" "$i" "$OLD_MARK_TS" >>"$(sk_journal "$BACKLOG")"
+done
+sk_lm "$BACKLOG" notice --item overseer --to owner --ref "$BACKLOG_REF" --file "$(sk_text mark-backlog 'Waiting reply.')" >/dev/null
+FRESH="$(sk_inject "$BACKLOG_CH" U001 'New request')"
+sk_ctl /_test/calls-reset >/dev/null
+sk_poll "$BACKLOG"
+MARK_CALLS="$(sk_state '[.calls[] | select(startswith("reactions.") or . == "chat.postMessage")] | join(" ")')"
+assert_eq "$RC|$(directives "$BACKLOG" | tail -n 1)|$(posts "$BACKLOG_CH")|$MARK_CALLS" \
+  "0|$BACKLOG_CH:$FRESH New request|$BACKLOG_PARENT | Waiting reply.|reactions.add chat.postMessage reactions.add reactions.add reactions.add reactions.add" \
+  "the first poll delivers and posts ahead of the retained marks and caps all reaction calls"
+sk_ctl /_test/calls-reset >/dev/null
+sk_poll "$BACKLOG"
+assert_eq "$RC|$(calls_of reactions.add)|$(jq -r 'select(.t == "mark" and (.ts | startswith("1000000000."))) | .ts[-2:]' "$(sk_journal "$BACKLOG")" | paste -sd ' ' -)" \
+  "0|5|01 02 03 04 05 06 07 08 09" "the backlog resumes in order at the next poll"
 
 # --- a receipts read lane-mail refuses: printed, the mark waits, the poll goes on -------
 MU="$(sk_new_root mu)"
@@ -1261,16 +1414,19 @@ for retry in poll delivery; do
   RETRY_CH="$(sk_channel "$RETRY_ROOT")"
   RETRY_TS="$(sk_inject "$RETRY_CH" U001 'Refuse first mark')"
   sk_inject "$RETRY_CH" U001 'Mark next delivery' >/dev/null
-  sk_ctl /_test/fault '{"method": "reactions.add", "error": "missing_scope"}' >/dev/null
+  sk_ctl /_test/fault '{"method": "reactions.add", "error": "internal_error"}' >/dev/null
   sk_poll "$RETRY_ROOT"
   sk_assert_red "$(sk_reactions "$RETRY_CH" "$RETRY_TS")" '' "control: $retry retry marks a newly refused delivery in the same poll"
   sk_bin_reset
 done
 
 sk_mutant mark-cursor relay.py 'if self\.state\.delivered\.get\(ts\) not in read:' 'if False:'
-MC2="$(sk_inject "$ZETA_CH" U001 'unread')"
-sk_poll "$ZETA"
-assert_eq "$(sk_reactions "$ZETA_CH" "$MC2")" "white_check_mark" "control: the cursor unread, an unread directive is marked read"
+CURSOR_ROOT="$(sk_new_root mark-cursor)"
+sk_bind "$CURSOR_ROOT"
+CURSOR_CH="$(sk_channel "$CURSOR_ROOT")"
+MC2="$(sk_inject "$CURSOR_CH" U001 'unread')"
+sk_poll "$CURSOR_ROOT"
+assert_eq "$(sk_reactions "$CURSOR_CH" "$MC2")" "white_check_mark" "control: the cursor unread, an unread directive is marked read"
 sk_bin_reset
 
 sk_mutant answer-read relay.py 'e\["box"\] == "to-lane" and e\["line"\] is not None' 'e["box"] == "to-lane" and e["kind"] == "directive" and e["line"] is not None'
@@ -1288,18 +1444,16 @@ sk_poll "$ZETA"
 assert_eq "$RC" "1" "control: a refused mark raised, the poll fails"
 sk_bin_reset
 
-while IFS=$'\t' read -r error methods <&3; do
-  sk_mutant "settled-$error" relay.py "(MARK_SETTLED = \\{[^}\\n]*)\"$error\"(, )?" '\1'
+while IFS=$'\t' read -r error method <&3; do
+  sk_mutant "settled-$error" relay.py "(MARK_SETTLED = \\{[^}\\n]*)\"[a-z.]+\": \"$error\"(, )?" '\1'
   SR="$(sk_new_root "settle-$error")"
   sk_bind "$SR"
   SR_CH="$(sk_channel "$SR")"
   MS="$(swap_due "$SR" "$SR_CH" 'settle me')"
-  for method in $methods; do sk_ctl /_test/fault "{\"method\": \"$method\", \"error\": \"$error\"}" >/dev/null; done
+  sk_ctl /_test/fault "{\"method\": \"$method\", \"error\": \"$error\"}" >/dev/null
   sk_poll "$SR"
-  assert_eq "$ERR1|$(mark_of "$SR" "$MS")" "slack: slack-api-failed=${methods%% *} error=$error|eyes" \
+  sk_assert_red "$ERR1|$(mark_of "$SR" "$MS")" "|white_check_mark" \
     "control: $error no longer settled, the swap is printed as refused and no check is journaled"
-  # A refused remove skips add, leaving its queued fault for the next fixture.
-  sk_ctl /_test/faults-reset >/dev/null
   sk_bin_reset
 done 3<<<"$(settle_rows)"
 
@@ -1308,7 +1462,7 @@ sk_inject "$MU_CH" U001 'refused read' >/dev/null
 touch "$MU/tmp/drain-refused"
 sk_lm "$MU" notice --item overseer --to owner --file "$(sk_text n21 'Held back.')" >/dev/null
 sk_poll "$MU"
-assert_eq "$RC $(asks "$MU_CH" 'Held back.')" "1 0" "control: a refused receipts read raised, the poll fails and the notice waits"
+assert_eq "$RC $(asks "$MU_CH" 'Held back.')" "1 1" "control: a refused receipts read raised, the poll fails after posting"
 rm -- "${MU:?}/tmp/drain-refused"
 sk_bin_reset
 

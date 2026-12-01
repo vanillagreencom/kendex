@@ -410,14 +410,17 @@ sk_bin_reset
 
 # A real mailbox byte read can fail outside envelope validation. The healthy
 # root must post even when the first root has invalid UTF-8 data.
+break_mailbox_read() { # ROOT
+  sk_bind "$1"
+  sk_poll "$1"
+  mkdir -p "$(sk_box "$1")"
+  touch "$(sk_box "$1")/to-overseer.jsonl"
+  printf '\377\n' > "$(sk_box "$1")/to-overseer.jsonl.numbering"
+  rm -- "$1/tmp/slack/status.json"
+  mkdir "$1/tmp/slack/status.json"
+}
 BROKEN="$(sk_new_root broken-events)"
-sk_bind "$BROKEN"
-sk_poll "$BROKEN"
-mkdir -p "$(sk_box "$BROKEN")"
-touch "$(sk_box "$BROKEN")/to-overseer.jsonl"
-printf '\377\n' > "$(sk_box "$BROKEN")/to-overseer.jsonl.numbering"
-rm -- "$BROKEN/tmp/slack/status.json"
-mkdir "$BROKEN/tmp/slack/status.json"
+break_mailbox_read "$BROKEN"
 sk_lm "$HEALTHY" notice --item overseer --to owner --file "$(sk_text root-error 'Healthy after root error.')" >/dev/null
 sk_run -- listen --once --root "$BROKEN" --root "$HEALTHY"
 assert_eq "$RC=$(asks "$(sk_channel "$HEALTHY")" 'Healthy after root error.')=$(printf '%s\n' "$ERR" | grep -c '^slack: lane-mail-failed=')" \
@@ -440,7 +443,8 @@ sk_bin_reset
 
 # An older producer's directive, its event without line, swaps for a check by
 # its receipts row once the overseer's inbox reads it, and the poll that swaps
-# it still posts a notice. Controls: the line guard gone fails that poll, and
+# it still posts a notice. Controls: the line guard gone fails the receipt
+# pass after the notice posts, and
 # the receipts rows unread leave the read directive at eyes.
 while IFS='|' read -r mode want; do
   R="$(sk_new_root "legacy-read-$mode")"
@@ -463,7 +467,7 @@ while IFS='|' read -r mode want; do
   sk_bin_reset
 done <<'ROWS'
 production|0=eyes=white_check_mark=1
-line-guard|1=eyes=eyes=0
+line-guard|1=eyes=eyes=1
 receipts|0=eyes=eyes=1
 ROWS
 
@@ -516,16 +520,30 @@ sk_poll "$DATA_ROOT"
 assert_has "$ERR" "slack: envelope-field=$DATA_ROOT id=" "control: without the data kind the relay reports a data notice as a bad field"
 sk_bin_reset
 
-sk_mutant root-isolation relay.py '(    def poll_once\(self\) -> bool:[\s\S]*?\n            )except Exception as err:\n                self.root_failed\(root, err\)\n                clean = False' '\1except Exception as err:\n                raise err'
-sk_lm "$HEALTHY" notice --item overseer --to owner --file "$(sk_text root-control 'Root control.')" >/dev/null
-sk_run -- listen --once --root "$BROKEN" --root "$HEALTHY"
-assert_eq "$RC=$(asks "$(sk_channel "$HEALTHY")" 'Root control.')" "2=0" "control: the root error escapes and prevents the healthy root from posting"
-sk_bin_reset
-
-sk_mutant status-isolation relay.py 'except Exception as status_err:' 'except Refusal as status_err:'
-sk_run -- listen --once --root "$BROKEN" --root "$HEALTHY"
-assert_eq "$RC=$(asks "$(sk_channel "$HEALTHY")" 'Root control.')" "1=0" "control: a failed error-status write prevents the healthy root from posting"
-sk_bin_reset
+while IFS='|' read -r mode want_rc label; do
+  CONTROL_BROKEN="$(sk_new_root "$mode-broken")"
+  CONTROL_HEALTHY="$(sk_new_root "$mode-healthy")"
+  break_mailbox_read "$CONTROL_BROKEN"
+  sk_bind "$CONTROL_HEALTHY"
+  sk_poll "$CONTROL_HEALTHY"
+  sk_lm "$CONTROL_HEALTHY" notice --item overseer --to owner --file "$(sk_text "$mode" 'Isolation control.')" >/dev/null
+  case "$mode" in
+    root-isolation)
+      sk_mutant "$mode" relay.py \
+        '(    def poll_once\(self\) -> bool:(?:(?!\n    def )[\s\S])*?\n            except Exception as err:\n                root\.end_poll\(\)\n)                self\.root_failed\(root, err\)\n                clean = False' \
+        '\1                raise err'
+      ;;
+    status-isolation)
+      sk_mutant "$mode" relay.py 'except Exception as status_err:' 'except Refusal as status_err:'
+      ;;
+  esac
+  sk_run -- listen --once --root "$CONTROL_BROKEN" --root "$CONTROL_HEALTHY"
+  assert_eq "$RC=$(asks "$(sk_channel "$CONTROL_HEALTHY")" 'Isolation control.')" "$want_rc=0" "$label"
+  sk_bin_reset
+done <<'ROWS'
+root-isolation|2|control: the root error escapes and prevents the healthy root from posting
+status-isolation|1|control: a failed error-status write prevents the healthy root from posting
+ROWS
 
 # A newly bound root whose first poll refuses after it delivers an owner's
 # queued message: a damaged unread line refuses the mailbox read, or a

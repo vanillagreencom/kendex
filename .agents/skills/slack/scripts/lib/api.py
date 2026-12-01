@@ -85,6 +85,12 @@ class Slack:
         self.sleep = sleep
         self.progress = progress
         self.calls: Deque[float] = deque()
+        self.retry_at: Dict[str, float] = {}
+
+    def method_ready(self, method: str) -> bool:
+        # Roots share the bot client, so Slack's method cooldown crosses channels.
+        # https://docs.slack.dev/apis/web-api/rate-limits/#responding-to-rate-limiting-conditions
+        return self.clock() >= self.retry_at.get(method, 0.0)
 
     def calls_last_minute(self) -> int:
         now = self.clock()
@@ -122,6 +128,7 @@ class Slack:
                     self.sleep(retry_after)
                     continue
                 if err.code == 429:
+                    self.retry_at[method] = self.clock() + retry_after
                     raise Refusal("slack-rate-limited", method, retry_after=retry_after) from err
                 raise Refusal("slack-api-failed", f"{method} http={err.code}") from err
         try:
@@ -144,12 +151,12 @@ class Slack:
         req.add_header("Authorization", f"Bearer {self.token}")
         return self._request(req, method, retries)
 
-    def post(self, method: str, **body: object) -> Dict:
+    def post(self, method: str, *, retries: int = RETRIES, **body: object) -> Dict:
         data = json.dumps({k: v for k, v in body.items() if v is not None}).encode()
         req = urllib.request.Request(f"{self.base_url}/{method}", data=data, method="POST")
         req.add_header("Authorization", f"Bearer {self.token}")
         req.add_header("Content-Type", "application/json; charset=utf-8")
-        return self._request(req, method, RETRIES)
+        return self._request(req, method, retries)
 
     def respond(self, url: str, body: Dict) -> None:
         """One reply to a slash command's `response_url`, the temporary

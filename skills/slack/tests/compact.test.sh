@@ -2,7 +2,7 @@
 # `slack compact`: lines resolved or ignored longer ago than SLACK_THREAD_DAYS,
 # an old report's upload and superseded deliveries leave the journal.
 # Required generation deliveries and their receipts stay for later live
-# replies. Unread deliveries also stay without generation metadata, as
+# replies. Given-up marks stay with retained deliveries. Unread deliveries also stay without generation metadata, as
 # older journals wrote them. Controls isolate that unread retention from
 # generation retention, and exercise receipts, positions, connections,
 # uncertain posts and the relay lock.
@@ -75,7 +75,7 @@ sk_poll "$GAMMA"
 UNREAD_OLD="$(sk_inject "$GAMMA_CH" U001 'still unread' '' "\"ts\": \"$OLD_REPLY\"")"
 sk_poll "$GAMMA"
 UNMARKED_OLD="$(sk_inject "$GAMMA_CH" U001 'never marked' '' "\"ts\": \"$OLD_UNMARKED\"")"
-sk_ctl /_test/fault '{"method": "reactions.add", "error": "missing_scope"}' >/dev/null
+sk_ctl /_test/fault '{"method": "reactions.add", "error": "internal_error"}' >/dev/null
 sk_poll "$GAMMA"
 receipts() { jq -r 'select(.t == "in" or .t == "mark") | [.t, .ts, (.name // .kind)] | join(":")' "$(sk_journal "$1")" | tr '\n' ' '; } # ROOT
 assert_eq "$RC $(sk_reactions "$GAMMA_CH" "$READ_OLD") $(sk_reactions "$GAMMA_CH" "$UNREAD_OLD") [$(sk_reactions "$GAMMA_CH" "$UNMARKED_OLD")]" \
@@ -153,6 +153,28 @@ sk_run -- compact --root "$ANSWERS"
 assert_eq "$RC=$(receipts "$ANSWERS")" "0=in:$ANSWER_UNREAD:answer mark:$ANSWER_UNREAD:eyes " \
   "the unread legacy answer keeps its delivery and eyes mark; the read legacy answer and receipts expire"
 
+# Both old terminal deliveries have a later directive for their generation.
+# Only the live thread otherwise needs the earlier delivery.
+GIVEUPS="$(sk_new_root giveups)"
+sk_bind "$GIVEUPS"
+GIVEUPS_CH="$(sk_channel "$GIVEUPS")"
+cat > "$(sk_journal "$GIVEUPS")" <<EOF
+{"channel":"$GIVEUPS_CH","id":"live","kind":"directive","t":"in","thread":"$OLD_TS","ts":"$OLD_TS","generation":1}
+{"name":"given_up","method":"reactions.add","error":"missing_scope","t":"mark","ts":"$OLD_TS"}
+{"channel":"$GIVEUPS_CH","id":"live-later","kind":"directive","t":"in","thread":"$OLD_TS","ts":"$OLD_REPLY","generation":1}
+{"name":"white_check_mark","t":"mark","ts":"$OLD_REPLY"}
+{"seen":"$YOUNG","t":"thread","ts":"$OLD_TS"}
+{"channel":"$GIVEUPS_CH","id":"expired","kind":"directive","t":"in","thread":"$OLD_UNMARKED","ts":"$OLD_UNMARKED","generation":1}
+{"name":"given_up","method":"reactions.add","error":"missing_scope","t":"mark","ts":"$OLD_UNMARKED"}
+{"channel":"$GIVEUPS_CH","id":"expired-later","kind":"directive","t":"in","thread":"$OLD_UNMARKED","ts":"$OLD_UNMARKED_LOST","generation":1}
+{"name":"white_check_mark","t":"mark","ts":"$OLD_UNMARKED_LOST"}
+EOF
+sk_run -- compact --root "$GIVEUPS"
+assert_eq "$RC=$(jq -r --arg live "$OLD_TS" --arg expired "$OLD_UNMARKED" \
+  'select((.t == "in" or .t == "mark") and (.ts == $live or .ts == $expired)) | [.t,.ts,(.name // .kind)] | join(":")' \
+  "$(sk_journal "$GIVEUPS")" | paste -sd ' ' -)" \
+  "0=in:$OLD_TS:directive mark:$OLD_TS:given_up" "compaction keeps the live delivery and its terminal mark and expires the other pair"
+
 # Replay the real journal after its completed posts age out. A lone pre-send
 # line is still uncertain; a later outcome, including retry, settles it.
 for mode in production settled-control unknown-control; do
@@ -225,7 +247,7 @@ assert_eq "$RC=$(jq -r 'select(.t == "seen") | .ts' "$JOURNAL" | wc -l | tr -d '
   "control: the position rule gone, every history position stays"
 sk_bin_reset
 
-sk_mutant marks store.py 'elif kind == "mark" and old:\n            drop = not \(pending or retained\)' 'elif kind == "mark" and old:\n            drop = False'
+sk_mutant marks store.py 'elif kind == "mark" and old:\n            drop = not \(pending or retained or str\(line\["ts"\]\) in retained_giveups and line\["name"\] == MARK_GIVEN_UP\)' 'elif kind == "mark" and old:\n            drop = False'
 cat >> "$JOURNAL" <<EOF
 {"name": "white_check_mark", "t": "mark", "ts": "$OLD_TS"}
 EOF
@@ -250,7 +272,7 @@ while read -r mark mode; do
   LEGACY_CH="$(sk_channel "$LEGACY")"
   LEGACY_TS="$(sk_inject "$LEGACY_CH" U001 'An unread legacy directive.' '' "\"ts\":\"$OLD_UNMARKED_LOST\"")"
   if [ "$mark" = unmarked ]; then
-    sk_ctl /_test/fault '{"method":"reactions.add","error":"missing_scope"}' >/dev/null
+    sk_ctl /_test/fault '{"method":"reactions.add","error":"internal_error"}' >/dev/null
   fi
   sk_poll "$LEGACY"
   WANT_MARK=eyes
@@ -261,7 +283,7 @@ while read -r mark mode; do
   if [ "$mode" = control ]; then
     case "$mark" in
       eyes) sk_mutant pending store.py 'pending = kind in \("in", "mark"\) and' 'pending = False and' ;;
-      unmarked) sk_mutant unmarked store.py 'state\.marks\.get\(str\(line\["ts"\]\)\) != READ' 'state.marks.get(str(line["ts"]), READ) != READ' ;;
+      unmarked) sk_mutant unmarked store.py 'state\.marks\.get\(str\(line\["ts"\]\)\) not in \(READ, MARK_GIVEN_UP\)' 'state.marks.get(str(line["ts"]), READ) not in (READ, MARK_GIVEN_UP)' ;;
     esac
   fi
   sk_run -- compact --root "$LEGACY"

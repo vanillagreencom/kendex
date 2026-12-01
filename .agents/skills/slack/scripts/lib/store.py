@@ -44,6 +44,7 @@ CONNECTION_KINDS = {"connect", "reconnect", "disconnect"}
 # Delivery and read receipt marks, as their `mark` lines record them.
 SEEN = "eyes"
 READ = "white_check_mark"
+MARK_GIVEN_UP = "given_up"
 AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -384,12 +385,13 @@ def compact(root: Path, cutoff_ts: float) -> int:
     upload and receipt mark older than it, every history position but the
     last, every hold line but a standing one, every resume line whose end
     is older than the cutoff, and every connection line older than it; keep every open thread, and the `in` and
-    `mark` lines of a directive or answer not yet marked READ, whatever its
+    `mark` lines of a directive or answer with a pending mark, whatever its
     age. Keep each generation's latest context delivery and its individually
     delivered answers beyond that mark, with their receipt marks, so an
     old thread's later live reply does not repeat received messages.
     An unread delivery has no mark, which the relay marks SEEN on its next poll, or one
-    marked SEEN, which it swaps for READ once the overseer reads it.
+    marked SEEN, which it swaps for READ once the overseer reads it. A mark
+    given up stays with any retained delivery so compaction cannot retry it.
     Returns the lines dropped. An `out` line and a `resume` line are judged
     by the `at` they journal. A resume's skipped ids stay carried while its
     line stays; its stamp is at least as recent as the notices it skips,
@@ -411,11 +413,14 @@ def compact(root: Path, cutoff_ts: float) -> int:
     received.update(ts for thread in state.threads.values() for answers in thread.answers.values() for ts in answers)
     kept: List[str] = []
     dropped = 0
+    retained_giveups: Set[str] = set()
     for index, (raw, line) in enumerate(zip(raws, lines)):
         kind = line.get("t")
         old = "ts" in line and _ts_float(str(line["ts"])) < cutoff_ts
         aged = (kind in ("out", "resume") or kind in CONNECTION_KINDS) and parse_at(str(line["at"])) < cutoff_ts
-        pending = kind in ("in", "mark") and str(line["ts"]) in state.delivered and state.marks.get(str(line["ts"])) != READ
+        pending = kind in ("in", "mark") and str(line["ts"]) in state.delivered and (
+            state.marks.get(str(line["ts"])) not in (READ, MARK_GIVEN_UP)
+        )
         retained = kind in ("in", "mark") and str(line["ts"]) in received
         drop = False
         if kind == "seen":
@@ -426,8 +431,11 @@ def compact(root: Path, cutoff_ts: float) -> int:
             drop = aged
         elif kind in CONNECTION_KINDS:
             drop = aged
-        elif kind == "in" and old:
-            drop = line["kind"] == "ignored" or not (pending or retained or str(line.get("thread", "")) in live)
+        elif kind == "in":
+            drop = old and (line["kind"] == "ignored" or not (pending or retained or str(line.get("thread", "")) in live))
+            # A mark follows its delivery in the journal.
+            if not drop and state.marks.get(str(line["ts"])) == MARK_GIVEN_UP:
+                retained_giveups.add(str(line["ts"]))
         elif kind == "out" and line["state"] == "inflight":
             # A later outcome owns retention; its redundant pre-send line
             # must not become unknown when that outcome leaves the journal.
@@ -446,7 +454,7 @@ def compact(root: Path, cutoff_ts: float) -> int:
         elif kind in ("bound", "thread", "parent") and old:
             drop = str(line["ts"]) not in live
         elif kind == "mark" and old:
-            drop = not (pending or retained)
+            drop = not (pending or retained or str(line["ts"]) in retained_giveups and line["name"] == MARK_GIVEN_UP)
         if drop:
             dropped += 1
         else:

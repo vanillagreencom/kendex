@@ -18,6 +18,15 @@ reply() { REPLY="$(sk_inject "$CH" U001 "$1" "$2")"; sk_event "$ROOT" "$CH" "$RE
 carried() { jq -c --arg d "$CH:$1" 'select(.delivery_id == $d) | [.parent.thread[] | [.author, .ts]]' "$(sk_box "$ROOT")/to-lane.jsonl"; } # TS
 pairs() { printf '%s\n' "$@" | jq -Rsc 'split("\n") | map(select(. != "") | split(" "))'; } # "AUTHOR TS"...
 
+settle_three_receipts() { # LABEL TS1 TS2 TS3
+  # Three swaps take six calls, so settle them across two bounded polls.
+  sk_poll "$ROOT"
+  [ "$RC" -eq 0 ] || exit 1
+  sk_poll "$ROOT"
+  assert_eq "$RC=$(sk_reactions "$CH" "$2")=$(sk_reactions "$CH" "$3")=$(sk_reactions "$CH" "$4")" \
+    '0=white_check_mark=white_check_mark=white_check_mark' "$1"
+}
+
 ROOT_TS="$(post 'Plan A or plan B?')"
 A1="$(post 'Plan A is cheaper.' "$ROOT_TS")"
 ASIDE="$(sk_inject "$CH" U999 'A non-owner aside.' "$ROOT_TS")"
@@ -128,11 +137,10 @@ while read -r mode; do
   R3="$(sk_inject "$CH" U001 'Successor old reply.' "$ROOT_TS" "\"ts\":\"$O3\"")"
   sk_event "$ROOT" "$CH" "$R3"
   sk_lm "$ROOT" inbox --item overseer > "$SK_TMP/old-inbox" || exit 1
-  sk_poll "$ROOT"
-  assert_eq "$RC=$(sk_reactions "$CH" "$R2")" '0=white_check_mark' "$mode: the old delivered reply is read before compaction"
+  settle_three_receipts "$mode: all three old replies have read receipts before compaction" "$R1" "$R2" "$R3"
   case "$mode" in
     retention-control) sk_mutant retention store.py 'retained = kind in \("in", "mark"\) and str\(line\["ts"\]\) in received' 'retained = False' ;;
-    receipt-control) sk_mutant retained-receipt store.py 'drop = not \(pending or retained\)' 'drop = not pending' ;;
+    receipt-control) sk_mutant retained-receipt store.py '(elif kind == "mark" and old:\n            drop = not \(pending) or retained' '\1' ;;
   esac
   sk_run -- compact --root "$ROOT"
   assert_eq "$RC" 0 "$mode: old history compacts"
@@ -144,6 +152,7 @@ while read -r mode; do
   sk_poll "$ROOT"
   GOT="$(sk_state '[.calls[] | select(. == "reactions.add" or . == "reactions.remove")] | length')"
   if [ "$mode" = receipt-control ]; then
+    [ "$RC" -eq 0 ] || exit 1
     sk_assert_red "$GOT" 0 'control: dropping the retained read receipt repeats reaction writes after compaction'
   else
     assert_eq "$RC=$GOT" '0=0' "$mode: compacted read deliveries cause no new reaction writes"
@@ -201,8 +210,7 @@ while read -r mode; do
   assert_eq "$(jq -sc '[.[] | {kind,text}]' "$SK_TMP/next-answers")" '[{"kind":"answer","text":"no"},{"kind":"answer","text":"yes"}]' \
     "$mode: the successor reads both accepted answers through the real inbox"
   sk_lm "$ROOT" resolve --item overseer --id "$ASK" >/dev/null || exit 1
-  sk_poll "$ROOT"
-  assert_eq "$RC=$(sk_reactions "$CH" "$THIRD")" '0=white_check_mark' "$mode: resolution and answer receipts settle before compaction"
+  settle_three_receipts "$mode: resolution and all three answer receipts settle before compaction" "$FIRST" "$SECOND" "$THIRD"
   case "$mode" in
     answer-pruning-control) sk_mutant answer-pruning store.py 'retained = kind in \("in", "mark"\) and str\(line\["ts"\]\) in received' 'retained = False' ;;
     repeat-answer-control) sk_mutant repeat-answer relay.py ' and str\(message\["ts"\]\) not in answers:' ':' ;;
