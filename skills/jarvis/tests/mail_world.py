@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -29,6 +30,11 @@ def entry(folder, state="ok", worktree=False, main=None, cause=None):
 def listing(*entries):
     """The `kendex project list --json` document of ENTRIES, each a folder path or an entry()."""
     return json.dumps([item if isinstance(item, dict) else entry(item) for item in entries])
+
+
+def materialize_project(seed, path):
+    """Copy a neutral checkout, with private Git and fleet state for each case."""
+    return shutil.copytree(seed, path, symlinks=True, copy_function=shutil.copy)
 
 
 def make_project(path, overseer=True):
