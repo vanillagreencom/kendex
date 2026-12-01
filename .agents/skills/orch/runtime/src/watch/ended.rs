@@ -391,8 +391,8 @@ fn this_session(lane: &Lane, stop: &Stop) -> bool {
 /// hold; `None` where it names none.
 fn recorded_wait(lane: &Lane) -> Option<Wait> {
     report_wait(lane).map(|wait| match wait {
-        RecordedWait::Merge | RecordedWait::MergeAfterDependency => Wait::Merge,
-        RecordedWait::Dependency | RecordedWait::Hold => Wait::Blocker,
+        RecordedWait::Merge | RecordedWait::MergeAfterDependency(_) => Wait::Merge,
+        RecordedWait::Dependency(_) | RecordedWait::Hold => Wait::Blocker,
         RecordedWait::Owner => Wait::Owner,
         RecordedWait::Unread => Wait::Unread,
     })
@@ -400,11 +400,16 @@ fn recorded_wait(lane: &Lane) -> Option<Wait> {
 
 pub(super) enum RecordedWait {
     Merge,
-    MergeAfterDependency,
-    Dependency,
+    MergeAfterDependency(PullDependency),
+    Dependency(PullDependency),
     Owner,
     Hold,
     Unread,
+}
+
+pub(super) struct PullDependency {
+    pub(super) repo: Option<String>,
+    pub(super) number: u64,
 }
 
 pub(super) fn report_wait(lane: &Lane) -> Option<RecordedWait> {
@@ -427,12 +432,24 @@ pub(super) fn report_wait(lane: &Lane) -> Option<RecordedWait> {
     };
     // A dependency wait, `until_pr` with no pull request of the lane's own,
     // waits on another item's merge: a blocker, relaunched once it ends.
-    if wait.pr.is_some() && wait.until_pr.is_some() {
-        Some(RecordedWait::MergeAfterDependency)
+    if let Some(number) = wait.until_pr {
+        let repo = wait
+            .until_repo
+            .or_else(|| {
+                record
+                    .and_then(|record| record.get("repo"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| lane.repo.clone());
+        let dependency = PullDependency { repo, number };
+        if wait.pr.is_some() {
+            Some(RecordedWait::MergeAfterDependency(dependency))
+        } else {
+            Some(RecordedWait::Dependency(dependency))
+        }
     } else if wait.pr.is_some() {
         Some(RecordedWait::Merge)
-    } else if wait.until_pr.is_some() {
-        Some(RecordedWait::Dependency)
     } else if wait.ask.as_deref().is_some_and(|a| !a.is_empty()) {
         Some(RecordedWait::Owner)
     } else if wait.hold {

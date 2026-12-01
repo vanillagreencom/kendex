@@ -800,7 +800,7 @@ fn cell(text: &str) -> String {
 
 /// The opening accepted by Linear's require_issue_header_shape: an optional
 /// owner-action header, then a Story whose quote can continue across lines.
-fn story(description: &str) -> Option<String> {
+fn story(description: &str) -> Option<StoryOutcome> {
     let mut lines = description.trim_start().lines().peekable();
     if lines.peek().is_some_and(|line| {
         line.strip_prefix("**")
@@ -816,28 +816,59 @@ fn story(description: &str) -> Option<String> {
         opening.push(&line[1..]);
     }
     let opening = cell(&opening.join(" "));
-    let after = opening
-        .match_indices("After this change")
-        .find_map(|(at, cue)| {
-            (at == 0 || opening[..at].ends_with(". "))
-                .then(|| &opening[at + cue.len()..])
-                .and_then(|text| text.strip_prefix(", ").or_else(|| text.strip_prefix(' ')))
-        });
-    let text = sentence(after.unwrap_or(&opening));
-    (!text.is_empty()
-        && !text.starts_with("Today ")
-        && !text.starts_with("What remains")
-        && !text.contains(['`', '/', '#'])
-        && !text
+    let sentences: Vec<_> = opening.split(". ").collect();
+    let first = sentences.first()?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    // The author's explicit change outranks the opening's current behavior.
+    // A stated purpose is also an outcome, even when the plan precedes it.
+    let change = sentences.iter().find_map(|text| {
+        ["After this change", "After the change"]
+            .into_iter()
+            .find_map(|cue| text.strip_prefix(cue))
+            .and_then(|after| after.strip_prefix(", ").or_else(|| after.strip_prefix(' ')))
+            .or_else(|| text.starts_with("The new route ").then_some(*text))
+    });
+    let purpose = sentences.iter().rev().find_map(|text| {
+        text.rsplit_once(", so ").map(|(_, effect)| {
+            effect
+                .strip_prefix("their ")
+                .map_or_else(|| effect.to_owned(), |effect| format!("The {effect}"))
+        })
+    });
+    let text = change.or(purpose.as_deref()).unwrap_or(first);
+    if text.contains(['`', '/', '#'])
+        || text
             .split_whitespace()
-            .any(|word| word.contains('_') || word.starts_with("gpt-") || word.contains(".toml")))
-    .then(|| text.trim_end_matches('.').to_owned())
+            .any(|word| word.contains('_') || word.starts_with("gpt-") || word.contains(".toml"))
+    {
+        return Some(StoryOutcome::Technical);
+    }
+    if text.starts_with("Today ")
+        || text.starts_with("What remains")
+        || [" failed", " could not be read", " were ", " by hand"]
+            .iter()
+            .any(|marker| text.contains(marker))
+    {
+        return Some(StoryOutcome::Unclear);
+    }
+    Some(StoryOutcome::Plain(text.trim_end_matches('.').to_owned()))
 }
 
-fn sentence(text: &str) -> &str {
-    let text = text.trim();
-    let end = text.find(". ").unwrap_or(text.len());
-    &text[..end]
+enum StoryOutcome {
+    Plain(String),
+    Technical,
+    Unclear,
+}
+
+impl StoryOutcome {
+    fn plain(&self) -> Option<&str> {
+        match self {
+            Self::Plain(text) => Some(text),
+            Self::Technical | Self::Unclear => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -884,10 +915,11 @@ impl IssueRef {
 #[derive(Default)]
 struct ReportIssue {
     url: Option<String>,
-    outcome: Option<String>,
+    outcome: Option<StoryOutcome>,
     launch: Option<LaunchHold>,
 }
 
+#[derive(Clone)]
 enum LaunchHold {
     Clear,
     Prerequisite(Option<String>),
@@ -906,7 +938,9 @@ impl LaunchHold {
         match self {
             Self::Clear => None,
             Self::Prerequisite(outcome) => Some(dependency_reason(outcome.as_deref())),
-            Self::Other => Some("waiting for a reported obstacle to be cleared".to_owned()),
+            Self::Other => {
+                Some("the issue was marked blocked and the reason is unavailable".to_owned())
+            }
         }
     }
 }
@@ -920,6 +954,22 @@ fn note_issue_read(source: &str, key: Option<&str>, cause: &str) {
     );
 }
 
+fn launch_hold(
+    tracker: Option<&TrackerInventory>,
+    id: &str,
+    relation: Option<LaunchHold>,
+) -> Option<LaunchHold> {
+    use super::tracker::OpenHold;
+    match tracker.and_then(|inventory| inventory.open.get(id)) {
+        Some(OpenHold::Label) => Some(LaunchHold::Other),
+        Some(OpenHold::Unblocked) => Some(LaunchHold::Clear),
+        Some(OpenHold::Relation) => relation
+            .filter(|hold| matches!(hold, LaunchHold::Prerequisite(_)))
+            .or(Some(LaunchHold::Prerequisite(None))),
+        None => relation,
+    }
+}
+
 fn report_issues(
     ctx: &Context,
     requested: BTreeSet<IssueRef>,
@@ -927,7 +977,7 @@ fn report_issues(
     tracker: Option<&TrackerInventory>,
     now: u64,
 ) -> BTreeMap<IssueRef, ReportIssue> {
-    use super::tracker::{BulkNode, Linear, OpenHold};
+    use super::tracker::{BulkNode, Linear};
     use crate::verify::wire::Nullable;
 
     let mut issues = BTreeMap::new();
@@ -938,13 +988,14 @@ fn report_issues(
             ReportIssue {
                 url: Some(row.url.clone()),
                 outcome: row.description.as_deref().and_then(story),
-                launch: row.blocked_by_launch.as_ref().map(|blockers| {
-                    if blockers.is_empty() {
-                        LaunchHold::Clear
-                    } else {
-                        LaunchHold::Prerequisite(None)
-                    }
-                }),
+                launch: launch_hold(
+                    tracker,
+                    &row.id,
+                    row.blocked_by_launch
+                        .as_ref()
+                        .filter(|blockers| !blockers.is_empty())
+                        .map(|_| LaunchHold::Prerequisite(None)),
+                ),
             },
         );
     }
@@ -992,31 +1043,26 @@ fn report_issues(
                         note_issue_read("Linear", Some(id), "missing-row");
                         continue;
                     };
-                    let launch = tracker.and_then(|inventory| inventory.open.get(&node.identifier));
-                    let launch = match (launch, node.open_report_blockers()) {
-                        (Some(OpenHold::Label), _) => Some(LaunchHold::Other),
-                        (Some(OpenHold::Unblocked), _) => Some(LaunchHold::Clear),
-                        (Some(OpenHold::Relation), candidates) => {
-                            let mut eligible =
-                                candidates.into_iter().flatten().filter(|candidate| {
-                                    tracker.is_some_and(|read| {
-                                        read.open.contains_key(&candidate.identifier)
-                                            && !read
-                                                .verifying
-                                                .iter()
-                                                .any(|item| item.id == candidate.identifier)
-                                    })
-                                });
-                            let one = eligible.next().filter(|_| eligible.next().is_none());
-                            Some(LaunchHold::Prerequisite(one.as_ref().and_then(outcome)))
-                        }
-                        (None, Some(candidates))
-                            if candidates.is_empty() && node.has_no_labels() =>
-                        {
-                            Some(LaunchHold::Clear)
-                        }
-                        (None, _) => None,
-                    };
+                    let mut launch = launch_hold(tracker, &node.identifier, None);
+                    if matches!(launch, Some(LaunchHold::Prerequisite(_)))
+                        && let Some(candidates) = node.open_report_blockers()
+                    {
+                        let mut eligible = candidates.into_iter().filter(|candidate| {
+                            tracker.is_some_and(|read| {
+                                read.open.contains_key(&candidate.identifier)
+                                    && !read
+                                        .verifying
+                                        .iter()
+                                        .any(|item| item.id == candidate.identifier)
+                            })
+                        });
+                        let one = eligible.next().filter(|_| eligible.next().is_none());
+                        let reason = one
+                            .as_ref()
+                            .and_then(outcome)
+                            .and_then(|value| value.plain().map(str::to_owned));
+                        launch = Some(LaunchHold::Prerequisite(reason));
+                    }
                     let facts = issues
                         .entry(IssueRef::Linear(id.to_owned()))
                         .or_insert_with(|| ReportIssue {
@@ -1039,8 +1085,12 @@ fn report_issues(
         };
         let outcome = issues
             .get(&IssueRef::Linear(id.clone()))
-            .and_then(|facts| facts.outcome.clone());
-        if let Some(facts) = issues.get_mut(&IssueRef::Linear(row.id.clone())) {
+            .and_then(|facts| facts.outcome.as_ref())
+            .and_then(StoryOutcome::plain)
+            .map(str::to_owned);
+        if let Some(facts) = issues.get_mut(&IssueRef::Linear(row.id.clone()))
+            && matches!(facts.launch, Some(LaunchHold::Prerequisite(_)))
+        {
             facts.launch = Some(LaunchHold::Prerequisite(outcome));
         }
     }
@@ -1092,7 +1142,7 @@ fn report_issues(
                             ReportIssue {
                                 url: Some(url.to_owned()),
                                 outcome: story(body),
-                                launch: Some(LaunchHold::Clear),
+                                launch: None,
                             },
                         );
                     } else {
@@ -1111,12 +1161,15 @@ fn item_line(label: &str, issue: Option<&ReportIssue>, status: &str) -> String {
         .and_then(|i| i.url.as_deref())
         .filter(|url| !url.is_empty())
         .map_or_else(|| cell(label), |url| format!("[{label}]({url})"));
-    let outcome = issue.map_or("The issue details could not be read", |issue| {
-        issue
-            .outcome
-            .as_deref()
-            .unwrap_or("The expected benefit is unavailable")
-    });
+    let outcome = match issue {
+        None => "The issue details could not be read",
+        Some(issue) => match &issue.outcome {
+            None => "The expected benefit is unavailable",
+            Some(StoryOutcome::Plain(text)) => text,
+            Some(StoryOutcome::Technical) => "The Story is too technical to give a plain outcome",
+            Some(StoryOutcome::Unclear) => "The Story does not state a clear outcome",
+        },
+    };
     format!("- {key} {outcome} _({status})_.\n")
 }
 
@@ -1314,6 +1367,36 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         .map(serde_json::from_str::<(u64, Vec<String>)>)
         .transpose()?;
     let intents = intents(&doc)?;
+    use super::ended::RecordedWait;
+    let waits: BTreeMap<_, _> = lanes
+        .iter()
+        .filter(|_| !technical)
+        .filter_map(|lane| super::ended::report_wait(lane).map(|wait| (lane.item.as_str(), wait)))
+        .collect();
+    let mut recorded_pulls = BTreeMap::new();
+    for lane in lanes.iter().filter(|_| !technical) {
+        if let Some(pull) = super::github::recorded(lane) {
+            recorded_pulls
+                .entry(pull)
+                .and_modify(|item| *item = None)
+                .or_insert(Some(lane.item.as_str()));
+        }
+    }
+    let dependencies: BTreeMap<_, _> = waits
+        .iter()
+        .filter_map(|(&item, wait)| {
+            let (RecordedWait::Dependency(dependency)
+            | RecordedWait::MergeAfterDependency(dependency)) = wait
+            else {
+                return None;
+            };
+            let key = (
+                dependency.repo.as_deref()?.to_ascii_lowercase(),
+                dependency.number,
+            );
+            Some((item, (*recorded_pulls.get(&key)?)?))
+        })
+        .collect();
     let issue_ref = |item: &str| {
         IssueRef::for_item(
             item,
@@ -1331,6 +1414,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             .chain(verifying.iter().map(String::as_str))
             .chain(merged.iter().flatten().map(|row| row.item.as_str()))
             .chain(queue.iter().copied())
+            .chain(dependencies.values().copied())
             .chain(linked_created.iter().map(|(issue, _)| issue.id.as_str()))
             .chain(idle.iter().flat_map(|(_, rows)| rows).filter_map(|row| {
                 match super::heartbeat::idle_row(row) {
@@ -1355,8 +1439,19 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             item_line(label, None, status)
         }
     };
-    let dependency = |id: &str| dependency_reason(facts(id).and_then(|i| i.outcome.as_deref()));
-    match tracker {
+    let benefit = |id: &str| {
+        facts(id)
+            .and_then(|issue| issue.outcome.as_ref())
+            .and_then(StoryOutcome::plain)
+    };
+    let launch = |id: &str| {
+        launch_hold(
+            tracker.as_ref().ok(),
+            id,
+            facts(id).and_then(|issue| issue.launch.clone()),
+        )
+    };
+    match &tracker {
         Ok(inventory) => {
             let count = inventory.verifying.iter().filter(|i| !i.container).count();
             out.push_str(&if technical { format!(
@@ -1371,10 +1466,15 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                     clock::iso_utc(now),
                     cell(&item.created_at)
                 ) } else {
-                    let status = if let Some(prerequisite) = item.blocked_by_open.first() {
-                        dependency(prerequisite)
-                    } else {
-                        super::verifying::report_check(&ctx.settings, item, now).to_owned()
+                    use super::verifying::ReportCheck;
+                    let status = match super::verifying::report_check(&ctx.settings, item, now) {
+                        ReportCheck::Pending(status) => item.blocked_by_open.first()
+                            .map_or_else(|| status.to_owned(), |id| dependency_reason(benefit(id))),
+                        ReportCheck::Invalid => "the final checklist needs correction before it can be checked".to_owned(),
+                        ReportCheck::Unread(cause) => {
+                            note_issue_read("Linear", Some(&item.id), &cause);
+                            "the final checklist could not be read".to_owned()
+                        }
                     };
                     plain(&item.id, &status)
                 });
@@ -1397,28 +1497,25 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
     let mut reasons = BTreeMap::new();
     let mut activity = BTreeMap::new();
     if !technical {
-        use super::ended::RecordedWait;
         for lane in lanes.iter().filter(|lane| lane.status != LaneStatus::Done) {
             let item = lane.item.as_str();
-            let launch = facts(item).and_then(|issue| issue.launch.as_ref());
+            let launch = launch(item);
             let hold = hold(&baseline, &intents, item);
             let reason = if let Some(hold) = hold {
                 Some((hold.reason.to_owned(), hold.blocked))
             } else {
-                match super::ended::report_wait(lane) {
+                match waits.get(item) {
                     Some(RecordedWait::Merge) if !lane.status.in_flight() => {
                         Some(("waiting for its change to be integrated".to_owned(), false))
                     }
-                    Some(RecordedWait::MergeAfterDependency) => Some((
-                        "waiting to integrate its change after the change it depends on".to_owned(),
-                        true,
-                    )),
-                    Some(RecordedWait::Dependency) => Some((
-                        launch.and_then(LaunchHold::reason).unwrap_or_else(|| {
-                            "waiting for a related change to be integrated".to_owned()
-                        }),
-                        true,
-                    )),
+                    Some(RecordedWait::MergeAfterDependency(_) | RecordedWait::Dependency(_)) => {
+                        let status = dependencies.get(item).and_then(|target| benefit(target))
+                            .map_or_else(
+                                || "waiting for a related change to be integrated".to_owned(),
+                                |outcome| format!("waiting for the change that delivers “{outcome}” to be integrated"),
+                            );
+                        Some((status, true))
+                    }
                     Some(RecordedWait::Owner) => Some((
                         "waiting for the owner's answer before work can continue".to_owned(),
                         true,
@@ -1432,6 +1529,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                         true,
                     )),
                     Some(RecordedWait::Merge) | None => launch
+                        .as_ref()
                         .and_then(LaunchHold::reason)
                         .map(|reason| (reason, true)),
                 }
@@ -1439,6 +1537,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             if let Some(reason) = reason {
                 reasons.insert(item, reason);
             } else if launch.is_none()
+                && !super::verifying::is_reading_lane(item)
                 && matches!(lane.status, LaneStatus::Preparing | LaneStatus::Running)
             {
                 reasons.insert(
@@ -1451,17 +1550,45 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             }
         }
         for &item in &queue {
-            let launch = facts(item).and_then(|issue| issue.launch.as_ref());
-            let reason = if super::heartbeat::queued_file_wait(&baseline, item) {
-                Some("waiting because another change needs the same files".to_owned())
-            } else if let Some(launch) = launch {
-                launch.reason()
-            } else {
-                Some("whether the work can start could not be read".to_owned())
-            };
+            let launch = launch(item);
+            let reason = launch.as_ref().and_then(LaunchHold::reason).or_else(|| {
+                if super::heartbeat::queued_file_wait(&baseline, item) {
+                    Some(
+                        "last seen waiting for shared files and the current wait is unknown"
+                            .to_owned(),
+                    )
+                } else if launch.is_none() {
+                    Some("whether the work can start could not be read".to_owned())
+                } else {
+                    None
+                }
+            });
             if let Some(reason) = reason {
                 reasons.insert(item, (reason, true));
             }
+        }
+        for item in
+            idle.iter().flat_map(|(_, rows)| rows).filter_map(
+                |row| match super::heartbeat::idle_row(row) {
+                    super::heartbeat::IdleRow::Item(item) => Some(item),
+                    _ => None,
+                },
+            )
+        {
+            reasons
+                .entry(item)
+                .and_modify(|(reason, blocked)| {
+                    if !*blocked {
+                        reason.push_str(" and no worker was active when the submission last showed a delay");
+                        *blocked = true;
+                    }
+                })
+                .or_insert_with(|| {
+                    (
+                        "the submitted change showed a delay with no active worker at the last check".to_owned(),
+                        true,
+                    )
+                });
         }
     }
     let mut unread = BTreeMap::new();
@@ -1857,14 +1984,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                 continue;
             }
             match super::heartbeat::idle_row(row) {
-                IdleRow::Item(item) => {
-                    reasons.entry(item).or_insert_with(|| {
-                        (
-                            "the change is waiting because nobody is working on it".to_owned(),
-                            true,
-                        )
-                    });
-                }
+                IdleRow::Item(_) => {}
                 IdleRow::Unassigned => unassigned += 1,
                 IdleRow::Unread => idle_unread = true,
             }

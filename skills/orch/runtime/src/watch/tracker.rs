@@ -559,7 +559,6 @@ pub(super) struct BulkNode {
     children: Nullable<ChildNodes>,
     #[serde(rename = "inverseRelations", default)]
     blockers: Option<Value>,
-    labels: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -575,14 +574,6 @@ struct BulkRelation {
 }
 
 impl BulkNode {
-    pub(super) fn has_no_labels(&self) -> bool {
-        self.labels
-            .as_ref()
-            .and_then(|labels| labels.get("nodes"))
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
-    }
-
     pub(super) fn open_report_blockers(&self) -> Option<Vec<BulkNode>> {
         let blockers: BulkBlockers = serde_json::from_value(self.blockers.clone()?).ok()?;
         blockers

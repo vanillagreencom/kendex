@@ -5288,7 +5288,45 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
             "2026-10-05T14:00:00Z",
         ),
         waiting,
+        verifying_item(
+            "KEN-23",
+            "2",
+            "> **Story:** Readers can reopen their work.\n\n## Done when\n\n- [ ] Finish the branch work.",
+            false,
+        ),
+        check(
+            "KEN-24",
+            "> **Story:** Every hosted Pi lane on the Copilot pool. Today its launch puts credentials named in `models.json` on a command line. After the change, the value reaches tmux through no command line. A process-list reader never sees it.",
+            "merge",
+        ),
+        check(
+            "KEN-25",
+            "> **Story:** Checks from October and November that need the rebuild failed or could not be read. This item holds those readings. They are taken after the rebuild lands, so their old items can close.",
+            "merge",
+        ),
+        check(
+            "KEN-26",
+            "> **Story:** The orch rebuild merged on 2026-11-20 (kendex#6614). It moved decisions behind explicit owners. What remains is acceptance: readings, boxes and handoffs.",
+            "merge",
+        ),
     ]);
+    use tracker::OpenHold;
+    ctx.shared
+        .lock()
+        .unwrap()
+        .tracker
+        .as_mut()
+        .unwrap()
+        .open
+        .extend([
+            ("KEN-1".to_owned(), OpenHold::Unblocked),
+            ("KEN-5".to_owned(), OpenHold::Unblocked),
+            ("KEN-9".to_owned(), OpenHold::Unblocked),
+            ("KEN-18".to_owned(), OpenHold::Unblocked),
+            ("KEN-21".to_owned(), OpenHold::Relation),
+            ("KEN-22".to_owned(), OpenHold::Label),
+        ]);
+    set_report(&mut ctx, report::UPCOMING_KEY, "7");
     let since = "2026-10-01T06:00:00Z";
     let host = named_host(world.path(), "report-provider");
     let active_lane = |item| {
@@ -5311,14 +5349,15 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "capture --item KEN-16":{"stdout":"■ {\"detail\":\"Bad Request\"}\n› Ask Codex to do anything"}
     }));
     world.write_fleet(&json!({
-        "issue_id": "oversee", "launch_queue": ["KEN-4", "KEN-5", "KEN-17", "KEN-18"],
+        "issue_id": "oversee", "launch_queue": ["KEN-4", "KEN-5", "KEN-17", "KEN-18", "KEN-21", "KEN-22", "issue-43"],
         "lanes": [
             active_with_pull, active_lane("verify-KEN-3-box-1"),
             active_lane("verify-gh-abc-42-box-1"), active_lane("KEN-8"), active_lane("KEN-16"),
             {"item": "KEN-2", "status": "done", "launched_at": since},
             {"item": "KEN-7", "status": "parked", "parked": {"hold": true}},
-            {"item": "KEN-10", "status": "parked", "parked": {"until_pr": 61}},
-            {"item": "KEN-12", "status": "parked", "parked": {"pr": 62}},
+            {"item": "KEN-9", "status": "done", "cycle": {"pr": 61, "repo":"dependency/repo"}},
+            {"item": "KEN-10", "status": "parked", "parked": {"pr":62, "repo":"owner/repo", "until_pr": 61, "until_repo":"dependency/repo"}},
+            {"item": "KEN-12", "status": "parked", "parked": {"pr": 61, "repo":"owner/repo"}},
             {"item": "KEN-13", "status": "stopped"},
             {"item": "issue-42", "tracker": "github", "repo": "owner/repo", "status": "parked", "parked": {"ask": "owner-question"}}
         ],
@@ -5338,6 +5377,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
                 now,
                 [
                     "owner/repo#42 idle=43201s lane=parked item=issue-42",
+                    "owner/repo#61 idle=43201s lane=parked item=KEN-12",
                     "owner/repo#76 idle=43201s lane=none item=-",
                     "owner/repo#77 idle=43201s lane=ambiguous item=-",
                     "Unread open pull requests for private/repo",
@@ -5349,7 +5389,12 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         (
             "launch-queue-file-wait",
             "KEN-17",
-            format!("{now} /private/settings.toml"),
+            format!("{} /private/settings.toml", now - 600),
+        ),
+        (
+            "launch-queue-file-wait",
+            "KEN-4",
+            format!("{} /private/settings.toml", now - 600),
         ),
         (
             "terminal-close",
@@ -5382,9 +5427,21 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "created_at": "2026-10-01T08:00:00Z",
         "parent_id": "", "blocks": ["old-1"], "blocked_by": ["KEN-3"], "related": [],
         "blocked_by_open": ["KEN-3"], "blocked_by_launch": [], "completed_at": "", "canceled_at": ""
+    }, {
+        "id": "KEN-22", "title": "Technical inventory", "url": "https://linear.app/test/issue/KEN-22",
+        "description": "> **Story:** Readers can save search results.",
+        "created_at": "2026-10-01T08:00:00Z",
+        "parent_id": "", "blocks": ["old-1"], "blocked_by": [], "related": [],
+        "blocked_by_launch": [], "completed_at": "", "canceled_at": ""
     }]);
+    let prerequisite = issue(
+        "KEN-9",
+        "> **Story:** A delegate can bring an overseer's question to the owner, then return the reply by hand. The new route presents the original question and returns the answer to the mailbox where it started. The owner sees only questions that still need an action from them.",
+    );
+    let mut outside_window = issue("KEN-21", "> **Story:** Readers can search past answers.");
+    outside_window["inverseRelations"] = json!({"nodes":[{"type":"blocks","issue":prerequisite}]});
     world.plant("linear.json", &json!({"issues list": {"body": created}, "issues bulk-get": {"body": {
-        "refs": {"OLD-1": "KEN-1", "KEN-2":"KEN-2","KEN-3":"KEN-3","KEN-5":"KEN-5","KEN-6":"KEN-6","KEN-7":"KEN-7","KEN-8":"KEN-8","KEN-9":"KEN-9","KEN-10":"KEN-10","KEN-11":"KEN-11","KEN-12":"KEN-12","KEN-13":"KEN-13","KEN-16":"KEN-16","KEN-17":"KEN-17"},
+        "refs": {"OLD-1": "KEN-1", "KEN-2":"KEN-2","KEN-3":"KEN-3","KEN-5":"KEN-5","KEN-6":"KEN-6","KEN-7":"KEN-7","KEN-8":"KEN-8","KEN-9":"KEN-9","KEN-10":"KEN-10","KEN-11":"KEN-11","KEN-12":"KEN-12","KEN-13":"KEN-13","KEN-16":"KEN-16","KEN-17":"KEN-17","KEN-21":"KEN-21","KEN-23":"KEN-23","KEN-24":"KEN-24","KEN-25":"KEN-25","KEN-26":"KEN-26"},
         "issues": {"nodes": [
             issue("KEN-1", "**Brad, what you do:** Answer on this item.\n\n> **Story:** Icons were fuzzy. After this\n> change the icons look sharp at every screen scale."),
             issue("KEN-2", "> **Story:** Readers can find their saved reports. Only a checklist and handoffs remain."),
@@ -5393,20 +5450,26 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
             issue("KEN-6", ""),
             issue("KEN-7", "> **Story:** Saved choices persist."),
             issue("KEN-8", "> **Story:** Readers can see recent activity."),
-            issue("KEN-9", "> **Story:** Replies reach the person who asked the question."),
+            prerequisite,
             issue("KEN-10", "> **Story:** Sign-in stays active."),
             issue("KEN-11", ""),
             issue("KEN-12", "> **Story:** Saved messages appear first."),
             issue("KEN-13", "> **Story:** Readers can open their subscriptions."),
             issue("KEN-16", "> **Story:** Messages appear in order."),
-            issue("KEN-17", "> **Story:** The app restores the last view.")
+            issue("KEN-17", "> **Story:** The app restores the last view."),
+            outside_window,
+            issue("KEN-23", ""), issue("KEN-24", ""), issue("KEN-25", ""), issue("KEN-26", "")
         ]}
     }}}));
     world.plant("gh.json", &json!({
         (report_closed_page("owner/repo", 1)): {"body": []},
+        (report_closed_page("dependency/repo", 1)): {"body": []},
         "graphql": {"body": {"data": {"repository(owner:\"owner\", name:\"repo\")": {"issue(number:42)": {
             "url": "https://github.com/owner/repo/issues/42",
             "body": "> **Story:** The app keeps a user's saved choices."
+        }, "issue(number:43)": {
+            "url": "https://github.com/owner/repo/issues/43",
+            "body": "> **Story:** Readers can export their saved choices."
         }}}}}
     }));
     let plain = report::render(&ctx, now).unwrap();
@@ -5457,15 +5520,15 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     );
     check_line(
         verifying,
-        "The expected benefit is unavailable _(waiting for the scheduled time to check the change)_",
+        "The Story is too technical to give a plain outcome _(waiting for the scheduled time to check the change)_",
     );
     check_line(
         verifying,
-        "Questions look the same in Slack and in Jarvis _(waiting for the change that delivers “Replies reach the person who asked the question”)_",
+        "Questions look the same in Slack and in Jarvis _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started”)_",
     );
     check_line(
         progress,
-        "Readers can find their saved settings _(waiting for the change that delivers “Replies reach the person who asked the question”)_",
+        "Readers can find their saved settings _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started”)_",
     );
     check_line(
         progress,
@@ -5476,27 +5539,45 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "People can reuse saved filters _(waiting to start)_",
     );
     assert!(!blocked.contains("KEN-18"), "{blocked}");
+    for (id, benefit) in [
+        (
+            "KEN-23",
+            "Readers can reopen their work _(the final checklist needs correction",
+        ),
+        ("KEN-24", "the value reaches tmux through no command line"),
+        ("KEN-25", "The old items can close"),
+        (
+            "KEN-26",
+            "The Story is too technical to give a plain outcome",
+        ),
+    ] {
+        check_line(
+            verifying,
+            &format!("[{id}](https://linear.app/test/issue/{id}) {benefit}"),
+        );
+    }
     for text in [
+        "Readers can save search results _(the issue was marked blocked and the reason is unavailable)_",
+        "[KEN-21](https://linear.app/test/issue/KEN-21) Readers can search past answers _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started”)_",
+        "[issue-43](https://github.com/owner/repo/issues/43) Readers can export their saved choices _(whether the work can start could not be read)_",
         "The app keeps a user's saved choices _(waiting for the owner's answer before work can continue)_",
         "Saved choices persist _(on hold until the overseer restarts the work)_",
-        "Sign-in stays active _(waiting for a related change to be integrated)_",
+        "Sign-in stays active _(waiting for the change that delivers “The new route presents the original question and returns the answer to the mailbox where it started” to be integrated)_",
         "Readers can open their subscriptions _(paused because closing the finished work failed)_",
-        "The app restores the last view _(waiting because another change needs the same files)_",
+        "The app restores the last view _(last seen waiting for shared files and the current wait is unknown)_",
         "Readers can see recent activity _(paused because the provider has no capacity)_",
         "Messages appear in order _(paused because the provider did not complete the request)_",
     ] {
         check_line(progress, text);
         check_line(blocked, text);
     }
-    check_line(
-        progress,
-        "Saved messages appear first _(waiting for its change to be integrated)_",
-    );
-    assert!(
-        !blocked.contains("without an assigned worker")
-            && !blocked.contains("Saved messages appear first"),
-        "{blocked}"
-    );
+    for item_section in [progress, blocked] {
+        check_line(
+            item_section,
+            "Saved messages appear first _(waiting for its change to be integrated and no worker was active when the submission last showed a delay)_",
+        );
+    }
+    assert!(!blocked.contains("without an assigned worker"), "{blocked}");
     check_line(
         blocked,
         "Submitted changes waiting without a known worker: 2.",
@@ -5506,8 +5587,13 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         blocked,
         "New work is on hold and a plain reason is unavailable.",
     );
+    let completed = section(&plain, "Completed");
+    check_line(
+        completed,
+        "Readers can find their saved reports _(the change has been integrated)_",
+    );
     assert_eq!(
-        section(&plain, "Completed")
+        completed
             .matches("Readers can find their saved reports")
             .count(),
         1,
@@ -5534,6 +5620,11 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "private/repo",
         "gpt-6.2-sol",
         "Only a checklist and handoffs remain",
+        "Every hosted Pi lane",
+        "models.json",
+        "failed or could not be read",
+        "then return the reply by hand",
+        "another change needs the same files",
         "replacement source",
         "after release",
     ] {
@@ -5546,7 +5637,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     assert_eq!(
         batches,
         [
-            "issues bulk-get KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-3 KEN-5 KEN-6 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
+            "issues bulk-get KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-3 KEN-5 KEN-6 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
         ]
     );
 
@@ -5606,6 +5697,9 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         unread.contains("A notice gives readers the date of the next update"),
         "{unread}"
     );
+    ctx.settings.reads.tracker_cli = world.path().join("missing-tracker");
+    let no_parser = report::render(&ctx, now).unwrap();
+    assert!(no_parser.contains("A notice gives readers the date of the next update _(the final checklist could not be read)_"), "{no_parser}");
 }
 
 /// Blocked reads none only when every active lane's status was judged and

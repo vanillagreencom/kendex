@@ -642,23 +642,31 @@ fn parse(
         .map_err(|e| format!("done-when parse: {e}")))
 }
 
-pub(super) fn report_check(settings: &Settings, item: &VerifyingItem, now: u64) -> &'static str {
-    let Ok(Ok((parsed, _))) = parse(settings, &item.description, &[]) else {
-        return "waiting to finish the final checks";
+pub(super) enum ReportCheck {
+    Pending(&'static str),
+    Invalid,
+    Unread(String),
+}
+
+pub(super) fn report_check(settings: &Settings, item: &VerifyingItem, now: u64) -> ReportCheck {
+    let parsed = match parse(settings, &item.description, &[]) {
+        Ok(Ok((parsed, _))) => parsed,
+        Ok(Err(cause)) => return ReportCheck::Unread(cause),
+        Err(cause) => return ReportCheck::Unread(cause.to_string()),
     };
     let Some(boxes) = judged_boxes(&parsed, item.container, false) else {
-        return "waiting to finish the final checks";
+        return ReportCheck::Invalid;
     };
     let Some(first) = boxes.first() else {
-        return "waiting to finish the final checks";
+        return ReportCheck::Pending("the checklist has no remaining final checks");
     };
     if boxes
         .iter()
         .any(|check| check.trigger_kind != first.trigger_kind)
     {
-        return "waiting to finish the final checks";
+        return ReportCheck::Pending("waiting to finish the final checks");
     }
-    match first.trigger_kind.as_str() {
+    ReportCheck::Pending(match first.trigger_kind.as_str() {
         "release" => "the final checks follow the release",
         "merge" => "the change has been integrated and final checks are pending",
         "time"
@@ -669,7 +677,7 @@ pub(super) fn report_check(settings: &Settings, item: &VerifyingItem, now: u64) 
             "waiting for the scheduled time to check the change"
         }
         _ => "waiting to finish the final checks",
-    }
+    })
 }
 
 /// The boxes of `description`'s checklist the completion command refuses
