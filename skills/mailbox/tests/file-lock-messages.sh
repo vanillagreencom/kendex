@@ -30,6 +30,27 @@ eval "$REMEDY"
 assert_eq "$([[ -d "$SCRATCH/held.lock.d" ]] && echo held || echo released)" "released" \
   "the printed remedy removes the held mutex"
 
+# A budgeted reader must also stop on a host with no flock. The parent
+# holds the mutex for longer than the child can wait, without a timer race.
+ln -s "$(command -v python3)" "$SCRATCH/bin/python3"
+ln -s "$(command -v sleep)" "$SCRATCH/bin/sleep"
+mkdir -- "$SCRATCH/held.lock.d"
+python3 - "$ROOT/skills/mailbox/scripts/lib/file-lock.sh" "$SCRATCH/held.lock" "$SCRATCH/bin" <<'PY'
+import os
+import subprocess
+import sys
+import time
+
+helper, lock, path = sys.argv[1:]
+deadline = time.monotonic_ns() + 200_000_000
+result = subprocess.run(["/bin/bash", "-c", 'source "$1"; orch_take_lock 200 "$2" 30 "$3"',
+                         "bash", helper, lock, str(deadline)], env=dict(os.environ, PATH=path),
+                        capture_output=True, text=True, timeout=2)
+assert result.returncode == 1, result
+assert result.stderr.startswith(f"file-lock: lock-timeout lock-file={lock} wait-s="), result
+assert os.path.isdir(lock + ".d"), "the contender must not remove the holder's mutex"
+PY
+
 # A held mutex and the signals a ceiling sends. `renew_token` in `lanes` replaces
 # these handlers while a renewal step runs, and what it puts back
 # decides whether the mutex survives the ceiling: `trap -` restores the DEFAULT

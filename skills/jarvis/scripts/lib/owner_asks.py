@@ -37,6 +37,10 @@ RENDER_SECONDS = 8
 # about 8.8 round trips, so this share holds to about a 180 ms round trip. A
 # slower trip reports as main-slow.
 TRANSPORT_SECONDS = 2
+# Leave time to collect the child refusal before the outer deadline. The SSH
+# route also needs time to start the destination command and return its result.
+LOCAL_LOCK_MARGIN = 1
+REMOTE_LOCK_MARGIN = 2
 PAGE_ROWS = 32
 PAGE_BYTES = 16 * 1024
 # This result is the stdout of the command configured for Slack /asks and
@@ -73,7 +77,13 @@ LOCK_REFUSAL = '{"mailbox-refusal":"lock-failed"}'
 # fails the whole pass with that read's own status and stderr.
 MAILBOX_READS = "lock_refusal=" + shlex.quote(LOCK_REFUSAL) + "\n" + r"""set -euo pipefail
 mail=$1
-shift
+lock_deadline=$2
+if [ "$3" = relative ]; then
+  # Host clocks have different origins. Start one local lock deadline for
+  # all reads before probing roots, not another deadline for each verb.
+  lock_deadline="$(python3 -I -c 'import sys, time; print(time.monotonic_ns() + int(sys.argv[1]))' "$lock_deadline")"
+fi
+shift 3
 . "${mail%/*}/lib/common-root.sh"
 work="$(mktemp -d)"
 # A failed join exits with reads still running: reap them before their files go.
@@ -133,6 +143,7 @@ join_next() {
 # separately from inherited stderr such as git tracing and SSH warnings.
 read_mail() {
   local status=0
+  set -- "$@" --lock-deadline-ns "$lock_deadline"
   # Other programs resolve PATH from the caller's working directory.
   (cd -- "$common" && "$BASH" "$mail" "$@") 2>"$job.read.err" || status=$?
   [ ! -s "$job.read.err" ] || cat -- "$job.read.err" >&2
@@ -494,8 +505,16 @@ class Sources:
         """Owner-ask evidence from each distinct overseer mailbox, in one call per destination."""
         if not roots:
             return []
-        script = read_marker("mailbox-read") + "\n" + MAILBOX_READS if target.host else MAILBOX_READS
-        result = self.call(target, None, "mailbox", "lane-mail", roots,
+        if target.host:
+            script = read_marker("mailbox-read") + "\n" + MAILBOX_READS
+            lock_time = self.remaining() - REMOTE_LOCK_MARGIN
+            clock = "relative"
+        else:
+            script = MAILBOX_READS
+            lock_time = self.session.deadline - LOCAL_LOCK_MARGIN
+            clock = "absolute"
+        deadline_ns = int(max(0, lock_time) * 1_000_000_000)
+        result = self.call(target, None, "mailbox", "lane-mail", [deadline_ns, clock, *roots],
                            shell_args=["-c", script, "owner-asks"], mailbox_read=True)
         try:
             records = [json.loads(line) for line in result.stdout.split("\n") if line]

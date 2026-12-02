@@ -152,22 +152,23 @@ def read_cursor(box, enabled=True, files=None):
     return value, int(value or "0"), absent
 
 
-def validate_and_lock_pair(box, paths):
+def validate_and_lock_pair(box, paths, deadline=None):
     """Keep locks on the shell's inherited descriptors after this helper exits."""
     import fcntl
     validate_mailbox(box)
     for fd, path in zip((8, 9), paths):
         if not path.is_file():
             continue
-        deadline = time.monotonic() + 30
+        stop = time.monotonic() + 30 if deadline is None else deadline
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError as error:
-                if error.errno not in (errno.EACCES, errno.EAGAIN) or time.monotonic() >= deadline:
+                left = stop - time.monotonic()
+                if error.errno not in (errno.EACCES, errno.EAGAIN) or left <= 0:
                     raise StoreRefusal("lock-failed", path) from error
-                time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+                time.sleep(min(0.1, left))
 
 
 def receipt_cursor(box, value, seen, absent, count, files=None):
@@ -686,7 +687,8 @@ def main():
             print(error.path)
     elif op == "plain-lock":
         try:
-            validate_and_lock_pair(Path(sys.argv[2]), [Path(path) for path in sys.argv[3:5]])
+            deadline = int(sys.argv[5]) / 1_000_000_000 if len(sys.argv) > 5 else None
+            validate_and_lock_pair(Path(sys.argv[2]), [Path(path) for path in sys.argv[3:5]], deadline)
         except StoreRefusal as error:
             print(f"{error.key}\x1f{error.path}")
     elif op == "snapshot":

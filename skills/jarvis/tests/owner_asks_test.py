@@ -643,7 +643,7 @@ class OwnerAsksContract(unittest.TestCase):
 
                 # Both threads read one monotonic clock. Give the launcher
                 # and observer their readings independently of scheduling.
-                launch_times = iter((100.0, 100.0, 100.0, 104.0))
+                launch_times = iter((100.0, 100.0, 100.0, 100.0, 104.0))
                 marker_times = iter((101.0, 102.0, 103.0))
                 with patch.object(owner_asks, "time") as clock:
                     clock.monotonic.side_effect = lambda: next(launch_times if threading.get_ident() == caller else marker_times)
@@ -1207,20 +1207,25 @@ os.execvp(argv[0], argv)
         registry = self.root / "remote-registry"
         self.register(registry, remote)
         self.mail(remote, "ask", "Remote original", "--to", "owner", "--options", "a,b", "--reserved")
-        self.env.update(REMOTE_REGISTRY=str(registry), GIT_TRACE="1", LOGIN_SHELL="sh")
+        self.env.update(REMOTE_REGISTRY=str(registry), GIT_TRACE="1", LOGIN_SHELL="sh", JARVIS_OWNER_ASK_BUDGET="4")
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture"\n')
         self.ssh("#!" + sys.executable + "\n" + self.LOGIN_SSH.replace(
             "os.execvp(argv[0], argv)", 'print("SSH startup warning", file=sys.stderr, flush=True)\nos.execvp(argv[0], argv)'))
-        # pending uses fcntl in its Python helper. The events read uses
-        # flock(1), so a failing acquisition returns the real lock refusal.
-        self.executable("flock", "#!/bin/sh\nexit 1\n")
+        path = remote / "tmp/lane-mail/overseer/to-overseer.jsonl"
+        if shutil.which("flock", path=self.env["PATH"]):
+            import fcntl
+            locked = path.open("rb")
+            self.addCleanup(locked.close)
+            fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            Path(str(path) + ".d").mkdir()
         result, page = self.run_cli()
         self.assertEqual((result.returncode, page["kind"]), (1, "unavailable"))
-        self.assertIn("mailbox lock", page["cause"])
         record = json.loads(next(line.split("=", 1)[1] for line in result.stderr.splitlines()
                                  if line.startswith("jarvis-session: owner-asks-failure=")))
         self.assertEqual(record["key"], ["mailbox/lane-mail", "refusal", "lock-failed"])
         self.assertEqual(record["phase"], "mailbox-lock-wait")
+        self.assertIn("mailbox lock", page["cause"])
         self.assertIn("SSH startup warning", record["detail"])
         self.assertIn("trace: built-in: git", record["detail"])
         self.assertNotIn("owner-asks: phase=", record["detail"])
@@ -1324,7 +1329,8 @@ exit 9
                 meeting = self.root / ("meet-" + name)
                 meeting.mkdir()
                 env = dict(self.env, MEET=str(meeting), MEET_N=str(meet), FAIL_ROOT=failing)
-                result = self.command([BASH, "-c", owner_asks.MAILBOX_READS, "owner-asks", fake / "lane-mail", *roots],
+                result = self.command([BASH, "-c", owner_asks.MAILBOX_READS, "owner-asks", fake / "lane-mail",
+                                       "0", "absolute", *roots],
                                       self.root, env)
                 if key is not None:
                     self.assertNotEqual(result.returncode, 0)

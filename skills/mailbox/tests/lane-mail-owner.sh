@@ -86,6 +86,45 @@ field() { jq -r "$2" < "$1"; }
 
 echo "=== lane-mail owner channel ==="
 
+# A holder outlives each reader. The parent bounds the fixture independently
+# of the lock deadline, allowing time for process startup and the refusal.
+new_repo lock_budget
+mkdir -p "$BOX"
+: >"$BOX/to-lane.jsonl"
+: >"$BOX/to-overseer.jsonl"
+python3 - "$BASH" "$LANE_MAIL" "$LANE" "$BOX" <<'PY'
+from contextlib import ExitStack
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+bash, mail, root, box = sys.argv[1:]
+for verb, options, name in (
+    ("pending", ("--to", "owner"), "to-lane"),
+    ("events", ("--box", "to-overseer"), "to-overseer"),
+    ("events", ("--box", "to-lane"), "to-overseer"),
+):
+    path = Path(box) / f"{name}.jsonl"
+    with ExitStack() as held:
+        if shutil.which("flock"):
+            import fcntl
+            stream = held.enter_context(path.open("rb"))
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            mutex = Path(str(path) + ".d")
+            mutex.mkdir()
+            held.callback(mutex.rmdir)
+        deadline = time.monotonic_ns() + 300_000_000
+        result = subprocess.run([bash, mail, verb, "--item", "overseer", *options,
+                                 "--lock-deadline-ns", str(deadline)], cwd=root, capture_output=True,
+                                text=True, timeout=2)
+        assert result.returncode == 2, result
+        assert result.stderr.splitlines()[:1] == [f"lane-mail: lock-failed={path}"], result
+        assert result.stdout == "", result
+PY
+
 # --- the owner ask's fields ---------------------------------------------------
 new_repo fields
 owner_ask 'Cut the scanner?' cut,keep cut 30
