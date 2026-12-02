@@ -104,12 +104,16 @@ fn check_single_pass(
     follow: &claim::Follow,
     cwd: &Path,
 ) -> Flow {
-    let running = single_pass_body(cwd).and_then(|body| {
-        follow.running_single_pass(&body).map_err(|cause| {
-            let value = follow.pattern.as_ref().map_or("", Regex::as_str);
-            ("wake-process", value.to_owned(), cause)
-        })
-    });
+    let running = match &follow.pattern {
+        None => Ok(claim::SinglePass::Unarmed(
+            claim::SinglePassMiss::NoWaiterPattern,
+        )),
+        Some(pattern) => single_pass_body(cwd).and_then(|body| {
+            follow
+                .running_single_pass(&body)
+                .map_err(|cause| ("wake-process", pattern.as_str().to_owned(), cause))
+        }),
+    };
     match running {
         Ok(claim::SinglePass::Running(_)) => Ok(()),
         Ok(claim::SinglePass::Unarmed(miss)) => {
@@ -246,6 +250,21 @@ mod tests {
         }
     }
 
+    fn assert_unarmed(result: Flow, case: &str, miss: &str) {
+        let refusal = result.expect_err(case);
+        let lines: Vec<_> = refusal.stderr.lines().collect();
+        assert!(
+            lines.contains(&"lane-mail-check: wake=unarmed"),
+            "{case}: {}",
+            refusal.stderr
+        );
+        assert!(
+            lines.contains(&format!("lane-mail-check: wake-single-pass={miss}").as_str()),
+            "{case}: {}",
+            refusal.stderr
+        );
+    }
+
     #[test]
     fn copilot_needs_a_single_pass_on_the_claims_log() {
         let root = tempfile::tempdir().unwrap();
@@ -255,18 +274,15 @@ mod tests {
         let Reading::Live(identity) = process::identity(std::process::id()) else {
             panic!("the test process must be live to stand in as the watch");
         };
-        claim::write(
-            &paths,
-            &claim::Record {
-                identity: &identity,
-                pane: "%1",
-                origin: "hand",
-                script: "test-watch",
-                cwd: root.to_str().unwrap(),
-                cleanup: None,
-            },
-        )
-        .unwrap();
+        let record = claim::Record {
+            identity: &identity,
+            pane: "%1",
+            origin: "succession",
+            script: "test-watch",
+            cwd: root.to_str().unwrap(),
+            cleanup: None,
+        };
+        claim::write(&paths, &record).unwrap();
         let lane = Lane {
             root: root.clone(),
             common: None,
@@ -277,17 +293,46 @@ mod tests {
         let payload = Payload::decode(br#"{"sessionId":"overseer"}"#, false)
             .unwrap_or_else(|invalid| panic!("{}", invalid.0));
 
+        // A freshly succeeded watch has no linked reader. An unavailable
+        // guide cannot clear this refusal.
+        fs::write(&paths.log, "").unwrap();
+        let mut turn = Turn::new(HookHarness::Copilot, root.join(".github/hooks"));
+        assert_unarmed(
+            check(&mut turn, &vars, &lane, &payload, &fleet),
+            "succession-without-guide",
+            "no-waiter-pattern",
+        );
+        claim::release(&paths, &identity).unwrap();
+        claim::write(
+            &paths,
+            &claim::Record {
+                origin: "hand",
+                ..record
+            },
+        )
+        .unwrap();
+
         let other = root.join("other-fleet");
         fs::create_dir(&other).unwrap();
         let other_paths = claim::Paths::of(&other.join("fleet.json")).unwrap();
-        fs::write(&paths.log, "").unwrap();
         fs::write(&other_paths.log, "").unwrap();
         let guide = root.join(".agents/skills/orch/references/watch-delivery.md");
         fs::create_dir_all(guide.parent().unwrap()).unwrap();
         let shipped_guide = include_str!("../../../references/watch-delivery.md");
         fs::write(&guide, shipped_guide).unwrap();
-        let installed = claim::single_pass_recipe(&guide).unwrap();
-        let documented = format!("{installed}\n");
+        let published = shipped_guide
+            .lines()
+            .skip_while(|line| *line != "## Single passes")
+            .skip_while(|line| *line != "```sh")
+            .skip(1)
+            .take_while(|line| *line != "```")
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !published.is_empty(),
+            "the shipped single-pass fence is empty"
+        );
+        let documented = format!("{published}\n");
         let old = "# saved before the recipe changed\nread -r line";
         let cases = [
             ("absent", None, &paths.log, Some("no-waiter-argv")),
@@ -310,7 +355,7 @@ mod tests {
                 &paths.log,
                 Some("recipe-mismatch"),
             ),
-            ("no-final-newline", Some(&installed), &paths.log, None),
+            ("no-final-newline", Some(&published), &paths.log, None),
         ];
         for (case, body, log, miss) in cases {
             let _reader = body.map(|body| {
@@ -322,20 +367,10 @@ mod tests {
             let mut turn = Turn::new(HookHarness::Copilot, root.join(".github/hooks"));
             let result = check(&mut turn, &vars, &lane, &payload, &fleet);
             if let Some(miss) = miss {
-                let refusal = result.expect_err(case);
-                let lines: Vec<_> = refusal.stderr.lines().collect();
-                assert!(
-                    lines.contains(&"lane-mail-check: wake=unarmed"),
-                    "{case}: {}",
-                    refusal.stderr
-                );
-                assert!(
-                    lines.contains(&format!("lane-mail-check: wake-single-pass={miss}").as_str()),
-                    "{case}: {}",
-                    refusal.stderr
-                );
+                assert_unarmed(result, case, miss);
             } else {
                 assert!(result.is_ok(), "{case}: expected an armed wake");
+                assert!(turn.wake.is_none(), "{case}: {:?}", turn.wake);
             }
         }
     }
