@@ -2118,11 +2118,9 @@ pub(super) fn judge(
     }
     let check_unowned = a.checkout().is_some() && !touched.is_empty();
     let check_narrowed = !touched.is_empty()
-        && lanes.iter().any(|lane| {
-            lane.item != a.item
-                && holds(lane, a.repo)
-                && lane.extra.contains_key(NARROWED_PUBLICATION)
-        });
+        && lanes
+            .iter()
+            .any(|lane| pr_owner_in_repo(lane, a.repo) && owns_narrowed_hold(lane, a.item));
     // Use the fleet project for an implicit lane's PR read. Its state may
     // be stored outside the project. Keep the lane's implicit identity for
     // holder attribution.
@@ -2155,14 +2153,16 @@ pub(super) fn judge(
                 read: "pulls",
                 cause: "admission-reads-unavailable".to_owned(),
             })?;
-        let read = if check_narrowed && !check_unowned {
-            read_narrowed_pulls(&reads.clis, a, repo_dir, path, lanes)?.map(Rc::new)
+        let (read, owners) = if check_narrowed && !check_unowned {
+            let (pulls, owners) = read_narrowed_pulls(&reads.clis, a, repo_dir, path, lanes)?;
+            (pulls.map(Rc::new), owners)
         } else {
-            match (a.heartbeat, a.repo) {
+            let pulls = match (a.heartbeat, a.repo) {
                 (Some(pass), Some(repo)) => pass.open_pulls(&reads.clis, repo).map(Some),
                 _ => (reads.pulls)(&reads.clis, a.repo, repo_dir).map(|pulls| pulls.map(Rc::new)),
             }
-            .map_err(|failure| failure.for_item(a.item))?
+            .map_err(|failure| failure.for_item(a.item))?;
+            (pulls, Vec::new())
         };
         if let Some(read) = read {
             let OpenPulls { repo, pulls } = read.as_ref();
@@ -2184,12 +2184,11 @@ pub(super) fn judge(
                     None
                 };
                 let closes = issue_number.map_or_else(|| a.item.to_owned(), |n| format!("#{n}"));
-                let named = lanes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, lane)| lane.status != LaneStatus::Done && same_repo(lane, a.repo))
-                    .map(|(index, lane)| Ok((index, lane, holder_branch(path, &lane.item)?)))
-                    .collect::<Result<Vec<_>>>()?;
+                let owners = if check_unowned {
+                    read_pr_owners(path, lanes, a.repo)?
+                } else {
+                    owners
+                };
                 let mut owned_fixes = None;
                 for pull in pulls {
                     if own_branch.as_deref() == Some(pull.branch.as_str())
@@ -2199,24 +2198,18 @@ pub(super) fn judge(
                     {
                         continue;
                     }
-                    let owner = named.iter().find_map(|(index, lane, branch)| {
-                        names_pull(lane, branch.as_deref(), pull.number, &pull.branch, repo)
-                            .then_some((*index, *lane))
-                    });
+                    let owner = pull_owner(&owners, pull.number, &pull.branch, repo);
                     // A different PR base can bring a released path back
                     // into the diff. The PR holds the uncovered overlaps
                     // through this same overlap judge, without widening
                     // the lane's admission or taking a current lane's grant.
                     let covered = match owner {
-                        Some((index, lane))
-                            if !lane.carries(a.item)
-                                && lane.extra.contains_key(NARROWED_PUBLICATION) =>
-                        {
+                        Some(owner) if owns_narrowed_hold(owner.lane, a.item) => {
                             // An edit before relaunch changes the record's set
                             // while the pull remains the holder of its files.
                             live_narrowed_holders
-                                .contains(&index)
-                                .then(|| PathSet::from(lane))
+                                .contains(&owner.index)
+                                .then(|| PathSet::from(owner.lane))
                         }
                         None if check_unowned => None,
                         _ => continue,
@@ -2372,6 +2365,50 @@ fn names_pull(lane: &Lane, branch: Option<&str>, number: u64, head: &str, repo: 
             here && record.get("pr").and_then(Value::as_u64) == Some(number)
         });
     numbered || branch == Some(head) || head.eq_ignore_ascii_case(&lane.item)
+}
+
+struct PullOwner<'a> {
+    index: usize,
+    lane: &'a Lane,
+    branch: Option<String>,
+}
+
+fn pr_owner_in_repo(lane: &Lane, repo: Option<&str>) -> bool {
+    lane.status != LaneStatus::Done && same_repo(lane, repo)
+}
+
+fn owns_narrowed_hold(lane: &Lane, item: &str) -> bool {
+    !lane.carries(item) && lane.extra.contains_key(NARROWED_PUBLICATION)
+}
+
+fn read_pr_owners<'a>(
+    fleet: &Path,
+    lanes: &'a [Lane],
+    repo: Option<&str>,
+) -> Result<Vec<PullOwner<'a>>> {
+    lanes
+        .iter()
+        .enumerate()
+        .filter(|(_, lane)| pr_owner_in_repo(lane, repo))
+        .map(|(index, lane)| {
+            Ok(PullOwner {
+                index,
+                lane,
+                branch: holder_branch(fleet, &lane.item)?,
+            })
+        })
+        .collect()
+}
+
+fn pull_owner<'a, 'l>(
+    owners: &'a [PullOwner<'l>],
+    number: u64,
+    head: &str,
+    repo: &str,
+) -> Option<&'a PullOwner<'l>> {
+    owners
+        .iter()
+        .find(|owner| names_pull(owner.lane, owner.branch.as_deref(), number, head, repo))
 }
 
 /// `a` and `b` as one sorted set.
@@ -3132,9 +3169,6 @@ fn current_published_tip(
         Ok(
             super::push::matches_branch_tip(root, &push.send.reference, &push.head)
                 .map_err(unread)?
-                && local_publication_ref(settings, root, &push.send).map_err(|cause| {
-                    HoldUnread::new(Some(&push.head), "push-destination", cause)
-                })?
                 && (!matches!(push.proof, PublicationProof::Clean { .. })
                     || git(&[
                         "--no-optional-locks",
@@ -3142,7 +3176,10 @@ fn current_published_tip(
                         "--porcelain",
                         "--untracked-files=all",
                     ])?
-                    .is_empty()),
+                    .is_empty())
+                && local_publication_ref(settings, root, &push.send).map_err(|cause| {
+                    HoldUnread::new(Some(&push.head), "push-destination", cause)
+                })?,
         )
     } else {
         let head = hosted::worktree_head_evidence(&clis.scripts, host, &lane.item, root, false)
@@ -3176,27 +3213,58 @@ fn local_publication_ref(
         .map_err(|error| error.to_string())?
         .common;
     let checkout = root.display().to_string();
+    let unread = |cause: &str| format!("{cause} ref={}", send.reference);
     let mut args = vec!["push-read-trusted", &checkout, &send.reference, "auto"];
     args.extend(send.repositories.iter().map(String::as_str));
-    let output = host::run_tagged_in_own_group(
-        TAG,
-        "worktree",
-        &settings.worktree_cli,
-        "push-read-trusted",
-        &args,
-        host::Place {
-            cwd: Some(&common),
-            env: crate::settings::worktree_env(),
-        },
-        READ_TIMEOUT,
-    )
-    .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err("trusted ref read failed".to_owned());
+    let read = |args: &[&str]| {
+        host::run_tagged_in_own_group(
+            TAG,
+            "worktree",
+            &settings.worktree_cli,
+            "push-read-trusted",
+            args,
+            host::Place {
+                cwd: Some(&common),
+                env: crate::settings::worktree_env(),
+            },
+            READ_TIMEOUT,
+        )
+        .map_err(|error| unread(&error.to_string()))
+    };
+    // Worktree refuses an endpoint selection mismatch before its ref-read
+    // pipeline starts. That pipeline emits a receipt even on a Git error.
+    // An ordinary transport failure cannot authorize a second endpoint.
+    let mismatch = |output: &std::process::Output| {
+        output.status.code() == Some(1)
+            && output.stdout.is_empty()
+            && host::stderr_text(output)
+                .lines()
+                .any(|line| line.starts_with("worktree-push-target-mismatch: "))
+    };
+    let mut output = read(&args)?;
+    if mismatch(&output) {
+        args[3] = "origin";
+        output = read(&args)?;
     }
-    let refs: Refs = serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        let cause = if mismatch(&output) {
+            "branch-destination-mismatch"
+        } else if host::stderr_text(&output)
+            .lines()
+            .any(|line| line.starts_with("worktree-command-unknown: "))
+        {
+            "recovery-cli-incompatible"
+        } else {
+            "remote-unreadable"
+        };
+        // Git transport messages can carry endpoint values. Report the
+        // classified cause and exit status without copying those bytes.
+        return Err(format!("{} status={}", unread(cause), output.status));
+    }
+    let refs: Refs =
+        serde_json::from_slice(&output.stdout).map_err(|_| unread("invalid-ref-receipt"))?;
     if refs.version != send.version || refs.oids.len() != send.repositories.len() {
-        return Err("invalid ref receipt".to_owned());
+        return Err(unread("invalid-ref-receipt"));
     }
     Ok(refs.oids.iter().all(|oid| oid == &send.head))
 }
@@ -3209,7 +3277,8 @@ fn hosted_publication_ref(
     branch: &str,
     send: &PublishedRef,
 ) -> std::result::Result<bool, ReadFailure> {
-    let gh = crate::watch::github::handle(gh);
+    let gh =
+        crate::watch::github::handle(gh).adding_env(vec![("GH_HOST".into(), "github.com".into())]);
     let branch = crate::verify::segment(branch);
     for destination in &send.repositories {
         let repo = [
@@ -3226,10 +3295,16 @@ fn hosted_publication_ref(
         crate::verify::validate_repo(repo)
             .map_err(|_| "invalid hosted push destination".to_owned())?;
         let path = format!("repos/{repo}/branches/{branch}");
-        let remote: Option<crate::verify::wire::Branch> = gh
+        let remote: crate::verify::wire::Branch = gh
             .object("publication-ref", &path)
-            .map_err(|error| error.to_string())?;
-        if remote.is_none_or(|remote| remote.commit.sha != send.head) {
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "remote-ref-unavailable repo={repo} ref={} status=404",
+                    send.reference
+                )
+            })?;
+        if remote.commit.sha != send.head {
             return Ok(false);
         }
     }
@@ -4209,16 +4284,16 @@ fn open_pull_repo(
 /// Widening only needs details of PRs a narrowed holder could own.
 /// The list has the immutable head repository, branch and PR number.
 /// Detail still confirms the PR is open and supplies the file count.
-fn read_narrowed_pulls(
+fn read_narrowed_pulls<'a>(
     clis: &Clis,
     admission: &Admission,
     repo_dir: Option<&Path>,
     fleet: &Path,
-    lanes: &[Lane],
-) -> Result<Option<OpenPulls>> {
+    lanes: &'a [Lane],
+) -> Result<(Option<OpenPulls>, Vec<PullOwner<'a>>)> {
     let failed = |failure: PullsFailure| failure.for_item(admission.item);
     let Some(slug) = open_pull_repo(clis, admission.repo, repo_dir).map_err(failed)? else {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     };
     let local_reads = HeartbeatReads::default();
     let reads = admission.heartbeat.unwrap_or(&local_reads);
@@ -4236,33 +4311,17 @@ fn read_narrowed_pulls(
         .filter(|pull| same_pull_repo(pull, &slug))
         .peekable();
     if same_repo.peek().is_none() {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
-    let holders = lanes
-        .iter()
-        .filter(|lane| {
-            holds(lane, admission.repo)
-                && !lane.carries(admission.item)
-                && lane.extra.contains_key(NARROWED_PUBLICATION)
-        })
-        .map(|lane| Ok((lane, holder_branch(fleet, &lane.item)?)))
-        .collect::<Result<Vec<_>>>()?;
+    let owners = read_pr_owners(fleet, lanes, admission.repo)?;
     let numbers = same_repo
         .filter(|pull| {
-            holders.iter().any(|(holder, branch)| {
-                names_pull(
-                    holder,
-                    branch.as_deref(),
-                    pull.number,
-                    &pull.head.branch,
-                    &slug,
-                )
-            })
+            pull_owner(&owners, pull.number, &pull.head.branch, &slug)
+                .is_some_and(|owner| owns_narrowed_hold(owner.lane, admission.item))
         })
         .map(|pull| pull.number);
-    read_open_details(clis, &slug, numbers)
-        .map(Some)
-        .map_err(failed)
+    let pulls = read_open_details(clis, &slug, numbers).map_err(failed)?;
+    Ok((Some(pulls), owners))
 }
 
 fn same_pull_repo(pull: &Pull, repo: &str) -> bool {
