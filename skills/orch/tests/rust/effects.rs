@@ -16597,11 +16597,13 @@ fn a_lane_whose_pane_names_a_host_temporary_folder_writes_the_wrapper_s_own() {
 /// login over hidden and the folder of every repository's token out of
 /// reach. The lane's mail folder holds no copy of a login: the launch
 /// removes the one an earlier launch left and writes none. The repository
-/// is the one `gh` names for the fleet's checkout, a rename of the one its
-/// origin names, and a lane's checkout sharing that origin launches. A lane
-/// whose own worktree configuration names another enrolled repository for
-/// its checkout's origin gets that repository's token no more than its own:
-/// the launch refuses, naming both.
+/// is the one the record names, else the one `gh` names for the fleet's
+/// checkout, a rename of the one its origin names, and a lane's checkout
+/// sharing that origin launches with its token. A lane whose own worktree
+/// configuration names another enrolled repository, as its origin or as
+/// the upstream `gh` prefers, gets that repository's token no more than its
+/// own: the steered origin refuses, naming both, and the upstream launches
+/// with the fleet's repository's token.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() {
@@ -16610,8 +16612,10 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
     let tools = world.runner.tools.clone().unwrap();
     write_executable(
         &tools.join("gh"),
+        // `gh repo view` prefers an upstream remote, so its answer depends
+        // on the checkout it runs in.
         confined_gh(&format!(
-            "if [ \"$1 $2\" = 'repo view' ]; then echo {RENAMED}; exit 0; fi\n"
+            "if [ \"$1 $2\" = 'repo view' ]; then\n  if u=$(git remote get-url upstream 2>/dev/null); then u=${{u#https://github.com/}}; echo \"${{u%.git}}\"; exit 0; fi\n  echo {RENAMED}; exit 0\nfi\n"
         )),
     );
     plant_fleet_token(&world.dir.path().join("rt"), RENAMED);
@@ -16667,6 +16671,31 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
     assert_eq!(observation["repo"], RENAMED, "{report}");
     assert_eq!(observation["checkout_repo"], FLEET_REPO, "{report}");
     assert_eq!(world.server.panes().len(), panes, "no window opened");
+
+    // An upstream remote in the lane's own worktree configuration, origin
+    // untouched: `gh` there names the fleet's repository, whose token stands.
+    let wt = world.linked_worktree("ken-upstream");
+    git(
+        &wt,
+        &[
+            "config",
+            "--worktree",
+            "remote.upstream.url",
+            &format!("https://github.com/{FLEET_REPO}.git"),
+        ],
+    );
+    world.launch(&launch_request("KEN-P", &wt));
+    let probe = world.probe_in(&wt, "KEN-P", 1);
+    assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
+
+    // A recorded repository picks the token whatever the checkout's origin
+    // names: a clone of the renamed repository keeps its old name.
+    let wt = world.linked_worktree("ken-recorded");
+    let mut request = launch_request("KEN-R", &wt);
+    request["repo"] = json!(RENAMED);
+    world.launch(&request);
+    let probe = world.probe_in(&wt, "KEN-R", 1);
+    assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
 }
 
 /// A confined launch on a host that keeps no token for the lane's

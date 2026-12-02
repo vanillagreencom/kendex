@@ -1143,13 +1143,16 @@ fn lane_writable(
 /// The file holding the one-repository token Fleet's renewer keeps for the
 /// lane's repository ([`crate::repo::of_lane`]) under the runtime folder.
 /// The repository is never read from the lane's checkout `checkout`, whose
-/// git configuration the lane can write: where that checkout's origin names
-/// another GitHub repository than the record, or the fleet's checkout's
-/// origin, the launch refuses `repo-unresolved` naming both, so the lane's
-/// own configuration can make its launch refuse but never pick a token. The
-/// line reads the file's text as `GH_TOKEN` when it
-/// runs, outside the wrapper; inside, the runtime folder is hidden whole, so
-/// the lane holds that one token and reaches no other repository's file.
+/// git configuration the lane can write. Where the record names none and
+/// that checkout's origin names another GitHub repository than the fleet's
+/// checkout's origin, the launch refuses `repo-unresolved` naming both, so
+/// the lane's own configuration can make its launch refuse but never pick a
+/// token. A recorded repository picks the token alone, compared with no
+/// origin: the record holds GitHub's name for it, which a clone's origin
+/// differs from after a rename or in a fork's clone. The line reads the
+/// file's text as `GH_TOKEN` when it runs, outside the wrapper; inside, the
+/// runtime folder is hidden whole, so the lane holds that one token and
+/// reaches no other repository's file.
 /// Where none stands the launch refuses `lane-gh-token-missing` with its
 /// `cause`, and the lane is never handed the operator's own login in its
 /// place.
@@ -1169,42 +1172,41 @@ fn fleet_token(
     let recorded = lane.repo.as_deref().filter(|r| !r.is_empty());
     let repo = crate::repo::of_lane(recorded, project)
         .map_err(|unread| unresolved(&[("item", item), ("cause", &unread.to_string())]))?;
-    let resolver = crate::repo::resolver(project);
-    let unread_at = |path: &Path, unread: crate::repo::Unread| {
-        unresolved(&[
-            ("item", item),
-            ("repo", &repo),
-            ("path", &path.display().to_string()),
-            ("cause", "checkout-unread"),
-            ("error", &unread.to_string()),
-        ])
-    };
-    match crate::repo::origin(&resolver, checkout) {
-        Ok(named) => {
-            // The record's name, else the fleet's checkout's origin by the
-            // same offline read: `repo` is `gh repo view`'s answer, which
-            // follows a rename and prefers an upstream remote, so it can
-            // differ from an origin the lane never changed.
-            let expected = match recorded {
-                Some(recorded) => Some(recorded.to_owned()),
-                None => match crate::repo::origin(&resolver, project) {
+    if recorded.is_none() {
+        let resolver = crate::repo::resolver(project);
+        let unread_at = |path: &Path, unread: crate::repo::Unread| {
+            unresolved(&[
+                ("item", item),
+                ("repo", &repo),
+                ("path", &path.display().to_string()),
+                ("cause", "checkout-unread"),
+                ("error", &unread.to_string()),
+            ])
+        };
+        match crate::repo::origin(&resolver, checkout) {
+            Ok(named) => {
+                // The fleet's checkout's origin by the same offline read:
+                // `repo` is `gh repo view`'s answer, which follows a rename
+                // and prefers an upstream remote, so it can differ from an
+                // origin the lane never changed.
+                let expected = match crate::repo::origin(&resolver, project) {
                     Ok(origin) => Some(origin),
                     Err(crate::repo::Unread::Unresolved) => None,
                     Err(unread) => return Err(unread_at(project, unread)),
-                },
-            };
-            // GitHub reads a repository's name without case.
-            if !expected.is_some_and(|expected| expected.eq_ignore_ascii_case(&named)) {
-                return Err(unresolved(&[
-                    ("item", item),
-                    ("repo", &repo),
-                    ("checkout_repo", &named),
-                    ("cause", "checkout-names-another"),
-                ]));
+                };
+                // GitHub reads a repository's name without case.
+                if !expected.is_some_and(|expected| expected.eq_ignore_ascii_case(&named)) {
+                    return Err(unresolved(&[
+                        ("item", item),
+                        ("repo", &repo),
+                        ("checkout_repo", &named),
+                        ("cause", "checkout-names-another"),
+                    ]));
+                }
             }
+            Err(crate::repo::Unread::Unresolved) => {}
+            Err(unread) => return Err(unread_at(checkout, unread)),
         }
-        Err(crate::repo::Unread::Unresolved) => {}
-        Err(unread) => return Err(unread_at(checkout, unread)),
     }
     let missing = |fields: &[(&str, &str)]| refused("lane-gh-token-missing", fields);
     let Some(dir) = runtime_dir else {

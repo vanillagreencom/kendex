@@ -161,7 +161,7 @@ These causes need more:
 - `repo-unresolved`: the launch could not establish the lane's repository, as `detail` names.
   - Where neither the record nor the fleet's checkout names one, name it as the request's `repo`.
   - On `checkout-unread`, repair what `error` names in the checkout `path` names.
-  - On `checkout-names-another`, the lane's checkout's origin names `checkout_repo`, another repository than the record or the fleet's checkout's origin names, and the lane's own git configuration may have changed it. Restore the checkout's origin, or report the lane to the operator. Name `checkout_repo` as the request's `repo` only where the lane's item works in that repository.
+  - On `checkout-names-another`, the request named no `repo`, and the lane's checkout's origin names `checkout_repo`, another repository than the fleet's checkout's origin names. The lane's own git configuration may have changed it. Restore the checkout's origin, or report the lane to the operator. Name `checkout_repo` as the request's `repo` only where the lane's item works in that repository.
 
 ### Harness gate
 
