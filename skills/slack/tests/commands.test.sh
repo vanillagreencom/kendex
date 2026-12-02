@@ -615,7 +615,7 @@ sk_relay_stop
 sk_bin_reset
 
 owner_asks_rendering() {
-  local configured fixture slash_text home_text surface rendered slash_rows home_rows reading
+  local configured fixture slash_text home_text surface rendered slash_rows home_rows reading mode
   configured="$CMD/owner-render"
   fixture="$CMD/owner-fixture"
   mkdir -p "$CMD/owner-bin"
@@ -648,6 +648,9 @@ read -r mode < "$CMD/owner-mode" || exit 1
 case "\$mode" in
   default|near-limit|partial) exec cat "$CMD/owner-\$mode.json" ;;
   blocked) exec "$fixture" ;;
+  unavailable) printf '%s\\n' '{"v":1,"kind":"unavailable","cause":"Fixture read <failed>."}'; exit 1 ;;
+  malformed) printf '%s\\n' '{"v":1,"kind":"unavailable","cause":"malformed fixture"'; exit 1 ;;
+  encoded) printf '%s\\n' '{"v":1,"kind":"unavailable","cause":"\\u006fwner-screen-marker"}'; exit 1 ;;
   *) exit 1 ;;
 esac
 EOF
@@ -710,12 +713,28 @@ EOF
     assert_lacks "$rendered" '*Active*' 'A failed read publishes no stale counts'
   done
   assert_has "$(cat "$SK_TMP/relay.err")" '["project-list","timeout"' 'The bounded registry child timed out before the relay ended the command'
+  for mode in unavailable malformed; do
+    printf '%s\n' "$mode" > "$CMD/owner-mode"
+    slash_text="$(reply "$(slash /asks U001)")"
+    home_open U001
+    reply "$(slash /deploy U001)" >/dev/null
+    home_text="$(last_view)"
+    for rendered in "$slash_text" "$home_text"; do
+      if [ "$mode" = unavailable ]; then
+        assert_has "$rendered" 'Owner asks unavailable. Fixture read &lt;failed&gt;.' 'The versioned exit-1 cause reaches the owner view'
+      else
+        assert_has "$rendered" 'failed (exit-1)' 'Malformed exit-1 JSON falls back to the command diagnostic'
+        assert_lacks "$rendered" 'malformed fixture' 'Malformed exit-1 stdout stays withheld'
+      fi
+      assert_lacks "$rendered" '*Active*' 'An exit-1 read publishes no stale counts'
+    done
+  done
   sk_relay_stop
 
-  # This recognises generated display text, using a harmless fixture pattern.
-  # The configured command's captured JSON has no line beginning with Revision.
+  # Both alternatives match display text only. The captured JSON escapes
+  # the marker's first character and has no line beginning with Revision.
   printf 'near-limit\n' > "$CMD/owner-mode"
-  printf '^Revision \n' > "$CMD/owner-pattern"
+  printf '^Revision |owner-screen-marker\n' > "$CMD/owner-pattern"
   sk_mutant owner-display-screen secret.py 'return Path\(orch\) / "references" / "secret-value.ere"' \
     "return Path(\"$CMD/owner-pattern\")"
   relay "$ALPHA" "SLACK_ASKS_COMMAND=$configured" "SLACK_HOME_COMMAND=$configured"
@@ -727,6 +746,15 @@ EOF
     assert_has "$rendered" 'secret-value' 'The display text is screened after decoding'
     assert_lacks "$rendered" 'Revision ' 'No heading from a refused reading reaches Slack'
     assert_lacks "$rendered" 'Near-limit ' 'No row from a refused reading reaches Slack'
+  done
+  printf 'encoded\n' > "$CMD/owner-mode"
+  slash_text="$(reply "$(slash /asks U001)")"
+  home_open U001
+  reply "$(slash /deploy U001)" >/dev/null
+  home_text="$(last_view)"
+  for rendered in "$slash_text" "$home_text"; do
+    assert_has "$rendered" 'secret-value' 'The exit-1 cause is screened after JSON decoding'
+    assert_lacks "$rendered" 'owner-screen-marker' 'The decoded exit-1 marker stays withheld'
   done
   sk_relay_stop
   sk_bin_reset

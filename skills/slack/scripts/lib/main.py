@@ -182,7 +182,10 @@ Non-fatal diagnostics on stderr:
     Slack refused the channel purpose. setup still binds.
   command-failed=SETTING cause=start|timeout|exit-N|empty
     The command line SETTING names failed or printed nothing. The reply
-    or Home tab names the cause and carries none of the command's output.
+    or Home tab shows the relay's diagnostic by default. On exit 1,
+    SLACK_ASKS_COMMAND and SLACK_HOME_COMMAND can return a complete JSON
+    object with v=1, kind="unavailable" and a string cause. The relay
+    screens the capture and the rendered cause before showing the cause.
   command-score-unavailable=SETTING cause=absent
     The Linux scoring interface is absent; the command ran unscored.
   command-output-cut=SETTING stream=stderr bytes=N
