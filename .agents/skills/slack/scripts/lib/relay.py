@@ -208,7 +208,7 @@ REPLY_CHARS = 4000
 # (https://docs.slack.dev/reference/block-kit/blocks/section-block).
 HOME_BLOCKS = 100
 SECTION_CHARS = 3000
-# The stdout frame for successful jarvis-session owner-asks render results.
+# Jarvis uses this stdout header for successful renders and legacy cause-only responses.
 OWNER_ASKS_HEADER = "kendex-owner-asks-v1\n"
 # A trigger_id keys /report's delivery. Slack documents no stability across
 # a redelivery; one with whitespace or none at all is no key.
@@ -2414,8 +2414,8 @@ class Relay:
             cause = "empty"
         if cause:
             print(keyed("command-failed", f"{setting} cause={cause}{setup}"), file=sys.stderr, flush=True)
-            # Jarvis emits the unavailable response on exit 1. The renderer
-            # must validate and screen it before either adapter can show it.
+            # The owner views accept a versioned unavailable response on exit 1.
+            # The renderer validates and screens the complete capture before display.
             if (cause == "exit-1" and setting in ("SLACK_ASKS_COMMAND", "SLACK_HOME_COMMAND")
                     and not result.stdout_cut):
                 return out, annotation, cause
