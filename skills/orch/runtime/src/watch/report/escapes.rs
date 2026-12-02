@@ -168,11 +168,11 @@ impl Unread {
 
 /// How one source read ended without its answer: the program never
 /// started, gave no answer within its bound, or exited nonzero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Failure {
     NotStarted,
     TimedOut,
-    Failed,
+    Failed(String),
 }
 
 /// The runner refuses a program that never started as `NotStarted`; every
@@ -213,7 +213,7 @@ pub(super) fn command(
     )
     .map_err(|e| failure(&e))?;
     if !out.status.success() {
-        return Err(Failure::Failed);
+        return Err(Failure::Failed(host::stderr_text(&out)));
     }
     Ok(host::stdout_text(&out))
 }
@@ -244,7 +244,7 @@ fn read(ctx: &Context, now: u64, from_week: u64) -> Result<BTreeMap<u64, u64>, U
     )
     .map_err(|f| match f {
         Failure::TimedOut => Unread::FetchTimedOut(base.clone()),
-        Failure::NotStarted | Failure::Failed => Unread::FetchFailed(base.clone()),
+        Failure::NotStarted | Failure::Failed(_) => Unread::FetchFailed(base.clone()),
     })?;
     let from = from_week.saturating_sub(REACH);
     let log = command(
@@ -275,7 +275,7 @@ fn read(ctx: &Context, now: u64, from_week: u64) -> Result<BTreeMap<u64, u64>, U
     .map_err(|f| match f {
         Failure::NotStarted => Unread::NoLinearCli,
         Failure::TimedOut => Unread::LinearTimedOut,
-        Failure::Failed => Unread::LinearFailed,
+        Failure::Failed(_) => Unread::LinearFailed,
     })?;
     let labels: Value = serde_json::from_str(&labels).map_err(|_| Unread::Labels)?;
     let labels = labels.as_array().ok_or(Unread::Labels)?;
@@ -307,7 +307,7 @@ fn read(ctx: &Context, now: u64, from_week: u64) -> Result<BTreeMap<u64, u64>, U
         }
         let text = command(root, tracker, &args, 120).map_err(|f| match f {
             Failure::TimedOut => Unread::LinearTimedOut,
-            Failure::NotStarted | Failure::Failed => Unread::LinearFailed,
+            Failure::NotStarted | Failure::Failed(_) => Unread::LinearFailed,
         })?;
         let value: Value = serde_json::from_str(&text).map_err(|_| Unread::Bugs)?;
         issues.extend(value.as_array().ok_or(Unread::Bugs)?.iter().cloned());

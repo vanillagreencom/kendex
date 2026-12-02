@@ -47,6 +47,10 @@ Markup:
 - Put detail in the report file.
 - Send one post per report, not a thread of fragments.
 - Give each blocked item its cause and next action.
+- Read each Numbers cell from its source before delivery. If the read cannot fill the cell, give its cause in a few plain words.
+- Use the issue ID alone as the link label in a plain item line.
+- Read the issue's Story and Why this matters to find a plain outcome when the title or the first Story sentence is technical.
+- Under each issue listed in Issues created, put one indented `Why:` bullet with the reason in one line. Say when the item gives no plain reason.
 
 ## Report opening
 
