@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod isolation;
+
 fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_agent-runtime"))
 }
@@ -30,6 +32,93 @@ fn version_prints_the_protocol_reply() {
     assert_eq!(reply["protocol"], "agent-runtime-v1");
     assert_eq!(reply["ok"], true);
     assert_eq!(reply["result"]["protocol"], "agent-runtime-v1");
+}
+
+#[test]
+fn copilot_context_words_use_the_named_home_and_report_each_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let home = cwd.join("copilot seat");
+    std::fs::create_dir(&home).unwrap();
+    write_executable(
+        &cwd.join("copilot"),
+        r#"#!/bin/sh
+[ "$*" = "--headless --stdio --no-auto-update" ] || exit 2
+[ -z "${COPILOT_GITHUB_TOKEN:-}${GH_TOKEN:-}${GITHUB_TOKEN:-}" ] || exit 3
+IFS= read -r header
+IFS= read -r blank
+length=${header#Content-Length: }
+body=$(head -c "${length%?}")
+case $body in *'"method":"models.list"'*) ;; *) exit 4 ;; esac
+cat "$COPILOT_HOME/models-reply" || exit 5
+cat > /dev/null
+"#,
+    );
+    let list = serde_json::json!({"result": {"models": [
+        {"id": "claude-opus-5.5", "billing": {"tokenPrices": {
+            "inputPrice": 4, "outputPrice": 20,
+            "longContext": {"inputPrice": 4, "outputPrice": 20}}}},
+        {"id": "gpt-6.2-sol", "billing": {"tokenPrices": {
+            "inputPrice": 2, "outputPrice": 10,
+            "longContext": {"inputPrice": 4, "outputPrice": 15}}}},
+    ]}});
+    let rows = [
+        (
+            list.clone(),
+            "claude-opus-5.5",
+            Some(&["--context", "long_context"][..]),
+        ),
+        (list, "gpt-6.2-sol", Some(&[][..])),
+        (
+            serde_json::json!({"error": {"code": -32000, "message": "fixture unread"}}),
+            "claude-opus-5.5",
+            None,
+        ),
+    ];
+    for (mut response, model, expected) in rows {
+        response["jsonrpc"] = serde_json::json!("2.0");
+        response["id"] = serde_json::json!(1);
+        let response = response.to_string();
+        std::fs::write(
+            home.join("models-reply"),
+            format!("Content-Length: {}\r\n\r\n{response}", response.len()),
+        )
+        .unwrap();
+        let out = isolation::program(binary())
+            .current_dir(&cwd)
+            .env("PATH", isolation::tool_path(&[&cwd]))
+            .env("COPILOT_HOME", cwd.join("wrong seat"))
+            .env("COPILOT_GITHUB_TOKEN", "fixture-copilot-token")
+            .env("GH_TOKEN", "fixture-gh-token")
+            .env("GITHUB_TOKEN", "fixture-github-token")
+            .args(["copilot-context-words", "--model", model, "--home"])
+            .arg(&home)
+            .output()
+            .unwrap();
+        let reply: agent_runtime::protocol::Reply<serde_json::Value> =
+            serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply.protocol, "agent-runtime-v1");
+        match expected {
+            Some(words) => {
+                assert!(out.status.success(), "{model}: {:?}", reply.refusal);
+                assert!(reply.ok);
+                assert_eq!(reply.result.unwrap()["words"], serde_json::json!(words));
+            }
+            None => {
+                assert_eq!(out.status.code(), Some(1));
+                assert!(!reply.ok);
+                let refusal = reply.refusal.unwrap();
+                assert_eq!(refusal.key, "copilot_model_list_unavailable");
+                assert_eq!(
+                    refusal.fields,
+                    [(
+                        "cause".to_owned(),
+                        "models.list answered: fixture unread".to_owned()
+                    )]
+                );
+            }
+        }
+    }
 }
 
 #[test]

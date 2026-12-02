@@ -189,6 +189,15 @@ impl ContextTier {
             Err(cause) => ContextTier::Unread(cause),
         }
     }
+
+    /// A Copilot caller either spells the tier or handles the unread cause.
+    pub fn copilot_words(&self) -> std::result::Result<&'static [&'static str], &str> {
+        match self {
+            ContextTier::Native => Ok(&[]),
+            ContextTier::Long => Ok(&COPILOT_LONG_TIER),
+            ContextTier::Unread(cause) => Err(cause),
+        }
+    }
 }
 
 fn brief_none() -> Brief {
@@ -471,12 +480,14 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
     }
     args.extend(h.settings_words().into_iter().map(str::to_owned));
     let copilot_model_list_unavailable = match (&intent.context_tier, h) {
-        (ContextTier::Native, _) => None,
-        (ContextTier::Long, Harness::Copilot) => {
-            args.extend(COPILOT_LONG_TIER.map(str::to_owned));
-            None
-        }
-        (ContextTier::Unread(cause), Harness::Copilot) => Some(cause.clone()),
+        (tier, Harness::Copilot) => match tier.copilot_words() {
+            Ok(words) => {
+                args.extend(words.iter().map(|word| (*word).to_owned()));
+                None
+            }
+            Err(cause) => Some(cause.to_owned()),
+        },
+        (ContextTier::Native, Harness::Claude | Harness::Codex | Harness::Pi) => None,
         (
             ContextTier::Long | ContextTier::Unread(_),
             Harness::Claude | Harness::Codex | Harness::Pi,
@@ -518,14 +529,19 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
         Harness::Copilot => {
             // `true` also trusts the folder and loads its hooks; every
             // other command carries it empty so an inherited value does
-            // not reach the lane. Copilot reads a token from the
-            // environment ahead of its stored login and refuses a
-            // placeholder, so the lane's own identity is the stored login.
+            // not reach the lane.
             env.insert(
                 "COPILOT_ALLOW_ALL".to_owned(),
                 if full_bypass { "true" } else { "" }.to_owned(),
             );
             env_remove.push("COPILOT_GITHUB_TOKEN".to_owned());
+            // These tokens also outrank a stored login. A caller naming a
+            // home uses its login unless it deliberately supplies a token
+            // in the intent's environment.
+            // https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli#how-copilot-cli-stores-credentials
+            if env.get(h.home_var()).is_some_and(|home| !home.is_empty()) {
+                env_remove.extend(["GH_TOKEN".to_owned(), "GITHUB_TOKEN".to_owned()]);
+            }
             env.entry("COPILOT_SKILLS_DIRS".to_owned())
                 .or_insert_with(|| COPILOT_SKILLS_DIRS.to_owned());
         }
@@ -669,7 +685,7 @@ pub fn copilot_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
 /// [`build_local`] before its build. Copilot's own model list is read from
 /// [`copilot_server`], so the read runs the program the session runs under
 /// the environment it gets: each name the command clears set empty, which
-/// Copilot CLI 1.0.116 reads as unset (`COPILOT_GITHUB_TOKEN` among them),
+/// Copilot CLI 1.0.116 reads as unset,
 /// then each name it sets. A local launch therefore reads the list of the
 /// account its session signs in as on this machine; a hosted launch's tier
 /// comes from its host's list, which orch's `hosted_copilot_tier` reads over
@@ -1009,7 +1025,9 @@ mod tests {
         sh.args(["-c", &line])
             .env_clear()
             .env("HOME", dir)
-            .env("COPILOT_GITHUB_TOKEN", "ghp_placeholder");
+            .env("COPILOT_GITHUB_TOKEN", "fixture-copilot-token")
+            .env("GH_TOKEN", "fixture-gh-token")
+            .env("GITHUB_TOKEN", "fixture-github-token");
         for name in LAUNCH_SCRUB
             .iter()
             .chain(&DESKTOP_DISPLAY)
@@ -1556,7 +1574,6 @@ cat > /dev/null
                 Some(allow),
                 "{name}"
             );
-            assert!(cmd.env_remove.contains(&"COPILOT_GITHUB_TOKEN".to_owned()));
             let env = child_env(dir.path(), i);
             assert_eq!(
                 env.get("COPILOT_SKILLS_DIRS").map(String::as_str),
@@ -1568,8 +1585,22 @@ cat > /dev/null
                 Some(allow),
                 "{name}"
             );
-            assert!(!env.contains_key("COPILOT_GITHUB_TOKEN"), "{name}");
+            for token in ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
+                assert!(!env.contains_key(token), "{name}: {token}");
+            }
         }
+
+        let mut i = bare(Harness::Copilot);
+        i.home = None;
+        let env = child_env(dir.path(), i.clone());
+        assert!(!env.contains_key("COPILOT_GITHUB_TOKEN"));
+        assert_eq!(env["GH_TOKEN"], "fixture-gh-token");
+        assert_eq!(env["GITHUB_TOKEN"], "fixture-github-token");
+
+        i.home = Some(dir.path().join(".1copilot"));
+        i.env
+            .insert("GH_TOKEN".to_owned(), "intent-gh-token".to_owned());
+        assert_eq!(child_env(dir.path(), i)["GH_TOKEN"], "intent-gh-token");
     }
 
     /// The JSON is pinned as the hook's reader parses it, keys sorted, the
