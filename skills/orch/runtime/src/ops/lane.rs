@@ -2270,7 +2270,7 @@ pub(super) fn close_owned_resources(
     match open_intent(&open, EffectOp::CloseResources, &r.item)? {
         Standing::Clear => {}
         Standing::Same(mut intent) => {
-            landing_on_repeat(path, doc, &mut intent, r)?;
+            update_close_on_repeat(path, doc, &mut intent, r)?;
             return Ok(CloseRequested {
                 lane,
                 effect: Effect::Reconciled { intent },
@@ -2347,9 +2347,8 @@ pub(super) fn close_owned_resources(
     })
 }
 
-/// Attach a missing landing record to the open close. A fresh checklist
-/// check of the same named delivery can also replace or clear its gap.
-fn landing_on_repeat(
+/// Record additional requirements and landing evidence on the open close.
+fn update_close_on_repeat(
     path: &Path,
     doc: &mut Document,
     intent: &mut Intent,
@@ -2366,8 +2365,13 @@ fn landing_on_repeat(
     });
     let box_gap = (members.box_gap.is_none() && r.box_gap.is_some())
         || (same_check && members.box_gap != r.box_gap);
-    if !(cycle || disposed || box_gap) {
+    let mail_guard =
+        members.mail_guard != Some(true) && r.identity.as_ref().is_some_and(|id| id.mail_guard);
+    if !(cycle || disposed || box_gap || mail_guard) {
         return Ok(());
+    }
+    if mail_guard {
+        members.mail_guard = Some(true);
     }
     if cycle {
         members.cycle = r.cycle.clone();
