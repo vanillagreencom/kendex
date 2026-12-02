@@ -2767,7 +2767,7 @@ reach_file_only() { # PATH
 }
 # Whether the merge group runs tree DIR's suites: status 0 where
 # tools/ci-job-set names a shard for them, 1 where it names none, 2 where it
-# could not answer. It selects per package, so one suite answers for the tree.
+# could not answer. One suite is enough to establish that the tree participates.
 merge_group_runs() { # DIR
   local suite shards
   suite=$(skill_suites "$1") || return 2

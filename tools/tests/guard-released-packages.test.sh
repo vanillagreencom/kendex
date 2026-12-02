@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Inputs: tools/guard, tools/ci-job-set, tools/macos-test-contracts, tools/macos-test-contracts.json,
+# .github/workflows/skill-tests.yml, skills/harness-ci/tests/lib/workflow.sh,
 # skills/orch/*, skills/commit-guards/*,
 # skills/github/*, skills/deep-research/*, skills/slack/*, skills/bot-instructions/*,
 # skills/jarvis/scripts/lib/session-backend.sh, skills/jarvis/scripts/lib/watch.py,
@@ -10,6 +11,87 @@ set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$TEST_DIR/lib/guard-world.sh"
+
+catalog_caller_rows() {
+  local workflow="$1" expression command state expected_status expected_stages status stages out
+  local caller="$TMP/catalog-caller"
+  # shellcheck source=../../skills/harness-ci/tests/lib/workflow.sh
+  source "$REPO/skills/harness-ci/tests/lib/workflow.sh"
+  expression="$(job_section "$workflow" catalog with | awk '
+    /^      suite-command: >-$/ { reading = 1; found++; next }
+    reading && /^        / { print substr($0, 9); next }
+    { reading = 0 }
+    END { exit found != 1 }
+  ')" || return 1
+  expression="${expression#'${{ '}"
+  expression="${expression%' }}'}"
+  command="$(gh_eval value '{"github":{"event_name":"merge_group"},"matrix":{"part":"2/2"}}' "$expression" |
+    jq -er 'select(type == "string" and length > 0)')" || return 1
+  mkdir -p "$caller/tools" "$caller/skills/orch/scripts"
+  cat >"$caller/tools/guard" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1:$2" == "--released-packages:$HOME/.local/bin/kendex" ]]
+[[ ":$PATH:" == *":$HOME/.local/bin:"* ]]
+shift 2
+if [ "$1" = --list ]; then
+  shift
+  [[ "$*" == "--part 2/2 --range $CATALOG_BASE" ]]
+  printf 'plan\n' >>"$MARKERS"
+  case "$TEST_CASE" in
+    empty) ;;
+    nonempty) printf 'skills/demo/tests/demo.test.sh\n' ;;
+    refused) exit 35 ;;
+    *) exit 2 ;;
+  esac
+else
+  [[ "$*" == "--part 2/2 --range $CATALOG_BASE" ]]
+  printf 'execute\n' >>"$MARKERS"
+fi
+SH
+  cat >"$caller/skills/orch/scripts/setup" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$AGENT_RUNTIME_CACHE" == "$RUNNER_TEMP/agent-runtime" ]]
+printf 'setup\n' >>"$MARKERS"
+SH
+  chmod +x "$caller/tools/guard" "$caller/skills/orch/scripts/setup"
+  cat >"$caller/dependencies" <<'SH'
+function /home/linuxbrew/.linuxbrew/bin/brew() {
+  case "$*" in
+    "install tmux") printf 'tmux-install\n' >>"$MARKERS" ;;
+    "--prefix tmux") printf '%s\n' "$PWD" ;;
+    *) return 2 ;;
+  esac
+}
+tmux() { [ "$*" = -V ] && printf 'tmux-version\n' >>"$MARKERS"; }
+git() { [ "$1:$2:$3" = "diff:--name-only:$CATALOG_BASE" ]; }
+SH
+  while IFS='|' read -r state expected_status expected_stages; do
+    : >"$caller/markers"
+    status=0
+    # The reusable workflow puts the release bin on PATH before the caller.
+    out="$(cd "$caller" && PATH="$HOME/.local/bin:$PATH" MARKERS="$caller/markers" \
+      TEST_CASE="$state" CATALOG_BASE=fixture-base RUNNER_TEMP="$caller/runner" \
+      "$BASH" -euo pipefail -c '. ./dependencies; '"$command" 2>&1)" || status=$?
+    stages="$(paste -sd ' ' "$caller/markers")"
+    if [ "$status:$stages" = "$expected_status:$expected_stages" ]; then
+      ok "catalog caller with $state plan"
+    else
+      bad "catalog caller with $state plan" "$status:$stages $out"
+    fi
+  done <<'ROWS'
+empty|0|plan
+nonempty|0|plan tmux-install tmux-version setup execute
+refused|35|plan
+ROWS
+}
+catalog_caller_rows "${2:-$REPO/.github/workflows/skill-tests.yml}"
+if [ "${1-}" = --catalog-caller ]; then
+  [ "$FAIL" -eq 0 ]
+  exit
+fi
+
 git -C "$R" config gc.auto 0
 git -C "$R" config maintenance.auto false
 

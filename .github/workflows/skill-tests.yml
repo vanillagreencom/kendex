@@ -1197,25 +1197,13 @@ jobs:
           echo "$RUNNER_TEMP/gitleaks" >>"$GITHUB_PATH"
 
       # This shard is the fallback for the moved tail: a suite of the glob is
-      # skipped only where another step RUNS it by path, and runs here
-      # otherwise. `claims` is this file with its comment lines dropped,
-      # so a path that survives only in prose proves nothing — without that
-      # drop, moving a path from either hooks shard loop into the comment
-      # above it would leave both shards skipping the suite and both green,
-      # which the aggregator cannot see because it asserts job success and
-      # not suite count.
       - name: commit-guards suites
         if: matrix.shard == 'guards-commit'
         run: |
           set -u
-          wf=.github/workflows/skill-tests.yml
-          claims="$(grep -v '^[[:space:]]*#' "$wf")"
           set --
-          kept="$(tools/ci-job-set --suite-list skills/commit-guards/tests/*.sh)"
+          kept="$(tools/ci-job-set --owned-suites guards-commit "base:skills/commit-guards/tests/*.sh")" || exit $?
           for t in $kept; do
-            if grep -qF -- "$t" <<<"$claims"; then
-              continue
-            fi
             base="${t##*/}"
             set -- "$@" "=${base%.sh}"
           done
@@ -1231,25 +1219,13 @@ jobs:
           set -u
           # Complete the checkout's toolchain install before concurrent readers.
           tools/rust-reads --cli-smoke . >/dev/null || exit $?
-          wf=.github/workflows/skill-tests.yml
-          claims="$(grep -v '^[[:space:]]*#' "$wf")"
           set --
-          for t in tools/tests/*.test.sh; do
-            if grep -qF -- "$t" <<<"$claims"; then
-              base="${t##*/}"
-              set -- "$@" "!=${base%.sh}"
-            fi
-          done
-          # The rejectors keep the claimed suites out; these selectors name
-          # the suites this leg's list keeps.
-          selected=0
-          kept="$(tools/ci-job-set --suite-list tools/tests/*.test.sh)"
+          kept="$(tools/ci-job-set --owned-suites guards-tools "base:tools/tests/*.test.sh")" || exit $?
           for t in $kept; do
             base="${t##*/}"
             set -- "$@" "=${base%.sh}"
-            grep -qF -- "$t" <<<"$claims" || selected=1
           done
-          [ "$selected" -eq 1 ] || exit 0
+          [ "$#" -gt 0 ] || exit 0
           bash tools/tests/run-all.sh --alone bash32-parse.test "$@"
 
       - name: the two slowest tools suites
@@ -1259,8 +1235,7 @@ jobs:
           tools/rust-reads --cli-smoke . >/dev/null || exit $?
           fail=0
           failed=""
-          kept="$(tools/ci-job-set --suite-list tools/tests/harness-smoke.test.sh \
-            tools/tests/orch-shard-partition.test.sh)"
+          kept="$(tools/ci-job-set --owned-suites guards-tools-tail "claim:tools/tests/harness-smoke.test.sh" "claim:tools/tests/orch-shard-partition.test.sh")" || exit $?
           for t in $kept; do
             echo "=== $t"
             set --
@@ -1286,30 +1261,16 @@ jobs:
       # eight-minute Linux and fourteen-minute macOS summed-suite targets.
       # The cancelled merge_group run 38078925605 gives about 933s and
       # 957s, with md-refs counted at its finished-run high of 123s.
-      # Claims assembled below cannot match their own fallback code. A
-      # removed tail step returns its suites here; comments claim nothing.
+      # The literal --owned-suites calls declare the roster for execution
+      # and selection. A removed tail claim returns its suite to the fallback.
       - name: hook and moved commit-guards suites
         if: matrix.shard == 'guards-hooks'
         run: |
           set -u
-          wf=.github/workflows/skill-tests.yml
-          claims="$(grep -v '^[[:space:]]*#' "$wf")"
-          md_refs=skills/commit-guards/tests/md-refs
           hooks=()
           guards=()
-          kept="$(tools/ci-job-set --suite-list hooks/tests/*.sh \
-            skills/commit-guards/tests/install-git-hooks.test.sh \
-            "$md_refs.test.sh")"
+          kept="$(tools/ci-job-set --owned-suites guards-hooks "base:hooks/tests/*.sh" "claim:skills/commit-guards/tests/install-git-hooks.test.sh" "fallback:skills/commit-guards/tests/md-refs.test.sh")" || exit $?
           for t in $kept; do
-            claim=""
-            case "${t##*/}" in
-              lane-mail-*.test.sh) claim="${t%/*}/lane-mail-"'*.test.sh' ;;
-              reviewer-*.test.sh) claim="${t%/*}/reviewer-"'*.test.sh' ;;
-              md-refs.test.sh) claim="$t" ;;
-            esac
-            if [ -n "$claim" ] && grep -qF -- "$claim" <<<"$claims"; then
-              continue
-            fi
             base="${t##*/}"
             case "$t" in
               hooks/*) hooks+=("=${base%.sh}") ;;
@@ -1332,8 +1293,7 @@ jobs:
         run: |
           set -u
           hooks=()
-          kept="$(tools/ci-job-set --suite-list hooks/tests/lane-mail-*.test.sh \
-            hooks/tests/reviewer-*.test.sh)"
+          kept="$(tools/ci-job-set --owned-suites guards-hooks-tail "claim:hooks/tests/lane-mail-*.test.sh" "claim:hooks/tests/reviewer-*.test.sh")" || exit $?
           for t in $kept; do
             base="${t##*/}"
             hooks+=("=${base%.sh}")
@@ -1353,8 +1313,7 @@ jobs:
         run: |
           set -u
           set --
-          kept="$(tools/ci-job-set --suite-list skills/commit-guards/tests/pre-push.test.sh \
-            skills/commit-guards/tests/md-refs.test.sh)"
+          kept="$(tools/ci-job-set --owned-suites guards-commit-tail "claim:skills/commit-guards/tests/pre-push.test.sh" "claim:skills/commit-guards/tests/md-refs.test.sh")" || exit $?
           for t in $kept; do
             base="${t##*/}"
             set -- "$@" "=${base%.sh}"
@@ -1371,13 +1330,11 @@ jobs:
         if: matrix.shard == 'linear'
         run: |
           set -u
-          set -- skills/linear/tests/*.sh
           linear=()
           bot=()
           preflight=()
-          kept="$(tools/ci-job-set --suite-list "$@" skills/bot-instructions/tests/*.sh skills/preflight/tests/*.sh)"
+          kept="$(tools/ci-job-set --owned-suites linear "base:skills/linear/tests/*.sh" "base:skills/bot-instructions/tests/*.sh" "base:skills/preflight/tests/*.sh")" || exit $?
           for t in $kept; do
-            case "$t" in skills/linear/tests/must-fail-controls.sh) continue ;; esac
             base="${t##*/}"
             case "$t" in
               skills/linear/*) linear+=("=${base%.sh}") ;;
@@ -1399,7 +1356,7 @@ jobs:
       - name: linear must-fail controls
         if: matrix.shard == 'linear-controls'
         run: |
-          kept="$(tools/ci-job-set --suite-list skills/linear/tests/must-fail-controls.sh)"
+          kept="$(tools/ci-job-set --owned-suites linear-controls "claim:skills/linear/tests/must-fail-controls.sh")" || exit $?
           for t in $kept; do
             echo "=== $t"
             bash "$t"
