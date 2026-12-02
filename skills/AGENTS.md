@@ -15,6 +15,10 @@ The catalog's skills, one directory per skill, each rendered under `.agents/skil
   - It states the rule.
 - A shipped file's markdown links by relative path only into its own package or one its `SKILL.md` lists as `required`.
   - It names another package's file in plain text.
+- When changing a rule in `skills/docs-writing/`, use prior pass verdicts and cut records to find passages the change can affect.
+  - Check those passages and cuts against the changed rule.
+  - In the pull request body, list the previously passed documents the change can make wrong. If there are none, say so and explain why.
+  - Reviewers check the assessment against the rule change and the pass records.
 - A catalog agent is added, renamed or removed only with a distinct scope, a launch route, evidence of the gap and the owner's sign-off.
   - A removal also names who covers the scope and updates its launch routes.
   - A name or framework alone is no evidence of a gap.
