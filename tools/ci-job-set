@@ -61,6 +61,8 @@
 #
 # Environment:
 #   CHANGE_CLASS   render|trivial|micro|small|standard
+#                  The classifier proves inventoried changed renders before
+#                  it answers trivial for a mixed source-and-render range.
 #   DOCS_ONLY      true|false, the shipped `harness-only --mode docs` verdict
 #                  for the same diff; true runs only the jobs a reader of a
 #                  changed path keeps, as select_row states. Skill Markdown
@@ -1052,8 +1054,7 @@ paths="${CHANGED_PATHS-__unset__}"
 [ -n "$suite_path" ] || [ "$proof_route" = true ] || [ "$paths" != __unset__ ] || die missing-paths "CHANGED_PATHS is required"
 
 # A class selection's own inputs are refused here, before the checkout reads
-# below cost a whole selection. select_row takes DOCS_ONLY and EVENT as
-# valid, and nothing past this check reads CHANGE_CLASS.
+# below cost a whole selection.
 if [ -z "$suite_path" ] && [ "$proof_route" = false ]; then
   case "${DOCS_ONLY:-}" in
     true | false) ;;
@@ -1390,7 +1391,7 @@ except (OSError, ValueError) as error:
 
 # Project source reads onto compiler, smoke and Linux test inputs. An opaque
 # checkout read retains its executable but cannot place a changed path.
-reads() { # DOCS
+reads() { # DOCS [CLASS]
   local rows job_reads catalog_inputs="" rendered=""
   rows="$("$TOOLS_DIR/rust-reads" --cli-smoke --ci-targets .)" ||
     return 1
@@ -1413,7 +1414,7 @@ reads() { # DOCS
   PROSE="$PROSE" CI_PACKAGES="$ALL_SHARDS|$UI_INPUTS" PLACED="$REACH_PLACED" \
     EXCLUDED="$REACH_EXCLUDED" CARGO_JOB_READS="$job_reads" PATHS="$paths" \
     CATALOG_READS="$catalog_inputs" CATALOG_SCOPE="$CATALOG_INPUTS" \
-    DOCS_ONLY="$1" SKILL_MARKDOWN="$SKILL_MARKDOWN" RENDERED="$rendered" awk -F '\t' '
+    DOCS_ONLY="$1" CLASS="${2:-}" SKILL_MARKDOWN="$SKILL_MARKDOWN" RENDERED="$rendered" awk -F '\t' '
     BEGIN {
       n = split(ENVIRON["CARGO_JOB_READS"], inputs, "\n")
       for (i = 1; i <= n; i++) {
@@ -1438,8 +1439,10 @@ reads() { # DOCS
     }
     $1 == "complete" { next }
     { kind[NR] = $1; read[NR] = $2; crate[NR] = $3; selector[NR] = $4; name[NR] = $5 }
-    function select_target(r) {
-      selected[crate[r] " --" selector[r] (selector[r] == "lib" ? "" : " " name[r])] = 1
+    function select_target(r, focused,    target) {
+      target = crate[r] " --" selector[r] (selector[r] == "lib" ? "" : " " name[r])
+      selected[target] = 1
+      if (target == "kendex-core --lib" && !focused) wide_core = 1
     }
     # The core library keeps its existing reach over the .agents tree.
     # Source Markdown reaches it through a declaration or render placement.
@@ -1449,8 +1452,24 @@ reads() { # DOCS
         return path ~ /^skills\/[^\/]+\/SKILL\.md$/ || ((".agents/" path) in render) || (path in project_render)
       return read[r] == ".agents"
     }
+    # A trivial verdict on a range containing an inventoried render carries
+    # the mixed render proof from change-scope. A source-only verdict needs no
+    # proof, and a hand-written file under .agents/ proves nothing.
+    function proved_skill_markdown(n,    i, path, source, generated) {
+      if (ENVIRON["DOCS_ONLY"] != "true" || ENVIRON["CLASS"] != "trivial") return 0
+      for (i = 1; i <= n; i++) {
+        path = changed[i]
+        if (path == "") continue
+        if (path !~ ENVIRON["SKILL_MARKDOWN"]) return 0
+        if (path ~ /^skills\//) source = 1
+        else if (path in render) generated = 1
+        else return 0
+      }
+      return source && generated
+    }
     END {
       n = split(ENVIRON["PATHS"], changed, "\n")
+      skill_markdown = proved_skill_markdown(n)
       for (p = 1; p <= n; p++) {
         path = changed[p]
         if (path == "") continue
@@ -1492,7 +1511,7 @@ reads() { # DOCS
           if (kind[r] == "package-include" && (crate[r] in windows_packages || "*" in windows_packages)) windows = 1
           if (kind[r] == "checkout-include") checkout = 1
           if (kind[r] == "cli-include" || (kind[r] == "cli-build" && path !~ ENVIRON["PROSE"])) compiled = 1
-          if (kind[r] == "target") select_target(r)
+          if (kind[r] == "target") select_target(r, skill_markdown && own_skill_markdown(path, r))
           if (read[r] != "." && (kind[r] != "build" || path !~ ENVIRON["PROSE"])) mapped = 1
           printf "ci-job-set: rust-read=%s kind=%s path=%s\n", read[r], kind[r], path > "/dev/stderr"
         }
@@ -1505,6 +1524,7 @@ reads() { # DOCS
       printf "build=%d\nincluded=%d\ncompiled=%d\nwindows=%d\ncheckout=%d\n", build, included, compiled, windows, checkout
       printf "linux-full=%d\nworkflow-lint=%d\nworkflow-smoke=%d\n", linux_full, lint, smoke
       printf "unplaced=%d\nsuites-unplaced=%d\n", unplaced, suites_unplaced
+      printf "skill-markdown=%d\ncore-focused=%d\n", skill_markdown, skill_markdown && !wide_core
       for (test in selected) print "target " test
       for (path in skill_text) print "skill-text\t" path
     }
@@ -1700,7 +1720,7 @@ linear_controls_needed() {
 # Both event projections take their skip evidence here. An unread suite
 # or Rust read keeps the full suite and skill runtime roster. A path neither
 # read can place keeps it too, outside the docs-only rule.
-read_selection() { # DOCS
+read_selection() { # DOCS [CLASS]
   [ "$CHECKOUT_READ" = true ] || return 0
   if [ "$SUITE_INPUTS_READ" = true ]; then
     reach_read "$1" || printf 'ci-job-set: reach=unproved coverage=full\n' >&2
@@ -1712,7 +1732,7 @@ read_selection() { # DOCS
     fi
   fi
   local line text="" rest=""
-  if read_lines="$(reads "$1")"; then
+  if read_lines="$(reads "$@")"; then
     CARGO_READ=true
     while IFS= read -r line; do
       case "$line" in
@@ -1942,7 +1962,7 @@ choose_shards() { # REACH CHECKOUT DOCS — set SHELL_SHARDS, SHELL_SKIPPED and 
 select_row() { # DOCS PATHS EVENT
   local docs="$1" event="$3" platform=false uitree=false build=false
   local shards skipped macos=false catalog=false smoke=false linux=false rust matrix=""
-  local checkout=false windows=false
+  local checkout=false windows=false core_focused=false
   paths="$2"
 
   if [ -z "$paths" ]; then
@@ -1951,6 +1971,7 @@ select_row() { # DOCS PATHS EVENT
   fi
   catalog_input && catalog=true
   [ "$docs" = true ] || ! any "$UI_INPUTS" || uitree=true
+  case "$read_lines" in *skill-markdown=1*) catalog=true ;; esac
   case "$read_lines" in *compiled=1*) catalog=true smoke=true ;; esac
   case "$read_lines" in *workflow-smoke=1*) smoke=true ;; esac
   case "$read_lines" in *included=1* | *build=1* | *workflow-lint=1*) build=true ;; esac
@@ -1987,9 +2008,12 @@ select_row() { # DOCS PATHS EVENT
     linux=true
     platform=true
   else
-    matrix="$(jq -Rcs '
+    case "$read_lines" in *core-focused=1*) core_focused=true ;; esac
+    matrix="$(jq -Rcs --argjson core_focused "$core_focused" '
       split("\n") | map(select(startswith("target ")) | split(" ")[1:]) | group_by(.[0])
-      | {include: map(sort | {crate: .[0][0], targets: map(.[1:]) | flatten})}
+      | {include: map(sort | {crate: .[0][0], targets: map(.[1:]) | flatten}
+          | if $core_focused and .crate == "kendex-core" and .targets == ["--lib"]
+            then . + {test_scope: "skill-markdown"} else . end)}
     ' <<<"$read_lines")" || die cargo-matrix-unread "jq could not group workspace targets"
     if [ "$matrix" != '{"include":[]}' ]; then
       linux=true
@@ -2108,7 +2132,7 @@ progress() { # STEP [DETAIL]
 # Read each dependency set once, before comparing the event projections.
 if [ "$reach_steps" -eq 1 ]; then
   progress reach
-  read_selection "$DOCS_ONLY"
+  read_selection "$DOCS_ONLY" "$CHANGE_CLASS"
 fi
 progress select "event=${EVENT:-}"
 now="$(select_row "$DOCS_ONLY" "$paths" "${EVENT:-}")" || exit 2

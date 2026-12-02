@@ -2486,8 +2486,15 @@ jobs:
         if: github.event_name == 'merge_group'
         run: |
           read -r -a targets <<<"$CARGO_TEST_TARGETS"
-          cargo test -p "$CRATE" --locked --no-fail-fast "${targets[@]}"
+          tests=()
+          if [ "${CARGO_TEST_SCOPE:-}" = skill-markdown ]; then
+            tests=(-- --exact
+              engine::generated_paths::own_renders::the_committed_renders_are_the_bytes_this_checkout_renders
+              repo_effects::declaration::tests::every_shipped_declaration_reads_with_no_unknown_key)
+          fi
+          cargo test -p "$CRATE" --locked --no-fail-fast "${targets[@]}" "${tests[@]}"
         env:
+          CARGO_TEST_SCOPE: ${{ matrix.test_scope }}
           GH_TOKEN: ""
           GITHUB_TOKEN: ${{ matrix.crate == 'kendex-cli' && github.token || '' }}
 

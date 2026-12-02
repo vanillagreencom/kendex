@@ -56,11 +56,56 @@ render_addition_row() {
   git -C "$world" add -- "$source"
   SELECT_IN="$world" render_row "$source"
 }
+skill_render_row() { # CASE
+  local source=skills/orch/references/watch-delivery.md class=trivial paths got matrix
+  paths="$source"$'\n'".agents/$source"
+  case "$1" in
+    measured) ;;
+    unproved) class=standard ;;
+    mixed) paths="$paths"$'\n'docs/architecture/engine.md ;;
+    handwritten) paths="$paths"$'\n'.agents/skills/app-deploy/SKILL.md ;;
+    source-only) paths=skills/price-handling/SKILL.md ;;
+    render-only) paths="${paths#*$'\n'}"; class=render ;;
+    *) exit 2 ;;
+  esac
+  got="$(SELECT_JOBS=true SELECT_CARGO_MATRIX=true SELECT_ARG=--event-parity \
+    SELECT_EVENT=merge_group selection "$class" true "$paths")"
+  matrix="$(field cargo_linux_matrix <<<"$got")"
+  if [ "$1" = measured ]; then
+    check "measured skill renders select the focused Linux core leg" \
+      '{"include":[{"crate":"kendex-core","targets":["--lib"],"test_scope":"skill-markdown"}]}' "$matrix"
+    check "measured skill renders select the expected merge-group jobs" \
+      '["bot-instructions","skill-suites-shard","package-runtimes-linux","runtime-tests","preflight","markdown","cargo-linux","catalog"]' \
+      "$(field jobs <<<"$got")"
+    check "measured watch documentation retains its shell readers" '' \
+      "$(shards_miss '+orch-rest +guards-tools +guards-tools-tail' "$(field shards <<<"$got")")"
+    check "measured watch documentation retains its runtime reader" true \
+      "$(field rust_targets <<<"$got" | jq 'index("orch/watch_core") != null')"
+  else
+    check "$1 skill Markdown keeps the normal core library tests" true \
+      "$(jq 'any(.include[]; .crate == "kendex-core" and (.targets | index("--lib")) and .test_scope == null)' <<<"$matrix")"
+  fi
+}
+direct_core_read_row() {
+  local world="$TMP/direct-core-read" path=skills/demo/SKILL.md render=.agents/skills/demo/SKILL.md got
+  cp -R "$READ_WORLD" "$world"
+  mkdir -p "$world/skills/demo" "$world/.agents/skills/demo"
+  printf -- '---\nname: demo\n---\n\n# Demo\n' >"$world/$path"
+  cp "$world/$path" "$world/$render"
+  printf '["%s"]\n' "$render" >"$world/.kendex-generated.json"
+  printf 'fn skill() { std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../%s")).unwrap(); }\n' \
+    "$path" >>"$world/crates/core/src/lib.rs"
+  git -C "$world" add -A
+  got="$(SELECT_IN="$world" SELECT_CARGO_MATRIX=true SELECT_EVENT=merge_group selection trivial true "$path"$'\n'"$render")"
+  check "a direct core library read keeps the ordinary library tests" \
+    '{"include":[{"crate":"kendex-core","targets":["--lib"]}]}' "$(field cargo_linux_matrix <<<"$got")"
+}
 if [ "${1-}" = --render-markdown ]; then
   case "${2-}" in
     addition) render_addition_row ;;
     declaration) render_row skills/price-handling/SKILL.md ;;
-    *) exit 2 ;;
+    direct-core) direct_core_read_row ;;
+    *) skill_render_row "${2-}" ;;
   esac
   [ "$FAIL" -eq 0 ]
   exit
@@ -195,6 +240,10 @@ row_spawn render_row .agents/skills/code-quality/SKILL.md
 row_spawn render_row skills/price-handling/SKILL.md
 row_spawn render_row docs/architecture/AGENTS.md
 row_spawn unread_docs_row
+for kind in measured unproved mixed handwritten source-only render-only; do
+  row_spawn skill_render_row "$kind"
+done
+row_spawn direct_core_read_row
 
 # The Rust targets are the reach's: a runtime source runs every target of its
 # runtime and of each runtime that path-depends on it, a path a target or the
