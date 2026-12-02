@@ -100,6 +100,8 @@ use serde_json::{Map, Value};
 use crate::error::{Error, Result};
 use crate::settings::Settings;
 use crate::state::{self, Kind, Lane, Snapshot};
+use crate::watch::tracker::linear_identifier;
+use crate::watch::verifying::{ReadingKey, reading_key};
 use agent_runtime::controller::ControllerAdopted;
 use agent_runtime::controller::transition::{
     self as controller, ControllerStarted, RequestTransfer, StartController, StopController,
@@ -554,6 +556,23 @@ fn apply_request(
 pub fn admit(request: &Request, settings: &Settings) -> Result<()> {
     let duty = match request {
         Request::LaunchLane(r) => {
+            if r.tracker.is_none()
+                && !linear_identifier(&r.item)
+                && !r.item.starts_with("issue-")
+                && !reading_key(&r.item).is_ok_and(|(key, _)| match key {
+                    ReadingKey::Linear(item) => linear_identifier(item),
+                    ReadingKey::GitHub(_) => true,
+                })
+            {
+                return Err(agent_runtime::Error::refused(
+                    "launch-item-key-invalid",
+                    &[
+                        ("item", &r.item),
+                        ("accepted", "TEAM-N, issue-*, or verify-ITEM-box-N"),
+                    ],
+                )
+                .into());
+            }
             crate::ready::admit_launch(r, settings)?;
             None
         }
