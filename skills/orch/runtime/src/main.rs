@@ -231,8 +231,12 @@ enum Verb {
     /// group identity: `stopped` is the runner it stopped, null where the
     /// job had already ended. Reads no settings.
     StopJob {
-        #[arg(long)]
-        record: PathBuf,
+        #[arg(long, required_unless_present = "review_run")]
+        record: Option<PathBuf>,
+        /// At a process-owned review deadline, close this run after stopping
+        /// the job named by PATH.runner. Keep any existing PATH.exit.
+        #[arg(long, conflicts_with = "record")]
+        review_run: Option<PathBuf>,
     },
     /// Judge, render or publish the owner progress report.
     Report {
@@ -2130,8 +2134,13 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             || Ok((resolve_settings(&flags)?, reach.mailbox()?, Env::system()?)),
             locking,
         )?)?,
-        Verb::StopJob { record } => {
-            serde_json::json!({"stopped": agent_runtime::effects::job::stop_recorded(&record)?})
+        Verb::StopJob { record, review_run } => {
+            let stopped = match (record, review_run) {
+                (Some(record), None) => agent_runtime::effects::job::stop_recorded(&record)?,
+                (None, Some(run)) => orch_runtime::job_end::stop_review(&run)?,
+                _ => unreachable!("clap requires exactly one stop target"),
+            };
+            serde_json::json!({"stopped": stopped})
         }
         Verb::ReconcileItems {
             stale_hours,

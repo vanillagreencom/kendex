@@ -170,7 +170,7 @@ Every process-owned launch enters here immediately before its runtime launch com
 4. A never-launched domain's clock starts at its actual first delegation.
 5. An attempted domain, a retry or a continuation keeps its original clock and spent allowance, and a fresh process never resets them.
 6. Job evidence of an active required measurement earns § Active required measurement; a promise does not.
-7. At its terminal deadline, stop the process through [job-units.md § Stopping](job-units.md#stopping) before any allowed replacement.
+7. At its terminal deadline, run `.agents/skills/orch/scripts/orch-runtime stop-job --review-run "[JOB_DIR]/review"` from the owned worktree. This stops the whole recorded job. A confirmed stop writes `review.exit` with code 124 if no exit stands. Read that result beside the original `review.log`. The stop command returns to the lane directly.
 8. Carry every attempt and failure forward.
 
 ## Handoff on `due`
