@@ -57,6 +57,7 @@ Then:
    1. At condition 4 only, first run `git -C [MAIN_REPO_ROOT] reset --hard`.
    2. Run `git -C [MAIN_REPO_ROOT] checkout [BASE_BRANCH]`.
    3. Run `git -C [MAIN_REPO_ROOT] branch -D [BRANCH]`.
-3. The filed item launches as a lane through [lane-launch.md § Lane directive](lane-launch.md#lane-directive), at the tier § Item Tier there assigns its body. It never launches through micro.md § Escape's tracker-item routes, and never on the control host.
+3. Launch the filed item through [lane-launch.md § Lane directive](lane-launch.md#lane-directive). Use the item's body in that reference's § Item Tier.
+   - For [micro.md § Escape](../workflows/micro.md#escape) condition 10, add `--floor small` to the tier call and keep the tier it returns.
+   - In that case, add to the launch brief the instruction to run micro.md § Escape's `record-route` command under the filed item's key after [start-worktree.md § 1](../workflows/start-worktree.md#1-open-the-session) step 6 establishes its record. The lane stops if the command fails.
 4. The directive's run records no `review_floor`.
-5. A `fallback cause=no-files` on the filed item's lane head is that lane's own condition 9. The lane records it and relaunches under the item's key.

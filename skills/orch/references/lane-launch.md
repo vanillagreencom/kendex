@@ -44,7 +44,7 @@ A tracker item's run that ends at [micro.md](../workflows/micro.md) § Escape or
    - `[HEAD_REF]` is `origin/[BRANCH]` once a pushed branch is fetched, else the local `[BRANCH]` every worktree on this host shares.
    - A hosted lane's unpushed branch exists only on its host, so that lane runs the line with its worktree as `--repo`.
 
-A directed change's run comes back as the item [directed-change.md](directed-change.md) § Escape files, tiered from its body with no `--floor`. A directed run that stops before an escape also takes [directed-change.md § Escape](directed-change.md#escape).
+A directed change's run comes back as the item [directed-change.md § Escape](directed-change.md#escape) files. That section supplies the tier inputs. A directed run that stops before an escape also takes that route.
 
 ## Shared files
 

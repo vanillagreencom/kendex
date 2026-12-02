@@ -130,6 +130,8 @@ Route the `request` before the verdict word:
   - `refused` with `exit`: GitHub answered the request with a 4xx refusal.
   - `unconfirmed`: the request and its resend drew neither Copilot's work in flight nor a Copilot review of the head.
 
+The micro tier routes the head's `no-files` and `refused` fallbacks through [micro.md § Escape](../workflows/micro.md#escape) before a merge attempt.
+
 A fallback grants no approval:
 
 - Without a standing approval, the wait follows the review period. At expiry, a silent head can return `proceeded` under the configured timeout policy.
