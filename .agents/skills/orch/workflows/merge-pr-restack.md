@@ -17,11 +17,66 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
 1. **Unarm the PR before any push.**
 
-   - Read its node id and live arm with `env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json id,autoMergeRequest`.
-   - Where `autoMergeRequest` is set, first disable auto-merge with `github.sh merge-queue-mutation disablePullRequestAutoMerge [PR_NODE_ID]`.
-   - Then read the PR's `mergeQueueEntry` with the GraphQL query of [merge-contracts.md § Entry-ahead wait](../references/merge-contracts.md#entry-ahead-wait), given this PR's number and its repository's owner and name.
-   - Where the entry is non-null, call `github.sh merge-queue-mutation dequeuePullRequest [PR_NODE_ID]`.
-   - Then read `autoMergeRequest` and `mergeQueueEntry` again. Either one still set hands back without pushing.
+   Reuse the caller's bound publication PR. A caller without a binding takes [merge-pr.md § Read the publication pull request](merge-pr.md#read-the-publication-pull-request) through its publication-caller route. A failed identity read hands back immediately.
+
+   Set `PUBLICATION_PR_FILE` to that binding and `MERGE_ROOT` to the main checkout root. Read both arm fields together on the bound PR before changing either.
+
+   ```bash
+   (
+     set -eu
+     repository=$(jq -er '.repository' "$PUBLICATION_PR_FILE") || exit 2
+     number=$(jq -er '.number' "$PUBLICATION_PR_FILE") || exit 2
+     node=$(jq -er '.node' "$PUBLICATION_PR_FILE") || exit 2
+     host=${repository%%/*}
+     slug=${repository#*/}
+     github="$MERGE_ROOT/.agents/skills/github/scripts/github.sh"
+
+     read_arm() {
+       local snapshot
+       snapshot=$(env -u GH_REPO -u GITHUB_REPOSITORY gh api graphql --hostname "$host" \
+         -f query='query($owner: String!, $repo: String!, $number: Int!) {
+           repository(owner: $owner, name: $repo) {
+             pullRequest(number: $number) {
+               id number state headRefOid headRefName
+               autoMergeRequest { enabledAt }
+               mergeQueueEntry { position }
+             }
+           }
+         }' -f owner="${slug%/*}" -f repo="${slug#*/}" -F number="$number") || return 2
+       jq -er --slurpfile binding "$PUBLICATION_PR_FILE" '
+         $binding[0] as $pr |
+         if ((.errors // []) | length) != 0 then error("publication-arm-unreadable")
+         else .data.repository.pullRequest |
+           if .id != $pr.node or .number != $pr.number or .headRefOid != $pr.head
+             or .headRefName != $pr.branch or ($pr.state == "CLOSED" and .state != "CLOSED")
+           then error("publication-pr-unconfirmed")
+           elif ((has("autoMergeRequest") and has("mergeQueueEntry")) | not)
+           then error("publication-arm-unreadable")
+           elif .autoMergeRequest != null then "automatic"
+           elif .mergeQueueEntry != null then "queued"
+           else "unarmed"
+           end
+         end
+       ' <<<"$snapshot" || return 2
+     }
+
+     arm=$(read_arm) || exit 2
+     if [ "$arm" = automatic ]; then
+       env -u GITHUB_REPOSITORY GH_HOST="$host" GH_REPO="$slug" \
+         "$github" -C "$MERGE_ROOT" merge-queue-mutation disablePullRequestAutoMerge "$node" >&2 || :
+       arm=$(read_arm) || exit 2
+     fi
+     if [ "$arm" = queued ]; then
+       env -u GITHUB_REPOSITORY GH_HOST="$host" GH_REPO="$slug" \
+         "$github" -C "$MERGE_ROOT" merge-queue-mutation dequeuePullRequest "$node" >&2 || :
+       arm=$(read_arm) || exit 2
+     fi
+     printf '%s\n' "$arm"
+     [ "$arm" = unarmed ]
+   )
+   ```
+
+   Exit 0 confirms the arm and queue entry are gone. Exit 1 confirms the PR is still armed or queued. Exit 2 leaves the identity or arm unreadable. Only exit 0 permits the push.
 
 2. **Restack the branch and validate the restacked head.** Resolve the managed worktree as `[WT_PATH]`:
 
@@ -288,7 +343,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    - Keep the reader's reply, its `proof` word and the rows it names with the merge decision.
    - A `pending` reply stays pending until the exact-head CI wait or the queue proves it.
 
-4. **Return to the merge.** The head changed. Re-confirm the gate mode, then return to merge-pr.md § 5 step 1. That step reads the new exact head, repeats its proof read, waits for CI and takes the merge route again.
+4. **Return to the merge.** Refresh the publication binding on the confirmed pushed head. Return to merge-pr.md § 3 for readiness and approval on the new head.
 
 ## Unarm at a stop
 
@@ -300,18 +355,18 @@ A PR that [submit-pr.md](submit-pr.md) § 2 step 5 armed at creation stays armed
 
 The caller supplies `[STATE_KEY]` and `[STOP_DIR]`, the folder its own stop route renders into.
 
-Run step 1 above on the PR. It reads the live arm and queue membership and unarms in its order.
+Run step 1 above on the bound PR.
 
-- A PR it finds neither armed nor queued needs nothing.
-- A hand-back means its last read still found the PR armed or queued: run step 1 once more.
-- A second hand-back replaces the caller's stop with one saying the PR is still armed, and the run ends there:
+- Exit 0 permits the caller's stop.
+- Exit 2 ends the run with the diagnostic. Preserve the standing stop and send no stop comment.
+- Exit 1 retries step 1 once on the same binding. Only another exit 1 replaces the caller's stop with `disarm-unconfirmed`. End the run there:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime state post-pr-stop record --item [STATE_KEY] --name disarm-unconfirmed --gate merge --remaining "PR #[PR_NUMBER] is still armed or queued: the lane could not disarm it, and GitHub can merge it with no lane watching" --comment-file [STOP_DIR]/post-pr-stop-[STATE_KEY].md
 ```
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [STOP_DIR]/post-pr-stop-[STATE_KEY].md
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [STOP_DIR]/post-pr-stop-[STATE_KEY].md
 ```
 
 In a lane, also tell the overseer. Write a notice naming the PR and the stop to `[STOP_DIR]/disarm-unconfirmed-[STATE_KEY].md` with the harness file-write tool, then send it:

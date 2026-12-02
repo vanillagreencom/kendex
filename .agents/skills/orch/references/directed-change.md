@@ -29,7 +29,7 @@ For an ordinary directive, the overseer makes the change in its own checkout, on
 
 Read when the overseer's run of a directed change ends at a micro.md § Escape condition, or at a stop [lane-launch.md § Item Tier](lane-launch.md#item-tier) sends here.
 
-If a quick change has a pull request, run [merge-pr-restack.md § Unarm at a stop](../workflows/merge-pr-restack.md#unarm-at-a-stop) before handing it back. Bind `[STATE_KEY]` to the directive key and `[STOP_DIR]` to `[WT_PATH]/tmp`. A refusal that leaves the pull request armed also keeps the checkout.
+If a quick change has a pull request, run [merge-pr-restack.md § Unarm at a stop](../workflows/merge-pr-restack.md#unarm-at-a-stop) before handing it back. Bind `[STATE_KEY]` to the directive key and `[STOP_DIR]` to `[WT_PATH]/tmp`. Reuse its publication binding or take the publication-caller route of [merge-pr.md § Read the publication pull request](../workflows/merge-pr.md#read-the-publication-pull-request) from `[WT_PATH]` and the directive state. A refusal that leaves the pull request armed also keeps the checkout.
 
 The run carries neither its branch nor its pull request over. The overseer files the change as a tracker item through [oversee-events.md § File one item alone](oversee-events.md#file-one-item-alone). The input file's `description` holds the directive's text and the captured changes in fenced `diff` blocks.
 

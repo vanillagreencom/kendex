@@ -15,6 +15,7 @@ Route a pull request's review comments to domain agents, fix the valid ones, and
 - `lifecycle`: `"managed"`, which returns at § 8, or `"self"`, the default.
 - `issue_id`: the workflow-state key. It is the normalized issue ID, never the bare GitHub issue number.
 - `pr_number`.
+- `publication_pr_file` when called by merge. Use this binding for every GitHub call in the pass, including the Copilot wait and replies. Set `GH_HOST` and `GH_REPO` from it and clear `GITHUB_REPOSITORY` on each command that reaches GitHub. Require the same PR number and branch before editing or delegating. A failed identity read holds the pass before the continuing-action clear.
 
 **Decision mode.** Resolve it once for this workflow:
 

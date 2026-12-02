@@ -5,7 +5,7 @@ The contracts that [merge-pr.md](../workflows/merge-pr.md) applies and other wor
 - A bare § names a section of this file.
 - A section of merge-pr.md is named with its file name. A bare step number is a step of merge-pr.md § 5.
 - Every contract keeps merge-pr.md's bindings, among them `[STATE_KEY]`, `[ITEM_DIR]`, `[MAIN_REPO_ROOT]`, `[PREPARED_HEAD]`, `[MERGE_REPO_SLUG]`, `[RECOVERY_COUNT]` and the gate mode.
-- Every command here that reaches GitHub clears `GH_REPO` and `GITHUB_REPOSITORY`, by merge-pr.md § 5's rule.
+- Every GitHub call here uses the host and repository of the bound PR, by merge-pr.md § 1.
 
 ## Stop routes
 
@@ -21,9 +21,9 @@ The unarm comes first on each of these routes:
 - an `ask` answer that skips the merge;
 - the `closed` verdict.
 
-On the `merge-pr all` route, the unarm covers every PR in scope.
+A closed verdict takes merge-pr.md § 7 and unarms only the PR that returned the verdict, including in a batch. A batch-wide hand-back for any other cause can unarm another candidate only after independently confirming that candidate's publication binding. Keep each candidate's number, binding and item directory together.
 
-A `records [STOP_NAME]` route records the stop against the PR's `[STATE_KEY]`. The record renders the stop's comment into the PR's `[ITEM_DIR]`:
+After unarm succeeds, a `records [STOP_NAME]` route records the stop against the PR's `[STATE_KEY]`. The record renders the stop's comment into the PR's `[ITEM_DIR]`:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime state post-pr-stop record --item [STATE_KEY] --name [STOP_NAME] --gate [GATE] --remaining "[REMAINING]" --comment-file [ITEM_DIR]/post-pr-stop-[STATE_KEY].md
@@ -32,7 +32,7 @@ A `records [STOP_NAME]` route records the stop against the PR's `[STATE_KEY]`. T
 Then post that comment on the PR:
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [ITEM_DIR]/post-pr-stop-[STATE_KEY].md
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [ITEM_DIR]/post-pr-stop-[STATE_KEY].md
 ```
 
 ## Queue wait
@@ -42,7 +42,7 @@ Read when a merge call exits `75`: the direct attempt of [merge-attempt.md](merg
 An exit `75` means GitHub queued or armed the PR. Run the wait through [Waiter launch](waiter-launch.md), under every gate mode:
 
 ```bash
-[MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime queue-watch --item [STATE_KEY] --repo [MERGE_REPO_SLUG] --pr [PR_NUMBER] --poll 180 --max-wait 540
+env GH_HOST="[MERGE_REPO_HOST]" [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime queue-watch --item [STATE_KEY] --repo [MERGE_REPO_SLUG] --pr [PR_NUMBER] --poll 180 --max-wait 540
 ```
 
 - Keep the `--max-wait` budget above `QUEUE_WAIT_ARM_GRACE` ([settings.md § Review and CI](settings.md#review-and-ci)).
@@ -127,7 +127,7 @@ Read when the wait answers `queued` with `cause: blocked_by_entry_ahead`, or whe
 4. For any other result, read whether the saved entry is still in the queue:
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh api graphql -f query='query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { mergeQueueEntry { position } } } }' -F owner=[MERGE_REPO_OWNER] -F repo=[MERGE_REPO_NAME] -F number=[AHEAD_PR]
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh api graphql -f query='query($owner: String!, $repo: String!, $number: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { mergeQueueEntry { position } } } }' -F owner=[MERGE_REPO_OWNER] -F repo=[MERGE_REPO_NAME] -F number=[AHEAD_PR]
    ```
 
    - A failed or unreadable response proves no departure. Unarm by § Stop routes, then hand back with that read failure.
@@ -135,7 +135,7 @@ Read when the wait answers `queued` with `cause: blocked_by_entry_ahead`, or whe
 5. Once `mergeQueueEntry` reads null, the saved entry has left. Read this PR:
 
    ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --repo [MERGE_REPO_SLUG] --json state,mergeable
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --repo [MERGE_REPO_SLUG] --json state,mergeable
    ```
 
 6. Route `state` first:
@@ -173,16 +173,16 @@ Read when a head is about to re-enter the merge queue after a red merge-group ru
 
 ### Steps
 
-1. Run `⤵ workflows/ci-fix.md [PR_NUMBER] § 1-6 → merge-pr.md § 5 step 1` with context `worktree`, `lifecycle: "managed"` and `issue_id`.
+1. Run `⤵ workflows/ci-fix.md [PR_NUMBER] § 1-6 → merge-pr.md § 5 step 1` with context `worktree`, `lifecycle: "managed"`, `issue_id` and `publication_pr_file` from the bound publication PR.
    - For a queue ejection, the failing run is the merge-group run (event `merge_group`), not necessarily the PR-head run.
-   - Find it through the ejection's `failed_checks[].url`, which names each failed check's run, or through `gh run list --event merge_group --limit 10`.
+   - Find it through the ejection's `failed_checks[].url`, which names each failed check's run, or through `gh run list --repo [MERGE_REPO_HOST]/[MERGE_REPO_SLUG] --event merge_group --limit 10`.
    - Point ci-fix at that run.
-2. Re-confirm the gate at the head about to be re-armed, under the gate mode ci-fix returned. Skip this step under the `off` gate mode.
+2. Take the publication binding that CI fix confirmed at its pushed head. Re-confirm the gate at the head about to be re-armed, under the gate mode ci-fix returned. Skip this step under the `off` gate mode.
    - Write the request of merge-pr.md § 3's review call.
    - Run it as the review wait, with the shorter period:
 
    ```bash
-   env PR_REVIEW_WAIT_SECS=300 .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[ITEM_DIR]/verify-review-request-[STATE_KEY].json"
+   env GH_HOST="[MERGE_REPO_HOST]" PR_REVIEW_WAIT_SECS=300 .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[ITEM_DIR]/verify-review-request-[STATE_KEY].json"
    ```
 
    Route its answer:
@@ -199,7 +199,7 @@ Read when a head is about to re-enter the merge queue after a red merge-group ru
 
 Read when the wait answers `conflicting`, or when a step routes a conflicting PR here.
 
-The base, not CI, blocks the merge. Follow [merge-pr-restack.md](../workflows/merge-pr-restack.md), then return to step 1.
+A base conflict takes [merge-pr-restack.md](../workflows/merge-pr-restack.md). Its last step returns to readiness on the new head.
 
 ## Late-findings triage
 

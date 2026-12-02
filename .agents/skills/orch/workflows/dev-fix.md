@@ -57,7 +57,7 @@ Before every fix round, apply [Delegation](../references/skill-rules.md#delegati
 
 ### Base freshness
 
-Check the round's base before stamping or delegating the round:
+Check the round's base before stamping or delegating the round. When this gate needs to unarm, use its caller's publication PR binding. If none was passed and the caller has an open PR, take the publication-caller route of [merge-pr.md § Read the publication pull request](merge-pr.md#read-the-publication-pull-request) from its worktree and item state.
 
 ```bash
 .agents/skills/orch/scripts/base-freshness [WORKTREE_PATH]

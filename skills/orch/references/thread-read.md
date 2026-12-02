@@ -7,11 +7,11 @@ Read when [merge-pr.md](../workflows/merge-pr.md) § 3.3 runs the thread read: b
 Bind the pull request's head as `[READ_HEAD]` with the first command below, then read its open threads. No Copilot wait runs here ([gates.md § Copilot requests](gates.md#copilot-requests)).
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json headRefOid --jq .headRefOid
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json headRefOid --jq .headRefOid
 ```
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-threads [PR_NUMBER] --unresolved
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-threads [PR_NUMBER] --unresolved
 ```
 
 Route the answer:
@@ -20,7 +20,7 @@ Route the answer:
 - A count of zero returns to the step that ran this read: merge-pr's § 3.2 or § 5 step 1, the gate wait of [merge-contracts.md § Recovery cycle](merge-contracts.md#recovery-cycle) step 2, or [merge-contracts.md § Late-findings triage](merge-contracts.md#late-findings-triage) step 2.
   - That step is the original caller, never a fresh entry to merge-pr's § 3.3.
   - A read run again from § After the triage keeps the same caller.
-- A nonzero count takes `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → thread-read.md § After the triage` with managed context. Under `ORCH_DECISION_MODE=auto-recommended` the triage repeats within `REVIEW_MAX_EXTERNAL_ROUNDS`, then records `review-threads-open`.
+- A nonzero count takes `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → thread-read.md § After the triage` with managed context and the publication PR binding. Under `ORCH_DECISION_MODE=auto-recommended` the triage repeats within `REVIEW_MAX_EXTERNAL_ROUNDS`, then records `review-threads-open`.
 
 ## After the triage
 

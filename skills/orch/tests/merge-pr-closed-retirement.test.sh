@@ -13,7 +13,7 @@
 # review.
 # The queue wait's own `armed_blocked` verdict is queue_watch.rs's to prove;
 # this suite starts at the reread that verdict routes to.
-# Inputs: skills/github/scripts/, skills/worktree/scripts/, skills/orch/workflows/submit-pr.md, skills/orch/workflows/ci-fix.md, skills/orch/workflows/review-pr.md
+# Inputs: skills/github/scripts/, skills/worktree/scripts/, skills/orch/workflows/submit-pr.md, skills/orch/workflows/ci-fix.md, skills/orch/workflows/review-pr.md, skills/orch/workflows/merge-pr-restack.md
 # The documents' fences run github's pr-merge, and the closed route's push
 # runs the worktree package's push; the suite names neither file itself.
 set -euo pipefail
@@ -22,6 +22,8 @@ TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
 MERGE_DOC="$REPO_ROOT/skills/orch/workflows/merge-pr.md"
 ATTEMPT_DOC="$REPO_ROOT/skills/orch/references/merge-attempt.md"
+RESTACK_DOC="$REPO_ROOT/skills/orch/workflows/merge-pr-restack.md"
+CI_DOC="$REPO_ROOT/skills/orch/workflows/ci-fix.md"
 # shellcheck source=lib/assertions.sh
 source "$TEST_DIR/lib/assertions.sh"
 TMP_ROOT="$(mktemp -d)" || { echo "merge-pr-closed-retirement: scratch=mktemp-failed" >&2; exit 1; }
@@ -32,6 +34,8 @@ trap 'rm -rf -- "${TMP_ROOT:?}"' EXIT
 RUNTIME="$REPO_ROOT/skills/orch/scripts/orch-runtime"
 WORKTREE_CLI="$REPO_ROOT/skills/worktree/scripts/worktree"
 PR=42
+ITEM=issue-1
+REPOSITORY=github.test/o/r
 CLOSED_LINE="CLOSED (not merged) PR #$PR"
 
 fixture_failed() { echo "merge-pr-closed-retirement: fixture=failed step=$1" >&2; exit 1; }
@@ -47,24 +51,56 @@ fence() {
   ' "$1"
 }
 
-# The fake gh supplies the closed pull request and a branch for issue lookup.
+# GitHub reads log their actual destination. Only one PR can change its arm.
 mkdir -p "$TMP_ROOT/bin"
 cat > "$TMP_ROOT/bin/gh" <<'SH'
 #!/usr/bin/env bash
+set -eu
 case "$*" in
+  "pr view 42 --repo github.test/o/r --json number,url,id,state,headRefName,headRefOid,isCrossRepository")
+    jq -cn --arg head "$PR_HEAD" --arg state "${FIXTURE_STATE:-CLOSED}" --argjson fork "${FIXTURE_FORK:-false}" \
+      '{number:42,url:"https://github.test/o/r/pull/42",id:"PR_42",state:$state,headRefName:"issue-1",headRefOid:$head,isCrossRepository:$fork}' ;;
+  "pr view 42 --repo github.test/o/r --json id,headRefName,headRefOid,state")
+    jq -cn --arg head "$PR_HEAD" --arg node "${READINESS_NODE:-PR_42}" \
+      '{id:$node,headRefName:"issue-1",headRefOid:$head,state:"CLOSED"}' ;;
   "pr view 42 --repo o/r --json headRefOid,baseRefName,state")
-    jq -cn --arg head "$GH_HEAD" '{headRefOid:$head,baseRefName:"main",state:"CLOSED"}' ;;
+    [[ "$GH_HOST" == github.test ]]
+    jq -cn --arg head "$PR_HEAD" '{headRefOid:$head,baseRefName:"main",state:"CLOSED"}' ;;
   "pr view 42 --json state,mergedAt")
-    printf '{"state":"CLOSED","mergedAt":null}\n' ;;
+    printf 'read %s/%s\n' "$GH_HOST" "$GH_REPO" >> "$GH_FIXTURE/trace"
+    state=MERGED
+    [[ "$GH_HOST/$GH_REPO" != github.test/o/r ]] || state=CLOSED
+    jq -cn --arg state "$state" '{state:$state,mergedAt:null}' ;;
   "pr view 42 --json headRefName --jq .headRefName")
     printf 'topic/ISSUE-1\n' ;;
+  "api graphql --hostname github.test "*'-f owner=o -f repo=r -F number=42')
+    automatic=null queue=null
+    [[ ! -e "$GH_FIXTURE/auto-42" ]] || automatic='{"enabledAt":"now"}'
+    [[ ! -e "$GH_FIXTURE/queue-42" ]] || queue='{"position":1}'
+    jq -cn --arg node "${ARM_NODE:-PR_42}" --arg head "$PR_HEAD" --arg state "${FIXTURE_STATE:-CLOSED}" \
+      --argjson automatic "$automatic" --argjson queue "$queue" \
+      '{data:{repository:{pullRequest:{id:$node,number:42,state:$state,headRefOid:$head,headRefName:"issue-1",autoMergeRequest:$automatic,mergeQueueEntry:$queue}}}}' ;;
+  'api graphql -f query=mutation($id: ID!)'*'id=PR_42')
+    [[ "$GH_HOST/$GH_REPO" == github.test/o/r ]]
+    case "$*" in
+      *disablePullRequestAutoMerge*)
+        verb=disablePullRequestAutoMerge
+        rm -f -- "${GH_FIXTURE:?}/auto-42" ;;
+      *dequeuePullRequest*)
+        verb=dequeuePullRequest
+        [[ ! -e "$GH_FIXTURE/auto-42" ]]
+        rm -f -- "${GH_FIXTURE:?}/queue-42" ;;
+      *) exit 4 ;;
+    esac
+    printf 'mutate %s/%s PR_42 %s\n' "$GH_HOST" "$GH_REPO" "$verb" >> "$GH_FIXTURE/trace"
+    jq -cn --arg verb "$verb" '{data:{($verb):{}}}' ;;
   *) printf 'gh: no fixture answers: %s\n' "$*" >&2; exit 4 ;;
 esac
 SH
 chmod +x "$TMP_ROOT/bin/gh"
 FIXTURE_PATH="$TMP_ROOT/bin:$PATH"
 
-# lane — a main checkout, its origin, and the lane's worktree on `ken-1`:
+# lane — a main checkout, its origin, and the lane's linked worktree:
 # the pull request's head pushed, then one commit origin lacks. The item's
 # record stands in the state directory the runtime resolves for the lane,
 # `tmp` under the main checkout.
@@ -88,25 +124,33 @@ lane() {
   mkdir -p "$main/.agents/skills"
   ln -s "$REPO_ROOT/skills/orch" "$main/.agents/skills/orch"
   ln -s "$REPO_ROOT/skills/github" "$main/.agents/skills/github"
-  wt="$(cd "$main" && PATH="$FIXTURE_PATH" "$WORKTREE_CLI" create KEN-1 | tail -n 1)" || return 1
+  wt="$(cd "$main" && PATH="$FIXTURE_PATH" "$WORKTREE_CLI" create "$ITEM" | tail -n 1)" || return 1
   [[ -d "$wt" ]] || return 1
   ln -s "$main/.agents" "$wt/.agents"
   mkdir -p "$wt/tmp"
   printf 'feature\n' > "$wt/feature"
   git -C "$wt" add feature
   git -C "$wt" -c user.name=t -c user.email=t@example.com commit -q -m feature
-  git -C "$wt" push -q origin HEAD:refs/heads/ken-1
+  git -C "$wt" push -q origin "HEAD:refs/heads/$ITEM"
   printf 'fix\n' > "$wt/fix"
   git -C "$wt" add fix
   git -C "$wt" -c user.name=t -c user.email=t@example.com commit -q -m fix
-  "$RUNTIME" --state-dir "$main/tmp" state init --item KEN-1 --branch ken-1 --worktree "$wt" >/dev/null || return 1
+  "$RUNTIME" --state-dir "$main/tmp" state init --item "$ITEM" --branch "$ITEM" --worktree "$wt" >/dev/null || return 1
+  git -C "$main" remote set-url origin "https://$REPOSITORY.git"
+  git -C "$main" config "url.file://$root/origin.git.insteadOf" "https://$REPOSITORY.git"
+  printf 'GH_REPO = "configured/r"\nGH_HOST = "configured.test"\n' >> "$main/kendex.settings.toml"
   printf '%s\n' "$wt"
 }
 
 # run_in WT BLOCK — BLOCK from the lane's worktree, as the lane runs it.
 run_in() {
-  (cd "$1" && env -u ORCH_PR_ORDER -u GH_REPO -u GITHUB_REPOSITORY PATH="$FIXTURE_PATH" \
-    WORKTREE_CLI="$WORKTREE_CLI" GH_HEAD="$(git -C "$1" rev-parse HEAD)" "$BASH" -c "set -u; $2")
+  (cd "$1" && env -u ORCH_PR_ORDER PATH="$FIXTURE_PATH" \
+    GH_HOST=alternate.test GH_REPO=alternate/r GITHUB_REPOSITORY=other/r \
+    GH_FIXTURE="$TMP_ROOT" PR_HEAD="$PR_HEAD" MERGE_ROOT="$MAIN" STATE_KEY="$ITEM" \
+    PUBLICATION_REPOSITORY="$REPOSITORY" PUBLICATION_NUMBER="$PR" \
+    PUBLICATION_PR_FILE="${BINDING_OVERRIDE:-$BINDING}" PUBLICATION_CHECKOUT="$WT" \
+    LANE_ITEM="$ITEM" LANE_CHECKOUT="$WT" REMAINING=merge ITEM_DIR="$WT/tmp" \
+    PRESERVE_REQUEST="$WT/tmp/preserve.json" WORKTREE_CLI="$WORKTREE_CLI" "$BASH" -c "set -u; $2")
 }
 
 # closed_route WT — the preserve-then-record command of
@@ -114,11 +158,7 @@ run_in() {
 # item.
 closed_route() {
   local block
-  block="$(fence "$MERGE_DOC" 'post-pr-stop record --item [STATE_KEY] --name pr-closed-unmerged')" || return 2
-  block="${block//\[STATE_KEY\]/KEN-1}"
-  block="${block//\[LANE_WORKTREE\]/$1}"
-  block="${block//\[REMAINING\]/merge}"
-  block="${block//\[ITEM_DIR\]/$1/tmp}"
+  block="$(fence "$MERGE_DOC" 'post-pr-stop record --item "$STATE_KEY" --name pr-closed-unmerged')" || return 2
   run_in "$1" "$block"
 }
 
@@ -126,16 +166,85 @@ closed_route() {
 state_of() {
   local common
   common="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)" || return 1
-  "$RUNTIME" --state-dir "${common%/.git}/tmp" state get --item KEN-1 "$2" | jq -c '.result.value'
+  "$RUNTIME" --state-dir "${common%/.git}/tmp" state get --item "$ITEM" "$2" | jq -c '.result.value'
 }
 
 origin_tip() { # WT
-  git -C "$1" ls-remote origin refs/heads/ken-1 | cut -f1
+  git -C "$1" ls-remote origin "refs/heads/$ITEM" | cut -f1
 }
 
 WT="$(lane)" || fixture_failed lane
+MAIN="$TMP_ROOT/lane/main"
+BINDING="$WT/tmp/publication.json"
 HEAD_SHA="$(git -C "$WT" rev-parse HEAD)"
 PR_HEAD="$(origin_tip "$WT")"
+
+echo '=== ownership follows the numbered publication PR ==='
+ORIGIN_READ="$(fence "$MERGE_DOC" 'kendex_github_origin_candidate')" || fixture_failed origin-fence
+assert_eq "$(run_in "$WT" "$ORIGIN_READ")" "$REPOSITORY" 'publication uses the configured origin'
+PR_READ="$(fence "$MERGE_DOC" 'publication-pr-unconfirmed')" || fixture_failed bind-fence
+OWNERSHIP="$(fence "$MERGE_DOC" 'ownership=foreign')" || fixture_failed ownership-fence
+run_in "$WT" "$PR_READ" > "$BINDING" || fixture_failed publication-bind
+OUT="$(GH_ISSUE_PATTERN='KEN-[0-9]+' run_in "$WT" "$OWNERSHIP")" || fixture_failed owner-read
+assert_eq "$(jq -r '[.ownership, .state_key] | join(" ")' <<<"$OUT")" \
+  'own issue-1' 'the lane owns its closed PR even when the issue pattern misses the branch'
+FORK_BINDING="$WT/tmp/fork.json"
+FIXTURE_FORK=true run_in "$WT" "$PR_READ" > "$FORK_BINDING" || fixture_failed fork-bind
+OUT="$(BINDING_OVERRIDE="$FORK_BINDING" GH_ISSUE_PATTERN='issue-[0-9]+' run_in "$WT" "$OWNERSHIP")" || fixture_failed fork-read
+assert_eq "$(jq -r '[.ownership, .state_key] | join(" ")' <<<"$OUT")" \
+  'foreign pr-42' 'a same-branch fork does not get the lane item key'
+
+echo '=== readiness keeps the same repository and preserves the standing stop ==='
+READINESS="$(fence "$MERGE_DOC" 'publication-readiness-unconfirmed')" || fixture_failed readiness-fence
+"$RUNTIME" --state-dir "$MAIN/tmp" state post-pr-stop record --item "$ITEM" --name preserved-stop \
+  --gate merge --remaining test --comment-file "$WT/tmp/preceding-stop.md" >/dev/null
+rc=0
+READINESS_NODE=PR_foreign run_in "$WT" "$READINESS" >/dev/null 2>&1 || rc=$?
+assert_eq "$([[ $rc != 0 ]] && printf refused) $(state_of "$WT" /post_pr_stop | jq -r .name)" \
+  'refused preserved-stop' 'inconsistent readiness identity preserves the standing stop'
+OUT="$(run_in "$WT" "$READINESS" 2>/dev/null)" || fixture_failed readiness
+assert_eq "$(jq -r .state <<<"$OUT") $(state_of "$WT" /post_pr_stop | jq -r .name)" \
+  'CLOSED preserved-stop' 'readiness confirms closure while leaving the stop intact'
+assert_eq "$(awk '/^read/ {print $2}' "$TMP_ROOT/trace")" \
+  "$REPOSITORY"$'\n'"$REPOSITORY" 'readiness never checks the alternate repository'
+
+echo '=== a detached worktree unarms only the confirmed PR ==='
+UNARM="$(fence "$RESTACK_DOC" 'read_arm()')" || fixture_failed unarm-fence
+OPEN_BINDING="$WT/tmp/open.json"
+FIXTURE_STATE=OPEN run_in "$WT" "$PR_READ" > "$OPEN_BINDING" || fixture_failed open-bind
+git -C "$WT" checkout -q --detach
+OUT="$(BINDING_OVERRIDE="$OPEN_BINDING" run_in "$WT" "$OWNERSHIP")" || fixture_failed detached-owner
+assert_eq "$(jq -r '.state_key' <<<"$OUT")" "$ITEM" 'the detached lane uses the branch in its workflow state'
+touch "$TMP_ROOT/auto-42" "$TMP_ROOT/queue-42" "$TMP_ROOT/auto-43" "$TMP_ROOT/auto-alternate-42"
+rc=0
+ARM_NODE=PR_foreign BINDING_OVERRIDE="$OPEN_BINDING" FIXTURE_STATE=OPEN \
+  run_in "$WT" "$UNARM" >/dev/null 2>&1 || rc=$?
+assert_eq "$rc $(awk '/^mutate/ {count++} END {print count+0}' "$TMP_ROOT/trace")" \
+  '2 0' 'an unconfirmed arm target receives no mutation'
+OUT="$(BINDING_OVERRIDE="$OPEN_BINDING" FIXTURE_STATE=OPEN run_in "$WT" "$UNARM")" || fixture_failed unarm
+assert_eq "$OUT" 'unarmed' 'detached HEAD does not stop unarm from confirming both removals'
+assert_eq "$(awk '/^mutate/ {print $2, $3, $4}' "$TMP_ROOT/trace")" \
+  "$REPOSITORY PR_42 disablePullRequestAutoMerge"$'\n'"$REPOSITORY PR_42 dequeuePullRequest" 'only the bound node is mutated and auto-merge is disabled first'
+git -C "$WT" checkout -q "$ITEM"
+OUT="$(run_in "$WT" "$UNARM")" || fixture_failed closed-unarm
+assert_eq "$OUT $(awk '/^mutate/ {count++} END {print count+0}' "$TMP_ROOT/trace")" \
+  'unarmed 2' 'the closed stop sends no extra mutation'
+assert_eq "$([[ -f "$TMP_ROOT/auto-43" && -f "$TMP_ROOT/auto-alternate-42" ]] && printf armed)" \
+  'armed' 'the second batch candidate and same-numbered alternate stay armed'
+
+echo '=== CI recovery requires a linked worktree on the published branch ==='
+RECOVERY="$(fence "$CI_DOC" 'ci-fix: linked-worktree-required')" || fixture_failed ci-worktree-fence
+WRONG="$TMP_ROOT/lane/wrong"
+git -C "$MAIN" worktree add -q -b issue-1-retry "$WRONG" HEAD
+for candidate in "$MAIN" "$WRONG" "$WT"; do
+  rc=0
+  OUT="$(CI_CANDIDATE="$candidate" run_in "$WT" "$RECOVERY" 2>/dev/null)" || rc=$?
+  case "$candidate" in
+    "$WT") assert_eq "$rc $OUT" "0 $WT" 'the matching linked worktree is admitted' ;;
+    "$MAIN") assert_eq "$rc $OUT" '1 ' 'the main checkout is refused' ;;
+    "$WRONG") assert_eq "$rc $OUT" '1 ' 'a linked branch from the same issue is refused' ;;
+  esac
+done
 
 echo '=== the queue wait: armed_blocked, then the CI reread finds the PR closed ==='
 REREAD="$(fence "$ATTEMPT_DOC" 'op: "verify-pr"')" || fixture_failed verify-pr-fence
@@ -143,7 +252,8 @@ REREAD="${REREAD//\[MAIN_REPO_ROOT\]\//}"
 REREAD="${REREAD//\[OWNER\/REPO\]/o/r}"
 REREAD="${REREAD//\[PR_NUMBER\]/$PR}"
 REREAD="${REREAD//\[ITEM_DIR\]/$WT/tmp}"
-REREAD="${REREAD//\[STATE_KEY\]/KEN-1}"
+REREAD="${REREAD//\[STATE_KEY\]/$ITEM}"
+REREAD="${REREAD//\[MERGE_REPO_HOST\]/github.test}"
 rc=0
 OUT="$(run_in "$WT" "$REREAD" 2>/dev/null)" || rc=$?
 assert_eq "$rc $(jq -r '.refusal.key' <<<"$OUT") $(jq -r '.refusal.fields[] | select(.[0] == "state") | .[1]' <<<"$OUT")" \
@@ -153,6 +263,8 @@ echo '=== the exact-head merge command finds the PR closed ==='
 ATTEMPT="$(fence "$ATTEMPT_DOC" 'pr-merge [PR_NUMBER] --expected-head [PREPARED_HEAD]')" || fixture_failed merge-fence
 ATTEMPT="${ATTEMPT//\[MAIN_REPO_ROOT\]/$WT}"
 ATTEMPT="${ATTEMPT//\[PR_NUMBER\]/$PR}"
+ATTEMPT="${ATTEMPT//\[MERGE_REPO_HOST\]/github.test}"
+ATTEMPT="${ATTEMPT//\[MERGE_REPO_SLUG\]/o/r}"
 ATTEMPT="${ATTEMPT//\[PREPARED_HEAD\]/$HEAD_SHA}"
 rc=0
 run_in "$WT" "$ATTEMPT" > /dev/null 2> "$TMP_ROOT/merge.err" || rc=$?
@@ -163,13 +275,13 @@ assert_eq "$rc $(grep -c -x -F -e "$CLOSED_LINE" "$TMP_ROOT/merge.err" || true)"
   'the exact-head merge exits 1 with the line merge-attempt.md routes to the closed route'
 
 echo '=== the closed route pushes the branch before it records the stop ==='
-HOOK="$(git -C "$WT" remote get-url origin)/hooks/pre-receive"
+HOOK="$TMP_ROOT/lane/origin.git/hooks/pre-receive"
 printf '#!/bin/sh\nexit 1\n' > "$HOOK"
 chmod +x "$HOOK"
 rc=0
 closed_route "$WT" > "$TMP_ROOT/refused.out" 2>&1 || rc=$?
-assert_eq "$([[ $rc -ne 0 ]] && echo refused) $(origin_tip "$WT") $(state_of "$WT" /post_pr_stop)" \
-  "refused $PR_HEAD null" 'while origin refuses the push the route records no stop'
+assert_eq "$([[ $rc -ne 0 ]] && echo refused) $(origin_tip "$WT") $(state_of "$WT" /post_pr_stop | jq -r .name)" \
+  "refused $PR_HEAD preserved-stop" 'while origin refuses the push the preceding stop stays intact'
 rm -f -- "${HOOK:?}"
 rc=0
 closed_route "$WT" > "$TMP_ROOT/route.out" 2>&1 || rc=$?
@@ -179,7 +291,7 @@ assert_eq "$(state_of "$WT" /post_pr_stop | jq -r '.name, .gate' | paste -sd ' '
   'pr-closed-unmerged merge' 'after the push the route records the closed stop'
 
 echo '=== PR-number workflows read lowercase GitHub issue keys ==='
-for workflow in submit-pr ci-fix review-pr; do
+for workflow in submit-pr review-pr; do
   lookup="$(fence "$REPO_ROOT/skills/orch/workflows/$workflow.md" 'pr-issue [PR_NUMBER] --format=text')" \
     || fixture_failed "$workflow-lookup-fence"
   lookup="${lookup//\[PR_NUMBER\]/$PR}"
@@ -187,6 +299,10 @@ for workflow in submit-pr ci-fix review-pr; do
   OUT="$(GH_ISSUE_PATTERN='issue-[0-9]+' run_in "$WT" "$lookup")" || rc=$?
   assert_eq "$rc $OUT" '0 issue-1' "$workflow lookup succeeds with the lowercase GitHub key"
 done
+
+lookup="$(fence "$CI_DOC" 'pr-issue --branch-name')" || fixture_failed ci-lookup-fence
+OUT="$(PR_BRANCH=issue-1 GH_ISSUE_PATTERN='issue-[0-9]+' run_in "$WT" "$lookup")" || fixture_failed ci-lookup
+assert_eq "$OUT" 'issue-1' 'standalone CI extracts the issue from the bound branch'
 
 echo
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
