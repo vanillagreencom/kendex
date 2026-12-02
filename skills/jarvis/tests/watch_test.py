@@ -129,6 +129,19 @@ class Producer(unittest.TestCase):
     def watch(self):
         return self.module.Watch(self.home, BASH, self.settings)
 
+    def watch_line(self, stream, observed, prefix, unexpected=None):
+        end = monotonic() + 12
+        while select.select([stream], [], [], max(0, end - monotonic()))[0]:
+            if monotonic() >= end:
+                break
+            line = stream.readline().decode().strip()
+            self.assertTrue(line, observed)
+            observed.append(line)
+            self.assertNotEqual(line, unexpected, observed)
+            if line.startswith(prefix):
+                return line[len(prefix):]
+        self.fail(f"timed out waiting for {prefix!r}: {observed}")
+
     def acquire_all(self, watch, now):
         return [row for target in watch.destinations for row in watch.acquire(now, target.key)]
 
@@ -1017,17 +1030,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                     observed = []
 
                     def wait_for(prefix, *, stream=child.stderr, unexpected=None):
-                        end = monotonic() + 12
-                        while select.select([stream], [], [], max(0, end - monotonic()))[0]:
-                            if monotonic() >= end:
-                                break
-                            line = stream.readline().decode().strip()
-                            self.assertTrue(line, observed)
-                            observed.append(line)
-                            self.assertNotEqual(line, unexpected, observed)
-                            if line.startswith(prefix):
-                                return line[len(prefix):]
-                        self.fail(f"timed out waiting for {prefix!r}: {observed}")
+                        return self.watch_line(stream, observed, prefix, unexpected)
 
                     try:
                         old_pass = wait_for("pass-before ")
@@ -1096,6 +1099,94 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                             pass
                         child.communicate(timeout=10)
 
+    def test_watch_settings_follow_complete_helper_revision(self):
+        source = self.scripts / "lib/watch.py"
+        helper = self.scripts / "lib/jarvis-env.sh"
+        original = helper.read_text()
+        default = '${JARVIS_WAKE_SETTLE_SECS:-15}'
+        self.assertEqual(original.count(default), 1)
+        updated = original.replace(default, '${JARVIS_WAKE_SETTLE_SECS:-31}')
+        program = source.read_text()
+        read_config = '    return json.loads(checked([bash, LIB / "jarvis-env.sh", "config", root], env=env))'
+        self.assertEqual(program.count(read_config), 1)
+        program = program.replace(read_config, '''    def gate(stage):
+        if __name__ == "__main__":
+            marker = Path(os.environ["SETTINGS_GATE"] + "." + stage)
+            if marker.exists():
+                marker.unlink()
+                print("settings-" + stage, file=sys.stderr, flush=True)
+                sys.stdin.readline()
+    gate("before")
+    settings = json.loads(checked([bash, LIB / "jarvis-env.sh", "config", root], env=env))
+    gate("after")
+    return settings''')
+        poll = re.search(r"(?m)^( +)pending = watch\._poll\(passes, pending, int\(time.time\(\)\)\)", program)
+        self.assertIsNotNone(poll)
+        probe = poll[1] + '''print("settings-pass", settings["JARVIS_WAKE_SETTLE_SECS"], os.getpid(),
+                              file=sys.stderr, flush=True)
+''' + poll[1] + 'sys.stdin.readline()\n'
+        source.write_text(program[:poll.start()] + probe + program[poll.start():])
+        self.executable("ssh", "#!/bin/sh\nexit 255\n")
+        self.executable("systemd-notify", "#!/bin/sh\nexit 0\n")
+
+        def publish(text):
+            staged = helper.with_suffix(".installing")
+            staged.write_text(text)
+            staged.replace(helper)
+
+        for service, startup in ((False, True), (True, True), (False, False), (True, False)):
+            with self.subTest(service=service, startup=startup):
+                publish(original)
+                case = self.root / f"settings-{service}-{startup}"
+                case.mkdir()
+                gate = case / "gate"
+                if startup:
+                    gate.with_suffix(".after").touch()
+                env = dict(self.env, JARVIS_LOG_DIR=str(case / "log"), SETTINGS_GATE=str(gate))
+                env.update({f"XDG_{kind}_HOME": str(case / kind.lower()) for kind in ("CONFIG", "DATA", "STATE", "CACHE")})
+                command = [BASH, self.scripts / "watch-loop", "--home", "."]
+                if service:
+                    command.append("--satellite")
+                    env.update(JARVIS_MAIN_HOST="main.example:/isolated-home", NOTIFY_SOCKET=str(case / "notify.sock"))
+                with subprocess.Popen(command, cwd=self.home, env=env, stdin=subprocess.PIPE,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                      bufsize=0, start_new_session=True) as child:
+                    observed = []
+
+                    def read(prefix):
+                        return self.watch_line(child.stderr, observed, prefix)
+
+                    try:
+                        if startup:
+                            read("settings-after")
+                            publish(updated)
+                            child.stdin.write(b"\n")
+                            settle, _ = read("settings-pass ").split()
+                            self.assertEqual(settle, "31")
+                        else:
+                            settle, pid = read("settings-pass ").split()
+                            self.assertEqual(settle, "15")
+                            gate.with_suffix(".before").touch()
+                            publish(updated)
+                            child.stdin.write(b"\n")
+                            read("settings-before")
+                            publish("")
+                            child.stdin.write(b"\n")
+                            self.assertEqual(read("settings-pass "), f"15 {pid}")
+                            publish("#!/bin/sh\nprintf 'invalid-json\\n'\n")
+                            child.stdin.write(b"\n")
+                            self.assertEqual(read("settings-pass "), f"15 {pid}")
+                            publish(updated)
+                            child.stdin.write(b"\n")
+                            read("EVENT watch-replaced ")
+                            self.assertEqual(read("settings-pass "), f"31 {pid}")
+                    finally:
+                        try:
+                            os.killpg(child.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        child.communicate(timeout=10)
+
     def test_replacement_waits_for_controller_fallback_receipt(self):
         at = 1800000000
         ended = {"state": "stopped", "reason": "ended", "harness": "claude", "account": "/accounts/a",
@@ -1103,28 +1194,66 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         refused = dict(ended, state="blocked", reason="sign-in-required")
         successor = dict(ended, state="running", reason="new-requested", account="/accounts/b",
                          controller={**ended["controller"], "session_id": "s2"})
-        with patch.dict(os.environ, self.env, clear=True):
-            watch = self.watch()
-            watch.accept_exited(ended, at)
-            self.append(watch, "EVENT fixture\na batch due while the fallback is held\n")
-            watch.batch(at)
-            resume, succeed = Future(), Future()
-            resume.set_result(refused)
-            watch.exited_pending = ("restart", resume)
-            passes = Mock()
-            passes.submit.return_value = succeed
+        watch = self.watch()
+        watch.accept_exited(ended, at)
+        self.append(watch, "EVENT fixture\na batch due while the fallback is held\n")
+        watch.batch(at)
+        resume, succeed = Future(), Future()
+        resume.set_result(refused)
+        watch.exited_pending = ("restart", resume)
+        clock = Mock(spec=time)
+        clocks = iter((at + 30, at + 400, at + 401, at + 402, at + 403))
+        clock.time.return_value = at + 1
+        clock.monotonic.return_value = at
+        completion = at + 400
+        attempts = []
 
-            with patch.object(watch, "session", return_value=successor):
-                watch._poll(passes, None, at + 1, closing=True)
-            passes.submit.assert_called_once_with(watch.restart, watch.state["exited"])
-            self.assertTrue(watch.recovery_pending())
-            watch._poll(passes, None, at + 30, closing=True)
-            self.assertTrue(any("a batch due while the fallback is held" in entry["text"] for entry in self.inbox()))
-            succeed.set_result(successor)
-            completion = at + 400
-            watch._poll(passes, None, completion, closing=True)
-            self.assertFalse(watch.recovery_pending())
+        class ExecObserved(Exception):
+            pass
+
+        def request(_, work, *args, **kwargs):
+            if work == watch.restart:
+                self.assertEqual(args[0]["route"], "succeed")
+                return succeed
+            return Future()
+
+        def advance(_):
+            clock.monotonic.return_value += 1
+            clock.time.return_value = next(clocks, None)
+            self.assertIsNotNone(clock.time.return_value, "the watch did not retry the transient exec failure")
+            if clock.time.return_value == completion:
+                self.assertEqual(attempts, [])
+                self.assertTrue(any("a batch due while the fallback is held" in entry["text"] for entry in self.inbox()))
+                succeed.set_result(successor)
+
+        def execve(_, command, env):
+            self.assertTrue(succeed.done(), "the watch replaced itself before the controller receipt")
             self.assertEqual(watch.state["exited"]["ran_at"], completion)
+            attempts.append(clock.monotonic.return_value)
+            if len(attempts) == 1:
+                raise OSError(errno.EMFILE, "replacement descriptor limit")
+            raise ExecObserved
+
+        def install_candidate(*args):
+            source = self.scripts / "lib/watch.py"
+            source.write_text("# installed update\n" + source.read_text())
+            return watch
+
+        clock.sleep.side_effect = advance
+        args = ["watch.py", "loop", "--home", str(self.home), "--bash", BASH]
+        cwd = Path.cwd()
+        try:
+            with patch.dict(os.environ, dict(self.env, **self.settings), clear=True), patch.object(sys, "argv", args), \
+                    patch.object(self.module, "time", clock), patch.object(self.module, "Watch", side_effect=install_candidate), \
+                    patch.object(watch, "_poll", wraps=watch._poll) as poll, \
+                    patch.object(self.module.WatchPasses, "submit", autospec=True, side_effect=request), \
+                    patch.object(os, "execve", side_effect=execve), self.assertRaises(ExecObserved):
+                self.module.main()
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(any(not call.kwargs.get("closing") for call in poll.call_args_list))
+        with patch.dict(os.environ, self.env, clear=True):
             successor_exit = dict(successor, state="stopped", reason="ended")
             self.assertIsNone(watch.accept_exited(successor_exit, completion + 1))
 

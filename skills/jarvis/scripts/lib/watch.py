@@ -28,6 +28,7 @@ WATCH_EXEC = "_JARVIS_WATCH_EXEC"
 # Package refresh writes each file from its beginning. A matching footer
 # requires the whole executable and the handoff format it knows to open.
 WATCH_HANDOFF = b"# jarvis-watch-handoff-v1"
+WATCH_RETRY_SECS = 2
 # Other package helpers run as fresh commands on each use. The config read
 # supplies settings held for the life of this interpreter.
 WATCH_SOURCES = (LIB / "watch.py", WATCH_LAUNCHER, LIB / "jarvis-env.sh")
@@ -724,25 +725,42 @@ class WatchHandoffUnavailable(RuntimeError):
     """The installed executable bytes do not support the held watch's handoff."""
 
 
-def replacement_code(key, config_key, stamps, args, home, settings):
-    sources = watch_sources()
-    candidate = watch_key(sources)
-    if candidate == key:
-        return None
-    source, launcher, config_source = sources
-    if not all(content.rstrip().endswith(b"\n" + WATCH_HANDOFF) for content in (source, launcher)):
-        raise WatchHandoffUnavailable("installed code cannot inherit this watch")
-    if not config_source:
-        raise RuntimeError("watch files are being installed")
-    # Use the interpreter's own parser, including on Python 3.8.
-    compile(source, str(WATCH_SOURCES[0]), "exec")
-    new_config_key = hashlib.sha256(config_source).hexdigest()
-    if new_config_key != config_key:
-        settings = config(args.bash, home)
-        validate_watch_settings(settings, home, args.satellite)
-    if watch_stamps() != stamps:
-        raise RuntimeError("watch files are being installed")
-    return WatchCode(candidate, launcher, source, new_config_key, settings)
+def read_watch_code(stamps, args, home, *, active=None, loaded_source=None):
+    try:
+        sources = watch_sources(loaded_source)
+        key = watch_key(sources)
+        source, launcher, helper = sources
+        if active is not None:
+            if key == active.key:
+                return None
+            if not all(content.rstrip().endswith(b"\n" + WATCH_HANDOFF) for content in (source, launcher)):
+                raise WatchHandoffUnavailable("installed code cannot inherit this watch")
+            # Use the interpreter's own parser, including on Python 3.8.
+            compile(source, str(WATCH_SOURCES[0]), "exec")
+        if not helper:
+            raise RuntimeError("watch settings helper is empty")
+        config_key = hashlib.sha256(helper).hexdigest()
+        if active is not None and config_key == active.config_key:
+            settings = active.settings
+        else:
+            settings = config(args.bash, home)
+            validate_watch_settings(settings, home, args.satellite)
+        return WatchCode(key, launcher, source, config_key, settings)
+    finally:
+        # Bash opens the helper at its installed path so its relative imports
+        # work. A package rewrite across that read cannot supply this key.
+        if watch_stamps() != stamps:
+            raise RuntimeError("watch files changed while reading installed code")
+
+
+def start_watch_code(args, home, loaded_source):
+    for attempt in range(3):
+        try:
+            return read_watch_code(watch_stamps(), args, home, loaded_source=loaded_source)
+        except (OSError, ValueError, RuntimeError, DestinationRefusal):
+            if attempt == 2:
+                raise
+            time.sleep(0.25)
 
 
 class WatchPasses(ThreadPoolExecutor):
@@ -2755,9 +2773,15 @@ def install(bash, home, settings, print_only):
 
 
 def validate_watch_settings(settings, home, satellite, installing=False):
+    required = ("JARVIS_MAIN_HOST",) if installing else (
+        "JARVIS_MAIN_HOST", "JARVIS_CONTROL_HOST", "JARVIS_LOG_DIR", "JARVIS_WAKE_SETTLE_SECS", "JARVIS_VOICE_REMIND_SECS")
+    if (not isinstance(settings, dict) or not all(isinstance(value, str) for value in settings.values())
+            or not all(field in settings for field in required)):
+        raise ValueError("watch settings helper did not return the required string settings")
     if (installing or satellite) and role(settings).kind != "satellite":
         raise Failure("watch-loop", "refusal", "satellite-required", str(home))
     if not installing:
+        destinations(settings)
         for field, cause in (("JARVIS_WAKE_SETTLE_SECS", "settle-invalid"),
                              ("JARVIS_VOICE_REMIND_SECS", "voice-remind-invalid")):
             if not re.fullmatch(r"0|[1-9][0-9]*", settings[field]):
@@ -2811,10 +2835,19 @@ def main():
                 print(mail_pass(args.bash, home, args.side, cursor, marks=marks), end="")
     else:
         inherited = resume["lock"] if resume is not None else None
-        settings = resume["settings"] if resume is not None else config(args.bash, home)
-        validate_watch_settings(settings, home, args.satellite, args.mode == "install")
         if args.mode == "install":
+            settings = config(args.bash, home)
+            validate_watch_settings(settings, home, args.satellite, installing=True)
             return install(args.bash, home, settings, args.print)
+        if resume is not None:
+            active = WatchCode(resume["key"], None, None, resume["config_key"], resume["settings"])
+            settings = active.settings
+        elif initial_passes is not None:
+            settings = config(args.bash, home)
+            validate_watch_settings(settings, home, args.satellite)
+        else:
+            active = start_watch_code(args, home, globals().get("_WATCH_SOURCE"))
+            settings = active.settings
         os.chdir(home)
         # A second launch can reach the same log through a repeated session
         # start. Hold the OS lock for this loop's whole lifetime.
@@ -2829,13 +2862,10 @@ def main():
             watch = Watch(home, args.bash, settings, initial_passes)
             if initial_passes is not None:
                 return
+            key = active.key
             if resume is not None:
-                key, config_key = resume["key"], resume["config_key"]
                 print(event("watch-replaced", **{"from": resume["previous"], "to": key}),
                       end="", file=sys.stderr, flush=True)
-            else:
-                sources = watch_sources(globals().get("_WATCH_SOURCE"))
-                key, config_key = watch_key(sources), hashlib.sha256(sources[-1]).hexdigest()
             if inherited is None and args.satellite and "NOTIFY_SOCKET" in os.environ:
                 checked(["systemd-notify", "--ready"], operation="watch-ready")
             # Slow SSH and mailbox reads cannot extend an already-started
@@ -2844,18 +2874,22 @@ def main():
                 pending = None
                 stamps = None
                 candidate = None
+                retry_at = None
                 while True:
                     watch.forward_inherited = passes.reap()
                     try:
                         installed = watch_stamps()
+                        now = time.monotonic()
                         if installed != stamps:
-                            candidate = replacement_code(key, config_key, installed, args, home, settings)
                             stamps = installed
-                        watch.outcomes.pop("watch-code", None)
-                    except (OSError, RuntimeError, SyntaxError) as error:
+                            candidate, retry_at = None, now
+                        if retry_at is not None and now >= retry_at:
+                            candidate = read_watch_code(stamps, args, home, active=active)
+                            retry_at = None
+                            watch.outcomes.pop("watch-code", None)
+                    except (OSError, ValueError, RuntimeError, SyntaxError, DestinationRefusal) as error:
                         candidate = None
-                        if isinstance(error, WatchHandoffUnavailable):
-                            stamps = installed
+                        retry_at = None if isinstance(error, WatchHandoffUnavailable) else time.monotonic() + WATCH_RETRY_SECS
                         watch.reported("watch-code", str(error), "watch-code-unread cause=" + str(error))
                     if candidate is None:
                         pending = watch._poll(passes, pending, int(time.time()))
@@ -2867,6 +2901,7 @@ def main():
                             except OSError as error:
                                 watch.reported("watch-replace", str(error), "watch-replace-failed cause=" + str(error))
                                 candidate = None
+                                retry_at = time.monotonic() + WATCH_RETRY_SECS
                     delay = 1
                     if candidate is None and pending is None:
                         delay = min(delay, max(0, watch.next_local_mail - time.monotonic()))

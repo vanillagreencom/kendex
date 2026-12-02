@@ -120,7 +120,7 @@ Run `kendex refresh` in your Jarvis home. With a satellite, update Jarvis main f
 
 `kendex refresh` updates package files on disk and restarts no unit. It preserves your instructions, own skills, memory and handoffs. Opening the home in VGS only checks the installed package and starting files. VGS Setup offers an explicit **Update** action when a package update is available there.
 
-After a watch loop starts once with automatic replacement, it loads later watch updates on the next pass and keeps its event log and batch state. The loop records `EVENT watch-replaced` with the old and new code keys.
+After a watch loop starts once with automatic replacement, it checks for compatible updates at the start of each pass. It switches after any in-flight controller recovery finishes and keeps its event log and batch state. The loop records `EVENT watch-replaced` with the old and new code keys.
 
 The first refresh that installs automatic replacement requires one start with the new code. If an older loop is still running, use `systemctl --user restart jarvis-watch.service` for the satellite service or follow [Control-host events](workflows/session.md#control-host-events) to stop and start a session-owned watch.
 
