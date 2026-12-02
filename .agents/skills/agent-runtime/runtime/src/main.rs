@@ -2131,7 +2131,7 @@ fn callers_pane(pane: &host::Pane) -> bool {
 }
 
 fn copilot_context_words(home: PathBuf, model: String) -> Result<Value> {
-    let intent = LaunchIntent {
+    let mut intent = LaunchIntent {
         harness: Harness::Copilot,
         home: Some(home),
         account: None,
@@ -2157,8 +2157,8 @@ fn copilot_context_words(home: PathBuf, model: String) -> Result<Value> {
         claude_sign_in: None,
         context_tier: launch::ContextTier::Native,
     };
-    let tier = launch::copilot_context_tier(&intent)?;
-    let words = tier.copilot_words().map_err(|cause| {
+    launch::build_local(&mut intent)?;
+    let words = intent.context_tier.copilot_words().map_err(|cause| {
         Error::refused(launch::COPILOT_MODEL_LIST_UNAVAILABLE, &[("cause", cause)])
     })?;
     Ok(serde_json::json!({ "words": words }))

@@ -686,7 +686,7 @@ pub fn copilot_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
 /// ssh. The tier is [`ContextTier::of_copilot_list`]; a launch on another
 /// harness or naming no model takes [`ContextTier::Native`] with no read.
 /// Refuses what the build refuses.
-pub fn copilot_context_tier(intent: &LaunchIntent) -> Result<ContextTier> {
+fn copilot_context_tier(intent: &LaunchIntent) -> Result<ContextTier> {
     let model = match (intent.harness, intent.model.as_deref()) {
         (Harness::Copilot, Some(model)) if !model.is_empty() => model,
         (Harness::Copilot | Harness::Claude | Harness::Codex | Harness::Pi, _) => {
