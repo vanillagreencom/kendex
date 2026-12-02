@@ -22,10 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use orch_runtime::watch::{
-    Baseline, Change, Paths,
-    security::{BOT_FIX_ROW, UNREAD_ROW},
-};
+use orch_runtime::watch::{Baseline, Change, Paths, security::BOT_FIX_ROW};
 use serde_json::{Value, json};
 use support::*;
 use tempfile::TempDir;
@@ -1760,30 +1757,31 @@ fn an_unowned_open_pull_request_holds_paths_against_a_first_launch() {
 
 #[test]
 fn a_recorded_security_fix_admits_only_its_own_dependabot_pull() {
-    // The GitHub duty records the open alert numbers for each linked PR.
-    // The overseer records the corresponding verdicts in its fleet ledger.
+    use std::os::unix::fs::PermissionsExt;
+
     const FIX: &str = "KEN-N";
-    const PR: &str = "o/r#8";
-    const ALERTS: &str = "234,235";
+    const ALERTS: &[u64] = &[234, 235];
     let rows = [
-        ("no link", "o/r#9", ALERTS, "o/r", FIX, true, "#8"),
-        ("no open alerts", PR, "none", "o/r", FIX, true, "#8"),
-        ("another repo", PR, ALERTS, "x/y", FIX, true, "#8"),
-        ("split group", PR, ALERTS, "o/r", "KEN-X", true, "#8"),
-        ("unfiled alert", PR, "234,235,236", "o/r", FIX, true, "#8"),
-        ("human with bot branch", PR, ALERTS, "o/r", FIX, false, "#8"),
-        ("unread links", PR, ALERTS, "o/r", FIX, true, "#8"),
-        ("second pull overlaps", PR, ALERTS, "o/r", FIX, true, "#9"),
-        ("live lane overlaps", PR, ALERTS, "o/r", FIX, true, "KEN-H"),
+        ("no link", 9, ALERTS, "o/r", FIX, true, "#8"),
+        ("no open alerts", 8, &[][..], "o/r", FIX, true, "#8"),
+        ("another repo", 8, ALERTS, "x/y", FIX, true, "#8"),
+        ("split group", 8, ALERTS, "o/r", "KEN-X", true, "#8"),
         (
-            "group filed to candidate",
-            "O/R#8",
-            ALERTS,
-            "O/R",
+            "unfiled alert",
+            8,
+            &[234, 235, 236][..],
+            "o/r",
             FIX,
             true,
-            "",
+            "#8",
         ),
+        ("human with bot branch", 8, ALERTS, "o/r", FIX, false, "#8"),
+        ("unread alerts", 8, ALERTS, "o/r", FIX, true, "#8"),
+        ("unread links", 8, ALERTS, "o/r", FIX, true, "#8"),
+        ("disabled security", 8, ALERTS, "o/r", FIX, true, "#8"),
+        ("second pull overlaps", 8, ALERTS, "o/r", FIX, true, "#9"),
+        ("live lane overlaps", 8, ALERTS, "o/r", FIX, true, "KEN-H"),
+        ("group filed to candidate", 8, ALERTS, "O/R", FIX, true, ""),
     ];
     let harness = Owned::sleep();
     let mut fleet = Fleet::new();
@@ -1792,23 +1790,25 @@ fn a_recorded_security_fix_admits_only_its_own_dependabot_pull() {
     let mut request = launch(FIX, &fleet.checkout("n", None));
     request["repo"] = json!("o/r");
     let neutral = fleet.fleet();
+    let credential_dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(fleet.dir.path())
+        .unwrap();
+    let token = credential_dir.path().join("security-token");
+    std::fs::write(&token, "fixture-overseer\n").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut baseline = Baseline::default();
+    // The watch can retain a previously usable display row after either
+    // live source fails or the audit is disabled.
+    baseline.apply(Change::Set {
+        kind: BOT_FIX_ROW.to_owned(),
+        identity: "o/r#8".to_owned(),
+        value: "234,235".to_owned(),
+    });
+    baseline
+        .store(&Paths::of(&fleet.fleet_path()).unwrap().baseline)
+        .unwrap();
     for (name, link, alerts, repo, item, bot, expected_holder) in rows {
-        let mut baseline = Baseline::default();
-        baseline.apply(Change::Set {
-            kind: BOT_FIX_ROW.to_owned(),
-            identity: link.to_owned(),
-            value: alerts.to_owned(),
-        });
-        if name == "unread links" {
-            baseline.apply(Change::Set {
-                kind: UNREAD_ROW.to_owned(),
-                identity: "o/r/dependabot-prs".to_owned(),
-                value: "permission".to_owned(),
-            });
-        }
-        baseline
-            .store(&Paths::of(&fleet.fleet_path()).unwrap().baseline)
-            .unwrap();
         let mut record = neutral.clone();
         record["alerts_triaged"] = Value::Array(
             [(234, FIX), (235, item)]
@@ -1839,6 +1839,33 @@ fn a_recorded_security_fix_admits_only_its_own_dependabot_pull() {
         } else {
             json!({"login": "contributor", "type": "User"})
         };
+        let alert_list = alerts.iter().map(|number| json!({
+            "number": number, "html_url": format!("https://github.com/o/r/security/dependabot/{number}"),
+            "dependency": {"package": {"name": "fixture"}, "manifest_path": "package-lock.json"},
+            "security_advisory": {"ghsa_id": "GHSA-aaaa-bbbb-cccc", "severity": "high"},
+        })).collect::<Vec<_>>();
+        let nodes = alerts
+            .iter()
+            .map(|number| {
+                json!({
+                    "number": number, "state": "OPEN",
+                    "dependabotUpdate": {"pullRequest": {"number": link, "state": "OPEN"}},
+                })
+            })
+            .collect::<Vec<_>>();
+        let unavailable = json!({"exit": 1, "stderr": "gh: HTTP 502"});
+        gh["repos/o/r/dependabot/alerts?state=open&per_page=100"] = if name == "unread alerts" {
+            unavailable.clone()
+        } else {
+            json!({"body": alert_list})
+        };
+        gh["graphql owner=o name=r"] = if name == "unread links" {
+            unavailable
+        } else {
+            json!({"body": {"data": {"repository": {"vulnerabilityAlerts": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": nodes
+            }}}}})
+        };
         fleet.gh_api(&gh);
         if name == "live lane overlaps" {
             let mut lane = holder(
@@ -1852,7 +1879,20 @@ fn a_recorded_security_fix_admits_only_its_own_dependabot_pull() {
             fleet.review("KEN-H");
         }
         let before = std::fs::read(fleet.fleet_path()).unwrap();
-        let out = fleet.op(&request);
+        let out = fleet.op_with(
+            &request,
+            &[
+                ("ORCH_SECURITY_ALERT_TOKEN_FILE", token.to_str().unwrap()),
+                (
+                    "ORCH_SECURITY_ALERTS",
+                    if name == "disabled security" {
+                        "off"
+                    } else {
+                        "on"
+                    },
+                ),
+            ],
+        );
         if expected_holder.is_empty() {
             assert_eq!(reply(&out)["ok"], true, "{name}: {}", stderr(&out));
             assert_eq!(fleet.lane(FIX)["touched"], json!(["package-lock.json"]));

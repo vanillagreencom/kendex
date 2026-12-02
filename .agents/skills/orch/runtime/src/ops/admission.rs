@@ -93,7 +93,7 @@ use crate::settings::{Delivery, Settings};
 use crate::state::{self, Carried, Lane, LaneMembers, LaneStatus, NarrowedPaths, StageKind};
 use crate::verify::wire::{Nullable, Pull, PullFile};
 use crate::verify::{Answer, Gh};
-use crate::watch::{Baseline, Paths, security};
+use crate::watch::security;
 use agent_runtime::journal::{Env, intents};
 
 /// The item as its tracker reports it: the body the Location paths are
@@ -233,7 +233,7 @@ pub(crate) struct HeartbeatReads {
     asks: Cache<(), Vec<crate::mailbox::Envelope>>,
     items: Cache<TrackerItemKey, TrackerItem>,
     branches: Cache<HostedBranchKey, BranchChange, BranchUnread>,
-    security_baseline: Cache<(), Baseline>,
+    security_fixes: Cache<String, security::LiveFixes, &'static str>,
 }
 
 impl HeartbeatReads {
@@ -2114,7 +2114,7 @@ pub(super) fn judge(
                     .filter(|lane| lane.status != LaneStatus::Done && same_repo(lane, a.repo))
                     .map(|lane| Ok((lane, holder_branch(path, &lane.item)?)))
                     .collect::<Result<Vec<_>>>()?;
-                let mut baseline = None;
+                let mut owned_fixes = None;
                 for pull in pulls {
                     if own_branch.as_deref() == Some(pull.branch.as_str())
                         || pull.branch.eq_ignore_ascii_case(a.item)
@@ -2126,29 +2126,41 @@ pub(super) fn judge(
                     {
                         continue;
                     }
-                    if pull.dependabot && !a.alert_verdicts.is_empty() {
-                        let observation = baseline.get_or_insert_with(|| {
-                            observe(
-                                a.heartbeat.map(|pass| &pass.security_baseline),
-                                || (),
-                                || {
-                                    Paths::of(path)
-                                        .and_then(|paths| Baseline::load(&paths.baseline))
-                                        .map_err(|error| error.to_string())
-                                },
-                            )
-                        });
-                        if let Ok(baseline) = observation
-                            && security::owns_fix(
-                                baseline,
-                                a.alert_verdicts,
-                                repo,
-                                pull.number,
-                                a.item,
-                            )
-                        {
-                            continue;
-                        }
+                    if pull.dependabot
+                        && !a.alert_verdicts.is_empty()
+                        && owned_fixes
+                            .get_or_insert_with(|| {
+                                let filed = security::filed_dependabot_alerts(
+                                    a.alert_verdicts,
+                                    repo,
+                                    a.item,
+                                );
+                                if filed.is_empty() {
+                                    return BTreeSet::new();
+                                }
+                                observe(
+                                    a.heartbeat.map(|pass| &pass.security_fixes),
+                                    || repo.to_ascii_lowercase(),
+                                    || {
+                                        let settings =
+                                            host.accounts.ok_or("settings-unavailable")?;
+                                        let gh = crate::watch::github::handle(&reads.clis.gh);
+                                        security::live_fixes(&gh, settings, repo)
+                                            .ok_or("security-ownership-unavailable")
+                                    },
+                                )
+                                .map(|fixes| {
+                                    fixes
+                                        .iter()
+                                        .filter(|(_, alerts)| alerts.is_subset(&filed))
+                                        .map(|(&pr, _)| pr)
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                            })
+                            .contains(&pull.number)
+                    {
+                        continue;
                     }
                     let files = observe(
                         a.heartbeat.map(|pass| &pass.files),

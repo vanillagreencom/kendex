@@ -4183,6 +4183,126 @@ fn real_launch_refusal(world: &World, item: &str, cap: &str) -> (String, Vec<(St
 }
 
 #[test]
+fn queued_security_fix_requires_current_alert_and_link_reads() {
+    if !isolated_row("queued_security_fix_requires_current_alert_and_link_reads") {
+        return;
+    }
+    let mut world = queued_world();
+    let token = plant_token(&world, "fixture-overseer");
+    let enabled = [
+        ("ORCH_SECURITY_ALERTS", "on"),
+        ("ORCH_SECURITY_ALERT_TOKEN_FILE", token.to_str().unwrap()),
+        ("ORCH_EXTERNAL_TRIAGE", "off"),
+    ];
+    world.write_fleet(&json!({
+        "issue_id": "oversee", "lanes": [], "triaged": [], "fleet_log": [],
+        "launch_queue": ["KEN-Q"], "alerts_triaged": [{
+            "repo": "owner/repo", "kind": "dependabot", "number": 7,
+            "verdict": "filed", "item": "KEN-Q", "reason": "Update the dependency."
+        }],
+    }));
+    let mut pull = merged_pull(8, "dependabot/npm_and_yarn/fixture");
+    pull["state"] = json!("open");
+    pull["merged_at"] = Value::Null;
+    pull["changed_files"] = json!(1);
+    pull["user"] = json!({"login": "dependabot[bot]", "type": "Bot"});
+    world.gh(
+        "repos/owner/repo/pulls?state=open&per_page=100&page=1",
+        json!({"body": [pull.clone()]}),
+    );
+    world.gh("repos/owner/repo/pulls/8", json!({"body": pull}));
+    world.gh(
+        "repos/owner/repo/pulls/8/files?per_page=100&page=1",
+        json!({"body": [{"filename": "src/a.sh"}]}),
+    );
+    let alerts = "repos/owner/repo/dependabot/alerts?state=open&per_page=100";
+    let links = "graphql owner=owner name=repo";
+    let issues = "repos/owner/repo/issues?state=open&per_page=100&page=1";
+    let open_alerts = json!({"body": [{
+        "number": 7, "html_url": "https://github.com/owner/repo/security/dependabot/7",
+        "dependency": {"package": {"name": "fixture"}, "manifest_path": "src/a.sh"},
+        "security_advisory": {"ghsa_id": "GHSA-aaaa-bbbb-cccc", "severity": "high"},
+    }]});
+    let linked = json!({"body": {"data": {"repository": {"vulnerabilityAlerts": {
+        "pageInfo": {"hasNextPage": false, "endCursor": null},
+        "nodes": [{"number": 7, "state": "OPEN", "dependabotUpdate": {"pullRequest": {"number": 8, "state": "OPEN"}}}],
+    }}}}});
+    world.gh(alerts, open_alerts.clone());
+    world.gh(links, linked.clone());
+    world.gh(
+        "repos/owner/repo/code-scanning/alerts?state=open&per_page=100",
+        json!({"body": []}),
+    );
+    world.gh(
+        "repos/owner/repo/secret-scanning/alerts?state=open&hide_secret=true&per_page=100",
+        json!({"body": []}),
+    );
+    let mut github = github::body(world.github_context(
+        world.settings(&enabled),
+        None,
+        &["owner/repo"],
+        Shared::default(),
+    ));
+    let mut baseline = Baseline::default();
+    let clock = FakeClock::new();
+    let mut wall = SINCE_EPOCH + 1000;
+    pass_as(Duty::GitHub, &mut github, &mut baseline, &clock, wall).unwrap();
+    assert_eq!(baseline.get("bot-fix", "owner/repo#8"), Some("7"));
+    baseline
+        .store(&Paths::of(&world.fleet_path()).unwrap().baseline)
+        .unwrap();
+    let mut heartbeat = queue_heartbeat(&world, &enabled);
+    assert_eq!(
+        queue_lines(&world, &mut heartbeat, &mut baseline, &clock, wall),
+        ["launch-queue KEN-Q verdict=ready"]
+    );
+
+    let unavailable = json!({"exit": 1, "stderr": "gh: HTTP 502"});
+    let overlap = "launch-queue KEN-Q verdict=launch-overlap file=src/a.sh holder=#8";
+    world.gh(issues, unavailable.clone());
+    for (source, healthy) in [(alerts, open_alerts), (links, linked)] {
+        wall += 240;
+        world.gh(source, unavailable.clone());
+        let prior = baseline.clone();
+        let call_start = world.gh_calls().len();
+        assert!(
+            pass_as(Duty::GitHub, &mut github, &mut baseline, &clock, wall).is_err(),
+            "{source}: the later issues read aborts the GitHub duty"
+        );
+        let calls = world.gh_calls();
+        let calls = &calls[call_start..];
+        let failed_source = if source == alerts {
+            alerts
+        } else {
+            "vulnerabilityAlerts"
+        };
+        let security_read = calls
+            .iter()
+            .position(|call| call.contains(failed_source))
+            .unwrap();
+        let issue_read = calls.iter().position(|call| call.contains(issues)).unwrap();
+        assert!(security_read < issue_read, "{source}: {calls:?}");
+        assert_eq!(
+            baseline, prior,
+            "{source}: no unread marker reached the baseline"
+        );
+        assert_eq!(
+            queue_lines(&world, &mut heartbeat, &mut baseline, &clock, wall),
+            [overlap],
+            "{source}",
+        );
+        world.gh(source, healthy);
+    }
+    let mut disabled = enabled;
+    disabled[0].1 = "off";
+    let mut heartbeat = queue_heartbeat(&world, &disabled);
+    assert_eq!(
+        queue_lines(&world, &mut heartbeat, &mut baseline, &clock, wall + 240),
+        [overlap]
+    );
+}
+
+#[test]
 fn queue_reranking_keeps_enqueue_order_until_an_item_leaves() {
     if !isolated_row("queue_reranking_keeps_enqueue_order_until_an_item_leaves") {
         return;
