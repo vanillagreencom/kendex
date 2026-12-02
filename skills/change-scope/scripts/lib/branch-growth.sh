@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 BRANCH_GROWTH_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BRANCH_GROWTH_ERROR=""
+BRANCH_GROWTH_MISSING=""
 branch_growth_fail() {
   BRANCH_GROWTH_ERROR="$1"
   return 1
@@ -72,6 +73,7 @@ branch_growth_base_ref() {
 branch_size_numstat() {
   local worktree="$1" base_resolver="$2" commit="$3" out_name="$4" base_override="${5:-}"
   local base_ref measured_numstat probe
+  BRANCH_GROWTH_MISSING=""
   if [[ -z "$base_override" ]]; then
     branch_growth_base_ref "$worktree" "$base_resolver" base_ref || return 1
   elif git -C "$worktree" cat-file -e "${base_override}^{commit}" 2>/dev/null; then
@@ -90,16 +92,15 @@ branch_size_numstat() {
   if ! measured_numstat="$(git -C "$worktree" -c core.quotePath=false diff --numstat --no-ext-diff --find-renames \
     "$BRANCH_GROWTH_BASE_REV" "$BRANCH_GROWTH_HEAD_REV" --)"; then
     probe="$(branch_growth_absent_blobs "$worktree" "$BRANCH_GROWTH_BASE_REV" "$BRANCH_GROWTH_HEAD_REV")"
+    case "$probe" in ' absent='*) BRANCH_GROWTH_MISSING="${probe# absent=}" ;; esac
     branch_growth_fail "git could not compare '$base_ref' with '$commit' in '$worktree'$probe"
     return 1
   fi
   printf -v "$out_name" '%s' "$measured_numstat"
 }
-# Check both sides of the changed paths, including rename candidates, and any
-# policy blobs the caller names from those trees or the trusted base tip. A
-# gitlink names a commit elsewhere. Emit absent IDs in Git's diff order, then
-# the caller's policy order. An unreadable probe claims no missing object.
-branch_growth_absent_blobs() ( # WORKTREE BASE_REV HEAD_REV [BASE_TIP [POLICY_BLOB_IDS]]
+# Check both sides of changed paths, including rename candidates. A gitlink
+# names a commit elsewhere. An unreadable probe claims no missing object.
+branch_growth_absent_blobs() ( # WORKTREE BASE_REV HEAD_REV
   set -o pipefail
   export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
   local raw ids absent
@@ -109,7 +110,7 @@ branch_growth_absent_blobs() ( # WORKTREE BASE_REV HEAD_REV [BASE_TIP [POLICY_BL
   fi
   # Raw lines are `:MODE MODE ID ID STATUS<TAB>PATH`, a zero id for an absent
   # side; each blob once, in the order git lists them.
-  if ! ids="$(BRANCH_GROWTH_POLICY_BLOBS="${5:-}" awk -F '\t' '
+  if ! ids="$(awk -F '\t' '
     $0 == "" { next }
     {
       if (substr($1, 1, 1) != ":" || split(substr($1, 2), f, " ") != 5) exit 3
@@ -117,20 +118,29 @@ branch_growth_absent_blobs() ( # WORKTREE BASE_REV HEAD_REV [BASE_TIP [POLICY_BL
         mode = f[side]; id = f[side + 2]
         if (mode != "160000" && id !~ /^0+$/ && !seen[id]++) print id
       }
-    }
-    END {
-      n = split(ENVIRON["BRANCH_GROWTH_POLICY_BLOBS"], policy, "\n")
-      for (i = 1; i <= n; i++) if (policy[i] != "" && !seen[policy[i]]++) print policy[i]
     }' <<<"$raw")"; then
     printf ' blob-probe=diff-tree-unparsed'
     return 0
   fi
   [ -n "$ids" ] || return 0
+  if ! absent="$(branch_growth_missing_objects "$1" "$ids" "$2" "$3")"; then
+    printf ' blob-probe=object-walk-failed'
+    return 0
+  fi
+  [ -z "$absent" ] || printf ' absent=%s' "$absent"
+)
+
+# Give the missing objects among IDS, or from entire trees if IDS is empty.
+branch_growth_missing_objects() ( # REPO IDS REVS...
+  set -o pipefail
+  export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
+  local repo="$1" ids="$2"
+  shift 2
   # rev-list reports missing objects without reading blob contents even on
   # Git 2.41, where cat-file can abort on a denied promisor fetch. --no-walk
   # visits the supplied trees only, and awk retains only candidate IDs.
-  if ! absent="$(git -C "$1" rev-list --objects --missing=print --no-object-names --no-walk \
-      "$2" "$3" "${4:-$2}" -- 2>/dev/null | BRANCH_GROWTH_PROBED="$ids" awk '
+  git -C "$repo" rev-list --objects --missing=print --no-object-names --no-walk \
+      "$@" -- 2>/dev/null | BRANCH_GROWTH_PROBED="$ids" awk '
     BEGIN {
       count = split(ENVIRON["BRANCH_GROWTH_PROBED"], want, "\n")
       for (i = 1; i <= count; i++) known[want[i]] = 1
@@ -138,6 +148,7 @@ branch_growth_absent_blobs() ( # WORKTREE BASE_REV HEAD_REV [BASE_TIP [POLICY_BL
     {
       id = $0
       missing = sub(/^\?/, "", id)
+      if (!count && missing) { out = out sep id; sep = "," }
       if (id in known) found[id] = missing
     }
     END {
@@ -147,11 +158,7 @@ branch_growth_absent_blobs() ( # WORKTREE BASE_REV HEAD_REV [BASE_TIP [POLICY_BL
         if (found[id]) { out = out sep id; sep = "," }
       }
       if (out != "") print out
-    }')"; then
-    printf ' blob-probe=object-walk-failed'
-    return 0
-  fi
-  [ -z "$absent" ] || printf ' absent=%s' "$absent"
+    }'
 )
 BRANCH_GROWTH_RENDER_ROOTS=""
 BRANCH_GROWTH_RENDER_ROOTS_DEFAULT=".agents .claude .codex .pi"

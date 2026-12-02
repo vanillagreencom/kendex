@@ -6,6 +6,7 @@
 //! Every read answers a closed wire type or a refusal with its cause; a
 //! failed read is never a verdict, a count or an empty requirement.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -221,6 +222,7 @@ pub(crate) struct QuickUnread {
     pub detail: Option<String>,
     /// `None` where the class line names no blob finding.
     pub blobs: Option<Blobs>,
+    pub recoverable: bool,
     pub blob_fetch: Option<String>,
 }
 
@@ -236,6 +238,7 @@ impl From<String> for QuickUnread {
             reason,
             detail: None,
             blobs: None,
+            recoverable: false,
             blob_fetch: None,
         }
     }
@@ -312,9 +315,11 @@ pub(crate) fn quick(
             ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
             // Older Git can still start a promisor fetch with the native fence set.
             ("GIT_ALLOW_PROTOCOL", OsStr::new("")),
+            ("CHANGE_SCOPE_QUICK_PROOF", OsStr::new("1")),
         ],
     };
-    let bound = Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let remaining = || deadline.saturating_duration_since(Instant::now());
     let have_range = || {
         host::run_tagged_alone(
             "verify-review",
@@ -330,17 +335,15 @@ pub(crate) fn quick(
                 "--",
             ],
             place,
-            bound,
+            remaining(),
         )
         .is_ok_and(|out| out.status.success())
     };
-    let mut fetch_deadline = None;
-    let mut fetch = |ids: &[&str]| {
+    let fetch = |ids: &[&str]| {
         // Fetch by object id so a moving pull ref cannot change the range.
         // Keep the checkout, refs and FETCH_HEAD as they stood.
         let auth = git_auth.to_str().ok_or_else(|| "launch".to_owned())?;
-        let deadline = *fetch_deadline.get_or_insert_with(|| Instant::now() + bound);
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = remaining();
         if remaining.is_zero() {
             return Err("deadline".to_owned());
         }
@@ -380,7 +383,14 @@ pub(crate) fn quick(
             },
             remaining,
         )
-        .map_err(|e| e.key().to_owned())?;
+        .map_err(|e| {
+            if host::reached_deadline(&e) {
+                "deadline"
+            } else {
+                e.key()
+            }
+            .to_owned()
+        })?;
         if !fetched.status.success() {
             return Err(fetched
                 .status
@@ -396,6 +406,10 @@ pub(crate) fn quick(
         }
     }
     let classify = || {
+        let remaining = remaining();
+        if remaining.is_zero() {
+            return Err("classifier-deadline".into());
+        }
         let answer = host::run_tagged_alone(
             "verify-review",
             "change-scope",
@@ -412,24 +426,37 @@ pub(crate) fn quick(
                 &repo,
             ],
             place,
-            bound,
+            remaining,
         )
         .map_err(|e| format!("classifier-{}", e.key()))?;
         quick_verdict(&answer, &base.sha)
     };
-    let mut unread = match classify() {
-        Ok(answer) => return Ok(answer),
-        Err(unread) => unread,
-    };
-    let Some(Blobs::Absent(ids)) = &unread.blobs else {
-        return Err(unread);
-    };
-    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
-    match fetch(&ids) {
-        Ok(()) => classify(),
-        Err(cause) => {
+    // Some reads depend on policy and cannot name their inputs until the
+    // previous proof phase is readable. Every batch spends the same budget
+    // and requests each object at most once.
+    let mut requested = BTreeSet::new();
+    loop {
+        let mut unread = match classify() {
+            Ok(answer) => return Ok(answer),
+            Err(unread) => unread,
+        };
+        let Some(Blobs::Absent(ids)) = &unread.blobs else {
+            return Err(unread);
+        };
+        if !unread.recoverable {
+            return Err(unread);
+        }
+        let ids: Vec<_> = ids
+            .iter()
+            .filter(|id| requested.insert((*id).clone()))
+            .map(String::as_str)
+            .collect();
+        if ids.is_empty() {
+            return Err(unread);
+        }
+        if let Err(cause) = fetch(&ids) {
             unread.blob_fetch = Some(cause);
-            Err(unread)
+            return Err(unread);
         }
     }
 }
@@ -444,10 +471,21 @@ fn quick_verdict(answer: &std::process::Output, base: &str) -> Result<Option<Str
         .filter_map(|line| line.strip_prefix("quick-proof: proved="));
     match (proofs.next(), proofs.next()) {
         (Some("true"), None) => Ok(Some(base.to_owned())),
-        (Some("false"), None) => match unmeasured(&log) {
-            Some(unread) => Err(unread),
-            None => Ok(None),
-        },
+        (Some("false"), None) => {
+            let Some(mut unread) = unmeasured(&log) else {
+                return Ok(None);
+            };
+            let mut recoveries = log
+                .lines()
+                .filter_map(|line| line.strip_prefix("quick-recovery: "));
+            if let (Some(line), None) = (recoveries.next(), recoveries.next())
+                && let ("", Some(blobs @ Blobs::Absent(_))) = blob_finding(line)
+            {
+                unread.blobs = Some(blobs);
+                unread.recoverable = true;
+            }
+            Err(unread)
+        }
         _ => Err("quick-proof-unreadable".into()),
     }
 }
@@ -471,6 +509,7 @@ fn unmeasured(log: &str) -> Option<QuickUnread> {
             reason: cause.to_owned(),
             detail: (!detail.is_empty()).then(|| detail.to_owned()),
             blobs,
+            recoverable: false,
             blob_fetch: None,
         })
     })
@@ -996,6 +1035,7 @@ mod tests {
                 reason: reason.into(),
                 detail,
                 blobs,
+                recoverable: false,
                 blob_fetch: None,
             });
             let log = format!("quick-proof: proved=false\n{log}\n");

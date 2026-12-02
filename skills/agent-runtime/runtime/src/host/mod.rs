@@ -676,10 +676,10 @@ fn spawn(
         let text = String::from_utf8_lossy(&held);
         match text.lines().map(str::trim).find(|l| !l.is_empty()) {
             Some(line) => format!(
-                "no answer within {}s{STDERR_BEGAN}{line}",
+                "{DEADLINE_PREFIX}{}s{STDERR_BEGAN}{line}",
                 timeout.as_secs()
             ),
-            None => format!("no answer within {}s", timeout.as_secs()),
+            None => format!("{DEADLINE_PREFIX}{}s", timeout.as_secs()),
         }
     };
     let status = loop {
@@ -727,6 +727,14 @@ struct Release {
 /// What a bound's `no answer within Ns` cause puts before the first line
 /// the child's stderr held when the bound ended it.
 pub const STDERR_BEGAN: &str = "; its stderr began: ";
+
+const DEADLINE_PREFIX: &str = "no answer within ";
+
+/// The runner reached its deadline. Callers can report that outcome without
+/// exposing the child's captured stderr in the error.
+pub fn reached_deadline(error: &Error) -> bool {
+    matches!(error, Error::External { cause, .. } if cause.starts_with(DEADLINE_PREFIX))
+}
 
 /// The bytes a pipe's reader has taken so far.
 type SoFar = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
@@ -1063,6 +1071,7 @@ mod tests {
             "echo 'wrapper: setup-building key=k run=/s' >&2\necho second >&2\nexec sleep 30\n",
         );
         let err = run("u5396-bound-speaking", &speaking, "bounded", &[], bound).unwrap_err();
+        assert!(reached_deadline(&err));
         assert!(
             err.to_string().contains(
                 "no answer within 0s; its stderr began: wrapper: setup-building key=k run=/s"
