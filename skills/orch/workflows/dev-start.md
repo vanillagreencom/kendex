@@ -109,7 +109,7 @@ Run the steps below for every delegation: once for a single issue, once per grou
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/orch-op-[ISSUE_ID].json
    ```
 
-   `[DEV_ROUND_ID]` is the reply's `.result.report.round_id`. The one write mints the token, supersedes the open dev stage and opens the new one ([workflow-state.md](../schemas/workflow-state.md) `stages`). The request may carry two more members:
+   `[DEV_ROUND_ID]` is the reply's `.result.report.round_id`. The one write mints the token, supersedes the open dev stage and opens the new one ([workflow-state.md](../schemas/workflow-state.md) `stages`). The implementation request may carry two more members:
 
    - `"group": {"n": [N], "of": [GROUPS]}` for a bundled group: group `N` of `GROUPS`, counted from 1, `N` no greater than `GROUPS`.
    - `"exception": {"by": "overseer", "id": "[ENVELOPE_ID]", "excused": ["[CHECK]"]}`, only where the overseer's answer to this lane's question grants the round known failing checks.
@@ -403,7 +403,9 @@ The runtime is the one writer of a stage's end ([workflow-state.md](../schemas/w
 
    The reply's `runs` rows name each open `validate` entry the call read, with its word. A run still running, or one the runtime could not read past, stays open. For a closed run's timing in the round's report, read `orch-runtime validate entry --record --run-dir [RUN_DIR]`.
 
-2. **The round.** Write `[WORKTREE_PATH]/tmp/orch-op-[ISSUE_ID].json` with the harness file tool as the request below, then run step 1's command again:
+2. **Review checkpoint.** For `pass`, `pass-excused` or `handed-over`, read `orch-runtime state get --item [ISSUE_ID] /stages` and find the stage for `[DEV_ROUND_ID]`. Where the stage is open and carries `checkpoint_base`, complete [review-pr.md § Fix Round Checkpoint](review-pr.md#fix-round-checkpoint) before closing it.
+
+3. **The round.** Write `[WORKTREE_PATH]/tmp/orch-op-[ISSUE_ID].json` with the harness file tool as the request below, then run step 1's command again:
 
    ```json
    {"op": "accept-result", "round_id": "[DEV_ROUND_ID]", "outcome": "[WORD]", "summary_file": "[WORKTREE_PATH]/tmp/completion-summary-[ISSUE_ID].md", "attachments": [SCREENSHOTS]}

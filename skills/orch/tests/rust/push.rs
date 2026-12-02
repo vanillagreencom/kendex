@@ -228,6 +228,13 @@ impl Repo {
     }
 
     fn op_env_at(&self, cwd: &Path, item: &str, request: &Value, env: &[(&str, &str)]) -> Output {
+        self.op_command_at(cwd, item, request)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap()
+    }
+
+    fn op_command_at(&self, cwd: &Path, item: &str, request: &Value) -> std::process::Command {
         let file = self.root.join("request.json");
         fs::write(&file, request.to_string()).unwrap();
         let mut command = isolated();
@@ -236,14 +243,9 @@ impl Repo {
             .args(["op", "--item", item, "--request", file.to_str().unwrap()])
             .env("WORKTREE_CLI", worktree_cli())
             .env("PATH", tool_path(&[&self.root.join("bin")]))
+            .envs(self.env.iter().map(|(key, value)| (key, value)))
             .current_dir(cwd);
-        for (k, v) in &self.env {
-            command.env(k, v);
-        }
-        for (k, v) in env {
-            command.env(k, v);
-        }
-        command.output().unwrap()
+        command
     }
 
     fn op(&self, request: Value) -> Output {
@@ -356,6 +358,297 @@ fn exit(out: &Output) -> Option<i32> {
 
 mod push {
     use super::*;
+
+    fn marked_round(repo: &Repo, base: &str) -> String {
+        result(&repo.op(json!({
+            "op": "begin-round", "kind": "dev", "checkpoint_base": base,
+            "group": {"n": 1, "of": 2},
+            "exception": {"by": "overseer", "id": "ok", "excused": ["lint"]},
+        })))["report"]["round_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn checkpoint_receipt(repo: &Repo, id: &str, head: &str) {
+        fs::write(
+            repo.wt.join(format!("tmp/dev-return-KEN-1-{id}.json")),
+            json!({
+                "schema_version": 1, "kind": "fix", "issue": "KEN-1", "round_id": id,
+                "commit": head, "branch": "ken-1", "validate": "pass", "validate_mode": "full",
+                "validate_time": {
+                    "started_at": "2026-01-01T00:00:00Z", "ended_at": "2026-01-01T00:00:02Z",
+                    "seconds": 2,
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn changed_review_round_closes_only_with_its_exact_live_origin_checkpoint() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        let base = repo.head();
+        git(&repo.wt, &["push", "-qu", "origin", "ken-1"]);
+        let original = marked_round(&repo, &base);
+        let head = commit(&repo.wt, "feature", "round fix\n", "apply the round's fix");
+        let recovered = result(
+            &isolated()
+                .arg("--state-dir")
+                .arg(&repo.state)
+                .args(["round", "recover", "--worktree"])
+                .arg(&repo.wt)
+                .args(["--issue", "KEN-1", "--round-id", &original])
+                .current_dir(&repo.wt)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(recovered["state"], "redelegate");
+        let id = recovered["round_id"].as_str().unwrap();
+        assert_ne!(id, original);
+        checkpoint_receipt(&repo, id, &head);
+        let advanced = repo.advance("base-advanced-during-review");
+        assert_eq!(repo.remote("main"), advanced);
+        fs::write(
+            repo.map().with_file_name("kendex-base-policy"),
+            "main no-queue\n",
+        )
+        .unwrap();
+
+        // The review branch may modify its own installed reader. Acceptance
+        // must still observe the real origin through the common checkout.
+        let reader_path = orch_runtime::settings::WORKTREE_CLI_DEFAULT;
+        for checkout in [&repo.main, &repo.wt] {
+            fs::create_dir_all(checkout.join(reader_path).parent().unwrap()).unwrap();
+        }
+        write_executable(
+            &repo.main.join(reader_path),
+            format!("#!/bin/sh\nexec '{}' \"$@\"\n", worktree_cli().display()),
+        );
+        let false_read = json!({"version": 1, "oids": [head]});
+        write_executable(
+            &repo.wt.join(reader_path),
+            format!("#!/bin/sh\nprintf '%s\\n' '{false_read}'\n"),
+        );
+
+        let close = |outcome| {
+            repo.op_command_at(
+                &repo.wt,
+                "KEN-1",
+                &json!({
+                    "op": "accept-result", "round_id": id, "outcome": outcome,
+                }),
+            )
+            .env_remove("WORKTREE_CLI")
+            .output()
+            .unwrap()
+        };
+        let checkpoint = |head: &str| {
+            json!({
+                "op": "record-push", "mode": "checkpoint", "worktree": repo.wt,
+                "round": {"id": id, "head": head},
+            })
+        };
+        let branch = format!("recovery/ken-1-review-{id}");
+        let reference = format!("refs/heads/{branch}");
+        for outcome in ["pass", "pass-excused", "handed-over"] {
+            assert!(refusal(&close(outcome)).starts_with("orch-runtime: checkpoint-unconfirmed "));
+        }
+        assert!(repo.read()["stages"][1]["end"].is_null());
+        assert!(refusal(&repo.op(checkpoint(&base))).starts_with("orch-runtime: checkpoint-head "));
+        let mut arbitrary = checkpoint(&head);
+        arbitrary["args"] = json!(["--set-upstream"]);
+        assert!(refusal(&repo.op(arbitrary)).starts_with("orch-runtime: checkpoint-options "));
+        assert_eq!(repo.remote(&branch), "");
+
+        let pushed = result(&repo.op(checkpoint(&head)));
+        assert_eq!(pushed["attempt"]["outcome"], "confirmed", "{pushed}");
+        assert_eq!(pushed["attempt"]["commit"], head);
+        assert_eq!(pushed["attempt"]["ref"], reference);
+        assert_eq!(repo.remote(&branch), head);
+        assert_eq!(repo.remote("ken-1"), base);
+        assert_eq!(repo.head(), head);
+
+        git(
+            &repo.wt,
+            &["push", "-q", "origin", &format!(":{reference}")],
+        );
+        assert!(refusal(&close("pass")).contains("cause=remote-ref-absent"));
+        git(
+            &repo.wt,
+            &["push", "-q", "origin", &format!("{base}:{reference}")],
+        );
+        assert!(refusal(&close("pass")).contains("cause=remote-moved"));
+        assert!(repo.read()["stages"][1]["end"].is_null());
+        git(
+            &repo.wt,
+            &["push", "-q", "origin", &format!("{head}:{reference}")],
+        );
+        assert_eq!(result(&close("pass"))["report"]["outcome"], "pass");
+
+        let unchanged = marked_round(&repo, &head);
+        checkpoint_receipt(&repo, &unchanged, &head);
+        assert_eq!(
+            result(&repo.op(json!({
+                "op": "accept-result", "round_id": unchanged, "outcome": "pass",
+            })))["report"]["outcome"],
+            "pass"
+        );
+        assert_eq!(
+            repo.remote(&format!("recovery/ken-1-review-{unchanged}")),
+            ""
+        );
+    }
+
+    #[test]
+    fn review_checkpoint_refuses_a_worktree_origin_override_before_sending() {
+        let mut repo = Repo::new("KEN-1", "");
+        let sibling = repo.root.join("ken-1");
+        git(
+            &repo.main,
+            &[
+                "worktree",
+                "move",
+                repo.wt.to_str().unwrap(),
+                sibling.to_str().unwrap(),
+            ],
+        );
+        repo.wt = sibling;
+        repo.record(json!({}));
+        let origin = repo.root.join("origin.git");
+        let alternate = repo.root.join("alternate.git");
+        git(
+            &repo.root,
+            &["init", "-q", "--bare", alternate.to_str().unwrap()],
+        );
+        git(&repo.main, &["config", "extensions.worktreeConfig", "true"]);
+        git(
+            &repo.main,
+            &["remote", "set-url", "origin", "../origin.git"],
+        );
+        let id = marked_round(&repo, &repo.head());
+        let head = commit(&repo.wt, "feature", "round fix\n", "apply the round's fix");
+        checkpoint_receipt(&repo, &id, &head);
+        let reference = format!("refs/heads/recovery/ken-1-review-{id}");
+        let push_urls = ["remote", "get-url", "--push", "--all", "origin"];
+        let common_url = git(&repo.main, &push_urls);
+        let alternate_url = alternate.to_str().unwrap();
+        for (setting, value, url, key) in [
+            (
+                "remote.origin.pushurl",
+                alternate_url,
+                alternate_url,
+                "worktree-push-target-mismatch",
+            ),
+            (
+                "remote.origin.vcs",
+                "kendex-fixture-transport",
+                common_url.as_str(),
+                "worktree-push-checkpoint-transport-untrusted",
+            ),
+        ] {
+            git(&repo.wt, &["config", "--worktree", setting, value]);
+            assert_eq!(git(&repo.wt, &push_urls), url, "{setting}");
+            let attempt = repo.wt.join(format!("tmp/attempt-{setting}.json"));
+            let refused = program(worktree_cli())
+                .arg("push")
+                .arg(&repo.wt)
+                .args(["--checkpoint-ref", &reference, &head, "--record-attempt"])
+                .arg(&attempt)
+                .env("PATH", tool_path(&[&repo.root.join("bin")]))
+                .current_dir(&repo.wt)
+                .output()
+                .unwrap();
+            let line = refusal(&refused);
+            assert!(line.starts_with(&format!("{key}: {reference}")), "{line}");
+            let stopped: Value = serde_json::from_slice(&fs::read(&attempt).unwrap()).unwrap();
+            assert_eq!(stopped["phase"], "preparing");
+            assert!(!stopped.as_object().unwrap().contains_key("repositories"));
+            for destination in [&origin, &alternate] {
+                assert!(
+                    git(
+                        &repo.main,
+                        &["ls-remote", destination.to_str().unwrap(), &reference]
+                    )
+                    .is_empty(),
+                    "{setting} published to {}",
+                    destination.display(),
+                );
+            }
+            git(&repo.wt, &["config", "--worktree", "--unset", setting]);
+        }
+        let pushed = result(&repo.op(json!({
+            "op": "record-push", "mode": "checkpoint", "worktree": repo.wt,
+            "round": {"id": id, "head": head},
+        })));
+        assert_eq!(pushed["attempt"]["outcome"], "confirmed");
+        assert_eq!(
+            repo.remote(reference.strip_prefix("refs/heads/").unwrap()),
+            head
+        );
+        let closed = repo.op(json!({
+            "op": "accept-result", "round_id": id, "outcome": "pass",
+        }));
+        assert_eq!(result(&closed)["report"]["outcome"], "pass");
+    }
+
+    #[test]
+    fn lost_review_checkpoint_answer_recovers_only_the_derived_origin_ref() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        let id = marked_round(&repo, &repo.head());
+        let head = commit(&repo.wt, "feature", "round fix\n", "apply the round's fix");
+        checkpoint_receipt(&repo, &id, &head);
+        let branch = format!("recovery/ken-1-review-{id}");
+        let reference = format!("refs/heads/{branch}");
+        let alternate = repo.root.join("alternate.git");
+        git(
+            &repo.root,
+            &["init", "-q", "--bare", alternate.to_str().unwrap()],
+        );
+        git(
+            &repo.main,
+            &["remote", "add", "alternate", alternate.to_str().unwrap()],
+        );
+        let transport = repo.planted_git("land-and-kill");
+        let sent = repo.op_env(
+            "KEN-1",
+            &json!({
+                "op": "record-push", "mode": "checkpoint", "worktree": repo.wt,
+                "round": {"id": id, "head": head},
+            }),
+            &[("PATH", &transport), ("BOT_REMOTE_NAME", "alternate")],
+        );
+        assert_eq!(exit(&sent), Some(75), "{}", stderr(&sent));
+        let attempt = result(&sent)["attempt"]["id"].clone();
+        repo.lift("land-and-kill");
+        let retry = |target: &str| {
+            repo.op_env(
+                "KEN-1",
+                &json!({
+                    "op": "record-push", "mode": "retry", "worktree": repo.wt,
+                    "attempt_id": attempt, "ref": target,
+                }),
+                &[("BOT_REMOTE_NAME", "alternate")],
+            )
+        };
+        assert_eq!(
+            result(&retry("refs/heads/ken-1"))["attempt"]["cause"],
+            "checkpoint-identity-mismatch"
+        );
+        assert_eq!(
+            result(&retry(&reference))["attempt"]["outcome"],
+            "confirmed"
+        );
+        assert_eq!(repo.remote(&branch), head);
+        assert!(git(&repo.main, &["ls-remote", "alternate", &reference]).is_empty());
+        let closed = repo.op(json!({
+            "op": "accept-result", "round_id": id, "outcome": "pass",
+        }));
+        assert_eq!(result(&closed)["report"]["outcome"], "pass");
+    }
 
     #[test]
     fn guarded_unpublished_restack_holds_the_bound_codex_stop_until_publication() {
@@ -1543,6 +1836,16 @@ mod push {
         commit(&repo.wt, "flag", "flag\n", "feat(KEN-1): add the flag");
         let out = repo.push("checkpoint");
         assert_eq!(exit(&out), Some(0), "{}", stderr(&out));
+        git(
+            &repo.wt,
+            &[
+                "push",
+                "-q",
+                "origin",
+                "HEAD:refs/heads/recovery/ken-1-review-1-1",
+            ],
+        );
+        git(&repo.wt, &["fetch", "-q", "origin"]);
         commit(&repo.wt, "path", "path\n", "fix(KEN-1): quote the path");
         let receipt = prepared(&repo);
         let before = receipt["before"].as_str().unwrap();

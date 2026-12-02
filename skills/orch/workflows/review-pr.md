@@ -2,7 +2,7 @@
 
 Review a branch before submission: run the reviewer panel, delegate bounded fix rounds, run QA, and file what the review leaves. `review-pr [PR_NUMBER]` reviews that pull request's worktree. [start-worktree.md](start-worktree.md) § 3 runs this workflow managed. [review-cycle.md](../references/review-cycle.md) holds the contracts the steps below name: the review cap, the reviewer wait, process-owned review, and the handoff with its continuation.
 
-When start-worktree.md § 2.1 opened the pull request early, this review runs on the pushed head. Its fix rounds stay local until submit-pr pushes them. Under `push-first`, start-worktree.md § 2.1's first-head review call, run with `[MARK_READY]` `true`, marks the pull request ready.
+When start-worktree.md § 2.1 opened the pull request early, this review starts on the pushed head. Under `push-first`, start-worktree.md § 2.1's first-head review call, run with `[MARK_READY]` `true`, marks the pull request ready.
 
 **Caller context** (via `⤵`):
 
@@ -531,7 +531,25 @@ A finding that leaves the fix set is never dropped. Decline it per [finding-disp
 .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-round","step":"base","worktree":"[WORKTREE_PATH]","review_fix":true}'
 ```
 
-**Run Workflow**: `⤵ workflows/dev-fix.md § 1-3 → § Bounded Re-Review` with context `worktree`, `lifecycle: "managed"`, `dev_agent`, `issue_id`, `items` (the fix set, each formatted per [dev-round.md § Item text](../schemas/dev-round.md#item-text)), and `source: pr-review`.
+**Run Workflow**: `⤵ workflows/dev-fix.md § 1-3 → § Bounded Re-Review` with context `worktree`, `lifecycle: "managed"`, `dev_agent`, `issue_id`, `items` (the fix set, each formatted per [dev-round.md § Item text](../schemas/dev-round.md#item-text)), `source: pr-review`, and `checkpoint: true`.
+
+### Fix Round Checkpoint
+
+Checkpoint every changed round before its close, including a QA fix or a group handing off to the next group. Use a separate recovery branch on `origin` so the pull request keeps its current head and review order. Keep the lane's pending Review line through these checkpoints. Submit-pr publishes the final head to the pull request branch. The checkpoint requests no Copilot review or approval.
+
+1. Bind `[HEAD]` to the checked receipt's `.commit` and verify it equals the checkout's HEAD. If it equals the stage's `checkpoint_base`, proceed to the close without a push.
+2. Write `[WORKTREE_PATH]/tmp/review-checkpoint-[ISSUE_ID].json` with the harness file tool and run the request. The runtime derives the publish-only ref `refs/heads/recovery/[LOWERCASE_ISSUE_ID]-review-[DEV_ROUND_ID]` from the item and round. It publishes the exact commit without rebasing or changing upstream tracking.
+
+   ```json
+   {"op":"record-push","mode":"checkpoint","worktree":"[WORKTREE_PATH]","round":{"id":"[DEV_ROUND_ID]","head":"[HEAD]"}}
+   ```
+
+   ```bash
+   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/review-checkpoint-[ISSUE_ID].json
+   ```
+
+3. Require `result.attempt.outcome: confirmed` for `[HEAD]` on the exact round ref at the effective push destinations of `origin`. For a lost or ambiguous result, keep the attempt ID and take the retry route in [merge-pr-restack.md](merge-pr-restack.md) step 3. Pass the round's full recovery ref as `ref` and use `origin` as the destination. A retry observes the recorded attempt. It sends nothing.
+4. Close the round only after that proof. A failed or unread checkpoint or a refused close holds the round before the next group, re-review or submission.
 
 ### Bounded Re-Review
 
@@ -650,7 +668,7 @@ When **Converged** below is false, follow § 4: collect, present, run its recurr
   1. Leave out what `escalated_items` holds.
   2. Leave out a `fixed_items` entry only when this round's QA artifact does not report it again.
   3. Keep a re-found item: its `fixed_items` entry is stale, and the Converged exit drops that entry and records the item.
-- The table header is `QA Agent` and the title `QA Review Items — [ISSUE_ID]`. `source` is `qa-review`, and `qa_agent` carries the agent name.
+- The table header is `QA Agent` and the title `QA Review Items — [ISSUE_ID]`. `source` is `qa-review`, and `qa_agent` carries the agent name. Carry `checkpoint: true` as in § Fix Delegation.
 - **No cap check runs here.** This section neither reads nor raises the § 4 budget `REVIEW_MAX_CYCLES` bounds.
 - After the fix round, apply § Bounded Re-Review with § 6 as the target in place of § 2: a focused QA re-check of the recorded signals, which records no panel.
   1. A round whose diff reaches beyond QA's own surface returns to § 2 instead, with its panel recorded as `"panel":"verification"`.
@@ -772,7 +790,7 @@ Omit empty sections.
 
 `[VERDICT]` is the verdict this review hands its caller, which [submit-pr.md](submit-pr.md) § 6.1 gate 1 reads. Read workflow state `pr_order` and take one branch:
 
-- **`open-first`**: keep § 1's pending line, and write no verdict line. This review's fix rounds are still local, and the overseer must not approve or request Copilot on the head they replace. Record that this review returned. The record lets [submit-pr.md](submit-pr.md) § 2 run its triage, write this verdict once its push lands, and arm the pull request:
+- **`open-first`**: keep § 1's pending line, which holds overseer approval and Copilot requests while the final head awaits publication to the pull request branch. Record that this review returned. The record lets [submit-pr.md](submit-pr.md) § 2 run its triage, write this verdict once its push lands, and arm the pull request:
 
   ```bash
   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-pr-progress","step":"order","order":"open-first-returned"}'

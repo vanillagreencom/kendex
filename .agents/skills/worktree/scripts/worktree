@@ -1036,7 +1036,11 @@ push_trace_hook_rejected() { # TRACE_FILE
 # managed callers consume the new classification.
 send_push_transport() (
   local output="" trace="" status=0
-  local -a machine=()
+  local -a machine=() checkpoint=()
+  if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
+    # A repository's tag and submodule settings must not widen the send.
+    checkpoint=(--no-follow-tags --recurse-submodules=no)
+  fi
   if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
     machine=(--porcelain)
     trace="$(mktemp "$PUSH_ATTEMPT_FILE.trace.XXXXXX")" || trace=""
@@ -1048,13 +1052,15 @@ send_push_transport() (
   output="$(
     LC_ALL=C without_committed_settings git_with_github_https_auth -C "$WT_PATH" push \
       ${machine[@]+"${machine[@]}"} ${PUSH_UPSTREAM_ARGS[@]+"${PUSH_UPSTREAM_ARGS[@]}"} \
-      ${PUSH_LEASE[@]+"${PUSH_LEASE[@]}"} "$REMOTE" "$PUSH_REF" 2>&1
+      ${PUSH_LEASE[@]+"${PUSH_LEASE[@]}"} ${checkpoint[@]+"${checkpoint[@]}"} "$REMOTE" "$PUSH_REF" 2>&1
   )" || status=$?
   [[ "$status" != 0 ]] || return 0
   if [[ -n "$PUSH_TO_BASE" ]] && push_output_lease_rejected "$output" base; then
     worktree_message push-base-rejected "origin/$DEFAULT_BRANCH" "The remote base advanced. Restack, prepare and validate again. No force push is permitted." >&2
   elif push_output_refused_by_hook "$output" || push_trace_hook_rejected "$trace"; then
     worktree_message push-hook-rejected "$REMOTE/$PUSH_TARGET" "A pre-push hook refused the push. Check the hook and its output below." >&2
+  elif [[ -n "$PUSH_CHECKPOINT_REF" ]] && push_output_lease_rejected "$output"; then
+    worktree_message push-rejected "$REMOTE/$PUSH_TARGET" "The recovery checkpoint already names a different commit." >&2
   elif push_output_lease_rejected "$output"; then
     worktree_message push-rejected "$REMOTE/$CURRENT_BRANCH" "Git reports a stale force-with-lease expectation. Fetch and integrate the remote branch before retrying." >&2
   elif [[ -n "$PUSH_ATTEMPT_FILE" ]] && push_ref_rejected "$output" "$SEND_REF"; then
@@ -1480,8 +1486,10 @@ parse_push_args() {
   PUSH_TO_BASE=""
   PUSH_CANDIDATE_HEAD=""
   PUSH_CANDIDATE_BASE=""
+  PUSH_CHECKPOINT_REF=""
+  PUSH_CHECKPOINT_HEAD=""
   PUSH_ATTEMPT_FILE=""
-  local arg_seen=false
+  local arg_seen=false LC_ALL=C
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -u|--set-upstream) PUSH_SET_UPSTREAM="-u"; shift ;;
@@ -1501,6 +1509,17 @@ parse_push_args() {
         fi
         PUSH_CANDIDATE_HEAD="$2"
         PUSH_CANDIDATE_BASE="$3"
+        shift 3 ;;
+      --checkpoint-ref)
+        if [[ -n "$PUSH_CHECKPOINT_REF" || $# -lt 3 ||
+              ! "$2" =~ ^refs/heads/recovery/[a-z0-9][a-z0-9._-]*-review-[a-z0-9][a-z0-9._-]*$ ||
+              ! "$3" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
+           ! git check-ref-format "$2"; then
+          worktree_message push-checkpoint-identity "${2:-missing}" "Pass one review recovery ref and a complete commit identity." >&2
+          return 1
+        fi
+        PUSH_CHECKPOINT_REF="$2"
+        PUSH_CHECKPOINT_HEAD="$3"
         shift 3 ;;
       --message-file)
         if [[ $# -lt 2 || -z "$2" ]]; then
@@ -1543,6 +1562,15 @@ parse_push_args() {
         ;;
     esac
   done
+  if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
+    if [[ -z "$PUSH_ATTEMPT_FILE" || "$PUSH_AUTO_REBASE" != true || -n "$PUSH_SET_UPSTREAM" ||
+          "$PUSH_PRESERVE_HEAD" == true || -n "$PUSH_CANDIDATE_HEAD" || "$PUSH_PREPARE_BASE" == true ||
+          -n "$PUSH_MESSAGE_FILE" || -n "$PUSH_TO_BASE" ]]; then
+      worktree_message push-checkpoint-options "$PUSH_CHECKPOINT_REF" "A checkpoint requires --record-attempt and accepts no other push options." >&2
+      return 1
+    fi
+    PUSH_AUTO_REBASE=false
+  fi
   if [[ "$PUSH_PRESERVE_HEAD" == true ]]; then
     if [[ "$PUSH_AUTO_REBASE" != true || -n "$PUSH_SET_UPSTREAM" || -n "$PUSH_CANDIDATE_HEAD" ||
           "$PUSH_PREPARE_BASE" == true || -n "$PUSH_TO_BASE" ]]; then
@@ -1590,13 +1618,81 @@ push_urls() ( # WT REMOTE
         url="${url%%://*}://${authority##*@}${url#*://"$authority"}"
       fi
     fi
-    case "$url" in
-      /*|*://*|*:*) ;;
-      *) url="$1/$url" ;;
-    esac
+    # In Git's scp-like syntax the colon comes before the first slash.
+    if [[ "$url" != /* && "${url%%/*}" != *:* ]]; then
+      url="$1/$url"
+    fi
     printf '%s\n' "$url"
   done <<<"$urls"
 )
+
+physical_push_urls() { # URLS
+  local url
+  while IFS= read -r url; do
+    if [[ "$url" == /* ]]; then
+      url="$(canonical_existing_dir "$url")" || return 1
+    fi
+    printf '%s\n' "$url"
+  done <<<"$1"
+}
+
+checkpoint_transport_config() { # CHECKOUT
+  local status=0
+  # These settings select the network route or its peer independently of
+  # the effective URL. Hash Git's NUL-delimited values without printing them.
+  git -C "$1" config --includes --null --get-regexp \
+    '^(core\.(gitproxy|sshcommand)|ssh\.variant|remote\.origin\.proxy|http\.(.*\.)?(proxy|curloptresolve|followredirects|sslverify|sslcainfo|sslcapath|pinnedpubkey|extraheader))$' ||
+    status=$?
+  [[ "$status" == 0 || "$status" == 1 ]]
+}
+
+checkpoint_transport_matches() { # WT REF
+  local status=0 trusted="" effective=""
+  # Unlike an origin URL, the remote's helper and receive-pack overrides
+  # have no counterpart in push-read-trusted's direct endpoint transport.
+  # https://github.com/git/git/blob/v2.56.1/transport.c
+  git -C "$1" config --includes --get-regexp '^remote\.origin\.(vcs|receivepack)$' >/dev/null ||
+    status=$?
+  if [[ "$status" == 0 ]]; then
+    worktree_message push-checkpoint-transport-untrusted "$2" "Origin configures a custom transport helper or receive-pack command." >&2
+    return 1
+  fi
+  if [[ "$status" != 1 ]] ||
+     ! trusted="$(checkpoint_transport_config "$PROJECT_ROOT" | git hash-object --stdin)" ||
+     ! effective="$(checkpoint_transport_config "$1" | git hash-object --stdin)"; then
+    worktree_message push-checkpoint-transport-unread "$2" "Could not read both checkouts' Git transport settings." >&2
+    return 1
+  fi
+  if [[ "$trusted" != "$effective" ]]; then
+    worktree_message push-checkpoint-transport-untrusted "$2" "The item checkout's Git transport settings differ from the common checkout's trusted settings." >&2
+    return 1
+  fi
+}
+
+checkpoint_push_urls() { # WT REF
+  local wt="" trusted="" effective="" trusted_physical="" effective_physical=""
+  if ! wt="$(canonical_existing_dir "$1")" ||
+     ! trusted="$(push_urls "$PROJECT_ROOT" origin)" ||
+     ! effective="$(push_urls "$wt" origin)"; then
+    worktree_message push-checkpoint-destination-unread "$2" "Could not resolve origin's push destinations in both checkouts." >&2
+    return 1
+  fi
+  # Relative Git URLs are rooted in the checkout Git runs from. Compare
+  # physical paths, then record the spelling push-read-trusted expects.
+  if [[ "$trusted" != "$effective" ]]; then
+    if ! trusted_physical="$(physical_push_urls "$trusted")" ||
+       ! effective_physical="$(physical_push_urls "$effective")"; then
+      worktree_message push-checkpoint-destination-unread "$2" "Could not resolve a local origin push path." >&2
+      return 1
+    fi
+    if [[ "$trusted_physical" != "$effective_physical" ]]; then
+      worktree_message push-target-mismatch "$2" "The item checkout's origin push destinations differ from the common checkout's trusted origin." >&2
+      return 1
+    fi
+  fi
+  checkpoint_transport_matches "$wt" "$2" || return 1
+  printf '%s\n' "$trusted"
+}
 
 push_remote() { # WT PREFERRED
   if git -C "$1" remote get-url "$2" >/dev/null 2>&1; then
@@ -1609,9 +1705,11 @@ push_remote() { # WT PREFERRED
 
 # A plain send keeps its transport behavior even when a read is unavailable.
 # Record null for that observation and an empty string for an absent ref.
-record_push_attempt() ( # FILE WT REMOTE REF HEAD LEASE BEFORE
-  local repositories="" observations="" url="" oid="" lease=null
-  repositories="$(push_urls "$2" "$3")" || return 1
+record_push_attempt() ( # FILE WT REMOTE REF HEAD LEASE BEFORE [REPOSITORIES]
+  local repositories="${8:-}" observations="" url="" oid="" lease=null
+  if [[ -z "$repositories" ]]; then
+    repositories="$(push_urls "$2" "$3")" || return 1
+  fi
   if [[ -n "$6" ]]; then
     lease="$(jq -cn --arg value "${6#--force-with-lease="$4":}" '$value')" || return 1
   elif [[ -z "$7" ]]; then
@@ -5477,6 +5575,10 @@ case "${1:-}" in
       worktree_message push-candidate-checkout "$WT_PATH" "Materialize the item checkout before candidate publication." >&2
       exit 1
     fi
+    if [[ -n "$PUSH_CHECKPOINT_REF" && "$PUSH_CHECKOUT_MODE" == claim ]]; then
+      worktree_message push-checkpoint-checkout "$WT_PATH" "Materialize the item checkout before recovery checkpoint publication." >&2
+      exit 1
+    fi
     # A remote-work claim publishes its creation snapshot. Rebasing it needs
     # a local checkout, which create --reuse/--restack materializes first.
     if [[ "$PUSH_CHECKOUT_MODE" == claim ]]; then AUTO_REBASE=false; fi
@@ -5492,11 +5594,14 @@ case "${1:-}" in
     if [[ "$AUTO_REBASE" == true ]]; then
       validate_worktree_setup_config || exit 1
       resolve_default_branch || exit 1
+    elif [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
+      resolve_default_branch || exit 1
     fi
 
     REMOTE="${BOT_REMOTE_NAME:-origin}"
-    [[ "$BASE_DELIVERY" != true ]] || REMOTE=origin
-    [[ "$PUSH_PRESERVE_HEAD" != true ]] || REMOTE=origin
+    if [[ "$BASE_DELIVERY" == true || "$PUSH_PRESERVE_HEAD" == true || -n "$PUSH_CHECKPOINT_REF" ]]; then
+      REMOTE=origin
+    fi
     REMOTE="$(push_remote "$WT_PATH" "$REMOTE")"
 
     # An earlier rewrite of this branch may have gone without a derivable map
@@ -5772,7 +5877,7 @@ case "${1:-}" in
       worktree_message push-branch-read-failed "$WT_PATH" "Error: could not read the current branch of $WT_PATH; refusing to push." >&2
       exit 1
     fi
-    if [[ "$PUSH_PRESERVE_HEAD" != true && -z "$SET_UPSTREAM" && -n "$CURRENT_BRANCH" ]]; then
+    if [[ "$PUSH_PRESERVE_HEAD" != true && -z "$PUSH_CHECKPOINT_REF" && -z "$SET_UPSTREAM" && -n "$CURRENT_BRANCH" ]]; then
       UPSTREAM=$(git -C "$WT_PATH" config "branch.${CURRENT_BRANCH}.remote" 2>/dev/null || true)
       [[ -z "$UPSTREAM" ]] && SET_UPSTREAM="-u"
     fi
@@ -5799,11 +5904,31 @@ case "${1:-}" in
     fi
     PUSH_TARGET="${CURRENT_BRANCH:-HEAD}"
     [[ -z "$PUSH_TO_BASE" ]] || PUSH_TARGET="$DEFAULT_BRANCH"
+    if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
+      if [[ -z "$CURRENT_BRANCH" || "$CURRENT_BRANCH" == "$DEFAULT_BRANCH" ]]; then
+        worktree_message push-checkpoint-branch "$WT_PATH" "A recovery checkpoint requires a checked-out item branch." >&2
+        exit 1
+      fi
+      CHECKPOINT_HEAD_NOW="$(git -C "$WT_PATH" rev-parse --verify 'HEAD^{commit}')" || exit 1
+      if [[ "$CHECKPOINT_HEAD_NOW" != "$PUSH_CHECKPOINT_HEAD" ]]; then
+        worktree_message push-checkpoint-conflict "$CURRENT_BRANCH" "The declared checkpoint commit does not match this checkout." >&2
+        exit 1
+      fi
+      PUSH_TARGET="${PUSH_CHECKPOINT_REF#refs/heads/}"
+      PUSH_REF="$PUSH_CHECKPOINT_HEAD:$PUSH_CHECKPOINT_REF"
+      # Git treats a matching destination as up to date before testing the
+      # empty lease. A different destination must never be overwritten.
+      PUSH_LEASE=("--force-with-lease=$PUSH_CHECKPOINT_REF:")
+    fi
     if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
       SEND_HEAD="$(git -C "$WT_PATH" rev-parse --verify "${PUSH_REF%%:*}")" || exit 1
       SEND_REF="refs/heads/$PUSH_TARGET"
+      SEND_REPOSITORIES=""
+      if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
+        SEND_REPOSITORIES="$(checkpoint_push_urls "$WT_PATH" "$SEND_REF")" || exit 1
+      fi
       if [[ -z "$CURRENT_BRANCH" ]] || ! record_push_attempt "$PUSH_ATTEMPT_FILE" "$WT_PATH" "$REMOTE" "$SEND_REF" \
-          "$SEND_HEAD" "${PUSH_LEASE[0]-}" "$PUSH_TO_BASE"; then
+          "$SEND_HEAD" "${PUSH_LEASE[0]-}" "$PUSH_TO_BASE" "$SEND_REPOSITORIES"; then
         worktree_message push-attempt-unrecorded "$PUSH_TARGET" "Could not record the push attempt before transport." >&2
         exit 1
       fi
@@ -5811,6 +5936,7 @@ case "${1:-}" in
       PUSH_UPSTREAM_ARGS=()
     fi
     send_push_transport || exit 1
+    [[ -z "$PUSH_CHECKPOINT_REF" ]] || exit 0
     if [[ "$REPUBLISH_REWRITE" == true ]]; then
       worktree_message republished-after-rewrite "remote_oid=$LEASE_EXPECTED_OID"
     fi

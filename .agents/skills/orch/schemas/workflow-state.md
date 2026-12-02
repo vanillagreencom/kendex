@@ -171,12 +171,13 @@ The members' rules, in the table's order:
 
 A `stages[]` entry is `{kind, round_id, start, end}` in epoch seconds, with `outcome` once closed. `kind` is `dev`, `review`, `implement`, `fix` or `validate`.
 
-- `begin-round {kind, body_revision?, group?, exception?}` opens a `dev` or `review` entry in the same write as the token.
+- `begin-round {kind, body_revision?, group?, exception?, checkpoint_base?}` opens a `dev` or `review` entry in the same write as the token.
 - A round records the item's `tier` at its start when set. On a `small` to `standard` route change, `record-route` preserves the source tier on the current accepted dev round if that round predates tier stamping. A first-cycle review's `record-round {step: delegated, round: review, review_range: {base, head}}` records its concrete range and `delegated_at` on that stage.
 - `begin-round` closes every earlier open entry of the kind at the new start, with `superseded: true`.
 - `body_revision` is the item body's `updatedAt` as the caller read it. The reply's `body_moved` is `true` where it is later than the kind's previous recorded revision.
 - `group` is `{n, of}`.
 - `exception` is `{by, id, excused}`: the known failing checks the round may end with.
+- `checkpoint_base` is the full starting SHA of a dev round that requires a remote checkpoint. Round recovery carries the same baseline to the replacement token. A stage without the field uses ordinary acceptance.
 - `orch-runtime dev-return check` sets the dev entry's kind to `implement` or `fix`.
 - `record-validation-admission {round_id, run_dir?, attempt?}` opens `{kind: "validate", round_id, run_dir, start, end: null}` before the run.
 - Without `run_dir`, the runtime mints the run id, and `run_dir` is `<worktree>/tmp/dev-validate-<run_id>`.
@@ -188,6 +189,7 @@ A `stages[]` entry is `{kind, round_id, start, end}` in epoch seconds, with `out
 - `validate stop --item [ISSUE_ID] --run-dir [RUN_DIR]` writes `stop: {at}` before it ends the job.
 - `accept-result {round_id, outcome, run_dir?, end?, authorization?, summary_file?, attachments?}` closes the round's own entry, or with `run_dir` the run's `validate` entry.
 - `accept-result`'s `outcome` is required: `pass`, `fail`, `no-verdict`, `lost`, `stopped`, `no-change`, `handed-over` or `pass-excused`.
+- On a stage with `checkpoint_base`, a successful close at a different HEAD requires a confirmed `record-push` checkpoint for that HEAD at the round's recovery ref on `origin`. Acceptance reads the ref live. A successful close at the baseline needs no push.
 - `accept-result`'s `end: {from_artifact: PATH}` takes the file's modification time, bounded to `[start, now]`; without it, the entry ends now.
 - A repeat `accept-result` changes nothing and reports the recorded close.
 - A superseded entry cannot be accepted.

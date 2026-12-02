@@ -2382,6 +2382,22 @@ fn select_receipt(
     }
 }
 
+pub(super) fn checkpoint_head(settings: &Settings, id: &Identity) -> Result<String> {
+    identity(id)?;
+    let (file, _) = select_receipt(settings, id, None)?;
+    let receipt = json_file(&file, "checkpoint-receipt")?;
+    let commit = receipt["commit"].as_str().filter(|commit| sha(commit));
+    if receipt["issue"] != id.issue
+        || receipt["round_id"] != id.round_id
+        || receipt["kind"] != "fix"
+        || !scalars(&receipt)
+        || commit.is_none()
+    {
+        return Err(refuse("checkpoint-receipt", file.display()));
+    }
+    Ok(commit.expect("validated receipt commit").to_owned())
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "receipt cost and finding rows are one advisory item update behind the store's compare-and-write lock"
@@ -2859,8 +2875,8 @@ fn redelegate(settings: &Settings, r: &RecoverRound, reason: &str, env: &Env) ->
             if doc.get("dev_round_id").is_some_and(|v| *v != r.id.round_id) {
                 return Err(refuse("round-superseded", &r.id.round_id));
             }
-            // The replacement is the same delegation: it keeps the group
-            // and the exception the replaced round began with.
+            // The replacement is the same delegation and inherits the
+            // checkpoint base even if the interrupted attempt committed.
             let replaced = snapshot
                 .view::<ItemState>(&path)?
                 .stages
@@ -2875,6 +2891,7 @@ fn redelegate(settings: &Settings, r: &RecoverRound, reason: &str, env: &Env) ->
                     kind: super::RoundKind::Dev,
                     body_revision: None,
                     group: replaced.as_ref().and_then(|s| s.group),
+                    checkpoint_base: replaced.as_ref().and_then(|s| s.checkpoint_base.clone()),
                     exception: replaced.and_then(|s| s.exception),
                 },
                 env,

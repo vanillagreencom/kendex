@@ -32,7 +32,7 @@ use super::{findings, loaded, tier, validate};
 use crate::error::{Error, Result};
 use crate::policy::{Stage, Stages};
 use crate::settings::{self, Settings};
-use crate::state;
+use crate::state::{self, Record};
 use crate::validate::files::{self, RunFile};
 use agent_runtime::journal::Env;
 
@@ -72,6 +72,8 @@ pub enum RecordPush {
         worktree: PathBuf,
         #[serde(default)]
         args: Vec<String>,
+        #[serde(default)]
+        round: Option<RoundCheckpoint>,
     },
     Prepare {
         worktree: PathBuf,
@@ -98,6 +100,31 @@ pub enum RecordPush {
         worktree: PathBuf,
         run_dir: PathBuf,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoundCheckpoint {
+    id: String,
+    head: String,
+}
+
+impl RoundCheckpoint {
+    fn reference(&self, item: &str) -> String {
+        format!(
+            "refs/heads/recovery/{}-review-{}",
+            item.to_ascii_lowercase(),
+            self.id
+        )
+    }
+
+    fn matches(&self, item: &str, send: &SendIdentity) -> bool {
+        send.version == ATTEMPT_VERSION
+            && self.head == send.head
+            && self.reference(item) == send.reference
+            && send.before.is_empty()
+            && send.lease.as_deref() == Some("")
+    }
 }
 
 impl RecordPush {
@@ -404,6 +431,124 @@ fn bind(doc: &Document, item: &str, worktree: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn checkpoint_worktree(doc: &Document, item: &str) -> Result<PathBuf> {
+    let tree = doc
+        .get("worktree")
+        .and_then(Value::as_str)
+        .filter(|tree| !tree.is_empty())
+        .ok_or_else(|| refuse("checkpoint-worktree", &[("issue", item)]))?;
+    fs::canonicalize(tree)
+        .map_err(|_| refuse("checkpoint-worktree", &[("issue", item), ("path", tree)]))
+}
+
+fn current_checkpoint(
+    settings: &Settings,
+    worktree: &Path,
+    item: &str,
+    id: &str,
+) -> Result<RoundCheckpoint> {
+    let receipt = super::artifact::checkpoint_head(
+        settings,
+        &super::artifact::Identity {
+            worktree: worktree.to_path_buf(),
+            issue: item.to_owned(),
+            round_id: id.to_owned(),
+        },
+    )?;
+    let current = head(worktree)?;
+    if receipt != current {
+        return Err(refuse(
+            "checkpoint-head",
+            &[("round", id), ("receipt", &receipt), ("head", &current)],
+        ));
+    }
+    Ok(RoundCheckpoint {
+        id: id.to_owned(),
+        head: receipt,
+    })
+}
+
+fn check_checkpoint_request(
+    path: &Path,
+    doc: Option<&Document>,
+    settings: &Settings,
+    worktree: &Path,
+    item: &str,
+    round: &RoundCheckpoint,
+) -> Result<()> {
+    let inactive = || refuse("checkpoint-round", &[("round", &round.id)]);
+    let doc = doc.ok_or_else(inactive)?;
+    if doc.get("dev_round_id").and_then(Value::as_str) != Some(&round.id) {
+        return Err(inactive());
+    }
+    let base = state::ItemState::view(path, doc)?
+        .stages
+        .into_iter()
+        .find(|stage| {
+            stage.kind != state::StageKind::Validate
+                && stage.end.is_none()
+                && stage.round_id.as_deref() == Some(&round.id)
+        })
+        .and_then(|stage| stage.checkpoint_base)
+        .ok_or_else(inactive)?;
+    if checkpoint_worktree(doc, item)? != worktree {
+        return Err(refuse("checkpoint-worktree", &[("issue", item)]));
+    }
+    let current = current_checkpoint(settings, worktree, item, &round.id)?;
+    if *round != current || round.head == base {
+        return Err(refuse(
+            "checkpoint-head",
+            &[
+                ("round", &round.id),
+                ("head", &round.head),
+                ("receipt", &current.head),
+                ("base", &base),
+            ],
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn confirm_checkpoint(
+    path: &Path,
+    doc: &Document,
+    settings: &Settings,
+    id: &str,
+    base: &str,
+) -> Result<()> {
+    let item = state::item_of(path).unwrap_or_default();
+    let worktree = checkpoint_worktree(doc, item)?;
+    bind(doc, item, &worktree)?;
+    let round = current_checkpoint(settings, &worktree, item, id)?;
+    if round.head == base {
+        return Ok(());
+    }
+    let history = doc.get("push_attempt_history").and_then(Value::as_object);
+    let send = doc
+        .get("push_attempt")
+        .into_iter()
+        .chain(history.into_iter().flat_map(|history| history.values()))
+        .filter(|attempt| attempt["state"] == "confirmed" && attempt["mode"] == "checkpoint")
+        .filter_map(|attempt| {
+            let recorded: RoundCheckpoint =
+                serde_json::from_value(attempt["round"].clone()).ok()?;
+            let send: SendIdentity = serde_json::from_value(attempt["send"].clone()).ok()?;
+            (recorded == round && round.matches(item, &send)).then_some(send)
+        })
+        .next()
+        .ok_or_else(|| {
+            refuse(
+                "checkpoint-unconfirmed",
+                &[
+                    ("round", id),
+                    ("head", &round.head),
+                    ("ref", &round.reference(item)),
+                ],
+            )
+        })?;
+    send.confirm_live(&worktree, settings, false, Some("origin"))
 }
 
 /// Whether `path` stands, read three-valued: an unreadable path is no
@@ -1061,7 +1206,7 @@ fn push_once(
 /// folds more than one: the item's own header, then every folded commit's
 /// subject, oldest first; one commit keeps its own message and takes none.
 /// The folded commits are the ones no branch of origin holds but the item's
-/// own: its base is on origin's base branch, a checkpoint on its own branch.
+/// own and its recovery refs: those can already hold its unfinished commits.
 /// The item's own header is the first folded one whose scope names the item
 /// by the lane-own rule: the implementation round commits the item's change
 /// under it and each later round refines it, while a bundled child's header
@@ -1081,6 +1226,7 @@ fn fold_message(worktree: &Path, item: &str) -> Result<Option<String>> {
             "HEAD",
             "--not",
             &own,
+            "--exclude=origin/recovery/*",
             "--remotes=origin",
             "--",
         ],
@@ -1342,13 +1488,27 @@ impl SendIdentity {
     fn confirm_live(
         &self,
         worktree: &Path,
-        cwd: &Path,
-        cli: &Path,
+        settings: &Settings,
+        lane_local: bool,
         trusted_remote: Option<&str>,
     ) -> Result<()> {
         if self.repositories.is_empty() {
             return Err(unsettled("missing-repository"));
         }
+        let common = &settings.roots.common;
+        let common_settings;
+        let (cli, cwd) = if lane_local {
+            (&settings.worktree_cli, worktree)
+        } else if &settings.roots.project == common {
+            (&settings.worktree_cli, common.as_path())
+        } else {
+            let flags = settings::Flags {
+                state_dir: Some(settings.state_dir.clone()),
+                private_env: settings.private_env,
+            };
+            common_settings = crate::validate::entry::resolve_at(common, &flags)?;
+            (&common_settings.worktree_cli, common.as_path())
+        };
         let oids = observed_refs(cli, cwd, worktree, self, trusted_remote)?;
         let matching = oids.iter().filter(|oid| oid.as_str() == self.head).count();
         if matching == oids.len() {
@@ -1456,11 +1616,11 @@ fn retry_attempt(
     store_path: &Path,
     worktree: &Path,
     settings: &Settings,
-    flags: &settings::Flags,
     expected_ref: Option<&str>,
     confined: bool,
-) -> AttemptResult {
+) -> (AttemptResult, Option<SendIdentity>) {
     let mut result = AttemptResult::from_record(id, attempt);
+    let mut confirmed_send = None;
     let outcome = (|| {
         let base_attempt = attempt["mode"] == "publish";
         if base_attempt != prepared.is_some() {
@@ -1482,15 +1642,31 @@ fn retry_attempt(
         } else if !send.before.is_empty() {
             return Err(unsettled("prepared-identity-required"));
         }
-        let common = &settings.roots.common;
+        let round = attempt
+            .get("round")
+            .map(|value| {
+                serde_json::from_value::<RoundCheckpoint>(value.clone())
+                    .map_err(|_| unsettled("checkpoint-identity-mismatch"))
+            })
+            .transpose()?;
+        if let Some(round) = &round
+            && (attempt["mode"] != "checkpoint"
+                || !round.matches(state::item_of(path).unwrap_or_default(), &send)
+                || expected_ref.is_some_and(|reference| reference != send.reference))
+        {
+            return Err(unsettled("checkpoint-identity-mismatch"));
+        }
         let lane_local = !base_attempt
+            && round.is_none()
             && confined
             && settings.roots.project == worktree
             && settings.reads.lane_origin.as_ref().is_some_and(|origin| {
                 fs::canonicalize(origin).is_ok_and(|origin| origin == worktree)
             });
         let mut trusted_remote = None;
-        if !base_attempt && !lane_local {
+        if round.is_some() {
+            trusted_remote = Some("origin");
+        } else if !base_attempt && !lane_local {
             let item_ref = format!(
                 "refs/heads/{}",
                 state::item_of(path)
@@ -1506,18 +1682,12 @@ fn retry_attempt(
                 "auto"
             });
         }
-        let common_settings;
-        let (cli, cwd) = if lane_local {
-            (&settings.worktree_cli, worktree)
-        } else if &settings.roots.project == common {
-            (&settings.worktree_cli, common.as_path())
-        } else {
-            common_settings = crate::validate::entry::resolve_at(common, flags)?;
-            (&common_settings.worktree_cli, common.as_path())
-        };
-        match send.confirm_live(worktree, cwd, cli, trusted_remote) {
+        match send.confirm_live(worktree, settings, lane_local, trusted_remote) {
             Ok(()) if base_attempt => Ok(AttemptOutcome::Held),
-            Ok(()) => Ok(AttemptOutcome::Confirmed),
+            Ok(()) => {
+                confirmed_send = Some(send);
+                Ok(AttemptOutcome::Confirmed)
+            }
             Err(error)
                 if attempt["state"] == "failed"
                     && error.fields().iter().any(|(key, value)| {
@@ -1546,7 +1716,7 @@ fn retry_attempt(
             &settings.roots.common,
         ),
     }
-    result
+    (result, confirmed_send)
 }
 
 /// The `prefix` receipt line of `stdout`, as `base= before= commit= [at=]`.
@@ -1854,6 +2024,24 @@ fn run_resolved(
     if let Some(doc) = &record {
         bind(doc, &item, &worktree)?;
     }
+    let checkpoint = match r {
+        RecordPush::Checkpoint {
+            round: Some(round),
+            args,
+            ..
+        } => {
+            if !args.is_empty() {
+                return Err(refuse("checkpoint-options", &[("round", &round.id)]));
+            }
+            Some(round)
+        }
+        RecordPush::Branch { args, .. } | RecordPush::Checkpoint { args, .. }
+            if args.iter().any(|arg| arg == "--checkpoint-ref") =>
+        {
+            return Err(refuse("checkpoint-options", &[("issue", &item)]));
+        }
+        _ => None,
+    };
     // Keep the existing item-record writer. Callers without an item record
     // retain the same attempt fields beside their worktree's other push state.
     let standalone_path = state::item_path(&git_dir.join("kendex-push-recovery"), &item);
@@ -1891,7 +2079,7 @@ fn run_resolved(
                     .map(|found| (found, standalone_path.as_path()))
             })
             .ok_or_else(|| refuse("push-attempt-unknown", &[("attempt-id", id)]))?;
-        let result = retry_attempt(
+        let (result, confirmed_send) = retry_attempt(
             id,
             prepared,
             attempt,
@@ -1899,12 +2087,12 @@ fn run_resolved(
             store_path,
             &worktree,
             settings,
-            flags,
             reference.as_deref(),
             confined,
         );
         if current
             && store_path == path
+            && attempt.get("round").is_none()
             && result.outcome == AttemptOutcome::Confirmed
             && let Some(head) = result.commit.as_deref()
         {
@@ -1937,7 +2125,11 @@ fn run_resolved(
         {
             let mut updated = attempt.clone();
             updated["state"] = json!(state);
-            let landing = if state == "confirmed" {
+            if let Some(send) = confirmed_send {
+                updated["head"] = json!(send.head);
+                updated["send"] = serde_json::to_value(send)?;
+            }
+            let landing = if state == "confirmed" && attempt.get("round").is_none() {
                 result.commit.as_deref()
             } else {
                 None
@@ -1965,7 +2157,9 @@ fn run_resolved(
         reply.attempt = Some(held);
         return Ok(reply);
     }
-    if let Some(doc) = &record {
+    if let Some(round) = checkpoint {
+        check_checkpoint_request(path, record.as_ref(), settings, &worktree, &item, round)?;
+    } else if let Some(doc) = &record {
         // Preservation leaves the stopped round's commit identities intact.
         if !preserve && let Some(round) = live_round(path, doc, &item, &worktree)? {
             if let RecordPush::CheckLiveRound { .. } = r {
@@ -2064,7 +2258,6 @@ fn run_resolved(
     }
     let map = map_file(&worktree)?;
     let pending = map.with_file_name(PENDING);
-    remember_landing(path, &item, &worktree, &map, locking, false)?;
     // The hops a restack left are reconciled before the push, where nothing
     // new is stale yet; the run that validated the restacked head is kept
     // for the stage the push records once it lands.
@@ -2076,23 +2269,28 @@ fn run_resolved(
             let _ = save_pending(&pending, &item, &at, &dir.display().to_string());
         }
     };
-    let restacked = match consume(path, &item, &map, RESTACK, locking, None, &mut || {
-        keep_pending(&worktree)
-    })? {
-        Some(reports) => {
+    let restacked = if checkpoint.is_none() {
+        remember_landing(path, &item, &worktree, &map, locking, false)?;
+        let reports = consume(path, &item, &map, RESTACK, locking, None, &mut || {
+            keep_pending(&worktree)
+        })?;
+        if let Some(reports) = reports {
             reply.reconciled.extend(reports);
             true
+        } else {
+            false
         }
-        None => false,
+    } else {
+        false
     };
-    let mut bound: Option<(String, Option<PathBuf>)> = None;
-    if restacked {
-        bound = Some((head(&worktree)?, None));
-    }
     let current = head(&worktree)?;
-    if let Some(dir) = pending_run(&pending, &item, &current) {
-        bound = Some((current.clone(), Some(dir)));
-    }
+    let bound = if checkpoint.is_none() {
+        pending_run(&pending, &item, &current)
+            .map(|dir| (current.clone(), Some(dir)))
+            .or_else(|| restacked.then(|| (current.clone(), None)))
+    } else {
+        None
+    };
     let at_worktree = match bound_worktree {
         Some(settings) => settings,
         None => crate::validate::entry::resolve_at(&worktree, flags)?,
@@ -2150,6 +2348,15 @@ fn run_resolved(
     }
     let mut args = match r {
         RecordPush::Branch { .. } if preserve => vec!["--preserve-head".to_owned()],
+        RecordPush::Checkpoint {
+            round: Some(round), ..
+        } => {
+            vec![
+                "--checkpoint-ref".to_owned(),
+                round.reference(&item),
+                round.head.clone(),
+            ]
+        }
         RecordPush::Branch { args, .. } | RecordPush::Checkpoint { args, .. } => args.clone(),
         RecordPush::Publish {
             base,
@@ -2220,6 +2427,9 @@ fn run_resolved(
         "id": name, "state": "attempted", "mode": r.word(), "receipt": name, "at": env.now_secs,
         "preserve": preserve,
     });
+    if let Some(round) = checkpoint {
+        attempt["round"] = serde_json::to_value(round)?;
+    }
     args.extend([
         "--record-attempt".into(),
         attempt_path.display().to_string(),
@@ -2247,7 +2457,9 @@ fn run_resolved(
             Some(AttemptReceipt::Sending(send)) => {
                 attempt["head"] = json!(send.head);
                 attempt["send"] = serde_json::to_value(send)?;
-                if push.status == PushStatus::Failed && !definitive_rejection(&push, send) {
+                if (push.status == PushStatus::Failed && !definitive_rejection(&push, send))
+                    || checkpoint.is_some_and(|round| !round.matches(&item, send))
+                {
                     push.status = PushStatus::Unknown;
                 }
                 Some(send)
@@ -2286,15 +2498,17 @@ fn run_resolved(
         }
         // Keep the durable sidecar until the push's hop has moved its landing
         // to the exact head the attempt can clear.
-        remember_landing(path, &item, &worktree, &map, locking, false)?;
-        if let Some(reports) = consume(path, &item, &map, PUSHED, locking, None, &mut || {})? {
-            reply.reconciled.extend(reports);
+        if checkpoint.is_none() {
+            remember_landing(path, &item, &worktree, &map, locking, false)?;
+            if let Some(reports) = consume(path, &item, &map, PUSHED, locking, None, &mut || {})? {
+                reply.reconciled.extend(reports);
+            }
         }
         mark_attempt(
             store_path,
             Some(&name),
             attempt,
-            send.filter(|_| push.status == PushStatus::Confirmed)
+            send.filter(|_| checkpoint.is_none() && push.status == PushStatus::Confirmed)
                 .map(|send| send.head.as_str()),
             locking,
         )?;

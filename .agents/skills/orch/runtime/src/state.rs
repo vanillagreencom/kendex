@@ -334,6 +334,8 @@ pub struct Stage {
     #[serde(default)]
     pub body_revision: Option<String>,
     #[serde(default)]
+    pub checkpoint_base: Option<String>,
+    #[serde(default)]
     pub group: Option<RoundGroup>,
     #[serde(default)]
     pub exception: Option<Exception>,

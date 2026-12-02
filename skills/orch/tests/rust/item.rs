@@ -99,6 +99,7 @@ fn begin(kind: RoundKind) -> Request {
         body_revision: None,
         group: None,
         exception: None,
+        checkpoint_base: None,
     })
 }
 
@@ -7987,6 +7988,7 @@ fn begin_round_records_the_body_revision_and_reports_body_moved_past_the_previou
             body_revision: revision.map(str::to_owned),
             group: None,
             exception: None,
+            checkpoint_base: None,
         });
         let b = begun(run(&path, &request).unwrap());
         assert_eq!(b.body_moved, moved, "{note}");
