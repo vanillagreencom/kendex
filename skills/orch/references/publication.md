@@ -20,6 +20,9 @@ Write the body to `[WORKTREE_PATH]/tmp/pr-body-[ISSUE_ID]-[TIMESTAMP].md` (`git-
 - **[DECISION_ID]**: [ONE_LINE_SUMMARY] — `[DECISION_FILE_PATH]`
 - **Research**: [TITLE] — `[RESEARCH_FILE_PATH]`
 
+## Callers
+- `[GH_SEARCH_CODE_QUERY]` — [RESULTS]
+
 ## Completed Issues
 - Closes [ISSUE_REF] - [TITLE]
   - Closes [SUB_ISSUE_REF] - [SUB_TITLE]
@@ -46,6 +49,7 @@ Write the body to `[WORKTREE_PATH]/tmp/pr-body-[ISSUE_ID]-[TIMESTAMP].md` (`git-
 - Keep `## Merge decision` and `## Merge danger`: every change has a Door answer.
 - On an existing pull request, keep its recorded merge decision through body updates. Use the pending text only before any attempt is recorded.
 - Omit the other empty sections.
+- If the repository's release policy requires a caller search for a change in the diff, include `## Callers` with the `gh search code` queries and their results. Search the organization's code by old names and by the changed values and fields for output or format changes. Record queries that return no matches and name any unread repositories. Kendex's `changelog.d/README.md` § Release standard provides its rule for changes to outputs, file formats, scripts, checks and fields that other repositories read.
 - Under `## Done-when evidence`, write one `N: text` line for each branch-provable Done-when box. `N` is the box's number in section order from 1. The text is its proving artifact at the head.
 - Keep the `## Done-when evidence` section current on every body update. The runtime's close reads it where the lane cannot complete the item.
 - Include each proposed rule once, and do not perform it.
@@ -63,6 +67,7 @@ git -C "[WORKTREE_PATH]" diff "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]"...HEA
 
 - Each behaviour change the body states, and each part it calls unchanged, matches that diff, under the claim rule of [reviewer SKILL.md § Ethos](../../reviewer/SKILL.md#ethos).
 - Correct or remove each sentence that does not match.
+- Use the same diff and the repository's release policy to determine whether `## Callers` is required. Report a missing section or missing search evidence as a body defect and correct it before posting.
 - A failed read stops the body build: never post a body that went unchecked.
 
 ## Arm auto-merge
