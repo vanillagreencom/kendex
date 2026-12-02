@@ -16,12 +16,12 @@ mod isolation;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use account_planters::*;
 use agent_runtime::reading::Reading;
 use agent_runtime::settings::{self, Keys};
-use agent_runtime::{clock, group, process};
+use agent_runtime::{clock, group, host, process, rows};
 use isolation::*;
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -160,20 +160,34 @@ impl World {
     /// `accounts walk --record` with `args`, in this world: the world's
     /// preference unless the walk is the controller's.
     fn walk(&self, args: &[&str]) -> std::process::Output {
-        let mut command = program(env!("CARGO_BIN_EXE_agent-runtime"));
+        let mut command = self.runtime();
         command
-            .current_dir(self.path())
-            .env("PATH", tool_path(&[&self.bin()]))
             .args(["accounts", "walk", "--record"])
             .arg(self.path().join(RECORD));
         if !args.contains(&"--controller") {
             command.args([PREFERENCE, self.preference.as_deref().unwrap_or_default()]);
         }
         command.args(args);
+        command.output().unwrap()
+    }
+
+    fn runtime(&self) -> std::process::Command {
+        let mut command = program(env!("CARGO_BIN_EXE_agent-runtime"));
+        command
+            .current_dir(self.path())
+            .env("PATH", tool_path(&[&self.bin()]));
         for (key, value) in &self.env {
             command.env(key, value);
         }
-        command.output().unwrap()
+        for (name, dir) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_CACHE_HOME", "cache"),
+        ] {
+            command.env(name, self.path().join("home").join(dir));
+        }
+        command
     }
 
     /// The reply's `result` of a walk that answered.
@@ -351,6 +365,132 @@ fn refused_401(alias: &str) -> Value {
 }
 
 const BYPASS: &str = "--dangerously-skip-permissions";
+
+#[test]
+fn a_hand_started_claude_session_registers_its_running_bypass_and_can_choose_copilot() {
+    struct PrivateServer(host::Server);
+    impl Drop for PrivateServer {
+        fn drop(&mut self) {
+            let _ = host::kill_server(&self.0);
+        }
+    }
+
+    const COPILOT: &str = "copilot:claude-opus-5.5:medium";
+    let mut world = World::new(&[("AGENT_RUNTIME_CONTROLLER_PREFERENCE", COPILOT)]);
+    let mut copilot = measured("acopilot", 20, 5);
+    copilot["harness"] = json!("copilot");
+    copilot["plan"] = json!("business");
+    copilot["resets"]["monthly"] = json!(stamp(now() + 60 * 3600));
+    world.plant_listing(&[measured("aclaude", 20, 5), copilot]);
+    let cwd = world.path().canonicalize().unwrap();
+    let socket = cwd.join("tmux.sock");
+    let server = PrivateServer(host::start_private_server(&socket, "probe", &cwd).unwrap());
+    let tmux = |args: &[&str]| -> String {
+        let command = [vec!["-S", socket.to_str().unwrap()], args.to_vec()].concat();
+        let output = host::run(
+            "tmux",
+            Path::new("tmux"),
+            "test-pane",
+            &command,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let claude = publish(
+        &world.bin(),
+        "claude",
+        "#!/bin/sh\ntmux wait-for -S claude-ready\nread -r _\n",
+    );
+    let home = world.dir("aclaude");
+    let pane = tmux(&[
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        "probe",
+        "-e",
+        &format!("CLAUDE_CONFIG_DIR={home}"),
+        claude.to_str().unwrap(),
+    ]);
+    tmux(&["wait-for", "claude-ready"]);
+
+    // Claude's recorded permission-mode row precedes its first turn.
+    let id = "429345ac-12a0-4605-960f-fded4d831d76";
+    let transcript = agent_runtime::session::fixed_file(
+        agent_runtime::harness::Harness::Claude,
+        Path::new(&home),
+        &cwd,
+        id,
+    )
+    .unwrap();
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(
+        &transcript,
+        r#"{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"429345ac-12a0-4605-960f-fded4d831d76"}"#,
+    ).unwrap();
+    let rows_dir = cwd.join(rows::OVERSEER_DIR);
+    std::fs::create_dir_all(&rows_dir).unwrap();
+    let rows_file = rows::session_file(&rows_dir, server.0.pid, &pane);
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    rows::write_session(
+        &rows_file,
+        &rows::SessionRow {
+            event: "SessionStart",
+            harness: "claude",
+            account: &home,
+            at,
+            fields: rows::Fields {
+                session_id: Some(id),
+                cwd: cwd.to_str(),
+                transcript_path: transcript.to_str(),
+                model: Some("opus"),
+                ..rows::Fields::default()
+            },
+        },
+        agent_runtime::record::Wait::DEFAULT,
+    )
+    .unwrap();
+    let record = cwd.join(RECORD);
+    let registered = world
+        .runtime()
+        .env("CLAUDE_CONFIG_DIR", &home)
+        .env("TMUX", format!("{},{},0", socket.display(), server.0.pid))
+        .env("TMUX_PANE", &pane)
+        .args(["controller", "adopt", "--record"])
+        .arg(&record)
+        .output()
+        .unwrap();
+    assert!(registered.status.success(), "{registered:?}");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(
+        saved[agent_runtime::controller::MEMBER]["permission"],
+        json!("bypass")
+    );
+    let picked = world
+        .runtime()
+        .args(["controller", "successor", "--record"])
+        .arg(&record)
+        .arg("--cwd")
+        .arg(&cwd)
+        .args(["--predecessor", &pane])
+        .output()
+        .unwrap();
+    assert!(picked.status.success(), "{picked:?}");
+    let reply: Value = serde_json::from_slice(&picked.stdout).unwrap();
+    assert_eq!(
+        reply["result"]["walk"]["chosen"]["entry"],
+        json!(COPILOT),
+        "{reply}"
+    );
+    assert_eq!(reply["result"]["successor"]["permission"], json!("bypass"));
+}
 
 #[test]
 fn the_last_choice_mark_is_held_back_while_an_earlier_entry_has_room_at_the_full_bound() {

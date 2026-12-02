@@ -869,11 +869,29 @@ fn record_transfer_outcome(
             if let Some(watch) = &r.watch {
                 record::set(record, "watch", value(path, watch)?);
             }
-            // The class and the posture the successor launched under, its
-            // permission and its own words, and the `scope` of an account
-            // admitted with its model's window unread or nothing measuring
-            // it, where the pending names them: the next succession carries
-            // that posture, and a session inherits none of another's.
+            // The next succession takes the running posture where the
+            // effect read it from the bound session. Otherwise the pending
+            // launch supplies the posture it requested.
+            let mut pending = pending;
+            if claude
+                && r.session_id.is_some()
+                && let Some(mode) = r
+                    .observation
+                    .as_ref()
+                    .and_then(|observation| observation.get("claude_permission"))
+                    .and_then(|mode| {
+                        serde_json::from_value::<crate::session::ClaudePermission>(mode.clone())
+                            .ok()
+                    })
+            {
+                let words = pending
+                    .remove("extra_args")
+                    .and_then(|words| serde_json::from_value(words).ok())
+                    .unwrap_or_default();
+                let (permission, words) = mode.posture(words);
+                pending.insert("permission".to_owned(), json!(permission));
+                pending.insert("extra_args".to_owned(), json!(words));
+            }
             for key in ["class", "permission", "extra_args", "scope"] {
                 match pending.get(key).filter(|v| !v.is_null()) {
                     Some(value) => record::set(record, key, value.clone()),
@@ -2727,5 +2745,34 @@ mod tests {
         assert!(after.get("pending").is_none());
         assert_eq!(after["permission"], json!("native"));
         assert_eq!(after["extra_args"], json!(["--thinking", "high"]));
+    }
+
+    #[test]
+    fn a_confirmed_claude_transfer_keeps_the_bound_sessions_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let Request::RequestTransfer(mut transfer) = transfer(expected()) else {
+            unreachable!("transfer builds a request-transfer");
+        };
+        transfer.successor.harness = Some("claude".into());
+        transfer.successor.permission = Some(crate::launch::Permission::Bypass);
+        transfer.successor.extra_args = vec![
+            "--permission-mode".into(),
+            "bypassPermissions".into(),
+            "--chrome".into(),
+        ];
+        let id = intend(&path, &Request::RequestTransfer(transfer));
+        let Request::RecordOutcome(mut confirmed) = outcome(&id, Outcome::Confirmed) else {
+            unreachable!("outcome builds a record-outcome");
+        };
+        confirmed.session_id = Some("successor-id".into());
+        confirmed.observation = Some(json!({"claude_permission": "plan"}));
+        run(&path, &Request::RecordOutcome(confirmed)).unwrap();
+        let after = object(&path)[MEMBER].clone();
+        assert_eq!(after["permission"], json!("native"));
+        assert_eq!(
+            after["extra_args"],
+            json!(["--permission-mode=plan", "--chrome"])
+        );
     }
 }

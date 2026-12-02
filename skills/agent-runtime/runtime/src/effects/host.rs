@@ -1779,14 +1779,14 @@ enum Unnamed {
 /// [`adopt_controller`] on `confirmed`, the server a caller already read at
 /// the request's socket through the program of the pid its record names, so
 /// the adoption reaches the server that read did; `None` reads the server at
-/// the socket afresh. `registered` is the Claude home a registration read
-/// for the process in the pane ([`vouched_home`]).
+/// the socket afresh. A registration brings the process it read and its
+/// Claude home ([`vouched_home`]).
 fn adopt_on(
     path: &Path,
     r: &AdoptController,
     confirmed: Option<host::Server>,
     unnamed: Unnamed,
-    registered: Option<Kept>,
+    registered: Option<(&Identity, Option<Kept>)>,
     settings: &EngineSettings,
     locking: Locking,
 ) -> Result<ControllerAdopted> {
@@ -1822,6 +1822,13 @@ fn adopt_on(
                 reading: reading_word(&reading),
             });
         }
+    };
+    let registered = match registered {
+        Some((expected, _)) if *expected != identity => {
+            return Err(Error::refused("pane-harness-changed", &[("pane", &r.pane)]));
+        }
+        Some((_, home)) => home,
+        None => None,
     };
     let same = overseer
         .as_ref()
@@ -2376,8 +2383,9 @@ fn adopted_posture(
 /// effort its argument words spell, the row's model first
 /// (`launch-unread` where that process cannot be read, the row and the
 /// caller's own environment standing in); `account` ahead of every reading.
-/// Then the one adoption, which reads the permission posture and writes the
-/// rows file as the record's `session_rows`. Answers the reply with the harness it registered.
+/// Claude's running permission mode comes from the session's transcript
+/// when a current start row binds it. The adoption writes the rows file as
+/// the record's `session_rows`.
 pub fn register_controller(
     path: &Path,
     account: Option<&str>,
@@ -2392,8 +2400,9 @@ pub fn register_controller(
     }
     let socket = caller_socket()?;
     let server = host::server(&socket)?;
+    let server_pid = server.pid;
     let fields = pane_read(&server, &pane)?;
-    let rows = crate::rows::session_file(&root.join(crate::rows::OVERSEER_DIR), server.pid, &pane);
+    let rows = crate::rows::session_file(&root.join(crate::rows::OVERSEER_DIR), server_pid, &pane);
     let given = account.map(str::to_owned);
     let mut notices = Vec::new();
     // A start row is the harness's own statement only where it names the
@@ -2404,13 +2413,14 @@ pub fn register_controller(
             account,
             model,
             cwd: Some(cwd),
-            ..
-        }) => Ok((harness, account, model, cwd)),
+            session_id,
+            at,
+        }) => Ok((harness, account, model, cwd, session_id.zip(at))),
         Reading::Live(_) | Reading::Gone => Err("no-start-row"),
         Reading::Unreadable { .. } => Err("unreadable"),
     };
-    let (harness, identity, row_account, row_model, cwd) = match stated {
-        Ok((row_harness, row_account, row_model, row_cwd)) => {
+    let (harness, identity, row_account, row_model, cwd, row_session) = match stated {
+        Ok((row_harness, row_account, row_model, row_cwd, row_session)) => {
             let harness = Harness::named(&row_harness)?;
             let identity =
                 harness_in_pane(settings, harness, &pane, fields.pid)?.map_err(|reading| {
@@ -2419,7 +2429,14 @@ pub fn register_controller(
                         reading: reading_word(&reading),
                     }
                 })?;
-            (harness, identity, row_account, row_model, row_cwd)
+            (
+                harness,
+                identity,
+                row_account,
+                row_model,
+                row_cwd,
+                row_session,
+            )
         }
         Err(cause) => {
             notices.push(format!("identity-fallback session={pane} cause={cause}"));
@@ -2427,7 +2444,14 @@ pub fn register_controller(
             let cwd = std::fs::read_link(format!("/proc/{}/cwd", identity.pid))
                 .or_else(|_| std::env::current_dir())
                 .map_err(|e| Error::io("cwd", Path::new("."), e))?;
-            (harness, identity, None, None, cwd.display().to_string())
+            (
+                harness,
+                identity,
+                None,
+                None,
+                cwd.display().to_string(),
+                None,
+            )
         }
     };
     // The process's own environment and words where the host keeps them;
@@ -2478,6 +2502,13 @@ pub fn register_controller(
         ),
         Harness::Codex | Harness::Copilot | Harness::Pi => None,
     };
+    let posture = match (registered.as_ref(), row_session) {
+        (Some(home), Some((id, at))) if matches!(observe::start_epoch(&identity), Reading::Live(start) if at >= start) => {
+            session::claude_permission_at(&home.home, Path::new(&cwd), &id)
+                .map(|mode| mode.posture(Vec::new()))
+        }
+        _ => None,
+    };
     let home = match harness {
         Harness::Codex => home_var.or_else(|| account.clone()),
         Harness::Claude | Harness::Copilot | Harness::Pi if seat == harness.home_var() => {
@@ -2487,6 +2518,9 @@ pub fn register_controller(
             .or_else(|| session::default_home(harness).map(|home| home.display().to_string())),
     };
     let effort = spelled.and_then(|s| s.effort);
+    let (permission, extra_args) = posture
+        .map(|(permission, words)| (Some(permission), Some(words)))
+        .unwrap_or_default();
     let request = AdoptController {
         pane: pane.clone(),
         socket: Some(socket),
@@ -2498,15 +2532,15 @@ pub fn register_controller(
         effort,
         cwd: Some(cwd),
         session_rows: Some(rows),
-        permission: None,
-        extra_args: None,
+        permission,
+        extra_args,
     };
     let adopted = adopt_on(
         path,
         &request,
-        None,
+        Some(server),
         Unnamed::Launched,
-        registered,
+        Some((&identity, registered)),
         settings,
         locking,
     )?;
@@ -2515,7 +2549,7 @@ pub fn register_controller(
             "adopted": adopted,
             "pane": pane,
             "window": fields.pane.window,
-            "server": server.pid,
+            "server": server_pid,
             "account": account,
             "notices": notices,
         }),
