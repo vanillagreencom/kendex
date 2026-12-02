@@ -3562,18 +3562,14 @@ fn follow_from(cwd: &Path, waiter: &str, start: &str) -> Owned {
     )
 }
 
-struct DocumentedFollow {
+struct FollowProcess {
     _child: Owned,
     identity: Identity,
 }
 
-impl DocumentedFollow {
-    fn start(cwd: &Path, log: &Path, section: &str, cursor: &str) -> Self {
-        let guide = include_str!("../../references/watch-delivery.md").replace("\r\n", "\n");
-        let (_, section_text) = guide.split_once(&format!("\n## {section}\n")).unwrap();
-        let (_, fenced) = section_text.split_once("\n```sh\n").unwrap();
-        let (body, _) = fenced.split_once("\n```\n").unwrap();
-        let dir = cwd.join("tmp").join(format!("waiter.{section}"));
+impl FollowProcess {
+    fn start(cwd: &Path, log: &Path, name: &str, body: &str, cursor: &str) -> Self {
+        let dir = cwd.join("tmp").join(format!("waiter.{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("follow.sh");
         let linked_log = dir.join("watch.log");
@@ -3584,12 +3580,12 @@ impl DocumentedFollow {
                 .arg(script)
                 .arg(linked_log)
                 .arg(cursor)
-                .stdin(Stdio::null())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .process_group(0)
                 .spawn()
-                .expect("documented follow"),
+                .expect("fixture follow"),
         );
         let identity = Identity {
             pid: child.pid(),
@@ -3602,7 +3598,7 @@ impl DocumentedFollow {
     }
 }
 
-impl Drop for DocumentedFollow {
+impl Drop for FollowProcess {
     fn drop(&mut self) {
         let _ = agent_runtime::process::stop_group(&self.identity, Duration::ZERO);
     }
@@ -3847,7 +3843,27 @@ fn an_idle_overseer_with_watch_lines_past_its_last_follow_and_none_running_is_ty
         log_more(&fleet, 2);
         let clock = FakeClock::new();
         let mut body = fleet.body();
-        let continuous = DocumentedFollow::start(&cwd, &fleet.paths.log, "Repeat watch", "3");
+        let guide = fleet
+            .root
+            .join(".agents/skills/orch/references/watch-delivery.md");
+        std::fs::create_dir_all(guide.parent().unwrap()).unwrap();
+        let initial = "read -r line # initial recipe";
+        let updated = "read -r line # updated recipe";
+        let write_guide = |recipe| {
+            std::fs::write(
+                &guide,
+                format!("# Watch delivery\n\n## Single passes\n\n```sh\n{recipe}\n```\n"),
+            )
+            .unwrap();
+        };
+        write_guide(initial);
+        let continuous = FollowProcess::start(
+            &cwd,
+            &fleet.paths.log,
+            "continuous",
+            "tail -n +3 -F \"$1\" | while read -r line; do :; done\n",
+            "3",
+        );
         assert_eq!(pass(&mut body, &clock), Vec::<String>::new());
         assert_eq!(
             wake_record(&fleet).follow_start,
@@ -3855,7 +3871,17 @@ fn an_idle_overseer_with_watch_lines_past_its_last_follow_and_none_running_is_ty
             "a continuous follow does not arm Copilot recovery"
         );
         drop(continuous);
-        let follow = DocumentedFollow::start(&cwd, &fleet.paths.log, "Single passes", "3");
+        let stale = FollowProcess::start(&cwd, &fleet.paths.log, "initial", initial, "4");
+        assert_eq!(pass(&mut body, &clock), Vec::<String>::new());
+        assert_eq!(wake_record(&fleet).follow_start, Some(4));
+        write_guide(updated);
+        // The same observer must stop refreshing the cursor from the old script.
+        drop(stale);
+        let stale = FollowProcess::start(&cwd, &fleet.paths.log, "stale", initial, "3");
+        assert_eq!(pass(&mut body, &clock), Vec::<String>::new());
+        assert_eq!(wake_record(&fleet).follow_start, Some(4));
+        drop(stale);
+        let follow = FollowProcess::start(&cwd, &fleet.paths.log, "updated", updated, "3");
         assert_eq!(pass(&mut body, &clock), Vec::<String>::new());
         assert_eq!(
             wake_record(&fleet).follow_start,

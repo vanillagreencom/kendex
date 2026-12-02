@@ -5,7 +5,7 @@
 # skill-tests.yml runs the candidates `tools/ci-job-set --suite-list` keeps.
 # Inputs: tools/guard, tools/ci-job-set, tools/lib/*, tools/rust-reads,
 # tools/macos-test-contracts, tools/macos-test-contracts.json,
-# .github/workflows/skill-tests.yml
+# .github/workflows/skill-tests.yml, skills/orch/runtime/Cargo.toml
 set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
@@ -71,7 +71,7 @@ esac
 # Compiled workspace targets and skill runtime targets have separate owners.
 # Include the tracked render in each probe, as a merge-group diff does.
 cargo_rows() {
-  local selected reads guide=$'skills/orch/SKILL.md\n.agents/skills/orch/SKILL.md'
+  local selected reads orch_targets reached guide=$'skills/orch/SKILL.md\n.agents/skills/orch/SKILL.md'
   local marker=.agents/skills/orch/scripts/lane-marker unplaced="test-fixtures/${TMP##*/}/orphaned.rs"
   selected="$(SELECT_CARGO_MATRIX=true SELECT_EVENT=merge_group selection small false "$guide")"
   reads="$(field cargo_linux_matrix <<<"$selected")"
@@ -79,8 +79,11 @@ cargo_rows() {
     '{"include":[{"crate":"kendex-cli","targets":["--test","catalog_render_lint","--test","integration"]},{"crate":"kendex-core","targets":["--lib","--test","integration"]}]}' "$reads"
   check "orch SKILL.md names in prompts reach no runtime target" '[]' "$(field rust_targets <<<"$selected")"
   selected="$(SELECT_EVENT=merge_group selection trivial true $'skills/orch/references/watch-delivery.md\n.agents/skills/orch/references/watch-delivery.md')"
-  check "orch watch delivery reference reaches its reading runtime target" \
-    '["orch/watch_core"]' "$(field rust_targets <<<"$selected")"
+  orch_targets="$(cargo metadata --no-deps --format-version 1 --locked --manifest-path "$ROOT/skills/orch/runtime/Cargo.toml" |
+    jq -ce '[.packages[].targets[] | if .kind == ["lib"] then "orch/lib"
+      elif .kind == ["test"] then "orch/\(.name)" else empty end] | sort')"
+  reached="$(field rust_targets <<<"$selected" | jq -c 'sort')"
+  check "orch watch delivery reference reaches the orch runtime library and tests" "$orch_targets" "$reached"
 
   selected="$(SELECT_CARGO_MATRIX=true SELECT_EVENT=merge_group selection small false "$marker")"
   check "the shared lane fixture keeps the CLI library in a narrowed matrix" true \

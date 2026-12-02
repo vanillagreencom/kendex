@@ -586,12 +586,14 @@ impl Follow {
 
     /// Copilot needs the documented pass on this log, not just a shell
     /// following a log under the same working directory.
-    pub(crate) fn running_single_pass(&self) -> std::result::Result<Option<u64>, String> {
+    pub(crate) fn running_single_pass(
+        &self,
+        body: &str,
+    ) -> std::result::Result<Option<u64>, String> {
         let Some(pattern) = &self.pattern else {
             return Ok(None);
         };
-        let body = single_pass_recipe()?;
-        running_matching(|line| single_pass_start(pattern, &self.log, &body, line))
+        running_matching(|line| single_pass_start(pattern, &self.log, body, line))
     }
 }
 
@@ -602,30 +604,17 @@ fn linked_start(log: &Path) -> String {
     )
 }
 
-const WATCH_DELIVERY: &str = "references/watch-delivery.md";
+pub(crate) fn single_pass_recipe_path(project: &Path) -> PathBuf {
+    super::overseer::scripts_dir(project)
+        .with_file_name("references")
+        .join("watch-delivery.md")
+}
 
-pub(crate) fn single_pass_recipe() -> std::result::Result<String, String> {
-    // The installed reference can change without a new runtime cache key.
-    // Direct binaries, including Cargo's, have no launching install.
-    let guide = match std::env::var("ORCH_RUNTIME_WRAPPER")
-        .ok()
-        .and_then(|origin| {
-            let (pid, wrapper) = origin.split_once(':')?;
-            let path = Path::new(wrapper);
-            if pid.parse::<u32>().ok()? != std::process::id()
-                || !path.is_absolute()
-                || path.file_name()? != "orch-runtime"
-            {
-                return None;
-            }
-            Some(path.parent()?.parent()?.join(WATCH_DELIVERY))
-        }) {
-        Some(path) => {
-            std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?
-        }
-        None => include_str!("../../../references/watch-delivery.md").to_owned(),
-    };
-    let guide = guide.replace("\r\n", "\n");
+pub(crate) fn single_pass_recipe(path: &Path) -> agent_runtime::Result<String> {
+    // A guide-only refresh does not change the watch's cached executable.
+    let guide = std::fs::read_to_string(path)
+        .map_err(|e| agent_runtime::Error::io("read", path, e))?
+        .replace("\r\n", "\n");
     let section = guide
         .split_once("\n## Single passes\n")
         .and_then(|(_, rest)| rest.split("\n## ").next());
@@ -633,7 +622,13 @@ pub(crate) fn single_pass_recipe() -> std::result::Result<String, String> {
         .and_then(|section| section.split_once("\n```sh\n"))
         .and_then(|(_, fenced)| fenced.split_once("\n```\n"))
         .map(|(body, _)| body.to_owned())
-        .ok_or_else(|| format!("no shell recipe in § Single passes of {WATCH_DELIVERY}"))
+        .ok_or_else(|| {
+            agent_runtime::Error::io(
+                "parse",
+                path,
+                std::io::Error::new(ErrorKind::InvalidData, "no shell recipe in § Single passes"),
+            )
+        })
 }
 
 fn single_pass_start(pattern: &Regex, claimed_log: &Path, body: &str, line: &str) -> Option<u64> {

@@ -1718,7 +1718,9 @@ impl Wake {
             .and_then(Value::as_str)
             .and_then(Harness::parse);
         let running = if harness == Some(Harness::Copilot) {
-            follow.running_single_pass()
+            let guide = claim::single_pass_recipe_path(&self.settings.roots.project);
+            let body = claim::single_pass_recipe(&guide)?;
+            follow.running_single_pass(&body)
         } else {
             follow.pattern.as_ref().map_or(Ok(None), claim::running)
         }
