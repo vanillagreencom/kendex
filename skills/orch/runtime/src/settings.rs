@@ -202,7 +202,7 @@ const DEFAULT_QUEUE_WAIT_PROBE_INTERVAL_SECS: u32 = 120;
 pub const ARCHIVE_ROOT_KEY: &str = "ORCH_ARCHIVE_ROOT";
 const DEFAULT_RECORD_RETENTION_DAYS: u32 = 5;
 // The state verbs' keys.
-/// The fleet-log rows a successor reads whole at takeover, so the bound on
+/// The fleet-log rows a successor reads at takeover, so the bound on
 /// each row's text is what bounds that read.
 pub const TAKEOVER_ROWS_KEY: &str = "ORCH_TAKEOVER_ROWS";
 /// The bytes of text one fleet-log row may carry.

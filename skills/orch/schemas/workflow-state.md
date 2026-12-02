@@ -287,18 +287,18 @@ The members' rules, in the table's order:
 - `alerts_triaged`: `verdict` is `filed` with its fix item, or `dismissed` with `item` null ([security-alerts.md § Triage](../references/security-alerts.md#triage)).
 - `alerts_triaged`: the watch reports no alert it names.
 - `standing`: `add` appends one row and stamps an absent `at`.
-- `standing`: `lift` replaces the array with the file's and appends one `ruling` row naming the ids that left.
-- `standing`: `expire` removes rows whose UTC date or numeric epoch `end` has elapsed and logs the lifted ids in the same write. It returns the remaining `{id, end}` rows as `result.standing`. `state get --fleet --view standing-ends` reads those fields without a write.
+- `standing`: `lift` replaces the array with the file's and records a ruling in the same write.
+- `standing`: `expire` removes rows whose UTC date or numeric epoch `end` has elapsed and records a ruling when any row leaves. It returns the remaining `{id, end}` rows as `result.standing`. `state get --fleet --view standing-ends` reads those fields without a write.
 - `standing`: [communication-modes.md § Recording](../references/communication-modes.md#recording) says when to write a row.
 
 `fleet_log` kinds are `proposal`, `ruling`, `close`, `peer`, `use1`, `cycle`, `token`, `landing-disposed`, `model-switched`, `model-unavailable`, `model-recovery-limit` and `model-recovery-reset`.
 
-- The confirmed close writes `close`, `cycle` and `landing-disposed`. `orch-runtime cycle rollup` writes `cycle`. The model checks write the `model-` kinds.
+- The confirmed close writes `close`, `cycle` and `landing-disposed`. `orch-runtime cycle rollup` writes `cycle`. The model checks write the `model-` kinds. `state standing lift` and `state standing expire` write their own `ruling` rows.
 - A close with a checklist gap keeps `box_gap` on its intent and confirmed `close` row. Its `note` identifies missing evidence or manual matching. `comment_at_confirmation` is `not-attempted` when the journal confirms the close. The automatic close reports its later comment outcome in its reply.
 - Every other row goes through `state log append`, never a pointer `append`.
 - `state log append` stamps an absent `at`.
 - A given `at` is `YYYY-MM-DDThh:mm:ssZ` and no later than the clock.
-- `text` is at most `ORCH_FLEET_LOG_ROW_BYTES`.
+- `state log append` and the standing ruling writers limit `text` to `ORCH_FLEET_LOG_ROW_BYTES`. Standing rulings keep the full list of lifted id spellings in `standing_lifted`, available through `state log audit --fleet`.
 - `text` is one line and never a token value.
 - A `use1` row also carries `outcome`.
 - [oversee-events.md](../references/oversee-events.md) says when to write each kind.
@@ -456,7 +456,7 @@ The retention is `ORCH_RECORD_RETENTION_DAYS` days past a record's stamp. [setti
 
 The records' rules, in the table's order:
 
-- Fleet log rows: the successor overseer reads the last `ORCH_TAKEOVER_ROWS` rows, `cycle` and `token` rows excepted, through `orch-runtime state log takeover --fleet`; with no fleet record it answers `rows: []`.
+- Fleet log rows: the successor overseer reads the last `ORCH_TAKEOVER_ROWS` rows through `orch-runtime state log takeover --fleet`. This read omits `cycle` and `token` rows and the `standing_lifted` audit field. With no fleet record it answers `rows: []`.
 - Fleet log rows: audits read the `proposal` and `ruling` rows through `state log audit --fleet`.
 - Fleet log rows: `orch-runtime report render` reads the `use1` and `cycle` rows.
 - Fleet log rows: a row with no ISO 8601 UTC `at` stays.

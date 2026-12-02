@@ -719,8 +719,10 @@ fn transition(
         )),
         Write::PostPrStopClear => Ok(post_pr_stop_clear(doc)),
         Write::StandingAdd { file } => standing_add(path, doc, env, one_value(file)?, file),
-        Write::StandingLift { file } => standing_lift(path, doc, env, one_value(file)?, file),
-        Write::StandingExpire => standing_expire(path, doc, env),
+        Write::StandingLift { file } => {
+            standing_lift(path, doc, store, env, one_value(file)?, file)
+        }
+        Write::StandingExpire => standing_expire(path, doc, store, env),
         Write::LogAppend { file } => log_append(path, doc, store, env, one_value(file)?, file),
         Write::FindingsRecord { file } => findings_record_batch(doc, one_value(file)?, file),
         Write::Many(writes) => {
@@ -1078,8 +1080,8 @@ pub(super) fn stamp(
 }
 
 /// The fleet log row: an object, stamped, its text under
-/// `ORCH_FLEET_LOG_ROW_BYTES` since a successor reads the last rows whole
-/// at takeover.
+/// `ORCH_FLEET_LOG_ROW_BYTES` since a successor reads the last rows'
+/// text at takeover.
 fn log_append(
     path: &Path,
     doc: &mut Document,
@@ -1144,6 +1146,7 @@ fn standing_add(
 fn standing_lift(
     path: &Path,
     doc: &mut Document,
+    store: &StoreSettings,
     env: &Env,
     standing: Value,
     file: &Path,
@@ -1161,7 +1164,7 @@ fn standing_lift(
         }
     }
     record::set(doc, "standing", Value::Array(rows.clone()));
-    let ruling = record_standing_lift(path, doc, env, &lifted)?;
+    let ruling = record_standing_lift(path, doc, store, env, &lifted)?;
     Ok(json!({"standing": rows, "lifted": lifted, "ruling": ruling}))
 }
 
@@ -1187,7 +1190,12 @@ pub(crate) fn standing_deadline(end: &Value) -> Option<u64> {
     })
 }
 
-fn standing_expire(path: &Path, doc: &mut Document, env: &Env) -> Result<Value> {
+fn standing_expire(
+    path: &Path,
+    doc: &mut Document,
+    store: &StoreSettings,
+    env: &Env,
+) -> Result<Value> {
     let mut lifted = Vec::new();
     if !fleet_rows(path, doc, "standing")?.is_empty() {
         record::array_mut(path, doc, "standing")?.retain(|row| {
@@ -1203,7 +1211,7 @@ fn standing_expire(path: &Path, doc: &mut Document, env: &Env) -> Result<Value> 
             .iter()
             .map(|id| id.as_str().map_or_else(|| id.to_string(), str::to_owned))
             .collect();
-        record_standing_lift(path, doc, env, &ids)?;
+        record_standing_lift(path, doc, store, env, &ids)?;
     }
     Ok(json!({
         "lifted": lifted,
@@ -1211,18 +1219,29 @@ fn standing_expire(path: &Path, doc: &mut Document, env: &Env) -> Result<Value> 
     }))
 }
 
+const STANDING_LIFTED: &str = "standing_lifted";
+
 fn record_standing_lift(
     path: &Path,
     doc: &mut Document,
+    store: &StoreSettings,
     env: &Env,
     lifted: &[String],
 ) -> Result<Value> {
-    let text = if lifted.is_empty() {
+    let mut text = if lifted.is_empty() {
         "standing lifted: none".to_owned()
     } else {
         format!("standing lifted: {}", lifted.join(", "))
     };
-    let ruling = json!({"at": env.iso(), "kind": "ruling", "item": "overseer", "text": text});
+    let cap = usize::try_from(store.fleet_log_row_bytes.get()?).unwrap_or(usize::MAX);
+    if text.len() > cap {
+        text = format!("standing lifted ({})", lifted.len());
+        text.truncate(text.floor_char_boundary(cap));
+    }
+    let ruling = json!({
+        "at": env.iso(), "kind": "ruling", "item": "overseer", "text": text,
+        STANDING_LIFTED: lifted,
+    });
     record::array_mut(path, doc, "fleet_log")?.push(ruling.clone());
     Ok(ruling)
 }
@@ -1262,8 +1281,8 @@ pub fn exists(path: &Path, issue_id: &str) -> Result<Value> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogReader {
     /// The last `ORCH_TAKEOVER_ROWS` rows but `cycle` and `token`, which
-    /// would crowd the rulings out of the window; nothing where no fleet
-    /// record stands yet.
+    /// would crowd the rulings out of the window. The standing lift ID
+    /// reports stay in Audit. Nothing where no fleet record stands yet.
     Takeover,
     /// Every proposal and ruling row.
     Audit,
@@ -1290,7 +1309,16 @@ pub fn log_rows(
                 .collect();
             let n = usize::try_from(store.takeover_rows.get()?).unwrap_or(usize::MAX);
             let skip = kept.len().saturating_sub(n);
-            kept.into_iter().skip(skip).cloned().collect()
+            kept.into_iter()
+                .skip(skip)
+                .map(|row| {
+                    let mut row = row.clone();
+                    if let Some(fields) = row.as_object_mut() {
+                        fields.shift_remove(STANDING_LIFTED);
+                    }
+                    row
+                })
+                .collect()
         }
         LogReader::Audit => rows
             .into_iter()

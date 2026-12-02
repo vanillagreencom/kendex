@@ -187,21 +187,28 @@ fn takeover_reads_only_the_current_starts_resume_proof_for_its_pane() {
     doc["intents"] = json!([stale, current]);
     doc["controller"] = json!({"generation": 5, "pending": {"resume": "native"}});
     fs::write(&path, doc.to_string()).unwrap();
-    let inspect = |socket: &str| {
+    let inspect = |server: &str, socket: &str, pane: &str| {
         store.ok(&[
             "state",
             "inspect",
             "--fleet",
             "--start-controller-pane",
-            "%2",
+            pane,
             "--server",
-            "42",
+            server,
             "--socket",
             socket,
         ])
     };
-    assert!(inspect("/tmp/other.sock")["start"].is_null());
-    let open = inspect("/tmp/fleet.sock");
+    for (server, socket, pane) in [
+        ("42", "/tmp/other.sock", "%2"),
+        ("42", "/tmp/fleet.sock", "%9"),
+        ("99", "/tmp/fleet.sock", "%2"),
+    ] {
+        assert!(inspect(server, socket, pane)["start"].is_null());
+    }
+    let own_pane = || inspect("42", "/tmp/fleet.sock", "%2");
+    let open = own_pane();
     assert_eq!(
         open,
         json!({
@@ -211,10 +218,28 @@ fn takeover_reads_only_the_current_starts_resume_proof_for_its_pane() {
             },
             "start": {
                 "id": "current", "target": "overseer:5", "open": true, "outcome": "unconfirmed",
-                "reconciled": null, "session_id": "native", "retired": true
+                "reconciled": null, "session_id": "native", "retired": true,
+                "publication_proved": false
             }
         })
     );
+    doc["controller"] = json!({"generation": 5});
+    for (outcome, reconciled) in [
+        ("failed", Value::Null),
+        ("unconfirmed", json!("intent-stale")),
+    ] {
+        let mut attempt = current.clone();
+        attempt["outcome"] = json!(outcome);
+        attempt["reconciled"] = reconciled.clone();
+        doc["intents"][1] = attempt;
+        fs::write(&path, doc.to_string()).unwrap();
+        let closed = own_pane();
+        assert_eq!(closed["start"]["id"], "current");
+        assert_eq!(closed["start"]["open"], false);
+        assert_eq!(closed["start"]["outcome"], outcome);
+        assert_eq!(closed["start"]["reconciled"], reconciled);
+        assert_eq!(closed["start"]["publication_proved"], false);
+    }
     current["outcome"] = json!("confirmed");
     doc["intents"][1] = current;
     doc["controller"] = json!({
@@ -222,15 +247,21 @@ fn takeover_reads_only_the_current_starts_resume_proof_for_its_pane() {
         "server_socket": "/tmp/fleet.sock"
     });
     fs::write(&path, doc.to_string()).unwrap();
-    let confirmed = inspect("/tmp/fleet.sock");
+    let confirmed = own_pane();
     assert_eq!(confirmed["start"]["id"], "current");
     assert_eq!(confirmed["start"]["open"], false);
     assert_eq!(confirmed["start"]["outcome"], "confirmed");
+    assert_eq!(confirmed["start"]["publication_proved"], true);
     assert_eq!(confirmed["controller"]["published_here"], true);
     assert_eq!(confirmed["controller"]["session_id"], "native");
+    doc["controller"]["pane"] = json!("%9");
+    fs::write(&path, doc.to_string()).unwrap();
+    let elsewhere = own_pane();
+    assert_eq!(elsewhere["start"]["id"], "current");
+    assert_eq!(elsewhere["start"]["publication_proved"], false);
     doc["controller"]["generation"] = json!(7);
     fs::write(&path, doc.to_string()).unwrap();
-    assert!(inspect("/tmp/fleet.sock")["start"].is_null());
+    assert!(own_pane()["start"].is_null());
 }
 
 #[test]
@@ -240,18 +271,23 @@ fn takeover_projects_running_lanes_and_current_launch_holders() {
     let path = store.fleet_path();
     let mut doc = store.doc(&path);
     let running = json!({"item": "KEN-1", "status": "running", "window": "%1"});
+    let another = json!({"item": "KEN-5", "status": "running", "window": "%5"});
     doc["lanes"] = json!([
         {"item": "KEN-1", "status": "closed", "history": "omit"},
         {"item": "KEN-2", "status": "parked", "history": "omit"},
         {"item": "KEN-2", "status": "done"},
         running,
         {"item": "KEN-3", "status": "preparing"},
-        {"item": "KEN-4", "status": "parked"}
+        {"item": "KEN-4", "status": "parked"},
+        another
     ]);
     fs::write(&path, doc.to_string()).unwrap();
     let view = |view: &str| store.ok(&["state", "get", "--fleet", "--view", view])["value"].clone();
-    assert_eq!(view("running-lanes"), json!([running]));
-    assert_eq!(view("launch-holders"), json!(["KEN-1", "KEN-3", "KEN-4"]));
+    assert_eq!(view("running-lanes"), json!([running, another]));
+    assert_eq!(
+        view("launch-holders"),
+        json!(["KEN-1", "KEN-3", "KEN-4", "KEN-5"])
+    );
 }
 
 #[test]
@@ -272,10 +308,15 @@ fn takeover_expires_only_elapsed_dated_standing_instructions_once() {
     fs::write(&path, doc.to_string()).unwrap();
     let get = store.ok(&["state", "get", "--fleet", "--view", "standing-ends"]);
     assert_eq!(
-        get["value"][0],
-        json!({"id": "date", "end": "2000-01-01T00:00:00Z"})
+        get["value"],
+        json!([
+            {"id": "date", "end": "2000-01-01T00:00:00Z"}, {"id": 2, "end": 1},
+            {"id": 3, "end": "until lifted"}, {"id": 4, "end": "9999-01-01T00:00:00Z"},
+            {"id": 5, "end": "2000-02-31T00:00:00Z"}, {"id": null, "end": null}
+        ])
     );
-    let expire = || store.ok(&["state", "standing", "expire", "--fleet"]);
+    let env = &[("ORCH_FLEET_LOG_ROW_BYTES", "1")];
+    let expire = || store.ok_env(&["state", "standing", "expire", "--fleet"], env);
     let expired = expire();
     assert_eq!(expired["lifted"], json!(["date", 2]));
     assert_eq!(
@@ -301,6 +342,14 @@ fn takeover_expires_only_elapsed_dated_standing_instructions_once() {
     let log = after["fleet_log"].as_array().unwrap();
     assert_eq!(log.len(), 1);
     assert_eq!(log[0]["kind"], "ruling");
+    assert_eq!(log[0]["standing_lifted"], json!(["date", "2"]));
+    let audit = store.ok_env(&["state", "log", "audit", "--fleet"], env);
+    assert_eq!(audit["rows"], json!(log));
+    let takeover = store.ok_env(&["state", "log", "takeover", "--fleet"], env);
+    let rows = takeover["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["text"].as_str().unwrap().len() <= 1);
+    assert!(rows[0].get("standing_lifted").is_none());
     assert_eq!(expire()["lifted"], json!([]));
     assert_eq!(store.doc(&path), after);
 }

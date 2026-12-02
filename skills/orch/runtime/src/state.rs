@@ -1713,27 +1713,25 @@ pub fn inspect_start(
         if intent.op != EffectOp::StartController {
             return false;
         }
-        let open =
-            intent.open() && target_generation(&intent.target) == Some(generation.unwrap_or(0));
-        let published = published_here && published_start(intent, generation);
-        (open || published)
-            && intent.phase.as_ref().is_some_and(|phase| match phase {
-                Phase::Opening { opening } => {
-                    opening.server == server
-                        && opening.socket == socket
-                        && opening.pane.as_deref() == Some(pane)
-                }
-                _ => phase.opened().is_some_and(|opened| {
-                    opened.server == server && opened.socket == socket && opened.pane == pane
-                }),
-            })
+        let target = target_generation(&intent.target);
+        let current = target == Some(generation.unwrap_or(0));
+        // A terminal start can reach its pane before a failed publication
+        // or a competing controller moves the generation.
+        let previous = !intent.open()
+            && target.and_then(|target| target.checked_add(1)) == generation
+            && generation.is_some();
+        (current || previous)
+            && intent.phase.as_ref().and_then(|phase| match phase {
+                Phase::Opening { opening } => opening
+                    .pane
+                    .as_deref()
+                    .map(|pane| (opening.server, opening.socket.as_str(), pane)),
+                _ => phase
+                    .opened()
+                    .map(|opened| (opened.server, opened.socket.as_str(), opened.pane.as_str())),
+            }) == Some((server, socket, pane))
     })?;
-    let intent = intents
-        .iter()
-        .rev()
-        .find(|intent| intent.open())
-        .or_else(|| intents.last());
-    let proof = intent.map(|intent| {
+    let start = intents.last().map(|intent| {
         let session_id = match intent.phase.as_ref() {
             Some(Phase::Opening { opening }) => opening.session_id.as_deref(),
             phase => phase
@@ -1746,6 +1744,7 @@ pub fn inspect_start(
             "open": intent.open(),
             "outcome": intent.outcome,
             "reconciled": intent.reconciled,
+            "publication_proved": published_here && published_start(intent, generation),
             "session_id": session_id,
             "retired": intent.observation.as_ref().and_then(|row| row["retired"].as_bool()),
         })
@@ -1758,7 +1757,7 @@ pub fn inspect_start(
             "session_id": controller.as_ref().and_then(|row| row.session_id.as_deref()),
             "published_here": published_here,
         },
-        "start": proof,
+        "start": start,
     }))
 }
 
