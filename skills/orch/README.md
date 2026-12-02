@@ -72,7 +72,9 @@ kendex installs the skills orch requires, agent-runtime among them. Build the ru
 .agents/skills/orch/scripts/setup
 ```
 
-The build needs Rust 1.96 or later. orch also needs `tmux` 3.1 or later, `git`, `setsid`, `gh`, `jq` and Bash 3.2 or later. The included SSH host provider needs Python 3 and `flock`. On Linux the lane sandbox needs `bwrap` with unprivileged user namespaces. `.agents/skills/orch/scripts/orch-runtime ready` names anything missing.
+The build needs Rust 1.96 or later. orch also needs `tmux` 3.1 or later, `git`, `setsid`, `gh`, `jq` and Bash 3.2 or later. The included SSH host provider needs Python 3 and `flock`. On Linux the lane sandbox needs `bwrap` with unprivileged user namespaces. `.agents/skills/orch/scripts/orch-runtime ready` names the programs and the sandbox each duty lacks.
+
+On Linux a sandboxed lane also needs Fleet's token renewer on the host, enrolled for each repository a lane works in. The renewer keeps that repository's one-repository GitHub token at `$XDG_RUNTIME_DIR/fleet-worker/<owner>/<name>/token`, and the lane pushes with it. `orch-runtime ready` does not check for the token. Each launch does, and refuses `lane-gh-token-missing` where none stands.
 
 For Linear issues, add project-management and linear, and add the started states `In Review` and `Verifying` in the team settings. Second-opinion and review-gate are optional.
 

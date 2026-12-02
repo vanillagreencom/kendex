@@ -28,6 +28,19 @@ one_job_bin() { # DIR
   gh_stub_install "$1"
 }
 
+# one_job_runtime DIR — the suite's own runtime folder at DIR, exported as
+# XDG_RUNTIME_DIR, holding the one-repository token Fleet's renewer keeps
+# for owner/repo, the repository the gh fake names: a confined launch
+# refuses where the host keeps none for the lane's repository.
+one_job_runtime() { # DIR
+  mkdir -p -- "$1/fleet-worker/owner/repo"
+  chmod 700 -- "$1"
+  printf 'one-job-fleet-token\n' > "$1/fleet-worker/owner/repo/token"
+  chmod 600 -- "$1/fleet-worker/owner/repo/token"
+  XDG_RUNTIME_DIR="$1"
+  export XDG_RUNTIME_DIR
+}
+
 # one_job_server DIR SESSION — a private tmux server on DIR/tmux.sock with
 # one detached session. Sets ONE_JOB_SOCKET and ONE_JOB_SERVER_PID; the suite
 # ends it with `tmux -S $ONE_JOB_SOCKET kill-server` and nothing else.

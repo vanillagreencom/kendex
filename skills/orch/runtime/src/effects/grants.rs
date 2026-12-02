@@ -32,9 +32,10 @@ pub(crate) const GH_TOKEN_FILE: &str = "gh-token";
 
 /// The folder under the runtime folder where Fleet's renewer keeps each
 /// enrolled repository's one-repository worker token, as
-/// `<owner>/<name>/token` (`fleet worker-token --repo NAME`; FLT-1943's
-/// recorded run on an enrolled host reads
-/// `/run/user/1000/fleet-worker/vanillagreencom/vgshell/token`, mode 600).
+/// `<owner>/<name>/token`: Fleet's documented local-worker interface (its
+/// accounts architecture page, on an enrolled host's local worker), whose
+/// `cmd_worker_token` in bin/fleet_cli/session.py writes the file at mode
+/// 600 and replaces it atomically at each renewal.
 const FLEET_TOKENS: &str = "fleet-worker";
 
 /// The token file's name in its repository's folder.
@@ -145,8 +146,6 @@ pub(super) struct Granted {
     own_caches: Vec<(&'static str, PathBuf)>,
     /// The shared runtime cache whose binaries the own cache links.
     shared_cache: Option<PathBuf>,
-    /// [`GH_TOKEN_FILE`] in the lane's private folder.
-    stale_token: PathBuf,
     pi_bridge: Option<PathBuf>,
 }
 
@@ -564,7 +563,7 @@ fn check_copilot_stores(
 /// cannot write another lane's files. Read-only lanes write only their tmp.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the launch's reads of the paths it grants and of the lane's repository token, before the window; it writes nothing"
+    reason = "the launch's reads of the paths it grants and of the lane's repository token, before the window; it writes nothing, and removes only the token copy an earlier launch left"
 )]
 pub(super) fn of(
     operation: &Operation,
@@ -576,6 +575,9 @@ pub(super) fn of(
     lane: &Lane,
 ) -> Result<Granted> {
     let item = crate::marker::item_name(&lane.item)?;
+    // Before any refusal below can leave a copy of the operator's login
+    // standing where every lane can read it.
+    remove_token(&folder(mail_root, item).join(GH_TOKEN_FILE))?;
     // The display and the read-only checkout are the record's: a relaunch
     // or a recovery keeps what the first launch was granted.
     let desktop = lane
@@ -900,7 +902,13 @@ pub(super) fn of(
     };
     let runtime_dir = env_dir(RUNTIME_DIR_VAR);
     let gh_token = match answer {
-        Answer::Confined => Some(fleet_token(lane, settings, runtime_dir.as_deref())?),
+        Answer::Confined => Some(fleet_token(
+            item,
+            lane,
+            settings,
+            &checkout.root,
+            runtime_dir.as_deref(),
+        )?),
         Answer::Unconfined { .. } => None,
     };
     let read_only = match answer {
@@ -938,7 +946,6 @@ pub(super) fn of(
         own_cache,
         own_caches,
         shared_cache,
-        stale_token: private.join(GH_TOKEN_FILE),
         pi_bridge: (harness == Harness::Pi).then(|| private.join(PI_BRIDGE_FOLDER)),
     })
 }
@@ -1132,22 +1139,52 @@ fn lane_writable(
 
 /// The file holding the one-repository token Fleet's renewer keeps for the
 /// lane's repository ([`crate::repo::of_lane`]) under the runtime folder.
-/// The lane's own checkout is not read for the repository: a lane can write
-/// its worktree's own git configuration, and so could name another enrolled
-/// repository there for its next launch. The line reads the file's text as
-/// `GH_TOKEN` when it runs, outside the wrapper; inside, the runtime folder
-/// is hidden whole, so the lane holds that one token and reaches no other
-/// repository's file. Where none stands the launch refuses
-/// `lane-gh-token-missing` with its `cause`, and the lane is never handed
-/// the operator's own login in its place.
+/// The repository is never read from the lane's checkout `checkout`, whose
+/// git configuration the lane can write: where that checkout's origin names
+/// another GitHub repository the launch refuses `repo-unresolved` naming
+/// both, so the lane's own configuration can make its launch refuse but
+/// never pick a token. The line reads the file's text as `GH_TOKEN` when it
+/// runs, outside the wrapper; inside, the runtime folder is hidden whole, so
+/// the lane holds that one token and reaches no other repository's file.
+/// Where none stands the launch refuses `lane-gh-token-missing` with its
+/// `cause`, and the lane is never handed the operator's own login in its
+/// place.
 #[allow(
     clippy::disallowed_methods,
     reason = "the launch opens the lane's repository token file to prove it stands before the window; it reads none of its text"
 )]
-fn fleet_token(lane: &Lane, settings: &Settings, runtime_dir: Option<&Path>) -> Result<PathBuf> {
+fn fleet_token(
+    item: &str,
+    lane: &Lane,
+    settings: &Settings,
+    checkout: &Path,
+    runtime_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    let project = &settings.roots.project;
+    let unresolved = |fields: &[(&str, &str)]| refused("repo-unresolved", fields);
+    let repo = crate::repo::of_lane(lane.repo.as_deref(), project)
+        .map_err(|unread| unresolved(&[("item", item), ("cause", &unread.to_string())]))?;
+    match crate::repo::origin(&crate::repo::resolver(project), checkout) {
+        // GitHub reads a repository's name without case.
+        Ok(named) if !named.eq_ignore_ascii_case(&repo) => {
+            return Err(unresolved(&[
+                ("item", item),
+                ("repo", &repo),
+                ("checkout_repo", &named),
+                ("cause", "checkout-names-another"),
+            ]));
+        }
+        Ok(_) | Err(crate::repo::Unread::Unresolved) => {}
+        Err(unread) => {
+            return Err(unresolved(&[
+                ("item", item),
+                ("repo", &repo),
+                ("cause", "checkout-unread"),
+                ("error", &unread.to_string()),
+            ]));
+        }
+    }
     let missing = |fields: &[(&str, &str)]| refused("lane-gh-token-missing", fields);
-    let repo = crate::repo::of_lane(lane.repo.as_deref(), &settings.roots.project)
-        .map_err(|unread| missing(&[("cause", "repo-unread"), ("error", &unread.to_string())]))?;
     let Some(dir) = runtime_dir else {
         return Err(missing(&[("repo", &repo), ("cause", "no-runtime-dir")]));
     };
@@ -1218,16 +1255,13 @@ impl Granted {
     /// Write what the grants stand on before the window: the usage folder,
     /// the item's own folder, the read-only folders, each absent settings
     /// file, hook registration and per-worktree git configuration in its
-    /// empty form, and the lane's own runtime cache and tool caches. First
-    /// it removes the copy of the operator's login an earlier launch left in
-    /// the lane's private folder.
+    /// empty form, and the lane's own runtime cache and tool caches.
     #[allow(
         clippy::disallowed_methods,
         reason = "the launch writes the files its grants bind before the window opens"
     )]
     pub fn write(&self) -> Result<()> {
         use std::io::Write as _;
-        remove_token(&self.stale_token)?;
         let failed = |path: &Path, e: std::io::Error| {
             refused(
                 "grant-write-failed",

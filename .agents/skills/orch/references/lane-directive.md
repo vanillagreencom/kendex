@@ -157,7 +157,11 @@ These causes need more:
 - `tmux-session-unresolved`, `tmux-session-missing`, `tmux-server-absent`, `tmux-server-unstarted`, `tmux-socket-dir-unsafe`, `tmux-socket-dir-unmade`: § Tmux session.
 - `session-owned-elsewhere`, `session-store-unreadable`: the same request meets the same refusal. Repair the store, or report the session to the operator.
 - `read-only-unconfined`: a Codex seat linked outside its grants (`linked-seat`) cannot hold a read-only lane. Repair the seat, or launch on another account.
-- `lane-gh-token-missing`: this host keeps no one-repository GitHub token for the lane's repository, as `repo`, `path` and `detail` name. Send the Jarvis session a notice asking the host's owner to enroll that repository in the host's Fleet token renewer, then send the request again. Never launch the lane unconfined, on this host or another, to get around it. A `detail` of `repo-unread` or `no-runtime-dir` instead names this launch's own reading to repair.
+- `lane-gh-token-missing`: this host keeps no one-repository GitHub token for the lane's repository, as `repo`, `path` and `detail` name. Send the Jarvis session a notice asking the host's owner to enroll that repository in the host's Fleet token renewer, or, on a host that runs no renewer, to install it as [README § Setup](../README.md#setup) states. Then send the request again. Never launch the lane unconfined, on this host or another, to get around it. A `detail` of `no-runtime-dir` instead names this launch's own runtime folder to repair.
+- `repo-unresolved`: the launch could not establish the lane's repository, as `detail` names.
+  - Where neither the record nor the fleet's checkout names one, name it as the request's `repo`.
+  - On `checkout-unread`, repair what `error` names in the lane's checkout.
+  - On `checkout-names-another`, the lane's checkout names `checkout_repo` where the record or the fleet's checkout names `repo`, and the lane's own git configuration may have changed it. Restore the checkout's origin, or report the lane to the operator. Name `checkout_repo` as the request's `repo` only where the lane's item works in that repository.
 
 ### Harness gate
 

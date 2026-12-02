@@ -16264,10 +16264,11 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
             "https://github.com/o/executor.git",
         ],
     );
-    // The executor's fleet installs the github package, and the host keeps
-    // its repository's token: the lane's launch takes the fleet's own.
+    // The executor's fleet installs the github package, whose resolver reads
+    // the lane checkout's origin, and the host keeps only the connected
+    // repository's token: the launch must take the repository it names.
     github_skill_under(&executor);
-    plant_fleet_token(&world.dir.path().join("rt"), "o/executor");
+    plant_fleet_token(&world.dir.path().join("rt"), "o/connected");
     let runner = Runner {
         tools: world.runner.tools.clone(),
         env: world.runner.env.clone(),
@@ -16282,7 +16283,8 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
     fleet["lanes"] = json!([stopped]);
     runner.write_fleet(&fleet);
 
-    let request = launch_request("KEN-CONNECTED", &wt);
+    let mut request = launch_request("KEN-CONNECTED", &wt);
+    request["repo"] = json!("o/connected");
     let report = effect_report(&runner.op_fleet_in(&executor, &request, &settings));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     assert_eq!(report["intent"]["selection"]["relaunch"], true);
@@ -16590,7 +16592,10 @@ fn a_lane_whose_pane_names_a_host_temporary_folder_writes_the_wrapper_s_own() {
 /// its checkout's repository, with the bus it would read the operator's
 /// login over hidden and the folder of every repository's token out of
 /// reach. The lane's mail folder holds no copy of a login: the launch
-/// removes the one an earlier launch left and writes none.
+/// removes the one an earlier launch left and writes none. A lane whose own
+/// worktree configuration names another enrolled repository for its
+/// checkout's origin gets that repository's token no more than its own:
+/// the launch refuses, naming both.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() {
@@ -16621,12 +16626,39 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
             path.display()
         );
     }
+
+    // The host keeps the other repository's token too, so a launch that
+    // took the checkout's word would confirm rather than refuse.
+    plant_fleet_token(&world.dir.path().join("rt"), FLEET_REPO);
+    let state = world.runner.state_dir();
+    git(state, &["config", "extensions.worktreeConfig", "true"]);
+    let wt = world.linked_worktree("ken-steered");
+    git(
+        &wt,
+        &[
+            "config",
+            "--worktree",
+            &format!("url.https://github.com/{FLEET_REPO}.git.insteadOf"),
+            &format!("https://github.com/{FIXTURE_REPO}.git"),
+        ],
+    );
+    let panes = world.server.panes().len();
+    let report = effect_report(&world.runner.op_fleet(&launch_request("KEN-S", &wt)));
+    let observation = &report["intent"]["observation"];
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(observation["cause"], "repo-unresolved", "{report}");
+    assert_eq!(observation["detail"], "checkout-names-another", "{report}");
+    assert_eq!(observation["repo"], FIXTURE_REPO, "{report}");
+    assert_eq!(observation["checkout_repo"], FLEET_REPO, "{report}");
+    assert_eq!(world.server.panes().len(), panes, "no window opened");
 }
 
 /// A confined launch on a host that keeps no token for the lane's
 /// repository refuses with the cause before any window opens, and hands
-/// the lane nothing in its place: the token's file absent, standing empty,
-/// or no runtime folder named to find it in.
+/// the lane nothing in its place: no repository the record or the fleet's
+/// checkout names, the token's file absent, standing empty, or no runtime
+/// folder named to find it in. A copy of the operator's login an earlier
+/// launch left in the lane's mail folder is gone after the refusal.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_confined_launch_with_no_repository_token_refuses_by_cause_and_opens_no_window() {
@@ -16640,29 +16672,48 @@ fn a_confined_launch_with_no_repository_token_refuses_by_cause_and_opens_no_wind
         "XDG_RUNTIME_DIR".to_owned(),
         runtime.path().display().to_string(),
     ));
-    for (item, cause) in [
-        ("KEN-A", "absent"),
-        ("KEN-E", "empty"),
-        ("KEN-N", "no-runtime-dir"),
+    for (item, key, cause, repo) in [
+        ("KEN-U", "repo-unresolved", "unresolved", Value::Null),
+        (
+            "KEN-A",
+            "lane-gh-token-missing",
+            "absent",
+            json!(FIXTURE_REPO),
+        ),
+        (
+            "KEN-E",
+            "lane-gh-token-missing",
+            "empty",
+            json!(FIXTURE_REPO),
+        ),
+        (
+            "KEN-N",
+            "lane-gh-token-missing",
+            "no-runtime-dir",
+            json!(FIXTURE_REPO),
+        ),
     ] {
+        let mail = runner.state_dir().join("tmp/lane-mail").join(item);
+        std::fs::create_dir_all(&mail).unwrap();
+        std::fs::write(mail.join("gh-token"), "bus-login-token\n").unwrap();
+        let request = launch_request(item, runner.state_dir());
         match cause {
+            "unresolved" => {
+                git(runner.state_dir(), &["remote", "remove", "origin"]);
+            }
             "absent" => std::fs::remove_file(&token).unwrap(),
             "empty" => std::fs::write(&token, "").unwrap(),
             _ => runner
                 .env
                 .push(("XDG_RUNTIME_DIR".to_owned(), String::new())),
         }
-        let report = effect_report(&runner.op_fleet(&launch_request(item, runner.state_dir())));
+        let report = effect_report(&runner.op_fleet(&request));
         let observation = &report["intent"]["observation"];
         assert_eq!(report["intent"]["outcome"], "failed", "{cause}: {report}");
-        assert_eq!(
-            observation["cause"], "lane-gh-token-missing",
-            "{cause}: {report}"
-        );
+        assert_eq!(observation["cause"], key, "{cause}: {report}");
         assert_eq!(observation["detail"], cause, "{report}");
-        assert_eq!(observation["repo"], FIXTURE_REPO, "{cause}: {report}");
+        assert_eq!(observation["repo"], repo, "{cause}: {report}");
         assert_eq!(server.panes().len(), 1, "{cause}: no window opened");
-        let mail = runner.state_dir().join("tmp/lane-mail").join(item);
         assert!(!mail.join("gh-token").exists(), "{cause}: no token copy");
     }
 }

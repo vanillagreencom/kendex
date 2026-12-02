@@ -84,6 +84,8 @@ mkdir -p "$TMP_ROOT/home"
 # (agent_runtime::accounts::usage::SignIn::launch). The stub harness never
 # reads it; no refresh expiry is stated, so it never lapses.
 jq -n '{claudeAiOauth: {accessToken: "one-job", subscriptionType: "max"}}' > "$TMP_ROOT/home/.credentials.json"
+# Before the server starts, so its windows and the runtime name the folder.
+one_job_runtime "$TMP_ROOT/runtime"
 one_job_server "$TMP_ROOT/server" fleet
 # The runtime resolves the fleet server from its own $TMUX, as a lane does.
 export TMUX="$ONE_JOB_SOCKET,0,0"
