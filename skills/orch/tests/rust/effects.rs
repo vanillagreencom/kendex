@@ -8827,7 +8827,6 @@ fi
         json!({
             "capabilities": {"stdout": "kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tpane=local\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpreserve-branch=verb\n"},
             "list": {"stdout": ""},
-            "close --item issue-1 --preserve-branch": {"stdout": "preserved=absent\nkept=full\n"},
         })
         .to_string(),
     )
@@ -8871,7 +8870,10 @@ fi
     assert!(watch.0.wait().unwrap().success());
     let log = std::fs::read_to_string(log).unwrap();
     assert_eq!(close["outcome"], "confirmed", "{close}\n{log}");
-    assert_eq!(close["observation"]["host_close"], "kept=full", "{close}");
+    assert_eq!(
+        close["observation"]["host_close"], "closed=absent item=issue-1",
+        "{close}"
+    );
     assert!(log.contains("github-sign-in-renewed generation=1"), "{log}");
     assert_eq!(
         std::fs::read_to_string(repo.join("release-child"))
@@ -11560,11 +11562,9 @@ fn a_hosted_launch_keeps_the_stderr_of_the_create_that_answered() {
 /// reconcile holds the launch `host-create-unknown`, the lane `preparing`
 /// and its slot charged, since the provider may hold a sandbox for it; the
 /// next launch request meets that held launch and asks no create; a close
-/// supersedes it, its provider close answering the sandbox absent, or
-/// confirmed by `list` where it answers any other line, and ends the
-/// record. A create the provider's lock then refuses fails
-/// `host-create-busy`, the create's own refusal, which charges nothing; the
-/// next create reuses what the provider holds and opens.
+/// supersedes it after the provider's list confirms the sandbox is absent.
+/// A create refused by the provider's lock fails with `host-create-busy`
+/// and charges nothing. The next create reuses what the provider holds.
 #[test]
 fn a_hosted_create_whose_answer_is_lost_holds_its_launch_until_a_close_confirms_the_sandbox_gone() {
     let dir = tempfile::tempdir().unwrap();
@@ -11616,19 +11616,23 @@ fn a_hosted_create_whose_answer_is_lost_holds_its_launch_until_a_close_confirms_
     );
     assert_eq!(server.panes().len(), panes_before, "no window opened");
 
+    let before_close = calls().len();
     let closed = effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
     assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
     assert_eq!(lane()["status"], "done");
-    let after = calls();
-    let close = after
-        .iter()
-        .position(|l| l == "close --item KEN-2134 --preserve-branch");
-    let absent = closed["intent"]["observation"]["host_close"]
-        .as_str()
-        .is_some_and(|line| line.starts_with("closed=absent "));
+    assert_eq!(
+        closed["intent"]["observation"]["host_close"], "closed=absent item=KEN-2134",
+        "{closed}"
+    );
+    let provider_calls = calls();
+    let close_calls = &provider_calls[before_close..];
     assert!(
-        close.is_some_and(|at| absent || after[at + 1..].iter().any(|l| l == "list")),
-        "the provider's close answered absent or confirmed by its list: {closed} {after:?}"
+        close_calls.iter().any(|call| call == "list"),
+        "{close_calls:?}"
+    );
+    assert!(
+        close_calls.iter().all(|call| !call.starts_with("close ")),
+        "{close_calls:?}"
     );
 
     // The provider's lock beside the clone, held as an earlier create of
@@ -13112,17 +13116,16 @@ fn a_part_way_hosted_relaunch_keeps_its_slot_until_a_close_confirms_its_sandbox_
 /// sandbox. Every other failed launch keeps its pending root: a create
 /// refused outright, `item-owned` or `host-create-busy`, a launch that
 /// failed before it asked any create, and any relaunch, whose
-/// `create --relaunch` reuses the worktree the host holds. Its close reads
-/// the box, so a sandbox still listed refuses it and the provider's close
-/// is never asked.
+/// `create --relaunch` reuses the worktree the host holds. If the mailbox
+/// read fails, the provider's list decides whether the close settles on
+/// absence or refuses while a sandbox stands.
 #[test]
 fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_ran() {
     const STOPPED: &str = "o/r/KEN-2134\tstopped\t-\tlane.example\n";
     const RUNNING: &str = "o/r/KEN-2134\trunning\t-\tlane.example\n";
     const OTHER: &str = "provider-b";
-    /// How the close ends: no box read and the provider's close; the box
-    /// read and the provider's close over a sandbox listed gone; or the box
-    /// read refusing over a sandbox still listed, no provider's close asked.
+    /// How the close ends: teardown of an unstarted sandbox, proof of absence
+    /// after a failed mailbox read, or refusal while the sandbox stands.
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Ends {
         Unread,
@@ -13321,12 +13324,13 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
                 .op_fleet(&json!({"op": "close-lane", "item": "KEN-2134"})),
         );
         let provider_calls = world.calls();
-        let provider_closes: Vec<_> = provider_calls[calls..]
+        let close_calls = &provider_calls[calls..];
+        let provider_closes: Vec<_> = close_calls
             .iter()
             .filter(|c| c.contains(" close --item KEN-2134"))
             .collect();
         match ends {
-            Ends::Unread | Ends::ReadGone => {
+            Ends::Unread => {
                 assert_eq!(closed["result"]["word"], "closed", "{case}: {closed}");
                 assert_eq!(world.runner.fleet()["lanes"][0]["status"], "done", "{case}");
                 assert_eq!(provider_closes.len(), 1, "{case}: {provider_calls:?}");
@@ -13334,6 +13338,19 @@ fn a_full_close_after_a_refused_hosted_create_reads_a_box_only_where_a_session_r
                     provider_closes[0].ends_with(" close --item KEN-2134 --preserve-branch"),
                     "{case}: {provider_calls:?}"
                 );
+            }
+            Ends::ReadGone => {
+                assert_eq!(closed["result"]["word"], "closed", "{case}: {closed}");
+                assert_eq!(world.runner.fleet()["lanes"][0]["status"], "done", "{case}");
+                assert_eq!(
+                    closed["result"]["observation"]["host_close"], "closed=absent item=KEN-2134",
+                    "{case}: {closed}"
+                );
+                assert!(
+                    close_calls.iter().any(|call| call.ends_with(" list")),
+                    "{case}: {close_calls:?}"
+                );
+                assert!(provider_closes.is_empty(), "{case}: {close_calls:?}");
             }
             Ends::Refused => {
                 assert_eq!(
