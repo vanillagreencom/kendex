@@ -534,14 +534,8 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
                 "COPILOT_ALLOW_ALL".to_owned(),
                 if full_bypass { "true" } else { "" }.to_owned(),
             );
+            // The lane's own gh commands use GH_TOKEN and GITHUB_TOKEN.
             env_remove.push("COPILOT_GITHUB_TOKEN".to_owned());
-            // These tokens also outrank a stored login. A caller naming a
-            // home uses its login unless it deliberately supplies a token
-            // in the intent's environment.
-            // https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli#how-copilot-cli-stores-credentials
-            if env.get(h.home_var()).is_some_and(|home| !home.is_empty()) {
-                env_remove.extend(["GH_TOKEN".to_owned(), "GITHUB_TOKEN".to_owned()]);
-            }
             env.entry("COPILOT_SKILLS_DIRS".to_owned())
                 .or_insert_with(|| COPILOT_SKILLS_DIRS.to_owned());
         }
@@ -1585,22 +1579,18 @@ cat > /dev/null
                 Some(allow),
                 "{name}"
             );
-            for token in ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
-                assert!(!env.contains_key(token), "{name}: {token}");
-            }
+            assert!(!env.contains_key("COPILOT_GITHUB_TOKEN"), "{name}");
+            assert_eq!(
+                env.get("GH_TOKEN").map(String::as_str),
+                Some("fixture-gh-token"),
+                "{name}"
+            );
+            assert_eq!(
+                env.get("GITHUB_TOKEN").map(String::as_str),
+                Some("fixture-github-token"),
+                "{name}"
+            );
         }
-
-        let mut i = bare(Harness::Copilot);
-        i.home = None;
-        let env = child_env(dir.path(), i.clone());
-        assert!(!env.contains_key("COPILOT_GITHUB_TOKEN"));
-        assert_eq!(env["GH_TOKEN"], "fixture-gh-token");
-        assert_eq!(env["GITHUB_TOKEN"], "fixture-github-token");
-
-        i.home = Some(dir.path().join(".1copilot"));
-        i.env
-            .insert("GH_TOKEN".to_owned(), "intent-gh-token".to_owned());
-        assert_eq!(child_env(dir.path(), i)["GH_TOKEN"], "intent-gh-token");
     }
 
     /// The JSON is pinned as the hook's reader parses it, keys sorted, the

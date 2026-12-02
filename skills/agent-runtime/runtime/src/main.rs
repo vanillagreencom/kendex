@@ -2146,7 +2146,10 @@ fn copilot_context_words(home: PathBuf, model: String) -> Result<Value> {
         resume: None,
         session_id: None,
         env: Default::default(),
-        env_remove: Vec::new(),
+        // The standalone query reads the named home's login. Both tokens
+        // otherwise outrank the stored login.
+        // https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli#how-copilot-cli-stores-credentials
+        env_remove: vec!["GH_TOKEN".to_owned(), "GITHUB_TOKEN".to_owned()],
         compaction_env: None,
         extra_args: Vec::new(),
         program: None,
