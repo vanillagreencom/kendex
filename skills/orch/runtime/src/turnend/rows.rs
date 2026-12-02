@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_runtime::rows::{
-    self, Fields, LaneRow, PermissionEvent, SessionRow, TurnEvent, Unwritten,
+    self, Fields, LaneRow, PermissionEvent, PermissionReport, SessionRow, TurnEvent, Unwritten,
 };
 use serde_json::Value;
 
@@ -29,6 +29,7 @@ use super::{Arm, Flow, Turn, Vars};
 )]
 pub(super) fn permission_observation(
     turn: &mut Turn,
+    vars: &Vars,
     arm: &Arm,
     lane: &Lane,
     payload: &Payload,
@@ -56,8 +57,15 @@ pub(super) fn permission_observation(
         }
         _ => return,
     };
-    let Some(key) = turn.role.key.as_ref() else {
+    let role = Rc::clone(&turn.role);
+    let Some(key) = role.key.as_ref() else {
         return;
+    };
+    let written = Said::PermissionUnwritten(lane.root.clone());
+    let identity = match key.claude_origin() {
+        Ok(Some(identity)) => identity,
+        Ok(None) => return,
+        Err(cause) => return turn.note(&written, &cause.to_string()),
     };
     let Ok(at) = at.duration_since(UNIX_EPOCH) else {
         return;
@@ -70,16 +78,28 @@ pub(super) fn permission_observation(
         start: key.start,
         socket: key.socket.clone(),
     };
-    if let Err(error) = rows::record_claude_permission(
-        &server,
-        &key.pane,
-        common_root(lane),
-        &payload.session,
+    let fleet = match &role.binding {
+        super::role::Binding::Bound(bound) => Some(bound.fleet.clone()),
+        _ if matches!(arm, Arm::Row { .. }) => {
+            super::marks::marks_settings(turn, &lane.root, vars.private_env)
+                .ok()
+                .map(|settings| agent_runtime::record::fleet_path(&settings.state_dir))
+        }
+        _ => None,
+    }
+    .filter(|path| path.is_file());
+    let report = PermissionReport {
+        server: &server,
+        pane: &key.pane,
+        root: common_root(lane),
+        fleet: fleet.as_deref(),
+        identity,
+        session_id: &payload.session,
         event,
-        at,
-        rows::WAIT,
-    ) {
-        turn.note(&Said::RowsUnwritten(lane.root.clone()), &error.to_string());
+        observed_at: at,
+    };
+    if let Err(error) = rows::record_claude_permission(report, rows::WAIT) {
+        turn.note(&written, &error.to_string());
     }
 }
 
@@ -118,7 +138,12 @@ pub(super) fn session_row(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &P
         account: &account(turn.harness, vars),
         at: wall_secs(),
     };
-    written.session(turn, lane, payload, rows::top_level_here(key.server));
+    let top_level = if turn.harness == super::answer::Harness::Claude {
+        key.claude_origin().map(|origin| origin.is_some())
+    } else {
+        rows::top_level_here(key.server)
+    };
+    written.session(turn, lane, payload, top_level);
     Ok(())
 }
 
@@ -385,6 +410,8 @@ mod tests {
             server: 4242,
             start: 1,
             pane: "%5".to_owned(),
+            pane_pid: None,
+            claude_origin: std::cell::OnceCell::new(),
         };
         let written = Written {
             key: &key,

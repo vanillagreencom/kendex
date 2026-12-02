@@ -410,10 +410,13 @@ for word in "$@"; do
     esac
 done
 event() {{
+    state="$PWD"
+    if [ -f "$PWD/.permission-fleet" ]; then state=$(<"$PWD/.permission-fleet"); fi
     printf '{{"hook_event_name":"%s","session_id":"%s","cwd":"%s"%s}}' "$1" "$session" "$PWD" "$2" |
-        CLAUDE_PROJECT_DIR="$PWD" ORCH_STATE_DIR="$PWD" '{}' --no-private-env turn-end --hook-dir '{}' "${{@:3}}" 2>>"$PWD/hook.err"
+        CLAUDE_PROJECT_DIR="$PWD" ORCH_STATE_DIR="$state" '{}' --no-private-env turn-end --hook-dir '{}' "${{@:3}}" 2>>"$PWD/hook.err"
 }}
 event SessionStart ",\"source\":\"$start\"" row SessionStart
+permission_session=$session
 mode='{}'
 mode_session='{}'
 if [ -n "$mode" ]; then
@@ -431,6 +434,9 @@ read() {{
         session=resumed-session
         event SessionStart ',"source":"resume"' row SessionStart
         touch "$PWD/resumed"
+    elif [[ "$line" = report:* ]]; then
+        session="$permission_session" event UserPromptSubmit ",\"permission_mode\":\"${{line#report:}}\"" prompt
+        touch "$PWD/permission-reported"
     fi
 }}
 source '{}' "$@"
@@ -3322,6 +3328,33 @@ fn named_adoption_requires_the_current_claude_process_and_conversation_report() 
         json!(["--permission-mode=plan", "--chrome"])
     );
     assert!(known.get("permission_unread").is_none());
+
+    // The report lock can refuse a newer mode while the old report remains
+    // readable. The adoption and the already-bound record must both refuse it.
+    let guard = work.join("permission-reported");
+    agent_runtime::record::lock(&report)
+        .unwrap()
+        .with(|| {
+            server.send_line(&pane, "report:bypassPermissions");
+            wait_until("the refused permission report", SETTLE, || guard.is_file());
+            Ok(())
+        })
+        .unwrap();
+    let hook_err = std::fs::read_to_string(work.join("hook.err")).unwrap();
+    assert!(
+        hook_err.contains("permission-report-unwritten"),
+        "{hook_err}"
+    );
+    assert_eq!(
+        runner.fleet()["controller"]["permission_unread"],
+        "lock-timeout"
+    );
+    let failed = run_adoption("claude", "by-hand");
+    assert_eq!(failed["permission"], Value::Null);
+    assert_eq!(failed["permission_unread"], "lock-timeout");
+    std::fs::remove_file(&guard).unwrap();
+    server.send_line(&pane, "report:plan");
+    wait_until("the newer permission report", SETTLE, || guard.is_file());
 
     let mismatch = run_adoption("claude", "another-conversation");
     assert_eq!(mismatch["permission"], Value::Null);
@@ -8703,7 +8736,12 @@ fn a_model_switch_after_a_first_launch_recovers_the_launched_model_through_the_t
     github_skill_under(&work);
     std::fs::create_dir(&account).unwrap();
     let scripts = launcher_checkout(&runner, &bin, &mut env, &account, "claude");
-    let claude = observed_claude(&work, &stub("stub-confirm"), Some("bypassPermissions"));
+    std::fs::write(
+        work.join(".permission-fleet"),
+        runner.state_dir().display().to_string(),
+    )
+    .unwrap();
+    let claude = observed_claude(&work, &stub("stub-confirm"), None);
     let launch = workflow_launch(
         &runner, &scripts, &bin, &env, &work, "claude", "fable", &claude,
     );
@@ -8716,11 +8754,11 @@ fn a_model_switch_after_a_first_launch_recovers_the_launched_model_through_the_t
         stderr(launched.op())
     );
     let overseer = runner.fleet()["controller"].clone();
-    let mut fleet = runner.fleet();
-    let intents = fleet["intents"].clone();
-    fleet["controller"]["permission"] = Value::Null;
-    fleet["controller"]["permission_unread"] = json!("permission-observation-absent");
-    runner.write_fleet(&fleet);
+    let intents = runner.fleet()["intents"].clone();
+    assert_eq!(
+        overseer["permission_unread"],
+        "permission-observation-absent"
+    );
     let (held, check) = model_switch(&runner, &launch.env, &account, &work, &overseer);
     assert_eq!(check["outcome"], "switched", "{check}");
     assert_eq!(check["recovery_started"], false, "{check}");
@@ -8734,11 +8772,18 @@ fn a_model_switch_after_a_first_launch_recovers_the_launched_model_through_the_t
         context.contains("permission-observation-absent"),
         "{context}"
     );
-    let mut fleet = runner.fleet();
-    let current = fleet["controller"].as_object_mut().unwrap();
-    current.remove("permission_unread");
-    current.insert("permission".to_owned(), overseer["permission"].clone());
-    runner.write_fleet(&fleet);
+    let report_mode = |record: &Value, mode: &str, expected: &str| {
+        server.send_line(record["pane"].as_str().unwrap(), &format!("report:{mode}"));
+        wait_until("the bound controller's reported permission", SETTLE, || {
+            runner.fleet()["controller"]["permission"] == expected
+        });
+    };
+    report_mode(&overseer, "bypassPermissions", "bypass");
+    report_mode(&overseer, "plan", "native");
+    assert_eq!(
+        runner.fleet()["controller"]["extra_args"],
+        json!(["--permission-mode=plan"])
+    );
     let (out, check) = model_switch(&runner, &launch.env, &account, &work, &overseer);
     assert_eq!(
         check["outcome"],
@@ -8758,6 +8803,7 @@ fn a_model_switch_after_a_first_launch_recovers_the_launched_model_through_the_t
     );
     recovered(&runner, &work, 1, "fable", &overseer["account"]);
     let controller = runner.fleet()["controller"].clone();
+    report_mode(&controller, "plan", "native");
     let mut failing: Vec<(String, String)> = launch
         .env
         .iter()
@@ -10471,7 +10517,7 @@ fn resume_started_controller(mode: ResumeHome) {
                 &format!(
                     "exec env CLAUDE_CONFIG_DIR={} {} --resume {id}",
                     home.display(),
-                    stub("stub-resume").display()
+                    runner.stub.display()
                 ),
             ],
         );
@@ -14415,15 +14461,20 @@ fn watched_transfer(runner: &Runner) -> Value {
 
 #[test]
 fn an_org_auth_walled_controller_is_reported_and_its_watch_walks_across_harnesses() {
-    auth_walled_controller(false);
+    walled_controller(false, false);
 }
 
 #[test]
 fn the_watch_reports_unread_permission_on_an_auth_wall_before_choosing_a_replacement() {
-    auth_walled_controller(true);
+    walled_controller(true, false);
 }
 
-fn auth_walled_controller(unread: bool) {
+#[test]
+fn the_watch_reports_unread_permission_before_judging_an_announced_usage_replacement() {
+    walled_controller(true, true);
+}
+
+fn walled_controller(unread: bool, usage: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let mut runner = suite_runner(&server, "stub-confirm");
@@ -14464,9 +14515,14 @@ fn auth_walled_controller(unread: bool) {
             fixtures().join("stub-record/codex").display()
         ),
     ));
-    let banner = "Your organization has disabled Claude subscription access for Claude Code";
-    std::fs::write(work.join(".stub-auth-banner"), format!("{banner}\n")).unwrap();
-    let pane = server.open_stub("overseer", "stub-unsigned", &work, &work);
+    let stub = if usage {
+        "stub-confirm"
+    } else {
+        let banner = "Your organization has disabled Claude subscription access for Claude Code";
+        std::fs::write(work.join(".stub-auth-banner"), format!("{banner}\n")).unwrap();
+        "stub-unsigned"
+    };
+    let pane = server.open_stub("overseer", stub, &work, &work);
     server.await_composer(&pane);
     let pid = server.pane_pid(&pane);
     let agent_runtime::reading::Reading::Live(fields) = agent_runtime::host::pane_fields(
@@ -14482,6 +14538,27 @@ fn auth_walled_controller(unread: bool) {
     record["server_start"] = json!(server.start);
     record["account"] = json!(planted(&runner, "eclaude"));
     record["home"] = json!(planted(&runner, "eclaude"));
+    let state = runner
+        .state_dir()
+        .join(agent_runtime::record::FLEET_FILE_NAME);
+    if usage {
+        let rows = rows_file(&runner, &server, &pane);
+        std::fs::create_dir_all(rows.parent().unwrap()).unwrap();
+        std::fs::write(
+            &rows,
+            "{\"harness\":\"claude\",\"event\":\"StopFailure\",\"error\":\"rate_limit\"}\n",
+        )
+        .unwrap();
+        record["session_rows"] = json!(rows);
+        let paths = orch_runtime::watch::claim::Paths::of(&state).unwrap();
+        let mut baseline = orch_runtime::watch::Baseline::default();
+        baseline.apply(orch_runtime::watch::Change::Set {
+            kind: "overseer-walled".to_owned(),
+            identity: format!("{} {pane}", server.pid),
+            value: "announced".to_owned(),
+        });
+        baseline.store(&paths.baseline).unwrap();
+    }
     if unread {
         record["permission"] = Value::Null;
         record["permission_unread"] = json!("permission-observation-absent");
@@ -14492,9 +14569,6 @@ fn auth_walled_controller(unread: bool) {
     fleet["controller"] = record;
     runner.write_fleet(&fleet);
     if unread {
-        let state = runner
-            .state_dir()
-            .join(agent_runtime::record::FLEET_FILE_NAME);
         let mut watch = Owned(transfer_watch(&runner).spawn().expect("watch run"));
         let diagnostics =
             || std::fs::read_to_string(runner.state_dir().join("watch.err")).unwrap_or_default();
@@ -14528,6 +14602,7 @@ fn auth_walled_controller(unread: bool) {
     }
     let intent = watched_transfer(&runner);
     assert!(account_calls() > 0, "the watch reached the account judge");
+    assert!(runner.state_dir().join("overseer-auth-wall.txt").is_file());
     assert_eq!(intent["cause"], "walled", "{intent}");
     let paths = orch_runtime::watch::claim::Paths::of(
         &runner

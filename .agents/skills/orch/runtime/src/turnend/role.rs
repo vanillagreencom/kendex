@@ -34,6 +34,25 @@ pub(super) struct Key {
     pub server: u32,
     pub start: u64,
     pub pane: String,
+    pub(super) pane_pid: Option<u32>,
+    pub(super) claude_origin: std::cell::OnceCell<
+        Result<Option<agent_runtime::process::Identity>, agent_runtime::rows::Unwritten>,
+    >,
+}
+
+impl Key {
+    pub(super) fn claude_origin(
+        &self,
+    ) -> Result<Option<&agent_runtime::process::Identity>, agent_runtime::rows::Unwritten> {
+        self.claude_origin
+            .get_or_init(|| match self.pane_pid {
+                Some(pane_pid) => agent_runtime::rows::claude_hook_origin(self.server, pane_pid),
+                None => Ok(None),
+            })
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(Clone::clone)
+    }
 }
 
 /// What a session with no lane item is.
@@ -122,7 +141,7 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
         _ => false,
     };
     let key = match vars.tmux_pane.as_deref() {
-        Some(pane) => key_on(vars, pane),
+        Some(pane) => key_on(vars, pane, turn.harness == Harness::Claude),
         None if vars.tmux_socket.is_some() && recovers && turn.caller != Caller::Subagent => {
             match recovered(turn, vars, lane, payload) {
                 Ok(key) => Some(key),
@@ -177,6 +196,7 @@ fn controller_pane(
     let key = key_on(
         vars,
         named["pane"].as_str().filter(|pane| !pane.is_empty())?,
+        turn.harness == Harness::Claude,
     )?;
     let server = key.server.to_string();
     let home = caller_home(turn.harness, vars);
@@ -256,7 +276,7 @@ fn told_once(told: &Path) -> std::io::Result<()> {
 /// record from a predecessor's at another pane; `None` outside tmux or where
 /// the server does not answer.
 pub(super) fn pane_key(vars: &Vars) -> Option<String> {
-    let key = key_on(vars, vars.tmux_pane.as_deref()?)?;
+    let key = key_on(vars, vars.tmux_pane.as_deref()?, false)?;
     Some(super::controller::caller_key(&key))
 }
 
@@ -266,14 +286,21 @@ pub(super) fn pane_key(vars: &Vars) -> Option<String> {
     clippy::disallowed_methods,
     reason = "the turn end's one read of the caller's own server: the pid and start its pane is keyed on, never an effect on it"
 )]
-fn key_on(vars: &Vars, pane: &str) -> Option<Key> {
+fn key_on(vars: &Vars, pane: &str, claude: bool) -> Option<Key> {
     let socket = vars.tmux_socket.as_ref()?;
-    let server = host::server(socket).ok()?;
+    let (server, pane_pid) = if claude {
+        let (server, pid) = host::Server::hook_pane(socket, pane).ok()?;
+        (server, Some(pid))
+    } else {
+        (host::server(socket).ok()?, None)
+    };
     Some(Key {
         socket: server.socket,
         server: server.pid,
         start: server.start,
         pane: pane.to_owned(),
+        pane_pid,
+        claude_origin: std::cell::OnceCell::new(),
     })
 }
 

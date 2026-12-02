@@ -52,7 +52,7 @@ On every surface the watch reports a lane's questions as `lane-question` and new
 
 2. A session opened by hand registers itself from its own pane, so the hooks and the watch know it is the overseer.
    - The register reads the session's launch identity from the SessionStart row its harness wrote, else from its pane.
-   - It then reads the account, model, effort and permission words of the running harness process, and records the controller.
+   - It reads the running harness's account, model and effort. For Claude it records the permission mode from the matching live hook report. For other harnesses it reads the running process's permission words.
    - It creates an absent fleet state first.
    - Add `--account [DIR]` where neither the rows nor the environment name the account, as for a Copilot controller whose pane hides it.
    - Before relying on the session's marks, read the reply's `notices`: the hook and context-reader coverage.
@@ -66,6 +66,7 @@ On every surface the watch reports a lane's questions as `lane-question` and new
    - Add `--socket`, `--session-id`, `--home`, `--model`, `--effort`, `--cwd` or `--account` where known.
    - The runtime reads the process identity from the pane.
    - `--request [REQUEST_FILE]` replaces the flags with a file written with the harness file tool; that file can also carry `permission`, `extra_args` and `session_rows`.
+   - Claude adoption takes the live report for the process and native conversation it binds. It replaces the permission words in `extra_args` and preserves other launch arguments. If the report is unread, the record carries the cause and automatic replacement waits. A later matching report refreshes a bound controller. Run registration or adoption again if the controller still needs to bind its conversation.
 
    ```bash
    .agents/skills/agent-runtime/scripts/agent-runtime controller adopt --record [OVERSEE_STATE] --pane [PANE] --harness [HARNESS] --cwd [DIR]
@@ -370,6 +371,7 @@ At a headroom mark, hold new work and run the successor command in step 4 with `
 5. Run `sync-base`.
    - For `[TRANSFER_CHOICE_FILE]`, use `[CHOICE_FILE]` for ordinary succession or `[ALT_CHOICE_FILE]` for a successor selected during a headroom wait. Compose and submit the transfer with the compare set and successor from that reply.
    - A successor that keeps the predecessor's harness keeps the recorded permission words, so the transfer adds none.
+   - Keep the entire `expected` object from the choice. If the predecessor's process, conversation or permission changes before admission, run `successor` again.
 
    ```bash
    jq -n --slurpfile choice [TRANSFER_CHOICE_FILE] '{op:"request-transfer",cause:"live",expected:$choice[0].result.expected,successor:$choice[0].result.successor}' > [REQUEST_FILE]

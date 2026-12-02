@@ -276,6 +276,7 @@ pub(super) fn expected() -> OverseerExpected {
         cwd: json!("/home/u/dev/kendex"),
         session_id: None,
         pending: Value::Null,
+        predecessor: None,
     }
 }
 

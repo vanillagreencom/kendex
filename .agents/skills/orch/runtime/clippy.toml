@@ -27,6 +27,7 @@ disallowed-methods = [
     { path = "agent_runtime::host::pane_fields", reason = "a pane is read only through the operation handle, which discharges by its own read" },
     { path = "agent_runtime::host::capture", reason = "a pane's screen is read only through the operation handle" },
     { path = "agent_runtime::host::server", reason = "a tmux server is reached only through the operation handle or the occupancy host" },
+    { path = "agent_runtime::host::Server::hook_pane", reason = "the Claude hook proves its own pane through the turn-end role" },
     { path = "agent_runtime::host::recorded_server", reason = "a tmux server is reached only through the operation handle or the occupancy host" },
     { path = "agent_runtime::host::session_present", reason = "a tmux session is read only through the operation handle" },
     { path = "agent_runtime::host::inherited", reason = "a tmux session's environment is read only through the operation handle" },

@@ -1908,13 +1908,13 @@ fn adopt_on(
     let permission = if harness == Harness::Claude {
         match adoption_permission(r, server.pid, &identity, registered.as_ref()) {
             Ok(report) => {
-                request.session_id = Some(report.session_id);
+                request.session_id = Some(report.session_id.clone());
                 let (posture, words) = report
                     .mode
                     .posture(request.extra_args.take().unwrap_or_default());
                 request.permission = Some(posture);
                 request.extra_args = Some(words);
-                PermissionUpdate::Known
+                PermissionUpdate::Observed(report)
             }
             Err(cause) => {
                 request.permission = None;
@@ -1961,6 +1961,10 @@ fn adopt_on(
             same,
         },
     };
+    let permission_unread = match &permission {
+        PermissionUpdate::Unread(cause) => Some(*cause),
+        PermissionUpdate::Known | PermissionUpdate::Observed(_) => None,
+    };
     let mut adopted = super::adoption::apply_adoption(
         path,
         &request,
@@ -1969,7 +1973,7 @@ fn adopt_on(
         &settings.account_state,
         locking,
     )?;
-    if let PermissionUpdate::Unread(cause) = permission {
+    if let Some(cause) = permission_unread {
         adopted.notices.push(format!(
             "permission-unread session={} cause={cause}",
             r.pane

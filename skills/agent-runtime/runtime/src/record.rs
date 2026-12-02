@@ -452,6 +452,16 @@ pub fn replace_atomically(path: &Path, value: &Value) -> Result<()> {
 }
 
 fn replace_serialized_atomically(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_atomic(path, value, true)
+}
+
+/// A report belongs to a live process and is superseded by another report
+/// after restart. Readers still need atomic visibility while it is live.
+pub(crate) fn replace_live_report(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_atomic(path, value, false)
+}
+
+fn write_atomic(path: &Path, value: &impl Serialize, durable: bool) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| Error::io("create-dir", parent, e))?;
     let base = path
@@ -489,8 +499,12 @@ fn replace_serialized_atomically(path: &Path, value: &impl Serialize) -> Result<
             .map_err(|e| Error::io("write-temp", &temp_path, e))
     })()
     .and_then(|_| {
-        file.sync_all()
-            .map_err(|e| Error::io("write-temp", &temp_path, e))
+        if durable {
+            file.sync_all()
+                .map_err(|e| Error::io("write-temp", &temp_path, e))
+        } else {
+            Ok(())
+        }
     });
     if let Err(e) = written {
         let _ = fs::remove_file(&temp_path);

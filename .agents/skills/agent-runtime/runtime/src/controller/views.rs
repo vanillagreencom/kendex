@@ -388,6 +388,7 @@ fn unreadable_account() -> AccountRead {
 /// start recorded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record {
+    session_id: Option<String>,
     pub server: u64,
     pub server_start: Option<u64>,
     pub pane: String,
@@ -449,6 +450,9 @@ impl PermissionReading {
                 .to_owned(),
             cause: cause.to_owned(),
         };
+        if let Some(cause) = crate::rows::projected_permission_failure(record) {
+            return unread(&cause);
+        }
         if let Some(marker) = record.get(super::PERMISSION_UNREAD) {
             return unread(
                 marker
@@ -492,6 +496,7 @@ impl Record {
             (Some(_), None) | (None, Some(_)) | (None, None) => None,
         };
         Some(Record {
+            session_id: overseer.session_id.clone(),
             server,
             server_start: number(raw.get("server_start")),
             pane,
@@ -576,6 +581,10 @@ impl Record {
             launch_line: get("launch_line"),
             cwd: get("cwd"),
             session_id: None,
+            predecessor: Some(super::transition::TransferSource::read(
+                &self.raw,
+                self.session_id.clone(),
+            )),
             pending: self
                 .pending
                 .as_ref()

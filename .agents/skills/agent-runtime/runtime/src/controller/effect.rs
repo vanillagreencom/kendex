@@ -2474,7 +2474,11 @@ fn publish(
                 )
             });
         match permission {
-            Ok(report) => observation["claude_permission"] = json!(report.mode),
+            Ok(report) => {
+                observation["claude_permission"] = json!(report.mode);
+                observation[super::PERMISSION_REPORT_AT] = json!(report.observed_at);
+                observation[super::PERMISSION_REPORT_FILE] = json!(report.path);
+            }
             Err(cause) => observation[super::PERMISSION_UNREAD] = json!(cause),
         }
     }

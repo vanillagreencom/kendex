@@ -54,6 +54,34 @@ pub struct OverseerExpected {
     pub session_id: Option<String>,
     #[serde(default)]
     pub pending: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor: Option<TransferSource>,
+}
+
+/// Evidence the chooser saw on the predecessor, including an unbound
+/// conversation where the record held none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransferSource {
+    harness: Value,
+    pid: Value,
+    start: Value,
+    session_id: Option<String>,
+    permission: Value,
+    extra_args: Value,
+}
+
+impl TransferSource {
+    pub(crate) fn read(record: &Document, session_id: Option<String>) -> Self {
+        let get = |key: &str| record.get(key).cloned().unwrap_or(Value::Null);
+        Self {
+            harness: get("harness"),
+            pid: get("harness_pid"),
+            start: get("harness_start"),
+            session_id,
+            permission: get("permission"),
+            extra_args: get("extra_args"),
+        }
+    }
 }
 
 impl OverseerExpected {
@@ -594,6 +622,16 @@ pub fn request_transfer(
         });
     }
     super::views::PermissionReading::read(record).for_launch()?;
+    let source = TransferSource::read(record, current.session_id);
+    if r.expected.predecessor.as_ref().map_or_else(
+        || record.get(super::PERMISSION_CHANGED) == Some(&Value::Bool(true)),
+        |expected| *expected != source,
+    ) {
+        return Err(Error::OverseerChanged {
+            path: path.to_path_buf(),
+            fields: vec!["predecessor".to_owned()],
+        });
+    }
     record::set(record, "pending", value(path, &r.successor)?);
     let mut intent = new_intent(EffectOp::RequestTransfer, &target, env)?;
     intent.original_pending = Some(standing).filter(|v| !v.is_null());
@@ -899,9 +937,7 @@ fn record_transfer_outcome(
                             .remove("extra_args")
                             .and_then(|words| serde_json::from_value(words).ok())
                             .unwrap_or_default();
-                        let (permission, words) = mode.posture(words);
-                        pending.insert("permission".to_owned(), json!(permission));
-                        pending.insert("extra_args".to_owned(), json!(words));
+                        super::record_claude_mode(&mut pending, mode, words);
                         None
                     }
                     Err(cause) => Some(cause),
@@ -921,6 +957,19 @@ fn record_transfer_outcome(
                 record_permission_unread(record, cause);
             } else {
                 record::delete(record, PERMISSION_UNREAD);
+            }
+            record::delete(record, super::PERMISSION_CHANGED);
+            for key in [super::PERMISSION_REPORT_AT, super::PERMISSION_REPORT_FILE] {
+                match r
+                    .observation
+                    .as_ref()
+                    .and_then(|observation| observation.get(key))
+                {
+                    Some(value) if claude => record::set(record, key, value.clone()),
+                    Some(_) | None => {
+                        record::delete(record, key);
+                    }
+                }
             }
             record::set(record, "generation", generation + 1);
             // The controller record compares the server as a string;
@@ -1233,6 +1282,45 @@ mod tests {
         assert_eq!(error.key(), "permission-unread");
         assert!(error.to_string().contains("permission-row-unparsed"));
         assert_eq!(fs::read_to_string(&path).unwrap(), record);
+    }
+
+    #[test]
+    fn transfer_admission_rejects_a_saved_choice_after_predecessor_evidence_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let mut original: Value = serde_json::from_str(FLEET).unwrap();
+        let controller = &mut original[MEMBER];
+        controller["harness"] = json!("claude");
+        controller["session_id"] = json!("session-one");
+        controller["harness_pid"] = json!(5001);
+        controller["harness_start"] = json!("ticks:5001");
+        controller["permission"] = json!("bypass");
+        controller["extra_args"] = json!([]);
+        fs::write(&path, original.to_string()).unwrap();
+        let original_record = fleet(&path).overseer;
+        let chosen = super::super::views::Record::read(original_record.as_ref())
+            .unwrap()
+            .expected();
+
+        for (field, value) in [
+            ("permission", json!("native")),
+            ("extra_args", json!(["--permission-mode=plan"])),
+            ("session_id", json!("session-two")),
+            ("harness_pid", json!(5002)),
+            ("harness_start", json!("ticks:5002")),
+        ] {
+            let mut changed = original.clone();
+            changed[MEMBER][field] = value;
+            let bytes = changed.to_string();
+            fs::write(&path, &bytes).unwrap();
+            let error = run(&path, &transfer(chosen.clone())).unwrap_err();
+            assert_eq!(error.key(), "overseer-changed", "{field}: {error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), bytes, "{field}");
+        }
+        // A later observation of the same mode does not invalidate a choice.
+        original[MEMBER][super::super::PERMISSION_REPORT_AT] = json!(2);
+        fs::write(&path, original.to_string()).unwrap();
+        run(&path, &transfer(chosen)).unwrap();
     }
 
     /// The compare-and-swap judges the recorded identity set, and a standing

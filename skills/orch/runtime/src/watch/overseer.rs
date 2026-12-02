@@ -1603,8 +1603,19 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     };
     let working = pending && turn();
     let returned = announced && turn();
+    // An announced usage wall can be waiting only for the replacement
+    // pass. A pending wall still judges same-process reset and resume.
+    let unread_on_announced_wall = pass.baseline.get("overseer-walled", &key) == Some("announced")
+        && !returned
+        && record.permission().for_launch().is_err();
     let mut verdict = match &reads {
         Some(_) if working => Verdict::Live,
+        Some(reads) if unread_on_announced_wall => judge(
+            &record,
+            reads,
+            pane.as_ref().map(|pane| &pane.state),
+            &mut || None,
+        ),
         Some(reads) => judge(
             &record,
             reads,
@@ -1811,6 +1822,10 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             return judged(verdict, Some(key));
         }
         "announced" | PENDING => {
+            if let Err(refusal) = record.permission().for_launch() {
+                successor_unread(&keyed(&refusal.into()), out);
+                return judged(verdict, Some(key));
+            }
             // Only an announced episode's reading is the wall's own: the
             // pass that announces it starts the episode's rows afresh. A
             // failed turn the session's own record holds stays walled
@@ -2397,19 +2412,25 @@ fn transfer(
         OverseerCase::Walled | OverseerCase::Reserve => "overseer-walled",
     };
     let prefix = case_prefix(case);
-    let (cause, exclude_account, successor) = match case {
+    let (cause, exclude_account, successor, tell) = match case {
         OverseerCase::Dead => {
             let Some(successor) = dead_recovery(record, key, pass, out) else {
                 return;
             };
-            (TransferCause::Dead, None, successor)
+            (TransferCause::Dead, None, successor, None)
         }
         OverseerCase::Walled | OverseerCase::Reserve => {
-            let Some(successor) = walled_recovery(record, case, verdict, key, own, pass, out)
+            let Some((successor, tell)) =
+                walled_recovery(record, case, verdict, key, own, pass, out)
             else {
                 return;
             };
-            (TransferCause::Walled, record.account.clone(), successor)
+            (
+                TransferCause::Walled,
+                record.account.clone(),
+                successor,
+                tell,
+            )
         }
     };
     let death = match case {
@@ -2418,15 +2439,10 @@ fn transfer(
         .then_some(DeathCause::MemoryCap),
         OverseerCase::Walled | OverseerCase::Reserve => None,
     };
-    let auth_move = if let (
-        OverseerCase::Walled,
-        Verdict::Walled {
-            kind: WallKind::Auth,
-            text,
-            ..
-        },
-    ) = (case, verdict)
-    {
+    let auth_move = if tell.is_some() {
+        let Verdict::Walled { text, .. } = verdict else {
+            unreachable!("only a wall's stop action asks for a move notice");
+        };
         let to = successor.account.as_deref().unwrap_or("unrecorded");
         let account = record.account.as_deref().unwrap_or("unrecorded");
         Some(format!(
@@ -2466,7 +2482,7 @@ fn walled_recovery(
     own: OwnRoom,
     pass: &Pass,
     out: &mut Produced,
-) -> Option<Pending> {
+) -> Option<(Pending, Option<stop::Owner>)> {
     let (row, prefix) = ("overseer-walled", case_prefix(case));
     let caller = Caller::of(record);
     let found = match record
@@ -2496,7 +2512,7 @@ fn walled_recovery(
         };
         // A wall's step does not turn on its age.
         match stop::action(Kind::from(*kind), Duration::ZERO, Session::Overseer, ground) {
-            Action::MoveAccount { .. } => {}
+            Action::MoveAccount { tell } => return successor.map(|successor| (successor, tell)),
             // Waiting for the reset is no step of its own: the pending case
             // is walked on each pass and resumed once its account reads
             // room, so a reset only changes what the owner is told.
@@ -2524,7 +2540,7 @@ fn walled_recovery(
     if successor.is_none() {
         out.changes.push(set(row, key, format!("{prefix}reported")));
     }
-    successor
+    successor.map(|successor| (successor, None))
 }
 
 /// A dead controller's successor ([`dead_successor`]), or `None` where

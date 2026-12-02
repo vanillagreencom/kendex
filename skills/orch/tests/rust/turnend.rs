@@ -497,7 +497,7 @@ fn a_subagents_call_that_hands_context_passes_before_any_lane_read() {
             "{args:?}"
         );
     }
-    let switch = r#"{"hook_event_name":"PostModelSwitch","agent_type":"x"}"#;
+    let switch = r#"{"hook_event_name":"PostModelSwitch","agent_type":"x","agent_id":"a1"}"#;
     let out = world.turn("claude", &[], switch);
     assert_eq!(
         (out.code, out.stderr.as_str()),
@@ -1914,7 +1914,11 @@ fn the_question_tool_is_refused_in_a_launched_lane_with_the_route_its_lead_runs(
             .extend(extra.as_object().unwrap().clone());
         payload.to_string()
     };
-    let out = world.mail("claude", &["halt"], &call(json!({})));
+    let out = world.mail(
+        "claude",
+        &["halt"],
+        &call(json!({"agent_type": "reviewer"})),
+    );
     assert_eq!(out.code, 2, "{}", out.stderr);
     assert_eq!(
         out.first(),
@@ -1941,7 +1945,7 @@ fn the_question_tool_is_refused_in_a_launched_lane_with_the_route_its_lead_runs(
     let out = world.mail(
         "claude",
         &["halt"],
-        &call(json!({"agent_type": "reviewer"})),
+        &call(json!({"agent_type": "reviewer", "agent_id": "a1"})),
     );
     assert_eq!(out.code, 2);
     assert!(

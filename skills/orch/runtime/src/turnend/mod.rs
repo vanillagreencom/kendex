@@ -533,8 +533,11 @@ fn judged(
         }
     }
     role::session_pane(turn, vars, lane, payload)?;
+    if !matches!(arm, Arm::Row { .. }) {
+        role::read(turn, vars, lane, payload);
+    }
     if let Some(at) = observed_at {
-        rows::permission_observation(turn, arm, lane, payload, at);
+        rows::permission_observation(turn, vars, arm, lane, payload, at);
     }
     if let Arm::Row { .. } = arm {
         if lane.item.is_none() {
@@ -542,7 +545,6 @@ fn judged(
         }
         return Ok(());
     }
-    role::read(turn, vars, lane, payload);
     match arm {
         Arm::Compact => return copilot::compaction_mark(turn, vars, lane, payload),
         Arm::Usage => return copilot::usage_read(turn, vars, lane, payload),

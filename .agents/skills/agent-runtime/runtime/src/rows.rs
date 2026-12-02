@@ -31,7 +31,7 @@ use serde_json::{Map, Value};
 use crate::clock::SystemClock;
 use crate::error::Error;
 use crate::harness::{ClaudePermission, Harness};
-use crate::host::{self, Server};
+use crate::host::Server;
 use crate::observe::WallKind;
 use crate::process;
 use crate::reading::Reading;
@@ -489,11 +489,17 @@ struct PermissionSnapshot {
     session_id: String,
     observed_at: u64,
     mode: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fleet: Option<PathBuf>,
 }
 
 pub(crate) struct ObservedPermission {
     pub(crate) session_id: String,
     pub(crate) mode: ClaudePermission,
+    pub(crate) observed_at: u64,
+    pub(crate) path: PathBuf,
 }
 
 /// Read only this process's latest hook observation. A launch also knows
@@ -506,13 +512,56 @@ pub(crate) fn claude_permission(
     identity: &process::Identity,
     session_id: Option<&str>,
 ) -> Result<ObservedPermission, &'static str> {
-    let row = match read_file(&permission_file(root, server, pane), |text| {
-        Reading::Live(serde_json::from_str::<PermissionSnapshot>(text))
-    }) {
-        Reading::Live(parsed) => parsed.map_err(|_| "permission-row-unparsed")?,
-        Reading::Gone => return Err("permission-observation-absent"),
+    let path = permission_file(root, server, pane);
+    let report = |path| {
+        read_file(path, |text| {
+            Reading::Live(serde_json::from_str::<PermissionSnapshot>(text))
+        })
+    };
+    let row = match report(&path) {
+        Reading::Live(parsed) => parsed.map(Some).map_err(|_| "permission-row-unparsed")?,
+        Reading::Gone => None,
         Reading::Unreadable { cause } => return Err(cause),
     };
+    let failure = match report(&permission_failure(&path)) {
+        Reading::Live(parsed) => parsed.map_err(|_| "permission-row-unparsed")?,
+        Reading::Gone => return observed_permission(row, identity, session_id, path),
+        Reading::Unreadable { cause } => return Err(cause),
+    };
+    if failure.identity == *identity
+        && session_id.is_none_or(|id| id == failure.session_id)
+        && row
+            .as_ref()
+            .is_none_or(|row| row.observed_at <= failure.observed_at)
+    {
+        return Err(failure
+            .unread
+            .as_deref()
+            .and_then(permission_write_cause)
+            .unwrap_or("permission-report-unwritten"));
+    }
+    observed_permission(row, identity, session_id, path)
+}
+
+fn permission_write_cause(cause: &str) -> Option<&'static str> {
+    [
+        "lock-timeout",
+        "record-changed",
+        "io-failed",
+        "record-missing",
+        "permission-report-unwritten",
+    ]
+    .into_iter()
+    .find(|key| *key == cause)
+}
+
+fn observed_permission(
+    row: Option<PermissionSnapshot>,
+    identity: &process::Identity,
+    session_id: Option<&str>,
+    path: PathBuf,
+) -> Result<ObservedPermission, &'static str> {
+    let row = row.ok_or("permission-observation-absent")?;
     if row.identity != *identity {
         return Err("permission-process-mismatch");
     }
@@ -533,7 +582,43 @@ pub(crate) fn claude_permission(
     Ok(ObservedPermission {
         session_id: row.session_id,
         mode,
+        observed_at: row.observed_at,
+        path,
     })
+}
+
+fn permission_failure(path: &Path) -> PathBuf {
+    path.with_extension("unwritten.json")
+}
+
+/// A report write and the fleet projection can fail independently. When
+/// the writer can record the fault separately, the old projection is unusable.
+pub(crate) fn projected_permission_failure(record: &record::Document) -> Option<String> {
+    use crate::controller::{PERMISSION_REPORT_AT, PERMISSION_REPORT_FILE};
+
+    let path = record.get(PERMISSION_REPORT_FILE)?.as_str()?;
+    let read = record::read_value(&permission_failure(Path::new(path)));
+    let row = match read {
+        Ok(Some(value)) => match serde_json::from_value::<PermissionSnapshot>(value) {
+            Ok(row) => row,
+            Err(_) => return Some("permission-row-unparsed".to_owned()),
+        },
+        Ok(None) => return None,
+        Err(error) => return Some(error.key().to_owned()),
+    };
+    let word = |key| record.get(key).and_then(Value::as_str);
+    let pid = record
+        .get("harness_pid")
+        .and_then(crate::effects::pid_value);
+    (pid == Some(u64::from(row.identity.pid))
+        && word("harness_start") == Some(row.identity.start.as_str())
+        && word("session_id") == Some(row.session_id.as_str())
+        && record
+            .get(PERMISSION_REPORT_AT)
+            .and_then(Value::as_u64)
+            .is_none_or(|at| at <= row.observed_at))
+    .then_some(row.unread)
+    .flatten()
 }
 
 /// A permission report or a lifecycle event affecting the session it names.
@@ -563,67 +648,199 @@ impl PermissionEvent {
 /// watch's evidence of completed turns. A mode-less start only clears a
 /// report when the same process opens another conversation, and an end
 /// only clears the conversation that actually ended.
+pub struct PermissionReport<'a> {
+    pub server: &'a Server,
+    pub pane: &'a str,
+    pub root: &'a Path,
+    pub fleet: Option<&'a Path>,
+    pub identity: &'a process::Identity,
+    pub session_id: &'a str,
+    pub event: PermissionEvent,
+    pub observed_at: u64,
+}
+
 pub fn record_claude_permission(
-    server: &Server,
-    pane: &str,
-    root: &Path,
-    session_id: &str,
-    event: PermissionEvent,
-    observed_at: u64,
+    report: PermissionReport<'_>,
     wait: Wait,
 ) -> crate::error::Result<()> {
-    let unread = |cause| Error::refused("permission-origin-unread", &[("cause", cause)]);
-    let table = process::table().map_err(|error| unread(error.cause))?;
-    let Some((harness, pane_pid)) = top_level_origin(
-        &table,
-        std::os::unix::process::parent_id(),
-        server.pid,
-        &node_launcher,
-    ) else {
+    let PermissionReport {
+        server,
+        pane,
+        root,
+        fleet,
+        identity,
+        session_id,
+        event,
+        observed_at,
+    } = report;
+    let path = permission_file(root, server.pid, pane);
+    let failure_path = permission_failure(&path);
+    let lock = |path: &Path| record::lock(path);
+    let write = || {
+        lock(&path)?.with_wait(&wait.start(), || {
+            let prior = match record::read_value(&path) {
+                Ok(Some(value)) => serde_json::from_value::<PermissionSnapshot>(value).ok(),
+                Ok(None) | Err(Error::Json { .. }) => None,
+                Err(error) => return Err(error),
+            };
+            if prior
+                .as_ref()
+                .is_some_and(|prior| prior.observed_at >= observed_at)
+            {
+                return Ok(());
+            }
+            let Some(mode) = event.update(
+                prior.as_ref().filter(|prior| prior.identity == *identity),
+                session_id,
+            ) else {
+                return Ok(());
+            };
+            let mut row = PermissionSnapshot {
+                identity: identity.clone(),
+                session_id: session_id.to_owned(),
+                observed_at,
+                mode,
+                unread: None,
+                fleet: None,
+            };
+            if let Some(fleet) = fleet {
+                let projected = prior.as_ref().is_some_and(|prior| {
+                    prior.fleet.as_deref() == Some(fleet)
+                        && prior.identity == row.identity
+                        && prior.session_id == row.session_id
+                        && prior.mode == row.mode
+                        && !failure_path.exists()
+                });
+                if projected || project_permission(fleet, server, pane, &path, &row, wait)? {
+                    row.fleet = Some(fleet.to_path_buf());
+                }
+            }
+            record::replace_live_report(&path, &row)?;
+            // The primary report is already visible. A failed cleanup
+            // leaves the older marker harmless and eligible for retry.
+            if failure_path.exists() {
+                let _ = lock(&failure_path).and_then(|mut guard| {
+                    guard.with_wait(&wait.start(), || {
+                        let prior = record::read_value(&failure_path)?.and_then(|value| {
+                            serde_json::from_value::<PermissionSnapshot>(value).ok()
+                        });
+                        if prior.is_some_and(|prior| prior.observed_at < observed_at) {
+                            fs::remove_file(&failure_path)
+                                .map_err(|e| Error::io("remove", &failure_path, e))?;
+                        }
+                        Ok(())
+                    })
+                });
+            }
+            Ok(())
+        })
+    };
+    let Err(error) = write() else {
         return Ok(());
     };
-    match host::pane_fields(server, pane) {
-        Reading::Live(fields) if fields.pid == pane_pid => {}
-        Reading::Live(_) | Reading::Gone => return Ok(()),
-        Reading::Unreadable { cause } => return Err(unread(cause)),
-    }
-    match process::foreground_group(pane_pid) {
-        Reading::Live(Some(group)) if group == harness.pgrp => {}
-        Reading::Live(_) | Reading::Gone => return Ok(()),
-        Reading::Unreadable { cause } => return Err(unread(cause)),
-    }
-    let identity = match process::identity(harness.pid) {
-        Reading::Live(identity) => identity,
-        Reading::Gone => return Ok(()),
-        Reading::Unreadable { cause } => return Err(unread(cause)),
+    // The sibling has its own lock so a failed snapshot lock cannot leave
+    // an older snapshot eligible. A newer successful report supersedes it.
+    let failed = PermissionSnapshot {
+        identity: identity.clone(),
+        session_id: session_id.to_owned(),
+        observed_at,
+        mode: Value::Null,
+        unread: Some(error.key().to_owned()),
+        fleet: None,
     };
-    let path = permission_file(root, server.pid, pane);
-    record::lock(&path)?.with_wait(&wait.start(), || {
-        let prior = match record::read_value(&path) {
-            Ok(Some(value)) => serde_json::from_value::<PermissionSnapshot>(value).ok(),
-            Ok(None) | Err(Error::Json { .. }) => None,
-            Err(error) => return Err(error),
+    let invalidated = lock(&failure_path).and_then(|mut guard| {
+        guard.with_wait(&wait.start(), || {
+            let prior = record::read_value(&failure_path)?
+                .and_then(|value| serde_json::from_value::<PermissionSnapshot>(value).ok());
+            if prior.is_none_or(|prior| prior.observed_at < observed_at) {
+                record::replace_live_report(&failure_path, &failed)?;
+            }
+            Ok(())
+        })
+    });
+    let projected = fleet
+        .map(|fleet| project_permission(fleet, server, pane, &path, &failed, wait))
+        .transpose();
+    match (invalidated, projected) {
+        (Err(invalidation), Ok(None | Some(false)) | Err(_)) => Err(Error::refused(
+            "permission-invalidation-unwritten",
+            &[("cause", error.key()), ("invalidation", invalidation.key())],
+        )),
+        (Ok(()) | Err(_), Ok(_) | Err(_)) => Err(error),
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the live report updates the bound controller through its journal store and checks the binding on that write"
+)]
+fn project_permission(
+    fleet: &Path,
+    server: &Server,
+    pane: &str,
+    source: &Path,
+    row: &PermissionSnapshot,
+    wait: Wait,
+) -> crate::error::Result<bool> {
+    use crate::controller::{
+        MEMBER, PERMISSION_CHANGED, PERMISSION_REPORT_AT, PERMISSION_REPORT_FILE, PERMISSION_UNREAD,
+    };
+
+    let update = |doc: &mut record::Document| {
+        let Some(record) = doc.get_mut(MEMBER).and_then(Value::as_object_mut) else {
+            return Ok(false);
         };
-        if prior
-            .as_ref()
-            .is_some_and(|prior| prior.observed_at >= observed_at)
+        let pid = |field| record.get(field).and_then(crate::effects::pid_value);
+        let word = |field| record.get(field).and_then(Value::as_str);
+        if pid("server") != Some(u64::from(server.pid))
+            || pid("server_start") != Some(server.start)
+            || word("pane") != Some(pane)
+            || word("harness") != Some(Harness::Claude.name())
+            || pid("harness_pid") != Some(u64::from(row.identity.pid))
+            || word("harness_start") != Some(row.identity.start.as_str())
+            || word("session_id") != Some(row.session_id.as_str())
+            || pid(PERMISSION_REPORT_AT).is_some_and(|prior| prior > row.observed_at)
         {
-            return Ok(());
+            return Ok(false);
         }
-        let Some(mode) = event.update(
-            prior.as_ref().filter(|prior| prior.identity == identity),
-            session_id,
-        ) else {
-            return Ok(());
-        };
-        let row = serde_json::json!(PermissionSnapshot {
-            identity,
-            session_id: session_id.to_owned(),
-            observed_at,
-            mode,
-        });
-        record::replace_atomically(&path, &row)
-    })
+        let before = crate::controller::transition::TransferSource::read(
+            record,
+            Some(row.session_id.clone()),
+        );
+        let was_unread = record.get(PERMISSION_UNREAD).cloned();
+        let words = record
+            .get("extra_args")
+            .cloned()
+            .and_then(|words| serde_json::from_value(words).ok())
+            .unwrap_or_default();
+        if let Some(cause) = &row.unread {
+            crate::controller::record_permission_unread(record, cause);
+        } else if let Some(mode) = row.mode.as_str().and_then(ClaudePermission::parse) {
+            crate::controller::record_claude_mode(record, mode, words);
+        } else {
+            let cause = if row.mode.is_null() {
+                "permission-observation-reset"
+            } else {
+                "permission-mode-unparsed"
+            };
+            crate::controller::record_permission_unread(record, cause);
+        }
+        let after = crate::controller::transition::TransferSource::read(
+            record,
+            Some(row.session_id.clone()),
+        );
+        if before != after || was_unread.as_ref() != record.get(PERMISSION_UNREAD) {
+            record::set(record, PERMISSION_CHANGED, true);
+        }
+        record::set(record, PERMISSION_REPORT_AT, row.observed_at);
+        record::set(record, PERMISSION_REPORT_FILE, source.display().to_string());
+        Ok(true)
+    };
+    let locking = record::Locking {
+        wait,
+        ..record::Locking::FLOCK
+    };
+    crate::journal::commit(fleet, locking, &|| {}, update)
 }
 
 /// What a session's harness stated at its start, from its rows file's last
@@ -1042,47 +1259,90 @@ pub fn top_level(
     server: u32,
     launcher: &dyn Fn(u32, Harness) -> bool,
 ) -> bool {
-    top_level_origin(rows, from, server, launcher).is_some()
+    let by_pid: HashMap<u32, &process::Row> = rows.iter().map(|row| (row.pid, row)).collect();
+    top_level_origin(from, server, launcher, |pid| {
+        by_pid
+            .get(&pid)
+            .map_or(Reading::Gone, |row| Reading::Live((*row).clone()))
+    })
+    .is_ok_and(|origin| origin.is_some())
 }
 
-fn top_level_origin<'a>(
-    rows: &'a [process::Row],
+fn top_level_origin(
     from: u32,
     server: u32,
     launcher: &dyn Fn(u32, Harness) -> bool,
-) -> Option<(&'a process::Row, u32)> {
-    let by_pid: HashMap<u32, &process::Row> = rows.iter().map(|row| (row.pid, row)).collect();
+    read: impl Fn(u32) -> Reading<process::Row>,
+) -> Result<Option<(process::Row, u32)>, Unwritten> {
     let mut pid = from;
-    let mut child: Option<&str> = None;
+    let mut child_launcher = None;
     let mut harness = None;
     for _ in 0..64 {
-        let row = *by_pid.get(&pid).filter(|_| pid > 1)?;
-        let launched = child
-            .and_then(launched_by_node)
-            .is_some_and(|harness| launcher(pid, harness));
+        if pid <= 1 {
+            break;
+        }
+        let row = match read(pid) {
+            Reading::Live(row) => row,
+            Reading::Gone => break,
+            Reading::Unreadable { cause } => return Err(Unwritten::TableUnread(cause)),
+        };
+        let launched = child_launcher.is_some_and(|harness| launcher(pid, harness));
         let uncounted = process::is_shell(&row.name) || launched;
+        let parent = row.ppid;
+        child_launcher = launched_by_node(&row.name);
         if !uncounted && harness.replace(row).is_some() {
-            return None;
+            break;
         }
-        if row.ppid == server {
-            return Some((harness?, row.pid));
+        if parent == server {
+            return Ok(harness.map(|harness| (harness, pid)));
         }
-        child = Some(&row.name);
-        pid = row.ppid;
+        pid = parent;
     }
-    None
+    Ok(None)
 }
 
-/// [`top_level`] for this process's own parent, over one read of the
-/// process table.
+fn origin_here(server: u32) -> Result<Option<(process::Row, u32)>, Unwritten> {
+    let from = std::os::unix::process::parent_id();
+    #[cfg(target_os = "linux")]
+    let read = process::row_at;
+    #[cfg(not(target_os = "linux"))]
+    let table = process::table().map_err(|unread| Unwritten::TableUnread(unread.cause))?;
+    #[cfg(not(target_os = "linux"))]
+    let read = |pid| {
+        table
+            .iter()
+            .find(|row| row.pid == pid)
+            .cloned()
+            .map_or(Reading::Gone, Reading::Live)
+    };
+    top_level_origin(from, server, &node_launcher, read)
+}
+
 pub fn top_level_here(server: u32) -> Result<bool, Unwritten> {
-    let rows = process::table().map_err(|unread| Unwritten::TableUnread(unread.cause))?;
-    Ok(top_level(
-        &rows,
-        std::os::unix::process::parent_id(),
-        server,
-        &node_launcher,
-    ))
+    origin_here(server).map(|origin| origin.is_some())
+}
+
+/// Evidence shared by the Claude mode and lifecycle writers in this hook.
+pub fn claude_hook_origin(
+    server: u32,
+    pane_pid: u32,
+) -> Result<Option<process::Identity>, Unwritten> {
+    let Some((harness, pane)) = origin_here(server)? else {
+        return Ok(None);
+    };
+    if pane != pane_pid {
+        return Ok(None);
+    }
+    match process::foreground_group(pane) {
+        Reading::Live(Some(group)) if group == harness.pgrp => {}
+        Reading::Live(_) | Reading::Gone => return Ok(None),
+        Reading::Unreadable { cause } => return Err(Unwritten::TableUnread(cause)),
+    }
+    match process::identity(harness.pid) {
+        Reading::Live(identity) => Ok(Some(identity)),
+        Reading::Gone => Ok(None),
+        Reading::Unreadable { cause } => Err(Unwritten::TableUnread(cause)),
+    }
 }
 
 /// Whether the call this process's parent `from` serves runs under the

@@ -17,9 +17,9 @@ use crate::journal::{self, intents};
 use crate::record::{self, Document, Locking};
 use crate::settings::Judged;
 
-#[derive(Clone, Copy)]
 pub(super) enum PermissionUpdate {
     Known,
+    Observed(crate::rows::ObservedPermission),
     Unread(&'static str),
 }
 
@@ -28,6 +28,22 @@ impl PermissionUpdate {
         match self {
             Self::Known => {
                 record::delete(record, PERMISSION_UNREAD);
+                record::delete(record, crate::controller::PERMISSION_REPORT_AT);
+                record::delete(record, crate::controller::PERMISSION_REPORT_FILE);
+                record::delete(record, crate::controller::PERMISSION_CHANGED);
+            }
+            Self::Observed(report) => {
+                record::delete(record, PERMISSION_UNREAD);
+                record::set(
+                    record,
+                    crate::controller::PERMISSION_REPORT_AT,
+                    report.observed_at,
+                );
+                record::set(
+                    record,
+                    crate::controller::PERMISSION_REPORT_FILE,
+                    report.path.display().to_string(),
+                );
             }
             Self::Unread(cause) => record_permission_unread(record, cause),
         }
@@ -110,6 +126,27 @@ fn adopt_controller(
     let rows = r.session_rows.as_ref().map(|p| p.display().to_string());
     if read.same {
         let record = record::object_mut(path, doc, MEMBER)?;
+        if let PermissionUpdate::Observed(report) = &permission
+            && current.as_ref().is_some_and(|prior| {
+                super::predecessor_identity(prior).as_ref() == Some(&read.identity)
+                    && prior.session_id.as_deref() == Some(report.session_id.as_str())
+            })
+            && record
+                .get(crate::controller::PERMISSION_REPORT_AT)
+                .and_then(Value::as_u64)
+                .is_some_and(|at| at > report.observed_at)
+        {
+            return Err(Error::refused(
+                "permission-report-superseded",
+                &[("pane", &r.pane)],
+            ));
+        }
+        let prior = crate::controller::transition::TransferSource::read(
+            record,
+            current
+                .as_ref()
+                .and_then(|overseer| overseer.session_id.clone()),
+        );
         let generation = prior_generation.max(1);
         record::set(record, "generation", generation);
         record::set(record, "server_start", read.server_start);
@@ -135,6 +172,12 @@ fn adopt_controller(
             record::set(record, key, value);
         }
         permission.apply(record);
+        if r.harness == crate::harness::Harness::Claude.name()
+            && prior
+                != crate::controller::transition::TransferSource::read(record, r.session_id.clone())
+        {
+            record::set(record, crate::controller::PERMISSION_CHANGED, true);
+        }
         for key in ["pending", "exit", "off"] {
             record::delete(record, key);
         }

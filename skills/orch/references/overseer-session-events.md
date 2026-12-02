@@ -7,7 +7,7 @@ Read when [oversee.md § 4](../workflows/oversee.md#4-watch-and-advance) handles
 Once per pass, the watch judges the recorded controller's session, account and context, then requests any recovery:
 
 - Dead controller: the watch requests `request-transfer` with `cause: dead`, from the pending successor or the recorded launch fields and handoff. A record that supplies neither, the line's `record=`, gets no request.
-  - First the account judge reads the account that successor would start on.
+  - Once the watch can read the predecessor's permission, the account judge reads the account that successor would start on.
   - Where that account is leaving, it takes the walk's successor in its place, as for a walled controller: the owner excludes it with `AGENT_RUNTIME_ACCOUNT_EXCLUDE`, or its stated end has come, whether or not the provider reserves it. It also takes the walk's successor where the judge reads no room at the controller trigger, on plan windows or an API credit grant.
   - Where the walk answers none, the watch requests nothing, the case is pending, and the owner gets the `dead-pending` notice once, which names the account. Each pass judges the account and walks again, a leaving account still held out, and the watch requests the transfer once it finds an eligible successor by these rules, which can be on an account nothing measured. A transfer it then asks no more sends the `no-successor` notice as well.
   - Where nothing measured the account's room, the watch requests the transfer with the successor on that account.
@@ -29,6 +29,8 @@ The watch recovers a stopped overseer by the stop's kind, which agent-runtime na
 5. The owner's notices go through the overseer mailbox's owner channel, each kind once per episode. A notice the channel did not take is sent again on each pass until it lands, whatever its episode has done since.
 
 A walk that is refused or leaves an entry unread decides no successor: the watch walks again on the next pass.
+
+When Claude's permission is unread, automatic replacement reports `permission-unread` with its recorded cause before choosing an account, sending a move notice or writing a transfer. A matching report can make a later replacement eligible. Reads that classify the wall or resume the same process can still judge its account.
 
 A usage-limit banner on the overseer's pane proves no wall by itself: the pane also relays lane banners. A current login wall needs no usage confirmation.
 
@@ -56,7 +58,7 @@ The watch keeps the reset it last read for the own account. If a later read of t
 The line announces a recovery; the duty's next run submits its request. An admitted transfer is not confirmed: its open intent owns completion. The outcomes land on the watch's stderr, `oversee-watch.err` beside the fleet state:
 
 - `transfer-refused cause=[KEY]` under a `watch-step-failed` line: the request was refused. The recovery stays announced, and the next pass asks again.
-- `successor-unread cause=[LINE]` under a `watch-step-failed` line: the walk could not answer. The recovery stays announced, and the next pass walks again. `[LINE]` names each unread host with its cause, or each unread entry with its judge's answer. For a dead controller, `account-unread account=[ACCOUNT] reason=[CAUSE]` says the account judge could not read the account its successor would start on.
+- `successor-unread cause=[LINE]` under a `watch-step-failed` line: the watch could not choose a successor. The case remains eligible for a later pass. `[LINE]` names the unread permission with its cause, the unread host or entry the walk reached, or the account the judge could not read for a dead controller.
 - `overseer-relaunch-failed pane=[PANE] attempt=[N] retry=[pending|exhausted] step=[STEP]`, or `overseer-capacity-failed` for a reserve recovery: the transfer failed. `retry=pending` asks again on the duty's next run: a dead recovery once more, held or walked, and a walled or reserve recovery while each failure leaves its successor's account unproved, which the next walk holds out. Read the failed intent with `.agents/skills/orch/scripts/orch-runtime state inspect --fleet`.
 - `overseer-provider-move pane=[PANE] cause=[CAUSE] since=[EPOCH] intent=[INTENT]`: a provider stop past 30 minutes asked the move to another provider.
 - `overseer-notice-sent pane=[PANE] notice=[auth|walled|dead-pending|account-unread|no-successor]`: the owner got that kind's notice for the episode. The sign-in notice is `overseer-auth-wall.txt` in the fleet state directory, and every other notice is `overseer-no-successor.txt` there. `overseer-notice-failed` says a send the next pass repeats.

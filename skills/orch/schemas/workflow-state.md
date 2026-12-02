@@ -319,13 +319,14 @@ The writers:
 
 - A confirmed `start-controller` or `request-transfer` publishes the record at the next `generation`, from its typed `pending` controller and the identity it observed.
 - `orch-runtime register --fleet` reads the fleet's lane records before it records a hand-opened session through `adopt-controller`. An unreadable row leaves the fleet file unchanged.
-- Where the record names the same pane on the same server, the adoption keeps the record and its generation, replaces each launch field the request names, a Claude `home` excepted, and drops `pending`, `exit` and `off`.
+- Where the record names the same pane on the same server, adoption keeps the record and its generation, updates the requested launch fields subject to Claude's live home and permission reads, and drops `pending`, `exit` and `off`.
 - Otherwise the adoption writes the session's record at the next generation.
 - A Claude adoption records the home its process runs on as `home`, with its mode in `home_implicit`.
   - A requested home the process does not run on is recorded as named.
   - Where the process environment is unread, the home a registration read for that process, or the record's home for that same process, stands with its mode where the request names no other home.
   - With neither, the adoption records the request's home, drops `home_implicit`, and reports `home-unread` with the cause.
 - A succession carries no `watch` and leaves the member as it stands.
+- Claude's matching live reports supply permission on adoption and confirmation and refresh a bound controller. `permission_unread` carries the cause when the runtime cannot establish the mode. A succession choice's optional `expected.predecessor` compares the recorded harness, process identity, conversation, permission and launch words before a pending transfer is installed. A legacy choice without that member can compare a record that has seen no permission or identity change through this route. Request a fresh choice when the predecessor changes.
 
 `watch` names the fleet watch a confirmed `start-controller` launched or found claimed. The watch's claim `oversee-watch.pid`, beside the fleet record, stays the watch's liveness record.
 

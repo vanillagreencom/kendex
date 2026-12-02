@@ -296,6 +296,20 @@ pub struct ControllerAdopted {
 }
 
 pub(crate) const PERMISSION_UNREAD: &str = "permission_unread";
+pub(crate) const PERMISSION_CHANGED: &str = "permission_changed";
+pub(crate) const PERMISSION_REPORT_AT: &str = "permission_report_at";
+pub(crate) const PERMISSION_REPORT_FILE: &str = "permission_report_file";
+
+pub(crate) fn record_claude_mode(
+    record: &mut crate::record::Document,
+    mode: crate::harness::ClaudePermission,
+    words: Vec<String>,
+) {
+    let (permission, words) = mode.posture(words);
+    crate::record::set(record, "permission", serde_json::json!(permission));
+    crate::record::set(record, "extra_args", serde_json::json!(words));
+    crate::record::delete(record, PERMISSION_UNREAD);
+}
 
 /// The live permission is unknown even if the opening command requested one.
 pub(crate) fn record_permission_unread(record: &mut crate::record::Document, cause: &str) {
