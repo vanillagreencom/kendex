@@ -1097,7 +1097,11 @@ impl Gate<'_> {
                 }
                 Ok(None) => None,
                 Err(cause) => {
-                    self.reply.detail = Some(format!("quick-proof=unavailable cause={cause}"));
+                    let mut detail = format!("quick-proof=unavailable cause={cause}");
+                    if let Some(fetch) = cause.blob_fetch {
+                        detail.push_str(&format!(" blob-fetch={fetch}"));
+                    }
+                    self.reply.detail = Some(detail);
                     None
                 }
             }

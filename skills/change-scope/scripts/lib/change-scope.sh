@@ -363,7 +363,12 @@ rev_file() { # REV PATH OUT
   blob="${listed%%"$TAB"*}"
   blob="${blob##* }"
   [ "$kind" = blob ] || return 1
-  git -C "$repo" cat-file blob "$blob" >"$3" 2>/dev/null || return 1
+  if ! git -C "$repo" cat-file blob "$blob" >"$3" 2>/dev/null; then
+    if [ -n "${CHANGE_SCOPE_PROOF_READS:-}" ]; then
+      printf '%s\t%s\n' "$1" "$blob" >>"$CHANGE_SCOPE_PROOF_READS"
+    fi
+    return 1
+  fi
 }
 
 # rev_file at the commit --base names. BASE_REV is that commit, resolved once.
@@ -392,7 +397,7 @@ base_file() { # PATH OUT
 # BASE_SETTINGS_KEYS alone.
 MEASURE_CAUSE=""
 base_settings() {
-  local file files=() n=0 status loaded key value
+  local file files=() n=0 status loaded key value failed=false
   for file in $BASE_SETTINGS_FILES; do
     status=0
     base_file "$file" "$work/base-settings-$((n + 1))" || status=$?
@@ -400,12 +405,17 @@ base_settings() {
       0) ;;
       2) continue ;;
       *)
-        MEASURE_CAUSE="cause=base-settings-unreadable base=${BASE_REV:-$base}${BASE_REV:+ path=$file}"
-        return 1 ;;
+        if [ "$failed" = false ]; then
+          MEASURE_CAUSE="cause=base-settings-unreadable base=${BASE_REV:-$base}${BASE_REV:+ path=$file}"
+          failed=true
+        fi
+        [ -n "${CHANGE_SCOPE_PROOF_READS:-}" ] || return 1
+        continue ;;
     esac
     n=$((n + 1))
     files=("${files[@]+"${files[@]}"}" "$work/base-settings-$n")
   done
+  [ "$failed" = false ] || return 1
   [ "$n" -gt 0 ] || return 0
   if ! loaded="$(
     exec 3>&1 1>&2

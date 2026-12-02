@@ -520,6 +520,7 @@ fn recheck_quick(settings: &Settings, r: &ApproveHead, head: &str, token: &str) 
                 reason: unread.reason,
                 detail: unread.detail,
                 blobs: None,
+                recoverable: false,
                 blob_fetch: None,
             },
         )
@@ -1027,6 +1028,7 @@ mod tests {
                 reason: "size-measurement-failed".into(),
                 detail: Some("detail=git could not compare".into()),
                 blobs: blobs.clone(),
+                recoverable: false,
                 blob_fetch: None,
             };
             let fields = refusal(&unread);
