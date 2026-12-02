@@ -95,7 +95,9 @@ Copilot CLI runs § Single passes as its standing follow:
 
 ## Single passes
 
-Use single passes on a harness that wakes only when a background command exits. Each pass reads new log lines and starts no watch. Use the reader directory, link and cursor of § Reader directory, and save this follow as `[RUN_DIR]/follow.sh`:
+Use single passes on a harness that wakes only when a background command exits. Each pass reads new log lines and starts no watch. Copilot's turn-end check requires the single-pass script below. A continuous follow does not count: the check reports `lane-mail-check: wake=unarmed` and points here. Stop the old follow before switching forms; start with a fresh reader directory and the same next unhandled line.
+
+Use the reader directory, link and cursor of § Reader directory, and save this follow as `[RUN_DIR]/follow.sh`:
 
 ```sh
 n=$2
