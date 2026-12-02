@@ -4182,6 +4182,108 @@ fn real_launch_refusal(world: &World, item: &str, cap: &str) -> (String, Vec<(St
     )
 }
 
+/// A narrowed holder's open pull is retargeted before a second lane asks
+/// to widen its own admission. Exercise the real locked `admit` command.
+fn retargeted_pull_admit(
+    implicit: bool,
+    included: &[&str],
+    excluded: &[&str],
+    changed: &str,
+    requested: &str,
+) {
+    let mut world = queued_world();
+    let root = world.dir.path();
+    git_checkout(root);
+    github_skill_under(root);
+    let out = program("git")
+        .current_dir(root)
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo.git",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let process = Owned::sleep();
+    let mut holder = queue_lane(&world, "KEN-H", "running", Some(&process), included);
+    let mut asking = queue_lane(
+        &world,
+        "KEN-W",
+        "running",
+        Some(&process),
+        &["tools/own.sh"],
+    );
+    if implicit {
+        holder.as_object_mut().unwrap().remove("repo");
+        asking.as_object_mut().unwrap().remove("repo");
+    }
+    let mut pull = merged_pull(7, "ken-h");
+    let head = &pull["head"]["sha"];
+    holder["paths_narrowed_publication"] =
+        json!({"attempt": "prior", "head": head, "base": "prior-base"});
+    holder["pending_pr"] = json!({"pr": 7, "repo": "owner/repo", "head": head});
+    holder["touched_excluded"] = json!(excluded);
+    world.write_fleet(&json!({"issue_id": "oversee", "lanes": [holder, asking]}));
+
+    pull["state"] = json!("open");
+    pull["merged_at"] = Value::Null;
+    pull["changed_files"] = json!(1);
+    world.gh(
+        "repos/owner/repo/pulls?state=open&per_page=100&page=1",
+        json!({"body": [pull.clone()]}),
+    );
+    world.gh("repos/owner/repo/pulls/7", json!({"body": pull}));
+    world.gh(
+        "repos/owner/repo/pulls/7/files?per_page=100&page=1",
+        json!({"body": [{"filename": changed}]}),
+    );
+
+    let root = world.dir.path();
+    let file = root.join("paths-request.json");
+    std::fs::write(
+        &file,
+        json!({"item": "KEN-W", "paths": [requested]}).to_string(),
+    )
+    .unwrap();
+    let before = held_bytes(&world);
+    let out = isolated()
+        .arg("--state-dir")
+        .arg(root)
+        .args(["admit", "--fleet", "--request"])
+        .arg(&file)
+        .env("PATH", tool_path(&[root]))
+        .current_dir(root)
+        .output()
+        .unwrap();
+    let answer = reply(&out);
+    assert_eq!(answer["refusal"]["key"], "launch-overlap", "{answer}");
+    let fields = answer["refusal"]["fields"].as_array().unwrap();
+    assert!(fields.contains(&json!(["file", requested])), "{answer}");
+    assert!(fields.contains(&json!(["holder", "#7"])), "{answer}");
+    assert_eq!(
+        held_bytes(&world),
+        before,
+        "the refused admit writes nothing"
+    );
+}
+
+#[test]
+fn retargeted_pull_refuses_locked_admit_in_the_implicit_fleet_repo() {
+    if isolated_row("retargeted_pull_refuses_locked_admit_in_the_implicit_fleet_repo") {
+        retargeted_pull_admit(true, &[], &[], "src/a.sh", "src/a.sh");
+    }
+}
+
+#[test]
+fn retargeted_pull_refuses_locked_admit_for_a_released_descendant() {
+    if isolated_row("retargeted_pull_refuses_locked_admit_for_a_released_descendant") {
+        retargeted_pull_admit(false, &["src/a/"], &["src/a/data"], "src/a", "src/a/data");
+    }
+}
+
 #[test]
 fn queued_security_fix_requires_current_alert_and_link_reads() {
     if !isolated_row("queued_security_fix_requires_current_alert_and_link_reads") {
@@ -4302,42 +4404,49 @@ fn queued_security_fix_requires_current_alert_and_link_reads() {
     );
 }
 
-#[test]
-fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue_pass() {
-    const CASE: &str =
-        "a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue_pass";
-    if !isolated_row(CASE) {
-        return;
-    }
-    let mut world = queued_world();
-    let root = world.dir.path().to_path_buf();
+fn publication_git(dir: &Path, args: &[&str]) -> String {
+    let out = program("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Queue Test",
+            "-c",
+            "user.email=queue@example.org",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+}
+
+fn queue_publication_branch(root: &Path, common: &Path) -> (PathBuf, String, String) {
     let worktree = root.join("w/KEN-H");
+    std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(common).unwrap();
+    let main = |args: &[&str]| publication_git(common, args);
+    main(&["init", "-q", "--initial-branch=main"]);
+    std::fs::write(
+        common.join(".git/info/exclude"),
+        "/tmp/\n/kendex.settings.toml\n",
+    )
+    .unwrap();
+    main(&["commit", "--allow-empty", "-qm", "base"]);
+    let base = main(&["rev-parse", "HEAD"]);
+    main(&[
+        "worktree",
+        "add",
+        "-qb",
+        "ken-h",
+        worktree.to_str().unwrap(),
+    ]);
     std::fs::create_dir_all(worktree.join("src")).unwrap();
     std::fs::create_dir_all(worktree.join("tools")).unwrap();
-    let git = |args: &[&str]| {
-        let out = program("git")
-            .current_dir(&worktree)
-            .args([
-                "-c",
-                "user.name=Queue Test",
-                "-c",
-                "user.email=queue@example.org",
-                "-c",
-                "gc.auto=0",
-                "-c",
-                "maintenance.auto=false",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
-        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
-    };
-    git(&["init", "-q", "--initial-branch=main"]);
-    std::fs::write(worktree.join(".git/info/exclude"), "/tmp/\n").unwrap();
-    git(&["commit", "--allow-empty", "-qm", "base"]);
-    let base = git(&["rev-parse", "HEAD"]);
-    git(&["switch", "-c", "ken-h"]);
+    let git = |args: &[&str]| publication_git(&worktree, args);
     for path in ["src/b.sh", "tools/keep.sh"] {
         std::fs::write(worktree.join(path), "published\n").unwrap();
     }
@@ -4347,6 +4456,90 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
     let remote = root.join("origin.git");
     git(&["init", "--bare", remote.to_str().unwrap()]);
     git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    (worktree, base, head)
+}
+
+#[test]
+fn a_connected_publication_reads_workflow_state_from_its_common_checkout() {
+    const CASE: &str = "a_connected_publication_reads_workflow_state_from_its_common_checkout";
+    if !isolated_row(CASE) {
+        return;
+    }
+    let mut world = queued_world();
+    let root = world.dir.path().canonicalize().unwrap();
+    git_checkout(&root);
+    let common = root.join("connected");
+    let (worktree, base, head) = queue_publication_branch(&root, &common);
+    std::fs::write(
+        worktree.join("kendex.settings.toml"),
+        "[env]\nORCH_STATE_DIR = \"connected-state\"\n",
+    )
+    .unwrap();
+    publication_git(&worktree, &["push", "origin", "HEAD:refs/heads/ken-h"]);
+    let process = Owned::sleep();
+    let mut holder = queue_lane(&world, "KEN-H", "running", Some(&process), &["src/"]);
+    holder["mail_root"] = json!(worktree);
+    holder["repo"] = json!("owner/connected");
+    holder["surface"] = json!("tmux");
+    holder["tier"] = json!("standard");
+    world.write_fleet(&json!({"issue_id": "oversee", "lanes": [holder]}));
+
+    let item = orch_runtime::state::item_path(&common.join("connected-state"), "KEN-H");
+    std::fs::create_dir_all(item.parent().unwrap()).unwrap();
+    std::fs::write(
+        &item,
+        json!({
+            "dev_round_id": "accepted",
+            "stages": [{"kind": "implement", "round_id": "accepted", "start": SINCE_EPOCH + 1,
+                "end": SINCE_EPOCH + 2, "outcome": "pass"}],
+            "push_attempt": {"id": "connected-push", "state": "confirmed", "mode": "branch",
+                "head": head, "hold_base": base, "at": SINCE_EPOCH + 3, "clean_worktree": true,
+                "send": {"ref": "refs/heads/ken-h", "head": head}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    quiet_audits(&mut world, "owner/connected");
+    world.gh(
+        &format!("repos/owner/connected/compare/{base}...{head}"),
+        json!({"body": {"files": [{"filename": "src/b.sh"}, {"filename": "tools/keep.sh"}]}}),
+    );
+    let mut context = queue_context(&world, &[("ORCH_CONNECTED_REPOS", "owner/connected")]);
+    context.settings.roots.project.clone_from(&root);
+    context.repos.push("owner/connected".to_owned());
+    let report = pass_as(
+        Duty::Heartbeat,
+        &mut heartbeat::body(context),
+        &mut Baseline::default(),
+        &FakeClock::new(),
+        SINCE_EPOCH + 1000,
+    )
+    .unwrap();
+    assert_eq!(
+        world.fleet()["lanes"][0]["touched"],
+        json!(["src/b.sh"]),
+        "{:?}",
+        report.failed
+    );
+    assert!(
+        rendered(&report)
+            .iter()
+            .any(|line| line.starts_with(&format!("launch-hold-narrowed item=KEN-H head={head} ")))
+    );
+}
+
+#[test]
+fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue_pass() {
+    const CASE: &str =
+        "a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue_pass";
+    if !isolated_row(CASE) {
+        return;
+    }
+    let mut world = queued_world();
+    let root = world.dir.path().canonicalize().unwrap();
+    let (worktree, base, head) = queue_publication_branch(&root, &root);
+    github_skill_under(&root);
+    let git = |args: &[&str]| publication_git(&worktree, args);
     let comparison = format!("repos/owner/repo/compare/{base}...{head}");
     let changed =
         json!({"body": {"files": [{"filename": "src/b.sh"}, {"filename": "tools/keep.sh"}]}});
@@ -4361,6 +4554,7 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
         "tools/unused.sh",
     ];
     let mut holder = queue_lane(&world, "KEN-H", "running", Some(&process), &initial);
+    holder["mail_root"] = json!(worktree);
     holder["surface"] = json!("tmux");
     holder["tier"] = json!("standard");
     holder["pending_pr"] = json!({"pr": 7, "repo": "owner/repo", "head": head});
@@ -4390,7 +4584,9 @@ fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue
     write_workflow(&workflow);
     let clock = FakeClock::new();
     let mut baseline = Baseline::default();
-    let mut body = queue_heartbeat(&world, &[("ORCH_OVERSEER_LANES", "4")]);
+    let mut context = queue_context(&world, &[("ORCH_OVERSEER_LANES", "4")]);
+    context.settings.roots.project.clone_from(&root);
+    let mut body = heartbeat::body(context);
     let overlap = ["launch-queue KEN-Q verdict=launch-overlap file=src/a.sh holder=KEN-H"];
     assert_eq!(
         queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000),

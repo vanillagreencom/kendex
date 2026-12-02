@@ -40,15 +40,15 @@
 //! its changed paths against a first launch: `launch-overlap holder=#N`.
 //! Once a lane's publication narrowed its set, its open pull request also
 //! holds any changed path outside that set against other admissions.
-//! The open pull requests are read once after the lanes through `verify::Gh`
-//! where a join stands or a first launch names touched paths. Closed, merged
+//! The open pull requests are read after the lanes through `verify::Gh`
+//! where a join stands, a first launch names touched paths, or an admission
+//! meets a repository where another lane narrowed its hold. Closed, merged
 //! and forked pull requests hold nothing. An unread or incomplete inventory
-//! blocks `holders-unreadable`. They are read of the repository
-//! the request names, else of the checkout it names (`repo_dir`, the
-//! fleet's own repository, whose lane records name none): the slug `gh repo
-//! view` answers in the checkout, else the one its `origin` remote names on
-//! github.com; a checkout naming no GitHub repository blocks
-//! `holders-unreadable read=repo`. A request naming neither reads none.
+//! blocks `holders-unreadable`. They are read of the repository the request
+//! names, else of the checkout it names (`repo_dir`). A required check for
+//! a narrowed lane's PR uses the fleet's checkout when the request names
+//! neither. The checkout must name a GitHub repository or the check blocks
+//! `holders-unreadable read=repo`.
 //!
 //! The item's body is read only where the request names its tracker: a
 //! launch that names none is judged on the sources it does name. A writing
@@ -1310,6 +1310,12 @@ impl<'a> PathSet<'a> {
         self.exclusions()
             .any(|e| covers(e, file) && (!covers(e, entry) || covers(entry, e)))
     }
+
+    fn covers(self, file: &str) -> bool {
+        self.include
+            .iter()
+            .any(|entry| covers(entry, file) && !self.excludes(entry, file))
+    }
 }
 
 impl<'a> From<&'a Lane> for PathSet<'a> {
@@ -1325,11 +1331,11 @@ fn shared_name<'a>(a: &'a str, b: &'a str) -> Option<&'a str> {
     meets(a, b).then_some(if b.len() > a.len() { b } else { a })
 }
 
-/// The paths `a` and `b` share that the scope leaves in, each the longer
-/// of its pair, sorted and unique. A released name uses the same coverage
-/// rule as an included name, so both lanes cannot claim any descendants
-/// should the name later become a directory.
-fn shared(a: PathSet, b: PathSet, scope: &[String]) -> Vec<String> {
+/// The paths `a` and `b` share outside the scope and any prior hold, each
+/// the longer of its pair, sorted and unique. A released name uses the
+/// same coverage rule as an included name, so both lanes cannot claim any
+/// descendants should the name later become a directory.
+fn shared(a: PathSet, b: PathSet, scope: &[String], prior: Option<PathSet>) -> Vec<String> {
     let mut files = BTreeSet::new();
     for x in a.include {
         for y in b.include {
@@ -1338,6 +1344,7 @@ fn shared(a: PathSet, b: PathSet, scope: &[String]) -> Vec<String> {
                 && !a.excludes(x, file)
                 && !b.excludes(y, file)
                 && !scope.iter().any(|s| covers(s, file))
+                && !prior.is_some_and(|held| held.covers(file))
             {
                 files.insert(file.to_owned());
             }
@@ -1359,9 +1366,16 @@ fn rust_test_companions(paths: &[String], scope: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn omit_held_companions(companions: &mut Vec<String>, held: PathSet) {
-    companions
-        .retain(|path| shared(PathSet::included(std::slice::from_ref(path)), held, &[]).is_empty());
+fn omit_held_companions(companions: &mut Vec<String>, held: PathSet, prior: Option<PathSet>) {
+    companions.retain(|path| {
+        shared(
+            PathSet::included(std::slice::from_ref(path)),
+            held,
+            &[],
+            prior,
+        )
+        .is_empty()
+    });
 }
 
 /// Whether a holder record belongs to the request's repository: both name
@@ -1550,7 +1564,7 @@ fn branch_judged(
         || (reads.branch)(&reads.clis, lane),
     )
     .map_err(refused)?;
-    if shared(touched, PathSet::included(&change.files), in_scope).is_empty() {
+    if shared(touched, PathSet::included(&change.files), in_scope, None).is_empty() {
         return Err(refused(BranchUnread {
             cause: format!("worktree-unproved head={}", change.head),
             branch: Some(change.branch.clone()),
@@ -2023,12 +2037,12 @@ pub(super) fn judge(
                 PathSet::included(&read)
             }
         };
-        let paths = shared(candidate, held, &in_scope);
+        let paths = shared(candidate, held, &in_scope, None);
         let Some(file) = paths.first() else {
             // A blocker tie can already select this carrier. Its shared
             // companions still take the ordinary carried-item attribution.
             if join.as_ref().is_none_or(|join| join.holder != index) {
-                omit_held_companions(&mut companions, held);
+                omit_held_companions(&mut companions, held, None);
             }
             continue;
         };
@@ -2060,7 +2074,7 @@ pub(super) fn judge(
             Some(true) if joinable => {
                 join.get_or_insert(Join { holder: index, tie });
             }
-            Some(false) if direct => omit_held_companions(&mut companions, held),
+            Some(false) if direct => omit_held_companions(&mut companions, held, None),
             _ => {
                 return Err(Error::LaunchOverlap {
                     item: a.item.to_owned(),
@@ -2077,8 +2091,13 @@ pub(super) fn judge(
                 && holds(lane, a.repo)
                 && lane.extra.contains_key(NARROWED_PUBLICATION)
         });
+    // An implicit lane belongs to the fleet's own repository. Keep that
+    // identity for holder attribution and resolve the slug for the PR read.
+    let repo_dir = a
+        .repo_dir
+        .or_else(|| check_narrowed.then(|| path.parent().unwrap_or(Path::new("/"))));
     if (join.is_some() || check_unowned || check_narrowed)
-        && (a.repo.is_some() || a.repo_dir.is_some())
+        && (a.repo.is_some() || repo_dir.is_some())
     {
         let reads = host
             .admission
@@ -2088,14 +2107,14 @@ pub(super) fn judge(
                 repo: a
                     .repo
                     .map(str::to_owned)
-                    .or_else(|| a.repo_dir.map(|dir| dir.display().to_string()))
+                    .or_else(|| repo_dir.map(|dir| dir.display().to_string()))
                     .unwrap_or_default(),
                 read: "pulls",
                 cause: "admission-reads-unavailable".to_owned(),
             })?;
         let read = match (a.heartbeat, a.repo) {
             (Some(pass), Some(repo)) => pass.open_pulls(&reads.clis, repo).map(Some),
-            _ => (reads.pulls)(&reads.clis, a.repo, a.repo_dir).map(|pulls| pulls.map(Rc::new)),
+            _ => (reads.pulls)(&reads.clis, a.repo, repo_dir).map(|pulls| pulls.map(Rc::new)),
         };
         let read = read.map_err(|failure| Error::HoldersUnreadable {
             item: a.item.to_owned(),
@@ -2142,7 +2161,7 @@ pub(super) fn judge(
                         names_pull(lane, branch.as_deref(), pull, repo).then_some(*lane)
                     });
                     // A different PR base can bring a released path back
-                    // into the diff. The PR holds the uncovered files
+                    // into the diff. The PR holds the uncovered overlaps
                     // through this same overlap judge, without widening
                     // the lane's admission or taking a current lane's grant.
                     let covered = match owner {
@@ -2203,24 +2222,12 @@ pub(super) fn judge(
                         read: "files",
                         cause,
                     })?;
-                    let uncovered;
-                    let held = match covered {
-                        Some(covered) => {
-                            uncovered = files
-                                .iter()
-                                .filter(|file| {
-                                    !covered.include.iter().any(|entry| {
-                                        covers(entry, file) && !covered.excludes(entry, file)
-                                    })
-                                })
-                                .cloned()
-                                .collect::<Vec<_>>();
-                            PathSet::included(&uncovered)
-                        }
-                        None => PathSet::included(&files),
-                    };
-                    omit_held_companions(&mut companions, held);
-                    if let Some(file) = shared(candidate, held, &in_scope).into_iter().next() {
+                    let held = PathSet::included(&files);
+                    omit_held_companions(&mut companions, held, covered);
+                    if let Some(file) = shared(candidate, held, &in_scope, covered)
+                        .into_iter()
+                        .next()
+                    {
                         return Err(Error::LaunchOverlap {
                             item: a.item.to_owned(),
                             file,
@@ -3044,6 +3051,7 @@ struct PublishedPaths {
 
 struct PublishedHold<'a> {
     lane: &'a Lane,
+    item_path: PathBuf,
     push: BranchPublication,
     comparison: HoldComparison,
     paths: PublishedPaths,
@@ -3134,6 +3142,7 @@ fn publication_paths(lane: &Lane, at: u64, files: Vec<String>) -> Result<Option<
 
 fn published_hold<'a>(
     fleet: &Path,
+    project: &Path,
     clis: &Clis,
     lane: &'a Lane,
     default_repo: Option<&str>,
@@ -3145,7 +3154,19 @@ fn published_hold<'a>(
     {
         return Ok(None);
     }
-    let path = state::item_path(fleet.parent().unwrap_or(Path::new("")), &lane.item);
+    let fleet_dir = fleet.parent().unwrap_or(Path::new(""));
+    let local_dir;
+    let dir = if crate::watch::hosted::host_of(lane) == "local" {
+        let Ok(root) = crate::watch::hosted::mail_root(lane) else {
+            return Ok(None);
+        };
+        local_dir = crate::watch::lanes::local_state_dir(Path::new(root), project, fleet_dir)
+            .map_err(|cause| HoldUnread::new(None, "workflow-state", cause))?;
+        local_dir.as_path()
+    } else {
+        fleet_dir
+    };
+    let path = state::item_path(dir, &lane.item);
     let Some((push, doc)) = clean_branch_push(&path, clis, lane, None)? else {
         return Ok(None);
     };
@@ -3215,6 +3236,7 @@ fn published_hold<'a>(
         .map_err(|error| unread("admitted-paths", error.to_string()))?;
     Ok(paths.map(|paths| PublishedHold {
         lane,
+        item_path: path,
         push,
         comparison,
         paths,
@@ -3237,22 +3259,29 @@ pub(crate) fn narrow_published_holds(
     locking: Locking,
     unread: &mut impl FnMut(String),
 ) -> Result<Vec<String>> {
-    let Some(admission) = &host.admission else {
+    let (Some(admission), Some(settings)) = (&host.admission, host.accounts) else {
         return Ok(Vec::new());
     };
     let clis = &admission.clis;
     let holds: Vec<_> = fleet
         .lanes
         .iter()
-        .filter_map(
-            |lane| match published_hold(path, clis, lane, default_repo, reads) {
+        .filter_map(|lane| {
+            match published_hold(
+                path,
+                &settings.roots.project,
+                clis,
+                lane,
+                default_repo,
+                reads,
+            ) {
                 Ok(hold) => hold,
                 Err(error) => {
                     unread(error.line(lane));
                     None
                 }
-            },
-        )
+            }
+        })
         .collect();
     if holds.is_empty() {
         return Ok(Vec::new());
@@ -3271,7 +3300,7 @@ pub(crate) fn narrow_published_holds(
                     continue;
                 };
                 if crate::watch::hosted::host_of(lane) == "local" {
-                    match local_hold_is_current(path, clis, lane, &hold.push) {
+                    match local_hold_is_current(&hold.item_path, clis, lane, &hold.push) {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(error) => {
@@ -3311,7 +3340,7 @@ pub(crate) fn narrow_published_holds(
 }
 
 fn local_hold_is_current(
-    fleet: &Path,
+    item_path: &Path,
     clis: &Clis,
     lane: &Lane,
     push: &BranchPublication,
@@ -3323,11 +3352,10 @@ fn local_hold_is_current(
     {
         return Ok(false);
     }
-    let path = state::item_path(fleet.parent().unwrap_or(Path::new("")), &lane.item);
-    let Some((latest, doc)) = clean_branch_push(&path, clis, lane, Some(&push.head))? else {
+    let Some((latest, doc)) = clean_branch_push(item_path, clis, lane, Some(&push.head))? else {
         return Ok(false);
     };
-    Ok(latest == *push && closed_edit_round(&path, &doc, &latest)?)
+    Ok(latest == *push && closed_edit_round(item_path, &doc, &latest)?)
 }
 
 fn narrow(
@@ -4507,7 +4535,8 @@ mod tests {
                 shared(
                     PathSet::included(&touched),
                     PathSet::included(&held),
-                    &scope
+                    &scope,
+                    None,
                 ),
                 expected,
                 "{touched:?} {held:?}"
