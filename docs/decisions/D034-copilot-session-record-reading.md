@@ -10,10 +10,10 @@
 
 **Refines**: [D015](D015-copilot-compaction-handoff.md): a fallback source after the extension's reading and the status-line record; D015's rejection of the usage checkpoints stands.
 
-**Decision**: Where the kendex extension recorded no reading of a Copilot CLI session and its status-line record does not answer, the turn end reads the session's own `events.jsonl`. The reading is the last `tool.execution_complete` row's `data.toolTelemetry.metrics.context_current_tokens` against `context_token_limit`, or a later `session.compaction_complete` row whose `data.success` is `true`, its `postCompactionTokens` against `tokenLimit`. It takes the same share of the limit as the extension's reading. A session whose record holds no such row is reported as `context-unmeasurable`; no figure is guessed.
+**Decision**: At turn end, read a Copilot CLI session's own `events.jsonl` if the kendex extension recorded no reading and the status-line record gives no answer. Use the last `tool.execution_complete` row's `data.toolTelemetry.metrics.context_current_tokens` against `context_token_limit`. If a later `session.compaction_complete` row has `data.success` set to `true`, use its `postCompactionTokens` against `tokenLimit` instead. Use the same share of the limit as the extension reading. Report `context-unmeasurable` if the record contains no qualifying row.
 
 **Why**: The record carries the CLI's own current count at every tool call and the count a successful compaction left. In the record read, 1,936 of 1,970 tool rows held the count: 32 had no `metrics` and 2 had `metrics` without `context_current_tokens`. A compaction that did not succeed left the context as it was. Without this source, a session whose extension and status line both fail runs unmeasured until Copilot compacts it with no hand-over.
 
-**Rejected**: The 6 `session.usage_checkpoint` rows, as D015 rejects them: they hold running totals and no context figure. A `session.usage_record` row's `data.usage.inputTokens`: the last call's prompt size, below the CLI's own count.
+**Rejected**: The six `session.usage_checkpoint` rows hold running totals without a context figure, as [D015](D015-copilot-compaction-handoff.md) records. `data.usage.inputTokens` on `session.usage_record` gives the last call's prompt size, which is below the CLI's own context count.
 
 **Revisit when**: Copilot CLI drops these members from its record, or the extension's reading stands for every session from its start.

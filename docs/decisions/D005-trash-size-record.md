@@ -10,7 +10,7 @@
 
 **Refines**: [D004](D004-trash-retention.md), its measurement only
 
-**Decision**: An entry is measured once in its lifetime. The pass records each measured entry's bytes by name in `sizes.json` inside the trash, reads it back on every later pass, drops a row whose entry is gone, and writes nothing when it learned nothing. A record that will not read, parse or write stops the pass like a trash that will not read. `kendex trash list` still measures fresh.
+**Decision**: Measure each entry once in its lifetime. The pass records bytes by entry name in `sizes.json` inside the trash. On later passes it reads the record and drops rows for missing entries. It writes nothing when it learns nothing. A failure to read, parse or write the record stops the pass, as does an unreadable trash directory. `kendex trash list` still measures entries afresh.
 
 **Why**: The first pass walked every kept file on every write, and a no-op apply grew linear in the kept file count, which blocked an editor that runs `kendex refresh` synchronously. Nothing writes into an entry after it lands, so a size measured once holds until the entry goes.
 

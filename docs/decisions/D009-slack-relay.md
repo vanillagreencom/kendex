@@ -8,7 +8,7 @@
 
 **Research**: [KEN-1845](https://linear.app/vanillagreen/issue/KEN-1845/k1-slack-the-package-that-relays-one-overseer-mailbox-to-one-private)
 
-**Decision**: The `slack` package is one Python standard-library script that relays an overseer mailbox to one private channel. It reads and writes the mailbox only through `lane-mail`, Slack is never the ledger, and the mailbox's locked check-and-append judges every repeated delivery the relay's journal did not record: every inbound delivery carries `--delivery-id channel:ts`, and outbound posts are bounded by two horizons so a restart with no journal never reposts history. The transport and the one-relay-per-machine topology are [D014](D014-slack-socket-mode.md).
+**Decision**: One Python standard-library script relays an overseer mailbox to one private Slack channel. It reads and writes the mailbox only through `lane-mail`. The mailbox is the ledger. Every inbound delivery carries `--delivery-id channel:ts`. The mailbox's locked check-and-append handles repeats the relay's journal missed. Two time horizons bound outbound posts so a restart without a journal never reposts history. [D014](D014-slack-socket-mode.md) governs transport and the one-relay-per-machine topology.
 
 **Why**: The owner reads Slack on a phone and is away from the terminal most of the day. A standard-library script keeps a dependency manager out of a catalog that ships standard-library scripts, and the mailbox on disk under its lock is the one place a question cannot be lost.
 
