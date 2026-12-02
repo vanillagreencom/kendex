@@ -8,9 +8,9 @@
 # Installs the app and links the kendex command out of it, so the two
 # update together.
 cask "kendex" do
-  version "1.25.0"
-  sha256 arm:   "73fab22eb3704eea8e79547cb06c9bd9a175f4af03fad4b5178c267041e5fa01",
-         intel: "5c972751d5aee830daf09fbc1e6e8f2089af48057e2ce2bf4d5d481e4502fadd"
+  version "1.26.0"
+  sha256 arm:   "1f539c81526c22fa78575fd34415d950947d788cea15a54b9a174fe471f34f02",
+         intel: "ab3a2aa017ede43920cc8b6bf3d7c77caa871f8d7754edf8f0ac160a857a0130"
 
   # Tauri names the Intel disk image `x64` and the Apple-silicon one `aarch64`.
   arch arm: "aarch64", intel: "x64"
