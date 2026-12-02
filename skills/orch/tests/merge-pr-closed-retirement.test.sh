@@ -8,9 +8,9 @@
 # skills/orch/references/merge-attempt.md) and the exact-head merge
 # command each print the result their route sends to the closed route; the
 # closed route's command then pushes the lane's branch before it records the
-# stop, and records no stop while origin refuses the push. The same-name
-# fork takes the foreign stop, and the PR-number workflows read the
-# canonical GitHub key when the pattern matches.
+# stop. A refused push, a foreign branch or fork and a closed result from
+# an alternate repository leave the lane alone. The PR-number workflows
+# read the canonical GitHub key when the pattern matches.
 # The queue wait's own `armed_blocked` verdict is queue_watch.rs's to prove;
 # this suite starts at the reread that verdict routes to.
 # Inputs: skills/github/scripts/, skills/worktree/scripts/, skills/orch/workflows/submit-pr.md, skills/orch/workflows/ci-fix.md, skills/orch/workflows/review-pr.md
@@ -22,7 +22,6 @@ TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
 MERGE_DOC="$REPO_ROOT/skills/orch/workflows/merge-pr.md"
 ATTEMPT_DOC="$REPO_ROOT/skills/orch/references/merge-attempt.md"
-STOP_DOC="$REPO_ROOT/skills/orch/references/merge-contracts.md"
 # shellcheck source=lib/assertions.sh
 source "$TEST_DIR/lib/assertions.sh"
 TMP_ROOT="$(mktemp -d)" || { echo "merge-pr-closed-retirement: scratch=mktemp-failed" >&2; exit 1; }
@@ -51,32 +50,26 @@ fence() {
   ' "$1"
 }
 
-# The fake gh: the pull request reads closed; any other call is unanswered.
+# The fake gh defaults to an alternate repository with the same PR number
+# and branch. The origin and the default can report different PR states.
 mkdir -p "$TMP_ROOT/bin"
 cat > "$TMP_ROOT/bin/gh" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
   "auth status")
     exit 0 ;;
-  "pr view --json number,url,headRefName,headRefOid,isCrossRepository")
-    jq -cn --arg url "$GH_CURRENT_PR_URL" --arg branch "$GH_PR_BRANCH" --arg head "$GH_HEAD" \
-      --argjson fork "$GH_FORK" '{number:42,url:$url,headRefName:$branch,headRefOid:$head,isCrossRepository:$fork}' ;;
   "pr list --state open --head issue-1 --limit 1 --json number,url --jq "*)
     exit 0 ;;
   "pr view 42 --repo o/r --json headRefOid,baseRefName,state")
     jq -cn --arg head "$GH_HEAD" '{headRefOid:$head,baseRefName:"main",state:"CLOSED"}' ;;
   "pr view 42 --json state,mergedAt")
-    [[ "${GH_REPO:-other/project}" == o/r && "${GH_HOST:-}" == "$GH_EXPECTED_HOST" ]] || {
-      printf '{"state":"OPEN","mergedAt":null}\n'
-      exit 0
-    }
     printf '{"state":"CLOSED","mergedAt":null}\n' ;;
-  "pr view 42 --json headRefName,isCrossRepository")
-    branch=other-branch
-    if [[ "${GH_REPO:-other/project}" == o/r && "${GH_HOST:-}" == "$GH_EXPECTED_HOST" ]]; then
-      branch="$GH_PR_BRANCH"
-    fi
-    jq -cn --arg branch "$branch" --argjson fork "$GH_FORK" '{headRefName:$branch,isCrossRepository:$fork}' ;;
+  "pr view 42 --repo $GH_EXPECTED_HOST/o/r --json state,headRefName,isCrossRepository")
+    jq -cn --arg state "$GH_ORIGIN_STATE" --arg branch "$GH_PR_BRANCH" --argjson fork "$GH_FORK" \
+      '{state:$state,headRefName:$branch,isCrossRepository:$fork}' ;;
+  "pr view 42 --json state,headRefName,isCrossRepository"|"pr view 42 --repo other.example/other/project --json state,headRefName,isCrossRepository")
+    jq -cn --arg branch "$GH_PR_BRANCH" --argjson fork "$GH_FORK" \
+      '{state:"CLOSED",headRefName:$branch,isCrossRepository:$fork}' ;;
   "pr view 42 --json headRefName --jq .headRefName")
     printf '%s\n' "$GH_PR_BRANCH" ;;
   *) printf 'gh: no fixture answers: %s\n' "$*" >&2; exit 4 ;;
@@ -132,19 +125,19 @@ run_in() {
     -u GH_TOKEN -u GITHUB_TOKEN -u GH_BOT_TOKEN PATH="$FIXTURE_PATH" \
     WORKTREE_CLI="$WORKTREE_CLI" GH_HEAD="$(git -C "$1" rev-parse HEAD)" \
     GH_PR_BRANCH="${4:-$LANE_ITEM}" GH_FORK="${3:-false}" \
-    GH_CURRENT_PR_URL="${GH_CURRENT_PR_URL:-https://github.com/o/r/pull/42}" \
+    GH_ORIGIN_STATE="${GH_ORIGIN_STATE:-CLOSED}" \
     GH_EXPECTED_HOST="${GH_EXPECTED_HOST:-github.com}" "$BASH" -c "set -u; $2")
 }
 
-# pr_context WT FORK [PR_BRANCH] [LANE_ITEM] — the workflow's actual state routing.
+# pr_context WT FORK [PR_BRANCH] [LANE_ITEM] [REQUIRED_STATE]
 pr_context() {
   local block
-  block="$(fence "$MERGE_DOC" 'gh pr view [PR_NUMBER] --json headRefName,isCrossRepository')" || return 2
+  block="$(fence "$MERGE_DOC" 'kendex_github_origin_candidate')" || return 2
   block="${block//\[PR_NUMBER\]/$PR}"
-  block="${block//\[MERGE_REPO_HOST\]/$MERGE_HOST}"
-  block="${block//\[MERGE_REPO_SLUG\]/$MERGE_REPO}"
+  block="${block//\[MAIN_REPO_ROOT\]/$MAIN}"
   block="${block//\[LANE_ITEM\]/${4-$LANE_ITEM}}"
   block="${block//\[LANE_WORKTREE\]/$1}"
+  block="${block//\[REQUIRED_PR_STATE\]/${5-}}"
   run_in "$1" "$block" "$2" "${3:-$LANE_ITEM}"
 }
 
@@ -156,35 +149,17 @@ init_context() { # WT JSON
   run_in "$1" "$block"
 }
 
-clear_stop() { # WT ITEM
-  local block
-  block="$(fence "$MERGE_DOC" 'state post-pr-stop clear --item [STATE_KEY]')" || return 2
-  block="${block//\[STATE_KEY\]/$2}"
-  run_in "$1" "$block"
-}
-
-# closed_route WT FORK — run the ownership fence and the stop command it routes to.
+# closed_route WT FORK [PR_BRANCH] — run § 7's live read and its own-lane stop.
 closed_route() {
   local block context state_key common item_dir
-  context="$(pr_context "$1" "$2")" || return 2
+  context="$(pr_context "$1" "$2" "${3:-$LANE_ITEM}" "$LANE_ITEM" CLOSED)" || return 2
+  [[ "$(jq -er '.ownership' <<<"$context")" == own ]] || return 3
   state_key="$(jq -er '.state_key' <<<"$context")" || return 2
-  clear_stop "$1" "$state_key" || return 2
-  case "$(jq -er '.ownership' <<<"$context")" in
-    own)
-      block="$(fence "$MERGE_DOC" 'post-pr-stop record --item [LANE_ITEM] --name pr-closed-unmerged')" || return 2
-      ;;
-    foreign)
-      block="$(fence "$STOP_DOC" 'post-pr-stop record --item [STATE_KEY]')" || return 2
-      ;;
-    *) return 2 ;;
-  esac
+  block="$(fence "$MERGE_DOC" 'post-pr-stop record --item [LANE_ITEM] --name pr-closed-unmerged')" || return 2
   common="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)" || return 2
   item_dir="${common%/.git}/tmp/items/$state_key"
-  block="${block//\[STATE_KEY\]/$state_key}"
   block="${block//\[LANE_ITEM\]/$LANE_ITEM}"
   block="${block//\[LANE_WORKTREE\]/$1}"
-  block="${block//\[STOP_NAME\]/pr-closed-unmerged}"
-  block="${block//\[GATE\]/merge}"
   block="${block//\[REMAINING\]/merge}"
   block="${block//\[ITEM_DIR\]/$item_dir}"
   run_in "$1" "$block"
@@ -212,45 +187,13 @@ origin_tip() { # WT
 WT="$(lane)" || fixture_failed lane
 MAIN="$(git -C "$WT" rev-parse --path-format=absolute --git-common-dir)"
 MAIN="${MAIN%/.git}"
-ORIGIN_BINDING="$(fence "$MERGE_DOC" 'kendex_github_origin_candidate')" || fixture_failed origin-fence
-ORIGIN_BINDING="${ORIGIN_BINDING//\[MAIN_REPO_ROOT\]/$MAIN}"
-ORIGIN_BINDING="${ORIGIN_BINDING//\[PUBLICATION_CHECKOUT\]/$WT}"
-ORIGIN="$(run_in "$WT" "$ORIGIN_BINDING")" || fixture_failed origin
-assert_eq "$ORIGIN" github.com/o/r 'the repository pin takes the configured publication origin'
-MERGE_HOST="${ORIGIN%%/*}"
-MERGE_REPO="${ORIGIN#*/}"
 HEAD_SHA="$(git -C "$WT" rev-parse HEAD)"
 PR_HEAD="$(origin_tip "$WT")"
-
-echo '=== submit confirms a current-branch PR before its early arm ==='
-CONFIRM="$(fence "$MERGE_DOC" '--json number,url,headRefName,headRefOid,isCrossRepository')" || fixture_failed confirmation-fence
-CONFIRM="${CONFIRM//\[WORKTREE_PATH\]/$WT}"
-CONFIRM="${CONFIRM//\[PR_NUMBER\]/$PR}"
-CONFIRM="${CONFIRM//\[MERGE_REPO_HOST\]/$MERGE_HOST}"
-CONFIRM="${CONFIRM//\[MERGE_REPO_SLUG\]/$MERGE_REPO}"
-CONFIRM="${CONFIRM//\[EXPECTED_PR_HEAD\]/$HEAD_SHA}"
-assert_eq "$(run_in "$WT" "$CONFIRM")" true 'the current-branch read proves the publication PR and accepted head'
-rc=0
-GH_CURRENT_PR_URL=https://other.example/other/project/pull/42 run_in "$WT" "$CONFIRM" > /dev/null || rc=$?
-assert_eq "$rc" 1 'another repository with matching PR number, branch and head cannot arm'
-
-echo '=== merge CI recovery only reuses an issue worktree ==='
-CI_DOC="$REPO_ROOT/skills/orch/workflows/ci-fix.md"
-CI_REUSE="$(fence "$CI_DOC" 'git-context lane-worktree "[CALLER_WORKTREE]"')" || fixture_failed ci-worktree-fence
-CI_REUSE="${CI_REUSE//\[MAIN_REPO_ROOT\]/$MAIN}"
-CI_REUSE="${CI_REUSE//\[PR_NUMBER\]/$PR}"
-CI_REUSE="${CI_REUSE//\[MERGE_REPO_HOST\]/$MERGE_HOST}"
-CI_REUSE="${CI_REUSE//\[MERGE_REPO_SLUG\]/$MERGE_REPO}"
-assert_eq "$(run_in "$WT" "${CI_REUSE//\[CALLER_WORKTREE\]/$WT}")" "$WT" 'recovery reuses the linked PR worktree'
-rc=0
-run_in "$WT" "${CI_REUSE//\[CALLER_WORKTREE\]/$MAIN}" > /dev/null || rc=$?
-assert_eq "$rc" 1 'recovery refuses the main checkout as an issue worktree'
 
 echo '=== the queue wait: armed_blocked, then the CI reread finds the PR closed ==='
 REREAD="$(fence "$ATTEMPT_DOC" 'op: "verify-pr"')" || fixture_failed verify-pr-fence
 REREAD="${REREAD//\[MAIN_REPO_ROOT\]\//}"
-REREAD="${REREAD//\[MERGE_REPO_HOST\]/$MERGE_HOST}"
-REREAD="${REREAD//\[OWNER\/REPO\]/$MERGE_REPO}"
+REREAD="${REREAD//\[OWNER\/REPO\]/o/r}"
 REREAD="${REREAD//\[PR_NUMBER\]/$PR}"
 REREAD="${REREAD//\[ITEM_DIR\]/$WT/tmp}"
 REREAD="${REREAD//\[STATE_KEY\]/$LANE_ITEM}"
@@ -266,8 +209,6 @@ assert_eq "$rc $(jq -r '.refusal.key' <<<"$OUT") $(jq -r '.refusal.fields[] | se
 echo '=== the exact-head merge command finds the PR closed ==='
 ATTEMPT="$(fence "$ATTEMPT_DOC" 'pr-merge [PR_NUMBER] --expected-head [PREPARED_HEAD]')" || fixture_failed merge-fence
 ATTEMPT="${ATTEMPT//\[MAIN_REPO_ROOT\]/$WT}"
-ATTEMPT="${ATTEMPT//\[MERGE_REPO_HOST\]/$MERGE_HOST}"
-ATTEMPT="${ATTEMPT//\[MERGE_REPO_SLUG\]/$MERGE_REPO}"
 ATTEMPT="${ATTEMPT//\[PR_NUMBER\]/$PR}"
 ATTEMPT="${ATTEMPT//\[PREPARED_HEAD\]/$HEAD_SHA}"
 rc=0
@@ -292,11 +233,33 @@ assert_eq "$(GH_ISSUE_PATTERN='issue-[0-9]+' pr_context "$WT" true "$LANE_ITEM" 
 "$RUNTIME" --state-dir "$MAIN/tmp" state post-pr-stop record --item "$LANE_ITEM" \
   --name merge-gates-unmet --gate merge --remaining merge --comment-file "$WT/tmp/seed-stop.md" > /dev/null
 for pattern in 'ken-[0-9]+' 'issue-[0-9]+'; do
+  CONTEXT="$(GH_ISSUE_PATTERN="$pattern" pr_context "$WT" true)" || fixture_failed fork-context
+  assert_eq "$(jq -r '.ownership, .state_key' <<<"$CONTEXT" | paste -sd ' ' -)" \
+    "foreign $FALLBACK_ITEM" "a same-name fork uses PR state under $pattern"
   rc=0
   GH_ISSUE_PATTERN="$pattern" closed_route "$WT" true > "$TMP_ROOT/fork.out" 2>&1 || rc=$?
-  assert_eq "$rc $(origin_tip "$WT") $(state_of "$WT" /post_pr_stop/name) $(state_of "$WT" /post_pr_stop/name "$FALLBACK_ITEM")" \
-    "0 $PR_HEAD \"merge-gates-unmet\" \"pr-closed-unmerged\"" "a same-named fork uses PR state and preserves lane state and origin under $pattern"
+  assert_eq "$rc $(origin_tip "$WT") $(state_of "$WT" /post_pr_stop/name)" \
+    "3 $PR_HEAD \"merge-gates-unmet\"" "a closed fork leaves the lane stop and origin untouched under $pattern"
 done
+rc=0
+closed_route "$WT" false other-branch > "$TMP_ROOT/other-branch.out" 2>&1 || rc=$?
+assert_eq "$rc $(origin_tip "$WT") $(state_of "$WT" /post_pr_stop/name)" \
+  "3 $PR_HEAD \"merge-gates-unmet\"" 'a closed PR on another branch cannot retire the lane'
+rc=0
+closed_route "$WT" null > "$TMP_ROOT/fork-unknown.out" 2>&1 || rc=$?
+assert_eq "$rc $(origin_tip "$WT") $(state_of "$WT" /post_pr_stop/name)" \
+  "2 $PR_HEAD \"merge-gates-unmet\"" 'an unknown fork flag cannot retire the lane'
+
+echo '=== the lane requires a fresh closed result from its configured origin ==='
+readiness="$(GH_ORIGIN_STATE=OPEN pr_context "$WT" false)" || fixture_failed open-origin
+assert_eq "$(jq -r '.state, .repository' <<<"$readiness" | paste -sd ' ' -)" \
+  'OPEN github.com/o/r' 'the configured origin reports the PR open'
+assert_eq "$(GH_ORIGIN_STATE=OPEN pr_context "$WT" false "$LANE_ITEM" '' | jq -r '.state')" \
+  CLOSED 'the alternate repository reports the same PR number closed'
+rc=0
+GH_ORIGIN_STATE=OPEN closed_route "$WT" false > "$TMP_ROOT/open-origin.out" 2>&1 || rc=$?
+assert_eq "$rc $(origin_tip "$WT") $(state_of "$WT" /post_pr_stop/name)" \
+  "2 $PR_HEAD \"merge-gates-unmet\"" 'the alternate closed result cannot retire the lane'
 
 echo '=== the closed route pushes the branch before it records the lane stop ==='
 HOOK="$(git -C "$WT" remote get-url origin)/hooks/pre-receive"
@@ -304,8 +267,8 @@ printf '#!/bin/sh\nexit 1\n' > "$HOOK"
 chmod +x "$HOOK"
 rc=0
 closed_route "$WT" false > "$TMP_ROOT/refused.out" 2>&1 || rc=$?
-assert_eq "$([[ $rc -ne 0 ]] && echo refused) $(origin_tip "$WT") $(state_of "$WT" /post_pr_stop)" \
-  "refused $PR_HEAD null" 'while origin refuses the push the route records no stop'
+assert_eq "$([[ $rc -ne 0 ]] && echo refused) $(origin_tip "$WT") $(state_of "$WT" /post_pr_stop/name)" \
+  "refused $PR_HEAD \"merge-gates-unmet\"" 'while origin refuses the push the earlier stop stays in place'
 rm -f -- "${HOOK:?}"
 rc=0
 closed_route "$WT" false > "$TMP_ROOT/route.out" 2>&1 || rc=$?
@@ -321,12 +284,8 @@ for workflow in submit-pr ci-fix review-pr; do
 done
 
 git -C "$WT" remote set-url origin https://code.example.test/o/r.git
-ORIGIN="$(run_in "$WT" "$ORIGIN_BINDING")" || fixture_failed enterprise-origin
-MERGE_HOST="${ORIGIN%%/*}"
-MERGE_REPO="${ORIGIN#*/}"
-assert_eq "$MERGE_HOST" code.example.test 'the repository pin keeps the Enterprise origin host'
-assert_eq "$(GH_EXPECTED_HOST=code.example.test pr_context "$WT" false | jq -r '.ownership')" own \
-  'the ownership read uses the configured Enterprise host'
+assert_eq "$(GH_EXPECTED_HOST=code.example.test pr_context "$WT" false | jq -r '.ownership, .repository' | paste -sd ' ' -)" \
+  'own code.example.test/o/r' 'the ownership read uses the configured Enterprise host'
 
 echo
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"

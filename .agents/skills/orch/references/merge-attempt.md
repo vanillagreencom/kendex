@@ -7,7 +7,7 @@ Read when [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 
 Every entry waits on the PR's CI before the attempt. Before the wait, read the PR's merge state:
 
 ```bash
-env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --check
+env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --check
 ```
 
 The JSON's `mergeable` routes first:
@@ -21,7 +21,7 @@ The wait is the runtime's `verify-pr` operation over the PR's current head. Run 
 jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] \
   '{op: "verify-pr", repo: $repo, pr: $pr, required_only: true}' \
   > "[ITEM_DIR]/verify-pr-request-[STATE_KEY].json"
-env GH_HOST="[MERGE_REPO_HOST]" [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[ITEM_DIR]/verify-pr-request-[STATE_KEY].json"
+[MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request "[ITEM_DIR]/verify-pr-request-[STATE_KEY].json"
 ```
 
 `[CI_PENDING_COUNT]` and `[MERGE_RETRY_COUNT]` start at `0` for `[PREPARED_HEAD]`. A re-entry on the same head keeps both.
@@ -45,7 +45,7 @@ The lane owns this wait on the approved head. Read its completion file:
 ```
 
 ```bash
-env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] ci-rerun [PR_NUMBER] --required-only
+env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] ci-rerun [PR_NUMBER] --required-only
 ```
 
 On `rerun run=[RUN_ID]`, record the run. Then relaunch the wait through Waiter launch after the wait's interval between calls, never at once.
@@ -57,12 +57,14 @@ On `rerun run=[RUN_ID]`, record the run. Then relaunch the wait through Waiter l
 Every other result takes the attempt, a `no-rerun` line and the command's exit `1` included. `--expected-head` refuses a moved head:
 
 ```bash
-env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --expected-head [PREPARED_HEAD]
+env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --expected-head [PREPARED_HEAD]
 ```
 
 ## Record the merge decision
 
 Record the decision after each attempt, here or in the arm of submit-pr.md § 2 step 5, before routing its exit.
+
+For a merge-pr lane's exit `1` with the `CLOSED` line named in [§ Exit routing](#exit-routing), go directly to [merge-pr.md § 7 Closed pull request](../workflows/merge-pr.md#closed-pull-request) before unarming or publishing the decision. After § 7 confirms the closed PR, keep the attempt's exit, head and route in the lane status file.
 
 - Keep the attempt's exit, its `--expected-head` value and its `merge-route: admin|queue cause=...` line.
 - A lane ([skill-rules.md § Lane Output](skill-rules.md#lane-output)) stores them in the lane status file under [lane-launch.md § Lane directive](lane-launch.md#lane-directive).
@@ -76,13 +78,13 @@ On exit `1`, first apply [merge-pr-restack.md § Unarm at a stop](../workflows/m
 
 Then write the body:
 
-1. Read the current PR body with `gh pr view [PR_NUMBER] --json body` in the publication repository.
+1. Read the current PR body.
 2. Keep its other sections and the user's decisions.
 3. Put the head and the route line in `## Merge decision`, replacing pending text. Append the section where it is absent.
 4. Write the whole body to `[WORKTREE_PATH]/tmp/pr-body-[STATE_KEY]-merge.md` and publish it:
 
 ```bash
-env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-edit-body [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/pr-body-[STATE_KEY]-merge.md
+env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-edit-body [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/pr-body-[STATE_KEY]-merge.md
 ```
 
 - Report a failed body read or update in the status file, with the exit and the route.
@@ -100,7 +102,7 @@ Exit `1` with a line `CLOSED (not merged) PR #[PR_NUMBER]` found the PR closed: 
 Any other exit `1` (`BLOCKED`): classify the refusal.
 
 ```bash
-env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] ci-classify-refusal [PR_NUMBER]
+env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] ci-classify-refusal [PR_NUMBER]
 ```
 
 `ci-classify-refusal --help` states its output and retry contract.

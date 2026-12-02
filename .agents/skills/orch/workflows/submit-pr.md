@@ -396,13 +396,13 @@ Record whether `autoMergeRequest` is set.
       git -C "[WORKTREE_PATH]" rev-parse HEAD
       ```
 
-   4. Take [Confirm a publication pull request](merge-pr.md#confirm-a-publication-pull-request) with `[EXPECTED_PR_HEAD]` set to `[HEAD_SHA]` from step 3, the head § 1.1 accepted. A failed identity check hands the arm back without a GitHub write. Before arming a head whose `SUBMIT_VALIDATE_MODE` is `ci`, run [Live CI coverage](#live-ci-coverage) with `SUBMIT_CI_BASE` empty. It must prove that the PR is open at the head § 1.1 accepted and its current base still requires the declared CI. A mismatch in the prepared head calls for § 1.1 on that head. A failed coverage read takes the refused-arm route below, including confirmation that an earlier arm was removed. Arm only after coverage passes:
+   4. Before arming a head whose `SUBMIT_VALIDATE_MODE` is `ci`, run [Live CI coverage](#live-ci-coverage) with `SUBMIT_CI_BASE` empty. It must prove that the PR is open at the head § 1.1 accepted and its current base still requires the declared CI. A mismatch in the prepared head calls for § 1.1 on that head. A failed coverage read takes the refused-arm route below, including confirmation that an earlier arm was removed. Arm only after coverage passes:
 
       ```bash
-      env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-merge [PR_NUMBER] --auto --expected-head [HEAD_SHA]
+      env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-merge [PR_NUMBER] --auto --expected-head [HEAD_SHA]
       ```
 
-   5. Before you route the exit, record the merge decision as publication.md § Arm auto-merge states, with the confirmed host, slug and PR number, `[HEAD_SHA]`, this call's exit and its returned route.
+   5. Before you route the exit, record the merge decision as publication.md § Arm auto-merge states, with `[HEAD_SHA]`, this call's exit and its returned route.
    6. Route the exit:
 
       | Exit | Action |

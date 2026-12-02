@@ -15,12 +15,12 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 - Skip step 3 and the pull-request proof and merge steps.
 - A failed restack, validation or transport hands back without a completion notice.
 
-1. **Unarm the PR before any push.** Use the host, slug and number that merge-pr already bound for this PR. For a caller outside merge-pr, take [Confirm a publication pull request](merge-pr.md#confirm-a-publication-pull-request) for this number and the caller's checkout before proceeding.
+1. **Unarm the PR before any push.**
 
-   - Read its node id and live arm with `env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json id,autoMergeRequest`.
-   - Where `autoMergeRequest` is set, first disable auto-merge with `github.sh merge-queue-mutation disablePullRequestAutoMerge [PR_NODE_ID]` under the same repository and host environment as the read.
+   - Read its node id and live arm with `env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json id,autoMergeRequest`.
+   - Where `autoMergeRequest` is set, first disable auto-merge with `github.sh merge-queue-mutation disablePullRequestAutoMerge [PR_NODE_ID]`.
    - Then read the PR's `mergeQueueEntry` with the GraphQL query of [merge-contracts.md § Entry-ahead wait](../references/merge-contracts.md#entry-ahead-wait), given this PR's number and its repository's owner and name.
-   - Where the entry is non-null, call `github.sh merge-queue-mutation dequeuePullRequest [PR_NODE_ID]` under the same environment.
+   - Where the entry is non-null, call `github.sh merge-queue-mutation dequeuePullRequest [PR_NODE_ID]`.
    - Then read `autoMergeRequest` and `mergeQueueEntry` again. Either one still set hands back without pushing.
 
 2. **Restack the branch and validate the restacked head.** Resolve the managed worktree as `[WT_PATH]`:
@@ -218,7 +218,7 @@ Run step 1 above on the PR. It reads the live arm and queue membership and unarm
 ```
 
 ```bash
-env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [STOP_DIR]/post-pr-stop-[STATE_KEY].md
+env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [STOP_DIR]/post-pr-stop-[STATE_KEY].md
 ```
 
 In a lane, also tell the overseer. Write a notice naming the PR and the stop to `[STOP_DIR]/disarm-unconfirmed-[STATE_KEY].md` with the harness file-write tool, then send it:

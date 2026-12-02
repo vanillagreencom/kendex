@@ -223,9 +223,9 @@ git -C [MAIN_REPO_ROOT] checkout [BASE_BRANCH]
 
 For a proved quick change whose pull request the overseer app authors, use Copilot's approval on the current head. The request comes from review-gate's references/adoption.md § Central Copilot request workflow. Skip the overseer's [fallback approval](../references/copilot-head-notices.md#fallback-approval) and follow the repository's existing merge route below.
 
-This entry skips [merge-pr.md](merge-pr.md) § 1 and § 3's readiness check. Keep `[MAIN_REPO_ROOT]` from § 1, set `[WORKTREE_PATH]` to `[WT_PATH]` and leave `[ALREADY_MERGED]` unset. Bind the [publication repository](merge-pr.md#publication-repository) from `[WT_PATH]` before the precheck below. Use that slug and host for the review request.
+This entry skips [merge-pr.md](merge-pr.md) § 1 and § 3. So bind here what those sections bind once per run and its § 4-7 read. `[MAIN_REPO_ROOT]` is § 1's, `[WORKTREE_PATH]` is `[WT_PATH]`, and `[ALREADY_MERGED]` is unset.
 
-In a lane, supply `[LANE_ITEM]` from `[ISSUE_ID]` and `[LANE_WORKTREE]` from `[WT_PATH]`. Run merge-pr.md § 3's ownership read with those bindings. Hand back a foreign result before the review call or any state write. Carry the reply and lane bindings into merge-pr.md.
+In a lane, give merge-pr `[LANE_ITEM]` from `[ISSUE_ID]` and `[LANE_WORKTREE]` from `[WT_PATH]`. Before the merge checks, run [merge-pr.md § 3's context read](merge-pr.md#read-the-pull-request-context). A failed read or a foreign PR hands back before any merge state write. Keep the lane bindings for § 7.
 
 Read the decision mode:
 
@@ -242,7 +242,7 @@ Bind `[ITEM_DIR]` to the folder that holds the record path this command prints a
 Through the github skill, read the pull request's recorded base, not the base branch's tip, and its head. Bind them as `[BASE_SHA]` and `[HEAD_SHA]`:
 
 ```bash
-env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-view [PR_NUMBER] --json baseRefOid,headRefOid
+env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-view [PR_NUMBER] --json baseRefOid,headRefOid
 ```
 
 Check the pushed range's paths and production lines against the tier:
@@ -260,7 +260,7 @@ The accepted answer is the line that opens `tier=micro`. Any other `tier=` answe
 Before any merge attempt, ask the merge gate for its readiness object. Its JSON stdout is `[CHECK]`:
 
 ```bash
-env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --check
+env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --check
 ```
 
 - Require a valid readiness object for an open pull request. A command failure, an unreadable object or a pull request that is not open escapes (§ Escape condition 6).

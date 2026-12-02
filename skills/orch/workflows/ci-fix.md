@@ -6,7 +6,7 @@ Analyze a pull request's CI failure. Fix it directly or route it to the right ag
 |---------|------|
 | `ci-fix` \| `ci-fix [PR_NUMBER]` | § 1 → § 2 → § 3 → § 5, with § 4 first for a merge-group run |
 
-**Caller context** (via `⤵`): a managed `lifecycle` uses the caller's `issue_id` as the state key. Standalone is the default. When a managed merge supplies `merge_repo_slug` and `merge_repo_host`, use that value as `[OWNER/REPO]` and apply merge-pr.md § 1's publication repository environment to every GitHub call in this workflow, including the host on runtime review and CI requests, in place of any repository environment prefix shown below.
+**Caller context** (via `⤵`): a managed `lifecycle` uses the caller's `issue_id` as the state key. Standalone is the default.
 
 ## 1. Identify Failures
 
@@ -86,19 +86,9 @@ If the check stops the edit, take [dev-start.md § Paths ask](dev-start.md#paths
 
 ### 3.1 Direct Fixes
 
-1. A managed merge with a supplied `worktree` can reuse it only where this read prints the registered linked worktree and its branch matches the pinned PR head. Bind `[CALLER_WORKTREE]` from the caller and `[MAIN_REPO_ROOT]` from `git-context common-root .`.
-
-   ```bash
-   CI_WORKTREE=$(.agents/skills/orch/scripts/git-context lane-worktree "[CALLER_WORKTREE]" "" "[MAIN_REPO_ROOT]") &&
-     [ -n "$CI_WORKTREE" ] &&
-     CI_BRANCH=$(.agents/skills/orch/scripts/git-context branch "$CI_WORKTREE") &&
-     PR_BRANCH=$(env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json headRefName --jq .headRefName) &&
-     [ -n "$CI_BRANCH" ] && [ "$CI_BRANCH" = "$PR_BRANCH" ] &&
-     printf '%s\n' "$CI_WORKTREE"
-   ```
-
-2. With no reusable worktree, resolve the pull request's worktree as `[DIR]`. Read its issue with `github.sh pr-issue [PR_NUMBER] --format=text`, then use `.agents/skills/worktree/scripts/worktree exists` and `worktree path` for that issue. Where it is missing, create it with `--pr [PR_NUMBER]`. Use the caller's repository pin for these GitHub reads where supplied. If the issue lookup or worktree resolution cannot identify a linked PR worktree, hand back before any edit.
-3. Bind `[WORKTREE_PATH]` from the proved worktree in step 1 or `.agents/skills/orch/scripts/git-context repo-root "[DIR]"` in step 2. Require the lookup route to return a linked worktree with `git-context lane-worktree "[WORKTREE_PATH]" "" "[MAIN_REPO_ROOT]"` before any fix uses it. An empty or failed result hands back.
+1. Resolve the pull request's worktree as `[DIR]`. Read its issue with `github.sh pr-issue [PR_NUMBER] --format=text`, then run `.agents/skills/worktree/scripts/worktree exists` and `worktree path` for that issue.
+2. Where the worktree is missing, create it with `--pr [PR_NUMBER]`.
+3. `[WORKTREE_PATH]` is `.agents/skills/orch/scripts/git-context repo-root "[DIR]"`.
 4. Take [§ Edit bounds](#edit-bounds) before applying the fix. Commit and push after the edit passes that check:
 
 ```bash
@@ -273,7 +263,7 @@ The pull-request wait proves nothing about a merge-group fix. The caller re-arms
 The wait is the runtime's `verify-pr` operation over the pull request's current head.
 
 - Run it as [submit-pr.md § 5](submit-pr.md#5-verify-ci) does: merge-state read first, through [Waiter launch](../references/waiter-launch.md), repeated while `result.status` is `pending` or `unreadable`.
-- With no managed repository binding, `[OWNER/REPO]` is what `gh repo view --json nameWithOwner --jq .nameWithOwner` prints from the checkout.
+- `[OWNER/REPO]` is what `gh repo view --json nameWithOwner --jq .nameWithOwner` prints from the checkout.
 - Write the request to `[WORKTREE_PATH]/tmp/verify-pr-request-[STATE_KEY].json` with the harness file tool as `{"op": "verify-pr", "repo": "[OWNER/REPO]", "pr": [PR_NUMBER], "required_only": true}`, then run it:
 
 ```bash
