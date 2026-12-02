@@ -19,9 +19,17 @@ printf '%s\n' '▌ type a message, then press Enter' '▌ stub frame 9.9'
 slug="-${cwd//\//-}--"
 stamp=$(date -u +%Y-%m-%dT%H-%M-%S-000Z)
 file="$PI_CODING_AGENT_DIR/sessions/$slug/${stamp}_$id.jsonl"
+neighbour=0199c003-0000-7000-8000-000000000002
+other="${file%/*}/${stamp}_$neighbour.jsonl"
 while IFS= read -r line; do
   if [ ! -f "$file" ]; then
     mkdir -p "${file%/*}"
+    # The launch baseline predates this first input. Publish a valid lead
+    # session in the same root and cwd before the runner's own transcript.
+    printf '%s\n' \
+      "{\"type\":\"session\",\"version\":3,\"id\":\"$neighbour\",\"cwd\":\"$cwd\"}" \
+      '{"type":"message","message":{"role":"user","content":[{"type":"text","text":"Unrelated turn."}]}}' > "$other.tmp"
+    mv "$other.tmp" "$other"
     printf '{"type":"session","version":3,"id":"%s","cwd":"%s"}\n' "$id" "$cwd" > "$file"
   fi
   escaped="${line//\\/\\\\}"

@@ -40,8 +40,8 @@ pub enum OpenRefusal<CallbackError = Infallible> {
 
 /// What a poll of a pane settled on.
 pub enum Polled {
-    /// The harness holds the pane under the recorded identity and the screen
-    /// reads a state the caller accepts.
+    /// The harness holds the pane under the recorded identity and passes
+    /// the caller's screen check, if one was supplied.
     Ready { identity: Recorded<Identity> },
     /// The pane is gone: the exec'd harness exited.
     Gone,
@@ -606,6 +606,18 @@ impl Operation<'_> {
         accept: &dyn Fn(&State) -> bool,
     ) -> Result<Polled> {
         let deadline = self.now() + self.run.settings.verify.get()?;
+        self.await_state_until(pane, harness, owns, recorded, accept, deadline)
+    }
+
+    fn await_state_until(
+        &mut self,
+        pane: &Pane,
+        harness: Harness,
+        owns: &dyn Fn(&str) -> bool,
+        recorded: Option<&Identity>,
+        accept: &dyn Fn(&State) -> bool,
+        deadline: Instant,
+    ) -> Result<Polled> {
         loop {
             let polled = match self.read_pane_screen(pane, harness, owns, recorded)? {
                 Reading::Gone => return Ok(Polled::Gone),
@@ -627,14 +639,11 @@ impl Operation<'_> {
         }
     }
 
-    /// Poll the pane until the harness holds it in no state `holds` names,
-    /// the pane goes, or `deadline` passes. Who holds the pane decides: the
-    /// screen is captured only once the harness holds it, and only to apply
-    /// `holds`, so a screen no rule knows holds nothing and a capture that
-    /// fails holds nothing. With no `holds` the screen is not read until the
-    /// bound, where one capture names what held the pane. With `recorded`,
-    /// only that identity is the harness. A pane process the host does not
-    /// answer for is retried within the bound and reported as such past it.
+    /// A harness holding the pane is ready unless `holds` rejects its
+    /// observed state. With a predicate, retry unreadable screens until the
+    /// deadline. Without one, read the screen only at the deadline when no
+    /// harness holds the pane, to report what it showed. With `recorded`,
+    /// only that identity can hold the pane as the harness.
     pub fn await_held(
         &mut self,
         pane: &Pane,
@@ -644,6 +653,16 @@ impl Operation<'_> {
         holds: Option<&dyn Fn(&State) -> bool>,
         deadline: Instant,
     ) -> Result<Polled> {
+        if let Some(holds) = holds {
+            return self.await_state_until(
+                pane,
+                harness,
+                owns,
+                recorded,
+                &|state| !holds(state),
+                deadline,
+            );
+        }
         loop {
             let at_bound = self.now() >= deadline;
             let pid = match self.pane_pid(pane)? {
@@ -661,26 +680,9 @@ impl Operation<'_> {
                 reading,
                 harness: held,
             } = self.foreground_of(pid, owns, recorded)?;
-            match (held, holds) {
-                (Some(identity), None) => return Ok(Polled::Ready { identity }),
-                (Some(identity), Some(holds)) => {
-                    let Ok(screen) = host::capture(pane) else {
-                        return Ok(Polled::Ready { identity });
-                    };
-                    let state = observe::judge(&screen, harness, &reading, None);
-                    if !holds(&state) {
-                        return Ok(Polled::Ready { identity });
-                    }
-                    if at_bound {
-                        return Ok(Polled::Pending {
-                            identity: Some(identity),
-                            reading,
-                            state,
-                            screen_tail: observe::screen_tail(&screen),
-                        });
-                    }
-                }
-                (None, _) if at_bound => {
+            match held {
+                Some(identity) => return Ok(Polled::Ready { identity }),
+                None if at_bound => {
                     return Ok(match host::capture(pane) {
                         Ok(screen) => Polled::Pending {
                             identity: None,
@@ -693,7 +695,7 @@ impl Operation<'_> {
                         },
                     });
                 }
-                (None, _) => {}
+                None => {}
             }
             self.sleep(POLL);
         }

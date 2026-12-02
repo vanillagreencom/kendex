@@ -32,9 +32,9 @@ use crate::effects::prepare::{
 };
 use crate::effects::{
     Binding, Bootstrap, Claimant, Companion, EffectOutcome, Foreground, Identity, Observed,
-    OpenRefusal, Operation, Pane, Polled, ProcessRead, Proof, Published, Recovered, Server,
-    SessionFloor, State, Stop, Target, TurnConfirm, WindowClose, Wire, Word, close_idle_shell,
-    opening_observation, overseer_target_of, read_intent, read_overseer,
+    OpenRefusal, Operation, Pane, Polled, ProcessRead, Proof, Published, Recorded, Recovered,
+    Server, SessionFloor, State, Stop, Target, TurnConfirm, WindowClose, Wire, Word,
+    close_idle_shell, opening_observation, overseer_target_of, read_intent, read_overseer,
 };
 use crate::error::{Error, Result};
 use crate::harness::Harness;
@@ -552,24 +552,31 @@ impl Successor {
     /// The successor `pending` names once its runner opened, for a
     /// reconcile: the same preconditions and the home its launch recorded
     /// on the opening (an opening that recorded none, the pending's
-    /// account), with no trust record written, no gate asked and no home
-    /// resolved again in this process. A reconcile builds no command, so the
-    /// home is all the launch fields it carries.
+    /// account). The opening also preserves an implicit Claude home; the
+    /// pending record names any seat billed separately from that home.
+    /// Reconcile neither prepares trust nor builds a launch command.
     fn opened(
         settings: &Settings,
         pending: &crate::controller::Pending,
-        recorded: Option<&str>,
+        opened: &OpenedPane,
     ) -> Result<Successor> {
         let (harness, cwd) = Self::checked(pending)?;
-        let home = recorded
+        let home = opened
+            .home
+            .as_deref()
             .or(pending.account.as_deref())
             .map(PathBuf::from)
             .or_else(|| crate::effects::default_home(harness));
+        let account = if harness.account_var(pending.model.as_deref()) != harness.home_var() {
+            pending.account.as_deref().map(PathBuf::from)
+        } else {
+            None
+        };
         let homes = LaunchHome {
             sessions: home.clone(),
-            named: home,
-            cleared: false,
-            account: None,
+            named: if opened.home_implicit { None } else { home },
+            cleared: opened.home_implicit,
+            account,
             trust: None,
         };
         Self::of(settings, pending, harness, cwd, homes)
@@ -765,7 +772,7 @@ impl Successor {
         let (var, named) = self.named_account();
         match crate::effects::process_var(pid, var) {
             Ok(found) if found == named => AccountRead::Named,
-            Ok(found) => AccountRead::Other { named, found },
+            Ok(found) => AccountRead::Other(json!({"account": named, "found": found})),
             Err(cause) => AccountRead::Unread { cause },
         }
     }
@@ -774,13 +781,8 @@ impl Successor {
 /// The runner's account as its own environment holds it.
 enum AccountRead {
     Named,
-    Other {
-        named: Option<String>,
-        found: Option<String>,
-    },
-    Unread {
-        cause: &'static str,
-    },
+    Other(Value),
+    Unread { cause: &'static str },
 }
 
 // ---------------------------------------------------------------------------
@@ -1279,52 +1281,32 @@ fn succeed(
     // and recording its session's start.
     let deadline = operation.verify_deadline()?;
     let owns = |name: &str| successor.target.owns(name);
-    let mut account_unread = None;
-    let polled =
-        match operation.await_held(&pane, successor.harness, &owns, None, None, deadline)? {
-            Polled::Ready { identity } => {
-                // A wrapper between the launch and the harness can hand it
-                // another account than the one the launch named, which no brief
-                // should reach; a host with no environment to read leaves the
-                // account unread, said on the outcome.
-                let named = match successor.read_back(identity.identity().pid) {
-                    AccountRead::Named => true,
-                    AccountRead::Other { named, found } => {
-                        operation.record_identity(&mut opened, &identity)?;
-                        return abandoned_noting(
-                            operation,
-                            &opened,
-                            identity.identity(),
-                            &pane,
-                            &successor.target,
-                            "successor-wrong-account",
-                            json!({"account": named, "found": found}),
-                        );
-                    }
-                    AccountRead::Unread { cause } => {
-                        account_unread = Some(cause);
-                        false
-                    }
-                };
-                ready_to_paste(
-                    &mut operation,
-                    &successor,
-                    &pane,
-                    &mut opened,
-                    identity.identity(),
-                    named,
-                    deadline,
-                    noted,
-                )?
-            }
-            // No harness held the pane by the bound: the one screen read
-            // there names what did.
-            unheld @ Polled::Pending { .. } => {
-                noted.insert("fallback".to_owned(), json!(Fallback::HarnessNotUp.word()));
-                unheld
-            }
-            unheld @ (Polled::Gone | Polled::Unobservable { .. }) => unheld,
-        };
+    let polled = match ready_to_paste(
+        &mut operation,
+        &successor,
+        &pane,
+        &mut opened,
+        None,
+        deadline,
+        noted,
+    )? {
+        PasteGate::Pane(polled) => polled,
+        PasteGate::WrongAccount {
+            identity,
+            observation,
+        } => {
+            operation.record_identity(&mut opened, &identity)?;
+            return abandoned_noting(
+                operation,
+                &opened,
+                identity.identity(),
+                &pane,
+                &successor.target,
+                "successor-wrong-account",
+                observation,
+            );
+        }
+    };
     let runner = match polled {
         Polled::Ready { identity } => identity,
         // A runner that exited or never reached its composer is a failure
@@ -1649,8 +1631,6 @@ fn succeed(
         Some(runner.identity()),
         &opened,
         Some(session.session_id),
-        &blocks,
-        "successor-not-up",
         Retired {
             by: retired_by,
             overseer: &overseer,
@@ -1662,9 +1642,6 @@ fn succeed(
             .map(|words| watch_companion(run, words))
             .transpose()?,
     )?;
-    if let Some(cause) = account_unread {
-        outcome.annotate("account_read", json!(cause));
-    }
     if let Some(note) = sign_in_note {
         outcome.annotate("sign_in", note);
     }
@@ -1703,7 +1680,7 @@ fn complete_transfer(
     let opened = phase
         .opened()
         .expect("complete_transfer runs past the opening phase");
-    let owns = |name: &str| successor.target.owns(name);
+    let mut gated = None;
     let (turns_before, session) = match phase {
         Phase::Opening { .. } | Phase::CloudCreate { .. } | Phase::Preparing { .. } => {
             unreachable!(
@@ -1722,8 +1699,6 @@ fn complete_transfer(
                     runner,
                     opened,
                     opened.session_id.clone(),
-                    &|state| !idle(state),
-                    "successor-not-idle",
                     retired,
                     watch,
                 );
@@ -1732,36 +1707,36 @@ fn complete_transfer(
             // retirement where there is one, and be ready for its brief by
             // the same gate as before retirement.
             let deadline = operation.verify_deadline()?;
-            let mut gated = opened.clone();
-            let polled = match operation.await_held(
+            let gated = gated.insert(opened.clone());
+            let polled = match ready_to_paste(
+                &mut operation,
+                successor,
                 pane,
-                successor.harness,
-                &owns,
+                gated,
                 runner,
-                None,
                 deadline,
+                noted,
             )? {
-                Polled::Ready { identity } => {
-                    let named = matches!(
-                        successor.read_back(identity.identity().pid),
-                        AccountRead::Named
+                PasteGate::Pane(polled) => polled,
+                PasteGate::WrongAccount {
+                    identity,
+                    mut observation,
+                } => {
+                    let id = identity.identity();
+                    let stop =
+                        stop_runner(&mut operation, pane, Some(&successor.target), Some(id))?;
+                    observation["note"] = json!("successor-wrong-account");
+                    observation["runner"] = json!(stop);
+                    return failed_after_retirement(
+                        operation,
+                        opened,
+                        Some(id),
+                        None,
+                        &retired,
+                        observation,
+                        true,
                     );
-                    ready_to_paste(
-                        &mut operation,
-                        successor,
-                        pane,
-                        &mut gated,
-                        identity.identity(),
-                        named,
-                        deadline,
-                        noted,
-                    )?
                 }
-                unheld @ Polled::Pending { .. } => {
-                    noted.insert("fallback".to_owned(), json!(Fallback::HarnessNotUp.word()));
-                    unheld
-                }
-                unheld @ (Polled::Gone | Polled::Unobservable { .. }) => unheld,
             };
             let identity = match polled {
                 Polled::Ready { identity } => identity,
@@ -1798,7 +1773,8 @@ fn complete_transfer(
                     ));
                 }
             };
-            match deliver_brief(&mut operation, successor, pane, &gated, Path::new(brief))? {
+            operation.record_identity(gated, &identity)?;
+            match deliver_brief(&mut operation, successor, pane, gated, Path::new(brief))? {
                 Ok(delivered) => delivered,
                 Err(undelivered) => {
                     return Ok(unconfirmed_after_retirement(
@@ -1869,8 +1845,6 @@ fn complete_transfer(
                     Some(&id),
                     opened,
                     opened.session_id.clone(),
-                    &blocks,
-                    "successor-not-up",
                     retired,
                     watch,
                 ),
@@ -1894,6 +1868,8 @@ fn complete_transfer(
             };
         }
     };
+    let opened = gated.as_ref().unwrap_or(opened);
+    let runner = opened.identity.as_ref().or(runner);
     // The same brief proof holds when the predecessor ended on its own.
     let file = Path::new(&session.file);
     let brief = opened
@@ -1952,8 +1928,6 @@ fn complete_transfer(
             runner,
             opened,
             Some(session.session_id),
-            &blocks,
-            "successor-not-up",
             retired,
             watch,
         ),
@@ -2046,33 +2020,54 @@ fn blocks(state: &State) -> bool {
     }
 }
 
-/// The runner holding its pane under `runner`, read ready for the held
-/// brief. Once its harness's own start record stands within `deadline` and
-/// its account read back as its launch named it (`named`), the screen is
-/// read once and refuses only a state the judge recognises: the paste goes
-/// in, the state and tail of that screen noted as `paste_screen`. A
-/// recognised state that takes no input, or a screen that cannot be read,
-/// goes to the idle wait with its outcomes. With no start record the idle
-/// wait decides, as the last resort, its reason noted as `fallback`. A
-/// session id the record names is written to `opened` and recorded before
-/// anything is typed.
-#[allow(clippy::too_many_arguments)]
+enum PasteGate {
+    Pane(Polled),
+    WrongAccount {
+        identity: Recorded<Identity>,
+        observation: Value,
+    },
+}
+
+/// The shared pre-brief gate for a new launch and a WindowOpened reconcile.
+/// Only a runner whose account reads back as named can use its start row
+/// to type onto an unfamiliar screen. An unread account uses the idle
+/// gate. Recheck the account after the screen read because a wrapper can
+/// exec the harness under the same process identity with a different account.
 fn ready_to_paste(
     operation: &mut Operation,
     successor: &Successor,
     pane: &Pane,
     opened: &mut OpenedPane,
-    runner: &Identity,
-    named: bool,
+    runner: Option<&Identity>,
     deadline: Instant,
     noted: &mut Map<String, Value>,
-) -> Result<Polled> {
+) -> Result<PasteGate> {
     let owns = |name: &str| successor.target.owns(name);
-    let started = if named {
-        start_record(operation, successor, pane, opened, deadline)
-    } else {
-        Err(Fallback::AccountNotNamed)
+    let identity =
+        match operation.await_held(pane, successor.harness, &owns, runner, None, deadline)? {
+            Polled::Ready { identity } => identity,
+            polled @ Polled::Pending { .. } => {
+                noted.insert("fallback".to_owned(), json!(Fallback::HarnessNotUp.word()));
+                return Ok(PasteGate::Pane(polled));
+            }
+            polled @ (Polled::Gone | Polled::Unobservable { .. }) => {
+                return Ok(PasteGate::Pane(polled));
+            }
+        };
+    let started = match successor.read_back(identity.identity().pid) {
+        AccountRead::Named => start_record(operation, successor, pane, opened, deadline),
+        AccountRead::Other(observation) => {
+            return Ok(PasteGate::WrongAccount {
+                identity,
+                observation,
+            });
+        }
+        AccountRead::Unread { cause } => {
+            noted.insert("account_read".to_owned(), json!(cause));
+            Err(Fallback::AccountNotNamed)
+        }
     };
+    let runner = identity.identity();
     match started {
         Ok(session_id) => {
             if let Some(id) = session_id {
@@ -2082,7 +2077,7 @@ fn ready_to_paste(
                 })?;
             }
             match operation.read_pane_screen(pane, successor.harness, &owns, Some(runner))? {
-                Reading::Gone => return Ok(Polled::Gone),
+                Reading::Gone => return Ok(PasteGate::Pane(Polled::Gone)),
                 Reading::Live((
                     Foreground {
                         harness: Some(identity),
@@ -2090,13 +2085,28 @@ fn ready_to_paste(
                     },
                     state,
                     screen,
-                )) if pastes(&state) => {
-                    noted.insert(
-                        "paste_screen".to_owned(),
-                        json!({"state": state, "screen_tail": observe::screen_tail(&screen)}),
-                    );
-                    return Ok(Polled::Ready { identity });
-                }
+                )) if pastes(&state) => match successor.read_back(identity.identity().pid) {
+                    AccountRead::Named => {
+                        noted.insert(
+                            "paste_screen".to_owned(),
+                            json!({"state": state, "screen_tail": observe::screen_tail(&screen)}),
+                        );
+                        return Ok(PasteGate::Pane(Polled::Ready { identity }));
+                    }
+                    AccountRead::Other(observation) => {
+                        return Ok(PasteGate::WrongAccount {
+                            identity,
+                            observation,
+                        });
+                    }
+                    AccountRead::Unread { cause } => {
+                        noted.insert("account_read".to_owned(), json!(cause));
+                        noted.insert(
+                            "fallback".to_owned(),
+                            json!(Fallback::AccountNotNamed.word()),
+                        );
+                    }
+                },
                 Reading::Live(_) | Reading::Unreadable { .. } => {}
             }
         }
@@ -2104,7 +2114,23 @@ fn ready_to_paste(
             noted.insert("fallback".to_owned(), json!(fallback.word()));
         }
     }
-    operation.await_state(pane, successor.harness, &owns, Some(runner), &idle)
+    let polled = operation.await_state(pane, successor.harness, &owns, Some(runner), &idle)?;
+    if let Polled::Ready { identity } = polled {
+        match successor.read_back(identity.identity().pid) {
+            AccountRead::Named => {}
+            AccountRead::Other(observation) => {
+                return Ok(PasteGate::WrongAccount {
+                    identity,
+                    observation,
+                });
+            }
+            AccountRead::Unread { cause } => {
+                noted.insert("account_read".to_owned(), json!(cause));
+            }
+        }
+        return Ok(PasteGate::Pane(Polled::Ready { identity }));
+    }
+    Ok(PasteGate::Pane(polled))
 }
 
 /// The record the runner's harness wrote of this launch's session start,
@@ -2300,12 +2326,13 @@ fn deliver_brief(
     Ok(Ok((turns_before, session)))
 }
 
-/// Read the runner holding its pane in a state `accept` takes within the
+/// Read the runner holding its pane and pass the screen check within the
 /// bound, record its identity, settle the predecessor's recorded handles and
 /// publish the runner as the successor. The identity is recorded before the
 /// outcome, so a reconcile after this process ends publishes the same
-/// process or reads it gone. `not_accepted` is the note an outcome within
-/// the bound that `accept` refuses carries. The predecessor's window is a
+/// process or reads it gone. With a delivered brief, `holds` rejects a
+/// recognised dialog, wall or rate-limit switch. Without a brief, it
+/// requires an idle composer. The predecessor's window is a
 /// handle of the record the publication moves: a close the host did not
 /// answer for keeps the succession `unconfirmed` at this phase, the
 /// successor live and the brief delivered, and the reconcile closes it again
@@ -2327,19 +2354,22 @@ fn publish(
     runner: Option<&Identity>,
     opened: &OpenedPane,
     session_id: Option<String>,
-    holds: &dyn Fn(&State) -> bool,
-    not_accepted: &str,
     retired: Retired,
     watch: Option<Companion>,
 ) -> Result<EffectOutcome> {
     let by = retired.by;
     let deadline = operation.verify_deadline()?;
+    let (holds, not_accepted): (fn(&State) -> bool, _) = if opened.brief.is_some() {
+        (blocks, "successor-not-up")
+    } else {
+        (|state| !idle(state), "successor-not-idle")
+    };
     let identity = match operation.await_held(
         pane,
         successor.harness,
         &|name| successor.target.owns(name),
         runner,
-        Some(holds),
+        Some(&holds),
         deadline,
     )? {
         Polled::Ready { identity } => identity,
@@ -2746,6 +2776,18 @@ pub fn reconcile_transfer(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
     {
         outcome.annotate("brief_wait", deadline.clone());
     }
+    if matches!(
+        intent.phase.as_ref(),
+        Some(Phase::Delivering { opened, .. } | Phase::Delivered { opened, .. }
+            | Phase::IdentityRead { opened, .. }) if opened.brief.is_some()
+    ) && let Some(observation) = &intent.observation
+    {
+        for key in ["fallback", "paste_screen"] {
+            if let Some(value) = observation.get(key) {
+                outcome.annotate(key, value.clone());
+            }
+        }
+    }
     Ok(outcome)
 }
 
@@ -2978,9 +3020,7 @@ fn judge_resolved(
     // failure here does with the runner depends on what stands below.
     let successor = match overseer.pending.as_ref() {
         None => Err("pending-missing"),
-        Some(pending) => {
-            Successor::opened(run.settings, pending, opened.home.as_deref()).map_err(|e| e.key())
-        }
+        Some(pending) => Successor::opened(run.settings, pending, opened).map_err(|e| e.key()),
     };
     let by = match (retirement, phase) {
         (Some(by), _) => by,
