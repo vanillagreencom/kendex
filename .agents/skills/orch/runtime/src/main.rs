@@ -500,8 +500,9 @@ enum Verb {
         #[command(flatten)]
         target: Target,
     },
-    /// Judge path additions or release named paths from a running lane's
-    /// admission under the launch lock.
+    /// Judge path additions or release named paths under the launch lock.
+    /// Release applies to a running lane or a stopped or parked lane whose
+    /// execution has yielded.
     Admit {
         #[command(flatten)]
         target: Target,
