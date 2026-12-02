@@ -255,7 +255,7 @@ Deprecated caller fields:
 - One `refresh-warning=legacy-caller-fields` record names these fields and the fixed mapping names that replace them.
 - Existing shipped callers remain usable without an edit.
 
-`refresh/adopt-refresh.sh` validates the declaration through `refresh/lib/caller.py`. Its environment and secret-placement judgments live in `scripts/lib/environment.py`.
+`refresh/adopt-refresh.sh` validates the declaration through `refresh/lib/caller.py`. Its environment and secret-placement judgments live in `refresh/lib/environment.py`.
 
 - It reads the selected environment's branch policy and secret names through GitHub's API. At least one complete fixed pair that the caller forwards must exist there. A FLEET-only caller cannot use a KENDEX-only environment.
 - The adopter requires an explicit User or Organization owner from authenticated [repository metadata](https://docs.github.com/en/rest/repos/repos#get-a-repository). Missing, unknown or unreadable owner metadata refuses before file writes.
@@ -365,7 +365,7 @@ The refresh pull request also adds Retired items: each line refresh printed for 
 On a new publication, the refresh pull request also adds Consumer settings. The consumer owns any setting changes.
 
 - The same parse passes every committed `kendex.settings.toml` `[env]` setting.
-- The report reads the rendered review-gate `retired-settings.json` at the path recorded in the consumer's generated inventory, including per-harness copies. It uses the release's list when the inventory names no list, including when review-gate is absent or pinned to a revision that predates the file.
+- The report reads `refresh/retired-settings.json` from the kendex release checkout.
 - The report names each key the list records under `keys`, with the key that replaces it where `successors` names one, and each value it records under `values` for that key, a shipped default since replaced.
 - The section also carries the `setting-unset:` line change-class printed for the pull request, and its `queue-only:` line where the cause is `queue-list-undeclared` or `queue-settings-unreadable`, so an unset `HARNESS_CI_QUEUE_PATHS` is named there. The `queue-only:` line every other verdict prints names no setting and stays out.
 - A current consumer runs no classifier and appends the retired rows to its run summary.

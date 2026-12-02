@@ -5,7 +5,6 @@
 set -euo pipefail
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REFRESH_DIR="$(cd "$TEST_DIR/.." && pwd)"
-SKILL_DIR="$REFRESH_DIR/../skills/review-gate"
 TMP="$(mktemp -d)"
 trap 'rm -rf -- "${TMP:?}"' EXIT
 . "$TEST_DIR/lib/sandbox.sh"
@@ -61,7 +60,7 @@ for committed, notes, rows in consumer_rows:
  assert consumer(committed, notes) == rows, (committed, notes)
 # A renamed retired key's row names the key that replaces it; a retired key
 # with no successor keeps the plain row. Only a retired key has a successor.
-retired_list = json.loads((skill.parent / 'skills/review-gate/retired-settings.json').read_text())
+retired_list = json.loads((skill / 'retired-settings.json').read_text())
 assert set(retired_list['successors']) <= set(retired_list['keys']), set(retired_list['successors']) - set(retired_list['keys'])
 plain = '- <code>ORCH_REPORT_COLUMNS</code>: retired; no package reads it.'
 renamed = '- <code>ORCH_LANE_MAX_PCT</code>: retired; no package reads it. Set <code>AGENT_RUNTIME_ACCOUNT_MAX_PCT</code> instead.'

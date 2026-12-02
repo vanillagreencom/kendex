@@ -33,7 +33,7 @@ opencode-jsonc|true|opencode.jsonc
 opencode-both|true|opencode.json opencode.jsonc
 mixed-paths|false|.agents/skills/orch/SKILL.md src/main.rs
 product-only|false|src/main.rs
-deep-generated-path|true|.agents/skills/review-gate/scripts/lib/settings.sh
+deep-generated-path|true|.agents/skills/github-repository-settings/scripts/lib/settings.sh
 pi-runtime-config|true|.pi/settings.json
 generated-outside-harness|true|runtime/agent.conf
 generated-configs-and-shim|true|.gemini/settings.json .github/agents/rust.agent.md CLAUDE.md

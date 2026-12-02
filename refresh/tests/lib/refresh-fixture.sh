@@ -1,7 +1,14 @@
 # shellcheck shell=bash
 # Consumer workflow fixtures use the shared sandbox and real API parser.
 . "$TEST_DIR/lib/sandbox.sh"
-. "$SKILL_DIR/tests/lib/workflow-edit.sh"
+. "$SKILLS_DIR/github-repository-settings/tests/lib/workflow-edit.sh"
+
+historical_refresh_files() { # REVISION DESTINATION PATH...
+  local revision="$1" destination="$2"
+  shift 2
+  mkdir -p "$destination"
+  git -C "$REFRESH_DIR/.." archive "$revision" "$@" | tar -x -C "$destination"
+}
 # Shipment history is a data-only catalog. Only the transport in disposable
 # adopter copies changes; production has no fixture setting or acceptance path.
 # f7db7e89 shipped at the template path kendex once rendered into consumers;
@@ -13,7 +20,7 @@ git -C "$CATALOG" config gc.auto 0
 git -C "$CATALOG" config maintenance.auto false
 git -C "$CATALOG" config user.name fixture
 git -C "$CATALOG" config user.email fixture@example.invalid
-git -C "$SKILL_DIR" show f7db7e89:skills/review-gate/templates/kendex-refresh.yml >"$TMP/shipped-historical"
+git -C "$REFRESH_DIR" show f7db7e89:skills/review-gate/templates/kendex-refresh.yml >"$TMP/shipped-historical"
 cp "$TMP/shipped-historical" "$CATALOG/skills/review-gate/templates/kendex-refresh.yml"
 commit "$CATALOG"
 
@@ -51,13 +58,13 @@ adoption_preserved() { # EXACT_ERROR_RECORD
     ! grep -qE '^(ok|FAIL|note) check=workflow-' <<<"$OUT"
 }
 
-# Project selection loads orch's kendex-env.sh from the release tree, which the
-# sandbox's skills link resolves into this copy.
-cp -R "$SKILL_DIR/../orch" "$PRISTINE/.agents/skills/orch"
+# Project selection loads orch's kendex-env.sh through the release copy's link.
+cp -R "$SKILLS_DIR/orch" "$PRISTINE/.agents/skills/orch"
+link_release_skill "$PRISTINE" orch
 BIN="$TMP/bin"
 FIXTURES="$TMP/github"
 mkdir -p "$BIN" "$FIXTURES"
-cp "$SKILL_DIR/tests/lib/gh-shim.sh" "$BIN/gh-shim"
+cp "$SKILLS_DIR/github-repository-settings/tests/lib/gh-shim.sh" "$BIN/gh-shim"
 chmod +x "$BIN/gh-shim"
 cp "$BIN/gh-shim" "$BIN/gh"
 cat >"$BIN/sleep" <<'SLEEP'
@@ -134,7 +141,8 @@ run_project_rows() {
   mkdir -p "$TMP/project-release" "$TMP/project-main"
   cp -RL "$repo/refresh" "$repo/skills" "$TMP/project-release/"
   cp -RL "$repo/refresh" "$repo/skills" "$TMP/project-main/"
-  git -C "$SKILL_DIR" show 0d7a2704642362e6f65cb1ab8949e79b58864442:refresh/refresh-consumer.sh >"$TMP/project-main/refresh/refresh-consumer.sh"
+  historical_refresh_files 0d7a2704642362e6f65cb1ab8949e79b58864442 "$TMP/project-main" \
+    refresh/refresh-consumer.sh refresh/refresh-report.py skills/review-gate
   cp -R "$TMP/project-release" "$TMP/project-order-control"
   python3 - "$TMP/project-order-control/refresh/refresh-consumer.sh" <<'PROJECT_ORDER_CONTROL'
 from pathlib import Path

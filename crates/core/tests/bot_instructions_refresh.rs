@@ -82,10 +82,6 @@ fn fixture_at(manifest: &str, armed: bool, harness: HarnessId, package_rel: &str
     let skills = test_util::checkout_root().join("skills");
     copy_tree(&skills.join(name), &package);
     if name == PACKAGE {
-        copy_tree(
-            &skills.join("review-gate/scripts/lib"),
-            &package.parent().unwrap().join("review-gate/scripts/lib"),
-        );
         fs::write(
             root.join("kendex.settings.toml"),
             "[env]\nGITHUB_STANDARD_BOT_REVIEW = \"on\"\n",

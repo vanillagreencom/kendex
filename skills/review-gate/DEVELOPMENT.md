@@ -2,13 +2,13 @@
 
 ## Settings loader
 
-`scripts/lib/settings.sh` is shared: `refresh/refresh-consumer.sh` and the github-repository-settings package source it.
+`refresh/refresh-consumer.sh` and the github-repository-settings package source the same [settings parser](../github-repository-settings/scripts/lib/settings.sh).
 
 ## Consumer refresh
 
 The refresh scripts and their suites live in the repository's `refresh/` tree. They run from a kendex release checkout. The refresh adoption and publication contracts remain in [references/adoption.md](references/adoption.md#automatic-consumer-refresh).
 
-`retired-settings.json` is the one list the refresh report's Consumer settings section reads.
+The refresh report's Consumer settings section reads [`refresh/retired-settings.json`](../../refresh/retired-settings.json).
 
 - A change that retires a settings key a consumer may have committed adds it under `keys`.
 - A rename also maps it to the new key under `successors`.
