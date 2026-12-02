@@ -4960,6 +4960,10 @@ esac
 /// binary with `tracker` as its tracker CLI and `extra` over the
 /// environment; a render that exits nonzero fails the row.
 fn render_body(world: &World, tracker: &Path, extra: &[(&str, String)]) -> String {
+    render_read(world, tracker, extra).0
+}
+
+fn render_read(world: &World, tracker: &Path, extra: &[(&str, String)]) -> (String, String) {
     let output = isolated()
         .current_dir(world.path())
         .arg("--state-dir")
@@ -4986,7 +4990,10 @@ fn render_body(world: &World, tracker: &Path, extra: &[(&str, String)]) -> Strin
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-    reply["result"]["body"].as_str().unwrap().to_owned()
+    (
+        reply["result"]["body"].as_str().unwrap().to_owned(),
+        stderr(&output),
+    )
 }
 
 /// The text of the body's section `name`, up to the next section.
@@ -5004,8 +5011,7 @@ fn section<'a>(body: &'a str, name: &str) -> &'a str {
 /// render, and no merged row, since the tracker dates no merge. The linked
 /// section lists the created issues linked to a fleet item of any status by
 /// parent, blocks, blocked by or related. Every count and the linked section
-/// read unread, the render still printing, when the reads fail or the CLI is
-/// missing.
+/// explain the missing results when the reads fail or the CLI is missing.
 #[test]
 fn report_counts_issues_created_verified_and_cancelled_across_all_teams() {
     let world = World::new();
@@ -5027,10 +5033,15 @@ fn report_counts_issues_created_verified_and_cancelled_across_all_teams() {
     let connection =
         |nodes: Value| json!({"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":nodes});
     let other = |id: &str| json!({"id":format!("uuid-{id}"),"identifier":id,"title":"Fixture text","state":{"name":"Todo","type":"unstarted"}});
-    let issue = |id: &str, at: &str, parent: Option<&str>, relations: Value, inverse: Value| {
+    let issue = |id: &str,
+                 at: &str,
+                 parent: Option<&str>,
+                 relations: Value,
+                 inverse: Value,
+                 why: &str| {
         json!({
             "id":format!("uuid-{id}"),"identifier":id,"title":format!("Fixture {id}"),
-            "description":"> **Story:** Readers can find related work.\n\n> **Why this matters:** It saves a second search.","state":{"name":"Todo","type":"unstarted"},
+            "description":format!("> **Story:** Readers can find related work.\n\n> **Why this matters:** {why}"),"state":{"name":"Todo","type":"unstarted"},
             "assignee":null,"project":null,"projectMilestone":null,"cycle":null,
             "parent":parent.map(|p| json!({"id":format!("uuid-{p}"),"identifier":p,"title":"Fixture text"})),
             "labels":connection(json!([])),"priority":2,"estimate":1,"sortOrder":-1.0,
@@ -5046,14 +5057,16 @@ fn report_counts_issues_created_verified_and_cancelled_across_all_teams() {
                 "2026-10-01T10:00:00.123Z",
                 Some("KEN-1"),
                 json!([]),
-                json!([])
+                json!([]),
+                "Readers can find the original decision."
             ),
             issue(
                 "FLT-32",
                 "2026-10-02T10:00:00.000Z",
                 None,
                 json!([{"id":"r1","type":"blocks","relatedIssue":other("KEN-2")}]),
-                json!([])
+                json!([]),
+                "The update restores access to shared records."
             ),
         ],
         [
@@ -5065,21 +5078,24 @@ fn report_counts_issues_created_verified_and_cancelled_across_all_teams() {
                 json!([
                     {"id":"r2","type":"blocks","issue":other("KEN-2")},
                     {"id":"r3","type":"related","issue":other("KEN-1")}
-                ])
+                ]),
+                "Workers can reuse the first review."
             ),
             issue(
                 "OPS-34",
                 "2026-10-04T10:00:00.000Z",
                 None,
                 json!([{"id":"r4","type":"related","relatedIssue":other("KEN-99")}]),
-                json!([])
+                json!([]),
+                "Readers see an unrelated update."
             ),
             issue(
                 "KEN-35",
                 "2099-01-01T00:00:00.000Z",
                 Some("KEN-1"),
                 json!([]),
-                json!([])
+                json!([]),
+                "Readers see the next update sooner."
             ),
         ],
     ]);
@@ -5121,11 +5137,11 @@ fn report_counts_issues_created_verified_and_cancelled_across_all_teams() {
         section(&body, "Linked issues created"),
         concat!(
             r"- **[\[KEN-31\]](https://linear.app/fixture/KEN-31)** Fixture KEN-31; links KEN-1 (parent).",
-            "\n  - Why: It saves a second search.\n",
+            "\n  - Why: Readers can find the original decision.\n",
             r"- **[\[FLT-32\]](https://linear.app/fixture/FLT-32)** Fixture FLT-32; links KEN-2 (blocks).",
-            "\n  - Why: It saves a second search.\n",
+            "\n  - Why: The update restores access to shared records.\n",
             r"- **[\[KEN-33\]](https://linear.app/fixture/KEN-33)** Fixture KEN-33; links KEN-2 (blocked by), KEN-1 (related).",
-            "\n  - Why: It saves a second search.\n"
+            "\n  - Why: Workers can reuse the first review.\n"
         ),
         "{body}"
     );
@@ -5241,6 +5257,61 @@ fn report_render_lists_the_verifying_items_its_own_tracker_read_finds() {
         lines(&world.path().join("linear.log"))
             .contains(&"statuses list --team kendex --format=safe".to_owned())
     );
+    let quota = r#"{"code":"RATELIMITED","quota":{"limit":"requests","status":"future","reset":"2099-01-01T00:00:00Z","reset_epoch":4070908800}}"#;
+    let linear = world.path().join("linear");
+    world.plant(
+        "linear.json",
+        &json!({
+            "issues list":{"exit":1,"stderr":quota},
+            "statuses list":{"exit":1,"stderr":quota}
+        }),
+    );
+    for (team, reason) in [
+        ("", "The report needs a Linear team"),
+        ("kendex", "Linear reached its usage limit"),
+    ] {
+        let (body, diagnostics) = render_read(
+            &world,
+            &linear,
+            &[
+                ("COMMUNICATION_TECHNICAL", "off".to_owned()),
+                ("LINEAR_TEAM", team.to_owned()),
+            ],
+        );
+        let numbers = section(&body, "Numbers");
+        assert!(
+            numbers.contains(&format!("Post-merge items waiting: {reason}.")),
+            "{numbers}"
+        );
+        for count in ["created", "verified", "cancelled"] {
+            assert!(
+                numbers.contains(&format!(
+                    "Issues {count} in this report period: Linear reached its usage limit."
+                )),
+                "{numbers}"
+            );
+            assert!(diagnostics.contains(&format!("report-{count}-unread cause=tracker-quota status=future reset=2099-01-01T00:00:00Z limit=requests")), "{diagnostics}");
+        }
+        assert!(
+            section(&body, "Linked issues created").contains("Linear reached its usage limit.")
+        );
+    }
+    let technical = render_body(&world, &linear, &[]);
+    assert!(technical.contains("Post-merge checks waiting: unread (tracker-quota status=future reset=2099-01-01T00:00:00Z limit=requests)"), "{technical}");
+    world.plant(
+        "linear.json",
+        &json!({"statuses list":{"exit":1,"stderr":"Fixture failure"}}),
+    );
+    let plain = render_body(
+        &world,
+        &linear,
+        &[("COMMUNICATION_TECHNICAL", "off".to_owned())],
+    );
+    assert!(
+        section(&plain, "Numbers")
+            .contains("Post-merge items waiting: The Linear list request failed."),
+        "{plain}"
+    );
 }
 
 #[test]
@@ -5343,7 +5414,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
             r##"> **Story:** Today an overseer whose account reaches its headroom mark stops and asks for a start by hand when the successor walk finds no other account, even when the binding window resets minutes later. Between 04:53Z and 05:01Z on 2026-12-01, the overseers of fleet, kendex, hyprtrade, hyprtrade-io, vgshell and vsys, all on 9claude, stopped at the five-hour mark; the window reset at 05:00Z, and their panes stayed alive with context room. After this change, an overseer at the mark with no successor reads the binding window's reset time: when the reset is near and its own context has room, it stops starting work, waits for the reset and continues in the same session; it asks for a start by hand only when the reset is far or its context is full.
 
 > **Why this matters:** Running workers had no overseer for about ten minutes, and without Jarvis's note each repository would have stayed stopped until a person started it again."##,
-            "Running workers had no overseer for about ten minutes, and without Jarvis's note each repository would have stayed stopped until a person started it again",
+            "when the reset is near and its own context has room, it stops starting work, waits for the reset and continues in the same session",
         ),
     ];
     ctx.shared
@@ -5500,6 +5571,18 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         "created_at": "2026-10-01T08:00:00Z",
         "parent_id": "", "blocks": ["old-1"], "blocked_by": [], "related": [],
         "blocked_by_launch": [], "completed_at": "", "canceled_at": ""
+    }, {
+        "id": "KEN-6121", "title": "Technical inventory", "url": "https://linear.app/test/issue/KEN-6121",
+        "description": regressions[1].1,
+        "created_at": "2026-10-01T08:00:00Z",
+        "parent_id": "", "blocks": ["old-1"], "blocked_by": [], "related": [],
+        "blocked_by_launch": [], "completed_at": "", "canceled_at": ""
+    }, {
+        "id": "KEN-34", "title": "Technical inventory", "url": "https://linear.app/test/issue/KEN-34",
+        "description": "> **Story:** Wire the `report_output` field.\n\n> **Why this matters:** Readers can compare the reports they received.",
+        "created_at": "2026-10-01T08:00:00Z",
+        "parent_id": "", "blocks": ["old-1"], "blocked_by": [], "related": [],
+        "blocked_by_launch": [], "completed_at": "", "canceled_at": ""
     }]);
     let prerequisite = issue(
         "KEN-9",
@@ -5565,9 +5648,10 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         .0;
     for (id, _, outcome) in regressions {
         assert!(
-            verifying.contains(&format!(
-                "- {id} {outcome} _(the change has been integrated and final checks are pending)_"
-            )),
+            verifying.lines().any(|line| line.contains(id)
+                && line.contains(&format!(
+                    "{outcome} _(the change has been integrated and final checks are pending)_"
+                ))),
             "{id}: {verifying}"
         );
     }
@@ -5581,6 +5665,14 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
         )),
         "{created_lines}"
     );
+    assert!(created_lines.contains(concat!(
+        "- [KEN-6121](https://linear.app/test/issue/KEN-6121) a read that cannot finish names the step that ran out of time _(opened since the last report and relates to current work)_.\n",
+        "  - Why: The owner cannot see or answer his open questions from VGS on home.\n",
+    )), "{created_lines}");
+    assert!(created_lines.contains(concat!(
+        "- [KEN-34](https://linear.app/test/issue/KEN-34) opened since the last report and relates to current work.\n",
+        "  - Why: Readers can compare the reports they received.\n",
+    )), "{created_lines}");
     let check_line = |section: &str, words: &str| {
         assert!(
             section.lines().any(|line| line.contains(words)),
@@ -5762,7 +5854,7 @@ fn report_applies_reader_mode_to_item_lines_and_account_room() {
     assert_eq!(
         batches,
         [
-            "issues bulk-get CC-3 KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-27 KEN-3 KEN-5 KEN-6 KEN-6117 KEN-6121 KEN-6133 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
+            "issues bulk-get CC-3 KEN-10 KEN-11 KEN-12 KEN-13 KEN-16 KEN-17 KEN-2 KEN-21 KEN-23 KEN-24 KEN-25 KEN-26 KEN-27 KEN-3 KEN-5 KEN-6 KEN-6117 KEN-6133 KEN-7 KEN-8 KEN-9 old-1 --format=raw",
         ]
     );
 

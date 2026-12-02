@@ -16,7 +16,7 @@ use crate::mailbox::{Mailbox, Refusal};
 use crate::ops::lane::{self, QueuedLaunchChecks};
 use crate::settings::{LINEAR_TEAM_KEY, Settings};
 use crate::state::{self, FleetState, Lane, LaneStatus, Record};
-use crate::watch::tracker::{Answered, TrackerInventory};
+use crate::watch::tracker::{Answered, Quota, TrackerInventory};
 use crate::watch::{Body, Change, Event, Produced, Runner, Tick};
 
 pub const DUE_ROW: &str = "report-due";
@@ -35,6 +35,7 @@ pub const ZONE_KEY: &str = "ORCH_OWNER_TIME_ZONE";
 const REPEAT_MISSES_KEY: &str = "ORCH_REPORT_REPEAT_MISSES";
 const ESCAPE_WEEK_KEY: &str = "ORCH_REPORT_ESCAPE_WEEK";
 const TECHNICAL_KEY: &str = "COMMUNICATION_TECHNICAL";
+const LINEAR_QUOTA_REASON: &str = "Linear reached its usage limit";
 pub(crate) const CYCLE_TARGETS: [(&str, &str, u32); 5] = [
     ("render", "ORCH_REPORT_RENDER_SECS", 300),
     ("trivial", "ORCH_REPORT_TRIVIAL_SECS", 300),
@@ -505,16 +506,30 @@ fn dated<T: serde::de::DeserializeOwned>(
         120,
     )
     .map_err(|failure| match failure {
-        escapes::Failure::NotStarted => ("no-linear-cli", "The Linear reader is unavailable"),
-        escapes::Failure::TimedOut => ("linear-timed-out", "Linear took too long to respond"),
-        escapes::Failure::Failed => ("linear-failed", "The Linear request failed"),
+        escapes::Failure::NotStarted => (
+            "no-linear-cli".to_owned(),
+            "The Linear reader is unavailable",
+        ),
+        escapes::Failure::TimedOut => (
+            "linear-timed-out".to_owned(),
+            "Linear took too long to respond",
+        ),
+        escapes::Failure::Failed(stderr) => match Quota::of_stderr(&stderr) {
+            Some(quota) => (quota.line(now), LINEAR_QUOTA_REASON),
+            None => ("linear-failed".to_owned(), "The Linear request failed"),
+        },
     })
     .and_then(|text| {
-        let unparsed = ("unparsed", "The Linear results could not be read");
-        let rows: Vec<T> = serde_json::from_str(&text).map_err(|_| unparsed)?;
+        let unparsed = || {
+            (
+                "unparsed".to_owned(),
+                "The Linear results could not be read",
+            )
+        };
+        let rows: Vec<T> = serde_json::from_str(&text).map_err(|_| unparsed())?;
         let mut kept = Vec::new();
         for row in rows {
-            let at = escapes::epoch(stamp(&row)).map_err(|_| unparsed)?;
+            let at = escapes::epoch(stamp(&row)).map_err(|_| unparsed())?;
             if at >= since && at < now {
                 kept.push(row);
             }
@@ -819,25 +834,21 @@ fn story(description: &str) -> Option<StoryOutcome> {
     }
     let first = lines.by_ref().find(|line| !line.trim().is_empty())?;
     let Some(first) = first.strip_prefix("> **Story:**") else {
-        return why(description).or_else(|| {
+        return why(description).map(StoryOutcome::Plain).or_else(|| {
             // Older Linear descriptions begin with a Symptom paragraph.
             let symptom = first.strip_prefix("Symptom:")?;
             let paragraph = std::iter::once(symptom)
                 .chain(lines.take_while(|line| !line.trim().is_empty()))
                 .collect::<Vec<_>>()
                 .join(" ");
-            plain_sentence(&paragraph, true)
+            cell(&paragraph).rsplit(". ").find_map(plain_phrase)
         });
     };
-    let mut opening = vec![first];
-    while let Some(line) = lines.next_if(|line| line.starts_with('>')) {
-        opening.push(&line[1..]);
-    }
-    let opening = cell(&opening.join(" "));
+    let opening = quoted_block(first, lines);
     let sentences: Vec<_> = opening.split(". ").collect();
     let first = sentences.first()?.trim();
     if first.is_empty() {
-        return why(description);
+        return why(description).map(StoryOutcome::Plain);
     }
     let changes = sentences.iter().copied().filter_map(|text| {
         ["After this change", "After the change"]
@@ -875,34 +886,49 @@ fn story(description: &str) -> Option<StoryOutcome> {
             }
         }
     }
-    // A change sentence can join an operational detail and a self-contained
-    // benefit. Keep the latter when the author supplies both.
+    // A change sentence can include a separate exception or benefit.
     changes
-        .filter_map(|sentence| sentence.split_once(", and ").map(|(_, benefit)| benefit))
+        .flat_map(|sentence| {
+            [
+                sentence.split_once("; ").map(|(change, _)| change),
+                sentence.split_once(", and ").map(|(_, benefit)| benefit),
+            ]
+            .into_iter()
+            .flatten()
+        })
         .find_map(plain_phrase)
-        .or_else(|| why(description))
+        .or_else(|| why(description).map(StoryOutcome::Plain))
         .or(unavailable)
 }
 
-fn why(description: &str) -> Option<StoryOutcome> {
+fn quoted_block<'a>(first: &'a str, lines: impl Iterator<Item = &'a str>) -> String {
+    let block = std::iter::once(first)
+        .chain(lines.map_while(|line| line.strip_prefix('>')))
+        .collect::<Vec<_>>()
+        .join(" ");
+    cell(&block)
+}
+
+fn why(description: &str) -> Option<String> {
     let mut opening = description
         .lines()
         .take_while(|line| !line.starts_with("## "));
     let first = opening.find_map(|line| line.strip_prefix("> **Why this matters:**"))?;
-    let block = std::iter::once(first)
-        .chain(opening.map_while(|line| line.strip_prefix('>')))
-        .collect::<Vec<_>>()
-        .join(" ");
-    plain_sentence(&block, false)
-}
-
-fn plain_sentence(paragraph: &str, last: bool) -> Option<StoryOutcome> {
-    let paragraph = cell(paragraph);
-    if last {
-        paragraph.rsplit(". ").find_map(plain_phrase)
+    let block = quoted_block(first, opening);
+    // Later sentences can refer back to the harm introduced in the first.
+    let reason = block.split(". ").next()?.trim_end_matches('.');
+    let reason = if let Some((prose, place)) = reason.rsplit_once(" on `")
+        && let Some(place) = place.strip_suffix('`')
+        && !place.is_empty()
+        && place
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        format!("{prose} on {place}")
     } else {
-        paragraph.split(". ").find_map(plain_phrase)
-    }
+        reason.to_owned()
+    };
+    (!reason.is_empty() && !technical_phrase(&reason)).then_some(reason)
 }
 
 fn plain_phrase(text: &str) -> Option<StoryOutcome> {
@@ -911,12 +937,15 @@ fn plain_phrase(text: &str) -> Option<StoryOutcome> {
     Some(outcome)
 }
 
-fn story_phrase(text: &str) -> StoryOutcome {
-    if text.contains(['`', '/', '#'])
+fn technical_phrase(text: &str) -> bool {
+    text.contains(['`', '/', '#'])
         || text
             .split_whitespace()
             .any(|word| word.contains('_') || word.starts_with("gpt-") || word.contains(".toml"))
-    {
+}
+
+fn story_phrase(text: &str) -> StoryOutcome {
+    if technical_phrase(text) {
         return StoryOutcome::Technical;
     }
     if text.starts_with("Today ")
@@ -1264,7 +1293,12 @@ fn report_issues(
     issues
 }
 
-fn item_line(label: &str, issue: Option<&ReportIssue>, status: &str) -> String {
+fn item_line(
+    label: &str,
+    issue: Option<&ReportIssue>,
+    status: &str,
+    following_reason: Option<&str>,
+) -> String {
     let key = issue
         .and_then(|i| i.url.as_deref())
         .filter(|url| !url.is_empty())
@@ -1278,20 +1312,30 @@ fn item_line(label: &str, issue: Option<&ReportIssue>, status: &str) -> String {
             Some(StoryOutcome::Unclear) => "The Story does not state a clear outcome",
         },
     };
-    format!("- {key} {outcome} _({status})_.\n")
+    if following_reason == Some(outcome) {
+        format!("- {key} {status}.\n")
+    } else {
+        format!("- {key} {outcome} _({status})_.\n")
+    }
 }
 
 /// The Verifying list where no tracker duty filled the slot, as in the
 /// report verb's own process: the duty's list read for the configured
 /// team, or the cause it did not answer.
-fn verifying_read(ctx: &Context, now: u64) -> std::result::Result<TrackerInventory, String> {
+fn verifying_read(
+    ctx: &Context,
+    now: u64,
+) -> std::result::Result<TrackerInventory, (&'static str, String)> {
     let Some(team) = &ctx.settings.linear_team else {
-        return Err(format!("{LINEAR_TEAM_KEY} unset"));
+        return Err((
+            "The report needs a Linear team",
+            format!("{LINEAR_TEAM_KEY} unset"),
+        ));
     };
     match super::tracker::verifying_read(&ctx.settings, team, &ctx.fleet, now) {
         Ok(Answered::Value(inventory)) => Ok(inventory),
-        Ok(Answered::Quota(quota)) => Err(quota.line(now)),
-        Err(e) => Err(e.to_string()),
+        Ok(Answered::Quota(quota)) => Err((LINEAR_QUOTA_REASON, quota.line(now))),
+        Err(e) => Err(("The Linear list request failed", e.to_string())),
     }
 }
 
@@ -1740,7 +1784,8 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         )
     };
     let facts = |item: &str| issue_ref(item).and_then(|key| issues.get(&key));
-    let plain_key = |key: &IssueRef, status: &str| item_line(&key.label(), issues.get(key), status);
+    let plain_key =
+        |key: &IssueRef, status: &str| item_line(&key.label(), issues.get(key), status, None);
     let plain = |item: &str, status: &str| {
         if let Some(key) = issue_ref(item) {
             plain_key(&key, status)
@@ -1750,7 +1795,7 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
             } else {
                 item
             };
-            item_line(label, None, status)
+            item_line(label, None, status, None)
         }
     };
     let benefit = |id: &str| {
@@ -1893,10 +1938,10 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
                 });
             }
         }
-        Err(_) if !technical => {
-            out.push_str("\nPost-merge items waiting: The Linear list is unavailable.\n");
+        Err((reason, _)) if !technical => {
+            out.push_str(&format!("\nPost-merge items waiting: {reason}.\n"));
         }
-        Err(cause) => out.push_str(&format!(
+        Err((_, cause)) => out.push_str(&format!(
             "\nPost-merge checks waiting: unread ({cause}); source: the tracker duty's verifying read; as of {}.\n",
             clock::iso_utc(now)
         )),
@@ -2522,18 +2567,19 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         }
     }
     for (issue, line) in linked_created {
+        let reason = issue.description.as_deref().and_then(why);
         out.push_str(&if technical {
             line
         } else {
-            plain(
+            item_line(
                 &issue.id,
+                issues.get(&IssueRef::Linear(issue.id.clone())),
                 "opened since the last report and relates to current work",
+                reason.as_deref(),
             )
         });
-        let reason = issue.description.as_deref().and_then(why);
         let reason = reason
-            .as_ref()
-            .and_then(StoryOutcome::plain)
+            .as_deref()
             .unwrap_or("The issue gives no plain reason");
         out.push_str(&format!("  - Why: {reason}.\n"));
     }
