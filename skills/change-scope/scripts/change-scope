@@ -762,6 +762,13 @@ print("changed" if sides[0] != sides[1] else "unchanged")
 ' "$repo" "$1" "$base_rev" "$head_rev" 2>/dev/null
 }
 
+# The manifest refusal can precede size measurement. Both reads need the
+# same changed blobs once the range proceeds to measurement.
+load_branch_growth() {
+  # shellcheck source=lib/branch-growth.sh
+  [ -r "$SCRIPT_DIR/lib/branch-growth.sh" ] && . "$SCRIPT_DIR/lib/branch-growth.sh"
+}
+
 change_class_path_load "$NARROW_CONF" review || answer standard "cause=$CHANGE_CLASS_PATH_CAUSE"
 ! path_class_matches before-render standard ||
   answer standard "cause=$CHANGE_CLASS_PATH_CAUSE" measured
@@ -772,7 +779,13 @@ while IFS= read -r path; do
   case "$status:$sources_answer" in
     0:changed) answer standard "cause=manifest-sources path=$path" measured ;;
     0:unchanged) ;;
-    *:python3-absent | *:tomllib-absent | *:manifest-read-failed | *:manifest-parse-failed)
+    *:manifest-read-failed)
+      blob_finding=""
+      if load_branch_growth; then
+        blob_finding="$(branch_growth_absent_blobs "$repo" "$base_rev" "$head_rev")"
+      fi
+      answer standard "cause=manifest-sources-unreadable path=$path detail=$sources_answer$blob_finding" ;;
+    *:python3-absent | *:tomllib-absent | *:manifest-parse-failed)
       answer standard "cause=manifest-sources-unreadable path=$path detail=$sources_answer" ;;
     *) answer standard "cause=manifest-sources-unreadable path=$path detail=python3-failed" ;;
   esac
@@ -1196,12 +1209,7 @@ fi
 # checked here; its BRANCH_GROWTH_CONTRACT is for the callers in other
 # packages that source it.
 load_measurement() {
-  if [ ! -r "$SCRIPT_DIR/lib/branch-growth.sh" ]; then
-    MEASURE_CAUSE="cause=measurement-library-unreadable path=$SCRIPT_DIR/lib/branch-growth.sh"
-    return 1
-  fi
-  # shellcheck source=lib/branch-growth.sh
-  if ! . "$SCRIPT_DIR/lib/branch-growth.sh"; then
+  if ! load_branch_growth; then
     MEASURE_CAUSE="cause=measurement-library-unreadable path=$SCRIPT_DIR/lib/branch-growth.sh"
     return 1
   fi

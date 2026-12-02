@@ -213,7 +213,7 @@ struct CommitId {
 }
 
 /// Why a quick range went unproved: the failed read's key, that read's own
-/// words, and what the classifier's size reader found of the range's blobs.
+/// words, and what the classifier found of the range's blobs.
 /// It prints as its key alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QuickUnread {
@@ -245,8 +245,8 @@ impl std::fmt::Display for QuickUnread {
     }
 }
 
-/// What change-scope's size reader found of the range's changed blobs when
-/// it could not count the range: the tail of its class line's detail.
+/// What change-scope found of the range's changed blobs when it could not
+/// read the range: the tail of its class line's detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Blobs {
     /// `absent=ID,ID`: the ids the clone lacks, in the classifier's order.
@@ -268,7 +268,7 @@ pub(crate) fn quick_notice_base<'a>(notice: &'a str, pr: u64, head: &str) -> Opt
 /// data. The target checkout can be an unmerged lower branch in a stack.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the review gate reads the pinned range through the installed classifier and fetches missing commit objects through the GitHub helper"
+    reason = "the review gate reads the pinned range through the installed classifier and retrieves exact missing objects through the GitHub helper"
 )]
 pub(crate) fn quick(
     gh: &Gh,
@@ -304,7 +304,11 @@ pub(crate) fn quick(
     let path = std::env::var_os("PATH").unwrap_or_default();
     let place = host::Place {
         cwd: Some(checkout),
-        env: &[("PATH", &path), ("GIT_NO_REPLACE_OBJECTS", OsStr::new("1"))],
+        env: &[
+            ("PATH", &path),
+            ("GIT_NO_REPLACE_OBJECTS", OsStr::new("1")),
+            ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+        ],
     };
     let bound = Duration::from_secs(120);
     let have_range = || {
@@ -326,68 +330,95 @@ pub(crate) fn quick(
         )
         .is_ok_and(|out| out.status.success())
     };
-    if !have_range() {
+    let fetch = |ids: &[&str]| {
         // Fetch by object id so a moving pull ref cannot change the range.
         // Keep the checkout, refs and FETCH_HEAD as they stood.
-        let auth = git_auth.to_str().ok_or("test-merge-fetch-launch")?;
-        let fetched = host::run_tagged_in(
+        let auth = git_auth.to_str().ok_or("launch")?;
+        let mut args = vec![
+            "-u",
+            "GIT_DIR",
+            "-u",
+            "GIT_COMMON_DIR",
+            "-u",
+            "GIT_WORK_TREE",
+            "-u",
+            "GIT_INDEX_FILE",
+            auth,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            "--no-write-commit-graph",
+            "--refmap=",
+            "origin",
+        ];
+        args.extend_from_slice(ids);
+        let fetched = host::run_tagged_in_own_group(
             "verify-review",
             "git-https-auth",
             Path::new("env"),
             "fetch",
-            &[
-                "-u",
-                "GIT_DIR",
-                "-u",
-                "GIT_COMMON_DIR",
-                "-u",
-                "GIT_WORK_TREE",
-                "-u",
-                "GIT_INDEX_FILE",
-                auth,
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--no-recurse-submodules",
-                "--no-auto-maintenance",
-                "--no-write-commit-graph",
-                "origin",
-                merge,
-            ],
+            &args,
             host::Place {
                 cwd: Some(checkout),
-                env: &[("GIT_TERMINAL_PROMPT", OsStr::new("0"))],
+                env: &[
+                    ("GIT_TERMINAL_PROMPT", OsStr::new("0")),
+                    ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+                ],
             },
             bound,
         )
-        .map_err(|e| format!("test-merge-fetch-{}", e.key()))?;
+        .map_err(|e| e.key())?;
         if !fetched.status.success() {
-            return Err("test-merge-fetch-failed".into());
+            return Err("failed");
         }
+        Ok(())
+    };
+    if !have_range() {
+        fetch(&[merge]).map_err(|cause| format!("test-merge-fetch-{cause}"))?;
         if !have_range() {
             return Err("test-merge-objects-missing".into());
         }
     }
-    let answer = host::run_tagged_alone(
-        "verify-review",
-        "change-scope",
-        &script,
-        "class",
-        &[
-            "--event",
-            "pull_request",
-            "--base",
-            &base.sha,
-            "--head",
-            &head.sha,
-            "--repo",
-            &repo,
-        ],
-        place,
-        bound,
-    )
-    .map_err(|e| format!("classifier-{}", e.key()))?;
+    let classify = || {
+        let answer = host::run_tagged_alone(
+            "verify-review",
+            "change-scope",
+            &script,
+            "class",
+            &[
+                "--event",
+                "pull_request",
+                "--base",
+                &base.sha,
+                "--head",
+                &head.sha,
+                "--repo",
+                &repo,
+            ],
+            place,
+            bound,
+        )
+        .map_err(|e| format!("classifier-{}", e.key()))?;
+        quick_verdict(&answer, &base.sha)
+    };
+    match classify() {
+        Err(unread) if unread.reason == "manifest-sources-unreadable" => {
+            if let Some(Blobs::Absent(ids)) = &unread.blobs {
+                let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+                if fetch(&ids).is_ok() {
+                    return classify();
+                }
+            }
+            Err(unread)
+        }
+        result => result,
+    }
+}
+
+fn quick_verdict(answer: &std::process::Output, base: &str) -> Result<Option<String>, QuickUnread> {
     let log = String::from_utf8_lossy(&answer.stderr);
     if !answer.status.success() {
         return Err(format!("classifier-exit-{}", answer.status.code().unwrap_or(1)).into());
@@ -396,7 +427,7 @@ pub(crate) fn quick(
         .split('\n')
         .filter_map(|line| line.strip_prefix("quick-proof: proved="));
     match (proofs.next(), proofs.next()) {
-        (Some("true"), None) => Ok(Some(base.sha.clone())),
+        (Some("true"), None) => Ok(Some(base.to_owned())),
         (Some("false"), None) => match unmeasured(&log) {
             Some(unread) => Err(unread),
             None => Ok(None),
