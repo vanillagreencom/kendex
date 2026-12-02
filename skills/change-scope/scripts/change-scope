@@ -577,8 +577,33 @@ quick_proof() { # CLASS
   done <<<"$changed"
 }
 
+load_branch_growth() {
+  # shellcheck source=lib/branch-growth.sh
+  [ -r "$SCRIPT_DIR/lib/branch-growth.sh" ] && . "$SCRIPT_DIR/lib/branch-growth.sh"
+}
+
+# A cold inventory or manifest can hide the other reads this range needs.
+# Look up both inventories at the diff endpoints and trusted settings at
+# the requested base tip, which can be ahead of the diff's merge base.
+quick_blob_finding() (
+  export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
+  local entries ids format='%(objecttype) %(objectname)' tip="${BASE_REV:-$base}"
+  [ -n "$base_rev" ] && [ -n "$head_rev" ] && load_branch_growth || return 0
+  # BASE_SETTINGS_FILES is the shared reader's fixed list of literal paths.
+  if ! entries="$(
+    git -C "$repo" ls-tree --format="$format" "$base_rev" -- .kendex-generated.json &&
+    git -C "$repo" ls-tree --format="$format" "$head_rev" -- .kendex-generated.json &&
+    git -C "$repo" ls-tree --format="$format" "$tip" -- $BASE_SETTINGS_FILES
+  )"; then
+    printf ' blob-probe=ls-tree-failed'
+    return 0
+  fi
+  ids="$(awk '$1 == "blob" {print $2}' <<<"$entries")" || return 0
+  branch_growth_absent_blobs "$repo" "$base_rev" "$head_rev" "$tip" "$ids"
+)
+
 answer() { # CLASS FIELDS [measured]
-  local quick=false render_proof=""
+  local quick=false render_proof="" blob_finding=""
   if [ "$render_probe" = true ]; then
     printf 'needs_render_verifier=false\n'
     exit 0
@@ -590,11 +615,18 @@ answer() { # CLASS FIELDS [measured]
   [ "$1" != standard ] || measured=false
   [ "${3:-}" != measured ] || measured=true
   ! quick_proof "$1" || quick=true
+  if [ "$event" = pull_request ] && [ "$measured" = false ]; then
+    case "$2" in
+      cause=unreadable-base-inventory\ * | cause=unreadable-head-inventory\ * | \
+        cause=base-settings-unreadable\ *\ path=* | cause=manifest-sources-unreadable\ *\ detail=manifest-read-failed)
+        blob_finding="$(quick_blob_finding)" ;;
+    esac
+  fi
   if [ "$1" = trivial ] && [ "${skill_markdown_render_proved:-false}" = true ]; then
     render_proof=" skill-markdown-render-proof=true"
   fi
   printf 'quick-proof: proved=%s\n' "$quick" >&2
-  printf 'class: class=%s measured=%s %s%s\n' "$1" "$measured" "$2" "$render_proof" >&2
+  printf 'class: class=%s measured=%s %s%s%s\n' "$1" "$measured" "$2" "$render_proof" "$blob_finding" >&2
   printf 'change_class=%s\n' "$1"
   exit 0
 }
@@ -762,13 +794,6 @@ print("changed" if sides[0] != sides[1] else "unchanged")
 ' "$repo" "$1" "$base_rev" "$head_rev" 2>/dev/null
 }
 
-# The manifest refusal can precede size measurement. Both reads need the
-# same changed blobs once the range proceeds to measurement.
-load_branch_growth() {
-  # shellcheck source=lib/branch-growth.sh
-  [ -r "$SCRIPT_DIR/lib/branch-growth.sh" ] && . "$SCRIPT_DIR/lib/branch-growth.sh"
-}
-
 change_class_path_load "$NARROW_CONF" review || answer standard "cause=$CHANGE_CLASS_PATH_CAUSE"
 ! path_class_matches before-render standard ||
   answer standard "cause=$CHANGE_CLASS_PATH_CAUSE" measured
@@ -779,13 +804,7 @@ while IFS= read -r path; do
   case "$status:$sources_answer" in
     0:changed) answer standard "cause=manifest-sources path=$path" measured ;;
     0:unchanged) ;;
-    *:manifest-read-failed)
-      blob_finding=""
-      if load_branch_growth; then
-        blob_finding="$(branch_growth_absent_blobs "$repo" "$base_rev" "$head_rev")"
-      fi
-      answer standard "cause=manifest-sources-unreadable path=$path detail=$sources_answer$blob_finding" ;;
-    *:python3-absent | *:tomllib-absent | *:manifest-parse-failed)
+    *:python3-absent | *:tomllib-absent | *:manifest-read-failed | *:manifest-parse-failed)
       answer standard "cause=manifest-sources-unreadable path=$path detail=$sources_answer" ;;
     *) answer standard "cause=manifest-sources-unreadable path=$path detail=python3-failed" ;;
   esac

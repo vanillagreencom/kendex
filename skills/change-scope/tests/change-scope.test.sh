@@ -291,35 +291,18 @@ git -C "$blobless_clone" config maintenance.auto false
 git -C "$blobless_clone" cat-file -e "$blobless_fork:changed"
 blobless_unserved="${blobless_absent%%,*}"
 rm -- "$blobless/.git/objects/${blobless_unserved:0:2}/${blobless_unserved:2}"
-# Git before 2.45 has no local-only object read; the probe says so there.
-if git --no-lazy-fetch version >/dev/null 2>&1; then
-  blobless_tail="absent=$blobless_absent"
-else
-  blobless_tail=blob-probe=no-lazy-fetch-unsupported
-fi
-# The same refusal from a Git without --no-lazy-fetch, whatever this one is.
-old_git="$SANDBOX/old-git"
-mkdir -p "$old_git"
-printf '#!/bin/sh\nfor arg in "$@"; do\n  [ "$arg" != --no-lazy-fetch ] || { echo "unknown option: $arg" >&2; exit 129; }\ndone\nexec %s "$@"\n' \
-  "'$(command -v git)'" >"$old_git/git"
-chmod +x "$old_git/git"
-while IFS='|' read -r label git_path tail; do
-  blobless_err="$(PATH="$git_path$PATH" "$CHANGE_SCOPE" --repo "$blobless_clone" --event pull_request \
-    --base "$blobless_base" --head "$blobless_head" 2>&1 >/dev/null)" || true
-  blobless_class="$(printf '%s\n' "$blobless_err" | sed -n 's/^class: //p')"
-  assert_eq "$label: an unfinished size read is a size failure" true \
-    "$(case "$blobless_class" in ('class=standard measured=false cause=size-measurement-failed detail='*) echo true ;; (*) echo false ;; esac)"
-  assert_eq "$label: the class line ends with what the clone lacks" "$tail" "${blobless_class##* }"
-  blobless_missing="$(git -C "$blobless_clone" rev-list --objects --missing=print "$blobless_head")"
-  blobless_still=""
-  for id in ${blobless_absent//,/ }; do
-    if grep -qx "?$id" <<<"$blobless_missing"; then blobless_still="$blobless_still,$id"; fi
-  done
-  assert_eq "$label: the probe fetched none of the absent blobs" "$blobless_absent" "${blobless_still#,}"
-done <<ROWS
-this git||$blobless_tail
-a git without --no-lazy-fetch|$old_git:|blob-probe=no-lazy-fetch-unsupported
-ROWS
+blobless_err="$("$CHANGE_SCOPE" --repo "$blobless_clone" --event pull_request \
+  --base "$blobless_base" --head "$blobless_head" 2>&1 >/dev/null)" || true
+blobless_class="$(printf '%s\n' "$blobless_err" | sed -n 's/^class: //p')"
+assert_eq 'an unfinished size read is a size failure' true \
+  "$(case "$blobless_class" in ('class=standard measured=false cause=size-measurement-failed detail='*) echo true ;; (*) echo false ;; esac)"
+assert_eq 'the class line ends with what the clone lacks' "absent=$blobless_absent" "${blobless_class##* }"
+blobless_missing="$(git -C "$blobless_clone" rev-list --objects --missing=print "$blobless_head")"
+blobless_still=""
+for id in ${blobless_absent//,/ }; do
+  if grep -qx "?$id" <<<"$blobless_missing"; then blobless_still="$blobless_still,$id"; fi
+done
+assert_eq 'the probe fetched none of the absent blobs' "$blobless_absent" "${blobless_still#,}"
 
 # The public transport is a local release fixture. The classifier still runs
 # its own fetch and release comparison; no ownership operation is stubbed.

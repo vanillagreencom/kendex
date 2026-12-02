@@ -8,7 +8,7 @@
 
 use std::ffi::OsStr;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_runtime::host;
 use serde::Deserialize;
@@ -221,6 +221,7 @@ pub(crate) struct QuickUnread {
     pub detail: Option<String>,
     /// `None` where the class line names no blob finding.
     pub blobs: Option<Blobs>,
+    pub blob_fetch: Option<String>,
 }
 
 impl From<&str> for QuickUnread {
@@ -235,6 +236,7 @@ impl From<String> for QuickUnread {
             reason,
             detail: None,
             blobs: None,
+            blob_fetch: None,
         }
     }
 }
@@ -308,6 +310,8 @@ pub(crate) fn quick(
             ("PATH", &path),
             ("GIT_NO_REPLACE_OBJECTS", OsStr::new("1")),
             ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+            // Older Git can still start a promisor fetch with the native fence set.
+            ("GIT_ALLOW_PROTOCOL", OsStr::new("")),
         ],
     };
     let bound = Duration::from_secs(120);
@@ -330,10 +334,16 @@ pub(crate) fn quick(
         )
         .is_ok_and(|out| out.status.success())
     };
-    let fetch = |ids: &[&str]| {
+    let mut fetch_deadline = None;
+    let mut fetch = |ids: &[&str]| {
         // Fetch by object id so a moving pull ref cannot change the range.
         // Keep the checkout, refs and FETCH_HEAD as they stood.
-        let auth = git_auth.to_str().ok_or("launch")?;
+        let auth = git_auth.to_str().ok_or_else(|| "launch".to_owned())?;
+        let deadline = *fetch_deadline.get_or_insert_with(|| Instant::now() + bound);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("deadline".to_owned());
+        }
         let mut args = vec![
             "-u",
             "GIT_DIR",
@@ -368,11 +378,14 @@ pub(crate) fn quick(
                     ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
                 ],
             },
-            bound,
+            remaining,
         )
-        .map_err(|e| e.key())?;
+        .map_err(|e| e.key().to_owned())?;
         if !fetched.status.success() {
-            return Err("failed");
+            return Err(fetched
+                .status
+                .code()
+                .map_or_else(|| "signalled".to_owned(), |code| format!("exit-{code}")));
         }
         Ok(())
     };
@@ -404,17 +417,20 @@ pub(crate) fn quick(
         .map_err(|e| format!("classifier-{}", e.key()))?;
         quick_verdict(&answer, &base.sha)
     };
-    match classify() {
-        Err(unread) if unread.reason == "manifest-sources-unreadable" => {
-            if let Some(Blobs::Absent(ids)) = &unread.blobs {
-                let ids: Vec<_> = ids.iter().map(String::as_str).collect();
-                if fetch(&ids).is_ok() {
-                    return classify();
-                }
-            }
+    let mut unread = match classify() {
+        Ok(answer) => return Ok(answer),
+        Err(unread) => unread,
+    };
+    let Some(Blobs::Absent(ids)) = &unread.blobs else {
+        return Err(unread);
+    };
+    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+    match fetch(&ids) {
+        Ok(()) => classify(),
+        Err(cause) => {
+            unread.blob_fetch = Some(cause);
             Err(unread)
         }
-        result => result,
     }
 }
 
@@ -438,7 +454,7 @@ fn quick_verdict(answer: &std::process::Output, base: &str) -> Result<Option<Str
 
 /// The classifier's `measured=false` class line: its cause token, and the
 /// rest of that line as the classifier's own account of it, less the blob
-/// finding the size reader ends that account with.
+/// finding the classifier ends that account with.
 fn unmeasured(log: &str) -> Option<QuickUnread> {
     log.split('\n').find_map(|line| {
         let (kind, rest) = line.split_once(" measured=false cause=")?;
@@ -455,6 +471,7 @@ fn unmeasured(log: &str) -> Option<QuickUnread> {
             reason: cause.to_owned(),
             detail: (!detail.is_empty()).then(|| detail.to_owned()),
             blobs,
+            blob_fetch: None,
         })
     })
 }
@@ -979,6 +996,7 @@ mod tests {
                 reason: reason.into(),
                 detail,
                 blobs,
+                blob_fetch: None,
             });
             let log = format!("quick-proof: proved=false\n{log}\n");
             assert_eq!(unmeasured(&log), wanted, "{log}");
