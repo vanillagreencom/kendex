@@ -31,6 +31,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -502,6 +503,7 @@ pub(crate) fn admit(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HostOwnership {
     Unstarted(SandboxProof),
+    Started,
     Absent,
     Refused,
     Foreign(String),
@@ -568,7 +570,11 @@ fn parse_ownership(text: &str, item: &str, repo: &str) -> Option<HostOwnership> 
             match (*fields.get("handed")?, *fields.get("started")?) {
                 ("yes", "no") => {}
                 ("no", "no") if fields.contains_key("since") => {}
-                ("yes", "yes" | "unknown") => return Some(HostOwnership::Refused),
+                ("yes", "yes") => {
+                    SandboxProof::parse(fields.get("proof")?)?;
+                    return Some(HostOwnership::Started);
+                }
+                ("yes", "unknown") => return Some(HostOwnership::Refused),
                 _ => return None,
             }
             SandboxProof::parse(fields.get("proof")?).map(HostOwnership::Unstarted)
@@ -1310,6 +1316,43 @@ impl Unread {
             },
         }
     }
+}
+
+/// A full close can bring its stopped sandbox back only to read its mail.
+/// The ask guard and final mail drain share one allowance per close.
+pub(crate) fn read_close_mail<T>(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    start_attempted: Option<&Cell<bool>>,
+    mut read: impl FnMut() -> Result<T, Unread>,
+) -> Result<T, Unread> {
+    let unread = match read() {
+        Err(unread @ Unread::Failed { .. }) => unread,
+        answer => return answer,
+    };
+    let listed = lists_item(scripts, host, item);
+    if matches!(&listed, Ok(Some(state)) if state == "stopped")
+        && start_attempted.is_some_and(|attempted| !attempted.replace(true))
+    {
+        match start(scripts, host, item) {
+            Ok(Started::Up) => return read(),
+            Ok(Started::Unknown) => {
+                return Err(Unread::Failed {
+                    cause: format!("start {ITEM_UNKNOWN} item={item}"),
+                });
+            }
+            Err(Asked::Failed(cause)) if cause.starts_with(BUSY) => {
+                return Err(Unread::Busy { step: "start" });
+            }
+            Err(Asked::Failed(cause) | Asked::Unknown(cause)) => {
+                return Err(Unread::Failed {
+                    cause: format!("start: {cause}"),
+                });
+            }
+        }
+    }
+    Err(unread.listed(|| listed))
 }
 
 /// Leads with the stable key a caller reads: `host-busy step=STEP`,
@@ -3283,30 +3326,14 @@ pub(super) fn with_session_root<'a>(
     {
         return Ok(Cow::Borrowed(lane));
     }
-    let root = lane.launch.as_ref().and_then(|launch| {
-        let pane = launch.pane.as_deref()?;
-        let intent = intents.iter().rev().find(|intent| {
-            intent.target == lane.item
-                && lane.session_since.as_deref() == Some(intent.created_at.as_str())
-                && intent.op == EffectOp::LaunchSession
-                && intent.outcome == Outcome::Confirmed
-                && intent.reconciled.is_none()
-        })?;
-        let opened = intent.phase.as_ref()?.opened()?;
-        let identity = opened.identity.as_ref()?;
-        (opened.pane == pane
-            && launch.server == Some(opened.server)
-            && launch
-                .server_start
-                .is_none_or(|start| start == opened.server_start)
-            && launch.pid == Some(u64::from(identity.pid))
-            && launch.start.as_deref() == Some(identity.start.as_str()))
-        .then_some(opened.hosted_mail_root.as_deref())
-    });
-    let Some(root) = root else {
+    let Some(opened) = confirmed_session(lane, intents) else {
         return Ok(Cow::Borrowed(lane));
     };
-    let root = match root.filter(|root| !root.is_empty()) {
+    let root = match opened
+        .hosted_mail_root
+        .as_deref()
+        .filter(|root| !root.is_empty())
+    {
         Some(root) => root.to_owned(),
         None if caps.worktree_status && lane.status == LaneStatus::Running => {
             status_worktree(scripts, host_of(lane), &lane.item)?
@@ -3317,6 +3344,40 @@ pub(super) fn with_session_root<'a>(
     lane.mail_root = Some(root);
     lane.mail_root_confirmed = true;
     Ok(Cow::Owned(lane))
+}
+
+/// The matching launch's recorded root, without the watch's legacy fallback
+/// to reading the worktree of a running worker.
+pub(crate) fn confirmed_session_root<'a>(lane: &Lane, intents: &'a [Intent]) -> Option<&'a str> {
+    confirmed_session(lane, intents)?
+        .hosted_mail_root
+        .as_deref()
+        .filter(|root| !root.is_empty())
+}
+
+fn confirmed_session<'a>(
+    lane: &Lane,
+    intents: &'a [Intent],
+) -> Option<&'a agent_runtime::intent::OpenedPane> {
+    let launch = lane.launch.as_ref()?;
+    let pane = launch.pane.as_deref()?;
+    let intent = intents.iter().rev().find(|intent| {
+        intent.target == lane.item
+            && lane.session_since.as_deref() == Some(intent.created_at.as_str())
+            && intent.op == EffectOp::LaunchSession
+            && intent.outcome == Outcome::Confirmed
+            && intent.reconciled.is_none()
+    })?;
+    let opened = intent.phase.as_ref()?.opened()?;
+    let identity = opened.identity.as_ref()?;
+    (opened.pane == pane
+        && launch.server == Some(opened.server)
+        && launch
+            .server_start
+            .is_none_or(|start| start == opened.server_start)
+        && launch.pid == Some(u64::from(identity.pid))
+        && launch.start.as_deref() == Some(identity.start.as_str()))
+    .then_some(opened)
 }
 
 // --- the finished close -------------------------------------------------------
@@ -3595,7 +3656,7 @@ mod tests {
             ),
             (
                 "ownership item=KEN-H repo=o/r proof=sandbox-a.4 handed=yes started=yes since=2026-12-01T11:00:00Z",
-                Some(HostOwnership::Refused),
+                Some(HostOwnership::Started),
             ),
             (
                 "ownership item=KEN-H repo=o/r proof=sandbox-a.4 handed=yes started=unknown",

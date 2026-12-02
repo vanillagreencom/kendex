@@ -14,6 +14,7 @@
 //! answer refuses with its cause; nothing past a refusal runs.
 
 use agent_runtime::record::Locking;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -113,6 +114,7 @@ pub(super) fn failed_launch_close(
     host: &str,
     lane: &Lane,
     caps: Capabilities,
+    journal_root: Option<&str>,
 ) -> std::result::Result<FailedLaunchClose, Unread> {
     if !lane.pending_host_ownership() || !caps.admission {
         return Ok(FailedLaunchClose::Ordinary);
@@ -128,7 +130,10 @@ pub(super) fn failed_launch_close(
     match hosted::ownership(scripts, host, &lane.item, repo) {
         Ok(HostOwnership::Unstarted(proof)) => Ok(FailedLaunchClose::Unstarted(proof)),
         Ok(HostOwnership::Absent) => Ok(FailedLaunchClose::Absent),
-        Ok(HostOwnership::Refused) => Err(root_pending("host-ownership-unproved")),
+        Ok(HostOwnership::Started) if journal_root.is_some() => Ok(FailedLaunchClose::Ordinary),
+        Ok(HostOwnership::Started | HostOwnership::Refused) => {
+            Err(root_pending("host-ownership-unproved"))
+        }
         Ok(HostOwnership::Foreign(cause)) | Err(cause) => Err(root_pending(&cause)),
     }
 }
@@ -309,7 +314,8 @@ fn terminal(state: TerminalState) -> Option<Terminal> {
 fn read_lane(path: &Path, item: &str) -> Result<(Lane, Option<PathBuf>, Vec<Intent>, bool)> {
     let snapshot = state::load(path)?.ok_or_else(|| refused("lane-missing", &[("item", item)]))?;
     let fleet = FleetState::view_matching(path, &snapshot.doc, |intent| {
-        intent.target == item && intent.open()
+        intent.target == item
+            && (intent.open() || intent.op == agent_runtime::intent::EffectOp::LaunchSession)
     })?;
     let records: Vec<_> = fleet
         .lanes
@@ -441,7 +447,6 @@ pub fn close_lane(
     // Before any provider read or stop: the close transition refuses the
     // same, but only after the running lane's provider stop.
     crate::ops::lane::refuse_other_close(path, &intents, &r.item, asked)?;
-    drop(intents);
     let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
     let host = hosted::host_of(&lane).to_owned();
     let caps = if host == "local" {
@@ -454,6 +459,9 @@ pub fn close_lane(
             )
         })?
     };
+    let journal_root = (caps.admission && lane.pending_host_ownership())
+        .then(|| hosted::confirmed_session_root(&lane, &intents))
+        .flatten();
     let close = Close {
         path,
         r,
@@ -469,6 +477,8 @@ pub fn close_lane(
         read,
         lane: &lane,
         socket,
+        journal_root,
+        mail_start_attempted: Cell::default(),
     };
     match caps.stop {
         Some(StopKind::None) => close.cloud(),
@@ -505,6 +515,8 @@ struct Close<'a> {
     /// The controller record's tmux socket, where the lane's server is
     /// looked for first.
     socket: Option<PathBuf>,
+    journal_root: Option<&'a str>,
+    mail_start_attempted: Cell<bool>,
 }
 
 /// What the wall's account reading said: the `account=` word of a
@@ -757,11 +769,18 @@ impl Close<'_> {
             let mail = if self.keep() {
                 FailedLaunchClose::Ordinary
             } else {
-                failed_launch_close(self.scripts, self.host, self.lane, self.caps)
-                    .map_err(|unread| self.unread(unread))?
+                failed_launch_close(
+                    self.scripts,
+                    self.host,
+                    self.lane,
+                    self.caps,
+                    self.journal_root,
+                )
+                .map_err(|unread| self.unread(unread))?
             };
             if matches!(mail, FailedLaunchClose::Ordinary) && asks_read {
-                host_absent = self.refuse_ask_unless_gone(&mut notes)?;
+                let journal_root = if self.keep() { None } else { self.journal_root };
+                host_absent = self.refuse_ask_unless_gone(&mut notes, journal_root)?;
             }
         }
         if self.keep() {
@@ -898,7 +917,7 @@ impl Close<'_> {
             ground
         };
         let acts = !matches!(judged, LaneState::Exited) && self.hosted();
-        let host_absent = acts && self.refuse_ask_unless_gone(&mut notes)?;
+        let host_absent = acts && self.refuse_ask_unless_gone(&mut notes, None)?;
         let landing = self.landing(&ground, host_absent, true)?;
         // A sandbox gone asks no provider stop. An ended item's asks the
         // provider nothing more; an open item's keeps its ground, the
@@ -1286,24 +1305,21 @@ impl Close<'_> {
     /// reach the session the close ends. A mailbox that cannot be read
     /// refuses too ([`Self::unread`]).
     fn refuse_ask(&self) -> Result<()> {
-        self.ask_read()?.map_err(|unread| self.unread(unread))
+        // A park on the lane's own ask reads it in its judge. The answer
+        // reaches the relaunched session.
+        if self.park().is_some_and(|wait| wait.ask.is_some()) {
+            return Ok(());
+        }
+        self.no_open_ask(self.open_ask()?)
     }
 
-    /// [`Self::refuse_ask`]'s read: an unanswered ask refuses, a box that
-    /// did not read is the inner `Err`. A park on the lane's own ask passes:
-    /// its judge reads that ask, and the answer reaches the relaunched
-    /// session.
-    fn ask_read(&self) -> Result<std::result::Result<(), Unread>> {
-        if self.park().is_some_and(|wait| wait.ask.is_some()) {
-            return Ok(Ok(()));
-        }
-        match lane_operation::pending_ask(&self.settings.lane_mail_cli, self.lane) {
-            Ok(None) => Ok(Ok(())),
-            Ok(Some(ask)) => Err(refused(
+    fn no_open_ask(&self, ask: Option<String>) -> Result<()> {
+        match ask {
+            None => Ok(()),
+            Some(ask) => Err(refused(
                 "ask-unanswered",
                 &[("item", self.item()), ("ask", &ask)],
             )),
-            Err(unread) => Ok(Err(unread)),
         }
     }
 
@@ -1311,29 +1327,38 @@ impl Close<'_> {
     /// sandbox its provider no longer lists ([`Unread::listed`]), which no
     /// session can answer from: `true`, with its `host-absent mail-status=`
     /// note.
-    fn refuse_ask_unless_gone(&self, notes: &mut Vec<String>) -> Result<bool> {
-        let Err(unread) = self.ask_read()? else {
-            return Ok(false);
-        };
-        let unread = if self.keep() {
-            unread
+    fn refuse_ask_unless_gone(
+        &self,
+        notes: &mut Vec<String>,
+        journal_root: Option<&str>,
+    ) -> Result<bool> {
+        let read =
+            || lane_operation::pending_ask(&self.settings.lane_mail_cli, self.lane, journal_root);
+        let read = if self.keep() {
+            read()
         } else {
-            unread.listed(|| hosted::lists_item(self.scripts, self.host, self.item()))
+            let readable_root = journal_root.is_some() || hosted::mail_root(self.lane).is_ok();
+            let start = (self.hosted() && readable_root).then_some(&self.mail_start_attempted);
+            hosted::read_close_mail(self.scripts, self.host, self.item(), start, read)
         };
-        match unread {
-            Unread::Gone { cause } => {
+        match read {
+            Ok(ask) => {
+                self.no_open_ask(ask)?;
+                Ok(false)
+            }
+            Err(Unread::Gone { cause }) => {
                 let status = cause.split_whitespace().next().unwrap_or_default();
                 notes.push(format!("host-absent mail-status={status}"));
                 Ok(true)
             }
-            unread @ (Unread::Busy { .. } | Unread::Failed { .. }) => Err(self.unread(unread)),
+            Err(unread @ (Unread::Busy { .. } | Unread::Failed { .. })) => Err(self.unread(unread)),
         }
     }
 
     /// The oldest ask the lane's mailbox holds unanswered; a mailbox that
     /// cannot be read refuses.
     fn open_ask(&self) -> Result<Option<String>> {
-        lane_operation::pending_ask(&self.settings.lane_mail_cli, self.lane)
+        lane_operation::pending_ask(&self.settings.lane_mail_cli, self.lane, None)
             .map_err(|unread| self.unread(unread))
     }
 
@@ -1554,15 +1579,13 @@ impl Close<'_> {
         }));
         let applied =
             super::lane_operation::apply_request(self.path, &request, self.env, self.locking)?;
-        let effected = super::run(
-            self.path,
-            &request,
-            &applied.report,
-            self.settings,
-            self.env,
-            self.locking,
-            self.clock,
-        )?;
+        let effected = super::run_configured(&request, &applied.report, || {
+            let run =
+                super::Run::new(self.path, self.settings, self.env, self.locking, self.clock)?;
+            run.mail_start_attempted
+                .set(self.mail_start_attempted.get());
+            Ok(run)
+        })?;
         let mut closed = self.word(Word::Unconfirmed, Some(self.lane.status));
         closed.notes = notes;
         let mut confirmed_now = false;
