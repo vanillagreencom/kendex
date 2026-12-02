@@ -85,13 +85,12 @@ LOCK_REFUSAL = '{"mailbox-refusal":"lock-failed"}'
 # prove the read complete. jq carries every path and payload as a JSON
 # string: the line framing never meets a path's own bytes, and jq -c leaves
 # U+2028/U+2029 raw in strings, so each record ends at LF only.
-# Pending carries current questions. The inward read records owner replies
-# that remove them from the owner's page. The outward read carries
-# the original snapshot header and the evidence that joins an ask to its
-# tracker comment or records a replacement. Action rechecks compare this
-# projection, including the header's logical count and first id.
-# Each read is three lane-mail starts whatever the mailbox's size, so the
-# mailboxes are read side by side and joined in root order; one failed read
+# Pending owns membership because an owner answer can leave a question open.
+# The outward read carries the original snapshot header and the evidence that
+# joins an ask to its tracker comment or records a replacement. Action
+# rechecks compare this projection, including the header's logical count and
+# first id. Presentation delivery also reads inward events for close receipts.
+# Mailboxes are read side by side and joined in root order; one failed read
 # fails the whole pass with that read's own status and stderr.
 MAILBOX_READS = "lock_refusal=" + shlex.quote(LOCK_REFUSAL) + "\n" + r"""set -euo pipefail
 mail=$1
@@ -185,12 +184,14 @@ for common in ${seen[@]+"${seen[@]}"}; do
   (
     read_mail pending --item overseer --root "$common" --to owner >"$job.pending"
     read_mail events --item overseer --root "$common" --box to-overseer >"$job.outward"
-    read_mail events --item overseer --root "$common" --box to-lane >"$job.inward"
-    jq -cn --arg root "$common" --rawfile pending "$job.pending" --rawfile outward "$job.outward" --rawfile inward "$job.inward" \
+    inward=/dev/null
+    if [ "${include_closes:-false}" = true ]; then
+      inward="$job.inward"
+      read_mail events --item overseer --root "$common" --box to-lane >"$inward"
+    fi
+    jq -cn --arg root "$common" --rawfile pending "$job.pending" --rawfile outward "$job.outward" --rawfile inward "$inward" \
       --argjson include_closes "${include_closes:-false}" \
-      '[$inward | split("\n") | .[1:][] | select(length > 0) | fromjson] as $inward
-       | {root: $root, pending: $pending,
-        answered: [$inward[] | select(.kind == "answer" and .sender == "owner") | .re] | unique,
+      '{root: $root, pending: $pending,
         outward: ($outward | split("\n")
           | [.[0], (.[1:][] | select(length > 0) | fromjson
               | select(.to == "owner" and (.kind == "ask" or (.kind == "notice" and .presentation.route != null)))
@@ -200,7 +201,8 @@ for common in ${seen[@]+"${seen[@]}"}; do
               | tojson), ""]
           | join("\n"))}
        | if $include_closes then
-           .closes = (reduce ($inward[] | select(.mail_class == "close")) as $close ({}; .[$close.re] = $close.id))
+           .closes = (reduce ($inward | split("\n") | .[1:][] | select(length > 0) | fromjson
+                              | select(.mail_class == "close")) as $close ({}; .[$close.re] = $close.id))
          else . end'
   ) >"$job.out" 2>"$job.err" &
   pids+=("$!")
@@ -594,7 +596,7 @@ class Sources:
     def shaped(self, target, record, own):
         mailbox = {"destination": target.key, "root": record["root"],
                    "asks": [json.loads(line) for line in record["pending"].split("\n") if line],
-                   "own": own, "answered": record["answered"], "outward": self.events(record["outward"])}
+                   "own": own, "outward": self.events(record["outward"])}
         if "closes" in record:
             mailbox["closes"] = record["closes"]
         if own:
@@ -1123,7 +1125,7 @@ def source_rows(source):
             projection = ask.get("projection") or {}
             issue_url = (projection.get("binding") or {}).get("url")
             reserved = ask.get("reserved") or ask.get("draft")
-            if ask["id"] in mailbox.get("answered", ()) or not (mailbox.get("own") or presentation or reserved or issue_url):
+            if not (mailbox.get("own") or presentation or reserved or issue_url):
                 continue
             presenter = presentation.get("presenter")
             thread = (presented_threads.get((ask.get("origin"), ask["id"], presenter))

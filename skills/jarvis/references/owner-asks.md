@@ -26,7 +26,7 @@ A registered folder that is not a git work tree, outside any repository or git m
 
 The main reads mailbox data as the destination's account using its own package code. Mailbox `pending --to owner` supplies open asks. Mailbox events supply presentation receipts. A Linear issue link comes from the ask's confirmed projection receipt.
 
-Jarvis's own questions enter the page when sent. An overseer's question enters when it requires reserved owner approval, has a confirmed ask issue, or its origin records a presenter. A recorded owner reply removes the row on the next complete read. The origin's ask stays open until its asker records the outcome.
+Jarvis's own questions enter the page when sent. An overseer's question enters when it requires reserved owner approval, has a confirmed ask issue, or its origin records a presenter. A reply leaves the ask open. Once the asker resolves it in its mailbox, the next complete read drops the row.
 
 Jarvis verifies Slack approval links against the relay's ask or notice, presenter and thread stamp. For a delegated ask, it matches the recorded origin identity, ask ID and presenter across registered moves. Legacy routes use destination and repository root in place of origin identity. A reserved question names its Slack approval route. Other requests link to their confirmed ask issue or to a confirmed Slack thread. A task carries its action and required evidence. The row shows an outstanding clarification or reserved approval instructions when they apply. A projection failure appears when neither of those statuses applies.
 
@@ -56,7 +56,7 @@ Next replaces the visible page; final pages alone have `complete=true` and a nul
 
 ## Reply and Done
 
-Reply and Done send an owner answer to the ask's original mailbox with `lane-mail send --re`, the request's delivery ID and `--sender owner`. Done sends a claim with any evidence. The asker verifies it and the console shows `checking`. A reserved approval still follows its exact-action and channel rules. A ruling Jarvis gives under delegated authority uses `lane-mail send --re` or `resolve --text` with `--sender jarvis`.
+Reply and Done send an owner answer to the ask's original mailbox with `lane-mail send --re`, the request's delivery ID and `--sender owner`. Done sends a claim with any evidence. The console shows `checking` until the asker verifies the claim and resolves the ask. A reserved approval still follows its exact-action and channel rules. A ruling Jarvis gives under delegated authority uses `lane-mail send --re` or `resolve --text` with `--sender jarvis`.
 
 The main records the request before it sends. An unconfirmed send keeps that request available for retry. An identical retry uses the same delivery ID even when the revision changes. A pending delivery recorded by a prior version keeps its saved conversation.
 
@@ -73,7 +73,7 @@ If either proof is unavailable, Jarvis holds the presentation. With `--reserved`
 - For a decision reserved for the owner, confirm the original is reserved before sending the copy. Run `lane-mail reserve --item overseer --id [ASK_ID]` in the original's checkout as the destination's account if Jarvis has not already reserved it. Stop if the reserve fails.
 - Send the question as an owner ask from the Jarvis home with `lane-mail ask --source-ref` set to `sourceRef`.
 - While that copy is open in the home's own mailbox, the owner's list shows the copy and leaves out the original.
-- When the owner answers the copy, record that answer on the original before resolving the copy. Run `lane-mail send --item overseer --re [ASK_ID] --sender owner --delivery-id copy:[ANSWER_ID] --file [PATH]` in the original's checkout as the destination's account, `[ANSWER_ID]` being the owner's answer on the copy. The original then leaves the owner's list as answered, and its asker closes it.
+- When the owner answers the copy, record that answer on the original before resolving the copy. Run `lane-mail send --item overseer --re [ASK_ID] --sender owner --delivery-id copy:[ANSWER_ID] --file [PATH]` in the original's checkout as the destination's account, `[ANSWER_ID]` being the owner's answer on the copy. If the original is still open after the copy is resolved, the list shows the original until its asker resolves it.
 
 The presentation receipt carries a thread that the relay confirms or reports `delivery: unconfirmed` while the binding is unread. A second presenter sees the first presenter's receipt. Schedule `owner-asks deliver` in the consumer's home watch alongside `lane-mail owner-answers`. Replies go to the original mailbox with the Slack event's delivery ID. The pass follows a recorded origin identity across registered moves and keeps the same Slack thread. An original ask's issue link, outstanding clarification and resolution go to its bound home thread. Repeating the pass retries unconfirmed deliveries. The relay and the delivery command work with the interactive Jarvis session stopped.
 
