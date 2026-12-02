@@ -133,21 +133,10 @@ settings_consumer selected-private-off "$ENABLED" "$WORKFLOW" 'KENDEX_ENV_FILE =
 printf '%s\n' 'GITHUB_STANDARD_PLATFORM_CHECKS=false' >"$TMP/consumer-selected-private-off/private.env"
 printf '%s\n' 'GITHUB_STANDARD_PLATFORM_CHECKS=true' >"$TMP/consumer-selected-private-off/.env.local"
 settings_consumer legacy-path "$CONTEXTS"
-settings_consumer legacy-values "$ENABLED" "$WORKFLOW" \
-  "${CONTEXTS/GITHUB_STANDARD_/REVIEW_GATE_STANDARD_}" \
-  "${QUEUE_BYPASS/GITHUB_STANDARD_/REVIEW_GATE_STANDARD_}" \
-  "${CHECKS_BYPASS/GITHUB_STANDARD_/REVIEW_GATE_STANDARD_}" \
-  'REVIEW_GATE_STANDARD_LAND_BYPASS = "Integration:5726115:always"'
-settings_consumer precedence "$ENABLED" "$WORKFLOW" "$CONTEXTS" \
-  'GITHUB_STANDARD_QUEUE_BYPASS = ""' 'GITHUB_STANDARD_CHECKS_BYPASS = ""' \
-  'GITHUB_STANDARD_LAND_BYPASS = ""'
-printf '%s\n' 'REVIEW_GATE_STANDARD_CONTEXTS=wrong' 'REVIEW_GATE_STANDARD_QUEUE_BYPASS=invalid' \
-  'REVIEW_GATE_STANDARD_CHECKS_BYPASS=invalid' 'REVIEW_GATE_STANDARD_LAND_BYPASS=invalid' \
-  >"$TMP/consumer-precedence/.env.local"
-settings_consumer empty-replacement "$ENABLED" "$WORKFLOW" 'GITHUB_STANDARD_CONTEXTS = ""' \
-  "${CONTEXTS/GITHUB_STANDARD_/REVIEW_GATE_STANDARD_}"
-settings_consumer unread-replacement "$ENABLED" "$WORKFLOW" 'GITHUB_STANDARD_CONTEXTS = ["CI"]' \
-  "${CONTEXTS/GITHUB_STANDARD_/REVIEW_GATE_STANDARD_}"
+settings_consumer empty-override "$ENABLED" "$WORKFLOW" "$CONTEXTS" "$QUEUE_BYPASS" "$CHECKS_BYPASS"
+printf '%s\n' 'GITHUB_STANDARD_QUEUE_BYPASS=' 'GITHUB_STANDARD_CHECKS_BYPASS=' \
+  >"$TMP/consumer-empty-override/.env.local"
+settings_consumer unread-contexts "$ENABLED" "$WORKFLOW" 'GITHUB_STANDARD_CONTEXTS = ["CI"]'
 settings_consumer unread-source "$ENABLED" "$WORKFLOW"
 mkdir "$TMP/consumer-unread-source/.kendex"
 ln -s absent "$TMP/consumer-unread-source/.kendex/settings.toml"
@@ -277,8 +266,8 @@ echo "=== each drifted element reports its own row ==="
 CASE_MATCH=false
 CASE_DIFF=""
 CASES=0
-drift_case() { # NAME SHIM_FAIL FILES EDIT OVERRIDES [CONSUMER [LEGACY_WARNINGS]]
-  local dir file want want_rc want_adv want_warnings warnings
+drift_case() { # NAME SHIM_FAIL FILES EDIT OVERRIDES [CONSUMER]
+  local dir file want want_rc want_adv
   CASES=$((CASES + 1))
   dir="$TMP/case-$CASES"
   cp -R "$BASE" "$dir"
@@ -296,14 +285,11 @@ drift_case() { # NAME SHIM_FAIL FILES EDIT OVERRIDES [CONSUMER [LEGACY_WARNINGS]
   want="$(expected_listing "$5")"
   want_rc="$(want_rc_of "$5")"
   want_adv="$(want_advisories_of "$5")"
-  want_warnings="${7:-0}"
-  warnings="$(grep -c '^review-gate-warning=deprecated-setting ' <<<"$RAW" || true)"
   CASE_MATCH=false
-  if [ "$RC" -eq "$want_rc" ] && [ "$OUT" = "$want" ] && [ "$ADVISORIES" -eq "$want_adv" ] &&
-    [ "$warnings" -eq "$want_warnings" ]; then
+  if [ "$RC" -eq "$want_rc" ] && [ "$OUT" = "$want" ] && [ "$ADVISORIES" -eq "$want_adv" ]; then
     CASE_MATCH=true
   fi
-  CASE_DIFF="rc=$RC want $want_rc; advisory warnings=$ADVISORIES want $want_adv; legacy warnings=$warnings want $want_warnings
+  CASE_DIFF="rc=$RC want $want_rc; advisory warnings=$ADVISORIES want $want_adv
 $(diff <(printf '%s\n' "$want") <(printf '%s\n' "$OUT") || true)
 $RAW"
 }
@@ -437,15 +423,12 @@ ROWS
 
 echo "=== the repository's declared settings ==="
 # name ~ consumer ~ jq edit of rules.json ~ overrides
-while IFS='~' read -r name consumer edit overrides warnings; do
+while IFS='~' read -r name consumer edit overrides; do
   [ -n "$name" ] || continue
-  drift_case "$name" "" "${edit:+rules.json}" "$edit" "$overrides" "$consumer" "$warnings"
+  drift_case "$name" "" "${edit:+rules.json}" "$edit" "$overrides" "$consumer"
   if [ "$CASE_MATCH" = true ]; then ok "$name"; else bad "$name" "$CASE_DIFF"; fi
 done <<'ROWS'
 a consumer still holding the retired organization keys~retired~~
-legacy keys are read and warn when replacements are absent~legacy-values~~~4
-new keys win across source layers including empty bypass values~precedence~~
-an explicitly empty replacement suppresses the legacy context list~empty-replacement~~advisory:standard-required-contexts=undeclared:CI\;Cargo\ \(workspace\ tests\)
 a repository that declares no context list~no-contexts~~advisory:standard-required-contexts=undeclared:CI\;Cargo\ \(workspace\ tests\)
 a repository that declares an empty context list~empty-contexts~~advisory:standard-required-contexts=undeclared:CI\;Cargo\ \(workspace\ tests\)
 a required gate context the repository also declares~gated~.[5].parameters.required_status_checks += [{"context": "Review gate"}]~standard-required-contexts=gate-required:CI\;Cargo\ \(workspace\ tests\)\;Review\ gate
@@ -487,21 +470,13 @@ REPORT="$SKILL/scripts/validate-standard.sh"
 # The control reads one retired key in a disposable copy of the loader.
 cp "$SKILL/scripts/lib/standard.sh" "$TMP/standard-lib.keep"
 file_edit "$SKILL" scripts/lib/standard.sh 1 '^  WANT_CHECKS_BYPASS=' \
-  's/^  WANT_CHECKS_BYPASS=.*$/&\n  rg_standard_actors GITHUB_STANDARD_LAND_BYPASS REVIEW_GATE_STANDARD_SECRETS >\/dev\/null || return 1/'
+  's/^  WANT_CHECKS_BYPASS=.*$/&\n  rg_standard_actors REVIEW_GATE_STANDARD_SECRETS >\/dev\/null || return 1/'
 drift_case "control: a retired key read" "" "" "" "" retired
 # The planted retired value, read and refused, is the red result.
 if [ "$CASE_MATCH" = false ] && [ "$RC" -eq 2 ] &&
   grep -q '^review-gate-error=standard-bypass-invalid value=.*app-id' <<<"$RAW"; then
   ok "control: a loader that reads a retired key turns the retired-key case red"
 else bad "control: a loader that reads a retired key" "$CASE_DIFF"; fi
-cp "$TMP/standard-lib.keep" "$SKILL/scripts/lib/standard.sh"
-file_edit "$SKILL" scripts/lib/standard.sh 1 '^  rg_setting "\$1" "" "\$private_file" 3' \
-  's/^  rg_setting "\$1" "" "\$private_file" 3.*$/  status=3/'
-drift_case "control: prefer legacy keys" "" "" "" "" precedence
-if [ "$CASE_MATCH" = false ] && [ "$RC" -eq 2 ] &&
-  grep -qx 'review-gate-error=standard-bypass-invalid value=invalid' <<<"$RAW"; then
-  ok "control: ignoring replacement settings turns precedence red"
-else bad "control: ignoring replacement settings" "$CASE_DIFF"; fi
 cp "$TMP/standard-lib.keep" "$SKILL/scripts/lib/standard.sh"
 
 # The standard settings read the selected private file, not .env.local: it
@@ -515,8 +490,8 @@ selected_private_case "the standard settings read the selected private file"
 if [ "$CASE_MATCH" = true ]; then ok "the standard settings read the selected private file"
 else bad "the standard settings read the selected private file" "$CASE_DIFF"; fi
 # The control drops the selected private file from the bypass reads alone.
-file_edit "$SKILL" scripts/lib/standard.sh 1 '^  raw="\$\(rg_standard_setting ' \
-  's/^  raw="\$(rg_standard_setting .*$/  raw="$(rg_setting "$1" "" "")" || return 1/'
+file_edit "$SKILL" scripts/lib/standard.sh 1 '^  raw="\$\(rg_setting ' \
+  's/^  raw="\$(rg_setting .*$/  raw="$(rg_setting "$1" "" "")" || return 1/'
 selected_private_case "control: the bypass reads drop the selected private file"
 if [ "$CASE_MATCH" = false ] && [ "$RC" -eq 1 ] &&
   grep -qx 'FAIL check=standard-bypass-actors value=3=Integration:5115517:pull_request\\,4=Integration:5115517:pull_request' <<<"$OUT"; then
@@ -563,8 +538,8 @@ $RAW"; fi
 OVERSEER='[{"actor_type": "Integration", "actor_id": 5115517, "bypass_mode": "pull_request"}]'
 bypass_row "the overseer app in pull-request mode on the queue and checks rulesets is admitted" full "$OVERSEER" 0 \
   'ok check=standard-bypass-actors value=2'
-bypass_row "the queue and checks bypass settings fall back to their legacy values" legacy-values "$OVERSEER" 0 \
-  'ok check=standard-bypass-actors value=2'
+bypass_row "explicitly empty private values override the declared bypass actors" empty-override "$OVERSEER" 1 \
+  'FAIL check=standard-bypass-actors value=3=Integration:5115517:pull_request\,4=Integration:5115517:pull_request'
 bypass_row "a consumer that admits no actor reads the same actors as departures" no-bypass "$OVERSEER" 1 \
   'FAIL check=standard-bypass-actors value=3=Integration:5115517:pull_request\,4=Integration:5115517:pull_request'
 bypass_row "the lanes app is admitted on the queue ruleset and a departure on the checks ruleset" full \
@@ -585,7 +560,6 @@ LAND='{"actor_type": "Integration", "actor_id": 5726115, "bypass_mode": "always"
 LAND_ROWS="$(cat <<ROWS
 the landing app is the one bypass of a pull-request-only ruleset~land~.[2].ruleset_id = 5~org-ruleset-5~[$LAND]~0~ok check=standard-bypass-actors value=1
 the landing app is the one bypass of a pull-request and workflows ruleset~land~.[2].ruleset_id = 5 | .[3].ruleset_id = 5~org-ruleset-5~[$LAND]~0~ok check=standard-bypass-actors value=1
-the legacy landing setting admits the same actor~legacy-values~.[2].ruleset_id = 5 | .[3].ruleset_id = 5~org-ruleset-5~[$LAND]~0~ok check=standard-bypass-actors value=1
 the landing app on a pull-request, workflows and deletion ruleset is a departure~land~.[0].ruleset_id = 5 | .[2].ruleset_id = 5 | .[3].ruleset_id = 5~org-ruleset-5~[$LAND]~1~FAIL check=standard-bypass-actors value=5=Integration:5726115:always
 the landing app is admitted on the queue and checks rulesets~land~.~ruleset-3 ruleset-4~[$LAND]~0~ok check=standard-bypass-actors value=2
 a second actor beside the landing app on a pull-request-only ruleset is a departure~land~.[2].ruleset_id = 5~org-ruleset-5~[$LAND, {"actor_type": "Integration", "actor_id": 5115517, "bypass_mode": "pull_request"}]~1~FAIL check=standard-bypass-actors value=5=Integration:5115517:pull_request
@@ -685,7 +659,7 @@ the repository unreadable~repository~~full~~review-gate-error=repository-read~
 an enabled report with no workflow identity~~~missing-workflow~~review-gate-error=settings-value~GITHUB_STANDARD_REVIEW_WORKFLOW_REPOSITORY_ID
 an invalid workflow identity~~~invalid-workflow~~review-gate-error=settings-value~GITHUB_STANDARD_REVIEW_WORKFLOW_REPOSITORY_ID
 an invalid opt-in~~~invalid-enabled~~review-gate-error=settings-value~GITHUB_STANDARD_PLATFORM_CHECKS
-an unreadable replacement cannot fall back~~~unread-replacement~~review-gate-error=settings-syntax~GITHUB_STANDARD_CONTEXTS
+an unreadable context list~~~unread-contexts~~review-gate-error=settings-syntax~GITHUB_STANDARD_CONTEXTS
 an unreadable settings source~~~unread-source~~review-gate-error=settings-symlink~
 a manifest without a gate context~~{"ci_context": "CI"}~full~~review-gate-error=standard-malformed~
 a manifest without a CI context~~{"gate_context": "Review gate"}~full~~review-gate-error=standard-malformed~

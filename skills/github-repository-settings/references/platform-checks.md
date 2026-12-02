@@ -49,7 +49,7 @@ A branch that requires the retired gate context fails the required-contexts row,
 | `REVIEW_GATE_STANDARD_CHECKS_BYPASS` | `GITHUB_STANDARD_CHECKS_BYPASS` |
 | `REVIEW_GATE_STANDARD_LAND_BYPASS` | `GITHUB_STANDARD_LAND_BYPASS` |
 
-A replacement key in any settings layer takes precedence, including when explicitly empty. The old script path warns and forwards. An explicit call to that path supplies the previous enablement and workflow repository defaults when those settings are absent. Setting the opt-in to `"false"` or `""` also disables the legacy path.
+Use the replacement keys with either script path. The old script path warns and forwards. An explicit call to that path supplies the previous enablement and workflow repository defaults when those settings are absent. Setting the opt-in to `"false"` or `""` also disables the legacy path.
 
 review-gate now requires github-repository-settings. In an installation containing only this package, this package owns review-file rendering even when it arrived as a dependency. When an installation retains bot-instructions and this package arrived only as a dependency, bot-instructions stays the owner until this package is set up. See the [repository effects principle](https://github.com/vanillagreencom/kendex/blob/main/docs/architecture/repo-effects.md) for linked worktrees and explicit installs.
 
@@ -70,4 +70,4 @@ Where this package arrives only as review-gate's dependency, a scripted `add --c
 
 In a linked worktree, or in a repository where neither package is set up, an `add` can commit before the setup prompt. The setup then rewrites the review files after that commit. Commit those changes after the setup.
 
-The old path and keys remain supported until 2.0. Remove the ignored keys `REVIEW_GATE_STANDARD_APP`, `REVIEW_GATE_STANDARD_ENVIRONMENT` and `REVIEW_GATE_STANDARD_SECRETS` without replacing them.
+The old path remains supported until 2.0. Remove the ignored keys `REVIEW_GATE_STANDARD_APP`, `REVIEW_GATE_STANDARD_ENVIRONMENT` and `REVIEW_GATE_STANDARD_SECRETS` without replacing them.
