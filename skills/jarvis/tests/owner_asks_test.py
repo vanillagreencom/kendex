@@ -1137,9 +1137,8 @@ class PublicOwnerAsks(MailWorld):
                     (remote / "kendex.settings.toml").write_text('[env]\nPYTHONPATH="./checkout-python"\n')
                 result, page = self.run_cli()
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                row, = page["rows"]
-                self.assertEqual((row["what"], row["link"]), ("Remote original", None))
                 self.assertFalse(executed.exists(), "checkout-code-executed")
+                self.assertEqual([(row["what"], row["link"]) for row in page["rows"]], [("Remote original", None)], result.stderr)
 
     # ssh HOST COMMAND, as watch.host_args spells it, with COMMAND parsed by
     # the host's login shell LOGIN_SHELL. fish's language docs, § Quotes: in
@@ -1860,29 +1859,45 @@ sys.exit(result.returncode)
         healthy_registry, slow_registry = self.root / "healthy-registry", self.root / "slow-registry"
         self.register(healthy_registry, moved)
         self.register(slow_registry, slow)
-        self.env.update(HEALTHY_REGISTRY=str(healthy_registry), SLOW_REGISTRY=str(slow_registry),
-                        SLOW_READ=str(self.root / "slow-read"), JARVIS_OWNER_ASK_BUDGET="9")
+        self.env.update(HEALTHY_REGISTRY=str(healthy_registry), SLOW_REGISTRY=str(slow_registry))
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="slow healthy"\n')
         self.ssh('#!' + BASH + '''
 case "$1:$2" in
-    "slow:kendex project list --json")
-        if mkdir "$SLOW_READ" 2>/dev/null; then exec sleep 30; fi
-        exec cat "$SLOW_REGISTRY"
-        ;;
-    "healthy:kendex project list --json")
-        until [ -d "$SLOW_READ" ]; do sleep 0.05; done
-        exec cat "$HEALTHY_REGISTRY"
-        ;;
-    "healthy:bash -s") sleep 2.5 ;;
+    "slow:kendex project list --json") exec cat "$SLOW_REGISTRY" ;;
+    "healthy:kendex project list --json") exec cat "$HEALTHY_REGISTRY" ;;
 esac
 exec "$BASH" -c "$2"
 ''')
         replies = [self.queue_notice_reply(notice, index) for index, notice in enumerate((moved_notice, direct_notice, slow_notice), start=2)]
-        result, deliveries = self.run_cli("deliver")
-        self.assertEqual((result.returncode, deliveries["delivered"], [row["id"] for row in deliveries["undelivered"]]),
-                         (1, replies[:2], [slow_notice]), result.stderr)
+        slow_started, moved_acknowledged = threading.Event(), threading.Event()
+        completed_after_ack = []
+        registry, mailbox = owner_asks.watch.destination_projects, owner_asks.Sources.mailbox
+
+        def gated_registry(target, timeout):
+            if target.key == "ssh:healthy":
+                self.assertTrue(slow_started.wait(timeout), "the unrelated direct read must start first")
+            if target.key == "ssh:slow" and not slow_started.is_set():
+                # The strict lookup can reread this destination while its
+                # first, direct read waits for the real home receipt.
+                slow_started.set()
+                completed_after_ack.append(moved_acknowledged.wait(timeout))
+                raise owner_asks.watch.Failure("project-list", "exit", 96, "The unrelated direct read was held.")
+            return registry(target, timeout)
+
+        def observe_receipt(sources, target, root, verb, args=(), **options):
+            result = mailbox(sources, target, root, verb, args, **options)
+            if target.key == "local" and root == str(self.home) and verb == "present" and args == ["--id", replies[0], "--owner-delivered"]:
+                moved_acknowledged.set()
+            return result
+
+        with patch.object(owner_asks.watch, "destination_projects", gated_registry), patch.object(owner_asks.Sources, "mailbox", observe_receipt):
+            code, deliveries, diagnostics = self.observe_delivery()
+        self.assertEqual(completed_after_ack, [True], diagnostics)
+        self.assertEqual((code, deliveries["delivered"], [row["id"] for row in deliveries["undelivered"]]),
+                         (1, replies[:2], [slow_notice]), diagnostics)
         self.assertEqual([(row["re"], row["delivery_id"]) for row in self.box(moved, "to-lane") if row["kind"] == "answer"],
                          [(first, "C123:1.000002"), (second, "C123:1.000003")])
+        self.assertEqual([row["re"] for row in self.box(self.home, "to-lane") if row["kind"] == "owner-delivered"], replies[:2])
 
     def test_stalled_write_leaves_another_destination_to_send_and_acknowledge(self):
         local, ask, local_notice = self.owner_presentation(stable=True)
