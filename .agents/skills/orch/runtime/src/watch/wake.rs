@@ -1720,7 +1720,10 @@ impl Wake {
         let running = if harness == Some(Harness::Copilot) {
             let guide = claim::single_pass_recipe_path(&self.settings.roots.project);
             let body = claim::single_pass_recipe(&guide)?;
-            follow.running_single_pass(&body)
+            follow.running_single_pass(&body).map(|pass| match pass {
+                claim::SinglePass::Running(start) => Some(start),
+                claim::SinglePass::Unarmed(_) => None,
+            })
         } else {
             follow.pattern.as_ref().map_or(Ok(None), claim::running)
         }

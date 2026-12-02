@@ -579,6 +579,40 @@ pub(crate) struct Follow {
     log: PathBuf,
 }
 
+pub(crate) enum SinglePass {
+    Running(u64),
+    Unarmed(SinglePassMiss),
+}
+
+// Order follows the match checks. When no pass matches, report the process
+// that got furthest through them, irrespective of process table order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SinglePassMiss {
+    NoWaiterPattern,
+    NoWaiterArgv,
+    ScriptPath,
+    Shell,
+    Cursor,
+    LogIdentity,
+    ScriptUnreadable,
+    RecipeMismatch,
+}
+
+impl SinglePassMiss {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::NoWaiterPattern => "no-waiter-pattern",
+            Self::NoWaiterArgv => "no-waiter-argv",
+            Self::ScriptPath => "script-path",
+            Self::Shell => "shell",
+            Self::Cursor => "cursor",
+            Self::LogIdentity => "log-identity",
+            Self::ScriptUnreadable => "script-unreadable",
+            Self::RecipeMismatch => "recipe-mismatch",
+        }
+    }
+}
+
 impl Follow {
     pub(crate) fn linked_start(&self) -> String {
         linked_start(&self.log)
@@ -589,11 +623,25 @@ impl Follow {
     pub(crate) fn running_single_pass(
         &self,
         body: &str,
-    ) -> std::result::Result<Option<u64>, String> {
+    ) -> std::result::Result<SinglePass, String> {
         let Some(pattern) = &self.pattern else {
-            return Ok(None);
+            return Ok(SinglePass::Unarmed(SinglePassMiss::NoWaiterPattern));
         };
-        running_matching(|line| single_pass_start(pattern, &self.log, body, line))
+        let mut best_miss = SinglePassMiss::NoWaiterArgv;
+        let running =
+            running_matching(
+                |line| match single_pass_start(pattern, &self.log, body, line) {
+                    Ok(start) => Some(start),
+                    Err(miss) => {
+                        best_miss = best_miss.max(miss);
+                        None
+                    }
+                },
+            )?;
+        Ok(match running {
+            Some(start) => SinglePass::Running(start),
+            None => SinglePass::Unarmed(best_miss),
+        })
     }
 }
 
@@ -631,42 +679,58 @@ pub(crate) fn single_pass_recipe(path: &Path) -> agent_runtime::Result<String> {
         })
 }
 
-fn single_pass_start(pattern: &Regex, claimed_log: &Path, body: &str, line: &str) -> Option<u64> {
-    let (shell, args) = line.split_once(' ')?;
-    if Path::new(shell).file_name()?.to_str()? != "sh" {
-        return None;
-    }
+fn single_pass_start(
+    pattern: &Regex,
+    claimed_log: &Path,
+    body: &str,
+    line: &str,
+) -> std::result::Result<u64, SinglePassMiss> {
+    use SinglePassMiss::*;
+
+    let (shell, args) = line.split_once(' ').ok_or(NoWaiterArgv)?;
     let log = pattern
-        .find(args)?
-        .as_str()
-        .strip_prefix("follow.sh ")?
+        .find(args)
+        .and_then(|matched| matched.as_str().strip_prefix("follow.sh "))
+        .ok_or(NoWaiterArgv)?
         .trim_end();
     let script = Path::new(log).with_file_name("follow.sh");
+    let script_arg = script.to_str().ok_or(ScriptPath)?;
+    let args = args
+        .strip_prefix(script_arg)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .ok_or(ScriptPath)?;
+    if Path::new(shell).file_name().and_then(|name| name.to_str()) != Some("sh") {
+        return Err(Shell);
+    }
     let cursor = args
-        .strip_prefix(script.to_str()?)?
-        .strip_prefix(' ')?
-        .strip_prefix(log)?
-        .strip_prefix(' ')?
-        .parse::<u64>()
-        .ok()
-        .filter(|n| *n > 0)?;
+        .strip_prefix(log)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .and_then(|word| word.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .ok_or(Cursor)?;
     if !same_file(Path::new(log), claimed_log) {
-        return None;
+        return Err(LogIdentity);
     }
     // The optional final newline is the only permitted difference from the
     // published script. Read one extra byte to detect longer replacements.
     let limit = body.len() as u64 + 2;
-    let meta = std::fs::metadata(&script).ok()?;
-    if !meta.is_file() || meta.len() >= limit {
-        return None;
+    let meta = std::fs::metadata(&script).map_err(|_| ScriptUnreadable)?;
+    if !meta.is_file() {
+        return Err(ScriptUnreadable);
     }
-    let mut actual = String::new();
+    if meta.len() >= limit {
+        return Err(RecipeMismatch);
+    }
+    let mut actual = Vec::new();
     std::fs::File::open(&script)
-        .ok()?
+        .map_err(|_| ScriptUnreadable)?
         .take(limit)
-        .read_to_string(&mut actual)
-        .ok()?;
-    (actual.strip_suffix('\n').unwrap_or(&actual) == body).then_some(cursor)
+        .read_to_end(&mut actual)
+        .map_err(|_| ScriptUnreadable)?;
+    if actual.strip_suffix(b"\n").unwrap_or(&actual) != body.as_bytes() {
+        return Err(RecipeMismatch);
+    }
+    Ok(cursor)
 }
 
 /// The waiter of a live claim working in `cwd`: `follow.sh` on the
@@ -735,7 +799,7 @@ pub(crate) fn running(pattern: &Regex) -> std::result::Result<Option<u64>, Strin
 }
 
 fn running_matching(
-    start: impl Fn(&str) -> Option<u64>,
+    mut start: impl FnMut(&str) -> Option<u64>,
 ) -> std::result::Result<Option<u64>, String> {
     let own = std::process::id();
     let lines = process::command_lines().map_err(|e| e.cause.to_owned())?;
