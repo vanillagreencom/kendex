@@ -311,8 +311,8 @@ class Session:
                 raise Refusal("record-unreadable")
 
     def reach(self, socket):
-        return ["--record", self.fleet(), "--mail-program", LANE_MAIL, "--mail-root", self.home,
-                "--notice-to", "overseer", "--socket", socket]
+        return ["--record", self.fleet(), "--mail-program", LANE_MAIL, "--notice-to", "overseer",
+                "--mail-root", self.home, "--socket", socket]
 
     def read(self):
         try:
