@@ -59,6 +59,29 @@ chmod 755 "$TMP_ROOT/bin/gh"
 
 # shellcheck source=../../agent-runtime/scripts/lib/key.sh
 . "$SKILLS/agent-runtime/scripts/lib/key.sh"
+case "${1:-}" in
+  '' | --fetch-preconditions-only)
+    artifact="agent-runtime-$(printf '%064d' 0)"
+    for precondition in gh jq unzip timeout platform; do
+      precondition_path="$TMP_ROOT/precondition-$precondition"
+      mkdir -p "$precondition_path"
+      for tool in gh jq unzip timeout uname; do
+        [ "$tool" != "$precondition" ] || continue
+        [ "$precondition:$tool" != platform:uname ] || continue
+        ln -s "$TMP_ROOT/bin/$tool" "$precondition_path/$tool"
+      done
+      cause="tool-missing tool=$precondition"
+      if [ "$precondition" = platform ]; then
+        printf '%s\n' '#!/bin/sh' 'printf "%s\n" "Linux aarch64"' >"$precondition_path/uname"
+        chmod 755 "$precondition_path/uname"
+        cause='platform-unsupported platform=Linux aarch64'
+      fi
+      rc=0
+      detail="$(PATH="$precondition_path" agent_runtime_fetch "$TMP_ROOT/precondition-cache/bin/$artifact" 2>&1)" || rc=$?
+      assert_eq "$rc|$detail" "1|agent-runtime-fetch: fetch-unavailable cause=$cause artifact=$artifact" "fetch reports $precondition before returning"
+    done
+    ;;
+esac
 for package in agent-runtime orch; do
   name="${package%-runtime}-runtime"
   wrapper="$SKILLS/$package/scripts/$name"

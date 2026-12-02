@@ -67,16 +67,21 @@ agent_runtime_place_binary() { # STAGED BINARY
 # The publisher in skill-tests.yml builds on Linux x86_64. Its executable
 # can still require libraries the host lacks, so probe it before placement.
 agent_runtime_fetch() ( # BINARY
-  local binary="$1" name="${1##*/}" tool scratch candidates artifact run record expected actual status
+  local binary="$1" name="${1##*/}" tool platform scratch candidates artifact run record expected actual status
   local run_cause="" unread_run=""
   local api="repos/vanillagreencom/kendex/actions"
-  for tool in gh jq unzip timeout; do command -v "$tool" >/dev/null 2>&1 || return 1; done
-  [ "$(uname -sm)" = 'Linux x86_64' ] || return 1
   # Jarvis matches keyed runtime refusals by prefix. Fetch notices use their own.
   unavailable() {
     printf '%s-fetch: fetch-unavailable cause=%s artifact=%s%s\n' "${name%-*}" "$1" "$name" "${2:+ run=$2}" >&2
     return 1
   }
+  for tool in gh jq unzip timeout; do
+    command -v "$tool" >/dev/null 2>&1 || { unavailable "tool-missing tool=$tool"; return 1; }
+  done
+  if ! platform="$(uname -sm)" || [ "$platform" != 'Linux x86_64' ]; then
+    unavailable "platform-unsupported platform=$platform"
+    return 1
+  fi
   mkdir -p -- "${binary%/*}" || { unavailable cache-unwritable; return 1; }
   scratch="$(mktemp -d -- "${binary%/*}/.fetch.XXXXXXXX")" || { unavailable cache-unwritable; return 1; }
   trap 'rm -rf -- "${scratch:?}"' EXIT
