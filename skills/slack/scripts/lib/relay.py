@@ -208,8 +208,7 @@ REPLY_CHARS = 4000
 # (https://docs.slack.dev/reference/block-kit/blocks/section-block).
 HOME_BLOCKS = 100
 SECTION_CHARS = 3000
-# The stdout contract of jarvis-session owner-asks render. Other configured
-# commands keep their ordinary text replies.
+# Jarvis uses this stdout header for successful renders and legacy cause-only responses.
 OWNER_ASKS_HEADER = "kendex-owner-asks-v1\n"
 # A trigger_id keys /report's delivery. Slack documents no stability across
 # a redelivery; one with whitespace or none at all is no key.
@@ -408,6 +407,10 @@ def owner_ask_line(row: Dict, label: str) -> str:
     return f"• {escape(row['question'])}{preview}\n  " + " · ".join(details)
 
 
+def owner_ask_unavailable(cause: str, limit: int) -> List[str]:
+    return [bounded(f"Owner asks unavailable. {escape(cause)}", limit)]
+
+
 def owner_ask_sections(output: str, limit: int, block_limit: int, hint: str = "") -> Optional[List[str]]:
     """Fit complete rows and count every row missing from the canonical views."""
     if not output.startswith(OWNER_ASKS_HEADER):
@@ -415,7 +418,8 @@ def owner_ask_sections(output: str, limit: int, block_limit: int, hint: str = ""
     try:
         document = json.loads(output[len(OWNER_ASKS_HEADER):])
         if "cause" in document:
-            return [bounded(f"Owner asks unavailable. {escape(document['cause'])}", limit)]
+            # A relay can still be paired with an older Jarvis during a refresh.
+            return owner_ask_unavailable(document["cause"], limit)
         revision = document["revision"]
         if not re.fullmatch(r"[0-9a-f]{64}", revision):
             raise ValueError("revision")
@@ -460,12 +464,31 @@ def owner_ask_sections(output: str, limit: int, block_limit: int, hint: str = ""
 
 
 def checked_owner_ask_sections(output: str, name: str, setting: str, limit: int,
-                               block_limit: int, hint: str = "") -> Optional[List[str]]:
-    sections = owner_ask_sections(output, limit, block_limit, hint)
+                               block_limit: int, hint: str = "", *, failed: bool = False) -> Optional[List[str]]:
+    if failed:
+        if not output:
+            return None
+        try:
+            document = json.loads(output)
+        except (ValueError, RecursionError):
+            return None
+        if (not isinstance(document, dict) or type(document.get("v")) is not int
+                or document["v"] != 1 or document.get("kind") != "unavailable"):
+            return None
+        cause = document.get("cause")
+        if not isinstance(cause, str) or not cause:
+            return None
+        sections = owner_ask_unavailable(cause, limit)
+    else:
+        sections = owner_ask_sections(output, limit, block_limit, hint)
     if sections is not None:
         # JSON decoding can change what the command capture's secret check sees.
         try:
+            if failed:
+                secret_check(output.encode(), f"command={setting}")
             secret_check("\n".join(sections).encode(), f"command={setting}")
+        except UnicodeEncodeError:
+            return None
         except Refusal as refusal:
             print_refusal(refusal)
             return [withheld(name, refusal.key)]
@@ -2346,8 +2369,9 @@ class Relay:
 
     def command_output(self, setting: str, argv: Tuple[str, ...]) -> Tuple[str, str, str]:
         """A configured command's stdout, output-limit annotation and failure
-        cause. A failure returns no stdout. The cause is `start`, `timeout`, `exit-N` or `empty`,
-        printed as `command-failed`, or the refusal key of the secret-value
+        cause. Only the owner-ask renderer receives candidate failure stdout.
+        The cause is `start`, `timeout`, `exit-N` or `empty`, printed as
+        `command-failed`, or the refusal key of the secret-value
         check, printed as that refusal. No payload field reaches its argv,
         environment or stdin. It runs in the directory the relay started
         in, with the caller's own environment, which holds no setting the
@@ -2390,6 +2414,11 @@ class Relay:
             cause = "empty"
         if cause:
             print(keyed("command-failed", f"{setting} cause={cause}{setup}"), file=sys.stderr, flush=True)
+            # The owner views accept a versioned unavailable response on exit 1.
+            # The renderer validates and screens the complete capture before display.
+            if (cause == "exit-1" and setting in ("SLACK_ASKS_COMMAND", "SLACK_HOME_COMMAND")
+                    and not result.stdout_cut):
+                return out, annotation, cause
             return "", annotation, cause
         try:
             secret_check(out.encode(), f"command={setting}", complete=not result.stdout_cut)
@@ -2405,12 +2434,13 @@ class Relay:
         if not argv:
             return f"{name} is not enabled on this relay; {setting} turns it on."
         text, annotation, cause = self.command_output(setting, argv)
-        if cause:
-            return annotation + withheld(name, cause)
         if name == "/asks":
-            rendered = checked_owner_ask_sections(text, name, setting, REPLY_CHARS, 1, " Open App Home for more.")
+            rendered = checked_owner_ask_sections(text, name, setting, REPLY_CHARS, 1, " Open App Home for more.",
+                                                  failed=bool(cause))
             if rendered is not None:
                 return rendered[0]
+        if cause:
+            return annotation + withheld(name, cause)
         return bounded(annotation + text, REPLY_CHARS)
 
     def report(self, payload: Dict) -> str:
@@ -2443,9 +2473,9 @@ class Relay:
         try:
             if user not in self.owner_ids():
                 return
-            text, annotation, cause = self.command_output("SLACK_HOME_COMMAND", self.settings.home_command)
             setting = "SLACK_HOME_COMMAND"
-            rendered = checked_owner_ask_sections(text, setting, setting, SECTION_CHARS, HOME_BLOCKS)
+            text, annotation, cause = self.command_output(setting, self.settings.home_command)
+            rendered = checked_owner_ask_sections(text, setting, setting, SECTION_CHARS, HOME_BLOCKS, failed=bool(cause))
             blocks = slack_sections(rendered) if rendered is not None else home_blocks(
                 annotation + (withheld("SLACK_HOME_COMMAND", cause) if cause else text))
             # views.publish takes `view` as a JSON-encoded string

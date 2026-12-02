@@ -133,7 +133,7 @@ The Socket Mode relay handles these optional commands and App Home for `SLACK_OW
 - `/report` requests a report from the overseer at `SLACK_REPORT_ROOT`, which must be one of the served checkouts. Its reply names the checkout and request id. With no recorded overseer, it writes nothing.
 - Home shows `SLACK_HOME_COMMAND` output when an owner opens the tab. It does not refresh on a timer. A failed command shows its cause instead of its output. Home that Slack has not enabled stays off until a restart.
 
-Only configured command lines run. Failed commands show their cause without their output; unknown commands do not run. A command lost after acknowledgement is not recovered: type it again. [Slash command limits](schemas/journal.md#slash-command-limits) gives duplicate and output limits; `slack --help` gives bounds and diagnostics.
+Only configured command lines run. Failed commands show the relay's diagnostic by default. A command lost after acknowledgement is not recovered: type it again. [Slash command limits](schemas/journal.md#slash-command-limits) gives duplicate and output limits; `slack --help` gives bounds and diagnostics.
 
 To enable them on an app:
 
@@ -153,7 +153,9 @@ To show Jarvis's owner asks in Socket Mode, set `SLACK_ASKS_COMMAND` and `SLACK_
 /path/to/.agents/skills/jarvis/scripts/jarvis-session owner-asks render --home /path/to/jarvis-home
 ```
 
-Both views show the active and set-aside counts, reading time, and conversation links with status for the requested reply. A partial reading shows unread destinations and their causes beside the available questions. If the command returns only a cause, both views display it. Each view counts whole rows it had to omit. A cut in `/asks` points to App Home, which can show more rows.
+Both views show the active and set-aside counts, reading time, and conversation links with status for the requested reply. A partial reading shows unread destinations and their causes beside the available questions. Each view counts whole rows it had to omit. A cut in `/asks` points to App Home, which can show more rows.
+
+On exit status 1, both views accept a complete JSON response with `v: 1`, `kind: "unavailable"` and a string `cause`. The relay screens the captured output and the rendered cause for secrets before displaying the cause. The relay also accepts the framed cause returned by older Jarvis installs.
 
 ## Credential boundary
 
