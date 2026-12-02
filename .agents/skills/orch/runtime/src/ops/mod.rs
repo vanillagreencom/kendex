@@ -443,6 +443,16 @@ fn apply_request(
     transition_item: impl Fn(&mut Document) -> Result<Report>,
 ) -> Result<Applied> {
     let kind = target_kind(path, request)?;
+    if let Request::RequestTransfer(r) = request {
+        let report = controller::commit_transfer(path, r, env, locking, between, |doc| {
+            state::queue_read(path, doc)?;
+            Ok::<(), Error>(())
+        })?;
+        return Ok(Applied {
+            kind,
+            report: Report::RequestTransfer(Box::new(report)),
+        });
+    }
     let transition = || -> Result<Applied> {
         let report = journal::commit(path, locking, between, |doc| match kind {
             Kind::Item => transition_item(doc),
@@ -800,9 +810,7 @@ pub fn fleet_transition(
         Request::ReleaseLane(r) => Ok(Report::ReleaseLane(Box::new(lane::release_lane(
             path, doc, r,
         )?))),
-        Request::RequestTransfer(r) => Ok(Report::RequestTransfer(Box::new(
-            controller::request_transfer(path, doc, r, env)?,
-        ))),
+        Request::RequestTransfer(_) => Err(Error::OpNotTransition { op: request.name() }),
         Request::StartController(r) => Ok(Report::StartController(Box::new(
             controller::start_controller(path, doc, r, env)?,
         ))),

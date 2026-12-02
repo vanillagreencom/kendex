@@ -1260,7 +1260,11 @@ fn continue_overseer(
     let successor = (may_move
         && stop::action(Kind::Provider, age, Session::Overseer, ground(true))
             == Action::MoveProvider)
-        .then(|| provider_successor(record, harness, pass, out))
+        .then(|| {
+            let effective = permission_for_replacement(record, out)?;
+            let successor = provider_successor(&effective, harness, pass, out)?;
+            Some((successor, effective))
+        })
         .flatten();
     match stop::action(
         Kind::Provider,
@@ -1270,7 +1274,8 @@ fn continue_overseer(
     ) {
         Action::Resume => resume(out),
         Action::MoveProvider => {
-            let (Some(successor), Some(spent)) = (successor, record.account.clone()) else {
+            let (Some((successor, effective)), Some(spent)) = (successor, record.account.clone())
+            else {
                 unreachable!("a provider move is asked only on a successor the walk chose")
             };
             let (transfer_cause, exclude_account) = if harness == Harness::Pi
@@ -1286,7 +1291,7 @@ fn continue_overseer(
                 (TransferCause::Walled, Some(spent))
             };
             let asked = RequestTransfer {
-                expected: record.expected(),
+                expected: effective.expected(),
                 successor,
                 brief_file: None,
                 session: None,
@@ -1596,8 +1601,24 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     };
     let working = pending && turn();
     let returned = announced && turn();
+    let announced_reserve = matches!(
+        pass.baseline.get("overseer-walled", &key),
+        Some("reserve:announced" | "reserve:pending")
+    );
+    // Once a wall is announced, replacement would be the next account
+    // judgement. A screen-only wall can reach this branch as well as a row.
+    let wall_permission = (pass.succession == Succession::On
+        && ((announced && !returned) || (pending && !working) || announced_reserve))
+        .then(|| record.clone().effective_in_checkout());
+    let unread_wall = wall_permission.as_ref().is_some_and(Result::is_err);
     let mut verdict = match &reads {
         Some(_) if working => Verdict::Live,
+        Some(reads) if unread_wall => judge(
+            &record,
+            reads,
+            pane.as_ref().map(|pane| &pane.state),
+            &mut || None,
+        ),
         Some(reads) => judge(
             &record,
             reads,
@@ -1608,9 +1629,17 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             source: Source::Pane,
         },
     };
+    if verdict == Verdict::Live
+        && announced_reserve
+        && let Some(Err(error)) = wall_permission
+    {
+        successor_unread(&keyed(&error.into()), out);
+        return judged(verdict, Some(key));
+    }
     let mut reserve = false;
     if verdict == Verdict::Live
         && !working
+        && !unread_wall
         && let Some(m) = marks()
         && m.key == MarkKey::Reached(MarkKind::Headroom)
         && m.value == "0"
@@ -1781,13 +1810,24 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             OverseerCase::Dead => record.held_successor().is_some(),
             OverseerCase::Walled | OverseerCase::Reserve => true,
         };
+    let selection = matches!(prior.as_str(), "announced" | PENDING)
+        .then(|| wall_permission.unwrap_or_else(|| record.clone().effective_in_checkout()));
     if case == OverseerCase::Dead
         && matches!(
             prior.as_str(),
             "reported" | "requested" | "announced" | PENDING
         )
     {
-        let text = dead_alert_text(&record, source, passes_needed, plan_relaunch);
+        let permission_unread = selection
+            .as_ref()
+            .and_then(|reading| reading.as_ref().err());
+        let text = dead_alert_text(
+            &record,
+            source,
+            passes_needed,
+            plan_relaunch,
+            permission_unread,
+        );
         dead_turn(&record, &key, &text, pass, out);
     }
     match prior.as_str() {
@@ -1797,6 +1837,13 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             return judged(verdict, Some(key));
         }
         "announced" | PENDING => {
+            let effective = match selection.expect("a replacement reads its permission") {
+                Ok(effective) => effective,
+                Err(error) => {
+                    successor_unread(&keyed(&error.into()), out);
+                    return judged(verdict, Some(key));
+                }
+            };
             // Only an announced episode's reading is the wall's own: the
             // pass that announces it starts the episode's rows afresh. A
             // failed turn the session's own record holds stays walled
@@ -1818,7 +1865,7 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
                 )),
                 _ => OwnRoom::Never,
             };
-            transfer(&record, case, &verdict, &key, own, pass, out);
+            transfer(&effective, case, &verdict, &key, own, pass, out);
             return judged(verdict, Some(key));
         }
         _ => {}
@@ -2038,14 +2085,22 @@ fn alert_once(alert: &Alert, key: &str, text: &str, pass: &Pass, out: &mut Produ
 
 /// The owner's alert for a death: which session ended, what read it, and
 /// whether anything replaces it.
-fn dead_alert_text(record: &Record, source: Source, passes: u32, recovery: bool) -> String {
+fn dead_alert_text(
+    record: &Record,
+    source: Source,
+    passes: u32,
+    recovery: bool,
+    permission_unread: Option<&agent_runtime::Error>,
+) -> String {
     let generation = record
         .generation
         .map_or_else(|| "unrecorded".to_owned(), |g| g.to_string());
-    let next = if recovery {
-        "The watch requests its recovery; a failed recovery is said as overseer-relaunch-failed on the watch log."
+    let next = if let Some(error) = permission_unread {
+        format!("The watch is waiting for permission evidence. {error}.")
+    } else if recovery {
+        "The watch requests its recovery; a failed recovery is said as overseer-relaunch-failed on the watch log.".to_owned()
     } else {
-        "Nothing replaces it: start a new overseer as the orch skill's workflows/oversee.md says under Controller start and adoption."
+        "Nothing replaces it: start a new overseer as the orch skill's workflows/oversee.md says under Controller start and adoption.".to_owned()
     };
     format!(
         "overseer-dead: the overseer in pane {} (window {}, generation {generation}) has ended, read source={} on passes={passes}. {next} The remedy is under overseer-dead in the orch skill's references/overseer-session-events.md.\n",
@@ -2343,6 +2398,16 @@ const WALL_RESET_ROW: &str = "overseer-wall-reset";
 
 /// The prefix a case's row words carry: a reserve attempt's are kept apart
 /// from a real failure's recovery.
+fn permission_for_replacement(record: &Record, out: &mut Produced) -> Option<Record> {
+    match record.clone().effective_in_checkout() {
+        Ok(effective) => Some(effective),
+        Err(error) => {
+            successor_unread(&keyed(&error.into()), out);
+            None
+        }
+    }
+}
+
 fn case_prefix(case: OverseerCase) -> &'static str {
     match case {
         OverseerCase::Reserve => "reserve:",
@@ -2380,19 +2445,25 @@ fn transfer(
         OverseerCase::Walled | OverseerCase::Reserve => "overseer-walled",
     };
     let prefix = case_prefix(case);
-    let (cause, exclude_account, successor) = match case {
+    let (cause, exclude_account, successor, tell) = match case {
         OverseerCase::Dead => {
             let Some(successor) = dead_recovery(record, key, pass, out) else {
                 return;
             };
-            (TransferCause::Dead, None, successor)
+            (TransferCause::Dead, None, successor, None)
         }
         OverseerCase::Walled | OverseerCase::Reserve => {
-            let Some(successor) = walled_recovery(record, case, verdict, key, own, pass, out)
+            let Some((successor, tell)) =
+                walled_recovery(record, case, verdict, key, own, pass, out)
             else {
                 return;
             };
-            (TransferCause::Walled, record.account.clone(), successor)
+            (
+                TransferCause::Walled,
+                record.account.clone(),
+                successor,
+                tell,
+            )
         }
     };
     let death = match case {
@@ -2401,6 +2472,18 @@ fn transfer(
         .then_some(DeathCause::MemoryCap),
         OverseerCase::Walled | OverseerCase::Reserve => None,
     };
+    let notice_text = tell.map(|_| {
+        let Verdict::Walled { text, .. } = verdict else {
+            unreachable!("only a wall's stop action asks for a move notice");
+        };
+        let to = successor.account.as_deref().unwrap_or("unrecorded");
+        let account = record.account.as_deref().unwrap_or("unrecorded");
+        format!(
+            "overseer-auth-wall: the overseer in pane {} can no longer sign in on account {account} ({}). The watch moves it to account {to}. Sign in again on {account}; the remedy is under overseer-walled in the orch skill's references/overseer-session-events.md.\n",
+            record.pane,
+            text.lines().next().unwrap_or_default().trim(),
+        )
+    });
     let asked = RequestTransfer {
         expected: record.expected(),
         successor,
@@ -2412,7 +2495,11 @@ fn transfer(
         recovery: None,
         death,
     };
-    request(row, key, prefix, asked, pass, out);
+    if request(row, key, prefix, asked, pass, out).is_some()
+        && let Some(text) = notice_text
+    {
+        notice(record, key, AUTH_STATE, &text, pass, out);
+    }
 }
 
 /// A walled or reserve case's successor from the walk that leaves its
@@ -2426,7 +2513,7 @@ fn walled_recovery(
     own: OwnRoom,
     pass: &Pass,
     out: &mut Produced,
-) -> Option<Pending> {
+) -> Option<(Pending, Option<stop::Owner>)> {
     let (row, prefix) = ("overseer-walled", case_prefix(case));
     let caller = Caller::of(record);
     let found = match record
@@ -2445,29 +2532,16 @@ fn walled_recovery(
         Found::None(cause) => (None, Some(cause), None),
         Found::Unread(line) => (None, None, Some(line)),
     };
-    if let (OverseerCase::Walled, Verdict::Walled { kind, text, .. }) = (case, verdict) {
+    if let (OverseerCase::Walled, Verdict::Walled { kind, .. }) = (case, verdict) {
         let ground = stop::Ground {
             own_room: false,
             room: successor.is_some(),
             reset: matches!(own, OwnRoom::Lifts(Some(_))),
             resets: &[],
         };
-        let account = record.account.as_deref().unwrap_or("unrecorded");
         // A wall's step does not turn on its age.
         match stop::action(Kind::from(*kind), Duration::ZERO, Session::Overseer, ground) {
-            Action::MoveAccount { tell: None } => {}
-            Action::MoveAccount { tell: Some(_) } => {
-                let to = successor
-                    .as_ref()
-                    .and_then(|pending| pending.account.as_deref())
-                    .unwrap_or("unrecorded");
-                let text = format!(
-                    "overseer-auth-wall: the overseer in pane {} can no longer sign in on account {account} ({}). The watch moves it to account {to}. Sign in again on {account}; the remedy is under overseer-walled in the orch skill's references/overseer-session-events.md.\n",
-                    record.pane,
-                    text.lines().next().unwrap_or_default().trim(),
-                );
-                notice(record, key, AUTH_STATE, &text, pass, out);
-            }
+            Action::MoveAccount { tell } => return successor.map(|successor| (successor, tell)),
             // Waiting for the reset is no step of its own: the pending case
             // is walked on each pass and resumed once its account reads
             // room, so a reset only changes what the owner is told.
@@ -2495,7 +2569,7 @@ fn walled_recovery(
     if successor.is_none() {
         out.changes.push(set(row, key, format!("{prefix}reported")));
     }
-    successor
+    successor.map(|successor| (successor, None))
 }
 
 /// A dead controller's successor ([`dead_successor`]), or `None` where

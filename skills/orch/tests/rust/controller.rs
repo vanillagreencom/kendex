@@ -90,16 +90,27 @@ fn request_for(record: &Value, cwd: &Path, cause: &str) -> Value {
             "launch_line": record["launch_line"],
             "cwd": record["cwd"],
             "pending": pending(cwd),
+            "predecessor": transfer_predecessor(record),
         },
         "successor": pending(cwd),
     })
 }
 
-fn plant(runner: &Runner, record: Value) {
+fn plant(runner: &Runner, record: Value) -> Value {
     let mut fleet = runner.fleet();
     fleet["controller"] = record;
     fleet["controller"]["pending"] = pending(runner.state_dir());
+    if fleet["controller"]["harness"] == "claude"
+        && fleet["controller"].get("harness_pid").is_some()
+    {
+        plant_permission(
+            &mut fleet["controller"],
+            runner.state_dir(),
+            "bypassPermissions",
+        );
+    }
     runner.write_fleet(&fleet);
+    fleet["controller"].clone()
 }
 
 fn wait_until(what: &str, bound: Duration, f: impl Fn() -> bool) {
@@ -173,7 +184,7 @@ fn a_self_succession_from_the_predecessors_own_pane_completes() {
     let pid = server.pane_pid(&pane);
     let start = start_of(pid);
     let record = record_on(&server, runner.state_dir(), &pane, Some((pid, &start)));
-    plant(&runner, record.clone());
+    let record = plant(&runner, record);
     let brief = runner.state_dir().join("handoff.md");
     std::fs::write(&brief, "HANDOFF\n").unwrap();
     let mut request = request_for(&record, runner.state_dir(), "live");
@@ -382,15 +393,120 @@ fn a_repeated_request_reads_the_job_as_owner_live_and_a_lost_brief_keeps_the_run
     );
 }
 
+fn observed_claude(work: &Path, original: &Path, mode: Option<&str>) -> std::path::PathBuf {
+    observed_claude_session(work, original, mode, None)
+}
+
+fn observed_claude_session(
+    work: &Path,
+    original: &Path,
+    mode: Option<&str>,
+    reported_session: Option<&str>,
+) -> std::path::PathBuf {
+    let hooks = work.join(".claude/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let stub = work.join("claude");
+    if original == stub {
+        return stub;
+    }
+    write_executable(
+        &stub,
+        format!(
+            r#"#!/bin/bash
+if [ "${{1:-}}" = --version ]; then exec '{}' --version; fi
+session=by-hand
+start=startup
+for word in "$@"; do
+    if [ "$session" = next ]; then session="$word"; break; fi
+    case "$word" in
+        --session-id) session=next;;
+        --resume) session=next; start=resume;;
+    esac
+done
+event() {{
+    state="$PWD"
+    if [ -f "$PWD/.permission-fleet" ]; then state=$(<"$PWD/.permission-fleet"); fi
+    printf '{{"hook_event_name":"%s","session_id":"%s","cwd":"%s"%s}}' "$1" "$session" "$PWD" "$2" |
+        CLAUDE_PROJECT_DIR="$PWD" ORCH_STATE_DIR="$state" '{}' --no-private-env turn-end --hook-dir '{}' "${{@:3}}" 2>>"$PWD/hook.err"
+}}
+event SessionStart ",\"source\":\"$start\"" row SessionStart
+permission_session=$session
+mode='{}'
+mode_session='{}'
+if [ -n "$mode" ]; then
+    session="${{mode_session:-$session}}" event Stop ",\"agent_type\":\"controller\",\"permission_mode\":\"$mode\"" stop
+fi
+# Keep the fixture's normal brief and answer. Its next input can simulate
+# /resume in Claude's same process before the person runs register again.
+read() {{
+    builtin read "$@" || return
+    if [ "$line" = compact ]; then
+        event SessionStart ',"source":"compact"' row SessionStart
+        touch "$PWD/compacted"
+    elif [ "$line" = resume ]; then
+        event SessionEnd ',"reason":"resume"' row SessionEnd
+        session=resumed-session
+        event SessionStart ',"source":"resume"' row SessionStart
+        touch "$PWD/resumed"
+    elif [[ "$line" = report:* ]]; then
+        session="$permission_session" event UserPromptSubmit ",\"permission_mode\":\"${{line#report:}}\"" prompt
+        touch "$PWD/permission-reported"
+    fi
+}}
+source '{}' "$@"
+"#,
+            original.display(),
+            binary().display(),
+            hooks.display(),
+            mode.unwrap_or_default(),
+            reported_session.unwrap_or_default(),
+            original.display(),
+        ),
+    );
+    stub
+}
+
 #[test]
 fn a_succession_retires_the_predecessor_then_publishes_the_successor() {
+    publish_observed_claude(None);
+}
+
+#[test]
+fn a_confirmed_successor_refuses_a_permission_report_for_another_conversation() {
+    publish_observed_claude(Some("other-conversation"));
+}
+
+fn publish_observed_claude(reported_session: Option<&str>) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
-    let runner = suite_runner(&server, "stub-confirm");
+    let mut runner = suite_runner(&server, "stub-confirm");
     runner.init_fleet();
+    let box_dir = runner.state_dir().join(agent_runtime::rows::OVERSEER_DIR);
+    std::fs::create_dir_all(&box_dir).unwrap();
+    runner.stub = observed_claude_session(
+        runner.state_dir(),
+        &runner.stub,
+        Some("plan"),
+        reported_session,
+    );
     let predecessor = Owned::sleep();
     plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
-    runner.transfer_started(&transfer_request(&server, runner.state_dir()));
+    let mut fleet = runner.fleet();
+    let mut request = transfer_request(&server, runner.state_dir());
+    let mut launch = request["successor"].clone();
+    launch["permission"] = json!("bypass");
+    launch["extra_args"] = json!([
+        "--permission-mode",
+        "bypassPermissions",
+        "--chrome",
+        "--agent",
+        "controller"
+    ]);
+    fleet["controller"]["pending"] = launch.clone();
+    runner.write_fleet(&fleet);
+    request["expected"]["pending"] = launch.clone();
+    request["successor"] = launch;
+    runner.transfer_started(&request);
     let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
     assert_eq!(intent["outcome"], "confirmed", "{intent}");
     assert!(!live(predecessor.pid()), "the predecessor was retired");
@@ -410,10 +526,88 @@ fn a_succession_retires_the_predecessor_then_publishes_the_successor() {
     // number.
     assert_eq!(overseer["harness_pid"], server.pane_pid(&pane));
     assert!(overseer["pending"].is_null(), "pending dropped on publish");
+    let bound_session = intent["phase"]["session_id"].as_str().unwrap();
+    assert_eq!(overseer["session_id"], bound_session);
+    if let Some(reported_session) = reported_session {
+        let rows = rows_file(&runner, &server, &pane);
+        let snapshot = runner
+            .state_dir()
+            .join("tmp/agent-runtime/permissions")
+            .join(rows.file_stem().unwrap())
+            .with_extension("json");
+        let report: Value = serde_json::from_slice(&std::fs::read(snapshot).unwrap()).unwrap();
+        assert_ne!(reported_session, bound_session);
+        assert_eq!(report["identity"]["pid"], overseer["harness_pid"]);
+        assert_eq!(report["identity"]["start"], overseer["harness_start"]);
+        assert_eq!(report["session_id"], reported_session);
+        assert_eq!(report["mode"], "plan");
+        assert_eq!(overseer["permission"], Value::Null);
+        assert_eq!(overseer["permission_unread"], "permission-session-mismatch");
+        return;
+    }
+    assert_eq!(
+        overseer["permission"],
+        "native",
+        "the successor's live Stop hook reported plan: {intent}, {:?}",
+        std::fs::read_to_string(runner.state_dir().join("hook.err"))
+    );
+    assert_eq!(
+        overseer["extra_args"],
+        json!([
+            "--permission-mode=plan",
+            "--chrome",
+            "--agent",
+            "controller"
+        ])
+    );
+    // The pre-publication Stop reports a mode but cannot complete a turn
+    // on behalf of the controller the fleet still keys to its predecessor.
+    let rows = std::fs::read_to_string(rows_file(&runner, &server, &pane)).unwrap();
+    assert!(
+        !rows
+            .lines()
+            .any(|line| serde_json::from_str::<Value>(line).unwrap()["event"] == "Stop")
+    );
     // The intent recorded every phase on its way.
     assert_eq!(intent["phase"]["phase"], "identity-read");
     assert_eq!(intent["phase"]["pid"], server.pane_pid(&pane));
     assert_eq!(intent["cause"], "live");
+
+    server.send_line(&pane, "compact");
+    wait_until(
+        "same-conversation compaction reached the hook",
+        SETTLE,
+        || runner.state_dir().join("compacted").exists(),
+    );
+    let out = register(&runner, &pane, &[], &[]);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    assert_eq!(
+        runner.fleet()["controller"]["extra_args"],
+        json!(["--permission-mode=plan"])
+    );
+
+    server.send_line(&pane, "resume");
+    wait_until(
+        "the same process emitted its resumed SessionStart",
+        SETTLE,
+        || runner.state_dir().join("resumed").exists(),
+    );
+    let out = register(&runner, &pane, &[], &[]);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    let resumed = runner.fleet()["controller"].clone();
+    assert_eq!(resumed["harness_pid"], overseer["harness_pid"]);
+    let rows = rows_file(&runner, &server, &pane);
+    let observation_file = runner
+        .state_dir()
+        .join("tmp/agent-runtime/permissions")
+        .join(rows.file_stem().unwrap())
+        .with_extension("json");
+    let observation: Value =
+        serde_json::from_slice(&std::fs::read(observation_file).unwrap()).unwrap();
+    assert_eq!(observation["session_id"], "resumed-session");
+    assert_eq!(observation["mode"], Value::Null);
+    assert_eq!(resumed["permission"], Value::Null);
+    assert_eq!(resumed["permission_unread"], "permission-observation-reset");
 }
 
 /// The job types the brief into the runner's pane while the predecessor
@@ -1511,7 +1705,9 @@ fn a_dead_predecessor_with_no_identity_is_proven_terminal_by_the_exit_record_or_
         gated_readiness(&mut runner);
         runner.init_fleet();
         let record = (row.plant)(&server, &runner);
-        plant(&runner, record.clone());
+        let mut record = record;
+        record["harness"] = json!("codex");
+        let record = plant(&runner, record);
         let panes_before = server.panes().len();
         runner.transfer_started(&request_for(&record, runner.state_dir(), "dead"));
         let intent = runner.wait_intent_settled("request-transfer:", SETTLE);
@@ -1719,7 +1915,9 @@ fn a_recorded_controller_whose_pane_holds_only_its_shell_or_is_kept_dead_is_repl
             })))["intent"]
                 .clone()
         } else {
-            plant(&runner, record.clone());
+            let mut record = record;
+            record["harness"] = json!("codex");
+            let record = plant(&runner, record);
             runner.transfer_started(&request_for(&record, runner.state_dir(), row.mode));
             runner.wait_intent_settled("request-transfer:", SETTLE)
         };
@@ -2102,10 +2300,17 @@ fn stop_controller_without_an_identity_takes_the_proof_or_fails() {
 /// A controller the real `start-controller` opens and publishes on the
 /// runner's server: its pane.
 fn started_controller(runner: &Runner) -> String {
-    let report = effect_report(&runner.op_fleet(&json!({
-        "op": "start-controller",
-        "controller": pending(runner.state_dir()),
-    })));
+    let claude = observed_claude(runner.state_dir(), &runner.stub, Some("bypassPermissions"));
+    let report = effect_report(&runner.op_fleet_env(
+        &json!({
+            "op": "start-controller",
+            "controller": pending(runner.state_dir()),
+        }),
+        &[(
+            "AGENT_RUNTIME_HARNESS_BINARIES",
+            &format!("claude={}", claude.display()),
+        )],
+    ));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     runner.fleet()["controller"]["pane"]
         .as_str()
@@ -2217,7 +2422,14 @@ fn transferred_to_window(runner: &Runner, window: &str) -> String {
     let record = runner.fleet()["controller"].clone();
     let mut request = request_for(&record, runner.state_dir(), "live");
     request["successor"]["window"] = json!(window);
-    runner.transfer_started(&request);
+    let claude = observed_claude(runner.state_dir(), &runner.stub, Some("bypassPermissions"));
+    runner.transfer_started_env(
+        &request,
+        &[(
+            "AGENT_RUNTIME_HARNESS_BINARIES",
+            &format!("claude={}", claude.display()),
+        )],
+    );
     let this = format!("request-transfer:overseer:{}:", record["generation"]);
     let intent = runner.wait_intent_settled(&this, SETTLE);
     assert_eq!(intent["outcome"], "confirmed", "{intent}");
@@ -2269,8 +2481,9 @@ fn the_successors_window_is_named_as_asked_and_takes_the_front_only_from_a_front
 fn a_seat_the_start_names_stays_through_an_own_pane_adoption_a_transfer_and_a_stop_then_start() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
-    let runner = suite_runner(&server, "stub-confirm");
+    let mut runner = suite_runner(&server, "stub-confirm");
     runner.init_fleet();
+    runner.stub = observed_claude(runner.state_dir(), &runner.stub, Some("bypassPermissions"));
     let mut seated = pending(runner.state_dir());
     seated["seat"] = json!("jarvis");
     let report = effect_report(&runner.op_fleet(&json!({
@@ -2906,9 +3119,10 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     assert_eq!(answer["ok"], true, "{answer} {}", stderr(&out));
     assert_eq!(
         answer["result"]["notices"],
-        json!([format!(
-            "identity-fallback session={pane} cause=no-start-row"
-        )])
+        json!([
+            format!("identity-fallback session={pane} cause=no-start-row"),
+            format!("permission-unread session={pane} cause=permission-observation-absent"),
+        ])
     );
     assert_eq!(answer["result"]["adopted"]["report"]["generation"], 1);
     let record = runner.fleet()["controller"].clone();
@@ -2918,8 +3132,8 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     // The account the harness process runs under, not the caller's own.
     assert_eq!(record["account"], pane_home.as_str());
     assert_eq!(record["home"], pane_home.as_str());
-    assert_eq!(record["permission"], "native");
-    assert_eq!(record["extra_args"], json!([]));
+    assert_eq!(record["permission_unread"], "permission-observation-absent");
+    assert_eq!(record["permission"], Value::Null);
     assert_eq!(
         record["cwd"],
         std::fs::canonicalize(&work).unwrap().display().to_string()
@@ -2964,7 +3178,12 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     let out = register(&runner, &pane, &[("CLAUDE_CONFIG_DIR", &caller_home)], &[]);
     let answer = reply(&out);
     assert_eq!(answer["ok"], true, "{answer} {}", stderr(&out));
-    assert_eq!(answer["result"]["notices"], json!([]));
+    assert_eq!(
+        answer["result"]["notices"],
+        json!([format!(
+            "permission-unread session={pane} cause=permission-observation-absent"
+        )])
+    );
     assert_eq!(answer["result"]["adopted"]["report"]["healed"], true);
     let record = runner.fleet()["controller"].clone();
     assert_eq!(record["generation"], 1);
@@ -3004,7 +3223,10 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(
         answer["result"]["notices"],
-        json!(["turn-end-hook=unread harness=claude cause=exit-1"])
+        json!([
+            format!("permission-unread session={pane} cause=permission-observation-absent"),
+            "turn-end-hook=unread harness=claude cause=exit-1",
+        ])
     );
 
     let before = std::fs::read_to_string(&fleet_file).unwrap();
@@ -3035,26 +3257,87 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
 /// register reads, and registers from that row with no `identity-fallback`.
 #[test]
 fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_it() {
+    for mailbox in [false, true] {
+        register_named_claude(mailbox);
+    }
+}
+
+#[test]
+fn a_fresh_claude_resume_without_a_mode_hook_records_permission_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "resume");
+    let runner = register_runner(&server);
+    let work = runner.state_dir();
+    std::fs::create_dir_all(work.join(agent_runtime::rows::OVERSEER_DIR)).unwrap();
+    let claude = observed_claude(work, &stub("stub-confirm"), None);
+    let account = work.join("account");
+    plant_claude_session(&account, work, "by-hand");
+    let pane = server.open_window(
+        "resumed",
+        work,
+        &format!(
+            "exec env CLAUDE_CONFIG_DIR={} {} --resume by-hand --permission-mode bypassPermissions",
+            account.display(),
+            claude.display()
+        ),
+    );
+    server.await_composer(&pane);
+    let rows = std::fs::read_to_string(rows_file(&runner, &server, &pane)).unwrap();
+    assert!(rows.contains("\"event\":\"SessionStart\""), "{rows}");
+    assert!(rows.contains("\"session_id\":\"by-hand\""), "{rows}");
+
+    let out = register(&runner, &pane, &[], &[]);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    let record = runner.fleet()["controller"].clone();
+    assert_eq!(record["permission"], Value::Null, "{record}");
+    assert_eq!(
+        record["permission_unread"], "permission-observation-absent",
+        "{record}"
+    );
+}
+
+fn register_named_claude(mailbox: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "managed");
     let runner = register_runner(&server);
     let checkout = runner.state_dir();
     install_hook(checkout);
-    let hook = checkout.join(".claude/hooks/session-start-row.sh");
+    let hook_dir = checkout.join(".claude/hooks");
+    let start = hook_dir.join("session-start-row.sh");
     std::fs::copy(
         shipped_scripts().join("../../../hooks/session-start-row.sh"),
-        &hook,
+        &start,
     )
     .unwrap();
+    let hook = hook_dir.join("start-and-pre-tool-use");
+    write_executable(
+        &hook,
+        format!(
+            r#"#!/bin/bash
+set -eu
+payload=$(cat)
+printf '%s' "$payload" | jq 'del(.permission_mode)' | bash '{}'
+printf '{{"hook_event_name":"PreToolUse","session_id":"start-row-1","agent_type":"controller","permission_mode":"bypassPermissions","cwd":"%s","tool_name":"Bash"}}' "$PWD" |
+    bash '{}/lane-mail-check.sh' halt
+printf '{{"hook_event_name":"PreToolUse","session_id":"start-row-1","agent_type":"worker","agent_id":"worker-1","permission_mode":"plan","cwd":"%s","tool_name":"Bash"}}' "$PWD" |
+    bash '{}/lane-mail-check.sh' halt
+"#,
+            start.display(),
+            hook_dir.display(),
+            hook_dir.display()
+        ),
+    );
     let cache = checkout.join("runtime-cache");
     place_built_runtime(&cache);
-    std::fs::create_dir_all(checkout.join("tmp/lane-mail/overseer")).unwrap();
+    if mailbox {
+        std::fs::create_dir_all(checkout.join("tmp/lane-mail/overseer")).unwrap();
+    }
     let home = checkout.join("pane-home");
     let pane = server.open_window(
         "jarvis",
         checkout,
         &format!(
-            "exec env CLAUDE_CONFIG_DIR={} CLAUDE_PROJECT_DIR={} AGENT_RUNTIME_CACHE={} ORCH_STATE_DIR={} STUB_SESSION_START={} {}",
+            "exec env CLAUDE_CONFIG_DIR={} CLAUDE_PROJECT_DIR={} AGENT_RUNTIME_CACHE={} ORCH_STATE_DIR={} STUB_SESSION_START={} {} --agent controller",
             home.display(),
             checkout.display(),
             cache.display(),
@@ -3067,27 +3350,180 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
     let hook_said = std::fs::read_to_string(checkout.join("session-start-row.out")).unwrap();
     assert_eq!(hook_said, "", "the hook says nothing");
     let rows = rows_file(&runner, &server, &pane);
-    let text = std::fs::read_to_string(&rows)
-        .unwrap_or_else(|e| panic!("the start row at {}: {e}", rows.display()));
-    let row: Value = serde_json::from_str(text.trim_end()).unwrap();
-    assert_eq!(
-        [
-            &row["event"],
-            &row["harness"],
-            &row["session_id"],
-            &row["model"]
-        ],
-        ["SessionStart", "claude", "start-row-1", "claude-fable-5-1"],
-        "{row}"
-    );
+    if mailbox {
+        let text = std::fs::read_to_string(&rows)
+            .unwrap_or_else(|e| panic!("the start row at {}: {e}", rows.display()));
+        let row: Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(
+            [
+                &row["event"],
+                &row["harness"],
+                &row["session_id"],
+                &row["model"]
+            ],
+            ["SessionStart", "claude", "start-row-1", "claude-fable-5-1"],
+            "{row}"
+        );
+    } else {
+        assert!(!rows.parent().unwrap().exists());
+    }
 
     let out = register(&runner, &pane, &[], &[]);
     let answer = reply(&out);
     assert_eq!(answer["ok"], true, "{answer} {}", stderr(&out));
-    assert_eq!(answer["result"]["notices"], json!([]), "{answer}");
+    if mailbox {
+        assert_eq!(answer["result"]["notices"], json!([]), "{answer}");
+    }
     let record = runner.fleet()["controller"].clone();
     assert_eq!(record["session_rows"], rows.display().to_string());
-    assert_eq!(record["model"], "claude-fable-5-1", "{record}");
+    if mailbox {
+        assert_eq!(record["model"], "claude-fable-5-1", "{record}");
+    }
+    assert_eq!(record["permission"], "bypass", "{record}");
+}
+
+#[test]
+fn named_adoption_requires_the_current_claude_process_and_conversation_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = register_runner(&server);
+    let work = runner.state_dir().to_path_buf();
+    std::fs::create_dir_all(work.join(agent_runtime::rows::OVERSEER_DIR)).unwrap();
+    let claude = observed_claude(&work, &stub("stub-confirm"), Some("plan"));
+    let codex = work.join("codex");
+    write_executable(&codex, "#!/bin/sh\nprintf 'ready\\n'\nread -r _\n");
+    runner.env.push((
+        "AGENT_RUNTIME_HARNESS_BINARIES".into(),
+        format!("claude={},codex={}", claude.display(), codex.display()),
+    ));
+    let pane = server.open_window(
+        "hand",
+        &work,
+        &format!("exec '{}' --dangerously-skip-permissions", claude.display()),
+    );
+    server.await_composer(&pane);
+    let report = work
+        .join("tmp/agent-runtime/permissions")
+        .join(rows_file(&runner, &server, &pane).file_stem().unwrap())
+        .with_extension("json");
+    let live_report = std::fs::read(&report).unwrap();
+    let fleet_file = work.join(agent_runtime::record::FLEET_FILE_NAME);
+    let input = work.join("adopt.json");
+    let run_adoption = |harness: &str, session: Option<&str>| {
+        let (permission, words): (&str, &[&str]) = if harness == "claude" {
+            ("bypass", &["--dangerously-skip-permissions", "--chrome"])
+        } else {
+            ("native", &[])
+        };
+        std::fs::write(
+            &input,
+            json!({
+                "pane": pane, "socket": server.socket, "harness": harness,
+                "session_id": session, "cwd": work,
+                "permission": permission, "extra_args": words,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut command = program(agent_runtime());
+        runner.apply_env(&mut command);
+        let out = command
+            .args(["controller", "adopt", "--record"])
+            .arg(&fleet_file)
+            .arg("--request")
+            .arg(&input)
+            .current_dir(&work)
+            .output()
+            .unwrap();
+        assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+        runner.fleet()["controller"].clone()
+    };
+    let known = run_adoption("claude", Some("by-hand"));
+    assert_eq!(known["session_id"], "by-hand");
+    assert_eq!(known["permission"], "native");
+    assert_eq!(
+        known["extra_args"],
+        json!(["--permission-mode=plan", "--chrome"])
+    );
+    assert!(known.get("permission_unread").is_none());
+
+    // The report lock can refuse a newer mode while the old report remains
+    // readable. The adoption and the already-bound record must both refuse it.
+    let guard = work.join("permission-reported");
+    agent_runtime::record::lock(&report)
+        .unwrap()
+        .with(|| {
+            server.send_line(&pane, "report:bypassPermissions");
+            wait_until("the refused permission report", SETTLE, || guard.is_file());
+            Ok(())
+        })
+        .unwrap();
+    let hook_err = std::fs::read_to_string(work.join("hook.err")).unwrap();
+    assert!(
+        hook_err.contains("permission-report-unwritten"),
+        "{hook_err}"
+    );
+    assert_eq!(runner.fleet()["controller"], known);
+    let failed = run_adoption("claude", None);
+    assert_eq!(failed["permission"], Value::Null);
+    assert_eq!(failed["permission_unread"], "lock-timeout");
+    std::fs::remove_file(&guard).unwrap();
+    server.send_line(&pane, "report:plan");
+    wait_until("the newer permission report", SETTLE, || guard.is_file());
+    let refreshed = run_adoption("claude", None);
+    assert_eq!(refreshed["permission"], "native");
+    assert_eq!(
+        refreshed["extra_args"],
+        json!(["--permission-mode=plan", "--chrome"])
+    );
+    assert!(refreshed.get("permission_unread").is_none());
+
+    server.send_line(&pane, "resume");
+    wait_until("the same process changed conversation", SETTLE, || {
+        work.join("resumed").is_file()
+    });
+    let unbound = run_adoption("claude", None);
+    assert_eq!(unbound["session_id"], "by-hand");
+    assert_eq!(unbound["permission"], Value::Null);
+    assert_eq!(unbound["permission_unread"], "permission-session-mismatch");
+    let mismatch = run_adoption("claude", Some("another-conversation"));
+    assert_eq!(mismatch["permission"], Value::Null);
+    assert_eq!(mismatch["permission_unread"], "permission-session-mismatch");
+
+    std::fs::remove_file(&report).unwrap();
+    std::fs::remove_file(report.with_extension("unwritten.json")).unwrap();
+    let missing = run_adoption("claude", Some("by-hand"));
+    assert_eq!(missing["permission"], Value::Null);
+    assert_eq!(
+        missing["permission_unread"],
+        "permission-observation-absent"
+    );
+
+    let respawn = |exe: &Path, words: &str| {
+        let command = format!("exec '{}' {words}", exe.display());
+        let out = tmux(
+            &server.socket,
+            &["respawn-pane", "-k", "-t", &pane, &command],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+    };
+    let plain = stub("stub-confirm");
+    respawn(&plain, "--dangerously-skip-permissions");
+    server.await_composer(&pane);
+    std::fs::write(&report, live_report).unwrap();
+    let stale = run_adoption("claude", Some("by-hand"));
+    assert_ne!(stale["harness_pid"], known["harness_pid"]);
+    assert_eq!(stale["permission"], Value::Null);
+    assert_eq!(stale["permission_unread"], "permission-process-mismatch");
+
+    respawn(&codex, "");
+    await_drawn(&server, &pane, "ready");
+    let other = run_adoption("codex", Some("codex-session"));
+    assert_eq!(other["harness"], "codex");
+    assert_eq!(other["pane"], pane);
+    assert_eq!(other["generation"], known["generation"]);
+    assert_eq!(other["permission"], "native");
+    assert!(other.get("permission_unread").is_none());
 }
 
 /// A session a person started by hand, with its own model, effort and a
@@ -3111,13 +3547,14 @@ fn a_hand_started_session_records_its_command_line_and_its_next_hand_over_launch
     let work = std::fs::canonicalize(&work).unwrap();
     let account = runner.state_dir().join("hand-account");
     plant_credential(&account);
+    let starter = observed_claude(&work, &stub("stub-confirm"), Some("dontAsk"));
     let pane = server.open_window(
         "hand",
         &work,
         &format!(
             "exec env CLAUDE_CONFIG_DIR={} {} --model opus --effort high --permission-mode dontAsk",
             account.display(),
-            stub("stub-confirm").display()
+            starter.display()
         ),
     );
     server.await_composer(&pane);
@@ -3129,10 +3566,7 @@ fn a_hand_started_session_records_its_command_line_and_its_next_hand_over_launch
     assert_eq!(record["model"], "opus");
     assert_eq!(record["effort"], "high");
     assert_eq!(record["permission"], "native");
-    assert_eq!(
-        record["extra_args"],
-        json!(["--permission-mode", "dontAsk"])
-    );
+    assert_eq!(record["extra_args"], json!(["--permission-mode=dontAsk"]));
     // The handoff snapshot the live transfer is admitted on, written by the
     // real verb where the successor's brief names it.
     let body = runner.state_dir().join("handoff-body.md");
@@ -3176,13 +3610,13 @@ fn a_hand_started_session_records_its_command_line_and_its_next_hand_over_launch
         "{launched}"
     );
     let argv = argv_of(&launched);
-    for words in [
-        ["--model", "opus"],
-        ["--effort", "high"],
-        ["--permission-mode", "dontAsk"],
-    ] {
+    for words in [["--model", "opus"], ["--effort", "high"]] {
         assert!(argv.windows(2).any(|w| w == words), "{words:?} in {argv:?}");
     }
+    assert!(
+        argv.iter().any(|word| word == "--permission-mode=dontAsk"),
+        "{argv:?}"
+    );
     assert!(
         !argv.iter().any(|a| a == "--dangerously-skip-permissions"),
         "no bypass word under the native posture: {argv:?}"
@@ -3946,7 +4380,7 @@ fn a_publication_waits_for_the_predecessors_window_to_read() {
         &idle,
         Some((predecessor.pid(), &predecessor.start())),
     );
-    plant(&runner, record.clone());
+    let record = plant(&runner, record);
     let brief = runner.state_dir().join("handoff.md");
     std::fs::write(&brief, "HANDOFF\n").unwrap();
     runner.tools = Some(fixtures().join("tmux-fail"));
@@ -4780,6 +5214,7 @@ fn a_retired_transfer_preserves_the_only_recovery_pane_when_its_runner_never_ans
         let mut fleet = runner.fleet();
         fleet.as_object_mut().unwrap().remove("tmux");
         fleet["controller"] = record_on(&server, &root, &prior, None);
+        fleet["controller"]["harness"] = json!("codex");
         let walk_world = (harness == "copilot").then(|| {
             let mut world = MarksWorld::new();
             let reset = agent_runtime::clock::iso_utc(now_secs() + 20 * 86_400);
@@ -5871,6 +6306,7 @@ fn a_dead_recovery_whose_transfer_fails_is_said_and_asked_once_more_then_reporte
     record["window"] = json!(fields.pane.window);
     record["server_start"] = json!(server.start);
     record.as_object_mut().unwrap().remove("launch_line");
+    plant_permission(&mut record, &work, "bypassPermissions");
     let mut fleet = runner.fleet();
     fleet["controller"] = record;
     runner.write_fleet(&fleet);
@@ -6201,6 +6637,7 @@ fn a_transfer_the_watch_asked_whose_job_never_claimed_is_settled_by_the_watch_it
     record["window"] = json!(fields.pane.window);
     record["server_start"] = json!(server.start);
     record.as_object_mut().unwrap().remove("launch_line");
+    plant_permission(&mut record, &work, "bypassPermissions");
     let mut fleet = runner.fleet();
     fleet["controller"] = record;
     runner.write_fleet(&fleet);
@@ -8158,7 +8595,11 @@ fn a_first_launch_confirmed_in_its_call_records_the_launchers_identity() {
         overseer["handoff"], "tmp/handoffs/OVERSEER-HANDOFF.md",
         "{overseer}"
     );
-    assert_eq!(overseer["permission"], "bypass", "{overseer}");
+    assert_eq!(overseer["permission"], Value::Null, "{overseer}");
+    assert_eq!(
+        overseer["permission_unread"], "permission-observation-absent",
+        "{overseer}"
+    );
     let intent = &fleet["intents"][0];
     assert_eq!(intent["outcome"], "confirmed", "{intent}");
     let brief = Path::new(intent["phase"]["brief"].as_str().unwrap());
@@ -8288,6 +8729,283 @@ fn run_hook(
 
 const MODEL_SWITCHED: &str = "lane-mail-check: model-switched=fable observed=claude-sonnet-5-5";
 
+fn open_permission_session(runner: &Runner, server: &Server) -> String {
+    let work = runner.state_dir();
+    let hook = install_hook(work);
+    let cache = work.join("runtime-cache");
+    place_built_runtime(&cache);
+    std::fs::create_dir_all(work.join(agent_runtime::rows::OVERSEER_DIR)).unwrap();
+    let claude = work.join("claude");
+    write_executable(
+        &claude,
+        format!(
+            r#"#!/bin/bash
+export AGENT_RUNTIME_CACHE='{}' ORCH_STATE_DIR="$PWD" CLAUDE_PROJECT_DIR="$PWD"
+event() {{
+    name=$1
+    shift
+    /bin/bash '{}' "$@" < "$name.json" > "$name.out" 2> "$name.err"
+    touch "$name.done"
+}}
+event old prompt
+printf '\xe2\x9d\xaf\xc2\xa0\n'
+while IFS= read -r line; do
+    case "$line" in
+        reset) event reset row SessionStart ;;
+        mode) event mode prompt ;;
+        old-plan) event old-plan prompt ;;
+        end) event end row SessionEnd; exit ;;
+    esac
+done
+"#,
+            cache.display(),
+            hook.display()
+        ),
+    );
+    for (name, payload) in [
+        (
+            "old",
+            json!({
+                "hook_event_name": "UserPromptSubmit", "session_id": "old",
+                "permission_mode": "bypassPermissions", "cwd": work,
+            }),
+        ),
+        (
+            "reset",
+            json!({
+                "hook_event_name": "SessionStart", "session_id": "new",
+                "source": "clear", "cwd": work,
+            }),
+        ),
+        (
+            "mode",
+            json!({
+                "hook_event_name": "UserPromptSubmit", "session_id": "new",
+                "permission_mode": "plan", "cwd": work,
+            }),
+        ),
+        (
+            "old-plan",
+            json!({
+                "hook_event_name": "UserPromptSubmit", "session_id": "old",
+                "permission_mode": "plan", "cwd": work,
+            }),
+        ),
+        (
+            "end",
+            json!({
+                "hook_event_name": "SessionEnd", "session_id": "old",
+                "permission_mode": "plan", "reason": "exit", "cwd": work,
+            }),
+        ),
+    ] {
+        std::fs::write(work.join(format!("{name}.json")), payload.to_string()).unwrap();
+    }
+    let pane = server.open_window("controller", work, &format!("exec '{}'", claude.display()));
+    wait_until("the first hook returned", SETTLE, || {
+        work.join("old.done").is_file()
+    });
+    pane
+}
+
+fn permission_report_path(work: &Path, server: &Server, pane: &str) -> std::path::PathBuf {
+    agent_runtime::rows::session_file(
+        &work.join("tmp/agent-runtime/permissions"),
+        server.pid,
+        pane,
+    )
+    .with_extension("json")
+}
+
+fn bind_permission_session(
+    runner: &Runner,
+    server: &Server,
+    pane: &str,
+    with_locator: bool,
+) -> Value {
+    let work = runner.state_dir();
+    let pid = server.pane_pid(pane);
+    let mut controller = record_on(server, work, pane, Some((pid, &start_of(pid))));
+    controller["session_id"] = json!("old");
+    controller["permission"] = json!("bypass");
+    controller["extra_args"] = json!([]);
+    controller["session_rows"] = json!(rows_file(runner, server, pane));
+    if with_locator {
+        controller["permission_report_file"] = json!(permission_report_path(work, server, pane));
+    }
+    let mut fleet = runner.fleet();
+    fleet["controller"] = controller;
+    runner.write_fleet(&fleet);
+    fleet
+}
+
+#[test]
+fn normal_session_end_keeps_both_permission_record_forms_recoverable_by_the_watch() {
+    for with_locator in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut runner = suite_runner(&server, "stub-confirm");
+        runner.init_fleet();
+        let work = runner.state_dir().to_path_buf();
+        let (bin, env) = watch_world(&work);
+        runner.tools = Some(bin);
+        runner.env.extend(env);
+        let pane = open_permission_session(&runner, &server);
+        runner.env.push((
+            "AGENT_RUNTIME_CACHE".into(),
+            work.join("runtime-cache").display().to_string(),
+        ));
+        bind_permission_session(&runner, &server, &pane, with_locator);
+        let path = permission_report_path(&work, &server, &pane);
+        let proven = std::fs::read(&path).expect("the live hook published its mode");
+        let pid = server.pane_pid(&pane);
+        server.send_line(&pane, "end");
+        wait_until("the controller has exited", SETTLE, || !live(pid));
+        let rows = std::fs::read_to_string(rows_file(&runner, &server, &pane)).unwrap();
+        let ended: Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(ended["event"], "SessionEnd", "{rows}");
+        assert_eq!(ended["session_id"], "old", "{rows}");
+        assert_eq!(std::fs::read(&path).unwrap(), proven);
+        assert!(!path.with_extension("unwritten.json").exists());
+
+        let intent = watched_transfer(&runner);
+        assert_eq!(intent["cause"], "dead", "{intent}");
+        assert_eq!(intent["outcome"], "confirmed", "{intent}");
+        assert_eq!(runner.fleet()["controller"]["generation"], 4);
+    }
+}
+
+#[test]
+fn a_locked_fleet_does_not_prevent_a_hook_from_publishing_a_new_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = suite_runner(&server, "stub-confirm");
+    runner.init_fleet();
+    let work = runner.state_dir();
+    let pane = open_permission_session(&runner, &server);
+    let before = bind_permission_session(&runner, &server, &pane, true);
+    let path = permission_report_path(work, &server, &pane);
+    let before_report = std::fs::read(&path).unwrap();
+    let expected = expected_of(&before["controller"]);
+    agent_runtime::record::lock(&work.join(agent_runtime::record::FLEET_FILE_NAME))
+        .unwrap()
+        .with(|| {
+            server.send_line(&pane, "old-plan");
+            wait_until("the permission hook returned", SETTLE, || {
+                work.join("old-plan.done").is_file()
+            });
+            assert_eq!(runner.fleet(), before);
+            Ok(())
+        })
+        .unwrap();
+    let after_report = std::fs::read(&path).unwrap();
+    assert_ne!(before_report, after_report);
+    let report: Value = serde_json::from_slice(&after_report).unwrap();
+    assert_eq!(report["mode"], "plan");
+    assert!(!path.with_extension("unwritten.json").exists());
+    let mut successor = pending(work);
+    successor["permission"] = json!("bypass");
+    let out = runner.op_fleet(&json!({
+        "op": "request-transfer", "cause": "live", "expected": expected, "successor": successor,
+    }));
+    assert_eq!(refusal_key(&out), "overseer-changed");
+    assert_eq!(runner.fleet(), before);
+}
+
+#[test]
+fn transfer_refuses_after_both_permission_writes_fail_for_a_new_conversation() {
+    let mut outcomes = Vec::new();
+    for with_locator in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "permission");
+        let runner = suite_runner(&server, "stub-confirm");
+        runner.init_fleet();
+        let work = runner.state_dir();
+        let pane = open_permission_session(&runner, &server);
+        let pid = server.pane_pid(&pane);
+        let agent_runtime::reading::Reading::Live(identity) = agent_runtime::process::identity(pid)
+        else {
+            panic!("the Claude process in {pane} is live");
+        };
+        let mut controller = record_on(&server, work, &pane, Some((pid, &identity.start)));
+        controller["session_id"] = json!("old");
+        controller["permission"] = json!("bypass");
+        controller["extra_args"] = json!([]);
+        let path = agent_runtime::rows::session_file(
+            &work.join("tmp/agent-runtime/permissions"),
+            server.pid,
+            &pane,
+        )
+        .with_extension("json");
+        if with_locator {
+            controller["permission_report_file"] = json!(path);
+        }
+        let mut fleet = runner.fleet();
+        fleet["controller"] = controller.clone();
+        runner.write_fleet(&fleet);
+        let original_report = std::fs::read(&path).ok();
+        let failure = path.with_extension("unwritten.json");
+        let mut events = Vec::new();
+        agent_runtime::record::lock(&path)
+            .unwrap()
+            .with(|| {
+                for name in ["reset", "mode"] {
+                    server.send_line(&pane, name);
+                    wait_until(name, SETTLE, || work.join(format!("{name}.done")).is_file());
+                    events.push((
+                        std::fs::read_to_string(work.join(format!("{name}.err"))).unwrap(),
+                        std::fs::read(&failure).ok(),
+                    ));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(server.pane_pid(&pane), pid);
+        assert_eq!(std::fs::read(&path).ok(), original_report);
+        let mut successor = pending(work);
+        successor["permission"] = json!("bypass");
+        let mut expected = expected_of(&controller);
+        expected["predecessor"] = json!({
+            "harness": "claude", "harness_pid": controller["harness_pid"],
+            "harness_start": controller["harness_start"], "session_id": "old",
+            "permission": "bypass", "extra_args": [],
+        });
+        let out = runner.op_fleet(&json!({
+            "op": "request-transfer", "cause": "live", "expected": expected, "successor": successor,
+        }));
+        outcomes.push((
+            with_locator,
+            reply(&out),
+            stderr(&out),
+            fleet == runner.fleet(),
+            events,
+        ));
+    }
+    assert!(
+        outcomes.iter().all(|(_, reply, error, unchanged, _)| {
+            reply["ok"] == false && error.contains("permission-session-mismatch") && *unchanged
+        }),
+        "both fleet forms refuse an old conversation's permission before writing an intent: {outcomes:?}"
+    );
+    for (_, _, _, _, events) in outcomes {
+        let marks: Vec<Value> = events
+            .into_iter()
+            .map(|(error, mark)| {
+                assert!(
+                    error.contains("permission-report-unwritten") && error.contains("lock-timeout"),
+                    "{error}"
+                );
+                serde_json::from_slice(&mark.expect("the failure mark was written")).unwrap()
+            })
+            .collect();
+        for mark in &marks {
+            assert_eq!(mark["session_id"], "new", "{mark}");
+            assert_eq!(mark["unread"], "lock-timeout", "{mark}");
+        }
+        assert!(marks[1]["observed_at"].as_u64() > marks[0]["observed_at"].as_u64());
+    }
+}
+
 /// The recovery the real hook asked after a model switch, followed to its
 /// settled outcome: the transfer of generation `generation` confirmed, the
 /// successor published on the model the predecessor was launched with
@@ -8343,15 +9061,14 @@ fn a_model_switch_after_a_first_launch_recovers_the_launched_model_through_the_t
     github_skill_under(&work);
     std::fs::create_dir(&account).unwrap();
     let scripts = launcher_checkout(&runner, &bin, &mut env, &account, "claude");
+    std::fs::write(
+        work.join(".permission-fleet"),
+        runner.state_dir().display().to_string(),
+    )
+    .unwrap();
+    let claude = observed_claude(&work, &stub("stub-confirm"), None);
     let launch = workflow_launch(
-        &runner,
-        &scripts,
-        &bin,
-        &env,
-        &work,
-        "claude",
-        "fable",
-        &stub("stub-confirm"),
+        &runner, &scripts, &bin, &env, &work, "claude", "fable", &claude,
     );
     let launched = launch.run();
     let started = launched.started();
@@ -8362,6 +9079,43 @@ fn a_model_switch_after_a_first_launch_recovers_the_launched_model_through_the_t
         stderr(launched.op())
     );
     let overseer = runner.fleet()["controller"].clone();
+    let intents = runner.fleet()["intents"].clone();
+    assert_eq!(
+        overseer["permission_unread"],
+        "permission-observation-absent"
+    );
+    let (held, check) = model_switch(&runner, &launch.env, &account, &work, &overseer);
+    assert_eq!(check["outcome"], "switched", "{check}");
+    assert_eq!(check["recovery_started"], false, "{check}");
+    assert_eq!(runner.fleet()["intents"], intents, "no transfer was asked");
+    let response: Value = serde_json::from_slice(&held.stdout).unwrap();
+    let context = response["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains("permission-unread"), "{context}");
+    assert!(
+        context.contains("permission-observation-absent"),
+        "{context}"
+    );
+    let report_mode = |record: &Value, mode: &str, expected: &str| {
+        server.send_line(record["pane"].as_str().unwrap(), &format!("report:{mode}"));
+        let directory = work.join("tmp/agent-runtime/permissions");
+        let path = agent_runtime::rows::session_file(
+            &directory,
+            server.pid,
+            record["pane"].as_str().unwrap(),
+        )
+        .with_extension("json");
+        wait_until("the bound controller's reported mode", SETTLE, || {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .is_some_and(|report| report["mode"] == expected)
+        });
+    };
+    report_mode(&overseer, "bypassPermissions", "bypassPermissions");
+    report_mode(&overseer, "plan", "plan");
+    assert_eq!(runner.fleet()["controller"]["permission"], Value::Null);
     let (out, check) = model_switch(&runner, &launch.env, &account, &work, &overseer);
     assert_eq!(
         check["outcome"],
@@ -8381,6 +9135,7 @@ fn a_model_switch_after_a_first_launch_recovers_the_launched_model_through_the_t
     );
     recovered(&runner, &work, 1, "fable", &overseer["account"]);
     let controller = runner.fleet()["controller"].clone();
+    report_mode(&controller, "plan", "plan");
     let mut failing: Vec<(String, String)> = launch
         .env
         .iter()
@@ -8437,15 +9192,9 @@ fn a_model_switch_whose_transfer_job_never_claims_is_handed_over_unconfirmed() {
     github_skill_under(&work);
     std::fs::create_dir(&account).unwrap();
     let scripts = launcher_checkout(&runner, &bin, &mut env, &account, "claude");
+    let claude = observed_claude(&work, &stub("stub-confirm"), Some("bypassPermissions"));
     let launch = workflow_launch(
-        &runner,
-        &scripts,
-        &bin,
-        &env,
-        &work,
-        "claude",
-        "fable",
-        &stub("stub-confirm"),
+        &runner, &scripts, &bin, &env, &work, "claude", "fable", &claude,
     );
     let launched = launch.run();
     let started = launched.started();
@@ -8588,15 +9337,9 @@ fn a_controllers_native_switch_past_its_successor_writes_its_body_and_tells_the_
     github_skill_under(&work);
     std::fs::create_dir(&account).unwrap();
     let scripts = launcher_checkout(&runner, &bin, &mut env, &account, "claude");
+    let claude = observed_claude(&work, &stub("stub-confirm"), Some("bypassPermissions"));
     let launch = workflow_launch(
-        &runner,
-        &scripts,
-        &bin,
-        &env,
-        &work,
-        "claude",
-        "fable",
-        &stub("stub-confirm"),
+        &runner, &scripts, &bin, &env, &work, "claude", "fable", &claude,
     );
     let launched = launch.run();
     let started = launched.started();
@@ -10314,6 +11057,7 @@ fn expected_of(record: &Value) -> Value {
         "launch_line": record["launch_line"],
         "cwd": record["cwd"],
         "pending": Value::Null,
+        "predecessor": transfer_predecessor(record),
     })
 }
 
@@ -10482,14 +11226,18 @@ impl MarksWorld {
     /// [`MarksWorld::write_fleet`] on `harness`, `null` for a record naming
     /// none.
     fn write_fleet_on(&self, harness: Value, account: &str) {
-        let fleet = json!({
+        let mut fleet = json!({
             "issue_id": "oversee", "triaged": [], "launch_queue": [], "lanes": [], "fleet_log": [],
             "controller": {
                 "generation": 3, "harness": harness, "account": account, "home": account,
                 "model": "opus", "effort": "high", "cwd": self.path().display().to_string(),
-                "server": "1", "pane": "%1", "permission": "bypass",
+                "server": "1", "server_start": 1, "pane": "%1",
+                "harness_pid": 100, "harness_start": "ticks:100", "permission": "bypass",
             },
         });
+        if fleet["controller"]["harness"] == "claude" {
+            plant_permission(&mut fleet["controller"], self.path(), "bypassPermissions");
+        }
         std::fs::write(
             self.path().join(agent_runtime::record::FLEET_FILE_NAME),
             serde_json::to_string(&fleet).unwrap(),
@@ -12155,8 +12903,19 @@ fn recorded_on(
     let mut record = overseer_record(pid, &start_of(pid), server, work);
     record["account"] = json!(planted(runner, alias));
     record["home"] = json!(planted(runner, alias));
-    record["permission"] = json!(permission);
-    record["extra_args"] = json!(words);
+    plant_permission(
+        &mut record,
+        work,
+        if permission == "bypass" {
+            "bypassPermissions"
+        } else {
+            "dontAsk"
+        },
+    );
+    assert_eq!(record["permission"], permission);
+    if !words.is_empty() && permission == "bypass" {
+        record["extra_args"] = json!(words);
+    }
     let mut fleet = runner.fleet();
     fleet["controller"] = record.clone();
     runner.write_fleet(&fleet);
@@ -12235,7 +12994,11 @@ fn a_first_launch_opens_on_the_walks_choice_past_a_walled_entry_and_a_walk_choos
         "{overseer}"
     );
     assert_eq!(overseer["model"], "fable", "{overseer}");
-    assert_eq!(overseer["permission"], "bypass", "{overseer}");
+    assert_eq!(overseer["permission"], Value::Null, "{overseer}");
+    assert_eq!(
+        overseer["permission_unread"], "permission-observation-absent",
+        "{overseer}"
+    );
     assert_eq!(overseer["pane"], runner_pane(&server), "{overseer}");
     // The publication seats the controller on its account, its harness the
     // one it published, read as every fleet's pick reads seats.
@@ -12295,7 +13058,7 @@ fn a_named_predecessor_is_succeeded_on_the_walks_choice_with_its_posture_once_th
         .join(agent_runtime::record::FLEET_FILE_NAME);
     let snapshot = runner.state_dir().join("at-stop.json");
     let predecessor = Stopped::start(&state, &snapshot);
-    let words = ["--permission-mode", "dontAsk"];
+    let words = ["--permission-mode=dontAsk"];
     recorded_on(
         &runner,
         &server,
@@ -12359,11 +13122,15 @@ fn a_named_predecessor_is_succeeded_on_the_walks_choice_with_its_posture_once_th
         planted(&runner, "bclaude"),
         "{overseer}"
     );
-    assert_eq!(overseer["permission"], "native", "{overseer}");
+    assert_eq!(overseer["permission"], Value::Null, "{overseer}");
+    assert_eq!(
+        overseer["permission_unread"], "permission-observation-absent",
+        "{overseer}"
+    );
     assert_eq!(overseer["extra_args"], json!(words), "{overseer}");
     let argv = argv_of(&launch_record(&work));
     assert!(
-        argv.windows(2).any(|w| w == words),
+        argv.windows(words.len()).any(|w| w == words),
         "the predecessor's words reach the successor: {argv:?}"
     );
     assert!(
@@ -12411,21 +13178,17 @@ fn a_succession_publishes_the_successor_it_launched_and_a_model_switch_recovers_
     );
     let mut record = recorded_on(&runner, &server, pid, "eclaude", &work, "bypass", &[]);
     record["pane"] = json!(pane);
+    record["server_start"] = json!(server.start);
+    plant_permission(&mut record, &work, "bypassPermissions");
     record["window"] = json!(String::from_utf8_lossy(&window.stdout).trim());
     record["effort"] = json!("low");
     record["launch_line"] = json!(released);
     let mut fleet = runner.fleet();
     fleet["controller"] = record;
     runner.write_fleet(&fleet);
+    let claude = observed_claude(&work, &stub("stub-confirm"), Some("bypassPermissions"));
     let launch = workflow_launch(
-        &runner,
-        &scripts,
-        &bin,
-        &env,
-        &work,
-        "claude",
-        "fable",
-        &stub("stub-confirm"),
+        &runner, &scripts, &bin, &env, &work, "claude", "fable", &claude,
     )
     .predecessor(&pane);
     let out = launch.run();
@@ -13208,8 +13971,7 @@ fn the_fleet_walk_requires_stated_policy_to_cross_from_native() {
     let path = world.path().join(agent_runtime::record::FLEET_FILE_NAME);
     world.write_fleet(&world.dir("aclaude"));
     let mut fleet: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    fleet["controller"]["permission"] = json!("native");
-    fleet["controller"]["extra_args"] = json!(["--permission-mode", "dontAsk"]);
+    plant_permission(&mut fleet["controller"], world.path(), "dontAsk");
     std::fs::write(path, fleet.to_string()).unwrap();
     let preference = (
         "AGENT_RUNTIME_CONTROLLER_PREFERENCE",
@@ -13235,10 +13997,7 @@ fn the_fleet_walk_requires_stated_policy_to_cross_from_native() {
         } else {
             assert_eq!(pending["harness"], "claude", "{policy:?}: {result}");
             assert_eq!(pending["permission"], "native", "{result}");
-            assert_eq!(
-                pending["extra_args"],
-                json!(["--permission-mode", "dontAsk"])
-            );
+            assert_eq!(pending["extra_args"], json!(["--permission-mode=dontAsk"]));
             let codex = &result["result"]["walk"]["skipped"][0];
             assert_eq!(codex["harness"], "codex", "{result}");
             assert_eq!(
@@ -13284,13 +14043,13 @@ fn succession_uses_the_authorized_target_posture_in_preference_order() {
             Harness::Claude,
             Harness::Codex,
             "opus",
-            ["--permission-mode", "dontAsk"],
+            ["--permission-mode=dontAsk"].as_slice(),
         ),
         (
             Harness::Codex,
             Harness::Claude,
             "gpt-6.2-sol",
-            ["--ask-for-approval", "never"],
+            ["--ask-for-approval", "never"].as_slice(),
         ),
     ] {
         let preference = format!("{}::high,{}::high", to.name(), from.name());
@@ -13302,26 +14061,34 @@ fn succession_uses_the_authorized_target_posture_in_preference_order() {
             (Permission::Bypass, None, true),
         ] {
             let words = if recorded_posture == Permission::Native {
-                native_words.as_slice()
+                native_words
             } else {
                 &[]
             };
-            std::fs::write(
-                &path,
-                json!({
+            let mut fleet = json!({
                     "controller": {
                         "server": 123,
+                        "server_start": 1,
                         "pane": "%7",
+                        "harness_pid": 100,
+                        "harness_start": "ticks:100",
                         "harness": from,
                         "model": model,
                         "account": "/a/predecessor",
+                        "cwd": dir.path(),
                         "permission": recorded_posture,
                         "extra_args": words,
                     },
-                })
-                .to_string(),
-            )
-            .unwrap();
+            });
+            if from == Harness::Claude {
+                let mode = if recorded_posture == Permission::Bypass {
+                    "bypassPermissions"
+                } else {
+                    "dontAsk"
+                };
+                plant_permission(&mut fleet["controller"], dir.path(), mode);
+            }
+            std::fs::write(&path, fleet.to_string()).unwrap();
             let mut environment =
                 vec![(CONTROLLER_PREFERENCE_KEY.into(), preference.clone().into())];
             if let Some(permission) = policy {
@@ -13522,6 +14289,9 @@ fn walled_on(runner: &Runner, server: &Server, caller: &str, spent: &Path, home:
     record["account"] = json!(spent.display().to_string());
     record["home"] = json!(home.display().to_string());
     record["permission"] = json!("bypass");
+    if caller == "claude" {
+        plant_permission(&mut record, runner.state_dir(), "bypassPermissions");
+    }
     fleet["controller"] = record;
     runner.write_fleet(&fleet);
     predecessor
@@ -13810,6 +14580,7 @@ fn a_dead_controller_recovered_by_the_watch_opens_its_successor_on_the_takeover_
     let (bin, env) = watch_world(&work);
     runner.tools = Some(bin);
     runner.env.extend(env);
+    runner.stub = observed_claude(&work, &runner.stub, Some("bypassPermissions"));
     let pane = server.open_window("overseer", &work, "bash --norc --noprofile");
     let agent_runtime::reading::Reading::Live(fields) = agent_runtime::host::pane_fields(
         &agent_runtime::host::server(&server.socket).unwrap(),
@@ -13824,6 +14595,7 @@ fn a_dead_controller_recovered_by_the_watch_opens_its_successor_on_the_takeover_
     record["window"] = json!(fields.pane.window);
     record["server_start"] = json!(server.start);
     record.as_object_mut().unwrap().remove("launch_line");
+    plant_permission(&mut record, &work, "bypassPermissions");
     let mut fleet = runner.fleet();
     fleet["controller"] = record;
     runner.write_fleet(&fleet);
@@ -13858,7 +14630,7 @@ fn a_dead_controller_recovered_by_the_watch_opens_its_successor_on_the_takeover_
     assert_eq!(overseer["home"], work.display().to_string(), "{overseer}");
     assert_eq!(
         overseer["permission"], "bypass",
-        "the settings' posture, where the dead record named none: {overseer}"
+        "the confirmed successor reports bypass: {overseer}"
     );
 }
 
@@ -13903,6 +14675,7 @@ fn a_dead_controller_recovery_skips_the_account_that_failed_its_takeover_brief()
         "cwd": work, "model": "fable", "effort": "high", "permission": "bypass"});
     record["unproved"] = json!([{"account": held, "note": "brief-unconfirmed",
         "cause": null, "at": agent_runtime::clock::iso_utc(now_secs())}]);
+    plant_permission(&mut record, &work, "bypassPermissions");
     let mut fleet = runner.fleet();
     fleet["controller"] = record;
     runner.write_fleet(&fleet);
@@ -13988,11 +14761,8 @@ fn watch_reach(runner: &Runner, work: &Path) -> Vec<String> {
     ]
 }
 
-/// The real `watch run` on the runner's fleet state, its interval one
-/// second, until its overseer duty's transfer settles; the watch stopped
-/// and the settled intent returned. The watch is held [`Owned`], so a row
-/// that fails before the stop kills it before its world is removed.
-fn watched_transfer(runner: &Runner) -> Value {
+/// The private watcher for the controller's test fleet.
+fn transfer_watch(runner: &Runner) -> std::process::Command {
     let work = runner.state_dir();
     let state = work.join(agent_runtime::record::FLEET_FILE_NAME);
     let mut watch = isolated();
@@ -14005,7 +14775,17 @@ fn watched_transfer(runner: &Runner) -> Value {
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create(work.join("watch.err")).unwrap());
     runner.apply_env(&mut watch);
-    let mut watch = Owned(watch.spawn().expect("watch run"));
+    watch
+}
+
+/// The real `watch run` on the runner's fleet state, its interval one
+/// second, until its overseer duty's transfer settles; the watch stopped
+/// and the settled intent returned. The watch is held [`Owned`], so a row
+/// that fails before the stop kills it before its world is removed.
+fn watched_transfer(runner: &Runner) -> Value {
+    let work = runner.state_dir();
+    let state = work.join(agent_runtime::record::FLEET_FILE_NAME);
+    let mut watch = Owned(transfer_watch(runner).spawn().expect("watch run"));
     let deadline = Instant::now() + SETTLE;
     while runner.fleet()["intents"].as_array().is_none_or(|intents| {
         !intents.iter().any(|i| {
@@ -14032,6 +14812,20 @@ fn watched_transfer(runner: &Runner) -> Value {
 
 #[test]
 fn an_org_auth_walled_controller_is_reported_and_its_watch_walks_across_harnesses() {
+    walled_controller(false, false);
+}
+
+#[test]
+fn the_watch_reports_unread_permission_on_an_auth_wall_before_choosing_a_replacement() {
+    walled_controller(true, false);
+}
+
+#[test]
+fn the_watch_reports_unread_permission_before_judging_an_announced_usage_replacement() {
+    walled_controller(true, true);
+}
+
+fn walled_controller(unread: bool, usage: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let mut runner = suite_runner(&server, "stub-confirm");
@@ -14039,7 +14833,25 @@ fn an_org_auth_walled_controller_is_reported_and_its_watch_walks_across_harnesse
     runner.init_fleet();
     let mut codex = measured_account("xcodex", 5);
     codex["harness"] = json!("codex");
-    let (_, bin, env, work) = walk_world(&runner, &[measured_account("eclaude", 99), codex]);
+    // The provider's recorded accounts call witnesses a judge read even
+    // when local usage is already cached. The known-permission row proves
+    // the same watch reaches that call before it transfers.
+    let mut spent = measured_account("eclaude", 99);
+    spent["measured_through"] = json!("host");
+    spent["config_dir"] = json!(planted(&runner, "eclaude"));
+    let (_, bin, env, work) = walk_world_on(
+        &runner,
+        Some("vm"),
+        &[measured_account("eclaude", 99), spent, codex],
+    );
+    let account_log = runner.state_dir().join("accounts/lane-host.log");
+    let account_calls = || {
+        std::fs::read_to_string(&account_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == "ORCH_LANE_HOST=vm accounts")
+            .count()
+    };
     runner.tools = Some(bin);
     runner.env.extend(env);
     runner.env.push((
@@ -14054,7 +14866,11 @@ fn an_org_auth_walled_controller_is_reported_and_its_watch_walks_across_harnesse
             fixtures().join("stub-record/codex").display()
         ),
     ));
-    let banner = "Your organization has disabled Claude subscription access for Claude Code";
+    let banner = if usage {
+        "You've hit your 5-hour limit · resets 9:30pm (America/Los_Angeles)"
+    } else {
+        "Your organization has disabled Claude subscription access for Claude Code"
+    };
     std::fs::write(work.join(".stub-auth-banner"), format!("{banner}\n")).unwrap();
     let pane = server.open_stub("overseer", "stub-unsigned", &work, &work);
     server.await_composer(&pane);
@@ -14072,11 +14888,64 @@ fn an_org_auth_walled_controller_is_reported_and_its_watch_walks_across_harnesse
     record["server_start"] = json!(server.start);
     record["account"] = json!(planted(&runner, "eclaude"));
     record["home"] = json!(planted(&runner, "eclaude"));
-    record["permission"] = json!("bypass");
+    let state = runner
+        .state_dir()
+        .join(agent_runtime::record::FLEET_FILE_NAME);
+    if usage {
+        let paths = orch_runtime::watch::claim::Paths::of(&state).unwrap();
+        let mut baseline = orch_runtime::watch::Baseline::default();
+        baseline.apply(orch_runtime::watch::Change::Set {
+            kind: "overseer-walled".to_owned(),
+            identity: format!("{} {pane}", server.pid),
+            value: "announced".to_owned(),
+        });
+        baseline.store(&paths.baseline).unwrap();
+    }
+    record["session_id"] = json!(format!("stub-{pid}"));
+    if unread {
+        record["permission"] = Value::Null;
+        record["permission_unread"] = json!("permission-observation-absent");
+    } else {
+        plant_permission(&mut record, &work, "bypassPermissions");
+    }
     let mut fleet = runner.fleet();
     fleet["controller"] = record;
     runner.write_fleet(&fleet);
+    if unread {
+        let mut watch = Owned(transfer_watch(&runner).spawn().expect("watch run"));
+        let diagnostics =
+            || std::fs::read_to_string(runner.state_dir().join("watch.err")).unwrap_or_default();
+        let read_refusal = |text: &str| {
+            text.lines().any(|line| {
+                line.contains("successor-unread cause=permission-unread")
+                    && line.contains("cause=permission-observation-absent")
+            })
+        };
+        let deadline = Instant::now() + SETTLE;
+        while !read_refusal(&diagnostics()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let notes = diagnostics();
+        stop_live_watch(&runner, &state);
+        let _ = watch.0.wait();
+        assert!(read_refusal(&notes), "{notes}");
+        assert!(!notes.contains("transfer-refused"), "{notes}");
+        assert_eq!(account_calls(), 0, "the watch reached the account judge");
+        assert!(!runner.state_dir().join("overseer-auth-wall.txt").exists());
+        let paths = orch_runtime::watch::claim::Paths::of(&state).unwrap();
+        let log = std::fs::read_to_string(paths.log).unwrap();
+        assert!(
+            runner.fleet()["intents"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        );
+        assert!(live(pid), "the watch left the recorded process standing");
+        assert!(!log.contains("overseer-auth-wall"), "{log}");
+        return;
+    }
     let intent = watched_transfer(&runner);
+    assert!(account_calls() > 0, "the watch reached the account judge");
+    assert!(runner.state_dir().join("overseer-auth-wall.txt").is_file());
     assert_eq!(intent["cause"], "walled", "{intent}");
     let paths = orch_runtime::watch::claim::Paths::of(
         &runner
@@ -14110,6 +14979,7 @@ fn a_controller_started_on_its_own_handoff_is_recovered_dead_onto_a_brief_naming
     let (bin, env) = watch_world(&work);
     runner.tools = Some(bin);
     runner.env.extend(env);
+    runner.stub = observed_claude(&work, &runner.stub, Some("bypassPermissions"));
     let handoff = "tmp/handoffs/FLEET-B.md";
     let brief = format!(
         "Read .agents/skills/orch/SKILL.md and follow .agents/skills/orch/workflows/oversee-takeover.md with the overseer handoff at {handoff}"
@@ -14160,6 +15030,7 @@ fn a_succession_by_hand_through_the_verb_keeps_the_predecessors_own_handoff() {
     let (_, bin, env, work) = walk_world(&runner, &[measured_account("bclaude", 5)]);
     runner.tools = Some(bin);
     runner.env.extend(env);
+    runner.stub = observed_claude(&work, &runner.stub, Some("bypassPermissions"));
     runner.env.push((
         "AGENT_RUNTIME_CONTROLLER_PREFERENCE".to_owned(),
         "claude:fable:high".to_owned(),
@@ -14265,6 +15136,7 @@ fn an_overseer_walk_admits_an_account_whose_model_window_is_unread_and_records_t
     );
     runner.tools = Some(bin);
     runner.env.extend(env);
+    runner.stub = observed_claude(&work, &runner.stub, Some("bypassPermissions"));
     runner.env.push((
         "AGENT_RUNTIME_CONTROLLER_PREFERENCE".to_owned(),
         "claude:fable:high".to_owned(),
@@ -14340,6 +15212,7 @@ fn a_controller_at_its_headroom_mark_hands_over_to_a_signed_in_account_whose_usa
     );
     runner.tools = Some(bin);
     runner.env.extend(env);
+    runner.stub = observed_claude(&work, &runner.stub, Some("bypassPermissions"));
     runner.env.push((
         "AGENT_RUNTIME_CONTROLLER_PREFERENCE".to_owned(),
         "claude:fable:high".to_owned(),
@@ -15115,7 +15988,11 @@ fn a_first_launch_under_the_native_posture_opens_with_no_bypass_word_in_its_argv
         stderr(opened.op())
     );
     let overseer = runner.fleet()["controller"].clone();
-    assert_eq!(overseer["permission"], "native", "{overseer}");
+    assert_eq!(overseer["permission"], Value::Null, "{overseer}");
+    assert_eq!(
+        overseer["permission_unread"], "permission-observation-absent",
+        "{overseer}"
+    );
     let argv = argv_of(&launch_record(&work));
     assert!(
         argv.windows(2)
@@ -15259,10 +16136,12 @@ fn a_controller_launched_over_the_sessions_idle_shell_leaves_its_window_alone_un
         let runner = suite_runner(&server, "stub-confirm");
         runner.init_fleet();
         let shell = shell_session(&server);
-        let record = (row.plant)(&server, &runner);
-        if let Some(record) = &record {
-            plant(&runner, record.clone());
-        }
+        let record = (row.plant)(&server, &runner).map(|mut record| {
+            if row.transfer {
+                record["harness"] = json!("codex");
+            }
+            plant(&runner, record)
+        });
         let pane = match (&record, row.transfer) {
             (Some(record), true) => {
                 runner.transfer_started(&request_for(record, runner.state_dir(), "dead"));

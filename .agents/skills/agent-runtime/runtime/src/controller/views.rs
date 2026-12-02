@@ -3,18 +3,20 @@
 //! own account through the judge ([`Caller::own_account`]) and the marks a
 //! succession is sent by ([`MarkKind`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::Value;
 
-use super::transition::OverseerExpected;
+use super::transition::{OverseerExpected, TransferSource};
 use super::{Overseer, Pending};
 use crate::accounts::walk;
 use crate::accounts::{PickAnswer, PickRequest};
+use crate::error::{Error, Result};
 use crate::harness::Harness;
 use crate::launch::Permission;
 use crate::process::Identity;
+use crate::rows::{self, NativeConversation};
 
 /// The mark a succession is sent by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -386,6 +388,7 @@ fn unreadable_account() -> AccountRead {
 /// start recorded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record {
+    session_id: Option<String>,
     pub server: u64,
     pub server_start: Option<u64>,
     pub pane: String,
@@ -438,6 +441,7 @@ impl Record {
             (Some(_), None) | (None, Some(_)) | (None, None) => None,
         };
         Some(Record {
+            session_id: overseer.session_id.clone(),
             server,
             server_start: number(raw.get("server_start")),
             pane,
@@ -456,6 +460,100 @@ impl Record {
         })
     }
 
+    fn unread(&self, cause: &str) -> Error {
+        Error::refused(
+            "permission-unread",
+            &[("pane", &self.pane), ("cause", cause)],
+        )
+    }
+
+    pub(crate) fn permission_root(&self) -> Result<PathBuf> {
+        if let Some(value) = self
+            .raw
+            .get(super::PERMISSION_REPORT_FILE)
+            .filter(|v| !v.is_null())
+        {
+            let locator = value
+                .as_str()
+                .map(Path::new)
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| self.unread("permission-report-path-mismatch"))?;
+            // The persisted locator was published from the checkout's common
+            // root. Read it even if the checkout of a dead session is gone.
+            let common = locator
+                .ancestors()
+                .nth(4)
+                .ok_or_else(|| self.unread("permission-report-path-mismatch"))?;
+            self.permission_path(common)?;
+            return Ok(common.to_path_buf());
+        }
+        let cwd = self
+            .raw
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|cwd| !cwd.is_empty())
+            .ok_or_else(|| self.unread("permission-cwd-unrecorded"))?;
+        crate::settings::roots(Path::new(cwd))
+            .map(|roots| roots.common)
+            .map_err(|error| self.unread(error.key()))
+    }
+
+    pub(crate) fn permission_path(&self, common: &Path) -> Result<PathBuf> {
+        let server =
+            u32::try_from(self.server).map_err(|_| self.unread("permission-server-unbound"))?;
+        if self
+            .pane
+            .strip_prefix('%')
+            .is_none_or(|pane| pane.parse::<u32>().is_err())
+        {
+            return Err(self.unread("permission-pane-unbound"));
+        }
+        let expected = rows::permission_file(common, server, &self.pane);
+        match self.raw.get(super::PERMISSION_REPORT_FILE) {
+            None | Some(Value::Null) => Ok(expected),
+            Some(value) if value.as_str().is_some_and(|p| Path::new(p) == expected) => Ok(expected),
+            Some(_) => Err(self.unread("permission-report-path-mismatch")),
+        }
+    }
+
+    /// Apply the current evidence to a decision's private view. The fleet's
+    /// recorded fields describe the posture published for the session.
+    pub fn effective(mut self, common: &Path) -> Result<Self> {
+        if self.harness != Some(Harness::Claude) {
+            return Ok(self);
+        }
+        let path = self.permission_path(common)?;
+        let start = self
+            .server_start
+            .ok_or_else(|| self.unread("permission-server-unbound"))?;
+        let identity = self
+            .identity
+            .as_ref()
+            .ok_or_else(|| self.unread("permission-process-unbound"))?;
+        let session = self
+            .session_id
+            .as_deref()
+            .and_then(NativeConversation::named)
+            .ok_or_else(|| self.unread("permission-session-unbound"))?;
+        let report = rows::claude_permission(path, start, identity, Some(session))
+            .map_err(|cause| self.unread(cause))?;
+        let words = self
+            .raw
+            .get("extra_args")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        super::record_claude_mode(&mut self.raw, report.mode, words);
+        Ok(self)
+    }
+
+    pub fn effective_in_checkout(self) -> Result<Self> {
+        if self.harness != Some(Harness::Claude) {
+            return Ok(self);
+        }
+        let common = self.permission_root()?;
+        self.effective(&common)
+    }
+
     pub fn pane_key(&self) -> String {
         format!("{} {}", self.server, self.pane)
     }
@@ -468,7 +566,19 @@ impl Record {
     /// dead session.
     pub fn held_successor(&self) -> Option<Pending> {
         if let Some(pending) = &self.pending {
-            return Some(pending.clone());
+            if self.harness != Some(Harness::Claude) {
+                return Some(pending.clone());
+            }
+            // A pending choice by itself carries no predecessor evidence.
+            // Reuse its account and model only within the current harness.
+            if pending.harness.as_deref().and_then(Harness::parse) == self.harness {
+                let caller = Caller::of(self);
+                return Some(Pending {
+                    permission: caller.permission,
+                    extra_args: caller.extra_args,
+                    ..pending.clone()
+                });
+            }
         }
         self.own_successor()
     }
@@ -510,12 +620,13 @@ impl Record {
             generation: self.generation.map_or(Value::Null, Value::from),
             launch_line: get("launch_line"),
             cwd: get("cwd"),
-            session_id: None,
+            session_id: self.session_id.clone(),
             pending: self
                 .pending
                 .as_ref()
                 .and_then(|p| serde_json::to_value(p).ok())
                 .unwrap_or(Value::Null),
+            predecessor: Some(TransferSource::read(&self.raw, self.session_id.clone())),
         }
     }
 }

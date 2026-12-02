@@ -59,6 +59,13 @@ pub fn source(caller: &Caller, harness: Harness) -> Source {
     Source {
         harness,
         flags: match caller.permission {
+            Some(Permission::Bypass) if harness == Harness::Claude => Some(
+                harness
+                    .bypass_words()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            ),
             Some(Permission::Bypass) => None,
             Some(Permission::Native) | None => Some(caller.extra_args.clone()),
         },
@@ -239,9 +246,14 @@ struct Recorded {
 }
 
 /// The controller recorded at `path` whose pane `pane` names.
-fn recorded(path: &Path, pane: &str) -> Result<Recorded> {
+fn recorded(path: &Path, pane: &str, replacement: bool) -> Result<Recorded> {
     let record = controller_record(path)?
         .ok_or_else(|| refused("record-missing", &[("path", &path.display().to_string())]))?;
+    let record = if replacement {
+        record.effective_in_checkout()?
+    } else {
+        record
+    };
     let caller = Caller::of(&record);
     let harness = caller
         .harness
@@ -287,7 +299,15 @@ pub fn successor(
             &[("setting", CONTROLLER_PREFERENCE_KEY)],
         ));
     }
-    let recorded = predecessor.map(|pane| recorded(path, pane)).transpose()?;
+    let recorded = predecessor
+        .map(|pane| recorded(path, pane, true))
+        .transpose()?;
+    if recorded
+        .as_ref()
+        .is_some_and(|recorded| recorded.harness == Harness::Claude)
+    {
+        choosing.launch.permission.get()?;
+    }
     let request = match (recorded.as_ref(), mark) {
         (Some(recorded), Some(mark)) => {
             let mut pick = |request: &PickRequest| (ground.pick)(request, None);
@@ -464,12 +484,19 @@ pub fn stopped(
         Kind::Usage | Kind::Auth => Some(Leaving::Account),
         Kind::Exited => return Err(refused("stop-kind-unjudged", &[("kind", "exited")])),
     };
-    let recorded = recorded(path, predecessor)?;
     // Under succession off the hand-over admits no transfer, so a move
     // named here could never happen.
     let may_move = choosing.controller.succession.get()? == Succession::On;
+    let leaving = leaving.filter(|_| may_move);
+    let (recorded, permission_refused) = match recorded(path, predecessor, leaving.is_some()) {
+        Ok(recorded) => (recorded, None),
+        Err(error) if asked.kind == Kind::Provider && error.key() == "permission-unread" => {
+            (recorded(path, predecessor, false)?, Some(error))
+        }
+        Err(error) => return Err(error),
+    };
     let request = leaving
-        .filter(|_| may_move)
+        .filter(|_| permission_refused.is_none())
         .and_then(|leaving| stop_walk(&recorded.caller, recorded.harness, leaving));
     let Ground { walk, pick } = ground;
     let found = match request {
@@ -483,7 +510,7 @@ pub fn stopped(
         // as one that left an entry unread does.
         Some(Err(refusal)) if asked.kind == Kind::Provider => (None, Some(refusal)),
         Some(Err(refusal)) => return Err(refusal),
-        None => (None, None),
+        None => (None, permission_refused),
     };
     let successor = match &walked {
         Some(walked) => opened(choosing, Some(&recorded), walked, cwd, handoff)?,
@@ -605,7 +632,8 @@ pub fn recovery(launch: &LaunchSettings, path: &Path, predecessor: &str) -> Resu
         .ok()
         .flatten()
         .and_then(|overseer| Record::read(Some(&overseer)))
-        .ok_or_else(missing)?;
+        .ok_or_else(missing)?
+        .effective_in_checkout()?;
     let mut successor = record
         .own_successor()
         .ok_or_else(|| refused("harness-unnamed", &[("pane", predecessor)]))?;

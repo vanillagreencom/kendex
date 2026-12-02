@@ -56,9 +56,16 @@ pub(super) struct Applied {
     pub report: Report,
 }
 
+/// The generic journal transitions use a controller whose transfer
+/// does not require the Claude hook. The permission rows use the original
+/// Claude fixture and plant the evidence they want the transition to read.
+pub(super) fn fleet_on_codex() -> String {
+    FLEET.replacen("\"harness\": \"claude\"", "\"harness\": \"codex\"", 1)
+}
+
 pub(super) fn fleet_file(dir: &Path) -> PathBuf {
     let path = dir.join(record::FLEET_FILE_NAME);
-    fs::write(&path, FLEET).unwrap();
+    fs::write(&path, fleet_on_codex()).unwrap();
     path
 }
 
@@ -276,6 +283,7 @@ pub(super) fn expected() -> OverseerExpected {
         cwd: json!("/home/u/dev/kendex"),
         session_id: None,
         pending: Value::Null,
+        predecessor: None,
     }
 }
 

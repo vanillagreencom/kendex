@@ -16,6 +16,8 @@ Once per pass, the watch judges the recorded controller's session, account and c
 - Walled controller, or live controller on its credit reserve: the watch requests `request-transfer` with `cause: walled`, and the overseer walk excludes the spent account.
 - Under `AGENT_RUNTIME_CONTROLLER_SUCCESSION=off`, the watch requests no recovery for a dead, walled or reserve controller, and a provider stop is only resumed.
 
+Before choosing a replacement, the watch reads Claude's permission for the recorded process and conversation. A normal SessionEnd leaves the latest report in place for dead recovery. If the evidence is unread, the watch tells the cause and leaves the recovery announced. A replacement reads permission before judging accounts or sending a move notice.
+
 Recovery opens a fresh session, never a native resume. A Codex or Copilot controller's failed turn is read from its own session record, so a Copilot 429 rate limit walls it whatever its account reads.
 
 ## Provider stops
@@ -57,6 +59,7 @@ The line announces a recovery; the duty's next run submits its request. An admit
 
 - `transfer-refused cause=[KEY]` under a `watch-step-failed` line: the request was refused. The recovery stays announced, and the next pass asks again.
 - `successor-unread cause=[LINE]` under a `watch-step-failed` line: the walk could not answer. The recovery stays announced, and the next pass walks again. `[LINE]` names each unread host with its cause, or each unread entry with its judge's answer. For a dead controller, `account-unread account=[ACCOUNT] reason=[CAUSE]` says the account judge could not read the account its successor would start on.
+- `successor-unread cause=permission-unread` carries the exact Claude report cause. If the recorded conversation or process has changed, register or adopt its live replacement.
 - `overseer-relaunch-failed pane=[PANE] attempt=[N] retry=[pending|exhausted] step=[STEP]`, or `overseer-capacity-failed` for a reserve recovery: the transfer failed. `retry=pending` asks again on the duty's next run: a dead recovery once more, held or walked, and a walled or reserve recovery while each failure leaves its successor's account unproved, which the next walk holds out. Read the failed intent with `.agents/skills/orch/scripts/orch-runtime state inspect --fleet`.
 - `overseer-provider-move pane=[PANE] cause=[CAUSE] since=[EPOCH] intent=[INTENT]`: a provider stop past 30 minutes asked the move to another provider.
 - `overseer-notice-sent pane=[PANE] notice=[auth|walled|dead-pending|account-unread|no-successor]`: the owner got that kind's notice for the episode. The sign-in notice is `overseer-auth-wall.txt` in the fleet state directory, and every other notice is `overseer-no-successor.txt` there. `overseer-notice-failed` says a send the next pass repeats.

@@ -1660,6 +1660,10 @@ pub fn pending(cwd: &Path) -> Value {
 /// The request json a succession of `overseer_record` builds; the expected
 /// set matches that record.
 pub fn transfer_request(server: &Server, cwd: &Path) -> Value {
+    let fleet: Value = serde_json::from_slice(
+        &std::fs::read(cwd.join(agent_runtime::record::FLEET_FILE_NAME)).unwrap(),
+    )
+    .unwrap();
     json!({
         "op": "request-transfer",
         "expected": {
@@ -1670,6 +1674,7 @@ pub fn transfer_request(server: &Server, cwd: &Path) -> Value {
             "launch_line": "cd /r && claude",
             "cwd": cwd.display().to_string(),
             "pending": pending(cwd),
+            "predecessor": transfer_predecessor(&fleet["controller"]),
         },
         "successor": pending(cwd),
     })
@@ -1681,7 +1686,61 @@ pub fn plant_transfer(runner: &Runner, server: &Server, pid: u32, start: &str) {
     let mut fleet = runner.fleet();
     fleet["controller"] = overseer_record(pid, start, server, runner.state_dir());
     fleet["controller"]["pending"] = pending(runner.state_dir());
+    plant_permission(
+        &mut fleet["controller"],
+        runner.state_dir(),
+        "bypassPermissions",
+    );
     runner.write_fleet(&fleet);
+}
+
+/// Evidence for tests of transfer or watch behavior unrelated to hook
+/// publication. The hook-driven controller tests prove its real producer.
+pub fn plant_permission(controller: &mut Value, common: &Path, mode: &str) {
+    use agent_runtime::controller::views::number;
+    let server = number(controller.get("server")).unwrap() as u32;
+    let server_start = number(controller.get("server_start")).unwrap();
+    let pane = controller["pane"].as_str().unwrap();
+    let pid = number(controller.get("harness_pid")).unwrap() as u32;
+    let file = agent_runtime::rows::session_file(
+        &common.join("tmp/agent-runtime/permissions"),
+        server,
+        pane,
+    )
+    .with_extension("json");
+    let session = controller["session_id"]
+        .as_str()
+        .unwrap_or("fixture-session");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        json!({
+            "identity": {"pid": pid, "start": controller["harness_start"]},
+            "server_start": server_start,
+            "session_id": session,
+            "observed_at": 1,
+            "mode": mode,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    controller["session_id"] = json!(session);
+    controller["permission_report_file"] = json!(file);
+    if mode == "bypassPermissions" {
+        controller["permission"] = json!("bypass");
+        controller["extra_args"] = json!([]);
+    } else {
+        controller["permission"] = json!("native");
+        controller["extra_args"] = json!([format!("--permission-mode={mode}")]);
+    }
+}
+
+pub fn transfer_predecessor(record: &Value) -> Value {
+    json!({
+        "harness": record["harness"], "harness_pid": record["harness_pid"],
+        "harness_start": record["harness_start"], "session_id": record["session_id"],
+        "permission": record["permission"], "extra_args": record["extra_args"],
+    })
 }
 
 /// A recorded phase naming `pane` on the test's server, its session floor

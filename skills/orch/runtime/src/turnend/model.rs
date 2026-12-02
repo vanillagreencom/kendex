@@ -966,12 +966,9 @@ impl Switch<'_> {
         Ok(serde_json::from_value(Value::Object(record)).map_err(|e| e.to_string()))
     }
 
-    /// The controller's recovery, marked started before it starts, so a
-    /// check whose answer was lost is acquired again on the next switch
-    /// and one whose recovery began is not: the successor on its own
-    /// launch's model, the handoff snapshot it is admitted on with the
-    /// installed one kept ahead of this body, and the transfer, whose
-    /// detached job retires this session once the successor stands.
+    /// The controller's recovery on its own launch model with the handoff
+    /// snapshot it is admitted on. The transfer spends the check with its
+    /// intent, and its detached job retires this session once the successor stands.
     fn recover(
         &self,
         turn: &mut Turn,
@@ -981,12 +978,6 @@ impl Switch<'_> {
         env: &Env,
     ) -> Flow {
         let fleet = self.fleet();
-        let started = controller::rewrite(&fleet, Locking::FLOCK, |doc| {
-            rule::start_model_recovery(&fleet, doc, &Place::Controller, self.session)
-        });
-        if let Err(e) = started {
-            return self.unavailable(turn, "recovery-unstarted", &e.to_string());
-        }
         let pane = entry
             .get("pane")
             .and_then(Value::as_str)

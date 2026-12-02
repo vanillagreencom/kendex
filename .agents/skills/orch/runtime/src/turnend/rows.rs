@@ -6,9 +6,11 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use agent_runtime::rows::{self, Fields, LaneRow, SessionRow, TurnEvent, Unwritten};
+use agent_runtime::rows::{
+    self, Fields, LaneRow, PermissionEvent, PermissionReport, SessionRow, TurnEvent, Unwritten,
+};
 use serde_json::Value;
 
 use super::answer::{Harness, Said};
@@ -17,6 +19,93 @@ use super::marks::harness_word;
 use super::payload::{Caller, Payload};
 use super::role::Key;
 use super::{Arm, Flow, Turn, Vars};
+
+/// The session's own permission evidence follows Claude's common hook
+/// input fields. agent_type also names a main session started with --agent.
+/// See https://code.claude.com/docs/en/hooks#common-input-fields.
+pub(super) fn permission_event(
+    harness: Harness,
+    arm: &Arm,
+    payload: &Payload,
+) -> Option<PermissionEvent> {
+    if harness != Harness::Claude
+        || payload.session.is_empty()
+        || payload
+            .field("agent_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+        || matches!(
+            payload.field("hook_event_name").and_then(Value::as_str),
+            Some("SubagentStart" | "SubagentStop")
+        )
+    {
+        return None;
+    }
+    let mode = || {
+        payload
+            .field("permission_mode")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .map(PermissionEvent::Report)
+    };
+    match arm {
+        Arm::Row { event } if event == "SessionStart" => mode().or(Some(PermissionEvent::Start)),
+        Arm::Row { event } if event == "SessionEnd" => None,
+        Arm::Stop | Arm::Halt | Arm::Deliver | Arm::Prompt | Arm::ModelSwitch | Arm::Row { .. } => {
+            mode()
+        }
+        Arm::Start | Arm::Lane | Arm::Compact | Arm::Usage => None,
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the turn-end rows owner publishes Claude's permission for its own pane and process"
+)]
+pub(super) fn permission_observation(
+    turn: &mut Turn,
+    lane: &Lane,
+    payload: &Payload,
+    event: PermissionEvent,
+    at: SystemTime,
+) {
+    let role = Rc::clone(&turn.role);
+    let Some(key) = role.key.as_ref() else {
+        if let Some(cause) = &role.unkeyed {
+            turn.note(&Said::PermissionUnwritten(lane.root.clone()), cause);
+        }
+        return;
+    };
+    let Some(pane_pid) = key.pane_pid else {
+        return;
+    };
+    let Ok(at) = at.duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    let Ok(observed_at) = u64::try_from(at.as_nanos()) else {
+        return;
+    };
+    let server = agent_runtime::host::Server {
+        pid: key.server,
+        start: key.start,
+        socket: key.socket.clone(),
+    };
+    let report = PermissionReport {
+        server: &server,
+        pane: &key.pane,
+        pane_pid,
+        root: common_root(lane),
+        session_id: &payload.session,
+        event,
+        observed_at,
+    };
+    if let Err(error) = rows::record_claude_permission(report) {
+        turn.note(
+            &Said::PermissionUnwritten(lane.root.clone()),
+            &error.to_string(),
+        );
+    }
+}
 
 /// A session with no lane item writes its own event row into the overseer
 /// mailbox directory of its checkout, keyed by its pane: the row arm under
@@ -221,13 +310,15 @@ fn turn_event<'a>(turn: &Turn, payload: &'a Payload, held: bool) -> Option<TurnE
 /// `tmp/lane-mail/overseer` at its main checkout, the directory above a
 /// common git directory named `.git`, else at the root itself.
 fn overseer_box(lane: &Lane) -> PathBuf {
-    let main = lane
-        .common
+    common_root(lane).join(rows::OVERSEER_DIR)
+}
+
+fn common_root(lane: &Lane) -> &Path {
+    lane.common
         .as_deref()
         .filter(|common| common.file_name().is_some_and(|name| name == ".git"))
         .and_then(Path::parent)
-        .unwrap_or(&lane.root);
-    main.join("tmp").join("lane-mail").join("overseer")
+        .unwrap_or(&lane.root)
 }
 
 /// The account a session of `harness` runs on, read from this process's
@@ -318,6 +409,7 @@ mod tests {
             server: 4242,
             start: 1,
             pane: "%5".to_owned(),
+            pane_pid: None,
         };
         let written = Written {
             key: &key,

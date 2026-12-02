@@ -334,6 +334,34 @@ pub fn server(socket: &Path) -> Result<Server> {
     identity(&Client::Unnamed, socket)
 }
 
+impl Server {
+    /// A hook needs the exact target pane and its server from the same read.
+    pub fn hook_pane(socket: &Path, pane: &str) -> Result<(Self, u32)> {
+        let output = tmux(
+            &Client::Unnamed,
+            socket,
+            "hook-pane",
+            &[
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                "#{pid} #{start_time} #{pane_id} #{pane_pid}",
+            ],
+        )?;
+        let (server, mut fields) = parse_identity(socket, &output)?;
+        let pid = fields
+            .next()
+            .filter(|id| *id == pane)
+            .and_then(|_| fields.next());
+        let pid = pid
+            .and_then(|pid| pid.parse().ok())
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| Error::refused("hook-pane-unread", &[("pane", pane)]))?;
+        Ok((server, pid))
+    }
+}
+
 /// Whether `error`, a tmux call's answer, says no server listens on its
 /// socket ([`refused`]). The bounded client read it, so a server that
 /// stands but does not answer is never taken for gone.
@@ -439,6 +467,13 @@ fn identity(client: &Client, socket: &Path) -> Result<Server> {
         "server-identity",
         &["display-message", "-p", "#{pid} #{start_time}"],
     )?;
+    parse_identity(socket, &out).map(|(server, _)| server)
+}
+
+fn parse_identity<'a>(
+    socket: &Path,
+    out: &'a str,
+) -> Result<(Server, std::str::SplitWhitespace<'a>)> {
     let mut parts = out.split_whitespace();
     let pid = parts
         .next()
@@ -456,11 +491,14 @@ fn identity(client: &Client, socket: &Path) -> Result<Server> {
             operation: "server-identity",
             cause: format!("unreadable start in {out:?}"),
         })?;
-    Ok(Server {
-        socket: socket.to_path_buf(),
-        pid,
-        start,
-    })
+    Ok((
+        Server {
+            socket: socket.to_path_buf(),
+            pid,
+            start,
+        },
+        parts,
+    ))
 }
 
 /// Confirm the server at the identity's socket is the one it names, and

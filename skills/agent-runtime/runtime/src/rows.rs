@@ -29,11 +29,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::clock::SystemClock;
-use crate::harness::Harness;
+use crate::harness::{ClaudePermission, Harness};
 use crate::observe::WallKind;
 use crate::process;
 use crate::reading::Reading;
-use crate::record::Wait;
+use crate::record::{self, Locking, Wait};
 use crate::session::Failure;
 use crate::stop::{self, Kind};
 
@@ -474,6 +474,251 @@ pub const OVERSEER_DIR: &str = "tmp/lane-mail/overseer";
 pub fn session_file(dir: &Path, server: u32, pane: &str) -> PathBuf {
     let pane = pane.strip_prefix('%').unwrap_or(pane);
     dir.join(format!("session-{server}-{pane}.jsonl"))
+}
+
+/// The report location shared by the hook, publication and transfer.
+pub(crate) fn permission_file(root: &Path, server: u32, pane: &str) -> PathBuf {
+    session_file(&root.join("tmp/agent-runtime/permissions"), server, pane).with_extension("json")
+}
+
+/// This lock serializes report and failure publication with fleet transfer admission.
+pub(crate) fn permission_failure(path: &Path) -> PathBuf {
+    path.with_extension("unwritten.json")
+}
+
+#[derive(Deserialize, Serialize)]
+struct PermissionSnapshot {
+    identity: process::Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_start: Option<u64>,
+    session_id: String,
+    observed_at: u64,
+    mode: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unread: Option<String>,
+}
+
+/// The native conversation a Claude hook names, independent of the process
+/// holding the conversation. An empty hook field establishes no binding.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeConversation<'a>(&'a str);
+
+impl<'a> NativeConversation<'a> {
+    pub(crate) fn named(id: &'a str) -> Option<Self> {
+        (!id.is_empty()).then_some(Self(id))
+    }
+}
+
+pub(crate) struct ObservedPermission {
+    pub(crate) session_id: String,
+    pub(crate) mode: ClaudePermission,
+    pub(crate) observed_at: u64,
+    pub(crate) path: PathBuf,
+}
+
+fn permission_snapshot(path: &Path) -> Result<Option<PermissionSnapshot>, &'static str> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|_| "permission-row-unparsed"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("permission-file-unreadable"),
+    }
+}
+
+/// Read the latest observation from the verified process. Matching first on
+/// the process prevents a newer observation for another conversation in
+/// that process from being treated as no evidence at all.
+pub(crate) fn claude_permission(
+    path: PathBuf,
+    server_start: u64,
+    identity: &process::Identity,
+    session: Option<NativeConversation<'_>>,
+) -> Result<ObservedPermission, &'static str> {
+    let report = permission_snapshot(&path)?;
+    let failure = permission_snapshot(&permission_failure(&path))?;
+    let same_process = |row: &&PermissionSnapshot| {
+        row.identity == *identity && row.server_start.is_none_or(|start| start == server_start)
+    };
+    let row = [
+        report.as_ref().filter(same_process),
+        failure.as_ref().filter(same_process),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|row| row.observed_at)
+    .ok_or_else(|| {
+        if report.is_some() || failure.is_some() {
+            "permission-process-mismatch"
+        } else {
+            "permission-observation-absent"
+        }
+    })?;
+    let seen = NativeConversation::named(&row.session_id).ok_or("permission-row-unparsed")?;
+    if session.is_some_and(|session| session.0 != seen.0) {
+        return Err("permission-session-mismatch");
+    }
+    if let Some(cause) = &row.unread {
+        return Err(match cause.as_str() {
+            "lock-timeout" => "lock-timeout",
+            "io-failed" => "io-failed",
+            _ => "permission-report-unwritten",
+        });
+    }
+    if row.mode.is_null() {
+        return Err("permission-observation-reset");
+    }
+    let mode = row
+        .mode
+        .as_str()
+        .and_then(ClaudePermission::parse)
+        .ok_or("permission-mode-unparsed")?;
+    Ok(ObservedPermission {
+        session_id: row.session_id.clone(),
+        mode,
+        observed_at: row.observed_at,
+        path,
+    })
+}
+
+/// A mode-bearing hook or a mode-less SessionStart. SessionEnd is
+/// lifecycle evidence and has no permission transition.
+pub enum PermissionEvent {
+    Report(Value),
+    Start,
+}
+
+/// The pane and process are proven by the hook's ancestry before any
+/// observation is written. The fleet remains a publication snapshot.
+pub struct PermissionReport<'a> {
+    pub server: &'a crate::host::Server,
+    pub pane: &'a str,
+    pub pane_pid: u32,
+    pub root: &'a Path,
+    pub session_id: &'a str,
+    pub event: PermissionEvent,
+    pub observed_at: u64,
+}
+
+/// Publish a Claude hook observation only when its process owns the named
+/// pane. The hook may report before registration or after a conversation
+/// switch, independently of the fleet's current binding.
+pub fn record_claude_permission(report: PermissionReport<'_>) -> crate::error::Result<()> {
+    use crate::error::Error;
+
+    let Some(session) = NativeConversation::named(report.session_id) else {
+        return Ok(());
+    };
+    let Some(identity) = claude_origin(report.pane_pid, report.server.pid)? else {
+        return Ok(());
+    };
+    let path = permission_file(report.root, report.server.pid, report.pane);
+    let failure = permission_failure(&path);
+    let locking = Locking {
+        wait: WAIT,
+        ..Locking::FLOCK
+    };
+    let mut row = PermissionSnapshot {
+        identity,
+        server_start: Some(report.server.start),
+        session_id: session.0.to_owned(),
+        observed_at: report.observed_at,
+        mode: Value::Null,
+        unread: None,
+    };
+    let written = record::locked(&path, locking, || {
+        record::locked(&failure, locking, || -> crate::error::Result<()> {
+            let prior = permission_snapshot(&path).ok().flatten();
+            let failed = permission_snapshot(&failure).ok().flatten();
+            let latest = prior
+                .iter()
+                .chain(failed.iter())
+                .max_by_key(|r| r.observed_at);
+            if latest.is_some_and(|r| r.observed_at >= row.observed_at) {
+                return Ok(());
+            }
+            row.mode = match report.event {
+                PermissionEvent::Report(mode) => mode,
+                PermissionEvent::Start
+                    if latest.is_none_or(|r| {
+                        r.identity != row.identity || r.session_id == row.session_id
+                    }) =>
+                {
+                    return Ok(());
+                }
+                PermissionEvent::Start => Value::Null,
+            };
+            record::replace_live_report(&path, &row)
+        })
+    });
+    let Err(error) = written else {
+        return Ok(());
+    };
+    row.mode = Value::Null;
+    row.unread = Some(error.key().to_owned());
+    let marked = record::locked(&failure, locking, || -> crate::error::Result<()> {
+        let newest = [&path, &failure]
+            .into_iter()
+            .filter_map(|path| permission_snapshot(path).ok().flatten())
+            .map(|prior| prior.observed_at)
+            .max();
+        if newest.is_some_and(|at| at > row.observed_at) {
+            return Ok(());
+        }
+        record::replace_live_report(&failure, &row)
+    });
+    match marked {
+        Ok(()) => Err(error),
+        Err(marker) => Err(Error::refused(
+            "permission-invalidation-unwritten",
+            &[("cause", error.key()), ("marker", marker.key())],
+        )),
+    }
+}
+
+fn claude_origin(pane_pid: u32, server: u32) -> crate::error::Result<Option<process::Identity>> {
+    use crate::error::Error;
+
+    let unread = |cause| Error::refused("permission-origin-unread", &[("cause", cause)]);
+    #[cfg(target_os = "linux")]
+    let read = |pid| process::identified_row(pid).map(|(row, identity)| (row, Some(identity)));
+    #[cfg(not(target_os = "linux"))]
+    let read = {
+        let rows = process::table().map_err(|error| unread(error.cause))?;
+        move |pid| {
+            rows.iter()
+                .find(|row| row.pid == pid)
+                .cloned()
+                .map_or(Reading::Gone, |row| Reading::Live((row, None)))
+        }
+    };
+    let mut pid = std::os::unix::process::parent_id();
+    let mut claude = None;
+    for _ in 0..64 {
+        let (row, identity) = match read(pid) {
+            Reading::Live(row) => row,
+            Reading::Gone => return Ok(None),
+            Reading::Unreadable { cause } => return Err(unread(cause)),
+        };
+        if !process::is_shell(&row.name) {
+            if !Harness::Claude.owns_process(&row.name) || claude.is_some() {
+                return Ok(None);
+            }
+            claude = match identity.map_or_else(|| process::identity(pid), Reading::Live) {
+                Reading::Live(identity) => Some(identity),
+                Reading::Gone => return Ok(None),
+                Reading::Unreadable { cause } => return Err(unread(cause)),
+            };
+        }
+        if row.pid == pane_pid && row.ppid == server {
+            return Ok(claude);
+        }
+        if row.ppid <= 1 || row.ppid == server {
+            return Ok(None);
+        }
+        pid = row.ppid;
+    }
+    Ok(None)
 }
 
 /// What a session's harness stated at its start, from its rows file's last

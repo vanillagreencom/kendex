@@ -34,6 +34,7 @@ pub(super) struct Key {
     pub server: u32,
     pub start: u64,
     pub pane: String,
+    pub pane_pid: Option<u32>,
 }
 
 /// What a session with no lane item is.
@@ -113,18 +114,32 @@ pub(super) struct Jarvis {
 /// it once, the told file under the home's cache keeping it from being
 /// told again; a later recovery judges it again.
 pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload) -> Flow {
+    session_pane_with_permission(turn, vars, lane, payload, false)
+}
+
+pub(super) fn session_pane_with_permission(
+    turn: &mut Turn,
+    vars: &Vars,
+    lane: &Lane,
+    payload: &Payload,
+    permission: bool,
+) -> Flow {
     if lane.item.is_some() {
         return Ok(());
     }
-    let recovers = match &turn.arm {
-        Some(Arm::Row { .. } | Arm::Stop | Arm::Deliver | Arm::Halt | Arm::Usage) => true,
-        Some(Arm::Compact) => payload.trigger == "auto",
-        _ => false,
-    };
+    let recovers = permission
+        || match &turn.arm {
+            Some(Arm::Row { .. } | Arm::Stop | Arm::Deliver | Arm::Halt | Arm::Usage) => true,
+            Some(Arm::Compact) => payload.trigger == "auto",
+            _ => false,
+        };
     let key = match vars.tmux_pane.as_deref() {
-        Some(pane) => key_on(vars, pane),
-        None if vars.tmux_socket.is_some() && recovers && turn.caller != Caller::Subagent => {
-            match recovered(turn, vars, lane, payload) {
+        Some(pane) => key_on(vars, pane, permission),
+        None if vars.tmux_socket.is_some()
+            && recovers
+            && (permission || turn.caller != Caller::Subagent) =>
+        {
+            match recovered(turn, vars, lane, payload, permission) {
                 Ok(key) => Some(key),
                 Err(cause) => return unjudged(turn, vars, lane, payload, &cause),
             }
@@ -149,11 +164,17 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
 /// `$TMUX`'s socket answers: the fleet record's controller pane where the
 /// record names this native session and, read again with that pane as the
 /// caller's, binds it there. `Err` with why none was recovered.
-fn recovered(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload) -> Result<Key, String> {
+fn recovered(
+    turn: &mut Turn,
+    vars: &Vars,
+    lane: &Lane,
+    payload: &Payload,
+    permission: bool,
+) -> Result<Key, String> {
     let cause = "no controller record binds this native session to a live pane";
     let settings = marks::marks_settings(turn, &lane.root, vars.private_env)
         .map_err(|e| format!("{cause}; the settings could not be loaded: {e}"))?;
-    controller_pane(turn, vars, &settings, payload).ok_or_else(|| cause.to_owned())
+    controller_pane(turn, vars, &settings, payload, permission).ok_or_else(|| cause.to_owned())
 }
 
 /// The fleet record's controller pane for this native session: one status
@@ -166,6 +187,7 @@ fn controller_pane(
     vars: &Vars,
     settings: &Settings,
     payload: &Payload,
+    permission: bool,
 ) -> Option<Key> {
     let fleet = record::fleet_path(&settings.state_dir);
     let named = status::status(&fleet, &settings.engine, None)
@@ -177,6 +199,7 @@ fn controller_pane(
     let key = key_on(
         vars,
         named["pane"].as_str().filter(|pane| !pane.is_empty())?,
+        permission,
     )?;
     let server = key.server.to_string();
     let home = caller_home(turn.harness, vars);
@@ -256,7 +279,7 @@ fn told_once(told: &Path) -> std::io::Result<()> {
 /// record from a predecessor's at another pane; `None` outside tmux or where
 /// the server does not answer.
 pub(super) fn pane_key(vars: &Vars) -> Option<String> {
-    let key = key_on(vars, vars.tmux_pane.as_deref()?)?;
+    let key = key_on(vars, vars.tmux_pane.as_deref()?, false)?;
     Some(super::controller::caller_key(&key))
 }
 
@@ -266,14 +289,21 @@ pub(super) fn pane_key(vars: &Vars) -> Option<String> {
     clippy::disallowed_methods,
     reason = "the turn end's one read of the caller's own server: the pid and start its pane is keyed on, never an effect on it"
 )]
-fn key_on(vars: &Vars, pane: &str) -> Option<Key> {
+fn key_on(vars: &Vars, pane: &str, permission: bool) -> Option<Key> {
     let socket = vars.tmux_socket.as_ref()?;
-    let server = host::server(socket).ok()?;
+    let (server, pane_pid) = if permission {
+        host::Server::hook_pane(socket, pane)
+            .map(|(server, pid)| (server, Some(pid)))
+            .ok()?
+    } else {
+        (host::server(socket).ok()?, None)
+    };
     Some(Key {
         socket: server.socket,
         server: server.pid,
         start: server.start,
         pane: pane.to_owned(),
+        pane_pid,
     })
 }
 

@@ -313,6 +313,7 @@ A cloud lane's close writes one more `close` row: `cloud lane closed; session=ID
 - `home_implicit`, for a Claude home: `true` for the implicit default config dir, `false` for a named one, absent when unknown;
 - its pane: `server`, `server_start`, `server_socket`, `pane`, `window`, `session_rows`;
 - its process, `harness_pid` and `harness_start`, and its native `session_id`;
+- Claude's permission evidence at publication, `permission_report_file` and `permission_report_at`, or `permission_unread` with a null `permission`;
 - `generation`, `pending`, `exit`, `off` and `watch`.
 
 The writers:
@@ -326,6 +327,10 @@ The writers:
   - Where the process environment is unread, the home a registration read for that process, or the record's home for that same process, stands with its mode where the request names no other home.
   - With neither, the adoption records the request's home, drops `home_implicit`, and reports `home-unread` with the cause.
 - A succession carries no `watch` and leaves the member as it stands.
+
+Claude's hook publishes a separate permission report for its pane, process and native conversation. A normal SessionEnd only records lifecycle evidence. Registration, adoption and successor confirmation record the matching mode and launch words, or the cause they could not read it. A replacement on another harness drops the Claude report fields.
+
+The watch and transfer read the live report directly, including for records without a locator. A failure mark at least as recent as the matching report wins. A newer observation for a different conversation makes the old binding unread. The transfer checks the predecessor evidence in the saved choice under the report publication lock and the fleet write lock. The same write admits its intent and marks any model recovery started.
 
 `watch` names the fleet watch a confirmed `start-controller` launched or found claimed. The watch's claim `oversee-watch.pid`, beside the fleet record, stays the watch's liveness record.
 

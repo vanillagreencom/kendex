@@ -4683,7 +4683,10 @@ mod tests {
     fn record_phase_writes_the_open_intent_s_phase_and_refuses_a_closed_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
-        fs::write(&path, fleet_fixture()).unwrap();
+        let mut fixture: Value = serde_json::from_str(&fleet_fixture()).unwrap();
+        fixture["controller"]["permission_report_file"] =
+            object(&path)["controller"]["permission_report_file"].clone();
+        fs::write(&path, fixture.to_string()).unwrap();
         let id = intend(&path, &transfer(expected()));
         let opened = agent_runtime::intent::OpenedPane {
             pane: "%12".into(),

@@ -216,7 +216,20 @@ impl Fleet {
         self.runner.write_fleet(&fleet);
     }
 
-    fn set_overseer(&self, overseer: Value) {
+    fn set_overseer(&self, mut overseer: Value) {
+        let common = overseer["cwd"].as_str().map(PathBuf::from);
+        if overseer["harness"] == "claude"
+            && agent_runtime::controller::views::number(overseer.get("server_start")).is_some()
+            && agent_runtime::controller::views::number(overseer.get("harness_pid")).is_some()
+            && overseer["harness_start"].is_string()
+            && let Some(common) = common
+        {
+            let words = overseer.get("extra_args").cloned();
+            support::plant_permission(&mut overseer, &common, "bypassPermissions");
+            if let Some(words) = words {
+                overseer["extra_args"] = words;
+            }
+        }
         let mut fleet = self.runner.fleet();
         fleet["controller"] = overseer;
         self.runner.write_fleet(&fleet);
@@ -2711,6 +2724,8 @@ fn overseer_at(server: &Server, pane: &str, window: &str, cwd: &Path) -> Value {
         "model": "opus",
         "cwd": cwd.display().to_string(),
         "launch_line": "cd /r && claude",
+        "harness_pid": 999_999_999,
+        "harness_start": "ticks:1",
     })
 }
 

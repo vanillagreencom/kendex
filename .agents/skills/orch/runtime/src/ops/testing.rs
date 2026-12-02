@@ -134,7 +134,26 @@ pub(super) fn item_file(dir: &Path) -> PathBuf {
 
 pub(super) fn fleet_file(dir: &Path) -> PathBuf {
     let path = dir.join(record::FLEET_FILE_NAME);
-    fs::write(&path, fixtures::FLEET).unwrap();
+    let mut fleet: Value = serde_json::from_str(fixtures::FLEET).unwrap();
+    let controller = &mut fleet["controller"];
+    let report =
+        agent_runtime::rows::session_file(&dir.join("tmp/agent-runtime/permissions"), 41020, "%7")
+            .with_extension("json");
+    fs::create_dir_all(report.parent().unwrap()).unwrap();
+    fs::write(
+        &report,
+        json!({
+            "identity": { "pid": 41388, "start": controller["harness_start"] },
+            "server_start": controller["server_start"],
+            "session_id": controller["session_id"],
+            "observed_at": 1,
+            "mode": "bypassPermissions",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    controller["permission_report_file"] = json!(report);
+    fs::write(&path, fleet.to_string()).unwrap();
     path
 }
 
@@ -336,6 +355,17 @@ pub(super) fn expected() -> OverseerExpected {
         cwd: json!("/home/u/dev/kendex"),
         session_id: None,
         pending: Value::Null,
+        predecessor: Some(
+            serde_json::from_value(json!({
+                "harness": "claude",
+                "harness_pid": "41388",
+                "harness_start": "ticks:9912345",
+                "session_id": "0f3d2c1b-9a8e-4d7c-b6a5-443322110000",
+                "permission": "bypass",
+                "extra_args": [],
+            }))
+            .unwrap(),
+        ),
     }
 }
 

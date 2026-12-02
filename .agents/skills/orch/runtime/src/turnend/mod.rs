@@ -398,6 +398,7 @@ fn judge(
     event: Option<&str>,
     stdin: &mut dyn Read,
 ) -> Flow {
+    let observed_at = wall_now();
     let mut arm = Arm::parse(arm, event).map_err(|word| turn.refuse(Said::Arm(word), ""))?;
     turn.arm = Some(arm.clone());
     let mut bytes = Vec::new();
@@ -422,6 +423,15 @@ fn judge(
     // session start or prompt is handed none and acknowledges none, so the
     // lead's own run still finds it unread.
     if arm.context_event().is_some() && turn.caller == Caller::Subagent {
+        // A named Claude main session can carry agent_type. Preserve the
+        // context routing and allow its independent permission report.
+        if let Some(event) = rows::permission_event(turn.harness, &arm, &payload)
+            && let Ok(lane) = Lane::read(turn, vars, &payload)
+            && lane.item.is_none()
+        {
+            role::session_pane_with_permission(turn, vars, &lane, &payload, true)?;
+            rows::permission_observation(turn, &lane, &payload, event, observed_at);
+        }
         return Err(turn.pass());
     }
     // A compaction the caller rule does not name the lead's flags nothing
@@ -448,7 +458,7 @@ fn judge(
         };
         return Err(turn.said(answer));
     }
-    let mut result = judged(turn, vars, &arm, &lane, &payload, continued);
+    let mut result = judged(turn, vars, &arm, &lane, &payload, continued, observed_at);
     let held = result.as_ref().err().is_some_and(Answer::holds_stop);
     rows::lane_row(turn, vars, &lane, &payload, held)?;
     if let Err(answer) = &mut result {
@@ -518,6 +528,7 @@ fn judged(
     lane: &Lane,
     payload: &Payload,
     continued: bool,
+    observed_at: SystemTime,
 ) -> Flow {
     // A call in a launched lane that is not its lead moves nothing of the
     // lane's: a halt refuses it as it refuses a subagent, and every other
@@ -538,7 +549,15 @@ fn judged(
             turn.caller = Caller::Subagent;
         }
     }
-    role::session_pane(turn, vars, lane, payload)?;
+    let permission = if lane.item.is_none() {
+        rows::permission_event(turn.harness, arm, payload)
+    } else {
+        None
+    };
+    role::session_pane_with_permission(turn, vars, lane, payload, permission.is_some())?;
+    if let Some(event) = permission {
+        rows::permission_observation(turn, lane, payload, event, observed_at);
+    }
     if let Arm::Row { .. } = arm {
         if lane.item.is_none() {
             rows::session_row(turn, vars, lane, payload)?;

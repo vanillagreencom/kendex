@@ -52,7 +52,8 @@ On every surface the watch reports a lane's questions as `lane-question` and new
 
 2. A session opened by hand registers itself from its own pane, so the hooks and the watch know it is the overseer.
    - The register reads the session's launch identity from the SessionStart row its harness wrote, else from its pane.
-   - It then reads the account, model, effort and permission words of the running harness process, and records the controller.
+   - It then reads the running account, model and effort, and records the controller.
+   - For Claude, it records the permission from the hook report for that process and conversation. A missing or mismatched report records its cause in `permission_unread`.
    - It creates an absent fleet state first.
    - Add `--account [DIR]` where neither the rows nor the environment name the account, as for a Copilot controller whose pane hides it.
    - Before relying on the session's marks, read the reply's `notices`: the hook and context-reader coverage.
@@ -65,6 +66,7 @@ On every surface the watch reports a lane's questions as `lane-question` and new
    - Name the pane and its harness.
    - Add `--socket`, `--session-id`, `--home`, `--model`, `--effort`, `--cwd` or `--account` where known.
    - The runtime reads the process identity from the pane.
+   - For a Claude process the fleet already binds, omitting `--session-id` keeps that binding and the report must match it. A verified Claude process with no binding can establish one from its report.
    - `--request [REQUEST_FILE]` replaces the flags with a file written with the harness file tool; that file can also carry `permission`, `extra_args` and `session_rows`.
 
    ```bash
@@ -369,7 +371,8 @@ At a headroom mark, hold new work and run the successor command in step 4 with `
 
 5. Run `sync-base`.
    - For `[TRANSFER_CHOICE_FILE]`, use `[CHOICE_FILE]` for ordinary succession or `[ALT_CHOICE_FILE]` for a successor selected during a headroom wait. Compose and submit the transfer with the compare set and successor from that reply.
-   - A successor that keeps the predecessor's harness keeps the recorded permission words, so the transfer adds none.
+   - A successor that keeps the predecessor's harness keeps the permission words the choice read. For Claude, the choice reads the hook report.
+   - If the transfer refuses because the predecessor changed or the saved choice lacks its evidence, run the successor choice again.
 
    ```bash
    jq -n --slurpfile choice [TRANSFER_CHOICE_FILE] '{op:"request-transfer",cause:"live",expected:$choice[0].result.expected,successor:$choice[0].result.successor}' > [REQUEST_FILE]

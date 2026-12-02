@@ -104,6 +104,31 @@ impl World {
         text
     }
 
+    /// An observed Claude bypass for cases exercising another controller
+    /// operation. The report's identity follows the case's fleet fixture.
+    fn permission_report(&self, fleet: &mut Value) {
+        let controller = &mut fleet["controller"];
+        let server = agent_runtime::controller::views::number(controller.get("server")).unwrap();
+        let report = agent_runtime::rows::session_file(
+            &self.root().join("tmp/agent-runtime/permissions"),
+            server as u32,
+            controller["pane"].as_str().unwrap(),
+        )
+        .with_extension("json");
+        std::fs::create_dir_all(report.parent().unwrap()).unwrap();
+        std::fs::write(&report, json!({
+            "identity": {
+                "pid": agent_runtime::controller::views::number(controller.get("harness_pid")).unwrap(),
+                "start": controller["harness_start"],
+            },
+            "server_start": controller["server_start"],
+            "session_id": controller["session_id"],
+            "observed_at": 1,
+            "mode": "bypassPermissions",
+        }).to_string()).unwrap();
+        controller["permission_report_file"] = json!(report);
+    }
+
     fn log(&self, name: &str) -> String {
         std::fs::read_to_string(self.root().join(name)).unwrap_or_default()
     }
@@ -449,8 +474,17 @@ fn a_job_inside_a_checkout_notifies_only_the_mailbox_its_request_names() {
         &world.root().join("checkout-mail.log"),
     );
     let record = checkout.join("tmp/state/workflow-state-oversee.json");
-    world.record(&record, FLEET);
-    let request = write(&world.root().join("request.json"), &dead_transfer());
+    let mut fleet: Value = serde_json::from_str(FLEET).unwrap();
+    world.permission_report(&mut fleet);
+    let controller = &fleet["controller"];
+    let mut transfer = dead_transfer();
+    transfer["expected"]["predecessor"] = json!({
+        "harness": "claude", "harness_pid": controller["harness_pid"],
+        "harness_start": controller["harness_start"], "session_id": controller["session_id"],
+        "permission": "bypass", "extra_args": [],
+    });
+    world.record(&record, &serde_json::to_string_pretty(&fleet).unwrap());
+    let request = write(&world.root().join("request.json"), &transfer);
     let mut words = args(&["transfer"], &record, Some(&request));
     words.extend(world.reach());
     let out = world.controller(&checkout, &words, &[]);
@@ -1800,6 +1834,9 @@ fn a_stop_answers_the_one_action_jarvis_takes_with_its_successor_or_reset() {
         }
         // A recorded bypass crosses to another harness's entry.
         doc["controller"]["permission"] = json!("bypass");
+        if doc["controller"]["harness"] == "claude" {
+            world.permission_report(&mut doc);
+        }
         let record = world.root().join("workflow-state-oversee.json");
         world.record(&record, &serde_json::to_string_pretty(&doc).unwrap());
         let written = std::fs::read(&record).unwrap();

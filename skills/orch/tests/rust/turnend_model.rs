@@ -425,13 +425,10 @@ fn a_replacements_reset_that_cannot_read_bind_or_write_tells_its_cause() {
     }
 }
 
-/// A controller's acquired switch is marked started before its successor
-/// is asked: a successor that cannot be chosen (here, a launch posture the
-/// settings cannot read) leaves the check marked, so the next switch is a
-/// duplicate rather than a second recovery, and the refusal is handed to
-/// the session once.
+/// A controller's switch whose permission cannot be read leaves the check
+/// unspent. Another switch can ask again after the hook publishes permission.
 #[test]
-fn a_controllers_switch_marks_its_recovery_started_before_it_asks_its_successor() {
+fn a_controllers_switch_leaves_recovery_unspent_when_permission_is_unread() {
     let world = TurnWorld::new();
     let account = world.root.join("accounts/claude-1");
     let mut env = world.on_pane(PANE);
@@ -458,14 +455,18 @@ fn a_controllers_switch_marks_its_recovery_started_before_it_asks_its_successor(
     let fleet = world.fleet();
     let check = &fleet["controller"]["model_check"];
     assert_eq!(check["outcome"], "switched", "{fleet}");
-    assert_eq!(check["recovery_started"], true, "{fleet}");
+    assert_eq!(check["recovery_started"], false, "{fleet}");
     let reads = "display-message -p #{pid} #{start_time}";
     for call in world.tmux_calls() {
         assert_eq!(call, reads, "a tmux call past the server read");
     }
     let again = world.turn(&world.checkout, "claude", &[], &payload, &env);
     assert_eq!(again.code, 0, "again: {}", again.stderr);
-    assert_eq!(handed(&again), "", "again: handed twice");
+    assert_eq!(handed(&again), "", "the same refusal is told once");
+    assert_eq!(
+        world.fleet()["controller"]["model_check"]["recovery_started"],
+        false
+    );
 }
 
 /// The planted account a lane's credential lives in, as the listing names it.

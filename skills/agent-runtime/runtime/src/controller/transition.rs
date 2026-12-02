@@ -17,8 +17,8 @@ use serde_json::{Map, Value, json};
 
 use super::successor::provider;
 use super::{
-    MEMBER, OVERSEER_COMPARE_KEYS, Overseer, PREDECESSOR_SESSION_KEYS, Pending,
-    SUCCESSOR_BINDING_KEYS, SUCCESSOR_IDENTITY_KEYS, TransferCause,
+    MEMBER, OVERSEER_COMPARE_KEYS, Overseer, PERMISSION_UNREAD, PREDECESSOR_SESSION_KEYS, Pending,
+    SUCCESSOR_BINDING_KEYS, SUCCESSOR_IDENTITY_KEYS, TransferCause, record_permission_unread,
 };
 use crate::accounts::wall::canon;
 use crate::error::{Error, Result};
@@ -54,6 +54,36 @@ pub struct OverseerExpected {
     pub session_id: Option<String>,
     #[serde(default)]
     pub pending: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor: Option<TransferSource>,
+}
+
+/// Evidence the chooser saw on the predecessor, including an unbound
+/// conversation where the record held none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransferSource {
+    harness: Value,
+    #[serde(rename = "harness_pid")]
+    pid: Value,
+    #[serde(rename = "harness_start")]
+    start: Value,
+    session_id: Option<String>,
+    permission: Value,
+    extra_args: Value,
+}
+
+impl TransferSource {
+    pub(crate) fn read(record: &Document, session_id: Option<String>) -> Self {
+        let get = |key: &str| record.get(key).cloned().unwrap_or(Value::Null);
+        Self {
+            harness: get("harness"),
+            pid: get("harness_pid"),
+            start: get("harness_start"),
+            session_id,
+            permission: get("permission"),
+            extra_args: get("extra_args"),
+        }
+    }
 }
 
 impl OverseerExpected {
@@ -192,6 +222,9 @@ fn recovery_bound(record: &Document, recovery: &Recovery) -> std::result::Result
     };
     if check.get("outcome").and_then(Value::as_str) != Some("switched") {
         return Err("model-check-not-switched");
+    }
+    if check.get("recovery_started").and_then(Value::as_bool) == Some(true) {
+        return Err("model-recovery-started");
     }
     if check.get("session_id").unwrap_or(&Value::Null) != &launch("session_id") {
         return Err("model-check-session");
@@ -533,22 +566,83 @@ fn pending_harness(pending: &Pending) -> Result<()> {
     Ok(())
 }
 
-pub fn request_transfer(
+/// Lock the hook's publication path before the fleet record. A controller
+/// change between selecting that path and opening the fleet lock is refused
+/// in the transition below. An already open intent needs no hook evidence.
+pub fn commit_transfer<E: From<Error>>(
     path: &Path,
-    doc: &mut Document,
     r: &RequestTransfer,
     env: &Env,
-) -> Result<TransferRequested> {
+    locking: Locking,
+    before_lock: &dyn Fn(),
+    check: impl Fn(&Document) -> std::result::Result<(), E>,
+) -> std::result::Result<TransferRequested, E> {
+    let doc = record::read_document(path)?.ok_or_else(|| Error::RecordMissing {
+        path: path.to_path_buf(),
+    })?;
+    check(&doc)?;
+    let prepared = prepare_transfer(path, &doc, r)?;
+    let record = prepared
+        .open
+        .is_none()
+        .then(|| super::views::Record::read(Some(&prepared.current)))
+        .flatten();
+    let location = match record.filter(|r| r.harness == Some(Harness::Claude)) {
+        Some(record) => {
+            let common = record.permission_root()?;
+            let path = record.permission_path(&common)?;
+            Some(PermissionLocation {
+                common,
+                path,
+                cwd: record.raw.get("cwd").cloned(),
+                locator: record.raw.get(super::PERMISSION_REPORT_FILE).cloned(),
+            })
+        }
+        None => None,
+    };
+    let edit = || {
+        before_lock();
+        record::edit_locked(path, locking, |doc| {
+            check(doc)?;
+            Ok(request_transfer(path, doc, r, env, location.as_ref())?)
+        })
+    };
+    match &location {
+        Some(location) => record::locked(
+            &crate::rows::permission_failure(&location.path),
+            locking,
+            edit,
+        ),
+        None => edit(),
+    }
+}
+
+struct PermissionLocation {
+    common: PathBuf,
+    path: PathBuf,
+    cwd: Option<Value>,
+    locator: Option<Value>,
+}
+
+struct PreparedTransfer {
+    current: Overseer,
+    target: String,
+    standing: Value,
+    open: Option<Intent>,
+}
+
+fn prepare_transfer(path: &Path, doc: &Document, r: &RequestTransfer) -> Result<PreparedTransfer> {
     pending_harness(&r.successor)?;
     let current = overseer(path, doc)?;
     let generation = current.generation.unwrap_or(0);
     let target = overseer_target(generation);
     let intents = intents(path, doc)?;
     if let Some(intent) = journal::open_intent(&intents, EffectOp::RequestTransfer, &target)? {
-        return Ok(TransferRequested {
-            generation,
-            pending: current.pending.unwrap_or_else(|| r.successor.clone()),
-            effect: Effect::Reconciled { intent },
+        return Ok(PreparedTransfer {
+            current,
+            target,
+            standing: Value::Null,
+            open: Some(intent),
         });
     }
     // One open controller operation per overseer, not per generation
@@ -560,7 +654,7 @@ pub fn request_transfer(
     // A model recovery's binding, judged in the same transition that
     // installs the pending, so a recovery whose authorization no longer
     // holds writes nothing.
-    let record = record::object_mut(path, doc, MEMBER)?;
+    let record = doc[MEMBER].as_object().expect("overseer reads an object");
     if let Some(recovery) = &r.recovery
         && let Err(cause) = recovery_bound(record, recovery)
     {
@@ -593,6 +687,77 @@ pub fn request_transfer(
             fields: changed,
         });
     }
+    Ok(PreparedTransfer {
+        current,
+        target,
+        standing,
+        open: None,
+    })
+}
+
+fn request_transfer(
+    path: &Path,
+    doc: &mut Document,
+    r: &RequestTransfer,
+    env: &Env,
+    location: Option<&PermissionLocation>,
+) -> Result<TransferRequested> {
+    let PreparedTransfer {
+        current,
+        target,
+        standing,
+        open,
+    } = prepare_transfer(path, doc, r)?;
+    let generation = current.generation.unwrap_or(0);
+    if let Some(intent) = open {
+        return Ok(TransferRequested {
+            generation,
+            pending: current.pending.unwrap_or_else(|| r.successor.clone()),
+            effect: Effect::Reconciled { intent },
+        });
+    }
+    let record = doc[MEMBER].as_object().expect("overseer reads an object");
+    let changed_predecessor = || Error::OverseerChanged {
+        path: path.to_path_buf(),
+        fields: vec!["predecessor".to_owned()],
+    };
+    let claude = current.extra.get("harness").and_then(Value::as_str) == Some("claude");
+    let source = if claude {
+        let view = super::views::Record::read(Some(&current)).ok_or_else(changed_predecessor)?;
+        let location = location.ok_or_else(changed_predecessor)?;
+        if view.raw.get("cwd") != location.cwd.as_ref()
+            || view.raw.get(super::PERMISSION_REPORT_FILE) != location.locator.as_ref()
+            || view.permission_path(&location.common)? != location.path
+        {
+            return Err(changed_predecessor());
+        }
+        let effective = view.effective(&location.common)?;
+        if r.expected.predecessor.is_none() {
+            return Err(changed_predecessor());
+        }
+        TransferSource::read(&effective.raw, current.session_id)
+    } else {
+        TransferSource::read(record, current.session_id)
+    };
+    if r.expected
+        .predecessor
+        .as_ref()
+        .is_some_and(|expected| *expected != source)
+    {
+        return Err(changed_predecessor());
+    }
+    if let Some(recovery) = &r.recovery {
+        let session =
+            recovery
+                .field("session_id")
+                .as_str()
+                .ok_or_else(|| Error::RecoveryUnbound {
+                    path: path.to_path_buf(),
+                    cause: "model-check-session",
+                })?;
+        super::model::start_model_recovery(path, doc, &super::model::Place::Controller, session)?;
+    }
+    let record = record::object_mut(path, doc, MEMBER)?;
     record::set(record, "pending", value(path, &r.successor)?);
     let mut intent = new_intent(EffectOp::RequestTransfer, &target, env)?;
     intent.original_pending = Some(standing).filter(|v| !v.is_null());
@@ -799,6 +964,25 @@ fn mark_unproved(record: &mut Document, observation: Option<&Value>, at: &str) {
     }
 }
 
+fn observed_claude_permission(
+    outcome: &RecordOutcome,
+) -> std::result::Result<crate::harness::ClaudePermission, &str> {
+    let observation = outcome.observation.as_ref();
+    if let Some(unread) = observation.and_then(|o| o.get(PERMISSION_UNREAD)) {
+        return Err(unread
+            .as_str()
+            .filter(|cause| !cause.is_empty())
+            .unwrap_or("permission-cause-invalid"));
+    }
+    if outcome.session_id.as_deref().is_none_or(str::is_empty) {
+        return Err("permission-session-unbound");
+    }
+    let mode = observation
+        .and_then(|o| o.get("claude_permission"))
+        .ok_or("permission-observation-absent")?;
+    serde_json::from_value(mode.clone()).map_err(|_| "permission-mode-unparsed")
+}
+
 /// The succession arms of `record-outcome`. `confirmed` publishes the
 /// pending successor; `failed` before retirement restores the pending the
 /// request overwrote; `unconfirmed` after retirement keeps the waiting
@@ -869,15 +1053,45 @@ fn record_transfer_outcome(
             if let Some(watch) = &r.watch {
                 record::set(record, "watch", value(path, watch)?);
             }
-            // The class and the posture the successor launched under, its
-            // permission and its own words, and the `scope` of an account
-            // admitted with its model's window unread or nothing measuring
-            // it, where the pending names them: the next succession carries
-            // that posture, and a session inherits none of another's.
+            // Claude's confirmation reports the mode of the bound
+            // session or why it could not read that mode.
+            let mut pending = pending;
+            let permission_unread = if claude {
+                match observed_claude_permission(r) {
+                    Ok(mode) => {
+                        let words = pending
+                            .remove("extra_args")
+                            .and_then(|words| serde_json::from_value(words).ok())
+                            .unwrap_or_default();
+                        super::record_claude_mode(&mut pending, mode, words);
+                        None
+                    }
+                    Err(cause) => Some(cause),
+                }
+            } else {
+                None
+            };
             for key in ["class", "permission", "extra_args", "scope"] {
                 match pending.get(key).filter(|v| !v.is_null()) {
                     Some(value) => record::set(record, key, value.clone()),
                     None => {
+                        record::delete(record, key);
+                    }
+                }
+            }
+            if let Some(cause) = permission_unread {
+                record_permission_unread(record, cause);
+            } else {
+                record::delete(record, PERMISSION_UNREAD);
+            }
+            for key in [super::PERMISSION_REPORT_AT, super::PERMISSION_REPORT_FILE] {
+                match r
+                    .observation
+                    .as_ref()
+                    .and_then(|observation| observation.get(key))
+                {
+                    Some(value) if claude => record::set(record, key, value.clone()),
+                    Some(_) | None => {
                         record::delete(record, key);
                     }
                 }
@@ -1101,9 +1315,7 @@ pub enum Report {
 )]
 pub fn transition(path: &Path, doc: &mut Document, request: &Request, env: &Env) -> Result<Report> {
     Ok(match request {
-        Request::RequestTransfer(r) => {
-            Report::RequestTransfer(Box::new(request_transfer(path, doc, r, env)?))
-        }
+        Request::RequestTransfer(_) => return Err(Error::refused("transfer-lock-required", &[])),
         Request::StartController(r) => {
             Report::StartController(Box::new(start_controller(path, doc, r, env)?))
         }
@@ -1145,6 +1357,10 @@ pub(super) fn apply_interleaved(
     locking: Locking,
     between: &dyn Fn(),
 ) -> Result<Report> {
+    if let Request::RequestTransfer(r) = request {
+        return commit_transfer(path, r, env, locking, between, |_| Ok(()))
+            .map(|report| Report::RequestTransfer(Box::new(report)));
+    }
     let commit = || {
         journal::commit(path, locking, between, |doc| {
             transition(path, doc, request, env)
@@ -1178,13 +1394,138 @@ mod tests {
     use super::super::testing::*;
     use super::*;
 
+    fn permission_fixture(path: &Path) -> (Value, PathBuf) {
+        let mut fleet: Value = serde_json::from_str(FLEET).unwrap();
+        let controller = &mut fleet[MEMBER];
+        let report = crate::rows::permission_file(path.parent().unwrap(), 41020, "%7");
+        controller["permission_report_file"] = json!(report);
+        controller["permission"] = json!("bypass");
+        controller["extra_args"] = json!([]);
+        fs::create_dir_all(report.parent().unwrap()).unwrap();
+        (fleet, report)
+    }
+
+    fn write_permission(file: &Path, controller: &Value, mode: &str, at: u64) {
+        let pid = super::super::views::number(controller.get("harness_pid")).unwrap();
+        fs::write(
+            file,
+            json!({
+                "identity": {"pid": pid, "start": controller["harness_start"]},
+                "server_start": controller["server_start"],
+                "session_id": controller["session_id"],
+                "observed_at": at,
+                "mode": mode,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn request_transfer_leaves_the_record_untouched_when_permission_is_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let (fleet, report) = permission_fixture(&path);
+        let record = fleet.to_string();
+        fs::write(&path, &record).unwrap();
+        fs::write(&report, "{").unwrap();
+
+        let error = run(&path, &transfer(expected())).unwrap_err();
+        assert_eq!(error.key(), "permission-unread");
+        assert!(error.to_string().contains("permission-row-unparsed"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), record);
+    }
+
+    #[test]
+    fn transfer_admission_rejects_a_saved_choice_after_predecessor_evidence_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let (original, report) = permission_fixture(&path);
+        fs::write(&path, original.to_string()).unwrap();
+        write_permission(&report, &original[MEMBER], "bypassPermissions", 1);
+        let original_record = fleet(&path).overseer;
+        let chosen = super::super::views::Record::read(original_record.as_ref())
+            .unwrap()
+            .effective_in_checkout()
+            .unwrap()
+            .expected();
+
+        for (field, value, mode) in [
+            ("permission", json!("bypass"), "plan"),
+            ("extra_args", json!(["--chrome"]), "bypassPermissions"),
+            ("session_id", json!("session-two"), "bypassPermissions"),
+            ("harness_pid", json!(5002), "bypassPermissions"),
+            ("harness_start", json!("ticks:5002"), "bypassPermissions"),
+        ] {
+            let mut changed = original.clone();
+            changed[MEMBER][field] = value;
+            let bytes = changed.to_string();
+            fs::write(&path, &bytes).unwrap();
+            write_permission(&report, &changed[MEMBER], mode, 2);
+            let error = run(&path, &transfer(chosen.clone())).unwrap_err();
+            assert_eq!(error.key(), "overseer-changed", "{field}: {error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), bytes, "{field}");
+        }
+        // A later observation of the same mode leaves the chosen evidence valid.
+        fs::write(&path, original.to_string()).unwrap();
+        write_permission(&report, &original[MEMBER], "bypassPermissions", 3);
+        let error = run(&path, &transfer(expected())).unwrap_err();
+        assert_eq!(error.key(), "overseer-changed");
+
+        // A held publication lock cannot authorize a transfer from the
+        // report that happens to be readable while its writer is queued.
+        let request = transfer(chosen.clone());
+        let locking = Locking {
+            wait: record::Wait {
+                limit: std::time::Duration::from_millis(1),
+                ..LOCK.wait
+            },
+            ..LOCK
+        };
+        record::lock(&crate::rows::permission_failure(&report))
+            .unwrap()
+            .with(|| {
+                let error = apply_as(&path, &request, &env(), locking).unwrap_err();
+                assert_eq!(error.key(), "lock-timeout");
+                assert_eq!(fs::read_to_string(&path).unwrap(), original.to_string());
+                Ok(())
+            })
+            .unwrap();
+
+        // A fleet update between the two lock acquisitions cannot switch
+        // the transfer to evidence under a different publication lock.
+        let mut relocated = original.clone();
+        let other_root = dir.path().join("relocated");
+        let other = crate::rows::permission_file(&other_root, 41020, "%7");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        write_permission(&other, &relocated[MEMBER], "bypassPermissions", 4);
+        relocated[MEMBER]["permission_report_file"] = json!(other);
+        let bytes = relocated.to_string();
+        let error = interleaved(&path, &request, &env(), LOCK, &|| {
+            fs::write(&path, &bytes).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(error.key(), "overseer-changed");
+        assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+
+        fs::write(&path, original.to_string()).unwrap();
+        let first = run(&path, &transfer(chosen.clone())).unwrap();
+        fs::remove_file(&report).unwrap();
+        let repeat = run(&path, &transfer(chosen)).unwrap();
+        assert_eq!(intent_id(&repeat), intent_id(&first));
+        assert!(matches!(
+            &repeat.report,
+            Report::RequestTransfer(report) if matches!(report.effect, Effect::Reconciled { .. })
+        ));
+    }
+
     /// The compare-and-swap judges the recorded identity set, and a standing
     /// `pending` the requester names is overwritten and kept for restore.
     #[test]
     fn request_transfer_compares_the_recorded_identity_set() {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
-        let drifted = FLEET
+        let drifted = fleet_on_codex()
             .replacen("\"pane\": \"%7\"", "\"pane\": \"%9\"", 1)
             .replacen("\"server\": \"41020\"", "\"server\": \"41999\"", 1);
         fs::write(&path, &drifted).unwrap();
@@ -1196,7 +1537,7 @@ mod tests {
         assert!(fleet(&path).intents.is_empty());
         assert!(fleet(&path).overseer.unwrap().pending.is_none());
 
-        fs::write(&path, FLEET).unwrap();
+        fs::write(&path, fleet_on_codex()).unwrap();
         let mut wrong_generation = expected();
         wrong_generation.generation = json!(2);
         let err = run(&path, &transfer(wrong_generation)).unwrap_err();
@@ -1241,7 +1582,7 @@ mod tests {
 
         // A pending another writer left: the requester must name it, and the
         // original is kept on the intent for restore.
-        let standing = FLEET.replacen(
+        let standing = fleet_on_codex().replacen(
             "\"generation\": 3,",
             "\"generation\": 3, \"pending\": {\"harness\": \"codex\"},",
             1,
@@ -1269,7 +1610,7 @@ mod tests {
         assert_eq!(overseer["pending"], json!({"harness": "codex"}));
         assert_eq!(overseer["generation"], json!(3));
 
-        let no_overseer = FLEET.replacen("\"controller\"", "\"overseer_was\"", 1);
+        let no_overseer = fleet_on_codex().replacen("\"controller\"", "\"overseer_was\"", 1);
         fs::write(&path, no_overseer).unwrap();
         let err = run(&path, &transfer(expected())).unwrap_err();
         assert_eq!(err.key(), "overseer-missing");
@@ -1297,7 +1638,7 @@ mod tests {
         };
         // dead: the standing pending is not compared, and is the original
         // kept for restore.
-        let standing = FLEET.replacen(
+        let standing = fleet_on_codex().replacen(
             "\"generation\": 3,",
             "\"generation\": 3, \"pending\": {\"harness\": \"codex\", \"launch_line\": \"held\"},",
             1,
@@ -1322,7 +1663,7 @@ mod tests {
         );
         // walled: the spent account is required; a successor resolving to
         // it, by the canonical directory, refuses and writes nothing.
-        fs::write(&path, FLEET).unwrap();
+        fs::write(&path, fleet_on_codex()).unwrap();
         let before = fs::read_to_string(&path).unwrap();
         let err = run(&path, &with(TransferCause::Walled, |_| {})).unwrap_err();
         assert!(
@@ -1370,7 +1711,7 @@ mod tests {
         assert_eq!(fleet(&path).intents[0].cause, Some(TransferCause::Walled));
         // refused-recovery: the handoff's session is required and must be
         // the recorded controller's.
-        fs::write(&path, FLEET).unwrap();
+        fs::write(&path, fleet_on_codex()).unwrap();
         let err = run(&path, &with(TransferCause::RefusedRecovery, |_| {})).unwrap_err();
         assert_eq!(err.key(), "transfer-field-missing");
         let err = run(
@@ -1397,7 +1738,7 @@ mod tests {
         };
         assert!(matches!(&t.effect, Effect::Persisted { .. }));
         // off: every cause refuses, and nothing is written.
-        let off = FLEET.replacen(
+        let off = fleet_on_codex().replacen(
             "\"generation\": 3,",
             "\"generation\": 3, \"off\": {\"at\": \"2026-10-26T10:00:00Z\", \"generation\": 3},",
             1,
@@ -1594,7 +1935,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
         // No controller recorded.
-        let bare = FLEET.replacen("\"controller\"", "\"overseer_was\"", 1);
+        let bare = fleet_on_codex().replacen("\"controller\"", "\"overseer_was\"", 1);
         fs::write(&path, &bare).unwrap();
         let applied = run(&path, &start()).unwrap();
         let Report::StartController(s) = &applied.report else {
@@ -1624,7 +1965,7 @@ mod tests {
         assert!(published.get("pending").is_none());
         // Over a recorded, off controller with a pending standing: the
         // pending is held for restore, and the confirmation clears `off`.
-        let off = FLEET.replacen(
+        let off = fleet_on_codex().replacen(
             "\"generation\": 3,",
             "\"generation\": 3, \"off\": {\"at\": \"2026-10-26T10:00:00Z\", \"generation\": 3}, \"pending\": {\"harness\": \"codex\"},",
             1,
@@ -1657,11 +1998,11 @@ mod tests {
         );
         // A stop over an open transfer refuses, and a transfer over an open
         // stop refuses.
-        fs::write(&path, FLEET).unwrap();
+        fs::write(&path, fleet_on_codex()).unwrap();
         run(&path, &transfer(expected())).unwrap();
         assert_eq!(run(&path, &stop()).unwrap_err().key(), "intent-open");
         assert_eq!(run(&path, &start()).unwrap_err().key(), "intent-open");
-        fs::write(&path, FLEET).unwrap();
+        fs::write(&path, fleet_on_codex()).unwrap();
         run(&path, &stop()).unwrap();
         assert_eq!(
             run(&path, &transfer(expected())).unwrap_err().key(),
@@ -1701,7 +2042,7 @@ mod tests {
         assert_eq!(err.key(), "controller-off");
         assert_eq!(object(&path)[MEMBER], after, "nothing written");
         // A failed stop records nothing either.
-        fs::write(&path, FLEET).unwrap();
+        fs::write(&path, fleet_on_codex()).unwrap();
         let id = intend(&path, &stop());
         run(&path, &outcome(&id, Outcome::Failed)).unwrap();
         assert_eq!(object(&path)[MEMBER], before);
@@ -2133,7 +2474,7 @@ mod tests {
     /// The fixture fleet with a predecessor that died once and was
     /// model-checked: both records the successor's record must not carry.
     fn fleet_with_exit_and_model_check() -> String {
-        FLEET.replacen(
+        fleet_on_codex().replacen(
             "    \"harness_start\": \"ticks:9912345\",\n",
             "    \"harness_start\": \"ticks:9912345\",\n    \"exit\": {\"at\": \"2026-10-24T21:00:00Z\", \"code\": 0},\n    \"model_check\": {\"at\": \"2026-10-24T20:30:00Z\", \"model\": \"claude-opus-5-5\"},\n",
             1,
@@ -2380,7 +2721,7 @@ mod tests {
             "launch_line": "cd /home/u/dev/kendex && CLAUDE_CONFIG_DIR=/home/u/.claude-lanes/a1 claude --model claude-opus-5-5 --effort high",
             "cwd": "/home/u/dev/kendex", "session_id": "0f3d2c1b-9a8e-4d7c-b6a5-443322110000",
         });
-        FLEET.replacen(
+        fleet_on_codex().replacen(
             "    \"harness_start\": \"ticks:9912345\",\n",
             &format!(
                 "    \"harness_start\": \"ticks:9912345\",\n    \"model_check\": {},\n",
@@ -2408,7 +2749,7 @@ mod tests {
         let rows: [(&str, String, Recovery, &str); 5] = [
             (
                 "no model check on the record",
-                FLEET.to_owned(),
+                fleet_on_codex().to_owned(),
                 bound_recovery(),
                 "model-check-missing",
             ),
@@ -2569,7 +2910,7 @@ mod tests {
         assert_eq!(fleet(&path).intents[0].notice, Some(sent.clone()));
         assert_eq!(fleet(&path).fleet_log.len(), rows_before + 1);
         // A start's outcome carrying a notice records the row and the notice.
-        fs::write(&path, FLEET).unwrap();
+        fs::write(&path, fleet_on_codex()).unwrap();
         let rows_before = fleet(&path).fleet_log.len();
         let id = intend(&path, &start());
         let Request::RecordOutcome(mut failed) = self::outcome(&id, Outcome::Failed) else {
@@ -2642,7 +2983,7 @@ mod tests {
             "replaced"
         );
         assert_eq!(attempt(Outcome::Confirmed, json!({"retired": true})), None);
-        fs::write(&path, FLEET).unwrap();
+        fs::write(&path, fleet_on_codex()).unwrap();
         assert_eq!(
             marks(
                 json!({"retired": true, "note": "successor-not-signed-in", "cause": "auth-wall"})

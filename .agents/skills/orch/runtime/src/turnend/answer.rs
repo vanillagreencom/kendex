@@ -234,6 +234,7 @@ pub enum Said {
     /// The session's own event row could not be written, under the root
     /// of the checkout whose overseer mailbox takes it.
     RowsUnwritten(PathBuf),
+    PermissionUnwritten(PathBuf),
     /// A Pi lane's turn row could not be written into its mailbox
     /// directory.
     LaneRowsUnwritten(PathBuf),
@@ -537,6 +538,9 @@ impl Said {
                 ("idle-notice-unrecorded", path.display().to_string())
             }
             Said::RowsUnwritten(root) => ("rows-unwritten", root.display().to_string()),
+            Said::PermissionUnwritten(root) => {
+                ("permission-report-unwritten", root.display().to_string())
+            }
             Said::LaneRowsUnwritten(dir) => ("lane-rows-unwritten", dir.display().to_string()),
             Said::Events(status) => ("events", status.clone()),
             Said::EventsEnvelope => ("events", "envelope".to_owned()),
@@ -826,6 +830,7 @@ impl Said {
                 path.display()
             ),
             Said::RowsUnwritten(_) => "this session's event row could not be written, so the overseer judgement reads what the file already holds or, with no row, the pane, the named fallback; the session goes on:".to_owned(),
+            Said::PermissionUnwritten(_) => "Claude's live permission report could not be recorded. The cause follows.".to_owned(),
             Said::LaneRowsUnwritten(_) => "this Pi lane's turn row could not be written, so the watch judges the lane from the rows the file already holds; the lane goes on:".to_owned(),
             Said::Events(status) => format!(
                 "the lane mailbox reader's events listing exited {status}, so whether this lane sent anything this turn is unknown; the turn ends unjudged rather than held, because nothing a lane does at its turn end repairs its mailbox:"

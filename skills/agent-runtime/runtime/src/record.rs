@@ -452,6 +452,16 @@ pub fn replace_atomically(path: &Path, value: &Value) -> Result<()> {
 }
 
 fn replace_serialized_atomically(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_atomic(path, value, true)
+}
+
+/// A report belongs to a live process and is superseded by another report
+/// after restart. Readers still need atomic visibility while it is live.
+pub(crate) fn replace_live_report(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_atomic(path, value, false)
+}
+
+fn write_atomic(path: &Path, value: &impl Serialize, durable: bool) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| Error::io("create-dir", parent, e))?;
     let base = path
@@ -489,8 +499,12 @@ fn replace_serialized_atomically(path: &Path, value: &impl Serialize) -> Result<
             .map_err(|e| Error::io("write-temp", &temp_path, e))
     })()
     .and_then(|_| {
-        file.sync_all()
-            .map_err(|e| Error::io("write-temp", &temp_path, e))
+        if durable {
+            file.sync_all()
+                .map_err(|e| Error::io("write-temp", &temp_path, e))
+        } else {
+            Ok(())
+        }
     });
     if let Err(e) = written {
         let _ = fs::remove_file(&temp_path);
@@ -798,6 +812,28 @@ pub fn locked<R, E: From<Error>>(
         };
         Ok(f())
     })?
+}
+
+/// Read, edit and commit a record while holding its own lock. The transfer
+/// caller holds the permission publication lock before taking this lock.
+pub(crate) fn edit_locked<R, E: From<Error>>(
+    path: &Path,
+    locking: Locking,
+    edit: impl FnOnce(&mut Document) -> std::result::Result<R, E>,
+) -> std::result::Result<R, E> {
+    locked(path, locking, || {
+        let Some((mut doc, read)) = DocumentRead::load(path)? else {
+            return Err(Error::RecordMissing {
+                path: path.to_path_buf(),
+            }
+            .into());
+        };
+        let answer = edit(&mut doc)?;
+        if !matches_serialized(path, &doc, &read.ordered)? {
+            replace_serialized_atomically(path, &doc)?;
+        }
+        Ok(answer)
+    })
 }
 
 /// Write `doc` over the file `read` was read from, refusing

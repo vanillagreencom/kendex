@@ -227,6 +227,7 @@ pub fn successor(
         && let Some(record) = Record::read(Some(standing))
         && Some(record.pane.as_str()) == predecessor
         && record.harness == Some(Harness::Claude)
+        && let Ok(record) = record.effective(&settings.roots.common)
         && serde_json::to_value(record.expected()).ok().as_ref() == Some(&reply["expected"])
         && let Some(reading) = reset_context(settings, &record, standing, now)
         && let Some(session) = reading.session_id.as_deref()
@@ -314,6 +315,10 @@ fn wait_reading(settings: &Settings, path: &Path, choice: &ResetChoice, now: u64
     };
     let Some(record) = Record::read(Some(standing)) else {
         return ResetReading::Unavailable("record-unavailable");
+    };
+    let record = match record.effective(&settings.roots.common) {
+        Ok(record) => record,
+        Err(_) => return ResetReading::Unavailable("permission-unread"),
     };
     let expected = &choice.headroom_reset;
     if record.harness != Some(Harness::Claude)

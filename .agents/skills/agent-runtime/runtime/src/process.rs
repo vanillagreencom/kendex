@@ -211,6 +211,25 @@ fn stat_of(pid: u32) -> Reading<Stat> {
     stat_reading(fs::read_to_string(format!("/proc/{pid}/stat")))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn identified_row(pid: u32) -> Reading<(Row, Identity)> {
+    stat_of(pid).map(|stat| {
+        let row = Row {
+            pid,
+            ppid: stat.ppid,
+            pgrp: stat.pgrp,
+            name: stat.name,
+        };
+        (
+            row,
+            Identity {
+                pid,
+                start: stat.start,
+            },
+        )
+    })
+}
+
 /// What a `ps -p <pid>` answer says, from its exit status and both streams.
 /// A row under exit 0 is `Live`, its blanks squeezed. `Gone`
 /// is the one documented no-match answer alone: exit 1 with nothing on
