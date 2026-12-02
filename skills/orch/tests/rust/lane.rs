@@ -8473,18 +8473,30 @@ fn a_rejected_tracker_comment_does_not_report_posted_on_a_confirmed_close() {
 /// intent and fleet log, with the comment explicitly unattempted.
 #[test]
 fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
-    for (delivery_on_repeat, restore_history) in [(false, false), (true, false), (false, true)] {
-        let body = if restore_history {
+    for (delivery_on_repeat, restore_history, restore_update) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let recover = restore_history || restore_update;
+        let body = if recover {
             "## Done-when evidence\n1: first proof\n2: second proof\n"
         } else {
             "## Summary\nWork landed"
         };
-        let mut fleet = Fleet::boxes_world("Verifying", &done_when(false), body);
+        let state = if restore_update { "Done" } else { "Verifying" };
+        let mut fleet = Fleet::boxes_world(state, &done_when(false), body);
         let issue_file = fleet.state_dir().join("bin/linear-api.json");
         let initial_issue = fleet.issue();
         if restore_history {
             let mut issue = initial_issue.clone();
             issue["history_pages"] = json!({"": null});
+            std::fs::write(&issue_file, issue.to_string()).unwrap();
+        }
+        if restore_update {
+            let mut issue = initial_issue.clone();
+            issue["codes"] = json!({"UpdateIssue": 502});
             std::fs::write(&issue_file, issue.to_string()).unwrap();
         }
         fleet.can_preserve_branch();
@@ -8496,11 +8508,17 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
         let bare = json!({"op": "close-lane", "item": "KEN-1"});
         let mut request = bare.clone();
         request["delivery"] = json!({"pr": {"pr": 7}});
-        let first = fleet.close(if delivery_on_repeat {
+        let mut initial = if delivery_on_repeat {
             bare.clone()
         } else {
             request.clone()
-        });
+        };
+        if restore_update {
+            initial["landing"] = json!({"disposed": {
+                "by": "overseer", "id": "d-1", "reason": "tracker update unconfirmed", "of": "boxes",
+            }});
+        }
+        let first = fleet.close(initial);
         assert_eq!(first["result"]["word"], "unconfirmed", "{first}");
         assert_eq!(
             first["result"]["observation"]["host_close"], "failed",
@@ -8521,7 +8539,10 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
         };
         let intent = &held["result"]["effect"]["report"]["intent"];
         assert_eq!(intent["id"], first_intent["id"], "{held}");
-        let note = if restore_history {
+        let note = if restore_update {
+            assert_eq!(intent["disposed"]["of"], "boxes", "{held}");
+            "boxes-unknown cause=unconfirmed"
+        } else if restore_history {
             "boxes-unticked cause=evidence-history-unread boxes=1,2 manual-match=1,2"
         } else {
             "boxes-unticked cause=evidence-absent boxes=1,2"
@@ -8531,20 +8552,24 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
             "comment_at_confirmation": "not-attempted",
         });
         assert_eq!(intent["box_gap"], gap, "{held}");
-        let confirmed_gap = if restore_history {
+        if restore_history {
             let unchecked = fleet.close(bare);
             assert_eq!(unchecked["result"]["word"], "unconfirmed", "{unchecked}");
             let unchecked_intent = &unchecked["result"]["effect"]["report"]["intent"];
             assert_eq!(unchecked_intent["id"], intent["id"], "{unchecked}");
             assert_eq!(unchecked_intent["box_gap"], gap, "{unchecked}");
             assert!(fleet.sent("issueUpdate").is_empty());
-
+        }
+        let confirmed_gap = if recover {
             std::fs::write(&issue_file, initial_issue.to_string()).unwrap();
             let rechecked = fleet.close(request.clone());
             assert_eq!(rechecked["result"]["word"], "unconfirmed", "{rechecked}");
             let renewed = &rechecked["result"]["effect"]["report"]["intent"];
             assert_eq!(renewed["id"], intent["id"], "{rechecked}");
-            assert_eq!(fleet.sent("issueUpdate").len(), 1);
+            assert_eq!(
+                fleet.sent("issueUpdate").len(),
+                usize::from(restore_update) + 1
+            );
             let description = fleet.issue()["description"].as_str().unwrap().to_owned();
             assert!(description.contains("- [x] first"), "{description}");
             assert!(description.contains("- [x] second"), "{description}");

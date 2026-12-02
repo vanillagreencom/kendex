@@ -2167,7 +2167,7 @@ fn close_one(
     verdict: TerminalVerdict,
     cycle: Option<CycleRow>,
 ) -> Result<(Closed, Option<serde_json::Value>)> {
-    let request = Request::CloseOwnedResources(CloseOwnedResources {
+    let request = Request::CloseOwnedResources(Box::new(CloseOwnedResources {
         item: item.to_owned(),
         terminal: Some(Terminal {
             verdict,
@@ -2179,8 +2179,9 @@ fn close_one(
         cycle,
         disposed: None,
         box_gap: None,
+        box_gap_delivery: None,
         box_check_delivery: None,
-    });
+    }));
     // The close's bounds are judged before its intent persists, as the
     // command's admission judges them.
     ops::judge_effect_settings(&request, &ctx.settings)?;

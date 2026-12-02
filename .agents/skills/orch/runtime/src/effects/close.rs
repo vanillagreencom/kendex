@@ -595,6 +595,7 @@ struct Landing {
     notes: Vec<String>,
     comment: Option<(String, String)>,
     box_gap: Option<String>,
+    box_gap_delivery: Option<state::BoxDelivery>,
     box_check_delivery: Option<state::BoxDelivery>,
 }
 
@@ -976,10 +977,10 @@ impl Close<'_> {
             }) = self.boxes(cause, done, &mut landing.notes)?
         {
             refresh_primary = completion.may_have_written();
-            match completion {
+            let checked = match completion {
                 boxes::Completion::Settled(note) => {
-                    landing.box_check_delivery = delivery;
                     landing.notes.extend(note);
+                    true
                 }
                 boxes::Completion::ReportedGap {
                     ticked,
@@ -988,10 +989,10 @@ impl Close<'_> {
                 } => {
                     landing.notes.extend(ticked);
                     landing.box_gap = Some(note.clone());
-                    landing.box_check_delivery = delivery;
                     landing.notes.push(note);
                     landing.comment = key.map(str::to_owned).zip(Some(comment));
                     open = disposal.is_some_and(|d| d.of.boxes());
+                    true
                 }
                 boxes::Completion::Supersession(retry) => {
                     return Err(refused(
@@ -1008,6 +1009,7 @@ impl Close<'_> {
                     landing.notes.push(note);
                     landing.comment = key.map(str::to_owned).zip(comment);
                     open = true;
+                    false
                 }
                 boxes::Completion::Unsettled { note, .. } => {
                     let mut words = note.split_whitespace();
@@ -1020,6 +1022,12 @@ impl Close<'_> {
                         &[("item", self.item()), ("state", state), ("cause", cause)],
                     ));
                 }
+            };
+            if landing.box_gap.is_some() {
+                landing.box_gap_delivery = delivery.clone();
+            }
+            if checked {
+                landing.box_check_delivery = delivery;
             }
         }
         if !matches!(ground, Ground::Keep(_))
@@ -1526,9 +1534,10 @@ impl Close<'_> {
             notes,
             comment,
             box_gap,
+            box_gap_delivery,
             box_check_delivery,
         } = landing;
-        let request = Request::CloseOwnedResources(CloseOwnedResources {
+        let request = Request::CloseOwnedResources(Box::new(CloseOwnedResources {
             item: self.item().to_owned(),
             terminal,
             no_landing,
@@ -1540,8 +1549,9 @@ impl Close<'_> {
                 note,
                 comment_at_confirmation: "not-attempted".to_owned(),
             }),
+            box_gap_delivery,
             box_check_delivery,
-        });
+        }));
         let applied =
             super::lane_operation::apply_request(self.path, &request, self.env, self.locking)?;
         let effected = super::run(

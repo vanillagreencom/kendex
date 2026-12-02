@@ -147,7 +147,7 @@ pub enum Request {
     ReconcileRound(ReconcileRound),
     RecordHandoff(Box<RecordHandoff>),
     ResumeHandoff(ResumeHandoff),
-    CloseOwnedResources(CloseOwnedResources),
+    CloseOwnedResources(Box<CloseOwnedResources>),
     ParkLane(ParkLane),
     ReserveLane(ReserveLane),
     ReleaseLane(ReleaseLane),

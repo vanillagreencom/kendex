@@ -1309,7 +1309,8 @@ pub struct LaneMembers {
     pub disposed: Option<LandingDisposal>,
     /// Missing checklist proof retained on a close and its confirmed row.
     pub box_gap: Option<CloseBoxGap>,
-    /// The named pull request checked for the saved checklist gap.
+    /// The named pull request associated with the saved checklist gap,
+    /// including when the check was disposed, or checked clear.
     pub box_check_delivery: Option<BoxDelivery>,
     /// The lane status an outcome read when the lane had moved under its
     /// intent.

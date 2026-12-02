@@ -1194,7 +1194,7 @@ fn standing_value(obligation: &LaneObligation) -> Value {
 pub(super) fn persist_close(run: &Run, close: &ops::CloseOwnedResources) -> Result<Applied> {
     ops::apply_on(
         run.engine.path,
-        &Request::CloseOwnedResources(close.clone()),
+        &Request::CloseOwnedResources(Box::new(close.clone())),
         run.engine.env,
         run.engine.locking,
         &ops::Host::kernel(),
