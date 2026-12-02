@@ -1710,16 +1710,25 @@ impl Wake {
             return Ok(());
         }
         let follow = claim::waiter(Path::new(&held.cwd), &held.origin, &paths.log);
-        let running = match &follow.pattern {
-            Some(pattern) => claim::running(pattern).map_err(|cause| {
-                Error::Runtime(agent_runtime::Error::External {
-                    program: "process-table",
-                    operation: "read",
-                    cause,
-                })
-            })?,
-            None => None,
-        };
+        let fleet = load_fleet(&self.fleet)?;
+        let harness = fleet
+            .as_ref()
+            .and_then(|fleet| fleet.overseer.as_ref())
+            .and_then(|overseer| overseer.extra.get("harness"))
+            .and_then(Value::as_str)
+            .and_then(Harness::parse);
+        let running = if harness == Some(Harness::Copilot) {
+            follow.running_single_pass()
+        } else {
+            follow.pattern.as_ref().map_or(Ok(None), claim::running)
+        }
+        .map_err(|cause| {
+            Error::Runtime(agent_runtime::Error::External {
+                program: "process-table",
+                operation: "read",
+                cause,
+            })
+        })?;
         let mut record = load_record(&self.record)?;
         if let Some(start) = running {
             if record.follow_start != Some(start) || record.get(FOLLOW_TARGET).is_some() {
@@ -1735,7 +1744,7 @@ impl Wake {
         if mail_owed || events::line_count(&paths.log)? < start {
             return Ok(());
         }
-        let Some(fleet) = load_fleet(&self.fleet)? else {
+        let Some(fleet) = fleet else {
             return Ok(());
         };
         let Some(overseer) = fleet.overseer.as_ref() else {

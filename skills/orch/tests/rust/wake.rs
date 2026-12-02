@@ -21,6 +21,7 @@ mod support;
 
 use agent_runtime::record::FLEET_FILE_NAME;
 use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -3561,6 +3562,52 @@ fn follow_from(cwd: &Path, waiter: &str, start: &str) -> Owned {
     )
 }
 
+struct DocumentedFollow {
+    _child: Owned,
+    identity: Identity,
+}
+
+impl DocumentedFollow {
+    fn start(cwd: &Path, log: &Path, section: &str, cursor: &str) -> Self {
+        let guide = include_str!("../../references/watch-delivery.md").replace("\r\n", "\n");
+        let (_, section_text) = guide.split_once(&format!("\n## {section}\n")).unwrap();
+        let (_, fenced) = section_text.split_once("\n```sh\n").unwrap();
+        let (body, _) = fenced.split_once("\n```\n").unwrap();
+        let dir = cwd.join("tmp").join(format!("waiter.{section}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("follow.sh");
+        let linked_log = dir.join("watch.log");
+        std::fs::write(&script, body).unwrap();
+        std::os::unix::fs::symlink(log, &linked_log).unwrap();
+        let child = Owned(
+            Command::new("sh")
+                .arg(script)
+                .arg(linked_log)
+                .arg(cursor)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .expect("documented follow"),
+        );
+        let identity = Identity {
+            pid: child.pid(),
+            start: child.start(),
+        };
+        Self {
+            _child: child,
+            identity,
+        }
+    }
+}
+
+impl Drop for DocumentedFollow {
+    fn drop(&mut self) {
+        let _ = agent_runtime::process::stop_group(&self.identity, Duration::ZERO);
+    }
+}
+
 /// Append `count` lines to the watch's log, as its runner writes them.
 fn log_more(fleet: &Fleet, count: usize) {
     use std::io::Write as _;
@@ -3800,8 +3847,21 @@ fn an_idle_overseer_with_watch_lines_past_its_last_follow_and_none_running_is_ty
         log_more(&fleet, 2);
         let clock = FakeClock::new();
         let mut body = fleet.body();
-        let follow = follow_from(&cwd, "a", "3");
+        let continuous = DocumentedFollow::start(&cwd, &fleet.paths.log, "Repeat watch", "3");
         assert_eq!(pass(&mut body, &clock), Vec::<String>::new());
+        assert_eq!(
+            wake_record(&fleet).follow_start,
+            None,
+            "a continuous follow does not arm Copilot recovery"
+        );
+        drop(continuous);
+        let follow = DocumentedFollow::start(&cwd, &fleet.paths.log, "Single passes", "3");
+        assert_eq!(pass(&mut body, &clock), Vec::<String>::new());
+        assert_eq!(
+            wake_record(&fleet).follow_start,
+            Some(3),
+            "a documented pass on the claimed log arms Copilot recovery"
+        );
         drop(follow);
         log_more(&fleet, 1);
         assert_eq!(pass(&mut body, &clock), Vec::<String>::new());
