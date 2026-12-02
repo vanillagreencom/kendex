@@ -10,6 +10,7 @@
 //! grants file says why.
 
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -80,8 +81,8 @@ const NO_DISPLAY: &str = ".agent-runtime-no-display";
 /// How long the probe's trial run may take before it reads as refused.
 const TRIAL: Duration = Duration::from_secs(30);
 
-/// What a worker's launch may reach. Every path is absolute; the rest of
-/// the tree stays readable and unwritable.
+/// What a worker's launch may reach. Every path is absolute; outside the
+/// grants the tree is read-only, with private host directories masked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grants {
     /// Folders the lane writes: its worktree, its mailbox, its own state.
@@ -310,7 +311,7 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
             wrapper: Wrapper {
                 program: WRAPPER.to_owned(),
                 env: linux_env(grants),
-                words: linux_words(grants),
+                words: linux_words_with_masks(grants, checked_credential_masks()?),
                 file: grants.file.clone(),
                 text: serde_json::to_string(grants).expect("grants serialize"),
             },
@@ -322,6 +323,21 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
 /// runtime folder's tmpfs comes before the binds that reach into it, and
 /// the read-only carve-outs after the writable binds they sit inside.
 pub fn linux_words(grants: &Grants) -> Vec<Word> {
+    // Callers that take the words directly still get a mask if inspection
+    // fails. The launch path reports the error before starting bwrap.
+    let masks = credential_masks().filter_map(|(path, mask)| {
+        mask.unwrap_or(Some(CredentialMask {
+            directory: path,
+            preserve_harness: false,
+        }))
+    });
+    linux_words_with_masks(grants, masks)
+}
+
+fn linux_words_with_masks(
+    grants: &Grants,
+    masks: impl IntoIterator<Item = CredentialMask>,
+) -> Vec<Word> {
     let mut words: Vec<Word> = BASE.iter().map(|w| plain(w)).collect();
     if let Some(dir) = &grants.runtime_dir {
         words.push(plain("--tmpfs"));
@@ -352,11 +368,72 @@ pub fn linux_words(grants: &Grants) -> Vec<Word> {
         }
         pair(&mut words, "--bind-try", Path::new(X11_SOCKETS));
     }
-    for name in ["TMUX", "TMUX_PANE"] {
+    // Mask host credentials after the grants so a bind of a parent folder
+    // cannot cover one of these mounts.
+    for mask in masks {
+        words.extend([
+            plain("--tmpfs"),
+            plain(&mask.directory.display().to_string()),
+        ]);
+        if mask.preserve_harness {
+            // Bubblewrap takes the bind source from the host even after the parent is masked.
+            pair(&mut words, "--ro-bind", &mask.directory.join("harness"));
+        }
+    }
+    for name in ["TMUX", "TMUX_PANE", "SSH_AUTH_SOCK"] {
         words.extend([plain("--unsetenv"), plain(name)]);
     }
     words.push(plain("--"));
     words
+}
+
+struct CredentialMask {
+    directory: PathBuf,
+    preserve_harness: bool,
+}
+
+fn checked_credential_masks() -> Result<Vec<CredentialMask>> {
+    credential_masks()
+        .filter_map(|(_, mask)| mask.transpose())
+        .collect()
+}
+
+fn credential_masks() -> impl Iterator<Item = (PathBuf, Result<Option<CredentialMask>>)> {
+    std::env::home_dir()
+        .filter(|path| path.is_absolute())
+        .into_iter()
+        .flat_map(|home| {
+            [".ssh", ".config/fleet", ".fleet"].map(move |relative| {
+                let path = home.join(relative);
+                let mask = credential_mask(&path, relative == ".fleet");
+                (path, mask)
+            })
+        })
+}
+
+fn credential_mask(path: &Path, is_fleet: bool) -> Result<Option<CredentialMask>> {
+    if !credential_directory(path, path.metadata())? {
+        return Ok(None);
+    }
+    // Bubblewrap needs the backing directory as its mount destination.
+    let directory = path
+        .canonicalize()
+        .map_err(|error| Error::io("resolve confinement mask", path, error))?;
+    let harness = directory.join("harness");
+    // Fleet provisions a real subtree. A link could name a private sibling.
+    let preserve_harness = is_fleet && credential_directory(&harness, harness.symlink_metadata())?;
+    Ok(Some(CredentialMask {
+        directory,
+        preserve_harness,
+    }))
+}
+
+fn credential_directory(path: &Path, metadata: std::io::Result<std::fs::Metadata>) -> Result<bool> {
+    match metadata {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Error::io("inspect confinement mask", path, error)),
+    }
 }
 
 /// The variables the wrapper hands the harness for `grants`, each a shell
@@ -484,6 +561,134 @@ mod tests {
         assert_eq!(
             serde_json::to_value(answer(Host::Linux, Harness::Copilot)).unwrap(),
             serde_json::json!({"state": "unconfined", "cause": "token-on-session-bus"})
+        );
+    }
+
+    #[test]
+    fn confined_words_mask_host_credentials_and_unset_the_ssh_agent() {
+        const SOCKET: &str = "/synthetic/ssh-agent.sock";
+        const SOCKET_VAR: &str = "SSH_AUTH_SOCK";
+        if std::env::var_os(SOCKET_VAR).as_deref() == Some(OsStr::new(SOCKET)) {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let dirs = [".ssh", ".config/fleet", ".fleet"].map(|dir| home.join(dir));
+            let config = home.join(".config");
+            let fleet_harness = dirs[2].join("harness");
+            let fleet_private = dirs[2].join("private");
+            let mut grants = grants("/work/tree");
+            for (present, managed) in [(false, false), (true, false), (true, true)] {
+                if present {
+                    for path in &dirs {
+                        std::fs::create_dir_all(path).unwrap();
+                    }
+                    std::fs::write(&fleet_private, "synthetic private sibling").unwrap();
+                    grants.writable = vec![config.clone()];
+                }
+                if managed {
+                    std::fs::create_dir(&fleet_harness).unwrap();
+                    std::fs::write(fleet_harness.join("asset"), "synthetic harness asset").unwrap();
+                }
+                let Confinement::Confined { wrapper } =
+                    confinement(Host::Linux, Harness::Claude, &grants).unwrap()
+                else {
+                    panic!("expected Linux confinement");
+                };
+                let config_bind = present.then(|| {
+                    let path = plain(config.to_str().unwrap());
+                    let bind = [plain("--bind"), path.clone(), path];
+                    wrapper
+                        .words
+                        .windows(3)
+                        .position(|words| words == bind)
+                        .unwrap()
+                });
+                for path in &dirs {
+                    let mount = [plain("--tmpfs"), plain(path.to_str().unwrap())];
+                    let mask = wrapper.words.windows(2).position(|words| words == mount);
+                    assert_eq!(mask.is_some(), present, "{path:?}");
+                    if let (Some(bind), Some(mask)) = (config_bind, mask) {
+                        assert!(bind < mask, "{path:?}");
+                    }
+                }
+                let fleet_word = plain(dirs[2].to_str().unwrap());
+                let harness_word = plain(fleet_harness.to_str().unwrap());
+                let preserve = [
+                    plain("--tmpfs"),
+                    fleet_word,
+                    plain("--ro-bind"),
+                    harness_word.clone(),
+                    harness_word,
+                ];
+                assert_eq!(
+                    wrapper.words.windows(5).any(|words| words == preserve),
+                    managed
+                );
+                assert!(
+                    !wrapper
+                        .words
+                        .contains(&plain(fleet_private.to_str().unwrap()))
+                );
+                let unset = [plain("--unsetenv"), plain(SOCKET_VAR)];
+                assert!(wrapper.words.windows(2).any(|pair| pair == unset));
+            }
+            #[cfg(unix)]
+            {
+                let ssh = &dirs[0];
+                let target = home.join("ssh-storage");
+                std::fs::rename(ssh, &target).unwrap();
+                std::os::unix::fs::symlink(&target, ssh).unwrap();
+                let Confinement::Confined { wrapper } =
+                    confinement(Host::Linux, Harness::Claude, &grants).unwrap()
+                else {
+                    panic!("expected Linux confinement");
+                };
+                let mount = |path: &Path| {
+                    let pair = [plain("--tmpfs"), plain(path.to_str().unwrap())];
+                    wrapper.words.windows(2).any(|words| words == pair)
+                };
+                assert!(mount(&target));
+                assert!(!mount(ssh));
+
+                let path = config.join("fleet");
+                std::fs::remove_dir(&path).unwrap();
+                std::os::unix::fs::symlink("fleet", &path).unwrap();
+                let expected = path.metadata().unwrap_err();
+                let error = confinement(Host::Linux, Harness::Claude, &grants).unwrap_err();
+                assert!(matches!(error, Error::Io { path: failed, source, .. }
+                    if failed == path && source.raw_os_error() == expected.raw_os_error()));
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let xdg = home.join("xdg");
+        let output = crate::host::run_tagged_alone(
+            "confine-test",
+            "test",
+            &std::env::current_exe().unwrap(),
+            "confinement-words",
+            &[
+                "--exact",
+                "confine::tests::confined_words_mask_host_credentials_and_unset_the_ssh_agent",
+            ],
+            crate::host::Place {
+                cwd: None,
+                env: &[
+                    ("HOME", home.as_os_str()),
+                    ("XDG_CONFIG_HOME", xdg.as_os_str()),
+                    ("XDG_CACHE_HOME", xdg.as_os_str()),
+                    ("XDG_DATA_HOME", xdg.as_os_str()),
+                    ("XDG_STATE_HOME", xdg.as_os_str()),
+                    (SOCKET_VAR, OsStr::new(SOCKET)),
+                ],
+            },
+            TRIAL,
+        )
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
         );
     }
 
