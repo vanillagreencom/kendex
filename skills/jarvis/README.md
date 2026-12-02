@@ -10,43 +10,64 @@ Jarvis turns your coding assistant into a personal assistant that carries out th
 - Checks each result before it reports a task as done.
 - Keeps memories, rules and workflows that last between sessions.
 - Picks up open work after a restart or a handover.
+- Takes requests in your terminal, through [Slack](workflows/setup-slack.md) or by [voice in VGS](https://github.com/vanillagreencom/vgshell/blob/main/shell/plugins/vgs.jarvis/README.md#setup).
 - Uses your mouse, keyboard and screen on Linux Wayland, including Hyprland, once you agree.
 - Fills in forms and works in your accounts from its own browser profile.
 - Reads reports from the agents in your other kendex projects and sends them the instructions you approve.
-- Guided setup for Slack, Linear, GitHub and fleet machines.
-- Takes long work from Jarvis Voice on another computer.
+- Guides setup for [Linear](workflows/setup-linear.md), [GitHub](workflows/setup-github.md) and [fleet machines](workflows/setup-fleet-machine.md).
+- Takes long work from Jarvis Voice on [another computer](#use-from-another-computer).
+- Uses an optional [1Password broker](references/accounts-and-secrets.md#1password-broker) to access approved secrets.
 - Runs skills you write yourself.
+
+## Prerequisites
+
+You need kendex, Git, Python 3.8 or newer, Bash, jq, tmux, a Linear workspace and a signed-in coding assistant. The continuing session keeps its open work in Linear.
+
+Read [Initialize](references/home-layout.md#initialize) to choose a folder outside any existing project and answer the `kendex add` prompts. For Copilot CLI, complete [Copilot folder trust](references/home-layout.md#copilot-folder-trust) between installation and the first start.
 
 ## Install
 
-You need kendex, Git, Python 3.8 or newer, Bash, jq, tmux, one supported coding assistant you have signed in to (Claude Code, Codex, Copilot CLI or Pi), and a Linear workspace. The continuing session keeps its open work in Linear.
-
-Create your Jarvis home outside any existing project. See [Initialize](references/home-layout.md#initialize) before choosing a folder.
-
-Before the first start with Copilot CLI, follow [Copilot folder trust](references/home-layout.md#copilot-folder-trust).
-
-Run these four commands, with your assistant in place of `codex`:
+### Claude Code
 
 ```sh
-mkdir ~/jarvis && cd ~/jarvis && git init
-kendex add vanillagreencom/kendex --bundle jarvis --harness codex
-.agents/skills/jarvis/scripts/jarvis-session start --home . --harness codex
+mkdir ~/jarvis && cd ~/jarvis && git init &&
+kendex add vanillagreencom/kendex --bundle jarvis --harness claude &&
+.agents/skills/jarvis/scripts/jarvis-session start --home . --harness claude &&
 .agents/skills/jarvis/scripts/jarvis-session attach --home .
 ```
 
-In a new home, `kendex add` asks these questions in this order:
+### Codex
 
-1. `install into this folder?`: type `y`.
-2. `write N changes?`: press `y`. Enter answers no and cancels the install.
-3. `N files kendex wrote are not committed`: press `c` to commit them. Enter leaves them as diffs.
-4. `message:`: press Enter to use the message shown, or `e` to type another one. `kendex add` asks this only after you press `c`.
-5. `make the repository changes of N packages?`: press `y` so the packages make the repository changes they declare, such as the commit-guards hooks. Enter answers no.
+```sh
+mkdir ~/jarvis && cd ~/jarvis && git init &&
+kendex add vanillagreencom/kendex --bundle jarvis --harness codex &&
+.agents/skills/jarvis/scripts/jarvis-session start --home . --harness codex &&
+.agents/skills/jarvis/scripts/jarvis-session attach --home .
+```
 
-- To answer all of them without being asked, add `--yes --commit --allow-repo-effects` to the `kendex add` command.
-- To commit with your own message, add `--message TEXT`.
-- List each assistant you use in `--harness`, comma-separated.
-- The first `start` initializes the home and starts the session. Add `--account DIR` to use a different account folder from your assistant's default.
-- `attach` opens the running session in your terminal.
+### Copilot CLI
+
+```sh
+mkdir ~/jarvis && cd ~/jarvis && git init &&
+kendex add vanillagreencom/kendex --bundle jarvis --harness copilot
+```
+
+#### First start after folder trust
+
+```sh
+cd ~/jarvis &&
+.agents/skills/jarvis/scripts/jarvis-session start --home . --harness copilot &&
+.agents/skills/jarvis/scripts/jarvis-session attach --home .
+```
+
+### Pi
+
+```sh
+mkdir ~/jarvis && cd ~/jarvis && git init &&
+kendex add vanillagreencom/kendex --bundle jarvis --harness pi &&
+.agents/skills/jarvis/scripts/jarvis-session start --home . --harness pi &&
+.agents/skills/jarvis/scripts/jarvis-session attach --home .
+```
 
 ## How it works
 
@@ -97,14 +118,22 @@ The satellite handles voice, the local console, windows, apps, files, the screen
 
 Run `kendex refresh` in your Jarvis home. With a satellite, update Jarvis main first, then each satellite. An older Jarvis main acts on nothing in a forward that a newer satellite sends without asking, while the satellite reports it delivered. Until Jarvis main is updated, set `JARVIS_FORWARD_CONFIRM` to `on` on each satellite.
 
-`kendex refresh` updates the package and leaves your `AGENTS.md`, own skills, memory and handoffs as they are, so a later change to the starting `AGENTS.md` text does not reach an existing home. In a home where VGS installed Jarvis without kendex, VGS updates the package when it opens the home.
+`kendex refresh` updates package files on disk and restarts no unit. It preserves your instructions, own skills, memory and handoffs. Opening the home in VGS only checks the installed package and starting files. VGS Setup offers an explicit **Update** action when a package update is available there.
+
+After the refresh, restart the processes that load the package at startup:
+
+- For the [satellite watch service](references/control-host-events.md#satellite) installed for this home, run `systemctl --user restart jarvis-watch.service`. If the shipped service template changed, rerun `.agents/skills/jarvis/scripts/watch-loop install --home .` from the same environment you use for forwarding. The installer writes the unit, reloads systemd and restarts the service.
+- For a session-owned watch loop, stop and start it from the same home through [Control-host events](workflows/session.md#control-host-events). Keep its event log and batch state.
+- For a [1Password broker](references/accounts-and-secrets.md#1password-broker) that runs this home's `op-broker`, wait for its clients to finish. For a user service, run `systemctl --user restart` with the broker's unit name. For a manually started broker, stop it and start it again with its existing settings. Check for `state=ready` before sending requests.
 
 ## Uninstall
 
 1. Turn off each start at login:
-   - If VGS starts Jarvis when you log in, turn off its Session at boot setting.
+   - If VGS starts Jarvis when you log in, turn off **Start Jarvis at boot**.
    - Remove any login entry of your own that runs `jarvis-session start --origin boot`.
-2. On Pi or Copilot CLI, ask Jarvis to stop its event loop. There it runs as a separate background job.
+2. Stop the watch loop for this home.
+   - If you installed the standing satellite service for this home, run `systemctl --user disable --now jarvis-watch.service`.
+   - For a session-owned loop, follow the stop procedure in [Control-host events](workflows/session.md#control-host-events).
 3. Stop the session with `.agents/skills/jarvis/scripts/jarvis-session stop --home .` from your Jarvis home.
    - Run `.agents/skills/jarvis/scripts/jarvis-session status --home .` until it reads `stopped` or `off` before removing anything.
    - If it reads `blocked` or `failed`, stop and report.
