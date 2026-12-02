@@ -13,7 +13,7 @@ set -euo pipefail
 usage() {
   cat <<'USAGE'
 Usage: setup [--runtime DIR] [--name NAME] [--offline]
-       setup --detach [--hold PATH] [--cap SECONDS] [--runtime DIR] [--name NAME] [--offline]
+       setup --detach [--fetch [--retry-build]] [--hold PATH] [--cap SECONDS] [--runtime DIR] [--name NAME] [--offline]
   --runtime DIR    the crate to build: its Cargo.toml, Cargo.lock and src/
                    (default: the runtime beside this script)
   --name NAME      the binary the crate builds, and the cache entry's name
@@ -21,6 +21,8 @@ Usage: setup [--runtime DIR] [--name NAME] [--offline]
   --offline        pass --offline to cargo: no network, so every locked
                    dependency must already sit in the cargo cache
   --detach         start the build in the background and answer at once
+  --fetch          with --detach: try the verified published build before Cargo
+  --retry-build    with --fetch: retry Cargo after an earlier local failure
   --hold PATH      with --detach: what the caller cannot serve without the
                    binary, such as a mailbox directory; the answer holds the
                    caller while PATH exists
@@ -61,6 +63,14 @@ build-capped, build-lost (the build ended leaving no record), cargo-missing.
 A build that ends unbuilt is recorded in
 <cache>/build/<name>/<key>.failed and --detach starts that key no more: a
 setup without --detach is the remedy, and its success clears the record.
+--fetch can still download an exact published binary under the same claim
+after a local failure. A successful download clears the failure. Fetch-only
+attempts preserve the build log and never retry Cargo. An unavailable
+artifact leaves the recorded failure intact. An exact-key reader passes
+--retry-build, so a later read can retry Cargo under the same capped claim
+after a terminal failure. With no Cargo, --fetch answers
+runtime-building while it checks for an artifact. A miss leaves no new
+.failed record, so a later call can try the download again.
 Every answer exits 0, except with --hold PATH while PATH exists: a running
 build exits 3 every time, and an unbuilt key exits 3 once per PATH and
 cause, then 0. With PATH absent nothing is printed.
@@ -90,10 +100,6 @@ checkout-unrecorded.
 USAGE
 }
 
-# The seconds a claim may stand before its build has taken it: the build
-# takes it within milliseconds, so one older was left by a caller killed
-# between the two.
-CLAIM_GRACE=10
 # A detached build's bound where --cap names none: a first build that
 # compiles every locked dependency runs for minutes, and a held caller waits
 # no longer than this.
@@ -103,6 +109,8 @@ here="$(cd -- "${BASH_SOURCE[0]%/*}" && pwd -P)"
 name=agent-runtime
 runtime_arg="$here/../runtime"
 detach=0
+fetch=0
+retry_build=0
 hold=""
 cap=""
 
@@ -111,22 +119,6 @@ refuse() { # KEY FIELD=VALUE...
   shift
   printf '%s-setup: %s%s\n' "$name" "$key" "${*:+ $*}" >&2
   exit 1
-}
-
-# claim_lost LOCK: 0 where the build that made the claim at LOCK is gone:
-# its process has ended, or it never took a claim CLAIM_GRACE seconds old.
-# Sets claim_start, claim_cap and claim_pid from the claim's numbers.
-claim_lost() { # LOCK
-  local claim
-  claim="$(readlink -- "$1" 2>/dev/null)" || claim=""
-  # shellcheck disable=SC2086 # the claim's numbers, split on purpose
-  set -- $claim
-  claim_start="${1:-}" claim_cap="${2:-}" claim_pid="${3:-}"
-  case "$#" in
-    3) ! kill -0 "$3" 2>/dev/null ;;
-    2) [ "$(($(date +%s) - $1))" -ge "$CLAIM_GRACE" ] ;;
-    *) return 0 ;;
-  esac
 }
 
 # prune: usage()'s removal after a build, run in a subshell so no read in it
@@ -292,7 +284,7 @@ EOF
   for candidate in $candidates; do
     case "$keep$unrecorded" in *" $candidate "*) continue ;; esac
     case "$procs" in *"$candidate"*) continue ;; esac
-    if [ -L "$builds/$candidate.lock" ]; then claim_lost "$builds/$candidate.lock" || continue; fi
+    if [ -L "$builds/$candidate.lock" ]; then agent_runtime_claim_lost "$builds/$candidate.lock" || continue; fi
     program="$cache/bin/$name-$candidate"
     if [ -d "$builds/$candidate" ]; then
       # A setup without --detach builds under no claim.
@@ -318,6 +310,8 @@ while [ "$#" -gt 0 ]; do
     --name) [ "$#" -ge 2 ] && [ -n "$2" ] || refuse usage "argument=$1 wanted=NAME"; name="$2"; shift ;;
     --offline) offline=1 ;;
     --detach) detach=1 ;;
+    --fetch) fetch=1 ;;
+    --retry-build) retry_build=1 ;;
     --hold) [ "$#" -ge 2 ] && [ -n "$2" ] || refuse usage "argument=$1 wanted=PATH"; hold="$2"; shift ;;
     --cap)
       [ "$#" -ge 2 ] || refuse usage "argument=$1 wanted=SECONDS"
@@ -331,6 +325,9 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 [ "$detach" -eq 1 ] || { [ -z "$hold" ] && [ -z "$cap" ]; } || refuse usage "argument=--hold|--cap wanted=--detach"
+[ "$fetch" -eq 0 ] || [ "$detach" -eq 1 ] || refuse usage "argument=--fetch wanted=--detach"
+[ "$retry_build" -eq 0 ] || [ "$fetch" -eq 1 ] || refuse usage "argument=--retry-build wanted=--fetch"
+[ "$fetch" -eq 0 ] || [ "$offline" -eq 0 ] || refuse usage "argument=--fetch conflicts=--offline"
 cap="${cap:-$BUILD_CAP}"
 cargo_args=(build --release --locked)
 [ "$offline" -eq 0 ] || cargo_args+=(--offline)
@@ -378,17 +375,41 @@ if [ "$detach" -eq 1 ]; then
   # read once the claim is held.
   start="$(date +%s)"
   if ln -s -- "$start $cap" "$lock" 2>/dev/null; then
+    fetch_only=0
+    worker_log="$log"
     if [ -f "$failed" ]; then
-      rm -f -- "$lock"
-      unbuilt "$(cat -- "$failed")"
+      if [ "$fetch" -eq 0 ]; then
+        rm -f -- "$lock"
+        unbuilt "$(cat -- "$failed")"
+      fi
+      if [ "$retry_build" -eq 0 ] || ! command -v cargo >/dev/null 2>&1; then
+        fetch_only=1
+        worker_log=/dev/null
+      fi
     fi
-    if ! command -v cargo >/dev/null 2>&1; then
+    if [ "$fetch" -eq 0 ] && ! command -v cargo >/dev/null 2>&1; then
       rm -f -- "$lock"
       printf '%s-setup: cargo-missing key=%s\n' "$name" "$key" >"$log"
       unbuilt cargo-missing
     fi
     build=(--runtime "$runtime" --name "$name")
     [ "$offline" -eq 0 ] || build+=(--offline)
+    prepare() {
+      if [ "$fetch" -eq 1 ]; then
+        if agent_runtime_fetch "$binary" || [ -x "$binary" ]; then
+          rm -f -- "$failed"
+          return 0
+        fi
+        [ "$fetch_only" -eq 0 ] || return 3
+        # With no Cargo, a later call can fetch an artifact published since
+        # this attempt. No local build ran to record as failed.
+        if ! command -v cargo >/dev/null 2>&1; then
+          printf '%s-setup: cargo-missing key=%s\n' "$name" "$key"
+          return 3
+        fi
+      fi
+      "$here/setup" "${build[@]}"
+    }
     # The build leads its own process group (`set -m` gives a background job
     # one, on Bash 3.2 as on 5), ignores SIGHUP and holds none of the
     # caller's descriptors: a harness that waits on its hook's output, or
@@ -401,7 +422,7 @@ if [ "$detach" -eq 1 ]; then
       me="$(exec sh -c 'echo "$PPID"')"
       ln -s -- "$start $cap $me" "$lock.$me"
       mv -f -- "$lock.$me" "$lock"
-      "$here/setup" "${build[@]}" >"$log" 2>&1 &
+      prepare >"$worker_log" 2>&1 &
       child=$!
       cause=""
       while kill -0 "$child" 2>/dev/null; do
@@ -413,7 +434,9 @@ if [ "$detach" -eq 1 ]; then
         fi
         sleep 1
       done
-      if [ ! -x "$binary" ]; then
+      status=0
+      if [ -z "$cause" ]; then wait "$child" || status=$?; fi
+      if [ ! -x "$binary" ] && [ "$fetch_only" -eq 0 ] && [ "$status" -ne 3 ]; then
         printf '%s\n' "${cause:-build-failed}" >"$failed.$me"
         mv -f -- "$failed.$me" "$failed"
       fi
@@ -423,12 +446,11 @@ if [ "$detach" -eq 1 ]; then
     answer runtime-building "key=$key" "log=$log"
   fi
   # A claim stands. Its build runs while its process lives and its cap has
-  # not passed; a claim whose build never took it is given CLAIM_GRACE
-  # seconds. A claim whose build is gone without a record was lost (a
+  # not passed. A claim whose build is gone without a record was lost (a
   # reboot, a kill): it is recorded so, and started again only when asked.
-  if ! claim_lost "$lock"; then
-    [ -n "$claim_pid" ] && [ "$(($(date +%s) - claim_start))" -ge "$claim_cap" ] ||
-      answer runtime-building "key=$key" "log=$log"
+  if ! agent_runtime_claim_lost "$lock"; then
+    if [ "$fetch" -eq 0 ] && [ -f "$failed" ]; then unbuilt "$(cat -- "$failed")"; fi
+    agent_runtime_claim_capped || answer runtime-building "key=$key" "log=$log"
     unbuilt build-capped
   fi
   [ ! -x "$binary" ] || answer "key=$key" "binary=$binary"

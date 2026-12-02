@@ -39,6 +39,9 @@ use agent_runtime::stop;
 use agent_runtime::subagent;
 
 const RECORD_VERSION: u64 = 1;
+// scripts/lib/key.sh also reads this declaration. Change it when the
+// controller status command, record shape or identity proof is incompatible.
+const READ_COMPATIBILITY: &str = "1";
 
 #[derive(Parser)]
 #[command(
@@ -2123,6 +2126,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
         Verb::Version => Ok(serde_json::json!({
             "protocol": protocol::PROTOCOL,
             "crate": env!("CARGO_PKG_VERSION"),
+            "read_compatibility": READ_COMPATIBILITY,
         })),
         Verb::Probe { harness: name } => {
             let targets: Vec<Harness> = match name {

@@ -22,6 +22,9 @@
 # hook, avoids the build. A copy outside the sibling layout is refused
 # first, exit 2:
 #   orch-runtime: dependency-absent skill=agent-runtime path=<key.sh>
+# `state path --fleet` uses a compatible installed reader, if available,
+# while detached setup prepares this key. Without one it waits on that
+# same capped setup and exits 69 if the key stays unbuilt.
 set -euo pipefail
 
 here="$(cd -- "${BASH_SOURCE[0]%/*}" && pwd -P)"
@@ -69,7 +72,14 @@ if [ ! -x "$binary" ] && [ -n "$starter_key" ]; then
     run_binary "$starter" "$@" || shopt -u execfail
   fi
 fi
-if [ ! -x "$binary" ] && [ "${1:-}:${2:-}" != turn-end:--hook-dir ]; then
+if [ ! -x "$binary" ] && [ "$#" -eq 3 ] && [ "$1" = state ] && [ "$2" = path ] && [ "$3" = --fleet ]; then
+  builder="${key_lib%/lib/key.sh}/setup"
+  if reader="$(agent_runtime_prepare_read "$binary" "$builder" "$runtime" orch-runtime)"; then
+    shopt -s execfail
+    run_binary "$reader" "$@" || shopt -u execfail
+  fi
+  [ -x "$binary" ] || agent_runtime_wait_read "$binary" "$builder" "$runtime" orch-runtime "$here/setup" || exit 69
+elif [ ! -x "$binary" ] && [ "${1:-}:${2:-}" != turn-end:--hook-dir ]; then
   agent_runtime_prepare "$binary" "$here/setup" "$key" || exit 69
 fi
 if [ ! -x "$binary" ]; then
