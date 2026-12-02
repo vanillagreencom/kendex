@@ -54,7 +54,7 @@ objects(.lane) as $lane | objects(.over) as $over
 # The overseer's own reply to a line it received, a `--ref` notice or a peer
 # answer, is its read of that line, past the cursor too. A lane's box records
 # no such reply. inbox and pending take only a final reply: a `--progress`
-# notice leaves its request open, so a takeover inbox still hands it over.
+# notice marks no line read, so a request past the cursor stays listed.
 | (if $in.item == "overseer" then [$over[].envelope] else [] end) as $outbound
 | ($outbound | mailbox_answers) as $replies
 | ([$outbound[] | select(.progress != true)] | mailbox_answers) as $finished

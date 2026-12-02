@@ -654,7 +654,7 @@ rm -f -- "${BOX:?}/to-lane.cursor.lock"
 # --- a note the overseer replied to reads read --------------------------------
 # The reply lands on a later line than a note nobody answered, so no cursor
 # count can mark the one read and leave the other unread. A progress notice
-# leaves its request open, so a successor's takeover still finds it.
+# marks no line read, so a request past the cursor stays listed.
 new_repo replied
 lm send --item overseer --directive --file "$(text d 'Not handled yet.')"
 lm send --item overseer --directive --file "$(text d 'Handled.')"

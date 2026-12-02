@@ -107,8 +107,8 @@ on stdout in place of the final read state.
               For the overseer, an envelope its to-overseer.jsonl records a
               reply to, a notice --ref without --progress or a peer send
               --re naming it, is read: no inbox prints it. A --progress
-              notice leaves its request unread here, so a successor's inbox
-              still hands an unfinished request over
+              notice marks no envelope read, so a request still past
+              to-lane.cursor stays listed for a successor's inbox and pending
   watch --item ITEM [--root ROOT] [--interval S] [--once]
               the lane's standing mailbox monitor, run under its harness's
               background wake. Every --interval, when envelopes `inbox` would
