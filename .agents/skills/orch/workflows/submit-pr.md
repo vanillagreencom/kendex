@@ -327,7 +327,7 @@ Record whether `autoMergeRequest` is set.
 
    `{"status":"no_pr","number":null}` means create one in step 4. A failed read exits 1: stop and report it.
 
-3. **Build the PR body** by [publication.md § PR body](../references/publication.md#pr-body). Bind the file's path as `BODY_FILE`.
+3. **Build and check the PR body** by [publication.md § PR body](../references/publication.md#pr-body), before step 4 publishes it. The agent running this workflow builds and checks it. Bind the file's path as `BODY_FILE`.
 
 4. **Create or update the pull request.**
 
