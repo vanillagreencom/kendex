@@ -488,9 +488,7 @@ fn run_effect(run: &Run, request: &Request, effect: &Effect) -> Result<Effected>
                 let outcome = match request {
                     // The stop this request reruns takes the reconcile's stale
                     // readings: one request counts each identity once.
-                    Request::CloseOwnedResources(_) => {
-                        Some(stop::stop_effect(run, &intent.id, &stale)?)
-                    }
+                    Request::CloseOwnedResources(_) => Some(close_effect(run, intent, &stale)?),
                     Request::LaunchLane(_) => None,
                     Request::RequestTransfer(_)
                     | Request::StartController(_)
@@ -548,7 +546,7 @@ fn run_effect(run: &Run, request: &Request, effect: &Effect) -> Result<Effected>
     };
     let outcome = match request {
         Request::LaunchLane(r) => launch::launch_effect(run, &intent, r),
-        Request::CloseOwnedResources(_) => stop::stop_effect(run, &intent.id, &[]),
+        Request::CloseOwnedResources(_) => close_effect(run, &intent, &[]),
         Request::RequestTransfer(_) | Request::StartController(_) | Request::StopController(_) => {
             unreachable!("a controller request's effect is the hand-over's")
         }
@@ -682,6 +680,14 @@ fn stop_route_open(applied: &Applied) -> bool {
         // The item's files or the provider's close the close's ground owes,
         // which only the close itself discharges.
         || read("close_out").as_deref() == Some("owed")
+}
+
+fn close_effect(run: &Run<'_>, intent: &Intent, stale: &[Identity]) -> Result<EffectOutcome> {
+    if intent.extra.contains_key(ops::lane::DONE_SANDBOX) {
+        let current = read_intent(run.engine.path, &intent.id)?;
+        return lane_operation::done_sandbox_close(run, &current, true);
+    }
+    stop::stop_effect(run, &intent.id, stale)
 }
 
 /// A close asked for over an open launch intent. The launch
@@ -1176,7 +1182,13 @@ fn reconcile_intent(run: &Run, intent_id: &str) -> Result<Reconciled> {
             }
             launch::reconcile_launch(run, &intent)?
         }
-        agent_runtime::intent::EffectOp::CloseResources => stop::reconcile_close(run, &intent)?,
+        agent_runtime::intent::EffectOp::CloseResources => {
+            if intent.extra.contains_key(ops::lane::DONE_SANDBOX) {
+                lane_operation::done_sandbox_close(run, &intent, false)?
+            } else {
+                stop::reconcile_close(run, &intent)?
+            }
+        }
         agent_runtime::intent::EffectOp::RequestTransfer
         | agent_runtime::intent::EffectOp::StartController
         | agent_runtime::intent::EffectOp::StopController => {
