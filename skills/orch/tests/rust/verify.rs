@@ -7508,6 +7508,7 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
     let override_settings = ".kendex/settings.toml";
     let inventory = ".kendex-generated.json";
     for (change, cached, unavailable) in [
+        ("sources", "base", None),
         (manifest, "base", None),
         (manifest, "base", Some("manifest-sources-unreadable")),
         (manifest, "cold", None),
@@ -7515,7 +7516,6 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
         (manifest, "manifest", Some("base-settings-unreadable")),
         ("settings.json", "base", None),
         ("README.md", "base", None),
-        ("sources", "base", None),
         ("declared", "diff", None),
         ("mixed", "head", None),
         ("workflow", "cold", None),
@@ -7582,6 +7582,7 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
                 let mut changed = "[project]\nname = 'consumer'\n[sources]\n".to_owned();
                 if sources_changed {
                     changed.push_str("example = 'https://example.invalid/catalog'\n");
+                    fs::write(source.join("README.md"), "After\n").unwrap();
                 }
                 fs::write(source.join(manifest), changed).unwrap();
                 fs::write(source.join(settings), "[env]\nKEY = 'after'\n").unwrap();
@@ -7611,6 +7612,7 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
             "settings.json" | "README.md" => vec![change],
             "declared" | "workflow" => vec!["README.md"],
             "mixed" => vec![rendered, settings],
+            "sources" => vec![manifest, settings, "README.md"],
             _ => vec![manifest, settings],
         };
         let mut required = policy.clone();
@@ -7646,6 +7648,8 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
         let ids: BTreeSet<&str> = required.difference(&warm).map(String::as_str).collect();
         let expected_fetch = if change == "workflow" {
             BTreeSet::new()
+        } else if sources_changed || unavailable == Some("manifest-sources-unreadable") {
+            BTreeSet::from([blob(&head, manifest)])
         } else if unavailable.is_some() && cached != "base" {
             [
                 blob(&fork, inventory),
@@ -7815,20 +7819,25 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
                 }
             }
         }
-        assert!(
-            ids.iter()
-                .all(|id| present(id) == (available && change != "workflow"))
-        );
+        for id in ids {
+            assert_eq!(
+                present(id),
+                available && expected_fetch.contains(id),
+                "{change} {cached}: blob {id}"
+            );
+        }
         assert_eq!(present(&unrelated), change == "mixed");
         assert!(!checkout.join(".git/FETCH_HEAD").exists());
         let requests = fs::read_to_string(requests).unwrap_or_default();
         let transport = fs::read_to_string(trace).unwrap_or_default();
         let batches = if change == "workflow" {
             0
-        } else if cached == "cold" && available {
-            2
         } else {
-            1
+            match (change, cached, available) {
+                ("kendex.toml", "cold", true) => 3,
+                ("kendex.toml", "base", true) => 2,
+                _ => 1,
+            }
         };
         assert_eq!(
             requests.lines().count(),
