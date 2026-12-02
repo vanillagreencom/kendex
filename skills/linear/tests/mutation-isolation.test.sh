@@ -299,7 +299,7 @@ while IFS='|' read -r label fix ctl cap keep baselines expect; do
     assert_eq "$label: baseline output" "$baseline_output" "$baselines"
     if [[ "$fix" = baseline-term-ignore || "$ctl" = capped-term-ignore ]]; then
         cap_output=$(sed -n '/^SUITE_CAP /p' "$RUN_LOG")
-        assert_matches "$label: KILL exit reports the cap and grace" "$cap_output" \
+        assert_matches "$label: KILL completes at cap plus grace" "$cap_output" \
             '^SUITE_CAP suite=alpha.test.sh elapsed=[0-9]+s cap=1s grace=1s exit=137$'
         # CI consumes SUITE_CAP directly, before ordered BASELINE delivery.
         cap_order=$(awk '/^SUITE_CAP / { cap=NR } /^BASELINE / { base=NR } END { print (cap > 0 && cap < base) }' "$RUN_LOG")
