@@ -66,11 +66,18 @@ BASE="$(git -C "$R" rev-parse HEAD)"
 export SUITE_LOG="$TMP/suite-log"
 export ENGINE_LOG="$TMP/engine-log"
 
-run_release() { # BINARY [GUARD [PART]]
+run_release() { # BINARY [GUARD [PART [--list]]]
   : > "$SUITE_LOG"
   : > "$ENGINE_LOG"
   RC=0
-  OUT="$(cd "$R" && CI="${RELEASE_TEST_CI:-false}" PATH="$TMP/main:$PATH" "${2:-$GUARD}" --released-packages "$1" ${3:+--part "$3"} --range "$BASE" 2>&1)" || RC=$?
+  local list="${4-}"
+  if [ "$list" = --list ]; then
+    OUT="$(cd "$R" && CI="${RELEASE_TEST_CI:-false}" PATH="$TMP/main:$PATH" "${2:-$GUARD}" \
+      --released-packages "$1" --list ${3:+--part "$3"} --range "$BASE" 2>"$TMP/plan.err")" || RC=$?
+  else
+    OUT="$(cd "$R" && CI="${RELEASE_TEST_CI:-false}" PATH="$TMP/main:$PATH" "${2:-$GUARD}" \
+      --released-packages "$1" ${3:+--part "$3"} --range "$BASE" 2>&1)" || RC=$?
+  fi
   RAN="$(sort "$SUITE_LOG" | tr '\n' ' ')"
   ENGINE_CALLS="$(cat "$ENGINE_LOG")"
 }
@@ -260,14 +267,18 @@ RELEASE_TEST_CI=true run_release "$TMP/main/kendex" "$TMP/native/tools/guard"
 
 # Each part runs its share of the selected suites, and the parts cover them;
 # a part with no share runs nothing.
-while IFS='|' read -r part expected; do
+while IFS='|' read -r part expected expected_plan; do
+  run_release "$TMP/main/kendex" "$TMP/native/tools/guard" "$part" --list
+  [ "$RC:$RAN:$ENGINE_CALLS" = '0::' ] && [ "$OUT" = "${expected_plan// /$'\n'}" ] \
+    && ok "plan for part $part matches the execution share without running it" \
+    || bad "plan for part $part" "$RC $RAN $OUT"
   run_release "$TMP/main/kendex" "$TMP/native/tools/guard" "$part"
   [ "$RC:$RAN" = "$expected" ] && ok "part $part" || bad "part $part" "$RC $RAN $OUT"
 done <<'ROWS'
-1/2|0:zzz-caller 
-2/2|0:zzz-second 
-1/1|0:zzz-caller zzz-second 
-3/3|0:
+1/2|0:zzz-caller |skills/orch/tests/zzz-caller.sh
+2/2|0:zzz-second |skills/orch/tests/zzz-second.sh
+1/1|0:zzz-caller zzz-second |skills/orch/tests/zzz-caller.sh skills/orch/tests/zzz-second.sh
+3/3|0:|
 ROWS
 for part in 0/2 3/2 2 1/x 1/2/3 /2; do
   run_release "$TMP/main/kendex" "$TMP/native/tools/guard" "$part"
@@ -285,6 +296,10 @@ run_release "$TMP/main/kendex" "$TMP/native/tools/guard"
 run_release "$TMP/main/kendex" "$TMP/native/tools/guard" 2/2
 [ "$RC:$RAN" = '1:' ] && [[ "$OUT" == *'guard: kendex-unread=skills/orch'* ]] && [[ "$OUT" != *'reason=kendex-unread'* ]] \
   && ok 'an unread kendex selection fails a split part' || bad 'an unread kendex selection fails a split part' "$RC $RAN $OUT"
+run_release "$TMP/main/kendex" "$TMP/native/tools/guard" 1/1 --list
+[ "$RC:$RAN:$OUT" = '1::' ] && grep -qxF 'guard: kendex-unread=skills/orch' "$TMP/plan.err" \
+  && ok 'an unread checkout policy refuses to publish a plan' \
+  || bad 'an unread checkout policy refuses to publish a plan' "$RC $RAN $OUT"
 ln -s "$REPO/tools/ci-job-set" "$TMP/native/tools/ci-job-set"
 git -C "$R" reset -q --hard "$BASE"
 git -C "$R" clean -qfd

@@ -2787,9 +2787,9 @@ jobs:
     if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'catalog') }}
     permissions:
       contents: read
-    # Each merge-group part renders the catalog and builds both runtimes for
-    # its share of the released-package suites. Changes reaching orch or
-    # agent-runtime also install Claude Code for the orch plugin suite.
+    # Each merge-group part renders the catalog. A part with suites builds
+    # both runtimes, and changes reaching orch or agent-runtime also install
+    # Claude Code for the orch plugin suite.
     # Other events run one render.
     strategy:
       fail-fast: false
@@ -2808,6 +2808,13 @@ jobs:
       # `tmux for pane delivery tests` step installs and gives its reason for.
       suite-command: >-
         ${{ github.event_name == 'merge_group' && format('
+        released="$HOME/.local/bin/kendex";
+        plan="$(tools/guard --released-packages "$released" --list --part {0} --range "$CATALOG_BASE")" || exit $?;
+        if [ -z "$plan" ]; then
+          printf "%s\n" "catalog-release: no suites selected for part {0}";
+          exit 0;
+        fi;
+        printf "%s\n" "$plan";
         brew=/home/linuxbrew/.linuxbrew/bin/brew;
         "$brew" install tmux;
         tmux_dir="$("$brew" --prefix tmux)/bin";
@@ -2822,7 +2829,7 @@ jobs:
         fi;
         export AGENT_RUNTIME_CACHE="$RUNNER_TEMP/agent-runtime";
         skills/orch/scripts/setup;
-        tools/guard --released-packages "$HOME/.local/bin/kendex" --part {0} --range "$CATALOG_BASE"', matrix.part) || '' }}
+        tools/guard --released-packages "$released" --part {0} --range "$CATALOG_BASE"', matrix.part) || '' }}
 
   # Each installed harness CLI reads the sample catalog emitted by this
   # checkout's renderers. The reusable workflow uses the released engine
