@@ -3286,6 +3286,7 @@ fn a_copilot_controller_s_failed_turn_in_its_own_record_is_judged_by_its_kind() 
         let mut record = overseer_at(&server, &pane, &window_of(&server, &pane), dir.path());
         record["harness"] = json!("copilot");
         record["account"] = json!("/home/me/.copilot");
+        record["home"] = json!("/home/me/.copilot");
         record["session_id"] = json!("s1");
         record["harness_pid"] = json!(identity.pid.to_string());
         record["harness_start"] = json!(identity.start);
