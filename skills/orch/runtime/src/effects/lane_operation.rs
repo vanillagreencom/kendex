@@ -531,6 +531,88 @@ pub(super) struct LaneOperation<'a> {
     close_mail_root: OnceCell<String>,
 }
 
+/// Reap a provider disk left by an already settled close. Reconciliation
+/// only observes absence; another explicit close can retry the teardown.
+pub(super) fn done_sandbox_close(
+    run: &Run<'_>,
+    intent: &Intent,
+    teardown: bool,
+) -> Result<EffectOutcome> {
+    use hosted::{Asked, HostClosed, HostOwnership};
+    let (lane, item) = lane_for_intent(run.engine.path, &intent.id)?;
+    let target = ops::lane::DoneSandbox::of(run.engine.path, intent)?
+        .ok_or_else(|| super::refused("done-sandbox-unrecorded", &[("item", &item)]))?;
+    let mut operation = LaneOperation::open_close(run, intent, &lane)?;
+    if !target.matches(&lane) {
+        return Ok(operation.refuse("lane-moved", json!({"item": item})));
+    }
+    let scripts = crate::watch::overseer::scripts_dir(&run.settings.roots.project);
+    let host = hosted::host_of(&lane);
+    let absent = |operation: LaneOperation| {
+        operation.settle(
+            Word::Confirmed,
+            json!({"host_close": format!("closed=absent item={item}")}),
+        )
+    };
+    let listed = match hosted::done_sandbox_listed(&scripts, &lane) {
+        Ok(listed) => listed,
+        Err(cause) => {
+            return Ok(operation.hold(json!({"host_close": "list-unread", "cause": cause})));
+        }
+    };
+    if !listed {
+        return Ok(absent(operation));
+    }
+    if !teardown {
+        return Ok(operation.hold(json!({"close_out": "owed"})));
+    }
+    let caps = match hosted::capabilities(&scripts, host) {
+        Ok(caps) => caps,
+        Err(cause) => {
+            return Ok(operation.hold(json!({"host_close": "capabilities-unread", "cause": cause})));
+        }
+    };
+    let proof = if caps.admission {
+        let Some(repo) = lane.repo.as_deref().filter(|repo| !repo.is_empty()) else {
+            return Ok(operation
+                .hold(json!({"host_close": "ownership-unread", "cause": "repo-unrecorded"})));
+        };
+        match hosted::ownership(&scripts, host, &item, repo) {
+            Ok(HostOwnership::Absent) => return Ok(absent(operation)),
+            Ok(HostOwnership::Started) => None,
+            Ok(HostOwnership::Unstarted(proof)) => Some(proof),
+            Ok(HostOwnership::Refused) => {
+                return Ok(operation.hold(
+                    json!({"host_close": "ownership-unread", "cause": "host-ownership-unproved"}),
+                ));
+            }
+            Ok(HostOwnership::Foreign(cause)) | Err(cause) => {
+                return Ok(
+                    operation.hold(json!({"host_close": "ownership-unread", "cause": cause}))
+                );
+            }
+        }
+    } else {
+        None
+    };
+    Ok(
+        match operation.host_close(&lane, false, false, proof.as_ref())? {
+            Ok(HostClosed::Closed { line }) => {
+                operation.settle(Word::Confirmed, json!({"host_close": line}))
+            }
+            Ok(HostClosed::Refused { path, cause }) => {
+                operation.hold(json!({"host_close": "refused", "path": path, "cause": cause}))
+            }
+            Err(Asked::Failed(cause)) => {
+                operation.hold(json!({"host_close": "failed", "cause": cause}))
+            }
+            Err(Asked::Unknown(cause)) => {
+                operation.hold(json!({"host_close": "unanswered", "cause": cause}))
+            }
+        },
+    )
+}
+
 impl<'a> LaneOperation<'a> {
     /// Open a close on `lane`: the engine's set where the intent records
     /// one, else bootstrapped from the lane's launch record and its wake; the
@@ -541,7 +623,17 @@ impl<'a> LaneOperation<'a> {
         intent: &Intent,
         lane: &Lane,
     ) -> Result<LaneOperation<'a>> {
-        let engine = Operation::open(&run.engine, intent, close_bootstrap(lane))?;
+        let bootstrap = if intent.extra.contains_key(ops::lane::DONE_SANDBOX) {
+            // The settled lane no longer owes a window or any local process.
+            Bootstrap::Launch {
+                launch: None,
+                harness: None,
+                auxiliary: None,
+            }
+        } else {
+            close_bootstrap(lane)
+        };
+        let engine = Operation::open(&run.engine, intent, bootstrap)?;
         let recorded = LaneObligationRecord::of(run.engine.path, intent)?;
         let owed = recorded.is_none()
             && intent.observation.as_ref().is_some_and(|prior| {
@@ -982,7 +1074,9 @@ impl<'a> LaneOperation<'a> {
             && !lane.read_only
             && matches!(
                 lane.status,
-                crate::state::LaneStatus::Running | crate::state::LaneStatus::Stopped
+                crate::state::LaneStatus::Running
+                    | crate::state::LaneStatus::Stopped
+                    | crate::state::LaneStatus::Done
             ) {
             match proof {
                 Some(_) => true,

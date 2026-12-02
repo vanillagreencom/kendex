@@ -131,9 +131,8 @@ pub(super) fn failed_launch_close(
         Ok(HostOwnership::Unstarted(proof)) => Ok(FailedLaunchClose::Unstarted(proof)),
         Ok(HostOwnership::Absent) => Ok(FailedLaunchClose::Absent),
         Ok(HostOwnership::Started) if journal_root.is_some() => Ok(FailedLaunchClose::Ordinary),
-        Ok(HostOwnership::Started | HostOwnership::Refused) => {
-            Err(root_pending("host-ownership-unproved"))
-        }
+        Ok(HostOwnership::Started) => Err(root_pending("confirmed-launch-root-unproved")),
+        Ok(HostOwnership::Refused) => Err(root_pending("host-ownership-unproved")),
         Ok(HostOwnership::Foreign(cause)) | Err(cause) => Err(root_pending(&cause)),
     }
 }
@@ -378,10 +377,16 @@ pub fn close_lane(
         observation: None,
         effect: None,
     };
-    if lane.status == LaneStatus::Done && r.mode != CloseMode::TerminalState {
+    let done_sandbox = matches!(r.mode, CloseMode::Close | CloseMode::IfTerminal)
+        .then(|| ops::lane::DoneSandbox::read(&lane))
+        .flatten();
+    if lane.status == LaneStatus::Done
+        && r.mode != CloseMode::TerminalState
+        && done_sandbox.is_none()
+    {
         return Ok(answer(Word::Closed, Some(LaneStatus::Done)));
     }
-    if !valid_mail_root {
+    if !valid_mail_root && done_sandbox.is_none() {
         return Err(refused(
             "record-invalid",
             &[("item", &r.item), ("field", "mail_root")],
@@ -401,6 +406,7 @@ pub fn close_lane(
             closed.state = Some(state.word());
             return Ok(closed);
         }
+        CloseMode::IfTerminal if done_sandbox.is_some() => CloseKind::Full,
         CloseMode::IfTerminal => {
             let state = verdict(&read, &lane, &who, true)?;
             if state == TerminalState::Open {
@@ -480,6 +486,24 @@ pub fn close_lane(
         journal_root,
         mail_start_attempted: Cell::default(),
     };
+    if let Some(target) = done_sandbox {
+        let retry = intents
+            .iter()
+            .any(|intent| intent.open() && intent.extra.contains_key(ops::lane::DONE_SANDBOX));
+        if !retry
+            && !hosted::done_sandbox_listed(&scripts, &lane).map_err(|cause| {
+                refused(
+                    "host-list-unread",
+                    &[("item", &r.item), ("host", &host), ("cause", &cause)],
+                )
+            })?
+        {
+            return Ok(answer(Word::Closed, Some(LaneStatus::Done)));
+        }
+        let mut request = r.identity.clone();
+        request.done_sandbox = Some(target);
+        return close.persist_with_identity(Ground::Exited, Landing::default(), request);
+    }
     match caps.stop {
         Some(StopKind::None) => close.cloud(),
         Some(StopKind::Window | StopKind::Verb) => match close.lane.status {
@@ -1532,6 +1556,15 @@ impl Close<'_> {
     /// outcome it recorded; the landing's comment is posted once the record
     /// reads done.
     fn persist(&self, ground: Ground, landing: Landing) -> Result<Closed> {
+        self.persist_with_identity(ground, landing, self.r.identity.clone())
+    }
+
+    fn persist_with_identity(
+        &self,
+        ground: Ground,
+        landing: Landing,
+        identity: CloseIdentity,
+    ) -> Result<Closed> {
         let (terminal, no_landing, ended) = match ground {
             Ground::Terminal(t) => (Some(t), None, None),
             Ground::Exited => (None, None, None),
@@ -1567,7 +1600,7 @@ impl Close<'_> {
             terminal,
             no_landing,
             ended,
-            identity: Some(self.r.identity.clone()),
+            identity: Some(identity),
             cycle,
             disposed,
             box_gap: box_gap.map(|note| state::CloseBoxGap {
