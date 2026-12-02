@@ -4725,12 +4725,18 @@ fi
         support::tool_path(&[bin.as_path(), fixtures().as_path()])
     }
 
-    fn approve_quick_notice(&self, checkout: &Path, path: &str, notice: &str) -> Output {
+    fn approve_quick_notice(
+        &self,
+        checkout: &Path,
+        path: &str,
+        head: &str,
+        notice: &str,
+    ) -> Output {
         let scripts = checkout.join(".agents/skills/github/scripts");
         fs::create_dir_all(&scripts).unwrap();
         support::write_executable(
             &scripts.join("github.sh"),
-            format!("#!/bin/sh\nprintf '%s\\n' 'review-replies: pass head={HEAD}'\n"),
+            format!("#!/bin/sh\nprintf '%s\\n' 'review-replies: pass head={head}'\n"),
         );
         let approval_bin = self.dir.path().join("approval-bin");
         fs::create_dir_all(&approval_bin).unwrap();
@@ -4744,11 +4750,11 @@ case "$*" in
     [ "$GH_TOKEN" = 'approval-fixture-token' ] || exit 4 ;;
 esac
 case "$*" in
-  'api repos/{REPO}/pulls/{PR} --jq .head.sha') printf '%s\n' '{HEAD}' ;;
+  'api repos/{REPO}/pulls/{PR} --jq .head.sha') printf '%s\n' '{head}' ;;
   'api --method POST repos/{REPO}/pulls/{PR}/reviews --input -')
     printf '%s\n' "$*" >> "$GH_FAKE_LOG"
     cat > /dev/null
-    printf '%s\n' '{{"state":"APPROVED","commit_id":"{HEAD}","user":{{"login":"review-app[bot]"}}}}' ;;
+    printf '%s\n' '{{"state":"APPROVED","commit_id":"{head}","user":{{"login":"review-app[bot]"}}}}' ;;
   *) exec '{}' "$@" ;;
 esac
 "#,
@@ -4768,7 +4774,7 @@ esac
         let request = self.dir.path().join("approve-request.json");
         fs::write(
             &request,
-            json!({"op": "approve-head", "repo": REPO, "pr": PR, "head": HEAD, "body_file": body,
+            json!({"op": "approve-head", "repo": REPO, "pr": PR, "head": head, "body_file": body,
                 "hold_copilot": true, "quick_notice": notice})
             .to_string(),
         )
@@ -7358,11 +7364,11 @@ fn a_delivered_quick_notice_cannot_approve_after_a_same_head_base_advance() {
         assert_eq!(delivered, format!("{legacy} base={MOVED}"));
 
         let from = gh.log().len();
-        let result = reply(&gh.approve_quick_notice(&lane.main, &path, &legacy));
+        let result = reply(&gh.approve_quick_notice(&lane.main, &path, HEAD, &legacy));
         assert_quick_approval_refusal(&gh, &result, "quick-proof-stale", None, from);
 
         if !base_moves {
-            let approval = ok_result(&gh.approve_quick_notice(&lane.main, &path, delivered));
+            let approval = ok_result(&gh.approve_quick_notice(&lane.main, &path, HEAD, delivered));
             assert_eq!(approval["status"], "confirmed", "{approval}");
             assert!(
                 gh.log()
@@ -7380,7 +7386,7 @@ fn a_delivered_quick_notice_cannot_approve_after_a_same_head_base_advance() {
         };
         let path = gh.quick_tools(&lane.main, OTHER_SHA, still_quick, class);
         let from = gh.log().len();
-        let result = reply(&gh.approve_quick_notice(&lane.main, &path, delivered));
+        let result = reply(&gh.approve_quick_notice(&lane.main, &path, HEAD, delivered));
         let key = if still_quick {
             "quick-proof-stale"
         } else {
@@ -7475,7 +7481,7 @@ fn a_current_quick_notice_can_approve_once_its_proof_is_readable() {
             );
         }
         let from = gh.log().len();
-        let result = reply(&gh.approve_quick_notice(&lane.main, &path, delivered));
+        let result = reply(&gh.approve_quick_notice(&lane.main, &path, HEAD, delivered));
         assert_quick_approval_refusal(
             &gh,
             &result,
@@ -7486,12 +7492,198 @@ fn a_current_quick_notice_can_approve_once_its_proof_is_readable() {
 
         gh.quick_range("lane-app[bot]", OTHER_SHA, MOVED, HEAD);
         let path = gh.quick_tools(&lane.main, MOVED, true, measured);
-        let approval = ok_result(&gh.approve_quick_notice(&lane.main, &path, delivered));
+        let approval = ok_result(&gh.approve_quick_notice(&lane.main, &path, HEAD, delivered));
         assert_eq!(approval["status"], "confirmed", "{approval}");
         assert_eq!(approval["head"], HEAD, "{approval}");
         let state = gh.state();
         let entry = &state["head_approvals"][format!("{REPO}#{PR}")][HEAD];
         assert_eq!(entry["attempt"]["state"], "confirmed", "{entry}");
+    }
+}
+
+#[test]
+fn quick_approval_retrieves_only_the_missing_range_blobs() {
+    // Git 2.45.1+ can test absence without hydrating a promisor object.
+    let supports_fence = support::program("git")
+        .args(["--no-lazy-fetch", "version"])
+        .status()
+        .unwrap();
+    if !supports_fence.success() {
+        return;
+    }
+
+    for (available, sources_changed) in [(true, false), (false, false), (true, true)] {
+        let mut gh = Github::review_world();
+        let root = fs::canonicalize(gh.dir.path()).unwrap();
+        let source = root.join("source");
+        let checkout = root.join("control");
+        fs::create_dir(&source).unwrap();
+        let git = |repo: &Path, args: &[&str]| {
+            let out = support::program("git")
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", support::stderr(&out));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&source, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("gc.auto", "0"),
+            ("maintenance.auto", "false"),
+            ("uploadpack.allowFilter", "true"),
+            ("uploadpack.allowAnySHA1InWant", "true"),
+        ] {
+            git(&source, &["config", key, value]);
+        }
+        let manifest = "kendex.toml";
+        let settings = "kendex.settings.toml";
+        fs::write(source.join(manifest), "[sources]\n").unwrap();
+        fs::write(source.join(settings), "[env]\nKEY = 'before'\n").unwrap();
+        fs::write(source.join(".kendex-generated.json"), "[]\n").unwrap();
+        fs::write(source.join("unrelated.txt"), "outside the proof\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-qm", "base"]);
+        let base = git(&source, &["rev-parse", "HEAD"]);
+        let baseline = git(
+            &source,
+            &[
+                "rev-parse",
+                "HEAD:kendex.toml",
+                "HEAD:kendex.settings.toml",
+                "HEAD:.kendex-generated.json",
+            ],
+        );
+        let mut changed = "[project]\nname = 'consumer'\n[sources]\n".to_owned();
+        if sources_changed {
+            changed.push_str("example = 'https://example.invalid/catalog'\n");
+        }
+        fs::write(source.join(manifest), changed).unwrap();
+        fs::write(source.join(settings), "[env]\nKEY = 'after'\n").unwrap();
+        git(&source, &["commit", "-qam", "head"]);
+        let head = git(&source, &["rev-parse", "HEAD"]);
+        let missing = git(
+            &source,
+            &["rev-parse", "HEAD:kendex.settings.toml", "HEAD:kendex.toml"],
+        );
+        let ids: Vec<_> = missing.lines().collect();
+        let unrelated = git(&source, &["rev-parse", "HEAD:unrelated.txt"]);
+        let url = format!("file://{}", source.display());
+        git(
+            &root,
+            &[
+                "clone",
+                "-q",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+                "--no-checkout",
+                "--filter=blob:none",
+                &url,
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let mut warm = vec!["fetch", "--no-tags", "--no-write-fetch-head", "origin"];
+        warm.extend(baseline.lines());
+        git(&checkout, &warm);
+        let trace = root.join("upload-pack.calls");
+        let upload_pack = root.join("upload-pack");
+        support::write_executable(
+            &upload_pack,
+            format!(
+                "#!/bin/sh\nprintf 'upload-pack\\n' >> '{}'\nexec git upload-pack \"$@\"\n",
+                trace.display()
+            ),
+        );
+        git(
+            &checkout,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                upload_pack.to_str().unwrap(),
+            ],
+        );
+        let present = |id: &str| {
+            support::program("git")
+                .current_dir(&checkout)
+                .args(["--no-lazy-fetch", "cat-file", "-e", id])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(ids.iter().all(|id| !present(id)));
+        if !available {
+            let absent_remote = format!("file://{}/absent", root.display());
+            git(&checkout, &["remote", "set-url", "origin", &absent_remote]);
+        }
+
+        let skills = checkout.join(".agents/skills");
+        fs::create_dir_all(&skills).unwrap();
+        let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for package in ["change-scope", "github"] {
+            let out = support::program("cp")
+                .arg("-R")
+                .arg(catalog.join(package))
+                .arg(&skills)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", support::stderr(&out));
+        }
+        let mut pull = rest_pull(false, "feat", "lane-app[bot]", "Bot");
+        pull["head"]["sha"] = json!(head);
+        pull["merge_commit_sha"] = json!(OTHER_SHA);
+        gh.answer(&check_runs(&head, 1), check_runs_page(0, vec![]))
+            .answer(&pull_path(), pull)
+            .answer(
+                &format!("repos/{REPO}/git/commits/{OTHER_SHA}"),
+                json!({"sha": OTHER_SHA, "parents": [{"sha": base}, {"sha": head}]}),
+            );
+        let notice = format!("copilot-fallback PR #{PR} head {head} cause=quick base={base}");
+        let from = gh.log().len();
+        let output = gh.approve_quick_notice(&checkout, &support::tool_path(&[]), &head, &notice);
+        if available && !sources_changed {
+            assert_eq!(ok_result(&output)["status"], "confirmed");
+        } else {
+            let result = reply(&output);
+            let refusal = &result["refusal"];
+            assert!(
+                !gh.log_since(from)
+                    .iter()
+                    .any(|call| call.starts_with("api --method POST"))
+            );
+            if sources_changed {
+                assert_eq!(refusal["key"], "quick-range-ineligible", "{result}");
+            } else {
+                assert_eq!(refusal["key"], "quick-proof-unreadable", "{result}");
+                let fields = refusal["fields"].as_array().unwrap();
+                assert!(
+                    fields.contains(&json!(["reason", "manifest-sources-unreadable"])),
+                    "{result}"
+                );
+                assert!(
+                    fields.contains(&json!(["absent", ids.join(" ")])),
+                    "{result}"
+                );
+                let fix = fields.iter().find(|field| field[0] == "fix").unwrap()[1]
+                    .as_str()
+                    .unwrap();
+                for id in &ids {
+                    assert!(
+                        fix.contains(&format!(
+                            "git fetch --no-tags --no-write-fetch-head origin {id}"
+                        )),
+                        "{fix}"
+                    );
+                }
+            }
+        }
+        assert!(ids.iter().all(|id| present(id) == available));
+        assert!(!present(&unrelated));
+        assert!(!checkout.join(".git/FETCH_HEAD").exists());
+        assert_eq!(fs::read_to_string(trace).unwrap().lines().count(), 1);
     }
 }
 

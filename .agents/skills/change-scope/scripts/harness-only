@@ -433,7 +433,9 @@ import subprocess
 import sys
 
 repo, base, head = sys.argv[1:]
-environment = {key: os.environ[key] for key in ("PATH", "SystemRoot") if key in os.environ}
+environment = {key: os.environ[key] for key in (
+    "PATH", "SystemRoot", "GIT_NO_LAZY_FETCH", "GIT_NO_REPLACE_OBJECTS",
+) if key in os.environ}
 try:
     before, after = [subprocess.run(
         ["git", "-C", repo, "show", f"{revision}:kendex.toml"],
