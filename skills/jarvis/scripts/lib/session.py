@@ -453,6 +453,22 @@ class Session:
                 "origin": (record or {}).get("origin"), "boot": (record or {}).get("boot"),
                 "terminal": terminal, "detail": detail}
 
+    def plain_status(self, record, status):
+        answer = self.answer(record, status)
+        if answer["reason"] != "launch-failed":
+            return answer
+        import watch
+
+        try:
+            settings = json.loads(watch.checked([BASH, BACKEND.with_name("jarvis-env.sh"), "config", self.home],
+                                                timeout=self.deadline - time.monotonic()))
+        except (watch.Failure, ValueError):
+            # Preserve the recorded answer when the role cannot be established.
+            return answer
+        if watch.role(settings).kind == "satellite":
+            answer.update(state="stopped", reason="never-started", detail="")
+        return answer
+
     def attach(self):
         # Lock-free, as status reads: the answer names the live controller,
         # a predecessor's during succession included.
@@ -1716,7 +1732,9 @@ def main():
         else:
             record = session.read()
             status = session.status(allow_unstarted=record is None)
-            answer, code = session.answer(record, status), 0
+            # The watch loop still needs the recorded failure for recovery.
+            answer = session.answer(record, status) if args.mark_unread else session.plain_status(record, status)
+            code = 0
             if answer["terminal"]:
                 print("jarvis-session: attach=" + shlex.quote(str(ENTRY)) + " attach --home " + shlex.quote(session.home),
                       file=sys.stderr)
