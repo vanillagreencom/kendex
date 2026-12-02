@@ -224,12 +224,14 @@ Every hold in the handoff, the report's Next row or a lane's state names its ite
 
 The installed snapshot has this shape. The writer generates the Start here line.
 
+Write the Watch line for the successor's harness, not your own. Use [watch-delivery.md](watch-delivery.md) to name that harness's follow, native wait and re-arm rule. If the successor's harness is not known, record the log and next line and direct the successor to choose its own follow from that reference. Keep the cursor even when the follow changes.
+
 ```markdown
 Start here: [YYYY-MM-DDThh:mm:ssZ] generation=[FLEET RECORD'S .controller.generation]
 
 ## State
 Session: [HOST, SESSION STATUS, HOLDS WITH THEIR ASK OR BLOCKER IDS, AND STATE CHECK TIME]
-Watch: [ONE REPEAT WATCH, LOG TAIL AND NATIVE WAIT, RE-ARM RULE, RUN DIRECTORY AND NEXT LOG LINE; AFTER STOP, `stopped` AND RUN DIRECTORY. SINGLE PASSES: `single passes`]
+Watch: [SUCCESSOR'S FOLLOW (`single passes` FOR COPILOT), LOG AND NATIVE WAIT, RE-ARM RULE, RUN DIRECTORY AND NEXT LOG LINE; AFTER STOP, `stopped` AND RUN DIRECTORY]
 Next report: [WHEN THE REPORT IS DUE]
 Open owner asks: [LANE-MAIL IDS ONLY]
 In flight: [EACH TRACKER ID WITH ONE NEXT ACTION]
