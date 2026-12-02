@@ -1698,6 +1698,102 @@ sys.exit(result.returncode)
         self.assertEqual((answer["re"], answer["sender"], answer["delivery_id"], answer["text"], answer["owner_question"]["text"]),
                          (ask, "owner", "C123:1.000002", "Only the first one.", question))
 
+    def closed_presentation(self, *, stable):
+        origin = make_project(self.root / "origin")
+        self.register(self.registry, self.home, origin)
+        ask = self.mail(origin, "ask", "Which option?", "--to", "owner", "--options", "a,b", "--reserved")
+        original, = self.box(origin, "to-overseer")
+        presenter = "jarvis-" + "a" * 64
+        self.command([LANE_MAIL, "present", "--item", "overseer", "--id", ask, "--presenter", presenter],
+                     origin).check_returncode()
+        route = {"destination": "local", "root": str(origin), "ask": ask}
+        if stable:
+            route["origin"] = original["origin"]
+        self.mail(self.home, "present", json.dumps({"route": route, "question": original}),
+                  "--id", presenter, "--presenter", presenter)
+        self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], origin).check_returncode()
+        return origin, ask, presenter
+
+    def delivery_with_expired_budget(self, read, expire_after):
+        original = getattr(owner_asks.Sources, read)
+
+        def expire(sources, *args, **kwargs):
+            proof = original(sources, *args, **kwargs)
+            if expire_after(*args, **kwargs):
+                sources.session.deadline = 0
+            return proof
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        args = argparse.Namespace(action="deliver", home=str(self.home))
+        with patch.dict(os.environ, dict(self.env, JARVIS_BASH=BASH), clear=True), \
+                patch.object(owner_asks.Sources, read, expire), redirect_stdout(stdout), redirect_stderr(stderr):
+            code = owner_asks.main(args, Session, Refusal)
+        diagnostics = [json.loads(line.split("=", 1)[1]) for line in stderr.getvalue().splitlines()
+                       if line.startswith("jarvis-session: owner-asks-failure=")]
+        return code, json.loads(stdout.getvalue()), diagnostics
+
+    def test_closed_presentation_stays_settled_at_the_deadline(self):
+        origin, ask, presenter = self.closed_presentation(stable=True)
+        parent = self.root / "parent"
+        parent.write_text(json.dumps({"ts": "1.000001", "author": "bot", "excerpt": "Which option?",
+                                      "envelope": presenter}))
+
+        def queue_reply(key, text):
+            return self.mail(self.home, "send", text, "--directive", "--delivery-id", key,
+                             "--thread-ts", "1.000001", "--parent", str(parent))
+
+        def repeat():
+            return self.delivery_with_expired_budget("collect", lambda **kwargs: kwargs.get("include_closes"))
+
+        key = "C123:1.000002"
+        reply = queue_reply(key, "Choose a.")
+        # Both the first unsent resolution and the real queued reply remain
+        # pending when the grouped origin read consumes the pass's budget.
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                code, result, diagnostics = repeat()
+                self.assertEqual((code, result["delivered"], result["followups"], result["undelivered"]),
+                                 (0, [], [], []), diagnostics)
+                self.assertEqual([(row.get("reply"), row.get("followup"), row["presentation"])
+                                  for row in diagnostics], [(reply, None, presenter), (None, "resolution", presenter)])
+                self.assertFalse(any(row["kind"] == "owner-delivered" for row in self.box(self.home, "to-lane")))
+                self.assertFalse(any(row["kind"] == "answer" for row in self.box(origin, "to-lane")))
+
+        result, first = self.run_cli("deliver")
+        self.assertEqual((result.returncode, first["delivered"], first["undelivered"]), (0, [reply], []), result.stderr)
+        followup_id, = first["followups"]
+        binding, = [row for row in self.box(self.home, "to-overseer") if row["id"] == followup_id]
+        self.assertEqual((binding["ref"], binding["owner_followup"]), (presenter, "resolution"))
+        answer, = [row for row in self.box(origin, "to-lane") if row["kind"] == "answer"]
+        self.assertEqual((answer["re"], answer["delivery_id"], answer["ask_status"], answer["text"]),
+                         (ask, key, "closed", "Choose a."))
+
+        # A prior compactor can have kept the close while removing the ask.
+        box = origin / "tmp/lane-mail/overseer"
+        (box / "to-overseer.jsonl").write_text("")
+        compacted_reply = queue_reply("C123:1.000003", "One more detail.")
+        code, repeated, diagnostics = repeat()
+        self.assertEqual((code, repeated["delivered"], repeated["followups"], repeated["undelivered"]),
+                         (0, [], [], []), diagnostics)
+        record, = diagnostics
+        self.assertEqual((record["key"], record["presentation"], record["reply"]),
+                         (["owner-asks-deliver", "closed", "original-ask-missing"], presenter, compacted_reply))
+        self.assertEqual([row["re"] for row in self.box(self.home, "to-lane") if row["kind"] == "owner-delivered"],
+                         [reply])
+        # Absence at the saved route proves no closure.
+        (box / "to-lane.jsonl").write_text("")
+        code, unread, diagnostics = repeat()
+        self.assertEqual((code, [row["id"] for row in unread["undelivered"]]), (1, [presenter]), diagnostics)
+
+    def test_legacy_close_stays_settled_when_resolution_write_reaches_deadline(self):
+        origin, _, presenter = self.closed_presentation(stable=False)
+        code, result, diagnostics = self.delivery_with_expired_budget("mailbox",
+            lambda target, root, verb, args=(), **kwargs:
+                root == str(origin) and verb == "events" and args == ["--box", "to-lane"])
+        self.assertEqual((code, result["followups"], result["undelivered"]), (0, [], []), diagnostics)
+        self.assertEqual([(row.get("followup"), row["presentation"]) for row in diagnostics],
+                         [("resolution", presenter)])
+
     def untrusted_runtime(self, checkout):
         scripts = checkout / ".agents/skills/orch/scripts"
         scripts.unlink()
