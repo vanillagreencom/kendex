@@ -98,9 +98,9 @@ Check the final candidate for direct fixes, delegated fixes and integration anal
 )
 ```
 
-Bind the printed path as `[WORKTREE_PATH]`. On a failure, report it and stop. Refresh the bound PR before editing or delegating and require the same open PR and head. Repeat worktree and publication checks after any restack or worktree change. Once both checks pass, clear an earlier standalone stop with `orch-runtime state post-pr-stop clear --item [STATE_KEY]`.
+Bind the printed path as `[WORKTREE_PATH]`. On a failure, report it and stop. Refresh the bound PR before editing or delegating and require the same open PR and head. Repeat worktree and publication checks after any restack or worktree change.
 
-Before editing or delegating a fix, take [Publication push destination](merge-pr.md#publication-push-destination) with `PUSH_CHECKOUT` set to that worktree. Repeat the check after any restack or worktree change.
+Before editing or delegating a fix, take [Publication push destination](merge-pr.md#publication-push-destination) with `PUSH_CHECKOUT` set to that worktree. Repeat the check after any restack or worktree change. Clear an earlier standalone stop only after the linked worktree, open PR and publication push destination checks pass.
 
 ### 3.1 Direct Fixes
 
@@ -110,7 +110,7 @@ Use [§ Recovery worktree](#recovery-worktree), then [§ Edit bounds](#edit-boun
 git -C "[WORKTREE_PATH]" commit -am "fix([ISSUE_ID]): Resolve CI failure ([ERROR_TYPE])"
 ```
 
-Before direct or delegated publication, repeat [Publication push destination](merge-pr.md#publication-push-destination) with `PUSH_CHECKOUT` set to the verified worktree. Write the branch `record-push` request with `--no-rebase` and publish with `BOT_REMOTE_NAME=origin`, including for a caller without admitted paths. Confirm its exact commit, repository and branch ref using the transport reply. Recover a lost answer through [merge-pr-restack.md](merge-pr-restack.md) step 3 before advancing.
+Before direct or delegated publication, repeat [Publication push destination](merge-pr.md#publication-push-destination) with `PUSH_CHECKOUT` set to the verified worktree. Use the guarded branch request in that route with `--no-rebase`, including for a caller without admitted paths. Confirm its exact commit, repository and branch ref using the transport reply. Recover a lost answer through [merge-pr-restack.md](merge-pr-restack.md) step 3 before advancing.
 
 → § 5.
 
@@ -291,22 +291,6 @@ A `pr-not-open` refusal means the pull request is closed or merged: report its `
 
 - Follow [publication.md § One rerun per head](../references/publication.md#one-rerun-per-head), with `[ISSUE_ID]` being `[STATE_KEY]`.
 - Never rerun a merge group's run; a same-head re-queue under [merge-contracts.md § Re-queue rule](../references/merge-contracts.md#re-queue-rule) takes its place.
-- Where the recorded `ci_rerun.head` is not the verdict's `result.head`, record the rerun, then request it:
-
-```bash
-.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-pr-progress","step":"ci-rerun","head":"[HEAD]"}'
-```
-
-```bash
-env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh ci-rerun [PR_NUMBER] --required-only
-```
-
-On `rerun run=[RUN_ID]`, record the run. Repeat the wait after submit-pr.md § 5's interval between calls, never at once.
-
-```bash
-.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-pr-progress","step":"ci-rerun-run","head":"[HEAD]","run":[RUN_ID]}'
-```
-
 **Passing CI.** `status=complete` with `verdict=pass` or `verdict=none` clears the standalone CI-fix budget:
 
 ```bash

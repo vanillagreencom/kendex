@@ -468,7 +468,7 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
 **Push.** Push a fix round only once every configured reviewer has reported on the current head. A pass with nothing to push skips this step.
 
 1. Refresh the bound publication PR through [Read the publication pull request](merge-pr.md#read-the-publication-pull-request). Require the same open node, branch and head that this pass used before choosing a push destination. Keep its `armed` field for step 4.
-2. Take [Publication push destination](merge-pr.md#publication-push-destination) before transport. Write the branch `record-push` request to `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json`. Run it with `BOT_REMOTE_NAME=origin`:
+2. Bind `MERGE_ROOT` with `git-context common-root [WORKTREE_PATH]`. Take [Publication push destination](merge-pr.md#publication-push-destination) before transport. Write the guarded branch `record-push` request that section defines to `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json`. Run it with `BOT_REMOTE_NAME=origin`:
 
    ```bash
    env BOT_REMOTE_NAME=origin .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json

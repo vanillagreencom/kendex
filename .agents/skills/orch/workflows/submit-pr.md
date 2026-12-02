@@ -423,14 +423,16 @@ Once the pull request exists, this run is a continuing action. Before you enter 
 
 ## 3. Async Comment Triage
 
+Confirm the publication binding for this PR through [Read the publication pull request](merge-pr.md#read-the-publication-pull-request). Reuse it for the threads, triage and review cap below.
+
 Bot prose is never a gate signal: never parse emoji reactions, sticky comments or checklist text for gating. Triage what exists now and move on. Every bot comment still gets a reply and a resolution.
 
 ```bash
-.agents/skills/github/scripts/github.sh pr-threads [PR_NUMBER] --unresolved
+env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh pr-threads [PR_NUMBER] --unresolved
 ```
 
 - On `.unresolved_count == 0`, go to § 3.2.
-- Otherwise apply [§ 2's quick-change triage rule](#2-push-and-submit) before running `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 3 tail` with managed context. That workflow records its own results (its § 8) and counts its own pass (its § 6.3). Write neither here.
+- Otherwise apply [§ 2's quick-change triage rule](#2-push-and-submit) before running `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 3 tail` with managed context, including `publication_pr_file`. That workflow records its own results (its § 8) and counts its own pass (its § 6.3). Write neither here.
 - If the triage pushed commits, [refresh validation](#refresh-validation-after-a-push).
 
 Do not wait for a bot's re-review round.
@@ -558,7 +560,7 @@ The gate reads only GitHub-native review state, from any reviewer, human or bot.
    **Restart check.** Every automatic path that would restart the wait passes the item's review-wait budget first. Read the pull request's head immediately before each take, so that a triage push restarts the count:
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" [PR_NUMBER] --json headRefOid
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" gh pr view [PR_NUMBER] --json headRefOid
    ```
 
    Bind its `.headRefOid` as `[REVIEW_HEAD]`:
@@ -575,7 +577,7 @@ The gate reads only GitHub-native review state, from any reviewer, human or bot.
    ```
 
    ```bash
-   .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/post-pr-stop-[ISSUE_ID].md
+   env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh post-comment [PR_NUMBER] --body-file [WORKTREE_PATH]/tmp/post-pr-stop-[ISSUE_ID].md
    ```
 
    The cap is the overseer's ruling point. Follow § 7's retirement route only once the ruling ends the lane's work.
@@ -742,7 +744,7 @@ A fallback mode cannot distinguish missing required CI from an unreadable covera
 
 Its reply's `limit` is `MAX_CYCLES`.
 
-Take [publication.md § One rerun per head](../references/publication.md#one-rerun-per-head) first. Pass the bound GitHub environment to its rerun and the bound host and slug to the § 5 waiter. Its next route is Run Workflow below.
+Take [publication.md § One rerun per head](../references/publication.md#one-rerun-per-head) first. Pass the publication binding to the rerun and the same host and slug to the § 5 waiter. Its next route is Run Workflow below.
 
 **Run Workflow**: `⤵ workflows/ci-fix.md [PR_NUMBER] § 1-6 → § 5.1 tail` with context `worktree`, `lifecycle: "managed"`, `issue_id` and `publication_pr_file`. Ci-fix pushes, re-confirms the § 4 gate at the new head, and only then re-verifies CI. It reads the gate at the new head through the review call, whose `mode` is the item's recorded one.
 

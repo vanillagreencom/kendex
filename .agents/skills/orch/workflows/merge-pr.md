@@ -82,27 +82,20 @@ Save the JSON under the starting checkout's `tmp/` as `[PUBLICATION_PR_FILE]` wi
 
 ### Publication push destination
 
-CI recovery uses this check before editing or delegation. Both CI recovery and bound PR triage repeat the check before their guarded push. Set `MERGE_ROOT`, `PUBLICATION_PR_FILE` and `PUSH_CHECKOUT` from the caller. The transport uses the bound origin and an explicit branch ref.
+CI recovery uses this check before editing or delegation. Both CI recovery and PR triage run it again before their guarded push. Set `MERGE_ROOT`, `PUBLICATION_PR_FILE` and `PUSH_CHECKOUT` from the caller.
 
 ```bash
 (
   set -eu
-  . "$MERGE_ROOT/.agents/skills/github/scripts/lib/gh-origin.sh"
-  want_repo=$(jq -er 'select(.fork == false) | .repository' "$PUBLICATION_PR_FILE")
-  want_branch=$(jq -er '.branch' "$PUBLICATION_PR_FILE")
-  branch=$(git -C "$PUSH_CHECKOUT" branch --show-current)
-  actual_repo=$(kendex_github_origin_candidate "$PUSH_CHECKOUT" effective)
-  fetch_url=$(git -C "$PUSH_CHECKOUT" remote get-url origin)
-  push_urls=$(git -C "$PUSH_CHECKOUT" remote get-url --push --all origin)
-  if [ "$branch" != "$want_branch" ] || [ "$actual_repo" != "$want_repo" ] || [ "$push_urls" != "$fetch_url" ]; then
-    printf 'publication-push-target-unconfirmed: %s\n' "$PUSH_CHECKOUT" >&2
-    exit 1
-  fi
-  jq -cn --arg ref "refs/heads/$branch" --arg url "$push_urls" '{ref: $ref, repositories: [$url]}'
+  repository=$(jq -er 'select(.fork == false) | .repository' "$PUBLICATION_PR_FILE")
+  branch=$(jq -er '.branch' "$PUBLICATION_PR_FILE")
+  "$MERGE_ROOT/.agents/skills/worktree/scripts/worktree" push-destination "$PUSH_CHECKOUT" "refs/heads/$branch" "$repository"
 )
 ```
 
-On exit 0 retain the reply as the expected transport. Run the branch `record-push` request with `BOT_REMOTE_NAME=origin` and the caller's push options. Require the receipt's confirmed commit, ref and repositories to match the intended commit and this reply before continuing. Apply the same match when observing a retry of the recorded attempt. A failed check hands back before transport.
+Save the resulting report as `[PUBLICATION_PUSH_FILE]` under the worktree's `tmp/`. The worktree command checks the branch and the repository of every effective origin push endpoint through the same auth wrapper and credential-free URL read as the push receipt.
+
+For the branch `record-push` request, include `"--publication-target", "[PUBLICATION_PUSH_FILE]"` in `args` along with the caller's push options. Run with `BOT_REMOTE_NAME=origin`. The push owner repeats the check before sending. Require the receipt's confirmed commit, ref and repositories to match the intended commit and the saved report. Apply the same match when observing a retry of the recorded attempt. A failed check hands back before transport.
 
 ### List the candidates
 
@@ -255,8 +248,14 @@ Use the publication read's head as `[CHECK_HEAD]`. Set `PUBLICATION_PR_FILE`, `M
   number=$(jq -er '.number' "$PUBLICATION_PR_FILE")
   check=$(env -u GITHUB_REPOSITORY GH_HOST="${repository%%/*}" GH_REPO="${repository#*/}" \
     "$MERGE_ROOT/.agents/skills/github/scripts/github.sh" -C "$MERGE_ROOT" pr-merge "$number" --check)
-  current=$(env -u GH_REPO -u GITHUB_REPOSITORY gh pr view "$number" --repo "$repository" \
-    --json id,headRefName,headRefOid,state)
+  if ! current=$(env -u GH_REPO -u GITHUB_REPOSITORY gh pr view "$number" --repo "$repository" \
+    --json id,headRefName,headRefOid,state 2>&1); then
+    jq -c --arg cause "$current" '
+      . + {state: "UNKNOWN", can_merge: false, readable: false, identity_readable: false,
+           transient: false, issues: (.issues + ["publication-identity-read-failed: " + $cause])}
+    ' <<<"$check"
+    exit $?
+  fi
   check=$(jq -ce --slurpfile binding "$PUBLICATION_PR_FILE" --argjson check "$check" '
     $binding[0] as $pr |
     def unreadable:
@@ -269,6 +268,7 @@ Use the publication read's head as `[CHECK_HEAD]`. Set `PUBLICATION_PR_FILE`, `M
     then error("publication-readiness-unconfirmed")
     else $check + {readable: true}
     end
+    | . + {identity_readable: true}
   ' <<<"$current") || exit $?
   if [ "${CLEAR_READY_STOP:-0}" = 1 ] && jq -e '.state == "OPEN" and .readable' >/dev/null <<<"$check"; then
     "$MERGE_ROOT/.agents/skills/orch/scripts/orch-runtime" state post-pr-stop clear --item "$STATE_KEY" >&2
@@ -277,7 +277,7 @@ Use the publication read's head as `[CHECK_HEAD]`. Set `PUBLICATION_PR_FILE`, `M
 )
 ```
 
-The result is `CHECK`. A moved head restarts § 3. A failed identity read hands back with the preceding stop intact. A confirmed `CLOSED` result goes to § 7. An unreadable check keeps its diagnostics in `issues` and preserves the stop. Retry by § 3.1, then use the unreadable hand-back below.
+The result is `CHECK`. A moved head restarts § 3. An identity mismatch preserves the preceding stop and ends the pass. An unreadable identity re-read returns `identity_readable: false` and uses the safe unarm hand-back in § 3.2. A confirmed `CLOSED` result goes to § 7. An unreadable check keeps its diagnostics in `issues` and preserves the stop. Retry by § 3.1, then use the unreadable hand-back below.
 
 ### 3.1 Resolve Transient Blockers First
 
@@ -289,7 +289,7 @@ Where `CHECK.transient` is `true`, route each issue by its prefix before any use
 
 ### 3.2 Act On The Result
 
-An answer with `readable: false` reports the original `issues`, then hands back through the unarm in [Stop routes](../references/merge-contracts.md#stop-routes). Preserve the standing stop. A pending CI check is a readable blocker and takes the regular CI wait.
+An answer with `readable: false` reports the original `issues`, then hands back through the unarm in [Stop routes](../references/merge-contracts.md#stop-routes). Preserve the standing stop. An unreadable identity re-read first takes the publication refresh in [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop). A pending CI check is a readable blocker and takes the regular CI wait.
 
 `CHECK.state` routes first:
 
@@ -301,8 +301,8 @@ An answer with `readable: false` reports the original `issues`, then hands back 
 - `can_merge: true` goes to § 4 once the gates below are met. Show any warnings.
 - `can_merge: false` with `transient: true` takes the same route, after § 3.1, in two cases only:
   - Every remaining issue is `ci_pending:`. Pending CI takes the direct attempt of § 5 step 1 and its CI wait.
-  - `unknown:` is the only issue. It takes the explicit queue arm of § 5 step 1.
-- Any other `false`, `ci_fetch_failed:` included: show the issues and their suggested fixes. Then:
+  - A sole `unknown: cause=computing` takes the explicit queue arm of § 5 step 1.
+- Any other readable `false`: show the issues and their suggested fixes. Then:
   - `auto-recommended` takes `Fix and retry` once. The same blocker a second time records `merge-check-blocked`.
   - `ask` presents `Skip` | `Fix and retry`, recommending `Fix and retry`.
 

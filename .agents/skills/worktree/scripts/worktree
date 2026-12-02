@@ -1489,6 +1489,7 @@ parse_push_args() {
   PUSH_CHECKPOINT_REF=""
   PUSH_CHECKPOINT_HEAD=""
   PUSH_ATTEMPT_FILE=""
+  PUSH_PUBLICATION_TARGET=""
   local arg_seen=false LC_ALL=C
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1502,6 +1503,12 @@ parse_push_args() {
           return 1
         fi
         PUSH_ATTEMPT_FILE="$2"; shift 2 ;;
+      --publication-target)
+        if [[ $# -lt 2 || "$2" != /* || -n "$PUSH_PUBLICATION_TARGET" ]]; then
+          worktree_message push-publication-target-required target "Pass one absolute publication destination report path." >&2
+          return 1
+        fi
+        PUSH_PUBLICATION_TARGET="$2"; shift 2 ;;
       --publish-candidate)
         if [[ -n "$PUSH_CANDIDATE_HEAD" || $# -lt 3 || ! "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ || ! "$3" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
           worktree_message push-candidate-identities "${2:-missing}" "Pass complete head and base commit identities once for candidate publication." >&2
@@ -1562,6 +1569,12 @@ parse_push_args() {
         ;;
     esac
   done
+  if [[ -n "$PUSH_PUBLICATION_TARGET" ]] &&
+     [[ -z "$PUSH_ATTEMPT_FILE" || "$PUSH_PRESERVE_HEAD" == true || "$PUSH_PREPARE_BASE" == true ||
+        -n "$PUSH_TO_BASE" || -n "$PUSH_CANDIDATE_HEAD" || -n "$PUSH_CHECKPOINT_REF" ]]; then
+    worktree_message push-publication-options target "A publication target requires a recorded branch push." >&2
+    return 1
+  fi
   if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
     if [[ -z "$PUSH_ATTEMPT_FILE" || "$PUSH_AUTO_REBASE" != true || -n "$PUSH_SET_UPSTREAM" ||
           "$PUSH_PRESERVE_HEAD" == true || -n "$PUSH_CANDIDATE_HEAD" || "$PUSH_PREPARE_BASE" == true ||
@@ -1631,6 +1644,23 @@ push_urls() ( # WT REMOTE
     fi
     printf '%s\n' "$url"
   done <<<"$urls"
+)
+
+# The workflow compares this report to the guarded push receipt. Read the
+# same sanitized URLs with the same auth wrapper as record_push_attempt.
+publication_push_destination() ( # WT REF HOST/OWNER/REPO
+  local wt="$1" ref="$2" expected="$3" urls="" url="" actual="" current=""
+  current="$(git -C "$wt" symbolic-ref --quiet HEAD)" &&
+    [[ "$ref" == refs/heads/* && "$current" == "$ref" ]] &&
+    urls="$(push_urls "$wt" origin)" || return 1
+  while IFS= read -r url; do
+    actual="$(kendex_github_url_candidate "$url" 2>/dev/null)" || return 1
+    if ! (shopt -s nocasematch; [[ "$actual" == "$expected" ]]); then
+      return 1
+    fi
+  done <<<"$urls"
+  jq -cn --arg repo "$expected" --arg ref "$ref" --arg urls "$urls" \
+    '{repository:$repo, ref:$ref, repositories:($urls | split("\n"))}'
 )
 
 local_file_url_path() { # URL OUT
@@ -5604,6 +5634,22 @@ case "${1:-}" in
     echo "{\"uncommitted\": $UNCOMMITTED, \"unpushed\": $UNPUSHED, \"unpushed_commits\": ${UNPUSHED_LIST:-[]}}"
     ;;
 
+  push-destination)
+    # Orch publication callers need the ref and the destinations that a
+    # recorded origin push will use. This verb sends nothing.
+    if [[ "${2:-}" == --help || $# -ne 4 ]]; then
+      printf 'Usage: worktree push-destination CHECKOUT REFS/HEADS/BRANCH HOST/OWNER/REPO\n' >&2
+      [[ "${2:-}" == --help ]]
+      exit
+    fi
+    require_registered_project_worktree "$2" "read its publication push destination" || exit 1
+    read_committed_unexport || exit 1
+    if ! publication_push_destination "$2" "$3" "$4"; then
+      worktree_message push-publication-target-unconfirmed "$2" "Could not confirm the publication repository and ref for an origin push." >&2
+      exit 1
+    fi
+    ;;
+
   push-read|push-read-base|push-read-trusted)
     [[ $# -ge 4 ]] || exit 1
     READ_MODE="$1"
@@ -5712,7 +5758,7 @@ case "${1:-}" in
     fi
 
     REMOTE="${BOT_REMOTE_NAME:-origin}"
-    if [[ "$BASE_DELIVERY" == true || "$PUSH_PRESERVE_HEAD" == true || -n "$PUSH_CHECKPOINT_REF" ]]; then
+    if [[ "$BASE_DELIVERY" == true || "$PUSH_PRESERVE_HEAD" == true || -n "$PUSH_CHECKPOINT_REF" || -n "$PUSH_PUBLICATION_TARGET" ]]; then
       REMOTE=origin
     fi
     REMOTE="$(push_remote "$WT_PATH" "$REMOTE")"
@@ -6039,6 +6085,14 @@ case "${1:-}" in
       SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" checkpoint)" || exit 1
     elif [[ "$PUSH_PRESERVE_HEAD" == true ]]; then
       SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" preserve)" || exit 1
+    elif [[ -n "$PUSH_PUBLICATION_TARGET" ]]; then
+      if ! PUBLICATION_REPOSITORY="$(jq -er '.repository | strings' "$PUSH_PUBLICATION_TARGET")" ||
+         ! PUBLICATION_DESTINATION="$(publication_push_destination "$WT_PATH" "$SEND_REF" "$PUBLICATION_REPOSITORY")" ||
+         ! jq -e --argjson actual "$PUBLICATION_DESTINATION" '. == $actual' "$PUSH_PUBLICATION_TARGET" >/dev/null; then
+        worktree_message push-publication-target-unconfirmed "$WT_PATH" "Origin's effective destination or branch differs from the publication report." >&2
+        exit 1
+      fi
+      SEND_REPOSITORIES="$(jq -er '.repositories[]' <<<"$PUBLICATION_DESTINATION")" || exit 1
     fi
     if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
       SEND_HEAD="$(git -C "$WT_PATH" rev-parse --verify "${PUSH_REF%%:*}")" || exit 1
