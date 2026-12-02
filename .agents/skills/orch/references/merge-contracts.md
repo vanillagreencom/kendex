@@ -62,7 +62,7 @@ An exit `75` means GitHub queued or armed the PR. Run the wait through [Waiter l
 | `queued` | By `cause` |
 | `armed_awaiting_checks` | The wait again |
 | `not_queued` | By `cause` |
-| `closed` | Hand back |
+| `closed` | merge-pr.md § 7 Closed pull request |
 | `unknown` | Unarm and hand back |
 
 - `ejected`:
@@ -82,6 +82,7 @@ An exit `75` means GitHub queued or armed the PR. Run the wait through [Waiter l
   - `cause: check_failed` takes § Recovery cycle.
   - `cause: not_mergeable` is the wait's last check reading before its deadline, not a check verdict ([gates.md § Which waiter answers which state](gates.md#which-waiter-answers-which-state)). Read the head's CI again with the `verify-pr` call of [merge-attempt.md § Direct attempt](merge-attempt.md#direct-attempt):
     - `fail` takes § Recovery cycle.
+    - A `pr-not-open` refusal with `state=CLOSED` takes [merge-pr.md § 7 Closed pull request](../workflows/merge-pr.md#closed-pull-request).
     - `pending` waits again, as `armed_awaiting_checks` does.
     - `pass` or `none` returns to merge-pr.md § 3 for a fresh readiness check, and spends no recovery cycle. That check names what keeps the PR out of the queue.
     - A readiness check that passes on the same head arms and waits again, under § Armed budget.
@@ -95,7 +96,7 @@ An exit `75` means GitHub queued or armed the PR. Run the wait through [Waiter l
   - `cause: exit_unconfirmed`: the PR is not armed. The last poll saw it out of the queue and unarmed, short of the confirmation count. Do not wait for it to merge. Run the wait once more, which reads the arm again, and route its verdict.
 - `armed_awaiting_checks`: the PR is armed and not yet in the queue, and no check failed. Run the wait again on the same head, under § Armed budget. It spends no recovery cycle.
 - `not_queued` with `cause: never_armed`: no poll saw an arm or an entry on this head within `QUEUE_WAIT_ARM_GRACE`, though exit `75` reported one. Take § Recovery cycle. Never re-arm here.
-- `closed`: hand back with the verdict. Replay nothing.
+- `closed`: take [merge-pr.md § 7 Closed pull request](../workflows/merge-pr.md#closed-pull-request). Replay nothing.
 - `unknown`: the verdict is unrecognized, or `status: error` means a read failed. Neither says anything about the arm. Unarm by § Stop routes, then hand back with the `error` and `cause` fields. Never re-arm.
 
 ### Armed budget
@@ -139,7 +140,7 @@ Read when the wait answers `queued` with `cause: blocked_by_entry_ahead`, or whe
 
 6. Route `state` first:
    - `MERGED` continues to merge-pr.md § 5 step 2.
-   - `CLOSED` hands back.
+   - `CLOSED` takes merge-pr.md § 7 Closed pull request.
    - On an open PR, `mergeable: CONFLICTING` takes § Restack cycle.
    - Any other value repeats the original wait, and its fresh verdict routes by the table.
 

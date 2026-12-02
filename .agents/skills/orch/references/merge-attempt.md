@@ -29,7 +29,8 @@ jq -cn --arg repo "[OWNER/REPO]" --argjson pr [PR_NUMBER] \
 The lane owns this wait on the approved head. Read its completion file:
 
 - `status=complete` with `verdict=pass`: take the attempt below, with no overseer direction.
-- A `pr-not-open` refusal: the PR is closed or merged. Stop and report its `state`.
+- A `pr-not-open` refusal with `state=CLOSED`: take [merge-pr.md § 7 Closed pull request](../workflows/merge-pr.md#closed-pull-request).
+- A `pr-not-open` refusal with any other `state`: stop and report that `state`.
 - `status=pending` or `status=unreadable` at the budget: re-read the head with merge-pr.md § 5 step 1's endpoint read.
   - A moved head returns to § 3 for a fresh readiness check and approval.
   - Otherwise add one to `[CI_PENDING_COUNT]`. While it is below `[CI_PENDING_LIMIT]=3`, relaunch through Waiter launch.
@@ -94,7 +95,9 @@ Exit `0` merged the prepared head: continue to merge-pr.md § 5 step 2.
 
 Exit `75` means GitHub queued or armed the PR: take [merge-contracts.md § Queue wait](merge-contracts.md#queue-wait).
 
-Exit `1` (`BLOCKED`): classify the refusal.
+Exit `1` with a line `CLOSED (not merged) PR #[PR_NUMBER]` found the PR closed: take [merge-pr.md § 7 Closed pull request](../workflows/merge-pr.md#closed-pull-request), and classify nothing.
+
+Any other exit `1` (`BLOCKED`): classify the refusal.
 
 ```bash
 env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] ci-classify-refusal [PR_NUMBER]

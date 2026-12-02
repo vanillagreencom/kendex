@@ -78,7 +78,8 @@ With no such finding, verify:
 env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json headRefName --jq .headRefName
 ```
 
-- `[STATE_KEY]` is the extracted issue. With no issue, it is `pr-[PR_NUMBER]`.
+- `[ISSUE]` is the extracted issue in its tracker's key form ([SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution)). `pr-issue` prints every key in upper case, so an extracted `ISSUE-[N]` is the GitHub item `issue-[N]`.
+- `[STATE_KEY]` is that `[ISSUE]`. With no issue, it is `pr-[PR_NUMBER]`.
 - § 4 reuses this `[ISSUE]` and `[PR_BRANCH]`.
 
 Read whether the item has state:
@@ -416,6 +417,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
      - Otherwise take the direct attempt above. Its exit `75` routes a base that still queues the PR.
      - Never fall back to a raw `gh pr merge --auto`.
    - Exit `75` means queued or armed. Take [merge-contracts.md § Queue wait](../references/merge-contracts.md#queue-wait), and route its verdict there.
+   - Exit `1` with a line `CLOSED (not merged) PR #[PR_NUMBER]` found the PR closed. Take [§ 7 Closed pull request](#closed-pull-request).
    - Any other exit is an exact-head arm failure. Report it and return to § 3.2.
 
 2. **Post the merge comment, complete the issue and close a finished container.** **Skip if** `TRACKER=none`, as for a directed change ([SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution)), which has no tracker item to post to or complete.
@@ -727,3 +729,22 @@ Legend: ✅ merged  ⏭️ skipped (user)  ❌ skipped (error)
 - When step 6 has confirmed close-out and this is the lane's final return, follow [§ Lane finish](../references/skill-rules.md#lane-finish).
 - A run outside a lane whose issue worktree still stands, with no cause on § 6's worktree line, has not finished.
 - A run that handed back at a verdict other than a merge reports that verdict and ends. It does not resume.
+
+### Closed pull request
+
+Read when a merge call or a queue wait finds this PR closed without a merge. [merge-attempt.md](../references/merge-attempt.md) and [merge-contracts.md § Queue wait](../references/merge-contracts.md#queue-wait) route each such result here.
+
+1. Unarm the PR by [Stop routes](../references/merge-contracts.md#stop-routes).
+2. Outside a lane, or where the PR is not the lane's own item, record the stop `pr-closed-unmerged`, gate `merge`, by Stop routes. Report the verdict and end.
+3. In a lane, bind the lane's item as `[LANE_ITEM]` and its own worktree as `[LANE_WORKTREE]`:
+   - From [start-worktree.md § 5.5](start-worktree.md#55-merge), take the caller's `[ISSUE_ID]` and `[WORKTREE_PATH]`.
+   - On a direct invocation, take the item from the lane status file name in the lane brief ([Lane Output](../references/skill-rules.md#lane-output)). Take the worktree from `.agents/skills/orch/scripts/git-context repo-root .`, run from the lane's starting checkout, even where § 4 bound no `[WORKTREE_PATH]`.
+   - Where `[LANE_ITEM]` is not `[STATE_KEY]`, take step 2.
+4. Push the branch before retirement, and only then record the stop. The first command is [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement):
+
+   ```bash
+   .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-push","mode":"branch","preserve":true,"worktree":"[LANE_WORKTREE]"}' && .agents/skills/orch/scripts/orch-runtime state post-pr-stop record --item [STATE_KEY] --name pr-closed-unmerged --gate merge --remaining "[REMAINING]" --comment-file [ITEM_DIR]/post-pr-stop-[STATE_KEY].md
+   ```
+
+   - On success, post the comment by Stop routes, report `pr-closed-unmerged` and end with the lane's final return.
+   - Where the preservation refuses, nothing records the stop. Report the refusal's cause and leave the sandbox for the overseer's close. Follow [§ Lane mail](../references/skill-rules.md#lane-mail) to end the turn.
