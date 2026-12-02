@@ -35,6 +35,47 @@ fn version_prints_the_protocol_reply() {
 }
 
 #[test]
+fn unattended_words_match_the_runtime_launch_for_each_overseer_harness() {
+    use agent_runtime::Harness;
+    use agent_runtime::launch::{self, LaunchIntent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    for harness in [Harness::Copilot, Harness::Codex, Harness::Pi] {
+        // Leave out per-launch options so the builder spells just the two
+        // groups of arguments the query must return, in launch order.
+        let intent: LaunchIntent = serde_json::from_value(serde_json::json!({
+            "harness": harness,
+            "cwd": cwd,
+            "question_tool": "off",
+        }))
+        .unwrap();
+        let launch = launch::build(&intent).unwrap();
+        let out = Command::new(binary())
+            .env_clear()
+            .env("PATH", &cwd)
+            .current_dir(&cwd)
+            .args(["unattended-words", "--harness", harness.name()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{harness}: {}",
+            isolation::stderr(&out)
+        );
+        let reply: agent_runtime::protocol::Reply<serde_json::Value> =
+            serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply.protocol, "agent-runtime-v1");
+        assert!(reply.ok);
+        assert_eq!(
+            reply.result.unwrap()["words"],
+            serde_json::json!(launch.args),
+            "{harness}"
+        );
+    }
+}
+
+#[test]
 fn copilot_context_words_use_the_named_home_and_report_each_tier() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();
