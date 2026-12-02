@@ -162,7 +162,7 @@ Every order ends at the caller's review step: § 3 here, or [small.md](small.md)
   .agents/skills/orch/scripts/orch-runtime pr view [WORKTREE_PATH] --json number,state
   ```
 
-  An open pull request → the review step, which reviews the pushed head. Its fix-round commits stay local until § 4 pushes them.
+  An open pull request → the review step, which starts on the pushed head. Its internal rounds checkpoint through [review-pr.md § Fix Round Checkpoint](review-pr.md#fix-round-checkpoint).
 
 - `push-first` → the same submit as `open-first`. It creates a draft and leaves auto-merge unarmed.
 

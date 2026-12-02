@@ -414,10 +414,6 @@ fn apply_host(
 /// [`apply_host`] with `between` run after the transition and before the
 /// store on each attempt: the seam a test uses to land another writer's
 /// commit in the gap. Production passes a no-op.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the journal's one store write of every request and of a refused relaunch's capacity wait, and the lane and path admissions' fleet launch lock, held around those writes"
-)]
 fn apply_interleaved(
     path: &Path,
     request: &Request,
@@ -426,10 +422,28 @@ fn apply_interleaved(
     host: Option<&Host>,
     between: &dyn Fn(),
 ) -> Result<Applied> {
+    apply_request(path, request, env, locking, host, between, |doc| {
+        item_transition(path, doc, request, env)
+    })
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the journal's one store write of every request and of a refused relaunch's capacity wait, and the lane and path admissions' fleet launch lock, held around those writes"
+)]
+fn apply_request(
+    path: &Path,
+    request: &Request,
+    env: &Env,
+    locking: Locking,
+    host: Option<&Host>,
+    between: &dyn Fn(),
+    transition_item: impl Fn(&mut Document) -> Result<Report>,
+) -> Result<Applied> {
     let kind = target_kind(path, request)?;
     let transition = || -> Result<Applied> {
         let report = journal::commit(path, locking, between, |doc| match kind {
-            Kind::Item => item_transition(path, doc, request, env),
+            Kind::Item => transition_item(doc),
             Kind::Fleet => {
                 state::queue_read(path, doc)?;
                 fleet_transition(path, doc, request, env, host)
@@ -685,7 +699,7 @@ pub fn item_transition(
             item::record_validation_admission(path, doc, r, env)?,
         )),
         Request::AcceptResult(r) => Ok(Report::AcceptResult(item::accept_result(
-            path, doc, r, env,
+            path, doc, r, env, None,
         )?)),
         Request::RecordVerification(r) => Ok(Report::RecordVerification(
             item::record_verification(path, doc, r, env)?,
@@ -977,6 +991,7 @@ mod tests {
                 body_revision: None,
                 exception: None,
                 group: None,
+                checkpoint_base: None,
             }),
         )
         .unwrap_err();
@@ -1530,6 +1545,7 @@ mod tests {
                 body_revision: None,
                 exception: None,
                 group: None,
+                checkpoint_base: None,
             }),
             &env(),
         )
@@ -1545,6 +1561,7 @@ mod tests {
                 body_revision: None,
                 exception: None,
                 group: None,
+                checkpoint_base: None,
             }),
             &other,
         )
@@ -1570,6 +1587,7 @@ mod tests {
                     body_revision: None,
                     exception: None,
                     group: None,
+                    checkpoint_base: None,
                 }),
                 "begin-round",
             ),

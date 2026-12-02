@@ -78,6 +78,9 @@ pub struct BeginRound {
     /// cites it.
     #[serde(default)]
     pub exception: Option<Exception>,
+    /// The exact head this fix round began at, for changed-round publication.
+    #[serde(default)]
+    pub checkpoint_base: Option<String>,
 }
 
 /// Record that a validation run was admitted for a round before any work
@@ -564,6 +567,11 @@ pub(super) fn begin_round(
 ) -> Result<RoundBegun> {
     let round_id = env.round_id();
     let now = env.now_secs;
+    if let Some(base) = &r.checkpoint_base
+        && (r.kind != RoundKind::Dev || !super::artifact::sha(base))
+    {
+        return Err(agent_runtime::Error::refused("checkpoint-base", &[("base", base)]).into());
+    }
     if let Some(group) = r.group
         && (group.n == 0 || group.n > group.of || r.kind.stage().is_none())
     {
@@ -642,6 +650,9 @@ pub(super) fn begin_round(
     }
     if let Some(exception) = &r.exception {
         row["exception"] = serde_json::to_value(exception)?;
+    }
+    if let Some(base) = &r.checkpoint_base {
+        row["checkpoint_base"] = json!(base);
     }
     rows.push(row);
     Ok(RoundBegun {
@@ -858,8 +869,37 @@ pub(super) fn accept_result(
     doc: &mut Document,
     r: &AcceptResult,
     env: &Env,
+    checkpoint: Option<super::accept::CheckpointVerified>,
 ) -> Result<ResultAccepted> {
+    if checkpoint.is_none() && checkpoint_stage(path, doc, r)?.is_some() {
+        return Err(agent_runtime::Error::refused(
+            "checkpoint-unverified",
+            &[("round", &r.round_id)],
+        )
+        .into());
+    }
     accept_result_at(path, doc, r, None, env)
+}
+
+pub(super) fn checkpoint_stage(
+    path: &Path,
+    doc: &Document,
+    r: &AcceptResult,
+) -> Result<Option<Stage>> {
+    if r.run_dir.is_some()
+        || !matches!(
+            r.outcome,
+            StageOutcome::Pass | StageOutcome::PassExcused | StageOutcome::HandedOver
+        )
+    {
+        return Ok(None);
+    }
+    Ok(stages(path, doc)?.into_iter().find(|stage| {
+        stage.kind != StageKind::Validate
+            && stage.round_id.as_deref() == Some(&r.round_id)
+            && stage.end.is_none()
+            && stage.checkpoint_base.is_some()
+    }))
 }
 
 /// [`accept_result`] with the end the caller read itself, where it gives

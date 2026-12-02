@@ -1,4 +1,4 @@
-//! The acceptance's post-transition step. `accept` makes the
+//! `accept` reads the live recovery ref for a checkpointed round, makes the
 //! round's close through `accept-result`, then posts the Completion Summary
 //! the request names through the tracker CLI through the one runner, the
 //! tracker duty's route, so the item carries one summary: the acceptance's
@@ -71,16 +71,14 @@ pub enum SummaryPost {
     Unrecorded { id: String, cause: String },
 }
 
+pub(super) struct CheckpointVerified(());
+
 /// Accept the round's result and post its summary. The reply is the
 /// close's report, with `summary` where a file was named; every request
 /// naming a file posts, a repeat of a closed stage included. An unchanged
 /// result on a GitHub issue reads the issue's repository before the close
 /// ([`completed_issue`]) and ends the issue after it ([`end_issue`]), with
 /// `issue` in the reply.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the acceptance's first store entry through `ops::apply`: the close"
-)]
 pub fn accept(
     path: &Path,
     r: &AcceptResult,
@@ -89,7 +87,29 @@ pub fn accept(
     locking: Locking,
 ) -> Result<Applied> {
     let issue = completed_issue(path, r, settings)?;
-    let mut applied = apply(path, &Request::AcceptResult(r.clone()), env, locking)?;
+    let mut applied = super::apply_request(
+        path,
+        &Request::AcceptResult(r.clone()),
+        env,
+        locking,
+        None,
+        &|| {},
+        |doc| {
+            let verified = if let Some(stage) = super::item::checkpoint_stage(path, doc, r)? {
+                let base = stage
+                    .checkpoint_base
+                    .as_deref()
+                    .expect("stage requires checkpoint");
+                super::push::confirm_checkpoint(path, doc, settings, &r.round_id, base)?;
+                Some(CheckpointVerified(()))
+            } else {
+                None
+            };
+            Ok(Report::AcceptResult(super::item::accept_result(
+                path, doc, r, env, verified,
+            )?))
+        },
+    )?;
     let Report::AcceptResult(accepted) = &mut applied.report else {
         return Ok(applied);
     };

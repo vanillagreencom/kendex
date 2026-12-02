@@ -184,6 +184,7 @@ On Codex, a dev round that writes a dev-return artifact holds its watchdog throu
 **Acceptance.**
 
 - The acceptance table lives in the delegating workflow (`dev-start.md` § 3, `dev-fix.md` § 2; `review-pr-comments.md` § 6.1 routes to `dev-fix.md`'s).
+- A changed review fix round admitted with `checkpoint_base` needs the proof named by [review-pr.md § Fix Round Checkpoint](../workflows/review-pr.md#fix-round-checkpoint) before the round closes.
 - The return message is display-only. Only `orch-runtime round --text recover` parses a stalled round's return block from the agent's transcript.
 - Tracker corroboration (**B**) applies only where that table names it.
 

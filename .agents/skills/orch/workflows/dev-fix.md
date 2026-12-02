@@ -10,6 +10,8 @@ Delegate a set of fix items to a dev agent, then accept the round from its recei
 
 **Caller context** (via `⤵`): `worktree`; `lifecycle`, `"managed"` (return at § 3) or `"self"` (default); `dev_agent`, a live dev agent; `issue_id`, the workflow-state key ([workflow-state.md § Keys](../schemas/workflow-state.md#keys)), never the bare GitHub issue number; `items`, formatted review items; `source`, `pr-review` | `pr-comments` | `qa-review` | `review` | `local-review` (default `conversation`); `qa_agent`.
 
+[Review-pr.md § Fix Delegation](review-pr.md#fix-delegation) passes `checkpoint: true` to require a remote checkpoint for every changed round in that delegation.
+
 ## Start
 
 With `lifecycle: "managed"`, `ISSUE_ID` is the caller's `issue_id` and `[WORKTREE_PATH]` its `worktree`. With `lifecycle: "self"`, resolve `ISSUE_ID` as [dev-start.md § Start](dev-start.md#start) step 1 does, and `[WORKTREE_PATH]` as its step 3 does. `[WORKTREE_PATH]` fills every `Worktree:` line below.
@@ -131,6 +133,7 @@ Before stamping any group's round, apply [Finding occurrences § Query and admis
 
    - Arm the watchdog per [Round Closure](../references/skill-rules.md#round-closure).
    - Where step 2 made more than one group, the `begin-round` request carries `"group": {"n": [N], "of": [GROUPS]}`.
+   - With `checkpoint: true`, read `git -C [WORKTREE_PATH] rev-parse --verify HEAD` before minting each group's round and add its full SHA as `"checkpoint_base": "[HEAD_SHA]"` in the `begin-round` request.
    - An `exception` follows dev-start's rule.
 
    Write the delegated item set to `[WORKTREE_PATH]/tmp/dev-round-items-[DEV_ROUND_ID].json` with the harness file tool:
@@ -233,7 +236,7 @@ Before stamping any group's round, apply [Finding occurrences § Query and admis
    - It also passes when the round applied nothing and made no commit.
    - On `hand-over`, B also needs the receipt's `.commit` to equal HEAD.
 
-   A `ci` receipt accepts the local edits on the current commit. Required CI stays pending until the published head's run proves it. Acceptance starts no wait on the unpublished head.
+   A `ci` receipt accepts the edits on the current commit. Required CI stays pending until the publication gate checks the final head.
 
    Route `protected_paths_unreadable` through the retry table before stalled-round or validation handling.
 
