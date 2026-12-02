@@ -4,11 +4,11 @@ Read before changing a safety or quality rule, or anything that prints a score.
 
 ## The approach
 
-Every item is scored twice over its own bytes: safety answers "is this dangerous", quality answers "is this well made". `AuditResult` in `crates/core/src/quality/mod.rs` is the one shape every scored surface embeds. Both scores are advisory everywhere: install, update and apply proceed regardless, and severity is named in words.
+Score safety and quality independently over the item's own bytes. Use the shared [`AuditResult`](../../crates/core/src/quality/mod.rs) to report both advisory scores and name each finding's severity in words.
 
 ## Why
 
-A catalog is someone else's repository, so a person deserves to see what a package would run before it runs. Two numbers stay honest where one average hides a critical finding behind good formatting. An advisory score keeps kendex from refusing what the person already decided to install, and telling a mention from a finding keeps the score from crying wolf at a guard's own refusal text.
+A person needs to see what catalog code could do before running it. An average can hide a critical safety finding behind a high quality score. Counting a guard's own refusal as dangerous behavior can obscure actual findings. Advisory results leave the installation choice with the person.
 
 ## Rules
 
@@ -24,7 +24,7 @@ A catalog is someone else's repository, so a person deserves to see what a packa
 
 ## The canonical example
 
-`crates/core/src/quality/rules/secrets.rs::PlaintextSecrets` reads typed input and reports only a credential fingerprint. A new rule follows the typed-input boundary in `crates/core/src/quality/rules/mod.rs`; its mention and finding cases belong in `crates/core/tests/quality/mentions.rs`.
+Follow [`PlaintextSecrets`](../../crates/core/src/quality/rules/secrets.rs) for a new rule. It reads typed input and reports a fingerprint for a credential. The [mention tests](../../crates/core/tests/quality/mentions.rs) check the distinction between naming an action and taking it.
 
 ## Revisit when
 

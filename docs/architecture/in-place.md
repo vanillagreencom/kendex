@@ -4,16 +4,16 @@ Read before changing project resolution, the worktree guard or in-place packages
 
 ## The approach
 
-Two places break the usual split between a source and a render. Project resolution walks up from the process's working directory to the first project marker. A linked git worktree can therefore resolve a project inside its own checkout or a project above it. A package whose source is its files in place, the source `manifest::INPLACE_SOURCE_NAME` names, has no render: kendex holds the harness links, the project-instructions block in its `SKILL.md` and the record, and nothing else of the tree.
+Resolve the project independently of the caller's checkout. A linked worktree can resolve a project above it, so the write guard must compare both locations. An in-place package keeps its source tree under the person's control. Kendex owns its harness links, its project-instructions block and its record.
 
 ## Why
 
-A worktree is where a lane works, and a write that lands in the main checkout from a worktree, or the other way round, is a write nobody asked for. An in-place package is the person's own tree; a record that owned it would turn every edit into a stale row, a hold or a take-over of their files.
+A lane can write to the wrong checkout if project resolution alone grants permission. Treating the in-place source as a render can turn a person's edit into a conflict or allow kendex to take over their files.
 
 ## Rules
 
 - Do resolve the project a bare verb writes from the working directory through `project_root_from` in `crates/core/src/discover.rs`. A marker inside a worktree makes that folder a project without requiring a manifest.
-- Do apply the cross-checkout restriction to the command families selected by `writing_scopes` in `crates/cli/src/commands/lane_refresh.rs`. Its `check` compares the actual caller with their resolved writing destinations before bootstrap writes. Global scope and read or preview runs pass. The CLI answers `--worktree-project-write-capability` before bootstrap with the fixed JSON object `{"worktree_project_write_guard":1}`. `remedy_target` in `crates/core/src/drift/report.rs` resolves the project for the check report.
+- Do guard the project-writing commands selected by [`writing_scopes`](../../crates/cli/src/commands/lane_refresh.rs). Compare the actual caller with its resolved write destination before bootstrap can write. Global scope, reads and previews pass. The capability query must also remain free of bootstrap writes.
 - Do refuse a project-scope `refresh`, `apply`, `updates --apply` or `update-pi` from a marked lane worktree unless the caller passes `--lane-refresh`; `crates/core/src/lane.rs` reads the marker the orch skill's `lane-marker` writes. The CLI also checks the `KENDEX_LANE_ORIGIN` launch root that the orch runtime's lane launch exports inside local and hosted lane shells, so changing directory into main does not hide the invoking lane.
 - Do decide once whether a tree is the source, where the artifact is built in `crates/core/src/engine/desired_skill.rs`; a copy delivered elsewhere from an in-place declaration is a render like any other.
 - Do take `--project-path PATH` as the explicit project target for the verbs that accept it. A linked caller needs `--lane-refresh` to write another checkout with `refresh`, `apply`, `updates --apply` or `update-pi`; that flag overrides both the marked-lane and cross-checkout checks. Other guarded project-writing verbs require a caller in the destination checkout.
@@ -21,7 +21,7 @@ A worktree is where a lane works, and a write that lands in the main checkout fr
 
 ## The canonical example
 
-`crates/cli/src/commands/lane_refresh.rs` with its suite `crates/cli/tests/lane_refresh.rs`: parsed commands use the same destination owners as dispatch. A refusal leaves the project and first-run records unchanged. The capability query answers before project checks or bootstrap writes.
+Use [`lane_refresh.rs`](../../crates/cli/src/commands/lane_refresh.rs) when adding a project-writing verb. Resolve the destination through the owner dispatch uses. The [CLI guard suite](../../crates/cli/tests/lane_refresh.rs) checks that a refusal leaves the project and first-run records untouched.
 
 ## Revisit when
 

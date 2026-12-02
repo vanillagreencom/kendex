@@ -4,7 +4,7 @@ Read before changing the release feed, signing, digests or self-replace.
 
 ## The approach
 
-Both shells read one public release feed and replace themselves from it. Discovery is unsigned: a feed and `latest.json` can be served or altered. So each release carries a per-target digest document signed under the one pinned key, binding each download to its release, target, source commit and build number, and an update installs nothing whose identity or hash that document does not name. The release procedure is the app-deploy skill, `.agents/skills/app-deploy/SKILL.md`.
+Both shells discover updates from a public feed. A signed digest document binds each download to its release and target. For rolling main builds, it also binds the source commit and build number. The updater checks that identity and the download hash before installation.
 
 ## Why
 
@@ -16,12 +16,12 @@ An attacker who can serve the feed could offer a genuine older download, or anot
 - Do fail a release lane that produced no signature rather than publish a command no client can verify.
 - Do pin one updater key in two places that rotate together, `crates/app/tauri.conf.json` and `crates/core/src/update_feed.rs`, held equal by `crates/app/tests/tauri_config.rs`.
 - Do replace a command only where its path is writable and outside a package-manager prefix, and name the manager that owns one: a Homebrew prefix or the Nix store by the prefix alone, a distro prefix by the package pacman, dpkg or rpm names. The card says which.
-- Do run the update notice's feed check off the launch path, one at a time across every kendex process, and automatically at most every six hours, while a manual `refresh` fetches at once (`crates/core/src/app_update.rs`); gate nothing on it. A reply that is not a feed leaves the last valid document standing, and a symlinked cache entry is replaced without touching its target.
+- Do keep the notice's feed check off the launch path and serialize it across kendex processes. [The update checker](../../crates/core/src/app_update.rs) owns the automatic interval. A manual refresh bypasses that interval. Preserve the last valid document on a bad response. Replace a symlinked cache entry without touching its target.
 - Do keep release-only bundle settings in the overlays under `crates/app/release/`, never in `tauri.conf.json`, which tauri-build reads at compile time.
 - Do let `inside_the_app` in `crates/core/src/install_channel.rs` be the one judge of a command an installer put inside the desktop app: it is the app's to update, and no verb records it as the installed command.
 - Never replace in place a Linux desktop build that is not an AppImage, whatever its permissions: the updater downloads AppImages (`crates/core/src/install_channel.rs`).
 - Never let a tagged release read the main channel except through `kendex update --git`. That run, and `install.sh --git` over an installed command, refuse a main build whose version core is behind the installed one. A tagged desktop app never replaces a recorded main command with a release command.
-- Never let the macOS command link write past what it judged: the privileged step in `crates/core/src/command_link.rs` checks the link again before it writes with `ln -sn`, and writes nothing under `/opt/homebrew`.
+- Never let a privileged macOS command-link write rely on the earlier check. [The link writer](../../crates/core/src/command_link.rs) revalidates the link at the privileged step and protects `/opt/homebrew`.
 - Never let a release build honour `KENDEX_UPDATE_FEED`; a debug build alone does.
 - Never move the channel pointer backwards: `tools/release-channel-point` changes the pointer only to a newer build. On the main channel it authenticates the current and candidate documents and orders their build numbers; on the candidate channel it only orders their versions.
 
@@ -35,4 +35,4 @@ The updater key has to rotate while clients pinned to the old key are still in u
 
 ## Not governed
 
-How a release is cut and published: the app-deploy skill. The package-manager recipes: `packaging/README.md`.
+The [app-deploy skill](../../.agents/skills/app-deploy/SKILL.md) owns release publication. The [packaging reference](../../packaging/README.md) owns the package-manager recipes.
