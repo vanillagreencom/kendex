@@ -520,6 +520,8 @@ fn recheck_quick(settings: &Settings, r: &ApproveHead, head: &str, token: &str) 
                 reason: unread.reason,
                 detail: unread.detail,
                 blobs: None,
+                recoverable: false,
+                blob_fetch: None,
             },
         )
     })?;
@@ -555,6 +557,9 @@ fn quick_unreadable(head: &str, base: &str, unread: &QuickUnread) -> Error {
     ];
     if let Some(detail) = &unread.detail {
         fields.push(("detail", detail));
+    }
+    if let Some(cause) = &unread.blob_fetch {
+        fields.push(("blob-fetch", cause));
     }
     let (absent, fix) = match &unread.blobs {
         Some(Blobs::Absent(ids)) => {
@@ -1023,6 +1028,8 @@ mod tests {
                 reason: "size-measurement-failed".into(),
                 detail: Some("detail=git could not compare".into()),
                 blobs: blobs.clone(),
+                recoverable: false,
+                blob_fetch: None,
             };
             let fields = refusal(&unread);
             assert_eq!(field(&fields, "head"), Some("h"), "{blobs:?}");

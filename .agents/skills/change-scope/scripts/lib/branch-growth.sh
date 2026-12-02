@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 BRANCH_GROWTH_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BRANCH_GROWTH_ERROR=""
+BRANCH_GROWTH_MISSING=""
 branch_growth_fail() {
   BRANCH_GROWTH_ERROR="$1"
   return 1
@@ -72,6 +73,7 @@ branch_growth_base_ref() {
 branch_size_numstat() {
   local worktree="$1" base_resolver="$2" commit="$3" out_name="$4" base_override="${5:-}"
   local base_ref measured_numstat probe
+  BRANCH_GROWTH_MISSING=""
   if [[ -z "$base_override" ]]; then
     branch_growth_base_ref "$worktree" "$base_resolver" base_ref || return 1
   elif git -C "$worktree" cat-file -e "${base_override}^{commit}" 2>/dev/null; then
@@ -90,30 +92,19 @@ branch_size_numstat() {
   if ! measured_numstat="$(git -C "$worktree" -c core.quotePath=false diff --numstat --no-ext-diff --find-renames \
     "$BRANCH_GROWTH_BASE_REV" "$BRANCH_GROWTH_HEAD_REV" --)"; then
     probe="$(branch_growth_absent_blobs "$worktree" "$BRANCH_GROWTH_BASE_REV" "$BRANCH_GROWTH_HEAD_REV")"
+    case "$probe" in ' absent='*) BRANCH_GROWTH_MISSING="${probe# absent=}" ;; esac
     branch_growth_fail "git could not compare '$base_ref' with '$commit' in '$worktree'$probe"
     return 1
   fi
   printf -v "$out_name" '%s' "$measured_numstat"
 }
-# Why a numstat read of BASE_REV..HEAD_REV failed, as far as the object store
-# can tell: a blobless clone lacks blobs the read needs, and the lazy fetch it
-# tried did not bring them. The read takes both sides' blob of every path the
-# range changes, rename pairing included, so with renames off the probe lists
-# every blob it can have needed. A submodule entry names a commit of another
-# repository, never a blob here. Prints ` absent=ID,ID` for the blobs the store
-# lacks, nothing where it holds them all, and ` blob-probe=CAUSE` where it
-# cannot tell, so a failure message ends with what restores the read.
-#
-# The probe runs with lazy fetching off and fetches nothing. --no-lazy-fetch
-# came with Git 2.45: an older Git has no local-only object read, so there the
-# probe claims nothing absent.
-branch_growth_absent_blobs() { # WORKTREE BASE_REV HEAD_REV
-  local raw ids checked absent
-  if ! git --no-lazy-fetch version >/dev/null 2>&1; then
-    printf ' blob-probe=no-lazy-fetch-unsupported'
-    return 0
-  fi
-  if ! raw="$(git --no-lazy-fetch -C "$1" diff-tree -r --no-renames --no-abbrev "$2" "$3" -- 2>/dev/null)"; then
+# Check both sides of changed paths, including rename candidates. A gitlink
+# names a commit elsewhere. An unreadable probe claims no missing object.
+branch_growth_absent_blobs() ( # WORKTREE BASE_REV HEAD_REV
+  set -o pipefail
+  export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
+  local raw ids absent
+  if ! raw="$(git -C "$1" diff-tree -r --no-renames --no-abbrev "$2" "$3" -- 2>/dev/null)"; then
     printf ' blob-probe=diff-tree-failed'
     return 0
   fi
@@ -132,27 +123,43 @@ branch_growth_absent_blobs() { # WORKTREE BASE_REV HEAD_REV
     return 0
   fi
   [ -n "$ids" ] || return 0
-  if ! checked="$(git --no-lazy-fetch -C "$1" cat-file --batch-check <<<"$ids" 2>/dev/null)"; then
-    printf ' blob-probe=cat-file-failed'
-    return 0
-  fi
-  # One `ID missing` or `ID TYPE SIZE` line per id asked, in the order asked.
-  if ! absent="$(BRANCH_GROWTH_PROBED="$ids" awk '
-    BEGIN { asked = split(ENVIRON["BRANCH_GROWTH_PROBED"], want, "\n") }
-    bad { next }
-    {
-      n++
-      words = split($0, w, " ")
-      if (n > asked || w[1] != want[n]) bad = 1
-      else if (words == 2 && w[2] == "missing") { out = out sep w[1]; sep = "," }
-      else if (words != 3) bad = 1
-    }
-    END { if (bad || n != asked) exit 3; if (out != "") print out }' <<<"$checked")"; then
-    printf ' blob-probe=cat-file-unparsed'
+  if ! absent="$(branch_growth_missing_objects "$1" "$ids" "$2" "$3")"; then
+    printf ' blob-probe=object-walk-failed'
     return 0
   fi
   [ -z "$absent" ] || printf ' absent=%s' "$absent"
-}
+)
+
+# Give the missing objects among IDS, or from entire trees if IDS is empty.
+branch_growth_missing_objects() ( # REPO IDS REVS...
+  set -o pipefail
+  export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
+  local repo="$1" ids="$2"
+  shift 2
+  # rev-list reports missing objects without reading blob contents even on
+  # Git 2.41, where cat-file can abort on a denied promisor fetch. --no-walk
+  # visits the supplied trees only, and awk retains only candidate IDs.
+  git -C "$repo" rev-list --objects --missing=print --no-object-names --no-walk \
+      "$@" -- 2>/dev/null | BRANCH_GROWTH_PROBED="$ids" awk '
+    BEGIN {
+      count = split(ENVIRON["BRANCH_GROWTH_PROBED"], want, "\n")
+      for (i = 1; i <= count; i++) known[want[i]] = 1
+    }
+    {
+      id = $0
+      missing = sub(/^\?/, "", id)
+      if (!count && missing) { out = out sep id; sep = "," }
+      if (id in known) found[id] = missing
+    }
+    END {
+      for (i = 1; i <= count; i++) {
+        id = want[i]
+        if (!(id in found)) exit 3
+        if (found[id]) { out = out sep id; sep = "," }
+      }
+      if (out != "") print out
+    }'
+)
 BRANCH_GROWTH_RENDER_ROOTS=""
 BRANCH_GROWTH_RENDER_ROOTS_DEFAULT=".agents .claude .codex .pi"
 # The roots taken from this process's environment alone, for a caller that must

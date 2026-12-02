@@ -4697,7 +4697,8 @@ impl Github {
                 r#"#!/bin/sh
 [ "$#" -eq 8 ] &&
   [ "$1 $2 $3 $4 $5 $6 $7" = '--event pull_request --base {base} --head {HEAD} --repo' ] &&
-  [ "$0" = "$8/.agents/skills/change-scope/scripts/change-scope" ] || exit 2
+  [ "$0" = './.agents/skills/change-scope/scripts/change-scope' ] &&
+  [ "$8" -ef . ] || exit 2
 printf '%s\n' 'quick-proof: proved={quick}' '{class}' >&2
 "#
             ),
@@ -4725,12 +4726,18 @@ fi
         support::tool_path(&[bin.as_path(), fixtures().as_path()])
     }
 
-    fn approve_quick_notice(&self, checkout: &Path, path: &str, notice: &str) -> Output {
+    fn approve_quick_notice(
+        &self,
+        checkout: &Path,
+        path: &str,
+        head: &str,
+        notice: &str,
+    ) -> Output {
         let scripts = checkout.join(".agents/skills/github/scripts");
         fs::create_dir_all(&scripts).unwrap();
         support::write_executable(
             &scripts.join("github.sh"),
-            format!("#!/bin/sh\nprintf '%s\\n' 'review-replies: pass head={HEAD}'\n"),
+            format!("#!/bin/sh\nprintf '%s\\n' 'review-replies: pass head={head}'\n"),
         );
         let approval_bin = self.dir.path().join("approval-bin");
         fs::create_dir_all(&approval_bin).unwrap();
@@ -4744,11 +4751,11 @@ case "$*" in
     [ "$GH_TOKEN" = 'approval-fixture-token' ] || exit 4 ;;
 esac
 case "$*" in
-  'api repos/{REPO}/pulls/{PR} --jq .head.sha') printf '%s\n' '{HEAD}' ;;
+  'api repos/{REPO}/pulls/{PR} --jq .head.sha') printf '%s\n' '{head}' ;;
   'api --method POST repos/{REPO}/pulls/{PR}/reviews --input -')
     printf '%s\n' "$*" >> "$GH_FAKE_LOG"
     cat > /dev/null
-    printf '%s\n' '{{"state":"APPROVED","commit_id":"{HEAD}","user":{{"login":"review-app[bot]"}}}}' ;;
+    printf '%s\n' '{{"state":"APPROVED","commit_id":"{head}","user":{{"login":"review-app[bot]"}}}}' ;;
   *) exec '{}' "$@" ;;
 esac
 "#,
@@ -4768,7 +4775,7 @@ esac
         let request = self.dir.path().join("approve-request.json");
         fs::write(
             &request,
-            json!({"op": "approve-head", "repo": REPO, "pr": PR, "head": HEAD, "body_file": body,
+            json!({"op": "approve-head", "repo": REPO, "pr": PR, "head": head, "body_file": body,
                 "hold_copilot": true, "quick_notice": notice})
             .to_string(),
         )
@@ -7358,11 +7365,11 @@ fn a_delivered_quick_notice_cannot_approve_after_a_same_head_base_advance() {
         assert_eq!(delivered, format!("{legacy} base={MOVED}"));
 
         let from = gh.log().len();
-        let result = reply(&gh.approve_quick_notice(&lane.main, &path, &legacy));
+        let result = reply(&gh.approve_quick_notice(&lane.main, &path, HEAD, &legacy));
         assert_quick_approval_refusal(&gh, &result, "quick-proof-stale", None, from);
 
         if !base_moves {
-            let approval = ok_result(&gh.approve_quick_notice(&lane.main, &path, delivered));
+            let approval = ok_result(&gh.approve_quick_notice(&lane.main, &path, HEAD, delivered));
             assert_eq!(approval["status"], "confirmed", "{approval}");
             assert!(
                 gh.log()
@@ -7380,7 +7387,7 @@ fn a_delivered_quick_notice_cannot_approve_after_a_same_head_base_advance() {
         };
         let path = gh.quick_tools(&lane.main, OTHER_SHA, still_quick, class);
         let from = gh.log().len();
-        let result = reply(&gh.approve_quick_notice(&lane.main, &path, delivered));
+        let result = reply(&gh.approve_quick_notice(&lane.main, &path, HEAD, delivered));
         let key = if still_quick {
             "quick-proof-stale"
         } else {
@@ -7475,7 +7482,7 @@ fn a_current_quick_notice_can_approve_once_its_proof_is_readable() {
             );
         }
         let from = gh.log().len();
-        let result = reply(&gh.approve_quick_notice(&lane.main, &path, delivered));
+        let result = reply(&gh.approve_quick_notice(&lane.main, &path, HEAD, delivered));
         assert_quick_approval_refusal(
             &gh,
             &result,
@@ -7486,12 +7493,442 @@ fn a_current_quick_notice_can_approve_once_its_proof_is_readable() {
 
         gh.quick_range("lane-app[bot]", OTHER_SHA, MOVED, HEAD);
         let path = gh.quick_tools(&lane.main, MOVED, true, measured);
-        let approval = ok_result(&gh.approve_quick_notice(&lane.main, &path, delivered));
+        let approval = ok_result(&gh.approve_quick_notice(&lane.main, &path, HEAD, delivered));
         assert_eq!(approval["status"], "confirmed", "{approval}");
         assert_eq!(approval["head"], HEAD, "{approval}");
         let state = gh.state();
         let entry = &state["head_approvals"][format!("{REPO}#{PR}")][HEAD];
         assert_eq!(entry["attempt"]["state"], "confirmed", "{entry}");
+    }
+}
+
+#[test]
+fn quick_approval_retrieves_only_the_missing_proof_blobs() {
+    let manifest = "kendex.toml";
+    let settings = "kendex.settings.toml";
+    let override_settings = ".kendex/settings.toml";
+    let inventory = ".kendex-generated.json";
+    for (change, cached, unavailable) in [
+        ("sources", "policy-cold", None),
+        ("sources", "cold", None),
+        ("veto", "base", None),
+        (manifest, "base", None),
+        (manifest, "base", Some("manifest-sources-unreadable")),
+        (manifest, "cold", None),
+        (manifest, "cold", Some("unreadable-base-inventory")),
+        (manifest, "manifest", Some("base-settings-unreadable")),
+        ("settings.json", "base", None),
+        ("README.md", "base", None),
+        ("declared", "diff", None),
+        ("mixed", "head", None),
+        ("workflow", "cold", None),
+    ] {
+        let available = unavailable.is_none();
+        let sources_changed = change == "sources";
+        let ineligible = sources_changed || matches!(change, "workflow" | "veto");
+        let mut gh = Github::review_world();
+        let root = fs::canonicalize(gh.dir.path()).unwrap();
+        let source = root.join("source");
+        let checkout = root.join("control=checkout");
+        fs::create_dir(&source).unwrap();
+        let git = |repo: &Path, args: &[&str]| {
+            let out = support::program("git")
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", support::stderr(&out));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&source, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("gc.auto", "0"),
+            ("maintenance.auto", "false"),
+            ("uploadpack.allowFilter", "true"),
+            ("uploadpack.allowAnySHA1InWant", "true"),
+        ] {
+            git(&source, &["config", key, value]);
+        }
+        fs::write(source.join(manifest), "[sources]\n").unwrap();
+        fs::write(source.join(settings), "[env]\nKEY = 'before'\n").unwrap();
+        let rendered = ".agents/skills/example/README.md";
+        if change == "mixed" {
+            fs::create_dir_all(source.join(rendered).parent().unwrap()).unwrap();
+            fs::write(source.join(rendered), "Before render\n").unwrap();
+            fs::write(source.join(inventory), json!([rendered]).to_string()).unwrap();
+        } else {
+            fs::write(source.join(inventory), "[]\n").unwrap();
+        }
+        fs::write(source.join("unrelated.txt"), "outside the proof\n").unwrap();
+        fs::write(source.join("settings.json"), "{}\n").unwrap();
+        fs::write(source.join("README.md"), "Before\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-qm", "base"]);
+        let fork = git(&source, &["rev-parse", "HEAD"]);
+        git(&source, &["checkout", "-qb", "candidate"]);
+        match change {
+            "settings.json" => fs::write(source.join(change), "{\"theme\":\"dark\"}\n").unwrap(),
+            "README.md" | "declared" => fs::write(source.join("README.md"), "After\n").unwrap(),
+            "mixed" => {
+                fs::write(source.join(rendered), "After render\n").unwrap();
+                fs::write(source.join(settings), "[env]\nKEY = 'after'\n").unwrap();
+            }
+            "workflow" => {
+                let workflow = ".github/workflows/build.yml";
+                fs::create_dir_all(source.join(workflow).parent().unwrap()).unwrap();
+                fs::write(source.join(workflow), "name: build\n").unwrap();
+                fs::write(source.join("README.md"), "After\n").unwrap();
+                git(&source, &["add", workflow]);
+            }
+            _ => {
+                let mut changed = "[project]\nname = 'consumer'\n[sources]\n".to_owned();
+                if sources_changed {
+                    changed.push_str("example = 'https://example.invalid/catalog'\n");
+                }
+                if sources_changed || change == "veto" {
+                    fs::write(source.join("README.md"), "After\n").unwrap();
+                }
+                fs::write(source.join(manifest), changed).unwrap();
+                fs::write(source.join(settings), "[env]\nKEY = 'after'\n").unwrap();
+            }
+        }
+        git(&source, &["commit", "-qam", "head"]);
+        let head = git(&source, &["rev-parse", "HEAD"]);
+        git(&source, &["checkout", "-q", "main"]);
+        fs::create_dir(source.join(".kendex")).unwrap();
+        let mut policy_settings = "[env]\nKEY = 'trusted'\n".to_owned();
+        if change == "declared" {
+            policy_settings.push_str("HARNESS_CI_DOCS_PATHS = 'README.md'\n");
+            fs::write(source.join("README.md"), "Trusted base text\n").unwrap();
+            git(&source, &["add", "README.md"]);
+        }
+        if change == "veto" {
+            policy_settings.push_str("HARNESS_CI_STANDARD_PATHS = 'README.md'\n");
+        }
+        fs::write(source.join(override_settings), policy_settings).unwrap();
+        git(&source, &["add", override_settings]);
+        git(&source, &["commit", "-qm", "advance trusted base"]);
+        let base = git(&source, &["rev-parse", "HEAD"]);
+        let blob = |rev: &str, path: &str| git(&source, &["rev-parse", &format!("{rev}:{path}")]);
+        let mut policy = BTreeSet::from([
+            blob(&fork, inventory),
+            blob(&base, settings),
+            blob(&base, override_settings),
+        ]);
+        let changed_paths = match change {
+            "settings.json" | "README.md" => vec![change],
+            "declared" | "workflow" => vec!["README.md"],
+            "mixed" => vec![rendered, settings],
+            "sources" | "veto" => vec![manifest, settings, "README.md"],
+            _ => vec![manifest, settings],
+        };
+        let mut required = policy.clone();
+        for path in changed_paths {
+            required.extend([blob(&fork, path), blob(&head, path)]);
+        }
+        let unrelated = blob(&head, "unrelated.txt");
+        let warm = match cached {
+            "base" => {
+                policy.insert(blob(&fork, manifest));
+                policy
+            }
+            "policy-cold" => BTreeSet::from([blob(&fork, inventory), blob(&fork, manifest)]),
+            "manifest" => BTreeSet::from([
+                blob(&fork, inventory),
+                blob(&fork, manifest),
+                blob(&head, manifest),
+                blob(&base, settings),
+            ]),
+            "diff" => {
+                let warm = required.clone();
+                required.insert(blob(&base, "README.md"));
+                warm
+            }
+            "head" => {
+                required
+                    .extend([manifest, "README.md", "settings.json"].map(|path| blob(&head, path)));
+                let warm = required.clone();
+                required.insert(unrelated.clone());
+                warm
+            }
+            _ => BTreeSet::new(),
+        };
+        let ids: BTreeSet<&str> = required.difference(&warm).map(String::as_str).collect();
+        let expected_fetch = if matches!(change, "workflow" | "veto") {
+            BTreeSet::new()
+        } else if sources_changed {
+            [
+                blob(&fork, inventory),
+                blob(&fork, manifest),
+                blob(&head, manifest),
+            ]
+            .into_iter()
+            .filter(|id| !warm.contains(id))
+            .collect()
+        } else if unavailable == Some("manifest-sources-unreadable") {
+            BTreeSet::from([blob(&head, manifest)])
+        } else if unavailable == Some("unreadable-base-inventory") {
+            BTreeSet::from([blob(&fork, inventory)])
+        } else if unavailable == Some("base-settings-unreadable") {
+            BTreeSet::from([blob(&base, override_settings)])
+        } else {
+            ids.iter().map(|id| (*id).to_owned()).collect()
+        };
+        let url = format!("file://{}", source.display());
+        git(
+            &root,
+            &[
+                "clone",
+                "-q",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+                "--no-checkout",
+                "--no-single-branch",
+                "--filter=blob:none",
+                &url,
+                checkout.to_str().unwrap(),
+            ],
+        );
+        if !warm.is_empty() {
+            let mut args = vec!["fetch", "--no-tags", "--no-write-fetch-head", "origin"];
+            args.extend(warm.iter().map(String::as_str));
+            git(&checkout, &args);
+        }
+        let trace = root.join("upload-pack.calls");
+        let upload_pack = root.join("upload-pack");
+        support::write_executable(
+            &upload_pack,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"${{QUICK_FIXTURE_FETCH:-implicit}}\" >> '{}'\nexec git upload-pack \"$@\"\n",
+                trace.display()
+            ),
+        );
+        git(
+            &checkout,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                upload_pack.to_str().unwrap(),
+            ],
+        );
+        let present = |id: &str| {
+            support::program("git")
+                .env("GIT_ALLOW_PROTOCOL", "")
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .current_dir(&checkout)
+                .args(["cat-file", "-e", id])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(ids.iter().all(|id| !present(id)));
+        if !available {
+            let absent_remote = format!("file://{}/absent", root.display());
+            git(&checkout, &["remote", "set-url", "origin", &absent_remote]);
+        }
+
+        let skills = checkout.join(".agents/skills");
+        fs::create_dir_all(&skills).unwrap();
+        let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for package in ["change-scope", "github"] {
+            let out = support::program("cp")
+                .arg("-R")
+                .arg(catalog.join(package))
+                .arg(&skills)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", support::stderr(&out));
+        }
+        let requests = root.join("fetch.requests");
+        let auth = skills.join("github/scripts/git-https-auth");
+        fs::rename(&auth, auth.with_file_name("git-https-auth-real")).unwrap();
+        support::write_executable(
+            &auth,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexport QUICK_FIXTURE_FETCH=explicit\nexec \"$0-real\" \"$@\"\n",
+                requests.display()
+            ),
+        );
+        let tools = root.join("tools");
+        fs::create_dir(&tools).unwrap();
+        let real_git = support::program("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        assert!(real_git.status.success());
+        // Exercise the older Git behavior on the normal CI runner as well.
+        support::write_executable(
+            &tools.join("git"),
+            format!(
+                "#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nexec '{}' \"$@\"\n",
+                String::from_utf8(real_git.stdout).unwrap().trim(),
+            ),
+        );
+        let scratch_trace = root.join("scratch.tsv");
+        if change == "README.md" {
+            for producer in ["change-scope", "harness-only"] {
+                let script = skills.join("change-scope/scripts").join(producer);
+                fs::rename(&script, script.with_file_name(format!("{producer}-real"))).unwrap();
+                support::write_executable(
+                    &script,
+                    format!(
+                        "#!/bin/sh\nexport QUICK_FIXTURE_ALLOCATOR={producer}\nexec \"$0-real\" \"$@\"\n"
+                    ),
+                );
+            }
+            let fallback = root.join("darwin-tmp");
+            fs::create_dir(&fallback).unwrap();
+            let real_mktemp = support::program("sh")
+                .args(["-c", "command -v mktemp"])
+                .output()
+                .unwrap();
+            assert!(real_mktemp.status.success());
+            // Apple's bare mktemp can use the system temp directory even
+            // with TMPDIR set. Mirror that choice in this fixture on Linux.
+            support::write_executable(
+                &tools.join("mktemp"),
+                format!(
+                    r#"#!/bin/sh
+set -eu
+real_mktemp='{}'
+if [ -z "${{QUICK_FIXTURE_ALLOCATOR:-}}" ]; then
+  exec "$real_mktemp" "$@"
+fi
+if [ "$#" -eq 1 ] && [ "$1" = -d ]; then
+  set -- -d '{}/scratch.XXXXXXXXXX'
+fi
+allocated=$("$real_mktemp" "$@")
+printf '%s\t%s\t%s\n' "$QUICK_FIXTURE_ALLOCATOR" "$TMPDIR" "$allocated" >> '{}'
+printf '%s\n' "$allocated"
+"#,
+                    String::from_utf8(real_mktemp.stdout).unwrap().trim(),
+                    fallback.display(),
+                    scratch_trace.display(),
+                ),
+            );
+        }
+        if change == "mixed" {
+            let document = json!({"version": 1, "clean": true, "checked": 1, "failed": 0,
+                "rows": [{"state": "ok", "positions": [{"owns": "file", "path": rendered}]}]});
+            support::write_executable(
+                &tools.join("kendex"),
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'kendex 1.0'; exit; fi\n[ \"$2\" != --help ] || exit 0\n[ -f unrelated.txt ] || exit 1\nprintf '%s\\n' '{}'\n",
+                    document,
+                ),
+            );
+        }
+        let mut pull = rest_pull(false, "feat", "lane-app[bot]", "Bot");
+        pull["head"]["sha"] = json!(head);
+        pull["merge_commit_sha"] = json!(OTHER_SHA);
+        gh.answer(&check_runs(&head, 1), check_runs_page(0, vec![]))
+            .answer(&pull_path(), pull)
+            .answer(
+                &format!("repos/{REPO}/git/commits/{OTHER_SHA}"),
+                json!({"sha": OTHER_SHA, "parents": [{"sha": base}, {"sha": head}]}),
+            );
+        let notice = format!("copilot-fallback PR #{PR} head {head} cause=quick base={base}");
+        let from = gh.log().len();
+        let output =
+            gh.approve_quick_notice(&checkout, &support::tool_path(&[&tools]), &head, &notice);
+        if available && !ineligible {
+            assert_eq!(ok_result(&output)["status"], "confirmed");
+        } else {
+            let result = reply(&output);
+            let refusal = &result["refusal"];
+            assert!(
+                !gh.log_since(from)
+                    .iter()
+                    .any(|call| call.starts_with("api --method POST"))
+            );
+            if ineligible {
+                assert_eq!(refusal["key"], "quick-range-ineligible", "{result}");
+            } else if let Some(reason) = unavailable {
+                assert_eq!(refusal["key"], "quick-proof-unreadable", "{result}");
+                let fields = refusal["fields"].as_array().unwrap();
+                let field = |name: &str| {
+                    fields
+                        .iter()
+                        .find(|field| field[0] == name)
+                        .and_then(|field| field[1].as_str())
+                        .unwrap()
+                };
+                assert_eq!(field("reason"), reason, "{result}");
+                assert!(field("blob-fetch").starts_with("exit-"), "{result}");
+                let absent: BTreeSet<String> = field("absent")
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect();
+                assert_eq!(absent, expected_fetch, "{result}");
+                let fix = field("fix");
+                for id in &expected_fetch {
+                    assert!(
+                        fix.contains(&format!(
+                            "git fetch --no-tags --no-write-fetch-head origin {id}"
+                        )),
+                        "{fix}"
+                    );
+                }
+            }
+        }
+        for id in ids {
+            assert_eq!(
+                present(id),
+                available && expected_fetch.contains(id),
+                "{change} {cached}: blob {id}"
+            );
+        }
+        assert_eq!(present(&unrelated), change == "mixed");
+        assert!(!checkout.join(".git/FETCH_HEAD").exists());
+        let requests = fs::read_to_string(requests).unwrap_or_default();
+        let transport = fs::read_to_string(trace).unwrap_or_default();
+        let batches = match (change, cached, available) {
+            ("workflow" | "veto", _, _) => 0,
+            ("kendex.toml", "cold", true) => 4,
+            ("kendex.toml", "base", true) | ("sources", "cold", true) => 2,
+            _ => 1,
+        };
+        assert_eq!(
+            requests.lines().count(),
+            batches,
+            "{change} {cached}: {requests}"
+        );
+        assert_eq!(transport, "explicit\n".repeat(batches), "{change} {cached}");
+        let mut fetched = BTreeSet::new();
+        for id in requests.lines().flat_map(|line| {
+            line.split_whitespace()
+                .skip_while(|arg| *arg != "origin")
+                .skip(1)
+        }) {
+            assert!(fetched.insert(id.to_owned()), "duplicate request for {id}");
+        }
+        assert_eq!(fetched, expected_fetch, "{change} {cached}");
+        if change == "README.md" {
+            let trace = fs::read_to_string(scratch_trace).unwrap();
+            let mut producers = BTreeSet::new();
+            for line in trace.lines() {
+                let fields: Vec<_> = line.split('\t').collect();
+                let [producer, owned, allocated] = fields.as_slice() else {
+                    panic!("invalid scratch record: {line}");
+                };
+                let owned = Path::new(owned);
+                let allocated = Path::new(allocated);
+                assert!(
+                    allocated != owned && allocated.starts_with(owned),
+                    "{producer} allocated {allocated:?} outside {owned:?}"
+                );
+                assert!(
+                    matches!(fs::symlink_metadata(owned), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                    "runner did not remove scratch at {owned:?}"
+                );
+                producers.insert(*producer);
+            }
+            assert_eq!(producers, BTreeSet::from(["change-scope", "harness-only"]));
+        }
     }
 }
 

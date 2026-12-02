@@ -6,9 +6,10 @@
 //! Every read answers a closed wire type or a refusal with its cause; a
 //! failed read is never a verdict, a count or an empty requirement.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_runtime::host;
 use serde::Deserialize;
@@ -213,7 +214,7 @@ struct CommitId {
 }
 
 /// Why a quick range went unproved: the failed read's key, that read's own
-/// words, and what the classifier's size reader found of the range's blobs.
+/// words, and what the classifier found of the range's blobs.
 /// It prints as its key alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QuickUnread {
@@ -221,6 +222,8 @@ pub(crate) struct QuickUnread {
     pub detail: Option<String>,
     /// `None` where the class line names no blob finding.
     pub blobs: Option<Blobs>,
+    pub recoverable: bool,
+    pub blob_fetch: Option<String>,
 }
 
 impl From<&str> for QuickUnread {
@@ -235,6 +238,8 @@ impl From<String> for QuickUnread {
             reason,
             detail: None,
             blobs: None,
+            recoverable: false,
+            blob_fetch: None,
         }
     }
 }
@@ -245,8 +250,8 @@ impl std::fmt::Display for QuickUnread {
     }
 }
 
-/// What change-scope's size reader found of the range's changed blobs when
-/// it could not count the range: the tail of its class line's detail.
+/// What change-scope found of the range's changed blobs when it could not
+/// read the range: the tail of its class line's detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Blobs {
     /// `absent=ID,ID`: the ids the clone lacks, in the classifier's order.
@@ -262,13 +267,80 @@ pub(crate) fn quick_notice_base<'a>(notice: &'a str, pr: u64, head: &str) -> Opt
     notice.strip_prefix(&prefix).filter(|base| head_form(base))
 }
 
+const QUICK_GIT_FENCE: [(&str, &str); 3] = [
+    ("GIT_NO_REPLACE_OBJECTS", "1"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    // Older Git can start a promisor fetch even with the native fence set.
+    ("GIT_ALLOW_PROTOCOL", ""),
+];
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the review gate bounds the installed classifier and its Git descendants as one process group"
+)]
+fn run_quick_classifier(
+    script: &Path,
+    checkout: &Path,
+    args: &[&str],
+    path: &OsStr,
+    deadline: Instant,
+) -> Result<std::process::Output, QuickUnread> {
+    let path = path.to_str().ok_or("classifier-path-encoding")?;
+    let script = script.to_str().ok_or("classifier-path-encoding")?;
+    let scratch = tempfile::Builder::new()
+        .prefix("orch-quick-proof-")
+        .tempdir()
+        .map_err(|e| format!("classifier-scratch-create-{}", e.kind()))?;
+    let tmp = scratch
+        .path()
+        .to_str()
+        .ok_or("classifier-scratch-encoding")?;
+    let path_env = format!("PATH={path}");
+    let scratch_env = format!("TMPDIR={tmp}");
+    let fence = QUICK_GIT_FENCE.map(|(key, value)| format!("{key}={value}"));
+    let command: Vec<_> = ["-i", &path_env, &scratch_env, "CHANGE_SCOPE_QUICK_PROOF=1"]
+        .into_iter()
+        .chain(fence.iter().map(String::as_str))
+        .chain([script])
+        .chain(args.iter().copied())
+        .collect();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("classifier-deadline".into());
+    }
+    // The group bound stops Git and Bash descendants. Bash cannot run its
+    // EXIT trap under forced cancellation, so the caller owns their TMPDIR.
+    let answer = host::run_tagged_in_own_group(
+        "verify-review",
+        "change-scope",
+        Path::new("/usr/bin/env"),
+        "class",
+        &command,
+        host::Place {
+            cwd: Some(checkout),
+            env: &[],
+        },
+        remaining,
+    );
+    scratch
+        .close()
+        .map_err(|e| format!("classifier-scratch-cleanup-{}", e.kind()))?;
+    answer.map_err(|e| {
+        if host::reached_deadline(&e) {
+            "classifier-deadline".into()
+        } else {
+            format!("classifier-{}", e.key()).into()
+        }
+    })
+}
+
 /// The base of a current, proved quick range. `None` is a negative proof
 /// and an error retains the cause without withholding the ordinary request.
 /// The installed producer in the main checkout reads both endpoints as Git
 /// data. The target checkout can be an unmerged lower branch in a stack.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the review gate reads the pinned range through the installed classifier and fetches missing commit objects through the GitHub helper"
+    reason = "the review gate reads the pinned range through the installed classifier and retrieves exact missing objects through the GitHub helper"
 )]
 pub(crate) fn quick(
     gh: &Gh,
@@ -298,15 +370,22 @@ pub(crate) fn quick(
     {
         return Err("test-merge-range".into());
     }
-    let script = checkout.join(".agents/skills/change-scope/scripts/change-scope");
-    let git_auth = checkout.join(".agents/skills/github/scripts/git-https-auth");
+    // Keep both utility arguments independent of checkout names containing
+    // '=', which env parses as assignments.
+    let script = Path::new("./.agents/skills/change-scope/scripts/change-scope");
+    let git_auth = "./.agents/skills/github/scripts/git-https-auth";
     let repo = checkout.to_string_lossy();
     let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut range_env = QUICK_GIT_FENCE
+        .map(|(key, value)| (key, OsStr::new(value)))
+        .to_vec();
+    range_env.push(("PATH", path.as_os_str()));
     let place = host::Place {
         cwd: Some(checkout),
-        env: &[("PATH", &path), ("GIT_NO_REPLACE_OBJECTS", OsStr::new("1"))],
+        env: &range_env,
     };
-    let bound = Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let remaining = || deadline.saturating_duration_since(Instant::now());
     let have_range = || {
         host::run_tagged_alone(
             "verify-review",
@@ -322,72 +401,126 @@ pub(crate) fn quick(
                 "--",
             ],
             place,
-            bound,
+            remaining(),
         )
         .is_ok_and(|out| out.status.success())
     };
-    if !have_range() {
+    let fetch = |ids: &[&str]| {
         // Fetch by object id so a moving pull ref cannot change the range.
         // Keep the checkout, refs and FETCH_HEAD as they stood.
-        let auth = git_auth.to_str().ok_or("test-merge-fetch-launch")?;
-        let fetched = host::run_tagged_in(
+        let remaining = remaining();
+        if remaining.is_zero() {
+            return Err("deadline".to_owned());
+        }
+        let mut args = vec![
+            "-u",
+            "GIT_DIR",
+            "-u",
+            "GIT_COMMON_DIR",
+            "-u",
+            "GIT_WORK_TREE",
+            "-u",
+            "GIT_INDEX_FILE",
+            git_auth,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            "--no-write-commit-graph",
+            "--refmap=",
+            "origin",
+        ];
+        args.extend_from_slice(ids);
+        let fetched = host::run_tagged_in_own_group(
             "verify-review",
             "git-https-auth",
             Path::new("env"),
             "fetch",
-            &[
-                "-u",
-                "GIT_DIR",
-                "-u",
-                "GIT_COMMON_DIR",
-                "-u",
-                "GIT_WORK_TREE",
-                "-u",
-                "GIT_INDEX_FILE",
-                auth,
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--no-recurse-submodules",
-                "--no-auto-maintenance",
-                "--no-write-commit-graph",
-                "origin",
-                merge,
-            ],
+            &args,
             host::Place {
                 cwd: Some(checkout),
-                env: &[("GIT_TERMINAL_PROMPT", OsStr::new("0"))],
+                env: &[
+                    ("GIT_TERMINAL_PROMPT", OsStr::new("0")),
+                    ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+                ],
             },
-            bound,
+            remaining,
         )
-        .map_err(|e| format!("test-merge-fetch-{}", e.key()))?;
+        .map_err(|e| {
+            if host::reached_deadline(&e) {
+                "deadline"
+            } else {
+                e.key()
+            }
+            .to_owned()
+        })?;
         if !fetched.status.success() {
-            return Err("test-merge-fetch-failed".into());
+            return Err(fetched
+                .status
+                .code()
+                .map_or_else(|| "signalled".to_owned(), |code| format!("exit-{code}")));
         }
+        Ok(())
+    };
+    if !have_range() {
+        fetch(&[merge]).map_err(|cause| format!("test-merge-fetch-{cause}"))?;
         if !have_range() {
             return Err("test-merge-objects-missing".into());
         }
     }
-    let answer = host::run_tagged_alone(
-        "verify-review",
-        "change-scope",
-        &script,
-        "class",
-        &[
-            "--event",
-            "pull_request",
-            "--base",
-            &base.sha,
-            "--head",
-            &head.sha,
-            "--repo",
-            &repo,
-        ],
-        place,
-        bound,
-    )
-    .map_err(|e| format!("classifier-{}", e.key()))?;
+    let classify = || {
+        let answer = run_quick_classifier(
+            script,
+            checkout,
+            &[
+                "--event",
+                "pull_request",
+                "--base",
+                &base.sha,
+                "--head",
+                &head.sha,
+                "--repo",
+                &repo,
+            ],
+            &path,
+            deadline,
+        )?;
+        quick_verdict(&answer, &base.sha)
+    };
+    // Some reads depend on policy and cannot name their inputs until the
+    // previous proof phase is readable. Every batch spends the same budget
+    // and requests each object at most once.
+    let mut requested = BTreeSet::new();
+    loop {
+        let mut unread = match classify() {
+            Ok(answer) => return Ok(answer),
+            Err(unread) => unread,
+        };
+        let Some(Blobs::Absent(ids)) = &unread.blobs else {
+            return Err(unread);
+        };
+        if !unread.recoverable {
+            return Err(unread);
+        }
+        let ids: Vec<_> = ids
+            .iter()
+            .filter(|id| requested.insert((*id).clone()))
+            .map(String::as_str)
+            .collect();
+        if ids.is_empty() {
+            return Err(unread);
+        }
+        if let Err(cause) = fetch(&ids) {
+            unread.blob_fetch = Some(cause);
+            return Err(unread);
+        }
+    }
+}
+
+// See change-scope's script header, "Internal orch approval protocol".
+fn quick_verdict(answer: &std::process::Output, base: &str) -> Result<Option<String>, QuickUnread> {
     let log = String::from_utf8_lossy(&answer.stderr);
     if !answer.status.success() {
         return Err(format!("classifier-exit-{}", answer.status.code().unwrap_or(1)).into());
@@ -396,18 +529,29 @@ pub(crate) fn quick(
         .split('\n')
         .filter_map(|line| line.strip_prefix("quick-proof: proved="));
     match (proofs.next(), proofs.next()) {
-        (Some("true"), None) => Ok(Some(base.sha.clone())),
-        (Some("false"), None) => match unmeasured(&log) {
-            Some(unread) => Err(unread),
-            None => Ok(None),
-        },
+        (Some("true"), None) => Ok(Some(base.to_owned())),
+        (Some("false"), None) => {
+            let Some(mut unread) = unmeasured(&log) else {
+                return Ok(None);
+            };
+            let mut recoveries = log
+                .lines()
+                .filter_map(|line| line.strip_prefix("quick-recovery: "));
+            if let (Some(line), None) = (recoveries.next(), recoveries.next())
+                && let ("", Some(blobs @ Blobs::Absent(_))) = blob_finding(line)
+            {
+                unread.blobs = Some(blobs);
+                unread.recoverable = true;
+            }
+            Err(unread)
+        }
         _ => Err("quick-proof-unreadable".into()),
     }
 }
 
 /// The classifier's `measured=false` class line: its cause token, and the
 /// rest of that line as the classifier's own account of it, less the blob
-/// finding the size reader ends that account with.
+/// finding the classifier ends that account with.
 fn unmeasured(log: &str) -> Option<QuickUnread> {
     log.split('\n').find_map(|line| {
         let (kind, rest) = line.split_once(" measured=false cause=")?;
@@ -424,6 +568,8 @@ fn unmeasured(log: &str) -> Option<QuickUnread> {
             reason: cause.to_owned(),
             detail: (!detail.is_empty()).then(|| detail.to_owned()),
             blobs,
+            recoverable: false,
+            blob_fetch: None,
         })
     })
 }
@@ -780,6 +926,66 @@ mod tests {
     use super::*;
     use crate::verify::wire::{Actor, Object};
 
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "this test exercises the host runner's real deadline with a blocked descendant"
+    )]
+    fn quick_classifier_deadline_stops_descendants_and_removes_scratch() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::os::unix::net::UnixListener;
+
+        use agent_runtime::clock::{Clock, SystemClock};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let socket = fixture.path().join("ready");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        // The child reports that it has reached the blocked read. A closed
+        // socket after the deadline proves the descendant stopped.
+        let child = r#"
+import os, socket, sys
+with socket.socket(socket.AF_UNIX) as peer:
+    peer.settimeout(10)
+    peer.connect(sys.argv[1])
+    peer.sendall(os.fsencode(sys.argv[2]) + b"\n")
+    peer.recv(1)
+"#;
+        let answer = run_quick_classifier(
+            Path::new("/bin/sh"),
+            fixture.path(),
+            &[
+                "-c",
+                r#"scratch=$(mktemp -d "$TMPDIR/proof.XXXXXXXXXX") && python3 -I -c "$1" "$2" "$scratch"
+exit $?"#,
+                "quick-classifier-fixture",
+                child,
+                socket.to_str().unwrap(),
+            ],
+            &std::env::var_os("PATH").unwrap(),
+            SystemClock.now() + Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(answer.reason, "classifier-deadline");
+
+        let (peer, _) = listener
+            .accept()
+            .expect("descendant reached the blocked read");
+        peer.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut peer = BufReader::new(peer);
+        let mut scratch = String::new();
+        assert!(peer.read_line(&mut scratch).unwrap() > 0);
+        let stopped = matches!(peer.read(&mut [0]), Ok(0));
+        let scratch = Path::new(scratch.trim_end()).parent().unwrap();
+        let removed = matches!(
+            std::fs::metadata(scratch),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        drop(peer);
+        assert_eq!((stopped, removed), (true, true));
+    }
+
     fn event(kind: &str, fields: Value) -> TimelineEvent {
         let fields: Object = serde_json::from_value(fields).unwrap();
         TimelineEvent {
@@ -948,6 +1154,8 @@ mod tests {
                 reason: reason.into(),
                 detail,
                 blobs,
+                recoverable: false,
+                blob_fetch: None,
             });
             let log = format!("quick-proof: proved=false\n{log}\n");
             assert_eq!(unmeasured(&log), wanted, "{log}");
