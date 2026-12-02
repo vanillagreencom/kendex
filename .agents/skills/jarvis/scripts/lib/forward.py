@@ -738,7 +738,8 @@ class Forwarder:
         reach = state.get("collection") or {}
         requests = [{"request": entry["request"], "key": entry["key"], "state": entry_state(entry),
                      "cause": entry.get("cause"), "forwarded": entry.get("forwarded"),
-                     "queued_at": iso(entry.get("queued_at")), "attempts": entry.get("attempts", 0)}
+                     "queued_at": iso(entry.get("queued_at")), "delivered_at": iso(entry.get("delivered_at")),
+                     "attempts": entry.get("attempts", 0)}
                     for entry in state["entries"] if entry_state(entry) != "closed"]
         answers = sorted((entry["answer"] for entry in state["entries"]
                           if entry.get("answer") and kept(entry, watch.epoch())),

@@ -28,7 +28,7 @@ ORCH_RUNTIME = REPO / "skills/orch/scripts/orch-runtime"
 # Independent of the producer: the status --main shape a consumer validates.
 SATELLITE_KEYS = {"v", "role", "main", "reachable", "checked_at", "cause", "last_answer", "requests", "answers",
                   "forward_confirm", "standing"}
-REQUEST_KEYS = {"request", "key", "state", "cause", "forwarded", "queued_at", "attempts"}
+REQUEST_KEYS = {"request", "key", "state", "cause", "forwarded", "queued_at", "delivered_at", "attempts"}
 STATES = {"queued", "delivered", "read"}
 SSH = r'''#!/bin/sh
 while [ "$1" = "-o" ]; do shift 2; done
@@ -589,7 +589,7 @@ class Forward(MailWorld):
                  "request_sha256": hashlib.sha256(record["request"]["text"].encode()).hexdigest(),
                  "confirmation": "vgs-audit:conf-1", "confirmed_at": CONFIRMED_AT, "text": payload,
                  "destination": self.env["JARVIS_MAIN_HOST"],
-                 "queued_at": time.time(), "attempts": 4, "last_attempt": None, "cause": "main-unreachable",
+                 "queued_at": time.time() - DAY, "attempts": 4, "last_attempt": None, "cause": "main-unreachable",
                  "detail": None, "forwarded": None, "delivered_at": None, "read": False, "after": None, "closed_at": None}
         self.outbox_path().parent.mkdir(parents=True)
         self.outbox_path().write_text(json.dumps({"v": 1, "home": str(self.satellite), "first": None, "probe": None,
@@ -601,6 +601,7 @@ class Forward(MailWorld):
         for field in ("key", "request_sha256", "confirmation", "confirmed_at", "text", "queued_at"):
             self.assertEqual(queued[field], entry[field], field)
         self.assertEqual(queued["attempts"], 5)
+        self.assertIsNone(self.status()["requests"][0]["delivered_at"])
         self.mode.write_text("up")
         self.retry_due()
         drained = self.drain_failures()
@@ -610,6 +611,8 @@ class Forward(MailWorld):
         for field in ("key", "confirmation", "confirmed_at", "text"):
             self.assertEqual(delivered[field], entry[field], field)
         self.assertEqual(delivered["attempts"], 6)
+        delivery = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(delivered["delivered_at"]))
+        self.assertEqual(self.status()["requests"][0]["delivered_at"], delivery)
         calls = self.ssh_calls()
         self.delivered(record)
         self.assertEqual(self.ssh_calls(), calls)

@@ -2131,7 +2131,19 @@ class Watch:
             requests = status.get("requests")
             if not isinstance(requests, list) or not all(isinstance(row, dict) for row in requests):
                 raise Failure("forward-status", "protocol", "status-unread", "requests")
-            interval = 5 if any(row.get("state") in ("delivered", "read") for row in requests) else FORWARD_EVERY_SECS
+            interval = FORWARD_EVERY_SECS
+            now = time.time()
+            for row in requests:
+                if row.get("state") not in ("delivered", "read"):
+                    continue
+                try:
+                    age = now - instant(row.get("delivered_at")).timestamp()
+                except (TypeError, ValueError):
+                    # An unproved delivery time leaves the regular answer check due.
+                    continue
+                if 0 <= age < FORWARD_EVERY_SECS:
+                    interval = 5
+                    break
             return output, interval, (status.get("reachable"), status.get("cause"), status.get("checked_at"))
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             return failure("forward-drain", error)
