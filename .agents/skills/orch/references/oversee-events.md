@@ -772,10 +772,10 @@ A merge hold is a person who disabled a pull request's automatic merge, never a 
 
 A note leaves the unread set in one of two ways:
 
-- A `--ref` reply takes it out at once, in every reader of the mailbox: `lane-mail inbox`, `lane-mail pending` and the watch's wake duty.
+- A `--ref` reply without `--progress` takes it out at once: `lane-mail inbox` and `lane-mail pending` no longer list it.
 - A note that takes no reply leaves at the next `lane-mail inbox --item overseer` read, which prints every note still unread.
 
-A note no session answered stays unread, so a successor's [takeover](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff) read still shows it.
+A note no session answered, or answered only with `--progress`, stays listed, so a successor's [takeover](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff) read still shows it. The watch's wake duty counts any `--ref` reply, `--progress` included, as read.
 
 The watch prints each message line at least once. A stop between the print and its cursor commit prints it again, so an id already seen is a repeat.
 

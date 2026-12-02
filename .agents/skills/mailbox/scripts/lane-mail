@@ -105,8 +105,10 @@ on stdout in place of the final read state.
               A lowering by --peek or --ack prints
               `lane-mail: cursor-lowered=<count> was=<cursor>` on stderr.
               For the overseer, an envelope its to-overseer.jsonl records a
-              reply to, a notice --ref or a peer send --re naming it, is
-              read: no inbox prints it, as no other reader counts it unread
+              reply to, a notice --ref without --progress or a peer send
+              --re naming it, is read: no inbox prints it. A --progress
+              notice leaves its request unread here, so a successor's inbox
+              still hands an unfinished request over
   watch --item ITEM [--root ROOT] [--interval S] [--once]
               the lane's standing mailbox monitor, run under its harness's
               background wake. Every --interval, when envelopes `inbox` would
@@ -234,7 +236,7 @@ Overseer side:
               overseer`, the asks this overseer SENT the owner or a peer that
               nobody has closed or, for a peer ask, answered. Then every to-lane.jsonl directive past
               to-lane.cursor: sent and not yet read, for the overseer one
-              with no recorded reply, as inbox reads it. A peer's inbound ask
+              with no final reply, as inbox reads it. A peer's inbound ask
               lands in to-lane.jsonl and is read by `inbox`, so `pending`
               never lists it. A cursor read `drain --receipts` would report
               `missed` is refused `mail-read-failed=<item> cursor=missed`

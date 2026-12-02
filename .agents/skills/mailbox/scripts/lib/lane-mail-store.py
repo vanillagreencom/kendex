@@ -52,9 +52,12 @@ objects(.lane) as $lane | objects(.over) as $over
 | [$lane[].envelope | select(owner_response) | .re // empty] as $owner_responses
 | [$lane[].envelope | select(overseer_mail_class == "close") | .re] as $closed
 # The overseer's own reply to a line it received, a `--ref` notice or a peer
-# answer, is its read of that line: every reader of its box counts the line
-# read, past the cursor too. A lane's box records no such reply.
-| (if $in.item == "overseer" then [$over[].envelope] | mailbox_answers else {} end) as $replies
+# answer, is its read of that line, past the cursor too. A lane's box records
+# no such reply. inbox and pending take only a final reply: a `--progress`
+# notice leaves its request open, so a takeover inbox still hands it over.
+| (if $in.item == "overseer" then [$over[].envelope] else [] end) as $outbound
+| ($outbound | mailbox_answers) as $replies
+| ([$outbound[] | select(.progress != true)] | mailbox_answers) as $finished
 | (if $in.after == "" then 0 else ($in.after | tonumber) end) as $after
 | (if $in.seen > $in.lane.count and $in.lane.count > 0 then $in.lane.count else $in.seen end) as $seen
 | (if $in.verb == "inbox" then
@@ -63,7 +66,7 @@ objects(.lane) as $lane | objects(.over) as $over
     | (if $halt != null and $in.ack != null then [$bound, $halt] | min else $bound end) as $ack
     | {output: (if $in.ack != null then [] else
           (if $in.peek then ["count=\($in.lane.count) first=\($in.lane.first)"] else [] end)
-          + [$lane[] | select(.line > $in.seen) | .envelope | select(replied($replies) | not) | tojson] end),
+          + [$lane[] | select(.line > $in.seen) | .envelope | select(replied($finished) | not) | tojson] end),
        cursor: (if $in.ack != null then
           if $in.seen > $in.lane.count or $ack > $in.seen then $ack else null end
         elif $in.peek then if $in.seen > $in.lane.count then $in.lane.count else null end
@@ -86,7 +89,7 @@ objects(.lane) as $lane | objects(.over) as $over
               | select(.line <= $seen or ($e | replied($replies) | not))
               | "\(.line) \($e.id) \(($e.at | at_epoch) // "")"]
         elif $in.directives then [$lane[] | select(.line > $seen and .envelope.kind == "directive") | .envelope
-          | select(replied($replies) | not) | tojson]
+          | select(replied($finished) | not) | tojson]
         else [] end)), cursor: null, lowered: null, clamped: null}
   end) end
 '''
