@@ -5252,7 +5252,7 @@ mod tests {
             fs::create_dir(&checkout).unwrap();
             let mail_root = checkout.display().to_string();
             let path = fleet_file(&root);
-            let mut rec = record("KEN-P", "stopped", None);
+            let mut rec = record("KEN-8201", "stopped", None);
             rec["harness"] = json!("codex");
             rec["model"] = json!("gpt-5.5-codex");
             rec["effort"] = json!("high");
@@ -5270,11 +5270,11 @@ mod tests {
                 effort: effort.map(str::to_owned),
                 permission: word.map(str::to_owned),
                 mail_root: mail_root.clone(),
-                ..launch_fields("KEN-P")
+                ..launch_fields("KEN-8201")
             }));
             let id = intend(&path, &moved);
             run(&path, &outcome(&id, ended)).unwrap();
-            let running = lane(&path, "KEN-P");
+            let running = lane(&path, "KEN-8201");
             assert_eq!(
                 running.harness.as_deref(),
                 Some(recovered_on.name()),
@@ -5294,7 +5294,7 @@ mod tests {
             )
             .unwrap();
             // The recovery's close has retired the predecessor.
-            let mut retired = lane_doc(&path, "KEN-P");
+            let mut retired = lane_doc(&path, "KEN-8201");
             retired.insert("status".into(), json!("stopped"));
             retired.insert("launch".into(), Value::Null);
             fleet_with(&path, &[Value::Object(retired)]);
@@ -5305,7 +5305,7 @@ mod tests {
             };
             assert_eq!(l.lane.status, LaneStatus::Preparing, "{harness} {ended:?}");
             assert_eq!(
-                lane_doc(&path, "KEN-P").get("permission"),
+                lane_doc(&path, "KEN-8201").get("permission"),
                 Some(&permission),
                 "{harness} {ended:?}"
             );

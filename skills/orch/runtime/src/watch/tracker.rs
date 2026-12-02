@@ -757,7 +757,7 @@ pub(crate) fn tracker_of<'a>(tracker: Option<&'a str>, item: &str) -> &'a str {
 /// Whether `key` is a Linear issue identifier, `TEAM-123`: the form the
 /// linear package's `linear_issue_refs` (`skills/linear/scripts/lib/common.sh`)
 /// holds an identifier to, `\A[A-Za-z0-9]+-[0-9]+\z`.
-fn linear_identifier(key: &str) -> bool {
+pub(crate) fn linear_identifier(key: &str) -> bool {
     key.split_once('-').is_some_and(|(team, number)| {
         !team.is_empty()
             && team.bytes().all(|b| b.is_ascii_alphanumeric())

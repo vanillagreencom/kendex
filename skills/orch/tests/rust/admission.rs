@@ -417,6 +417,46 @@ fn launch(item: &str, mail_root: &Path) -> Value {
 }
 
 #[test]
+fn trackerless_launch_records_only_supported_lane_keys() {
+    for (item, repo, accepted) in [
+        ("HT-2649", None, true),
+        ("issue-12", None, true),
+        ("verify-HT-2649-box-1", None, true),
+        (
+            "verify-gh-e4f602fb1d01f06eb268feb7e179579ccbdac5ec-42-box-1",
+            Some("o/r"),
+            true,
+        ),
+        ("HT-2649-review", None, false),
+        ("verify-HT-2649-box-review", None, false),
+        ("verify-HT-2649-review-box-1", None, false),
+    ] {
+        let fleet = Fleet::new();
+        fleet.init_fleet();
+        let mut request = launch(item, &fleet.state_dir());
+        request.as_object_mut().unwrap().remove("tracker");
+        request["repo"] = json!(repo);
+        let before = std::fs::read(fleet.fleet_path()).unwrap();
+        let out = fleet.op(&request);
+        if accepted {
+            assert_eq!(reply(&out)["ok"], true, "{item}: {}", stderr(&out));
+            assert_eq!(fleet.lane(item)["item"], item);
+        } else {
+            let (key, fields) = refusal(&out);
+            assert_eq!(key, "launch-item-key-invalid", "{item}");
+            assert_eq!(
+                fields,
+                pairs(&[
+                    ("item", item),
+                    ("accepted", "TEAM-N, issue-*, or verify-ITEM-box-N")
+                ])
+            );
+            assert_eq!(std::fs::read(fleet.fleet_path()).unwrap(), before, "{item}");
+        }
+    }
+}
+
+#[test]
 fn launch_readiness_probes_only_the_requests_local_confined_harness() {
     let fleet = Fleet::new();
     fleet.init_fleet();
@@ -2736,33 +2776,33 @@ fn two_candidates_of_one_pass_ride_the_first_ones_lane() {
         request
     };
 
-    let first = effect_report(&runner.op_fleet(&candidate("KEN-X")));
+    let first = effect_report(&runner.op_fleet(&candidate("KEN-2209")));
     assert_eq!(first["intent"]["outcome"], "unconfirmed", "{first}");
     let panes = server.panes();
 
-    let out = runner.op_fleet(&candidate("KEN-Y"));
+    let out = runner.op_fleet(&candidate("KEN-2210"));
     let answer = reply(&out);
     assert_eq!(answer["ok"], true, "{}", stderr(&out));
     let report = joined_or_launched(&answer);
     assert_eq!(
         (&report["op"], &report["item"], &report["holder"]),
-        (&json!("joined"), &json!("KEN-Y"), &json!("KEN-X")),
+        (&json!("joined"), &json!("KEN-2210"), &json!("KEN-2209")),
         "{report}"
     );
     let fleet = runner.fleet();
     let lanes = fleet["lanes"].as_array().unwrap();
     assert_eq!(lanes.len(), 1, "no record is the second's: {fleet}");
     assert_eq!(lanes[0]["status"], "preparing");
-    assert_eq!(lanes[0]["carried"][0]["item"], "KEN-Y");
+    assert_eq!(lanes[0]["carried"][0]["item"], "KEN-2210");
     assert_eq!(fleet["intents"].as_array().unwrap().len(), 1, "{fleet}");
     assert_eq!(server.panes(), panes, "no window is the second's");
-    let told = inbox(&root, "KEN-X");
+    let told = inbox(&root, "KEN-2209");
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(
         told[0]["text"]
             .as_str()
             .unwrap()
-            .starts_with("joined item=KEN-Y holder=KEN-X")
+            .starts_with("joined item=KEN-2210 holder=KEN-2209")
     );
 }
 

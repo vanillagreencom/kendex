@@ -100,6 +100,8 @@ use serde_json::{Map, Value};
 use crate::error::{Error, Result};
 use crate::settings::Settings;
 use crate::state::{self, Kind, Lane, Snapshot};
+use crate::watch::tracker::linear_identifier;
+use crate::watch::verifying::{ReadingKey, reading_key};
 use agent_runtime::controller::ControllerAdopted;
 use agent_runtime::controller::transition::{
     self as controller, ControllerStarted, RequestTransfer, StartController, StopController,
@@ -547,6 +549,27 @@ fn apply_request(
     commit()
 }
 
+pub(crate) fn admit_launch_key(item: &str, tracker: Option<&str>) -> Result<()> {
+    if tracker.is_none()
+        && !linear_identifier(item)
+        && !item.starts_with("issue-")
+        && !reading_key(item).is_ok_and(|(key, _)| match key {
+            ReadingKey::Linear(item) => linear_identifier(item),
+            ReadingKey::GitHub(_) => true,
+        })
+    {
+        return Err(agent_runtime::Error::refused(
+            "launch-item-key-invalid",
+            &[
+                ("item", item),
+                ("accepted", "TEAM-N, issue-*, or verify-ITEM-box-N"),
+            ],
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// What the settings admit before any transition runs: the programs the
 /// request's duty needs on this computer ([`crate::ready`]), the keys its
 /// live effect reads ([`judge_effect_settings`]), then a start's or a
@@ -554,6 +577,7 @@ fn apply_request(
 pub fn admit(request: &Request, settings: &Settings) -> Result<()> {
     let duty = match request {
         Request::LaunchLane(r) => {
+            admit_launch_key(&r.item, r.tracker.as_deref())?;
             crate::ready::admit_launch(r, settings)?;
             None
         }

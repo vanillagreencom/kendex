@@ -21,7 +21,7 @@ use agent_runtime::reading::Reading;
 use serde_json::{Value, json};
 use support::*;
 
-const ITEM: &str = "KEN-R";
+const ITEM: &str = "KEN-2131";
 
 /// The settings a row's request runs under, over the runner's own.
 type Settings = &'static [(&'static str, &'static str)];
@@ -56,6 +56,7 @@ fn recovery(session: &str, launch_identity: &Value) -> Value {
 /// The lane's switch as the turn end records it: this session's check bound
 /// to the lane's launch, and its row in the fleet log after `log`.
 fn switched(fleet: &mut Value, started: bool, log: Vec<Value>) {
+    let item = fleet["lanes"][0]["item"].clone();
     let bound = identity(&fleet["lanes"][0]);
     fleet["lanes"][0]["model_check"] = json!({
         "outcome": "switched", "session_id": "current", "launch_identity": bound,
@@ -63,7 +64,7 @@ fn switched(fleet: &mut Value, started: bool, log: Vec<Value>) {
     });
     let mut rows = log;
     rows.push(json!({
-        "kind": "model-switched", "item": ITEM, "session_id": "current",
+        "kind": "model-switched", "item": item, "session_id": "current",
         "launch_identity": bound,
     }));
     fleet["fleet_log"] = json!(rows);
@@ -532,6 +533,46 @@ fn an_unpreparable_record_is_refused_before_anything_stops() {
     }
 }
 
+#[test]
+fn a_legacy_trackerless_key_is_refused_before_model_recovery_stops_the_lane() {
+    let item = "HT-2649-review";
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = Runner::new(&server, "stub-record");
+    runner.init_fleet();
+
+    let predecessor = Owned::sleep();
+    let mut fleet = planted_lane(&runner, runner.state_dir());
+    let lane = &mut fleet["lanes"][0];
+    lane["item"] = json!(item);
+    lane["launch"] = json!({"pid": predecessor.pid(), "start": predecessor.start()});
+    let bound = identity(lane);
+    switched(&mut fleet, false, Vec::new());
+    runner.write_fleet(&fleet);
+
+    let mut request = recovery("current", &bound);
+    request["item"] = json!(item);
+    let out = runner.op_fleet(&request);
+    let (key, fields) = refusal(&out);
+    assert_eq!(key, "model-recovery-unprepared");
+    assert_eq!(field(&fields, "cause"), "launch-item-key-invalid");
+    let after = runner.fleet();
+    assert_eq!(after["lanes"][0]["status"], "running");
+    assert_eq!(identity(&after["lanes"][0]), bound);
+    assert!(live(predecessor.pid()));
+    assert!(
+        after["fleet_log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["kind"] != "close")
+    );
+    let job_record = runner
+        .state_dir()
+        .join(format!("model-recovery-{item}.unit"));
+    assert!(matches!(job_record.try_exists(), Ok(false)));
+}
+
 /// A record naming no class, or no reason for it, is refused by its cause
 /// before anything stops, as one naming no model: the relaunch keeps the
 /// record's pair, so its launch would refuse once the close had retired the
@@ -567,7 +608,7 @@ fn a_record_naming_no_class_or_reason_is_refused_before_anything_stops() {
                 "refusal": {
                     "key": "model-recovery-unprepared",
                     "fields": [["item", ITEM], ["cause", "class-unrecorded"]],
-                    "text": "refused model-recovery-unprepared: [(\"item\", \"KEN-R\"), (\"cause\", \"class-unrecorded\")]",
+                    "text": "refused model-recovery-unprepared: [(\"item\", \"KEN-2131\"), (\"cause\", \"class-unrecorded\")]",
                 },
             }),
             "{name}: {}",
