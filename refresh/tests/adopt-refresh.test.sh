@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Exercise consumer adoption and its declared environment checks.
+# Inputs: skills/github-repository-settings/tests/lib/.
 set -euo pipefail
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REFRESH_DIR="$(cd "$TEST_DIR/.." && pwd)"
-SKILL_DIR="$REFRESH_DIR/../skills/review-gate"
 TMP="$(mktemp -d)" || { echo 'adopt-refresh: scratch=mktemp-failed' >&2; exit 1; }
 [[ -d $TMP && ! -L $TMP ]] || { echo "adopt-refresh: scratch=not-a-directory value=[$TMP]" >&2; exit 1; }
 TMP="$(cd -- "$TMP" && pwd -P)" || { echo 'adopt-refresh: scratch=resolve-failed' >&2; exit 1; }
@@ -63,14 +63,14 @@ p=Path(sys.argv[1]); p.write_text("#!/usr/bin/env python3\nimport os, sys\n"
     "os.execv("+repr(sys.argv[2])+", ["+repr(sys.argv[2])+"] + sys.argv[1:])\n")
 GH_ENVIRONMENT
   if [ "$mutation" = dropped ]; then
-    python3 - "$DIR/.agents/skills/review-gate/scripts/lib/environment.py" "$key" <<'DROP_ENVIRONMENT'
+    python3 - "$DIR/refresh/lib/environment.py" "$key" <<'DROP_ENVIRONMENT'
 from pathlib import Path
 import sys
 p=Path(sys.argv[1]); s=p.read_text(); old='"'+sys.argv[2]+'", '; assert s.count(old)==1, 'fixture-error=edit-matches value=' + repr(old)
 changed=s.replace(old, ''); assert changed!=s, 'fixture-error=edit-unchanged value=' + sys.argv[1]; p.write_text(changed)
 DROP_ENVIRONMENT
   elif [ "$mutation" != none ]; then
-    python3 - "$DIR/.agents/skills/review-gate/scripts/lib/environment.py" "$mutation" <<'INHERITED_ENVIRONMENT'
+    python3 - "$DIR/refresh/lib/environment.py" "$mutation" <<'INHERITED_ENVIRONMENT'
 from pathlib import Path
 import sys
 p=Path(sys.argv[1]); s=p.read_text(); old='env=environment'; assert s.count(old)==1, 'fixture-error=edit-matches value=' + repr(old)
@@ -180,11 +180,11 @@ ROWS
 
 # Independent identity, evidence-read and link rules each keep their
 # diagnostic text while disabling behavior in a disposable copy.
-for rule in workflow template history symlink baseline; do
+for rule in workflow template history symlink; do
   sandbox
   cp "$DIR/$TEMPLATE" "$DIR/$REFRESH"
   case "$rule" in
-    workflow | baseline) printf '# consumer edit\n' >>"$DIR/$REFRESH"; key=workflow-edited; target="$REFRESH" ;;
+    workflow) printf '# consumer edit\n' >>"$DIR/$REFRESH"; key=workflow-edited; target="$REFRESH" ;;
     template) printf '# consumer template edit\n' >>"$DIR/$TEMPLATE"; key=template-edited; target="$TEMPLATE" ;;
     history) key=read; target=workflow-history
       python3 - "$DIR/$ADOPT" "$CATALOG" <<'BROKEN_TRANSPORT'
@@ -202,10 +202,7 @@ BROKEN_TRANSPORT
   run_refresh_command "$DIR" "$DIR/$ADOPT"
   if adoption_preserved "$error"; then ok "$rule refuses without workflow or inventory changes"
   else bad "$rule refusal" "$OUT"; fi
-  if [ "$rule" = baseline ]; then
-    git -C "$SKILL_DIR" show b315ac64:skills/review-gate/scripts/adopt-refresh.sh >"$DIR/$ADOPT"
-  else
-    python3 - "$DIR/$ADOPT" "$rule" <<'CONTROL'
+  python3 - "$DIR/$ADOPT" "$rule" <<'CONTROL'
 from pathlib import Path
 import sys
 p=Path(sys.argv[1]); s=p.read_text()
@@ -222,9 +219,12 @@ if sys.argv[2]=='history':
  position=changed.index(old, changed.index('def git(')); changed=changed[:position]+changed[position:].replace(old, 'return b"" # ' + old, 1)
 assert changed != s, 'fixture-error=edit-unchanged value=' + sys.argv[1]; p.write_text(changed)
 CONTROL
-  fi
   run_refresh_command "$DIR" "$DIR/$ADOPT"
-  if ! adoption_preserved "$error"; then ok "control: $rule breaks its preservation assertion"
+  if [ "$rule" = workflow ]; then
+    if [ "$RC" -eq 0 ] && adoption_metadata "$DIR" "$REFRESH" "$TEMPLATE"; then
+      ok 'control: disabling the history check replaces the edited caller with shipped bytes'
+    else bad 'workflow control did not replace the caller' "$OUT"; fi
+  elif ! adoption_preserved "$error"; then ok "control: $rule breaks its preservation assertion"
   else bad "$rule control" "$OUT"; fi
 done
 
@@ -315,7 +315,7 @@ while IFS='|' read -r rule pattern; do
       [ ! -e "$DIR/$REFRESH" ] && cmp -s "$TMP/inventory-before" "$DIR/.kendex-generated.json"; then
     ok "$rule refuses before workflow or inventory changes"
   else bad "$rule environment refusal" "$OUT"; fi
-  python3 - "$DIR/.agents/skills/review-gate/scripts/lib/environment.py" "$pattern" "$rule" <<'ENV_CONTROL'
+  python3 - "$DIR/refresh/lib/environment.py" "$pattern" "$rule" <<'ENV_CONTROL'
 from pathlib import Path
 import sys
 p=Path(sys.argv[1]); s=p.read_text(); old=sys.argv[2].replace("\\n", "\n"); assert s.count(old)==1, 'fixture-error=edit-matches value=' + repr(old)
@@ -439,7 +439,7 @@ RELEASE_ROWS
 
 # The v1.8.0 caller passes no secrets, so its called job reads them empty. A
 # consumer holding those shipped bytes takes the current caller.
-git -C "$SKILL_DIR" show 22391ad71dab8ee853f53622ade4b532216ee691:refresh/kendex-refresh.yml >"$TMP/caller-no-secrets"
+git -C "$REFRESH_DIR" show 22391ad71dab8ee853f53622ade4b532216ee691:refresh/kendex-refresh.yml >"$TMP/caller-no-secrets"
 ship_caller_template "$TMP/caller-no-secrets"
 ship_caller_template "$CALLER"
 sandbox
@@ -451,12 +451,12 @@ if [ "$RC" -eq 0 ] && cmp -s "$DIR/$REFRESH" "$CALLER" &&
   ok 'a consumer holding the v1.8.0 caller bytes takes the current caller'
 else bad "v1.8.0 caller re-adoption (rc=$RC)" "$OUT"; fi
 # A shipped caller on the earlier secret names needs no new declaration.
-git -C "$SKILL_DIR" show f24599cab98369094567af9dd1668706a348507c:refresh/kendex-refresh.yml >"$TMP/legacy-caller"
+git -C "$REFRESH_DIR" show f24599cab98369094567af9dd1668706a348507c:refresh/kendex-refresh.yml >"$TMP/legacy-caller"
 ship_caller_template "$TMP/legacy-caller"
 
 # The environment holds one complete fixed pair. Callers forward same-name
 # pairs only; legacy aliases and name inputs remain accepted for shipped callers.
-git -C "$SKILL_DIR" show 950254e9f:refresh/kendex-refresh.yml >"$TMP/compatibility-caller"
+git -C "$REFRESH_DIR" show 950254e9f:refresh/kendex-refresh.yml >"$TMP/compatibility-caller"
 ship_caller_template "$TMP/compatibility-caller"
 while IFS='|' read -r rule mutation pattern selected_environment expected_names; do
   sandbox
@@ -504,7 +504,7 @@ fixtures=Path(sys.argv[1]); environment=sys.argv[2]; names=sys.argv[3].split() o
 FIXED_ENVIRONMENT
   if [[ "$mutation" = case-sensitive-* ]]; then
     owner="$DIR/refresh/lib/caller.py"
-    [ "$mutation" != case-sensitive-api ] || owner="$DIR/.agents/skills/review-gate/scripts/lib/environment.py"
+    [ "$mutation" != case-sensitive-api ] || owner="$DIR/refresh/lib/environment.py"
     python3 - "$owner" "$pattern" <<'CASE_CONTROL'
 from pathlib import Path
 import sys
@@ -572,7 +572,7 @@ MISSING_FIXED_SECRET
       if adoption_preserved "refresh-error=environment value=$selected_environment cause=secrets"; then
         ok 'mixed credentials refuse before adoption'
       else bad 'mixed credentials refusal' "$OUT"; fi
-      file_edit "$DIR" .agents/skills/review-gate/scripts/lib/environment.py 1 '^        if not any\(not environment_secrets' \
+      file_edit "$DIR" refresh/lib/environment.py 1 '^        if not any\(not environment_secrets' \
         's/^        if not any/        if False and not any/'
       run_refresh_command "$DIR" "$DIR/$ADOPT"
       if [ "$RC" -eq 0 ] && ! adoption_preserved "refresh-error=environment value=$selected_environment cause=secrets"; then
@@ -666,7 +666,7 @@ MAPPING_ROWS
 # The landing pair's names are fixed, so a copy adopted before the template
 # forwarded it gains the pair and keeps its own environment. The control
 # keeps the copy's block as it was.
-git -C "$SKILL_DIR" show 63447477594a3097e1f383e84f2e22b2e66b6acc:refresh/kendex-refresh.yml >"$TMP/unlanded-caller"
+git -C "$REFRESH_DIR" show 63447477594a3097e1f383e84f2e22b2e66b6acc:refresh/kendex-refresh.yml >"$TMP/unlanded-caller"
 ship_caller_template "$TMP/unlanded-caller"
 ship_caller_template "$CALLER"
 for mutation in none kept-block; do
@@ -718,10 +718,10 @@ filename='repository-secrets.json' if scope=='repository' else 'organization-act
 OUTSIDE_SECRETS
   case "$mutation" in
     judgment)
-      file_edit "$DIR" .agents/skills/review-gate/scripts/lib/environment.py 1 '^    for row in scopes:' \
+      file_edit "$DIR" refresh/lib/environment.py 1 '^    for row in scopes:' \
         's/for row in scopes:/for row in []: # for row in scopes:/' ;;
     refusal)
-      file_edit "$DIR" .agents/skills/review-gate/scripts/lib/environment.py 1 '^        if placement\["cause"\]:' \
+      file_edit "$DIR" refresh/lib/environment.py 1 '^        if placement\["cause"\]:' \
         's/if placement\["cause"\]:/if False and placement["cause"]:/' ;;
     none) ;;
   esac

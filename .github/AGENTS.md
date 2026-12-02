@@ -13,7 +13,7 @@ This repository's own continuous integration and the instruction files its revie
   - Keep caller content out of reusable `catalog-check.yml`.
   - `skill-tests.yml` runs every suite [`../skills/AGENTS.md`](../skills/AGENTS.md) names, plus `refresh/`, `tools/` and `hooks/`.
 - Read [CI and merge rail](../docs/architecture/merge-rail.md) before changing job selection, triggers or aggregation.
-- `ci-job-set --event-parity` requires equal pull-request and merge-group selections for the same paths, since local validation (`tools/guard --full`) reads the pull-request one.
+- `ci-job-set --event-parity` requires equal pull-request and merge-group selections from identical inputs. Local validation (`tools/guard --full`) uses the ordinary selection. The merge-group workflow also supplies the trusted skill Markdown render proof.
 - On a merge group, `CI` holds every selected lane, plus Preflight and Markdown.
 - Preflight, Markdown, doc-limits, the secrets scan, the bot-instructions check and `changelog-entries --base`, the package version rule included, run in the merge group.
   - The diff checks among them, Preflight, Markdown, the secrets scan and `changelog-entries`, judge the range from the group's base.
@@ -33,7 +33,7 @@ This repository's own continuous integration and the instruction files its revie
   - The organization ruleset pins it from this repository.
   - Consumers copy and render none of it.
   - Its adoption contract is review-gate's references/adoption.md § Central Copilot request workflow.
-  - Its suite is [`../skills/review-gate/tests/request-copilot-review.test.sh`](../skills/review-gate/tests/request-copilot-review.test.sh).
+  - Its suite is [`../skills/github/tests/request-copilot-review.test.sh`](../skills/github/tests/request-copilot-review.test.sh).
 - `lock-record.yml` runs [`../tools/lock-record`](../tools/lock-record) on every push to `main` with a kendex built from that tree.
   - The script re-records `.kendex-lock.json` where a merge moved it and lands the record.
   - Where the merge queue holds no entry and GitHub takes the push, the landing app's token pushes the record to `main` as one `[skip ci]` commit.

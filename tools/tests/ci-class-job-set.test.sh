@@ -438,7 +438,7 @@ skills/github/tests/pr-view.test.sh||checkout|macos
 skills/jarvis/tests/task.test.sh||checkout
 refresh/tests/refresh-consumer.test.sh||checkout
 skills/harness-ci/tests/change-class.test.sh||checkout
-skills/review-gate/tests/check.test.sh||none
+skills/github-repository-settings/tests/settings-parsing.test.sh||checkout
 skills/commit-guards/tests/check.test.sh||none
 skills/linear/tests/check.test.sh||none
 skills/bot-instructions/tests/check.test.sh||none

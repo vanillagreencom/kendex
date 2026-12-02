@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The shared sandbox releases the previous case before it creates another.
+# Inputs: skills/github-repository-settings/tests/lib/workflow-edit.sh.
 set -euo pipefail
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SKILL_DIR="$(cd "$TEST_DIR/.." && pwd)"
+REFRESH_DIR="$(cd "$TEST_DIR/.." && pwd)"
 TMP_ROOT="$(mktemp -d)" || { echo 'sandbox-test: scratch=mktemp-failed' >&2; exit 1; }
 [[ -d $TMP_ROOT && ! -L $TMP_ROOT ]] || { echo "sandbox-test: scratch=not-a-directory value=[$TMP_ROOT]" >&2; exit 1; }
 TMP_ROOT="$(cd -- "$TMP_ROOT" && pwd -P)" || { echo 'sandbox-test: scratch=resolve-failed' >&2; exit 1; }
@@ -10,7 +11,7 @@ trap 'rm -rf -- "${TMP_ROOT:?}"' EXIT
 TMP="$TMP_ROOT/live"
 mkdir -p "$TMP"
 . "$TEST_DIR/lib/sandbox.sh"
-. "$TEST_DIR/lib/workflow-edit.sh"
+. "$SKILLS_DIR/github-repository-settings/tests/lib/workflow-edit.sh"
 
 one_case() {
   sandbox

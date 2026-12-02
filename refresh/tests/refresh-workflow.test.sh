@@ -3,7 +3,6 @@
 set -euo pipefail
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REFRESH_DIR="$(cd "$TEST_DIR/.." && pwd)"
-SKILL_DIR="$REFRESH_DIR/../skills/review-gate"
 TMP="$(mktemp -d)"
 trap 'rm -rf -- "${TMP:?}"' EXIT
 . "$TEST_DIR/lib/sandbox.sh"

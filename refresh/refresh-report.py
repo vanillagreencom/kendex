@@ -36,8 +36,8 @@ no issue and no evidence comment. The note
 upstream-unfiled record, including paths outside the inventory.
 Log lines go to stderr.
 
---settings [CONSUMER_ROOT] matches committed [env] `KEY = "value"` settings
-against the rendered review-gate retired-settings.json where installed: a key
+--settings matches committed [env] `KEY = "value"` settings
+against the release checkout's retired-settings.json: a key
 listed under keys, named with the key that replaces it where successors maps
 it, or a value listed under values for its key, a shipped default since
 replaced. Those rows and the notes array, the change-class lines
@@ -61,7 +61,6 @@ from urllib.parse import urlencode
 
 UPSTREAM = "vanillagreencom/kendex"
 CATALOG_URL = "https://github.com/vanillagreencom/kendex.git"
-RETIRED_LIST = PurePosixPath("review-gate/retired-settings.json")
 KENDEX_REPO = re.compile(
     r"(?:(?:https?://|ssh://git@)(?:www\.)?github\.com/|git@github\.com:)?"
     rf"{re.escape(UPSTREAM)}(?:\.git)?/*", re.IGNORECASE | re.ASCII,
@@ -77,29 +76,7 @@ RATE_LIMIT = re.compile(r"HTTP 429\b|rate limit", re.IGNORECASE)
 INDEX_LAG = timedelta(hours=1)
 
 
-def retired_list_path(root):
-    release = Path(__file__).parent.parent / "skills" / RETIRED_LIST
-    if root is None:
-        return release
-    project = Path(root).resolve()
-    # The inventory names emitted files. A pin predating the list emits no entry.
-    try:
-        inventory = json.loads((project / ".kendex-generated.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return release
-    if not isinstance(inventory, list):
-        raise ValueError("generated inventory is not an array")
-    for entry in inventory:
-        path = PurePosixPath(entry["path"] if isinstance(entry, dict) else entry)
-        if path.parts[-3:] == ("skills", *RETIRED_LIST.parts):
-            rendered = project / path
-            if project not in rendered.resolve().parents:
-                raise ValueError(f"rendered retired settings list is outside the project: {path}")
-            return rendered
-    return release
-
-
-def settings_report(root=None):
+def settings_report():
     entries = json.load(sys.stdin)
 
     def code(entry):
@@ -108,7 +85,7 @@ def settings_report(root=None):
         return f"<code>{text}</code>"
 
     sections = []
-    retired = json.loads(retired_list_path(root).read_text(encoding="utf-8"))
+    retired = json.loads(Path(__file__).with_name("retired-settings.json").read_text(encoding="utf-8"))
     committed = entries.get("committed", {})
     successors = retired.get("successors", {})
     stale = [f"- {code(key)}: retired; no package reads it."

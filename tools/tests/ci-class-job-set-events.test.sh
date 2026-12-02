@@ -888,7 +888,7 @@ done <<ROWS
 .kendex-lock.json||rest|false
 crates/core/src/lib.rs|rest|node|true
 pi-extensions/pi-agents-tmux/index.ts|node|linear|false
-$UNREAD_DOC|review-gate||false
+$UNREAD_DOC|refresh||false
 ROWS
 saved_after="$PUSH_AFTER"
 PUSH_AFTER=0000000000000000000000000000000000000000

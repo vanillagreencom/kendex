@@ -2,10 +2,9 @@
 # Settings resolution for doc-limits. Sourced (not executed) by
 # scripts/doc-limits.
 #
-# VENDORED from skills/review-gate/scripts/lib/settings.sh (rg_setting),
-# renamed sr_setting: skills are standalone-installable, so a consumer that
-# installs only doc-limits has no review-gate tree to source from. Keep
-# the logic in sync with the original; behavioral fixes belong there first.
+# VENDORED from skills/github-repository-settings/scripts/lib/settings.sh (rg_setting),
+# renamed sr_setting so doc-limits can load settings when installed on its
+# own. Apply behavioral fixes to the github-repository-settings parser first.
 #
 # Resolution order for every key read through sr_setting (the DOC_LIMITS_*
 # family):

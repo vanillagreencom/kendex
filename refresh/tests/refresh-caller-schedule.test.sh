@@ -5,12 +5,12 @@
 # GitHub Actions reads these declarations; this suite checks their source shape.
 set -euo pipefail
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
+REPO_ROOT="$(cd "$TEST_DIR/../.." && pwd)"
 TMP_ROOT="$(mktemp -d)" || { echo 'refresh-workflow: scratch=mktemp-failed' >&2; exit 1; }
 [[ -d $TMP_ROOT && ! -L $TMP_ROOT ]] || { echo "refresh-workflow: scratch=not-a-directory value=[$TMP_ROOT]" >&2; exit 1; }
 TMP_ROOT="$(cd -- "$TMP_ROOT" && pwd -P)" || { echo 'refresh-workflow: scratch=resolve-failed' >&2; exit 1; }
 trap 'rm -rf -- "${TMP_ROOT:?}"' EXIT
-. "$TEST_DIR/../../harness-ci/tests/lib/workflow.sh"
+. "$REPO_ROOT/skills/harness-ci/tests/lib/workflow.sh"
 
 CALLER="$REPO_ROOT/refresh/kendex-refresh.yml"
 

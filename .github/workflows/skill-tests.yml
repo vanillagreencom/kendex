@@ -663,7 +663,7 @@ jobs:
         # SHARDS spells it, and runs where the classifier published nothing:
         # a failed changes job, a night and a manual dispatch. The job stands
         # down where the list is empty, so no empty matrix expands.
-        shard: &skill-suite-shards ${{ fromJSON(needs.changes.result == 'success' && needs.changes.outputs.shards || '["review-gate", "refresh", "orch-state", "orch-rest", "guards-scans", "guards-commit", "guards-commit-tail", "guards-hooks", "guards-hooks-tail", "guards-tools", "guards-tools-tail", "linear", "linear-controls", "worktree", "worktree-restack", "rest", "jarvis", "slack", "mailbox", "node", "pi-claude-bridge"]') }}
+        shard: &skill-suite-shards ${{ fromJSON(needs.changes.result == 'success' && needs.changes.outputs.shards || '["refresh", "orch-state", "orch-rest", "guards-scans", "guards-commit", "guards-commit-tail", "guards-hooks", "guards-hooks-tail", "guards-tools", "guards-tools-tail", "linear", "linear-controls", "worktree", "worktree-restack", "rest", "jarvis", "slack", "mailbox", "node", "pi-claude-bridge"]') }}
         os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     # REVISIT(D038): Backstop a wedged setup, test runner or cleanup.
@@ -991,24 +991,6 @@ jobs:
           done
           echo "AGENT_RUNTIME_CACHE=$cache" >>"$GITHUB_ENV"
 
-      # ---- shard: review-gate — the heavyweight review-gate suites alone ----
-      - name: review-gate suites
-        if: matrix.shard == 'review-gate'
-        run: |
-          set -u
-          fail=0
-          review=()
-          kept="$(tools/ci-job-set --suite-list skills/review-gate/tests/*.test.sh)"
-          for t in $kept; do
-            base="${t##*/}"
-            review+=("=${base%.sh}")
-          done
-          [ "${#review[@]}" -gt 0 ] || exit 0
-          bash skills/orch/tests/run-all.sh --battery skills/review-gate/tests "${review[@]}" || fail=1
-          exit "$fail"
-
-      # Run 38141581913 spent 287s in review-gate then 365s in refresh on
-      # macOS. The package seam removes that serial sum from either job.
       - name: refresh suites
         if: matrix.shard == 'refresh'
         run: |
@@ -1653,7 +1635,6 @@ jobs:
             x="${x%%/*}"
             needle=""
             case "$x" in
-              review-gate) needle="skills/$x/tests/*.test.sh" ;;
               github | slack | mailbox | orch) needle="--battery skills/$x/tests" ;;
               jarvis) [ -n "${RUN_ALL_NATIVE_CONTRACTS:-}" ] || needle="skills/$x/tests/*.sh" ;;
               commit-guards | linear | bot-instructions | preflight | worktree)
@@ -2264,7 +2245,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [review-gate, refresh, orch-state, orch-rest, guards-scans, guards-commit, guards-commit-tail, guards-hooks, guards-hooks-tail, guards-tools, guards-tools-tail, linear, linear-controls, worktree, worktree-restack, rest, jarvis, slack, mailbox, node, pi-claude-bridge]
+        shard: [refresh, orch-state, orch-rest, guards-scans, guards-commit, guards-commit-tail, guards-hooks, guards-hooks-tail, guards-tools, guards-tools-tail, linear, linear-controls, worktree, worktree-restack, rest, jarvis, slack, mailbox, node, pi-claude-bridge]
         os: [macos-latest]
         # The native eligibility owner declares unsupported and empty shards,
         # and those whose families another macOS job retains. The partition
@@ -2305,7 +2286,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.changes.result != 'success' && '["review-gate", "refresh", "orch-state", "orch-rest", "guards-commit", "guards-hooks", "guards-hooks-tail", "guards-tools", "linear", "worktree", "rest", "slack", "mailbox"]' || needs.changes.outputs.queue_macos_shards) }}
+        shard: ${{ fromJSON(needs.changes.result != 'success' && '["refresh", "orch-state", "orch-rest", "guards-commit", "guards-hooks", "guards-hooks-tail", "guards-tools", "linear", "worktree", "rest", "slack", "mailbox"]' || needs.changes.outputs.queue_macos_shards) }}
         os: [macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: *skill-suite-hang-minutes

@@ -5,7 +5,6 @@
 set -euo pipefail
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REFRESH_DIR="$(cd "$TEST_DIR/.." && pwd)"
-SKILL_DIR="$REFRESH_DIR/../skills/review-gate"
 TMP="$(mktemp -d)"
 trap 'rm -rf -- "${TMP:?}"' EXIT
 . "$TEST_DIR/lib/sandbox.sh"
@@ -24,9 +23,9 @@ real_cli = sys.argv[3]
 reporter = skill / 'refresh-report.py'
 astra = 'SECOND_OPINION_CODEX_CMD = "codex exec -m gpt-6-astra"'
 fable = 'AGENT_RUNTIME_CONTROLLER_PREFERENCE = "claude:Fable:high"'
-def settings_run(entries):
+def settings_run(entries, cwd=None):
  return subprocess.run(['python3', str(reporter), '--settings'], input=json.dumps(entries),
-                       text=True, capture_output=True, env={'PATH':'/usr/bin:/bin'})
+                       cwd=cwd, text=True, capture_output=True, env={'PATH':'/usr/bin:/bin'})
 def settings(models):
  result = settings_run(dict(deprecated_models=models))
  assert result.returncode == 0, result.stderr
@@ -49,19 +48,46 @@ consumer_rows = [
  ({'PR_REVIEW_GATE': '<b>`x`</b>'}, ['queue-only: path=a <b> `x` y'],
   [gate, '- <code>queue-only: path=a &lt;b&gt; &#96;x&#96; y</code>']),
 ]
-def consumer(committed, notes):
+def consumer(committed, notes, cwd=None):
  entries = dict(committed=committed)
  if notes is not None: entries['notes'] = notes
- result = settings_run(entries)
+ result = settings_run(entries, cwd)
  assert result.returncode == 0, result.stderr
  rows = re.findall(r'^- <code>.*?</code>', result.stdout, re.M)
  assert (result.stdout == '') == (rows == []) and result.stdout.count('## Consumer settings\n') == (rows != []), result.stdout
  return rows
 for committed, notes, rows in consumer_rows:
  assert consumer(committed, notes) == rows, (committed, notes)
+
+# A consumer pinned before the platform key retirement can still track the
+# installed list and its inventory row. Read the bytes that catalog shipped.
+pinned = root / 'pinned-consumer'
+pinned.mkdir()
+history = ['git', '-C', str(skill.parent), 'show']
+old_revision = '70f49dc2d^'
+old_inventory = json.loads(subprocess.check_output(history + [old_revision + ':.kendex-generated.json']))
+old_path, = [path for path in old_inventory if Path(path).name == 'retired-settings.json']
+old_list = subprocess.check_output(history + [old_revision + ':' + old_path])
+installed_list = pinned / old_path
+installed_list.parent.mkdir(parents=True)
+installed_list.write_bytes(old_list)
+(pinned / '.kendex-generated.json').write_text(json.dumps([old_path]))
+git = ['git', '-C', str(pinned), '-c', 'maintenance.auto=false', '-c', 'gc.auto=0']
+subprocess.run(git + ['init', '-q'], check=True)
+subprocess.run(git + ['add', '-A'], check=True)
+subprocess.run(git + ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+                      'commit', '-q', '--no-gpg-sign', '-m', 'installed catalog list'], check=True)
+retired_key = 'REVIEW_GATE_STANDARD_CHECKS_BYPASS'
+assert retired_key not in json.loads(old_list)['keys']
+committed = dict([(retired_key, 'app:fixture')])
+expected = '- <code>{}</code>'.format(retired_key)
+assert consumer(committed, None, pinned) == [expected], (
+    'release list must report the key missing from the pinned consumer list'
+)
+
 # A renamed retired key's row names the key that replaces it; a retired key
 # with no successor keeps the plain row. Only a retired key has a successor.
-retired_list = json.loads((skill.parent / 'skills/review-gate/retired-settings.json').read_text())
+retired_list = json.loads((skill / 'retired-settings.json').read_text())
 assert set(retired_list['successors']) <= set(retired_list['keys']), set(retired_list['successors']) - set(retired_list['keys'])
 plain = '- <code>ORCH_REPORT_COLUMNS</code>: retired; no package reads it.'
 renamed = '- <code>ORCH_LANE_MAX_PCT</code>: retired; no package reads it. Set <code>AGENT_RUNTIME_ACCOUNT_MAX_PCT</code> instead.'

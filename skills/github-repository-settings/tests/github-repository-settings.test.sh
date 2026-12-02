@@ -2,7 +2,6 @@
 # bash-runtime: 3.2
 # Inputs: skills/github-repository-settings/SKILL.md, skills/github-repository-settings/scripts/,
 # skills/github-repository-settings/schemas/renders.md, tools/ci-job-set,
-# skills/review-gate/scripts/lib/settings.sh, skills/review-gate/scripts/lib/diagnostics.sh,
 # skills/review-gate/SKILL.md, skills/review-gate/scripts/validate-standard.sh,
 # skills/bot-instructions/SKILL.md, skills/bot-instructions/scripts/,
 # skills/bot-instructions/schemas/.
@@ -314,7 +313,7 @@ def settings(root):
     assert result.returncode == 2 and "setting=GITHUB_STANDARD_BOT_REVIEW\n" in result.stderr, result
     (root / "kendex.settings.toml").write_text('[env]\nGITHUB_STANDARD_BOT_REVIEW = true\n')
     assert invoke(root, "render").returncode == 2
-    for failure in ("syntax", "unreadable", "bot-instructions", "review-gate"):
+    for failure in ("syntax", "unreadable", "bot-instructions", "settings-library"):
         broken = fixture(f"settings-{failure}")
         if failure == "syntax":
             (broken / "kendex.settings.toml").write_text('[env]\nOTHER = true\n')
@@ -323,7 +322,7 @@ def settings(root):
         elif failure == "bot-instructions":
             (broken / "catalog/github-repository-settings/scripts/bot-instructions").unlink()
         else:
-            (broken / "catalog/review-gate/scripts/lib/settings.sh").unlink()
+            (broken / "catalog/github-repository-settings/scripts/lib/settings.sh").unlink()
         subprocess.run(["git", "-C", str(broken), "add", "-A"], env=environment, check=True)
         for args in ((), ("--staged",)):
             before = snapshot(broken)
@@ -447,7 +446,7 @@ def region_bounds(root):
     # Core supplies a snapshot outside the repository; neither settings nor
     # a worktree arming record licenses this read-only byte-range operation.
     (root / ".git/kendex/armed/github-repository-settings/-record").unlink()
-    (root / "catalog/review-gate/scripts/lib/settings.sh").unlink()
+    (root / "catalog/github-repository-settings/scripts/lib/settings.sh").unlink()
     prefix = b"# Prefix\n\n## Code Review Rules\n"
     body = "\nReview café.\n\n".encode()
     suffix = b"## Personal\n\nKeep this.\n"
@@ -758,11 +757,9 @@ def renderer_parity():
         "scripts/lib/run.py": "raises OutputModeRequired for a configured repository with no mode",
         "scripts/lib/repo_toml.py": "its trust note names the merged package's checker route",
     }
-    merged_only = {"scripts/lib/standard.sh": "the settings standard's shell library, no renderer part"}
-
     def renderer_files(package):
         names = {"scripts/bot-instructions"}
-        names.update(str(path.relative_to(package)) for path in (package / "scripts/lib").iterdir()
+        names.update(str(path.relative_to(package)) for path in (package / "scripts/lib").glob("*.py")
                      if path.is_file())
         return names
 
@@ -792,7 +789,7 @@ def renderer_parity():
         return "".join(rows)
 
     names, legacy_names = renderer_files(merged), renderer_files(legacy)
-    assert names - set(merged_only) == legacy_names, names ^ legacy_names
+    assert names == legacy_names, names ^ legacy_names
     shared = legacy_names - set(deltas)
     assert set(deltas) <= legacy_names, set(deltas) - legacy_names
     assert {"scripts/bot-instructions", "scripts/lib/render.py", "scripts/lib/spec.py"} <= shared
@@ -903,9 +900,6 @@ if binary is not None:
          ("review-gate/scripts/validate-standard.sh",
           'cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."',
           'cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."'), "standard-report-load"),
-        ("linked-report", "review-gate",
-         ("github-repository-settings/scripts/validate-standard.sh",
-          'cd -- "$SCRIPT_DIR/../.."', 'cd -P -- "$SCRIPT_DIR/../.."'), "diagnostics-load"),
     ):
         report_dependency(binary, name, copied)
         completed += 1
@@ -916,6 +910,9 @@ if binary is not None:
             print(f"control rejected: {name}")
         else:
             raise AssertionError(f"control survived: {name} {unresolved}")
+    report_dependency(binary, "linked-report", "review-gate")
+    completed += 1
+    print("pass: linked report loads its own libraries")
     core_recovery(binary, "core-recovery")
     completed += 1
     print("pass: core recovery preserves the armed predecessor")

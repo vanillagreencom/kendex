@@ -2,9 +2,10 @@
 # Settings resolution for the commit-guards check family. Sourced (not
 # executed) by every scripts/* check.
 #
-# Standalone by design: a consumer that installs only commit-guards has no
-# review-gate tree to source its settings loader from. This copy's one
-# divergence is the index-scoped resolution the hook lanes need.
+# The canonical parser lives in skills/github-repository-settings/scripts/lib/settings.sh.
+# Vendoring it lets commit-guards run when installed on its own. Hook lanes
+# read tracked settings from the Git index to check each commit against its
+# staged policy.
 #
 # Resolution order for every key read through gg_setting (the COMMIT_GUARDS_*
 # family):

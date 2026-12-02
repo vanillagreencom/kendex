@@ -19,7 +19,7 @@ kendex's `.github/workflows/skill-tests.yml` runs the suites a change selects, i
 
 - Run one suite locally with `bash skills/harness-ci/tests/queue-only.test.sh`.
 - Every suite but `aggregate-needs` and `install-latest` sources change-scope's `tests/lib/sandbox.sh`, which lays out both packages.
-- `install-latest` sources review-gate's `tests/lib/sandbox.sh` and `tests/lib/workflow-edit.sh`.
+- `install-latest` sources `refresh/tests/lib/sandbox.sh` and `skills/github-repository-settings/tests/lib/workflow-edit.sh`.
 - The classifier's own suites, the real-kendex rows among them, are change-scope's. [Its DEVELOPMENT.md](../change-scope/DEVELOPMENT.md) names them.
 - change-scope's `absence` suite holds the refusal at startup when change-scope is absent beside this package.
 - `lane-reach.test.sh` exercises the action and CLI together with real Cargo and Vitest graphs, a sourced shell helper and an installed package inventory. It needs Python with PyYAML, Cargo and a Vitest-compatible Node installation.

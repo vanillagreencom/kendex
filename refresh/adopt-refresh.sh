@@ -24,7 +24,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(sys.argv[1]).parent / "skills/review-gate/scripts/lib"))
+sys.path.insert(0, str(Path(sys.argv[1]) / "lib"))
 from environment import gh_api
 try:
     print(gh_api("repos/{owner}/{repo}", "--jq", ".full_name"), end="")
@@ -52,7 +52,6 @@ templates = Path(sys.argv[1])
 scratch = Path(sys.argv[2])
 sys.path.insert(0, str(Path(sys.argv[3]) / "lib"))
 from caller import InvalidCaller, configuration, configured, normalized
-sys.path.insert(0, str(Path(sys.argv[3]).parent / "skills/review-gate/scripts/lib"))
 from environment import validate_environment
 refresh = root / ".github/workflows/kendex-refresh.yml"
 if refresh.is_symlink():
