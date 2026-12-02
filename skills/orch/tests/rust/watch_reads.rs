@@ -2121,7 +2121,8 @@ fn a_verifying_item_no_live_lane_carries_reads_its_landing() {
 /// `close-owned-resources` request, its line prints and the record reads
 /// done; one whose item is Done with an open box stays open; a canceled one
 /// closes; a refused close prints its line and is held under its key. A
-/// reading lane stays out of the tracker batch so the other items can close.
+/// reading lane stays out of the tracker batch so the other items can close,
+/// and so does a record keyed outside the tracker's forms, named once a pass.
 #[test]
 fn a_terminal_item_with_no_recorded_close_gets_one_close_request() {
     let lane = |item: &str| {
@@ -2138,7 +2139,8 @@ fn a_terminal_item_with_no_recorded_close_gets_one_close_request() {
         &json!({"issue_id": "oversee", "triaged": [], "launch_queue": [], "fleet_log": [],
         "lanes": [lane("KEN-1"), lane("KEN-2"), lane("KEN-3"), lane("KEN-4"), lane("KEN-5"),
             reading_lane("verify-KEN-1-box-1"),
-            reading_lane("verify-gh-e4f602fb1d01f06eb268feb7e179579ccbdac5ec-1-box-1")]}),
+            reading_lane("verify-gh-e4f602fb1d01f06eb268feb7e179579ccbdac5ec-1-box-1"),
+            reading_lane("X-1-review")]}),
     );
     world.linear("statuses list", statuses());
     world.linear("issues list", json!({"body": []}));
@@ -2179,6 +2181,19 @@ fn a_terminal_item_with_no_recorded_close_gets_one_close_request() {
         vec!["EVENT lane-closed KEN-1", "EVENT lane-closed KEN-3"],
         "Done with every box checked and Canceled close; an open box and a started item stay"
     );
+    assert_eq!(
+        world
+            .linear_calls()
+            .iter()
+            .find(|c| c.starts_with("issues bulk-get"))
+            .map(String::as_str),
+        Some("issues bulk-get KEN-1 KEN-2 KEN-3 KEN-4 KEN-5 --format=raw"),
+        "the record the tracker refuses stays out of the batch"
+    );
+    assert_eq!(
+        first.failed.as_deref(),
+        Some("lane-close-failed item=X-1-review cause=key-not-issue")
+    );
     let status = |fleet: &Value, item: &str| {
         fleet["lanes"]
             .as_array()
@@ -2194,6 +2209,7 @@ fn a_terminal_item_with_no_recorded_close_gets_one_close_request() {
     assert_eq!(status(&fleet, "KEN-2"), "stopped");
     assert_eq!(status(&fleet, "KEN-4"), "stopped");
     assert_eq!(status(&fleet, "KEN-5"), "stopped");
+    assert_eq!(status(&fleet, "X-1-review"), "stopped");
     assert!(
         world
             .linear_calls()

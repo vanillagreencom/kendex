@@ -754,6 +754,32 @@ pub(crate) fn tracker_of<'a>(tracker: Option<&'a str>, item: &str) -> &'a str {
     }
 }
 
+/// Whether `key` is a Linear issue identifier, `TEAM-123`: the form the
+/// linear package's `linear_issue_refs` (`skills/linear/scripts/lib/common.sh`)
+/// holds an identifier to, `\A[A-Za-z0-9]+-[0-9]+\z`.
+fn linear_identifier(key: &str) -> bool {
+    key.split_once('-').is_some_and(|(team, number)| {
+        !team.is_empty()
+            && team.bytes().all(|b| b.is_ascii_alphanumeric())
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Whether `issues bulk-get` reads `key`: an identifier or an issue UUID,
+/// `linear_issue_refs`' `refs` form. It refuses the whole batch on any other
+/// key (`Not an issue identifier (TEAM-123) or UUID`).
+fn bulk_readable(key: &str) -> bool {
+    let uuid = || {
+        let groups: Vec<&str> = key.split('-').collect();
+        groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+            && groups
+                .iter()
+                .all(|g| g.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    };
+    linear_identifier(key) || uuid()
+}
+
 /// The items a parked or stopped lane delivers that its terminal close
 /// reads from the tracker: its own and each joined to it, `linear` ones.
 fn terminal_items(lane: &Lane) -> impl Iterator<Item = &str> {
@@ -1181,6 +1207,9 @@ struct TrackerRead {
     /// The tracker's terminal state of each linear-tracked lane item.
     terminal: BTreeMap<String, TerminalState>,
     supersessions: BTreeMap<String, ReplayEligibility>,
+    /// The linear-tracked lane items left out of the terminal read because
+    /// the tracker refuses their key: no verdict, so no close.
+    unread: Vec<String>,
 }
 
 fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
@@ -1279,6 +1308,15 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
             Err(cause) => failed.push(format!("lane-close-failed item={item} cause={cause}")),
         }
     }
+    // A record keyed outside the tracker's forms is left out of its batch,
+    // which it would refuse whole, and named the same way.
+    if let Some(read) = &tracker {
+        failed.extend(
+            read.unread
+                .iter()
+                .map(|item| format!("lane-close-failed item={item} cause=key-not-issue")),
+        );
+    }
     // The closes, last: every parked or stopped lane whose item the tracker
     // shows ended, with no refused close recorded under the same key.
     let supersessions = tracker.as_ref().map(|read| &read.supersessions);
@@ -1358,7 +1396,7 @@ fn read_tracker(
     // The lane items' terminal states, one batch (`close-lane`'s
     // `terminal-state`), for every parked or stopped lane's linear-tracked
     // items, its own and those joined to it.
-    let lane_items: Vec<&str> = fleet
+    let (lane_items, unread): (Vec<&str>, Vec<&str>) = fleet
         .lanes
         .iter()
         .filter(|_| inventory.is_some())
@@ -1366,7 +1404,7 @@ fn read_tracker(
         .flat_map(terminal_items)
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .collect();
+        .partition(|item| bulk_readable(item));
     let mut terminal = BTreeMap::new();
     let mut supersessions = BTreeMap::new();
     if !lane_items.is_empty() {
@@ -1448,6 +1486,7 @@ fn read_tracker(
         triage,
         terminal,
         supersessions,
+        unread: unread.into_iter().map(str::to_owned).collect(),
     })))
 }
 
@@ -2184,6 +2223,31 @@ pub fn row_kinds() -> [&'static str; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keys `issues bulk-get` reads, as the linear package's
+    /// `linear_issue_refs refs` answered each one when run.
+    #[test]
+    fn the_terminal_batch_takes_the_keys_the_tracker_reads() {
+        for (key, read) in [
+            ("KEN-1", true),
+            ("A1-0", true),
+            ("ken-12", true),
+            ("939b478f-071c-42eb-8dc3-1f9a80f4cc84", true),
+            ("HT-2649-review", false),
+            ("X-1-review", false),
+            ("KEN-T", false),
+            ("KEN-", false),
+            ("-1", false),
+            ("KEN-1x", false),
+            ("KEN-1\n", false),
+            ("verify-KEN-1-box-1", false),
+            ("939B478F-071C-42EB-8DC3-1F9A80F4CC84", false),
+            ("939b478f071c42eb8dc31f9a80f4cc84", false),
+            ("", false),
+        ] {
+            assert_eq!(bulk_readable(key), read, "{key:?}");
+        }
+    }
 
     /// The receipt's shape: a future or elapsed status
     /// needs its epoch and the matching ISO reset, the others `unavailable`
