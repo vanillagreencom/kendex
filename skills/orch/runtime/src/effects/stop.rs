@@ -25,7 +25,9 @@ use serde_json::{Value, json};
 
 use super::close::{FailedLaunchClose, StopRead, read_stop};
 use super::grants;
-use super::lane_operation::{BranchKept, KeptBranch, LaneOperation, Unread, WorktreeRelease};
+use super::lane_operation::{
+    BranchKept, CloseStep, HostCloseDispatch, KeptBranch, LaneOperation, Unread, WorktreeRelease,
+};
 use super::{Run, Target, fleet, lane_for_intent, launch_intent_of, pane_harness, read_intent};
 use crate::error::Result;
 use crate::settings::Settings;
@@ -66,7 +68,7 @@ pub(super) fn stop_effect(
     let intent = read_intent(run.engine.path, intent_id)?;
     let members = LaneMembers::of(run.engine.path, &intent)?;
     if let Some(target) = members.close.as_ref().and_then(CloseGround::done_sandbox) {
-        let mut reads = run.close_reads.clone();
+        let mut reads = run.close_reads.for_lane(&lane);
         if let Some(sandbox) = done_sandbox {
             reads.sandbox = Some(Ok(Some(sandbox)));
         }
@@ -103,6 +105,7 @@ pub(super) fn stop_effect(
     if operation.lane_moved(&lane) {
         return moved_lane(run, operation, close.overseer, close.observed(json!({})));
     }
+    operation.seed_close_reads(run.close_reads.for_lane(&lane));
     if let Err(cause) = operation.restore_mail_power(&lane)? {
         return Ok(close.hold(operation, json!({"mail_power_restore": cause})));
     }
@@ -127,7 +130,7 @@ pub(super) fn stop_effect(
             let provider = provider_stops(close.ground, &lane);
             let stop = if provider { "provider" } else { "window-only" };
             let mut observation = json!({"identity": "none", "stop": stop});
-            if provider && let Err((cause, fields)) = close.guard_hosted(run, &operation) {
+            if provider && let Err((cause, fields)) = close.guard_hosted(run, &mut operation) {
                 return Ok(close.refuse_or_hold(operation, cause, fields));
             }
             if provider_reads_gone(close.ground, &lane)
@@ -160,9 +163,11 @@ pub(super) fn stop_effect(
         // pane it ran in may hold another process now: the pane route reads
         // and stops what stands there by its own identity.
         ProcessRead::Gone => {
+            local_writer_ended(&mut operation, &lane);
             return close.by_pane(operation, None, json!({"identity": "gone"}));
         }
         ProcessRead::Stale { other } => {
+            local_writer_ended(&mut operation, &lane);
             return close.by_pane(
                 operation,
                 Some(&identity),
@@ -217,23 +222,38 @@ pub(super) fn stop_effect(
     }
 }
 
-fn note_mail_unread(observation: &mut Value, unread: &Unread) {
-    observation["mail"] = json!("unread");
-    observation["cause"] = json!(unread.to_string());
+/// A local guard protects the harness that can answer its pending ask.
+fn local_writer_ended(operation: &mut LaneOperation, lane: &Lane) {
+    if lane.host.is_none() {
+        operation.close_step_answered(CloseStep::Ask);
+    }
 }
 
-fn note_mail_guard_refusal(observation: &mut Value, unread: &Unread) {
-    note_mail_unread(observation, unread);
+fn note_mail_unread(operation: &mut LaneOperation, observation: &mut Value, unread: &Unread) {
+    operation.close_step_failed(
+        CloseStep::Mail,
+        observation,
+        json!({"mail": "unread", "cause": unread.to_string()}),
+    );
+}
+
+fn note_mail_guard_refusal(
+    operation: &mut LaneOperation,
+    observation: &mut Value,
+    unread: &Unread,
+) {
+    let mut fields = json!({"mail": "unread", "cause": unread.to_string()});
     match unread {
         Unread::Busy { step } => {
-            observation["mail_guard_refusal"] = json!(hosted::BUSY);
-            observation["mail_step"] = json!(step);
+            fields["mail_guard_refusal"] = json!(hosted::BUSY);
+            fields["mail_step"] = json!(step);
         }
         Unread::Failed { cause } | Unread::Stopped { cause, .. } | Unread::Gone { cause } => {
-            observation["mail_guard_refusal"] = json!("mail-read-failed");
-            observation["mail_detail"] = json!(cause);
+            fields["mail_guard_refusal"] = json!("mail-read-failed");
+            fields["mail_detail"] = json!(cause);
         }
     }
+    operation.close_step_failed(CloseStep::Ask, observation, fields);
 }
 
 fn restore_power(
@@ -250,7 +270,17 @@ fn restore_power(
     }
 }
 
-fn hosted_absent(lane: &Lane, observation: &mut Value) {
+fn hosted_absent(operation: &mut LaneOperation, lane: &Lane, observation: &mut Value) {
+    for step in [
+        CloseStep::Ask,
+        CloseStep::Mail,
+        CloseStep::Stop,
+        CloseStep::Ownership,
+        CloseStep::Preserve,
+        CloseStep::ProviderClose,
+    ] {
+        operation.close_step_answered(step);
+    }
     observation["host_close"] = json!(format!("closed=absent item={}", lane.item));
 }
 
@@ -266,50 +296,77 @@ fn hosted_teardown(
 ) -> Result<bool> {
     let proof = match &asked {
         FailedLaunchClose::Absent => {
-            hosted_absent(lane, observation);
+            hosted_absent(operation, lane, observation);
             operation.set_mail_power(None)?;
             return Ok(true);
         }
-        FailedLaunchClose::Unstarted(proof) => Some(proof),
+        FailedLaunchClose::Unstarted(proof) => {
+            operation.close_step_answered(CloseStep::Mail);
+            operation.close_step_answered(CloseStep::Stop);
+            Some(proof)
+        }
         FailedLaunchClose::Ordinary(root) => {
             if lane.close_mail() == CloseMail::Read {
                 match operation.last_mail(lane, root.as_deref())? {
-                    Ok(Some(mail)) => observation["mail"] = json!(mail),
-                    Ok(None) => {}
+                    Ok(mail) => {
+                        operation.close_step_answered(CloseStep::Mail);
+                        if let Some(mail) = mail {
+                            observation["mail"] = json!(mail);
+                        }
+                    }
                     Err(Unread::Gone { .. }) => {
-                        hosted_absent(lane, observation);
+                        hosted_absent(operation, lane, observation);
                         operation.set_mail_power(None)?;
                         return Ok(true);
                     }
                     Err(unread) => {
-                        note_mail_unread(observation, &unread);
+                        note_mail_unread(operation, observation, &unread);
                         return Ok(false);
                     }
                 }
+            } else {
+                operation.close_step_answered(CloseStep::Mail);
             }
             None
         }
     };
     match operation.host_close(lane, merged, landed, proof)? {
-        Ok(HostClosed::Closed { line }) => {
+        HostCloseDispatch::PreserveBlocked(cause) => {
+            operation.close_step_failed(
+                CloseStep::Preserve,
+                observation,
+                json!({"host_close": "failed", "cause": cause}),
+            );
+            Ok(false)
+        }
+        HostCloseDispatch::Provider(Ok(HostClosed::Closed { line })) => {
+            operation.close_step_answered(CloseStep::ProviderClose);
             observation["host_close"] = json!(line);
             operation.set_mail_power(None)?;
             Ok(true)
         }
-        Ok(HostClosed::Refused { path, cause }) => {
-            observation["host_close"] = json!("refused");
-            observation["path"] = json!(path);
-            observation["cause"] = json!(cause);
+        HostCloseDispatch::Provider(Ok(HostClosed::Refused { path, cause })) => {
+            operation.close_step_failed(
+                CloseStep::ProviderClose,
+                observation,
+                json!({"host_close": "refused", "path": path, "cause": cause}),
+            );
             Ok(false)
         }
-        Err(Asked::Failed(cause)) => {
-            observation["host_close"] = json!("failed");
-            observation["cause"] = json!(cause);
+        HostCloseDispatch::Provider(Err(Asked::Failed(cause))) => {
+            operation.close_step_failed(
+                CloseStep::ProviderClose,
+                observation,
+                json!({"host_close": "failed", "cause": cause}),
+            );
             Ok(false)
         }
-        Err(Asked::Unknown(cause)) => {
-            observation["host_close"] = json!("unanswered");
-            observation["cause"] = json!(cause);
+        HostCloseDispatch::Provider(Err(Asked::Unknown(cause))) => {
+            operation.close_step_failed(
+                CloseStep::ProviderClose,
+                observation,
+                json!({"host_close": "unanswered", "cause": cause}),
+            );
             Ok(false)
         }
     }
@@ -327,7 +384,7 @@ fn reconcile_done(
     listings: Option<&mut HostListings>,
     observed: &mut Option<hosted::ListedSandbox>,
 ) -> Result<EffectOutcome> {
-    let operation = LaneOperation::open_close(run, intent, lane)?;
+    let mut operation = LaneOperation::open_close(run, intent, lane)?;
     if !target.matches(lane) {
         return Ok(operation.refuse("lane-moved", json!({"item": lane.item})));
     }
@@ -341,11 +398,12 @@ fn reconcile_done(
         fresh = read();
         &fresh
     };
-    match listing
+    let listed = listing
         .as_ref()
         .map_err(Clone::clone)
-        .and_then(|listing| hosted::lane_sandbox(listing, lane))
-    {
+        .and_then(|listing| hosted::lane_sandbox(listing, lane));
+    operation.observe_list(&listed);
+    match listed {
         Ok(None) => settle_absent(operation, lane),
         Ok(Some(sandbox)) => {
             *observed = Some(sandbox);
@@ -354,16 +412,13 @@ fn reconcile_done(
                 json!({"close_out": "owed"}),
             )))
         }
-        Err(cause) => Ok(operation.hold(reconcile_observation(
-            &lane.item,
-            json!({"host_list_read": cause}),
-        ))),
+        Err(_) => Ok(operation.hold(reconcile_observation(&lane.item, json!({})))),
     }
 }
 
 fn settle_absent(mut operation: LaneOperation, lane: &Lane) -> Result<EffectOutcome> {
     let mut observation = json!({"item": lane.item});
-    hosted_absent(lane, &mut observation);
+    hosted_absent(&mut operation, lane, &mut observation);
     operation.set_mail_power(None)?;
     Ok(operation.settle(Word::Confirmed, observation))
 }
@@ -385,15 +440,21 @@ fn done_close(
     match operation.sandbox(lane) {
         Ok(None) => return settle_absent(operation, lane),
         Ok(Some(_)) => {}
-        Err(cause) => return Ok(operation.hold(json!({"host_list_read": cause}))),
+        Err(_) => return Ok(operation.hold(json!({}))),
     }
     if let Err(cause) = operation.restore_mail_power(lane)? {
         return Ok(operation.hold(json!({"mail_power_restore": cause})));
     }
+    let mut observation = json!({"item": item});
     let caps = match operation.host_capabilities(lane) {
         Ok(caps) => caps,
         Err(cause) => {
-            return Ok(operation.hold(json!({"host_close": "capabilities-unread", "cause": cause})));
+            operation.close_step_failed(
+                CloseStep::Ownership,
+                &mut observation,
+                json!({"host_close": "capabilities-unread", "cause": cause}),
+            );
+            return Ok(operation.hold(observation));
         }
     };
     let scripts = crate::watch::overseer::scripts_dir(&run.settings.roots.project);
@@ -422,25 +483,30 @@ fn done_close(
                 ));
             }
             Err(cause) => {
-                return Ok(
-                    operation.hold(json!({"host_close": "ownership-unread", "cause": cause}))
+                operation.close_step_failed(
+                    CloseStep::Ownership,
+                    &mut observation,
+                    json!({"host_close": "ownership-unread", "cause": cause}),
                 );
+                return Ok(operation.hold(observation));
             }
         }
     } else {
         FailedLaunchClose::Ordinary(None)
     };
-    let mut observation = json!({"item": item});
+    operation.close_step_answered(CloseStep::Ownership);
     if matches!(asked, FailedLaunchClose::Ordinary(_)) {
         match operation.sandbox(lane) {
             Ok(None) => return settle_absent(operation, lane),
-            Ok(Some(sandbox)) if sandbox.state == "stopped" => {}
+            Ok(Some(sandbox)) if sandbox.state == "stopped" => {
+                operation.close_step_answered(CloseStep::Stop)
+            }
             Ok(Some(_)) => {
                 if !done_writer_ended(&mut operation, lane, caps, &mut observation)? {
                     return Ok(operation.hold(observation));
                 }
             }
-            Err(cause) => return Ok(operation.hold(json!({"host_list_read": cause}))),
+            Err(_) => return Ok(operation.hold(observation)),
         }
     }
     match hosted_teardown(&mut operation, lane, asked, &mut observation, false, false) {
@@ -461,28 +527,46 @@ fn done_writer_ended(
     observation: &mut Value,
 ) -> Result<bool> {
     let Some(harness) = lane.harness.as_deref().and_then(Harness::parse) else {
-        observation["cause"] = json!("harness-unrecorded");
+        operation.close_step_failed(
+            CloseStep::Stop,
+            observation,
+            json!({"cause": "harness-unrecorded"}),
+        );
         return Ok(false);
     };
     if caps.status != hosted::Status::Verb {
-        observation["cause"] = json!("host-status-unsupported");
+        operation.close_step_failed(
+            CloseStep::Stop,
+            observation,
+            json!({"cause": "host-status-unsupported"}),
+        );
         return Ok(false);
     }
     match operation.host_status(lane, harness.name()) {
-        Ok(hosted::HostStatus::Exited) => Ok(true),
+        Ok(hosted::HostStatus::Exited) => {
+            operation.close_step_answered(CloseStep::Stop);
+            Ok(true)
+        }
         Ok(hosted::HostStatus::Running) => {
             if !matches!(
                 caps.stop,
                 Some(hosted::StopKind::Verb | hosted::StopKind::Window)
             ) {
-                observation["cause"] = json!("host-stop-unsupported");
+                operation.close_step_failed(
+                    CloseStep::Stop,
+                    observation,
+                    json!({"cause": "host-stop-unsupported"}),
+                );
                 return Ok(false);
             }
             stop_host_harness(operation, lane, harness.name(), true, observation)
         }
         Err(cause) => {
-            observation["host_stop"] = json!("harness-unreadable");
-            observation["cause"] = json!(cause);
+            operation.close_step_failed(
+                CloseStep::Stop,
+                observation,
+                json!({"host_stop": "harness-unreadable", "cause": cause}),
+            );
             Ok(false)
         }
     }
@@ -662,11 +746,14 @@ impl Close<'_> {
     fn guard_hosted(
         &self,
         run: &Run,
-        operation: &LaneOperation,
+        operation: &mut LaneOperation,
     ) -> std::result::Result<(), (&'static str, Value)> {
         let state = self.hosted_state(run);
         match &state {
-            LaneState::Exited | LaneState::Gone => return Ok(()),
+            LaneState::Exited | LaneState::Gone => {
+                operation.close_step_answered(CloseStep::Ask);
+                return Ok(());
+            }
             // A walled harness takes no turn either, as `guard_live` reads it.
             LaneState::Idle { .. } | LaneState::Walled { .. } => {}
             LaneState::Working
@@ -727,12 +814,26 @@ impl Close<'_> {
 
     /// The live harness's mailbox holds no unanswered ask; the `Err` is the
     /// refusal's cause and fields.
-    fn no_ask(&self, operation: &LaneOperation) -> std::result::Result<(), (&'static str, Value)> {
-        match operation.unanswered_ask(self.lane) {
-            Ok(None) => Ok(()),
-            Ok(Some(ask)) => Err(("ask-unanswered", json!({"ask": ask}))),
-            Err(cause) => Err(("ask-check-failed", json!({"detail": cause}))),
-        }
+    fn no_ask(
+        &self,
+        operation: &mut LaneOperation,
+    ) -> std::result::Result<(), (&'static str, Value)> {
+        let (cause, fields) = match operation.unanswered_ask(self.lane) {
+            Ok(None) => {
+                operation.close_step_answered(CloseStep::Ask);
+                return Ok(());
+            }
+            Ok(Some(ask)) => (
+                "ask-unanswered",
+                json!({"ask": ask, "cause": "ask-unanswered"}),
+            ),
+            Err(detail) => (
+                "ask-check-failed",
+                json!({"detail": detail, "cause": "ask-check-failed"}),
+            ),
+        };
+        operation.record_close_failure(CloseStep::Ask, fields.clone());
+        Err((cause, fields))
     }
 
     /// Stop the lane's detached wake turn and every other process the set
@@ -860,7 +961,7 @@ impl Close<'_> {
             let mut asked = match operation.failed_launch_close(self.lane) {
                 Ok(asked) => asked,
                 Err(unread) => {
-                    note_mail_guard_refusal(observation, &unread);
+                    note_mail_guard_refusal(operation, observation, &unread);
                     return Ok(false);
                 }
             };
@@ -868,18 +969,21 @@ impl Close<'_> {
                 match operation.close_ask(self.lane, root.as_deref())? {
                     Ok(None) => {}
                     Ok(Some(ask)) => {
-                        observation["mail_guard_refusal"] = json!("ask-unanswered");
-                        observation["cause"] = json!("ask-unanswered");
-                        observation["ask"] = json!(ask);
+                        operation.close_step_failed(
+                            CloseStep::Ask,
+                            observation,
+                            json!({"mail_guard_refusal": "ask-unanswered", "cause": "ask-unanswered", "ask": ask}),
+                        );
                         return Ok(false);
                     }
                     Err(Unread::Gone { .. }) => asked = FailedLaunchClose::Absent,
                     Err(unread) => {
-                        note_mail_guard_refusal(observation, &unread);
+                        note_mail_guard_refusal(operation, observation, &unread);
                         return Ok(false);
                     }
                 }
             }
+            operation.close_step_answered(CloseStep::Ask);
             Some(asked)
         } else {
             None
@@ -930,7 +1034,7 @@ impl Close<'_> {
             None => match operation.failed_launch_close(self.lane) {
                 Ok(asked) => asked,
                 Err(unread) => {
-                    note_mail_unread(observation, &unread);
+                    note_mail_unread(operation, observation, &unread);
                     return Ok(false);
                 }
             },
@@ -992,6 +1096,7 @@ impl Close<'_> {
             // No addressable pane stands: the wake and validation runs are
             // what remains to end.
             None => {
+                local_writer_ended(&mut operation, self.lane);
                 observation["observed"] = json!("unrecorded");
                 count(&mut operation, &mut observation)?;
                 if self.wake_held(&mut operation, &mut observation)? {
@@ -1000,6 +1105,7 @@ impl Close<'_> {
                 return self.finish(operation, observation);
             }
             Some(Observed::Gone { cause }) => {
+                local_writer_ended(&mut operation, self.lane);
                 observation["observed"] = json!("gone");
                 observation["cause"] = json!(cause);
                 count(&mut operation, &mut observation)?;
@@ -1021,6 +1127,7 @@ impl Close<'_> {
             Reading::Live(pid) => pid,
             // The pane went between the two reads.
             Reading::Gone => {
+                local_writer_ended(&mut operation, self.lane);
                 observation["observed"] = json!("gone");
                 count(&mut operation, &mut observation)?;
                 if self.wake_held(&mut operation, &mut observation)? {
@@ -1047,16 +1154,17 @@ impl Close<'_> {
                 if self.no_landing() {
                     return Ok(self.refuse_or_hold(operation, "identity-unrecorded", observation));
                 }
-                match operation.unanswered_ask(self.lane) {
-                    Ok(None) => {}
-                    Ok(Some(ask)) => {
-                        observation["ask"] = json!(ask);
-                        return Ok(self.refuse_or_hold(operation, "ask-unanswered", observation));
-                    }
-                    Err(cause) => {
-                        observation["detail"] = json!(cause);
-                        return Ok(self.refuse_or_hold(operation, "ask-check-failed", observation));
-                    }
+                if let Err((cause, fields)) = self.no_ask(&mut operation) {
+                    observation
+                        .as_object_mut()
+                        .expect("close observation is an object")
+                        .extend(
+                            fields
+                                .as_object()
+                                .expect("ask failure fields are an object")
+                                .clone(),
+                        );
+                    return Ok(self.refuse_or_hold(operation, cause, observation));
                 }
                 if self.harness() == Some(Harness::Copilot) {
                     operation.engine().copilot_exit(&pane)?;
@@ -1092,6 +1200,7 @@ impl Close<'_> {
             | ProcessReading::HarnessUp
             | ProcessReading::ForegroundShell { .. }
             | ProcessReading::ForegroundOther { .. } => {
+                local_writer_ended(&mut operation, self.lane);
                 if self.wake_held(&mut operation, &mut observation)? {
                     return Ok(self.hold(operation, observation));
                 }
@@ -1249,6 +1358,7 @@ fn stop_host_harness(
     let processes = match read_stop(answer, require_stop) {
         StopRead::Stopped(processes) => processes,
         StopRead::Skipped(cause) => {
+            operation.close_step_answered(CloseStep::Stop);
             observation["host_stop"] = json!(format!(
                 "stop-skipped item={} harness={harness} cause={cause}",
                 lane.item
@@ -1256,27 +1366,30 @@ fn stop_host_harness(
             return Ok(true);
         }
         StopRead::Refused(key, fields) => {
-            observation["host_stop"] = json!(key);
+            let mut refusal = json!({"host_stop": key});
             for (name, value) in fields {
-                observation[name] = json!(value);
+                refusal[name] = json!(value);
             }
+            operation.close_step_failed(CloseStep::Stop, observation, refusal);
             return Ok(false);
         }
     };
     match operation.host_exited(lane, harness)? {
         Ok(true) => {
+            operation.close_step_answered(CloseStep::Stop);
             observation["host_stop"] = json!(format!("stopped processes={processes}"));
             Ok(true)
         }
         Ok(false) => {
-            observation["host_stop"] = json!("exit-timeout");
-            observation["processes"] = json!(processes);
-            observation["cause"] = json!("exit-timeout");
+            operation.close_step_failed(CloseStep::Stop, observation, json!({"host_stop": "exit-timeout", "processes": processes, "cause": "exit-timeout"}));
             Ok(false)
         }
         Err(cause) => {
-            observation["host_stop"] = json!("pane-read-failed");
-            observation["cause"] = json!(cause);
+            operation.close_step_failed(
+                CloseStep::Stop,
+                observation,
+                json!({"host_stop": "pane-read-failed", "cause": cause}),
+            );
             Ok(false)
         }
     }
@@ -1341,7 +1454,10 @@ pub(super) fn reconcile_close(
     let pane = |operation: &mut LaneOperation, observation: &mut Value| -> Result<bool> {
         let (word, cause, judged) = match operation.engine().observe_target_pane(overseer)? {
             None => ("unrecorded", None, true),
-            Some(Observed::Gone { cause }) => ("gone", Some(cause), true),
+            Some(Observed::Gone { cause }) => {
+                local_writer_ended(operation, &lane);
+                ("gone", Some(cause), true)
+            }
             Some(Observed::Present(_)) => ("present", None, false),
             Some(Observed::Unobservable { cause }) => ("unobservable", Some(cause), false),
         };
@@ -1420,6 +1536,7 @@ pub(super) fn reconcile_close(
             // The recorded process ended: confirmed gone when the pid holds
             // nothing, a reused pid when it holds another process.
             ProcessRead::Gone => {
+                local_writer_ended(&mut operation, &lane);
                 let mut observation = json!({"identity": "gone"});
                 if pane(&mut operation, &mut observation)? {
                     settled(operation, observation)
@@ -1428,6 +1545,7 @@ pub(super) fn reconcile_close(
                 }
             }
             ProcessRead::Stale { other } => {
+                local_writer_ended(&mut operation, &lane);
                 let mut observation = json!({
                     "identity": "stale",
                     "observed_start": other.start,
