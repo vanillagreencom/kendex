@@ -3105,6 +3105,7 @@ mod prune {
             fs::write(main.join(".gitignore"), "/target\n").unwrap();
             git(&main, &["add", "-A"]);
             git(&main, &["commit", "-qm", "base"]);
+            support::github_skill_under(&main);
             git(
                 &main,
                 &[
@@ -3332,13 +3333,14 @@ mod prune {
 
     #[test]
     fn the_prune_runs_under_the_owner_its_branch_names() {
-        for (key, branch, setup) in [
-            ("pr-5", "ken-1", ""),
-            ("KEN-1", "topic", ""),
-            ("local-1-1-1", "ken-1", "merge"),
-            ("local-1-1-1", "ken-1", "apply"),
+        for (key, branch, owner, setup) in [
+            ("pr-5", "ken-1", "KEN-1", ""),
+            ("pr-5", "ISSUE-1", "issue-1", ""),
+            ("KEN-1", "topic", "KEN-1", ""),
+            ("local-1-1-1", "ken-1", "KEN-1", "merge"),
+            ("local-1-1-1", "ken-1", "KEN-1", "apply"),
         ] {
-            let lane = Lane::new(key, branch, Some("KEN-1"));
+            let lane = Lane::new(key, branch, Some(owner));
             if !setup.is_empty() {
                 commit(&lane.main, "f", "main\n", "main");
                 commit(&lane.wt, "f", "topic\n", "topic");

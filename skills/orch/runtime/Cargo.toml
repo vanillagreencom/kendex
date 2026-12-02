@@ -34,7 +34,7 @@ clap = { version = "4.6", features = ["derive"] }
 # The reset a usage-limit banner names, resolved in the zone it names or the
 # runner's own, with the fall-back hour's two instants.
 jiff = "0.2"
-# The tracker's issue pattern a branch is matched against, GH_ISSUE_PATTERN.
+# Watch process claims and turn-end transcript parsing.
 regex = "1"
 
 [dev-dependencies]

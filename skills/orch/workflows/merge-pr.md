@@ -68,19 +68,37 @@ With no such finding, verify:
 
 ## 3. Check Merge Readiness
 
-**Per-PR state.** Run this block once for each PR in scope, never once per run. Read the PR's issue, then its branch:
+**Per-PR state.** Run this block for each PR in scope.
+
+In a lane, bind `[LANE_ITEM]` and `[LANE_WORKTREE]` from the caller's `[ISSUE_ID]` and `[WORKTREE_PATH]` when entering from [start-worktree.md § 5.5](start-worktree.md#55-merge). On a direct invocation, take the item from the status file name in the lane brief ([Lane Output](../references/skill-rules.md#lane-output)) and the worktree from `git-context repo-root .` in the lane's starting checkout.
+
+Read `[LANE_BRANCH]` in a lane. An empty result or a failed read stops the lane's merge. Outside a lane, use an empty `[LANE_BRANCH]`.
 
 ```bash
-.agents/skills/github/scripts/github.sh pr-issue [PR_NUMBER] --format=text
+.agents/skills/orch/scripts/git-context branch "[LANE_WORKTREE]"
 ```
+
+Read the PR branch and its relation to the lane from the same GitHub response:
 
 ```bash
-env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json headRefName --jq .headRefName
+PR_HEAD=$(env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json headRefName,isCrossRepository) &&
+  jq -er --arg lane_branch "[LANE_BRANCH]" '
+    if (.headRefName | type) != "string" or .headRefName == "" or (.isCrossRepository | type) != "boolean" then
+      error("pull request head branch or repository unavailable")
+    else
+      [.headRefName, (if .headRefName == $lane_branch and .isCrossRepository == false then "own" else "foreign" end)] | @tsv
+    end
+  ' <<<"$PR_HEAD"
 ```
 
-- `[ISSUE]` is the extracted issue in its tracker's key form ([SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution)). `pr-issue` prints every key in upper case, so an extracted `ISSUE-[N]` is the GitHub item `issue-[N]`.
-- `[STATE_KEY]` is that `[ISSUE]`. With no issue, it is `pr-[PR_NUMBER]`.
+- Bind the tab-separated fields as `[PR_BRANCH]` and `[PR_OWNERSHIP]`. If the read fails, report the cause and stop.
+- For `own`, bind `[ISSUE]` and `[STATE_KEY]` to `[LANE_ITEM]` before any state writes. A confined lane can write only its own item folder.
+- For `foreign`, read `[ISSUE]` with `pr-issue` and use the returned tracker key as `[STATE_KEY]`. With an empty result, use `pr-[PR_NUMBER]`. A failed command stops this pass.
 - § 4 reuses this `[ISSUE]` and `[PR_BRANCH]`.
+
+```bash
+env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh pr-issue [PR_NUMBER] --format=text
+```
 
 Read whether the item has state:
 
@@ -178,7 +196,7 @@ Where `CHECK.transient` is `true`, route each issue by its prefix before any use
 `CHECK.state` routes first:
 
 - `MERGED`: set `[ALREADY_MERGED]=true`. Run § 4 without § 4.1, then § 5 step 1, which goes straight to step 2.
-- `CLOSED` records `pr-closed-unmerged`.
+- `CLOSED` takes [§ 7 Closed pull request](#closed-pull-request).
 
 `can_merge` routes next:
 
@@ -735,15 +753,11 @@ Legend: ✅ merged  ⏭️ skipped (user)  ❌ skipped (error)
 Read when a merge call or a queue wait finds this PR closed without a merge. [merge-attempt.md](../references/merge-attempt.md) and [merge-contracts.md § Queue wait](../references/merge-contracts.md#queue-wait) route each such result here.
 
 1. Unarm the PR by [Stop routes](../references/merge-contracts.md#stop-routes).
-2. Outside a lane, or where the PR is not the lane's own item, record the stop `pr-closed-unmerged`, gate `merge`, by Stop routes. Report the verdict and end.
-3. In a lane, bind the lane's item as `[LANE_ITEM]` and its own worktree as `[LANE_WORKTREE]`:
-   - From [start-worktree.md § 5.5](start-worktree.md#55-merge), take the caller's `[ISSUE_ID]` and `[WORKTREE_PATH]`.
-   - On a direct invocation, take the item from the lane status file name in the lane brief ([Lane Output](../references/skill-rules.md#lane-output)). Take the worktree from `.agents/skills/orch/scripts/git-context repo-root .`, run from the lane's starting checkout, even where § 4 bound no `[WORKTREE_PATH]`.
-   - Where `[LANE_ITEM]` is not `[STATE_KEY]`, take step 2.
-4. Push the branch before retirement, and only then record the stop. The first command is [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement):
+2. Use `[PR_OWNERSHIP]` from § 3. If the merge entered after § 3, perform its branch and ownership reads here. For `foreign`, record the stop `pr-closed-unmerged`, gate `merge`, by Stop routes. Report the verdict and end.
+3. For `own`, use `[LANE_ITEM]` as `[STATE_KEY]` for the stop and read `[ITEM_DIR]` for that key by § 3. Push the lane's branch before recording the stop, by [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement):
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-push","mode":"branch","preserve":true,"worktree":"[LANE_WORKTREE]"}' && .agents/skills/orch/scripts/orch-runtime state post-pr-stop record --item [STATE_KEY] --name pr-closed-unmerged --gate merge --remaining "[REMAINING]" --comment-file [ITEM_DIR]/post-pr-stop-[STATE_KEY].md
+   .agents/skills/orch/scripts/orch-runtime op --item [LANE_ITEM] --request-json '{"op":"record-push","mode":"branch","preserve":true,"worktree":"[LANE_WORKTREE]"}' && .agents/skills/orch/scripts/orch-runtime state post-pr-stop record --item [LANE_ITEM] --name pr-closed-unmerged --gate merge --remaining "[REMAINING]" --comment-file "[ITEM_DIR]/post-pr-stop-[LANE_ITEM].md"
    ```
 
    - On success, post the comment by Stop routes, report `pr-closed-unmerged` and end with the lane's final return.

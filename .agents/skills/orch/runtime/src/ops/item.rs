@@ -1824,7 +1824,6 @@ const PRUNE_TAG: &str = "prune";
 const PRUNE_READ: Duration = Duration::from_secs(120);
 const CLEANUP_BOUND: Duration = Duration::from_secs(30 * 60);
 const DEFAULT_MARK: u64 = 75;
-const DEFAULT_ISSUE_PATTERN: &str = "([A-Z]+-[0-9]+|issue-[0-9]+)";
 
 fn prune_refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
     agent_runtime::Error::refused(key, fields).into()
@@ -1916,7 +1915,11 @@ fn lane_worktree(
 /// worktree's branch names (a paused rebase detaches HEAD, and its
 /// `head-name` keeps the branch), in the tracker's canonical case; `key`
 /// where the branch names none.
-fn lease_owner(tree: &Path, key: &str) -> std::result::Result<String, String> {
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the prune's issue-key read through the GitHub skill's branch extractor"
+)]
+fn lease_owner(project: &Path, tree: &Path, key: &str) -> std::result::Result<String, String> {
     let mut branch =
         String::from_utf8_lossy(&prune_git(tree, "branch", &["branch", "--show-current"])?)
             .trim_end()
@@ -1938,25 +1941,22 @@ fn lease_owner(tree: &Path, key: &str) -> std::result::Result<String, String> {
             }
         }
     }
-    let pattern = std::env::var("GH_ISSUE_PATTERN")
-        .ok()
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| DEFAULT_ISSUE_PATTERN.to_owned());
-    let pattern = regex::RegexBuilder::new(&pattern)
-        .case_insensitive(true)
-        .build()
-        .map_err(|e| format!("pattern {e}"))?;
-    Ok(match pattern.find(&branch) {
-        Some(m) => {
-            let lower = m.as_str().to_lowercase();
-            if lower.starts_with("issue-") {
-                lower
-            } else {
-                m.as_str().to_uppercase()
-            }
-        }
-        None => key.to_owned(),
-    })
+    let extractor = project.join(".agents/skills/github/scripts/commands/pr-issue.sh");
+    let out = host::run_tagged(
+        PRUNE_TAG,
+        "pr-issue",
+        &extractor,
+        "issue-from-branch",
+        &["--branch-name", &branch],
+        PRUNE_READ,
+    )
+    .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(host::stderr_text(&out).trim_end().to_owned());
+    }
+    let owner = host::stdout_text(&out);
+    let owner = owner.trim_end_matches('\n');
+    Ok(if owner.is_empty() { key } else { owner }.to_owned())
 }
 
 /// The use percent `df -P` reports for the volume holding `probe`.
@@ -2140,7 +2140,7 @@ pub fn prune_round(
     };
     answer.worktree = tree.display().to_string();
     let key = state::item_of(path).unwrap_or_default();
-    let owner = lease_owner(&tree, key).map_err(|cause| {
+    let owner = lease_owner(&settings.roots.project, &tree, key).map_err(|cause| {
         prune_refused(
             "owner",
             &[("worktree", &answer.worktree), ("cause", &cause)],

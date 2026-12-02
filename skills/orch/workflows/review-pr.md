@@ -14,7 +14,11 @@ When start-worktree.md § 2.1 opened the pull request early, this review starts 
 
 **Worktree resolution.**
 
-- With a PR number, `.agents/skills/github/scripts/github.sh pr-issue [PR_NUMBER] --format=text` prints `ISSUE`. Apply [Worktree Scope](../SKILL.md#workflow-execution), and ask before `worktree create [ISSUE] --pr [PR_NUMBER]`.
+- With a PR number, use the tracker key from this command as `ISSUE`. Apply [Worktree Scope](../SKILL.md#workflow-execution), and ask before `worktree create [ISSUE] --pr [PR_NUMBER]`.
+
+  ```bash
+  .agents/skills/github/scripts/github.sh pr-issue [PR_NUMBER] --format=text
+  ```
 - With no argument, `WT_PATH` is `git-context repo-root .`.
 - Fill `Worktree:` from `git -C "[DIR]" rev-parse --show-toplevel`, where `[DIR]` is the checkout `WT_PATH` resolves from.
 

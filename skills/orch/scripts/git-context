@@ -14,7 +14,7 @@ git_context_message() {
       ;;
     issue-uncanonical)
       printf 'git-context: issue-uncanonical id=%s\n' "$issue_arg"
-      printf '%s\n' "Error: '$issue_arg' matches no case of pattern '$pattern'"
+      printf '%s\n' "Error: '$issue_arg' does not match the issue pattern"
       ;;
     timestamp-format)
       printf 'git-context: timestamp-format format=%s\n' "$format"
@@ -35,17 +35,13 @@ worktree_arg() {
     printf '%s' "${1:-.}"
 }
 
-# The tracker's canonical spelling of an id: `issue-N` lower case for a GitHub
-# item, upper case for every other tracker's. The one owner of that rule, so no
-# caller spells a canonical id a second way.
-canonical_issue_id() { # ID
-    local id="$1" lower
-    # tr, not the case-conversion expansions: macOS Bash 3.2 lacks them.
-    lower="$(printf '%s' "$id" | tr '[:upper:]' '[:lower:]')" || return 1
-    case "$lower" in
-        issue-*) printf '%s\n' "$lower" ;;
-        *) printf '%s' "$id" | tr '[:lower:]' '[:upper:]' || return 1; printf '\n' ;;
-    esac
+issue_key() {
+    local command="${BASH_SOURCE[0]%/*}/../../github/scripts/commands/pr-issue.sh"
+    if [[ ! -x "$command" ]]; then
+        printf 'git-context: dependency-absent skill=github path=%s\n' "$command" >&2
+        return 2
+    fi
+    "$command" "$@"
 }
 
 case "$cmd" in
@@ -59,7 +55,6 @@ case "$cmd" in
         ;;
     issue-from-branch)
         worktree="$(worktree_arg "$@")"
-        pattern="${2:-${GH_ISSUE_PATTERN:-([A-Z]+-[0-9]+|issue-[0-9]+)}}"
         branch="$(git -C "$worktree" branch --show-current)"
         if [[ -z "$branch" ]]; then
             # A paused rebase detaches HEAD, and no porcelain then names the branch: status --porcelain=v2
@@ -72,9 +67,9 @@ case "$cmd" in
                 break
             done
         fi
-        shopt -s nocasematch
-        if [[ "$branch" =~ $pattern ]]; then
-            canonical_issue_id "${BASH_REMATCH[0]}"
+        id="$(issue_key --branch-name "$branch" "${2:-}")" || exit 2
+        if [[ -n "$id" ]]; then
+            printf '%s\n' "$id"
         else
             git_context_message issue-unmatched "$@" >&2
             exit 1
@@ -82,10 +77,9 @@ case "$cmd" in
         ;;
     issue-canonical)
         issue_arg="${1:-}"
-        pattern="${2:-${GH_ISSUE_PATTERN:-([A-Z]+-[0-9]+|issue-[0-9]+)}}"
-        shopt -s nocasematch
-        if [[ -n "$issue_arg" && "$issue_arg" =~ ^$pattern$ ]]; then
-            canonical_issue_id "$issue_arg"
+        id="$(issue_key --canonical-id "$issue_arg" "${2:-}")" || exit 2
+        if [[ -n "$id" ]]; then
+            printf '%s\n' "$id"
         else
             git_context_message issue-uncanonical "$@" >&2
             exit 1
