@@ -78,6 +78,14 @@ A running lane that asks for a path outside its admitted set meets the same judg
 
 Narrowing is available to a bounded mailbox lane running the `small` or `standard` workflow on the tmux surface, including hosted tmux. The overseer and lane use the narrowing-capable runtime and dev instructions.
 
+On a heartbeat, the watch narrows a running lane before it checks the launch queue. The lane's confirmed branch push must report a clean worktree at the published commit. Its current head must still match that commit, and no newer or active dev round can hold the set. The watch compares the published head with the matching open pull request's base or the push's recorded base. It keeps the changed files under the hold, paths admitted since that push began, and any attributed paths of joined items. A folder holds only its changed files once it is past that push. When this evidence is incomplete, the watch keeps the standing hold. The watch logs each change as `launch-hold-narrowed` and checks waiters in the existing queue order.
+
+### Edits after publication
+
+After a push to the lane branch, ask the overseer to admit every path the next edit needs through the widening route above. Include paths from the opening brief. Wait for the answer and bound the edit to the requested paths. If the edit needs another path, ask again before changing it. Apply this step to direct edits and to delegated rounds.
+
+### Manual release
+
 1. The lane confirms by [mailbox notice](skill-rules.md#lane-mail) which paths its branch, worktree and PR have left unchanged and which no active dev round can edit. It lists the repository-relative names without trailing slashes and leaves them alone while the overseer considers the release. A release covers paths beneath each name, even if the name does not exist yet.
 2. After the confirmation, the overseer writes `{"item": "[ITEM_KEY]", "remove_paths": ["[PATH]"]}` with the confirmed names and runs the same `admit` command. It writes the narrowed set under the launch lock. The reply's `result.admitted_paths` is the complete set, or its `refusal.key` names the refusal. Additions take a separate request.
 3. The overseer [sends the lane](oversee-lanes.md#talking-to-a-lane) `Admitted paths: [SET]` using the entire committed JSON object, or sends the refusal to keep the current set. A lane that needs a released path again takes the widening route and its overlap check.

@@ -355,6 +355,37 @@ fn head(worktree: &Path) -> Result<String> {
     })
 }
 
+/// Bind the lane's clean-worktree report to the ref and commit the push
+/// actually sent. An unread proof leaves the successful push recorded.
+fn clean_hold_base(project: &Path, worktree: &Path, send: &SendIdentity) -> Option<String> {
+    let base = crate::repo::publication_base(project, worktree).ok()?;
+    let base = git(
+        worktree,
+        "publication-base",
+        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+    )
+    .ok()?;
+    if git(worktree, "publication-ref", &["symbolic-ref", "HEAD"]).ok()? != send.reference
+        || head(worktree).ok()? != send.head
+        || !git(
+            worktree,
+            "publication-status",
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+            ],
+        )
+        .ok()?
+        .is_empty()
+        || head(worktree).ok()? != send.head
+    {
+        return None;
+    }
+    Some(base)
+}
+
 /// The worktree the request names, resolved: a directory git reads as a
 /// checkout, and its own git directory.
 fn resolve(worktree: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -2503,6 +2534,20 @@ fn run_resolved(
             if let Some(reports) = consume(path, &item, &map, PUSHED, locking, None, &mut || {})? {
                 reply.reconciled.extend(reports);
             }
+        }
+        if push.status == PushStatus::Confirmed
+            && matches!(
+                r,
+                RecordPush::Branch {
+                    preserve: false,
+                    ..
+                } | RecordPush::Checkpoint { round: None, .. }
+            )
+            && let Some(send) = send
+            && let Some(base) = clean_hold_base(&at_worktree.roots.project, &worktree, send)
+        {
+            attempt["clean_worktree"] = json!(true);
+            attempt["hold_base"] = json!(base);
         }
         mark_attempt(
             store_path,

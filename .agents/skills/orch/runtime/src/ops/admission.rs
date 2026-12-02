@@ -75,7 +75,7 @@
 use agent_runtime::confine::{self, Answer as Confinement};
 use agent_runtime::harness::Harness;
 use agent_runtime::intent::{EffectOp, Intent};
-use agent_runtime::record::{self, Document};
+use agent_runtime::record::{self, Document, Locking};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -90,11 +90,16 @@ use super::occupancy::{self, ChargeReason, Host};
 use super::{lane_at, lane_doc_mut, lanes};
 use crate::error::{Error, Result};
 use crate::settings::{Delivery, Settings};
-use crate::state::{self, Carried, Lane, LaneMembers, LaneStatus, NarrowedPaths, StageKind};
+use crate::state::{
+    self, Carried, Lane, LaneMembers, LaneStatus, NarrowedPaths, Record, StageKind,
+};
 use crate::verify::wire::{Nullable, Pull, PullFile};
 use crate::verify::{Answer, Gh};
 use crate::watch::security;
 use agent_runtime::journal::{Env, intents};
+
+const PATHS_ADMITTED_AT: &str = "paths_admitted_at";
+const NARROWED_HEAD: &str = "paths_narrowed_head";
 
 /// The item as its tracker reports it: the body the Location paths are
 /// read from, and what eligibility is judged on.
@@ -2538,6 +2543,7 @@ pub(super) fn join(
         &in_scope,
     )?;
     let lane = lane_doc_mut(path, doc, index)?;
+    stamp_admitted_paths(lane, &candidate, env)?;
     record::set(lane, "carried", serde_json::to_value(&carried)?);
     let widened = lane_at(path, doc, index)?;
     tell(
@@ -2817,54 +2823,351 @@ fn tell(path: &Path, holder: &Lane, notice: &Notice, env: &Env, host: &Host) -> 
         .map_err(|refusal| unsent(refusal.to_string()))
 }
 
-/// Release names directly from the stored set. Its remaining positives
-/// retain their coverage, including files that do not exist yet.
+enum Narrowing<'a> {
+    /// A manual release leaves coverage beneath remaining entries intact.
+    Remove(&'a [String]),
+    /// A publication replaces folder entries with changed files and
+    /// keeps paths the lane is still entitled to work on.
+    Published(Vec<String>),
+}
+
+fn can_narrow(lane: &Lane) -> bool {
+    let cycle = lane
+        .extra
+        .get("tier")
+        .and_then(Value::as_str)
+        .and_then(super::tier::Cycle::parse);
+    !lane.session_channel()
+        && lane.surface.as_deref() == Some("tmux")
+        && matches!(
+            cycle,
+            Some(super::tier::Cycle::Small | super::tier::Cycle::Standard)
+        )
+}
+
+fn admitted_at(extra: &Document) -> Result<BTreeMap<String, u64>> {
+    extra
+        .get(PATHS_ADMITTED_AT)
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(Error::from)
+}
+
+fn stamp_admitted_paths(lane: &mut Document, added: &[String], env: &Env) -> Result<()> {
+    if !added.is_empty() {
+        let mut at = admitted_at(lane)?;
+        at.extend(added.iter().map(|path| (path.clone(), env.now_secs)));
+        record::set(lane, PATHS_ADMITTED_AT, serde_json::to_value(at)?);
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct CleanBranchPush {
+    state: String,
+    mode: String,
+    clean_worktree: bool,
+    head: String,
+    hold_base: String,
+    send: PublishedRef,
+    at: u64,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct PublishedRef {
+    #[serde(rename = "ref")]
+    reference: String,
+    head: String,
+}
+
+/// The publisher owns the clean-worktree proof. A receipt from a prior
+/// round cannot release paths while a later edit round still holds them.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "reads the lane's publication and dev stage from its local or hosted item state"
+)]
+fn clean_branch_push(fleet: &Path, clis: &Clis, lane: &Lane) -> Option<CleanBranchPush> {
+    use crate::watch::hosted;
+    use agent_runtime::reading::Reading;
+    let path = state::item_path(fleet.parent()?, &lane.item);
+    let doc = if hosted::host_of(lane) == "local" {
+        state::load(&path).ok()??.doc
+    } else {
+        let (_, Reading::Live(doc)) =
+            hosted::counters(&clis.scripts, lane, &mut crate::watch::Produced::default())
+        else {
+            return None;
+        };
+        doc
+    };
+    let push: CleanBranchPush = serde_json::from_value(doc.get("push_attempt")?.clone()).ok()?;
+    let session_since = crate::watch::hosted::epoch_of(lane.session_since.as_deref()?)?;
+    let branch = push.send.reference.strip_prefix("refs/heads/")?;
+    let owns_branch = doc
+        .get("branch")
+        .and_then(Value::as_str)
+        .filter(|recorded| !recorded.is_empty())
+        .map_or_else(
+            || branch.eq_ignore_ascii_case(&lane.item),
+            |recorded| recorded == branch,
+        );
+    if push.state != "confirmed"
+        || !matches!(push.mode.as_str(), "branch" | "checkpoint")
+        || !push.clean_worktree
+        || push.at <= session_since
+        || !owns_branch
+        || !super::artifact::sha(&push.head)
+        || push.send.head != push.head
+        || !super::artifact::sha(&push.hold_base)
+    {
+        return None;
+    }
+    let item = state::ItemState::view(&path, &doc).ok()?;
+    let (_, accepted) = item.accepted_dev()?;
+    if accepted.end? > push.at
+        || item.stages.iter().any(|stage| {
+            matches!(
+                stage.kind,
+                StageKind::Dev | StageKind::Implement | StageKind::Fix
+            ) && stage.superseded != Some(true)
+                && stage.end.is_none()
+        })
+    {
+        return None;
+    }
+    Some(push)
+}
+
+struct PublishedHold<'a> {
+    lane: &'a Lane,
+    push: CleanBranchPush,
+    paths: Vec<String>,
+}
+
+fn current_published_tip(
+    clis: &Clis,
+    lane: &Lane,
+    push: &CleanBranchPush,
+    published_by_pr: bool,
+) -> Option<()> {
+    use crate::watch::hosted;
+    let root = hosted::mail_root(lane).ok()?;
+    let branch = push.send.reference.strip_prefix("refs/heads/")?;
+    let host = hosted::host_of(lane);
+    if host == "local" {
+        let root = Path::new(root);
+        let git = |args: &[&str]| super::artifact::git(root, args).ok();
+        let remote = format!("refs/remotes/origin/{branch}");
+        (git(&["symbolic-ref", "HEAD"])? == push.send.reference
+            && git(&["rev-parse", "HEAD"])? == push.head
+            && (published_by_pr || git(&["rev-parse", "--verify", &remote])? == push.head)
+            && git(&[
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+            ])?
+            .is_empty())
+        .then_some(())
+    } else {
+        let head = hosted::worktree_head(&clis.scripts, host, &lane.item, root).ok()?;
+        (head.branch == branch && head.head == push.head && (published_by_pr || head.pushed()))
+            .then_some(())
+    }
+}
+
+fn publication_paths(lane: &Lane, at: u64, files: Vec<String>) -> Result<Option<Vec<String>>> {
+    let set = PathSet::from(lane);
+    let admitted_at = admitted_at(&lane.extra)?;
+    let mut keep = BTreeSet::new();
+    // A joined item can still need its attributed paths after the holder
+    // publishes. A legacy row with no attribution leaves the set intact.
+    for carried in &lane.carried {
+        let Some(paths) = &carried.paths else {
+            return Ok(None);
+        };
+        keep.extend(paths.iter().cloned());
+    }
+    keep.extend(
+        set.include
+            .iter()
+            .filter(|path| admitted_at.get(*path).is_some_and(|stamp| *stamp >= at))
+            .cloned(),
+    );
+    keep.extend(files.into_iter().filter(|file| {
+        set.include
+            .iter()
+            .any(|entry| covers(entry, file) && !set.excludes(entry, file))
+    }));
+    Ok(Some(keep.into_iter().collect()))
+}
+
+fn published_hold<'a>(
+    fleet: &Path,
+    clis: &Clis,
+    lane: &'a Lane,
+    default_repo: Option<&str>,
+    reads: &HeartbeatReads,
+) -> Option<PublishedHold<'a>> {
+    if lane.status != LaneStatus::Running || !can_narrow(lane) || lane.admitted_paths()?.is_empty()
+    {
+        return None;
+    }
+    let push = clean_branch_push(fleet, clis, lane)?;
+    if lane.extra.get(NARROWED_HEAD).and_then(Value::as_str) == Some(&push.head) {
+        return None;
+    }
+    let repo = lane.repo.as_deref().or(default_repo)?.to_ascii_lowercase();
+    let branch = push.send.reference.strip_prefix("refs/heads/")?;
+    let pulls = reads.listing(&clis.gh, &repo).ok()?;
+    let mut targets = pulls.iter().filter(|row| {
+        row.pull.state == "open"
+            && row.pull.head.branch == branch
+            && row.pull.head.sha == push.head
+            && matches!(&row.pull.head.repo, Nullable::Present(head) if head.full_name.eq_ignore_ascii_case(&repo))
+    });
+    let target = targets.next();
+    if targets.next().is_some() {
+        return None;
+    }
+    let published_by_pr = target.is_some();
+    let base = target.map_or(push.hold_base.as_str(), |row| row.pull.base.sha.as_str());
+    if !super::artifact::sha(base) {
+        return None;
+    }
+    let gh = crate::watch::github::handle(&clis.gh);
+    let files = compare_branch_files(&gh, &repo, base, &push.head).ok()?;
+    current_published_tip(clis, lane, &push, published_by_pr)?;
+    // A hosted dev round can start while GitHub answers the comparison.
+    // Check its workflow record again before taking the fleet launch lock.
+    if crate::watch::hosted::host_of(lane) != "local"
+        && clean_branch_push(fleet, clis, lane).as_ref() != Some(&push)
+    {
+        return None;
+    }
+    let paths = publication_paths(lane, push.at, files).ok()??;
+    Some(PublishedHold { lane, push, paths })
+}
+
+/// Read GitHub and the provider before taking the launch lock. A change
+/// to the observed lane, including another admission, keeps its hold for
+/// the next pass. The writer uses the same lock as widening and launch.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the fleet path narrowing transition shares the launch lock and the journal write check"
+)]
+pub(crate) fn narrow_published_holds(
+    path: &Path,
+    fleet: &state::FleetState,
+    default_repo: Option<&str>,
+    host: &Host,
+    reads: &HeartbeatReads,
+    locking: Locking,
+) -> Result<Vec<String>> {
+    let Some(admission) = &host.admission else {
+        return Ok(Vec::new());
+    };
+    let clis = &admission.clis;
+    let holds: Vec<_> = fleet
+        .lanes
+        .iter()
+        .filter_map(|lane| published_hold(path, clis, lane, default_repo, reads))
+        .collect();
+    if holds.is_empty() {
+        return Ok(Vec::new());
+    }
+    record::locked(&occupancy::launch_lock_base(path), locking, || {
+        agent_runtime::journal::commit(path, locking, &|| {}, |doc| {
+            let current = lanes(path, doc)?;
+            let mut lines = Vec::new();
+            for hold in &holds {
+                let Some((index, lane)) = current
+                    .iter()
+                    .enumerate()
+                    .find(|(_, lane)| *lane == hold.lane)
+                else {
+                    continue;
+                };
+                if crate::watch::hosted::host_of(lane) == "local" {
+                    let current_head = lane
+                        .mail_root
+                        .as_deref()
+                        .and_then(|root| super::store::git_head(Path::new(root)).ok());
+                    if current_head.as_deref() != Some(hold.push.head.as_str())
+                        || clean_branch_push(path, clis, lane).as_ref() != Some(&hold.push)
+                    {
+                        continue;
+                    }
+                }
+                let admitted = narrow(
+                    path,
+                    doc,
+                    Some((index, lane)),
+                    &lane.item,
+                    Narrowing::Published(hold.paths.clone()),
+                )?;
+                record::set(
+                    lane_doc_mut(path, doc, index)?,
+                    NARROWED_HEAD,
+                    hold.push.head.as_str(),
+                );
+                if lane.narrowed_paths() != admitted.admitted_paths {
+                    lines.push(format!(
+                        "launch-hold-narrowed item={} head={} admitted={}",
+                        lane.item,
+                        hold.push.head,
+                        serde_json::to_string(&admitted.admitted_paths)?,
+                    ));
+                }
+            }
+            Ok(lines)
+        })
+    })
+}
+
 fn narrow(
     path: &Path,
     doc: &mut Document,
     standing: Option<(usize, &Lane)>,
-    request: &AdmitPaths,
-    removed: &[String],
+    item: &str,
+    narrowing: Narrowing<'_>,
 ) -> Result<PathsAdmitted> {
     let refused = |cause: &str| {
         Error::from(agent_runtime::Error::refused(
             "admit-narrow",
-            &[("item", &request.item), ("cause", cause)],
+            &[("item", item), ("cause", cause)],
         ))
     };
-    if removed.is_empty() {
-        return Err(refused("paths-empty"));
-    }
-    for name in removed {
-        if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
-            return Err(Error::from(agent_runtime::Error::refused(
-                "admit-narrow",
-                &[
-                    ("item", &request.item),
-                    ("cause", "path-not-normalized"),
-                    ("file", name),
-                ],
-            )));
+    let removed = match &narrowing {
+        Narrowing::Remove(removed) => {
+            if removed.is_empty() {
+                return Err(refused("paths-empty"));
+            }
+            for name in *removed {
+                if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+                    return Err(Error::from(agent_runtime::Error::refused(
+                        "admit-narrow",
+                        &[
+                            ("item", item),
+                            ("cause", "path-not-normalized"),
+                            ("file", name),
+                        ],
+                    )));
+                }
+            }
+            *removed
         }
-    }
+        Narrowing::Published(_) => &[],
+    };
     let (index, lane) = standing.ok_or_else(|| refused("lane-missing"))?;
     if lane.status != LaneStatus::Running {
         return Err(refused("lane-not-running"));
     }
     // Micro work and cloud sessions edit directly, and surface records
     // outside tmux do not launch with the delegated path bound.
-    let cycle = lane
-        .extra
-        .get("tier")
-        .and_then(Value::as_str)
-        .and_then(super::tier::Cycle::parse);
-    if lane.session_channel()
-        || lane.surface.as_deref() != Some("tmux")
-        || !matches!(
-            cycle,
-            Some(super::tier::Cycle::Small | super::tier::Cycle::Standard)
-        )
-    {
+    if !can_narrow(lane) {
         return Err(refused("lane-workflow-unsupported"));
     }
     let include = lane
@@ -2893,17 +3196,20 @@ fn narrow(
                 if !alone {
                     return Err(Error::from(agent_runtime::Error::refused(
                         "admit-narrow-joined-paths",
-                        &[("item", &request.item), ("file", entry)],
+                        &[("item", item), ("file", entry)],
                     )));
                 }
             }
         }
     }
-    let include = include
-        .iter()
-        .filter(|entry| !removed.iter().any(|name| covers(name, entry)))
-        .cloned()
-        .collect::<Vec<_>>();
+    let include = match narrowing {
+        Narrowing::Published(include) => include,
+        Narrowing::Remove(_) => include
+            .iter()
+            .filter(|entry| !removed.iter().any(|name| covers(name, entry)))
+            .cloned()
+            .collect(),
+    };
     let exclude = set
         .exclusions()
         .chain(removed.iter().map(String::as_str))
@@ -2914,6 +3220,12 @@ fn narrow(
         .collect::<Vec<_>>();
     let lane_doc = lane_doc_mut(path, doc, index)?;
     set_paths(lane_doc, &include, Some(&exclude))?;
+    if let Some(admitted_at) = lane_doc
+        .get_mut(PATHS_ADMITTED_AT)
+        .and_then(Value::as_object_mut)
+    {
+        admitted_at.retain(|entry, _| include.contains(entry));
+    }
     // A released entry leaves its row, and a release the narrowing makes
     // again is no longer one the row's join holds lifted.
     if !lane.carried.is_empty() {
@@ -3008,7 +3320,9 @@ pub(super) fn admit_paths(
     let standing = position.map(|i| (i, &lanes[i]));
     match r.mode()? {
         AdmitMode::Unjoin(item) => return unjoin(path, doc, standing, r, item, env, host),
-        AdmitMode::Narrow(removed) => return narrow(path, doc, standing, r, removed),
+        AdmitMode::Narrow(removed) => {
+            return narrow(path, doc, standing, &r.item, Narrowing::Remove(removed));
+        }
         AdmitMode::Add => {}
     }
     let intents = intents(path, doc)?;
@@ -3074,8 +3388,9 @@ pub(super) fn admit_paths(
             .retain(|file| !added.iter().any(|entry| covers(entry, file)));
         row.in_scope.retain(|entry| !r.in_scope.contains(entry));
     }
+    let lane = lane_doc_mut(path, doc, index)?;
+    stamp_admitted_paths(lane, &added, env)?;
     if carried != standing.carried {
-        let lane = lane_doc_mut(path, doc, index)?;
         record::set(lane, "carried", serde_json::to_value(&carried)?);
     }
     recorded_paths(path, doc, index)
@@ -3573,6 +3888,26 @@ struct Comparison {
     files: Option<Vec<PullFile>>,
 }
 
+fn compare_branch_files(
+    gh: &Gh,
+    repo: &str,
+    base: &str,
+    head: &str,
+) -> std::result::Result<Vec<String>, String> {
+    let compared: Comparison = gh
+        .object(
+            BRANCH_READ,
+            &format!("repos/{repo}/compare/{base}...{head}"),
+        )
+        .map_err(|e| format!("compare-unread {e}"))?
+        .ok_or_else(|| format!("head-unpushed head={head}"))?;
+    let files = compared.files.ok_or_else(|| "files-absent".to_owned())?;
+    if files.len() >= COMPARE_FILES_MAX {
+        return Err(format!("files-capped files={}", files.len()));
+    }
+    Ok(both_sides(files))
+}
+
 /// The production branch read: the hosted lane's head, read on its host
 /// ([`crate::watch::hosted::worktree_head`]), then GitHub's comparison of
 /// that commit with the repository's default branch. GitHub compares commit
@@ -3607,27 +3942,10 @@ fn read_branch_change(clis: &Clis, lane: &Lane) -> std::result::Result<BranchCha
         .object(BRANCH_READ, &format!("repos/{repo}"))
         .map_err(|e| unread(branch, format!("repo-unread {e}")))?
         .ok_or_else(|| unread(branch, "repo-absent".to_owned()))?;
-    let compared: Comparison = gh
-        .object(
-            BRANCH_READ,
-            &format!(
-                "repos/{repo}/compare/{}...{}",
-                base.default_branch, head.head
-            ),
-        )
-        .map_err(|e| unread(branch, format!("compare-unread {e}")))?
-        .ok_or_else(|| unread(branch, format!("head-unpushed head={}", head.head)))?;
-    let files = compared
-        .files
-        .ok_or_else(|| unread(branch, "files-absent".to_owned()))?;
-    if files.len() >= COMPARE_FILES_MAX {
-        return Err(unread(
-            branch,
-            format!("files-capped files={}", files.len()),
-        ));
-    }
+    let files = compare_branch_files(&gh, &repo, &base.default_branch, &head.head)
+        .map_err(|cause| unread(branch, cause))?;
     Ok(BranchChange {
-        files: both_sides(files),
+        files,
         branch: head.branch,
         head: head.head,
     })
@@ -3982,6 +4300,37 @@ mod tests {
                 ),
                 expected,
                 "{touched:?} {held:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn publication_keeps_paths_admitted_at_or_after_its_attempt() {
+        let mut doc = json!({
+            "item": "KEN-H",
+            "status": "running",
+            "touched": ["src/", "docs/future.md", "docs/unused.md"],
+        });
+        let mut time = env();
+        time.now_secs = 100;
+        stamp_admitted_paths(
+            doc.as_object_mut().unwrap(),
+            &["docs/future.md".to_owned()],
+            &time,
+        )
+        .unwrap();
+        let lane: Lane = serde_json::from_value(doc).unwrap();
+        for (at, expected) in [
+            (99, &["docs/future.md", "src/changed.rs"][..]),
+            (100, &["docs/future.md", "src/changed.rs"][..]),
+            (101, &["src/changed.rs"][..]),
+        ] {
+            assert_eq!(
+                publication_paths(&lane, at, vec!["src/changed.rs".to_owned()])
+                    .unwrap()
+                    .unwrap(),
+                expected,
+                "push attempt at {at}",
             );
         }
     }

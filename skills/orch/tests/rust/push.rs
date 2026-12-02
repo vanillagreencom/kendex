@@ -467,6 +467,7 @@ mod push {
         assert_eq!(pushed["attempt"]["outcome"], "confirmed", "{pushed}");
         assert_eq!(pushed["attempt"]["commit"], head);
         assert_eq!(pushed["attempt"]["ref"], reference);
+        assert!(repo.read()["push_attempt"].get("clean_worktree").is_none());
         assert_eq!(repo.remote(&branch), head);
         assert_eq!(repo.remote("ken-1"), base);
         assert_eq!(repo.head(), head);
@@ -1065,6 +1066,46 @@ mod push {
             git(&repo.wt, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
             "origin/ken-1"
         );
+    }
+
+    #[test]
+    fn branch_push_reports_hold_evidence_only_for_a_clean_worktree() {
+        let repo = Repo::new("KEN-1", "");
+        repo.link_agents();
+        repo.record(json!({}));
+        for (name, expected_clean) in [
+            ("clean", true),
+            ("unstaged", false),
+            ("staged", false),
+            ("untracked", false),
+        ] {
+            git(&repo.wt, &["reset", "--hard", "HEAD"]);
+            match name {
+                "unstaged" | "staged" => {
+                    fs::write(repo.wt.join("feature"), "working copy\n").unwrap();
+                    if name == "staged" {
+                        git(&repo.wt, &["add", "feature"]);
+                    }
+                }
+                "untracked" => fs::write(repo.wt.join("scratch"), "untracked\n").unwrap(),
+                _ => {}
+            }
+            let out = repo.op(json!({
+                "op": "record-push", "mode": "branch", "worktree": repo.wt,
+                "args": ["--no-rebase"],
+            }));
+            assert_eq!(exit(&out), Some(0), "{name}: {}", stderr(&out));
+            let record = repo.read();
+            let attempt = &record["push_attempt"];
+            assert_eq!(attempt["head"], repo.head(), "{name}");
+            if expected_clean {
+                assert_eq!(attempt["clean_worktree"], true);
+                assert_eq!(attempt["hold_base"], repo.remote("main"));
+            } else {
+                assert!(attempt.get("clean_worktree").is_none(), "{name}");
+                assert!(attempt.get("hold_base").is_none(), "{name}");
+            }
+        }
     }
 
     #[test]

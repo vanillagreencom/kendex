@@ -4303,6 +4303,145 @@ fn queued_security_fix_requires_current_alert_and_link_reads() {
 }
 
 #[test]
+fn a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue_pass() {
+    const CASE: &str =
+        "a_clean_publication_releases_a_running_holders_unused_paths_on_the_next_queue_pass";
+    if !isolated_row(CASE) {
+        return;
+    }
+    let mut world = queued_world();
+    let root = world.dir.path().to_path_buf();
+    let worktree = root.join("w/KEN-H");
+    std::fs::create_dir_all(worktree.join("src")).unwrap();
+    std::fs::create_dir_all(worktree.join("tools")).unwrap();
+    let git = |args: &[&str]| {
+        let out = program("git")
+            .current_dir(&worktree)
+            .args([
+                "-c",
+                "user.name=Queue Test",
+                "-c",
+                "user.email=queue@example.org",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    };
+    git(&["init", "-q", "--initial-branch=main"]);
+    git(&["commit", "--allow-empty", "-qm", "base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-c", "ken-h"]);
+    for path in ["src/b.sh", "tools/keep.sh"] {
+        std::fs::write(worktree.join(path), "published\n").unwrap();
+    }
+    git(&["add", "src/b.sh", "tools/keep.sh"]);
+    git(&["commit", "-qm", "holder work"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let remote = root.join("origin.git");
+    git(&["init", "--bare", remote.to_str().unwrap()]);
+    git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    world.gh(
+        &format!("repos/owner/repo/compare/{base}...{head}"),
+        json!({"body": {"files": [{"filename": "src/b.sh"}, {"filename": "tools/keep.sh"}]}}),
+    );
+
+    let process = Owned::sleep();
+    let initial = ["src/", "tools/keep.sh", "tools/unused.sh"];
+    let mut holder = queue_lane(&world, "KEN-H", "running", Some(&process), &initial);
+    holder["surface"] = json!("tmux");
+    holder["tier"] = json!("standard");
+    holder["pending_pr"] = json!({"pr": 7, "repo": "owner/repo", "head": head});
+    world.write_fleet(&json!({
+        "issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": [holder],
+    }));
+    let item = orch_runtime::state::item_path(&root, "KEN-H");
+    std::fs::create_dir_all(item.parent().unwrap()).unwrap();
+    let mut workflow = json!({
+        "dev_round_id": "accepted",
+        "stages": [{
+            "kind": "implement", "round_id": "accepted", "start": SINCE_EPOCH + 1,
+            "end": SINCE_EPOCH + 2, "outcome": "pass",
+        }],
+        "push_attempt": {
+            "state": "confirmed", "mode": "branch", "head": head, "hold_base": base,
+            "at": SINCE_EPOCH + 3, "clean_worktree": true,
+            "send": {"ref": "refs/heads/ken-h", "head": head},
+        },
+    });
+    let write_workflow = |value: &Value| {
+        std::fs::write(&item, serde_json::to_vec(value).unwrap()).unwrap();
+    };
+    write_workflow(&workflow);
+    let clock = FakeClock::new();
+    let mut baseline = Baseline::default();
+    let mut body = queue_heartbeat(&world, &[("ORCH_OVERSEER_LANES", "4")]);
+    let overlap = ["launch-queue KEN-Q verdict=launch-overlap file=src/a.sh holder=KEN-H"];
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1000),
+        overlap,
+    );
+    assert_eq!(
+        real_launch_refusal(&world, "KEN-Q", "1").0,
+        "launch-overlap"
+    );
+
+    git(&["push", "origin", "HEAD:refs/heads/ken-h"]);
+    let scratch = worktree.join("src/wip.sh");
+    std::fs::write(&scratch, "unpublished\n").unwrap();
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1240),
+        overlap,
+    );
+    std::fs::remove_file(&scratch).unwrap();
+    let old_workflow = workflow.clone();
+    workflow["stages"].as_array_mut().unwrap().push(json!({
+        "kind": "dev", "round_id": "new-round", "start": SINCE_EPOCH + 1250,
+    }));
+    write_workflow(&workflow);
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1480),
+        overlap,
+    );
+    write_workflow(&old_workflow);
+    let original_fleet = world.fleet();
+    let mut later_session = original_fleet.clone();
+    later_session["lanes"][0]["session_since"] =
+        json!(agent_runtime::clock::iso_utc(SINCE_EPOCH + 1481));
+    world.write_fleet(&later_session);
+    assert_eq!(
+        queue_lines(&world, &mut body, &mut baseline, &clock, SINCE_EPOCH + 1700),
+        overlap,
+    );
+    world.write_fleet(&original_fleet);
+    let pass = pass_as(
+        Duty::Heartbeat,
+        &mut body,
+        &mut baseline,
+        &clock,
+        SINCE_EPOCH + 1720,
+    )
+    .unwrap();
+    assert_eq!(rendered_queue(&pass), ["launch-queue KEN-Q verdict=ready"]);
+    let lane = &world.fleet()["lanes"][0];
+    assert_eq!(lane["touched"], json!(["src/b.sh", "tools/keep.sh"]));
+    assert_eq!(lane["touched_excluded"], json!([]));
+    assert!(rendered(&pass).iter().any(|line| {
+        line.strip_prefix(&format!(
+            "launch-hold-narrowed item=KEN-H head={head} admitted="
+        ))
+        .and_then(|set| serde_json::from_str::<Value>(set).ok())
+            == Some(json!({"include": ["src/b.sh", "tools/keep.sh"], "exclude": []}))
+    }));
+    assert_eq!(real_launch_refusal(&world, "KEN-Q", "1").0, "cap-reached");
+}
+
+#[test]
 fn queue_reranking_keeps_enqueue_order_until_an_item_leaves() {
     if !isolated_row("queue_reranking_keeps_enqueue_order_until_an_item_leaves") {
         return;
