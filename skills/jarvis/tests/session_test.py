@@ -1520,6 +1520,23 @@ print(json.dumps(session.terminal(status)))
                 # Neither row records a controller to name.
                 self.assertEqual((marked, controller), (unread, None), answer)
 
+    def test_plain_status_reports_no_local_session_over_a_satellites_saved_start_failure(self):
+        self.record.parent.mkdir(parents=True)
+        failure = {"state": "failed", "reason": "launch-failed", "detail": "fixture launch failed"}
+        planted = json.dumps({"v": 2, "home": str(self.home), "intent": "start", "failure": failure})
+        self.record.write_text(planted)
+        failed = ("failed", "launch-failed", failure["detail"])
+        for name, main_host, expected in (
+                ("satellite", "main:/remote/jarvis", ("stopped", "never-started", "")),
+                ("main", "", failed),
+                ("invalid binding", "not-a-destination", failed)):
+            with self.subTest(role=name):
+                (self.home / ".env.local").write_text(f"JARVIS_MAIN_HOST='{main_host}'\n")
+                answer, code = self.call("status")
+                self.assertEqual((answer["state"], answer["reason"], answer["detail"]), expected, answer)
+                self.assertEqual((code, answer["terminal"]), (0, None), answer)
+                self.assertEqual(self.record.read_text(), planted)
+
     def test_status_without_setup_or_record(self):
         self.assertFalse(self.record.exists())
         answer, stderr = self.status_with_runtime(
