@@ -4,12 +4,13 @@
 //! owner, sends the owner's lane one directive naming the end through the
 //! lane notice sender. The exit file is written before the send, so a
 //! notice the mailbox refuses or never answers loses no result; the log's
-//! last line says how the send went. A job stopped whole before its end
-//! writes neither.
+//! last line says how the send went. If the review workflow stops a job at
+//! its deadline, the stopping command publishes the result once the runner
+//! confirms the whole job stopped.
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use agent_runtime::effects::Reach;
@@ -109,11 +110,7 @@ pub fn run(
     writeln!(log, "{}", runner_line(&file(run, "runner")))
         .map_err(io("job-log", log_path.clone()))?;
     let exit = execute(program, args, &log);
-    let exit_path = file(run, "exit");
-    let part = file(run, "exit.part");
-    fs::write(&part, format!("{exit}\n"))
-        .and_then(|()| fs::rename(&part, &exit_path))
-        .map_err(io("job-exit", exit_path.clone()))?;
+    let exit_path = publish_exit(run, JobExit::Command(exit))?;
     let Some(item) = owner else {
         return Ok(Ended { exit, notice: None });
     };
@@ -137,6 +134,50 @@ pub fn run(
         exit,
         notice: Some(notice),
     })
+}
+
+/// Close a process-owned review at the deadline selected by the review
+/// cycle. The stopping command already has the lane's attention, and the
+/// runner may be killed before it can send a notice of its own.
+pub fn stop_review(run: &Path) -> Result<Option<&'static str>> {
+    let stopped = agent_runtime::effects::job::stop_recorded(&file(run, "runner"))?;
+    if stopped.is_some() {
+        publish_exit(run, JobExit::StoppedReview)?;
+    }
+    Ok(stopped)
+}
+
+enum JobExit {
+    Command(i32),
+    StoppedReview,
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the job result writer owns an exclusive scratch file and publishes it as the run's exit receipt"
+)]
+fn publish_exit(run: &Path, exit: JobExit) -> Result<PathBuf> {
+    let path = file(run, "exit");
+    let part = file(run, &format!("exit.{}.part", std::process::id()));
+    let failed = |e| Error::Runtime(agent_runtime::Error::io("job-exit", path.clone(), e));
+    let mut staged = fs::File::create_new(&part).map_err(failed)?;
+    // A deadline stop has no child status. Use the shell timeout status.
+    let code = match exit {
+        JobExit::Command(code) => code,
+        JobExit::StoppedReview => 124,
+    };
+    let published = writeln!(staged, "{code}").and_then(|()| match exit {
+        JobExit::Command(_) => fs::rename(&part, &path),
+        // The wrapper can record a real exit just before the whole-job
+        // stop. Preserve it even if the stop itself succeeded.
+        JobExit::StoppedReview => match fs::hard_link(&part, &path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
+        },
+    });
+    let _ = fs::remove_file(&part);
+    published.map_err(failed)?;
+    Ok(path)
 }
 
 /// The record's `line=` value, the runner line the launcher wrote before

@@ -5626,6 +5626,107 @@ fn lines_of(path: &Path) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn a_review_deadline_records_only_a_confirmed_stop_and_preserves_the_original_log_and_exit() {
+    const WARNING: &str = "warning: Falling back from WebSockets to HTTPS transport. stream disconnected before completion: Attack attempt detected";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stop = |run: &str| job_verb(root, None, &["stop-job", "--review-run", run]);
+
+    let out = job_verb(
+        root,
+        None,
+        &[
+            "launch-job",
+            "--name",
+            "review-denied",
+            "--run",
+            "denied",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s\\n' \"$@\" >&2; exec sleep 30",
+            "sh",
+            WARNING,
+            "ERROR: Reconnecting... 1/5",
+            "ERROR: Reconnecting... 2/5",
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let pid = reply(&out)["result"]["pid"].as_u64().unwrap() as u32;
+    let log = root.join("denied.log");
+    wait_until("the HTTPS retries are in the log", secs(10), || {
+        lines_of(&log)
+            .last()
+            .is_some_and(|line| line == "ERROR: Reconnecting... 2/5")
+    });
+    assert!(
+        live(pid),
+        "the reviewer is still running after the retry log"
+    );
+    assert!(!root.join("denied.exit").exists());
+    let original = std::fs::read(&log).unwrap();
+    let out = stop("denied");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(reply(&out)["result"]["stopped"], "setsid");
+    assert!(!live(pid), "the exit represents a terminal job");
+    assert_eq!(lines_of(&root.join("denied.exit")), ["124"]);
+    assert_eq!(std::fs::read(log).unwrap(), original);
+    assert!(
+        lines_of(&root.join("denied.log"))[1..]
+            .iter()
+            .any(|line| line == WARNING)
+    );
+
+    git_checkout(root);
+    let mail = root.join("lane-mail");
+    write_executable(&mail, "#!/bin/sh\n: > \"$0.started\"\nexec sleep 30\n");
+    let pid = job_in(
+        root,
+        &mail,
+        &[
+            "launch-job",
+            "--name",
+            "review-healthy",
+            "--run",
+            "healthy",
+            "--owner",
+            "KEN-1",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s\\n' \"$1\" >&2; printf '%s\\n' '{\"verdict\":\"pass\"}' > healthy.json",
+            "sh",
+            WARNING,
+        ],
+    );
+    wait_until(
+        "the healthy review recorded its exit and started its notice",
+        secs(10),
+        || root.join("lane-mail.started").exists(),
+    );
+    let out = stop("healthy");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(reply(&out)["result"]["stopped"], "setsid");
+    assert!(!live(pid), "the stop also ended the blocked notice");
+    assert_eq!(lines_of(&root.join("healthy.exit")), ["0"]);
+    assert_eq!(
+        lines_of(&root.join("healthy.json")),
+        [r#"{"verdict":"pass"}"#]
+    );
+    assert!(
+        lines_of(&root.join("healthy.log"))
+            .iter()
+            .any(|line| line == WARNING)
+    );
+
+    std::fs::write(root.join("unread.runner"), "runner=setsid\n").unwrap();
+    assert_eq!(refusal_key(&stop("unread")), "stop-unreadable");
+    assert!(!root.join("unread.exit").exists());
+    assert!(reply(&stop("missing"))["result"]["stopped"].is_null());
+    assert!(!root.join("missing.exit").exists());
+}
+
 /// A job launched for its owner writes the runner line, the command's
 /// output and its exit code, then appends one `job-end` directive naming
 /// them to the owner lane's inbox through the shipped mailbox, and says so
