@@ -965,7 +965,7 @@ class PublicOwnerAsks(MailWorld):
             self.assertEqual((result.returncode, receipt["kind"]), (0, "accepted"), result.stderr)
             result, page = self.run_cli()
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertFalse(any(row["what"] == question for row in page["rows"]))
+            self.assertEqual([listed["state"] for listed in page["rows"] if listed["id"] == row["id"]], ["open"])
             pending = self.command([mail, "pending", "--item", "overseer", "--to", "owner"], self.home)
             pending.check_returncode()
             self.assertIn(ask, {json.loads(line)["id"] for line in pending.stdout.splitlines()})
