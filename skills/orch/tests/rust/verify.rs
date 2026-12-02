@@ -7767,6 +7767,49 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
                 String::from_utf8(real_git.stdout).unwrap().trim(),
             ),
         );
+        let scratch_trace = root.join("scratch.tsv");
+        if change == "README.md" {
+            for producer in ["change-scope", "harness-only"] {
+                let script = skills.join("change-scope/scripts").join(producer);
+                fs::rename(&script, script.with_file_name(format!("{producer}-real"))).unwrap();
+                support::write_executable(
+                    &script,
+                    format!(
+                        "#!/bin/sh\nexport QUICK_FIXTURE_ALLOCATOR={producer}\nexec \"$0-real\" \"$@\"\n"
+                    ),
+                );
+            }
+            let fallback = root.join("darwin-tmp");
+            fs::create_dir(&fallback).unwrap();
+            let real_mktemp = support::program("sh")
+                .args(["-c", "command -v mktemp"])
+                .output()
+                .unwrap();
+            assert!(real_mktemp.status.success());
+            // Apple's bare mktemp can use the system temp directory even
+            // with TMPDIR set. Mirror that choice in this fixture on Linux.
+            support::write_executable(
+                &tools.join("mktemp"),
+                format!(
+                    r#"#!/bin/sh
+set -eu
+real_mktemp='{}'
+if [ -z "${{QUICK_FIXTURE_ALLOCATOR:-}}" ]; then
+  exec "$real_mktemp" "$@"
+fi
+if [ "$#" -eq 1 ] && [ "$1" = -d ]; then
+  set -- -d '{}/scratch.XXXXXXXXXX'
+fi
+allocated=$("$real_mktemp" "$@")
+printf '%s\t%s\t%s\n' "$QUICK_FIXTURE_ALLOCATOR" "$TMPDIR" "$allocated" >> '{}'
+printf '%s\n' "$allocated"
+"#,
+                    String::from_utf8(real_mktemp.stdout).unwrap().trim(),
+                    fallback.display(),
+                    scratch_trace.display(),
+                ),
+            );
+        }
         if change == "mixed" {
             let document = json!({"version": 1, "clean": true, "checked": 1, "failed": 0,
                 "rows": [{"state": "ok", "positions": [{"owns": "file", "path": rendered}]}]});
@@ -7863,6 +7906,28 @@ fn quick_approval_retrieves_only_the_missing_proof_blobs() {
             assert!(fetched.insert(id.to_owned()), "duplicate request for {id}");
         }
         assert_eq!(fetched, expected_fetch, "{change} {cached}");
+        if change == "README.md" {
+            let trace = fs::read_to_string(scratch_trace).unwrap();
+            let mut producers = BTreeSet::new();
+            for line in trace.lines() {
+                let fields: Vec<_> = line.split('\t').collect();
+                let [producer, owned, allocated] = fields.as_slice() else {
+                    panic!("invalid scratch record: {line}");
+                };
+                let owned = Path::new(owned);
+                let allocated = Path::new(allocated);
+                assert!(
+                    allocated != owned && allocated.starts_with(owned),
+                    "{producer} allocated {allocated:?} outside {owned:?}"
+                );
+                assert!(
+                    matches!(fs::symlink_metadata(owned), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                    "runner did not remove scratch at {owned:?}"
+                );
+                producers.insert(*producer);
+            }
+            assert_eq!(producers, BTreeSet::from(["change-scope", "harness-only"]));
+        }
     }
 }
 
