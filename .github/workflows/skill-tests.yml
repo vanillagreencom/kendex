@@ -2868,11 +2868,14 @@ jobs:
               // error("npm lists no common stable version for Copilot and its Linux x64 package")
             ')" || exit $?
           printf 'Installing @github/copilot@%s\n' "$copilot_version"
+          # The Copilot launcher can omit its Linux package. Remove the
+          # explicit install once the launcher installs its platform package again.
           npm install -g \
             opencode-ai \
             @google/gemini-cli \
             @openai/codex \
-            "@github/copilot@$copilot_version"
+            "@github/copilot@$copilot_version" \
+            "@github/copilot-linux-x64@$copilot_version"
           # Only CLIs whose version flag is confirmed; adding one means
           # confirming it first, because a wrong probe here reds the build
           # for a reason that has nothing to do with kendex.
