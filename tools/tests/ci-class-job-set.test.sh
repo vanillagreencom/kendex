@@ -80,7 +80,7 @@ skill_render_row() { # CASE
       '["bot-instructions","skill-suites-shard","package-runtimes-linux","runtime-tests","preflight","markdown","cargo-linux","catalog"]' \
       "$(field jobs <<<"$got")"
     check "measured watch documentation retains its shell readers" '' \
-      "$(shards_miss '+orch-rest +guards-tools +guards-tools-tail' "$(field shards <<<"$got")")"
+      "$(shards_miss '+orch-rest +guards-commit-tail +guards-tools -guards-tools-tail' "$(field shards <<<"$got")")"
     check "measured watch documentation retains its runtime reader" true \
       "$(field rust_targets <<<"$got" | jq 'index("orch/watch_core") != null')"
   else
@@ -113,6 +113,51 @@ if [ "${1-}" = --render-markdown ]; then
   [ "$FAIL" -eq 0 ]
   exit
 fi
+
+skill_shard_row() { # CASE
+  local world="$ROOT" class=trivial docs=true proof=true paths got directory stem
+  local docs_cases paths_list=()
+  local suite=skills/commit-guards/tests/md-refs.test.sh shards='["guards-commit-tail"]' runtimes=false
+  case "$1" in
+    reported)
+      # The paths from merge-group run 46873546013.
+      docs_cases='orch/references oversee-events
+orch/references skill-rules
+project-management/templates issue-description-template' ;;
+    no-reader)
+      docs_cases='communication/references reports' ;;
+    runtime)
+      world="$SEL_WORLD" class=micro docs=false proof=false
+      suite=hooks/tests/policy.test.sh docs_cases=''
+      shards='["guards-scans","guards-hooks"]' runtimes=true ;;
+    *) return 2 ;;
+  esac
+  # These are diff inputs, not files the test reads. Building the paths
+  # keeps the literal dependency scanner from counting this suite as a reader.
+  if [ "$docs" = true ]; then
+    while read -r directory stem; do
+      paths_list+=("skills/$directory/$stem.md" ".agents/skills/$directory/$stem.md")
+    done <<<"$docs_cases"
+    paths="$(printf '%s\n' "${paths_list[@]}")"
+  else
+    paths=$suite
+  fi
+  got="$(SKILL_MARKDOWN_RENDER_PROOF="$proof" SELECT_IN="$world" SELECT_JOBS=true \
+    SELECT_EVENT=merge_group selection "$class" "$docs" "$paths")"
+  check "$1 range selects its suite's shard and required whole scans" "$shards" "$(field shards <<<"$got")"
+  check "$1 range keeps the suite in its shard" "$suite" \
+    "$(SKIPPED_SUITES="$(field skipped_suites <<<"$got")" "$JOB_SET" --suite-list "$suite")"
+  check "$1 range selects the Linux package runtimes for a consuming shard" "$runtimes" \
+    "$(field jobs <<<"$got" | jq 'index("package-runtimes-linux") != null')"
+}
+if [ "${1-}" = --skill-shards ]; then
+  skill_shard_row "${2:?expected case}"
+  [ "$FAIL" -eq 0 ]
+  exit
+fi
+for kind in reported no-reader runtime; do
+  row_spawn skill_shard_row "$kind"
+done
 row_spawn skill_markdown_row folder
 row_spawn skill_markdown_row file
 row_spawn render_addition_row
@@ -149,7 +194,7 @@ micro|false|skills/github/scripts/lib/gh-auth.sh|$SHARD_CODE|+rest +worktree
 micro|false|skills/change-scope/scripts/lib/branch-growth.sh|$SHARD_CODE|+rest $ORCH_ALL
 micro|false|$SETTINGS_TOML|$SHARD_CODE|+guards-tools
 micro|false|$LOCAL_TOML|$SHARD_CODE|+guards-tools
-micro|false|$DISCOVER_RS|$SHARD_BUILD|+guards-hooks +guards-hooks-tail +rest
+micro|false|$DISCOVER_RS|$SHARD_BUILD|+guards-hooks -guards-hooks-tail +rest
 micro|false|.claude/hooks/lane-mail-check|$SHARD_CODE|+guards-hooks +guards-hooks-tail +guards-tools-tail
 micro|false|.bun-version|$SHARD_CODE|+node
 micro|false|pi-extensions/pi-qol/src/x.ts|$SHARD_CODE|+node -pi-claude-bridge

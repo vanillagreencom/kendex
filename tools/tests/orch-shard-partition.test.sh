@@ -259,7 +259,9 @@ printf '#!%s\n' "$BASH" > "$SHIM/bash"
 cat >> "$SHIM/bash" <<'SH'
 set -euo pipefail
 # A step's suite list query runs as itself: it starts no suite.
-[ "${1-}:${2-}" != tools/ci-job-set:--suite-list ] || exec "$BASH" "$@"
+case "${1-}:${2-}" in
+  tools/ci-job-set:--suite-list | tools/ci-job-set:--owned-suites) exec "$BASH" "$@" ;;
+esac
 [ -z "${TOOLS_PREP_RECORD:-}" ] || printf 'suite\n' >> "$TOOLS_PREP_RECORD"
 case "$1:${2-}" in
   tools/tests/run-all.sh:*) battery=tools/tests ;;
@@ -682,7 +684,9 @@ for args in '' --shell-only --cargo-only; do
 done
 
 wf_no_shell_partition="$TMP/wf-shell-partition-dropped.yml"
-sed "s%$PARTITION_SUITE)\"%)\"%" "$WORKFLOW" > "$wf_no_shell_partition"
+sed "s%$PARTITION_SUITE) set -- --shell-only ;;%$PARTITION_SUITE) continue ;;%" \
+  "$WORKFLOW" > "$wf_no_shell_partition"
+edited "$WORKFLOW" "$wf_no_shell_partition" shell-partition-dropped
 claims_file "$wf_no_shell_partition" "$TMP/no-shell-partition-claims"
 check "must-fail: a Cargo-only call cannot cover an omitted shell suite" \
   "$PARTITION_SUITE" "$(comm -23 "$UNIV" <(sort -u "$TMP/no-shell-partition-claims"))"
@@ -759,51 +763,51 @@ reclaimed="$(shard_claims "$wf_no_hook_tail" guards-hooks)"
 check "deleting the hooks tail returns all its suites to guards-hooks" "$hook_tail_expected" \
   "$(comm -12 <(printf '%s\n' "$hook_tail_expected") <(printf '%s\n' "$reclaimed"))"
 
-# Each glob is an independent claim rule. Keep it only in a comment, then
-# remove the fallback's comment filter to prove the missing suites are named.
-while IFS= read -r glob; do
-  wf_hook_prose="$TMP/wf-hook-glob-comment.yml"
-  awk -v glob="$glob" '
-    index($0, "--suite-list hooks/tests/lane-mail-") { print "          # " glob }
-    (i = index($0, glob " \\")) { $0 = substr($0, 1, i - 1) substr($0, i + length(glob) + 1); hits++ }
-    (i = index($0, glob ")\"")) { $0 = substr($0, 1, i - 1) substr($0, i + length(glob)); hits++ }
+# A claim in prose leaves the actual suite with its fallback.
+while IFS='|' read -r shard path; do
+  wf_prose="$TMP/wf-suite-in-comment.yml"
+  awk -v shard="$shard" -v path="$path" '
+    index($0, "--owned-suites " shard " ") {
+      claim = " \"claim:" path "\""
+      i = index($0, claim)
+      if (i) {
+        print "          # " $0
+        $0 = substr($0, 1, i - 1) substr($0, i + length(claim))
+        hits++
+      }
+    }
     { print }
     END { exit hits != 1 }
-  ' "$WORKFLOW" > "$wf_hook_prose"
-  edited "$WORKFLOW" "$wf_hook_prose" "hook-glob-comment $glob"
-  claims_file "$wf_hook_prose" "$TMP/claims-hook-prose"
-  check "a hooks glob in a comment is reclaimed: $glob" "" \
-    "$(comm -23 "$UNIV" <(sort -u "$TMP/claims-hook-prose"))"
-  wf_hook_open="$TMP/wf-hook-comment-filter-removed.yml"
-  awk '
-    index($0, "- name: hook and moved commit-guards suites") { hook = 1 }
-    hook && /claims="\$\(grep -v/ { print "          claims=\"$(cat \"$wf\")\""; hits++; hook = 0; next }
-    { print }
-    END { exit hits != 1 }
-  ' "$wf_hook_prose" > "$wf_hook_open"
-  edited "$wf_hook_prose" "$wf_hook_open" "hook-comment-filter-removed $glob"
-  claims_file "$wf_hook_open" "$TMP/claims-hook-open"
-  expected="$(cd "$ROOT" && printf '%s\n' $glob | sort)"
-  check "must-fail: a prose-only hooks glob loses its named suites when comments count: $glob" \
-    "$expected" "$(comm -23 "$UNIV" <(sort -u "$TMP/claims-hook-open"))"
-done <<'GLOBS'
-hooks/tests/lane-mail-*.test.sh
-hooks/tests/reviewer-*.test.sh
-GLOBS
+  ' "$WORKFLOW" > "$wf_prose" ||
+    { bad "the prose control found its declaration other than once: $path"; continue; }
+  claims_file "$wf_prose" "$TMP/claims-prose"
+  check "a claim left only in a comment is reclaimed: $path" "" \
+    "$(comm -23 "$UNIV" <(sort -u "$TMP/claims-prose"))"
+  if [[ "$path" == skills/commit-guards/tests/md-refs.test.sh ]]; then
+    if owner="$(cd "$PART" && tools/ci-job-set --suite-shards "$path")"; then
+      check "the selector follows the md-refs fallback" guards-hooks "$owner"
+    else
+      bad "the selector could not read the md-refs fallback"
+    fi
+  fi
+done <<'ROWS'
+guards-hooks-tail|hooks/tests/lane-mail-*.test.sh
+guards-hooks-tail|hooks/tests/reviewer-*.test.sh
+guards-hooks|skills/commit-guards/tests/install-git-hooks.test.sh
+guards-tools-tail|tools/tests/orch-shard-partition.test.sh
+guards-commit-tail|skills/commit-guards/tests/md-refs.test.sh
+ROWS
 
-# The pooled tools step must keep the tail out. Slack must discover its own
-# directory. Each damaged copy is judged by the same claims reader above.
+# A caller that adds a tail suite after applying ownership runs it twice.
 wf_tools_tail="$TMP/wf-tools-tail-repeated.yml"
 awk '
-  /set -- "\$@" "!=\$\{base%\.sh\}"/ {
-    print "              [ \"$base\" = harness-smoke.test.sh ] || " $0; hits++; next
-  }
+  /--owned-suites guards-tools / { print; print "          kept=\"$kept tools/tests/harness-smoke.test.sh\""; hits++; next }
   { print }
   END { exit hits != 1 }
 ' "$WORKFLOW" > "$wf_tools_tail" || bad "tools tail control matched other than once"
 edited "$WORKFLOW" "$wf_tools_tail" tools-tail-repeated
 claims_file "$wf_tools_tail" "$TMP/claims-tools-tail"
-check "must-fail: tools stops rejecting harness-smoke and claims it twice" \
+check "must-fail: adding a tools tail suite after selection claims it twice" \
   "tools/tests/harness-smoke.test.sh" "$(uniq -d "$TMP/claims-tools-tail")"
 
 wf_slack_directory="$TMP/wf-slack-wrong-directory.yml"
@@ -819,48 +823,6 @@ claims_file "$wf_slack_directory" "$TMP/claims-slack-directory"
 check "must-fail: Slack's wrong battery leaves its suites claimed by none" \
   "$(grep "^skills/slack/tests/" "$UNIV")" \
   "$(comm -23 "$UNIV" <(sort -u "$TMP/claims-slack-directory"))"
-
-# A moved path left only in a comment. The fallback in the step that globs the
-# path's package reads run-block text, so it reclaims the suite and the
-# partition holds; with that filter removed it reads the comment instead,
-# skips the suite, and the suite runs in no shard. Each row is one arm: the
-# first check says the fallback fires, the second says this section is what
-# catches it when it does not. A row is `path|loop`, the moved path and the
-# first line of the step's candidate list that spells it, above which the
-# comment goes so the list's continuation lines stay whole.
-prose_rows=0
-while IFS='|' read -r moved loop; do
-  prose_rows=$((prose_rows + 1))
-  wf_prose="$TMP/wf-path-in-comment-$prose_rows.yml"
-  awk -v moved="$moved" -v loop="$loop" '
-    index($0, loop) { print "          # " moved; hits++ }
-    (i = index($0, moved " \\")) { $0 = substr($0, 1, i - 1) substr($0, i + length(moved) + 1); cut++ }
-    (i = index($0, moved ")\"")) { $0 = substr($0, 1, i - 1) substr($0, i + length(moved)); cut++ }
-    { print }
-    END { exit !(hits == 1 && cut == 1) }
-  ' "$WORKFLOW" > "$wf_prose" ||
-    { bad "the prose arm for $moved found its loop or its path other than once in $WORKFLOW"; continue; }
-  claims_file "$wf_prose" "$TMP/claims-prose"
-  check "a moved path left only in a comment is reclaimed by its fallback shard: $moved" \
-    "" "$(comm -23 "$UNIV" <(sort -u "$TMP/claims-prose"))"
-
-  wf_open="$TMP/wf-path-in-comment-fallback-open-$prose_rows.yml"
-  awk '{
-    if ($0 ~ /claims="\$\(grep -v/) { print "          claims=\"$(cat \"$wf\")\""; next }
-    print
-  }' "$wf_prose" > "$wf_open"
-  edited "$wf_prose" "$wf_open" "comment-filter-removed $moved"
-  claims_file "$wf_open" "$TMP/claims-open"
-  if grep -qxF -- "$moved" <<< "$(comm -23 "$UNIV" <(sort -u "$TMP/claims-open"))"; then
-    ok "must-fail: with the comment filter removed, the prose-only $moved runs in no shard and is named"
-  else
-    bad "must-fail: a fallback matching comment text left $moved claimed, so the filter is unproven"
-  fi
-done <<'ROWS'
-skills/commit-guards/tests/install-git-hooks.test.sh|--suite-list hooks/tests/*.sh
-tools/tests/harness-smoke.test.sh|--suite-list tools/tests/harness-smoke.test.sh
-skills/commit-guards/tests/md-refs.test.sh|--suite-list skills/commit-guards/tests/pre-push.test.sh
-ROWS
 
 # The step that globs a package, deleted. `rest` skips a package only where
 # this file still runs it, and the needle it looks for is the owning loop's
@@ -1259,11 +1221,11 @@ event_claims() { # WORKFLOW EVENT OS MAJOR ; actual job/matrix/environment claim
   ' "$TMP/os-universe" - | sort
 }
 
-awk '$0 == "            case \"$t\" in skills/linear/tests/must-fail-controls.sh) continue ;; esac" {
-       sub(/continue/, ":"); n++
+awk '/--owned-suites linear / {
+       print; print "          kept=\"$kept skills/linear/tests/must-fail-controls.sh\""; n++; next
      }
      { print } END { exit n != 1 }' "$WORKFLOW" > "$TMP/linear-unskipped.yml" ||
-  bad "must-fail: the linear loop skip is no longer one line in the workflow"
+  bad "must-fail: the linear base battery is no longer one declaration"
 
 for os in ubuntu-latest macos-latest; do
   major=4
@@ -1948,9 +1910,11 @@ check "must-fail: a restack filter without its retention loses its unresolved su
   skills/worktree/tests/worktree_future_restack.sh \
   "$(comm -23 "$TMP/unknown-paths" "$TMP/unknown-restack-claims")"
 
-NEEDLE='          set -- skills/linear/tests/*.sh' REPLACEMENT='          set -- skills/linear/tests/*.sh; set -- skills/linear/tests/bash4-runtime-contract.test.sh' \
-  awk '$0 == ENVIRON["NEEDLE"] { $0 = ENVIRON["REPLACEMENT"]; n++ } {print} END {exit n != 1}' \
-  "$WORKFLOW" > "$TMP/unknown-linear.yml" || bad "linear retention control changed no workflow owner"
+awk '/--owned-suites linear / {
+       print; print "          kept=\"$(printf \"%s\\n\" $kept | grep -Fxv skills/linear/tests/native-future.test.sh)\""; n++; next
+     }
+     { print } END { exit n != 1 }' "$WORKFLOW" > "$TMP/unknown-linear.yml" ||
+  bad "linear retention control changed no workflow owner"
 os_claims "$TMP/unknown-linear.yml" macos-latest 3 > "$TMP/unknown-linear-claims"
 check "must-fail: a linear roster without its retention loses its unresolved suite" \
   skills/linear/tests/native-future.test.sh \
@@ -2023,7 +1987,7 @@ for step in 'Jarvis session suite on macOS' 'Jarvis succession suite on macOS' \
 done
 cp "$TMP/unknown-paths" "$TMP/os-universe"
 
-sed 's/want_shard rest; break;/:; break;/' "$JOB_SET" > "$GITHUB_SELECT/tools/ci-job-set"
+sed 's/\*\.sh) want_shard rest ;;/*.sh) want_shard node ;;/' "$JOB_SET" > "$GITHUB_SELECT/tools/ci-job-set"
 edited "$JOB_SET" "$GITHUB_SELECT/tools/ci-job-set" unknown-package-selector
 check "must-fail: node-only package selection misses its unresolved shell suite" \
   $'rest\tskills/deep-research/tests/native-future.sh' \

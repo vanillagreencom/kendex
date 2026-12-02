@@ -252,7 +252,7 @@ finding_text() { # KEY VALUE [CAUSE] — the English for one key, and the whole 
     suite)
       echo "that suite failed; its own output above names the case." ;;
     kendex-unread)
-      echo "run-all.sh --checkout-kendex could not say which of that package's suites a Linux CI leg gives a kendex. The parts of a --part run split one list, so this part ran none of that package's suites; its cause is above." ;;
+      echo "run-all.sh --checkout-kendex could not read which of that package's suites a Linux CI leg gives a kendex. Listing and splitting the suites require that complete list; the cause is above." ;;
     mapped-suites)
       echo "mapped_suites returned status 3, a role reach_join does not know, or a status its header defines no meaning for: tools/guard is broken, and its tree's whole suite set ran." ;;
     rust-module-scan)
@@ -369,6 +369,7 @@ selection_only=0
 scoped_only=0
 checks_only=0
 release_version=""
+release_list=0
 # The release leg's share of its suites: every Nth from the Kth, as --part K/N.
 release_part=1
 release_parts=1
@@ -376,9 +377,17 @@ release_index=0
 if [ "${1:-}" = --released-packages ]; then
   [ "$#" -ge 2 ] || refuse argument "$1"
   release_binary=$2
+  shift 2
+  if [ "${1:-}" = --list ]; then
+    release_list=1
+    shift
+    # Keep diagnostics separate from the completed plan's path stream.
+    exec 3>&1 1>&2 || exit 1
+  fi
   release_dir=$(cd -- "$(dirname -- "$release_binary")" && pwd -P) || exit 1
   release_version=$("$release_binary" --version) || exit 1
   release_version=${release_version#kendex }
+  [ -n "$release_version" ] || refuse argument released-engine-version-unread
   export PATH="$release_dir:$PATH"
   # The harness-ci render suite otherwise replaces PATH with its own build.
   export KENDEX_RELEASE_TEST=1 HARNESS_CI_REQUIRE_KENDEX=1 ORCH_REQUIRE_KENDEX=1 REVIEW_GATE_REQUIRE_KENDEX=1
@@ -386,7 +395,6 @@ if [ "${1:-}" = --released-packages ]; then
   # command lines reach it: whole-file recovery is too broad for this selection.
   source "$TOOLS_DIR/../skills/commit-guards/scripts/lib/command-position.sh" || exit 1
   selection_only=1
-  shift 2
   if [ "${1:-}" = --part ]; then
     [ "$#" -ge 2 ] || refuse argument "$1"
     case "$2" in */*) ;; *) refuse argument "--part=$2" ;; esac
@@ -467,12 +475,14 @@ case "${1:-}" in
       '  including a selector-owned 25% margin, rounded up.' \
       'Each lane and suite a run starts opens with validate-step: name=N command=C' \
       '  [expected-secs=E], the step a validation run names when slow or stalled.' \
-      '--released-packages BINARY [--part K/N] --range BASE: in each changed shell package' \
+      '--released-packages BINARY [--list] [--part K/N] --range BASE: in each changed shell package' \
       '        calling kendex, run the suites a Linux CI leg gives a kendex' \
       '        (run-all.sh --checkout-kendex) with BINARY first on PATH, without scans or' \
       '        builds. --part K/N runs every Nth of those suites from the Kth. When that list' \
       '        cannot be read, a run of more than one part fails and an unsplit run' \
       '        runs every shell suite of the package.' \
+      '        The catalog workflow uses --list to print the completed plan, one path per line,' \
+      '        before setup. It runs no suites and fails if the plan cannot be read.' \
       '        DEV_VALIDATE_BASE selects range; otherwise selects full.' \
       '        DEV_VALIDATE_SCOPED=true maps the changed scripts and suites through' \
       '        the same suite mapper, leaving the full record to merge-group CI;' \
@@ -1842,6 +1852,11 @@ pi_suite_failed() { # DIR OUTPUT: classify each Bun failure before the suite
 # shell battery limits entrypoints here, not the implementations they execute.
 skill_suites() { # DIR [shell]
   local t
+  if [ "$release_list" -eq 1 ]; then
+    for t in "$1" "$1"/tests; do
+      [ ! -d "$t" ] || { [ -r "$t" ] && [ -x "$t" ]; } || return 2
+    done
+  fi
   for t in "$1"/tests/*.sh "$1"/tests/*.test.mjs; do
     [ -f "$t" ] || continue
     path_role "$1" "${t#"$1"/}" && [ "$ROLE" = suite ] || continue
@@ -1855,7 +1870,7 @@ skill_suites() { # DIR [shell]
 # file path_role gives a role other than doc.
 skill_files() { # DIR
   local f role
-  if [ "$MODE" = suite-reach ]; then
+  if [ "$MODE" = suite-reach ] || [ "$release_list" -eq 1 ]; then
     [ -r "$1" ] && [ -x "$1" ] || return 2
     for f in "$1"/scripts "$1"/tests "$1"/runtime/src; do
       [ ! -d "$f" ] || find "$f" -type d >/dev/null || return 2
@@ -2752,7 +2767,7 @@ reach_file_only() { # PATH
 }
 # Whether the merge group runs tree DIR's suites: status 0 where
 # tools/ci-job-set names a shard for them, 1 where it names none, 2 where it
-# could not answer. It selects per package, so one suite answers for the tree.
+# could not answer. One suite is enough to establish that the tree participates.
 merge_group_runs() { # DIR
   local suite shards
   suite=$(skill_suites "$1") || return 2
@@ -2946,6 +2961,11 @@ runtime_lib_count=0
 runtime_lib_trees=()
 runtime_lib_inputs=()
 if [ "$MODE" != default ] && lane_on shell_shards; then
+  if [ "$release_list" -eq 1 ]; then
+    for d in skills hooks refresh; do
+      [ ! -d "$d" ] || { [ -r "$d" ] && [ -x "$d" ]; } || refuse scan "$d operation=directory-read"
+    done
+  fi
   if [ "$MODE" = suite-reach ]; then
     for d in skills hooks tools refresh pi-extensions skills/* skills/*/runtime pi-extensions/*; do
       [ ! -d "$d" ] || { [ -r "$d" ] && [ -x "$d" ]; } || refuse scan "$d operation=directory-read"
@@ -3105,7 +3125,7 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
   [ "${#plan_rows[@]}" -eq 0 ] || printf -v tree_paths '%s' "${plan_rows[@]}"
   # Publish only a complete plan. Pi launch probes and tests execute below,
   # after every later battery is available to cancellation reporting.
-  reach_trees=$(cut -f1 <<<"$tree_paths" | sort -u)
+  reach_trees=$(cut -f1 <<<"$tree_paths" | sort -u) || refuse scan tree-plan
   trees_total=$(count_lines "$reach_trees")
   trees_done=0
   for d in $reach_trees; do
@@ -3133,7 +3153,7 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
       # holds orch's shards and asks tools/ci-job-set for each suite.
       if release_kendex=$(bash "$TOOLS_DIR/../skills/orch/tests/run-all.sh" --checkout-kendex <<<"$release_suites"); then
         release_suites=$release_kendex
-      elif [ "$release_parts" -gt 1 ]; then
+      elif [ "$release_parts" -gt 1 ] || [ "$release_list" -eq 1 ]; then
         # Every part must split the same list: one part falling back to the
         # whole package shifts each later suite out of the other parts' shares.
         say kendex-unread "$d"
@@ -3289,6 +3309,13 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
     suite_runs+=("$run")
     suite_scripts+=("$suite_script")
   done
+  if [ "$release_list" -eq 1 ]; then
+    [ "$fail" -eq 0 ] || exit "$fail"
+    for run in ${suite_runs[@]+"${suite_runs[@]}"}; do
+      printf '%s' "$run" >&3 || exit 1
+    done
+    exit 0
+  fi
   if [ "$checks_only" -eq 1 ]; then
     deferred_suites=""
     for run in ${suite_runs[@]+"${suite_runs[@]}"}; do

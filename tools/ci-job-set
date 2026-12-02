@@ -207,6 +207,85 @@
 # the governed lanes run whole.
 set -euo pipefail
 
+PROOF_WORKFLOW=.github/workflows/skill-tests.yml
+
+# A split step's literal call is its roster declaration. Claims override
+# fallback moves and then the base battery. Read only the executed call
+# syntax so a path elsewhere in the workflow cannot reserve a suite.
+owned_rows=""
+read_owned_suites() {
+  local rows
+  [ -z "$owned_rows" ] || return 0
+  rows="$(awk '
+    BEGIN { prefix = "          kept=\"$(tools/ci-job-set --owned-suites " }
+    /^      - / { step = "" }
+    /^        if: matrix\.shard == / { step = $0 }
+    index($0, prefix) == 1 {
+      row = substr($0, length(prefix) + 1)
+      if (!sub(/\)" \|\| exit \$\?$/, "", row)) exit 1
+      n = split(row, words, " ")
+      shard = words[1]
+      if (n < 2 || seen[shard]++ || step != "        if: matrix.shard == \047" shard "\047") exit 1
+      for (i = 2; i <= n; i++) {
+        if (words[i] !~ /^"(base|fallback|claim):[[:alnum:]_.*\/-]+"$/) exit 1
+        split(substr(words[i], 2, length(words[i]) - 2), spec, ":")
+        print shard, spec[1], spec[2]
+      }
+    }
+  ' "$PROOF_WORKFLOW")" && [ -n "$rows" ] || return 1
+  owned_rows=$rows
+}
+
+owned_shard() { # PATH — sets owned_shard_result
+  local shard kind pattern rank best=0 tied=false
+  owned_shard_result=""
+  while read -r shard kind pattern; do
+    # shellcheck disable=SC2254 # the workflow argument is a glob
+    case "$1" in $pattern) ;; *) continue ;; esac
+    case "$kind" in base) rank=1 ;; fallback) rank=2 ;; claim) rank=3 ;; esac
+    if [ "$rank" -gt "$best" ]; then
+      best=$rank owned_shard_result=$shard tied=false
+    elif [ "$rank" -eq "$best" ]; then
+      tied=true
+    fi
+  done <<<"$owned_rows"
+  [ -n "$owned_shard_result" ] && [ "$tied" = false ]
+}
+
+# --owned-suites SHARD SPEC... is the workflow's split-suite entry point.
+# The declarations supply the candidates, and the same owner the selector
+# uses keeps only those this step runs before applying the reach filter.
+if [ "${1-}" = --owned-suites ]; then
+  [ "$#" -ge 3 ] && read_owned_suites || {
+    printf 'ci-job-set: cause=suite-roster-unread shard=%s\n' "${2-}" >&2
+    exit 2
+  }
+  requested=$2
+  shift 2
+  specs=()
+  while read -r shard kind pattern; do
+    [ "$shard" != "$requested" ] || specs+=("$kind:$pattern")
+  done <<<"$owned_rows"
+  [ "$*" = "${specs[*]-}" ] || {
+    printf 'ci-job-set: cause=suite-roster-unmatched shard=%s\n' "$requested" >&2
+    exit 2
+  }
+  kept=()
+  for spec in "$@"; do
+    pattern=${spec#*:}
+    # shellcheck disable=SC2086 # expand the declared suite glob
+    for candidate in $pattern; do
+      [ -f "$candidate" ] || continue
+      owned_shard "$candidate" || {
+        printf 'ci-job-set: cause=suite-owner-unread path=%s\n' "$candidate" >&2
+        exit 2
+      }
+      [ "$owned_shard_result" != "$requested" ] || kept+=("$candidate")
+    done
+  done
+  set -- --suite-list ${kept[@]+"${kept[@]}"}
+fi
+
 # --suite-list CANDIDATE... prints, one per line in argument order, the
 # candidate suite paths a shard step runs: each one SKIPPED_SUITES, the
 # changes job's `skipped_suites`, does not name whole, so a same-named suite
@@ -331,7 +410,7 @@ fi
 
 # --suite-kendex OS PATH [ORCH_SHARD] reports checkout or none for one suite.
 # The shared suite runner supplies orch's owning shard from shard_of.
-# --suite-shards PATH prints the shards that run one suite's package, on one
+# --suite-shards PATH prints the shards that own the suite, on one
 # line, space-separated, and an empty line where no shard runs it. tools/guard's
 # scoped selection reads it to keep seeding the suites CI does not run.
 suite_path="" suite_os="" suite_shard="" suite_query=""
@@ -578,7 +657,6 @@ emit() { # SHARDS QUEUE SKIPPED SKIPPED_MACOS RUST [JOB=VALUE ...]
 
 # The push route, as the header states it. A read that fails proves nothing,
 # so it emits the whole rosters, no skip and every target.
-PROOF_WORKFLOW=.github/workflows/skill-tests.yml
 # The artifact a merge group's changes job publishes CI_SELECTION under.
 SELECTION_ARTIFACT=ci-selection
 # Shell reach does not enumerate scan and Node step outputs, so a successful
@@ -676,14 +754,12 @@ suite_map() {
       *) package="${suite%%/*}" ;;
     esac
     want=" "
-    suite_path=$suite
-    want_package "$package"
+    want_package "$package" "$suite" || return 1
     for shard in $want; do
       printf 'ubuntu-latest\t%s\t%s\n' "$shard" "$suite"
       case " $MACOS_SHARDS " in *" $shard "*) printf 'macos-latest\t%s\t%s\n' "$shard" "$suite" ;; esac
     done
   done <<<"$suites"
-  suite_path=""
 }
 
 # The push range's start, in PREVIOUS_PUSH: the nearest first-parent
@@ -1528,7 +1604,8 @@ reads() { # DOCS [SKILL_MARKDOWN_RENDER_PROOF]
 # and `pi-extensions/pi-claude-bridge` or `pi-extensions` for a Pi package;
 # a skill's tests/rust/ file is no shell suite's. mode=path prints each file
 # that has one, mode=package its `<package> <how>`, <how> `suite` under a
-# tests/ directory or in a Pi package and `script` elsewhere.
+# tests/ directory or in a Pi package and `script` elsewhere. mode=projection
+# pairs each input path with its package.
 PACKAGE_AWK='
   /^skills\/[^\/]+\/(scripts|tests)\// { split($0, part, "/"); package = "skills/" part[2] }
   /^refresh\// { package = "refresh" }
@@ -1539,6 +1616,7 @@ PACKAGE_AWK='
   /^skills\/[^\/]+\/tests\/rust\// { package = "" }
   package == "" { next }
   mode == "path" { print; package = ""; next }
+  mode == "projection" { print package " " $0; package = ""; next }
   { print package " " (($0 ~ /\/tests\// || package ~ /^pi-extensions/) ? "suite" : "script"); package = "" }
 '
 
@@ -1555,12 +1633,10 @@ want_shard() { # SHARD...
     case "$want" in *" $shard "*) ;; *) want="$want$shard " ;; esac
   done
 }
-# The shards whose skill-tests.yml steps run a package's suites. `rest` runs
-# every skill's suites no other step claims, so a skill named here by no arm
-# is its. tools/tests/orch-shard-partition.test.sh holds this table to those
-# steps, suite by suite.
-want_package() { # PACKAGE
-  local suite
+# Shards whose workflow steps run the reached suite or Pi package tree.
+# tools/tests/orch-shard-partition.test.sh checks ownership against those steps.
+want_package() { # PACKAGE SUITE
+  local suite="$2"
   case "$1" in
     skills/orch)
       # shellcheck disable=SC2086 # the list is a word list
@@ -1568,9 +1644,19 @@ want_package() { # PACKAGE
       else want_shard $ORCH_SHARDS; fi ;;
     skills/github) want_shard rest ;;
     refresh) want_shard refresh ;;
-    skills/commit-guards) want_shard guards-commit guards-commit-tail guards-hooks guards-hooks-tail ;;
-    skills/linear) want_shard linear linear-controls ;;
-    skills/bot-instructions | skills/preflight) want_shard linear ;;
+    skills/commit-guards | skills/linear | skills/bot-instructions | skills/preflight | tools | hooks)
+      if [ -e "$PROOF_WORKFLOW" ] || tracked_file "$PROOF_WORKFLOW"; then
+        read_owned_suites && owned_shard "$suite" || return 1
+        want_shard "$owned_shard_result"
+      else
+        # Miniature checkouts without a workflow have only the base batteries.
+        case "$1" in
+          skills/commit-guards) want_shard guards-commit ;;
+          tools) want_shard guards-tools ;;
+          hooks) want_shard guards-hooks ;;
+          *) want_shard linear ;;
+        esac
+      fi ;;
     skills/worktree) want_shard worktree worktree-restack ;;
     # macOS runs no `jarvis` leg: `rest` keeps the family there, less the
     # session and succession suites `guards-hooks` and `guards-tools` run and
@@ -1579,14 +1665,8 @@ want_package() { # PACKAGE
     skills/slack) want_shard slack ;;
     skills/mailbox) want_shard mailbox ;;
     skills/deep-research)
-      want_shard node
-      for suite in ${suite_path:-skills/deep-research/tests/*.sh}; do
-        case "$suite" in *.sh) ;; *) continue ;; esac
-        [ ! -f "$suite" ] || { want_shard rest; break; }
-      done ;;
+      case "$suite" in *.sh) want_shard rest ;; *) want_shard node ;; esac ;;
     skills/*) want_shard rest ;;
-    tools) want_shard guards-tools guards-tools-tail ;;
-    hooks) want_shard guards-hooks guards-hooks-tail ;;
     pi-extensions/pi-claude-bridge) want_shard node pi-claude-bridge ;;
     pi-extensions) want_shard node ;;
   esac
@@ -1596,7 +1676,12 @@ if [ -n "$suite_path" ]; then
   package=""
   package="$(printf '%s\n' "$suite_path" | awk -v mode=package "$PACKAGE_AWK")" ||
     die suite-package-unread "the suite path could not be mapped to its package"
-  [ -z "$package" ] || want_package "${package% *}"
+  if [ "$suite_query" = kendex ] && [ "${package##* }" = script ]; then
+    # Matrix steps also invoke repository scan scripts directly.
+    printf '%s\n' none
+    exit 0
+  fi
+  [ -z "$package" ] || want_package "${package% *}" "$suite_path" || exit 2
   if [ "$suite_query" = shards ]; then
     want=${want# }
     printf '%s\n' "${want% }"
@@ -1763,9 +1848,8 @@ orch_placement() { # OS SUITES
 }
 
 # Each suite on stdin into `want` by the shards whose steps run it: orch's
-# by the shard run-all.sh --shard-of gives it on either runner, every orch
-# shard where that cannot answer; any other suite, and a Pi-package tree
-# spelled DIR/, by its package's want_package shards.
+# by run-all.sh --shard-of on either runner, other suites and Pi package
+# trees by want_package. An unread placement leaves the whole roster owed.
 project() {
   local suite package packages orch="" other="" os shard
   while IFS= read -r suite; do
@@ -1777,12 +1861,10 @@ project() {
 " ;;
     esac
   done
-  # One mapping over every other suite: PACKAGE_AWK prints a line for each
-  # suite that has a package, in order.
-  packages="$(printf '%s' "$other" | awk -v mode=package "$PACKAGE_AWK")" ||
+  packages="$(printf '%s' "$other" | awk -v mode=projection "$PACKAGE_AWK")" ||
     die suite-package-unread "the reached suites could not be mapped to their packages"
-  while read -r package _; do
-    [ -z "$package" ] || want_package "$package"
+  while read -r package suite; do
+    [ -z "$package" ] || want_package "$package" "$suite" || return 1
   done <<<"$packages"
   [ -n "$orch" ] || return 0
   for os in Linux macOS; do
@@ -1830,6 +1912,13 @@ select_shards() { # BUILD(true|false) DOCS(true|false)
   if [ "$LINEAR_CONTROLS_NEEDED" = true ]; then
     kept="$kept
 $LINEAR_CONTROLS_SUITE"
+  fi
+  # A renamed or removed section can break a reference whose target the
+  # suite's own fixture inputs never name.
+  local md_refs=skills/commit-guards/tests/md-refs.test.sh
+  if [[ $read_lines == *skill-markdown=1* ]] && tracked_file "$md_refs"; then
+    kept="$kept
+$md_refs"
   fi
   while IFS= read -r path; do
     case "$path" in
@@ -1898,7 +1987,7 @@ $replacements"
             *) package="${suite%%/*}" ;;
           esac
           want=" "
-          want_package "$package"
+          want_package "$package" "$suite" || return 1
           suite_shards=$want ;;
       esac
       for shard in $need; do

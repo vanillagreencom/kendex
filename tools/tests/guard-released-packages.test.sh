@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Inputs: tools/guard, tools/ci-job-set, tools/macos-test-contracts, tools/macos-test-contracts.json,
+# .github/workflows/skill-tests.yml, skills/harness-ci/tests/lib/workflow.sh,
 # skills/orch/*, skills/commit-guards/*,
 # skills/github/*, skills/deep-research/*, skills/slack/*, skills/bot-instructions/*,
 # skills/jarvis/scripts/lib/session-backend.sh, skills/jarvis/scripts/lib/watch.py,
@@ -10,6 +11,87 @@ set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$TEST_DIR/lib/guard-world.sh"
+
+catalog_caller_rows() {
+  local workflow="$1" expression command state expected_status expected_stages status stages out
+  local caller="$TMP/catalog-caller"
+  # shellcheck source=../../skills/harness-ci/tests/lib/workflow.sh
+  source "$REPO/skills/harness-ci/tests/lib/workflow.sh"
+  expression="$(job_section "$workflow" catalog with | awk '
+    /^      suite-command: >-$/ { reading = 1; found++; next }
+    reading && /^        / { print substr($0, 9); next }
+    { reading = 0 }
+    END { exit found != 1 }
+  ')" || return 1
+  expression="${expression#'${{ '}"
+  expression="${expression%' }}'}"
+  command="$(gh_eval value '{"github":{"event_name":"merge_group"},"matrix":{"part":"2/2"}}' "$expression" |
+    jq -er 'select(type == "string" and length > 0)')" || return 1
+  mkdir -p "$caller/tools" "$caller/skills/orch/scripts"
+  cat >"$caller/tools/guard" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1:$2" == "--released-packages:$HOME/.local/bin/kendex" ]]
+[[ ":$PATH:" == *":$HOME/.local/bin:"* ]]
+shift 2
+if [ "$1" = --list ]; then
+  shift
+  [[ "$*" == "--part 2/2 --range $CATALOG_BASE" ]]
+  printf 'plan\n' >>"$MARKERS"
+  case "$TEST_CASE" in
+    empty) ;;
+    nonempty) printf 'skills/demo/tests/demo.test.sh\n' ;;
+    refused) exit 35 ;;
+    *) exit 2 ;;
+  esac
+else
+  [[ "$*" == "--part 2/2 --range $CATALOG_BASE" ]]
+  printf 'execute\n' >>"$MARKERS"
+fi
+SH
+  cat >"$caller/skills/orch/scripts/setup" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$AGENT_RUNTIME_CACHE" == "$RUNNER_TEMP/agent-runtime" ]]
+printf 'setup\n' >>"$MARKERS"
+SH
+  chmod +x "$caller/tools/guard" "$caller/skills/orch/scripts/setup"
+  cat >"$caller/dependencies" <<'SH'
+function /home/linuxbrew/.linuxbrew/bin/brew() {
+  case "$*" in
+    "install tmux") printf 'tmux-install\n' >>"$MARKERS" ;;
+    "--prefix tmux") printf '%s\n' "$PWD" ;;
+    *) return 2 ;;
+  esac
+}
+tmux() { [ "$*" = -V ] && printf 'tmux-version\n' >>"$MARKERS"; }
+git() { [ "$1:$2:$3" = "diff:--name-only:$CATALOG_BASE" ]; }
+SH
+  while IFS='|' read -r state expected_status expected_stages; do
+    : >"$caller/markers"
+    status=0
+    # The reusable workflow puts the release bin on PATH before the caller.
+    out="$(cd "$caller" && PATH="$HOME/.local/bin:$PATH" MARKERS="$caller/markers" \
+      TEST_CASE="$state" CATALOG_BASE=fixture-base RUNNER_TEMP="$caller/runner" \
+      "$BASH" -euo pipefail -c '. ./dependencies; '"$command" 2>&1)" || status=$?
+    stages="$(paste -sd ' ' "$caller/markers")"
+    if [ "$status:$stages" = "$expected_status:$expected_stages" ]; then
+      ok "catalog caller with $state plan"
+    else
+      bad "catalog caller with $state plan" "$status:$stages $out"
+    fi
+  done <<'ROWS'
+empty|0|plan
+nonempty|0|plan tmux-install tmux-version setup execute
+refused|35|plan
+ROWS
+}
+catalog_caller_rows "${2:-$REPO/.github/workflows/skill-tests.yml}"
+if [ "${1-}" = --catalog-caller ]; then
+  [ "$FAIL" -eq 0 ]
+  exit
+fi
+
 git -C "$R" config gc.auto 0
 git -C "$R" config maintenance.auto false
 
@@ -66,11 +148,18 @@ BASE="$(git -C "$R" rev-parse HEAD)"
 export SUITE_LOG="$TMP/suite-log"
 export ENGINE_LOG="$TMP/engine-log"
 
-run_release() { # BINARY [GUARD [PART]]
+run_release() { # BINARY [GUARD [PART [--list]]]
   : > "$SUITE_LOG"
   : > "$ENGINE_LOG"
   RC=0
-  OUT="$(cd "$R" && CI="${RELEASE_TEST_CI:-false}" PATH="$TMP/main:$PATH" "${2:-$GUARD}" --released-packages "$1" ${3:+--part "$3"} --range "$BASE" 2>&1)" || RC=$?
+  local list="${4-}"
+  if [ "$list" = --list ]; then
+    OUT="$(cd "$R" && CI="${RELEASE_TEST_CI:-false}" PATH="$TMP/main:$PATH" "${2:-$GUARD}" \
+      --released-packages "$1" --list ${3:+--part "$3"} --range "$BASE" 2>"$TMP/plan.err")" || RC=$?
+  else
+    OUT="$(cd "$R" && CI="${RELEASE_TEST_CI:-false}" PATH="$TMP/main:$PATH" "${2:-$GUARD}" \
+      --released-packages "$1" ${3:+--part "$3"} --range "$BASE" 2>&1)" || RC=$?
+  fi
   RAN="$(sort "$SUITE_LOG" | tr '\n' ' ')"
   ENGINE_CALLS="$(cat "$ENGINE_LOG")"
 }
@@ -260,14 +349,18 @@ RELEASE_TEST_CI=true run_release "$TMP/main/kendex" "$TMP/native/tools/guard"
 
 # Each part runs its share of the selected suites, and the parts cover them;
 # a part with no share runs nothing.
-while IFS='|' read -r part expected; do
+while IFS='|' read -r part expected expected_plan; do
+  run_release "$TMP/main/kendex" "$TMP/native/tools/guard" "$part" --list
+  [ "$RC:$RAN:$ENGINE_CALLS" = '0::' ] && [ "$OUT" = "${expected_plan// /$'\n'}" ] \
+    && ok "plan for part $part matches the execution share without running it" \
+    || bad "plan for part $part" "$RC $RAN $OUT"
   run_release "$TMP/main/kendex" "$TMP/native/tools/guard" "$part"
   [ "$RC:$RAN" = "$expected" ] && ok "part $part" || bad "part $part" "$RC $RAN $OUT"
 done <<'ROWS'
-1/2|0:zzz-caller 
-2/2|0:zzz-second 
-1/1|0:zzz-caller zzz-second 
-3/3|0:
+1/2|0:zzz-caller |skills/orch/tests/zzz-caller.sh
+2/2|0:zzz-second |skills/orch/tests/zzz-second.sh
+1/1|0:zzz-caller zzz-second |skills/orch/tests/zzz-caller.sh skills/orch/tests/zzz-second.sh
+3/3|0:|
 ROWS
 for part in 0/2 3/2 2 1/x 1/2/3 /2; do
   run_release "$TMP/main/kendex" "$TMP/native/tools/guard" "$part"
@@ -285,6 +378,10 @@ run_release "$TMP/main/kendex" "$TMP/native/tools/guard"
 run_release "$TMP/main/kendex" "$TMP/native/tools/guard" 2/2
 [ "$RC:$RAN" = '1:' ] && [[ "$OUT" == *'guard: kendex-unread=skills/orch'* ]] && [[ "$OUT" != *'reason=kendex-unread'* ]] \
   && ok 'an unread kendex selection fails a split part' || bad 'an unread kendex selection fails a split part' "$RC $RAN $OUT"
+run_release "$TMP/main/kendex" "$TMP/native/tools/guard" 1/1 --list
+[ "$RC:$RAN:$OUT" = '1::' ] && grep -qxF 'guard: kendex-unread=skills/orch' "$TMP/plan.err" \
+  && ok 'an unread checkout policy refuses to publish a plan' \
+  || bad 'an unread checkout policy refuses to publish a plan' "$RC $RAN $OUT"
 ln -s "$REPO/tools/ci-job-set" "$TMP/native/tools/ci-job-set"
 git -C "$R" reset -q --hard "$BASE"
 git -C "$R" clean -qfd

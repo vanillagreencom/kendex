@@ -274,17 +274,17 @@ done <<ROWS
 skills/price-handling/scripts/x|["guards-scans"]
 skills/github/scripts/lib/gh-auth.sh|["guards-scans"]
 skills/orch/scripts/lib/kendex-env.sh|["orch-rest","guards-scans"]
-skills/preflight/scripts/preflight|["guards-scans","guards-commit","guards-commit-tail","guards-hooks","guards-hooks-tail"]
-kendex.settings.toml|["guards-tools","guards-tools-tail"]
+skills/preflight/scripts/preflight|["guards-scans","guards-commit"]
+kendex.settings.toml|["guards-tools"]
 install.sh|$ROSTER
 README.md|$ROSTER
-crates/demo/src/discover.rs|["refresh","orch-rest","guards-hooks","guards-hooks-tail","rest","jarvis"]
-.claude/hooks/lane-mail-check|["guards-hooks","guards-hooks-tail","guards-tools","guards-tools-tail","node"]
-.pi/kendex/hooks/lane-mail-check|["guards-hooks","guards-hooks-tail","guards-tools","guards-tools-tail","node"]
-hooks/block-bare-cd.sh|["guards-scans","guards-hooks","guards-hooks-tail","guards-tools","guards-tools-tail","node"]
-docs/x/policy.md|["guards-hooks","guards-hooks-tail"]
-docs/guard/refs.md|["guards-commit","guards-commit-tail","guards-hooks","guards-hooks-tail"]
-tools/demo-tool|["guards-scans","guards-tools","guards-tools-tail","node"]
+crates/demo/src/discover.rs|["refresh","orch-rest","guards-hooks","rest","jarvis"]
+.claude/hooks/lane-mail-check|["guards-hooks","guards-tools","node"]
+.pi/kendex/hooks/lane-mail-check|["guards-hooks","guards-tools","node"]
+hooks/block-bare-cd.sh|["guards-scans","guards-hooks","guards-tools","node"]
+docs/x/policy.md|["guards-hooks"]
+docs/guard/refs.md|["guards-commit"]
+tools/demo-tool|["guards-scans","guards-tools","node"]
 skills/AGENTS.md|$ROSTER
 docs/cite.md|$ROSTER
 kendex.toml|$ROSTER
@@ -327,7 +327,7 @@ while IFS='#' read -r edit path expected; do
   check "a planted fault is refused: $expected" "$expected" \
     "$(SELECT_IN="$SEL_WORLD" SELECT_WITH="$TMP/rule/tools/ci-job-set" selection micro false "$path")"
 done <<'ROWS'
-s/skills\/commit-guards) want_shard guards-commit /skills\/commit-guards) want_shard guards-commi /#skills/preflight/scripts/preflight#exit=2 shard-undeclared shard=guards-commi
+s/skills\/commit-guards) want_shard guards-commit ;;/skills\/commit-guards) want_shard guards-commi ;;/#skills/preflight/scripts/preflight#exit=2 shard-undeclared shard=guards-commi
 ROWS
 
 # A reach that cannot be read runs every shard, every suite and every
