@@ -627,6 +627,78 @@ impl Operation<'_> {
         }
     }
 
+    /// Poll the pane until the harness holds it in no state `holds` names,
+    /// the pane goes, or `deadline` passes. Who holds the pane decides: the
+    /// screen is captured only once the harness holds it, and only to apply
+    /// `holds`, so a screen no rule knows holds nothing and a capture that
+    /// fails holds nothing. With no `holds` the screen is not read until the
+    /// bound, where one capture names what held the pane. With `recorded`,
+    /// only that identity is the harness. A pane process the host does not
+    /// answer for is retried within the bound and reported as such past it.
+    pub fn await_held(
+        &mut self,
+        pane: &Pane,
+        harness: Harness,
+        owns: &dyn Fn(&str) -> bool,
+        recorded: Option<&Identity>,
+        holds: Option<&dyn Fn(&State) -> bool>,
+        deadline: Instant,
+    ) -> Result<Polled> {
+        loop {
+            let at_bound = self.now() >= deadline;
+            let pid = match self.pane_pid(pane)? {
+                Reading::Live(pid) => pid,
+                Reading::Gone => return Ok(Polled::Gone),
+                Reading::Unreadable { cause } if at_bound => {
+                    return Ok(Polled::Unobservable { cause });
+                }
+                Reading::Unreadable { .. } => {
+                    self.sleep(POLL);
+                    continue;
+                }
+            };
+            let Foreground {
+                reading,
+                harness: held,
+            } = self.foreground_of(pid, owns, recorded)?;
+            match (held, holds) {
+                (Some(identity), None) => return Ok(Polled::Ready { identity }),
+                (Some(identity), Some(holds)) => {
+                    let Ok(screen) = host::capture(pane) else {
+                        return Ok(Polled::Ready { identity });
+                    };
+                    let state = observe::judge(&screen, harness, &reading, None);
+                    if !holds(&state) {
+                        return Ok(Polled::Ready { identity });
+                    }
+                    if at_bound {
+                        return Ok(Polled::Pending {
+                            identity: Some(identity),
+                            reading,
+                            state,
+                            screen_tail: observe::screen_tail(&screen),
+                        });
+                    }
+                }
+                (None, _) if at_bound => {
+                    return Ok(match host::capture(pane) {
+                        Ok(screen) => Polled::Pending {
+                            identity: None,
+                            state: observe::judge(&screen, harness, &reading, None),
+                            reading,
+                            screen_tail: observe::screen_tail(&screen),
+                        },
+                        Err(_) => Polled::Unobservable {
+                            cause: "capture-failed",
+                        },
+                    });
+                }
+                (None, _) => {}
+            }
+            self.sleep(POLL);
+        }
+    }
+
     /// Confirm the brief in the runner's own session after its recorded
     /// cursor. A transfer gets a separate answer bound from the moment the
     /// brief is seen. Terminal evidence can end either wait before its bound.
@@ -703,12 +775,16 @@ impl Operation<'_> {
         let mut refused = false;
         let mut next_look = self.now() + RESUBMIT_GAP;
         loop {
-            let progress = if answer_wait.is_some() {
-                session::brief_progress(harness, file, turns_before, &expected)?
-            } else if session::user_texts_after(harness, file, turns_before)?.contains(&expected) {
+            // The brief counts only as the lead session's own turn. A start
+            // waits for no answer, so the turn it records confirms it however
+            // that turn went on.
+            let progress = match session::brief_progress(harness, file, turns_before, &expected)? {
+                BriefProgress::Missing => BriefProgress::Missing,
+                progress if answer_wait.is_some() => progress,
                 BriefProgress::Delivered
-            } else {
-                BriefProgress::Missing
+                | BriefProgress::Answered
+                | BriefProgress::Failed(_)
+                | BriefProgress::Ended { .. } => BriefProgress::Delivered,
             };
             match &progress {
                 BriefProgress::Answered => return Ok(TurnConfirm::Recorded),
@@ -1189,6 +1265,105 @@ impl Operation<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The held wait reads who holds the pane and judges the screen only to
+    /// refuse what the judge recognises: the harness holding its pane on a
+    /// screen no rule knows is ready; on a dialog the judge names it holds
+    /// to the bound; a pane the harness never holds is pending at the bound,
+    /// named by the one screen read there.
+    #[test]
+    fn a_held_wait_refuses_only_a_screen_the_judge_recognises() {
+        use crate::effects::Bootstrap;
+        use crate::effects::testing;
+
+        // the row, what the pane draws, whether the harness holds it, and
+        // the state a pending wait reads (none where the wait is ready)
+        let rows: [(&str, &str, bool, Option<&str>); 3] = [
+            ("a screen no rule knows", "stub frame 9.9", true, None),
+            ("a dialog", "Do you want to proceed?", true, Some("asking")),
+            ("no harness", "stub frame 9.9", false, Some("unjudged")),
+        ];
+        for (name, drawn, held, pending) in rows {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let private = host::Private::start(&root);
+            let command = format!("printf '%s\\n' '{drawn}'; exec /bin/sleep 60");
+            private.ask(&["respawn-pane", "-k", "-t", "%0", &command]);
+            let Reading::Live(fields) = host::pane_fields(&private.0, "%0") else {
+                panic!("{name}: the pane stands");
+            };
+            let pane = fields.pane;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !host::capture(&pane).is_ok_and(|screen| screen.contains(drawn)) {
+                assert!(Instant::now() < deadline, "{name}: never drawn");
+                std::thread::sleep(POLL);
+            }
+            let settings = testing::settings(&root);
+            let env = crate::journal::Env::system().unwrap();
+            let path = root.join(crate::record::FLEET_FILE_NAME);
+            let intent: crate::intent::Intent = serde_json::from_value(json!({
+                "id": "launch-session:KEN-H:1-1", "op": "launch-session",
+                "target": "KEN-H", "revision": 0, "created_at": "2026-01-29T15:20:00Z",
+                "outcome": "unconfirmed",
+                "obligations": {"standing": [], "discharged": []}
+            }))
+            .unwrap();
+            let mut fleet: Value = serde_json::from_str(testing::FLEET).unwrap();
+            fleet["intents"] = json!([intent]);
+            std::fs::write(&path, serde_json::to_vec(&fleet).unwrap()).unwrap();
+            let clock = crate::clock::SystemClock;
+            let run = testing::run(&path, &settings, &env, &root, root.join("mail"), &clock);
+            let mut operation = Operation::open(
+                &run,
+                &intent,
+                Bootstrap::Launch {
+                    launch: None,
+                    harness: Some(Harness::Claude),
+                    auxiliary: None,
+                },
+            )
+            .unwrap();
+            let owns = |program: &str| held && program == "sleep";
+            let holds = |state: &State| matches!(state, State::Asking { .. });
+            let polled = operation
+                .await_held(
+                    &pane,
+                    Harness::Claude,
+                    &owns,
+                    None,
+                    Some(&holds),
+                    Instant::now(),
+                )
+                .unwrap();
+            match (polled, pending) {
+                (Polled::Ready { .. }, None) => {}
+                (
+                    Polled::Pending {
+                        identity,
+                        state,
+                        screen_tail,
+                        ..
+                    },
+                    Some(word),
+                ) => {
+                    assert_eq!(identity.is_some(), held, "{name}");
+                    assert_eq!(
+                        serde_json::to_value(&state).unwrap()["state"],
+                        word,
+                        "{name}"
+                    );
+                    assert!(
+                        screen_tail.iter().any(|row| row.contains(drawn)),
+                        "{name}: {screen_tail:?}"
+                    );
+                }
+                (Polled::Ready { .. }, Some(word)) => panic!("{name}: ready, not {word}"),
+                (Polled::Pending { state, .. }, None) => panic!("{name}: pending at {state:?}"),
+                (Polled::Gone, _) => panic!("{name}: gone"),
+                (Polled::Unobservable { cause }, _) => panic!("{name}: unobservable {cause}"),
+            }
+        }
+    }
 
     #[test]
     fn controller_start_reconciles_a_receipted_runner_at_identity_read() {

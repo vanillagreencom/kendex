@@ -839,6 +839,12 @@ impl Operation<'_> {
         self.clock.now()
     }
 
+    /// The instant the launch bound passes, counted from now: the bound one
+    /// wait on a pane takes.
+    pub fn verify_deadline(&self) -> Result<std::time::Instant> {
+        Ok(self.now() + self.run.settings.verify.get()?)
+    }
+
     /// The wall-clock time `after` from now, as the record's stamps spell
     /// one.
     pub fn stamp_after(&self, after: Duration) -> String {
@@ -852,6 +858,11 @@ impl Operation<'_> {
 
     pub fn sleep(&self, d: Duration) {
         self.clock.sleep(d);
+    }
+
+    /// The pause between two reads of one wait on a pane.
+    pub fn pause(&self) {
+        self.sleep(POLL);
     }
 
     /// The token for `id` where `Process(id)` stands in the set.
@@ -1634,6 +1645,33 @@ impl Operation<'_> {
         }
     }
 
+    /// The session file the id `id` names for `cwd` under `home`, bound once
+    /// the harness writes it: a harness that writes its file at its first
+    /// turn writes it moments after the brief is typed, so none found is
+    /// read again within the launch bound before it binds nothing.
+    pub fn id_session(
+        &self,
+        harness: Harness,
+        home: &Path,
+        cwd: &Path,
+        id: &str,
+    ) -> Result<Binding> {
+        let deadline = self.now() + self.run.settings.verify.get()?;
+        loop {
+            match session::fixed_id_file(harness, home, cwd, id) {
+                Reading::Live(file) => {
+                    return Ok(Binding::Bound(BoundSession {
+                        session_id: id.to_owned(),
+                        file: file.display().to_string(),
+                    }));
+                }
+                Reading::Gone if self.now() < deadline => self.sleep(POLL),
+                Reading::Gone => return Ok(Binding::Absent),
+                Reading::Unreadable { cause } => return Ok(Binding::Unreadable { cause }),
+            }
+        }
+    }
+
     /// One read of [`Operation::appeared_session`]'s leads, with no wait: the
     /// one bound, none yet, two or more that nothing tells apart, or a set
     /// not read whole.
@@ -2095,58 +2133,6 @@ fn reading_word(reading: &ProcessReading) -> String {
         .unwrap_or_default()
 }
 
-/// The launch identity a hand-opened controller's harness stated at its
-/// start, from the last `SessionStart` row of its rows file.
-struct StartRow {
-    harness: String,
-    account: Option<String>,
-    model: Option<String>,
-    cwd: String,
-}
-
-/// The last `SessionStart` row of `file` that names a harness and a
-/// directory, over the last [`crate::rows::SPAN`] such rows: `Gone`
-/// where the file is absent or holds none, `Unreadable` where it cannot be
-/// read. A line that is no object is skipped, as a killed writer's fragment.
-fn start_row(file: &Path) -> Reading<StartRow> {
-    let text = match std::fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Reading::Gone,
-        Err(_) => {
-            return Reading::Unreadable {
-                cause: "rows-file-unreadable",
-            };
-        }
-    };
-    let starts: Vec<&str> = text
-        .lines()
-        .filter(|line| line.contains("\"event\":\"SessionStart\""))
-        .collect();
-    let from = starts.len().saturating_sub(crate::rows::SPAN);
-    let Some(row) = starts[from..].iter().rev().find_map(|line| {
-        serde_json::from_str::<Value>(line)
-            .ok()
-            .filter(|row| row.get("event").and_then(Value::as_str) == Some("SessionStart"))
-    }) else {
-        return Reading::Gone;
-    };
-    let text_of = |key: &str| {
-        row.get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    match (text_of("harness"), text_of("cwd")) {
-        (Some(harness), Some(cwd)) => Reading::Live(StartRow {
-            harness,
-            account: text_of("account"),
-            model: text_of("model"),
-            cwd,
-        }),
-        (None, _) | (_, None) => Reading::Gone,
-    }
-}
-
 /// The harness whose own process holds the pane's terminal, judged against
 /// every harness in turn, Copilot first since a Copilot CLI runs under a
 /// `node` launcher; none refuses `pane-not-harness`.
@@ -2407,21 +2393,25 @@ pub fn register_controller(
     let socket = caller_socket()?;
     let server = host::server(&socket)?;
     let fields = pane_read(&server, &pane)?;
-    let rows = root.join("tmp/lane-mail/overseer").join(format!(
-        "session-{}-{}.jsonl",
-        server.pid,
-        pane.trim_start_matches('%')
-    ));
+    let rows = crate::rows::session_file(&root.join(crate::rows::OVERSEER_DIR), server.pid, &pane);
     let given = account.map(str::to_owned);
     let mut notices = Vec::new();
-    let stated = match start_row(&rows) {
-        Reading::Live(row) => Ok(row),
-        Reading::Gone => Err("no-start-row"),
+    // A start row is the harness's own statement only where it names the
+    // harness and the directory it started in.
+    let stated = match crate::rows::start_row(&rows) {
+        Reading::Live(crate::rows::StartRow {
+            harness: Some(harness),
+            account,
+            model,
+            cwd: Some(cwd),
+            ..
+        }) => Ok((harness, account, model, cwd)),
+        Reading::Live(_) | Reading::Gone => Err("no-start-row"),
         Reading::Unreadable { .. } => Err("unreadable"),
     };
     let (harness, identity, row_account, row_model, cwd) = match stated {
-        Ok(row) => {
-            let harness = Harness::named(&row.harness)?;
+        Ok((row_harness, row_account, row_model, row_cwd)) => {
+            let harness = Harness::named(&row_harness)?;
             let identity =
                 harness_in_pane(settings, harness, &pane, fields.pid)?.map_err(|reading| {
                     Error::PaneNotHarness {
@@ -2429,7 +2419,7 @@ pub fn register_controller(
                         reading: reading_word(&reading),
                     }
                 })?;
-            (harness, identity, row.account, row.model, row.cwd)
+            (harness, identity, row_account, row_model, row_cwd)
         }
         Err(cause) => {
             notices.push(format!("identity-fallback session={pane} cause={cause}"));

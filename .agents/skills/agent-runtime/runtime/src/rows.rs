@@ -464,12 +464,64 @@ pub const WAIT: Wait = Wait {
     timer: &SystemClock,
 };
 
+/// The overseer mailbox directory under a checkout's common root, where the
+/// session-start-row hook writes a session's rows and only where it stands.
+pub const OVERSEER_DIR: &str = "tmp/lane-mail/overseer";
+
 /// The rows file of the session on `pane` of the tmux server `server`, in
 /// the overseer mailbox directory `dir`. The pane id's `%` is dropped, so
 /// the name holds no character a shell or a glob reads.
 pub fn session_file(dir: &Path, server: u32, pane: &str) -> PathBuf {
     let pane = pane.strip_prefix('%').unwrap_or(pane);
     dir.join(format!("session-{server}-{pane}.jsonl"))
+}
+
+/// What a session's harness stated at its start, from its rows file's last
+/// `SessionStart` row, each field absent where the row carries none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartRow {
+    pub harness: Option<String>,
+    pub session_id: Option<String>,
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub cwd: Option<String>,
+    /// The epoch second the row was written at.
+    pub at: Option<u64>,
+}
+
+/// The last `SessionStart` row of `file`, over the last [`SPAN`] such rows:
+/// `Gone` where the file is absent or holds none, `Unreadable` where it
+/// cannot be read. A line that is no object is skipped, as a killed
+/// writer's fragment.
+pub fn start_row(file: &Path) -> Reading<StartRow> {
+    read_file(file, |text| {
+        let starts: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("\"event\":\"SessionStart\""))
+            .collect();
+        let from = starts.len().saturating_sub(SPAN);
+        let Some(row) = starts[from..].iter().rev().find_map(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .filter(|row| row.get("event").and_then(Value::as_str) == Some("SessionStart"))
+        }) else {
+            return Reading::Gone;
+        };
+        let text_of = |key: &str| {
+            row.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Reading::Live(StartRow {
+            harness: text_of("harness"),
+            session_id: text_of("session_id"),
+            account: text_of("account"),
+            model: text_of("model"),
+            cwd: text_of("cwd"),
+            at: row.get("at").and_then(Value::as_u64),
+        })
+    })
 }
 
 /// Why a row or a stamp was not written. The text is the cause a hook's
@@ -1338,6 +1390,46 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// The start row a session's rows file names is the last `SessionStart`
+    /// its writer wrote, whatever rows and fragments follow it; a file
+    /// holding none, or none at all, names none.
+    #[test]
+    fn the_start_row_is_the_last_session_start_the_writer_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = session_file(dir.path(), 4242, "%7");
+        assert_eq!(start_row(&file), Reading::Gone, "no file");
+        let row = |event, at, session_id| SessionRow {
+            event,
+            harness: "pi",
+            account: "/h/.pi/agent",
+            at,
+            fields: Fields {
+                session_id: Some(session_id),
+                cwd: Some("/w"),
+                ..Fields::default()
+            },
+        };
+        write_session(&file, &row("Stop", 90, "s0"), WAIT).unwrap();
+        assert_eq!(start_row(&file), Reading::Gone, "no start row");
+        write_session(&file, &row("SessionStart", 100, "s1"), WAIT).unwrap();
+        write_session(&file, &row("SessionStart", 110, "s2"), WAIT).unwrap();
+        write_session(&file, &row("Stop", 120, "s2"), WAIT).unwrap();
+        let mut held = OpenOptions::new().append(true).open(&file).unwrap();
+        held.write_all(b"{\"event\":\"SessionStart\",\"at\":")
+            .unwrap();
+        assert_eq!(
+            start_row(&file),
+            Reading::Live(StartRow {
+                harness: Some("pi".to_owned()),
+                session_id: Some("s2".to_owned()),
+                account: Some("/h/.pi/agent".to_owned()),
+                model: None,
+                cwd: Some("/w".to_owned()),
+                at: Some(110),
+            })
+        );
     }
 
     /// A session row carries the payload's fields that are non-empty
