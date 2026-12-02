@@ -40,6 +40,7 @@ if [ "$*" = 'verify --help' ]; then
   printf '%s\n' "$*" >>"$KENDEX_STUB_HELP_CALLS"
   case "$(cat "$KENDEX_STUB_HELP")" in
     supported) echo '  --bot-instructions-from <DIR>' ;;
+    record-trails) printf '%s\n' '  --bot-instructions-from <DIR>' '  --allow-record-trails' ;;
     legacy) echo '  --scope <SCOPE> --json' ;;
     unavailable) exit 2 ;;
   esac
@@ -47,25 +48,37 @@ if [ "$*" = 'verify --help' ]; then
 fi
 printf '%s\n' "$*" >>"$KENDEX_STUB_CALLS"
 bot_instructions=false
+allow_record_trails=false
 for arg in "$@"; do
   [ "$arg" != --bot-instructions-from ] || bot_instructions=true
+  [ "$arg" != --allow-record-trails ] || allow_record_trails=true
 done
-if [ "$bot_instructions" = true ] && [ "$(cat "$KENDEX_STUB_HELP")" != supported ]; then
+help="$(cat "$KENDEX_STUB_HELP")"
+if [ "$bot_instructions" = true ] && [ "$help" != supported ] && [ "$help" != record-trails ]; then
   echo "error: unexpected argument '--bot-instructions-from'" >&2
   exit 2
+fi
+if [ "$allow_record_trails" = true ]; then
+  [ "$help" = record-trails ] || exit 2
+  [[ " $* " == *' --base '* && " $* " == *' --at-record '* ]] || exit 2
 fi
 records=0
 for dir in "$(git rev-parse --git-common-dir)" "$(git rev-parse --git-dir)"; do
   [ ! -d "$dir/kendex/armed" ] || records=$((records + 1))
 done
 printf 'head=%s records=%s\n' "$(git rev-parse HEAD)" "$records" >>"$KENDEX_STUB_TREES"
-if [ "$bot_instructions" = true ]; then
+status="$(cat "$KENDEX_STUB_STATUS")"
+if [ "$status" = record-trails ]; then
+  jq --argjson allowed "$allow_record_trails" '.clean = $allowed' "$KENDEX_STUB_LEDGER"
+  [ "$allow_record_trails" = true ] && exit 0
+  exit 1
+elif [ "$bot_instructions" = true ]; then
   cat "$KENDEX_STUB_LEDGER"
 else
   jq 'if .rows then .rows |= map(select(.kind != "bot-instructions")) else . end' "$KENDEX_STUB_LEDGER"
 fi
 cat "$KENDEX_STUB_SAYS" >&2
-exit "$(cat "$KENDEX_STUB_STATUS")"
+exit "$status"
 STUB
 chmod +x "$stub_bin/kendex"
 export KENDEX_STUB_STATUS="$SANDBOX/kendex-status"
@@ -938,6 +951,42 @@ done <<'MIXED_RENDER_ROWS'
 dirty|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
 clean|class=trivial measured=true cause=documentation-paths lines=3
 MIXED_RENDER_ROWS
+
+# KEN-6056 emits record-trails with matching installation rows. Its newer
+# verifier can waive that verdict alone, leaving verify's exit authoritative.
+reset_case
+commit_paths "$repo" 'source, tracked skill render, and README' skills/orch/SKILL.md .agents/skills/orch/SKILL.md README.md
+skill_base="$(git -C "$repo" rev-parse HEAD)"
+commit_paths "$repo" 'Markdown edit in the skill and its render' skills/orch/SKILL.md .agents/skills/orch/SKILL.md
+git -C "$repo" branch skill-markdown
+commit_paths "$repo" 'an unrelated README edit' README.md
+while IFS='|' read -r label head capability failure want_flag want_class; do
+  set_verifier clean
+  printf '%s\n' "$capability" >"$KENDEX_STUB_HELP"
+  case "$failure" in
+    record-trails) echo record-trails ;;
+    *) echo 1 ;;
+  esac >"$KENDEX_STUB_STATUS"
+  document unchanged ok 0 | jq --arg failure "$failure" '
+    .clean = false
+    | if $failure == "byte-mismatch" then
+      .failed = 1
+      | .rows |= map(if .kind == "skill" then .state = "failed" else . end)
+    else
+      .rows |= map(if .kind == "record" then .state = "record-trails" else . end)
+    end' >"$KENDEX_STUB_LEDGER"
+  skill_err="$(PATH="$stub_bin:$PATH" "$CHANGE_SCOPE" --repo "$repo" \
+    --event merge_group --base "$skill_base" --head "$head" 2>&1 >/dev/null)"
+  assert_eq "$label classification" "$want_class" "$(sed -n 's/^class: //p' <<<"$skill_err")"
+  assert_eq "$label switch" "$want_flag" \
+    "$(grep -qF -- '--allow-record-trails' "$KENDEX_STUB_CALLS" && echo true || echo false)"
+done <<'SKILL_RECORD_ROWS'
+matching skill Markdown with a trailing record|skill-markdown|record-trails|record-trails|true|class=trivial measured=true cause=documentation-paths lines=1
+skill Markdown with a render byte mismatch|skill-markdown|record-trails|byte-mismatch|true|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
+matching skill Markdown with a setup failure absent from the rows|skill-markdown|record-trails|setup-failure|true|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
+matching skill Markdown on a verifier without the switch|skill-markdown|supported|record-trails|false|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
+matching skill Markdown beside an unrelated README edit|HEAD|record-trails|record-trails|false|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
+SKILL_RECORD_ROWS
 
 # A class is never read from an author-writable field. The branch name and the
 # label say render; the diff says otherwise and the diff decides.

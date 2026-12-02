@@ -43,8 +43,8 @@
 # (harness-ci's change-class), package review depth (reviewer's review-depth)
 # and orch's tier admission, each keeping its own mapping from the class.
 # This command selects no lane, writes no CI output and reads no workflow
-# state, mailbox or tracker: it needs git, this package and, for the render
-# class alone, the `kendex` on PATH.
+# state, mailbox or tracker. It needs git and this package. Render proofs
+# use the `kendex` on PATH.
 #
 # Flags carry the meanings `harness-only --help` gives them, except --mode,
 # which this script does not take. --paths-output writes the changed paths
@@ -121,8 +121,8 @@
 #            past since it was pushed is weighed on its own terms and
 #            printed as one `render-stale:` line per source commit it
 #            trails. The two files kendex keeps about itself are as it
-#            writes them, and that
-#            every recorded entry is one the declarations back. Provenance
+#            writes them, and every recorded entry is one the declarations
+#            back. Provenance
 #            for surviving positions is proved by rendering, never by trusting
 #            the head inventory or install record, which the branch can rewrite;
 #            those two files are owned like any other rendered position,
@@ -136,6 +136,11 @@
 #            selection, a changed .kendex-lock.json and a path
 #            HARNESS_CI_STANDARD_PATHS names. A mixed range needs passing
 #            render proof for its inventoried paths before it can be trivial.
+#            When that range contains only skill Markdown sources and their
+#            tracked Markdown renders, the mixed proof asks for
+#            `--allow-record-trails` if verify advertises it. Verify can
+#            then pass a record that trails matching renders. Passing
+#            installation rows still supply ownership of those render paths.
 #            The kendex manifests are kendex.toml, kendex-local.toml,
 #            kendex.settings.toml and .kendex/settings.toml; a JSON settings
 #            file is one named settings.json, settings.jsonc,
@@ -811,6 +816,20 @@ range_inventory_index() {
     jq -cs 'add | INDEX(.[]; if type == "string" then . else .path end)'
 }
 
+skill_markdown_range() { # INVENTORIED
+  local path source=false render=false inventoried=$'\n'"$1"$'\n'
+  while IFS= read -r path; do
+    case "$path" in
+      skills/*/*.md | skills/*/*.markdown) source=true ;;
+      .agents/skills/*/*.md | .agents/skills/*/*.markdown)
+        [[ "$inventoried" == *$'\n'"$path"$'\n'* ]] || return 1
+        render=true ;;
+      *) return 1 ;;
+    esac
+  done <"$paths_file"
+  [ "$source" = true ] && [ "$render" = true ]
+}
+
 full_render_candidate() {
   local candidate
   [ "$harness_verdict" != harness_only=true ] || return 0
@@ -827,7 +846,7 @@ full_render_candidate() {
   [ "$candidate" = render_candidate=true ]
 }
 
-renders_match() { # [mixed]
+renders_match() { # [mixed INVENTORIED]
   local verify_args verify_help counts checked failed version verifier=kendex kind=path verifier_version
   if [ "$render_probe" = true ]; then
     local needed=false
@@ -874,9 +893,16 @@ renders_match() { # [mixed]
   # version, so help decides support. Keep the legacy proof until the next
   # major release permits removing compatibility with 1.12.1.
   if verify_help="$("$verifier" verify --help 2>/dev/null </dev/null)" &&
-    grep -Eq -- '(^|[[:space:]])--bot-instructions-from([[:space:]=]|$)' <<<"$verify_help"; then
-    RENDER_BOT_INSTRUCTIONS=true
-    verify_args=("${verify_args[@]}" --bot-instructions-from "$BOT_INSTRUCTIONS_DIR")
+    [ -n "$verify_help" ]; then
+    if grep -Eq -- '(^|[[:space:]])--bot-instructions-from([[:space:]=]|$)' <<<"$verify_help"; then
+      RENDER_BOT_INSTRUCTIONS=true
+      verify_args=("${verify_args[@]}" --bot-instructions-from "$BOT_INSTRUCTIONS_DIR")
+    fi
+    if [ -n "$base_rev" ] && [ "${1:-}" = mixed ] &&
+      grep -Eq -- '(^|[[:space:]])--allow-record-trails([[:space:]=]|$)' <<<"$verify_help" &&
+      skill_markdown_range "$2"; then
+      verify_args=("${verify_args[@]}" --allow-record-trails)
+    fi
   fi
   if [ -n "$base_rev" ]; then
     # `--at-record` weighs each package at the commit the install record
@@ -1249,7 +1275,7 @@ prove_mixed_renders() {
       | $changed | split("\n")[] | select($inventory[.] != null)
     ')" || answer standard "cause=mixed-render-paths-unreadable"
   [ -n "$inventoried" ] || return 0
-  renders_match mixed && render_paths_covered "$inventoried" ||
+  renders_match mixed "$inventoried" && render_paths_covered "$inventoried" ||
     answer standard "$RENDER_REFUSAL" "$RENDER_MEASURED"
 }
 

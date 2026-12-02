@@ -56,6 +56,9 @@ pub struct Output {
     /// A git revision of the project; with --json, each shared file kendex writes keys in under the project scope says whether the rest of it is as that revision held it, and base_owned lists the whole files and trees that revision's install record names
     #[arg(long, requires = "json", value_name = "REV")]
     pub base: Option<String>,
+    /// Let a record that only trails renders already in sync pass verification. Requires --json, --base REV, and --at-record. The record-trails row remains in the JSON document for change-scope
+    #[arg(long, requires_all = ["base", "at_record"])]
+    pub allow_record_trails: bool,
     /// Run this trusted bot-instructions package's checker once to compare whole bot files. DIR must be outside the checked project. The installed package supplies doctrine data only; no installed checker runs under this licence
     #[arg(long, value_name = "DIR")]
     pub bot_instructions_from: Option<PathBuf>,
@@ -243,8 +246,8 @@ impl Tally {
 /// passes its row, since its content is in sync. With `--base` and
 /// `--at-record`, a record that is wrong only in such entries' hashes,
 /// each held as the base revision's record holds it, is a
-/// [`State::RecordTrails`] row rather than a failed one; either still
-/// closes the run non-zero.
+/// [`State::RecordTrails`] row. `--allow-record-trails` lets that state
+/// pass while retaining the record evidence and every other check.
 pub fn run(
     env: &Env,
     names: Vec<String>,
@@ -423,7 +426,15 @@ fn check_scope(
         true => None,
         false => attest::record(env, &scope, &lock, &report, &output.floor(&scope))?,
     };
-    bookkeeping_rows(&scope, record, &report, &placer, tally, style)?;
+    bookkeeping_rows(
+        &scope,
+        record,
+        &report,
+        &placer,
+        output.allow_record_trails,
+        tally,
+        style,
+    )?;
     Ok(())
 }
 
@@ -658,6 +669,7 @@ fn bookkeeping_rows(
     record: Option<Standing>,
     report: &kendex_core::engine::EngineReport,
     placer: &Placer,
+    allow_record_trails: bool,
     tally: &mut Tally,
     style: &Style,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -675,13 +687,18 @@ fn bookkeeping_rows(
             continue;
         };
         let name = spelled(&placer.root, &standing.path);
-        let problem = say_bookkeeping(style, kind, &name, &standing);
-        tally.bookkeeping_failed += usize::from(problem.is_some());
-        let state = match (standing.problems.is_empty(), standing.trails.is_empty()) {
-            (false, _) => State::Failed,
-            (true, false) => State::RecordTrails,
-            (true, true) => State::Ok,
+        let (state, verdict) = match (
+            standing.problems.is_empty(),
+            standing.trails.is_empty(),
+            allow_record_trails,
+        ) {
+            (false, _, _) => (State::Failed, Some(Status::Failed)),
+            (true, false, false) => (State::RecordTrails, Some(Status::Failed)),
+            (true, false, true) => (State::RecordTrails, Some(Status::Notice)),
+            (true, true, _) => (State::Ok, None),
         };
+        tally.bookkeeping_failed += usize::from(verdict == Some(Status::Failed));
+        let detail = verdict.map(|status| say_bookkeeping(style, kind, &name, &standing, status));
         let position = Position {
             path: standing.path.clone(),
             owns: Owns::File,
@@ -690,7 +707,7 @@ fn bookkeeping_rows(
         if kind == "record" {
             positions.extend_from_slice(&report.scope_positions);
         }
-        let mut row = placer.row(kind, &name, None, state, problem, &positions);
+        let mut row = placer.row(kind, &name, None, state, detail, &positions);
         row.remedy = standing.remedy;
         tally.rows.push(row);
     }
@@ -1267,29 +1284,38 @@ fn say_shim(style: &Style, shim: &ShimStanding) -> Option<String> {
     problem
 }
 
-/// One bookkeeping file's row, printed only where it fails: a passing one
-/// is the ordinary state of every project and says nothing a reader came
-/// for, while the machine-readable document carries it either way. A
-/// record that trails its sources fails too, each trailing entry named
-/// once after the problems.
-fn say_bookkeeping(style: &Style, kind: &str, name: &str, standing: &Standing) -> Option<String> {
-    if standing.problems.is_empty() && standing.trails.is_empty() {
-        return None;
-    }
+/// Print the findings for a bookkeeping file and return its JSON detail.
+/// Trailing entries follow the problems and stay visible when accepted.
+fn say_bookkeeping(
+    style: &Style,
+    kind: &str,
+    name: &str,
+    standing: &Standing,
+    status: Status,
+) -> String {
     let trails = standing
         .trails
         .iter()
         .map(|key| format!("{key}: sourceHash trails its source, whose render is already on disk"));
-    let problem = standing
+    let detail = standing
         .problems
         .iter()
         .cloned()
         .chain(trails)
         .collect::<Vec<_>>()
         .join("; ");
-    ui::stderr(&style.report_verdict(&format!("{kind} {name}"), Some(&problem)));
+    let label = format!("{kind} {name}");
+    if status == Status::Failed {
+        ui::stderr(&style.report_verdict(&label, Some(&detail)));
+    } else {
+        ui::stderr(&style.report_row(
+            status,
+            &[Span::Prose(&label), Span::Prose(": "), Span::Prose(&detail)],
+            "",
+        ));
+    }
     say_remedy(style, standing.remedy.as_ref());
-    Some(problem)
+    detail
 }
 
 /// One locked installation's row, and the problem that failed it. The

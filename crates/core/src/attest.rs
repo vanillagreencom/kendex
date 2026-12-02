@@ -46,8 +46,8 @@ pub enum Foreign {
 /// this number: removing or changing an existing field, or changing what
 /// a state means, bumps it. Additive optional metadata and new [`State`]
 /// values keep it; readers ignore unknown metadata and treat an unknown
-/// state as not ok. `clean` does not imply every row is `ok`: a `warning`
-/// or `notice` row leaves the run clean.
+/// state as not ok. `clean` describes the run under its options. A clean
+/// run can carry `warning`, `notice` or accepted `record-trails` rows.
 pub const DOCUMENT_VERSION: u32 = 1;
 
 /// What one verify row concluded.
@@ -71,8 +71,8 @@ pub enum State {
     /// each entry the detail names is the base revision's record entry
     /// unchanged, and its render on disk is already what its source
     /// renders now, so its source and rendered hashes alone are behind.
-    /// Only a run with a base record reaches it. It fails the run: the
-    /// record is still not what this pass records.
+    /// Only a run with a base record reaches it. The row fails verification
+    /// by default and passes with `--allow-record-trails`.
     RecordTrails,
 }
 
@@ -301,13 +301,15 @@ pub fn floor_at(root: &Path, rev: &str) -> Floor {
 }
 
 /// One bookkeeping file's standing: where it sits, and everything found
-/// wrong with it. Empty `problems` is a file exactly as kendex writes it.
+/// wrong with it. A file exactly as kendex writes it has empty `problems`
+/// and `trails`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Standing {
     pub path: PathBuf,
     pub problems: Vec<String>,
     /// The record's entries, by key, whose hashes alone trail their
-    /// sources ([`State::RecordTrails`]). Empty for every other file.
+    /// sources. With no other problems the record row is [`State::RecordTrails`].
+    /// Empty for every other file.
     pub trails: Vec<String>,
     pub remedy: Option<Remedy>,
 }
