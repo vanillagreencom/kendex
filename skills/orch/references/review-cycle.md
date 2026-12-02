@@ -179,18 +179,17 @@ Read when an admission answers `due`. It does so when the session is past its pl
 
 1. Keep the returned `decision` and `source` as the handoff's `context`. An unavailable decision stays unknown. Set `REVIEWER_SLOTS=0`.
 2. Bind `git -C [WORKTREE_PATH] rev-parse --verify HEAD` as `[BOUND_HEAD]`.
-3. Checkpoint the committed head through the branch-publication owner. Write `[WORKTREE_PATH]/tmp/checkpoint-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "checkpoint", "worktree": "[WORKTREE_PATH]", "args": ["--set-upstream"]}`, then run it:
+3. Read the item's `/push_attempt` and `/push_attempt_history` through `orch-runtime state get --item [ISSUE_ID]`. From the latest record and the history's values, select the newest attempt by `at`, then `id`, with `mode: checkpoint`, `state: confirmed`, and both `round.head` and `send.head` equal to `[BOUND_HEAD]`. Its `send.ref` must be the exact recovery ref derived from the item and `round.id` in [review-pr.md § Fix Round Checkpoint](../workflows/review-pr.md#fix-round-checkpoint).
 
-   ```bash
-   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/checkpoint-push-[ISSUE_ID].json
-   ```
+   - **Round checkpoint found.** Use [merge-pr-restack.md](../workflows/merge-pr-restack.md) step 3's `record-push` retry with the selected `attempt_id` and full recovery `ref`. Require `confirmed` for that ID, ref and `[BOUND_HEAD]` on the trusted `origin` destination. Keep the proof as the published commit, ref and attempt ID.
+   - **No matching round checkpoint.** Run `.agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state,headRefName,headRefOid`.
+     - An open pull request for this branch at `[BOUND_HEAD]` supplies the published commit and ref. Keep its pull request number with that proof.
+     - Only an explicit `no_pr` result and absence of any round checkpoint in both push records permit the legacy checkpoint push. Write `[WORKTREE_PATH]/tmp/checkpoint-push-[ISSUE_ID].json` as `{"op":"record-push","mode":"checkpoint","worktree":"[WORKTREE_PATH]","args":["--set-upstream"]}` and run `.agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/checkpoint-push-[ISSUE_ID].json`. Follow [merge-pr-restack.md](../workflows/merge-pr-restack.md) step 3's proof route and keep the confirmed commit, ref and attempt ID.
 
-   Route the reply as [merge-pr-restack.md](../workflows/merge-pr-restack.md) step 3 does. Before handing off the review, require a confirmed result for the checkpoint's commit, branch ref and destination.
-
-4. Compare HEAD with `[BOUND_HEAD]`. If it moved, apply [Rules reload after a rebase](../SKILL.md#the-cycle) at once, after a failed transport too.
-5. A failed checkpoint starts no panel and records no publication.
+4. After the legacy push, compare HEAD with `[BOUND_HEAD]`. If it moved, apply [Rules reload after a rebase](../SKILL.md#the-cycle) at once, after a failed transport too. Match the publication proof to the resulting HEAD before handing off.
+5. With any unread record, failed live check or missing exact proof, report the blocking diagnostic and stop. Name the expected head and any selected ref or attempt ID. Keep an open pull request's branch in place.
 6. Copy the batch's assignment facts into the handoff by § Original-batch continuation step 1.
-7. Record the matching result's `commit` as the published head in the handoff under [oversee-events.md § Hand off a lane before it runs out](oversee-events.md#hand-off-a-lane-before-it-runs-out).
+7. Record the verified publication in the handoff under [oversee-events.md § Hand off a lane before it runs out](oversee-events.md#hand-off-a-lane-before-it-runs-out).
 8. Before retirement, collect the attached and external returns already available through review-pr.md § 3's checks.
    - Record every other return as unread, with only its known assignment, job, output path, wake, deadline and survival facts.
    - An unknown external outcome or liveness stays unread. Invent no wait target or result, and launch no duplicate job.
@@ -204,7 +203,7 @@ Read step 1 when a lane hands off by § Handoff on `due`. Read the other steps w
 
 1. Before handoff, copy the owning workflow's known assignment facts into the handoff's existing `remaining` and `traps` prose:
    - item, worktree, branch and pull request;
-   - published and reviewed head, and the concrete range endpoints;
+   - published commit and full ref, its push attempt ID or pull request number, the reviewed head, and the concrete range endpoints;
    - the full required panel and its reason, and the external request;
    - the original `review_round_id` and `review_delegated_at`;
    - each assigned canonical domain's exact artifact path, and its accepted or attempted disposition;
@@ -213,7 +212,7 @@ Read step 1 when a lane hands off by § Handoff on `due`. Read the other steps w
 
    Keep the handoff's fixed shape with the admission's `context`, and add no state key.
 
-2. On resume, prove that the copied facts describe the same original batch, an unchanged published and current head, and the same concrete scope.
+2. On resume, prove that the copied facts describe the same original batch, an unchanged published and current head, and the same concrete scope. Observe the saved push attempt through [merge-pr-restack.md](../workflows/merge-pr-restack.md) step 3's retry with its full ref, or read the saved pull request number with `pr view` and match its open state, head ref and commit. For a round checkpoint require confirmation on trusted `origin`. An unread or unmatched saved publication holds continuation and needs its diagnostic.
    - `json_paths` and `review_wave_done` alone prove no assignment or acceptance.
    - Missing provenance, a different current batch, or a changed head or scope means no reuse. Then keep the historical evidence and run an ordinary fresh review under admission.
    - Never rebuild a range from today's symbolic base, and never attach today's round token to an old report.

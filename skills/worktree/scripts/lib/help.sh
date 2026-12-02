@@ -704,6 +704,8 @@ The checkpoint creates that ref on origin. Retrying with the same commit
 succeeds, and Git refuses an existing ref at a different commit. This form
 keeps the checkout's branch, upstream and restack authorization. It takes
 --record-attempt with an absolute path and accepts no other push options.
+Publication requires the item and common checkouts to resolve origin to the
+same push destinations.
 
 Candidate publication: --publish-candidate takes complete commit identities.
 HEAD_OID must be the current head of a materialized non-default item branch.

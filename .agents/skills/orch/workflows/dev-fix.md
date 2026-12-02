@@ -94,6 +94,10 @@ Before stamping any group's round, apply [Finding occurrences § Query and admis
 - An unknown or failed intake stays unknown along that route.
 - The read grants no fix and no validation allowance.
 
+### Checkpoint baseline
+
+With `checkpoint: true`, an independent group takes its starting HEAD as `checkpoint_base`. When a fresh token replaces an unaccepted round and keeps its commits, read that round's entry with `orch-runtime state get --item [ISSUE_ID] /stages` before minting. Copy its `checkpoint_base` into the replacement, including when the replacement authorizes additions, clears a failed comparison, or cuts paths from the retained work. Stop and report an unread or missing baseline before minting a replacement that keeps those commits. Stalled-round recovery copies the baseline when it mints the replacement.
+
 ### Steps
 
 1. **Determine the agent.** `dev_agent` wins. Otherwise read state, and fall back to the issue's `agent:*` label or the component paths:
@@ -133,7 +137,7 @@ Before stamping any group's round, apply [Finding occurrences § Query and admis
 
    - Arm the watchdog per [Round Closure](../references/skill-rules.md#round-closure).
    - Where step 2 made more than one group, the `begin-round` request carries `"group": {"n": [N], "of": [GROUPS]}`.
-   - With `checkpoint: true`, read `git -C [WORKTREE_PATH] rev-parse --verify HEAD` before minting each group's round and add its full SHA as `"checkpoint_base": "[HEAD_SHA]"` in the `begin-round` request.
+   - With `checkpoint: true`, use § Checkpoint baseline before minting and add its full SHA as `"checkpoint_base": "[BASELINE_SHA]"` to the `begin-round` request. Read a new group's starting HEAD with `git -C [WORKTREE_PATH] rev-parse --verify HEAD`.
    - An `exception` follows dev-start's rule.
 
    Write the delegated item set to `[WORKTREE_PATH]/tmp/dev-round-items-[DEV_ROUND_ID].json` with the harness file tool:
@@ -158,7 +162,7 @@ Before stamping any group's round, apply [Finding occurrences § Query and admis
    - `--issue` is the normalized workflow-state key, the brief's `Artifact Key:`.
    - `--item [N] '[ITEM_TEXT]' '[REACH]'` groups may replace `--items-file` in one command only where every item's text is plain, with no backticks or quotes.
 
-   **Cuts.** When a reviewer or the orchestrator decides a cut, mint a fresh round. Delegate the cut back to the Done-when as its items, and stamp the record with `--cut`:
+   **Cuts.** When a reviewer or the orchestrator decides a cut, mint a fresh round under § Checkpoint baseline. Delegate the cut back to the Done-when as its items, and stamp the record with `--cut`:
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime round --text stamp --worktree [WORKTREE_PATH] --issue [ISSUE_ID] --round-id [DEV_ROUND_ID] --items-file [WORKTREE_PATH]/tmp/dev-round-items-[DEV_ROUND_ID].json --source [SOURCE] --finding-occurrences-file [WORKTREE_PATH]/tmp/finding-context-[ISSUE_ID].json --cut
@@ -218,7 +222,7 @@ Before stamping any group's round, apply [Finding occurrences § Query and admis
    ```
 
    - `--expect-items-from-round` holds the receipt's `items[]` to the step 4 record ([dev-return.md § Kind rules](../schemas/dev-return.md#kind-rules)).
-   - Exit 2 means the expected set cannot be established: mint and delegate a fresh round.
+   - Exit 2 means the expected set cannot be established. Use § Checkpoint baseline, then mint and delegate a fresh round.
    - Never recreate the record after delegation, and never fall back to `--expect-items`.
    - The verdict words, and what the check records, are [dev-start.md § Check A](dev-start.md#check-a)'s; a fix round never answers `no-change`.
 
@@ -287,6 +291,8 @@ Each row's steps:
       - Under the round's no-run name the receipt is final, and the round closes as a failing `validate` does.
 
 **Retry reasons** with their own action:
+
+Follow § Checkpoint baseline before a retry mints a replacement token.
 
 | `reason` | Action |
 |---|---|

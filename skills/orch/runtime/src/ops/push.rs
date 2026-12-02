@@ -548,12 +548,7 @@ pub(super) fn confirm_checkpoint(
                 ],
             )
         })?;
-    send.confirm_live(
-        &worktree,
-        &settings.roots.common,
-        &settings.worktree_cli,
-        Some("origin"),
-    )
+    send.confirm_live(&worktree, settings, false, Some("origin"))
 }
 
 /// Whether `path` stands, read three-valued: an unreadable path is no
@@ -1493,13 +1488,27 @@ impl SendIdentity {
     fn confirm_live(
         &self,
         worktree: &Path,
-        cwd: &Path,
-        cli: &Path,
+        settings: &Settings,
+        lane_local: bool,
         trusted_remote: Option<&str>,
     ) -> Result<()> {
         if self.repositories.is_empty() {
             return Err(unsettled("missing-repository"));
         }
+        let common = &settings.roots.common;
+        let common_settings;
+        let (cli, cwd) = if lane_local {
+            (&settings.worktree_cli, worktree)
+        } else if &settings.roots.project == common {
+            (&settings.worktree_cli, common.as_path())
+        } else {
+            let flags = settings::Flags {
+                state_dir: Some(settings.state_dir.clone()),
+                private_env: settings.private_env,
+            };
+            common_settings = crate::validate::entry::resolve_at(common, &flags)?;
+            (&common_settings.worktree_cli, common.as_path())
+        };
         let oids = observed_refs(cli, cwd, worktree, self, trusted_remote)?;
         let matching = oids.iter().filter(|oid| oid.as_str() == self.head).count();
         if matching == oids.len() {
@@ -1607,7 +1616,6 @@ fn retry_attempt(
     store_path: &Path,
     worktree: &Path,
     settings: &Settings,
-    flags: &settings::Flags,
     expected_ref: Option<&str>,
     confined: bool,
 ) -> (AttemptResult, Option<SendIdentity>) {
@@ -1648,7 +1656,6 @@ fn retry_attempt(
         {
             return Err(unsettled("checkpoint-identity-mismatch"));
         }
-        let common = &settings.roots.common;
         let lane_local = !base_attempt
             && round.is_none()
             && confined
@@ -1675,16 +1682,7 @@ fn retry_attempt(
                 "auto"
             });
         }
-        let common_settings;
-        let (cli, cwd) = if lane_local {
-            (&settings.worktree_cli, worktree)
-        } else if &settings.roots.project == common {
-            (&settings.worktree_cli, common.as_path())
-        } else {
-            common_settings = crate::validate::entry::resolve_at(common, flags)?;
-            (&common_settings.worktree_cli, common.as_path())
-        };
-        match send.confirm_live(worktree, cwd, cli, trusted_remote) {
+        match send.confirm_live(worktree, settings, lane_local, trusted_remote) {
             Ok(()) if base_attempt => Ok(AttemptOutcome::Held),
             Ok(()) => {
                 confirmed_send = Some(send);
@@ -2089,7 +2087,6 @@ fn run_resolved(
             store_path,
             &worktree,
             settings,
-            flags,
             reference.as_deref(),
             confined,
         );

@@ -1618,13 +1618,44 @@ push_urls() ( # WT REMOTE
         url="${url%%://*}://${authority##*@}${url#*://"$authority"}"
       fi
     fi
-    case "$url" in
-      /*|*://*|*:*) ;;
-      *) url="$1/$url" ;;
-    esac
+    # In Git's scp-like syntax the colon comes before the first slash.
+    if [[ "$url" != /* && "${url%%/*}" != *:* ]]; then
+      url="$1/$url"
+    fi
     printf '%s\n' "$url"
   done <<<"$urls"
 )
+
+physical_push_urls() { # URLS
+  local url
+  while IFS= read -r url; do
+    if [[ "$url" == /* ]]; then
+      url="$(canonical_existing_dir "$url")" || return 1
+    fi
+    printf '%s\n' "$url"
+  done <<<"$1"
+}
+
+checkpoint_push_urls() { # WT REF
+  local wt="" trusted="" effective="" trusted_physical="" effective_physical=""
+  if ! wt="$(canonical_existing_dir "$1")" ||
+     ! trusted="$(push_urls "$PROJECT_ROOT" origin)" ||
+     ! effective="$(push_urls "$wt" origin)"; then
+    worktree_message push-checkpoint-destination-unread "$2" "Could not resolve origin's push destinations in both checkouts." >&2
+    return 1
+  fi
+  # Relative Git URLs are rooted in the checkout Git runs from. Compare
+  # physical paths, then record the spelling push-read-trusted expects.
+  if [[ "$trusted" != "$effective" ]]; then
+    if ! trusted_physical="$(physical_push_urls "$trusted")" ||
+       ! effective_physical="$(physical_push_urls "$effective")" ||
+       [[ "$trusted_physical" != "$effective_physical" ]]; then
+      worktree_message push-target-mismatch "$2" "The item checkout's origin push destinations differ from the common checkout's trusted origin." >&2
+      return 1
+    fi
+  fi
+  printf '%s\n' "$trusted"
+}
 
 push_remote() { # WT PREFERRED
   if git -C "$1" remote get-url "$2" >/dev/null 2>&1; then
@@ -1637,9 +1668,11 @@ push_remote() { # WT PREFERRED
 
 # A plain send keeps its transport behavior even when a read is unavailable.
 # Record null for that observation and an empty string for an absent ref.
-record_push_attempt() ( # FILE WT REMOTE REF HEAD LEASE BEFORE
-  local repositories="" observations="" url="" oid="" lease=null
-  repositories="$(push_urls "$2" "$3")" || return 1
+record_push_attempt() ( # FILE WT REMOTE REF HEAD LEASE BEFORE [REPOSITORIES]
+  local repositories="${8:-}" observations="" url="" oid="" lease=null
+  if [[ -z "$repositories" ]]; then
+    repositories="$(push_urls "$2" "$3")" || return 1
+  fi
   if [[ -n "$6" ]]; then
     lease="$(jq -cn --arg value "${6#--force-with-lease="$4":}" '$value')" || return 1
   elif [[ -z "$7" ]]; then
@@ -5853,8 +5886,12 @@ case "${1:-}" in
     if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
       SEND_HEAD="$(git -C "$WT_PATH" rev-parse --verify "${PUSH_REF%%:*}")" || exit 1
       SEND_REF="refs/heads/$PUSH_TARGET"
+      SEND_REPOSITORIES=""
+      if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
+        SEND_REPOSITORIES="$(checkpoint_push_urls "$WT_PATH" "$SEND_REF")" || exit 1
+      fi
       if [[ -z "$CURRENT_BRANCH" ]] || ! record_push_attempt "$PUSH_ATTEMPT_FILE" "$WT_PATH" "$REMOTE" "$SEND_REF" \
-          "$SEND_HEAD" "${PUSH_LEASE[0]-}" "$PUSH_TO_BASE"; then
+          "$SEND_HEAD" "${PUSH_LEASE[0]-}" "$PUSH_TO_BASE" "$SEND_REPOSITORIES"; then
         worktree_message push-attempt-unrecorded "$PUSH_TARGET" "Could not record the push attempt before transport." >&2
         exit 1
       fi
