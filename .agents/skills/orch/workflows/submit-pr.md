@@ -275,7 +275,7 @@ Read the delivery setting in `[WORKTREE_PATH]` before any pull-request read or p
 .agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state,autoMergeRequest
 ```
 
-Record whether `autoMergeRequest` is set.
+Record whether `autoMergeRequest` is set. For a submit-time restack, unarm, arm decision or managed CI fix, confirm the numbered PR through the publication-caller route in [merge-pr.md § Read the publication pull request](merge-pr.md#read-the-publication-pull-request), using this worktree and item state. Keep the binding with the caller. Read it again after a confirmed push changes the published head.
 
 - While workflow state `pr_order` reads `open-first` or `push-first`, an armed pull request was armed before its internal review returned. Unarm it first by [merge-pr-restack.md](merge-pr-restack.md) step 1. Its hand-back pushes nothing and returns to the caller.
 - After § 6.1 confirms every merge gate, an armed standalone submit enters [merge-pr.md](merge-pr.md) from its entry point.
@@ -396,10 +396,10 @@ Record whether `autoMergeRequest` is set.
       git -C "[WORKTREE_PATH]" rev-parse HEAD
       ```
 
-   4. Before arming a head whose `SUBMIT_VALIDATE_MODE` is `ci`, run [Live CI coverage](#live-ci-coverage) with `SUBMIT_CI_BASE` empty. It must prove that the PR is open at the head § 1.1 accepted and its current base still requires the declared CI. A mismatch in the prepared head calls for § 1.1 on that head. A failed coverage read takes the refused-arm route below, including confirmation that an earlier arm was removed. Arm only after coverage passes:
+   4. Confirm the live publication binding matches this branch and head. Before arming a head whose `SUBMIT_VALIDATE_MODE` is `ci`, run [Live CI coverage](#live-ci-coverage) with `SUBMIT_CI_BASE` empty. It must prove that the PR is open at the head § 1.1 accepted and its current base still requires the declared CI. A mismatch in the prepared head calls for § 1.1 on that head. A failed coverage read takes the refused-arm route below, including confirmation that an earlier arm was removed. Arm only after coverage passes:
 
       ```bash
-      env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-merge [PR_NUMBER] --auto --expected-head [HEAD_SHA]
+      env -u GITHUB_REPOSITORY GH_HOST="[MERGE_REPO_HOST]" GH_REPO="[MERGE_REPO_SLUG]" .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-merge [PR_NUMBER] --auto --expected-head [HEAD_SHA]
       ```
 
    5. Before you route the exit, record the merge decision as publication.md § Arm auto-merge states, with `[HEAD_SHA]`, this call's exit and its returned route.
@@ -732,7 +732,7 @@ Its reply's `limit` is `MAX_CYCLES`.
 
 Take [publication.md § One rerun per head](../references/publication.md#one-rerun-per-head) first. Its `verify-pr` call is the § 5 call, and its next route is Run Workflow below.
 
-**Run Workflow**: `⤵ workflows/ci-fix.md [PR_NUMBER] § 1-6 → § 5.1 tail` with context `worktree`, `lifecycle: "managed"` and `issue_id`. Ci-fix pushes, re-confirms the § 4 gate at the new head, and only then re-verifies CI. It reads the gate at the new head through the review call, whose `mode` is the item's recorded one.
+**Run Workflow**: `⤵ workflows/ci-fix.md [PR_NUMBER] § 1-6 → § 5.1 tail` with context `worktree`, `lifecycle: "managed"`, `issue_id` and `publication_pr_file`. Ci-fix pushes, re-confirms the § 4 gate at the new head, and only then re-verifies CI. It reads the gate at the new head through the review call, whose `mode` is the item's recorded one.
 
 - After a confirmed push by ci-fix, [refresh validation](#refresh-validation-after-a-push) before accepting its § 4 result or routing its CI reply.
 - Record that mode as `GATE_MODE`, and its gate re-confirmation as the § 4 result. An unblocked `off` has no re-confirmation to record.
