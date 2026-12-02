@@ -1690,8 +1690,16 @@ sys.exit(result.returncode)
         drop.touch()
         result, failure = self.run_cli("deliver")
         self.assertEqual((result.returncode, len(failure["undelivered"])), (1, 1), result.stderr)
-        result, recovered = self.run_cli("deliver")
-        self.assertEqual((result.returncode, len(recovered["delivered"]), recovered["undelivered"]), (0, 1, []), result.stderr)
+
+        def registry_timeout(sources, target):
+            # A remote project-list timeout spends the remaining pass budget.
+            # The SSH fixture still serves the saved mailbox and its send receipt.
+            sources.session.deadline = 0
+            raise owner_asks.source_failure("project-list", target.key, subprocess.TimeoutExpired("kendex project list", 0))
+
+        with patch.object(owner_asks.Sources, "registered", registry_timeout):
+            code, recovered, diagnostics = self.observe_delivery()
+        self.assertEqual((code, len(recovered["delivered"]), recovered["undelivered"]), (0, 1, []), diagnostics)
         result, again = self.run_cli("deliver")
         self.assertEqual((result.returncode, again["delivered"]), (0, []), result.stderr)
         answers = [row for row in self.box(origin, "to-lane") if row["kind"] == "answer"]
@@ -1901,8 +1909,16 @@ sys.exit(result.returncode)
         self.assertEqual((answer["re"], answer["delivery_id"], answer["ask_status"], answer["text"]),
                          (ask, key, "closed", "Choose a."))
 
-        # A prior compactor can have kept the close while removing the ask.
-        box = origin / "tmp/lane-mail/overseer"
+        # A moved mailbox can retain just the close and be registered through
+        # a linked checkout at the path the original presentation saved.
+        self.command(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit",
+                      "--allow-empty", "-m", "fixture"], origin).check_returncode()
+        moved = self.root / "moved"
+        origin.rename(moved)
+        self.command(["git", "worktree", "add", "-q", "-b", "linked", origin], moved).check_returncode()
+        alias = entry(origin, main=moved)
+        self.registry.write_text(listing(self.home, alias))
+        box = moved / "tmp/lane-mail/overseer"
         (box / "to-overseer.jsonl").write_text("")
         compacted_reply = self.queue_presented_reply(parent, "C123:1.000003", "One more detail.")
         code, repeated, diagnostics = repeat("collect")
@@ -1912,7 +1928,7 @@ sys.exit(result.returncode)
         self.assertEqual((record["key"], record["presentation"], record["reply"]),
                          (["owner-asks-deliver", "closed", "original-ask-missing"], presenter, compacted_reply))
         other, other_ask, other_notice = self.owner_presentation(stable=True, name="other", presenter="jarvis-" + "b" * 64)
-        self.register(self.registry, self.home, origin, other)
+        self.registry.write_text(listing(self.home, alias, other))
         self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", other_ask], other).check_returncode()
         code, same_pass, diagnostics = self.observe_delivery()
         self.assertEqual((code, same_pass["delivered"], same_pass["undelivered"]), (0, [], []), diagnostics)

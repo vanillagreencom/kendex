@@ -867,11 +867,12 @@ class Sources:
             groups.setdefault(place, []).append((notice, presentation))
         for (destination, root), group in groups.items():
             target = self.declared(destination)
-            mailbox, error = self.read_presentation_mailbox(target, root)
-            if mailbox is not None:
+            stable_group = any(presentation["route"].get("origin") for _, presentation in group)
+            mailbox, error = self.read_presentation_mailbox(target, root, saved_legacy_path=not stable_group)
+            if stable_group and mailbox is not None:
                 saved[destination, mailbox["root"]] = mailbox
             legacy_mailbox, legacy_error = mailbox, error
-            if mailbox is None and any(not presentation["route"].get("origin") for _, presentation in group):
+            if stable_group and mailbox is None and any(not presentation["route"].get("origin") for _, presentation in group):
                 # A registration failure spends no payload read. Legacy notices
                 # can still use the mailbox they proved when presented.
                 if error is None or (error.diagnostic or {}).get("key", [])[:1] == ["project-list"]:
@@ -910,7 +911,7 @@ class Sources:
                         observed[notice] = matches[0]
                     elif matches:
                         observed[notice] = (None, None)
-                    else:
+                    elif observed[notice][0] is None:
                         observed[notice] = (saved.get(place), None)
 
         resolved = {}
