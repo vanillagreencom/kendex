@@ -307,12 +307,12 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
           CHANGE_CLASS: ${{ steps.classify.outputs.change_class }}
+          SKILL_MARKDOWN_RENDER_PROOF: ${{ steps.classify.outputs.skill_markdown_render_proof }}
           DOCS_ONLY: ${{ steps.classify.outputs.docs_only }}
           CHANGED_PATHS: ${{ steps.classify.outputs.changed_paths }}
-          # The range's base, which this full-depth checkout holds: skill
-          # Markdown edited in place since it, with no Markdown syntax on a
-          # changed line, selects no catalog job (SKILL_TEXT in
-          # tools/ci-job-set).
+          # The ordinary SKILL_TEXT rule in tools/ci-job-set reads edits
+          # since this base. The classifier's mixed render proof keeps
+          # catalog for the measured skill source-and-render range.
           CHANGE_BASE: ${{ env.BASE }}
           EVENT: ${{ env.EVENT }}
           GH_TOKEN: ${{ github.token }}
@@ -2486,13 +2486,24 @@ jobs:
         if: github.event_name == 'merge_group'
         run: |
           read -r -a targets <<<"$CARGO_TEST_TARGETS"
-          tests=()
           if [ "${CARGO_TEST_SCOPE:-}" = skill-markdown ]; then
-            tests=(-- --exact
+            tests=(
               engine::generated_paths::own_renders::the_committed_renders_are_the_bytes_this_checkout_renders
               repo_effects::declaration::tests::every_shipped_declaration_reads_with_no_unknown_key)
+            status=0
+            output="$(cargo test -p "$CRATE" --locked --no-fail-fast "${targets[@]}" \
+              -- --exact --format pretty --color never "${tests[@]}")" || status=$?
+            printf '%s\n' "$output"
+            [ "$status" -eq 0 ] || exit "$status"
+            for test_name in "${tests[@]}"; do
+              if ! grep -Fxq -- "test $test_name ... ok" <<<"$output"; then
+                printf 'Focused Cargo test did not pass: %s\n' "$test_name" >&2
+                status=1
+              fi
+            done
+            exit "$status"
           fi
-          cargo test -p "$CRATE" --locked --no-fail-fast "${targets[@]}" "${tests[@]}"
+          cargo test -p "$CRATE" --locked --no-fail-fast "${targets[@]}"
         env:
           CARGO_TEST_SCOPE: ${{ matrix.test_scope }}
           GH_TOKEN: ""

@@ -48,6 +48,10 @@
 #                      reads proved=true, whose statement is change-scope's
 #                      header; false where the record is absent or reads
 #                      anything else.
+#   skill_markdown_render_proof
+#                      true when the closing measured trivial record proves
+#                      a mixed range of skill Markdown and tracked renders;
+#                      false for other successful results.
 #   docs_only         true|false, written by the shipped `harness-only --mode
 #                      docs` itself. It answers false where harness-only
 #                      cannot read the diff (an unsupported event, a missing
@@ -248,9 +252,15 @@ quick_record="$(sed -n 's/^quick-proof: proved=//p' "${work:?}/class-log")" ||
     "could not read the quick-proof record change-class forwarded"
 quick=false
 [ "$quick_record" != true ] || quick=true
+# Only the classifier's closing class record can grant this proof. Lines
+# from the verifier are relayed earlier in the same log.
+skill_markdown_render_proof="$(sed -n '$s/^class: class=trivial measured=true .* skill-markdown-render-proof=\(true\)$/\1/p' "${work:?}/class-log")" ||
+  die "cause=class-record-unreadable path=${work:?}/class-log" "could not read change-class's closing record"
+[ "$class" = trivial ] || skill_markdown_render_proof=false
 printf 'change_class=%s\n' "$class" >>"$GITHUB_OUTPUT"
 [ -z "$queue_only" ] || printf 'queue_only=%s\n' "$queue_only" >>"$GITHUB_OUTPUT"
 printf 'quick=%s\n' "$quick" >>"$GITHUB_OUTPUT"
+printf 'skill_markdown_render_proof=%s\n' "${skill_markdown_render_proof:-false}" >>"$GITHUB_OUTPUT"
 
 # The docs verdict and the paths, from the reader that owns the diff range for
 # every event. It appends `docs_only=` to GITHUB_OUTPUT on its own.

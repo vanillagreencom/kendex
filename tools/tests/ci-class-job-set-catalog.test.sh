@@ -124,11 +124,11 @@ paired_skill_text() { # SCRIPT
   local source=skills/orch/references/r.md
   local pair="$source"$'\n'".agents/$source"
   check "measured skill prose with its tracked render keeps catalog" 'catalog=true
-smoke=false' "$(catalog_bits "$(CHANGE_BASE="$TEXT_BASE" SELECT_IN="$TEXT_WORLD" \
+smoke=false' "$(catalog_bits "$(SKILL_MARKDOWN_RENDER_PROOF=true CHANGE_BASE="$TEXT_BASE" SELECT_IN="$TEXT_WORLD" \
     SELECT_WITH="$1" SELECT_EVENT=merge_group selection trivial true "$pair")")"
-  check "unproved skill prose keeps the ordinary catalog selection" 'catalog=false
-smoke=false' "$(catalog_bits "$(CHANGE_BASE="$TEXT_BASE" SELECT_IN="$TEXT_WORLD" \
-    SELECT_WITH="$1" SELECT_EVENT=merge_group selection standard true "$pair")")"
+  check "a trivial class without mixed render proof keeps ordinary catalog selection" 'catalog=false
+smoke=false' "$(catalog_bits "$(SKILL_MARKDOWN_RENDER_PROOF= CHANGE_BASE="$TEXT_BASE" SELECT_IN="$TEXT_WORLD" \
+    SELECT_WITH="$1" SELECT_EVENT=merge_group selection trivial true "$pair")")"
 }
 if [ "${1-}" = --paired-skill-text ]; then
   paired_skill_text "$JOB_SET"

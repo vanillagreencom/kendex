@@ -125,6 +125,7 @@ if [ "${STUB_QUEUE_ABSENT:-false}" != true ]; then
   [ -z "$output" ] || printf 'queue_only=%s\n' "${STUB_QUEUE:-false}" >>"$output"
 fi
 [ -z "${STUB_QUICK+set}" ] || printf 'quick-proof: proved=%s\n' "$STUB_QUICK" >&2
+[ -z "${STUB_CLASS_LOG:-}" ] || printf '%s\n' "$STUB_CLASS_LOG" >&2
 printf 'change_class=%s\n' "$STUB_CLASS"
 STUB
 cat >"$STUBS/skills/harness-ci/scripts/harness-only" <<'STUB'
@@ -354,7 +355,7 @@ refusal() { # the first refusal line's cause, or nothing
 # The trivial-allowlisted row is a `trivial` class on a path outside the docs
 # set, which change-class answers under a HARNESS_CI_TRIVIAL_PATHS allowlist.
 class_rows() {
-  cat <<ROWS
+  sed 's/ quick=false / quick=false skill_markdown_render_proof=false /' <<ROWS
 render|render|false|.agents/skills/orch/SKILL.md .claude/skills/orch/SKILL.md|change_class=render queue_only=false quick=false docs_only=false changed_skills= changed_crates= changed_workflows= changed_paths=.agents/skills/orch/SKILL.md,.claude/skills/orch/SKILL.md lanes=false lanes_cause=render lane_verdicts=
 trivial|trivial|true|docs/guide.md|change_class=trivial queue_only=false quick=false docs_only=true changed_skills= changed_crates= changed_workflows= changed_paths=docs/guide.md lanes=false lanes_cause=trivial lane_verdicts=
 trivial-allowlisted|trivial|false|runtime/notes.txt|change_class=trivial queue_only=false quick=false docs_only=false changed_skills= changed_crates= changed_workflows= changed_paths=runtime/notes.txt lanes=false lanes_cause=trivial lane_verdicts=
@@ -392,6 +393,24 @@ done < <(class_rows)
 require_rows class "$rows"
 check "the step says why the lanes answered as they did" \
   "lanes: lanes=false cause=docs-only" "$(grep '^lanes: ' "$TMP/err")"
+
+proof_line='class: class=trivial measured=true cause=documentation-paths lines=1 skill-markdown-render-proof=true'
+ordinary_line='class: class=trivial measured=true cause=documentation-paths lines=1'
+for row in closing-proof verifier-lookalike legacy unmeasured inconsistent; do
+  class=trivial expected=false
+  case "$row" in
+    closing-proof) class_log="$proof_line"; expected=true ;;
+    verifier-lookalike) class_log="$proof_line"$'\n'"$ordinary_line" ;;
+    legacy) class_log="" ;;
+    unmeasured) class_log="${proof_line/measured=true/measured=false}" ;;
+    inconsistent) class=standard; class_log="$proof_line" ;;
+  esac
+  status="$(run "$CLASSIFY" STUB_CLASS="$class" STUB_DOCS=true EVENT=merge_group \
+    STUB_PATHS='skills/orch/SKILL.md .agents/skills/orch/SKILL.md' STUB_CLASS_LOG="$class_log")"
+  check "mixed render proof ($row) exits cleanly" 0 "$status"
+  check "mixed render proof ($row) publishes the trusted result" \
+    "skill_markdown_render_proof=$expected" "$(sed -n '/^skill_markdown_render_proof=/p' "$OUT")"
+done
 
 # The wrapped scripts see the step's inputs as flags, and the path list comes
 # from the docs-mode call alone: a harness-mode read here would be a second
