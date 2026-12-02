@@ -57,7 +57,8 @@ chmod +x "$TMP_ROOT/scripts/pr-watch.sh"
 #   STUB_THREADS_PAGE_NODES resolved nodes per advancing page (default 1)
 #   STUB_ROUND          "fail" or "emptybytes" for a thread-page round
 #   STUB_ROUND_HEAD, STUB_ROUND_STATE, STUB_ROUND_DRAFT, STUB_ROUND_ARMED,
-#   STUB_ROUND_DECISION, STUB_ROUND_QUEUED latest state in the shared round
+#   STUB_ROUND_DECISION, STUB_ROUND_QUEUED, STUB_ROUND_BASE_REF
+#                       latest state in the shared round
 #   STUB_ROUND_DROP     remove this field from the latest PR object
 #   STUB_ROUND_BYTES_FILE record the shared response byte count
 #   STUB_HEAD_DATE      the head commit's committedDate ("null" = null)
@@ -243,7 +244,11 @@ answer="$(printf '%s\n' "$ci" | jq -nc --arg kind "$kind" --arg query "$query" -
            | if $ENV.STUB_ROUND_DRAFT then .isDraft = ($ENV.STUB_ROUND_DRAFT == "true") else . end
            | if $ENV.STUB_ROUND_ARMED then .autoMergeRequest = (if $ENV.STUB_ROUND_ARMED == "true" then {mergeMethod: "MERGE"} else null end) else . end
            | if $ENV.STUB_ROUND_DECISION then .reviewDecision = opt($ENV.STUB_ROUND_DECISION) else . end
-           | if $ENV.STUB_ROUND_QUEUED then .isInMergeQueue = ($ENV.STUB_ROUND_QUEUED == "true") else . end
+           | if $ENV.STUB_ROUND_QUEUED then
+               .isInMergeQueue = ($ENV.STUB_ROUND_QUEUED == "true")
+               | .mergeQueueEntry = (if .isInMergeQueue then {position: 1} else null end)
+             else . end
+           | if $ENV.STUB_ROUND_BASE_REF then .baseRefName = $ENV.STUB_ROUND_BASE_REF else . end
            | if $ENV.STUB_ROUND_DROP then del(.[$ENV.STUB_ROUND_DROP]) else . end)} ) | from_entries)}}
    end) as $answer
   | (if ($query | contains("rootSettings:object(expression:\"HEAD:kendex.settings.toml\")"))
