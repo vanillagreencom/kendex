@@ -462,6 +462,7 @@ macro_rules! lane_driver {
                 foreground: &foreground,
                 capture: &capture,
                 start_epoch: &observe::start_epoch,
+                still_runs: &agent_runtime::process::still_runs,
                 rows: &lane_rows,
                 session_failure: &no_session_record,
                 copilot_turn_start: Readers::kernel().copilot_turn_start,
@@ -2665,6 +2666,7 @@ macro_rules! overseer_driver {
                 foreground: &foreground,
                 capture: &capture,
                 start_epoch: &observe::start_epoch,
+                still_runs: &agent_runtime::process::still_runs,
                 rows: &lane_rows,
                 session_failure: &no_session_record,
                 copilot_turn_start: Readers::kernel().copilot_turn_start,
@@ -14293,6 +14295,22 @@ fn lane_dialogs_and_pane_walls_precede_rows_except_on_pi() {
     use lanes::{Inputs, LaneState, WallSource};
     let working = rows::last_row_in("{\"event\":\"UserPromptSubmit\"}\n");
     let idle = rows::last_row_in("{\"event\":\"Stop\"}\n");
+    assert_eq!(
+        lanes::classify(&Inputs {
+            pane: None,
+            process: Some(&ProcessReading::ForegroundOther {
+                name: "less".to_owned(),
+                pid: 42,
+            }),
+            screen: Some(&Ok("pager output".to_owned())),
+            rows: Some(&idle),
+            harness: Some(Harness::Codex),
+            account_room: None,
+        }),
+        LaneState::Unjudged {
+            cause: "foreground-not-harness".to_owned(),
+        }
+    );
     for harness in [
         Harness::Claude,
         Harness::Codex,

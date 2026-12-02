@@ -1097,6 +1097,38 @@ pub enum CloseGround {
     /// ended, whose sandbox its provider no longer holds: its files leave
     /// and no provider close is asked.
     Ended { source: String },
+    /// Retry provider teardown on exactly the settled attempt.
+    DoneCleanup { target: DoneSandbox },
+}
+
+/// The record whose provider disk a previous close left standing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoneSandbox {
+    host: String,
+    repo: Option<String>,
+    session_since: Option<String>,
+    launch: Option<agent_runtime::intent::LaunchIdentity>,
+    read_only: bool,
+}
+
+impl DoneSandbox {
+    pub(crate) fn read(lane: &Lane) -> Option<Self> {
+        if lane.status != LaneStatus::Done || !lane.provider_hosted() {
+            return None;
+        }
+        let host = lane.host.as_deref().filter(|host| *host != "local")?;
+        Some(Self {
+            host: host.to_owned(),
+            repo: lane.repo.clone(),
+            session_since: lane.session_since.clone(),
+            launch: lane.launch.clone(),
+            read_only: lane.read_only,
+        })
+    }
+
+    pub(crate) fn matches(&self, lane: &Lane) -> bool {
+        Self::read(lane).as_ref() == Some(self)
+    }
 }
 
 /// The [`CloseGround::Ended`] source of a terminal close whose provider
@@ -1177,7 +1209,10 @@ impl CloseKind {
             Some(CloseGround::NoLanding { park: None, .. }) => CloseKind::Keep,
             None
             | Some(
-                CloseGround::Exited | CloseGround::Terminal { .. } | CloseGround::Ended { .. },
+                CloseGround::Exited
+                | CloseGround::Terminal { .. }
+                | CloseGround::Ended { .. }
+                | CloseGround::DoneCleanup { .. },
             ) => CloseKind::Full,
         }
     }
@@ -1192,6 +1227,13 @@ impl CloseKind {
 }
 
 impl CloseGround {
+    pub(crate) fn done_sandbox(&self) -> Option<&DoneSandbox> {
+        match self {
+            Self::DoneCleanup { target } => Some(target),
+            _ => None,
+        }
+    }
+
     /// Whether the ground is a terminal close of a sandbox its provider no
     /// longer holds.
     pub fn host_absent(&self) -> bool {
@@ -1333,6 +1375,8 @@ pub struct LaneMembers {
     /// and on a close recorded without one, which ends the lane
     /// as done.
     pub close: Option<CloseGround>,
+    /// Check unanswered asks under this intent before its stopped-mail recovery.
+    pub mail_guard: Option<bool>,
     /// The merge cycle a close writes on its lane when it confirms.
     pub cycle: Option<CycleRow>,
     /// The landing a close gave up, written as its fleet-log row when it
@@ -1358,6 +1402,7 @@ impl LaneMembers {
             selection: field(path, row, "selection")?,
             exclude_account: field(path, row, "exclude_account")?,
             close: field(path, row, "close")?,
+            mail_guard: field(path, row, "close_mail_guard")?,
             cycle: field(path, row, "cycle")?,
             disposed: field(path, row, "disposed")?,
             box_gap: field(path, row, "box_gap")?,
@@ -1375,6 +1420,7 @@ impl LaneMembers {
         put(row, "selection", self.selection.as_ref())?;
         put(row, "exclude_account", self.exclude_account.as_ref())?;
         put(row, "close", self.close.as_ref())?;
+        put(row, "close_mail_guard", self.mail_guard.as_ref())?;
         put(row, "cycle", self.cycle.as_ref())?;
         put(row, "disposed", self.disposed.as_ref())?;
         put(row, "box_gap", self.box_gap.as_ref())?;

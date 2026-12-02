@@ -83,7 +83,7 @@ The runtime's close is the `close-lane` request. Write it with the harness file 
 `[ITEM_KEY]` is the lane record's `item`, `[REQUEST_FILE]` the request's path, and `[OVERSEE_STATE_DIR]` the fleet state's directory. Add members as the case needs:
 
 - `mode`:
-  - `close`, the default, ends the lane and records it `done`.
+  - `close`, the default, ends the lane and records it `done`. For a hosted `done` record, it also reaps a leftover sandbox owned by that attempt.
   - `keep-sandbox` ends its harness and records it `stopped`, keeping its worktree and a hosted lane's sandbox, which holds its slot.
   - `{"park": {...}}` parks a hosted lane's merge wait ([oversee-lanes.md § Parking a merge wait](oversee-lanes.md#parking-a-merge-wait)).
   - `terminal-state` prints only the tracker's verdict, in `result.state`.
@@ -132,6 +132,9 @@ A hosted lane's box is read from its host before the provider's close takes its 
 - Handle each envelope as its `lane-notice` or `lane-question` line ([oversee-events.md § Event kinds](oversee-events.md#event-kinds)).
 - The watch says the mail of the closes it makes as those lines and moves its cursor past them. A close you ask moves no cursor, so asking it again can show the same envelopes.
 - A sandbox the provider reports absent has no box left to read. An `ownership-none` answer lets the close settle without asking for teardown.
+- A close of a hosted `done` lane reads a listed sandbox's remaining mail before teardown. On a provider that declares admission, proof of ownership for a legacy sandbox with unknown start history allows the normal mailbox and teardown route. Only proof that the sandbox never admitted a harness start skips the mailbox on that route.
+
+If the mailbox cannot be read and a `park=verb` provider lists the sandbox as stopped, a full close can record a temporary start under its close intent and retry the read once. An unanswered ask still refuses where the close requires its answer. If the close does not teardown the sandbox, it restores compute to stopped. A failed restore leaves the intent open and names the restore failure in `result.observation.mail_power_restore` alongside the original cause.
 
 A close held before the provider's close because the box did not read answers `unconfirmed` with `mail: "unread"` and the cause in `result.observation.cause`:
 

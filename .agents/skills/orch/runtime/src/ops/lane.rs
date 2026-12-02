@@ -37,8 +37,8 @@ use super::{
 use crate::error::{Error, Result, RetiredEnd, WalledWindow};
 use crate::settings::{CLOUD_LANE_CAP_KEY, LANE_CAP_KEY};
 use crate::state::{
-    self, CloseGround, CloseKind, FleetState, Lane, LaneMembers, LaneStatus, ModelClass,
-    Reservation, Selection, TerminalVerdict,
+    self, CloseGround, CloseKind, DoneSandbox, FleetState, Lane, LaneMembers, LaneStatus,
+    ModelClass, Reservation, Selection, TerminalVerdict,
 };
 use agent_runtime::accounts::{Naming, PickAnswer, PickRequest};
 use agent_runtime::intent::Intent;
@@ -520,42 +520,8 @@ pub struct CloseIdentity {
     /// request can carry it into the transition.
     #[serde(skip)]
     pub(crate) done_sandbox: Option<DoneSandbox>,
-}
-
-pub(crate) const DONE_SANDBOX: &str = "done_sandbox";
-
-/// The record whose provider disk a previous close left standing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct DoneSandbox {
-    host: String,
-    repo: Option<String>,
-    session_since: Option<String>,
-    launch: Option<agent_runtime::intent::LaunchIdentity>,
-    read_only: bool,
-}
-
-impl DoneSandbox {
-    pub(crate) fn read(lane: &Lane) -> Option<Self> {
-        if lane.status != LaneStatus::Done || !lane.provider_hosted() {
-            return None;
-        }
-        let host = lane.host.as_deref().filter(|host| *host != "local")?;
-        Some(Self {
-            host: host.to_owned(),
-            repo: lane.repo.clone(),
-            session_since: lane.session_since.clone(),
-            launch: lane.launch.clone(),
-            read_only: lane.read_only,
-        })
-    }
-
-    pub(crate) fn of(path: &Path, intent: &Intent) -> Result<Option<Self>> {
-        Ok(record::field(path, &intent.extra, DONE_SANDBOX)?)
-    }
-
-    pub(crate) fn matches(&self, lane: &Lane) -> bool {
-        Self::read(lane).as_ref() == Some(self)
-    }
+    #[serde(skip)]
+    pub(crate) mail_guard: bool,
 }
 
 /// The close verb (`effects::close`): one lane ended by what its record and
@@ -2266,7 +2232,12 @@ pub(super) fn close_owned_resources(
         let open = journal::intents_matching(path, doc, Intent::open)?;
         let effect = match journal::open_intent(&open, EffectOp::CloseResources, &r.item)? {
             Some(intent) => {
-                if DoneSandbox::of(path, &intent)?.as_ref() != Some(target) {
+                if LaneMembers::of(path, &intent)?
+                    .close
+                    .as_ref()
+                    .and_then(CloseGround::done_sandbox)
+                    != Some(target)
+                {
                     return Err(
                         agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into(),
                     );
@@ -2275,11 +2246,14 @@ pub(super) fn close_owned_resources(
             }
             None => {
                 let mut intent = new_intent(EffectOp::CloseResources, &r.item, env)?;
-                record::set(
-                    &mut intent.extra,
-                    DONE_SANDBOX,
-                    serde_json::to_value(target)?,
-                );
+                LaneMembers {
+                    lane_since: lane.session_since.clone(),
+                    close: Some(CloseGround::DoneCleanup {
+                        target: target.clone(),
+                    }),
+                    ..LaneMembers::default()
+                }
+                .write(&mut intent.extra)?;
                 push_intent(path, doc, &intent)?;
                 Effect::Persisted { intent }
             }
@@ -2355,6 +2329,10 @@ pub(super) fn close_owned_resources(
     LaneMembers {
         lane_since: lane.session_since.clone(),
         close: Some(ground),
+        mail_guard: r
+            .identity
+            .as_ref()
+            .and_then(|identity| identity.mail_guard.then_some(true)),
         cycle: r.cycle.clone(),
         disposed: r.disposed.clone(),
         box_gap: r.box_gap.clone(),
@@ -2716,7 +2694,8 @@ pub(super) fn intent_lane(
         return Ok(IntentTarget::Moved { observed: None });
     };
     let lane = &lanes[index];
-    if let Some(target) = DoneSandbox::of(path, intent)? {
+    let members = LaneMembers::of(path, intent)?;
+    if let Some(target) = members.close.as_ref().and_then(CloseGround::done_sandbox) {
         return Ok(if target.matches(lane) {
             IntentTarget::Current { index }
         } else {
@@ -2725,7 +2704,7 @@ pub(super) fn intent_lane(
             }
         });
     }
-    let since = LaneMembers::of(path, intent)?.lane_since;
+    let since = members.lane_since;
     let recorded = intent.obligations.as_ref().map(|record| PrincipalKeys {
         since: since.clone(),
         keys: record.principal_keys(Role::Harness),
@@ -3224,14 +3203,19 @@ pub(super) fn record_close_outcome(
     index: usize,
     recorded: &mut TargetMoved,
 ) -> Result<()> {
-    if DoneSandbox::of(path, intent)?.is_some() {
+    let members = LaneMembers::of(path, intent)?;
+    if members
+        .close
+        .as_ref()
+        .and_then(CloseGround::done_sandbox)
+        .is_some()
+    {
         if r.outcome == Outcome::Confirmed {
             sandbox_ended(lane_doc_mut(path, doc, index)?);
             recorded.lane = Some(Box::new(lane_at(path, doc, index)?));
         }
         return Ok(());
     }
-    let members = LaneMembers::of(path, intent)?;
     // The stop effect reports timeout_pid. Reconciliation replaces the
     // observation, so keep the timeout on the intent that owns this slot.
     if intent.extra.get(WALL_STOP_TIMED_OUT).is_none()
@@ -3306,6 +3290,7 @@ pub(super) fn record_close_outcome(
                     row["reason"] = json!(reason);
                     row["source"] = json!(source);
                 }
+                Some(CloseGround::DoneCleanup { .. }) => unreachable!("handled above"),
                 Some(
                     CloseGround::Exited | CloseGround::Terminal { .. } | CloseGround::Ended { .. },
                 )
@@ -3346,7 +3331,12 @@ pub(super) fn record_close_outcome(
                             row["disposition"] = json!("ended");
                             row["source"] = json!(source);
                         }
-                        Some(CloseGround::Exited | CloseGround::NoLanding { .. }) | None => {}
+                        Some(
+                            CloseGround::Exited
+                            | CloseGround::NoLanding { .. }
+                            | CloseGround::DoneCleanup { .. },
+                        )
+                        | None => {}
                     }
                 }
             }
@@ -4800,6 +4790,13 @@ mod tests {
         let launched = object(&path);
         assert_eq!(run(&path, &cleanup).unwrap_err().key(), "lane-moved");
         assert_eq!(object(&path), launched);
+
+        let mut replacement = row.clone();
+        replacement["session_since"] = json!("2026-01-29T15:20:00Z");
+        fleet_with(&path, &[replacement]);
+        let relaunched = object(&path);
+        assert_eq!(run(&path, &cleanup).unwrap_err().key(), "lane-moved");
+        assert_eq!(object(&path), relaunched);
 
         fleet_with(&path, &[row]);
         let intent = intend(&path, &cleanup);
