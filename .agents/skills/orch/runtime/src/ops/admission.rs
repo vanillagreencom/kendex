@@ -38,6 +38,8 @@
 //! issue number, a body line `Closes` naming it, or a recorded Dependabot
 //! security fix assigned to it) nor a fleet lane holds
 //! its changed paths against a first launch: `launch-overlap holder=#N`.
+//! Once a lane's publication narrowed its set, its open pull request also
+//! holds any changed path outside that set against other admissions.
 //! The open pull requests are read once after the lanes through `verify::Gh`
 //! where a join stands or a first launch names touched paths. Closed, merged
 //! and forked pull requests hold nothing. An unread or incomplete inventory
@@ -2069,7 +2071,15 @@ pub(super) fn judge(
         }
     }
     let check_unowned = a.checkout().is_some() && !touched.is_empty();
-    if (join.is_some() || check_unowned) && (a.repo.is_some() || a.repo_dir.is_some()) {
+    let check_narrowed = !touched.is_empty()
+        && lanes.iter().any(|lane| {
+            lane.item != a.item
+                && holds(lane, a.repo)
+                && lane.extra.contains_key(NARROWED_PUBLICATION)
+        });
+    if (join.is_some() || check_unowned || check_narrowed)
+        && (a.repo.is_some() || a.repo_dir.is_some())
+    {
         let reads = host
             .admission
             .as_ref()
@@ -2106,7 +2116,7 @@ pub(super) fn judge(
                     return Err(join.refusal(a.item, &holder.item));
                 }
             }
-            if check_unowned && !pulls.is_empty() {
+            if (check_unowned || check_narrowed) && !pulls.is_empty() {
                 let own_branch = holder_branch(path, a.item)?;
                 let issue_number = if a.tracker == Some("github") {
                     super::accept::issue_number(a.item)
@@ -2125,13 +2135,28 @@ pub(super) fn judge(
                         || pull.branch.eq_ignore_ascii_case(a.item)
                         || issue_number == Some(pull.number)
                         || crate::watch::github::body_closes(&pull.body, &closes)
-                        || named
-                            .iter()
-                            .any(|(lane, branch)| names_pull(lane, branch.as_deref(), pull, repo))
                     {
                         continue;
                     }
-                    if pull.dependabot
+                    let owner = named.iter().find_map(|(lane, branch)| {
+                        names_pull(lane, branch.as_deref(), pull, repo).then_some(*lane)
+                    });
+                    // A different PR base can bring a released path back
+                    // into the diff. The PR holds the uncovered files
+                    // through this same overlap judge, without widening
+                    // the lane's admission or taking a current lane's grant.
+                    let covered = match owner {
+                        Some(lane)
+                            if !lane.carries(a.item)
+                                && lane.extra.contains_key(NARROWED_PUBLICATION) =>
+                        {
+                            Some(PathSet::from(lane))
+                        }
+                        None if check_unowned => None,
+                        _ => continue,
+                    };
+                    if covered.is_none()
+                        && pull.dependabot
                         && !a.alert_verdicts.is_empty()
                         && owned_fixes
                             .get_or_insert_with(|| {
@@ -2178,7 +2203,22 @@ pub(super) fn judge(
                         read: "files",
                         cause,
                     })?;
-                    let held = PathSet::included(&files);
+                    let uncovered;
+                    let held = match covered {
+                        Some(covered) => {
+                            uncovered = files
+                                .iter()
+                                .filter(|file| {
+                                    !covered.include.iter().any(|entry| {
+                                        covers(entry, file) && !covered.excludes(entry, file)
+                                    })
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            PathSet::included(&uncovered)
+                        }
+                        None => PathSet::included(&files),
+                    };
                     omit_held_companions(&mut companions, held);
                     if let Some(file) = shared(candidate, held, &in_scope).into_iter().next() {
                         return Err(Error::LaunchOverlap {
@@ -2865,13 +2905,20 @@ fn stamp_admitted_paths(lane: &mut Document, added: &[String], env: &Env) -> Res
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
-struct CleanBranchPush {
+struct BranchPublication {
     id: String,
-    mode: String,
     head: String,
-    hold_base: String,
+    #[serde(flatten)]
+    proof: PublicationProof,
     send: PublishedRef,
     at: u64,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+enum PublicationProof {
+    Unavailable { hold_evidence_unread: String },
+    Clean { hold_base: String },
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -2927,7 +2974,7 @@ fn clean_branch_push(
     clis: &Clis,
     lane: &Lane,
     head: Option<&str>,
-) -> HoldRead<Option<(CleanBranchPush, Document)>> {
+) -> HoldRead<Option<(BranchPublication, Document)>> {
     use crate::watch::hosted::{self, Answer};
     let unread = |cause| HoldUnread::new(head, "workflow-state", cause);
     let doc = if hosted::host_of(lane) == "local" {
@@ -2942,13 +2989,16 @@ fn clean_branch_push(
         }
     };
     let Some(doc) = doc else { return Ok(None) };
-    let Some(attempt) = doc
-        .get("push_attempt")
-        .filter(|attempt| attempt["state"] == "confirmed" && attempt["clean_worktree"] == true)
-    else {
+    let Some(attempt) = doc.get("push_attempt").filter(|attempt| {
+        attempt["state"] == "confirmed"
+            && matches!(attempt["mode"].as_str(), Some("branch" | "checkpoint"))
+            && attempt.get("round").is_none()
+            && attempt["preserve"] != true
+            && (attempt["clean_worktree"] == true || !attempt["hold_evidence_unread"].is_null())
+    }) else {
         return Ok(None);
     };
-    let push: CleanBranchPush = serde_json::from_value(attempt.clone())
+    let push: BranchPublication = serde_json::from_value(attempt.clone())
         .map_err(|error| HoldUnread::new(attempt["head"].as_str(), "push-attempt", error))?;
     let Some(session_since) = lane.session_since.as_deref().and_then(hosted::epoch_of) else {
         return Ok(None);
@@ -2964,17 +3014,14 @@ fn clean_branch_push(
             || branch.eq_ignore_ascii_case(&lane.item),
             |recorded| recorded == branch,
         );
-    Ok((matches!(push.mode.as_str(), "branch" | "checkpoint")
-        && attempt.get("round").is_none()
-        && push.at > session_since
+    Ok((push.at > session_since
         && owns_branch
         && super::artifact::sha(&push.head)
-        && push.send.head == push.head
-        && super::artifact::sha(&push.hold_base))
-    .then_some((push, doc)))
+        && push.send.head == push.head)
+        .then_some((push, doc)))
 }
 
-fn closed_edit_round(path: &Path, doc: &Document, push: &CleanBranchPush) -> HoldRead<bool> {
+fn closed_edit_round(path: &Path, doc: &Document, push: &BranchPublication) -> HoldRead<bool> {
     let item = state::ItemState::view(path, doc)
         .map_err(|error| HoldUnread::new(Some(&push.head), "dev-round", error))?;
     Ok(item
@@ -2997,7 +3044,7 @@ struct PublishedPaths {
 
 struct PublishedHold<'a> {
     lane: &'a Lane,
-    push: CleanBranchPush,
+    push: BranchPublication,
     comparison: HoldComparison,
     paths: PublishedPaths,
 }
@@ -3005,7 +3052,7 @@ struct PublishedHold<'a> {
 fn current_published_tip(
     clis: &Clis,
     lane: &Lane,
-    push: &CleanBranchPush,
+    push: &BranchPublication,
     published_by_pr: bool,
 ) -> HoldRead<bool> {
     use crate::watch::hosted;
@@ -3020,21 +3067,26 @@ fn current_published_tip(
                 .map_err(|error| HoldUnread::new(Some(&push.head), "git", error))
         };
         let remote = format!("refs/remotes/origin/{branch}");
-        Ok(git(&["symbolic-ref", "HEAD"])? == push.send.reference
-            && git(&["rev-parse", "HEAD"])? == push.head
-            && (published_by_pr
-                || git(&["for-each-ref", "--format=%(objectname)", &remote])? == push.head)
-            && git(&[
-                "--no-optional-locks",
-                "status",
-                "--porcelain",
-                "--untracked-files=all",
-            ])?
-            .is_empty())
+        Ok(
+            super::push::matches_branch_tip(root, &push.send.reference, &push.head)
+                .map_err(unread)?
+                && (published_by_pr
+                    || git(&["for-each-ref", "--format=%(objectname)", &remote])? == push.head)
+                && (!matches!(push.proof, PublicationProof::Clean { .. })
+                    || git(&[
+                        "--no-optional-locks",
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=all",
+                    ])?
+                    .is_empty()),
+        )
     } else {
-        let head = hosted::worktree_head(&clis.scripts, host, &lane.item, root)
-            .map_err(|()| unread("provider HEAD unread".to_owned()))?;
-        Ok(head.branch == branch && head.head == push.head && (published_by_pr || head.pushed()))
+        let head = hosted::worktree_head_evidence(&clis.scripts, host, &lane.item, root)
+            .map_err(unread)?;
+        Ok(head.is_some_and(|head| {
+            head.branch == branch && head.head == push.head && (published_by_pr || head.pushed())
+        }))
     }
 }
 
@@ -3114,9 +3166,23 @@ fn published_hold<'a>(
     });
     let target = targets.next();
     if targets.next().is_some() {
-        return Err(unread("open-pulls", "ambiguous PR target".to_owned()));
+        return Ok(None);
     }
-    let base = target.map_or(push.hold_base.as_str(), |row| row.pull.base.sha.as_str());
+    let published_by_pr = target.is_some();
+    let recorded_base = match &push.proof {
+        PublicationProof::Clean { hold_base } => hold_base.as_str(),
+        PublicationProof::Unavailable {
+            hold_evidence_unread,
+        } => {
+            if closed_edit_round(&path, &doc, &push)?
+                && current_published_tip(clis, lane, &push, published_by_pr)?
+            {
+                return Err(unread("publisher-proof", hold_evidence_unread.clone()));
+            }
+            return Ok(None);
+        }
+    };
+    let base = target.map_or(recorded_base, |row| row.pull.base.sha.as_str());
     if !super::artifact::sha(base) {
         return Err(unread("comparison-base", "invalid commit".to_owned()));
     }
@@ -3131,11 +3197,11 @@ fn published_hold<'a>(
         return Ok(None);
     }
     let gh = crate::watch::github::handle(&clis.gh);
-    let files = compare_branch_files(&gh, &repo, base, &push.head)
-        .map_err(|cause| unread("comparison", cause))?;
-    if !current_published_tip(clis, lane, &push, target.is_some())? {
+    let files = compare_branch_files(&gh, &repo, base, &push.head);
+    if !current_published_tip(clis, lane, &push, published_by_pr)? {
         return Ok(None);
     }
+    let files = files.map_err(|cause| unread("comparison", cause))?;
     // Check hosted state again after the comparison, outside the launch lock.
     if crate::watch::hosted::host_of(lane) != "local" {
         let Some((latest, doc)) = clean_branch_push(&path, clis, lane, Some(&push.head))? else {
@@ -3248,13 +3314,12 @@ fn local_hold_is_current(
     fleet: &Path,
     clis: &Clis,
     lane: &Lane,
-    push: &CleanBranchPush,
+    push: &BranchPublication,
 ) -> HoldRead<bool> {
     let root = crate::watch::hosted::mail_root(lane)
         .map_err(|cause| HoldUnread::new(Some(&push.head), "worktree-head", cause))?;
-    if super::store::git_head(Path::new(root))
+    if !super::push::matches_branch_tip(Path::new(root), &push.send.reference, &push.head)
         .map_err(|error| HoldUnread::new(Some(&push.head), "worktree-head", error))?
-        != push.head
     {
         return Ok(false);
     }

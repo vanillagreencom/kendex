@@ -358,6 +358,25 @@ fn head(worktree: &Path) -> Result<String> {
     })
 }
 
+/// A detached checkout has no matching checked-out branch.
+pub(super) fn matches_branch_tip(
+    worktree: &Path,
+    reference: &str,
+    head: &str,
+) -> std::result::Result<bool, String> {
+    let attached = git(
+        worktree,
+        "publication-ref",
+        &[
+            "for-each-ref",
+            "--format=%(HEAD) %(refname) %(objectname)",
+            reference,
+        ],
+    )
+    .map_err(|cause| format!("publication-ref: {cause}"))?;
+    Ok(attached == format!("* {reference} {head}"))
+}
+
 /// Bind the clean-worktree report to the ref and commit the push sent.
 fn clean_hold_base(
     project: &Path,
@@ -367,9 +386,7 @@ fn clean_hold_base(
     let read_git = |operation, args: &[&str]| {
         git(worktree, operation, args).map_err(|cause| format!("{operation}: {cause}"))
     };
-    let head = || read_git("publication-head", &["rev-parse", "HEAD"]);
-    if read_git("publication-ref", &["symbolic-ref", "HEAD"])? != send.reference
-        || head()? != send.head
+    if !matches_branch_tip(worktree, &send.reference, &send.head)?
         || !read_git(
             "publication-status",
             &[
@@ -389,7 +406,7 @@ fn clean_hold_base(
         "publication-base",
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
     )?;
-    Ok((head()? == send.head).then_some(base))
+    Ok(matches_branch_tip(worktree, &send.reference, &send.head)?.then_some(base))
 }
 
 /// Use the same evidence owner when Git confirms a send or a retry

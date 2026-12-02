@@ -78,11 +78,15 @@ A running lane that asks for a path outside its admitted set meets the same judg
 
 Narrowing is available to a bounded mailbox lane running the `small` or `standard` workflow on the tmux surface, including hosted tmux. The overseer and lane use the narrowing-capable runtime and dev instructions.
 
-On a heartbeat, the watch narrows a running lane before it checks the launch queue. The current session must have published its own branch with a clean worktree at that commit. The latest dev round must have closed a passing implementation or fix before that push. The current head must still match the receipt, and an active edit round keeps the existing set. The watch compares the head with the matching open pull request's base or the push's recorded base. A folder or file keeps its coverage if the lane admitted it at or after the push began or a joined item still holds it. Other folders contract to their changed files. When the evidence is incomplete, the watch keeps the hold. It reports a failed evidence read as `launch-hold-narrow-unread` and a changed set as `launch-hold-narrowed`, then checks waiters in queue order.
+On a heartbeat, the watch narrows a running lane before it checks the launch queue. The current session must have published its own branch with a clean worktree at that commit. The latest dev round must have closed a passing implementation or fix before that push. The current head must still match the receipt. An open, unsuperseded `dev`, `implement` or `fix` stage keeps the full set. The watch compares the head with the matching open pull request's base or the push's recorded base. A folder or file keeps its coverage if the lane admitted it at or after the push began or a joined item still holds it. Other folders contract to their changed files. An open pull request can hold changed files outside its lane's narrower set, for example after its base changes. The launch checks those files against other requests without granting them to its lane. When the evidence is incomplete, the watch keeps the hold. It reports a failed evidence read as `launch-hold-narrow-unread` and a changed set as `launch-hold-narrowed`, then checks waiters in queue order.
 
 ### Edits after publication
 
-After a push to the lane branch, ask the overseer to admit every path the next edit needs through the widening route above. Include paths from the opening brief. Wait for the answer and bound the edit to the requested paths. If the edit needs another path, ask again before changing it. Apply this step to direct edits and to delegated rounds.
+After a push to the lane branch, ask the overseer to admit every path the next edit needs through the widening route above. Include paths from the opening brief. Wait for the answer and bound the edit to the requested paths. If the edit needs another path, ask again before changing it. Apply this step to direct edits and delegated rounds, including CI fixes.
+
+#### Paused restacks
+
+At each pause, read the worktree's conflict report. For a bounded lane after publication, ask for every path the report requires you to edit, stage, or remove. Include each saved `.restack-conflict` copy the report requires you to consume. Keep the restack paused until the paths are admitted. Follow the worktree's resolution and continue instructions. Use the next report if the restack pauses again.
 
 ### Manual release
 

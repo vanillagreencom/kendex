@@ -46,7 +46,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/worktree/scripts/worktree create [ISSUE] --restack
    ```
 
-   - For each paused conflict batch after a branch publication, a bounded lane takes [Edits after publication](../references/lane-launch.md#edits-after-publication) for every listed path. Keep the restack paused until the paths are admitted. Resolve and stage the listed files, then run `worktree restack continue [ISSUE]` until the restack completes.
+   - Follow [Paused restacks](../references/lane-launch.md#paused-restacks) at each conflict pause.
    - Never force-push over an unresolved base.
 
    Then resolve validation for the restacked head, before step 3 pushes it. Bind the base branch the restack rebased onto as `[BASE_BRANCH]`. Then read the mode a range run in the worktree records:

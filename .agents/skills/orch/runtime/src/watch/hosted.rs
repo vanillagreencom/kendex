@@ -682,18 +682,47 @@ pub(crate) fn worktree_head(
     item: &str,
     root: &str,
 ) -> Result<WorktreeHead, ()> {
+    worktree_head_evidence(scripts, host, item, root)
+        .map_err(|_| ())?
+        .ok_or(())
+}
+
+/// Read the worktree's attached HEAD. A detached checkout supplies no
+/// branch, while an unread file keeps the path and provider refusal.
+pub(crate) fn worktree_head_evidence(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    root: &str,
+) -> Result<Option<WorktreeHead>, String> {
     let cat = |path: &str| match fetch(scripts, host, item, path) {
         Answer::Live(text) => Ok(Some(text)),
         Answer::Gone => Ok(None),
-        Answer::Unreadable { .. } => Err(()),
+        Answer::Unreadable { cause } => Err(format!("path={path} {cause}")),
     };
-    let gitfile = cat(&format!("{root}/.git"))?.ok_or(())?;
-    let line = gitfile.lines().next().ok_or(())?;
-    let (git_dir, common) = marker::git_dirs_of(line).ok_or(())?;
-    let head = cat(&format!("{}/HEAD", git_dir.display()))?.ok_or(())?;
-    let reference = head.trim().strip_prefix("ref: ").ok_or(())?;
-    let branch = reference.strip_prefix("refs/heads/").ok_or(())?.to_owned();
-    let commit_of = |name: &str| -> Result<Option<String>, ()> {
+    let required = |path: &str| cat(path)?.ok_or_else(|| format!("path={path} missing"));
+    let gitfile_path = format!("{root}/.git");
+    let gitfile = required(&gitfile_path)?;
+    let (git_dir, common) = gitfile
+        .lines()
+        .next()
+        .and_then(marker::git_dirs_of)
+        .ok_or_else(|| format!("path={gitfile_path} invalid gitdir"))?;
+    let head_path = format!("{}/HEAD", git_dir.display());
+    let head = required(&head_path)?;
+    let head = head.trim();
+    if matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let reference = head
+        .strip_prefix("ref: ")
+        .ok_or_else(|| format!("path={head_path} invalid HEAD"))?;
+    let branch = reference
+        .strip_prefix("refs/heads/")
+        .filter(|branch| !branch.is_empty())
+        .ok_or_else(|| format!("path={head_path} invalid branch ref"))?
+        .to_owned();
+    let commit_of = |name: &str| -> Result<Option<String>, String> {
         let sha = match cat(&format!("{}/{name}", common.display()))? {
             Some(text) => Some(text.trim().to_owned()),
             None => cat(&format!("{}/packed-refs", common.display()))?.and_then(|packed| {
@@ -705,13 +734,14 @@ pub(crate) fn worktree_head(
         };
         Ok(sha.filter(|s| !s.is_empty()))
     };
-    let head = commit_of(reference)?.ok_or(())?;
+    let head = commit_of(reference)?
+        .ok_or_else(|| format!("path={}/{} missing ref", common.display(), reference))?;
     let remote = commit_of(&format!("refs/remotes/origin/{branch}"))?;
-    Ok(WorktreeHead {
+    Ok(Some(WorktreeHead {
         head,
         branch,
         remote,
-    })
+    }))
 }
 
 /// Probe a directory so the provider can report its transfer boundary
