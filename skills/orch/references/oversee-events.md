@@ -97,6 +97,15 @@ The ask set is [communication-modes.md § Ask set](communication-modes.md#ask-se
 
 ## Shared procedures
 
+### Reconcile answered owner asks
+
+Run this on each [`heartbeat`](#heartbeat) and on an [`owner-ask-resolved`](#owner-ask-resolved) line with `by=text`. That line may be the only announcement. The open ask and its mailbox replies carry the work forward.
+
+1. Read `lane-mail pending --item overseer --to owner`. On failure, report the read failure and leave the asks open. For a text event, take only its named ask if it is still listed. Send any [independent approval task](copilot-head-notices.md#independent-approval-tasks) through its live GitHub reconciliation, never the answer-based close below.
+2. If there are other asks to check, read `lane-mail events --item overseer --box to-lane` without a cursor. Match `kind=answer`, `mail_class=resolution`, `by=text` and `late` other than `true` to each open ask by the answer's `re` and the ask's `id`. Use file order to take the latest reply. If that reply does not settle the ask under [communication-modes.md § Answers](communication-modes.md#answers), leave the ask open unless step 3 finds its ruling already recorded. On a failed read, report it and leave the asks open for the next pass.
+3. Before taking a ruling, read `.agents/skills/orch/scripts/orch-runtime state log audit --fleet`. On refusal, leave the asks open for the next pass. A `ruling` row whose text starts `owner-ask [ASK_ID] answer=[ANSWER_ID] ` records a decision ready to close. Resume its close with that answer ID and ruling. Otherwise apply the ask's answering gate, including the live item and head checks in [§ Outside contributions](#outside-contributions) for those asks. When a gate's action is unconfirmed, read its outcome at the source before repeating the action or closing the ask. Once the gate's outcome is settled, record the ruling under [communication-modes.md § Recording](communication-modes.md#recording) with that prefix and the selected reply's ID. If the ruling write is unconfirmed, read the log again before acting on that ask.
+4. Once the ruling stands, run `lane-mail resolve --item overseer --id [ASK_ID] --answer-id [ANSWER_ID]`. On failure, leave completion to the next reconciliation and reuse the recorded ruling. On success, send the owner a notice with `--ref [ASK_ID]` naming what stood.
+
 ### Lane proposals
 
 A lane posts each proposal as a tracker comment and reports it with a `Proposal comment:` notice.
@@ -794,11 +803,7 @@ The watch prints each message line at least once. A stop between the print and i
 
 `EVENT owner-ask-resolved [ASK_ID] by=[text|default] id=[ANSWER_ID]`, then the answer: an answer to an owner ask. The owner can answer more than once, each answer with its own id. `by=default` is the recommendation standing for an unanswered deadline.
 
-Read the open ask by `[ASK_ID]` in `lane-mail pending --item overseer --to owner`. A failed read holds this event. A task marked by [copilot-head-notices.md § Independent approval tasks](copilot-head-notices.md#independent-approval-tasks) takes that reconciliation route for this ask ID and skips the close below.
-
-1. Record the ruling per [communication-modes.md § Recording](communication-modes.md#recording).
-2. Once you hold the ruling, close the ask with `lane-mail resolve --item overseer --id [ASK_ID]`.
-3. Send a notice with `--ref [ASK_ID]` naming what stood.
+For `by=text`, run [§ Reconcile answered owner asks](#reconcile-answered-owner-asks). For `by=default`, the watch has closed the ask under its deadline rule. Apply the ask's existing deadline route, including [§ Outside contributions](#outside-contributions), and record any ruling under [communication-modes.md § Recording](communication-modes.md#recording).
 
 [communication-modes.md § Owner asks](communication-modes.md#owner-asks) says what a reply after the close reaches on each channel.
 
@@ -890,7 +895,7 @@ A refused `write`:
 
 `EVENT heartbeat loops=[N] interval=[N]s since=[UTC|none]`, then its body. The `account` and `lane-ended` lines just above it are this pass's: handle them first. Take the body's lines in order.
 
-Before judging launch holds, reconcile open [independent approval tasks](copilot-head-notices.md#independent-approval-tasks). Run this once per heartbeat even when pr-watch reports no attention for the PR, or the PR is absent from the open list.
+Before judging launch holds, run [§ Reconcile answered owner asks](#reconcile-answered-owner-asks). Reconcile open independent approval tasks even when pr-watch reports no attention for the PR, or the PR is absent from the open list.
 
 1. The open pull request lines carry no arm or queue state.
    - Each line gives `idle=` in seconds since GitHub's `updated_at`, and `lane=` and `item=` from the last matching fleet record. `lane=none` means no match. `unread` and `ambiguous` require a fresh reading before judging ownership or age.
@@ -1030,7 +1035,7 @@ A fix, take-over or closure follows only the owner's answer to its one ask, neve
    - Such an item acts on nothing and is not asked again.
      - For the same `[REPO]#[N]`, close each ask `lane-mail pending --item overseer --to owner` still lists with `lane-mail resolve --item overseer --id [ASK_ID]`.
      - Send the closing reason with `lane-mail notice --item overseer --to owner --ref [ASK_ID] --file [PATH]`, and record the outcome in the fleet log.
-   - On an open item, act only on the owner's answer, the `owner-ask-resolved` event with `by=text`, and only on the head its ask named.
+   - On an open item, act only on the owner's answer from [§ Reconcile answered owner asks](#reconcile-answered-owner-asks), and only on the head its ask named.
      - A pull request whose live `headRefOid` differs acts on nothing; its new head goes back to step 1 when the watch reports it.
      - A deadline's `owner-ask-resolved` with `by=default` acts on nothing. Send the ask again as step 2 only where the item is still open and the ask named the current head.
      - `merge-as-is`: merge by the normal route, [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 1's arm, only where the `[PREPARED_HEAD]` it reads is the head the ask named. Any other head arms nothing and goes back to step 1.
