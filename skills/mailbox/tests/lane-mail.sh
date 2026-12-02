@@ -578,6 +578,15 @@ assert_eq "$RC=$ERR" "2=lane-mail: option-unknown=--after" "inbox takes no --aft
 lm inbox --item KEN-1 --receipts
 assert_eq "$RC=$ERR" "2=lane-mail: option-unknown=--receipts" "--receipts is drain's alone"
 
+new_lane receipts_after
+BOX="$LANE/tmp/lane-mail/overseer"
+mkdir -p "$BOX"
+printf '%s\n' '{"kind":"answer","id":"old-reply","re":"answered"}' '{"kind":"notice","id":"new-note"}' > "$BOX/to-overseer.jsonl"
+printf '%s\n' '{"kind":"directive","id":"answered"}' '{"kind":"directive","id":"unanswered"}' > "$BOX/to-lane.jsonl"
+lm drain --item overseer --after 1 --receipts --check-unseen
+assert_eq "$RC=$ERR=$OUT" $'0==count=2 first=old-reply\n{"kind":"notice","id":"new-note"}\nreceipts cursor=0 count=2 first=answered\n2 unanswered ' \
+  "the saved count limits outbound output while an older reply still suppresses its receipt"
+
 # An answer the lane read, then a directive: the answer's line is on the
 # cursor's scale, so pending lists the directive as unread.
 answered_lane() { # NAME
@@ -760,6 +769,7 @@ DAMAGED_ROWS=(
   "drain --after 7|torn|0==count=9 first=n1 n9|7"
   "inbox|torn|0==a9|9"
   "drain --after 0 --receipts|passed|0==count=9 first=n1 n1 n2 n3 n4 n5 n6 n7 n9|9"
+  "drain --after 9 --receipts --check-unseen|passed|0==count=9 first=n1|9"
   "events --box to-overseer --after 0|passed|0==count=9 first=n1 n1 n2 n3 n4 n5 n6 n7 n9|9"
   "events --box to-lane --after 0|passed|0==count=9 first=d1 d1 d2 d3 d4 d5 d6 d7 a9|9"
   "drain --after 0|lane-passed|2=lane-mail: envelope-invalid path=@BOX@/to-overseer.jsonl line=8=|9"
@@ -812,6 +822,7 @@ lm events --item KEN-1 --root "$LANE" --box to-lane --after 7
 assert_eq "$RC=$ERR" "2=lane-mail: envelope-invalid path=$BOX/to-lane.jsonl line=8" \
   "a compact without --set-aside leaves the damaged line in front of the reader"
 DAMAGED_UMASK="$(umask)"
+cp -- "$BOX/to-overseer.jsonl" "$TMP_ROOT/pre-repair-outbox"
 umask 022
 ORCH_RECORD_RETENTION_DAYS=5 SLACK_THREAD_DAYS=5 clock_lm compact --item KEN-1 --root "$LANE" --set-aside
 umask "$DAMAGED_UMASK"
@@ -835,6 +846,16 @@ lm drain --item KEN-1 --root "$LANE" --after 7
 assert_eq "$RC=$ERR=$(damaged_shown)" "0==count=9 first=n1 n9" "drain reads past a set-aside line with its numbering kept"
 lm inbox --item KEN-1
 assert_eq "$RC=$ERR=$(damaged_shown)=$(cat "$BOX/to-lane.cursor")" "0==a9=9" "inbox reads past a set-aside line and moves its cursor"
+
+lm drain --item KEN-1 --after 9 --receipts --check-unseen
+assert_eq "$RC=$ERR=$(damaged_shown)" "0==count=9 first=n1" "a receipt read at the saved count accepts the repair"
+cp -- "$TMP_ROOT/pre-repair-outbox" "$BOX/to-overseer.jsonl"
+mv -- "$BOX/to-overseer.jsonl.numbering" "$TMP_ROOT/repaired-numbering"
+lm drain --item KEN-1 --after 9 --receipts
+assert_eq "$RC=$ERR=$(damaged_shown)" "0==count=9 first=n1" "the restored outbox keeps the first id and logical count"
+lm drain --item KEN-1 --after 9 --receipts --check-unseen
+assert_eq "$RC=$ERR=$OUT" "2=lane-mail: envelope-invalid path=$BOX/to-overseer.jsonl line=8=" \
+  "a receipt read at the saved count refuses the restored damage"
 
 new_lane restart
 lm ask --item KEN-1 --file "$(text q 'first')"

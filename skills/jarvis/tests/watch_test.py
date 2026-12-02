@@ -1357,6 +1357,46 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         for box in ("to-lane", "to-overseer"):
             self.assertGreater(recovered[str(self.peer)][box]["count"], prior[str(self.peer)][box]["count"])
 
+    def test_saved_receipt_reads_detect_restored_damage(self):
+        # The peer reads both boxes. The unlisted home reads just to-lane and receipts.
+        self.registry.write_text(listing(self.peer))
+        originals = {}
+        for root in (self.peer, self.home):
+            self.mail(root, "notice", "first", "--to", "owner")
+            outbox = root / "tmp/lane-mail/overseer/to-overseer.jsonl"
+            with outbox.open("a") as stream:
+                stream.write("{broken\n")
+            self.mail(root, "notice", "anchor after the damage", "--to", "owner")
+            originals[outbox] = outbox.read_bytes()
+            repaired = self.command([BASH, self.mail_command, "compact", "--item", "overseer", "--set-aside"], root)
+            self.assertEqual(repaired.returncode, 0, repaired.stderr)
+
+        _, prior = self.read_pass()
+        for root in (self.peer, self.home):
+            self.assertNotIn("cause", prior[str(root)])
+
+        log = self.root / "receipt-reads"
+        self.intercept_mail('if [ "$1" = drain ]; then\nprintf "%s %s\\n" "$PWD" "$*" >> '
+                            + shlex.quote(str(log)) + '\nfi')
+        _, prior = self.read_pass(prior)
+        self.assertCountEqual(log.read_text().splitlines(), [
+            f"{root} drain --item overseer --after 3 --check-unseen --receipts"
+            for root in (self.peer, self.home)
+        ])
+        for outbox, original in originals.items():
+            outbox.write_bytes(original)
+            outbox.with_suffix(".jsonl.numbering").unlink()
+
+        _, failed = self.read_pass(prior)
+        for root in (self.peer, self.home):
+            with self.subTest(root=root.name):
+                record = failed[str(root)]
+                self.assertEqual(record["cause"]["key"][0], "mailbox-receipts")
+                outbox = root / "tmp/lane-mail/overseer/to-overseer.jsonl"
+                self.assertEqual(record["cause"]["detail"].splitlines()[0],
+                                 f"lane-mail: envelope-invalid path={outbox} line=2")
+                self.assertEqual({key: value for key, value in record.items() if key != "cause"}, prior[str(root)])
+
     def test_owner_notice_marks_follow_the_sessions_drain(self):
         """to-overseer.seen takes only a count a delivered pass read, once the home's drain passes its batch."""
         self.settings["JARVIS_WAKE_SETTLE_SECS"] = "0"
