@@ -2168,6 +2168,43 @@ fn the_reconcile_matrix_is_total() {
             op: "close",
             phase: "-",
             identity: "none",
+            observed: "pane unreadable, hosted mailbox failure already held",
+            expect: "unconfirmed",
+            plant: |runner, _| {
+                let server = Owned::sleep();
+                let mut fleet = lane_fleet(
+                    runner,
+                    "close-resources",
+                    "running",
+                    json!({"pane": "%1", "server": server.pid(), "pid": null, "start": null}),
+                    None,
+                );
+                fleet["lanes"][0]["host"] = json!("fixture");
+                fleet["lanes"][0]["viewer"] = json!(true);
+                fleet["intents"][0]["outcome"] = json!("unconfirmed");
+                fleet["intents"][0]["close"] = json!({"ground": "exited"});
+                fleet["intents"][0]["observation"] =
+                    json!({"mail": "unread", "cause": "mail-read-failed fixture"});
+                Planted {
+                    fleet,
+                    owned: vec![server],
+                }
+            },
+            check: |_, _, report| {
+                let observation = &report["intent"]["observation"];
+                assert_eq!(observation["observed"], "unobservable", "{report}");
+                assert_eq!(
+                    observation["reconcile_cause"], "server-unreachable",
+                    "{report}"
+                );
+                assert_eq!(observation["mail"], "unread", "{report}");
+                assert_eq!(observation["cause"], "mail-read-failed fixture", "{report}");
+            },
+        },
+        Cell {
+            op: "close",
+            phase: "-",
+            identity: "none",
             observed: "pane unrecorded",
             expect: "unconfirmed",
             plant: |runner, _| Planted {
@@ -9299,16 +9336,16 @@ fn a_close_starts_a_stopped_sandbox_once_to_read_its_mail() {
         ("park-unsupported", true),
         ("close-refused", true),
         ("guard-on-repeat", true),
+        ("guard-on-repeat-with-viewer", true),
     ] {
         let park = case != "park-unsupported";
         let started = park && case != "start-refused";
-        let ask = matches!(
-            case,
-            "ask-unanswered" | "restore-refused" | "guard-on-repeat"
-        );
+        let guard_retry = matches!(case, "guard-on-repeat" | "guard-on-repeat-with-viewer");
+        let with_viewer = case == "guard-on-repeat-with-viewer";
+        let ask = matches!(case, "ask-unanswered" | "restore-refused") || guard_retry;
         let stopped_again = case == "stopped-again";
         let restore_refused = matches!(case, "restore-refused" | "guard-mail-unread");
-        let close_refused = matches!(case, "close-refused" | "guard-on-repeat");
+        let close_refused = case == "close-refused" || guard_retry;
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let world = HostedLaunch::new(&server, dir.path(), json!({}));
@@ -9318,6 +9355,17 @@ fn a_close_starts_a_stopped_sandbox_once_to_read_its_mail() {
         record["read_only"] = json!(true);
         record["mail_root"] = json!(world.host());
         record["mail_root_confirmed"] = json!(true);
+        if with_viewer {
+            let pane = server.open_stub(
+                "KEN-H",
+                "stub-confirm",
+                world.runner.state_dir(),
+                world.runner.state_dir(),
+            );
+            record["viewer"] = json!(true);
+            record["launch"] =
+                json!({"pane": pane, "server": server.pid, "server_start": server.start});
+        }
         let mut fleet = world.runner.fleet();
         fleet["lanes"] = json!([record]);
         world.runner.write_fleet(&fleet);
@@ -9334,6 +9382,7 @@ fn a_close_starts_a_stopped_sandbox_once_to_read_its_mail() {
         };
         let mut answers = json!({
             "capabilities": {"stdout": caps},
+            "status --item KEN-H --harness claude": {"stdout": "exited\n"},
             "list": if started && !stopped_again {
                 json!({"after": start, "unmet": {"stdout": stopped}, "stdout": running})
             } else {
@@ -9414,7 +9463,7 @@ prior=0
             std::fs::remove_file(&provider).unwrap();
             write_executable(&provider, fixture.replacen(entry, inspect, 1));
         }
-        if case == "guard-on-repeat" {
+        if guard_retry {
             let first = effect_report(
                 &world
                     .runner
@@ -9451,6 +9500,14 @@ prior=0
                 assert_eq!(fleet["intents"][0]["outcome"], "failed");
                 assert_eq!(fleet["intents"][0]["close_mail_guard"], true);
                 assert_eq!(fleet["intents"].as_array().unwrap().len(), 1);
+            }
+            "guard-on-repeat-with-viewer" => {
+                let observation = &answer["result"]["observation"];
+                assert_eq!(answer["result"]["word"], "unconfirmed", "{answer}");
+                assert_eq!(observation["ask"], ask_id.unwrap(), "{answer}");
+                let provider = &observation["close_failures"]["provider-close"];
+                assert_eq!(provider["host_close"], "refused", "{answer}");
+                assert_eq!(provider["path"], "/w/ken-h", "{answer}");
             }
             "park-unsupported" => {
                 assert_eq!(answer["refusal"]["key"], "mail-read-failed", "{answer}");
@@ -10081,6 +10138,44 @@ fn closing_a_done_reading_lane_retries_its_still_listed_sandbox() {
                 "{answer}"
             );
             assert_eq!(world.runner.fleet()["lanes"][0], original, "{answer}");
+
+            // The provider dispatcher can refuse a stop at its pool bound.
+            // Seed its legacy receipt to exercise list-only reconciliation.
+            let mut fleet = world.runner.fleet();
+            fleet["intents"][0]["observation"] = json!({
+                "host_stop": "host-busy", "step": "stop",
+                "host_close": "list-unread", "host_list_read": "old-list-failure",
+                "cause": "old-list-failure",
+            });
+            world.runner.write_fleet(&fleet);
+            for list_error in [Some("list-failure-a"), Some("list-failure-b"), None] {
+                answers["list"] = match list_error {
+                    Some(cause) => json!({"exit": 17, "stderr": cause}),
+                    None => json!({"stdout": present}),
+                };
+                world.plant_detached("exec true", answers.clone());
+                let calls_before = world.verbs().len();
+                let reconciled = world.runner.reconcile_one();
+                let observation = &reconciled["intent"]["observation"];
+                assert_eq!(
+                    reconciled["intent"]["outcome"], "unconfirmed",
+                    "{reconciled}"
+                );
+                assert_eq!(observation["host_stop"], "host-busy", "{reconciled}");
+                assert_eq!(observation["step"], "stop", "{reconciled}");
+                assert_eq!(&world.verbs()[calls_before..], &["list"], "{reconciled}");
+                if let Some(cause) = list_error {
+                    let failure = format!("list exit=17 {cause}");
+                    assert_eq!(observation["host_list_read"], failure, "{reconciled}");
+                    assert_eq!(observation["host_close"], "list-unread", "{reconciled}");
+                    assert_eq!(observation["cause"], failure, "{reconciled}");
+                } else {
+                    assert_eq!(observation["close_out"], "owed", "{reconciled}");
+                    for key in ["host_list_read", "host_close", "cause"] {
+                        assert!(observation[key].is_null(), "{key}: {reconciled}");
+                    }
+                }
+            }
             continue;
         }
         if owned {
@@ -10318,6 +10413,12 @@ fn a_done_close_retains_mail_and_failures_until_its_provider_absence_is_proved()
             assert_eq!(retry["result"]["word"], "unconfirmed", "{retry}");
             assert_eq!(found["mail"], *mail, "{retry}");
             assert_eq!(found["mail_read"], "unread", "{retry}");
+            let provider = &found["close_failures"]["provider-close"];
+            assert_eq!(provider["host_close"], prior["host_close"], "{retry}");
+            assert_eq!(provider["cause"], prior["cause"], "{retry}");
+            // The watch decodes flat host_close=unanswered with flat cause.
+            // This reply's primary cause is the new mailbox failure.
+            assert!(found["host_close"].is_null(), "{retry}");
             assert!(
                 found["cause"].as_str().is_some_and(|cause| {
                     cause.starts_with("mail-read-failed ")
@@ -10351,6 +10452,26 @@ fn a_done_close_retains_mail_and_failures_until_its_provider_absence_is_proved()
             );
         } else {
             assert_eq!(found["mail_read"], "unread", "{unlisted}");
+            assert_eq!(
+                found["close_failures"]["provider-close"]["host_close"], prior["host_close"],
+                "{unlisted}"
+            );
+            assert!(found["host_close"].is_null(), "{unlisted}");
+
+            answers["list"] = json!({"stdout": running});
+            answers[format!("cat --item {item} {}/{outbox}", world.host())] =
+                json!({"stdout": format!("{envelope}\n")});
+            answers[&close] = json!({"exit": 3, "stderr": "close-refused path=/w/new-hold\n"});
+            world.plant_detached("exec true", answers.clone());
+            let retry = ask();
+            let repaired = &retry["result"]["observation"];
+            assert_eq!(retry["result"]["word"], "unconfirmed", "{retry}");
+            assert_eq!(repaired["host_close"], "refused", "{retry}");
+            assert_eq!(repaired["path"], "/w/new-hold", "{retry}");
+            assert_eq!(repaired["mail"], *mail, "{retry}");
+            for key in ["mail_read", "host_list_read"] {
+                assert!(repaired[key].is_null(), "{key}: {retry}");
+            }
         }
 
         answers["list"] = json!({"stdout": ""});
@@ -12690,7 +12811,7 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
             answers["stop --item KEN-2134 --harness claude"] =
                 json!({"exit": 5, "stderr": format!("{detail}\n")});
         }
-        world.plant_detached("exec true", answers);
+        world.plant_detached("exec true", answers.clone());
 
         let mut request = json!({"op": "close-owned-resources", "item": "KEN-2134"});
         if let Some(interrupt) = row.interrupt {
@@ -12739,6 +12860,59 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
             for key in ["host_stop", "cause", "status", "detail"] {
                 assert_eq!(found[key], observation[key], "{key}: {reconciled}");
             }
+
+            git_checkout(&world.host_path);
+            let ask = world.hosted_mail(&["ask", "--item", "KEN-2134"]);
+            let ask = ask.trim().strip_prefix("id=").unwrap();
+            let outbox = "tmp/lane-mail/KEN-2134/to-overseer.jsonl";
+            let read = format!("cat --item KEN-2134 {}/{outbox}", world.host());
+            answers[&read] = json!({
+                "stdout": std::fs::read_to_string(world.host_path.join(outbox)).unwrap()
+            });
+            let numbering = format!("{outbox}.numbering");
+            answers[format!("{read}.numbering")] =
+                match std::fs::read_to_string(world.host_path.join(numbering)) {
+                    Ok(contents) => json!({"stdout": contents}),
+                    Err(_) => json!({"exit": 2}),
+                };
+            world.plant_detached("exec true", answers.clone());
+            let calls = world.verbs().len();
+            let blocked = effect_report(&world.runner.op_fleet(&request));
+            let found = &blocked["intent"]["observation"];
+            assert_eq!(blocked["intent"]["outcome"], "unconfirmed", "{blocked}");
+            assert_eq!(found["ask"], ask, "{blocked}");
+            assert_eq!(found["cause"], "ask-unanswered", "{blocked}");
+            assert_eq!(found["status"], "5", "{blocked}");
+            assert_eq!(found["detail"], detail, "{blocked}");
+            assert_eq!(
+                found["close_failures"]["stop"]["cause"], "provider",
+                "{blocked}"
+            );
+            let stop = "stop --item KEN-2134 --harness claude";
+            assert!(
+                !world.verbs()[calls..].iter().any(|verb| verb == stop),
+                "{blocked}"
+            );
+            let reconciled = world.runner.reconcile_one();
+            assert_eq!(
+                reconciled["intent"]["observation"]["close_failures"], found["close_failures"],
+                "{reconciled}"
+            );
+
+            // The next pending read has no unanswered ask. A different
+            // provider refusal then holds the same intent.
+            answers[&read] = json!({"exit": 2});
+            let new_detail = "stop-refused item=KEN-2134 fix=repair-provider";
+            answers[stop] = json!({"exit": 6, "stderr": new_detail});
+            world.plant_detached("exec true", answers);
+            let retry = effect_report(&world.runner.op_fleet(&request));
+            let found = &retry["intent"]["observation"];
+            assert_eq!(retry["intent"]["id"], blocked["intent"]["id"], "{retry}");
+            assert_eq!(retry["intent"]["outcome"], "unconfirmed", "{retry}");
+            assert_eq!(found["status"], "6", "{retry}");
+            assert_eq!(found["detail"], new_detail, "{retry}");
+            assert!(found["ask"].is_null(), "{retry}");
+            assert!(found["close_failures"]["ask"].is_null(), "{retry}");
         }
         let confirmed = row.outcome == "confirmed";
         assert_eq!(
