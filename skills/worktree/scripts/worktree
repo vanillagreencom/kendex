@@ -1633,15 +1633,38 @@ push_urls() ( # WT REMOTE
   done <<<"$urls"
 )
 
-local_push_git_dir() { # CHECKOUT PATH
+local_file_url_path() { # URL OUT
+  local encoded decoded="" tail hex octet
+  # RFC 8089 § 2 defines the local authorities. RFC 3986 § 2.1 defines
+  # percent-encoded octets. Decode once, keeping '+' as a pathname byte.
+  case "$1" in
+    *\?*|*\#*) return 1 ;;
+    file:///*) encoded="${1#file://}" ;;
+    file://[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]/*) encoded="/${1#file://*/}" ;;
+    *) return 1 ;;
+  esac
+  while [[ "$encoded" == *%* ]]; do
+    tail="${encoded#*%}"
+    hex="${tail:0:2}"
+    [[ "$hex" =~ ^[0-9a-fA-F]{2}$ && "$hex" != 00 ]] || return 1
+    printf -v octet '%b' "\\x$hex"
+    decoded+="${encoded%%\%*}$octet"
+    encoded="${tail:2}"
+  done
+  [[ "$decoded$encoded" != //* ]] || return 1
+  # Assign directly because command substitution would trim a trailing LF.
+  printf -v "$2" '%s' "$decoded$encoded"
+}
+
+local_push_git_dir() { # CHECKOUT PATH OUT
   local path="$2" suffix candidate resolved
   while [[ "$path" != / && "$path" == */ ]]; do path="${path%/}"; done
   # receive-pack's enter_repo in git/git setup.c tries these suffixes in
   # order. A regular file at the first match must resolve as a Git file.
   for suffix in /.git '' .git/.git .git; do
     candidate="$path$suffix"
-    if resolved="$(git -C "$1" rev-parse --resolve-git-dir "$candidate" 2>/dev/null)"; then
-      canonical_existing_dir "$resolved"
+    if resolved="$(git -C "$1" rev-parse --resolve-git-dir "$candidate" 2>/dev/null && printf .)"; then
+      canonical_existing_dir "${resolved%$'\n'.}" "$3"
       return
     fi
     [[ ! -f "$candidate" ]] || return 1
@@ -1650,7 +1673,7 @@ local_push_git_dir() { # CHECKOUT PATH
 }
 
 push_destination_identities() { # CHECKOUT URLS REF
-  local url directory
+  local url path directory
   while IFS= read -r url; do
     case "$url" in
       /*|file://*)
@@ -1659,11 +1682,12 @@ push_destination_identities() { # CHECKOUT URLS REF
         GIT_ALLOW_PROTOCOL=file push_endpoint_oid "$1" "$url" "$3" >/dev/null 2>&1 || return 1
         ;;
     esac
-    if [[ "$url" == /* ]]; then
-      directory="$(local_push_git_dir "$1" "$url")" || return 1
-      printf 'git-dir:%s\n' "$directory"
+    path="$url"
+    if [[ "$url" == /* ]] || local_file_url_path "$url" path; then
+      local_push_git_dir "$1" "$path" directory || return 1
+      # Use the existing one-line path escaping before comparing the lists.
+      worktree_message push-local-destination "$directory"
     else
-      # File URLs keep their configured spelling. ls-remote owns Git's URI parsing.
       printf 'url:%s\n' "$url"
     fi
   done <<<"$2"

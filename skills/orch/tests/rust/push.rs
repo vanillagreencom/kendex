@@ -2857,6 +2857,56 @@ mod push {
     }
 
     #[test]
+    fn preserving_a_branch_accepts_equivalent_local_origin_spellings() {
+        for (origin_name, owner_is_url) in [
+            ("origin space+%.git", false),
+            ("origin space+%.git\n", true),
+        ] {
+            let repo = Repo::new("KEN-1", "");
+            repo.link_agents();
+            repo.record(json!({}));
+            let origin = repo.root.join(origin_name);
+            fs::rename(repo.root.join("origin.git"), &origin).unwrap();
+            let pathname = origin.to_str().unwrap();
+            let encoded = pathname
+                .replace('%', "%25")
+                .replace(' ', "%20")
+                .replace('\n', "%0A");
+            let file_url = format!("file://{encoded}");
+            let localhost_url = format!("file://localhost{encoded}");
+            let (owner_url, item_url) = if owner_is_url {
+                (file_url.as_str(), localhost_url.as_str())
+            } else {
+                (pathname, file_url.as_str())
+            };
+            git(&repo.main, &["config", "extensions.worktreeConfig", "true"]);
+            git(&repo.main, &["remote", "set-url", "origin", owner_url]);
+            git(
+                &repo.wt,
+                &["config", "--worktree", "remote.origin.pushurl", item_url],
+            );
+
+            let head = repo.head();
+            let published = repo.op(json!({
+                "op": "record-push", "mode": "branch", "worktree": repo.wt, "preserve": true,
+            }));
+            assert_eq!(
+                exit(&published),
+                Some(0),
+                "{owner_url} and {item_url}: {published:?}"
+            );
+            let receipt = result(&published);
+            assert_eq!(receipt["head"], head);
+            assert_eq!(receipt["attempt"]["repositories"], json!([owner_url]));
+            assert_eq!(git(&origin, &["rev-parse", "refs/heads/ken-1"]), head);
+
+            let checked = result(&repo.retry(&receipt["attempt"]["id"], &[]));
+            assert_eq!(checked["attempt"]["outcome"], "confirmed", "{checked}");
+            assert_eq!(checked["attempt"]["commit"], head);
+        }
+    }
+
+    #[test]
     fn preserving_a_branch_keeps_git_home_relative_origin_resolution() {
         let mut repo = Repo::new("KEN-1", "");
         repo.link_agents();

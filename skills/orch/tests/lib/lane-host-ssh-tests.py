@@ -4043,7 +4043,25 @@ if [[ "$1" == push-read-trusted ]]; then
 fi
 exec "${{BASH_SOURCE[0]%/*}}/worktree-real" "$@"
 ''')
-            self.git(self.source, "add", "--", ".agents/skills/worktree/scripts")
+            scripts = [".agents/skills/worktree/scripts"]
+            if legacy:
+                runtime = ".agents/skills/orch/scripts/orch-runtime"
+                self.executable(self.source / runtime, '''#!/bin/bash
+if [[ "$1" == op ]]; then
+  previous=
+  for argument in "$@"; do
+    if [[ "$previous" == --request-json ]]; then
+      if jq -e '.op == "record-push" and .mode == "branch"' <<<"$argument" >/dev/null 2>&1; then
+        printf 'preservation-branch-record-push\\n' >> "$SSH_TEST_LOG"
+      fi
+      break
+    fi
+    previous="$argument"
+  done
+fi
+''' + f'exec {shlex.quote(str(self.runtime_binary()))} "$@"\n')
+                scripts.append(runtime)
+            self.git(self.source, "add", "--", *scripts)
             self.git(self.source, "commit", "-qm", "plant the specified host proof responses")
         made = self.create()
         self.assertEqual(made.returncode, 0, made.stderr)
@@ -4081,7 +4099,9 @@ exec "${{BASH_SOURCE[0]%/*}}/worktree-real" "$@"
                 remote = case.git(case.source, "for-each-ref", "--format=%(objectname)", "refs/heads/test-1")
                 self.assertEqual(remote.strip(), head.encode() if merged_status in (1, 2) else b"")
                 if legacy:
-                    self.assertIn("preservation-trusted-read refs/heads/test-1", (case.root / "calls").read_text())
+                    calls = case.log_since(0)
+                    self.assertEqual(calls.count("preservation-branch-record-push"), 1)
+                    self.assertIn("preservation-trusted-read refs/heads/test-1", calls)
 
     def assert_preservation_refused(self, path, head, cause, **env):
         closed = self.call("close", "--item", "TEST-1", "--preserve-branch", **env)
@@ -4100,6 +4120,7 @@ exec "${{BASH_SOURCE[0]%/*}}/worktree-real" "$@"
 
     def test_legacy_close_refuses_unproved_origin_before_sending(self):
         path, head = self.preservation_host(legacy=True)
+        clone = Path(self.row["clone"])
         alternate = self.root / "alternate.git"
         self.git(self.root, "init", "-q", "--bare", str(alternate))
         for key, value in (("gc.auto", "0"), ("maintenance.auto", "false")):
@@ -4107,11 +4128,20 @@ exec "${{BASH_SOURCE[0]%/*}}/worktree-real" "$@"
         for config, value in (
             ("remote.origin.pushurl", str(alternate)),
             ("remote.origin.receivepack", "kendex-fixture-receive-pack"),
+            ("protocol.file.allow", "never"),
         ):
             with self.subTest(config=config):
                 self.git(path, "config", "--worktree", config, value)
-                self.assert_preservation_refused(path, head, b"worktree-preserve-host-upgrade:")
-                self.git(path, "config", "--worktree", "--unset", config)
+                try:
+                    if config == "protocol.file.allow":
+                        urls = ("remote", "get-url", "--push", "--all", "origin")
+                        self.assertEqual(self.git(path, *urls), self.git(clone, *urls))
+                    mark = len(self.log_since(0))
+                    self.assert_preservation_refused(path, head, b"worktree-preserve-host-upgrade:")
+                    self.assertEqual(self.log_since(mark).count("preservation-branch-record-push"), 0,
+                                     "branch record-push ran before the legacy upgrade refusal")
+                finally:
+                    self.git(path, "config", "--worktree", "--unset", config)
                 for origin in (alternate, self.source):
                     self.assertEqual(self.git(origin, "for-each-ref", "--format=%(objectname)", "refs/heads/test-1"), b"")
 
