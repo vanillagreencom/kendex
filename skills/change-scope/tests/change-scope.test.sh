@@ -955,10 +955,12 @@ MIXED_RENDER_ROWS
 # KEN-6056 emits record-trails with matching installation rows. Its newer
 # verifier can waive that verdict alone, leaving verify's exit authoritative.
 reset_case
-commit_paths "$repo" 'source and tracked skill render' skills/orch/SKILL.md .agents/skills/orch/SKILL.md
+commit_paths "$repo" 'source, tracked skill render, and README' skills/orch/SKILL.md .agents/skills/orch/SKILL.md README.md
 skill_base="$(git -C "$repo" rev-parse HEAD)"
 commit_paths "$repo" 'Markdown edit in the skill and its render' skills/orch/SKILL.md .agents/skills/orch/SKILL.md
-while IFS='|' read -r label capability failure want_flag want_class; do
+git -C "$repo" branch skill-markdown
+commit_paths "$repo" 'an unrelated README edit' README.md
+while IFS='|' read -r label head capability failure want_flag want_class; do
   set_verifier clean
   printf '%s\n' "$capability" >"$KENDEX_STUB_HELP"
   case "$failure" in
@@ -974,15 +976,16 @@ while IFS='|' read -r label capability failure want_flag want_class; do
       .rows |= map(if .kind == "record" then .state = "record-trails" else . end)
     end' >"$KENDEX_STUB_LEDGER"
   skill_err="$(PATH="$stub_bin:$PATH" "$CHANGE_SCOPE" --repo "$repo" \
-    --event merge_group --base "$skill_base" --head HEAD 2>&1 >/dev/null)"
+    --event merge_group --base "$skill_base" --head "$head" 2>&1 >/dev/null)"
   assert_eq "$label classification" "$want_class" "$(sed -n 's/^class: //p' <<<"$skill_err")"
   assert_eq "$label switch" "$want_flag" \
     "$(grep -qF -- '--allow-record-trails' "$KENDEX_STUB_CALLS" && echo true || echo false)"
 done <<'SKILL_RECORD_ROWS'
-matching skill Markdown with a trailing record|record-trails|record-trails|true|class=trivial measured=true cause=documentation-paths lines=1
-skill Markdown with a render byte mismatch|record-trails|byte-mismatch|true|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
-matching skill Markdown with a setup failure absent from the rows|record-trails|setup-failure|true|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
-matching skill Markdown on a verifier without the switch|supported|record-trails|false|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
+matching skill Markdown with a trailing record|skill-markdown|record-trails|record-trails|true|class=trivial measured=true cause=documentation-paths lines=1
+skill Markdown with a render byte mismatch|skill-markdown|record-trails|byte-mismatch|true|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
+matching skill Markdown with a setup failure absent from the rows|skill-markdown|record-trails|setup-failure|true|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
+matching skill Markdown on a verifier without the switch|skill-markdown|supported|record-trails|false|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
+matching skill Markdown beside an unrelated README edit|HEAD|record-trails|record-trails|false|class=standard measured=false cause=verify-refused verifier=path version=0.0.0-stub
 SKILL_RECORD_ROWS
 
 # A class is never read from an author-writable field. The branch name and the

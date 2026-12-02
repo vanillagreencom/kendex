@@ -43,8 +43,8 @@
 # (harness-ci's change-class), package review depth (reviewer's review-depth)
 # and orch's tier admission, each keeping its own mapping from the class.
 # This command selects no lane, writes no CI output and reads no workflow
-# state, mailbox or tracker: it needs git, this package and, for the render
-# class alone, the `kendex` on PATH.
+# state, mailbox or tracker. It needs git and this package. Render proofs
+# use the `kendex` on PATH.
 #
 # Flags carry the meanings `harness-only --help` gives them, except --mode,
 # which this script does not take. --paths-output writes the changed paths
@@ -82,10 +82,6 @@
 # document. Where verify's help advertises `--bot-instructions-from`, that
 # option licenses the trusted sibling checker's comparison of bot files;
 # the judged package supplies doctrine data only.
-# In a mixed range of skill Markdown and its tracked renders, the proof
-# also asks `--allow-record-trails` when verify advertises it. Verify can
-# then pass a record that trails matching renders. Only its passing
-# installation rows can own those render paths.
 # The classes, first match winning:
 #
 #   render   every surviving changed path has trusted render ownership, `kendex verify`
@@ -125,8 +121,8 @@
 #            past since it was pushed is weighed on its own terms and
 #            printed as one `render-stale:` line per source commit it
 #            trails. The two files kendex keeps about itself are as it
-#            writes them, subject to the skill Markdown record exception
-#            above, and every recorded entry is one the declarations back. Provenance
+#            writes them, and every recorded entry is one the declarations
+#            back. Provenance
 #            for surviving positions is proved by rendering, never by trusting
 #            the head inventory or install record, which the branch can rewrite;
 #            those two files are owned like any other rendered position,
@@ -140,6 +136,11 @@
 #            selection, a changed .kendex-lock.json and a path
 #            HARNESS_CI_STANDARD_PATHS names. A mixed range needs passing
 #            render proof for its inventoried paths before it can be trivial.
+#            When that range contains only skill Markdown sources and their
+#            tracked Markdown renders, the mixed proof asks for
+#            `--allow-record-trails` if verify advertises it. Verify can
+#            then pass a record that trails matching renders. Passing
+#            installation rows still supply ownership of those render paths.
 #            The kendex manifests are kendex.toml, kendex-local.toml,
 #            kendex.settings.toml and .kendex/settings.toml; a JSON settings
 #            file is one named settings.json, settings.jsonc,

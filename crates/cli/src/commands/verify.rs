@@ -56,7 +56,7 @@ pub struct Output {
     /// A git revision of the project; with --json, each shared file kendex writes keys in under the project scope says whether the rest of it is as that revision held it, and base_owned lists the whole files and trees that revision's install record names
     #[arg(long, requires = "json", value_name = "REV")]
     pub base: Option<String>,
-    /// Let a record that only trails renders already in sync pass verification. Requires --base and --at-record. The record-trails row remains in the JSON document for change-scope
+    /// Let a record that only trails renders already in sync pass verification. Requires --json, --base REV, and --at-record. The record-trails row remains in the JSON document for change-scope
     #[arg(long, requires_all = ["base", "at_record"])]
     pub allow_record_trails: bool,
     /// Run this trusted bot-instructions package's checker once to compare whole bot files. DIR must be outside the checked project. The installed package supplies doctrine data only; no installed checker runs under this licence
