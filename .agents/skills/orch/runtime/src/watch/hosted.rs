@@ -1235,6 +1235,30 @@ pub fn lists_item(
     listing(scripts, host).map(|rows| listed_in(&rows, item))
 }
 
+/// A done lane can pay for a disk even after its fleet charge was removed.
+/// Match the key and its recorded repository before asking for teardown.
+pub(crate) fn done_sandbox_listed(scripts: &Path, lane: &Lane) -> Result<bool, String> {
+    let listing = listing(scripts, host_of(lane))?;
+    let mut matches = listed_rows(&listing, &lane.item);
+    let Some((name, state)) = matches.next() else {
+        return Ok(false);
+    };
+    if state.is_empty()
+        || matches.next().is_some()
+        || lane
+            .repo
+            .as_deref()
+            .filter(|repo| !repo.is_empty())
+            .is_some_and(|repo| {
+                let expected = format!("{repo}/{}", lane.item);
+                !name.eq_ignore_ascii_case(&expected)
+            })
+    {
+        return Err("sandbox-list-ownership-unproved".to_owned());
+    }
+    Ok(true)
+}
+
 /// The provider's plain `list` reply, read once so a caller judging several
 /// items on one host asks the host once. `Err` as [`lists_item`].
 pub fn listing(scripts: &Path, host: &str) -> std::result::Result<String, String> {
@@ -1249,13 +1273,21 @@ pub fn listing(scripts: &Path, host: &str) -> std::result::Result<String, String
 /// whose first ends in `/ITEM`, in any case, outside an `available` row and
 /// the [`TORN_DOWN`] states.
 pub fn listed_in(listing: &str, item: &str) -> Option<String> {
+    listed_rows(listing, item)
+        .next()
+        .map(|(_, state)| state.to_owned())
+}
+
+fn listed_rows<'a>(listing: &'a str, item: &str) -> impl Iterator<Item = (&'a str, &'a str)> {
     let suffix = format!("/{}", item.to_ascii_lowercase());
-    listing.lines().find_map(|row| {
+    listing.lines().filter_map(move |row| {
         let mut fields = row.split('\t');
-        let name = fields.next().unwrap_or("").to_ascii_lowercase();
+        let name = fields.next().unwrap_or("");
         let state = fields.next().unwrap_or("");
-        (state != "available" && !TORN_DOWN.contains(&state) && name.ends_with(&suffix))
-            .then(|| state.to_owned())
+        (state != "available"
+            && !TORN_DOWN.contains(&state)
+            && name.to_ascii_lowercase().ends_with(&suffix))
+        .then_some((name, state))
     })
 }
 

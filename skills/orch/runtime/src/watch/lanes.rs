@@ -565,6 +565,12 @@ pub fn classify(inputs: &Inputs) -> LaneState {
                 return LaneState::Working;
             }
             Reading::Live((_, LaneVerdict::Idle { cause })) => {
+                if matches!(
+                    process,
+                    ProcessReading::ForegroundShell { .. } | ProcessReading::ForegroundOther { .. }
+                ) {
+                    return screen_state;
+                }
                 return LaneState::Idle {
                     capacity: false,
                     cause,
@@ -853,6 +859,7 @@ fn read_lane<'a>(
     sockets: &[PathBuf],
     host: HostRead,
     account_room: Option<bool>,
+    scripts: &Path,
 ) -> Observed<'a> {
     let name = lane_name(lane);
     let harness = lane.harness.as_deref().and_then(Harness::parse);
@@ -882,6 +889,23 @@ fn read_lane<'a>(
         Some(Ok(HostStatus::Exited)) => return unread(LaneState::Exited),
         Some(Ok(HostStatus::Running)) => true,
         None => false,
+    };
+    // Capture can run after the harness ends. Only another read of the
+    // same provider's process can supersede its earlier Running answer.
+    let check_host_exit = |screen: Option<&Result<String, String>>| {
+        let (true, Some(harness), Some(Ok(screen))) = (harness_up, harness, screen) else {
+            return None;
+        };
+        let observed =
+            observe::observe_pane(screen, harness, &ProcessReading::HarnessUp, account_room);
+        if !matches!(observed.state, State::Unjudged { .. }) {
+            return None;
+        }
+        match hosted::status(scripts, hosted::host_of(lane), &lane.item, harness.name()) {
+            Ok(HostStatus::Exited) => Some(LaneState::Exited),
+            Ok(HostStatus::Running) => None,
+            Err(cause) => Some(LaneState::Unreadable { cause }),
+        }
     };
     let rows_unread = host
         .rows
@@ -927,6 +951,9 @@ fn read_lane<'a>(
         (state, _) => state,
     };
     if let Some(screen) = host.screen {
+        if let Some(state) = check_host_exit(Some(&screen)) {
+            return unread(state);
+        }
         let state = judge(&Inputs {
             pane: None,
             process: Some(&ProcessReading::HarnessUp),
@@ -994,6 +1021,17 @@ fn read_lane<'a>(
         ),
         Reading::Gone | Reading::Unreadable { .. } => (None, None),
     };
+    if let Some(state) = check_host_exit(screen.as_ref()) {
+        return unread(state);
+    }
+    // A helper may hold the terminal after the harness exits. A replacement
+    // harness in the foreground still needs its own judgement.
+    let local_exited = hosted::host_of(lane) == "local"
+        && matches!(&process, Some(ProcessReading::ForegroundOther { name, .. })
+            if harness.is_some_and(|harness| !harness.owns_process(name)))
+        && identity
+            .as_ref()
+            .is_some_and(|id| matches!((readers.start_epoch)(id), Reading::Gone));
     let inputs = Inputs {
         pane: Some(&pane),
         process: process.as_ref(),
@@ -1002,7 +1040,11 @@ fn read_lane<'a>(
         harness,
         account_room,
     };
-    let state = judge(&inputs);
+    let state = if local_exited {
+        LaneState::Exited
+    } else {
+        judge(&inputs)
+    };
     // A held Stop writes PreToolUse or keeps the existing UserPromptSubmit.
     // Check the live composer separately
     // for a landing wake, leaving the ordinary turn verdict in place.
@@ -1100,7 +1142,7 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
             .and_then(agent_runtime::effects::overseer_socket),
         crate::effects::fleet_reach(settings)?.socket,
     );
-    let observed = read_lane(lane, &readers, &sockets, host, None);
+    let observed = read_lane(lane, &readers, &sockets, host, None, &scripts);
     let mut said = Produced::default();
     let (counters, doc, _) = lane_state(
         lane,
@@ -1158,7 +1200,7 @@ pub(crate) fn judge(
             .ok()
             .and_then(|reach| reach.socket),
     );
-    read_lane(lane, &readers, &sockets, host, account_room).state
+    read_lane(lane, &readers, &sockets, host, account_room, &scripts).state
 }
 
 /// The non-blank lines of `block`, the last `cap` of them.
@@ -1337,7 +1379,7 @@ pub fn observe(pass: &Pass) -> Produced {
                 ));
             }
             let failed_status = matches!(host.status, Some(Err(_)));
-            let mut obs = read_lane(lane, pass.readers, &sockets, host, None);
+            let mut obs = read_lane(lane, pass.readers, &sockets, host, None, pass.scripts);
             obs.continuation_lane = continuation_lane;
             // The lane status verb carries this cause as unjudged. The
             // watch reports that failed provider read as lane-unreadable.
